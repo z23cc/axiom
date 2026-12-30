@@ -514,15 +514,15 @@ fn aliased_table_columns_require_arithmetic_guards() {
 fn checker_rejects_builtin_collisions_and_impure_memoization() {
     for (source, error) in [
         (
-            "effect Time { fn delta() -> i64; }
-             fn f() -> i64 uses { Time } { Time.delta() }",
+            "effect Clock { fn now() -> u64; }
+             fn f() -> u64 uses { Clock } { Clock.now() }",
             Some("RESERVED_SYMBOL"),
         ),
         (
-            "struct Time { a: u64 }
-             trait D { fn delta() -> i64; }
-             impl D for Time { fn delta() -> i64 { -1 } }
-             fn f() -> i64 { Time.delta() }",
+            "struct Clock { a: u64 }
+             trait D { fn now() -> u64; }
+             impl D for Clock { fn now() -> u64 { 1 } }
+             fn f() -> u64 uses { Clock } { Clock.now() }",
             Some("RESERVED_SYMBOL"),
         ),
         (
@@ -534,10 +534,10 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         ),
         (
             "struct S { a: u64 }
-             trait D { fn delta(self: S) -> i64; }
-             impl D for S { fn delta(self: S) -> i64 { -1 } }
-             fn f(Time: S) -> u64 ensures |r| { r == 1 } {
-                 let d = Time.delta(); if d >= 0 { 1 } else { 2 }
+             trait D { fn now(self: S) -> u64; }
+             impl D for S { fn now(self: S) -> u64 { 1 } }
+             fn f(Clock: S) -> u64 uses { Clock } ensures |r| { r == 1 } {
+                 let d = Clock.now(); if d >= 0 { 1 } else { 2 }
              }",
             Some("RESERVED_SYMBOL"),
         ),
@@ -1047,10 +1047,10 @@ fn proof_failed_is_not_masked_by_earlier_untracked_fallback() {
 #[test]
 fn generic_copies_enforce_concurrent_and_arena_ownership() {
     let send_src = "module m
-        fn forward<T>(x: T, ch: Channel<Vec>) {
+        fn forward<T>(x: T, ch: Channel<Vec>) uses { Task } {
             ch.send(x);
         }
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
             let v = Vec.new();
             let ch = Channel<Vec>.new();
             forward(v, ch);
@@ -1067,13 +1067,13 @@ fn generic_copies_enforce_concurrent_and_arena_ownership() {
     );
 
     let spawn_src = "module m
-        fn share_in_spawn<T>(x: T) -> u64 {
+        fn share_in_spawn<T>(x: T) -> u64 uses { Task } {
             spawn {
                 let copy_v = x;
             }
             0
         }
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
             let v = Vec.new();
             share_in_spawn(v)
         }";

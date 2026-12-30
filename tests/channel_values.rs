@@ -50,23 +50,35 @@ fn conn(n: u64) -> Conn<Open> | Conn<Closed> {
 fn of_conn(e: Conn<Open> | Conn<Closed>) -> u64 {
     match e { Conn.Open(q) => q.n, Conn.Closed(q) => Str.len(q.c) }
 }
-fn put(c: Channel<Num>, n: u64) { c.send(Num.Some { n: n }); }
-fn get(c: Channel<Num>) -> Num { c.recv() }
-fn put_p(h: Hub, n: u64) { h.ps.send(p(n)); }
+fn put(c: Channel<Num>, n: u64) uses { Task } { c.send(Num.Some { n: n }); }
+fn get(c: Channel<Num>) -> Num uses { Task } { c.recv() }
+fn put_p(h: Hub, n: u64) uses { Task } { h.ps.send(p(n)); }
 "#;
 
 /// Checks that a `main` with each body returns the value.
 fn all_give(cases: &[(&str, u64)]) {
     let bodies: String = (cases.iter().enumerate())
-        .map(|(nth, (body, _))| format!("fn case_{nth}() -> u64 {{ {body} }}\n"))
+        .map(|(nth, (body, _))| {
+            let effects = if body.contains("Mem.") {
+                "Task, Mem"
+            } else {
+                "Task"
+            };
+            format!("fn case_{nth}() -> u64 uses {{ {effects} }} {{ {body} }}\n")
+        })
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
             format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
         })
         .collect();
+    let effects = if bodies.contains("Mem.") {
+        "Task, Mem"
+    } else {
+        "Task"
+    };
     let source =
-        format!("module m\n{TYPES}{bodies}fn main() -> u64 {{ let mut ok = 0; {checks} ok }}");
+        format!("module m\n{TYPES}{bodies}fn main() -> u64 uses {{ {effects} }} {{ let mut ok = 0; {checks} ok }}");
     let ok = cases.len().to_string();
     runs(&source, ENGINES, &ok);
     runs(&source, &[LLVM], &ok);
@@ -129,7 +141,7 @@ fn a_message_can_have_any_name() {
             "345",
         ),
     ] {
-        let source = format!("module m\n{types}\nfn main() -> u64 {{ {body} }}");
+        let source = format!("module m\n{types}\nfn main() -> u64 uses {{ Task }} {{ {body} }}");
         runs(&source, ENGINES, value);
         runs(&source, &[LLVM], value);
     }
@@ -174,7 +186,7 @@ fn a_received_value_is_dropped_once() {
         struct G { id: u64 }
         impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
         enum E { A { g: G }, B }
-        fn main() -> u64 uses { Console } {
+        fn main() -> u64 uses { Console, Task } {
             let c = Channel<E>.new(); for i in 0..3 { c.send(E.A { g: G { id: i + 10 } }); }
             c.recv(); let r = c.recv(); match c.recv() { E.A(q) => q.g.id, E.B => 1 }
         }";
@@ -205,7 +217,7 @@ fn a_task_sends_and_captures_enums() {
 #[test]
 fn many_tasks_send_enums_at_once() {
     let source = format!(
-        "module m\n{TYPES}fn main() -> u64 {{
+        "module m\n{TYPES}fn main() -> u64 uses {{ Task }} {{
             let c = Channel<List>.new();
             for t in 0..4 {{ spawn {{ for i in 0..5000 {{ c.send(List.V {{ v: [i, t] }}); }} }} }}
             let mut sum = 0; for i in 0..20000 {{ sum += of_list(c.recv()); }} sum
@@ -222,7 +234,7 @@ fn a_message_that_owns_memory_needs_take() {
     let program = |body: &str| {
         format!(
             "module m\nstruct H {{ c: Channel<Vec> }}
-             fn main() -> u64 {{ let h = H {{ c: Channel<Vec>.new() }}; {body} }}"
+             fn main() -> u64 uses {{ Task }} {{ let h = H {{ c: Channel<Vec>.new() }}; {body} }}"
         )
     };
     let field = refused(
@@ -245,9 +257,9 @@ fn a_message_that_owns_memory_needs_take() {
 #[test]
 fn a_channel_refuses_what_it_cannot_carry() {
     let union = "module m\nenum R { A { n: u64 }, B }\nenum U { X, Y }
-        fn main() -> u64 { let c = Channel<R | U>.new(); c.send(R.A { n: 5 }); c.recv(); 1 }";
+        fn main() -> u64 uses { Task } { let c = Channel<R | U>.new(); c.send(R.A { n: 5 }); c.recv(); 1 }";
     let two = "module m\nenum R { A { a: u64, b: u64 }, B }
-        fn main() -> u64 { let c = Channel<R>.new(); c.send(R.A { a: 1, b: 2 });
+        fn main() -> u64 uses { Task } { let c = Channel<R>.new(); c.send(R.A { a: 1, b: 2 });
             match c.recv() { R.A(q) => q.a * 10 + q.b, R.B => 0 } }";
     for args in &ENGINES[1..] {
         let (_, err) = cli(union, args, 1);

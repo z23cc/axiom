@@ -166,8 +166,6 @@ impl<'a> Interpreter<'a> {
             })?;
         }
         match (receiver, method) {
-            ("Time", "now_ms") => Ok(Value::U64(self.world.outside.now_ns() / 1_000_000)),
-            ("Time", "now_ns") => Ok(Value::U64(self.world.outside.now_ns())),
             ("Fs", "read_text") => {
                 let path = arg_text(&eval_args, 0);
                 self.world.read_file(&path).map(Value::Str)
@@ -250,6 +248,8 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Unit)
             }
             ("Clock", "now") => Ok(Value::U64(self.world.now())),
+            ("Clock", "now_ns") => Ok(Value::U64(self.world.outside.now_ns())),
+            ("Clock", "now_ms") => Ok(Value::U64(self.world.outside.now_ns() / 1_000_000)),
             ("Clock", "elapsed_us") => Ok(Value::U64(self.world.outside.elapsed_us())),
             ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
             ("Net", "http_serve") => {

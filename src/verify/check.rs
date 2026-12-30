@@ -9,7 +9,7 @@ mod impls;
 mod maps;
 mod match_coverage;
 mod names;
-pub(crate) use names::{BUILT_IN, BUILT_IN_EFFECTS};
+pub(crate) use names::BUILT_IN;
 mod pipelines;
 mod purity;
 mod statements;
@@ -25,7 +25,7 @@ use crate::opt::generic_types::{
     alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view,
 };
 use crate::verify::effects::CallGraph;
-use crate::verify::expr_ty::{builtin_method_ty, closure_sig};
+use crate::verify::{builtins, expr_ty::closure_sig};
 pub(crate) use arenas::unsafe_arenas;
 use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
@@ -122,6 +122,7 @@ pub fn check_module(m: &Module) -> CheckResult {
         |d: &Diagnostic| d.code.ends_with("TYPE_MISMATCH") && wrong.contains(&place(d));
     res.diagnostics.retain(|d| !is_repeated(d));
     res.diagnostics.splice(0..0, shorthand);
+    check_effect_names(&linked, &mut res.diagnostics);
     // Not in `linked`: a program can have its own `Option`. First, because more errors follow from
     // the wrong one of the two.
     res.diagnostics.splice(0..0, names::duplicate_names(m));
@@ -131,6 +132,66 @@ pub fn check_module(m: &Module) -> CheckResult {
     res.diagnostics.extend(impls::duplicate_impls(&linked));
     res.diagnostics.extend(conditions::circular_conditions(m));
     res
+}
+
+fn check_effect_names(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
+    let valid = builtins::all_effects(m);
+    fn signature(
+        name: &str,
+        span: Span,
+        uses: &[String],
+        params: &[TypeExpr],
+        valid: &BTreeSet<String>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for effect in uses.iter().filter(|e| !valid.contains(*e)) {
+            diagnostics.push(Diagnostic {
+                code: "UNKNOWN_EFFECT".into(),
+                severity: "ERROR".into(),
+                symbol: name.into(),
+                line: span.line,
+                col: span.col,
+                message: format!("unknown effect '{effect}' in uses of '{name}'"),
+                suggestions: vec![],
+                auto_patches: vec![],
+            });
+        }
+        for ty in params {
+            if let TypeExpr::Fn { params, uses, .. } = ty {
+                signature(name, span, uses, params, valid, diagnostics);
+            }
+        }
+    }
+    let mut check = |name: &str, span: Span, uses: &[String], params: &[Param]| {
+        signature(name, span, uses, &[], &valid, diagnostics);
+        for p in params {
+            if let TypeExpr::Fn { params, uses, .. } = &p.ty {
+                signature(name, p.span, uses, params, &valid, diagnostics);
+            }
+        }
+    };
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => check(&f.name, f.span, &f.uses, &f.params),
+            Item::ExternFn(f) => check(
+                &f.name,
+                f.span,
+                f.uses.as_deref().unwrap_or_default(),
+                &f.params,
+            ),
+            Item::Impl(i) => {
+                for f in &i.methods {
+                    check(&f.name, f.span, &f.uses, &f.params);
+                }
+            }
+            Item::Trait(t) => {
+                for f in &t.methods {
+                    check(&f.name, f.span, &f.uses, &f.params);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
@@ -645,7 +706,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                 checker.active_type_params = saved_impl_tps;
             }
             Item::Effect(ef) => {
-                if BUILT_IN_EFFECTS.contains(&ef.name.as_str()) {
+                if builtins::builtin_effects().contains(ef.name.as_str()) {
                     checker.error(
                         "RESERVED_SYMBOL",
                         &ef.name,
@@ -682,18 +743,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                 let name = format!("test::{}", t.name);
                 let mut synth = FnDef::of_body(name, &m.name, t.body.clone(), t.span);
                 synth.origin_module.clone_from(&t.origin_module);
-                synth.uses = vec![
-                    "Console".into(),
-                    "Clock".into(),
-                    "Rand".into(),
-                    "AuditLog".into(),
-                    "Io".into(),
-                    "Out".into(),
-                    "Gpu".into(),
-                    "Net".into(),
-                    "Fs".into(),
-                ];
-                synth.uses.extend(checker.tables.keys().cloned());
+                synth.uses = builtins::all_effects(m).into_iter().collect();
                 // A test harness may exercise effects, even when testing a pure module.
                 let graph = checker.purity.take();
                 checker.check_fn(&synth);
@@ -920,7 +970,7 @@ impl Checker<'_> {
         f: &FnDef,
         span: Span,
     ) {
-        let other_meaning = if builtin_method_ty(name, "").is_some() {
+        let other_meaning = if builtins::is_module(name) {
             Some("a built-in module")
         } else if self.tables.contains_key(name) {
             Some("a table")
@@ -1309,7 +1359,7 @@ impl Checker<'_> {
     /// Refuses `Clock.now` as the name of a user's operation. Every engine reads that call as one
     /// of the built-in module.
     fn reserve_builtin_module(&mut self, module: &str, method: &str, span: Span) {
-        if builtin_method_ty(module, method).is_some() {
+        if builtins::is_module(module) {
             self.error(
                 "RESERVED_SYMBOL",
                 module,

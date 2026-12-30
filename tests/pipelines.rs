@@ -227,7 +227,7 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
              let v = (-2..3).filter(|x| x > 0).map(|x| 5).collect();
              if [1, 2, 3].map(|x| x * k).sum() == -12 { w.sum() * 10 + v.len() } else { 0 }
          }
-         fn main() -> u64 {
+         fn main() -> u64 uses { Mem } {
              let before = Mem.live_allocs();
              let mut s = 0; for i in 0..100 { s = s + go(); }
              (Mem.live_allocs() - before) * 1000000 + s

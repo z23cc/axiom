@@ -7,7 +7,7 @@ struct Guard { id: u64 }
 impl Drop for Guard {
     fn drop(self) uses { Console } { Console.print("released", self.id); }
 }
-fn consume(take g: Guard, take d: JsonDoc, early: bool) -> u64 uses { Console } {
+fn consume(take g: Guard, take d: JsonDoc, early: bool) -> u64 uses { Console, Net } {
     let router = HttpRouter.new();
     let gg = Gguf.new();
     let kv = KvCache.new(4, 4);
@@ -15,13 +15,13 @@ fn consume(take g: Guard, take d: JsonDoc, early: bool) -> u64 uses { Console } 
     if early { return g.id; }
     g.id + 1
 }
-fn once(early: bool) -> u64 uses { Console } {
+fn once(early: bool) -> u64 uses { Console, Net } {
     let g = Guard { id: 20 };
     let d = Json.parse("{}");
     let v = consume(take g, take d, early);
     v
 }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Mem, Net } {
     let init = Mem.live_allocs();
     let start = Mem.freed_allocs();
     let a = once(true);
@@ -159,7 +159,7 @@ fn run_bytes_and_tok() -> u64 {
     eq_ok + sw_ok + find_ok + byte_check + t0 + t1 + tok.vocab_size() + dec_ok + c.val
 }
 
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Mem } {
     let live0 = Mem.live_allocs();
     let freed0 = Mem.freed_allocs();
     let res = run_bytes_and_tok();
@@ -293,9 +293,9 @@ fn main() -> u64 uses { Clock, Rand } {
 
         let time_src = r#"module dst_time
 fn main() -> u64 uses { Clock } {
-    let t0: u64 = Time.now_ns();
-    let t1: u64 = Time.now_ns();
-    let ms: u64 = Time.now_ms();
+    let t0: u64 = Clock.now_ns();
+    let t1: u64 = Clock.now_ns();
+    let ms: u64 = Clock.now_ms();
     let us: u64 = Clock.elapsed_us();
     (t1 - t0) + (ms % 10000) + (us % 10000)
 }
@@ -314,10 +314,7 @@ fn main() -> u64 uses { Clock } {
         );
         let v1 = tm1.trim_end().rsplit("=> ").next().unwrap();
         let v2 = tm2.trim_end().rsplit("=> ").next().unwrap();
-        assert_eq!(
-            v1, v2,
-            "virtual Time/Clock.elapsed_us must be deterministic"
-        );
+        assert_eq!(v1, v2, "virtual clock readings must be deterministic");
     }
 
     if Path::new("/opt/homebrew/opt/llvm/bin/clang").is_file()
@@ -502,7 +499,7 @@ fn work() -> u64 {
     // 255 + 165 + 63 + 17 + 19 + 5 = 524
     mask + bits + oct + r1 + r2 + tmp_len
 }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Mem } {
     let live0 = Mem.live_allocs();
     let res = work();
     let live1 = Mem.live_allocs();
@@ -838,7 +835,7 @@ fn main() -> u64 {
     ))]
     {
         let leak_src = format!(
-            "{src}\nfn check_zero_leak() -> u64 {{\n    let l0: u64 = Mem.live_allocs();\n    let r: u64 = run_http_kv();\n    let l1: u64 = Mem.live_allocs();\n    let bonus: u64 = if l1 == l0 {{ 5000 }} else {{ 0 }};\n    r + bonus\n}}\n"
+            "{src}\nfn check_zero_leak() -> u64 uses {{ Mem }} {{\n    let l0: u64 = Mem.live_allocs();\n    let r: u64 = run_http_kv();\n    let l1: u64 = Mem.live_allocs();\n    let bonus: u64 = if l1 == l0 {{ 5000 }} else {{ 0 }};\n    r + bonus\n}}\n"
         );
         let lm = axiom::parser::parse_module(&leak_src).unwrap();
         let res = axiom::codegen_x86_64::jit_run_native(&lm).unwrap();
@@ -846,7 +843,7 @@ fn main() -> u64 {
         // Also verify check_zero_leak via main override:
         let leak_main = leak_src.replace(
             "fn main() -> u64 {\n    run_http_kv()\n}",
-            "fn main() -> u64 {\n    check_zero_leak()\n}",
+            "fn main() -> u64 uses { Mem } {\n    check_zero_leak()\n}",
         );
         let lm2 = axiom::parser::parse_module(&leak_main).unwrap();
         let res2 = axiom::codegen_x86_64::jit_run_native(&lm2).unwrap();
@@ -1048,7 +1045,7 @@ fn main() -> u64 {
     {
         let leak_src = src.replace(
             "fn main() -> u64 {\n    run_json_bytes()\n}",
-            "fn main() -> u64 {\n    let l0: u64 = Mem.live_allocs();\n    let r: u64 = run_json_bytes();\n    let l1: u64 = Mem.live_allocs();\n    if l1 == l0 { r + 5000 } else { r }\n}",
+            "fn main() -> u64 uses { Mem } {\n    let l0: u64 = Mem.live_allocs();\n    let r: u64 = run_json_bytes();\n    let l1: u64 = Mem.live_allocs();\n    if l1 == l0 { r + 5000 } else { r }\n}",
         );
         let lm = axiom::parser::parse_module(&leak_src).unwrap();
         let res = axiom::codegen_x86_64::jit_run_native(&lm).unwrap();

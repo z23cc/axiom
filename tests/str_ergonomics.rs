@@ -69,7 +69,7 @@ fn invalid_string_operations() {
         (
             "s.len(1)",
             "ARG_COUNT_MISMATCH",
-            "str.len expects 0 arguments",
+            "str.len expects () but got 1",
         ),
         (
             "s.missing()",
@@ -608,7 +608,7 @@ fn a_new_text_in_released_memory_has_its_own_length() {
 #[test]
 fn tasks_that_read_one_buffer_at_the_same_time_see_all_of_it() {
     let source = "module shared
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
             let mut b = StrBuf.new();
             for _i in 0..100 { b.push_byte(65); }
             b.push_byte(0);

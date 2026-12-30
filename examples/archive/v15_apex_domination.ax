@@ -54,7 +54,7 @@ test "zero-data-race parallel and par_for deterministic" {
 }
 
 fn main() -> u64
-    uses { LaneA, LaneB, Console, Gpu }
+    uses { LaneA, LaneB, Console, Gpu, Task }
 {
     let col_chk = demo_collections();
     parallel {

@@ -68,7 +68,7 @@ fn containers_of_labelled_values_run_like_plain_ones() {
         );
     }
     runs(
-        "fn main() -> u64 {
+        "fn main() -> u64 uses { Task } {
            let c = Channel<Tainted<Pair>>.new(4);
            c.send(taint(Pair { v: 5, w: 6 })); c.send(taint(Pair { v: 7, w: 8 }));
            let p = c.recv(); let q = c.recv(); let a = sanitize(p); let b = sanitize(q);

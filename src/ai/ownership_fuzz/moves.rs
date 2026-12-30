@@ -152,7 +152,7 @@ pub(super) fn program(rng: &mut Rng, allowed: Allowed) -> (String, BTreeSet<&'st
     }
     // `j` takes the memory of what was freed too early.
     let source = format!(
-        r#"{HEAD}fn body() -> u64 {{
+        r#"{HEAD}fn body() -> u64 uses {{ Task }} {{
 let ch = Channel<Q>.new(4);
 let mut t = 0;
 let mut os = "z";
@@ -161,7 +161,7 @@ let j = [77, 88, 99];
 let j2 = f"{{j[0]}}{{t}}";
 t * 100 + Str.len(os) * 10 + j[1] % 10 + Str.len(j2)
 }}
-fn main() -> u64 {{
+fn main() -> u64 uses {{ Task }} {{
 let mut a = 0;
 for r in 0..3 {{ a = a * 7 + body() % 100003; }}
 a

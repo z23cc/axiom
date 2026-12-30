@@ -63,7 +63,7 @@ fn handle_double(param: str, _body: str) -> str {
 }
 
 fn main() -> u64
-    uses { Fs, Net }
+    uses { Fs, Net, Mem }
 {
     // 1. Zero-Leak Deterministic MVS Auto-Drop across 200 iterations (600 real heap objects!)
     let live_before: u64 = Mem.live_allocs();

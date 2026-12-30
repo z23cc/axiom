@@ -219,4 +219,4 @@ The interpreter, the JIT and the native builds run vectors of enums, structs and
 
 ### Native code
 
-LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Time`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.
+LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Clock`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.

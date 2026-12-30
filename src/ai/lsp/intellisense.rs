@@ -1,5 +1,6 @@
 //! LSP completions and signature help.
 
+use super::features::{bind_local_type, builtin_owner, param_types};
 use super::navigation::{collect_local_lets, collect_workspace_docs, enclosing_fn};
 use super::position::LineIndex;
 use super::LspState;
@@ -8,6 +9,7 @@ use crate::fmt;
 use crate::json::esc;
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
+use crate::verify::builtins;
 
 pub(super) fn completion_item(label: &str, kind: u8, detail: &str) -> String {
     format!(
@@ -18,199 +20,14 @@ pub(super) fn completion_item(label: &str, kind: u8, detail: &str) -> String {
     )
 }
 
-pub(super) fn stdlib_member_completions(recv: &str) -> Vec<(&'static str, u8, &'static str)> {
-    match recv {
-        "Vec" => vec![
-            ("new", 2, "fn Vec.new() -> Vec"),
-            ("with_capacity", 2, "fn Vec.with_capacity(cap: u64) -> Vec"),
-            ("new_f64", 2, "fn Vec.new_f64() -> Vec<f64>"),
-            ("new_str", 2, "fn Vec.new_str() -> Vec<str>"),
-            ("new_u8", 2, "fn Vec.new_u8() -> Vec<u8>"),
-            ("new_f32", 2, "fn Vec.new_f32() -> Vec<f32>"),
-            ("reserve", 2, "fn reserve(mut self, cap: u64)"),
-            ("push", 2, "fn push(mut self, val)"),
-            ("pop", 2, "fn pop(mut self) -> u64"),
-            ("get", 2, "fn get(self, idx: u64)"),
-            ("set", 2, "fn set(mut self, idx: u64, val)"),
-            ("len", 2, "fn len(self) -> u64"),
-            ("bytes", 2, "fn bytes(self) -> u64"),
-            ("sum", 2, "fn sum(self) -> u64"),
-        ],
-        "Map" | "StrMap" => vec![
-            ("new", 2, "fn Map.new() -> Map"),
-            ("with_capacity", 2, "fn Map.with_capacity(cap: u64) -> Map"),
-            ("new_str", 2, "fn Map.new_str() -> StrMap"),
-            (
-                "with_capacity_str",
-                2,
-                "fn Map.with_capacity_str(cap: u64) -> StrMap",
-            ),
-            ("reserve", 2, "fn reserve(mut self, cap: u64)"),
-            ("set", 2, "fn set(mut self, key, val)"),
-            ("get", 2, "fn get(self, key)"),
-            ("has", 2, "fn has(self, key) -> bool"),
-            ("remove", 2, "fn remove(mut self, key) -> bool"),
-            ("len", 2, "fn len(self) -> u64"),
-        ],
-        "StrBuf" => vec![
-            ("new", 2, "fn StrBuf.new() -> StrBuf"),
-            (
-                "with_capacity",
-                2,
-                "fn StrBuf.with_capacity(cap: u64) -> StrBuf",
-            ),
-            ("push_str", 2, "fn push_str(mut self, s: str)"),
-            (
-                "push_slice",
-                2,
-                "fn push_slice(mut self, s: str, start: u64, end: u64)",
-            ),
-            ("push_byte", 2, "fn push_byte(mut self, b: u64)"),
-            ("push_u64", 2, "fn push_u64(mut self, v: u64)"),
-            ("len", 2, "fn len(self) -> u64"),
-            ("clear", 2, "fn clear(mut self)"),
-            ("as_str", 2, "fn as_str(self) -> str"),
-        ],
-        "Str" => vec![
-            ("len", 2, "fn Str.len(s: str) -> u64"),
-            ("eq", 2, "fn Str.eq(a: str, b: str) -> bool"),
-            ("contains", 2, "fn Str.contains(s: str, sub: str) -> bool"),
-            ("concat", 2, "fn Str.concat(a: str, b: str) -> str"),
-            (
-                "slice",
-                2,
-                "fn Str.slice(s: str, start: u64, end: u64) -> str",
-            ),
-            ("byte_at", 2, "fn Str.byte_at(s: str, idx: u64) -> u64"),
-            ("trim", 2, "fn Str.trim(s: str) -> str"),
-            (
-                "starts_with",
-                2,
-                "fn Str.starts_with(s: str, pfx: str) -> bool",
-            ),
-            ("ends_with", 2, "fn Str.ends_with(s: str, sfx: str) -> bool"),
-            (
-                "replace",
-                2,
-                "fn Str.replace(s: str, from: str, to: str) -> str",
-            ),
-            ("to_u64", 2, "fn Str.to_u64(s: str) -> u64"),
-        ],
-        "Bytes" => vec![
-            ("new", 2, "fn Bytes.new() -> Bytes"),
-            ("from_str", 2, "fn Bytes.from_str(s: str) -> Bytes"),
-            ("push", 2, "fn push(mut self, b: u64) -> unit"),
-            ("get", 2, "fn get(self, i: u64) -> u64"),
-            ("set", 2, "fn set(mut self, i: u64, b: u64) -> unit"),
-            ("len", 2, "fn len(self) -> u64"),
-            ("slice", 2, "fn slice(self, start: u64, end: u64) -> Bytes"),
-            ("eq", 2, "fn eq(self, other: Bytes) -> bool"),
-            (
-                "starts_with",
-                2,
-                "fn starts_with(self, prefix: Bytes) -> bool",
-            ),
-            (
-                "find_byte",
-                2,
-                "fn find_byte(self, target: u64, from: u64) -> i64",
-            ),
-        ],
-        "Tokenizer" => vec![
-            ("new", 2, "fn Tokenizer.new() -> Tokenizer"),
-            ("add_token", 2, "fn add_token(mut self, piece: str) -> u64"),
-            ("vocab_size", 2, "fn vocab_size(self) -> u64"),
-            ("encode", 2, "fn encode(self, text: str) -> Vec"),
-            ("decode", 2, "fn decode(self, ids: Vec) -> str"),
-        ],
-        "Http" => vec![
-            (
-                "parse_method",
-                2,
-                "fn Http.parse_method(raw_req: str) -> str",
-            ),
-            (
-                "parse_target",
-                2,
-                "fn Http.parse_target(raw_req: str) -> str",
-            ),
-            ("parse_path", 2, "fn Http.parse_path(raw_req: str) -> str"),
-            (
-                "parse_query",
-                2,
-                "fn Http.parse_query(raw_or_target: str, key: str) -> str",
-            ),
-            (
-                "parse_header",
-                2,
-                "fn Http.parse_header(raw_req: str, name: str) -> str",
-            ),
-            ("parse_body", 2, "fn Http.parse_body(raw_req: str) -> str"),
-            (
-                "match_route",
-                2,
-                "fn Http.match_route(pattern: str, path: str) -> bool",
-            ),
-            (
-                "route_param",
-                2,
-                "fn Http.route_param(pattern: str, path: str, name: str) -> str",
-            ),
-            (
-                "response",
-                2,
-                "fn Http.response(status: str, content_type: str, body: str) -> str",
-            ),
-        ],
-        "KvStore" => vec![
-            ("new", 2, "fn KvStore.new() -> KvStore"),
-            ("set", 2, "fn set(mut self, key: str, value: str) -> unit"),
-            ("get", 2, "fn get(self, key: str) -> str"),
-            (
-                "get_or",
-                2,
-                "fn get_or(self, key: str, default_val: str) -> str",
-            ),
-            (
-                "set_u64",
-                2,
-                "fn set_u64(mut self, key: str, value: u64) -> unit",
-            ),
-            ("get_u64", 2, "fn get_u64(self, key: str) -> u64"),
-            ("incr", 2, "fn incr(mut self, key: str, delta: u64) -> u64"),
-            ("has", 2, "fn has(self, key: str) -> bool"),
-            ("remove", 2, "fn remove(mut self, key: str) -> bool"),
-            ("len", 2, "fn len(self) -> u64"),
-        ],
-        "Clock" => vec![
-            ("now", 2, "fn Clock.now() -> u64"),
-            ("elapsed_us", 2, "fn Clock.elapsed_us() -> u64"),
-        ],
-        "Time" => vec![
-            ("now_ms", 2, "fn Time.now_ms() -> u64"),
-            ("now_ns", 2, "fn Time.now_ns() -> u64"),
-        ],
-        "Rand" => vec![("next_u64", 2, "fn Rand.next_u64() -> u64")],
-        "Fs" => vec![
-            ("read_text", 2, "fn Fs.read_text(path: str) -> Tainted<str>"),
-            (
-                "write_text",
-                2,
-                "fn Fs.write_text(path: str, content: str) -> bool",
-            ),
-        ],
-        "Mem" => vec![
-            ("live_allocs", 2, "fn Mem.live_allocs() -> u64"),
-            ("freed_allocs", 2, "fn Mem.freed_allocs() -> u64"),
-        ],
-        "Json" => vec![
-            ("parse", 2, "fn Json.parse(s: str) -> JsonDoc"),
-            ("get_u64", 2, "fn Json.get_u64(s: str, key: str) -> u64"),
-            ("get_str", 2, "fn Json.get_str(s: str, key: str) -> str"),
-        ],
-        "Console" => vec![("print", 2, "fn Console.print(...)")],
-        _ => Vec::new(),
-    }
+fn builtin_signature(op: &builtins::Op, receiver: &str) -> String {
+    format!(
+        "fn {}.{}({}) -> {}",
+        receiver,
+        op.name,
+        op.params.join(", "),
+        op.result(receiver).display()
+    )
 }
 
 pub(super) fn infer_var_type_name(
@@ -228,12 +45,7 @@ pub(super) fn infer_var_type_name(
             }
         }
     }
-    for p in &f.params {
-        if p.name == var {
-            return Some(p.ty.display());
-        }
-    }
-    let mut found = None;
+    let mut types = param_types(f);
     for st in &f.body.stmts {
         if let Stmt::Let {
             name,
@@ -243,18 +55,13 @@ pub(super) fn infer_var_type_name(
             ..
         } = st
         {
-            if name == var && span.line <= line1 {
-                if let Some(t) = ty {
-                    found = Some(t.display());
-                } else if let crate::ast::Expr::StructLit { name: sn, .. } = value {
-                    found = Some(sn.clone());
-                } else if let crate::ast::Expr::MethodCall { receiver, .. } = value {
-                    found = Some(receiver.clone());
-                }
+            if span.line > line1 {
+                break;
             }
+            bind_local_type(m, &mut types, name, ty.as_ref(), value);
         }
     }
-    found
+    types.remove(var)
 }
 
 pub(super) fn build_completions(
@@ -308,16 +115,19 @@ pub(super) fn build_completions(
     };
 
     if let Some(recv) = dot_receiver {
-        let resolved_ty = m_opt
-            .as_ref()
-            .and_then(|m| {
-                enclosing_fn(m, line0 + 1).and_then(|f| infer_var_type_name(m, f, &recv, line0 + 1))
-            })
-            .unwrap_or_else(|| recv.clone());
-        let base_ty = resolved_ty.split('<').next().unwrap_or(&resolved_ty);
+        let inferred = m_opt.as_ref().and_then(|m| {
+            enclosing_fn(m, line0 + 1).and_then(|f| infer_var_type_name(m, f, &recv, line0 + 1))
+        });
+        let resolved_ty = inferred.as_deref().unwrap_or(&recv);
+        let base_ty = resolved_ty.split('<').next().unwrap_or(resolved_ty);
 
-        for (label, kind, detail) in stdlib_member_completions(base_ty) {
-            push_item(label, kind, detail);
+        let (owner, module) = builtin_owner(m_opt.as_ref(), resolved_ty, inferred.is_some());
+        for op in builtins::methods(owner, module) {
+            push_item(
+                op.name,
+                2,
+                &format!("{} — {}", builtin_signature(op, resolved_ty), op.doc),
+            );
         }
         if let Some(ref m) = m_opt {
             let mut all_mods = vec![m.clone()];
@@ -393,23 +203,8 @@ pub(super) fn build_completions(
             }
         }
     }
-    for (name, detail) in [
-        ("Vec", "builtin container"),
-        ("Map", "builtin map"),
-        ("Str", "builtin string module"),
-        ("Bytes", "std_bytes buffer"),
-        ("Tokenizer", "std_tokenizer"),
-        ("Http", "std_http pure parser & router"),
-        ("KvStore", "std_kv pure KV store"),
-        ("Clock", "Clock effect"),
-        ("Rand", "Rand effect"),
-        ("Time", "Time module"),
-        ("Fs", "Fs effect"),
-        ("Mem", "Mem telemetry"),
-        ("Json", "Json module"),
-        ("Console", "Console effect"),
-    ] {
-        push_item(name, 9, detail);
+    for op in builtins::OPS.iter().filter(|op| op.module) {
+        push_item(op.owner, 9, "builtin module");
     }
     items
 }
@@ -534,6 +329,19 @@ pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
             }
         }
         if found.is_none() {
+            let line1 = LineIndex::new(src).position(offset).0 + 1;
+            let inferred =
+                enclosing_fn(&m, line1).and_then(|f| infer_var_type_name(&m, f, q, line1));
+            let resolved = inferred.as_deref().unwrap_or(q);
+            let (owner, module) = builtin_owner(Some(&m), resolved, inferred.is_some());
+            if let Some(op) = builtins::lookup(owner, &callee, module) {
+                found = Some((
+                    builtin_signature(op, resolved),
+                    op.params.iter().map(|p| p.to_string()).collect(),
+                ));
+            }
+        }
+        if found.is_none() {
             for item in &m.items {
                 if let Item::Impl(im) = item {
                     if let Some(mf) = im.methods.iter().find(|mf| mf.name == callee) {
@@ -634,31 +442,7 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "arena"
             | "comptime"
             | "decreases"
-            | "Vec"
-            | "Map"
-            | "StrMap"
-            | "StrBuf"
-            | "Channel"
-            | "Tensor"
-            | "Str"
-            | "Bytes"
-            | "Tokenizer"
-            | "Console"
-            | "Clock"
-            | "Rand"
-            | "Time"
-            | "Mem"
-            | "Fs"
-            | "Io"
-            | "Net"
-            | "Json"
-            | "JsonDoc"
-            | "Http"
-            | "HttpRouter"
-            | "Gguf"
-            | "KvCache"
-            | "KvStore"
-    )
+    ) || builtins::OPS.iter().any(|op| op.owner == name)
 }
 
 pub(super) fn is_valid_rename_ident(name: &str) -> bool {

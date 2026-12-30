@@ -168,15 +168,9 @@ fn run_with_jit(
         type_bounds: Vec::new(),
         params: Vec::new(),
         ret_ty: crate::ast::TypeExpr::Unit,
-        uses: vec![
-            "Console".into(),
-            "Clock".into(),
-            "Rand".into(),
-            "Fs".into(),
-            "Net".into(),
-            "Io".into(),
-            "Ffi".into(),
-        ],
+        uses: crate::verify::builtins::all_effects(m)
+            .into_iter()
+            .collect(),
         fails: Vec::new(),
         requires: Vec::new(),
         ensures: Vec::new(),

@@ -116,7 +116,7 @@ fn a_table_cannot_have_the_name_of_a_built_in_module_with_a_method_of_tables() {
                 }
             }
         }
-        for name in ["Time", "Json"] {
+        for name in ["Clock", "Json"] {
             for (import, value) in [("", "3"), ("import lib;", "lib::f(\"odd\")")] {
                 let main = program(name, import, value);
                 engines::runs_in(&main, &[("lib.ax", lib)], engines::ALL, "713");
@@ -518,8 +518,8 @@ fn a_table_of_the_entry_does_not_take_a_built_in_name_from_an_import() {
         pub fn code(n: u64) -> u64 {
             match half(n) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => 9 }
         }
-        pub fn now() -> u64 uses { Clock } { Time.now_ms() }";
-    for table in ["Result", "Time", "Clock", "Json"] {
+        pub fn now() -> u64 uses { Clock } { Clock.now_ms() }";
+    for table in ["Result", "Clock", "Json"] {
         let main = format!(
             "module main
              import lib;

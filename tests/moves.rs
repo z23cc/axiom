@@ -17,7 +17,14 @@ fn eatq(take q: Q) -> u64 { 1 }
 "#;
 
 fn program(code: &str) -> String {
-    format!("{HEAD}fn main() -> u64 {{ {code} }}")
+    let effects = if code.contains("Mem.") {
+        " uses { Mem }"
+    } else if code.contains("Channel") || code.contains("par_for") {
+        " uses { Task }"
+    } else {
+        ""
+    };
+    format!("{HEAD}fn main() -> u64{effects} {{ {code} }}")
 }
 
 /// `j` takes the memory of what was freed before it.

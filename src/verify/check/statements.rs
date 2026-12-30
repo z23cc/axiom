@@ -10,19 +10,10 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &mut BTreeMap<String, VarInfo>,
     ) {
-        if let Some(g) = &mut self.purity {
-            match stmt {
-                Stmt::Spawn { span, .. } => g.effect("spawn", *span),
-                Stmt::Parallel { span, .. } | Stmt::ParFor { span, .. } => {
-                    g.effect("parallel", *span)
-                }
-                _ => {}
-            }
-        }
         if let Stmt::Spawn { span, .. } | Stmt::Parallel { span, .. } | Stmt::ParFor { span, .. } =
             stmt
         {
-            self.contract_effect("starts a task", f, *span);
+            self.require_effect("Task", f, *span);
         }
         match stmt {
             Stmt::Let {

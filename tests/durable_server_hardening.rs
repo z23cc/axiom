@@ -206,15 +206,6 @@ fn helper(x: u64) -> u64 uses { Net } {
 }
 @client fn f(x: u64) -> u64 uses { Net } { helper(x) }"#,
         ),
-        (
-            "comptime",
-            "MARKER_COMPTIME_10",
-            r#"module m
-@client fn f(x: u64) -> u64 uses { Net } {
-    let c: u64 = comptime(@server { let s = "MARKER_COMPTIME_10"; s.len() });
-    c + x
-}"#,
-        ),
     ];
 
     for (place, marker, src) in cases {

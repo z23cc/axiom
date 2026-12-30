@@ -45,7 +45,7 @@ fn main() -> u64
     let w_q = Tensor.fill(32, 32, 0.25);
     let w_k = Tensor.fill(32, 32, 0.5);
     let w_out = Tensor.fill(32, 32, 1.0);
-    let g = Gguf.new();
+    let mut g = Gguf.new();
     g.add_tensor("attn.wq", w_q);
     g.add_tensor("attn.wk", w_k);
     g.add_tensor("ffn.w_out", w_out);

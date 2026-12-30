@@ -301,7 +301,7 @@ extern "C" {
     pub fn axiom_f64_to_str(v: f64) -> *const i8;
     pub fn axiom_bool_to_str(v: u64) -> *const i8;
 
-    // Native Str / Time / Fs / Json helpers
+    // Native Str / Clock / Fs / Json helpers
     pub fn axiom_str_len(s: *const i8) -> u64;
     pub fn axiom_str_eq(a: *const i8, b: *const i8) -> u64;
     pub fn axiom_str_contains(hay: *const i8, needle: *const i8) -> u64;

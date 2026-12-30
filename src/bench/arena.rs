@@ -128,14 +128,6 @@ fn parse_arena_stdout(stdout: &str) -> Option<(u64, f64)> {
     None
 }
 
-const NATIVE_MAIN: &str = r#"fn main() -> u64 uses { Console } {
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
-}
-"#;
-
 struct WorkloadSpec {
     id: &'static str,
     title: &'static str,
@@ -530,7 +522,7 @@ print(f"ARENA {{total}} {{us}}")
         title: "Work-Stealing Multi-Core Reduction (`par_for reduce`)",
         axiom_kernel: format!(
             r#"module arena_ws_par
-fn bench() -> u64 {{
+fn bench() -> u64 uses {{ Task }} {{
     let mut total = 0;
     par_for i in 0..{par_limit} reduce(+%: total) {{
         total = total +% ((i *% 2654435761) >> 16);
@@ -933,7 +925,7 @@ print(f"ARENA {{total}} {{us}}")
         title: "4-Producer Lock-Free MPMC Channel Pipeline",
         axiom_kernel: format!(
             r#"module arena_channel_pipeline
-fn bench() -> u64 {{
+fn bench() -> u64 uses {{ Task }} {{
     let k = {chan_k};
     let ch = Channel.new();
     spawn {{ for i in 0..k {{ ch.send(i * 3 + 1); }} }}
@@ -1107,7 +1099,29 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
     let mut workloads = Vec::with_capacity(specs.len());
 
     for spec in &specs {
-        let axiom_src = format!("{}{NATIVE_MAIN}", spec.axiom_kernel);
+        let kernel = parse_module(&spec.axiom_kernel)
+            .map_err(|e| format!("arena parse `{}` failed: {}", spec.id, e.message))?;
+        let effects = kernel
+            .items
+            .iter()
+            .find_map(|item| match item {
+                crate::ast::Item::Fn(f) if f.name == "bench" => Some(&f.uses),
+                _ => None,
+            })
+            .ok_or_else(|| format!("arena `{}` has no bench function", spec.id))?;
+        let mut native_effects = effects.clone();
+        native_effects.extend(["Clock".into(), "Console".into()]);
+        let uses = crate::ast::display_uses(&native_effects);
+        let axiom_src = format!(
+            r#"{}fn main() -> u64{uses} {{
+    let t0 = Clock.now_ns();
+    let res = bench();
+    Console.print("ARENA", res, (Clock.now_ns() - t0) / 1000);
+    res
+}}
+"#,
+            spec.axiom_kernel
+        );
         let m = parse_module(&axiom_src)
             .map_err(|e| format!("arena parse `{}` failed: {}", spec.id, e.message))?;
         let chk = check_module(&m);
@@ -1165,7 +1179,8 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             use crate::backend::codegen_arm64::{jit_run_arm64, JitValue};
-            let jit_src = format!("{}fn main() -> u64 {{ bench() }}", spec.axiom_kernel);
+            let uses = crate::ast::display_uses(effects);
+            let jit_src = format!("{}fn main() -> u64{uses} {{ bench() }}", spec.axiom_kernel);
             let jm = parse_module(&jit_src)
                 .map_err(|e| format!("arena JIT parse `{}` failed: {}", spec.id, e.message))?;
             let jit =

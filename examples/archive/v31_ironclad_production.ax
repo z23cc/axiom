@@ -9,7 +9,7 @@ module v31_ironclad_production
 //   Pillar 2 (Production Language & Runtime Foundation):
 //     - `pub` / `priv` module visibility exports
 //     - First-class zero-cost capturing closures (`let f = |x| x * scale + bias;`)
-//     - Production `Str.trim`/`slice`/`starts_with`/`ends_with`/`replace` + `Time.now_ns`
+//     - Production `Str.trim`/`slice`/`starts_with`/`ends_with`/`replace` + `Clock.now_ns`
 //     - True `kqueue` (macOS) / `epoll` (Linux) Non-Blocking Async HTTP Event-Loop
 //       Reactor (`router.serve_async(0)`) with dynamic Axiom `route_fn` callbacks!
 // ============================================================================
@@ -68,8 +68,8 @@ priv fn handle_async_triple(param: str, _body: str) -> str {
     f"async_triple={n * 3}"
 }
 
-pub fn main() -> u64 uses { Net } {
-    let t0: u64 = Time.now_ns();
+pub fn main() -> u64 uses { Net, Clock } {
+    let t0: u64 = Clock.now_ns();
 
     // 1. Register-spilled 22-live-var SSA-direct kernel
     let sp: u64 = spill_heavy_22(42, 16);
@@ -108,7 +108,7 @@ pub fn main() -> u64 uses { Net } {
         0
     };
 
-    let t1: u64 = Time.now_ns();
+    let t1: u64 = Clock.now_ns();
     let time_ok: u64 = if t1 >= t0 { 100 } else { 0 };
     (sp % 10000) + fp_ok + cl + str_ok + net_ok + time_ok
 }

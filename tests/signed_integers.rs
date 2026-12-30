@@ -281,12 +281,12 @@ fn generic_type_arguments_use_alias_targets() {
 #[test]
 fn channel_receive_returns_a_struct_by_value() {
     for mk in [
-        "fn mk(x: Q) -> Q { let v = Channel<Q>.new(); v.send(x); v.recv() }",
-        "fn mk(x: Q) -> Q { let v = Channel<Q>.new(); v.send(x); return v.recv(); }",
-        "fn mk<T>(x: T) -> T { let v = Channel<T>.new(); v.send(x); v.recv() }",
+        "fn mk(x: Q) -> Q uses { Task } { let v = Channel<Q>.new(); v.send(x); v.recv() }",
+        "fn mk(x: Q) -> Q uses { Task } { let v = Channel<Q>.new(); v.send(x); return v.recv(); }",
+        "fn mk<T>(x: T) -> T uses { Task } { let v = Channel<T>.new(); v.send(x); v.recv() }",
     ] {
         let source = format!(
-            "struct Q {{ b: i64, c: u64 }}\n{mk}\nfn main() -> i64 {{ let q = mk(Q {{ b: -4, c: 2 }}); q.b / 2 }}"
+            "struct Q {{ b: i64, c: u64 }}\n{mk}\nfn main() -> i64 uses {{ Task }} {{ let q = mk(Q {{ b: -4, c: 2 }}); q.b / 2 }}"
         );
         check_all(&source, -2);
     }
@@ -402,7 +402,7 @@ fn signed_container_values() {
         "fn main() -> u64 { let mut m: Map<u64, i64> = Map.new(); m.set(0, -7); if m.get(0) < 0 { 1 } else { 0 } }",
         "fn main() -> u64 { let m: Map<u64, i64> = Map.new(); let v = m.get(3); if v -% 1 < 0 { 1 } else { 0 } }",
         r#"fn main() -> u64 { let mut m: Map<str, i64> = Map<str, i64>.new(); m.set("key", 0); if m.get("key") -% 1 < 0 { 1 } else { 0 } }"#,
-        "fn main() -> u64 { let ch: Channel<i64> = Channel.new(); ch.send(0); if ch.recv() -% 1 < 0 { 1 } else { 0 } }",
+        "fn main() -> u64 uses { Task } { let ch: Channel<i64> = Channel.new(); ch.send(0); if ch.recv() -% 1 < 0 { 1 } else { 0 } }",
         "fn main() -> u64 { let w: Vec<i64> = [-4, -5]; if w[0] < 0 && w.get(0) / 2 == -2 { 1 } else { 0 } }",
         "fn below(w: Vec<i64>) -> u64 { let mut n = 0; for x in w { if x < 0 { n += 1; } } n }\nfn main() -> u64 { below([-4, 5]) }",
         "fn make() -> Vec<i64> { [-4, 5] }\nfn main() -> u64 { let w = make(); if w[0] / 2 == -2 { 1 } else { 0 } }",
@@ -416,7 +416,7 @@ fn signed_container_values() {
 fn signed_container_reads_survive_reassignment_and_mut_calls() {
     for (source, expected) in [
         ("fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut best = m.get(0); let mut i = 0; while i < 3 { let d: i64 = -5; if d < best { best = d; } i = i + 1; } best / 2 }", -2),
-        ("fn main() -> i64 { let c = Channel<i64>.new(); c.send(0); let mut b = c.recv(); let d: i64 = -5; b = d; b / 2 }", -2),
+        ("fn main() -> i64 uses { Task } { let c = Channel<i64>.new(); c.send(0); let mut b = c.recv(); let d: i64 = -5; b = d; b / 2 }", -2),
         ("fn main() -> i64 { let mut m: Map<u64,i64> = Map.new(); m.set(0, 3); m = Map.new(); m.set(0, 0); let mut b = m.get(0); let d: i64 = -5; b = d; b / 2 }", -2),
         ("fn low(mut b: i64) { b = -5; }\nfn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); let mut b = m.get(0); low(mut b); b / 2 }", -2),
         ("fn main() -> i64 { let mut m = Map<u64,i64>.new(); m.set(0, 0); m.get(0) - 1 }", -1),
@@ -471,10 +471,10 @@ fn literal_field_reset_preserves_signed_subtraction() {
 fn return_scope_in_handlers_workers_comptime_and_guards() {
     for (source, expected) in [
         ("effect Read { fn get(x: u64) -> u64; }\nfn f() -> u64 uses { Read } { Read.get(4) + 10 }\nfn main() -> u64 { let r = handle f() with Read { get(x) => if x > 3 { return 7; } else { 1 }, }; r + 100 }", 117),
-        ("fn main() -> u64 { spawn { let x = if true { return 7; } else { 1 }; } 3 }", 3),
-        ("fn main() -> u64 { par_for i in 0..2 { let x = if true { return 7; } else { 1 }; } 3 }", 3),
+        ("fn main() -> u64 uses { Task } { spawn { let x = if true { return 7; } else { 1 }; } 3 }", 3),
+        ("fn main() -> u64 uses { Task } { par_for i in 0..2 { let x = if true { return 7; } else { 1 }; } 3 }", 3),
         ("fn main() -> u64 { comptime(if true { return 7; } else { 1 }) + 100 }", 107),
-        ("fn main() -> u64 { parallel { let x = if true { return 7; } else { 1 }; } 3 }", 7),
+        ("fn main() -> u64 uses { Task } { parallel { let x = if true { return 7; } else { 1 }; } 3 }", 7),
         ("fn f(mut n: u64) -> u64 { match 1 { x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }", 507),
     ] {
         check_all(source, expected);
@@ -754,7 +754,7 @@ fn smt_proves_valid_claims_at_signed_boundaries() {
 #[test]
 fn spawn_captures_inferred_signed_i64_expression() {
     let source = "
-        fn main() -> i64 {
+        fn main() -> i64 uses { Task } {
             let x: i64 = -10;
             let neg = x + 1;
             let ch = Channel<i64>.new();

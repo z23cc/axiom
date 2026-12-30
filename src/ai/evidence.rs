@@ -5,7 +5,7 @@ use crate::acp::FullCheckReport;
 use crate::ai::program::Loaded;
 use crate::ai::synth::fn_has_hole;
 use crate::ast::*;
-use crate::check::{check_module, BUILT_IN_EFFECTS};
+use crate::check::check_module;
 use crate::fmt;
 use crate::frontend::namespaces::item_name;
 use crate::fuzzer::FuzzReport;
@@ -14,6 +14,7 @@ use crate::opt::concurrent::{collect_free_vars_block, collect_free_vars_expr};
 use crate::parser::parse_expr_str;
 use crate::runtime::Interpreter;
 use crate::smt::{verify_single_fn, with_concrete_types, FnVerification, VerifyStatus};
+use crate::verify::builtins::builtin_effects;
 use crate::verify::effects::{collect_block_calls, collect_expr_calls};
 use std::collections::BTreeSet;
 
@@ -158,8 +159,9 @@ pub(crate) fn check_function(module: &Module, fn_name: &str) -> VerifyStatus {
 /// Whether `test` and all that it calls use nothing but tables. Then each run does the same, and
 /// leaves nothing behind.
 fn has_no_effect(module: &Module, test: &TestDef) -> bool {
+    let built_in = builtin_effects();
     let tables = module.items.iter().filter_map(|item| match item {
-        Item::Table(t) if !BUILT_IN_EFFECTS.contains(&t.name.as_str()) => Some(t.name.clone()),
+        Item::Table(t) if !built_in.contains(t.name.as_str()) => Some(t.name.clone()),
         _ => None,
     });
     // A function must declare its effects, and this one declares none.

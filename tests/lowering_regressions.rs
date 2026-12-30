@@ -586,7 +586,7 @@ fn main() -> u64 { bump(18446744073709551615) }
 
     let cap_src = r#"module cap_stdlib
 table T { val: u64, }
-fn main() -> u64 uses { T } {
+fn main() -> u64 uses { T, Task } {
     let d = Json.parse("{}");
     T.fill_seq(2, 1);
     par_for i in 0..T.len() { T[i].val = d.len(); }
@@ -925,7 +925,7 @@ fn test_conds_and_wrappers() -> u64 uses { Console } {
     }
     0
 }
-fn test_shadow_and_inferred() -> u64 uses { Console } {
+fn test_shadow_and_inferred() -> u64 uses { Console, Task } {
     let x = H { g: Guard { id: 20 } };
     let x = 3;
     let g = if true { let a = Guard { id: 21 }; a } else { let b = Guard { id: 22 }; b };
@@ -940,7 +940,7 @@ fn test_shadow_and_inferred() -> u64 uses { Console } {
     let rh: H = chh.recv();
     x + g.id + m.id + r.id + rh.g.id
 }
-fn test_json_and_channels() -> u64 {
+fn test_json_and_channels() -> u64 uses { Task } {
     Json.parse("{}");
     let _r0 = read_doc(Json.parse("{}"));
     let f = Factory { x: 1 };
@@ -967,7 +967,7 @@ fn test_json_and_channels() -> u64 {
     let _cs = C.set(mut cval);
     l1 + l2 + l3 + l4 + rp.id + m1.len() + m2.len() + ds.len() + cval.x
 }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Mem, Task } {
     let before = Mem.live_allocs();
     let r1 = test_match_val();
     let r2 = test_match_take();
@@ -1446,7 +1446,7 @@ fn test_leaf_mixed_f64() -> u64 {
     if ok { 1 } else { 0 }
 }
 
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Mem, Task } {
     // Review A P0 #2: Map<u64, Vec> borrow + temp store + Map<u64, JsonDoc>
     let mut mv = Map<u64, Vec>.new();
     let v0 = mkv(7);
@@ -1518,12 +1518,12 @@ module r2_spawn_branch
 struct Guard { id: u64 }
 impl Drop for Guard { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
 fn sink(take g: Guard) -> u64 uses { Console } { Console.print("sink", g.id); g.id }
-fn f(c: bool, done: Channel<u64>) -> u64 uses { Console } {
+fn f(c: bool, done: Channel<u64>) -> u64 uses { Console, Task } {
     let a = Guard { id: 1 };
     if c { spawn { let _z = sink(take a); done.send(1); } }
     0
 }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Task } {
     let done = Channel<u64>.new();
     let r1 = f(true, done);
     let _w = done.recv();
@@ -1589,7 +1589,7 @@ module r2_spawn_inner
 struct Guard { id: u64 }
 impl Drop for Guard { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
 fn sink(take g: Guard) -> u64 uses { Console } { Console.print("sink", g.id); g.id }
-fn f(c: bool, done: Channel<u64>) -> u64 uses { Console } {
+fn f(c: bool, done: Channel<u64>) -> u64 uses { Console, Task } {
     let a = Guard { id: 1 };
     spawn {
         if c { let _z = sink(take a); }
@@ -1597,7 +1597,7 @@ fn f(c: bool, done: Channel<u64>) -> u64 uses { Console } {
     }
     0
 }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Task } {
     let done = Channel<u64>.new();
     let r = f(false, done);
     let _w = done.recv();
@@ -2135,7 +2135,7 @@ fn main() -> u64 {
 struct Guard { id: u64 }
 impl Drop for Guard { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
 fn mk(i: u64) -> Guard uses { Console } { Guard { id: i } }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Task } {
     let ch = Channel<Guard>.new();
     ch.send(mk(4));
     ch.send(take mk(5));
@@ -2201,7 +2201,7 @@ fn f_t4(m: Map<u64, Vec>, c: bool) -> u64 { peekv(if c { m.get(1) } else { mkv(2
 fn f_c3(m: Map<u64, Vec>, c: bool) -> u64 { let a = if c { m.get(1) } else { m.get(1) }; peekv(a) }
 fn f_c4(m: Map<u64, Vec>) -> u64 { let a = if m.has(1) { m.get(1) } else { Vec.new() }; peekv(a) }
 fn f_b4(m: Map<u64, Vec>, k: u64) -> u64 { let a = match k { 0 => m.get(1), _ => mkv(2) }; peekv(a) }
-fn main() -> u64 uses { Console } {
+fn main() -> u64 uses { Console, Mem } {
     let mut m = Map<u64, Vec>.new();
     m.set(1, mkv(7));
     let r1 = f_t3(m, true) + f_t3(m, true);

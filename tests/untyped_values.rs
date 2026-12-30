@@ -41,15 +41,27 @@ fn signed(f: fn(i64) -> i64) -> i64 { f(-2) }
 /// In one program, checks that a function with each type and body returns the value.
 fn all_give(cases: &[(&str, &str, &str)]) {
     let bodies: String = (cases.iter().enumerate())
-        .map(|(nth, (ty, body, _))| format!("fn case_{nth}() -> {ty} {{ {body} }}\n"))
+        .map(|(nth, (ty, body, _))| {
+            let uses = if body.contains("Mem.") {
+                " uses { Mem }"
+            } else {
+                ""
+            };
+            format!("fn case_{nth}() -> {ty}{uses} {{ {body} }}\n")
+        })
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, _, value))| {
             format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
         })
         .collect();
+    let uses = if bodies.contains("Mem.") {
+        " uses { Mem }"
+    } else {
+        ""
+    };
     let source =
-        format!("module m\n{FNS}{bodies}fn main() -> u64 {{ let mut ok = 0; {checks} ok }}");
+        format!("module m\n{FNS}{bodies}fn main() -> u64{uses} {{ let mut ok = 0; {checks} ok }}");
     let ok = cases.len().to_string();
     runs(&source, ENGINES, &ok);
     runs(&source, &[LLVM], &ok);

@@ -13,7 +13,7 @@ fn sum(ty: &str, start: &str, turns: u64, op: &str, body: &str) -> String {
     format!(
         "module m
 {DECLS}
-fn sum() -> {ty} {{
+fn sum() -> {ty} uses {{ Task }} {{
     let p = P {{ x: 3, d: -3 }};
     let mut t: {ty} = {start};
     par_for i in 0..{turns} reduce({op}: t) {{ {body} }}
@@ -23,7 +23,9 @@ fn sum() -> {ty} {{
 }
 
 fn is(sum: &str, total: &str) -> String {
-    format!("{sum}\nfn main() -> u64 {{ if sum() == {total} {{ 42 }} else {{ 7 }} }}")
+    format!(
+        "{sum}\nfn main() -> u64 uses {{ Task }} {{ if sum() == {total} {{ 42 }} else {{ 7 }} }}"
+    )
 }
 
 #[test]
@@ -148,7 +150,8 @@ fn a_sum_that_does_not_fit_is_an_overflow() {
 
 fn overflows(sum: &str) {
     let source = format!(
-        "{sum}\nfn main() -> u64 {{ let total = sum(); if total == 0 {{ 1 }} else {{ 2 }} }}"
+        "{sum}
+fn main() -> u64 uses {{ Task }} {{ let total = sum(); if total == 0 {{ 1 }} else {{ 2 }} }}"
     );
     for args in ALL {
         let (status, out, err) = outcome(&source, &[], args);
@@ -200,7 +203,7 @@ fn a_variable_that_hides_the_sum_and_a_bound_of_the_loop_are_not_terms() {
     agree(&is(&sum("i64", "1", 1100, "+", &hidden), "2201"), 42);
     let bound = format!(
         "module m
-fn sum() -> i64 {{
+fn sum() -> i64 uses {{ Task }} {{
     let mut t: i64 = 9223372036854775807;
     par_for i in 0..if true {{ {ORDER} 1100 }} else {{ 0 }} reduce(+: t) {{ t += 0; }}
     t
@@ -307,7 +310,7 @@ fn a_native_build_refuses_every_other_use_of_the_sum() {
         ("+", "par_for j in 0..3 reduce(+%: t) { t = t +% 1; }"),
     ] {
         let source = format!(
-            "{}\nfn main() -> u64 {{ sum() }}",
+            "{}\nfn main() -> u64 uses {{ Task }} {{ sum() }}",
             sum("u64", "3000", 3000, op, body)
         );
         for args in &ALL[1..] {

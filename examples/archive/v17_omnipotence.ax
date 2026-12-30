@@ -39,7 +39,7 @@ fn fib(n: u64) -> u64 {
 
 fn train_linear_step() -> bool {
     let x = Tensor.fill(2, 2, 1.0);
-    let w = Tensor.fill(2, 2, 0.25);
+    let mut w = Tensor.fill(2, 2, 0.25);
     let target = Tensor.fill(2, 2, 2.0);
     let pred0 = x.matmul(w);
     let loss0 = pred0.mse_loss(target);
@@ -52,7 +52,7 @@ fn train_linear_step() -> bool {
 }
 
 fn main() -> u64
-    uses { Net, Gpu }
+    uses { Net, Gpu, Task }
 {
     // 1. Compile-time pure folding (`comptime(fib(20))` == 6765 at 0 ns!)
     let c_fib: u64 = comptime(fib(20));

@@ -12,12 +12,23 @@ const JUNK: &str =
     "fn junk() { arena { for i in 0..40 { let s = f\"{99999}{i}\"; let v = [i, 9, 9, 9]; } } }\n";
 
 fn program(items: &str, body: &str) -> String {
-    let uses = if items.contains("table T") {
-        "uses { T } "
+    let mut caps = Vec::new();
+    if items.contains("table T") {
+        caps.push("T");
     } else if items.contains("extern fn") {
-        "uses { Ffi } "
+        caps.push("Ffi");
+    }
+    if [items, body].iter().any(|s| {
+        ["Channel", "spawn", "uses { Task }"]
+            .iter()
+            .any(|p| s.contains(p))
+    }) {
+        caps.push("Task");
+    }
+    let uses = if caps.is_empty() {
+        String::new()
     } else {
-        ""
+        format!("uses {{ {} }} ", caps.join(", "))
     };
     format!("module m\n{items}\nfn main() -> u64 {uses}{{ {body} }}")
 }
@@ -36,7 +47,7 @@ fn all_escape(cases: &[(&str, &str, &str)]) {
 /// In one program, checks that each body, which can call the functions `fns`, has the value.
 fn all_give(fns: &str, cases: &[(&str, u64)]) {
     let bodies: String = (cases.iter().enumerate())
-        .map(|(nth, (body, _))| format!("fn case_{nth}() -> u64 {{ {body} }}\n"))
+        .map(|(nth, (body, _))| format!("fn case_{nth}() -> u64 uses {{ Task }} {{ {body} }}\n"))
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
@@ -163,7 +174,7 @@ fn arena_memory_cannot_be_shared_or_returned() {
         (
             "",
             "let c = Channel<str>.new(2); arena { c.send(f\"{6}\"); } Str.to_u64(c.recv())",
-            "3:57: main — cannot send arena-scoped value (str)",
+            "3:71: main — cannot send arena-scoped value (str)",
         ),
         (
             "struct P { s: str, n: u64 }",
@@ -242,12 +253,12 @@ fn a_call_cannot_keep_arena_memory() {
             shared,
         ),
         (
-            "fn keep(c: Channel<str>, s: str) { c.send(s); }",
+            "fn keep(c: Channel<str>, s: str) uses { Task } { c.send(s); }",
             "let c = Channel<str>.new(2); arena { keep(c, f\"{6}\"); } Str.to_u64(c.recv())",
             shared,
         ),
         (
-            "fn keep(s: str, c: Channel<u64>) { spawn { c.send(Str.to_u64(s)); } }",
+            "fn keep(s: str, c: Channel<u64>) uses { Task } { spawn { c.send(Str.to_u64(s)); } }",
             "let c = Channel<u64>.new(2); arena { keep(f\"{6}\", c); } c.recv()",
             shared,
         ),
@@ -329,7 +340,7 @@ fn a_closure_cannot_keep_arena_memory() {
         ),
         // The task can still run when the arena is gone.
         (
-            "fn run(f: fn(u64) -> u64) -> u64 { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }",
+            "fn run(f: fn(u64) -> u64) -> u64 uses { Task } { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }",
             "let mut n = 0; arena { let k = f\"{33}\"; n = run(|x| x + Str.to_u64(k)); } n",
             "a task cannot use arena-scoped value 'k'",
         ),
@@ -404,8 +415,8 @@ fn a_closure_can_run_in_an_arena() {
          fn give(n: u64, f: fn(str) -> u64) -> u64 { let mut t = 0; for i in 0..n { arena { t = t * 100 + f(f\"{i + 10}\"); } } t }
          fn pick(b: bool, f: fn(u64) -> str) -> str { if b { f(1) } else { \"0\" } }
          fn inner(f: fn(u64) -> u64) -> u64 { f(1) }
-         fn go(f: fn(u64) -> u64, c: Channel) -> u64 { spawn { c.send(f(1)); } c.recv() }
-         fn run(f: fn(u64) -> u64) -> u64 { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }\n",
+         fn go(f: fn(u64) -> u64, c: Channel) -> u64 uses { Task } { spawn { c.send(f(1)); } c.recv() }
+         fn run(f: fn(u64) -> u64) -> u64 uses { Task } { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }\n",
         &[
             ("let mut n = 0; arena { n = fill(4, |x| f\"{x}\"); } n", 10111213),
             ("let k = 3; give(3, |s| Str.to_u64(s) + k)", 131415),
@@ -517,7 +528,7 @@ fn an_archive_keeps_its_tensors() {
         program(
             "",
             &format!(
-                "let g = Gguf.new(); arena {{ let t = Tensor.fill(8, 8, 3.0); g.{add}(\"a\", t); }}
+                "let mut g = Gguf.new(); arena {{ let t = Tensor.fill(8, 8, 3.0); g.{add}(\"a\", t); }}
                  arena {{ let j = Tensor.fill(8, 8, 9.0); let k = Tensor.fill(8, 8, 9.0); }}
                  let t = g.get_tensor(\"a\"); if {is_right} {{ 1 }} else {{ 0 }}"
             ),

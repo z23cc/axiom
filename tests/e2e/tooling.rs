@@ -1398,7 +1398,7 @@ fn pass_through(v: Vec) -> Vec {
     v
 }
 
-fn send_batch() -> u64 {
+fn send_batch() -> u64 uses { Task } {
     let ch = Channel<Vec>.new();
     let batch = Vec.new();
     batch.push(42);

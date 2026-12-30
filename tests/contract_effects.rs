@@ -134,8 +134,6 @@ fn contracts_cannot_mutate_or_consume_program_state() {
         "if x > 0 { let mut w = #v; w.push(1); true } else { true }",
         "if x > 0 { T[k].#v = 1; true } else { true }",
         "if x > 0 { let key = #T.insert(1); true } else { true }",
-        // A table has no such method.
-        "#T.exists(k)",
         "#put(k)",
         "#write(k)",
     ]);
@@ -227,7 +225,7 @@ fn an_effect_cannot_have_the_name_of_a_built_in_one() {
     let mut cases = vec![("Fs", hidden.to_owned())];
     for name in [
         "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand",
-        "Task", "Time",
+        "Task",
     ] {
         for operations in ["", "fn op(x: u64) -> u64;"] {
             cases.push((name, format!("effect {name} {{ {operations} }}")));

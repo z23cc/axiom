@@ -276,11 +276,11 @@ fn wasi_parallel_and_parfor_print_same_as_interpreter() {
     // A `return` ends the turn, not the function.
     engines::agree(
         "module m
-         fn turns(n: u64) -> u64 {
+         fn turns(n: u64) -> u64 uses { Task } {
              par_for i in 0..n { if i == 3 { return i; } }
              8
          }
-         fn main() -> u64 { turns(10) }",
+         fn main() -> u64 uses { Task } { turns(10) }",
         8,
     );
 }

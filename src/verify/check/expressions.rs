@@ -29,7 +29,7 @@ impl Checker<'_> {
             Some(checked) => vec![format!(
                 "use `{checked}`; the compiler leaves out its check where it is proved"
             )],
-            None => vec![],
+            None => builtins::suggest(owner, method, false),
         };
         let message = format!("{owner} has no method '{method}'");
         self.error("UNKNOWN_METHOD", sym, span, message, advice);
@@ -927,10 +927,14 @@ impl Checker<'_> {
                 .check_expr(inner, f, active_tier, env, None, in_contract)
                 .sanitized(),
             Expr::TierRpc { tier, body, span } => {
-                if let Some(g) = &mut self.purity {
-                    g.effect("RPC", *span);
+                if *tier == Tier::Server {
+                    self.require_effect("Net", f, *span);
+                } else {
+                    self.contract_effect("calls another tier", f, *span);
+                    if let Some(g) = &mut self.purity {
+                        g.effect("RPC", *span);
+                    }
                 }
-                self.contract_effect("calls another tier", f, *span);
                 let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
                 if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
                     self.error(

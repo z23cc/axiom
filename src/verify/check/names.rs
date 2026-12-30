@@ -7,11 +7,6 @@ use std::collections::btree_map::Entry;
 /// are keywords, which cannot be the name of a function.
 pub(crate) const BUILT_IN: [&str; 5] = ["assert", "assert_eq", "comptime", "secret", "taint"];
 
-pub(crate) const BUILT_IN_EFFECTS: [&str; 13] = [
-    "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand", "Task",
-    "Time",
-];
-
 /// These have a method `len`, and so has every table.
 const LIKE_TABLES: [&str; 2] = ["Out", "Str"];
 

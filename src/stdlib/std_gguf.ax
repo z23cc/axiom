@@ -28,13 +28,13 @@ impl Gguf {
     pub fn open(path: str) -> Gguf uses { Fs } {
         Gguf { raw: sanitize(axiom_gguf_open(path)) }
     }
-    pub fn add_tensor(self, name: str, t: Tensor) -> unit {
+    pub fn add_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_tensor(self.raw, name, t);
     }
-    pub fn add_q4_tensor(self, name: str, t: Tensor) -> unit {
+    pub fn add_q4_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_q4_tensor(self.raw, name, t);
     }
-    pub fn set_meta_u64(self, key: str, val: u64) -> unit {
+    pub fn set_meta_u64(mut self, key: str, val: u64) -> unit {
         axiom_gguf_set_meta_u64(self.raw, key, val);
     }
     pub fn get_meta_u64(self, key: str) -> u64 {

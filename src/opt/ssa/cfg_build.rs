@@ -341,7 +341,7 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                     | "Net"
                     | "Fs"
                     | "Str"
-                    | "Time"
+                    | "Clock"
                     | "Map"
                     | "StrMap"
                     | "Channel"

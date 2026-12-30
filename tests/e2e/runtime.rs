@@ -201,7 +201,7 @@ fn bad() uses { Net, AuditLog } {
 
     // 3. Full native POSIX socket HTTP/1.1 loopback + Channel + spawn + Vec<f64> + Vec<str> + Map<str,u64>!
     let src = r#"module v17_net_conc
-fn main() -> u64 uses { Net } {
+fn main() -> u64 uses { Net, Task } {
     let mut vf: Vec<f64> = Vec.new_f64();
     vf.push(1.25);
     vf.push(2.75);
@@ -512,8 +512,8 @@ fn handle_sq(param: str, _body: str) -> str {
     f"sq={n * n}"
 }
 
-fn main() -> u64 uses { Net } {
-    let t0: u64 = Time.now_ms();
+fn main() -> u64 uses { Net, Clock } {
+    let t0: u64 = Clock.now_ms();
     let trimmed: str = Str.trim("  hello-axiom-v31  ");
     let sliced: str = Str.slice(trimmed, 6, 11);
     let replaced: str = Str.replace(trimmed, "-", "_");
@@ -543,7 +543,7 @@ fn main() -> u64 uses { Net } {
     }
     let post_resp: str = sanitize(Net.http_post("127.0.0.1", port, "/ping", "reactor_ok"));
     let p_ok: u64 = if Str.eq(post_resp, "pong=reactor_ok") { 200 } else { 0 };
-    let t1: u64 = Time.now_ms();
+    let t1: u64 = Clock.now_ms();
     let t_ok: u64 = if t1 >= t0 { 10 } else { 0 };
     s_ok + hits + p_ok + t_ok
 }

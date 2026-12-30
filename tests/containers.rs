@@ -19,7 +19,7 @@ fn open(b: Holder) -> u64 { match b { Holder.Full(f) => f.v.len(), Holder.Empty 
 fn len(v: Vec) -> u64 { v.len() }
 fn floats(v: Vec<f64>) -> u64 { v.len() }
 fn eat(take v: Vec) -> u64 { v.len() }
-fn note(c: Channel<u64>) -> u64 { c.send(1); 1 }";
+fn note(c: Channel<u64>) -> u64 uses { Task } { c.send(1); 1 }";
 
 fn runs(items: &str, value: &str) {
     engines::runs(&format!("{DECLS}\n{items}"), ENGINES, value);
@@ -31,7 +31,7 @@ fn frees(bodies: &[(String, u64)]) {
     let mut items = String::new();
     let mut calls = String::new();
     for (i, (body, made)) in bodies.iter().enumerate() {
-        items += &format!("fn f{i}(k: u64, w: Vec) -> u64 {{ {body} }}\n");
+        items += &format!("fn f{i}(k: u64, w: Vec) -> u64 uses {{ Task }} {{ {body} }}\n");
         calls += &format!(
             "let l{i} = Mem.live_allocs(); let d{i} = Mem.freed_allocs();
              let r{i} = f{i}(1, w) + f{i}(2, w);
@@ -44,7 +44,7 @@ fn frees(bodies: &[(String, u64)]) {
     // A failure is the number of the body, 50 plus what is still live, and what was freed.
     runs(
         &format!(
-            "{items}fn main() -> u64 {{ let mut w: Vec = Vec.new(); w.push(7); w.push(8);\n{calls} 77777777 }}"
+            "{items}fn main() -> u64 uses {{ Mem, Task }} {{ let mut w: Vec = Vec.new(); w.push(7); w.push(8);\n{calls} 77777777 }}"
         ),
         "77777777",
     );
@@ -194,7 +194,7 @@ fn a_loop_reads_the_elements_of_a_result() {
                      let mut b: Vec<u8> = Vec.new(); b.push(1); b.push(300);
                      Row {{ f: halves(), s: [\"ab\", \"abc\"], b: b }}
                  }}
-                 fn main() -> u64 {{ {body} }}"
+                 fn main() -> u64 uses {{ Task }} {{ {body} }}"
             ),
             value,
         );
@@ -258,9 +258,9 @@ fn a_message_can_be_a_literal() {
         runs(
             &format!(
                 "struct Bytes {{ c: Channel<Vec<u8>> }}
-                 fn tell(c: Channel, x: u64) -> u64 {{ c.send(x); x }}
+                 fn tell(c: Channel, x: u64) -> u64 uses {{ Task }} {{ c.send(x); x }}
                  fn second(a: u64, v: Vec) -> u64 {{ v.len() }}
-                 fn main() -> u64 {{ {body} }}"
+                 fn main() -> u64 uses {{ Task }} {{ {body} }}"
             ),
             value,
         );
@@ -274,38 +274,38 @@ fn a_message_outlives_the_function_that_sends_it() {
     for (elem, items, read) in [
         (
             "Vec",
-            "fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 { c.send([i, i + 1]); i }",
+            "fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 uses { Task } { c.send([i, i + 1]); i }",
             "x.sum()",
         ),
         (
             "Vec",
-            "fn give(c: Channel<Vec>, i: u64) -> u64 { let v = [i, i + 1]; c.send(take v); i }
-             fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 { let w = [i, 1]; give(c, i) + w.len() }",
+            "fn give(c: Channel<Vec>, i: u64) -> u64 uses { Task } { let v = [i, i + 1]; c.send(take v); i }
+             fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, 1]; give(c, i) + w.len() }",
             "x.sum()",
         ),
         (
             "str",
-            "fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 { let w = [i, i + 1]; c.send(f\"{w.sum()}\"); i }",
+            "fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; c.send(f\"{w.sum()}\"); i }",
             "Str.to_u64(x)",
         ),
         (
             "str",
-            "fn start(c: Channel<str>, gate: Channel, t: str) -> u64 { spawn { let go = gate.recv(); c.send(t); } 1 }
-             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 { let w = [i, i + 1]; start(c, gate, f\"{w.sum()}\") }",
+            "fn start(c: Channel<str>, gate: Channel, t: str) -> u64 uses { Task } { spawn { let go = gate.recv(); c.send(t); } 1 }
+             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; start(c, gate, f\"{w.sum()}\") }",
             "Str.to_u64(x)",
         ),
         (
             "str",
             "struct Office { id: u64 }
-             impl Office { fn deliver(self, c: Channel<str>) -> u64 { c.send(f\"{self.id}\"); 1 } }
-             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 { let o = Office { id: i + i + 1 }; o.deliver(c) }",
+             impl Office { fn deliver(self, c: Channel<str>) -> u64 uses { Task } { c.send(f\"{self.id}\"); 1 } }
+             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let o = Office { id: i + i + 1 }; o.deliver(c) }",
             "Str.to_u64(x)",
         ),
     ] {
         runs(
             &format!(
                 "{items}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Task }} {{
                      let c: Channel<{elem}> = Channel.new(); let gate: Channel = Channel.new();
                      let mut n = 0; for i in 0..4 {{ n = n + put(c, gate, Str.to_u64(f\"{{i * 10}}\")); }}
                      for i in 0..4 {{ gate.send(i); }}
@@ -349,7 +349,7 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
         runs(
             &format!(
                 "struct Room {{ names: Vec<str>, m: Map<u64, str>, c: Channel<str>, v: Vec }}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Task }} {{
                      let names: Vec<str> = Vec.new_str();
                      let mut p = Room {{ names: names, m: Map<u64, str>.new(), c: Channel.new(), v: Vec.new() }};
                      for i in 0..400 {{ {give} }}
@@ -747,7 +747,7 @@ fn a_literal_is_made_each_time_that_it_is_reached() {
         ),
     ] {
         runs(
-            &format!("fn sum(v: Vec) -> u64 {{ v.sum() }}\nfn main() -> u64 {{ {body} }}"),
+            &format!("fn sum(v: Vec) -> u64 {{ v.sum() }}\nfn main() -> u64 uses {{ Task }} {{ {body} }}"),
             value,
         );
     }
@@ -906,7 +906,7 @@ fn a_program_cannot_call_a_method_of_the_compiler() {
         for (receiver, items) in [
             (
                 "x",
-                format!("fn f() -> u64 uses {{ T }} {{ let mut x: {ty} = {value}; @ 1 }}"),
+                format!("fn f() -> u64 uses {{ T, Task }} {{ let mut x: {ty} = {value}; @ 1 }}"),
             ),
             ("x", format!("fn f(mut x: {ty}) -> u64 {{ @ 1 }}")),
             (
@@ -997,7 +997,9 @@ fn the_compiler_still_calls_its_own_methods() {
         9990,
     );
     // Wasm has no `Mem`.
-    let live = "fn main() -> u64 { let n = Mem.live_allocs(); sum(10); Mem.live_allocs() - n }";
+    let live = "fn main() -> u64 uses { Mem } {
+        let n = Mem.live_allocs(); sum(10); Mem.live_allocs() - n
+    }";
     engines::runs(&format!("{sum} {live}"), engines::ALL, "0");
 }
 

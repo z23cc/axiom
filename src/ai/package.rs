@@ -4,13 +4,14 @@
 //! package on a path from the root keeps to the limits of all packages before it.
 
 use crate::ast::*;
-use crate::check::{check_module, Diagnostic, BUILT_IN_EFFECTS};
+use crate::check::{check_module, Diagnostic};
 use crate::frontend::fn_key::module_digest;
 use crate::frontend::manifest::{Capabilities, Manifest};
 use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
 use crate::json;
 use crate::parser::parse_module;
 use crate::sha256::sha256_hex;
+use crate::verify::builtins::builtin_effects;
 use crate::workspace::{canonical, dependency_path, load_workspace, LoadedWorkspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -278,7 +279,8 @@ impl Audit {
     /// The effects in the signatures of functions, methods and externs. The checker keeps the
     /// bodies to them.
     fn check_effects(&mut self, root: &Path, ws: &LoadedWorkspace) {
-        let tables: BTreeSet<&str> = tables(ws).collect();
+        let built_in = builtin_effects();
+        let tables: BTreeSet<&str> = tables(ws).filter(|t| !built_in.contains(t)).collect();
         let mut found = Vec::new();
         for (path, _, module) in ws.files.values() {
             let Some(package) = self.packages.get(root) else {
@@ -291,8 +293,7 @@ impl Audit {
                 for effect in uses {
                     let own = effect.rsplit("::").next().unwrap_or(effect);
                     // A table does not hide the effect that has its name.
-                    let is_table = tables.contains(own) && !BUILT_IN_EFFECTS.contains(&own);
-                    if !is_table && !package.limits.permit(own) {
+                    if !tables.contains(own) && !package.limits.permit(own) {
                         let message = format!(
                             "package `{}` {kind} `{symbol}` requests unauthorized capability `{effect}` (blocked by axiom.toml sandbox!)",
                             package.name
@@ -334,13 +335,14 @@ impl Audit {
         if !has_test(&ws.merged) {
             return;
         }
-        let names = tables(ws).filter(|t| !BUILT_IN_EFFECTS.contains(t));
+        let built_in = builtin_effects();
+        let names = tables(ws).filter(|t| !built_in.contains(t));
         let names: Vec<String> = names.map(String::from).collect();
         let effects = ws.merged.items.iter().filter_map(|item| match item {
             Item::Effect(e) => Some(e.name.as_str()),
             _ => None,
         });
-        let effects: Vec<&str> = effects.chain(BUILT_IN_EFFECTS).collect();
+        let effects: Vec<&str> = effects.chain(built_in).collect();
         let mut files = ws.files.clone();
         for (path, _, module) in files.values_mut() {
             let limits = &self.owner(root, path).limits;
@@ -399,13 +401,14 @@ impl Audit {
 
     /// A misspelled name in `deny` would deny nothing.
     fn check_denied_names(&mut self) {
+        let built_in = Vec::from_iter(builtin_effects());
         let mut wrong = Vec::new();
         for package in self.packages.values() {
             for name in &package.manifest.capabilities.deny {
-                if !BUILT_IN_EFFECTS.contains(&name.as_str()) {
+                if !built_in.contains(&name.as_str()) {
                     let message = format!(
                         "`deny` names `{name}`, which is not one of {}",
-                        BUILT_IN_EFFECTS.join(", ")
+                        built_in.join(", ")
                     );
                     wrong.push((package.name.clone(), name.clone(), message));
                 }

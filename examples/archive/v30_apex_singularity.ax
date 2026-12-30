@@ -60,7 +60,7 @@ fn vec_sum(v: Vec) -> u64 {
     s
 }
 
-fn run_concurrent_pipeline(iters: u64) -> u64 {
+fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
     let ch_in = Channel<Vec>.new();
     let ch_out = Channel<u64>.new();
 
@@ -86,7 +86,7 @@ fn run_concurrent_pipeline(iters: u64) -> u64 {
     total
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
 

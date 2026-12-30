@@ -1,20 +1,9 @@
 use super::super::*;
 use crate::opt::generic_types::unlabelled;
 use crate::verify::expr_ty::{
-    builtin_method_ty, converts_to_elem, is_pipeline_method, pipeline_elem_ty, pipeline_ty,
-    table_method_ty, vec_elem_arg, vec_elem_ty, view_projection_ty, view_receiver, wrong_elem,
+    converts_to_elem, is_pipeline_method, pipeline_elem_ty, pipeline_ty, vec_elem_arg, vec_elem_ty,
+    view_projection_ty, view_receiver, wrong_elem,
 };
-
-fn mutates_vector(method: &str) -> bool {
-    matches!(
-        method,
-        "push" | "set" | "pop" | "reserve" | "sort" | "reverse" | "clear"
-    )
-}
-
-fn mutates_tensor(method: &str) -> bool {
-    matches!(method, "set" | "sgd_step")
-}
 
 impl Checker<'_> {
     /// Checks the arguments of `method` on `vector`, which has the type `vec_ty`.
@@ -109,6 +98,45 @@ impl Checker<'_> {
         }
     }
 
+    fn check_op(&mut self, op: &builtins::Op, count: usize, columns: usize, f: &FnDef, span: Span) {
+        if !op.accepts(count, columns) {
+            self.error(
+                "ARG_COUNT_MISMATCH",
+                &f.name,
+                span,
+                format!(
+                    "{}.{} expects ({}) but got {} arguments",
+                    op.owner,
+                    op.name,
+                    op.params.join(", "),
+                    count
+                ),
+                vec![],
+            );
+        }
+        if !matches!(op.effect, "" | "Table")
+            && !(self.in_contract && op.owner == "Channel" && op.name == "len")
+        {
+            self.require_effect(op.effect, f, span);
+        }
+    }
+
+    fn check_instance_op(
+        &mut self,
+        owner: &str,
+        method: &str,
+        count: usize,
+        f: &FnDef,
+        span: Span,
+    ) -> bool {
+        if let Some(op) = builtins::lookup(owner, method, false) {
+            self.check_op(op, count, 0, f, span);
+            op.mutates
+        } else {
+            false
+        }
+    }
+
     fn check_str_method(
         &mut self,
         method: &str,
@@ -116,17 +144,8 @@ impl Checker<'_> {
         f: &FnDef,
         span: Span,
     ) -> TypeExpr {
-        let ty = self.container_method_ty("str", method, &f.name, span);
-        if ty != TypeExpr::Unit && !args.is_empty() {
-            self.error(
-                "ARG_COUNT_MISMATCH",
-                &f.name,
-                span,
-                format!("str.{method} expects 0 arguments, found {}", args.len()),
-                vec![],
-            );
-        }
-        ty
+        self.check_instance_op("str", method, args.len(), f, span);
+        self.container_method_ty("str", method, &f.name, span)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -145,24 +164,26 @@ impl Checker<'_> {
         let receiver = &receiver.to_string();
         let method = &method.to_string();
         let span = &span;
-        if let Some(g) = &mut self.purity {
-            if matches!(
-                receiver.as_str(),
-                "Time" | "Gpu" | "Task" | "Channel" | "Mem" | "Arena" | "Tensor"
-            ) || receiver.starts_with("Channel<")
-            {
-                g.effect(receiver, *span);
+
+        let op = builtins::lookup(receiver, method, true);
+        if let Some(op) = op {
+            self.check_op(op, args.len(), 0, f, *span);
+            if receiver == "Tensor" {
+                if let Some(g) = &mut self.purity {
+                    g.effect(receiver, *span);
+                }
             }
+        } else if builtins::is_module(receiver) {
+            self.error(
+                "UNKNOWN_METHOD",
+                &f.name,
+                *span,
+                format!("{receiver} has no method '{method}'"),
+                builtins::suggest(receiver, method, true),
+            );
+            return TypeExpr::Unit;
         }
-        if matches!(
-            receiver.as_str(),
-            "Time" | "Gpu" | "Task" | "Channel" | "Mem" | "Arena"
-        ) || receiver.starts_with("Channel<")
-        {
-            self.contract_effect(&format!("uses `{receiver}`"), f, *span);
-        }
-        // Built-in system effects & table operations!
-        let builtin_ty = builtin_method_ty(receiver, method).unwrap_or(TypeExpr::Unit);
+        let builtin_ty = op.map_or(TypeExpr::Unit, |op| op.result(receiver));
         match receiver.as_str() {
             "U64" | "I64" if method == "from_bits" => {
                 let input = if builtin_ty == TypeExpr::U64 {
@@ -170,18 +191,6 @@ impl Checker<'_> {
                 } else {
                     TypeExpr::U64
                 };
-                if args.len() != 1 {
-                    self.error(
-                        "ARG_COUNT_MISMATCH",
-                        &f.name,
-                        *span,
-                        format!(
-                            "{receiver}.from_bits expects one argument, got {}",
-                            args.len()
-                        ),
-                        vec![],
-                    );
-                }
                 for arg in args {
                     let ty =
                         self.check_expr(&arg.expr, f, active_tier, env, Some(&input), in_contract);
@@ -212,22 +221,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Clock" => {
-                self.require_effect("Clock", f, *span);
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                TypeExpr::U64
-            }
-            "Rand" => {
-                self.require_effect("Rand", f, *span);
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                TypeExpr::U64
-            }
             "Net" => {
-                self.require_effect("Net", f, *span);
                 for a in args {
                     let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     if aty.is_secret() {
@@ -246,20 +240,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Str" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                builtin_ty
-            }
-            "Time" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                TypeExpr::U64
-            }
             "Fs" => {
-                self.require_effect("Fs", f, *span);
                 for a in args {
                     let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     if aty.is_secret() {
@@ -278,15 +259,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Io" => {
-                self.require_effect("Io", f, *span);
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                builtin_ty
-            }
             "Out" => {
-                self.require_effect("Out", f, *span);
                 for a in args {
                     let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     if aty.is_secret() {
@@ -302,7 +275,6 @@ impl Checker<'_> {
                 builtin_ty
             }
             "Console" | "AuditLog" => {
-                self.require_effect(receiver, f, *span);
                 for a in args {
                     let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     if aty.is_secret() {
@@ -335,80 +307,8 @@ impl Checker<'_> {
                         );
                     }
                 }
-                if receiver == "AuditLog" {
-                    TypeExpr::U64
-                } else {
-                    TypeExpr::Unit
-                }
-            }
-            "Gpu" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
+
                 builtin_ty
-            }
-            "Vec" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                match method.as_str() {
-                    "new_f64" | "with_capacity_f64" => TypeExpr::Named("Vec<f64>".into()),
-                    "new_str" | "with_capacity_str" => TypeExpr::Named("Vec<str>".into()),
-                    "new_u8" | "with_capacity_u8" => TypeExpr::Named("Vec<u8>".into()),
-                    "new_f32" | "with_capacity_f32" => TypeExpr::Named("Vec<f32>".into()),
-                    _ => {
-                        if let Some(TypeExpr::Named(n)) = expected {
-                            if n.starts_with("Vec<") && n.ends_with('>') {
-                                return TypeExpr::Named(n.clone());
-                            }
-                        }
-                        TypeExpr::Named("Vec".into())
-                    }
-                }
-            }
-            "Map" | "StrMap" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                self.new_map_ty(receiver, method, expected, f, *span)
-            }
-            "Channel" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                if let Some(TypeExpr::Named(n)) = expected {
-                    if n.starts_with("Channel<") {
-                        return TypeExpr::Named(n.clone());
-                    }
-                }
-                TypeExpr::Named("Channel".into())
-            }
-            "Task" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                match method.as_str() {
-                    "join_all" => TypeExpr::Unit,
-                    _ => {
-                        self.error(
-                            "UNKNOWN_METHOD",
-                            &f.name,
-                            *span,
-                            format!("Task has no method '{}'", method),
-                            vec![],
-                        );
-                        TypeExpr::Unit
-                    }
-                }
-            }
-            "Tensor" => {
-                if method == "load_gguf" {
-                    self.require_effect("Fs", f, *span);
-                }
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                TypeExpr::Named("Tensor".into())
             }
             "Range" if method == "new" && args.len() == 2 => {
                 let [start, end] = [&args[0].expr, &args[1].expr];
@@ -425,13 +325,26 @@ impl Checker<'_> {
                         in_contract,
                     );
                 }
-                TypeExpr::Named("StrBuf".into())
+
+                builtin_ty
             }
-            "Arena" | "Mem" => {
+            _ if op.is_some() => {
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                 }
-                TypeExpr::U64
+                if let TypeExpr::Named(name) = &builtin_ty {
+                    if parse_map_kv_tys(name).is_some() {
+                        return self.new_map_ty(name, method, expected, f, *span);
+                    }
+                }
+                if let (TypeExpr::Named(base), Some(TypeExpr::Named(n))) = (&builtin_ty, expected) {
+                    if matches!(base.as_str(), "Vec" | "Channel")
+                        && n.split_once('<').is_some_and(|(prefix, _)| prefix == base)
+                    {
+                        return TypeExpr::Named(n.clone());
+                    }
+                }
+                builtin_ty
             }
             other => {
                 if let Some(vinfo) = env.get(other).cloned() {
@@ -468,115 +381,30 @@ impl Checker<'_> {
                     if self.is_string(&vinfo.ty) {
                         return self.check_str_method(method, args, f, *span);
                     }
-                    let vector = Expr::Var(other.to_string(), *span);
-                    if vinfo.ty == TypeExpr::Named("Vec".into()) {
-                        if let Some(ty) = self.check_pipeline_method(
-                            &TypeExpr::U64,
-                            method,
-                            args,
-                            *span,
-                            f,
-                            active_tier,
-                            env,
-                            in_contract,
-                        ) {
-                            return ty;
-                        }
-                        let vec = (&vector, "Vec");
-                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if mutates_vector(method) && !vinfo.mutable {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
+
+                    if let TypeExpr::Named(n) = &vinfo.ty {
+                        if vinfo.ty == TypeExpr::Named("Vec".into()) {
+                            if let Some(ty) = self.check_pipeline_method(
+                                &TypeExpr::U64,
+                                method,
+                                args,
                                 *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable Vec",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = Vec.new();`", other)],
-                            );
+                                f,
+                                active_tier,
+                                env,
+                                in_contract,
+                            ) {
+                                return ty;
+                            }
                         }
-                        return self.container_method_ty("Vec", method, &f.name, *span);
-                    }
-                    if vinfo.ty == TypeExpr::Named("Vec<f64>".into()) {
-                        let vec = (&vector, "Vec<f64>");
-                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if mutates_vector(method) && !vinfo.mutable {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable Vec<f64>",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = Vec.new_f64();`", other)],
-                            );
-                        }
-                        return self.container_method_ty("Vec<f64>", method, &f.name, *span);
-                    }
-                    if vinfo.ty == TypeExpr::Named("Vec<str>".into()) {
-                        let vec = (&vector, "Vec<str>");
-                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if mutates_vector(method) && !vinfo.mutable {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable Vec<str>",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = Vec.new_str();`", other)],
-                            );
-                        }
-                        return self.container_method_ty("Vec<str>", method, &f.name, *span);
-                    }
-                    if vinfo.ty == TypeExpr::Named("Vec<u8>".into()) {
-                        let vec = (&vector, "Vec<u8>");
-                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if mutates_vector(method) && !vinfo.mutable {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable Vec<u8>",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = Vec<u8>.new();`", other)],
-                            );
-                        }
-                        return self.container_method_ty("Vec<u8>", method, &f.name, *span);
-                    }
-                    if vinfo.ty == TypeExpr::Named("Vec<f32>".into()) {
-                        let vec = (&vector, "Vec<f32>");
-                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if mutates_vector(method) && !vinfo.mutable {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable Vec<f32>",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = Vec<f32>.new();`", other)],
-                            );
-                        }
-                        return self.container_method_ty("Vec<f32>", method, &f.name, *span);
-                    }
-                    if let TypeExpr::Named(ref vn) = vinfo.ty {
-                        if vn.starts_with("Vec<")
-                            && vn.ends_with('>')
-                            && vn != "Vec<f64>"
-                            && vn != "Vec<str>"
-                            && vn != "Vec<u8>"
-                            && vn != "Vec<f32>"
+                        if self.check_instance_op(n, method, args.len(), f, *span) && !vinfo.mutable
                         {
-                            let vec = (&vector, vn.as_str());
+                            self.error("IMMUTABLE_MUTATION",&f.name,*span,format!("cannot call mutating method '{other}.{method}' on immutable {n}"),vec![format!("declare `let mut {other} = ...;`")]);
+                        }
+                        if vec_elem_ty(n).is_some() {
+                            let vector = Expr::Var(other.to_string(), *span);
                             self.check_vec_args(
-                                vec,
+                                (&vector, n),
                                 method,
                                 args,
                                 f,
@@ -584,69 +412,38 @@ impl Checker<'_> {
                                 env,
                                 in_contract,
                             );
-                            if mutates_vector(method) && !vinfo.mutable {
-                                self.error(
-                                    "IMMUTABLE_MUTATION",
-                                    &f.name,
-                                    *span,
-                                    format!(
-                                        "cannot call mutating method '{}.{}' on immutable {}",
-                                        other, method, vn
-                                    ),
-                                    vec![format!("declare `let mut {} = ...;`", other)],
-                                );
-                            }
-                            return self.container_method_ty(vn, method, &f.name, *span);
+                            return self.container_method_ty(n, method, &f.name, *span);
                         }
-                    }
-                    if let TypeExpr::Named(ref mn) = vinfo.ty {
-                        if let Some((kty, vty)) = parse_map_kv_tys(mn) {
+                        if let Some((k, v)) = parse_map_kv_tys(n) {
                             self.check_map_args(
                                 method,
                                 args,
-                                (&kty, &vty),
+                                (&k, &v),
                                 f,
                                 active_tier,
                                 env,
                                 in_contract,
                             );
-                            if matches!(method.as_str(), "set" | "remove" | "reserve" | "clear")
-                                && !vinfo.mutable
-                            {
-                                self.error(
-                                    "IMMUTABLE_MUTATION",
-                                    &f.name,
-                                    *span,
-                                    format!(
-                                        "cannot call mutating method '{}.{}' on immutable {}",
-                                        other, method, mn
-                                    ),
-                                    vec![format!("declare `let mut {} = {}.new();`", other, mn)],
-                                );
-                            }
-                            return self.container_method_ty(mn, method, &f.name, *span);
+                            return self.container_method_ty(n, method, &f.name, *span);
                         }
-                    }
-                    if let TypeExpr::Named(ref cn) = vinfo.ty {
-                        if let Some(elem_ty) = parse_channel_elem_ty(cn) {
-                            if let Some(g) = &mut self.purity {
-                                g.effect("Channel", *span);
-                            }
-                            if method != "len" {
-                                self.contract_effect("uses a channel", f, *span);
-                            }
-                            if method == "send" {
-                                if let Some(a) = args.first() {
-                                    self.check_sent(
-                                        a,
-                                        &elem_ty,
-                                        other,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        in_contract,
-                                    );
+                        if n == "Tensor" || n == "StrBuf" || parse_channel_elem_ty(n).is_some() {
+                            if n == "Tensor" {
+                                if let Some(g) = &mut self.purity {
+                                    g.effect(n, *span);
                                 }
+                            }
+                            if let (Some(elem), "send", [arg]) =
+                                (parse_channel_elem_ty(n), method.as_str(), args)
+                            {
+                                self.check_sent(
+                                    arg,
+                                    &elem,
+                                    other,
+                                    f,
+                                    active_tier,
+                                    env,
+                                    in_contract,
+                                );
                             } else {
                                 for a in args {
                                     self.check_expr(
@@ -659,45 +456,8 @@ impl Checker<'_> {
                                     );
                                 }
                             }
-                            return self.container_method_ty(cn, method, &f.name, *span);
+                            return self.container_method_ty(n, method, &f.name, *span);
                         }
-                    }
-                    if vinfo.ty == TypeExpr::Named("Tensor".into()) {
-                        if let Some(g) = &mut self.purity {
-                            g.effect("Tensor", *span);
-                        }
-                        if mutates_tensor(method) && !vinfo.mutable {
-                            self.contract_effect(&format!("changes '{other}'"), f, *span);
-                        }
-                        if method == "save_gguf" {
-                            self.require_effect("Fs", f, *span);
-                        }
-                        for a in args {
-                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        }
-                        return self.container_method_ty("Tensor", method, &f.name, *span);
-                    }
-                    if vinfo.ty == TypeExpr::Named("StrBuf".into()) {
-                        for a in args {
-                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        }
-                        if matches!(
-                            method.as_str(),
-                            "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear"
-                        ) && !vinfo.mutable
-                        {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable StrBuf",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = StrBuf.new();`", other)],
-                            );
-                        }
-                        return self.container_method_ty("StrBuf", method, &f.name, *span);
                     }
                     // Trait-bounded generic type parameter method call (`fn f<T: Area>(x: T) { x.area() }`)
                     if let TypeExpr::Named(ref tp) = vinfo.ty {
@@ -958,27 +718,28 @@ impl Checker<'_> {
                         TypeExpr::Unit
                     }
                 } else if self.tables.contains_key(other) {
+                    let Some(op) = builtins::lookup("Table", method, false) else {
+                        self.error(
+                            "UNKNOWN_METHOD",
+                            &f.name,
+                            *span,
+                            format!("{other} has no method '{method}'"),
+                            builtins::suggest("Table", method, false),
+                        );
+                        return TypeExpr::Unit;
+                    };
+                    self.check_op(op, args.len(), self.tables[other].fields.len(), f, *span);
                     self.check_effect_and_tier_for_table(other, f, active_tier, *span);
                     self.check_contract_table_call(other, method, f, *span);
-                    let is_col_op = matches!(
-                        method.as_str(),
-                        "sum"
-                            | "add_all"
-                            | "map_gpu"
-                            | "map_reduce_sum_gpu"
-                            | "gpu_apply"
-                            | "gpu_apply2"
-                    );
                     for (aidx, a) in args.iter().enumerate() {
-                        if is_col_op && (aidx == 0 || (method == "gpu_apply2" && aidx == 1)) {
+                        if op.params.get(aidx) == Some(&"Column") {
                             if let Expr::Var(col_name, cspan) = &a.expr {
                                 let _ = self.lookup_table_field(other, col_name, &f.name, *cspan);
                                 continue;
                             }
                         }
-                        if (method == "gpu_apply" && aidx == 1)
-                            || (method == "gpu_apply2" && aidx == 2)
-                        {
+
+                        if op.params.get(aidx) == Some(&"GpuFn") {
                             if let Expr::Var(gpu_fn_name, gspan) = &a.expr {
                                 if let Some(gfn) = self.fns.get(gpu_fn_name).copied() {
                                     if gfn.tier != Tier::Gpu {
@@ -1034,39 +795,7 @@ impl Checker<'_> {
                             );
                         }
                     }
-                    table_method_ty(other, method)
-                        .unwrap_or_else(|| self.unknown_method(other, method, &f.name, *span))
-                } else if other.starts_with("Vec<")
-                    && other.ends_with('>')
-                    && (method == "new" || method == "with_capacity")
-                {
-                    for a in args {
-                        self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                    }
-                    let inner = &other[4..other.len() - 1];
-                    if inner == "u64" {
-                        TypeExpr::Named("Vec".into())
-                    } else {
-                        TypeExpr::Named(other.to_string())
-                    }
-                } else if other.starts_with("Channel<") && other.ends_with('>') && method == "new" {
-                    for a in args {
-                        self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                    }
-                    let inner = &other[8..other.len() - 1];
-                    if inner == "u64" {
-                        TypeExpr::Named("Channel".into())
-                    } else {
-                        TypeExpr::Named(other.to_string())
-                    }
-                } else if other.starts_with("Map<")
-                    && other.ends_with('>')
-                    && matches!(method.as_str(), "new" | "with_capacity")
-                {
-                    for a in args {
-                        self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                    }
-                    self.new_map_ty(other, method, expected, f, *span)
+                    op.result(other)
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -1185,17 +914,8 @@ impl Checker<'_> {
             {
                 return TypeExpr::Str;
             }
-            let writes = if n == "StrBuf" {
-                matches!(
-                    method.as_str(),
-                    "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear"
-                )
-            } else if n == "Vec" || n.starts_with("Vec<") {
-                mutates_vector(method)
-            } else {
-                matches!(method.as_str(), "set" | "remove" | "reserve" | "clear")
-                    && parse_map_kv_tys(n).is_some()
-            };
+
+            let writes = self.check_instance_op(n, method, args.len(), f, *span);
             // A container read such as v.get(i) borrows storage without a named root.
             if writes && root_var.is_none() && self.expr_may_borrow_handle(receiver, env) {
                 if let Some(graph) = &mut self.purity {
@@ -1205,54 +925,26 @@ impl Checker<'_> {
             if writes && root_var.is_none() {
                 self.check_contract_element(receiver, f, env, *span);
             }
-            if n == "Vec" {
-                let vec = (receiver, "Vec");
-                self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                if writes && !root_mut {
-                    self.error(
-                        "IMMUTABLE_MUTATION",
-                        &f.name,
-                        *span,
-                        format!(
-                            "cannot call mutating method '.{}' on Vec inside immutable '{}'",
-                            method, recv_label
-                        ),
-                        vec![format!("declare `mut {}`", recv_label)],
-                    );
-                }
-                return self.container_method_ty("Vec", method, &f.name, *span);
+            if writes && !root_mut {
+                self.error(
+                    "IMMUTABLE_MUTATION",
+                    &f.name,
+                    *span,
+                    format!(
+                        "cannot call mutating method '.{}' on {} inside immutable '{}'",
+                        method, n, recv_label
+                    ),
+                    vec![format!("declare `mut {}`", recv_label)],
+                );
             }
-            if n == "Vec<f64>" || n == "Vec<str>" || (n.starts_with("Vec<") && n.ends_with('>')) {
+
+            if vec_elem_ty(n).is_some() {
                 let vec = (receiver, n.as_str());
                 self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                if writes && !root_mut {
-                    self.error(
-                        "IMMUTABLE_MUTATION",
-                        &f.name,
-                        *span,
-                        format!(
-                            "cannot call mutating method '.{}' on {} inside immutable '{}'",
-                            method, n, recv_label
-                        ),
-                        vec![format!("declare `mut {}`", recv_label)],
-                    );
-                }
                 return self.container_method_ty(n, method, &f.name, *span);
             }
             if let Some((kty, vty)) = parse_map_kv_tys(n) {
                 self.check_map_args(method, args, (&kty, &vty), f, active_tier, env, in_contract);
-                if writes && !root_mut {
-                    self.error(
-                        "IMMUTABLE_MUTATION",
-                        &f.name,
-                        *span,
-                        format!(
-                            "cannot call mutating method '.{}' on {} inside immutable '{}'",
-                            method, n, recv_label
-                        ),
-                        vec![format!("declare `mut {}`", recv_label)],
-                    );
-                }
                 return self.container_method_ty(n, method, &f.name, *span);
             }
             if parse_channel_elem_ty(n).is_some() || n == "Tensor" || n == "StrBuf" {
@@ -1260,26 +952,6 @@ impl Checker<'_> {
                     if let Some(g) = &mut self.purity {
                         g.effect(n, *span);
                     }
-                }
-                if n == "Tensor" && mutates_tensor(method) && !root_mut {
-                    self.contract_effect(&format!("changes '{recv_label}'"), f, *span);
-                } else if parse_channel_elem_ty(n).is_some() && method != "len" {
-                    self.contract_effect("uses a channel", f, *span);
-                }
-                if n == "Tensor" && method == "save_gguf" {
-                    self.require_effect("Fs", f, *span);
-                }
-                if writes && !root_mut {
-                    self.error(
-                        "IMMUTABLE_MUTATION",
-                        &f.name,
-                        *span,
-                        format!(
-                            "cannot call mutating method '.{}' on StrBuf inside immutable '{}'",
-                            method, recv_label
-                        ),
-                        vec![format!("declare `mut {}`", recv_label)],
-                    );
                 }
                 if let (Some(elem_ty), "send", [a]) =
                     (parse_channel_elem_ty(n), method.as_str(), args)

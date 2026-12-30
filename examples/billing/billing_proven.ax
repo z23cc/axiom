@@ -49,13 +49,13 @@ fn settle(
 
 @client reactive
 fn render_balance(acct: Key<Accounts>) -> u64
-    uses { Accounts }
+    uses { Accounts, Net }
 {
     @server { Accounts[acct].balance }
 }
 
 fn main() -> u64
-    uses { Accounts, Clock, AuditLog, Console }
+    uses { Accounts, Clock, AuditLog, Console, Net }
 {
     let alice = Accounts.insert(1, 500, secret("4242"));
     let bob = Accounts.insert(2, 100, secret("9876"));

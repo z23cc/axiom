@@ -530,7 +530,7 @@ fn gen_vec_cond_take_drop(rng: &mut Rng, idx: usize) -> String {
              }}\n\
              out\n\
          }}\n\
-         fn main() -> u64 {{\n\
+         fn main() -> u64 uses {{ Mem }} {{\n\
              let before: u64 = Mem.live_allocs();\n\
              let mut total: u64 = 0;\n\
              let mut k: u64 = 0;\n\

@@ -42,7 +42,7 @@ impl KvCache {
             head_dim: dim,
         }
     }
-    pub fn append(self, k: Tensor, v: Tensor) -> unit {
+    pub fn append(mut self, k: Tensor, v: Tensor) -> unit {
         axiom_kv_append(self.raw, k, v);
     }
     pub fn len(self) -> u64 {

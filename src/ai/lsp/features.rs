@@ -13,6 +13,7 @@ use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
+use crate::verify::builtins;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -366,7 +367,53 @@ pub(super) fn build_formatting_edits(src: &str) -> Vec<String> {
     )]
 }
 
-pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<String> {
+pub(super) fn builtin_owner<'a>(
+    m: Option<&Module>,
+    receiver: &'a str,
+    instance: bool,
+) -> (&'a str, bool) {
+    let base = receiver.split('<').next().unwrap_or(receiver);
+    if m.is_some_and(|m| {
+        m.items
+            .iter()
+            .any(|it| matches!(it, Item::Table(t) if t.name == base))
+    }) {
+        ("Table", false)
+    } else {
+        (receiver, !instance && builtins::is_module(receiver))
+    }
+}
+
+pub(super) fn param_types(f: &FnDef) -> BTreeMap<String, String> {
+    f.params
+        .iter()
+        .map(|p| (p.name.clone(), p.ty.display()))
+        .collect()
+}
+
+pub(super) fn bind_local_type(
+    m: &Module,
+    types: &mut BTreeMap<String, String>,
+    name: &str,
+    ty: Option<&crate::ast::TypeExpr>,
+    value: &crate::ast::Expr,
+) -> Option<String> {
+    let inferred = ty
+        .map(|t| t.display())
+        .or_else(|| infer_inlay_expr_ty(m, value, types));
+    if let Some(t) = &inferred {
+        types.insert(name.to_owned(), t.clone());
+    } else {
+        types.remove(name);
+    }
+    inferred
+}
+
+fn infer_inlay_expr_ty(
+    m: &Module,
+    e: &crate::ast::Expr,
+    types: &BTreeMap<String, String>,
+) -> Option<String> {
     use crate::ast::Expr;
     match e {
         Expr::IntLit(_, _) => Some("u64".into()),
@@ -382,43 +429,22 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
         }),
         Expr::MethodCall {
             receiver, method, ..
-        } => match (receiver.as_str(), method.as_str()) {
-            ("Vec", "new" | "with_capacity") => Some("Vec".into()),
-            ("Vec", "new_f64" | "with_capacity_f64") => Some("Vec<f64>".into()),
-            ("Vec", "new_str" | "with_capacity_str") => Some("Vec<str>".into()),
-            ("Vec", "new_u8" | "with_capacity_u8") => Some("Vec<u8>".into()),
-            ("Vec", "new_f32" | "with_capacity_f32") => Some("Vec<f32>".into()),
-            ("Map", "new" | "with_capacity") => Some("Map".into()),
-            ("Map", "new_str" | "with_capacity_str") | ("StrMap", "new" | "with_capacity") => {
-                Some("StrMap".into())
+        } => {
+            let ty = types.get(receiver);
+            let resolved = ty.unwrap_or(receiver);
+            let (owner, module) = builtin_owner(Some(m), resolved, ty.is_some());
+            if let Some(op) = builtins::lookup(owner, method, module) {
+                return Some(op.result(resolved).display());
             }
-            ("StrBuf", "new" | "with_capacity") => Some("StrBuf".into()),
-            ("Bytes", "new" | "from_str") => Some("Bytes".into()),
-            ("Tokenizer", "new") => Some("Tokenizer".into()),
-            ("KvStore", "new") => Some("KvStore".into()),
-            ("KvCache", "new") => Some("KvCache".into()),
-            ("HttpRouter", "new") => Some("HttpRouter".into()),
-            ("Json", "parse") => Some("JsonDoc".into()),
-            ("Clock", "now" | "elapsed_us")
-            | ("Time", "now_ms" | "now_ns")
-            | ("Rand", "next_u64") => Some("u64".into()),
-            ("Fs", "read_text") | ("Io", "read_file") => Some("Tainted<str>".into()),
-            ("Fs", "write_text") => Some("bool".into()),
-            ("Io", "env" | "arg") => Some("str".into()),
-            ("Io", "argc") => Some("u64".into()),
-            (_, "slice") => Some("Vec".into()),
-            (_, "any" | "all" | "contains" | "has") => Some("bool".into()),
-            (_, "find") => Some("i64".into()),
-            (_, "get_or" | "len") => Some("u64".into()),
-            _ => m.items.iter().find_map(|it| match it {
-                Item::Impl(im) if im.target_ty == *receiver => im
+            m.items.iter().find_map(|it| match it {
+                Item::Impl(im) if im.target_ty == *resolved => im
                     .methods
                     .iter()
                     .find(|mf| mf.name == *method)
                     .map(|mf| mf.ret_ty.display()),
                 _ => None,
-            }),
-        },
+            })
+        }
         Expr::Binary {
             op:
                 crate::ast::BinOp::Eq
@@ -440,6 +466,7 @@ pub(super) fn collect_inlay_hints_block(
     m: &Module,
     index: &LineIndex<'_>,
     blk: &Block,
+    mut types: BTreeMap<String, String>,
     start_line1: usize,
     end_line1: usize,
     out: &mut Vec<String>,
@@ -448,13 +475,13 @@ pub(super) fn collect_inlay_hints_block(
         match st {
             Stmt::Let {
                 name,
-                ty: None,
+                ty,
                 value,
                 span,
                 ..
             } => {
-                if span.line >= start_line1 && span.line <= end_line1 {
-                    if let Some(inferred) = infer_inlay_expr_ty(m, value) {
+                if let Some(inferred) = bind_local_type(m, &mut types, name, ty.as_ref(), value) {
+                    if ty.is_none() && span.line >= start_line1 && span.line <= end_line1 {
                         if let Some((_, end)) = index.name(*span, name) {
                             out.push(format!(
                                 "{{\"position\":{},\"label\":{},\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}}",
@@ -468,9 +495,9 @@ pub(super) fn collect_inlay_hints_block(
             Stmt::If {
                 then_blk, else_blk, ..
             } => {
-                collect_inlay_hints_block(m, index, then_blk, start_line1, end_line1, out);
-                if let Some(eb) = else_blk {
-                    collect_inlay_hints_block(m, index, eb, start_line1, end_line1, out);
+                for blk in std::iter::once(then_blk).chain(else_blk) {
+                    let types = types.clone();
+                    collect_inlay_hints_block(m, index, blk, types, start_line1, end_line1, out);
                 }
             }
             Stmt::While { body, .. }
@@ -480,7 +507,8 @@ pub(super) fn collect_inlay_hints_block(
             | Stmt::Parallel { body, .. }
             | Stmt::Spawn { body, .. }
             | Stmt::Arena { body, .. } => {
-                collect_inlay_hints_block(m, index, body, start_line1, end_line1, out);
+                let types = types.clone();
+                collect_inlay_hints_block(m, index, body, types, start_line1, end_line1, out);
             }
             _ => {}
         }
@@ -553,11 +581,14 @@ pub(super) fn build_inlay_hints(
                         ));
                     }
                 }
-                collect_inlay_hints_block(&ws.merged, &index, &f.body, lo, hi, &mut hints);
+                let types = param_types(f);
+                collect_inlay_hints_block(&ws.merged, &index, &f.body, types, lo, hi, &mut hints);
             }
             Item::Impl(im) => {
                 for mf in &im.methods {
-                    collect_inlay_hints_block(&ws.merged, &index, &mf.body, lo, hi, &mut hints);
+                    let types = param_types(mf);
+                    let body = &mf.body;
+                    collect_inlay_hints_block(&ws.merged, &index, body, types, lo, hi, &mut hints);
                 }
             }
             _ => {}

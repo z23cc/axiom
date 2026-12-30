@@ -15,19 +15,19 @@ table Data { a: u64, b: u64 }
     v
 }
 @gpu fn select(x: u64, k: u64) -> u64 { if x > k { x ^ k } else { x | k } }
-fn main() -> u64 uses { Console, Data, Gpu, Io, Time } {
+fn main() -> u64 uses { Console, Data, Gpu, Io, Clock } {
     let kernel = Str.parse_u64_at(Io.arg(1), 0);
     let rows = Str.parse_u64_at(Io.arg(2), 0);
     let calls = Str.parse_u64_at(Io.arg(3), 0);
     Data.fill_seq(rows, 1);
     for call in 0..calls {
-        let start = Time.now_ns();
+        let start = Clock.now_ns();
         if kernel == 0 { Data.gpu_apply(a, light, 3); }
         if kernel == 1 { Data.gpu_apply2(a, b, light2, 3); }
         if kernel == 2 { Data.gpu_apply(a, straight, 3); }
         if kernel == 3 { Data.gpu_apply(a, looped, 3); }
         if kernel == 4 { Data.gpu_apply(a, select, 3); }
-        Console.print("CALL_NS", Time.now_ns() - start);
+        Console.print("CALL_NS", Clock.now_ns() - start);
     }
     Data.sum(a)
 }

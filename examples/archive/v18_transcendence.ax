@@ -44,7 +44,7 @@ fn classify_tier(score: u64) -> u64
 }
 
 fn main() -> u64
-    uses { Fs, Gpu }
+    uses { Fs, Gpu, Mem }
 {
     // 1. Compile-time constant folding + zero-cost static trait dispatch
     let ct: u64 = comptime(fib(16)); // 987
@@ -81,7 +81,7 @@ fn main() -> u64
     }
 
     // 5. Autoregressive Causal `KvCache` (`new`/`append`/`len`/`attend`)
-    let kv = KvCache.new(16, 4);
+    let mut kv = KvCache.new(16, 4);
     let k1 = Tensor.fill(1, 4, 1.0);
     let v1 = Tensor.fill(1, 4, 1.0);
     let k2 = Tensor.fill(1, 4, 2.0);

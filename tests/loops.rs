@@ -95,8 +95,8 @@ fn a_range_can_start_or_end_below_zero() {
                 "struct P {{ lo: i64, hi: u64 }}
                  fn same<T>(x: T) -> T {{ x }}
                  fn times<T>(x: T, a: i64) -> i64 {{ let mut n: i64 = 0; for i in a..3 {{ n = n + 1; }} n }}
-                 fn f(lo: i64, three: u64, p: P) -> i64 {{ {body} }}
-                 fn main() -> i64 {{ f(-2, 3, P {{ lo: -3, hi: 2 }}) }}"
+                 fn f(lo: i64, three: u64, p: P) -> i64 uses {{ Task }} {{ {body} }}
+                 fn main() -> i64 uses {{ Task }} {{ f(-2, 3, P {{ lo: -3, hi: 2 }}) }}"
             ),
             value,
         );
@@ -262,7 +262,7 @@ fn the_body_can_change_the_vector_in_place() {
                 "struct H {{ v: Vec<u64> }}
                  fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
                  fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
-                 fn main() -> u64 {{ let mut v = mk(1); let mut s = 0; {body} s }}"
+                 fn main() -> u64 uses {{ Mem }} {{ let mut v = mk(1); let mut s = 0; {body} s }}"
             ),
             value,
         );
@@ -273,7 +273,7 @@ fn the_body_can_change_the_vector_in_place() {
 fn enumerates(cases: &[(&str, u64)]) -> String {
     let bodies: String = (cases.iter().enumerate())
         .map(|(nth, (body, _))| {
-            format!("fn case_{nth}() -> u64 {{ let mut v = mk(1); let mut s = 0; {body} s }}\n")
+            format!("fn case_{nth}() -> u64 uses {{ Mem }} {{ let mut v = mk(1); let mut s = 0; {body} s }}\n")
         })
         .collect();
     let checks: String = (cases.iter().enumerate())
@@ -287,7 +287,7 @@ fn enumerates(cases: &[(&str, u64)]) -> String {
          struct H {{ v: Vec<u64> }}
          fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
          fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
-         {bodies}fn main() -> u64 {{ {checks} 42 }}"
+         {bodies}fn main() -> u64 uses {{ Mem }} {{ {checks} 42 }}"
     )
 }
 
@@ -378,9 +378,9 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
                 "struct P {{ v: Vec<u64> }}
                  fn size(v: Vec<u64>) -> u64 {{ v.len() }}
                  fn grow(mut v: Vec<u64>, x: u64) -> unit {{ v.push(x); }}
-                 fn pull(c: Channel<u64>) -> u64 {{ c.recv() }}
-                 fn pending(c: Channel<u64>) -> u64 {{ c.len() }}
-                 fn main() -> u64 {{
+                 fn pull(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.recv() }}
+                 fn pending(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.len() }}
+                 fn main() -> u64 uses {{ Task }} {{
                      let mut p = P {{ v: [7] }};
                      let mut v = [7]; let mut w = v;
                      let c: Channel<u64> = Channel.new(); for i in 0..3 {{ c.send(i); }}

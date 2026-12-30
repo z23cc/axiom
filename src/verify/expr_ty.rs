@@ -4,7 +4,7 @@
 //! known. A pass must not read that as `u64`: an `i64` typed as `u64` still compiles, and then
 //! divides, compares and shifts as unsigned.
 
-use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use super::check::parse_map_kv_tys;
 use crate::ast::*;
 use crate::opt::generic_types::{
     generic_instance, parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
@@ -1281,11 +1281,7 @@ impl<'e> Typer<'_, 'e> {
         if types.tables.contains(receiver) {
             return table_method_ty(receiver, method);
         }
-        // `Vec<Point>.new()` / `Map<u64, i64>.with_capacity(n)`
-        let is_container = container_method_ty(receiver, "len").is_some();
-        let has_capacity = receiver.starts_with("Vec<") || receiver.starts_with("Map<");
-        ((method == "new" || (method == "with_capacity" && has_capacity)) && is_container)
-            .then(|| subst_type_expr(&TypeExpr::Named(receiver.into()), &Subst::new()))
+        None
     }
 
     fn arms(&mut self, scrutinee: &'e Expr, arms: &'e [MatchArm]) -> Option<TypeExpr> {
@@ -1390,61 +1386,7 @@ impl<'e> Typer<'_, 'e> {
 /// What a method of a built-in module such as `Str` returns, or `None` if there is no such
 /// module.
 pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> {
-    let named = |name: &str| TypeExpr::Named(name.into());
-    let tainted_str = || TypeExpr::Tainted(Box::new(TypeExpr::Str));
-    Some(match (module, method) {
-        ("U64", "from_bits") => TypeExpr::U64,
-        ("I64", "from_bits") => TypeExpr::I64,
-        ("Clock" | "Rand" | "Time" | "AuditLog" | "Arena" | "Mem", _) => TypeExpr::U64,
-        ("Console" | "Task", _) => TypeExpr::Unit,
-        ("Net", "send") => TypeExpr::Unit,
-        ("Net", "http_get" | "http_post") => tainted_str(),
-        ("Net", _) => TypeExpr::U64,
-        ("Str", "eq_slice" | "slice_eq" | "eq" | "contains" | "starts_with" | "ends_with") => {
-            TypeExpr::Bool
-        }
-        ("Str", "concat" | "slice" | "trim" | "replace" | "join" | "to_lower" | "to_upper") => {
-            TypeExpr::Str
-        }
-        ("Str", "split") => named("Vec<str>"),
-        ("Str", "find_byte") => TypeExpr::I64,
-        ("Str", _) => TypeExpr::U64,
-        ("Fs", "read_text") => tainted_str(),
-        ("Fs", "write_text") => TypeExpr::Bool,
-        ("Fs", _) => TypeExpr::Unit,
-        ("Io", "argc" | "check_z3_buf") => TypeExpr::U64,
-        ("Io", "arg" | "env" | "read_file" | "read_sibling") => TypeExpr::Str,
-        ("Io", _) => TypeExpr::Unit,
-        ("Out", "len") => TypeExpr::U64,
-        ("Out", "snapshot") => TypeExpr::Str,
-        ("Out", "write_file" | "write_exec_file") => TypeExpr::Bool,
-        ("Out", _) => TypeExpr::Unit,
-        (
-            "Gpu",
-            "matmul_f32"
-            | "matmul_f16"
-            | "matmul_f16_relu"
-            | "matmul_f16_gelu"
-            | "rmsnorm"
-            | "mlp_f16"
-            | "softmax"
-            | "flash_attention_f16"
-            | "transformer_block_f16"
-            | "gemv_q4_f16",
-        ) => TypeExpr::F64,
-        ("Gpu", _) => TypeExpr::U64,
-        ("Vec", "new_f64" | "with_capacity_f64") => named("Vec<f64>"),
-        ("Vec", "new_str" | "with_capacity_str") => named("Vec<str>"),
-        ("Vec", "new_u8" | "with_capacity_u8") => named("Vec<u8>"),
-        ("Vec", "new_f32" | "with_capacity_f32") => named("Vec<f32>"),
-        ("Vec", _) => named("Vec"),
-        ("Map", "new_str" | "with_capacity_str") | ("StrMap", _) => named("Map<str,u64>"),
-        ("Map", _) => named("Map"),
-        ("Channel", _) => named("Channel"),
-        ("Tensor", _) => named("Tensor"),
-        ("StrBuf", _) => named("StrBuf"),
-        _ => return None,
-    })
+    super::builtins::lookup(module, method, true).map(|op| op.result(module))
 }
 
 /// A specification view is a projection on a named container. Never give the
@@ -1491,72 +1433,7 @@ pub(crate) fn tracked_map_val_ty(name: &str) -> Option<TypeExpr> {
 /// What a method of a value of the built-in type `container` returns, or `None` if it has no
 /// such method.
 pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeExpr> {
-    let named = |name: &str| TypeExpr::Named(name.into());
-    if container == "str" && method == "len" {
-        return builtin_method_ty("Str", method);
-    }
-    if container == "StrBuf" {
-        return Some(match method {
-            "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear" => TypeExpr::Unit,
-            "len" => TypeExpr::U64,
-            "as_str" => TypeExpr::Str,
-            _ => return None,
-        });
-    }
-    if container == "Tensor" {
-        return Some(match method {
-            "rows" | "cols" | "argmax" => TypeExpr::U64,
-            "save_gguf" => TypeExpr::Bool,
-            "get" | "sum" | "mse_loss" => TypeExpr::F64,
-            "set" | "sgd_step" => TypeExpr::Unit,
-            "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse"
-            | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope" => {
-                named("Tensor")
-            }
-            _ => return None,
-        });
-    }
-    if let Some(elem) = vec_elem_ty(container) {
-        return Some(match (container, method) {
-            (_, "push" | "set" | "reserve") => TypeExpr::Unit,
-            (_, "get") => elem,
-            (_, "len") => TypeExpr::U64,
-            ("Vec<str>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
-            ("Vec<str>", "contains") => TypeExpr::Bool,
-            ("Vec<str>", "slice") => named("Vec<str>"),
-            ("Vec<str>", _) => return None,
-            ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", "bytes") => TypeExpr::U64,
-            ("Vec" | "Vec<f64>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
-            ("Vec" | "Vec<f64>", "contains") => TypeExpr::Bool,
-            ("Vec<f64>", "slice") => named("Vec<f64>"),
-            ("Vec<f64>", "sum") => TypeExpr::F64,
-            ("Vec<f32>", "pop" | "sum") => TypeExpr::F64,
-            ("Vec<u8>", "pop" | "sum") => TypeExpr::U64,
-            ("Vec", "pop" | "sum" | "fold" | "count") => TypeExpr::U64,
-            ("Vec", "any" | "all") => TypeExpr::Bool,
-            ("Vec", "find") => TypeExpr::I64,
-            ("Vec", "map" | "filter" | "collect" | "slice") => named("Vec"),
-            _ => return None,
-        });
-    }
-    if let Some((key, value)) = parse_map_kv_tys(container) {
-        return Some(match method {
-            "set" | "reserve" | "clear" => TypeExpr::Unit,
-            "get" | "get_or" => value,
-            "len" => TypeExpr::U64,
-            "has" | "remove" => TypeExpr::Bool,
-            "keys" => map_elem_vec_ty(&key),
-            "values" => map_elem_vec_ty(&value),
-            _ => return None,
-        });
-    }
-    let elem = parse_channel_elem_ty(container)?;
-    Some(match method {
-        "send" => TypeExpr::Unit,
-        "recv" => elem,
-        "len" => TypeExpr::U64,
-        _ => return None,
-    })
+    super::builtins::lookup(container, method, false).map(|op| op.result(container))
 }
 
 /// What a method of a value of the built-in type `container` returns in a program that the
@@ -1572,14 +1449,7 @@ pub(crate) fn lowered_method_ty(container: &str, method: &str) -> Option<TypeExp
 }
 
 pub(crate) fn table_method_ty(table: &str, method: &str) -> Option<TypeExpr> {
-    Some(match method {
-        "insert" => TypeExpr::Key(table.into()),
-        "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
-        "clear" | "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply" | "gpu_apply2" => {
-            TypeExpr::Unit
-        }
-        _ => return None,
-    })
+    super::builtins::lookup("Table", method, false).map(|op| op.result(table))
 }
 
 pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {

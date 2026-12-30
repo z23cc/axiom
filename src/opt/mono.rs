@@ -5,6 +5,7 @@
 //!      — stamps out concrete type-specialized functions with zero boxing or vtables.
 
 use crate::ast::*;
+use crate::frontend::namespaces::method_symbol;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::opt::generic_types::{map_module_types, Aliases};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -69,11 +70,31 @@ fn lower_high_level_constructs(m: &mut Module) -> MonoStats {
     lower_refinement_types(m, &mut stats);
     crate::opt::unions::join_states(m);
     // 4. The passes from here on see no closures, callbacks and effects.
+    let written = fn_names(m);
     lower_closures(m, &mut stats);
     lower_ergonomics_and_bounds(m, &mut stats);
     monomorphize_traits_and_impls(m, &mut stats);
+    helper_uses::infer(m, |f| !written.contains(&f.name));
     eval_comptime_exprs(m, &mut stats);
     stats
+}
+
+/// The names of the functions, and those that the methods have as functions.
+fn fn_names(m: &Module) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => {
+                names.insert(f.name.clone());
+            }
+            Item::Impl(im) => {
+                let methods = im.methods.iter();
+                names.extend(methods.map(|f| method_symbol(&im.target_ty, &f.name)));
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 // This is a closed subset. Unknown syntax, indirect calls and function
@@ -178,6 +199,7 @@ mod captures;
 mod closures;
 mod comptime;
 mod ergonomics;
+pub(super) mod helper_uses;
 mod loop_vectors;
 mod pipelines;
 mod traits;

@@ -235,7 +235,7 @@ fn a_variable_hides_an_item() {
         pub fn h(o: Option<u64>) -> u64 { match o { Some(n) => n, None => 0 } }
         pub fn i() -> u64 { let f = |total| total + 1; f(4) }
         pub fn j(n: u64) -> u64 { let k = n; if k > 0 { let n = 5; } k + n }
-        pub fn k(N: u64) -> u64 { let mut total = 0; par_for i in 0..(N) reduce(+: total) { total = total + i; } total }
+        pub fn k(N: u64) -> u64 uses { Task } { let mut total = 0; par_for i in 0..(N) reduce(+: total) { total = total + i; } total }
         pub fn low(low: u64, r: u64) -> u64 requires { low > 1 && low < 9 } ensures |r| { r == low + 4 } { low + 4 }
         pub fn m(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x } {
             let mut g = x;
@@ -251,7 +251,7 @@ fn a_variable_hides_an_item() {
         fn i(x: u64) -> u64 { 5000 }
         fn v() -> u64 { 6000 }
         fn call(hidden: fn(u64) -> u64) -> u64 { hidden(1) }
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
             if lib::a([1, 2]) != 103 { return 1; }
             if b(|z| z + 4) != 5 { return 2; }
             if c(4) != 12 { return 3; }

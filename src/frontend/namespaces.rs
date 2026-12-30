@@ -12,6 +12,7 @@
 //! Only a table never gets another name, because its name can be in a database.
 
 use crate::ast::*;
+use crate::verify::builtins;
 use crate::verify::check::BUILT_IN;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -360,10 +361,10 @@ impl<'a> Program<'a> {
 }
 
 /// The built-in types, modules and effects, and the built-in functions that are no keywords.
-const LANGUAGE: [&str; 26] = [
+const LANGUAGE: [&str; 25] = [
     "abs", "labs", "Arena", "AuditLog", "Channel", "Clock", "Console", "Drop", "Ffi", "Fs", "Gpu",
     "I64", "Io", "Map", "Mem", "Net", "Out", "Ptr", "Rand", "Range", "Str", "StrBuf", "Task",
-    "Tensor", "Time", "Vec",
+    "Tensor", "Vec",
 ];
 
 /// Whether the compiler gives `name` a meaning of its own.
@@ -376,11 +377,8 @@ fn is_built_in(name: &str) -> bool {
 
 /// How many arguments of the table operation `method` are the names of columns. They come first.
 fn leading_columns(method: &str) -> usize {
-    match method {
-        "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" => 1,
-        "gpu_apply2" => 2,
-        _ => 0,
-    }
+    let params = builtins::lookup("Table", method, false).map_or(&[][..], |op| op.params);
+    params.iter().take_while(|param| **param == "Column").count()
 }
 
 struct Resolver<'p, 'a> {

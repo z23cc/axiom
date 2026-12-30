@@ -371,9 +371,9 @@ fn every_container_holds_the_types_behind_its_aliases() {
         struct P<T> { v: T, w: u64 }
         type J = P<Id>;
         type U = P<Id> | str;
-        fn f(c: Channel<J>) -> u64 { let a = c.recv(); a.v * 10 + a.w }
+        fn f(c: Channel<J>) -> u64 uses { Task } { let a = c.recv(); a.v * 10 + a.w }
         fn g(x: Vec<Channel<U>>) -> u64 { 0 }
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
             let c = Channel<P<u64>>.new(4); c.send(P<u64> { v: 5, w: 6 });
             let v: Vec<Channel<P<u64> | str>> = Vec.new();
             f(c) + g(v)

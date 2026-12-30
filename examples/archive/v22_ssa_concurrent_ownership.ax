@@ -45,7 +45,7 @@ fn ssa_while_vec_sum(v: Vec) -> u64 {
     s
 }
 
-fn run_concurrent_pipeline(iters: u64) -> u64 {
+fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
     let ch_vec = Channel<Vec>.new();
     let ch_ten = Channel<Tensor>.new();
     let ch_job = Channel<Job>.new();
@@ -107,7 +107,7 @@ fn run_generic_maps() -> u64 {
     }
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
 

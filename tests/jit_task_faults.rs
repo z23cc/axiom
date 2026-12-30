@@ -15,7 +15,7 @@ use axiom::parser::parse_module;
 use std::ffi::c_void;
 
 fn run(body: &str) -> Result<JitValue, JitError> {
-    let source = format!("module workers\nfn main() -> u64 {{ {body} }}");
+    let source = format!("module workers\nfn main() -> u64 uses {{ Task }} {{ {body} }}");
     let module = parse_module(&source).unwrap();
     jit_run_native(&module).map(|r| r.value)
 }
@@ -61,7 +61,7 @@ fn a_failed_sender_releases_a_blocked_receiver_in_either_direction() {
         "spawn { let unused = c.recv(); } 1 / 0",
     ] {
         let source =
-            format!("module channels\nfn main() -> u64 {{ let c = Channel<u64>.new(); {body} }}");
+            format!("module channels\nfn main() -> u64 uses {{ Task }} {{ let c = Channel<u64>.new(); {body} }}");
         let (_, err) = support::cli(&source, &["run", "--jit"], 1);
         assert!(err.contains("JIT error: division by zero"), "{err}");
     }
@@ -73,7 +73,7 @@ fn a_pending_fault_does_not_leave_a_worker_waiting_for_itself() {
         "spawn { Task.join_all(); } 1 / 0",
         "spawn { spawn { let x = 1 / 0; } Task.join_all(); } Task.join_all(); 0",
     ] {
-        let source = format!("module nested\nfn main() -> u64 {{ {body} }}");
+        let source = format!("module nested\nfn main() -> u64 uses {{ Task }} {{ {body} }}");
         let (_, err) = support::cli(&source, &["run", "--jit"], 1);
         assert!(err.contains("JIT error: division by zero"), "{err}");
     }
@@ -120,7 +120,7 @@ fn a_fault_reclaims_a_backlogged_channel_with_a_pending_sender() {
         // The sender must fill the queue before the fault and cannot finish until cancellation.
         let bad = parse_module(
             "module cleanup
-             fn main() -> u64 {
+             fn main() -> u64 uses { Task } {
                  let ch = Channel<u64>.new();
                  let ready = Channel<u64>.new();
                  let gate = Channel<u64>.new();
@@ -135,7 +135,7 @@ fn a_fault_reclaims_a_backlogged_channel_with_a_pending_sender() {
         .unwrap();
         let good = parse_module(
             "module cleanup
-             fn main() -> u64 {
+             fn main() -> u64 uses { Task } {
                  let ch = Channel<u64>.new();
                  spawn { ch.send(42); }
                  ch.recv()
@@ -263,7 +263,7 @@ fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
         .collect::<String>();
     let source = format!(
         "module cleanup
-        fn main() -> u64 {{
+        fn main() -> u64 uses {{ Task }} {{
             {vectors}
             let mut m = Map.new();
             m.set(1, 1);

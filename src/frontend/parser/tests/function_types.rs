@@ -24,24 +24,24 @@ fn signature(params: Vec<TypeExpr>, ret: TypeExpr, uses: &[&str]) -> TypeExpr {
 fn formatting_keeps_uses_on_each_signature() {
     let source = "module callbacks
         trait Runner {
-            fn run(self, f: fn(fn(u64) -> bool uses { Time, Console, Time }, str)
-                -> u64 uses { Log, Cache, Log }) -> u64 uses { Store, Audit, Store };
+            fn run(self, f: fn(fn(u64) -> bool uses { Rand, Console, Rand }, str)
+                -> u64 uses { Fs, Clock, Fs }) -> u64 uses { Net, AuditLog, Net };
             fn stop(self, done: fn() uses {});
         }
         struct Worker { id: u64 }
         impl Worker {
-            fn notify(self, f: fn() uses { Log }) uses { Console } {}
+            fn notify(self, f: fn() uses { Fs }) uses { Console } {}
         }
-        extern fn register(f: fn() uses { Log }) -> u64;
-        fn apply(f: fn(u64) -> bool uses { Time, Console, Time }) -> bool
-            uses { Store } { f(1) }";
-    let predicate = signature(vec![TypeExpr::U64], TypeExpr::Bool, &["Console", "Time"]);
+        extern fn register(f: fn() uses { Fs }) -> u64;
+        fn apply(f: fn(u64) -> bool uses { Rand, Console, Rand }) -> bool
+            uses { Net } { f(1) }";
+    let predicate = signature(vec![TypeExpr::U64], TypeExpr::Bool, &["Console", "Rand"]);
     let nested = signature(
         vec![predicate.clone(), TypeExpr::Str],
         TypeExpr::U64,
-        &["Cache", "Log"],
+        &["Clock", "Fs"],
     );
-    let notify = signature(vec![], TypeExpr::Unit, &["Log"]);
+    let notify = signature(vec![], TypeExpr::Unit, &["Fs"]);
     for module in before_and_after_format(source) {
         let [Item::Trait(tr), Item::Struct(_), Item::Impl(im), Item::ExternFn(ext), Item::Fn(apply)] =
             module.items.as_slice()
@@ -49,7 +49,7 @@ fn formatting_keeps_uses_on_each_signature() {
             panic!("unexpected declarations")
         };
         assert_eq!(tr.methods[0].params[1].ty, nested);
-        assert_eq!(tr.methods[0].uses, ["Audit", "Store"]);
+        assert_eq!(tr.methods[0].uses, ["AuditLog", "Net"]);
         assert_eq!(
             tr.methods[1].params[1].ty,
             signature(vec![], TypeExpr::Unit, &[])
@@ -60,7 +60,7 @@ fn formatting_keeps_uses_on_each_signature() {
         assert_eq!(ext.params[0].ty, notify);
         assert!(ext.uses.is_none());
         assert_eq!(apply.params[0].ty, predicate);
-        assert_eq!(apply.uses, ["Store"]);
+        assert_eq!(apply.uses, ["Net"]);
         let result = check_module(&module);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
     }
@@ -103,9 +103,9 @@ fn source_rejects_function_types_outside_parameter_positions() {
 #[test]
 fn source_rejects_uses_outside_a_signature() {
     for declaration in [
-        "fn run(x: u64 uses { Time }) {}",
-        "fn run(f: fn(u64 uses { Time }) -> bool) {}",
-        "trait Runner { fn run(self) uses { Time } -> bool; }",
+        "fn run(x: u64 uses { Rand }) {}",
+        "fn run(f: fn(u64 uses { Rand }) -> bool) {}",
+        "trait Runner { fn run(self) uses { Rand } -> bool; }",
     ] {
         let source = format!("module callbacks\n{declaration}");
         assert!(parse_module(&source).is_err(), "{source}");
@@ -114,17 +114,13 @@ fn source_rejects_uses_outside_a_signature() {
 
 #[test]
 fn type_text_distinguishes_returned_functions_and_unions() {
-    let predicate = signature(vec![TypeExpr::Str], TypeExpr::Bool, &["Read", "Time"]);
+    let predicate = signature(vec![TypeExpr::Str], TypeExpr::Bool, &["Out", "Rand"]);
     let either = TypeExpr::Union(vec![TypeExpr::U64, TypeExpr::Str]);
     for ty in [
-        signature(
-            vec![predicate.clone()],
-            predicate.clone(),
-            &["Log", "Store"],
-        ),
+        signature(vec![predicate.clone()], predicate.clone(), &["Fs", "Net"]),
         signature(vec![], predicate.clone(), &[]),
-        signature(vec![], signature(vec![], TypeExpr::Bool, &[]), &["Store"]),
-        signature(vec![either.clone()], either, &["Log"]),
+        signature(vec![], signature(vec![], TypeExpr::Bool, &[]), &["Net"]),
+        signature(vec![either.clone()], either, &["Fs"]),
         TypeExpr::Union(vec![predicate, TypeExpr::Unit]),
     ] {
         assert_eq!(TypeExpr::parse(&ty.display()), ty);
@@ -135,9 +131,9 @@ fn type_text_distinguishes_returned_functions_and_unions() {
 fn type_text_keeps_container_tuple_and_union_boundaries() {
     let source = "module callbacks
         fn run(f: fn(Map<str, Vec<bool>>, (u64, str), bool | str)
-            -> (bool, u64) uses { Log, Time }) {}";
+            -> (bool, u64) uses { Fs, Rand }) {}";
     let text =
-        "fn(Map<str,Vec<bool>>, (u64, str), bool | str) -> (bool, u64) uses { Time, Log, Time }";
+        "fn(Map<str,Vec<bool>>, (u64, str), bool | str) -> (bool, u64) uses { Rand, Fs, Rand }";
     let ty = TypeExpr::parse(text);
     for module in before_and_after_format(source) {
         let Item::Fn(run) = &module.items[0] else {
@@ -150,11 +146,11 @@ fn type_text_keeps_container_tuple_and_union_boundaries() {
 
 #[test]
 fn type_text_keeps_callbacks_inside_containers_and_tuples() {
-    let callback = signature(vec![TypeExpr::U64], TypeExpr::Bool, &["Log", "Time"]).display();
+    let callback = signature(vec![TypeExpr::U64], TypeExpr::Bool, &["Fs", "Rand"]).display();
     let container = TypeExpr::Named(format!("Map<str,{callback}>"));
     let tuple = TypeExpr::Named(format!("Tuple2<{callback},u64>"));
-    let ty = signature(vec![container, tuple], TypeExpr::Unit, &["Store"]);
-    let text = format!("fn(Map<str,{callback}>, ({callback}, u64)) -> unit uses {{ Store }}");
+    let ty = signature(vec![container, tuple], TypeExpr::Unit, &["Net"]);
+    let text = format!("fn(Map<str,{callback}>, ({callback}, u64)) -> unit uses {{ Net }}");
     assert_eq!(TypeExpr::parse(&text), ty);
     assert_eq!(TypeExpr::parse(&ty.display()), ty);
 }
@@ -162,8 +158,8 @@ fn type_text_keeps_callbacks_inside_containers_and_tuples() {
 #[test]
 fn substitution_preserves_uses_on_nested_callbacks() {
     let callback = |t: TypeExpr| {
-        let inner = signature(vec![t.clone()], t.clone(), &["Log", "Time"]);
-        signature(vec![inner, t.clone()], t, &["Store"])
+        let inner = signature(vec![t.clone()], t.clone(), &["Fs", "Rand"]);
+        signature(vec![inner, t.clone()], t, &["Net"])
     };
     let generic = callback(TypeExpr::Named("T".into()));
     let subst = [("T".into(), TypeExpr::Bool)].into();

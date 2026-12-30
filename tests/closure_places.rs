@@ -19,7 +19,7 @@ fn ap(f: fn(u64) -> u64) -> u64 { f(1) }
 "#;
 
 fn program(body: &str) -> String {
-    format!("module m\n{ITEMS}fn main() -> u64 {{ {body} }}")
+    format!("module m\n{ITEMS}fn main() -> u64 uses {{ Task }} {{ {body} }}")
 }
 
 /// In one program, checks that a function with each type and body returns the value.

@@ -472,8 +472,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Str", "slice_eq") => {
                 Some(self.emit_rt_bool_i8("axiom_str_slice_eq", &eval_args, span))
             }
-            ("Time", "now_ms") => Some(self.emit_rt("axiom_time_now_ms", &[], TypeExpr::U64, span)),
-            ("Time", "now_ns") => Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span)),
+            ("Clock", "now_ms") => {
+                Some(self.emit_rt("axiom_time_now_ms", &[], TypeExpr::U64, span))
+            }
+            ("Clock", "now_ns") => {
+                Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span))
+            }
             ("Fs", "read_text") => {
                 Some(self.emit_rt("axiom_fs_read_text", &eval_args, TypeExpr::Str, span))
             }

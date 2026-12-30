@@ -1739,7 +1739,7 @@ type Either = R<Has> | R<Not>;
 struct Link {{ c: Either }}
 fn mk(n: u64) -> R<Has> | R<Not> {{ if n > 2 {{ return R.Has {{ v: [n, n] }}; }} R.Not {{ why: "abc" }} }}
 fn size(c: Either) -> u64 {{ match c {{ R.Has(h) => h.v.len(), R.Not(w) => w.why.len() }} }}
-fn main() -> u64 {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ {turn} }} t * 100 + Mem.live_allocs() - m }}"#
+fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ {turn} }} t * 100 + Mem.live_allocs() - m }}"#
         );
         runs(&source, &ALL[1..], "1500");
     }
@@ -1928,7 +1928,7 @@ enum E {{ A {{ v: Vec<u64> }}, B }}
 fn mk(n: u64) -> E {{ if n == 0 {{ E.B }} else {{ E.A {{ v: [n, n + 1] }} }} }}
 fn size(e: E) -> u64 {{ match e {{ E.A(a) => a.v.len(), E.B => 0 }} }}
 fn score(take e: E, n: u64) -> u64 {{ match {score} }}
-fn main() -> u64 {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ t += score(take mk(i), i); }} t * 100 + Mem.live_allocs() - m }}"#
+fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ t += score(take mk(i), i); }} t * 100 + Mem.live_allocs() - m }}"#
         );
         runs(&source, ALL, value);
     }
@@ -2057,8 +2057,8 @@ fn main() -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..
     agree(
         r#"module m
 fn g(i: u64) -> Option<u64> { if i == 1 { None } else { Some(i) } }
-fn f(n: u64) -> Option<u64> { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = g(i)?; v.set(i, k + 1); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
-fn main() -> u64 { match f(3) { Some(x) => x, None => 999 } }
+fn f(n: u64) -> Option<u64> uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = g(i)?; v.set(i, k + 1); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
+fn main() -> u64 uses { Task } { match f(3) { Some(x) => x, None => 999 } }
 "#,
         301,
     );
@@ -2069,9 +2069,9 @@ fn a_try_in_a_parallel_block_leaves_the_function() {
     agree(
         r#"module m
 fn g(i: u64) -> Result<u64, str> { if i == 1 { Err("bad") } else { Ok(i) } }
-fn f(n: u64) -> Result<u64, str> { let mut a = 0; let mut b = 0; parallel { a = g(n)? + 1; b = g(5)? * 2; } Ok(a * 100 + b) }
+fn f(n: u64) -> Result<u64, str> uses { Task } { let mut a = 0; let mut b = 0; parallel { a = g(n)? + 1; b = g(5)? * 2; } Ok(a * 100 + b) }
 fn value(r: Result<u64, str>) -> u64 { match r { Ok(x) => x, Err(e) => e.len() } }
-fn main() -> u64 { value(f(3)) * 10 + value(f(1)) }
+fn main() -> u64 uses { Task } { value(f(3)) * 10 + value(f(1)) }
 "#,
         4103,
     );
@@ -3145,7 +3145,7 @@ fn comptime_repeats_a_call_that_changes_its_argument() {
 fn a_vector_in_comptime_is_not_made_at_run_time() {
     runs(
         "module m
-         fn main() -> u64 {
+         fn main() -> u64 uses { Mem } {
              let live = Mem.live_allocs(); let freed = Mem.freed_allocs(); let mut s: u64 = 0;
              for i in 0..5 { s += comptime([10, 20, 30].sum()); }
              (Mem.live_allocs() - live + Mem.freed_allocs() - freed) * 1000 + s
@@ -3161,8 +3161,8 @@ fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
     for body in [
         "let mut w = v; for i in 0..v.len() { s += v[i]; w.clear(); }",
         "let mut w = v; for i in 0..v.len() { w.clear(); v[i] = 7; }",
-        "for i in 0..v.len() { s += v[i]; cut(v); }",
-        "for i in 0..v.len() { v[i] = 7; cut(v); }",
+        "for i in 0..v.len() { s += v[i]; cut(mut v); }",
+        "for i in 0..v.len() { v[i] = 7; cut(mut v); }",
         "let mut w = v; s = sum(v, mut w);",
         "let mut w = v; let f = |x| if true { w.clear(); x } else { 0 };
          for i in 0..v.len() { s += f(1) + v[i]; }",
@@ -3171,7 +3171,7 @@ fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
     ] {
         let source = format!(
             "module m
-             fn cut(v: Vec<u64>) {{ let mut w = v; w.pop(); }}
+             fn cut(mut v: Vec<u64>) {{ v.pop(); }}
              fn sum(v: Vec<u64>, mut w: Vec<u64>) -> u64 {{
                  let mut s = 0; for i in 0..v.len() {{ w.clear(); s += v[i]; }} s
              }}
@@ -3192,10 +3192,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
          fn floats() -> Vec<f32> {
              let mut v = Vec.new_f32(); v.push(1.0); v.push(2.0); v.push(3.0); v.push(4.0); v
          }
-         fn set(v: Vec<u64>) -> u64 { let mut w = v; w[3] = 100; 0 }
-         fn each(v: Vec<u64>, f: fn(u64) -> u64) -> u64 {
-             let mut s = 0; for x in v { s += f(x); } s
-         }";
+         fn set(mut v: Vec<u64>) -> u64 { v[3] = 100; 0 }";
     let program = |body: &str| format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
     let numbers = "let mut v = [1, 2, 3, 4]; let mut s = 0;";
     for body in [
@@ -3212,8 +3209,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
              let v = m.get(0); for x in v { let mut w = m.get(0); w[3] = 100; s += x; }
              s"
         .to_string(),
-        format!("{numbers} for x in v {{ s += x + set(v); }} s"),
-        format!("{numbers} each(v, |x| if true {{ v[3] = 100; x }} else {{ 0 }})"),
+        format!("{numbers} for x in v {{ s += x + set(mut v); }} s"),
         "let mut v = bytes(); let mut s = 0; for x in v { v[3] = 100; s += x; } s".to_string(),
         "let mut h = Bytes8 { v: bytes() }; let mut s = 0;
          for x in h.v { h.v.set(3, 100); s += x; }
@@ -3299,17 +3295,6 @@ fn a_loop_over_a_changed_vector_keeps_the_element_type() {
          }",
         1,
     );
-    agree(
-        "module m
-         fn apply(v: Vec<u8>, f: fn(Vec<u8>) -> u64) -> u64 { f(v) }
-         fn main() -> u64 {
-             let mut b: Vec<u8> = Vec.new_u8(); b.push(10); b.push(20);
-             apply(b, |v| if true {
-                 let mut s: u64 = 0; for x in v { b[1] = 99; s += x; } s
-             } else { 0 })
-         }",
-        30,
-    );
 }
 
 /// Wasm has no `Mem.live_allocs`.
@@ -3348,7 +3333,7 @@ fn a_loop_over_a_changed_vector_frees_the_elements_it_keeps() {
             "module m
              {items}
              fn work() -> u64 {{ {work} }}
-             fn main() -> u64 {{
+             fn main() -> u64 uses {{ Mem }} {{
                  let before = Mem.live_allocs(); let r = work();
                  (Mem.live_allocs() - before) * 100000 + r
              }}"
@@ -3406,7 +3391,7 @@ const LOG: &str = "effect Log { fn note(x: u64) -> u64; }
 fn handled(cases: &[(&str, &str, u64)]) {
     for (items, body, value) in cases {
         agree(
-            &format!("module m\n{LOG}\n{items}\nfn main() -> u64 {{ {body} }}"),
+            &format!("module m\n{LOG}\n{items}\nfn main() -> u64 uses {{ Task }} {{ {body} }}"),
             *value,
         );
     }
@@ -3430,7 +3415,7 @@ fn an_effect_is_used_in_arenas_loops_closures_texts_and_tasks() {
             30,
         ),
         (
-            "fn f() -> u64 uses { Log } { let v = [1, 2].map(|x| x + Log.note(x)); v[0] + v[1] }",
+            "fn f() -> u64 uses { Log } { let g = |x| x + Log.note(x); g(1) + g(2) }",
             "handle f() with Log { note(x) => x * 10 }",
             33,
         ),
@@ -3442,7 +3427,7 @@ fn an_effect_is_used_in_arenas_loops_closures_texts_and_tasks() {
             6,
         ),
         (
-            "fn f() -> u64 uses { Log } {
+            "fn f() -> u64 uses { Log, Task } {
                  let mut s: u64 = 0; par_for i in 0..50 reduce(+: s) { s += Log.note(i); } s
              }",
             "handle f() with Log { note(x) => x * 2 }",
@@ -3547,7 +3532,7 @@ fn a_handler_arm_uses_what_is_around_the_handle() {
         ),
         // 5 + 1, 5 + 2, 6 + 3 and 6 + 4
         (
-            "fn ap(g: fn(u64) -> u64, n: u64) -> u64 { g(n) + g(n + 1) }
+            "fn ap(g: fn(u64) -> u64 uses { Log }, n: u64) -> u64 uses { Log } { g(n) + g(n + 1) }
              fn run(n: u64) -> u64 uses { Log } { ap(|x| note(x) + Log.note(x), n) }",
             "let mut t: Vec<u64> = Vec.new();
              let r = handle run(5) with Log {
@@ -3571,8 +3556,8 @@ fn a_handler_arm_uses_what_is_around_the_handle() {
             "let a = handle (note(1) + handle note(2) with Log { note(x) => note(x + 10) * 2 })
                  with Log { note(y) => y * 100 };
              let g = |z| handle note(z) with Log { note(x) => x + z };
-             let v = [1, 2, 3];
-             let p = handle v.map(|x| note(x)).sum() with Log { note(x) => x * x };
+             let p = handle (if a > 0 { let h = |x| note(x); h(1) + h(2) + h(3) } else { 0 })
+                 with Log { note(x) => x * x };
              a * 1000 + g(4) * 100 + p",
             2500814,
         ),

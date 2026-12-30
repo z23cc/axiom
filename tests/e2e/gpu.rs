@@ -642,7 +642,7 @@ fn v17_programmable_tensor_autograd_sgd_and_metal3_q4_0_llm_decode() {
 fn main() -> u64 uses { Gpu } {
     // 1. Unified-memory Tensor ops: fill, set, get, add, matmul, gelu, softmax, rmsnorm
     let x = Tensor.fill(2, 3, 1.0);
-    let w = Tensor.fill(3, 2, 0.2);
+    let mut w = Tensor.fill(3, 2, 0.2);
     let target = Tensor.fill(2, 2, 3.0);
 
     let pred0 = x.matmul(w);
@@ -926,7 +926,7 @@ fn run_llm() -> u64 uses {{ Fs }} {{
     ok_gguf + ok_tok + ok_dec
 }}
 
-fn main() -> u64 uses {{ Fs }} {{
+fn main() -> u64 uses {{ Fs, Mem }} {{
     let live0: u64 = Mem.live_allocs();
     let res: u64 = run_llm();
     let live1: u64 = Mem.live_allocs();

@@ -133,7 +133,7 @@ fn program(functions: &str, start: &str, gate: u16) -> String {
     format!(
         r#"module m
         {functions}
-        fn main() -> u64 uses {{ Net }} {{
+        fn main() -> u64 uses {{ Net, Task }} {{
             {start}
             let go = sanitize(Net.http_get("127.0.0.1", {gate}, f"/{{port}}"));
             port + Str.len(go) - 2
@@ -399,7 +399,7 @@ const HANDLERS: &str = r#"
         for i in 0..19 { s = f"{s}{s}"; }
         s
     }
-    fn later(param: str, _body: str) -> str {
+    fn later(param: str, _body: str) -> str uses { Task } {
         let ch = Channel.new();
         spawn { ch.send(Str.len(param)); }
         f"{ch.recv()}"

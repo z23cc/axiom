@@ -93,7 +93,7 @@ fn main() -> u64 {
 }"#;
     let par_for = "module m
 struct P { a: u64, b: u64 }
-fn main() -> u64 {
+fn main() -> u64 uses { Task } {
     let mut m = Map<KEY, P>.new();
     for i in 0..100 { m.set(key(i), P { a: i, b: i * 3 }); }
     let mut s = 0;

@@ -151,7 +151,7 @@ fn a_change_of_what_a_person_approved_is_a_violation() {
             "a new method with a new effect",
             "struct A { x: u64 }",
             "struct A { x: u64 }
-             impl A { fn go(self) -> u64 uses { Net } { Net.get(\"http://x\"); 1 } }",
+             impl A { fn go(self) -> u64 uses { Net } { Net.send(1, 2, 3); 1 } }",
             (&[("A.go", "NEW_MODULE_CAPABILITY")], &[]),
         ),
         (

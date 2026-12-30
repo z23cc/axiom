@@ -4955,7 +4955,7 @@ const char* axiom_bool_to_str(uint64_t v) {
 }
 
 
-// === v3.1 Production Stdlib: Str.slice/trim/starts_with/ends_with/replace + Time.now_ms/ns ===
+// === v3.1 Production Stdlib: Str.slice/trim/starts_with/ends_with/replace + Clock.now_ms/ns ===
 const char* axiom_str_slice(const char* s, uint64_t start, uint64_t end) {
     size_t len = ax_str_size(s);
     if (start >= len || end <= start) return "";

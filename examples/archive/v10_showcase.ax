@@ -76,7 +76,7 @@ test "bitwise ops and Metal GPU matrix checksum" {
 }
 
 fn main() -> u64
-    uses { Clock, Console }
+    uses { Clock, Console, Gpu }
 {
     let eff = handle bump_key(7) with KeyValue {
         get(k) => k * 10,

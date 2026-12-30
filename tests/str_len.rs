@@ -143,7 +143,7 @@ fn a_task_measures_the_string_that_it_gets() {
              for _j in 0..(i % 13) { sb.push_str("ab"); }
              Str.len(sb.as_str())
            }
-           fn main() -> u64 {
+           fn main() -> u64 uses { Task } {
              let q = Channel<u64>.new();
              for i in 0..200 { spawn { q.send(size(i)); } }
              Task.join_all();
@@ -155,7 +155,7 @@ fn a_task_measures_the_string_that_it_gets() {
     );
     // New tasks get the text of the same buffer, on threads that measured it before.
     gives(
-        r#"fn main() -> u64 {
+        r#"fn main() -> u64 uses { Task } {
              let q = Channel<u64>.new();
              let mut sb = StrBuf.new();
              let mut sum = 0;
@@ -173,7 +173,7 @@ fn a_task_measures_the_string_that_it_gets() {
     );
     // One task gets it again and again.
     gives(
-        r#"fn main() -> u64 {
+        r#"fn main() -> u64 uses { Task } {
              let q = Channel<str>.new();
              let r = Channel<u64>.new();
              spawn { for _i in 0..9 { let t = q.recv(); r.send(Str.len(t)); } }
@@ -307,7 +307,7 @@ fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
     // and sees that the task is done without a join or a message.
     let source = r#"module m
         fn eat(take sb: StrBuf) -> u64 { sb.len() }
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
           let r = Channel<u64>.new();
           let mut text = StrBuf.new();
           for _i in 0..1000000 { text.push_byte(98); }

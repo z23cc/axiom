@@ -1,5 +1,5 @@
 module messages
-fn main() -> u64 {
+fn main() -> u64 uses { Task } {
     let ch = Channel<u64>.new();
     let n = 50000;
     spawn { for i in 0..n { ch.send(i * 4); } }

@@ -19,10 +19,8 @@ impl Checker<'_> {
         f: &FnDef,
         span: Span,
     ) -> TypeExpr {
-        let name = match (receiver, method, expected) {
-            ("StrMap", ..) | ("Map", "new_str" | "with_capacity_str", _) => "Map<str,u64>",
-            ("Map", _, Some(TypeExpr::Named(n))) if n.starts_with("Map<") || n == "StrMap" => n,
-            ("Map<u64,u64>", ..) => "Map",
+        let name = match (receiver, expected) {
+            ("Map", Some(TypeExpr::Named(n))) if n.starts_with("Map<") || n == "StrMap" => n,
             _ => receiver,
         };
         let Some((key, _)) = parse_map_kv_tys(name) else {
@@ -30,14 +28,13 @@ impl Checker<'_> {
         };
         match unlabelled(self.resolve_alias(&key)) {
             // The engines make a map of integers for `Map.new()` / `Map.with_capacity()`.
-            TypeExpr::Str if receiver == "Map" && matches!(method, "new" | "with_capacity") => self
-                .error(
-                    "UNSUPPORTED_MAP_KEY",
-                    &f.name,
-                    span,
-                    format!("`Map.{method}()` makes a map with integer keys, not a {name}"),
-                    vec![format!("write `{name}.{method}()`")],
-                ),
+            TypeExpr::Str if receiver == "Map" => self.error(
+                "UNSUPPORTED_MAP_KEY",
+                &f.name,
+                span,
+                format!("`Map.{method}()` makes a map with integer keys, not a {name}"),
+                vec![format!("write `{name}.{method}()`")],
+            ),
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Str | TypeExpr::Key(_) => {}
             // The copies of a generic function are checked with the types it gets.
             TypeExpr::Named(n) if self.active_type_params.contains(&n) => {}

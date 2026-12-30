@@ -1237,7 +1237,7 @@ fn run_owned_work() -> u64 {
     r_ok_v + r_err_v + big_sum + flags
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let o1: Option<u64> = sum_two_opts(20, 4, 30, 5); // Some(5 + 6 = 11)
     let o2: Option<u64> = sum_two_opts(20, 0, 30, 5); // None
     let o3: Option<bool> = opt_is_even(12, 3);        // Some(true)
@@ -1744,7 +1744,7 @@ fn run_all() -> u64 {
     d1 + m1 + v_ok + v_err
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let base_live: u64 = Mem.live_allocs();
     let ans: u64 = run_all();
     let leaked: u64 = Mem.live_allocs() - base_live;
@@ -2007,7 +2007,7 @@ fn work() -> u64 {
     bsum + popped_u8 + s8 + pix_sum + f32_real * 10000 + bytes_ok * 20000 + f32_sum_ok * 40000
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let base: u64 = Mem.live_allocs();
     let ans: u64 = work();
     let leaked: u64 = Mem.live_allocs() - base;
@@ -2123,7 +2123,7 @@ fn work_unit(seed: u64) -> u64 {
     acc
 }
 
-fn test_work_stealing_nested_spawn() -> u64 {
+fn test_work_stealing_nested_spawn() -> u64 uses { Task } {
     let ch: Channel<u64> = Channel<u64>.new();
     let mut w: u64 = 0;
     while w < 16 {
@@ -2147,7 +2147,7 @@ fn test_work_stealing_nested_spawn() -> u64 {
     total
 }
 
-fn test_fused_iterators() -> u64 {
+fn test_fused_iterators() -> u64 uses { Mem } {
     let mut v: Vec = Vec.new();
     let mut i: u64 = 0;
     while i < 50 {
@@ -2188,7 +2188,7 @@ fn test_fused_iterators() -> u64 {
     folded + summed + msum + zero_alloc_ok
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let base: u64 = Mem.live_allocs();
     let ws: u64 = test_work_stealing_nested_spawn();
     let fi: u64 = test_fused_iterators();
@@ -2566,7 +2566,7 @@ fn test_all_containers() -> u64 {
     s_u64 + fsum_ok * 1000000 + u8_ok * 10000000 + f32_ok * 100000000 + soa_ok * 1000000000
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let base: u64 = Mem.live_allocs();
     let res: u64 = test_all_containers();
     let after: u64 = Mem.live_allocs();
@@ -2763,7 +2763,7 @@ fn wave10_vrp_branchless_fast_obj_lockfree_swisstable_and_autofix() {
     //    + SwissTable 16B SIMD `Map.with_capacity` / `StrMap.with_capacity` / `reserve` + `arena` + 0 leaks!
     let src = r#"
 module wave10_all
-fn bench_vrp_and_swiss() -> u64 {
+fn bench_vrp_and_swiss() -> u64 uses { Task } {
     let n = 128;
     let mut v = Vec.with_capacity(n);
     let mut i = 0;
@@ -2844,7 +2844,7 @@ fn bench_vrp_and_swiss() -> u64 {
     iter_sum + map_ok * 1000000 + sm_ok * 10000000 + arena_ok * 100000000 + chan_ok * 1000000000
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let base = Mem.live_allocs();
     let res = bench_vrp_and_swiss();
     let after = Mem.live_allocs();
@@ -3002,7 +3002,7 @@ fn test_fill_and_vrp() -> u64 {
     s
 }
 
-fn test_par_reduce() -> u64 {
+fn test_par_reduce() -> u64 uses { Task } {
     let mut sum = 0;
     par_for i in 0..4096 reduce(+%: sum) {
         sum = sum +% ((i *% 2654435761) >> 16);
@@ -3053,7 +3053,7 @@ fn test_strbuf_and_simd() -> u64 {
     lines * 100000 + acc + has_v * 10000000 + arena_len
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let base = Mem.live_allocs();
     let a = test_fill_and_vrp();
     let b = test_par_reduce();
@@ -4607,10 +4607,10 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     let a1 = Io.arg(1);
     let a2 = Io.arg(2);
     let arg_ok: u64 = if argc == 3 && Str.eq(a1, "hello") && Str.eq(a2, "42") { 1000 } else { 0 };
-    let t0 = Time.now_ns();
+    let t0 = Clock.now_ns();
     let simd_res = simd_loops_kernel(11);
-    let t1 = Time.now_ns();
-    let ms = Time.now_ms();
+    let t1 = Clock.now_ns();
+    let ms = Clock.now_ms();
     let clk = Clock.now();
     let time_ok: u64 = if t0 > 0 && t1 >= t0 && ms > 0 && clk >= t0 { 10000 } else { 0 };
     let r1 = Rand.next_u64();
@@ -4891,7 +4891,7 @@ fn run_lang_suite() -> u64 {
         + pure_compute_kernel(128) + strbuf_pipeline_kernel() + fused_select_kernel(65);
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let base = Mem.live_allocs();
     let ans = run_lang_suite();
     let after = Mem.live_allocs();

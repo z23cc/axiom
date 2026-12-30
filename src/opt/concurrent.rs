@@ -76,7 +76,11 @@ pub fn outline_spawns(m: &mut Module) -> usize {
     }
     let workers = outliner.workers;
     let count = workers.len();
-    m.items.extend(workers.into_iter().map(Item::Fn));
+    if count > 0 {
+        let names: BTreeSet<_> = workers.iter().map(|w| w.name.clone()).collect();
+        m.items.extend(workers.into_iter().map(Item::Fn));
+        crate::opt::mono::helper_uses::infer(m, |f| names.contains(&f.name));
+    }
     count
 }
 

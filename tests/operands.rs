@@ -69,7 +69,7 @@ fn gives(items: &str, value: u64) {
 fn frees(body: &str, value: u64) {
     let source = format!(
         "fn work() -> u64 uses {{ Console }} {{ let mut s = 0; {body} s }}
-         fn main() -> u64 uses {{ Console }} {{
+         fn main() -> u64 uses {{ Console, Mem }} {{
              let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
          }}"
     );
@@ -352,7 +352,7 @@ fn a_new_receiver_in_a_later_operand_is_dropped() {
             &format!(
                 "{items}
                  fn work() -> u64 {{ let mut s = 0; for i in 0..5 {{ {body} }} s }}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Mem }} {{
                      let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
                  }}"
             ),
@@ -393,7 +393,7 @@ fn a_condition_frees_what_its_right_side_makes() {
             &format!(
                 "{has}
                  fn work() -> u64 {{ let o = S {{ v: [1, 2, 3, 4] }}; let mut s = 0; {body} s }}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Mem }} {{
                      let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
                  }}"
             ),
@@ -563,7 +563,7 @@ fn a_new_value_can_be_changed_before_it_is_dropped() {
             &format!(
                 "{items}
                  fn work() -> u64 {{ {code} }}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Mem }} {{
                      let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
                  }}"
             ),
@@ -582,7 +582,7 @@ fn a_new_value_can_be_changed_before_it_is_dropped() {
                 "{items}
                  fn f(c: bool) -> u64 {{ {code} }}
                  fn work() -> u64 {{ f(true) * 100 + f(false) }}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Mem }} {{
                      let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
                  }}"
             ),

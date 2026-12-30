@@ -161,7 +161,7 @@ fn consume_particles(take ps: Vec<Particle>) -> u64 {
     if y0 > 2.4 && y0 < 2.6 { ids } else { 0 }
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     // 1. Multi-bound Trait Generics (`T: Area + Scale`)
     let r = Rect { w: 6, h: 4 };      // area=24, scaled(3)=30 => 54
     let sq = Square { side: 5 };      // area=25, scaled(3)=15 => 40

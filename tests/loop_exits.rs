@@ -35,7 +35,7 @@ fn no_leaks(cases: &[(&str, u64)]) -> String {
         })
         .collect();
     let count = cases.len();
-    format!("module m\n{FNS}{bodies}fn main() -> u64 {{ {checks} {count} }}")
+    format!("module m\n{FNS}{bodies}fn main() -> u64 uses {{ Mem }} {{ {checks} {count} }}")
 }
 
 fn all_free(cases: &[(&str, u64)]) {

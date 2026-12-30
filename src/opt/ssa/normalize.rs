@@ -460,8 +460,8 @@ impl Normalize<'_> {
                 }
                 let instance = matches!(env.get(receiver), Some(Binding::Map));
                 let symbol = match (receiver.as_str(), method.as_str(), args.len()) {
-                    ("Time", "now_ms", 0) => "axiom_time_now_ms",
-                    ("Time", "now_ns", 0) => "axiom_time_now_ns",
+                    ("Clock", "now_ms", 0) => "axiom_time_now_ms",
+                    ("Clock", "now_ns", 0) => "axiom_time_now_ns",
                     (n, "new", 0) if is_map(n) => "axiom_map_new",
                     (_, "get", 1) if instance => "axiom_map_get",
                     (_, "set", 2) if instance => "axiom_map_set",

@@ -183,87 +183,24 @@ impl GenericMonomorphizer {
         }
         self.rewrite_block(&mut f.body, &mut env);
     }
+}
+
+/// Both specialization and effect collection need the types in scope at each call.
+pub(super) trait TypedWalk {
+    fn types(&self) -> &DeclaredTypes;
+    fn on_stmt(&mut self, _stmt: &Stmt) {}
+
+    /// Has to call `walk_expr` for the parts of `expr`.
+    fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env);
 
     fn rewrite_block(&mut self, blk: &mut Block, env: &mut Env) {
-        let mut closures = Vec::new();
-        for (at, stmt) in blk.stmts.iter_mut().enumerate() {
-            if let Stmt::Let {
-                name,
-                value: Expr::Closure { .. },
-                ..
-            } = stmt
-            {
-                let hidden = self.closures.insert(name.clone(), None);
-                closures.push((at, env.clone(), hidden));
-            }
+        for stmt in &mut blk.stmts {
+            self.on_stmt(stmt);
             self.rewrite_stmt(stmt, env);
         }
         if let Some(tail) = &mut blk.tail {
             self.rewrite_expr(tail, env);
         }
-        // All calls of these closures are done. A closure can call the ones before it.
-        for (at, env, hidden) in closures.into_iter().rev() {
-            let Stmt::Let { name, value, .. } = &mut blk.stmts[at] else {
-                unreachable!("only the value of the variable changes");
-            };
-            let args = self.closures.remove(name).flatten().unwrap_or_default();
-            self.rewrite_closure(value, args, &env);
-            self.closures
-                .extend(hidden.map(|hidden| (name.clone(), hidden)));
-        }
-    }
-
-    /// Rewrites the body of `closure`, which gets arguments of types `args`.
-    fn rewrite_closure(&mut self, closure: &mut Expr, args: Takes, env: &Env) {
-        let Expr::Closure { params, body, .. } = closure else {
-            return;
-        };
-        let mut env = env.clone();
-        let args = args.into_iter().chain(std::iter::repeat(None));
-        env.extend(params.iter().cloned().zip(args));
-        self.rewrite_expr(body, &env);
-    }
-
-    /// Rewrites the arguments of `call` from number `first` on. A closure gets its types from the
-    /// call.
-    fn rewrite_args(&mut self, call: &mut Expr, first: usize, env: &Env) {
-        for arg in args_mut(call).iter_mut().skip(first) {
-            self.rewrite_expr(&mut arg.expr, env);
-        }
-        if let Expr::Call { callee, args, .. } = &*call {
-            if self.closures.contains_key(callee) {
-                let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
-                let types = args.iter().map(ty).collect();
-                self.record_call(callee, types);
-            }
-        }
-        let callbacks = self.types.callbacks(call, &lookup(env));
-        let callbacks = callbacks.into_iter().chain(std::iter::repeat(None));
-        for (arg, takes) in args_mut(call).iter_mut().zip(callbacks).skip(first) {
-            let takes = takes.unwrap_or_default();
-            match &mut arg.expr {
-                closure @ Expr::Closure { .. } => self.rewrite_closure(closure, takes, env),
-                Expr::Var(name, _) if self.closures.contains_key(name) => {
-                    self.record_call(name, takes);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Adds a call of the closure in the variable `name`. A parameter that gets two types has none
-    /// of them.
-    fn record_call(&mut self, name: &str, args: Takes) {
-        let Some(calls) = self.closures.get_mut(name) else {
-            return;
-        };
-        *calls = Some(match calls.take() {
-            None => args,
-            Some(known) => {
-                let same = |(a, b)| if a == b { a } else { None };
-                known.into_iter().zip(args).map(same).collect()
-            }
-        });
     }
 
     fn rewrite_stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
@@ -274,7 +211,7 @@ impl GenericMonomorphizer {
                 self.rewrite_expr(value, env);
                 let ty = ty
                     .clone()
-                    .or_else(|| self.types.expr_ty(value, &lookup(env)));
+                    .or_else(|| self.types().expr_ty(value, &lookup(env)));
                 env.insert(name.clone(), ty);
             }
             Stmt::Assign { target, value, .. } => {
@@ -332,7 +269,7 @@ impl GenericMonomorphizer {
             } => {
                 self.rewrite_expr(start, env);
                 self.rewrite_expr(end, env);
-                let var_ty = self.types.range_ty(start, end, &lookup(env));
+                let var_ty = self.types().range_ty(start, end, &lookup(env));
                 let mut env = env.clone();
                 env.insert(var.clone(), Some(var_ty));
                 self.rewrite_block(body, &mut env);
@@ -341,7 +278,7 @@ impl GenericMonomorphizer {
                 var, iter, body, ..
             } => {
                 self.rewrite_expr(iter, env);
-                let elem = match self.types.expr_ty(iter, &lookup(env)) {
+                let elem = match self.types().expr_ty(iter, &lookup(env)) {
                     Some(TypeExpr::Named(container)) => vec_elem_ty(&container),
                     _ => None,
                 };
@@ -355,6 +292,216 @@ impl GenericMonomorphizer {
             Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::ExprStmt { expr, .. } => self.rewrite_expr(expr, env),
         }
+    }
+
+    fn walk_expr(&mut self, expr: &mut Expr, env: &Env) {
+        match expr {
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+                for a in args {
+                    self.rewrite_expr(&mut a.expr, env);
+                }
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.rewrite_expr(receiver, env);
+                for a in args {
+                    self.rewrite_expr(&mut a.expr, env);
+                }
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::FieldAccess { expr: inner, .. }
+            | Expr::TableIndex { key: inner, .. }
+            | Expr::Declassify { expr: inner, .. }
+            | Expr::Sanitize { expr: inner, .. }
+            | Expr::Comptime { expr: inner, .. }
+            | Expr::Try { expr: inner, .. }
+            | Expr::Old(inner, _) => self.rewrite_expr(inner, env),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.rewrite_expr(lhs, env);
+                self.rewrite_expr(rhs, env);
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.rewrite_expr(v, env);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.rewrite_expr(scrutinee, env);
+                for arm in arms {
+                    let bound = self
+                        .types()
+                        .bound_ty(&arm.pattern, scrutinee, &lookup(env))
+                        .map(|(name, ty)| (name.to_string(), ty));
+                    let mut arm_env;
+                    let env = match bound {
+                        Some((name, ty)) => {
+                            arm_env = env.clone();
+                            arm_env.insert(name, ty);
+                            &arm_env
+                        }
+                        None => env,
+                    };
+                    if let Some(guard) = &mut arm.guard {
+                        self.rewrite_expr(guard, env);
+                    }
+                    self.rewrite_expr(&mut arm.body, env);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.rewrite_expr(cond, env);
+                self.rewrite_block(then_blk, &mut env.clone());
+                self.rewrite_block(else_blk, &mut env.clone());
+            }
+            Expr::TierRpc { body, .. } => self.rewrite_block(body, &mut env.clone()),
+            Expr::Handle {
+                body, effect, arms, ..
+            } => {
+                self.rewrite_expr(body, env);
+                for arm in arms {
+                    let mut env = env.clone();
+                    let op = self.types().effect_op(effect, &arm.op_name);
+                    let params = op.into_iter().flat_map(|op| &op.params);
+                    for (name, p) in arm.params.iter().zip(params) {
+                        env.insert(name.clone(), Some(p.ty.clone()));
+                    }
+                    self.rewrite_expr(&mut arm.body, &env);
+                }
+            }
+            Expr::FormatStr { parts, .. } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        self.rewrite_expr(e, env);
+                    }
+                }
+            }
+            Expr::VecLit { elems, .. } => {
+                for e in elems {
+                    self.rewrite_expr(e, env);
+                }
+            }
+            // Its call decides the types of its parameters.
+            Expr::Closure { .. } => {}
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Var(..)
+            | Expr::Hole { .. } => {}
+        }
+    }
+}
+
+impl TypedWalk for GenericMonomorphizer {
+    fn types(&self) -> &DeclaredTypes {
+        &self.types
+    }
+
+    fn rewrite_block(&mut self, blk: &mut Block, env: &mut Env) {
+        let mut closures = Vec::new();
+        for (at, stmt) in blk.stmts.iter_mut().enumerate() {
+            if let Stmt::Let {
+                name,
+                value: Expr::Closure { .. },
+                ..
+            } = stmt
+            {
+                let hidden = self.closures.insert(name.clone(), None);
+                closures.push((at, env.clone(), hidden));
+            }
+            self.rewrite_stmt(stmt, env);
+        }
+        if let Some(tail) = &mut blk.tail {
+            self.rewrite_expr(tail, env);
+        }
+        // All calls of these closures are done. A closure can call the ones before it.
+        for (at, env, hidden) in closures.into_iter().rev() {
+            let Stmt::Let { name, value, .. } = &mut blk.stmts[at] else {
+                unreachable!("only the value of the variable changes");
+            };
+            let args = self.closures.remove(name).flatten().unwrap_or_default();
+            self.rewrite_closure(value, args, &env);
+            self.closures
+                .extend(hidden.map(|hidden| (name.clone(), hidden)));
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env) {
+        match expr {
+            Expr::Call { .. } => self.rewrite_call(expr, 0, env),
+            Expr::MethodCall { .. } => {
+                self.result_method(expr, env);
+                self.rewrite_call(expr, 0, env);
+            }
+            Expr::MethodCallExpr { receiver, .. } => {
+                self.rewrite_expr(receiver, env);
+                self.result_method(expr, env);
+                let receivers = usize::from(matches!(expr, Expr::Call { .. }));
+                self.rewrite_call(expr, receivers, env);
+            }
+            _ => self.walk_expr(expr, env),
+        }
+    }
+}
+
+impl GenericMonomorphizer {
+    /// Rewrites the body of `closure`, which gets arguments of types `args`.
+    fn rewrite_closure(&mut self, closure: &mut Expr, args: Takes, env: &Env) {
+        let Expr::Closure { params, body, .. } = closure else {
+            return;
+        };
+        let mut env = env.clone();
+        let args = args.into_iter().chain(std::iter::repeat(None));
+        env.extend(params.iter().cloned().zip(args));
+        self.rewrite_expr(body, &env);
+    }
+
+    /// Rewrites the arguments of `call` from number `first` on. A closure gets its types from the
+    /// call.
+    fn rewrite_args(&mut self, call: &mut Expr, first: usize, env: &Env) {
+        for arg in args_mut(call).iter_mut().skip(first) {
+            self.rewrite_expr(&mut arg.expr, env);
+        }
+        if let Expr::Call { callee, args, .. } = &*call {
+            if self.closures.contains_key(callee) {
+                let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
+                let types = args.iter().map(ty).collect();
+                self.record_call(callee, types);
+            }
+        }
+        let callbacks = self.types.callbacks(call, &lookup(env));
+        let callbacks = callbacks.into_iter().chain(std::iter::repeat(None));
+        for (arg, takes) in args_mut(call).iter_mut().zip(callbacks).skip(first) {
+            let takes = takes.unwrap_or_default();
+            match &mut arg.expr {
+                closure @ Expr::Closure { .. } => self.rewrite_closure(closure, takes, env),
+                Expr::Var(name, _) if self.closures.contains_key(name) => {
+                    self.record_call(name, takes);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Adds a call of the closure in the variable `name`. A parameter that gets two types has none
+    /// of them.
+    fn record_call(&mut self, name: &str, args: Takes) {
+        let Some(calls) = self.closures.get_mut(name) else {
+            return;
+        };
+        *calls = Some(match calls.take() {
+            None => args,
+            Some(known) => {
+                let same = |(a, b)| if a == b { a } else { None };
+                known.into_iter().zip(args).map(same).collect()
+            }
+        });
     }
 
     // Resolve these methods before generic ADTs lose their type arguments.
@@ -434,109 +581,6 @@ impl GenericMonomorphizer {
             args.insert(0, CallArg::read(receiver));
         }
         *expr = Expr::Call { callee, args, span };
-    }
-
-    fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env) {
-        match expr {
-            Expr::Call { .. } => self.rewrite_call(expr, 0, env),
-            Expr::MethodCall { .. } => {
-                self.result_method(expr, env);
-                self.rewrite_call(expr, 0, env);
-            }
-            Expr::MethodCallExpr { receiver, .. } => {
-                self.rewrite_expr(receiver, env);
-                self.result_method(expr, env);
-                let receivers = usize::from(matches!(expr, Expr::Call { .. }));
-                self.rewrite_call(expr, receivers, env);
-            }
-            Expr::Unary { expr: inner, .. }
-            | Expr::FieldAccess { expr: inner, .. }
-            | Expr::TableIndex { key: inner, .. }
-            | Expr::Declassify { expr: inner, .. }
-            | Expr::Sanitize { expr: inner, .. }
-            | Expr::Comptime { expr: inner, .. }
-            | Expr::Try { expr: inner, .. }
-            | Expr::Old(inner, _) => self.rewrite_expr(inner, env),
-            Expr::Binary { lhs, rhs, .. } => {
-                self.rewrite_expr(lhs, env);
-                self.rewrite_expr(rhs, env);
-            }
-            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-                for (_, v) in fields {
-                    self.rewrite_expr(v, env);
-                }
-            }
-            Expr::Match {
-                scrutinee, arms, ..
-            } => {
-                self.rewrite_expr(scrutinee, env);
-                for arm in arms {
-                    let bound = self
-                        .types
-                        .bound_ty(&arm.pattern, scrutinee, &lookup(env))
-                        .map(|(name, ty)| (name.to_string(), ty));
-                    let mut arm_env;
-                    let env = match bound {
-                        Some((name, ty)) => {
-                            arm_env = env.clone();
-                            arm_env.insert(name, ty);
-                            &arm_env
-                        }
-                        None => env,
-                    };
-                    if let Some(guard) = &mut arm.guard {
-                        self.rewrite_expr(guard, env);
-                    }
-                    self.rewrite_expr(&mut arm.body, env);
-                }
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                self.rewrite_expr(cond, env);
-                self.rewrite_block(then_blk, &mut env.clone());
-                self.rewrite_block(else_blk, &mut env.clone());
-            }
-            Expr::TierRpc { body, .. } => self.rewrite_block(body, &mut env.clone()),
-            Expr::Handle {
-                body, effect, arms, ..
-            } => {
-                self.rewrite_expr(body, env);
-                for arm in arms {
-                    let mut env = env.clone();
-                    let op = self.types.effect_op(effect, &arm.op_name);
-                    let params = op.into_iter().flat_map(|op| &op.params);
-                    for (name, p) in arm.params.iter().zip(params) {
-                        env.insert(name.clone(), Some(p.ty.clone()));
-                    }
-                    self.rewrite_expr(&mut arm.body, &env);
-                }
-            }
-            Expr::FormatStr { parts, .. } => {
-                for part in parts {
-                    if let FormatPart::Expr(e) = part {
-                        self.rewrite_expr(e, env);
-                    }
-                }
-            }
-            Expr::VecLit { elems, .. } => {
-                for e in elems {
-                    self.rewrite_expr(e, env);
-                }
-            }
-            // Its call decides the types of its parameters.
-            Expr::Closure { .. } => {}
-            Expr::IntLit(..)
-            | Expr::FloatLit(..)
-            | Expr::BoolLit(..)
-            | Expr::StrLit(..)
-            | Expr::UnitLit(_)
-            | Expr::Var(..)
-            | Expr::Hole { .. } => {}
-        }
     }
 
     /// Rewrites the arguments of `call` from number `first` on, and the name of its function.

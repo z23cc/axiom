@@ -108,7 +108,7 @@ fn leak_outer() -> u64 {
 
     // 3. Valid O(1) Bump Arena loop: scalar results escape cleanly while arena memory is reclaimed O(1)!
     let ok_arena = r#"module ok_arena_o1
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let before = Arena.freed_bytes();
     let mut total: u64 = 0;
     let mut iter: u64 = 0;
@@ -192,7 +192,7 @@ fn burn_allocs(iters: u64) -> u64 {
     total
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
     let total: u64 = burn_allocs(10000);
@@ -349,7 +349,7 @@ fn consume_tensor(take t: Tensor) -> f64 {
     t.sum()
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
     let mut acc: u64 = 0;
@@ -476,7 +476,7 @@ fn run_once() -> u64 {
     if en > 20.4 && en < 20.6 && ids == 10 { 1 } else { 0 }
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
     let mut ok_cnt: u64 = 0;
@@ -569,7 +569,7 @@ fn v21_full_ownership_generics_showcase_end_to_end() {
 fn v22_concurrent_ownership_static_rejection_channel_send_take_and_spawn_move() {
     // 1. Sending an owned `Vec` over `Channel<Vec>` WITHOUT `take` MUST be rejected!
     let no_take_send = r#"module v22_no_take_send
-fn main() -> u64 {
+fn main() -> u64 uses { Task } {
     let ch = Channel<Vec>.new();
     let mut v = Vec.new();
     v.push(1);
@@ -589,7 +589,7 @@ fn main() -> u64 {
 
     // 2. Using `v` AFTER `ch.send(take v)` MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
     let uaf_after_send = r#"module v22_uaf_after_send
-fn main() -> u64 {
+fn main() -> u64 uses { Task } {
     let ch = Channel<Vec>.new();
     let mut v = Vec.new();
     v.push(42);
@@ -609,7 +609,7 @@ fn main() -> u64 {
 
     // 3. Sending a borrowed param via `ch.send(take v)` MUST be rejected (`MVS_MOVE_FROM_BORROW`)!
     let steal_to_chan = r#"module v22_steal_to_chan
-fn forward(v: Vec, ch: Channel<Vec>) {
+fn forward(v: Vec, ch: Channel<Vec>) uses { Task } {
     ch.send(take v);
 }
 "#;
@@ -625,7 +625,7 @@ fn forward(v: Vec, ch: Channel<Vec>) {
 
     // 4. Borrowing a parent-owned `Vec` inside `spawn` without `take` MUST be rejected!
     let shared_spawn = r#"module v22_shared_spawn
-fn main() -> u64 {
+fn main() -> u64 uses { Task } {
     let mut v = Vec.new();
     v.push(10);
     let ch = Channel.new();
@@ -648,7 +648,7 @@ fn main() -> u64 {
     // 5. Using `v` in parent AFTER moving `take v` into `spawn` MUST be rejected!
     let uaf_after_spawn = r#"module v22_uaf_after_spawn
 fn consume(take v: Vec) -> u64 { v.sum() }
-fn main() -> u64 {
+fn main() -> u64 uses { Task } {
     let mut v = Vec.new();
     v.push(99);
     let ch = Channel.new();
@@ -671,7 +671,7 @@ fn main() -> u64 {
     // 6. Valid direct `take v` into `spawn` runs concurrently with ZERO leaks across LLVM & JIT!
     let ok_spawn_move = r#"module v22_ok_spawn_move
 fn consume(take v: Vec) -> u64 { v.sum() }
-fn run_once() -> u64 {
+fn run_once() -> u64 uses { Task } {
     let mut v = Vec.new();
     v.push(10);
     v.push(32);
@@ -684,7 +684,7 @@ fn run_once() -> u64 {
     Task.join_all();
     r
 }
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
     let mut acc: u64 = 0;
@@ -727,7 +727,7 @@ struct Packet {
     scale: f64,
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem, Task } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
 
@@ -851,7 +851,7 @@ fn run_maps_once() -> u64 {
     if sf > 9.9 && sf < 10.1 && s_ok && smf_ok && sms_ok { 1 } else { 0 }
 }
 
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
     let mut ok_cnt: u64 = 0;
