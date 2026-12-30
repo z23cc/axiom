@@ -14,7 +14,7 @@ use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
 use crate::codegen_arm64::Arm64JitResult;
-use crate::egraph::{optimize_module_for_codegen, OptStats};
+use crate::egraph::{optimize_module_for_codegen, optimize_module_for_object, OptStats};
 use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{
@@ -1142,7 +1142,7 @@ fn emit_object(module: &Module) -> Result<(Vec<u8>, X86Emitter, OptStats, usize)
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_codegen(&mut m);
+    let mut opt_stats = optimize_module_for_object(&mut m);
 
     let mut emitter = X86Emitter::new(&m)?;
     emitter.obj_mode = true;

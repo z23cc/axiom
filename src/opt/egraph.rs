@@ -729,7 +729,7 @@ fn run_z3_unsat(script: &str) -> bool {
 ///   4. Z3-Proven O(n) & O(n^2) -> O(1) Closed-Form Loop Synthesis (linear, quadratic, nested triangular/rectangular)
 ///   5. Automatic pure exponential-recursion memoization (`uses {}` + >=2 self-calls -> hardware L1 `@memo`)
 pub fn optimize_module(m: &mut Module) -> OptStats {
-    optimize_module_inner(m, true)
+    optimize_module_inner(m, true, true)
 }
 
 /// Optimize a module prior to SSA-direct codegen (LLVM, ARM64, x86_64).
@@ -738,10 +738,16 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
 /// the redundant `AST -> SSA -> run_pipeline -> reconstruct_ast_from_ssa` round-trip
 /// because every codegen backend immediately lowers and optimizes `SsaFn` directly.
 pub fn optimize_module_for_codegen(m: &mut Module) -> OptStats {
-    optimize_module_inner(m, false)
+    optimize_module_inner(m, false, true)
 }
 
-fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool) -> OptStats {
+/// `optimize_module_for_codegen` for an object file, which cannot hold a memo table. Only a function
+/// with `@memo` in the source has `memo` set after it.
+pub fn optimize_module_for_object(m: &mut Module) -> OptStats {
+    optimize_module_inner(m, false, false)
+}
+
+fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool, auto_memo: bool) -> OptStats {
     let mut stats = OptStats::default();
     let table_names: BTreeSet<String> = m
         .items
@@ -759,7 +765,8 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool) -> OptStat
             {
                 stats.matrix_fast_pow_synthesized += 1;
                 stats.translation_validations_proven += 1;
-            } else if !f.memo
+            } else if auto_memo
+                && !f.memo
                 && f.type_params.is_empty()
                 && f.uses.is_empty()
                 && f.fails.is_empty()

@@ -18,7 +18,7 @@ use crate::backend::codegen_ssa_arm64::{
 use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
-use crate::egraph::{optimize_module_for_codegen, OptStats};
+use crate::egraph::{optimize_module_for_codegen, optimize_module_for_object, OptStats};
 use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
@@ -1507,7 +1507,7 @@ pub fn compile_to_arm64_fast_linked(
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_codegen(&mut m);
+    let mut opt_stats = optimize_module_for_object(&mut m);
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
     let mut emitter = Arm64Emitter::new(&m)?;
