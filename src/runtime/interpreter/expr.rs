@@ -242,7 +242,7 @@ impl<'a> Interpreter<'a> {
             .and_then(|rows| rows.get(idx))
             .cloned()
             .ok_or_else(|| {
-                RuntimeFault::RuntimeError(format!("table '{}' missing key {}", table, idx))
+                RuntimeFault::RuntimeError(format!("table '{}' index {} out of bounds", table, idx))
             })?;
         Ok(Value::Struct(table.to_string(), row))
     }

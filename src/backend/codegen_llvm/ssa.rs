@@ -1490,6 +1490,31 @@ impl LlvmCodegen<'_> {
         Ok(arr)
     }
 
+    /// The address of `table[key].field`.
+    fn emit_table_cell(
+        &mut self,
+        table: &str,
+        field: &str,
+        cell_ty: &str,
+        key: &str,
+        ir: &mut String,
+    ) -> String {
+        let len = self.tmp();
+        let outside = self.tmp();
+        ir.push_str(&format!(
+            "  {len} = load i64, ptr @tbl_{table}_len\n\
+             \x20 {outside} = icmp uge i64 {key}, {len}\n"
+        ));
+        self.emit_integer_guard(&outside, Fault::Row, ir);
+        let column = self.tmp();
+        let cell = self.tmp();
+        ir.push_str(&format!(
+            "  {column} = load ptr, ptr @tbl_{table}_col_{field}\n\
+             \x20 {cell} = getelementptr inbounds {cell_ty}, ptr {column}, i64 {key}\n"
+        ));
+        cell
+    }
+
     fn emit_table_op(
         &mut self,
         top: &SsaTableOp,
@@ -1516,15 +1541,9 @@ impl LlvmCodegen<'_> {
                     "double" => "double",
                     _ => "i64",
                 };
-                let arr = self.tmp();
-                let gep = self.tmp();
+                let cell = self.emit_table_cell(table, field, load_ty, &kv.reg, ir);
                 let raw = self.tmp();
-                ir.push_str(&format!(
-                    "  {arr} = load ptr, ptr @tbl_{table}_col_{field}\n\
-                       {gep} = getelementptr inbounds {load_ty}, ptr {arr}, i64 {}\n\
-                       {raw} = load {load_ty}, ptr {gep}\n",
-                    kv.reg
-                ));
+                ir.push_str(&format!("  {raw} = load {load_ty}, ptr {cell}\n"));
                 if lty == "i1" {
                     let b = self.tmp();
                     ir.push_str(&format!("  {b} = trunc i64 {raw} to i1\n"));
@@ -1555,14 +1574,8 @@ impl LlvmCodegen<'_> {
                 } else {
                     self.emit_llvm_coerce(&vv, ty, ir)
                 };
-                let arr = self.tmp();
-                let gep = self.tmp();
-                ir.push_str(&format!(
-                    "  {arr} = load ptr, ptr @tbl_{table}_col_{field}\n\
-                       {gep} = getelementptr inbounds {store_ty}, ptr {arr}, i64 {}\n\
-                       store {store_ty} {vreg}, ptr {gep}\n",
-                    kv.reg
-                ));
+                let cell = self.emit_table_cell(table, field, store_ty, &kv.reg, ir);
+                ir.push_str(&format!("  store {store_ty} {vreg}, ptr {cell}\n"));
                 Ok("0".into())
             }
             SsaTableOp::Insert { table, args } => {

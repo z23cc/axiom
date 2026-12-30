@@ -186,7 +186,7 @@ impl LlvmCodegen<'_> {
 
     /// Both SSA emitters end predecessor blocks in a dedicated exit label.
     /// Keep that edge intact when splitting a block for an integer guard.
-    fn emit_integer_guard(&mut self, condition: &str, fault: Fault, ir: &mut String) {
+    pub(super) fn emit_integer_guard(&mut self, condition: &str, fault: Fault, ir: &mut String) {
         let trap = self.lbl("int_trap");
         let ok = self.lbl("int_ok");
         ir.push_str(&format!(

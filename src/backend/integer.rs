@@ -3,13 +3,15 @@
 use crate::ast::BinOp;
 
 /// What compiled code gives to `axiom_fault` in the runtime, which knows the same numbers. A table
-/// operation has 4 and 5.
+/// that cannot grow has 5.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub(crate) enum Fault {
     Overflow = 1,
     Underflow = 2,
     Zero = 3,
+    /// A key that the table does not have.
+    Row = 4,
     /// `assert`, and a condition on the arguments of a call.
     Assertion = 6,
     /// The statement `fail`.
@@ -18,10 +20,11 @@ pub(crate) enum Fault {
 }
 
 impl Fault {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Overflow,
         Self::Underflow,
         Self::Zero,
+        Self::Row,
         Self::Assertion,
         Self::Declared,
         Self::Index,
@@ -31,6 +34,7 @@ impl Fault {
             Self::Overflow => "!overflow",
             Self::Underflow => "!underflow",
             Self::Zero => "!divzero",
+            Self::Row => "!row",
             Self::Assertion => "!assert",
             Self::Declared => "!fail",
             Self::Index => "!index",
@@ -42,6 +46,7 @@ impl Fault {
             Self::Overflow => b"arithmetic overflow\n",
             Self::Underflow => b"arithmetic underflow\n",
             Self::Zero => b"division by zero\n",
+            Self::Row => b"table index out of bounds\n",
             Self::Assertion => b"assertion failed\n",
             Self::Declared => b"declared failure\n",
             Self::Index => b"Vec index out of bounds\n",
@@ -49,7 +54,7 @@ impl Fault {
     }
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Overflow | Self::Underflow | Self::Zero => 101,
+            Self::Overflow | Self::Underflow | Self::Zero | Self::Row => 101,
             Self::Assertion | Self::Declared | Self::Index => 102,
         }
     }
