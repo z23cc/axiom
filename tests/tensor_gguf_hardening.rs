@@ -22,14 +22,115 @@ fn oversized_allocations_fault_before_returning_a_handle() {
         "let t = Tensor.zeros(4611686018427387904, 4); t.rows()",
         "let t = Tensor.fill(4611686018427387904, 1, 1.0); t.rows()",
         "let c = KvCache.new(4611686018427387904, 4); c.len()",
+        "let a = 18446744073709551615; let t = Tensor.zeros(a, a); t.rows()",
     ] {
         let source = format!("module sizes\nimport std_kv;\nfn main() -> u64 {{ {body} }}");
-        let (_, err) = support::cli(&source, &["run", "--jit"], 1);
+        for (args, fault) in [
+            (&["run"][..], "runtime error: arithmetic overflow"),
+            (&["run", "--jit"], "JIT error: arithmetic overflow"),
+        ] {
+            let (out, err) = support::cli(&source, args, 1);
+            assert!(format!("{out}{err}").contains(fault), "{body}: {out}{err}");
+        }
+    }
+}
+
+#[test]
+fn the_interpreter_pays_for_the_elements_of_a_tensor_before_it_makes_them() {
+    for body in [
+        "Tensor.fill(1099511627776, 2, 1.0).rows()",
+        "let l = Tensor.zeros(1000000, 1); let r = Tensor.zeros(1, 1000000); l.matmul(r).rows()",
+    ] {
+        let source = format!("module elements\nfn main() -> u64 {{ {body} }}");
+        let (out, err) = support::cli(&source, &["run"], 3);
         assert!(
-            err.contains("JIT error: arithmetic overflow"),
-            "{body}: {err}"
+            format!("{out}{err}").contains("step fuel exhausted"),
+            "{body}: {out}{err}"
         );
     }
+}
+
+/// What a program with `show` prints on `run` and on `run --jit`, which is the same. It frees all
+/// that `body` made.
+fn printed(body: &str) -> String {
+    let source = format!(
+        r#"module shown
+import std_gguf;
+import std_kv;
+fn show(t: Tensor) uses {{ Console }} {{
+    Console.print("size", t.rows(), t.cols());
+    for r in 0..t.rows() {{ for c in 0..t.cols() {{ Console.print(t.get(r, c)); }} }}
+}}
+fn work() uses {{ Console, Fs }} {{ {body} }}
+fn main() -> u64 uses {{ Console, Fs, Mem }} {{
+    let before = Mem.live_allocs();
+    work();
+    Mem.live_allocs() - before
+}}"#
+    );
+    let [interpreter, jit] = [&["run"][..], &["run", "--jit"]].map(|args| {
+        let (out, _) = support::cli(&source, args, 0);
+        let (lines, result) = out.trim_end().rsplit_once('\n').unwrap();
+        assert!(result.ends_with("=> 0"), "{args:?}: {body}\n{out}");
+        lines.to_string()
+    });
+    assert_eq!(interpreter, jit, "{body}");
+    jit
+}
+
+#[test]
+fn tensors_have_the_same_values_in_the_interpreter_and_the_jit() {
+    let ab = "let a = Tensor.arange(2, 3); let b = Tensor.fill(3, 2, 0.5);";
+    let products = printed(&format!("{ab} show(a.matmul(b)); show(a.transpose());"));
+    assert_eq!(
+        products,
+        "size 2 2\n1.5\n1.5\n6\n6\nsize 3 2\n0\n3\n1\n4\n2\n5"
+    );
+    for body in [
+        "show(a.gelu()); show(a.silu()); show(a.softmax()); show(a.rmsnorm()); show(a.rope(3));",
+        "show(a.matmul(b).transpose().gelu().add(a.matmul(b)));
+         Console.print(a.sum(), a.argmax(), a.mse_loss(a.gelu()));",
+        "let g = a.backward_mse(a.gelu()); a.sgd_step(g, 0.5); show(a); show(a.linear_backward_w(g));",
+        "let q = Tensor.arange(2, 32).quantize_q4(); let x = Tensor.fill(1, 32, 0.25);
+         show(q.matmul_q4(x)); q.set(0, 1, 7.0); show(q.matmul_q4(x));",
+        // These shapes do not fit.
+        "show(a.matmul(a)); show(a.add(b)); show(a.backward_mse(b));",
+        "arena { show(a.matmul(b)); } show(a);",
+    ] {
+        printed(&format!("{ab} {body}"));
+    }
+}
+
+#[test]
+fn an_archive_and_a_cache_give_the_same_tensors_in_the_interpreter_and_the_jit() {
+    let archive = printed(
+        r#"let g = Gguf.new();
+        g.add_tensor("w", Tensor.arange(2, 3));
+        g.add_q4_tensor("q", Tensor.arange(1, 32).quantize_q4());
+        Console.print(g.save("w.gguf"));
+        let saved = Gguf.open("w.gguf");
+        show(saved.get_tensor("w").matmul(Tensor.fill(3, 1, 1.0)));
+        show(saved.get_tensor("q"));
+        show(Tensor.load_gguf("w.gguf"));
+        show(saved.get_tensor("none"));"#,
+    );
+    assert!(
+        archive.starts_with("true\nsize 2 1\n3\n12\nsize 1 32\n"),
+        "{archive}"
+    );
+    assert!(
+        archive.ends_with("size 2 3\n0\n1\n2\n3\n4\n5\nsize 0 0"),
+        "{archive}"
+    );
+    let cache = printed(
+        "let c = KvCache.new(2, 2);
+         let v = Tensor.arange(1, 2);
+         for i in 0..3 { c.append(Tensor.fill(1, 2, 1.0), v); }
+         Console.print(c.len());
+         show(c.attend(Tensor.fill(1, 2, 1.0)));",
+    );
+    // Equal keys have equal weights, so the result is the mean of equal values.
+    assert_eq!(cache, "2\nsize 1 2\n0\n1");
 }
 
 #[test]

@@ -1044,6 +1044,37 @@ mod sqlite {
     }
 
     #[test]
+    fn a_size_that_no_memory_can_hold_fails_one_request_only() {
+        let mut db = Database::new();
+        let port = db.start(&module(
+            "
+            @server durable table T { n: u64 }
+            @server fn small(n: u64) -> u64 { n + 1 }
+            @server fn sum(a: u64) -> u64 { (0..a).sum() }
+            @server fn map(a: u64) -> u64 { (0..a).map(|x| x + 1).len() }
+            @server fn zeros(a: u64) -> u64 { Tensor.zeros(a, a).rows() }
+            @server fn fill(a: u64) -> u64 { Tensor.fill(a, 2, 1.0).rows() }
+            @server fn arange(a: u64) -> u64 { Tensor.arange(a, 2).rows() }
+            @server fn matmul(a: u64) -> f64 uses { Gpu } { Gpu.matmul_f32(a) }
+            @server fn vector(a: u64) -> u64 { let v: Vec<u64> = Vec.with_capacity(a); v.len() }
+            @server fn insert(a: u64) -> u64 uses { T } { T.insert(a); Tensor.fill(a, 2, 1.0).rows() }
+        ",
+        ));
+        for name in [
+            "sum", "map", "zeros", "fill", "arange", "matmul", "vector", "insert",
+        ] {
+            for size in [288230376151711744, u64::MAX] {
+                let body = json!({"args": [size]}).to_string();
+                reply(post(port, name, &body), 400);
+                assert_eq!(rpc(port, "small", json!([1]))["result"], 2, "{name} {size}");
+            }
+        }
+        db.check("NOT EXISTS (SELECT 1 FROM T)");
+        assert_eq!(rpc(port, "insert", json!([3]))["result"], 3);
+        db.check("(SELECT count(*) = 1 AND max(n) = 3 FROM T)");
+    }
+
+    #[test]
     fn wrong_storage_class_is_neither_disclosed_nor_overwritten() {
         let mut db = Database::new();
         let port = db.start(&module(BANK));
