@@ -496,7 +496,7 @@ impl Normalize<'_> {
 
 // The scalar CFG lowers both sides of a binary expression. Never speculate
 // a runtime call or a potentially trapping RHS of a short-circuit condition.
-fn can_evaluate_eagerly(e: &Expr) -> bool {
+pub(super) fn can_evaluate_eagerly(e: &Expr) -> bool {
     match e {
         Expr::Var(..) | Expr::BoolLit(..) | Expr::IntLit(..) | Expr::FloatLit(..) => true,
         Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => can_evaluate_eagerly(expr),

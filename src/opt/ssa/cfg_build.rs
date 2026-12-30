@@ -317,6 +317,11 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
     match e {
         Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) | Expr::Var(_, _) => true,
         Expr::Unary { expr, .. } => expr_is_ssa_eligible(expr),
+        Expr::Binary {
+            op: BinOp::And | BinOp::Or,
+            rhs,
+            ..
+        } if !normalize::can_evaluate_eagerly(rhs) => false,
         Expr::Binary { lhs, rhs, .. } => expr_is_ssa_eligible(lhs) && expr_is_ssa_eligible(rhs),
         Expr::Call { args, .. } => args
             .iter()
