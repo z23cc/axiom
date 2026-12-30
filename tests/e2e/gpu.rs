@@ -1187,3 +1187,6 @@ fn main() -> u64 uses { Console, Data, Gpu, Io } {
     check_custom_gpu_trace(line, "axiom_kernel_light", 100_000, "auto", 65_536);
     let _ = std::fs::remove_file(&built.bin_path);
 }
+
+#[path = "gpu/custom.rs"]
+mod custom;
