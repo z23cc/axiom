@@ -462,7 +462,7 @@ fn verify_fn(
             floats: export.is_none() && fp::supports(f),
             ..Symbols::default()
         },
-        fresh_counter: 0,
+        initial_columns: Columns::new(),
         inline_depth: 0,
         expanding_enums: BTreeSet::new(),
         conditions_of: Vec::new(),
@@ -475,16 +475,13 @@ fn verify_fn(
         in_measure: false,
     };
 
+    let mut init_state = SymState::default();
     for table in tables.values() {
         for field in &table.fields {
-            if let Some(ty) = builder.column_ty(&table.name, &field.name) {
-                let column = initial_column(&table.name, &field.name);
-                builder.symbols.declare(&column, column_sort(&ty));
-            }
+            builder.havoc_column(&table.name, &field.name, "", &mut init_state);
         }
     }
-
-    let mut init_state = SymState::default();
+    builder.initial_columns = init_state.tables.clone();
     let mut check_entry = !f.requires.is_empty();
 
     for p in &f.params {

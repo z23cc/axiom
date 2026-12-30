@@ -2,8 +2,8 @@ use super::*;
 
 fn variables() -> Symbols {
     let mut s = Symbols::default();
-    s.declare("x", "Int");
-    s.declare("y", "Int");
+    s.add("x".into(), "Int", None);
+    s.add("y".into(), "Int", None);
     s
 }
 
@@ -70,7 +70,7 @@ fn arithmetic_limits_and_large_contexts_defer_to_z3() {
     let a = [format!("(<= (- x y) {big})"), "(<= (+ x y) 1)".into()];
     assert!(!entry_sat(&s, &a));
     for i in 0..MAX_SYMBOLS {
-        s.declare(&format!("v{i}"), "Int");
+        s.add(format!("v{i}"), "Int", None);
     }
     assert!(!entry_sat(&s, &[]));
     assert!(!proves(&s, &obligation(&[], "true")));

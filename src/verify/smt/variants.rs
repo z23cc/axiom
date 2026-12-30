@@ -29,15 +29,14 @@ impl SmtBuilder<'_> {
             ));
             return SymVal::Opaque(TypeExpr::Named(def.name.clone()));
         }
-        let tag = format!("{prefix}!tag");
-        self.symbols.declare(&tag, "Int");
+        let tag = self.symbols.fresh(&format!("{prefix}.tag"), "Int");
         assumptions.push(format!("(and (<= 0 {tag}) (< {tag} {count}))"));
         inspect.push((format!("{human}.tag"), tag.clone()));
         let mut cases = Vec::with_capacity(count);
         for (i, variant) in def.variants.iter().enumerate() {
             let ty = TypeExpr::Typestate(def.name.clone(), variant.name.clone());
             let value = self.make_param_val(
-                &format!("{prefix}!{i}"),
+                &format!("{prefix}.{}", variant.name),
                 &format!("{human}.{}", variant.name),
                 &ty,
                 assumptions,

@@ -150,26 +150,7 @@ impl Z3Session {
 
     fn run_query(&mut self, script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, String> {
         self.submit(script)?;
-
-        let mut status = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("z3 pipe closed unexpectedly".into());
-            }
-            if line.contains(SENTINEL) {
-                break;
-            }
-            let tr = line.trim();
-            if status.is_empty() && !tr.is_empty() {
-                status = tr.to_string();
-            }
-        }
+        let status = self.statuses(1)?.remove(0);
 
         let mut model_raw = String::new();
         if status == "sat" {
@@ -181,23 +162,7 @@ impl Z3Session {
                     .write_all(format!("\n(echo \"{}\")\n", SENTINEL).as_bytes())
                     .map_err(|e| e.to_string())?;
                 self.stdin.flush().map_err(|e| e.to_string())?;
-                loop {
-                    line.clear();
-                    let n = self
-                        .stdout
-                        .read_line(&mut line)
-                        .map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        return Err("z3 pipe closed during get-value".into());
-                    }
-                    if line.contains(SENTINEL) {
-                        break;
-                    }
-                    if !model_raw.is_empty() {
-                        model_raw.push(' ');
-                    }
-                    model_raw.push_str(line.trim());
-                }
+                model_raw = self.answer()?.join(" ");
             }
         }
 
@@ -206,33 +171,43 @@ impl Z3Session {
 
     fn run_batch_statuses(&mut self, script: &str, count: usize) -> Result<Vec<String>, String> {
         self.submit(script)?;
+        self.statuses(count)
+    }
 
-        let mut statuses = Vec::with_capacity(count);
-        let mut line = String::new();
+    /// The lines up to the sentinel. After an error the solver goes on without the command that it
+    /// did not understand, so its other lines answer another question.
+    fn answer(&mut self) -> Result<Vec<String>, String> {
+        let mut lines = Vec::new();
         loop {
-            line.clear();
+            let mut line = String::new();
             let n = self
                 .stdout
                 .read_line(&mut line)
                 .map_err(|e| e.to_string())?;
             if n == 0 {
-                return Err("z3 pipe closed unexpectedly during batch".into());
+                return Err("z3 pipe closed unexpectedly".into());
             }
             if line.contains(SENTINEL) {
                 break;
             }
-            let tr = line.trim();
-            if matches!(tr, "unsat" | "sat" | "unknown") {
-                statuses.push(tr.to_string());
+            let line = line.trim();
+            if !line.is_empty() {
+                lines.push(line.to_string());
             }
         }
-        if statuses.len() != count {
-            return Err(format!(
-                "z3 batch status count mismatch: expected {count}, got {}",
-                statuses.len()
-            ));
+        match lines.iter().find(|line| line.starts_with("(error")) {
+            Some(error) => Err(error.clone()),
+            None => Ok(lines),
         }
-        Ok(statuses)
+    }
+
+    fn statuses(&mut self, count: usize) -> Result<Vec<String>, String> {
+        let lines = self.answer()?;
+        let is_status = |line: &String| matches!(line.as_str(), "unsat" | "sat" | "unknown");
+        if lines.len() != count || !lines.iter().all(is_status) {
+            return Err(format!("z3 gave {lines:?} for {count} checks"));
+        }
+        Ok(lines)
     }
 }
 
@@ -253,7 +228,7 @@ struct MultiCoreZ3Pool {
 }
 
 fn z3_unsat_disk_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("axiom_v14_z3_unsat_cache.bin")
+    std::env::temp_dir().join("axiom_v15_z3_unsat_cache.bin")
 }
 
 fn load_z3_unsat_disk_cache() -> HashMap<[u8; 32], Z3Reply> {
@@ -261,7 +236,7 @@ fn load_z3_unsat_disk_cache() -> HashMap<[u8; 32], Z3Reply> {
     let Ok(bytes) = std::fs::read(z3_unsat_disk_path()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXZ314\0\0" {
+    if bytes.len() < 8 || &bytes[0..8] != b"AXZ315\0\0" {
         return map;
     }
     let mut pos = 8usize;
@@ -287,7 +262,7 @@ fn append_z3_unsat_disk_cache(key: &[u8; 32]) {
         .unwrap_or(true);
     let mut rec = Vec::with_capacity(40);
     if needs_header {
-        rec.extend_from_slice(b"AXZ314\0\0");
+        rec.extend_from_slice(b"AXZ315\0\0");
     }
     rec.extend_from_slice(key);
     if let Ok(mut f) = std::fs::OpenOptions::new()

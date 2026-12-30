@@ -104,7 +104,8 @@ impl SymVal {
     }
 }
 
-/// A constant of a proof. User names hold neither `!` nor `.`, so every other name has one.
+/// A constant of a proof. Its name ends in `!` and its index, so no two are equal, and none is a
+/// word of SMT-LIB, whatever the program calls its variables.
 pub(super) struct Symbol {
     pub(super) name: String,
     pub(super) sort: &'static str,
@@ -138,10 +139,13 @@ impl Symbols {
         });
     }
 
-    pub(super) fn declare(&mut self, name: &str, sort: &'static str) {
-        if !self.by_name.contains_key(name) {
-            self.add(name.to_string(), sort, None);
-        }
+    /// A new constant. `label` only makes the problem easier to read.
+    pub(super) fn fresh(&mut self, label: &str, sort: &'static str) -> String {
+        let simple = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+        let label = label.replace(|c| !simple(c), "_");
+        let name = format!("{label}!{}", self.list.len());
+        self.add(name.clone(), sort, None);
+        name
     }
 
     /// `term`, or its name if it is long. The name means the same on every path.
@@ -212,11 +216,6 @@ pub(super) fn truncating(op: &str, ty: &TypeExpr, lhs: &str, rhs: &str) -> Strin
     format!("(let ((n! {lhs}) (d! {rhs})) (ite (>= n! 0) ({op} n! d!) (- ({op} (- n!) d!))))")
 }
 
-/// The content of a table column when the function starts.
-pub(super) fn initial_column(table: &str, field: &str) -> String {
-    format!("{table}.{field}!0")
-}
-
 pub(super) fn column_sort(ty: &TypeExpr) -> &'static str {
     match ty {
         TypeExpr::Bool => "(Array Int Bool)",
@@ -235,13 +234,15 @@ pub(super) struct Obligation {
     pub(super) inspect_exprs: Vec<(String, String)>, // (human_label, smt_expr)
 }
 
+pub(super) type Columns = BTreeMap<(String, String), String>;
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SymState {
     pub(super) vars: BTreeMap<String, SymVal>,
     /// What each `let` in scope hid, oldest first.
     pub(super) shadowed: Vec<(String, Option<SymVal>)>,
-    /// The array in each (table, field) column that may differ from the initial one.
-    pub(super) tables: BTreeMap<(String, String), String>,
+    /// The array in each (table, field) column.
+    pub(super) tables: Columns,
     pub(super) path_conds: Vec<String>,
     pub(super) assumptions: Vec<String>,
     pub(super) inspect_exprs: Vec<(String, String)>,
@@ -275,13 +276,6 @@ impl SymState {
         let mut then = self;
         then.path_conds.push(cond.to_string());
         (then, other)
-    }
-
-    pub(super) fn column(&self, table: &str, field: &str) -> String {
-        match self.tables.get(&(table.to_string(), field.to_string())) {
-            Some(changed) => changed.clone(),
-            None => initial_column(table, field),
-        }
     }
 
     pub(super) fn var_tys(&self) -> impl Fn(&str) -> VarTy + '_ {

@@ -238,10 +238,9 @@ impl<'a> SmtBuilder<'a> {
                                 )?,
                         };
                         if let Some(new_smt) = new_val.smt_expr() {
-                            let arr = cur.column(table, field);
+                            let arr = cur.tables.get_mut(&(table.clone(), field.clone()))?;
                             let updated = format!("(store {arr} {ksmt} {new_smt})");
-                            let updated = self.symbols.short(column_sort(&fty), updated);
-                            cur.tables.insert((table.clone(), field.clone()), updated);
+                            *arr = self.symbols.short(column_sort(&fty), updated);
                         }
                     }
                     LValue::Index { base, index, .. } => {

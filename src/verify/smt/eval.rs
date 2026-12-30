@@ -22,7 +22,8 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) call_graph: &'a CallGraph,
     pub(super) drop_writers: &'a BTreeSet<String>,
     pub(super) symbols: Symbols,
-    pub(super) fresh_counter: usize,
+    /// The columns when the function starts.
+    pub(super) initial_columns: Columns,
     pub(super) inline_depth: usize,
     pub(super) expanding_enums: BTreeSet<String>,
     /// The functions of which a condition is being evaluated, outermost first.
@@ -314,26 +315,25 @@ impl<'a> SmtBuilder<'a> {
     ) -> SymVal {
         match ty {
             TypeExpr::U64 | TypeExpr::Key(_) => {
-                self.symbols.declare(prefix, "Int");
-                assumptions.push(u64_domain(prefix));
-                inspect.push((human_prefix.to_string(), prefix.to_string()));
-                SymVal::Int(prefix.to_string(), ty.clone())
+                let name = self.symbols.fresh(prefix, "Int");
+                assumptions.push(u64_domain(&name));
+                inspect.push((human_prefix.to_string(), name.clone()));
+                SymVal::Int(name, ty.clone())
             }
             TypeExpr::I64 => {
-                self.symbols.declare(prefix, "Int");
-                assumptions.push(i64_domain(prefix));
-                inspect.push((human_prefix.to_string(), prefix.to_string()));
-                SymVal::Int(prefix.to_string(), TypeExpr::I64)
+                let name = self.symbols.fresh(prefix, "Int");
+                assumptions.push(i64_domain(&name));
+                inspect.push((human_prefix.to_string(), name.clone()));
+                SymVal::Int(name, TypeExpr::I64)
             }
             TypeExpr::Bool => {
-                self.symbols.declare(prefix, "Bool");
-                inspect.push((human_prefix.to_string(), prefix.to_string()));
-                SymVal::Bool(prefix.to_string())
+                let name = self.symbols.fresh(prefix, "Bool");
+                inspect.push((human_prefix.to_string(), name.clone()));
+                SymVal::Bool(name)
             }
             TypeExpr::F64 if self.symbols.floats => {
                 // Inspect the input bits, since an SMT NaN has no unique payload.
-                let bits = format!("{prefix}!bits");
-                self.symbols.declare(&bits, "(_ BitVec 64)");
+                let bits = self.symbols.fresh(prefix, "(_ BitVec 64)");
                 inspect.push((human_prefix.to_string(), bits.clone()));
                 fp::from_bits(&bits)
             }
@@ -365,14 +365,11 @@ impl<'a> SmtBuilder<'a> {
                         _ => TypeExpr::U64,
                     };
                     let arr = if elem_ty == TypeExpr::U64 {
-                        let a = format!("{prefix}!arr");
-                        self.symbols.declare(&a, "(Array Int Int)");
-                        a
+                        self.symbols.fresh(prefix, "(Array Int Int)")
                     } else {
                         String::new()
                     };
-                    let len = format!("{prefix}!len");
-                    self.symbols.declare(&len, "Int");
+                    let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
                     assumptions.push(format!("(and (>= {len} 0) (<= {len} {U64_MAX_STR}))"));
                     inspect.push((format!("{human_prefix}.len"), len.clone()));
                     return SymVal::Vec {
@@ -383,12 +380,11 @@ impl<'a> SmtBuilder<'a> {
                     };
                 }
                 if let Some(val_ty) = tracked_map_val_ty(sname) {
-                    let vals = format!("{prefix}!vals");
-                    let has = format!("{prefix}!has");
-                    let len = format!("{prefix}!len");
-                    self.symbols.declare(&vals, "(Array Int Int)");
-                    self.symbols.declare(&has, "(Array Int Bool)");
-                    self.symbols.declare(&len, "Int");
+                    let vals = self.symbols.fresh(prefix, "(Array Int Int)");
+                    let has = self
+                        .symbols
+                        .fresh(&format!("{prefix}.has"), "(Array Int Bool)");
+                    let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
                     assumptions.push(format!("(and (>= {len} 0) (<= {len} {U64_MAX_STR}))"));
                     inspect.push((format!("{human_prefix}.len"), len.clone()));
                     return SymVal::Map {
@@ -444,8 +440,9 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
     ) -> Option<SymVal> {
         let ty = self.column_ty(table, field)?;
-        let cell = format!("(select {} {key})", state.column(table, field));
-        let initial_cell = format!("(select {} {key})", initial_column(table, field));
+        let column = (table.to_string(), field.to_string());
+        let cell = format!("(select {} {key})", state.tables.get(&column)?);
+        let initial_cell = format!("(select {} {key})", self.initial_columns.get(&column)?);
         let (lo, hi) = match ty {
             TypeExpr::U64 | TypeExpr::Key(_) => ("0", U64_MAX_STR),
             TypeExpr::I64 => (I64_MIN_STR, I64_MAX_STR),
@@ -477,9 +474,8 @@ impl<'a> SmtBuilder<'a> {
         let Some(ty) = self.column_ty(table, field) else {
             return;
         };
-        self.fresh_counter += 1;
-        let arr = format!("{prefix}!{table}.{field}!{}", self.fresh_counter);
-        self.symbols.declare(&arr, column_sort(&ty));
+        let label = format!("{prefix}_{table}.{field}");
+        let arr = self.symbols.fresh(&label, column_sort(&ty));
         state
             .tables
             .insert((table.to_string(), field.to_string()), arr);
@@ -544,22 +540,14 @@ impl<'a> SmtBuilder<'a> {
             };
             *v = merged;
         }
-        let columns: BTreeSet<_> = then_state
-            .tables
-            .keys()
-            .chain(other_state.tables.keys())
-            .cloned()
-            .collect();
-        for (table, field) in columns {
-            let a = then_state.column(&table, &field);
-            let b = other_state.column(&table, &field);
-            let merged = if a == b {
-                a
+        for ((column, a), b) in then_state.tables.iter().zip(other_state.tables.values()) {
+            if a != b {
+                let sort = column_sort(&self.column_ty(&column.0, &column.1)?);
+                let merged = self.symbols.short(sort, format!("(ite {cond} {a} {b})"));
+                state.tables.insert(column.clone(), merged);
             } else {
-                let sort = column_sort(&self.column_ty(&table, &field)?);
-                self.symbols.short(sort, format!("(ite {cond} {a} {b})"))
-            };
-            state.tables.insert((table, field), merged);
+                state.tables.insert(column.clone(), a.clone());
+            }
         }
         for (side, guard) in [(&mut then_state, cond), (&mut other_state, &not_cond)] {
             for learned in side.assumptions.drain(known..) {
@@ -845,16 +833,7 @@ impl<'a> SmtBuilder<'a> {
         ty: &TypeExpr,
         assumptions: &mut Vec<String>,
     ) -> SymVal {
-        self.fresh_counter += 1;
-        let sym_prefix = format!("{}!{}", prefix, self.fresh_counter);
-        let mut dummy_inspect = Vec::new();
-        self.make_param_val(
-            &sym_prefix,
-            &sym_prefix,
-            ty,
-            assumptions,
-            &mut dummy_inspect,
-        )
+        self.make_param_val(prefix, prefix, ty, assumptions, &mut Vec::new())
     }
 
     /// `condition`, which a call of `callee` brings with it: from its `requires`, its `ensures` or
@@ -903,6 +882,17 @@ impl<'a> SmtBuilder<'a> {
         Some(())
     }
 
+    /// The function that `callee(..)` runs. A variable hides the function with its name.
+    fn called_fn(&mut self, callee: &str, state: &SymState) -> Option<FnDef> {
+        if state.vars.contains_key(callee) {
+            self.unsupported_reason = Some(format!(
+                "`{callee}` is a variable, and a proof does not follow a call of its value"
+            ));
+            return None;
+        }
+        self.fns.get(callee).cloned()
+    }
+
     pub(super) fn eval_call_interprocedural(
         &mut self,
         callee: &str,
@@ -914,7 +904,7 @@ impl<'a> SmtBuilder<'a> {
         if (callee == "secret" || callee == "taint") && args.len() == 1 {
             return self.eval_expr(&args[0].expr, state, initial, check_safety);
         }
-        let callee_fn = self.fns.get(callee)?.clone();
+        let callee_fn = self.called_fn(callee, state)?;
         let mut eval_args = Vec::with_capacity(args.len());
         for (p, a) in callee_fn.params.iter().zip(args) {
             let v = self.eval_expr(&a.expr, state, initial, check_safety)?;
@@ -2085,7 +2075,7 @@ impl<'a> SmtBuilder<'a> {
     ) -> Option<Vec<(SymState, SymVal)>> {
         if let Expr::Call { callee, args, .. } = inner {
             if self.inline_depth < 4 && callee != &self.cur_fn_name {
-                if let Some(callee_fn) = self.fns.get(callee).cloned() {
+                if let Some(callee_fn) = self.called_fn(callee, cur) {
                     if callee_fn.requires.is_empty()
                         && callee_fn.ensures.is_empty()
                         && callee_fn.fails.is_empty()
