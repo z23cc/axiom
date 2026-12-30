@@ -708,33 +708,32 @@ impl Parser {
     }
 }
 
-/// Whether a branch of an `if` gives a value.
+/// Whether an `if` can be a value: a branch gives a value and every other branch gives one, too, or
+/// leaves the function.
 fn has_value(stmt: &Stmt) -> bool {
-    matches!(stmt, Stmt::If { then_blk, else_blk, .. }
-        if then_blk.tail.is_some() || else_blk.as_ref().is_some_and(|b| b.tail.is_some()))
+    matches!(stmt, Stmt::If { then_blk, else_blk: Some(else_blk), .. }
+        if (then_blk.tail.is_some() || else_blk.tail.is_some())
+            && [then_blk, else_blk]
+                .iter()
+                .all(|b| b.tail.is_some() || block_always_terminates(b)))
 }
 
-/// Ends a block with an `if`. It is the value of the block if a branch gives a value and every
-/// other branch gives one, too, or leaves the function. Otherwise it is one more statement.
+/// Ends a block with an `if`, which is the value of the block if it can be one. Otherwise it is
+/// one more statement.
 fn end_with_if(stmts: &mut Vec<Stmt>, end: Stmt) -> Option<Box<Expr>> {
+    let has_value = has_value(&end);
     match end {
         Stmt::If {
             cond,
             then_blk,
             else_blk: Some(else_blk),
             span,
-        } if (then_blk.tail.is_some() || else_blk.tail.is_some())
-            && [&then_blk, &else_blk]
-                .iter()
-                .all(|b| b.tail.is_some() || block_always_terminates(b)) =>
-        {
-            Some(Box::new(Expr::IfExpr {
-                cond: Box::new(cond),
-                then_blk,
-                else_blk,
-                span,
-            }))
-        }
+        } if has_value => Some(Box::new(Expr::IfExpr {
+            cond: Box::new(cond),
+            then_blk,
+            else_blk,
+            span,
+        })),
         end => {
             stmts.push(end);
             None
