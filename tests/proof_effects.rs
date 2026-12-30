@@ -509,6 +509,10 @@ fn untracked_container_and_operator_results_need_simulation() {
             "fn f() -> u64 CLAIM { let mut v = Vec.new(); v.push(3); v[0] }",
             "r == 3",
         ),
+        (
+            r#"fn f() -> u64 CLAIM { if "abc" == "abc" { 1 } else { 2 } }"#,
+            "r == 1",
+        ),
     ] {
         assert_claim(source, claim, Proven);
     }
@@ -522,7 +526,7 @@ fn untracked_container_and_operator_results_need_simulation() {
             "r == 1",
         ),
         (
-            r#"fn f() -> u64 CLAIM { if "abc" == "abc" { 1 } else { 2 } }"#,
+            r#"fn f() -> u64 CLAIM { if Str.contains("abc", "b") { 1 } else { 2 } }"#,
             "r == 1",
         ),
         (
@@ -1008,4 +1012,33 @@ fn copying_a_struct_that_holds_a_vector_falls_back() {
     ] {
         assert_statuses(source, &[("f", FallbackSim)]);
     }
+}
+
+#[test]
+fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
+    assert_statuses(
+        "table T { n: u64 }
+         @client fn a(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 100 } {
+             @server { 100 - x }
+         }
+         @client fn b(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 101 } {
+             let y = @server { let d = 100 - x; d }; y + 1
+         }
+         @client fn c(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 99 } {
+             @server { 100 - x }
+         }
+         @client fn d(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 100 } {
+             let x2 = @server { if x > 5 { return 1; } x }; x2
+         }
+         @client fn put(k: Key<T>, x: u64) -> u64 uses { T } ensures |r| { T[k].n == x && r == x } {
+             @server { T[k].n = x; }; T[k].n
+         }",
+        &[
+            ("a", Proven),
+            ("b", Proven),
+            ("c", ProofFailed),
+            ("d", FallbackSim),
+            ("put", Proven),
+        ],
+    );
 }

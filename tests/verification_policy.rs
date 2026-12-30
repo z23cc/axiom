@@ -56,16 +56,16 @@ fn passing_check_distinguishes_zero_obligations_from_a_proof() {
 
 #[test]
 fn fallback_requires_interpretation_and_still_checks_the_postcondition() {
-    // String equality is executable but unsupported by the SMT encoder.
+    // Str.contains is executable but unsupported by the SMT encoder.
     let source = r#"module policy
-        fn main() -> u64 ensures |r| { "a" == "a" } { 7 }"#;
+        fn main() -> u64 ensures |r| { Str.contains("a", "a") } { 7 }"#;
     let proofs = check_policy(source, "FALLBACK_SIM", 0, 1);
     assert_eq!(proofs[0]["status"], "FALLBACK_SIM");
     let (out, _) = cli(source, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 7"), "{out}");
 
     let invalid = r#"module policy
-        fn main() -> u64 ensures |r| { "a" == "b" } { 7 }"#;
+        fn main() -> u64 ensures |r| { Str.contains("a", "b") } { 7 }"#;
     let (_, err) = cli(invalid, &["run"], 1);
     assert!(err.contains("ensures violated"), "{err}");
 }
@@ -159,4 +159,19 @@ fn deferred_symbol_graph_preserves_rejection_diagnostics() {
         let (diagnostic, _) = cli(src, args, 2);
         assert_eq!(diagnostic, check, "{args:?}");
     }
+}
+
+#[test]
+fn loop_updating_two_variables_without_invariant_falls_back() {
+    let source = "module policy
+        fn last(n: u64) -> u64 requires { n < 100 } ensures |r| { r == 0 } {
+            let mut c: u64 = n; let mut a: u64 = 0;
+            while c > 0 { c -= 1; a = c; }
+            a + c
+        }";
+    let m = axiom::parser::parse_module(source).unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+    let v = axiom::smt::verify_single_fn(&m, "last").unwrap();
+    assert_eq!(v.status, axiom::smt::VerifyStatus::FallbackSim, "{v:?}");
 }

@@ -616,3 +616,173 @@ fn functions_without_refined_types_stay_unchecked() {
         assert_eq!(f.status, expected, "{f:?}");
     }
 }
+
+#[test]
+fn type_parameter_hides_refined_alias_of_same_name() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let source = program(
+        "type T = u64 where self < 3;
+         fn same<T>(x: T, n: u64) -> u64 ensures |r| { r == 0 } {
+             if x < 3 { 0 } else { 1 }
+         }",
+    );
+    let m = parse_module(&source).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let same = verify_module(&m)
+        .into_iter()
+        .find(|v| v.fn_name == "same")
+        .unwrap();
+    assert_ne!(same.status, VerifyStatus::Proven, "{same:?}");
+}
+
+#[test]
+fn generic_call_with_type_parameter_named_like_alias_stays_unchecked() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let source = "module m
+        type T = u64 where self < 3;
+        fn same<T>(x: T) -> T { x }
+        fn main() -> u64 { same(20) }";
+    let m = parse_module(source).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let results = verify_module(&m);
+    for name in ["same", "main"] {
+        let v = results.iter().find(|r| r.fn_name == name).unwrap();
+        assert_eq!(v.status, VerifyStatus::Unchecked, "{v:?}");
+    }
+}
+
+#[test]
+fn refined_types_check_writes_externs_effects_and_try_statements() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let check_statuses = |source: &str, expected: &[(&str, VerifyStatus)]| {
+        let m = parse_module(source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+        let results = verify_module(&m);
+        for (name, status) in expected {
+            let v = results.iter().find(|r| r.fn_name == *name).unwrap();
+            assert_eq!(&v.status, status, "{name}: {v:?}");
+        }
+    };
+
+    check_statuses(
+        "module m
+         struct Pair { a: u64 }
+         type ValidPair = Pair where self.a > 0;
+         struct Holder { v: Vec }
+         type NonEmptyHolder = Holder where self.v.len() > 0;
+         type FirstPos = Vec where self.len() > 0 && self[0] > 0;
+         struct G { v: FirstPos }
+         fn victim() -> u64 ensures |r| { r > 0 } {
+             let mut p: ValidPair = Pair { a: 1 };
+             let mut i: u64 = 0;
+             while i < 1 invariant { i <= 1 } decreases 1 - i { p.a = 0; i += 1; }
+             p.a
+         }
+         fn good() -> u64 ensures |r| { r > 0 } {
+             let mut p: ValidPair = Pair { a: 1 };
+             let mut i: u64 = 0;
+             while i < 1 invariant { i <= 1 } decreases 1 - i { p.a = 5; i += 1; }
+             p.a
+         }
+         fn break_pair(mut p: ValidPair) ensures { true } { p.a = 0; }
+         fn keep_pair(mut p: ValidPair) ensures { true } { p.a = 3; }
+         fn plain(mut p: ValidPair) { p.a = 0; }
+         fn use_pair() -> u64 ensures |r| { r > 0 } {
+             let mut p: ValidPair = Pair { a: 1 }; keep_pair(mut p); p.a
+         }
+         fn break_vec(mut v: FirstPos) ensures { true } { v[0] = 0; }
+         fn clear(mut h: NonEmptyHolder) ensures { true } { h.v.clear(); }
+         fn push(mut h: NonEmptyHolder) ensures { true } { h.v.push(1); }
+         fn gclear(mut g: G) { g.v.clear(); }",
+        &[
+            ("victim", VerifyStatus::ProofFailed),
+            ("break_pair", VerifyStatus::ProofFailed),
+            ("plain", VerifyStatus::ProofFailed),
+            ("break_vec", VerifyStatus::ProofFailed),
+            ("clear", VerifyStatus::ProofFailed),
+            ("gclear", VerifyStatus::ProofFailed),
+            ("good", VerifyStatus::Proven),
+            ("keep_pair", VerifyStatus::Proven),
+            ("use_pair", VerifyStatus::Proven),
+            ("push", VerifyStatus::Proven),
+        ],
+    );
+
+    check_statuses(
+        "module m
+         type Pos = u64 where self > 0;
+         effect Send { fn send(x: Pos) -> u64; }
+         extern fn ext_sink(x: Pos) -> u64;
+         fn bad_sender() -> u64 uses { Send } ensures |r| { true } { Send.send(0) }
+         fn bad2() -> u64 uses { Send } { Send.send(0) }
+         fn ok_send() -> u64 uses { Send } { Send.send(1) }
+         fn bad_ffi() -> u64 uses { Ffi } { sanitize(ext_sink(0)) }
+         fn ok_ffi() -> u64 uses { Ffi } ensures |r| { true } { sanitize(ext_sink(1)) }",
+        &[
+            ("bad_sender", VerifyStatus::ProofFailed),
+            ("bad2", VerifyStatus::ProofFailed),
+            ("ok_send", VerifyStatus::Proven),
+            ("bad_ffi", VerifyStatus::ProofFailed),
+            ("ok_ffi", VerifyStatus::Proven),
+        ],
+    );
+
+    check_statuses(
+        "module m
+         struct Inspector { tag: u64 }
+         impl Inspector { fn check(self: Inspector, v: Vec) -> u64 { v.len() } }
+         fn caller(v: Vec) -> u64 requires { v.len() == 2 } ensures |r| { r == 2 } {
+             let ins = Inspector { tag: 1 };
+             let ignored = ins.check(v);
+             v.len()
+         }",
+        &[("caller", VerifyStatus::Proven)],
+    );
+
+    check_statuses(
+        r#"module m
+         type Pos = u64 where self > 0;
+         struct Config { count: Pos }
+         fn banner(n: u64) -> str {
+             let mut i: u64 = 0; while i < n { i = i +% 1; } "total count reached"
+         }
+         fn local(n: u64) -> u64 {
+             let mut count: u64 = 0; while count < n { count = count +% 1; } count
+         }
+         fn show(c: Config) -> u64 {
+             let mut i: u64 = 0; while i < c.count { i = i +% 1; } i
+         }
+         fn make(n: u64) -> Config { Config { count: n } }
+         fn make2() -> Config { Config { count: 2 } }"#,
+        &[
+            ("banner", VerifyStatus::Unchecked),
+            ("local", VerifyStatus::Unchecked),
+            ("show", VerifyStatus::Unchecked),
+            ("make", VerifyStatus::ProofFailed),
+            ("make2", VerifyStatus::Proven),
+        ],
+    );
+
+    check_statuses(
+        "module m
+         fn check_ok(x: u64) -> Result<u64, u64> { if x == 0 { Err(1) } else { Ok(x) } }
+         fn a(x: u64) -> Result<u64, u64> ensures |r| { true } { check_ok(x)?; Ok(100 / x) }
+         fn b(x: u64) -> Result<u64, u64>
+             ensures |r| { match r { Ok(v) => v > 0, Err(e) => x > 0 } }
+         { check_ok(x)?; Ok(x) }
+         fn c(x: u64) -> Result<u64, u64>
+             ensures |r| { match r { Ok(v) => v > 0, Err(e) => x == 0 && e == 1 } }
+         { check_ok(x)?; Ok(x) }",
+        &[
+            ("a", VerifyStatus::Proven),
+            ("b", VerifyStatus::ProofFailed),
+            ("c", VerifyStatus::Proven),
+        ],
+    );
+}

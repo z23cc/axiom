@@ -70,3 +70,18 @@ fn installed_solvers() -> Vec<u8> {
     }
     found.into_bytes()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::hmac;
+    use crate::util::sha256::to_hex;
+
+    #[test]
+    fn hmac_sha256_matches_expected_digest() {
+        let key: [u8; 32] = std::array::from_fn(|i| (i + 1) as u8);
+        assert_eq!(
+            to_hex(&hmac(&key, b"axiom")),
+            "c78e1bc84efa7392bb20938ac917268628dd38270fb1a7524b1549da42a17b81"
+        );
+    }
+}

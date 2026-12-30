@@ -803,7 +803,7 @@ fn loops_in_measures_add_no_facts() {
 fn untracked_requires_clause_reports_precondition_unknown() {
     let m = parse_module(
         r#"module m
-        fn f() -> u64 requires { "left" == "right" } ensures |r| { r == 1 } { 0 }"#,
+        fn f() -> u64 requires { Str.contains("left", "right") } ensures |r| { r == 1 } { 0 }"#,
     )
     .unwrap();
     let chk = axiom::check::check_module(&m);
@@ -814,6 +814,102 @@ fn untracked_requires_clause_reports_precondition_unknown() {
         v.note
             .as_deref()
             .is_some_and(|n| n.starts_with("PRECONDITION_UNKNOWN")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn text_length_requires_passes_unchecked_and_proves_numeric_contract() {
+    verify_fn(
+        "fn first(s: str) -> u64 requires { s.len() > 0 } { Str.byte_at(s, 0) }",
+        "first",
+        VerifyStatus::Unchecked,
+    );
+    verify_fn(
+        "fn f(s: str, k: u64) -> u64 requires { s.len() > 0, k < 100 } ensures |r| { r > k } { k + 1 }",
+        "f",
+        VerifyStatus::Proven,
+    );
+}
+
+#[test]
+fn untracked_text_requires_clause_proves_unrelated_ensures_or_falls_back() {
+    verify_fn(
+        r#"fn sub(s: str, k: u64) -> u64
+               requires { Str.contains(s, "a"), k < 9 }
+               ensures |r| { r < 10 } { k + 1 }"#,
+        "sub",
+        VerifyStatus::Proven,
+    );
+    let m = parse_module(
+        r#"module m
+        fn sub(s: str, k: u64) -> u64
+            requires { Str.contains(s, "a"), k < 9 }
+            ensures |r| { r < 5 } { k + 1 }"#,
+    )
+    .unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+    let v = smt::verify_single_fn(&m, "sub").unwrap();
+    assert_eq!(v.status, VerifyStatus::FallbackSim, "{v:?}");
+    assert!(
+        v.note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("PRECONDITION_UNKNOWN")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn text_length_callers_check_requires_and_prove_length_bounds() {
+    let m = parse_module(
+        r#"module m
+        fn first(s: str) -> u64 requires { s.len() > 0 } { Str.byte_at(s, 0) }
+        fn ok() -> u64 ensures |r| { true } { first("x") }
+        fn empty() -> u64 ensures |r| { true } { first("") }
+        fn unguarded(s: str) -> u64 ensures |r| { true } { first(s) }
+        fn g(s: str) -> u64 requires { s.len() > 3 } ensures |r| { r < 4 } { s.len() }"#,
+    )
+    .unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+    for (name, expected) in [
+        ("first", VerifyStatus::Unchecked),
+        ("ok", VerifyStatus::Proven),
+        ("empty", VerifyStatus::ProofFailed),
+        ("unguarded", VerifyStatus::ProofFailed),
+        ("g", VerifyStatus::ProofFailed),
+    ] {
+        let v = smt::verify_single_fn(&m, name).unwrap();
+        assert_eq!(v.status, expected, "{name}: {v:?}");
+    }
+}
+
+#[test]
+fn text_equality_tracks_length_transitivity_and_contradictions() {
+    verify_fn(
+        r#"fn f(s: str) -> u64 requires { s == "ok" } ensures |r| { r == 2 } { s.len() }"#,
+        "f",
+        VerifyStatus::Proven,
+    );
+    verify_fn(
+        "fn f(a: str, b: str, c: str) -> bool requires { a == b, b == c } ensures |r| { r } { a == c }",
+        "f",
+        VerifyStatus::Proven,
+    );
+    let m = parse_module(
+        r#"module m
+        fn f(s: str) -> u64 requires { s == "a", s == "b" } ensures |r| { r == 0 } { 0 }"#,
+    )
+    .unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+    let v = smt::verify_single_fn(&m, "f").unwrap();
+    assert_eq!(v.status, VerifyStatus::ProofFailed, "{v:?}");
+    assert!(
+        v.note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("UNSATISFIABLE_PRECONDITION")),
         "{v:?}"
     );
 }

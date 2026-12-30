@@ -902,3 +902,139 @@ test "double_safe zero" {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn cli_isolated(root: &std::path::Path, args: &[&str], code: i32) -> String {
+    use std::process::{Command, Stdio};
+
+    let home = root.join("home");
+    let state = root.join("state");
+    let tmp = root.join("tmp");
+    for d in [&home, &state, &tmp] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let stdout = root.join("stdout");
+    let stderr = root.join("stderr");
+    let status = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(root)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("TMPDIR", &tmp)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .status()
+        .unwrap();
+    let stdout = fs::read_to_string(&stdout).unwrap();
+    let stderr = fs::read_to_string(&stderr).unwrap();
+    assert_eq!(
+        status.code(),
+        Some(code),
+        "{args:?}: {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    stdout
+}
+
+#[test]
+fn edited_or_forged_proof_cache_is_ignored_while_untouched_cache_hits() {
+    let root = test_dir("proof-cache-seal");
+    let file = root.join("main.ax");
+    let cache = root.join(".axiom/proof_cache.tsv");
+
+    fs::write(
+        &file,
+        "module m\nfn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }\n",
+    )
+    .unwrap();
+    let first = cli_isolated(&root, &["check", "main.ax", "--incremental", "--json"], 0);
+    assert!(first.contains("\"z3_invocations\":1"), "{first}");
+    let second = cli_isolated(&root, &["check", "main.ax", "--incremental", "--json"], 0);
+    assert!(
+        second.contains("\"z3_cache_hits\":1") && second.contains("\"z3_invocations\":0"),
+        "{second}"
+    );
+
+    fs::write(&file, "module m\nfn f(x: u64) -> u64 { x }\n").unwrap();
+    cli_isolated(&root, &["check", "main.ax", "--json"], 0);
+    let raw = fs::read_to_string(&cache).unwrap();
+    let header = raw.lines().next().unwrap().to_string();
+    let edited = raw.replace("\tUNCHECKED\t0\t0", "\tPROVEN\t1\t1");
+    assert_ne!(raw, edited);
+    fs::write(&cache, edited).unwrap();
+    let after_edit: serde_json::Value =
+        serde_json::from_str(&cli_isolated(&root, &["check", "main.ax", "--json"], 0)).unwrap();
+    assert_eq!(
+        after_edit["tier1_verifications"][0]["status"], "UNCHECKED",
+        "{after_edit}"
+    );
+
+    let bad_src = "module m\nfn f(x: u64) -> u64 ensures |r| { r == 0 } { x }\n";
+    let bad_rep = IncrementalDb::new().check_incremental(&module(bad_src));
+    let full = &bad_rep.full_hashes["f"];
+    let spec = &bad_rep.spec_hashes["f"];
+    fs::write(&file, bad_src).unwrap();
+    for forged in [
+        format!("{header}\nf\t{full}\t{spec}\tPROVEN\t1\t1\n"),
+        format!(
+            "{header}\n{}\nf\t{full}\t{spec}\tPROVEN\t1\t1\n",
+            "0".repeat(64)
+        ),
+    ] {
+        fs::write(&cache, forged).unwrap();
+        let out: serde_json::Value =
+            serde_json::from_str(&cli_isolated(&root, &["check", "main.ax", "--json"], 2)).unwrap();
+        assert_eq!(out["status"], "PROOF_FAILED", "{out}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn decreases_cache_invalidates_when_callee_body_changes() {
+    let before = "module m
+        fn g(n: u64) -> u64 requires { n <= 100 } ensures |r| { r <= 100 } { n }
+        fn f(n: u64) -> u64 requires { n <= 100 } ensures |r| { r <= 100 } decreases { n } {
+            if n == 0 { 0 } else { g(n) }
+        }
+        fn main() -> u64 { f(5) }";
+    let after = before.replace("{ n }", "{ f(n) }");
+
+    let mut db = IncrementalDb::new();
+    assert_proof(db.check_incremental(&module(before)), VerifyStatus::Proven);
+    let warm = db.check_incremental(&module(&after));
+    let cold = IncrementalDb::new().check_incremental(&module(&after));
+    let status = |rep: &IncrementalCheckReport| {
+        rep.verifications
+            .iter()
+            .find(|v| v.fn_name == "f")
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert_eq!(status(&cold), VerifyStatus::FallbackSim);
+    assert_eq!(status(&warm), status(&cold));
+
+    let warm_root = test_dir("decreases-warm");
+    let cold_root = test_dir("decreases-cold");
+    fs::write(warm_root.join("main.ax"), before).unwrap();
+    cli_isolated(&warm_root, &["check", "main.ax", "--json"], 0);
+    fs::write(warm_root.join("main.ax"), &after).unwrap();
+    let warm_out: serde_json::Value = serde_json::from_str(&cli_isolated(
+        &warm_root,
+        &["check", "main.ax", "--json"],
+        2,
+    ))
+    .unwrap();
+    fs::write(cold_root.join("main.ax"), &after).unwrap();
+    let cold_out: serde_json::Value = serde_json::from_str(&cli_isolated(
+        &cold_root,
+        &["check", "main.ax", "--json"],
+        2,
+    ))
+    .unwrap();
+    assert_eq!(warm_out["status"], "FALLBACK_SIM", "{warm_out}");
+    assert_eq!(cold_out["status"], "FALLBACK_SIM", "{cold_out}");
+
+    let _ = fs::remove_dir_all(&warm_root);
+    let _ = fs::remove_dir_all(&cold_root);
+}

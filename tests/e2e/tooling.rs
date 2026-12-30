@@ -1725,3 +1725,59 @@ fn main() -> u64 {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn semantic_graph_tracks_nested_deps_fstrings_and_transitive_hashes() {
+    let base = r#"module csg_deps
+struct Pt { x: u64 }
+fn leaf() -> u64 { 1 }
+fn mid() -> u64 { leaf() }
+fn in_closure(y: u64) -> u64 { y + 1 }
+fn in_list() -> u64 { 2 }
+fn in_fstr() -> u64 { 3 }
+fn in_guard(y: u64) -> bool { y > 0 }
+fn in_method() -> u64 { 4 }
+impl Pt {
+    fn tag(self: Pt) -> u64 { in_method() }
+}
+fn caller(x: u64, pts: Vec<Pt>) -> u64 {
+    let cl = |y| in_closure(y);
+    let xs = [in_list()];
+    let s = f"v={in_fstr()}";
+    let m = match x { y if in_guard(y) => 1, _ => 0 };
+    cl(x) + xs.len() + s.len() + m + pts.len() + mid()
+}
+"#;
+    let g = SemanticGraph::build(&parse_module(base).unwrap());
+    let deps = &g.nodes["caller"].deps;
+    for expected in ["Pt", "in_closure", "in_list", "in_fstr", "in_guard", "mid"] {
+        assert!(
+            deps.iter().any(|d| d == expected),
+            "missing `{expected}` in caller deps: {deps:?}"
+        );
+    }
+    let impl_deps = &g.nodes["impl::Pt"].deps;
+    assert!(
+        impl_deps.iter().any(|d| d == "in_method"),
+        "missing `in_method` in impl::Pt deps: {impl_deps:?}"
+    );
+
+    let formatted = base.replace(
+        "fn leaf() -> u64 { 1 }",
+        "// comment\nfn leaf() -> u64 {\n    1\n}",
+    );
+    let g_ws = SemanticGraph::build(&parse_module(&formatted).unwrap());
+    assert_eq!(g.nodes["caller"].hash, g_ws.nodes["caller"].hash);
+
+    let changed_leaf = base.replace("fn leaf() -> u64 { 1 }", "fn leaf() -> u64 { 2 }");
+    let g_leaf = SemanticGraph::build(&parse_module(&changed_leaf).unwrap());
+    assert_ne!(g.nodes["caller"].hash, g_leaf.nodes["caller"].hash);
+
+    let plain_fstr = r#"module m
+fn f(x: u64) -> str { f"x" }"#;
+    let interp_fstr = r#"module m
+fn f(x: u64) -> str { f"{x}" }"#;
+    let g_plain = SemanticGraph::build(&parse_module(plain_fstr).unwrap());
+    let g_interp = SemanticGraph::build(&parse_module(interp_fstr).unwrap());
+    assert_ne!(g_plain.nodes["f"].hash, g_interp.nodes["f"].hash);
+}
