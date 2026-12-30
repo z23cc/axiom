@@ -43,21 +43,66 @@ pub(super) fn is_linear_mem_agg(ty: &TypeExpr, layout: &NativeTypeLayout) -> boo
     }
 }
 
-/// True for a union whose members are not all states of one enum. Its value does not say
-/// which member it holds.
+/// True for a union with members of two or more named types. The tag in its value does not say
+/// which of the types it belongs to.
 pub(super) fn is_mixed_union(ty: &TypeExpr) -> bool {
-    let enum_name = |ty: &TypeExpr| match ty {
-        TypeExpr::Typestate(n, _) => Some(n.clone()),
-        _ => None,
-    };
     match ty {
-        TypeExpr::Union(states) => {
-            let first = states.first().and_then(enum_name);
-            first.is_none() || states.iter().any(|s| enum_name(s) != first)
+        TypeExpr::Union(members) => {
+            let names = members.iter().filter_map(|member| match member {
+                TypeExpr::Typestate(n, _) | TypeExpr::Named(n) => Some(n),
+                _ => None,
+            });
+            names.collect::<BTreeSet<_>>().len() > 1
         }
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_mixed_union(inner),
         _ => false,
     }
+}
+
+/// An enum value is its tag, then the payload.
+pub(super) const ENUM_TAG_WORDS: usize = 1;
+
+/// Stores a value (its local and type) in a field of the new aggregate at `sc.ptr`, whose fields
+/// start `base` words after that address.
+pub(super) fn emit_store_field(
+    (value, value_ty): (u32, &SsaType),
+    (_, field_ty, offset, words): &FieldLayout,
+    base: usize,
+    layout: &NativeTypeLayout,
+    sc: &ScratchLocals,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let byte_off = ((base + offset) * 8) as u32;
+    if is_linear_mem_agg(field_ty, layout) {
+        out.push(0x20);
+        write_u32_leb(out, value);
+        out.push(0xA7); // i32.wrap_i64
+        out.push(0x21); // local.set
+        write_u32_leb(out, sc.src);
+        for k in 0..*words as u32 {
+            out.push(0x20);
+            write_u32_leb(out, sc.ptr);
+            out.push(0x20);
+            write_u32_leb(out, sc.src);
+            out.extend([0x29, 0x03]); // i64.load
+            write_u32_leb(out, k * 8);
+            out.extend([0x37, 0x03]); // i64.store
+            write_u32_leb(out, byte_off + k * 8);
+        }
+        return Some(());
+    }
+    out.push(0x20);
+    write_u32_leb(out, sc.ptr);
+    out.push(0x20);
+    write_u32_leb(out, value);
+    let wty = full_ssa_wasm_val_ty(value_ty)?;
+    if wty == VAL_I32 {
+        out.push(0xAD); // i64.extend_i32_u
+    }
+    out.push(if wty == VAL_F64 { 0x39 } else { 0x37 }); // store
+    out.push(0x03);
+    write_u32_leb(out, byte_off);
+    Some(())
 }
 
 /// Collect transitively called non-exported internal helper functions reachable from `roots`

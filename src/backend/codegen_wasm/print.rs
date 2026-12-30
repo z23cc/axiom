@@ -4,7 +4,6 @@
 use super::collections::{RtHelper, WasmRtHelpers};
 use super::{write_i64_sleb, write_u32_leb, WasmMemPool};
 use crate::ast::*;
-use crate::backend::layout::NativeTypeLayout;
 use crate::opt::shorthand::{each_expr, each_part, Part};
 use crate::opt::ssa::{SsaFn, SsaOp, SsaType};
 use std::collections::BTreeMap;
@@ -19,11 +18,7 @@ pub(super) const F64_TEXT: &str = "f64_text#";
 pub(super) const PRINT_MAIN: &str = "print_main#";
 
 /// Adds the functions of `print.ax`, and for WASI the one that prints the result of `main`.
-/// Returns their type layout: they use no type of the program, which may have no layout.
-pub(super) fn add_print_functions(
-    m: &mut Module,
-    is_wasi: bool,
-) -> Result<NativeTypeLayout, String> {
+pub(super) fn add_print_functions(m: &mut Module, is_wasi: bool) -> Result<(), String> {
     let mut source = format!("module print\n{}", include_str!("print.ax"));
     let main_has_result = m
         .items
@@ -33,7 +28,6 @@ pub(super) fn add_print_functions(
         source.push_str("fn print_main() uses {Console} { Console.print(main()); }\n");
     }
     let module = crate::frontend::parser::parse_module(&source).map_err(|e| format!("{e:?}"))?;
-    let layout = NativeTypeLayout::from_module(&module, "wasm")?;
     for mut item in module.items {
         if let Item::Fn(f) = &mut item {
             f.name.push('#');
@@ -41,7 +35,7 @@ pub(super) fn add_print_functions(
         }
         m.items.push(item);
     }
-    Ok(layout)
+    Ok(())
 }
 
 fn rename_calls(part: Part<'_>) {

@@ -129,7 +129,7 @@ fn emit_wasm_module_impl(
 ) -> Result<WasmBuildResult, String> {
     let mut m_spec = m_in.clone();
     let rpc_imports_used = desugar::desugar(&mut m_spec, rpc_bindings)?;
-    let print_layout = Ok(print::add_print_functions(&mut m_spec, is_wasi)?);
+    print::add_print_functions(&mut m_spec, is_wasi)?;
     let _ = crate::mono::specialize_module(&mut m_spec);
     let m = &m_spec;
     let exported_candidates: Vec<&FnDef> = m
@@ -171,7 +171,7 @@ fn emit_wasm_module_impl(
     // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
     let lowering = SsaLowering::new(m);
-    let type_layout = NativeTypeLayout::from_module(m, "wasm");
+    let type_layout = NativeTypeLayout::from_module_unbounded(m);
     let (candidate_helpers, lowered) =
         collect_reachable_internal_helpers(m, &exported_candidates, &lowering);
     let prints = lowered.values().flatten().any(print::prints);
@@ -277,12 +277,7 @@ fn emit_wasm_module_impl(
                         ssa.merge_linear_blocks();
                         emit_wasm_body_from_ssa(f, &ssa, &fn_indices, &fn_defs_map, &mut rt_helpers)
                     });
-                let layout = if f.name.ends_with('#') {
-                    &print_layout
-                } else {
-                    &type_layout
-                };
-                let body = match (scalar, layout, &lowered[&f.name]) {
+                let body = match (scalar, &type_layout, &lowered[&f.name]) {
                     (Some(body), ..) => Ok(body),
                     (_, Err(reason), _) | (_, _, Err(reason)) => Err(reason.clone()),
                     (_, Ok(layout), Ok(ssa)) => emit_wasm_body_from_full_ssa(

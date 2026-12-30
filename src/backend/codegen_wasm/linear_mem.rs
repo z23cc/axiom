@@ -13,7 +13,7 @@ use super::{
     VAL_I32, VAL_I64,
 };
 use crate::ast::*;
-use crate::backend::layout::NativeTypeLayout;
+use crate::backend::layout::{FieldLayout, NativeTypeLayout};
 use crate::opt::ssa::{SsaFn, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -233,7 +233,18 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         SsaType::Agg(te) => Some(te),
         _ => None,
     });
-    if is_mixed_union(&f.ret_ty) || types.any(is_mixed_union) {
+    let mut insts = rpo.iter().flat_map(|&bid| &ssa.blocks[bid].insts);
+    let mixed = is_mixed_union(&f.ret_ty)
+        || types.any(is_mixed_union)
+        || insts.any(|inst| match &inst.op {
+            // A number or a str in a union would be read as the address of an aggregate.
+            SsaOp::Coerce {
+                val,
+                to_ty: TypeExpr::Union(_),
+            } => !matches!(&val_tys[val], SsaType::Agg(te) if is_linear_mem_agg(te, layout)),
+            _ => false,
+        });
+    if mixed {
         return Some(Err(
             "a union of different types is not available on Wasm".into()
         ));
@@ -502,49 +513,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     let flayout = layout.struct_field_layouts.get(name)?;
                     let size = total_w.max(1) * 8;
                     emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
-                    for (fi, fv) in fields.iter().enumerate() {
-                        let (_, ref fty, off_w, fw) = flayout[fi];
-                        let byte_off = (off_w * 8) as u32;
-                        if is_linear_mem_agg(fty, layout) {
-                            get(fv, &mut code)?;
-                            code.push(0xA7); // i32.wrap_i64
-                            code.push(0x21); // local.set sc.src
-                            write_u32_leb(&mut code, sc.src);
-                            for k in 0..fw {
-                                code.push(0x20);
-                                write_u32_leb(&mut code, sc.ptr);
-                                code.push(0x20);
-                                write_u32_leb(&mut code, sc.src);
-                                code.push(0x29); // i64.load
-                                code.push(0x03);
-                                write_u32_leb(&mut code, (k * 8) as u32);
-                                code.push(0x37); // i64.store
-                                code.push(0x03);
-                                write_u32_leb(&mut code, byte_off + (k * 8) as u32);
-                            }
-                        } else {
-                            code.push(0x20);
-                            write_u32_leb(&mut code, sc.ptr);
-                            get(fv, &mut code)?;
-                            match full_ssa_wasm_val_ty(val_tys.get(fv)?)? {
-                                VAL_F64 => {
-                                    code.push(0x39); // f64.store
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, byte_off);
-                                }
-                                VAL_I32 => {
-                                    code.push(0xAD); // i64.extend_i32_u
-                                    code.push(0x37); // i64.store
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, byte_off);
-                                }
-                                _ => {
-                                    code.push(0x37); // i64.store
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, byte_off);
-                                }
-                            }
-                        }
+                    for (fv, field) in fields.iter().zip(flayout) {
+                        let value = (*val_locals.get(fv)?, val_tys.get(fv)?);
+                        emit_store_field(value, field, 0, layout, &sc, &mut code)?;
                     }
                     code.push(0x20);
                     write_u32_leb(&mut code, sc.ptr);
@@ -566,64 +537,13 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     code.push(0x37); // i64.store offset=0
                     code.push(0x03);
                     write_u32_leb(&mut code, 0);
-                    let mut written = 1usize;
-                    if let Some(&pfv) = fields.first() {
-                        let pty = val_tys.get(&pfv)?;
-                        let pw = layout
-                            .variant_payload_widths
-                            .get(&(typestate.clone(), *variant_idx))
-                            .copied()
-                            .unwrap_or(1);
-                        if matches!(pty, SsaType::Agg(te) if is_linear_mem_agg(te, layout)) {
-                            get(&pfv, &mut code)?;
-                            code.push(0xA7);
-                            code.push(0x21);
-                            write_u32_leb(&mut code, sc.src);
-                            for k in 0..pw {
-                                code.push(0x20);
-                                write_u32_leb(&mut code, sc.ptr);
-                                code.push(0x20);
-                                write_u32_leb(&mut code, sc.src);
-                                code.push(0x29);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, (k * 8) as u32);
-                                code.push(0x37);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, ((1 + k) * 8) as u32);
-                            }
-                        } else {
-                            code.push(0x20);
-                            write_u32_leb(&mut code, sc.ptr);
-                            get(&pfv, &mut code)?;
-                            match full_ssa_wasm_val_ty(pty)? {
-                                VAL_F64 => {
-                                    code.push(0x39);
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, 8);
-                                }
-                                VAL_I32 => {
-                                    code.push(0xAD);
-                                    code.push(0x37);
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, 8);
-                                }
-                                _ => {
-                                    code.push(0x37);
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, 8);
-                                }
-                            }
-                        }
-                        written = 1 + pw;
-                    }
-                    for k in written..(total_w as usize) {
-                        code.push(0x20);
-                        write_u32_leb(&mut code, sc.ptr);
-                        code.push(0x42);
-                        write_i64_sleb(&mut code, 0);
-                        code.push(0x37);
-                        code.push(0x03);
-                        write_u32_leb(&mut code, (k * 8) as u32);
+                    let (_, payload) = layout
+                        .enum_variant_layouts
+                        .get(typestate)?
+                        .get(*variant_idx)?;
+                    for (fv, field) in fields.iter().zip(payload) {
+                        let value = (*val_locals.get(fv)?, val_tys.get(fv)?);
+                        emit_store_field(value, field, ENUM_TAG_WORDS, layout, &sc, &mut code)?;
                     }
                     code.push(0x20);
                     write_u32_leb(&mut code, sc.ptr);
@@ -636,34 +556,34 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     code.push(0x03);
                     write_u32_leb(&mut code, 0);
                 }
-                SsaOp::VariantField { base, field_ty, .. } => {
+                SsaOp::VariantField {
+                    base,
+                    typestate,
+                    variant_idx,
+                    field_idx,
+                    field_ty,
+                } => {
+                    let (_, payload) = layout
+                        .enum_variant_layouts
+                        .get(typestate)?
+                        .get(*variant_idx)?;
+                    let (_, _, off_w, _) = payload.get(*field_idx)?;
+                    let byte_off = ((ENUM_TAG_WORDS + off_w) * 8) as u32;
+                    get(base, &mut code)?;
                     if is_linear_mem_agg(field_ty, layout) {
-                        get(base, &mut code)?;
                         code.push(0x42);
-                        write_i64_sleb(&mut code, 8);
+                        write_i64_sleb(&mut code, byte_off.into());
                         code.push(0x7C); // i64.add
                     } else {
-                        get(base, &mut code)?;
                         code.push(0xA7); // i32.wrap_i64
-                        match full_ssa_wasm_val_ty(&inst.ty)? {
-                            VAL_F64 => {
-                                code.push(0x2B); // f64.load offset=8
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 8);
-                            }
-                            VAL_I32 => {
-                                code.push(0x29); // i64.load offset=8
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 8);
-                                code.push(0x42);
-                                write_i64_sleb(&mut code, 0);
-                                code.push(0x52); // i64.ne
-                            }
-                            _ => {
-                                code.push(0x29); // i64.load offset=8
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 8);
-                            }
+                        let wty = full_ssa_wasm_val_ty(&inst.ty)?;
+                        code.push(if wty == VAL_F64 { 0x2B } else { 0x29 }); // load
+                        code.push(0x03);
+                        write_u32_leb(&mut code, byte_off);
+                        if wty == VAL_I32 {
+                            code.push(0x42);
+                            write_i64_sleb(&mut code, 0);
+                            code.push(0x52); // i64.ne
                         }
                     }
                 }
