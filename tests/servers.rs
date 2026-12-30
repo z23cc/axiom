@@ -538,8 +538,8 @@ fn the_language_server_answers_a_bad_body_and_stops_at_a_bad_header() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 
     let long = [b"X: y\r\n".repeat(11_000), end].concat();
-    let (replies, _, code) = language_server(&long);
-    assert_eq!((replies, code), (json!([]), Some(1)));
+    let reason = "lsp: the message is too long\n".to_owned();
+    assert_eq!(language_server(&long), (json!([]), reason, Some(1)));
 }
 
 #[test]

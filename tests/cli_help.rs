@@ -143,6 +143,7 @@ fn a_command_starts_only_with_a_line_that_fits_it() {
         ("check --json", "needs 1 argument(s), but got 0"),
         ("check main.ax main.ax", "needs 1 argument(s), but got 2"),
         ("init one two", "needs 0 to 1 argument(s), but got 2"),
+        ("pkg a b", "two arguments need 'check' first, not 'a'"),
         (
             "build app.ax --target foo",
             "--target needs one of native, arm64-fast, x86_64-fast, wasm, wasi, not 'foo'",
@@ -171,6 +172,21 @@ fn a_command_starts_only_with_a_line_that_fits_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     // The last two take the output of the commands.
     assert_eq!(files, ["app.ax", "main.ax", "stderr", "stdout"]);
+}
+
+#[test]
+fn a_package_command_without_a_folder_takes_the_current_one() {
+    let folder = folder("package");
+    std::fs::remove_file(folder.join("main.ax")).unwrap();
+    let init = axiom(&folder, "init --name foo");
+    let manifest = std::fs::read_to_string(folder.join("axiom.toml"));
+    let option = folder.join("--name").exists();
+    let check = axiom(&folder, "pkg check --json");
+    std::fs::remove_dir_all(folder).unwrap();
+    assert_eq!((init.0, option), (Some(0), false), "{init:?}");
+    assert!(manifest.unwrap().contains("\nname = \"foo\"\n"));
+    let report: serde_json::Value = serde_json::from_str(&check.1).unwrap_or_default();
+    assert_eq!(report["package"], "foo", "{check:?}");
 }
 
 #[test]
