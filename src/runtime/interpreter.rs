@@ -390,6 +390,7 @@ impl<'a> Interpreter<'a> {
         crate::stdlib::link_referenced_stdlib(&mut lowered);
         crate::opt::c_abi::resolve_c_signatures(&mut lowered);
         crate::opt::contracts::require_refinements(&mut lowered);
+        crate::opt::reduction::name_terms(&mut lowered);
         crate::opt::unique_names::give_unique_names(&mut lowered);
         let mut templates = lowered.items.clone();
         templates.retain(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()));

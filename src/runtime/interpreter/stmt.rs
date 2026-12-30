@@ -20,6 +20,64 @@ fn end_scope(env: &mut BTreeMap<String, Value>, hidden: Hidden) {
     }
 }
 
+/// While a `par_for` adds to an `i64`, its exact sum is `high_half * 2^64 + total`: only the sum at
+/// the end has to fit.
+pub(super) fn high_half(total: &str) -> String {
+    format!("{total}$high")
+}
+
+/// Returns the name of the sum, unless a `par_for` around this one has begun it.
+fn begin_sum<'s>(
+    reduce: &'s Option<(String, BinOp)>,
+    env: &mut BTreeMap<String, Value>,
+) -> Option<&'s str> {
+    let (total, op) = reduce.as_ref()?;
+    let high = high_half(total);
+    let is_exact = *op == BinOp::Add && matches!(env.get(total), Some(Value::I64(_)));
+    if !is_exact || env.contains_key(&high) {
+        return None;
+    }
+    env.insert(high, Value::I64(0));
+    Some(total)
+}
+
+/// Does `total = total + term$N`, as `name_terms` leaves it, if `total` is an exact sum.
+fn add_term(total: &str, value: &Expr, env: &mut BTreeMap<String, Value>) -> bool {
+    let Expr::Binary {
+        op: BinOp::Add,
+        rhs,
+        ..
+    } = value
+    else {
+        return false;
+    };
+    let Expr::Var(term, _) = rhs.as_ref() else {
+        return false;
+    };
+    if !term.starts_with("term$") {
+        return false;
+    }
+    let high_half = high_half(total);
+    let number = |name: &str| env.get(name).and_then(Value::as_i128);
+    let (Some(term), Some(high), Some(low)) = (number(term), number(&high_half), number(total))
+    else {
+        return false;
+    };
+    let sum = (high << 64) + low + term;
+    let low = sum as i64;
+    let high = (sum - low as i128) >> 64;
+    env.insert(total.to_string(), Value::I64(low));
+    env.insert(high_half, Value::I64(high as i64));
+    true
+}
+
+fn end_sum(total: &str, env: &mut BTreeMap<String, Value>) -> Result<(), RuntimeFault> {
+    match env.remove(&high_half(total)) {
+        Some(Value::I64(0)) => Ok(()),
+        _ => Err(RuntimeFault::Overflow(format!("i64_overflow on {total}"))),
+    }
+}
+
 impl<'a> Interpreter<'a> {
     pub(super) fn exec_block(
         &mut self,
@@ -276,6 +334,10 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let s = self.eval_expr(start, env)?.as_i128().unwrap_or(0) as u64;
                     let e = self.eval_expr(end, env)?.as_i128().unwrap_or(0) as u64;
+                    let total = match stmt {
+                        Stmt::ParFor { reduce, .. } => begin_sum(reduce, env),
+                        _ => None,
+                    };
                     let before = vec![(var.clone(), env.get(var).cloned())];
                     let mut returned = None;
                     for i in s..e {
@@ -297,6 +359,9 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     end_scope(env, before);
+                    if let Some(total) = total {
+                        end_sum(total, env)?;
+                    }
                     if let Some(v) = returned {
                         return Ok(ControlFlow::Return(v));
                     }
@@ -394,6 +459,9 @@ impl<'a> Interpreter<'a> {
     ) -> Result<(), RuntimeFault> {
         match target {
             LValue::Var(vname, _) => {
+                if add_term(vname, value, env) {
+                    return Ok(());
+                }
                 let rhs = self.eval_expr(value, env)?;
                 let new_v = if op == AssignOp::Assign {
                     rhs
