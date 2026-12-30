@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl Checker {
+impl Checker<'_> {
     fn bind_tuple_pattern(
         &mut self,
         pats: &[Pattern],
@@ -750,7 +750,7 @@ impl Checker {
                                     vec![],
                                 );
                             }
-                        } else if let Some(fn_arg) = self.fns.get(vn).cloned() {
+                        } else if let Some(fn_arg) = self.fns.get(vn).copied() {
                             if fn_arg.params.len() != fparams.len()
                                 || !self.type_assignable(&fn_arg.ret_ty, &fret)
                             {

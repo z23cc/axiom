@@ -4,7 +4,7 @@ use crate::verify::expr_ty::{
     view_projection_ty, view_receiver,
 };
 
-impl Checker {
+impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_method_call(
         &mut self,
@@ -868,7 +868,7 @@ impl Checker {
                             || (method == "gpu_apply2" && aidx == 2)
                         {
                             if let Expr::Var(gpu_fn_name, gspan) = &a.expr {
-                                if let Some(gfn) = self.fns.get(gpu_fn_name).cloned() {
+                                if let Some(gfn) = self.fns.get(gpu_fn_name).copied() {
                                     if gfn.tier != Tier::Gpu {
                                         self.error(
                                             "GPU_FN_REQUIRED",

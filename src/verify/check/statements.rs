@@ -2,7 +2,7 @@ use super::maps::KeyUse;
 use super::*;
 use crate::verify::expr_ty::{container_elem_ty, pipeline_elem_ty, vec_elem_ty};
 
-impl Checker {
+impl Checker<'_> {
     pub(super) fn check_stmt(
         &mut self,
         stmt: &Stmt,

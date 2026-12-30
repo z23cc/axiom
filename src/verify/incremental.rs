@@ -8,6 +8,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 const PROOF_CACHE_FILE: &str = "proof_cache.tsv";
@@ -94,14 +95,30 @@ pub struct IncrementalCheckReport {
     pub elapsed_us: u128,
 }
 
+#[derive(Debug, Clone)]
+struct VerifiedSource {
+    source: Box<str>,
+    module: Arc<Module>,
+    report: Arc<IncrementalCheckReport>,
+    warm: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct IncrementalDb {
+    /// Only the most recent successful inline request. Never serialized.
+    source: Option<VerifiedSource>,
     /// Keyed by `(fn_name, full_hash)` -> verified proof certificate
     proof_cache: BTreeMap<(String, String), CachedProof>,
     /// Tracks previous `spec_hash` per symbol to count genuine Early Cutoff events
     last_spec_hashes: BTreeMap<String, String>,
     /// Tracks previous `full_hash` per symbol
     last_full_hashes: BTreeMap<String, String>,
+}
+
+const CACHED_NOTE: &str = "CACHED: proof certificate reused in 0ms";
+
+fn cacheable(status: &VerifyStatus) -> bool {
+    matches!(status, VerifyStatus::Proven | VerifyStatus::Unchecked)
 }
 
 impl IncrementalDb {
@@ -191,7 +208,42 @@ impl IncrementalDb {
         Ok(())
     }
 
+    pub(crate) fn check_source(
+        &mut self,
+        source: &str,
+    ) -> Result<(Arc<Module>, Arc<IncrementalCheckReport>), String> {
+        let start = Instant::now();
+        if let Some(hit) = self.source.as_mut().filter(|s| &*s.source == source) {
+            let report = Arc::make_mut(&mut hit.report);
+            if !hit.warm {
+                report.cache_hits = report.verifications.len();
+                report.early_cutoffs = 0;
+                report.z3_invocations = 0;
+                for v in &mut report.verifications {
+                    v.note = Some(CACHED_NOTE.into());
+                }
+                hit.warm = true;
+            }
+            report.elapsed_us = start.elapsed().as_micros();
+            return Ok((hit.module.clone(), hit.report.clone()));
+        }
+        let module =
+            Arc::new(crate::frontend::parser::parse_module(source).map_err(|e| e.message)?);
+        let report = Arc::new(self.check_incremental(&module));
+        // Inconclusive results (including missing solvers) must be retried.
+        if !report.tier0.has_errors() && report.verifications.iter().all(|v| cacheable(&v.status)) {
+            self.source = Some(VerifiedSource {
+                source: source.into(),
+                module: module.clone(),
+                report: report.clone(),
+                warm: false,
+            });
+        }
+        Ok((module, report))
+    }
+
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {
+        self.source = None;
         let t0 = Instant::now();
         let tier0 = check_module(m);
         let m = &*with_concrete_types(m);
@@ -248,7 +300,7 @@ impl IncrementalDb {
                             "EARLY CUTOFF: callee spec unchanged -> proof certificate reused in 0ms"
                                 .into()
                         } else {
-                            "CACHED: proof certificate reused in 0ms".into()
+                            CACHED_NOTE.into()
                         }),
                     });
                 } else {
@@ -260,7 +312,7 @@ impl IncrementalDb {
             for (idx, f) in misses {
                 let v = slots[idx].as_ref().expect("missing verification result");
                 // `FallbackSim` may only mean that the solver ran out of time or did not start.
-                if matches!(v.status, VerifyStatus::Proven | VerifyStatus::Unchecked) {
+                if cacheable(&v.status) {
                     let fh = &full_hashes[&f.name];
                     self.proof_cache.insert(
                         (f.name.clone(), fh.clone()),

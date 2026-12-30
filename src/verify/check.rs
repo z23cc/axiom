@@ -293,7 +293,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut effects: BTreeMap<String, EffectDef> = BTreeMap::new();
-    let mut fns: BTreeMap<String, FnDef> = BTreeMap::new();
+    let mut fns = BTreeMap::new();
     let mut extern_fns: BTreeMap<String, ExternFnDef> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, RefinementTypeDef> = BTreeMap::new();
     let mut traits: BTreeMap<String, TraitDef> = BTreeMap::new();
@@ -315,7 +315,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                 effects.insert(ef.name.clone(), ef.clone());
             }
             Item::Fn(f) => {
-                fns.insert(f.name.clone(), f.clone());
+                fns.insert(f.name.clone(), f);
             }
             Item::ExternFn(ef) => {
                 extern_fns.insert(ef.name.clone(), ef.clone());
@@ -700,12 +700,12 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
     (res, checker.has_arena)
 }
 
-struct Checker {
+struct Checker<'m> {
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
     effects: BTreeMap<String, EffectDef>,
-    fns: BTreeMap<String, FnDef>,
+    fns: BTreeMap<String, &'m FnDef>,
     extern_fns: BTreeMap<String, ExternFnDef>,
     type_aliases: BTreeMap<String, RefinementTypeDef>,
     traits: BTreeMap<String, TraitDef>,
@@ -725,7 +725,7 @@ struct Checker {
     hole_counter: usize,
 }
 
-impl Checker {
+impl Checker<'_> {
     pub(super) fn same_module(caller: &Option<String>, target: &Option<String>) -> bool {
         target.is_none() || caller == target
     }
@@ -1619,7 +1619,7 @@ pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     pub(super) fn check_http_handler_arg(
         &mut self,
         arg: &CallArg,
@@ -1645,7 +1645,7 @@ impl Checker {
                     );
                     return;
                 }
-                if let Some(hf) = self.fns.get(hname).cloned() {
+                if let Some(hf) = self.fns.get(hname).copied() {
                     if hf.is_priv && !Self::same_module(&f.origin_module, &hf.origin_module) {
                         self.error(
                             "PRIVATE_SYMBOL_ACCESS",

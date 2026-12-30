@@ -1,6 +1,6 @@
 use super::*;
 
-impl Checker {
+impl Checker<'_> {
     pub(super) fn check_spawn_race_freedom(
         &mut self,
         blk: &Block,

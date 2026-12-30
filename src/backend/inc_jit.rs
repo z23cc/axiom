@@ -1,17 +1,8 @@
-//! Axiom v3.0 Function-Level Content-Addressed Incremental JIT, Multi-Core Parallel
-//! Compilation & Zero-Cold-Start Resident `axiomd` Engine (`src/backend/inc_jit.rs`).
+//! Incremental JIT and resident Axiom daemon.
 //!
-//! Eliminates O(N) full-module recompilation on large repositories:
-//!   - **Content-Addressed Function Code Cache**: computes a canonical FIPS-180-4 SHA-256
-//!     semantic hash per function (ignoring whitespace/comments). Editing 1 function in a
-//!     200-function codebase recompiles ONLY that 1 function and patches `BL`/`CALL` offsets
-//!     for the other 199 cached functions in **`< 100 µs` (`< 0.1 ms`)**!
-//!   - **Multi-Core Parallel Cold Compile**: when `>= 8` functions are dirty, fans out per-function
-//!     SSA optimization & native machine codegen across all CPU cores using zero-dependency
-//!     `std::thread::scope`.
-//!   - **Resident `AxiomDaemonEngine` (`axiom daemon`)**: serves warm incremental JIT runs,
-//!     warm Z3 early-cutoff checks, and Spec-First Repo Maps over a local Unix Domain Socket
-//!     with zero process or Z3 cold-start overhead.
+//! Inline requests can reuse the last successfully checked source and linked image.
+//! Execution still gets a fresh mapping and runtime. Path requests reload imports.
+//! Edits reuse individual functions by semantic key and relink call sites.
 
 use crate::ast::*;
 use crate::backend::codegen_arm64::{compile_single_fn_arm64_jit, JitValue};
@@ -19,8 +10,10 @@ use crate::backend::codegen_x86_64::compile_single_fn_x86_64_jit;
 use crate::frontend::fn_key::{codegen_keys, Digest};
 use crate::opt::mono::specialize_module;
 use crate::opt::ssa::SsaLowering;
+use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -52,6 +45,9 @@ struct CachedFn<T> {
 pub struct IncrementalJitEngine {
     arm64_cache: HashMap<String, CachedFn<u32>>,
     x86_cache: HashMap<String, CachedFn<u8>>,
+    // Linked images can refer to strings owned by CachedFn. Invalidate before
+    // either public compile entry can replace any of those functions.
+    linked: Option<(Weak<Module>, NativeImage)>,
     pub total_runs: usize,
     pub cumulative_cache_hits: usize,
     pub cumulative_recompiles: usize,
@@ -174,7 +170,28 @@ fn main_kind_tag_of(ty: &TypeExpr) -> u8 {
     }
 }
 
-type IncCompiledOutput<T> = (Vec<T>, u8, usize, usize, usize, usize, usize);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type NativeUnit = u32;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+type NativeUnit = u8;
+
+type Compiled<C> = (C, u8, usize, usize, usize, usize, usize);
+type IncCompiledOutput<T> = Compiled<Vec<T>>;
+type NativeImage = Compiled<Arc<Vec<NativeUnit>>>;
+
+enum JitInput<'a> {
+    Direct(&'a Module),
+    Resident(&'a Arc<Module>),
+}
+
+impl JitInput<'_> {
+    fn module(&self) -> &Module {
+        match self {
+            Self::Direct(m) => m,
+            Self::Resident(m) => m,
+        }
+    }
+}
 
 impl IncrementalJitEngine {
     pub fn new() -> Self {
@@ -188,6 +205,7 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u32>>, String> {
+        self.linked = None;
         let Some(Refreshed {
             fn_names,
             main_tag,
@@ -278,6 +296,7 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u8>>, String> {
+        self.linked = None;
         let Some(Refreshed {
             fn_names,
             main_tag,
@@ -364,6 +383,37 @@ impl IncrementalJitEngine {
     /// `mmap(RWX)` on Linux x86_64), seamlessly falling back to the full JIT compiler for
     /// non-SSA-direct modules (GPU, HttpRouter, GGUF, etc.)!
     pub fn run_incremental(&mut self, module: &Module) -> Result<IncrementalRunResult, String> {
+        self.run_impl(JitInput::Direct(module))
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn prepare_native(&mut self, input: &JitInput<'_>) -> Result<Option<NativeImage>, String> {
+        if let (JitInput::Resident(owner), Some((previous, image))) = (input, &self.linked) {
+            if previous.ptr_eq(&Arc::downgrade(owner)) {
+                self.cumulative_cache_hits += image.2;
+                return Ok(Some(image.clone()));
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let built = self.compile_arm64_incremental(input.module())?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let built = self.compile_x86_64_incremental(input.module())?;
+        let Some((code, tag, n, hits, dirty, threads, loops)) = built else {
+            return Ok(None);
+        };
+        let code = Arc::new(code);
+        if let JitInput::Resident(owner) = input {
+            let warm = (code.clone(), tag, n, n, 0, 1, loops);
+            self.linked = Some((Arc::downgrade(owner), warm));
+        }
+        Ok(Some((code, tag, n, hits, dirty, threads, loops)))
+    }
+
+    fn run_impl(&mut self, input: JitInput<'_>) -> Result<IncrementalRunResult, String> {
+        let module = input.module();
         self.total_runs += 1;
         let t_total = Instant::now();
 
@@ -400,7 +450,7 @@ impl IncrementalJitEngine {
                 recompiled_fns,
                 parallel_threads,
                 loops_unrolled,
-            )) = self.compile_arm64_incremental(module)?
+            )) = self.prepare_native(&input)?
             {
                 let compile_us = t_comp.elapsed().as_micros();
                 let code_bytes = words.len() * 4;
@@ -489,7 +539,7 @@ impl IncrementalJitEngine {
                 recompiled_fns,
                 parallel_threads,
                 loops_unrolled,
-            )) = self.compile_x86_64_incremental(module)?
+            )) = self.prepare_native(&input)?
             {
                 let compile_us = t_comp.elapsed().as_micros();
                 let map_sz = bytes.len().max(16).div_ceil(4096) * 4096;
@@ -592,8 +642,7 @@ impl AxiomDaemonEngine {
     }
 
     pub fn run_source(&mut self, source: &str) -> Result<IncrementalRunResult, String> {
-        let m = crate::frontend::parser::parse_module(source).map_err(|e| e.message)?;
-        let report = self.verify_db.check_incremental(&m);
+        let (m, report) = self.verify_db.check_source(source)?;
         if report.tier0.has_errors() {
             return Err(format!("Tier 0 errors: {:?}", report.tier0.diagnostics));
         }
@@ -604,24 +653,28 @@ impl AxiomDaemonEngine {
         {
             return Err(format!("{}: {}", v.fn_name, v.status.as_str()));
         }
-        self.jit.run_incremental(&m)
+        self.jit.run_impl(JitInput::Resident(&m))
     }
 
     pub fn check_source_incremental(
         &mut self,
         source: &str,
-    ) -> Result<crate::verify::incremental::IncrementalCheckReport, String> {
-        let m = crate::frontend::parser::parse_module(source).map_err(|e| e.message)?;
-        Ok(self.verify_db.check_incremental(&m))
+    ) -> Result<IncrementalCheckReport, String> {
+        let (_, report) = self.verify_db.check_source(source)?;
+        Ok(Arc::unwrap_or_clone(report))
     }
 
-    fn load_module_from_request(&self, line: &str) -> Result<Module, String> {
+    fn check_request(
+        db: &mut IncrementalDb,
+        line: &str,
+    ) -> Result<(Arc<Module>, Arc<IncrementalCheckReport>), String> {
         if let Some(path) = crate::util::json::get_str(line, "path") {
             let ws = crate::frontend::workspace::load_workspace(std::path::Path::new(&path))?;
-            Ok(ws.merged)
+            let report = db.check_incremental(&ws.merged);
+            Ok((Arc::new(ws.merged), Arc::new(report)))
         } else {
             let src = crate::util::json::get_str(line, "source").unwrap_or_default();
-            crate::frontend::parser::parse_module(&src).map_err(|e| e.message)
+            db.check_source(&src)
         }
     }
 
@@ -630,9 +683,8 @@ impl AxiomDaemonEngine {
     pub fn handle_request_line(&mut self, line: &str) -> (String, bool) {
         let cmd = crate::util::json::get_str(line, "cmd").unwrap_or_default();
         match cmd.as_str() {
-            "run" => match self.load_module_from_request(line) {
-                Ok(m) => {
-                    let report = self.verify_db.check_incremental(&m);
+            "run" => match Self::check_request(&mut self.verify_db, line) {
+                Ok((m, report)) => {
                     if report.tier0.has_errors() {
                         return (
                             format!(
@@ -662,7 +714,7 @@ impl AxiomDaemonEngine {
                             false,
                         );
                     }
-                    match self.jit.run_incremental(&m) {
+                    match self.jit.run_impl(JitInput::Resident(&m)) {
                         Ok(r) => (
                             format!(
                                 "{{\"ok\":true,\"value\":{},\"compile_us\":{},\"exec_ns\":{},\"cache_hits\":{},\"recompiled_fns\":{},\"parallel_threads\":{},\"z3_cache_hits\":{},\"z3_invocations\":{}}}\n",
@@ -694,9 +746,8 @@ impl AxiomDaemonEngine {
                     false,
                 ),
             },
-            "check" => match self.load_module_from_request(line) {
-                Ok(m) => {
-                    let rep = self.verify_db.check_incremental(&m);
+            "check" => match Self::check_request(&mut self.verify_db, line) {
+                Ok((_, rep)) => {
                     let proven = rep
                         .verifications
                         .iter()
@@ -732,10 +783,9 @@ impl AxiomDaemonEngine {
                     false,
                 ),
             },
-            "test" => match self.load_module_from_request(line) {
-                Ok(m) => {
+            "test" => match Self::check_request(&mut self.verify_db, line) {
+                Ok((m, rep)) => {
                     let t0 = Instant::now();
-                    let rep = self.verify_db.check_incremental(&m);
                     let z3_failed = rep
                         .verifications
                         .iter()
@@ -749,7 +799,7 @@ impl AxiomDaemonEngine {
                                 z3_failed,
                                 rep.cache_hits,
                                 rep.z3_invocations,
-                                t0.elapsed().as_micros()
+                                rep.elapsed_us + t0.elapsed().as_micros()
                             ),
                             false,
                         );
@@ -776,7 +826,7 @@ impl AxiomDaemonEngine {
                             rep.cache_hits,
                             rep.z3_invocations,
                             rep.early_cutoffs,
-                            t0.elapsed().as_micros()
+                            rep.elapsed_us + t0.elapsed().as_micros()
                         ),
                         false,
                     )

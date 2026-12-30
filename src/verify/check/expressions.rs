@@ -5,7 +5,7 @@ mod methods;
 use super::maps::KeyUse;
 use crate::verify::expr_ty::{container_elem_ty, container_method_ty, vec_elem_ty};
 
-impl Checker {
+impl Checker<'_> {
     pub(super) fn container_method_ty(
         &mut self,
         container: &str,
@@ -654,10 +654,10 @@ impl Checker {
                     return TypeExpr::Unit;
                 }
 
-                if let Some(target_fn) = self.fns.get(callee).cloned() {
+                if let Some(target_fn) = self.fns.get(callee).copied() {
                     self.check_callable_invocation(
                         callee,
-                        &target_fn,
+                        target_fn,
                         &target_fn.params,
                         args,
                         *span,

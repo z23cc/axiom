@@ -10,7 +10,7 @@ fn is_plain(ty: &TypeExpr) -> bool {
     ty.is_numeric() || matches!(ty, TypeExpr::Bool | TypeExpr::Key(_) | TypeExpr::Unit)
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The type of the values of `start..end`.
     pub(super) fn check_range(
         &mut self,

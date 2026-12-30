@@ -8,7 +8,7 @@ pub(super) enum KeyUse {
     LookedUp,
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The type of the map that `receiver.method()` makes. Every map comes from here, so no engine
     /// sees a key that it cannot compare.
     pub(super) fn new_map_ty(
