@@ -763,7 +763,16 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("error reading '{}': {}", path.display(), e);
                 process::exit(1);
             });
-            let from = flag_val(args, "--from").unwrap_or_else(|| "auto".into());
+            let mut from = flag_val(args, "--from").unwrap_or_else(|| "auto".into());
+            let extension = path.extension().and_then(|e| e.to_str());
+            if from == "auto" {
+                match extension {
+                    Some("py") => from = "python".into(),
+                    Some("go") => from = "go".into(),
+                    Some("rs") => from = "rust".into(),
+                    _ => {}
+                }
+            }
             match migrate_to_axiom(&src, &from) {
                 Ok(rep) => {
                     if json_flag {
@@ -777,6 +786,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                             println!("  ✨ {}", n);
                         }
                         println!("\n{}", rep.axiom_source);
+                    }
+                    if !rep.fully_clean {
+                        process::exit(2);
                     }
                 }
                 Err(e) => {

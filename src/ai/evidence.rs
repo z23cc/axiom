@@ -11,6 +11,41 @@ use crate::smt::{verify_single_fn, with_concrete_types, FnVerification, VerifySt
 use crate::verify::effects::collect_block_calls;
 use std::collections::BTreeSet;
 
+/// Whether a program can use `name` for a function, a type or a field.
+pub(crate) fn is_valid_ident(name: &str) -> bool {
+    // The lexer does not know these words.
+    let special = [
+        "type",
+        "trait",
+        "impl",
+        "pub",
+        "priv",
+        "self",
+        "Self",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "i32",
+        "i64",
+        "f32",
+        "f64",
+        "bool",
+        "str",
+        "unit",
+        "Ptr",
+        "Key",
+        "Secret",
+        "Tainted",
+        "comptime",
+        "decreases",
+    ];
+    let tokens = tokenize(name).unwrap_or_default();
+    let word = matches!(tokens.as_slice(), [Token { kind: TokenKind::Ident(word), .. }, end]
+        if word == name && end.kind == TokenKind::Eof);
+    word && !special.contains(&name)
+}
+
 /// Whether every obligation of this function is proven, and it has at least one.
 pub(crate) fn proof_complete(report: &FnVerification) -> bool {
     report.status == VerifyStatus::Proven

@@ -709,8 +709,8 @@ def sum_sq(n: int) -> int:
     let go_src = r#"
 package calc
 func tri(n uint64) uint64 {
-    acc := 0
-    for i := 0; i < n; i++ {
+    acc := uint64(0)
+    for i := uint64(0); i < n; i++ {
         acc = acc + i
     }
     return acc
