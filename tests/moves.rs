@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ENGINES};
+use engines::{refused, runs, ALL, ENGINES};
 use std::time::{Duration, Instant};
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -209,4 +209,90 @@ fn many_closures_do_not_slow_down_the_interpreter() {
     runs(&program(&code), &[&["run"]], "26");
     let time = start.elapsed();
     assert!(time < Duration::from_secs(5), "{time:?}");
+}
+
+/// A `Vec` and a struct that owns one, with every place that moves a value of the type.
+#[test]
+fn a_value_with_an_owner_is_moved_from_no_place() {
+    let places = [
+        ("", "eat(take SRC)"),
+        ("return SRC;", "out().first()"),
+        ("SRC", "out().first()"),
+        ("", "let h = H { f: SRC }; h.f.first()"),
+        (
+            "",
+            "match E.A { f: SRC } { E.A(x) => x.f.first(), E.B => 0 }",
+        ),
+        (
+            "",
+            "let c = Channel<T>.new(4); c.send(take SRC); let r = c.recv(); r.first()",
+        ),
+        ("", "let w = SRC; eat(take w)"),
+        ("", "(SRC).done()"),
+        ("", "let w = SRC; w.done()"),
+    ];
+    let owned = [
+        "m[1]",
+        "m.get(1)",
+        "p.f",
+        "if n == 1 { m[1] } else { mk(5) }",
+        "if n == 2 { mk(5) } else { m[1] }",
+        "if n == 1 { m.get(1) } else { mk(5) }",
+        "if n == 2 { mk(5) } else { m.get(1) }",
+        "if n == 1 { p.f } else { mk(5) }",
+        "if n == 2 { mk(5) } else { p.f }",
+    ];
+    let fresh = ["mk(1)", "if n == 1 { mk(1) } else { mk(5) }"];
+
+    for (ty, new) in [("Vec", "[n, n + 1]"), ("V", "V { v: [n, n + 1] }")] {
+        for (out, code) in places {
+            // Only a struct has methods of its own.
+            if ty == "Vec" && code.contains("done()") {
+                continue;
+            }
+            let program = |src: &str| {
+                let setup = "let mut m = Map<u64, T>.new(); m.set(1, mk(1));
+                    let p = H { f: mk(1) }; let n = m.len();";
+                let out = match out {
+                    "" => String::new(),
+                    code => format!("fn out() -> T {{ {setup} {code} }}"),
+                };
+                let first = if ty == "Vec" { "get(0)" } else { "v.get(0)" };
+                format!(
+                    "module m
+                     struct V {{ v: Vec }}
+                     struct H {{ f: T }}
+                     enum E {{ A {{ f: T }}, B }}
+                     impl V {{ fn done(take self) -> u64 {{ self.v.get(0) }} }}
+                     fn mk(n: u64) -> T {{ {new} }}
+                     fn eat(take x: T) -> u64 {{ x.first() }}
+                     {out}
+                     fn main() -> u64 {{ {setup} {code} }}"
+                )
+                .replace("out().first()", "let r = out(); r.first()")
+                .replace("first()", first)
+                .replace("SRC", src)
+                .replace("<T>", &format!("<{ty}>"))
+                .replace(", T>", &format!(", {ty}>"))
+                .replace(": T", &format!(": {ty}"))
+                .replace("-> T", &format!("-> {ty}"))
+            };
+            for src in owned {
+                let source = program(src);
+                let (report, _) = support::cli(&source, &["check"], 2);
+                let codes = [
+                    "MVS_MOVE_FROM_BORROW",
+                    "MVS_BORROW_ESCAPE_RETURN",
+                    "DROP_ALIAS",
+                ];
+                assert!(
+                    codes.iter().any(|c| report.contains(c)),
+                    "{source}\n{report}"
+                );
+            }
+            for src in fresh {
+                runs(&program(src), ALL, "1");
+            }
+        }
+    }
 }

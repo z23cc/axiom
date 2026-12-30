@@ -364,12 +364,100 @@ fn assert_eq_compares_like_an_assertion() {
 }
 
 #[test]
+fn a_generic_result_and_a_closure_can_be_compared() {
+    for (body, value) in [
+        (
+            "let v = all(2.5); if v[1] == 2.5 && v[1] != 2.0 { 1 } else { 0 }",
+            1,
+        ),
+        ("if all(2.5).get(1) == 2.5 { 1 } else { 0 }", 1),
+        (
+            "let v: Vec<f64> = all(2.5); if v[1] == 2.5 { 1 } else { 0 }",
+            1,
+        ),
+        ("let v = all(\"ab\"); if v[1] == \"ab\" { 1 } else { 0 }", 1),
+        (
+            "let n: i64 = -7; let v = all(n); if v[1] == n { 1 } else { 0 }",
+            1,
+        ),
+        // The closure changes only its own copy of `a`.
+        (
+            "let mut a = [1, 2];
+             if a != ap(|x| if x > 0 { a = [x]; x } else { 0 }) { a[0] } else { 9 }",
+            1,
+        ),
+    ] {
+        agree(
+            &format!(
+                "module m
+                 fn all<T>(x: T) -> Vec<T> {{ let mut v = Vec<T>.new(); v.push(x); v.push(x); v }}
+                 fn ap(f: fn(u64) -> u64) -> Vec {{ [f(5), 2] }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// A `u64` that meets an `i64` is an `i64`, whether the compiler knows the numbers or not.
+#[test]
+fn numbers_of_mixed_sign_have_one_meaning() {
+    let known = "let c: i64 = -1; let d: u64 = 18446744073709551615; CODE";
+    let argument = "f(-1, 18446744073709551615)";
+    let unknown = "let a = signed(); let b = words(); f(a.get(3), b.get(3))";
+    for (code, value) in [
+        ("if c == d { 1 } else { 0 }", 1),
+        ("if d != c { 1 } else { 0 }", 0),
+        ("if d == -1 { 1 } else { 0 }", 1),
+        ("if c < d { 1 } else { 0 }", 0),
+        ("if c <= d { 1 } else { 0 }", 1),
+        ("let t: u64 = 3; if c < t && t > c { 1 } else { 0 }", 1),
+        (
+            "let t: u64 = 3; let s = c + t; if s == 2 { 1 } else { 0 }",
+            1,
+        ),
+        ("let s = c + d; if s == -2 { 1 } else { 0 }", 1),
+        ("match (c, d) { (x, y) if x == y => 1, _ => 0 }", 1),
+        ("match c == d { true => 1, _ => 0 }", 1),
+    ] {
+        for main in [known, argument, unknown] {
+            agree(
+                &format!(
+                    "module m
+                     fn signed() -> Vec<i64> {{
+                         let mut v = Vec<i64>.new(); for i in 0..5 {{ v.push(-1); }} v
+                     }}
+                     fn words() -> Vec {{
+                         let mut v = Vec.new(); for i in 0..5 {{ v.push(18446744073709551615); }} v
+                     }}
+                     fn f(c: i64, d: u64) -> u64 {{ {code} }}
+                     fn main() -> u64 {{ {} }}",
+                    main.replace("CODE", code)
+                ),
+                value,
+            );
+        }
+    }
+}
+
+#[test]
 fn comparisons_without_one_meaning_are_refused() {
     for (source, code) in [
         (
             r#"struct P { x: u64, y: u64 }
 struct Q { x: u64, y: u64 }
 fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = Q { x: 3, y: 4 }; if a == b { 11 } else { 22 } }"#,
+            "TYPE_MISMATCH",
+        ),
+        (
+            "table Log { v: u64 }
+             fn same(k: Key<Log>, x: f64) -> bool { k == x }
+             fn main() -> u64 { 0 }",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "table Log { v: u64 }
+             fn main() -> u64 uses { Log } { if 1.5 != Log.insert(4) { 1 } else { 0 } }",
             "TYPE_MISMATCH",
         ),
         (

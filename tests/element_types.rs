@@ -90,6 +90,26 @@ fn only_the_interpreter_runs_a_vector_of_an_enum() {
 }
 
 #[test]
+fn an_element_equals_a_value_of_its_type() {
+    // So far only the interpreter runs a vector of these types.
+    for body in [
+        "let v = flags(); if v[0] == true && v[1] != true { 1 } else { 0 }",
+        "let c = Color.Red; if [Color.Red].get(0) == c { 1 } else { 0 }",
+        "let v = [Color.Red, Color.Green]; let c = Color.Red; if v[1] != c { 1 } else { 0 }",
+    ] {
+        let source = format!(
+            "module m
+             enum Color {{ Red, Green }}
+             fn flags() -> Vec<bool> {{
+                 let mut v = Vec<bool>.new(); v.push(true); v.push(false); v
+             }}
+             fn main() -> u64 {{ {body} }}"
+        );
+        runs(&source, &[&["run"]], "1");
+    }
+}
+
+#[test]
 fn a_typed_vector_holds_only_its_type() {
     for (vec, body) in [
         ("Vec<str>", "let mut v = Vec<str>.new(); v.push(5); v.len()"),
