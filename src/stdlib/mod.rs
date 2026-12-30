@@ -97,6 +97,11 @@ fn auto_modules() -> &'static BTreeMap<&'static str, Module> {
     })
 }
 
+/// The library modules that `is_linked_by_name`.
+pub(crate) fn linked_modules() -> impl Iterator<Item = (&'static str, &'static Module)> {
+    auto_modules().iter().map(|(name, module)| (*name, module))
+}
+
 /// Whether the items of the library module `name` keep their names in every program: `link` and
 /// the later passes refer to them by name.
 pub(crate) fn is_linked_by_name(name: &str) -> bool {

@@ -122,6 +122,15 @@ pub(crate) fn item_name(item: &Item) -> Option<&str> {
     }
 }
 
+fn type_params(item: &Item) -> &[String] {
+    match item {
+        Item::Struct(s) => &s.type_params,
+        Item::Typestate(ts) => &ts.type_params,
+        Item::Fn(f) => &f.type_params,
+        _ => &[],
+    }
+}
+
 /// The type of an impl without its type arguments.
 pub(crate) fn base_type(target: &str) -> &str {
     target.split('<').next().unwrap_or(target)
@@ -217,14 +226,13 @@ impl<'a> Program<'a> {
         for (&module, definitions) in &self.definitions {
             for (&name, item) in definitions {
                 let is_entry = module == self.entry;
-                let is_table = matches!(item, Item::Table(_));
                 // The checker refuses a function with the name of a built-in one.
                 let keeps = self.linked.contains(module)
                     || BUILT_IN.contains(&name)
-                    || is_entry && (name == "main" || is_table);
+                    || is_entry && (name == "main" || matches!(item, Item::Table(_)));
                 if keeps {
                     self.texts.insert((module, name), name.to_string());
-                } else if is_table {
+                } else if matches!(item, Item::Table(t) if t.durable) {
                     self.texts
                         .insert((module, name), format!("{module}__{name}"));
                 } else if is_entry {
@@ -239,12 +247,41 @@ impl<'a> Program<'a> {
             self.taken.extend(self.symbols(*key, text));
             self.families.extend(self.family(*key, text));
         }
+        self.reserve_linked(reserved);
         for key in imported {
             self.take_long(key);
         }
         own.retain(|key| reserved.contains(key.1) || !self.take(*key, key.1.to_string()));
         for key in own {
             self.take_long(key);
+        }
+    }
+
+    /// The compiler can add the items of a library module later, also without an import. It leaves
+    /// out the types that the entry module defines.
+    fn reserve_linked(&mut self, reserved: &BTreeSet<String>) {
+        for (module, parsed) in crate::stdlib::linked_modules() {
+            if self.linked.contains(module) {
+                continue;
+            }
+            for item in &parsed.items {
+                let name = match item {
+                    Item::Impl(im) => base_type(&im.target_ty),
+                    _ => item_name(item).unwrap_or_default(),
+                };
+                if self.has(self.entry, name) && !reserved.contains(name) {
+                    continue;
+                }
+                if let Item::Impl(im) = item {
+                    let methods = im.methods.iter().map(|m| method_symbol(name, &m.name));
+                    self.taken.extend(methods);
+                } else if name.contains("__") {
+                    self.taken.insert(name.to_string());
+                }
+                if !type_params(item).is_empty() {
+                    self.families.insert(format!("{name}__"));
+                }
+            }
         }
     }
 
@@ -267,13 +304,8 @@ impl<'a> Program<'a> {
 
     /// How the names of the copies of a generic item start, such as `Box__u64`.
     fn family(&self, key: (&'a str, &'a str), text: &str) -> Option<String> {
-        let params = match self.definitions[key.0][key.1] {
-            Item::Struct(s) => &s.type_params,
-            Item::Typestate(ts) => &ts.type_params,
-            Item::Fn(f) => &f.type_params,
-            _ => return None,
-        };
-        (!params.is_empty()).then(|| format!("{text}__"))
+        let is_generic = !type_params(self.definitions[key.0][key.1]).is_empty();
+        is_generic.then(|| format!("{text}__"))
     }
 
     /// Gives the item `key` the name `text`, if nothing else in the joined module can have it or a
@@ -299,11 +331,13 @@ impl<'a> Program<'a> {
     /// Whether a variable of `module` cannot have the name `name` in the joined module.
     fn is_taken(&self, module: &str, name: &str) -> bool {
         // Any other item of the entry module gives way to the variables of an import.
-        let is_table = || {
-            let item = self.definitions[self.entry].get(name);
-            matches!(item, Some(Item::Table(_)))
-        };
-        self.taken.contains(name) && (name.contains("__") || module != self.entry && is_table())
+        let is_table = module != self.entry && self.is_entry_table(name);
+        self.taken.contains(name) && (name.contains("__") || is_table)
+    }
+
+    fn is_entry_table(&self, name: &str) -> bool {
+        let item = self.definitions[self.entry].get(name);
+        matches!(item, Some(Item::Table(_)))
     }
 
     fn has(&self, module: &str, name: &str) -> bool {
@@ -363,6 +397,8 @@ struct Resolver<'p, 'a> {
     called: BTreeSet<String>,
     /// The items that the current item refers to with a prefix, by their names in the joined module.
     qualified: BTreeSet<String>,
+    /// The variables of the current item.
+    bound: BTreeSet<String>,
     /// The names in the joined module with a meaning that is not an item.
     reserved: BTreeSet<String>,
     violations: Vec<VisibilityViolation>,
@@ -406,6 +442,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
             locals: Vec::new(),
             called: BTreeSet::new(),
             qualified: BTreeSet::new(),
+            bound: BTreeSet::new(),
             reserved: BTreeSet::new(),
             violations: Vec::new(),
             span: Span::default(),
@@ -416,6 +453,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
         // The names of variables depend on what the item refers to.
         self.called.clear();
         self.qualified.clear();
+        self.bound.clear();
         let reported = self.violations.len();
         self.item(&mut item.clone());
         self.violations.truncate(reported);
@@ -495,7 +533,8 @@ impl<'p, 'a> Resolver<'p, 'a> {
             }
             return text;
         }
-        if raw == "main" && self.module != self.program.entry {
+        let is_kept = raw == "main" || self.program.is_entry_table(raw);
+        if is_kept && self.module != self.program.entry {
             return format!("{}__{raw}", self.module);
         }
         self.reserved.insert(raw.to_string());
@@ -531,6 +570,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
     /// if the item with the variable also refers to the function with a prefix, that has to stay
     /// the function, and a call without a prefix is one of the variable.
     fn bind(&mut self, name: &mut String) {
+        self.bound.insert(name.clone());
         let item = match self.candidates(name)[..] {
             [module] => Some(self.program.text(module, name)),
             _ => None,
@@ -540,7 +580,13 @@ impl<'p, 'a> Resolver<'p, 'a> {
         let text = match shared {
             Some(text) if !is_qualified(&text) => text,
             None if !self.program.is_taken(self.module, name) => name.clone(),
-            _ => format!("{name}__local"),
+            _ => {
+                let mut text = format!("{name}__local");
+                while self.program.is_taken(self.module, &text) || self.bound.contains(&text) {
+                    text.push_str("__local");
+                }
+                text
+            }
         };
         self.locals
             .push((std::mem::replace(name, text.clone()), text));
