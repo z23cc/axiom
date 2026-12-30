@@ -690,7 +690,10 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                     span: td.span,
                 });
                 synth.requires.push(td.predicate.clone());
+                // The graph has functions only, and would count this one as a part of the last.
+                let graph = checker.purity.take();
                 checker.check_fn(&synth);
+                checker.purity = graph;
             }
             Item::Test(t) => {
                 let name = format!("test::{}", t.name);
