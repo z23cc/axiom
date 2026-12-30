@@ -3223,9 +3223,8 @@ fn main() -> u64 { bench_soa() }
         "SoA Dead-Column Elimination must allocate ONLY the 2 read columns (`x`, `vx`), found {cap_calls} calls!\n{bench_fn_ir}"
     );
     assert!(
-        bench_fn_ir.contains("fmul contract double")
-            || bench_fn_ir.contains("fadd contract double"),
-        "expected IEEE-754 FMA `contract` flag in LLVM IR"
+        bench_fn_ir.contains("fmul double") && bench_fn_ir.contains("fadd double"),
+        "expected strict IEEE-754 operations in LLVM IR:\n{bench_fn_ir}"
     );
     assert!(
         bench_fn_ir.contains("align 8"),
@@ -3587,8 +3586,8 @@ fn main() -> u64 {
         "expected LLVM fast-math flags in @fast_math fn:\n{fm_ir}"
     );
     assert!(
-        fm_ir.contains("fadd contract double"),
-        "expected strict IEEE-754 contract flags in default fn:\n{fm_ir}"
+        fm_ir.contains("fadd double") && !fm_ir.contains("contract"),
+        "expected strict IEEE-754 operations in default fn:\n{fm_ir}"
     );
     // Verify Interpreter, LLVM, and ARM64 JIT (`4-way NEON FMLA`) all return exact 128!
     let mut interp = Interpreter::new(&fm_mod, 0);

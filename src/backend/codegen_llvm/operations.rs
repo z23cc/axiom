@@ -23,9 +23,9 @@ impl LlvmCodegen<'_> {
                         }
                     } else {
                         match op {
-                            BinOp::Add => "fadd contract",
-                            BinOp::Sub => "fsub contract",
-                            BinOp::Mul => "fmul contract",
+                            BinOp::Add => "fadd",
+                            BinOp::Sub => "fsub",
+                            BinOp::Mul => "fmul",
                             BinOp::Div => "fdiv",
                             _ => "frem",
                         }
