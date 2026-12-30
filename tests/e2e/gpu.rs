@@ -1031,3 +1031,161 @@ fn custom_gpu_dispatch_reports_only_completed_work_and_matches_cpu() {
     }
     let _ = std::fs::remove_file(&built.bin_path);
 }
+
+fn check_custom_gpu_trace(line: &str, kernel: &str, rows: u64, mode: &str, limit: u64) {
+    let fields: BTreeMap<_, _> = line
+        .split_whitespace()
+        .filter_map(|s| s.split_once('='))
+        .collect();
+    assert_eq!(fields["kernel"], kernel, "{mode}: {line}");
+    assert_eq!(fields["rows"], rows.to_string(), "{mode}: {line}");
+    let device = fields["device"];
+    let reason = fields["reason"];
+    if !cfg!(target_os = "macos") {
+        assert_eq!((device, reason), ("cpu", "portable"), "{mode}: {line}");
+        return;
+    }
+    let below = matches!(mode, "auto" | "measured") && rows < limit;
+    assert_eq!(reason == "threshold", below, "{mode}: {line}");
+    assert_eq!(reason == "forced", mode == "cpu", "{mode}: {line}");
+    if mode == "cpu" || below {
+        assert_eq!(device, "cpu", "{mode}: {line}");
+    }
+    if device == "metal" {
+        assert_eq!(reason, "completed", "{mode}: {line}");
+    }
+    assert_eq!(fields["threshold"], limit.to_string(), "{mode}: {line}");
+    fields["init_ns"].parse::<u64>().expect(line);
+}
+
+#[test]
+fn custom_gpu_default_and_measured_thresholds_match_cpu() {
+    // Batch the maps so each row count and mode pays for Metal startup just once.
+    let (kernels, _) = include_str!("../../bench/performance/gpu_crossover.ax")
+        .split_once("fn main()")
+        .unwrap();
+    let main = r#"
+@gpu fn compound(x: u64, k: u64) -> u64 {
+    let mut v = x;
+    v += k;
+    v
+}
+@gpu fn shift(x: u64, k: u64) -> u64 { x >> k }
+@gpu fn signed_map(x: i64, k: i64) -> i64 { x ^ k }
+@gpu fn repeated(x: u64, k: u64) -> u64 {
+    let mut v = x;
+    let mut i = 0;
+    while i < k { v = v + k; i += 1; }
+    v
+}
+@gpu fn twenty(x: u64, k: u64) -> u64 {
+    let mut a = (x % 65521) * 31 + k;
+    a += k;
+    let b = (a % 32749) * 37 + a / 3;
+    let c = (b % 16381) * 41 + b / 5;
+    let d = (c % 8191) * 43 + c / 7;
+    (d % 4093) * 47 + d / 11
+}
+@gpu fn floating(x: u64, k: u64) -> u64 {
+    let f: f64 = 1.5;
+    if f > 1.0 { x } else { k }
+}
+fn main() -> u64 uses { Console, Data, Gpu, Io } {
+    let rows = Str.parse_u64_at(Io.arg(1), 0);
+    Data.fill_seq(rows, 1);
+    if rows == 100000 {
+        Data.gpu_apply(a, light, 18446744073709551615);
+        return 0;
+    }
+    Data.gpu_apply(a, light, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply2(a, b, light2, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, straight, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, looped, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, select, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, compound, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, shift, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, signed_map, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, repeated, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, twenty, 3);
+    Console.print("SUM", Data.sum(a));
+    Data.gpu_apply(a, floating, 3);
+    0
+}
+"#;
+    let module = parse_module(&[kernels, main].concat()).unwrap();
+    let bin = std::env::temp_dir().join(format!("axiom_gpu_limits_{}", std::process::id()));
+    let built = compile_to_native(&module, &BTreeSet::new(), &bin, false).unwrap();
+    // Kernel, default limit, measured limit. Only the last map uses floating point.
+    let cases = [
+        ("axiom_kernel_light", 65_536, 262_144),
+        ("axiom_kernel2_light2", 65_536, 262_144),
+        ("axiom_kernel_straight", 65_536, 262_144),
+        ("axiom_kernel_looped", 65_536, 65_536),
+        ("axiom_kernel_select", 262_144, 262_144),
+        ("axiom_kernel_compound", 65_536, 262_144),
+        ("axiom_kernel_shift", 65_536, 262_144),
+        ("axiom_kernel_signed_map", 65_536, 262_144),
+        ("axiom_kernel_repeated", 65_536, 65_536),
+        ("axiom_kernel_twenty", 65_536, 65_536),
+        ("axiom_kernel_floating", 65_536, 262_144),
+    ];
+    for rows in [262_143_u64, 262_144, 65_535, 65_536] {
+        let run = |mode: &str| {
+            let output = Command::new(&built.bin_path)
+                .arg(rows.to_string())
+                .env("AXIOM_GPU_DEVICE", mode)
+                .env("AXIOM_GPU_TRACE", "1")
+                .output()
+                .unwrap();
+            let trace = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{mode}: {trace}");
+            let mut lines = trace.lines().filter(|s| s.starts_with("[axiom-gpu]"));
+            for (kernel, default, measured) in cases {
+                let limit = if mode == "measured" {
+                    measured
+                } else {
+                    default
+                };
+                check_custom_gpu_trace(lines.next().expect(&trace), kernel, rows, mode, limit);
+            }
+            assert!(lines.next().is_none(), "{mode}: {trace}");
+            let sums: Vec<_> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|s| s.starts_with("SUM"))
+                .map(|s| s.split_whitespace().last().unwrap().parse::<u64>().unwrap())
+                .collect();
+            assert_eq!(sums.len(), cases.len() - 1, "{mode}: {trace}");
+            sums
+        };
+        let auto = run("auto");
+        let cpu = run("cpu");
+        assert_eq!(auto, cpu, "rows={rows} mode=auto");
+        for mode in ["measured", "metal"] {
+            assert_eq!(run(mode), cpu, "rows={rows} mode={mode}");
+        }
+    }
+
+    // With the device unset, x + u64::MAX must still try Metal. CPU fallback can trap.
+    let overflow = Command::new(&built.bin_path)
+        .arg("100000")
+        .env_remove("AXIOM_GPU_DEVICE")
+        .env("AXIOM_GPU_TRACE", "1")
+        .output()
+        .unwrap();
+    let trace = String::from_utf8_lossy(&overflow.stderr);
+    let line = trace
+        .lines()
+        .find(|s| s.starts_with("[axiom-gpu]"))
+        .expect(&trace);
+    check_custom_gpu_trace(line, "axiom_kernel_light", 100_000, "auto", 65_536);
+    let _ = std::fs::remove_file(&built.bin_path);
+}
