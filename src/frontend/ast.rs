@@ -462,6 +462,33 @@ pub struct FnDef {
     pub span: Span,
 }
 
+impl FnDef {
+    /// `body` as a function of `module` without parameters, effects or a contract.
+    pub fn of_body(name: String, module: &str, body: Block, span: Span) -> Self {
+        FnDef {
+            tier: Tier::Shared,
+            reactive: false,
+            memo: false,
+            fast_math: false,
+            is_priv: false,
+            origin_module: Some(module.into()),
+            name,
+            type_params: Vec::new(),
+            type_bounds: Vec::new(),
+            params: Vec::new(),
+            ret_ty: TypeExpr::Unit,
+            uses: Vec::new(),
+            fails: Vec::new(),
+            requires: Vec::new(),
+            ensures_bind: None,
+            ensures: Vec::new(),
+            decreases: None,
+            body,
+            span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Block {
     pub stmts: Vec<Stmt>,

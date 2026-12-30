@@ -8,7 +8,7 @@ mod impls;
 mod maps;
 mod match_coverage;
 mod names;
-pub(crate) use names::BUILT_IN;
+pub(crate) use names::{BUILT_IN, BUILT_IN_EFFECTS};
 mod pipelines;
 mod purity;
 mod statements;
@@ -662,46 +662,51 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                 checker.active_type_params = saved_impl_tps;
             }
             Item::Effect(ef) => {
-                for op in &ef.ops {
-                    checker.reserve_builtin_module(&ef.name, &op.name, op.span);
+                if BUILT_IN_EFFECTS.contains(&ef.name.as_str()) {
+                    checker.error(
+                        "RESERVED_SYMBOL",
+                        &ef.name,
+                        ef.span,
+                        format!("`{}` is a built-in effect", ef.name),
+                        vec![format!("rename `{}`", ef.name)],
+                    );
+                } else {
+                    for op in &ef.ops {
+                        checker.reserve_builtin_module(&ef.name, &op.name, op.span);
+                    }
                 }
             }
-            Item::Test(t) => {
-                let synth = FnDef {
-                    tier: Tier::Shared,
-                    reactive: false,
-                    memo: false,
-                    fast_math: false,
-                    is_priv: false,
-                    origin_module: Some(m.name.clone()),
-                    name: format!("test::{}", t.name),
-                    type_params: Vec::new(),
-                    type_bounds: Vec::new(),
-                    params: Vec::new(),
-                    ret_ty: TypeExpr::Unit,
-                    uses: {
-                        let mut u = vec![
-                            "Console".into(),
-                            "Clock".into(),
-                            "Rand".into(),
-                            "AuditLog".into(),
-                            "Io".into(),
-                            "Out".into(),
-                            "Gpu".into(),
-                            "Net".into(),
-                            "Fs".into(),
-                        ];
-                        u.extend(checker.tables.keys().cloned());
-                        u
-                    },
-                    fails: Vec::new(),
-                    requires: Vec::new(),
-                    ensures_bind: None,
-                    ensures: Vec::new(),
-                    decreases: None,
-                    body: t.body.clone(),
-                    span: t.span,
+            Item::TypeAlias(td) => {
+                let body = Block {
+                    stmts: Vec::new(),
+                    tail: None,
+                    span: td.span,
                 };
+                let mut synth = FnDef::of_body(td.name.clone(), &m.name, body, td.span);
+                synth.params.push(Param {
+                    name: "self".into(),
+                    ty: td.base_ty.clone(),
+                    mode: ParamMode::Read,
+                    span: td.span,
+                });
+                synth.requires.push(td.predicate.clone());
+                checker.check_fn(&synth);
+            }
+            Item::Test(t) => {
+                let name = format!("test::{}", t.name);
+                let mut synth = FnDef::of_body(name, &m.name, t.body.clone(), t.span);
+                synth.uses = vec![
+                    "Console".into(),
+                    "Clock".into(),
+                    "Rand".into(),
+                    "AuditLog".into(),
+                    "Io".into(),
+                    "Out".into(),
+                    "Gpu".into(),
+                    "Net".into(),
+                    "Fs".into(),
+                ];
+                synth.uses.extend(checker.tables.keys().cloned());
                 // A test harness may exercise effects, even when testing a pure module.
                 let graph = checker.purity.take();
                 checker.check_fn(&synth);

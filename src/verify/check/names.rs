@@ -7,6 +7,11 @@ use std::collections::btree_map::Entry;
 /// are keywords, which cannot be the name of a function.
 pub(crate) const BUILT_IN: [&str; 5] = ["assert", "assert_eq", "comptime", "secret", "taint"];
 
+pub(crate) const BUILT_IN_EFFECTS: [&str; 13] = [
+    "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand", "Task",
+    "Time",
+];
+
 /// What an item defines. An impl adds to a type and has no name of its own.
 fn definition(item: &Item) -> Option<(&'static str, &str, Span)> {
     Some(match item {
