@@ -90,8 +90,9 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
         .map_err(|e| format!("failed running Stage-1: {}", e))?;
     if !s1.status.success() {
         return Err(format!(
-            "Stage-1 failed:\n{}",
-            String::from_utf8_lossy(&s1.stdout)
+            "Stage-1 failed:\n{}\n{}",
+            String::from_utf8_lossy(&s1.stdout),
+            String::from_utf8_lossy(&s1.stderr)
         ));
     }
     let s1_ms = t1.elapsed().as_millis();

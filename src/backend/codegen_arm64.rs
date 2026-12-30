@@ -1850,6 +1850,9 @@ fn compile_arm64_jit_entry(
 
     emitter.emit_jit_entry_stub(entry);
     emitter.emit_functions(&m)?;
+    emitter
+        .tables
+        .check_jit_handlers(&m, &emitter.fn_addr_patches)?;
     emitter.finalize_code()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 

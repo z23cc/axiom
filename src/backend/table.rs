@@ -1,9 +1,9 @@
 //! Shared direct-backend ABI for runtime/ax_table.c.
 use crate::ast::{Item, Module, TableDef, TypeExpr};
 use crate::frontend::fn_key::{self, FnKey};
-use crate::opt::ssa::{SsaTableOp, ValueId};
+use crate::opt::ssa::{SsaLowering, SsaOp, SsaTableOp, ValueId};
 use crate::util::sha256::sha256_bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 fn definitions(m: &Module) -> impl Iterator<Item = &TableDef> {
@@ -50,6 +50,73 @@ pub(crate) struct TableCall {
 }
 
 impl Tables {
+    // Detached HTTP workers cannot borrow the JIT entry's table set. Functions
+    // taking a code address always go through the full JIT linker, including
+    // daemon cache misses. Inspect the resolved handlers before relocation.
+    pub(super) fn check_jit_handlers(
+        &self,
+        module: &Module,
+        addresses: &[(usize, String)],
+    ) -> Result<(), String> {
+        if self.0.is_empty()
+            || addresses.is_empty()
+            || !module.items.iter().any(
+                |item| matches!(item, Item::ExternFn(f) if f.name == "axiom_http_router_route_fn"),
+            )
+        {
+            return Ok(());
+        }
+        let functions: HashMap<_, _> = module
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some((f.name.as_str(), f)),
+                _ => None,
+            })
+            .collect();
+        let lowering = SsaLowering::new(module);
+        let mut seen = HashSet::new();
+        let mut counter = 0;
+        for (_, name) in addresses {
+            // The same relocation list also carries structured task workers.
+            let Some(&handler) = functions.get(name.as_str()) else {
+                continue;
+            };
+            if handler.ret_ty != TypeExpr::Str
+                || handler.params.len() != 2
+                || handler.params.iter().any(|p| p.ty != TypeExpr::Str)
+            {
+                continue;
+            }
+            let mut pending = vec![handler];
+            while let Some(f) = pending.pop() {
+                if !seen.insert(&f.name) {
+                    continue;
+                }
+                let (body, workers) = lowering.lower_full_native(f, false, &mut counter)?;
+                for inst in std::iter::once(body)
+                    .chain(workers)
+                    .flat_map(|body| body.blocks)
+                    .flat_map(|block| block.insts)
+                {
+                    match inst.op {
+                        SsaOp::TableOp(_) => return Err(format!(
+                            "JIT cannot run HttpRouter.route_fn handler '{name}' because '{0}' accesses a table on a detached thread. Build with --fast or --target native instead.",
+                            f.name
+                        )),
+                        SsaOp::Call { callee, .. } | SsaOp::FnAddr(callee) => {
+                            if let Some(&target) = functions.get(callee.as_str()) {
+                                pending.push(target);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn new(m: &Module) -> Result<Self, String> {
         let mut tables = HashMap::new();
         for (id, t) in definitions(m).enumerate() {

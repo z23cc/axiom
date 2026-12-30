@@ -3,7 +3,8 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
-use axiom::codegen_arm64::JitValue;
+use axiom::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
+use axiom::codegen_x86_64::compile_to_x86_64_jit_bytes;
 use axiom::inc_jit::{AxiomDaemonEngine, IncrementalJitEngine};
 use axiom::parser::parse_module;
 use std::fs;
@@ -151,6 +152,81 @@ fn cached_jit_image_starts_with_empty_tables_each_run() {
     let warm = engine.run_source(source).unwrap();
     assert_eq!(warm.cache_hits, 1);
     assert_eq!(warm.value, JitValue::U64(44));
+}
+
+const ROUTE_INSERT: &str = r#"module route_insert
+    table Rows { x: u64, }
+    fn respond(_param: str, _body: str) -> str uses { Rows } {
+        let _k = Rows.insert(1);
+        "inserted"
+    }
+    fn main() -> u64 uses { Net, Rows } {
+        let mut r = HttpRouter.new();
+        r.route_fn("GET", "/add/:id", respond);
+        let port = r.serve(0);
+        let reply = sanitize(Net.http_get("127.0.0.1", port, "/add/1"));
+        if Str.eq(reply, "inserted") && Rows.len() == 1 { 42 } else { 0 }
+    }"#;
+
+const ROUTE_LOOKUP: &str = r#"module route_lookup
+    table Names { s: str, }
+    fn lookup() -> str uses { Names } { Names[0].s }
+    fn respond(_param: str, _body: str) -> str uses { Names } { lookup() }
+    fn main() -> u64 uses { Net, Names } {
+        let _k = Names.insert("axiom");
+        let mut r = HttpRouter.new();
+        r.route_fn("GET", "/name/:id", respond);
+        let port = r.serve(0);
+        let reply = sanitize(Net.http_get("127.0.0.1", port, "/name/0"));
+        if Str.eq(reply, "axiom") { 42 } else { 0 }
+    }"#;
+
+#[test]
+fn fast_http_handlers_share_tables_with_main_without_external_tools() {
+    for (name, source) in [("insert", ROUTE_INSERT), ("lookup", ROUTE_LOOKUP)] {
+        let dir = TestDir::new(name);
+        fs::write(dir.0.join("main.ax"), source).unwrap();
+        dir.build("main.ax");
+        let out = dir.run().output().unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            "[Axiom Native] 42",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn jit_rejects_direct_and_transitive_table_access_in_http_handlers() {
+    let mut daemon = AxiomDaemonEngine::new();
+    for source in [ROUTE_INSERT, ROUTE_LOOKUP] {
+        let module = parse_module(source).unwrap();
+        for (backend, err) in [
+            ("arm64", compile_to_arm64_jit_words(&module).unwrap_err()),
+            ("x86_64", compile_to_x86_64_jit_bytes(&module).unwrap_err()),
+            ("daemon", daemon.run_source(source).unwrap_err()),
+        ] {
+            for part in ["HttpRouter.route_fn", "table", "--fast", "--target native"] {
+                assert!(err.contains(part), "{backend} {}: {err}", module.name);
+            }
+        }
+    }
+
+    // Register the safe callback without leaving a detached server in the test process.
+    let safe = r#"module route_safe
+        table Rows { x: u64, }
+        fn respond(_param: str, _body: str) -> str { "ok" }
+        fn main() -> u64 uses { Net, Rows } {
+            let mut r = HttpRouter.new();
+            r.route_fn("GET", "/ok", respond);
+            let k = Rows.insert(42);
+            Rows[k].x
+        }"#;
+    let module = parse_module(safe).unwrap();
+    compile_to_arm64_jit_words(&module).unwrap();
+    compile_to_x86_64_jit_bytes(&module).unwrap();
+    assert_eq!(daemon.run_source(safe).unwrap().value, JitValue::U64(42));
 }
 
 #[test]
