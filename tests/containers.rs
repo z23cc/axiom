@@ -136,7 +136,7 @@ fn every_engine_frees_what_an_expression_makes() {
         ("floats([1.5])", 1),
         (
             "let c: Channel<Vec> = Channel.new();
-             spawn { c.send([k, 2]); } let v: Vec = c.recv(); v.len()",
+             spawn { c.send([k, 2]); } let v: Vec = c.recv(); Task.join_all(); v.len()",
             2,
         ),
         // The loop reads the vector after the statement that made its owner.
