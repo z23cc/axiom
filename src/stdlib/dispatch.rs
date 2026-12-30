@@ -264,7 +264,7 @@ pub(crate) fn call_extern_runtime(
         "axiom_gguf_open" => {
             let path = cstr_arg(0);
             let open = |path| checked(|| unsafe { jit_rt::axiom_gguf_open(path) });
-            let file = world.outside.with_path(&path, open);
+            let file = world.with_file(&path, open);
             file.map(|p| owned(p, jit_rt::axiom_gguf_drop))
         }
         "axiom_gguf_drop" => {
@@ -279,14 +279,17 @@ pub(crate) fn call_extern_runtime(
         "axiom_gguf_add_tensor" => {
             let nm = cstr_arg(1);
             let (file, name, tensor) = (ptr_arg(0), nm.as_ptr(), tensor_arg(2));
-            checked(|| unsafe { jit_rt::axiom_gguf_add_tensor(file, name, tensor) })
-                .map(|_| Value::Unit)
+            let add = || checked(|| unsafe { jit_rt::axiom_gguf_add_tensor(file, name, tensor) });
+            let added = world.spend_like(tensor).and_then(|()| add());
+            added.map(|_| Value::Unit)
         }
         "axiom_gguf_add_q4_tensor" => {
             let nm = cstr_arg(1);
             let (file, name, tensor) = (ptr_arg(0), nm.as_ptr(), tensor_arg(2));
-            checked(|| unsafe { jit_rt::axiom_gguf_add_q4_tensor(file, name, tensor) })
-                .map(|_| Value::Unit)
+            let add =
+                || checked(|| unsafe { jit_rt::axiom_gguf_add_q4_tensor(file, name, tensor) });
+            let added = world.spend_like(tensor).and_then(|()| add());
+            added.map(|_| Value::Unit)
         }
         "axiom_gguf_set_meta_u64" => {
             let k = cstr_arg(1);
@@ -304,20 +307,34 @@ pub(crate) fn call_extern_runtime(
             let path = cstr_arg(1);
             let file = ptr_arg(0);
             let save = |path| checked(|| unsafe { jit_rt::axiom_gguf_save(file, path) });
-            world.outside.with_path(&path, save).map(Value::U64)
+            world.with_file(&path, save).map(Value::U64)
         }
         "axiom_gguf_count" => Ok(Value::U64(unsafe { jit_rt::axiom_gguf_count(ptr_arg(0)) })),
         "axiom_gguf_get_tensor" => {
             let nm = cstr_arg(1);
             let (file, name) = (ptr_arg(0), nm.as_ptr());
-            world.new_tensor(|| unsafe { jit_rt::axiom_gguf_get_tensor(file, name) })
+            let tensor = world.new_tensor(|| unsafe { jit_rt::axiom_gguf_get_tensor(file, name) });
+            // Only the copy tells its size.
+            tensor.and_then(|copy| match &copy {
+                Value::TensorPtr(raw) => match world.spend_like(*raw as *mut c_void) {
+                    Ok(()) => Ok(copy),
+                    Err(out_of_steps) => {
+                        world.release(&copy);
+                        Err(out_of_steps)
+                    }
+                },
+                _ => Ok(copy),
+            })
         }
 
         // ---- std_kv ----
         "axiom_kv_new" => {
             let (rows, cols) = (u64_arg(0), u64_arg(1));
-            checked(|| unsafe { jit_rt::axiom_kv_new(rows, cols) })
-                .map(|p| owned(p, jit_rt::axiom_kv_drop))
+            // It has a table of keys and one of values.
+            let paid = world.spend_table(rows, cols);
+            let paid = paid.and_then(|()| world.spend_table(rows, cols));
+            let cache = paid.and_then(|()| checked(|| unsafe { jit_rt::axiom_kv_new(rows, cols) }));
+            cache.map(|p| owned(p, jit_rt::axiom_kv_drop))
         }
         "axiom_kv_drop" => {
             if let Some(Value::Ptr(fp)) = args.first() {
@@ -330,12 +347,15 @@ pub(crate) fn call_extern_runtime(
         }
         "axiom_kv_append" => {
             let (cache, k, v) = (ptr_arg(0), tensor_arg(1), tensor_arg(2));
-            checked(|| unsafe { jit_rt::axiom_kv_append(cache, k, v) }).map(|_| Value::Unit)
+            let paid = world.spend_like(k).and_then(|()| world.spend_like(v));
+            let append = || checked(|| unsafe { jit_rt::axiom_kv_append(cache, k, v) });
+            paid.and_then(|()| append()).map(|_| Value::Unit)
         }
         "axiom_kv_len" => Ok(Value::U64(unsafe { jit_rt::axiom_kv_len(ptr_arg(0)) })),
         "axiom_kv_attend" => {
             let (cache, q) = (ptr_arg(0), tensor_arg(1));
-            world.new_tensor(|| unsafe { jit_rt::axiom_kv_attend(cache, q) })
+            let paid = world.spend_like(q);
+            paid.and_then(|()| world.new_tensor(|| unsafe { jit_rt::axiom_kv_attend(cache, q) }))
         }
         _ => return None,
     };

@@ -186,11 +186,19 @@ impl VirtualWorld {
 
     /// Pays for the elements of a tensor before the runtime makes or reads it. A size that no tensor
     /// can have is a fault of the runtime.
-    pub(super) fn spend_table(&mut self, rows: u64, cols: u64) -> Result<(), RuntimeFault> {
+    pub(crate) fn spend_table(&mut self, rows: u64, cols: u64) -> Result<(), RuntimeFault> {
         match rows.checked_mul(cols).and_then(|n| n.checked_mul(4)) {
             Some(bytes) => self.spend(bytes as usize / 4),
             None => Ok(()),
         }
+    }
+
+    /// Pays for as many elements as `tensor` has, which can be null.
+    pub(crate) fn spend_like(&mut self, tensor: *mut c_void) -> Result<(), RuntimeFault> {
+        use crate::backend::jit_rt::{axiom_tensor_cols, axiom_tensor_rows};
+        // SAFETY: the drop pass drops a tensor after its last use.
+        let (rows, cols) = unsafe { (axiom_tensor_rows(tensor), axiom_tensor_cols(tensor)) };
+        self.spend_table(rows, cols)
     }
 
     /// The tensor that `f`, a function of the C runtime, makes. It has one owner, unless an arena
@@ -273,7 +281,7 @@ impl VirtualWorld {
     }
 
     /// An owner of `v` drops it.
-    pub(super) fn release(&mut self, v: &Value) {
+    pub(crate) fn release(&mut self, v: &Value) {
         if let Value::TensorPtr(p) = v {
             if let Some(owners) = self.owners.tensors.get_mut(p) {
                 *owners -= 1;

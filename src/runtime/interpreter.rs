@@ -323,11 +323,6 @@ impl VirtualWorld {
         self.rng = x;
         x.wrapping_mul(0x2545F4914F6CDD1D)
     }
-
-    pub fn now(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
 }
 
 enum ControlFlow {

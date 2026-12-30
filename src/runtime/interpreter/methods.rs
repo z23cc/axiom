@@ -242,6 +242,7 @@ impl<'a> Interpreter<'a> {
             ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
             ("Out", "write_file") | ("Out", "write_exec_file") => {
                 let path = arg_text(&eval_args, 0);
+                self.world.spend(self.world.out_buf.len())?;
                 let VirtualWorld {
                     outside, out_buf, ..
                 } = &mut self.world;
@@ -254,7 +255,7 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Unit)
             }
             ("Clock", "now") => Ok(Value::U64(self.world.now())),
-            ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
+            ("Clock", "elapsed_us") => Ok(Value::U64(self.world.outside.elapsed_us())),
             ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
             ("Net", "http_serve") => {
                 let (port, body) = (arg_u64(&eval_args, 0), arg_text(&eval_args, 1));

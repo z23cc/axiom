@@ -23,6 +23,38 @@ pub(crate) struct Simulated {
     next_port: u64,
 }
 
+/// A file has `f32` numbers, and each one costs a step.
+const BYTES_OF_A_STEP: usize = 4;
+
+impl VirtualWorld {
+    /// Runs `f`, a function of the C runtime that reads or writes the whole file at `path`.
+    pub(crate) fn with_file<R>(
+        &mut self,
+        path: &Text,
+        f: impl FnOnce(*const c_char) -> Result<R, RuntimeFault>,
+    ) -> Result<R, RuntimeFault> {
+        let before = self.outside.file_size(path);
+        self.spend(before / BYTES_OF_A_STEP)?;
+        let result = self.outside.with_path(path, f)?;
+        let after = self.outside.file_size(path);
+        if after != before {
+            self.spend(after / BYTES_OF_A_STEP)?;
+        }
+        Ok(result)
+    }
+
+    /// What `Clock.now()` says: seconds.
+    pub(super) fn now(&mut self) -> u64 {
+        match self.outside {
+            Outside::Virtual(_) => {
+                self.clock += 1;
+                self.clock
+            }
+            Outside::Real => unsafe { axiom_clock_now() },
+        }
+    }
+}
+
 impl Outside {
     pub(super) fn simulated(seed: u64) -> Self {
         Outside::Virtual(Simulated {
@@ -47,6 +79,13 @@ impl Outside {
         }
     }
 
+    pub(super) fn elapsed_us(&mut self) -> u64 {
+        match self {
+            Outside::Virtual(_) => self.now_ns() / 1000,
+            Outside::Real => unsafe { axiom_timer_us() },
+        }
+    }
+
     /// The bytes of a file, or nothing if it cannot be read.
     pub(super) fn read(&self, path: &Text) -> Text {
         match self {
@@ -65,17 +104,24 @@ impl Outside {
         }
     }
 
-    /// Runs `f`, a function of the C runtime that reads or writes the whole file at `path`.
-    pub(crate) fn with_path<R>(&mut self, path: &Text, f: impl FnOnce(*const c_char) -> R) -> R {
+    fn file_size(&self, path: &Text) -> usize {
+        match self {
+            Outside::Virtual(sim) => sim.files.get(path).map_or(0, |file| file.bytes().len()),
+            Outside::Real => std::fs::metadata(path.path()).map_or(0, |file| file.len() as usize),
+        }
+    }
+
+    fn with_path<R>(&mut self, path: &Text, f: impl FnOnce(*const c_char) -> R) -> R {
         let Outside::Virtual(sim) = self else {
             return f(path.as_ptr());
         };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nth = NEXT.fetch_add(1, Ordering::Relaxed);
         let copy = std::env::temp_dir().join(format!("axiom-sim-{}-{nth}", std::process::id()));
-        if let Some(file) = sim.files.get(path) {
-            let _ = std::fs::write(&copy, file.bytes());
-        }
+        let _ = match sim.files.get(path) {
+            Some(file) => std::fs::write(&copy, file.bytes()),
+            None => std::fs::remove_file(&copy),
+        };
         let name = CString::new(copy.as_os_str().as_encoded_bytes()).unwrap_or_default();
         let result = f(name.as_ptr());
         if let Ok(bytes) = std::fs::read(&copy) {

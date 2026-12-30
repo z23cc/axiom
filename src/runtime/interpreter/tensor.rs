@@ -38,7 +38,7 @@ impl Interpreter<'_> {
             "load_gguf" => {
                 let path = arg_text(args, 0);
                 let load = |path| checked(|| unsafe { axiom_tensor_load_gguf(path) });
-                let tensor = world.outside.with_path(&path, load);
+                let tensor = world.with_file(&path, load);
                 tensor.map(|tensor| world.own_tensor(tensor))
             }
             _ => return Ok(None),
@@ -92,7 +92,7 @@ impl Interpreter<'_> {
             "save_gguf" => {
                 let path = arg_text(args, 0);
                 let save = |path| checked(|| unsafe { axiom_tensor_save_gguf(t, path) });
-                let saved = world.outside.with_path(&path, save)?;
+                let saved = world.with_file(&path, save)?;
                 Ok(Value::Bool(saved != 0))
             }
             "rope" => {
