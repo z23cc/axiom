@@ -2,7 +2,7 @@ use crate::ast::*;
 use crate::durable_sqlite::{validate_module_schema, Access, Codec, Snapshot, SqliteStore};
 use crate::fmt;
 use crate::json;
-use crate::runtime::{Interpreter, Value};
+use crate::runtime::{Interpreter, RuntimeFault, Value};
 use crate::tier_split::{split_fullstack, RpcEndpoint, SplitBundle};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -66,7 +66,7 @@ pub fn start_server_background(
         db_path: db_path.to_path_buf(),
     };
 
-    let handle = thread::spawn(move || {
+    let answer = move || {
         for stream_res in listener.incoming() {
             if stop_clone.load(Ordering::SeqCst) {
                 break;
@@ -80,7 +80,9 @@ pub fn start_server_background(
                 }
             }
         }
-    });
+    };
+    let handle = (crate::parser::pass_thread().spawn(answer))
+        .map_err(|e| format!("cannot start the server: {e}"))?;
 
     Ok(RunningServer {
         port: actual_port,
@@ -213,7 +215,7 @@ fn check_refinements(
         Ok(_) => Err(format!("not a `{name}`, which needs `{condition}`")),
         Err(fault) => Err(format!(
             "cannot check `{condition}` of `{name}`: {}",
-            fault.display()
+            report(&format!("`where` of `{name}`"), &fault)
         )),
     }
 }
@@ -324,7 +326,7 @@ fn handle_connection(stream: &mut TcpStream, service: &Service) {
             });
             let response = served.unwrap_or_else(|e| {
                 eprintln!("serve: {} {} failed: {e}", request.method, request.path);
-                Response::error("500 Internal Server Error", &format!("internal error: {e}"))
+                Response::error("500 Internal Server Error", "internal error")
             });
             (response, true)
         }
@@ -611,7 +613,7 @@ fn call_rpc(f: &RpcEndpoint, mut args: Vec<Value>, service: &Service) -> Result<
         // The conditions do not count towards the step limit of the handler.
         interp.world.steps = 0;
         let result = interp.call_fn(&f.name, &mut args);
-        Ok::<_, String>(result.map_err(|fault| fault.display()))
+        Ok::<_, String>(result.map_err(|fault| report(&f.name, &fault)))
     };
 
     // Before the commit, so that an error stores nothing.
@@ -661,13 +663,35 @@ fn call_rpc(f: &RpcEndpoint, mut args: Vec<Value>, service: &Service) -> Result<
     })
 }
 
-/// `uses` names a table for reading as well. The handler of a declared effect can use any table.
+/// Prints `fault` of `what`, and returns the text that the client gets. The rest is code and values
+/// of the server, and a value can be a `Secret`.
+fn report(what: &str, fault: &RuntimeFault) -> String {
+    eprintln!("serve: {what} failed: {}", fault.display());
+    match fault {
+        RuntimeFault::Overflow(_) => "overflow".into(),
+        RuntimeFault::Underflow(_) => "underflow".into(),
+        RuntimeFault::DivByZero(_) => "div_by_zero".into(),
+        RuntimeFault::RequiresViolated(_) => "requires violated".into(),
+        RuntimeFault::EnsuresViolated(_) => "ensures violated".into(),
+        RuntimeFault::InvariantViolated(_) => "invariant violated".into(),
+        RuntimeFault::DecreasesViolated(_) => "decreases violated".into(),
+        RuntimeFault::AssertionFailed(_) => "assertion failed".into(),
+        RuntimeFault::DeclaredFail(name, _) => format!("fail {name}"),
+        RuntimeFault::StepLimitExceeded => fault.display(),
+        RuntimeFault::RuntimeError(_)
+        | RuntimeFault::Exit(_)
+        | RuntimeFault::ReturnFromExpr(_)
+        | RuntimeFault::BreakFromExpr
+        | RuntimeFault::ContinueFromExpr
+        | RuntimeFault::ProgramEnded => "runtime error".into(),
+    }
+}
+
+/// `uses` names a table for reading as well.
 fn may_write(f: &RpcEndpoint, m: &Module) -> bool {
-    m.items.iter().any(|it| match it {
-        Item::Table(t) => t.durable && f.uses.contains(&t.name),
-        Item::Effect(e) => f.uses.contains(&e.name),
-        _ => false,
-    })
+    m.items
+        .iter()
+        .any(|it| matches!(it, Item::Table(t) if t.durable && f.uses.contains(&t.name)))
 }
 
 fn write_http(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
