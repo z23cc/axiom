@@ -161,7 +161,6 @@ impl SsaType {
 pub enum SsaWorkerKind {
     ParFor,
     ParTask,
-    Spawn,
 }
 
 #[derive(Debug, Clone)]
@@ -384,10 +383,6 @@ pub enum SsaOp {
         workers: Vec<String>,
         captures: Vec<ValueId>,
     },
-    SpawnCall {
-        worker: String,
-        captures: Vec<ValueId>,
-    },
     CtxLoad {
         ctx_ptr: ValueId,
         idx: usize,
@@ -527,9 +522,6 @@ impl SsaOp {
             | SsaOp::Print { args: fields }
             | SsaOp::ParallelCall {
                 captures: fields, ..
-            }
-            | SsaOp::SpawnCall {
-                captures: fields, ..
             } => {
                 fields.iter().copied().for_each(use_val);
             }
@@ -649,9 +641,6 @@ impl SsaOp {
             | SsaOp::ExternCall { args: fields, .. }
             | SsaOp::Print { args: fields }
             | SsaOp::ParallelCall {
-                captures: fields, ..
-            }
-            | SsaOp::SpawnCall {
                 captures: fields, ..
             } => {
                 for v in fields {

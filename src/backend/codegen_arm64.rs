@@ -406,7 +406,6 @@ fn ssa_uses_jit_trampoline(ssa: &SsaFn) -> bool {
                     | SsaOp::MethodCall { .. }
                     | SsaOp::ParForCall { .. }
                     | SsaOp::ParallelCall { .. }
-                    | SsaOp::SpawnCall { .. }
             )
         })
     })

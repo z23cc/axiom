@@ -1155,48 +1155,6 @@ impl Arm64Emitter {
                     self.emit_add_sp_imm(cap_bytes);
                 }
             }
-            SsaOp::SpawnCall { worker, captures } => {
-                if !self.jit_mode && !self.obj_mode {
-                    return Err(
-                        "`--fast` standalone ARM64 does not support `spawn` — use `--jit` or `axiom build`"
-                            .into(),
-                    );
-                }
-                self.cur_fn_used_abs_addr = true;
-                if captures.is_empty() {
-                    let site = self.emit(0);
-                    self.emit(0);
-                    self.fn_addr_patches.push((site, worker.clone()));
-                    self.emit_imm64_reg(1, 0);
-                    self.emit_ext_rt_call("axiom_spawn_task")?;
-                } else if captures.len() <= 4 {
-                    // Zero-malloc inline 4-word capture: axiom_spawn_task_inline(worker, w0, w1, w2, w3)
-                    for i in 0..4 {
-                        if let Some(&cv) = captures.get(i) {
-                            self.emit_load_val_word(layout, cv, 0, (i + 1) as u32);
-                        } else {
-                            self.emit_imm64_reg((i + 1) as u32, 0);
-                        }
-                    }
-                    let site = self.emit(0);
-                    self.emit(0);
-                    self.fn_addr_patches.push((site, worker.clone())); // X0 = worker
-                    self.emit_ext_rt_call("axiom_spawn_task_inline")?;
-                } else {
-                    self.emit_imm64((captures.len() * 8) as u64);
-                    self.emit_ext_rt_call("malloc")?; // X0 = heap ctx
-                    self.emit(enc_mov_reg(9, 0));
-                    for (ci, &cv) in captures.iter().enumerate() {
-                        self.emit_load_val_word(layout, cv, 0, 1);
-                        self.emit(0xf900_0001 | (((ci as u32) & 0xfff) << 10) | (9 << 5));
-                    }
-                    self.emit(enc_mov_reg(1, 9));
-                    let site = self.emit(0);
-                    self.emit(0);
-                    self.fn_addr_patches.push((site, worker.clone()));
-                    self.emit_ext_rt_call("axiom_spawn_task")?;
-                }
-            }
             SsaOp::GlobalClockNow => {
                 self.emit_arm64_c_runtime_call("axiom_clock_now", &[], layout, false, Some(false))?;
                 self.emit_store_val_word(layout, inst.id, 0, 0);

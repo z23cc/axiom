@@ -1090,60 +1090,6 @@ impl X86Emitter {
                     self.emit_u32(cap_bytes as u32);
                 }
             }
-            SsaOp::SpawnCall { worker, captures } => {
-                if !self.jit_mode && !self.obj_mode {
-                    return Err(
-                        "`x86_64-fast` standalone does not support `spawn` — use `--jit` or `axiom build`"
-                            .into(),
-                    );
-                }
-                self.cur_fn_used_abs_addr = true;
-                if captures.is_empty() {
-                    self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
-                    let rel_pos = self.code.len();
-                    self.emit_i32(0);
-                    self.fn_addr_patches.push((rel_pos, worker.clone()));
-                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
-                    self.emit(&[0x31, 0xf6]); // XOR ESI, ESI
-                    self.emit_x86_ext_rt_call("axiom_spawn_task")?;
-                } else if captures.len() <= 4 {
-                    // Zero-malloc inline 4-word capture: axiom_spawn_task_inline(RDI=worker, RSI=w0, RDX=w1, RCX=w2, R8=w3)
-                    for i in 0..4 {
-                        if let Some(&cv) = captures.get(i) {
-                            self.emit_load_val_word_argreg(layout, cv, 0, i + 1);
-                        } else {
-                            match i + 1 {
-                                1 => self.emit(&[0x31, 0xf6]),       // XOR ESI, ESI
-                                2 => self.emit(&[0x31, 0xd2]),       // XOR EDX, EDX
-                                3 => self.emit(&[0x31, 0xc9]),       // XOR ECX, ECX
-                                _ => self.emit(&[0x45, 0x31, 0xc0]), // XOR R8D, R8D
-                            }
-                        }
-                    }
-                    self.emit(&[0x48, 0x8d, 0x3d]); // LEA RDI, [RIP + rel32]
-                    let rel_pos = self.code.len();
-                    self.emit_i32(0);
-                    self.fn_addr_patches.push((rel_pos, worker.clone()));
-                    self.emit_x86_ext_rt_call("axiom_spawn_task_inline")?;
-                } else {
-                    self.emit_imm64_rax((captures.len() * 8) as u64);
-                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
-                    self.emit_x86_ext_rt_call("malloc")?; // RAX = heap ctx
-                    self.emit(&[0x49, 0x89, 0xc3]); // MOV R11, RAX
-                    for (ci, &cv) in captures.iter().enumerate() {
-                        self.emit_load_val_word_rax(layout, cv, 0);
-                        self.emit(&[0x49, 0x89, 0x83]); // MOV [R11 + ci*8], RAX
-                        self.emit_i32((ci * 8) as i32);
-                    }
-                    self.emit(&[0x4c, 0x89, 0xde]); // MOV RSI, R11 (ctx)
-                    self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
-                    let rel_pos = self.code.len();
-                    self.emit_i32(0);
-                    self.fn_addr_patches.push((rel_pos, worker.clone()));
-                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX (worker)
-                    self.emit_x86_ext_rt_call("axiom_spawn_task")?;
-                }
-            }
             SsaOp::GlobalClockNow => {
                 self.emit_x86_c_runtime_call("axiom_clock_now", &[], layout, false, Some(false))?;
                 self.emit_store_val_word_rax(layout, inst.id, 0);

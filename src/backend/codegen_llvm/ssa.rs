@@ -396,7 +396,7 @@ impl LlvmCodegen<'_> {
                 ),
                 vec!["%lo".to_string(), "%hi".to_string(), "%ctx".to_string()],
             ),
-            Some(SsaWorkerKind::ParTask) | Some(SsaWorkerKind::Spawn) => (
+            Some(SsaWorkerKind::ParTask) => (
                 format!("define internal void @{}(ptr %ctx) {{\nentry:\n", w.name),
                 vec!["%ctx".to_string()],
             ),
@@ -1407,47 +1407,6 @@ impl LlvmCodegen<'_> {
                 }
                 ir.push_str(&format!(
                     "  call void @axiom_ws_parallel_tasks(i64 {n}, ptr {fn_arr}, ptr {ctx_arr})\n"
-                ));
-                Ok("0".into())
-            }
-            SsaOp::SpawnCall { worker, captures } => {
-                if !captures.is_empty() && captures.len() <= 4 {
-                    // Zero-malloc inline 4-word capture directly into work-stealing task slot!
-                    let mut wregs = [
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                        "0".to_string(),
-                    ];
-                    for (idx, cid) in captures.iter().enumerate() {
-                        let cv = get(cid)?;
-                        wregs[idx] = self.box_ty_to_i64(&cv.reg, &cv.ty, ir);
-                    }
-                    ir.push_str(&format!(
-                        "  call void @axiom_spawn_task_inline(ptr @{worker}, i64 {}, i64 {}, i64 {}, i64 {})\n",
-                        wregs[0], wregs[1], wregs[2], wregs[3]
-                    ));
-                    return Ok("0".into());
-                }
-                let ctx_ptr = if captures.is_empty() {
-                    "null".to_string()
-                } else {
-                    let bytes = (captures.len() * 8) as u64;
-                    let heap = self.tmp();
-                    ir.push_str(&format!("  {heap} = call ptr @malloc(i64 {bytes})\n"));
-                    for (idx, cid) in captures.iter().enumerate() {
-                        let cv = get(cid)?;
-                        let boxed = self.box_ty_to_i64(&cv.reg, &cv.ty, ir);
-                        let gep = self.tmp();
-                        ir.push_str(&format!(
-                            "  {gep} = getelementptr i64, ptr {heap}, i64 {idx}\n\
-                               store i64 {boxed}, ptr {gep}\n"
-                        ));
-                    }
-                    heap
-                };
-                ir.push_str(&format!(
-                    "  call void @axiom_spawn_task(ptr @{worker}, ptr {ctx_ptr})\n"
                 ));
                 Ok("0".into())
             }

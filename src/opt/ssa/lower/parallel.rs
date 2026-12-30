@@ -1,4 +1,4 @@
-//! `par_for`, `parallel` and `spawn`. The body becomes a worker function that gets the variables of
+//! `par_for` and `parallel`. The body becomes a worker function that gets the variables of
 //! its parent as the words of a context.
 
 use super::*;
@@ -334,42 +334,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         Ok(())
     }
 
-    pub(super) fn lower_spawn(
-        &mut self,
-        body: &Block,
-        span: Span,
-        env: &Env,
-    ) -> Result<(), String> {
-        let uses = vars_of_block(body);
-        let mut captures = self.captures(env, &uses, &BTreeSet::new());
-        // The task can outlive the frame of its parent.
-        captures.retain(|capture| !capture.by_address);
-        let sets = &uses;
-        let worker = self.build_worker(
-            SsaWorkerKind::Spawn,
-            &captures,
-            (&uses, sets),
-            span,
-            |sub, env, params| {
-                if !captures.is_empty() {
-                    let free = SsaOp::RuntimeCall {
-                        callee: "free".into(),
-                        args: vec![(ParamMode::Read, params[0])],
-                    };
-                    sub.emit_ty(TypeExpr::Unit, free, span);
-                }
-                sub.lower_block(body, env).map(|_| ())
-            },
-        )?;
-        let call = SsaOp::SpawnCall {
-            worker: worker.ssa.name.clone(),
-            captures: self.capture_words(&captures, env, span),
-        };
-        self.add_worker(worker);
-        self.emit_ty(TypeExpr::Unit, call, span);
-        Ok(())
-    }
-
     fn captures(
         &self,
         env: &Env,
@@ -433,7 +397,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let (prefix, numbers): (_, &[&str]) = match kind {
             SsaWorkerKind::ParFor => ("parfor", &["lo", "hi"]),
             SsaWorkerKind::ParTask => ("partask", &[]),
-            SsaWorkerKind::Spawn => ("spawn", &[]),
         };
         let name = format!("__axiom_{prefix}_{}", *self.par_counter);
         let mut sub = self.worker_ctx(kind);

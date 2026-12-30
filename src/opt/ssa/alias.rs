@@ -166,7 +166,6 @@ impl VecAliases {
                 | SsaOp::ExternCall { .. }
                 | SsaOp::ParForCall { .. }
                 | SsaOp::ParallelCall { .. }
-                | SsaOp::SpawnCall { .. }
                 | SsaOp::Store { .. },
             ) if self.full_ssa => true,
             (None, op) => op
