@@ -112,6 +112,44 @@ fn run_db_reports_a_failed_write_after_successful_execution() {
     );
 }
 
+#[cfg(feature = "sqlite")]
+#[test]
+fn run_db_stores_the_rows_of_a_run_that_succeeds() {
+    for (nth, (end, status, rows)) in [
+        ("", 0, 2),
+        ("Io.exit(0);", 0, 1),
+        ("Io.exit(1);", 1, 0),
+        ("assert(false);", 1, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = Program::new(
+            &format!("stored-rows-{nth}"),
+            &format!(
+                "module storage
+                @server durable table Accounts {{ balance: u64 }}
+                fn main() -> u64 uses {{ Accounts, Io }} {{
+                    Accounts.insert(7); {end} Accounts.insert(8); 0
+                }}
+                fn count() -> u64 uses {{ Accounts }} {{ Accounts.len() }}"
+            ),
+        );
+        let run = program.run().args(["--db", "accounts.db"]).output();
+        let run = run.unwrap();
+        assert_eq!(run.status.code(), Some(status), "{end} {run:?}");
+        let mut count = program.run();
+        let count = count.args(["--fn", "count", "--db", "accounts.db"]);
+        let count = count.output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&count.stdout)
+                .trim_end()
+                .ends_with(&format!("=> {rows}")),
+            "{end} {count:?}"
+        );
+    }
+}
+
 #[cfg(not(feature = "sqlite"))]
 #[test]
 fn run_db_reports_disabled_sqlite_feature_cleanly() {

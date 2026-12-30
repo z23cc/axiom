@@ -3,7 +3,7 @@
 mod engines;
 mod support;
 
-use engines::{agree, refused, runs, traps, ALL};
+use engines::{agree, refused, runs, traps, ALL, ENGINES};
 
 /// The program ends with `fault` on every engine that compiles it.
 fn stops(source: &str, fault: &str, native_exit: i32) {
@@ -26,6 +26,44 @@ fn stops_native(source: &str, fault: &str, native_exit: i32) {
         };
         assert!(text.contains(fault), "{args:?}: {source}\n{out}{err}");
     }
+}
+
+#[test]
+fn a_run_keeps_what_it_printed_before_a_fault() {
+    let source = "module m
+        fn main() -> u64 uses { Console } { Console.print(\"before\"); let v = [1]; v[3] }";
+    for args in ENGINES {
+        let (out, err) = support::cli(source, args, 1);
+        assert_eq!(out, "before\n", "{args:?}: {err}");
+        assert!(err.contains("Vec index 3 out of bounds"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn io_exit_ends_a_run_with_its_status() {
+    for status in [0, 7] {
+        let source = format!(
+            "module m
+             fn main() -> u64 uses {{ Io, Console }} {{
+                 Console.print(\"before\"); Io.exit({status}); Console.print(\"after\"); 5
+             }}"
+        );
+        for args in ENGINES {
+            let (out, err) = support::cli(&source, args, status);
+            assert_eq!(out, "before\n", "{args:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn a_run_that_uses_up_its_steps_is_inconclusive() {
+    let source = "module m
+        fn main() -> u64 uses { Console } {
+            Console.print(\"before\"); let mut i = 0; while i < 10000000 { i += 1; } i
+        }";
+    let (out, err) = support::cli(source, &["run"], 3);
+    assert_eq!(out, "before\n", "{err}");
+    assert!(err.contains("Inconclusive"), "{err}");
 }
 
 #[test]

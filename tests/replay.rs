@@ -463,6 +463,25 @@ fn native_code_tries_the_same_inputs_as_the_interpreter() {
     assert_eq!(sweep(&["--jit"]), interpreted);
 }
 
+/// One input in 50021 faults. The interpreter tries only the first 2000 of `fuzz`.
+#[test]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn a_rare_fault_of_native_code_is_a_finding() {
+    let source = "module rare
+        fn f(x: u64) -> u64 ensures |r| { r <= 1 } {
+            if x *% 2654435761 % 50021 == 4321 { 1 / (x - x) } else { 1 }
+        }";
+    let fuzzed = run(source, &["fuzz", "--iters", "3000000", "--json"]);
+    let simulated = sims(source, &["--jit", "--seeds", "3000000"], 2);
+    for failure in [&fuzzed["functions"][0]["finding"], &simulated[0]["failure"]] {
+        let fault = failure["fault"].as_str().unwrap();
+        assert!(fault.contains("div_by_zero"), "{failure}");
+    }
+}
+
 #[test]
 fn cluster_distinguishes_checks_from_drops_and_the_step_limit() {
     let source = include_str!("../examples/distributed_idempotent.ax");

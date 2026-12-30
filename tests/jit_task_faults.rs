@@ -236,6 +236,20 @@ fn test_jit_reports_each_failure_and_runs_the_other_tests() {
 }
 
 #[test]
+fn a_test_that_ends_the_program_fails() {
+    let source = "module suite
+        fn done() -> u64 uses { Io } { Io.exit(0); 1 }
+        test \"case\" { assert_eq(done(), 1); }
+        test \"later\" { assert(1 + 1 == 2); }";
+    for args in [&["test"][..], &["test", "--jit"]] {
+        let (out, _) = support::cli(source, args, 1);
+        for text in ["test \"case\" ... FAILED", "1 passed; 1 failed"] {
+            assert!(out.contains(text), "{args:?}: {out}");
+        }
+    }
+}
+
+#[test]
 fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
     use axiom::backend::inc_jit::IncrementalJitEngine;
     use axiom::jit_rt::axiom_mem_live_allocs;

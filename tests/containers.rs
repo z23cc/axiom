@@ -469,6 +469,22 @@ fn every_engine_sorts_fractions_in_the_same_order() {
     }
 }
 
+/// The native engines replace the rows.
+#[test]
+fn the_interpreter_fills_a_table_after_its_rows() {
+    let source = "module m
+        table T { a: u64, s: str, b: bool }
+        fn main() -> u64 uses { T } {
+            T.insert(9, \"old\", true); T.fill_seq(2, 5);
+            let mut digits = 0;
+            for i in 0..T.len() {
+                digits = digits * 100 + T[i].a * 10 + T[i].s.len() + if T[i].b { 1 } else { 0 };
+            }
+            digits
+        }";
+    engines::runs(source, &[&["run"]], "945060");
+}
+
 #[test]
 fn an_integer_becomes_a_float_in_a_vector_of_floats() {
     for (body, value) in [
