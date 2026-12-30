@@ -675,6 +675,7 @@ fn a_contract_is_proven_only_if_it_holds() {
         (f("requires { x < 100 } ensures |r| { r > x }", "x + 1"), 1),
         (f("ensures |r| { r == x }", "let y = x; if x > 3 { let y = 1; } y"), 1),
         (f("ensures |r| { r <= 2 }", "let mut y = 0; if x > 5 { y = 1; } y + 1"), 1),
+        ("module t\nfn f(x: u64) -> bool ensures |r| { r == (x > 3) } { if x > 3 { return true; } false }\nfn main() -> u64 { 0 }\n".to_owned(), 1),
         (calls("ensures |r| { r <= 1 } { if x > 3 { return 1; } 0 }", "{ x }"), 1),
         (calls(&format!("{one} {{ if x > 0 {{ return x; }} 1 }}"), &format!("{one} {{ g(x) }}")), 2),
         (calls(&format!("{positive} {{ x }}"), &format!("{positive} {{ g(x) }}")), 2),
