@@ -1578,6 +1578,144 @@ fn main() -> u64 {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ {
 }
 
 #[test]
+fn an_alias_in_a_function_type_is_the_type_that_it_names() {
+    let decls = "module m
+typestate Conn { Open { n: u64 }, Shut { why: str }, Gone }
+enum E { A { x: u64 }, B }
+struct P { a: u64, b: u64 }
+type Live = Conn<Open> | Conn<Shut>;
+type One = E;
+type Pair = P;
+type Real = f64;
+type N = i64;
+struct H { n: u64 }
+impl H { fn go(self, g: fn(N, Vec<N>) -> N, c: N, v: Vec<N>) -> N { g(c, v) } }
+fn whole(g: fn(N) -> N, c: N) -> N { g(c) }
+fn live(n: u64) -> Live { if n > 2 { return Conn.Open { n: n }; } Conn.Shut { why: \"abc\" } }
+fn one(n: u64) -> One { if n > 2 { return E.A { x: n }; } E.B }
+fn state(g: fn(Live) -> u64, n: u64) -> u64 { g(live(n)) }
+fn variant(g: fn(One) -> u64, n: u64) -> u64 { g(one(n)) }
+fn given(g: fn(Pair) -> u64, p: Pair) -> u64 { g(p) }
+fn made(g: fn(u64) -> Pair, n: u64) -> u64 { let p = g(n); p.a * 10 + p.b }
+fn real(g: fn(Real) -> Real, x: Real) -> Real { g(x) }";
+    for (body, value) in [
+        ("state(|c| match c { Conn.Open(o) => o.n, Conn.Shut(w) => w.why.len(), Conn.Gone => 9 }, 5)", 5),
+        ("variant(|e| match e { E.A(a) => a.x, E.B => 1 }, 5)", 5),
+        ("given(|p| p.a * 10 + p.b, P { a: 4, b: 2 })", 42),
+        ("made(|n| P { a: n, b: 2 }, 4)", 42),
+        ("if real(|x| x * 2.0, 1.5) == 3.0 { 42 } else { 1 }", 42),
+        ("if whole(|c| c / 2, -6) == -3 { 42 } else { 1 }", 42),
+        ("let h = H { n: 1 }; if h.go(|c, v| c / 2 + v.get(0) / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }", 42),
+    ] {
+        agree(&format!("{decls}\nfn main() -> u64 {{ {body} }}"), value);
+    }
+}
+
+#[test]
+fn a_vector_of_i64_takes_a_number_without_a_sign() {
+    for (body, value) in [
+        (
+            "let v: Vec<i64> = [2147483647, -5]; v.get(0) + v.get(1)",
+            "2147483642",
+        ),
+        ("let v: Vec<i64> = [-5, 4]; v.get(0) / 2 - v.get(1)", "-6"),
+        (
+            "let mut v = Vec<i64>.new(); v.push(5); let k = 3; v.push(k); v.get(0) - v.get(1) * 2",
+            "-1",
+        ),
+        (
+            "let mut v: Vec<i64> = [-1, -2]; v[0] = 7; v.set(1, 4); v.get(1) - v.get(0)",
+            "-3",
+        ),
+        (
+            "let mut s = S { v: [-4] }; s.v.push(2); s.v.get(0) + s.v.get(1)",
+            "-2",
+        ),
+        ("first([4, 5]) - first([5, -4])", "-1"),
+    ] {
+        let source = format!(
+            "module m
+struct S {{ v: Vec<i64> }}
+fn first(v: Vec<i64>) -> i64 {{ v.get(0) }}
+fn main() -> i64 {{ {body} }}"
+        );
+        runs(&source, ALL, value);
+        assert_eq!(engines::wasm_main(&source), value, "Wasm: {source}");
+    }
+}
+
+#[test]
+fn a_program_shows_the_result_of_main_or_names_its_line() {
+    for (result, body, value) in [
+        ("bool", "f(3)", "true"),
+        ("bool", "f(6)", "false"),
+        ("Yes", "f(3)", "true"),
+        ("Tainted<bool>", "taint(f(3))", "true"),
+        ("Tainted<i64>", "let x: i64 = -5; taint(x)", "-5"),
+    ] {
+        let source = format!(
+            "module m
+type Yes = bool;
+fn f(x: u64) -> bool {{ x < 5 }}
+fn main() -> {result} {{ {body} }}"
+        );
+        runs(&source, ALL, value);
+    }
+    let external = "module m
+extern fn labs(x: i64) -> i64;
+fn main() -> Tainted<i64> uses { Ffi } { labs(-9223372036854775807 - 1) }";
+    for args in ALL.iter().filter(|args| !args.contains(&"--jit")) {
+        runs(external, &[args], "-9223372036854775808");
+    }
+
+    for (result, body, shown) in [
+        ("str", "\"hi\"", "str"),
+        ("P", "P { a: 1, b: 2 }", "P"),
+        ("Option<u64>", "Some(3)", ""),
+        ("Vec<u64>", "[1, 2]", "Vec"),
+    ] {
+        let source = format!(
+            "module m
+struct P {{ a: u64, b: u64 }}
+fn main() -> {result} {{ {body} }}"
+        );
+        support::cli(&source, ALL[0], 0);
+        let message = format!("line 3: the entry 'main' has the unsupported return type '{shown}");
+        for args in &ALL[1..] {
+            let (_, err) = support::cli(&source, args, 1);
+            assert!(err.contains(&message), "{args:?}: {source}\n{err}");
+        }
+    }
+}
+
+#[test]
+fn the_remainder_of_two_f64_has_the_sign_of_the_first() {
+    let source = "module m
+fn rem(a: f64, b: f64) -> f64 { a % b }
+fn main() -> u64 {
+    let zero = 0.0;
+    let infinite = 1.0 / zero;
+    let k: i64 = 2;
+    if rem(7.5, 2.0) != 1.5 || rem(-7.5, 2.0) != -1.5 || rem(7.5, -2.0) != 1.5 || 7.5 % 2.0 != 1.5 { return 1; }
+    if rem(123456789012345.0, 3.7) != 0.7940728834720954 { return 2; }
+    if 1.0 / rem(-6.0, 2.0) != -infinite { return 3; }
+    let none = rem(5.0, zero);
+    let other = rem(infinite, 2.0);
+    if none == none || other == other { return 4; }
+    if rem(5.5, infinite) != 5.5 || rem(-5.5, infinite) != -5.5 { return 5; }
+    if 9.25 % k != 1.25 || k % 1.5 != 0.5 { return 6; }
+    42
+}";
+    runs(source, ALL, "42");
+    let module = axiom::parser::parse_module(source).unwrap();
+    let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+    assert!(
+        err.contains("`axiom_f64_rem` is not available on Wasm"),
+        "{err}"
+    );
+}
+
+#[test]
 fn every_alternative_of_a_pattern_binds_the_names() {
     agree(
         r#"module m
