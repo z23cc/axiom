@@ -8,7 +8,7 @@ use super::intellisense::is_valid_rename_ident;
 use super::position::LineIndex;
 use super::LspState;
 use crate::ast::*;
-use crate::check::check_module;
+use crate::check::{check_module, CheckResult};
 use crate::frontend::workspace::{canonical, item_span, walk_ax_files, LoadedWorkspace};
 use crate::json::esc;
 use crate::lexer::{tokenize, TokenKind};
@@ -26,7 +26,7 @@ pub(super) enum Meaning {
     Other(&'static str),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Use {
     pub start: usize,
     pub end: usize,
@@ -196,7 +196,7 @@ fn uses_of_self(src: &str, places: Vec<(usize, usize)>) -> Result<Vec<Use>, Stri
 
 fn states_with(m: &Module, variant: &str) -> Vec<String> {
     let states = m.items.iter().filter_map(|item| match item {
-        Item::Typestate(ts) => Some(ts),
+        Item::Typestate(ts) if ts.type_params.is_empty() => Some(ts),
         _ => None,
     });
     let has = |ts: &&TypestateDef| ts.variants.iter().any(|v| v.name == variant);
@@ -813,53 +813,56 @@ pub(super) fn rename(
             return Err(format!("'{old}' is {what}, and only variables, functions, types and other symbols of a module can be renamed"));
         }
         Some(Meaning::Local(binding)) => {
-            let m = &ws.files[&ws.entry_module].2;
+            let (file, _, m) = &ws.files[&ws.entry_module];
+            let file = file.clone();
             let (from, to) = item_around(m, offset);
             let inside = |start: usize| from <= start && start < to;
-            if found.iter().any(|u| inside(u.start) && u.meaning.is_none()) {
-                return Err(format!("it is not clear what each '{old}' means here"));
-            }
             if occurrences(src, new)?.iter().any(|(at, _)| inside(*at)) {
                 return Err(format!("'{new}' is already used here"));
             }
-            if ws.modules().iter().any(|m| defines(m, new).is_some()) {
-                return Err(format!("a module here defines '{new}'"));
-            }
-            let renamed = found
-                .into_iter()
-                .filter(|u| u.meaning == Some(Meaning::Local(binding)))
-                .collect();
-            edits.insert(ws.files[&ws.entry_module].0.clone(), (src.clone(), renamed));
+            let (others, _) = other_programs(state, uri, &file)?;
+            checked.extend(others.into_iter().filter(|(_, ws)| contains(ws, &file)));
             checked.push((state.path_of(uri), ws));
+            for (_, ws) in &checked {
+                if ws.modules().iter().any(|m| defines(m, new).is_some()) {
+                    return Err(format!("a module here defines '{new}'"));
+                }
+                let mut found = uses(src, old, &ws.modules())?;
+                found.retain(|u| inside(u.start));
+                let unclear = found.iter().any(|u| u.meaning.is_none());
+                found.retain(|u| u.meaning == Some(Meaning::Local(binding)));
+                let (_, renamed) = edits
+                    .entry(file.clone())
+                    .or_insert_with(|| (src.clone(), found.clone()));
+                if unclear || *renamed != found {
+                    return Err(format!("it is not clear what each '{old}' means here"));
+                }
+            }
         }
         Some(Meaning::Symbol(_)) => {
             let owner = owner_of(&ws, old)?;
-            let mut module = vec![owner.file_stem().and_then(|s| s.to_str()).unwrap_or("")];
-            let files = ws.files.iter().filter(|(_, f)| f.0 == owner);
-            module.extend(files.map(|(name, _)| name.as_str()));
-            let sources = state.sources();
-            for path in other_files(state, uri, &owner)? {
-                let text = sources.read(&path).unwrap_or_default();
-                if path != owner && !text.contains("import") {
-                    continue;
-                }
-                match sources.load(&path) {
-                    Ok(other) if other.files.values().any(|f| f.0 == owner) => {
-                        checked.push((path, other));
-                    }
-                    Err(e) if imports(&text, &module) => {
-                        return Err(format!(
-                            "cannot tell what '{old}' means in other files: {}",
-                            e.message
-                        ));
-                    }
-                    _ => {}
+            let (mut others, broken) = other_programs(state, uri, &owner)?;
+            for (text, error) in broken {
+                if has_word(&text, old) || has_word(&text, new) {
+                    return Err(format!(
+                        "cannot tell what '{old}' means in other files: {error}"
+                    ));
                 }
             }
-            checked.push((state.path_of(uri), ws));
-            for (_, ws) in &checked {
+            others.push((state.path_of(uri), ws));
+            let (with, mut without): (Vec<_>, Vec<_>) =
+                others.into_iter().partition(|(_, ws)| contains(ws, &owner));
+            for (_, ws) in &with {
                 rename_symbol(ws, &owner, old, new, &mut edits)?;
             }
+            without.retain(|(_, ws)| edits.keys().any(|file| contains(ws, file)));
+            for (path, ws) in &without {
+                if ws.modules().iter().any(|m| defines(m, old).is_some()) {
+                    let place = path.display();
+                    return Err(format!("'{old}' is another symbol in '{place}'"));
+                }
+            }
+            checked.extend(with.into_iter().chain(without));
         }
     }
 
@@ -887,15 +890,21 @@ pub(super) fn rename(
             ranges.join(",")
         ));
     }
-    let errors = |ws: &LoadedWorkspace| {
-        let all = check_module(&ws.merged).diagnostics.into_iter();
+    let errors = |result: CheckResult| {
+        let all = result.diagnostics.into_iter();
         let errors = all.filter(|d| d.severity == "ERROR");
         let mut errors: Vec<_> = errors.map(|d| (d.code, d.message)).collect();
         errors.sort();
         errors
     };
     for (path, before) in &checked {
-        let (before, after) = (errors(before), errors(&after.load(path)?));
+        let before = check_module(&before.merged);
+        if before.stopped {
+            let place = path.display();
+            return Err(format!("the types in '{place}' have no end"));
+        }
+        let after = check_module(&after.load(path)?.merged);
+        let (before, after) = (errors(before), errors(after));
         let codes = |errors: &[(String, String)]| -> Vec<String> {
             errors.iter().map(|(code, _)| code.clone()).collect()
         };
@@ -944,26 +953,49 @@ fn has_word(text: &str, name: &str) -> bool {
     text.split(|c| !is_name(c)).any(|word| word == name)
 }
 
-/// Whether a file that cannot be loaded seems to import one of `modules`.
-fn imports(src: &str, modules: &[&str]) -> bool {
-    let imports = src.lines().filter(|l| l.trim_start().starts_with("import"));
-    let mut imports = imports.flat_map(|line| modules.iter().map(move |m| has_word(line, m)));
-    imports.any(|found| found)
+fn contains(ws: &LoadedWorkspace, file: &Path) -> bool {
+    ws.files.values().any(|(path, ..)| path == file)
 }
 
-/// The files that can use a symbol of `owner`: those of its project and of the open folders.
+type Programs = Vec<(PathBuf, LoadedWorkspace)>;
+
+/// The programs that start at another file and can contain `file`, and the text and the error of
+/// each file with an import that cannot be loaded.
+fn other_programs(
+    state: &LspState,
+    uri: &str,
+    file: &Path,
+) -> Result<(Programs, Vec<(String, String)>), String> {
+    let sources = state.sources();
+    let (mut programs, mut broken) = (Vec::new(), Vec::new());
+    for path in other_files(state, uri, file)? {
+        let text = sources.read(&path).unwrap_or_default();
+        if path != file && !text.contains("import") {
+            continue;
+        }
+        match sources.load(&path) {
+            Ok(ws) => programs.push((path, ws)),
+            Err(e) => broken.push((text, e.message)),
+        }
+    }
+    Ok((programs, broken))
+}
+
+/// The files that can use a symbol of `owner`: those of its project, of the open folders and of
+/// the folders above it.
 fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>, String> {
     let here = state.path_of(uri);
     let mut files: Vec<PathBuf> = state.docs.keys().map(|uri| state.path_of(uri)).collect();
-    for root in &state.roots {
+    for root in state.roots.iter().filter(|root| root.is_dir()) {
         files.extend(walk_ax_files(root)?);
     }
     for file in [owner, &here] {
-        let folder = file.parent().unwrap_or(Path::new("."));
-        let project = folder.ancestors().find(|d| d.join("axiom.toml").is_file());
-        if let Some(project) = project {
+        let folders = || file.ancestors().skip(1);
+        let projects = folders().filter(|d| d.join("axiom.toml").is_file());
+        if let Some(project) = projects.last() {
             files.extend(walk_ax_files(project)?);
-        } else {
+        }
+        for folder in folders() {
             let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
             let paths = entries.map(|entry| entry.path());
             files.extend(paths.filter(|p| p.extension().is_some_and(|e| e == "ax")));
