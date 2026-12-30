@@ -15,6 +15,23 @@ fn faults(source: &str, fault: &str) {
     assert!(output.contains(fault), "{source}\n{output}");
 }
 
+/// Runs `source`, which ends with a fault on every engine and never reports a value.
+fn stops(source: &str, fault: &str, native_exit: i32) {
+    for args in ALL {
+        let exit = match *args {
+            ["run", ..] => 1,
+            _ => native_exit,
+        };
+        let (out, err) = cli(source, args, exit);
+        let output = out + &err;
+        assert!(output.contains(fault), "{args:?}: {source}\n{output}");
+        assert!(
+            !output.contains("[Axiom Native]"),
+            "{args:?}: {source}\n{output}"
+        );
+    }
+}
+
 #[test]
 fn the_examples_run_alike() {
     runs(
@@ -359,6 +376,7 @@ fn every_message_wakes_a_receiver() {
     use std::time::Duration;
     const RECEIVERS: u64 = 8;
     const ROUNDS: u64 = 400;
+    let _alone = RAW_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
     let channel = unsafe { axiom_chan_new() } as usize;
     let (done, received) = mpsc::channel();
     for _ in 0..RECEIVERS {
@@ -400,9 +418,13 @@ fn every_message_wakes_a_receiver() {
     unsafe { axiom_chan_drop(channel as *mut _) };
 }
 
+/// Outside a program, all threads of the process share the memory counters.
+static RAW_CHANNELS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Raw receives have no deadline. Keep the channel alive if a worker gets stuck.
 fn check_channel_progress(check: fn()) {
     use std::sync::mpsc::{channel, RecvTimeoutError};
+    let _alone = RAW_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
     let (done, completion) = channel();
     let worker = std::thread::spawn(move || {
         check();
@@ -513,22 +535,132 @@ fn channel_drop_after_partial_and_complete_reads() {
     });
 }
 
-/// More tasks wait than there are cores, and the last ones have to start all the same.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// More tasks wait than there are workers, and the last ones have to start all the same.
 #[test]
 fn waiting_tasks_do_not_keep_a_new_task_from_starting() {
     runs(
         "module m
          fn main() -> u64 {
              let a = Channel<u64>.new(); let b = Channel<u64>.new();
-             for _i in 0..40 { spawn { b.send(a.recv() + 1); } }
-             for i in 0..40 { spawn { a.send(i); } }
+             for _i in 0..100 { spawn { b.send(a.recv() + 1); } }
+             for i in 0..100 { spawn { a.send(i); } }
              Task.join_all();
-             let mut s: u64 = 0; for _i in 0..40 { s = s + b.recv(); } s
+             let mut s: u64 = 0; for _i in 0..100 { s = s + b.recv(); } s
          }",
-        ENGINES,
-        "820",
+        ALL,
+        "5050",
     );
+}
+
+#[test]
+fn a_task_can_join_the_tasks_that_it_started() {
+    // The interpreter takes the caller for one of the tasks that it waits for.
+    runs(
+        "module m
+         fn both(out: Channel<u64>) -> u64 {
+             let c = Channel<u64>.new();
+             for i in 0..4 { spawn { c.send(i + 1); } }
+             Task.join_all();
+             let n = c.len(); out.send(n); n
+         }
+         fn main() -> u64 {
+             let out = Channel<u64>.new();
+             for _i in 0..3 { spawn { let _n = both(out); } }
+             Task.join_all();
+             out.len() * 1000 + out.recv() * 100 + out.recv() * 10 + out.recv()
+         }",
+        &ALL[1..],
+        "3444",
+    );
+}
+
+#[test]
+fn join_all_waits_for_the_tasks_that_a_parallel_loop_started() {
+    // `main` allocates nothing before the loop. The interpreter has too few steps for the work.
+    let source = "module m
+        fn main() -> u64 uses { Console, Task } {
+            par_for i in 0..4096 {
+                if i % 256 == 255 {
+                    spawn {
+                        let mut n = i; for k in 0..1000000 { n = (n * 31 + k) % 1000003; }
+                        if n < 1000003 { Console.print(\"done\"); }
+                    }
+                }
+            }
+            Task.join_all(); Console.print(\"joined\"); 5
+        }";
+    for args in &ALL[1..] {
+        let (out, _) = cli(source, args, 0);
+        let (before, after) = out.split_once("joined").unwrap();
+        assert_eq!(before.matches("done").count(), 16, "{args:?}: {out}");
+        assert!(!after.contains("done"), "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn the_end_of_main_waits_for_the_tasks_that_run() {
+    let task = |end: &str| {
+        format!(
+            "module m
+             fn main() -> u64 uses {{ Console }} {{
+                 spawn {{
+                     let mut n = 0; for k in 0..2000 {{ n = (n * 31 + k) % 1000003; }}
+                     {end}
+                 }}
+                 5
+             }}"
+        )
+    };
+    for args in ALL {
+        let (out, _) = cli(&task("Console.print(\"late\", n);"), args, 0);
+        let line = out.find("late 689634\n");
+        assert!(line.is_some() && line < out.rfind(" 5"), "{args:?}: {out}");
+    }
+    stops(
+        &task("let v = [1]; let _x = v.get(n);"),
+        "out of bounds",
+        102,
+    );
+    stops(&task("assert(n == 0);"), "assertion failed", 102);
+    // A task that waits for a message ends with `main`, and is not a fault.
+    runs(
+        "module m
+         fn main() -> u64 { let a = Channel<u64>.new(); spawn { let _x = a.recv(); } 5 }",
+        ALL,
+        "5",
+    );
+}
+
+#[test]
+fn the_branches_of_a_parallel_block_run_at_the_same_time() {
+    for branches in [
+        "b.send(a.recv() + 1); a.send(41);",
+        "a.send(41); b.send(a.recv() + 1);",
+        // Each branch waits for the other one.
+        "ask(a, b, c); answer(a, b);",
+        "answer(a, b); ask(a, b, c);",
+    ] {
+        // The interpreter runs one branch after the other.
+        runs(
+            &format!(
+                "module m
+                 fn ask(a: Channel<u64>, b: Channel<u64>, c: Channel<u64>) -> unit {{
+                     a.send(20); let x = b.recv(); a.send(x + 1); c.send(b.recv());
+                 }}
+                 fn answer(a: Channel<u64>, b: Channel<u64>) -> unit {{
+                     b.send(a.recv() * 2); b.send(a.recv() + 1);
+                 }}
+                 fn main() -> u64 {{
+                     let a = Channel<u64>.new(); let b = Channel<u64>.new();
+                     let c = Channel<u64>.new();
+                     parallel {{ {branches} }}
+                     if c.len() == 1 {{ c.recv() }} else {{ b.recv() }}
+                 }}"
+            ),
+            &ALL[1..],
+            "42",
+        );
+    }
 }
 
 #[test]
@@ -538,9 +670,10 @@ fn a_message_that_never_comes_is_a_fault() {
         "let a = Channel<u64>.new(); spawn { let _x = a.recv(); } Task.join_all(); 5",
         "let a = Channel<u64>.new(); let b = Channel<u64>.new(); spawn { b.send(a.recv()); } b.recv()",
     ] {
-        faults(
+        stops(
             &format!("module m\nfn main() -> u64 {{ {body} }}"),
             "deadlock: every task waits",
+            102,
         );
     }
     faults(
@@ -550,13 +683,6 @@ fn a_message_that_never_comes_is_a_fault() {
            a.send(1); Task.join_all(); 5
          }",
         "assertion failed: (x == 2)",
-    );
-    // The end of `main` ends the tasks that still wait.
-    runs(
-        "module m
-         fn main() -> u64 { let a = Channel<u64>.new(); spawn { let _x = a.recv(); } 5 }",
-        &[&["run"]],
-        "5",
     );
 }
 

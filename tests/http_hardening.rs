@@ -225,6 +225,7 @@ fn jit(source: &str) -> Result<u64, String> {
 }
 
 const HANDLERS: &str = r#"
+    struct Packet { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64 }
     fn hello(param: str, _body: str) -> str { f"hi {param}" }
     fn less(param: str, _body: str) -> str { let n: u64 = Str.to_u64(param); f"{n - 1}" }
     fn dump(_param: str, _body: str) -> str {
@@ -369,6 +370,46 @@ fn a_fault_in_a_jit_handler_fails_the_program_and_not_the_process() {
         });
         assert_eq!(run, Err("arithmetic underflow".into()));
     }
+}
+
+/// The largest amount of memory that this process has used, in bytes.
+fn peak_memory() -> i64 {
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
+    }
+    // Two `timeval`s of two words each come before `ru_maxrss`, which Linux counts in KB.
+    let mut usage = [0; 18];
+    assert_eq!(unsafe { getrusage(0, &mut usage) }, 0);
+    usage[4] * if cfg!(target_os = "macos") { 1 } else { 1024 }
+}
+
+#[test]
+fn a_faulted_jit_server_leaves_no_port_and_no_message() {
+    let start = router(
+        "let ch = Channel<Packet>.new();
+         for i in 0..400000 { ch.send(Packet { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i }); }
+         let port = r.serve_async(0);",
+    );
+    // `jit_server` checks that the run ends soon and that its port is free.
+    let run = || {
+        let run = jit_server(&start, |port| {
+            assert_eq!(ask(port, b"GET /less/0 HTTP/1.1\r\n\r\n").0, 500);
+        });
+        assert_eq!(run, Err("arithmetic underflow".into()));
+    };
+    run();
+    let before = peak_memory();
+    for _ in 0..12 {
+        run();
+    }
+    // The messages of these runs take more than 290 MB together.
+    let grown = (peak_memory() - before) >> 20;
+    assert!(grown < 150, "{grown} MB");
+    let start = router("let port = r.serve_async(0);");
+    let run = jit_server(&start, |port| {
+        assert_eq!(ask(port, b"GET /hi/x HTTP/1.1\r\n\r\n").1, "hi x");
+    });
+    assert!(run.is_ok(), "{run:?}");
 }
 
 const PAGES: &str = r#"

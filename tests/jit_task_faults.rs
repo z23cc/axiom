@@ -3,6 +3,9 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
+#[path = "support/engines.rs"]
+#[allow(dead_code)] // Only `ALL` is used here.
+mod engines;
 mod support;
 
 use axiom::codegen_arm64::JitValue;
@@ -326,6 +329,52 @@ fn a_run_that_ends_early_leaves_nothing_for_the_next_one() {
         panic!("a run did not end");
     }
     worker.join().unwrap();
+}
+
+#[test]
+fn main_does_not_go_on_after_an_http_handler_ends_the_program() {
+    for (mode, method, ask) in [
+        ("serve", "GET", r#"http_get("127.0.0.1", port, "/end")"#),
+        (
+            "serve_async",
+            "POST",
+            r#"http_post("127.0.0.1", port, "/end", "x")"#,
+        ),
+    ] {
+        for (end, text, native_exit, jit_exit) in [
+            ("let z = 1 / n;", "division by zero", 101, 1),
+            ("assert(n == 1);", "assertion failed", 102, 1),
+            ("Io.exit(7);", "", 7, 7),
+        ] {
+            let source = format!(
+                r#"module m
+                fn handler(_param: str, body: str) -> str uses {{ Io }} {{
+                    let n = Str.len(body) - Str.len(body);
+                    {end}
+                    "reply"
+                }}
+                fn main() -> u64 uses {{ Net, Io, Console }} {{
+                    let r = HttpRouter.new();
+                    r.route_fn("{method}", "/end", handler);
+                    let port: u64 = r.{mode}(0);
+                    Console.print("before");
+                    let reply = sanitize(Net.{ask});
+                    Console.print("after");
+                    reply.len()
+                }}"#
+            );
+            // The interpreter answers with an error page, and goes on.
+            for args in &engines::ALL[1..] {
+                let jit = args[0] == "run";
+                let exit = if jit { jit_exit } else { native_exit };
+                let (out, err) = support::cli(&source, args, exit);
+                let output = out + &err;
+                assert!(output.contains("before"), "{args:?}: {output}");
+                assert!(output.contains(text), "{args:?}: {output}");
+                assert!(!output.contains("after"), "{args:?}: {output}");
+            }
+        }
+    }
 }
 
 #[test]
