@@ -406,7 +406,8 @@ void* axiom_json_parse(const char* json) {
         ax_handle_open(doc, &doc->jit_slot, axiom_json_doc_drop);
         doc->hash_seed = ax_json_mix64((uint64_t)(uintptr_t)doc ^ ax_platform_timer_us() ^ 0x9E3779B97F4A7C15ULL);
     }
-    if (!doc || !json) return doc;
+    // No JSON has a NUL in it.
+    if (!doc || !json || ax_str_size(json) != strlen(json)) return doc;
     const char* p = ax_json_skip_ws(json);
     if (*p != '{') {
         const char* end = ax_json_skip_value(p, 0);
@@ -512,7 +513,7 @@ void axiom_json_doc_drop(void* dp) {
 
 static const AxJsonField* ax_json_doc_find(const AxJsonDoc* doc, const char* key) {
     if (!doc || !doc->valid || !key || doc->bucket_cap == 0) return NULL;
-    size_t klen = strlen(key);
+    size_t klen = ax_str_size(key);
     uint64_t mask = doc->bucket_cap - 1;
     uint64_t slot = ax_json_hash_key(key, klen, doc->hash_seed) & mask;
     while (doc->buckets[slot] != 0) {

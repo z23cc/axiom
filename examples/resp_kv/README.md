@@ -38,7 +38,7 @@ leaves the value as it was. `SET` has no options, and there is no `HELLO`,
 so clients stay on RESP2.
 
 A request can have 1024 arguments of up to 1 MiB each, and 2 MiB in total.
-Text must not contain a zero byte, which an Axiom `str` cannot hold. Breaking
+Text must not contain a zero byte, where the input of the server ends. Breaking
 the protocol or a limit gets an error, and the server closes that connection.
 
 ## Using the core without the server
@@ -47,9 +47,8 @@ the protocol or a limit gets an error, and the server closes that connection.
 `input` and says how many bytes it used. Keep the rest and feed it again
 with the bytes that follow. `reply()` has the replies until the next `feed`.
 
-Check input for zero bytes before you make a `str` of it. `feed` refuses one
-that it sees, but the JIT and native code can lose the text from that byte on.
-The request then looks incomplete. The server compares lengths for this reason.
+`feed` refuses a zero byte in its input. The server compares lengths, because
+the bytes that it gets from a client look like a text that ends there.
 
 ```axiom
 pure module demo

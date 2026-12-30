@@ -117,9 +117,8 @@ static const char* ax_real_fs_read_text(void* ctx, const char* path) {
     char* buf = (char*)malloc((size_t)sz + 1);
     if (!buf) { fclose(f); return ""; }
     size_t n = fread(buf, 1, (size_t)sz, f);
-    buf[n] = '\0';
     fclose(f);
-    return buf;
+    return ax_str_made(buf, n);
 }
 
 static uint64_t ax_real_fs_write_text(void* ctx, const char* path, const char* content) {
@@ -127,7 +126,7 @@ static uint64_t ax_real_fs_write_text(void* ctx, const char* path, const char* c
     if (!path || !content) return 0;
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
-    size_t len = strlen(content);
+    size_t len = ax_str_size(content);
     size_t wrote = fwrite(content, 1, len, f);
     fclose(f);
     return wrote == len ? 1 : 0;
@@ -136,6 +135,7 @@ static uint64_t ax_real_fs_write_text(void* ctx, const char* path, const char* c
 typedef struct {
     char* path;
     char* content;
+    size_t len;
 } AxVirtFile;
 
 typedef struct {
@@ -293,10 +293,10 @@ static const char* ax_virt_fs_read_text(void* ctx, const char* path) {
     AxVirtualHalState* st = (AxVirtualHalState*)ctx;
     if (!path) return "";
     pthread_mutex_lock(&g_ax_hal_mu);
-    const char* found = NULL;
+    const AxVirtFile* found = NULL;
     for (size_t i = 0; i < st->file_count; i++) {
         if (strcmp(st->files[i].path, path) == 0) {
-            found = st->files[i].content;
+            found = &st->files[i];
             break;
         }
     }
@@ -304,13 +304,11 @@ static const char* ax_virt_fs_read_text(void* ctx, const char* path) {
         pthread_mutex_unlock(&g_ax_hal_mu);
         return "";
     }
-    size_t n = strlen(found);
+    size_t n = found->len;
     char* copy = ax_alloc_str_buf(n);
-    if (copy) {
-        memcpy(copy, found, n + 1);
-    }
+    if (copy) memcpy(copy, found->content, n);
     pthread_mutex_unlock(&g_ax_hal_mu);
-    return copy ? copy : "";
+    return copy ? ax_str_made(copy, n) : "";
 }
 
 static uint64_t ax_virt_fs_write_text(void* ctx, const char* path, const char* content) {
@@ -321,7 +319,7 @@ static uint64_t ax_virt_fs_write_text(void* ctx, const char* path, const char* c
         pthread_mutex_unlock(&g_ax_hal_mu);
         return 0;
     }
-    size_t clen = strlen(content);
+    size_t clen = ax_str_size(content);
     for (size_t i = 0; i < st->file_count; i++) {
         if (strcmp(st->files[i].path, path) == 0) {
             char* nbuf = (char*)malloc(clen + 1);
@@ -332,6 +330,7 @@ static uint64_t ax_virt_fs_write_text(void* ctx, const char* path, const char* c
             memcpy(nbuf, content, clen + 1);
             free(st->files[i].content);
             st->files[i].content = nbuf;
+            st->files[i].len = clen;
             pthread_mutex_unlock(&g_ax_hal_mu);
             return 1;
         }
@@ -359,6 +358,7 @@ static uint64_t ax_virt_fs_write_text(void* ctx, const char* path, const char* c
     memcpy(ccopy, content, clen + 1);
     st->files[st->file_count].path = pcopy;
     st->files[st->file_count].content = ccopy;
+    st->files[st->file_count].len = clen;
     st->file_count++;
     pthread_mutex_unlock(&g_ax_hal_mu);
     return 1;

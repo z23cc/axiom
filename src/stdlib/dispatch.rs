@@ -48,8 +48,9 @@ pub(crate) fn call_extern_runtime(
         Some(Value::Str(s)) => s.clone(),
         _ => Text::default(),
     };
+    // A text of the HTTP server, which ends at the first NUL.
     let str_arg = |i: usize| match args.get(i) {
-        Some(Value::Str(s)) => s.to_string(),
+        Some(Value::Str(s)) => s.c_str().to_string_lossy().into_owned(),
         _ => String::new(),
     };
     let u64_arg = |i: usize| args.get(i).and_then(Value::as_i128).unwrap_or(0) as u64;
@@ -408,7 +409,8 @@ fn serve_interpreter_dynamic_router(
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("GET");
             let path = parts.next().unwrap_or("/");
-            let body = body_part.to_string();
+            // As in the native server, a request and a reply end at the first NUL.
+            let body = body_part.split('\0').next().unwrap_or("").to_string();
 
             let mut resp_status = "404 Not Found";
             let mut resp_body = Text::from("not found");

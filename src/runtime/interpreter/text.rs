@@ -13,18 +13,44 @@ use std::path::Path;
 unsafe extern "C" {
     fn ax_str_len_remember(s: *const c_char, len: usize);
     fn ax_str_len_forget(from: *const c_void, bytes: usize);
+    fn ax_str_len_forget_all();
+    fn ax_nul_text_add(s: *const c_char, len: usize);
+    fn ax_str_size(s: *const c_char) -> usize;
     fn axiom_str_eq_slice(s: *const c_char, start: u64, len: u64, other: *const c_char) -> i8;
     fn axiom_str_slice_eq(s: *const c_char, s1: u64, l1: u64, s2: u64, l2: u64) -> i8;
 }
 
-/// A string as native code has it: bytes, which need not be UTF-8, with a NUL at their end. The
-/// text that native code sees ends at the first NUL.
+/// A string as native code has it: bytes, which need not be UTF-8, with a NUL at their end. One of
+/// the bytes can be a NUL, too.
 #[derive(Clone)]
-pub struct Text(Arc<[u8]>);
+pub struct Text {
+    bytes: Arc<[u8]>,
+    _known: Option<Arc<NulText>>,
+}
+
+/// While it lives, the C runtime knows the length of this text, which has a NUL before its end.
+struct NulText(Arc<[u8]>);
+
+impl NulText {
+    fn new(bytes: &Arc<[u8]>) -> Arc<Self> {
+        // SAFETY: the bytes stay where they are until `drop` has forgotten them.
+        unsafe { ax_nul_text_add(bytes.as_ptr().cast(), bytes.len() - 1) };
+        Arc::new(NulText(bytes.clone()))
+    }
+}
+
+impl Drop for NulText {
+    fn drop(&mut self) {
+        unsafe { ax_str_len_forget(self.0.as_ptr().cast(), self.0.len()) };
+    }
+}
 
 impl Text {
     pub fn new(bytes: &[u8]) -> Self {
-        Text(bytes.iter().copied().chain([0]).collect())
+        let has_nul = bytes.contains(&0);
+        let bytes: Arc<[u8]> = bytes.iter().copied().chain([0]).collect();
+        let _known = has_nul.then(|| NulText::new(&bytes));
+        Text { bytes, _known }
     }
 
     /// A copy of the string at `s`.
@@ -34,21 +60,22 @@ impl Text {
     pub(crate) unsafe fn copy_of(s: *const c_char) -> Self {
         match s.is_null() {
             true => Text::default(),
-            false => Text(CStr::from_ptr(s).to_bytes_with_nul().into()),
+            false => Text::new(std::slice::from_raw_parts(s.cast(), ax_str_size(s))),
         }
     }
 
     pub fn as_ptr(&self) -> *const c_char {
-        self.0.as_ptr().cast()
+        self.bytes.as_ptr().cast()
     }
 
     /// All bytes without the NUL at the end.
     pub fn bytes(&self) -> &[u8] {
-        &self.0[..self.0.len() - 1]
+        &self.bytes[..self.bytes.len() - 1]
     }
 
+    /// The bytes before the first NUL, for what takes a C string: a path, or a message of HTTP.
     pub(crate) fn c_str(&self) -> &CStr {
-        CStr::from_bytes_until_nul(&self.0).expect("a NUL is at the end")
+        CStr::from_bytes_until_nul(&self.bytes).expect("a NUL is at the end")
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -61,7 +88,7 @@ impl Text {
 
     /// The text for people. Bytes that are not UTF-8 are replaced.
     pub fn to_str(&self) -> Cow<'_, str> {
-        self.c_str().to_string_lossy()
+        String::from_utf8_lossy(self.bytes())
     }
 }
 
@@ -85,7 +112,7 @@ impl From<String> for Text {
 
 impl PartialEq for Text {
     fn eq(&self, other: &Self) -> bool {
-        self.c_str() == other.c_str()
+        self.bytes() == other.bytes()
     }
 }
 
@@ -99,7 +126,7 @@ impl PartialOrd for Text {
 
 impl Ord for Text {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.c_str().cmp(other.c_str())
+        self.bytes().cmp(other.bytes())
     }
 }
 
@@ -175,9 +202,7 @@ impl VirtualWorld {
         // SAFETY: the memory of the texts is free only after the runtime forgot them.
         unsafe { ax_str_len_remember(texts[0].as_ptr(), texts[0].bytes().len()) };
         let value = self.call_str_with(method, args, &texts);
-        for text in &texts {
-            unsafe { ax_str_len_forget(text.as_ptr().cast(), text.0.len()) };
-        }
+        unsafe { ax_str_len_forget_all() };
         value
     }
 

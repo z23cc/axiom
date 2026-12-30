@@ -168,16 +168,13 @@ impl<'a> Interpreter<'a> {
         match (receiver, method) {
             ("Time", "now_ms") => Ok(Value::U64(self.world.outside.now_ns() / 1_000_000)),
             ("Time", "now_ns") => Ok(Value::U64(self.world.outside.now_ns())),
-            // As `Str`, it ends at the first NUL. `Io.read_file` knows the length of the file.
             ("Fs", "read_text") => {
-                let file = self.world.read_file(&arg_text(&eval_args, 0))?;
-                let end = file.bytes().iter().position(|b| *b == 0);
-                let end = end.unwrap_or(file.bytes().len());
-                Ok(Value::Str(Text::new(&file.bytes()[..end])))
+                let path = arg_text(&eval_args, 0);
+                self.world.read_file(&path).map(Value::Str)
             }
             ("Fs", "write_text") => {
                 let (path, text) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
-                self.world.write_file(&path, text.c_str().to_bytes())
+                self.world.write_file(&path, text.bytes())
             }
             ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
             ("Io", "arg") => {
@@ -217,7 +214,7 @@ impl<'a> Interpreter<'a> {
             }
             ("Out", "str") => {
                 let text = arg_text(&eval_args, 0);
-                self.world.out_buf.extend(text.c_str().to_bytes());
+                self.world.out_buf.extend(text.bytes());
                 Ok(Value::Unit)
             }
             ("Out", "u64") => {
@@ -295,7 +292,7 @@ impl<'a> Interpreter<'a> {
             }
             ("Console", "print") => {
                 let words: Vec<_> = eval_args.iter().map(Value::text).collect();
-                let words: Vec<_> = words.iter().map(|w| w.c_str().to_bytes()).collect();
+                let words: Vec<_> = words.iter().map(Text::bytes).collect();
                 let mut line = words.join(&b' ');
                 if self.world.live_console {
                     line.push(b'\n');
@@ -656,13 +653,13 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "push_str" => {
-                            sb.extend(arg_text(&eval_args, 0).c_str().to_bytes());
+                            sb.extend(arg_text(&eval_args, 0).bytes());
                             Ok(Value::Unit)
                         }
                         "push_slice" => {
                             let text = arg_text(&eval_args, 0);
                             let (start, end) = (arg_u64(&eval_args, 1), arg_u64(&eval_args, 2));
-                            sb.extend(part_of(text.c_str().to_bytes(), start, end));
+                            sb.extend(part_of(text.bytes(), start, end));
                             Ok(Value::Unit)
                         }
                         "push_byte" => {

@@ -146,8 +146,7 @@ impl Kv {
         // The last input can be from another client.
         self.broken = false;
         let len = Str.len(input);
-        // Nothing at or after a zero byte is read. Native code can forget the length of such a string
-        // and see only the start of it. The frame then looks incomplete.
+        // Nothing at or after a zero byte is read.
         let zero = Str.find_byte(input, 0, 0);
         let have = if zero < 0 { len } else { U64.from_bits(zero) };
         let mut used = 0;

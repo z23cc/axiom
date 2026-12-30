@@ -510,11 +510,11 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
 }
 
 #[test]
-fn a_text_ends_at_its_first_zero_byte() {
+fn a_zero_byte_is_a_byte_of_a_text() {
     for (body, value) in [
         (
             "Str.len(s) * 1000 + Str.len(Str.concat(s, \"x\")) * 100 + b.len() * 10 + yes(s == \"A\")",
-            "3231",
+            "3430",
         ),
         (
             "let mut m = Map<str, u64>.new(); m.set(s, 5); m.get(\"A\") * 10 + m.len()",
@@ -526,13 +526,13 @@ fn a_text_ends_at_its_first_zero_byte() {
         ),
         (
             "let mut t = StrBuf.new(); t.push_str(s); t.push_byte(67); t.len()",
-            "2",
+            "4",
         ),
-        ("let t = f\"<{s}>\"; t.len()", "3"),
-        ("yes(Str.contains(s, \"B\"))", "0"),
+        ("let t = f\"<{s}>\"; t.len()", "5"),
+        ("yes(Str.contains(s, \"B\"))", "1"),
         (
             "Fs.write_text(\"zero.txt\", s); Io.read_file(\"zero.txt\").len()",
-            "1",
+            "3",
         ),
     ] {
         let source = on_bytes(&format!(
@@ -547,7 +547,7 @@ fn a_text_ends_at_its_first_zero_byte() {
              b.as_str()
          }";
     // Native code does not show a text that `main` returns.
-    runs(source, &[&["run"]], "\"ab\"");
+    runs(source, &[&["run"]], "\"ab\0cd\"");
 }
 
 #[test]

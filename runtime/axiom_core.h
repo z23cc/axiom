@@ -85,10 +85,18 @@ void ax_arena_return(void* arena);
 // Room for a string of `len` characters: the terminator is added here, never by the caller.
 char* ax_alloc_str_buf(size_t len);
 char* ax_strdup(const char* s);
-// The string at `s` has `len` bytes, which can be more than those before its first NUL.
+// The string at `s` has `len` bytes. It saves a scan of a long text until the thread forgets it.
 void ax_str_len_remember(const char* s, size_t len);
+// The same for a text with a NUL in it, and for every thread, until `ax_str_len_forget`.
+void ax_nul_text_add(const char* s, size_t len);
+// The bytes of a `str`. It is more than `strlen` if one of them is a NUL.
+size_t ax_str_size(const char* s);
+// Ends the text that was written to `s`, which has room for `len` bytes and a NUL.
+const char* ax_str_made(char* s, size_t len);
 // The strings in this memory are released or rewritten: their length is not known any more.
 void ax_str_len_forget(const void* from, size_t bytes);
+// What this thread remembers. The texts with a NUL stay known.
+void ax_str_len_forget_all(void);
 AxMemScope* ax_cur_mem_scope(void);
 void ax_mem_track_alloc(void);
 void ax_mem_track_free(void);

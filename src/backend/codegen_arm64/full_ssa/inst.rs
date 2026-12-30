@@ -780,6 +780,8 @@ impl Arm64Emitter {
                 if callee == "axiom_strbuf_push_str"
                     && args.len() == 2
                     && (self.jit_mode || self.obj_mode)
+                    // The copy ends at a NUL, and only a literal cannot have one inside.
+                    && layout.const_strs.contains_key(&args[1].1)
                 {
                     // Single-pass inline copy for short strings (<= 31 bytes) when cap - len >= 32!
                     self.emit_load_val_word(layout, args[0].1, 0, 9); // X9 = sb

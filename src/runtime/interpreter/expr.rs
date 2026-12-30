@@ -385,7 +385,7 @@ impl<'a> Interpreter<'a> {
                 FormatPart::Lit(s) => s.as_str().into(),
                 FormatPart::Expr(pe) => self.eval_expr(pe, env)?.text(),
             };
-            out.extend(part.c_str().to_bytes());
+            out.extend(part.bytes());
         }
         Ok(Value::Str(Text::new(&out)))
     }
