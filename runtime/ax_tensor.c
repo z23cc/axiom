@@ -1015,12 +1015,12 @@ static int ax_read_entries(AxGgufReader* r, AxGguf* g, AxGgufSpan* spans,
         AxGgufSpan* s = &spans[i];
         AxGgufEntry* e = &g->entries[s->index];
         if (!ax_skip(r, s->offset - r->pos)) return 0;
-        AxTensor* t = ax_gguf_own(e, ax_tensor_alloc_impl(s->rows, s->cols, 0));
-        if (e->q4) {
-            ax_alloc_q4(t);
-            if (!ax_read(r, t->q4_data, s->bytes)) return 0;
-            ax_q4_decode(t);
-        } else if (!ax_read(r, t->data, s->bytes)) return 0;
+        AxTensor* t = ax_tensor_alloc_impl(s->rows, s->cols, 0);
+        // It frees the tensor when it fails, so the container must not own the tensor yet.
+        if (e->q4) ax_alloc_q4(t);
+        ax_gguf_own(e, t);
+        if (!ax_read(r, e->q4 ? (void*)t->q4_data : t->data, s->bytes)) return 0;
+        if (e->q4) ax_q4_decode(t);
     }
     return 1;
 }
