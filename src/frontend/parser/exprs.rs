@@ -253,11 +253,12 @@ impl Parser {
                         .map(|c| c.is_uppercase())
                         .unwrap_or(false);
                     if upper_base && upper_field && !self.check(&TokenKind::LParen) {
-                        let fields = if !self.no_struct_lit && self.check(&TokenKind::LBrace) {
-                            self.parse_struct_field_inits()?
-                        } else {
-                            Vec::new()
-                        };
+                        let fields =
+                            if self.check(&TokenKind::LBrace) && self.looks_like_struct_lit() {
+                                self.parse_struct_field_inits()?
+                            } else {
+                                Vec::new()
+                            };
                         expr = Expr::VariantLit {
                             typestate: base_name.clone(),
                             variant: field,
@@ -631,9 +632,9 @@ impl Parser {
                     });
                 }
                 // Map literal: `Map { k0: v0, ... }` or `Map<K, V> { k0: v0, ... }`
-                if !self.no_struct_lit
-                    && (name == "Map" || name.starts_with("Map<"))
+                if (name == "Map" || name.starts_with("Map<"))
                     && self.check(&TokenKind::LBrace)
+                    && (!self.no_struct_lit || matches!(self.peek_n(2).kind, TokenKind::Colon))
                 {
                     return self.parse_map_lit(name, tok.span);
                 }
@@ -656,18 +657,15 @@ impl Parser {
     }
 
     pub(super) fn looks_like_struct_lit(&self) -> bool {
-        if self.no_struct_lit {
-            return false;
+        match (&self.peek_n(1).kind, &self.peek_n(2).kind) {
+            // `{ ident: ... }` and `{ ident, ... }` can never start a block body.
+            (TokenKind::Ident(_), TokenKind::Colon | TokenKind::Comma) => true,
+            // `{ }` and `{ ident }` are ambiguous with a block body in control-flow headers.
+            (TokenKind::RBrace, _) | (TokenKind::Ident(_), TokenKind::RBrace) => {
+                !self.no_struct_lit
+            }
+            _ => false,
         }
-        // `{ }`, `{ ident: ... }`, `{ ident, ... }`, or `{ ident }`
-        matches!(
-            (&self.peek_n(1).kind, &self.peek_n(2).kind),
-            (TokenKind::RBrace, _)
-                | (
-                    TokenKind::Ident(_),
-                    TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace
-                )
-        )
     }
 
     pub(super) fn parse_map_lit(

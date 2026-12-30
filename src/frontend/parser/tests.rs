@@ -69,10 +69,17 @@ fn struct_and_variant_field_shorthand_and_control_flow_disambiguation() {
                 Boxed.None => 1,
                 Boxed.Some(v) => v.value,
             }
+        }
+        fn for_over_struct_lit(k: u64) -> u64 {
+            let mut a = 0;
+            for x in Command { id: k, from: 0, amount: 1 }.id..3 {
+                a = a + x;
+            }
+            a
         }",
     )
     .unwrap();
-    assert_eq!(module.items.len(), 7);
+    assert_eq!(module.items.len(), 8);
     let Item::Fn(build_fn) = &module.items[2] else {
         panic!("expected build fn")
     };
