@@ -36,7 +36,8 @@ fn a_secret_cannot_be_printed_through_another_type() {
     );
     runs(
         "fn main() -> u64 uses { Console } {
-           let x: Secret<owner, u64> | str = secret(17); Console.print(\"x\", audit declassify(x));
+           let x: Secret<owner, u64> | str = secret(17); let y: u64 | str = audit declassify(x);
+           let z: Secret<owner, u64> = secret(17); Console.print(\"z\", audit declassify(z));
            let mut v = Vec<Secret<owner, u64>>.new(); v.push(secret(4));
            let mut t = 0; for s in v { t = t + audit declassify(s); } t
          }",
