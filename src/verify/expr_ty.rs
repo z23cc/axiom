@@ -70,15 +70,15 @@ pub(crate) enum TryKind {
 
 /// Inspects an enum's name and variants to determine whether `?` treats it as an `Option` or
 /// `Result` propagation carrier. Works identically on stdlib `Option`/`Result`, monomorphized
-/// `Option__T`/`Result__T__E`, and user-defined `Option`/`Result` enums with custom field names.
+/// `Option$T`/`Result$T$E`, and user-defined `Option`/`Result` enums with custom field names.
 pub(crate) fn classify_try_variants(
     enum_name: &str,
     variants: &[StateVariant],
     subst: &BTreeMap<String, TypeExpr>,
 ) -> Option<TryKind> {
     let base = base_name(enum_name);
-    let is_option_name = base == "Option" || base.starts_with("Option__");
-    let is_result_name = base == "Result" || base.starts_with("Result__");
+    let is_option_name = base == "Option" || base.starts_with("Option$");
+    let is_result_name = base == "Result" || base.starts_with("Result$");
     if is_option_name {
         let some_v = variants.iter().find(|v| v.name == "Some")?;
         let none_v = variants.iter().find(|v| v.name == "None")?;
@@ -427,7 +427,7 @@ impl DeclaredTypes {
             TypeExpr::Named(n) => by_name(n),
             TypeExpr::Typestate(ts, arg) => {
                 // Distinguish `Option<Point>` (generic inst parsed as Typestate) from
-                // `Option__u64.Some` (variant-narrowed enum value).
+                // `Option$u64.Some` (variant-narrowed enum value).
                 if let Some((variants, subst)) = instance(&self.variants, ts) {
                     if variants.iter().any(|v| v.name == *arg) {
                         return classify_try_variants(ts, variants, &subst);
@@ -636,6 +636,19 @@ impl DeclaredTypes {
         let ty = typer.expr(scrutinee);
         typer.push_pattern_bindings(pattern, ty, scrutinee);
         typer.locals
+    }
+
+    /// The enum, if `ty` is the type of one variant.
+    pub(crate) fn widened(&self, ty: TypeExpr) -> TypeExpr {
+        match ty {
+            TypeExpr::Typestate(name, variant)
+                if instance(&self.variants, &name)
+                    .is_some_and(|(variants, _)| variants.iter().any(|v| v.name == variant)) =>
+            {
+                TypeExpr::Named(name)
+            }
+            ty => ty,
+        }
     }
 
     /// The type of an `if` or `match` with these branches, which leaves out the ones that never

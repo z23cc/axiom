@@ -207,7 +207,11 @@ fn check_module_linked(m: &Module) -> CheckResult {
         if !endless.is_empty() {
             return CheckResult::stopped(endless.iter().map(endless_generic_fn).collect());
         }
-        crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
+        let mut bound_types: Vec<_> = bound_obligations
+            .iter()
+            .map(|ob| ob.concrete_ty.clone())
+            .collect();
+        crate::opt::generic_types::monomorphize_with(&mut mono_mod, &mut bound_types);
         let mut res = check_module_linked(&mono_mod);
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
         let mut concrete_impls: BTreeSet<(String, String)> = BTreeSet::new();
@@ -218,35 +222,9 @@ fn check_module_linked(m: &Module) -> CheckResult {
                 }
             }
         }
-        for ob in bound_obligations {
-            let mut ty_copy = ob.concrete_ty.clone();
-            let raw_name = ty_copy.display();
-            let mangled_name = if let Some((b, args)) =
-                crate::opt::generic_types::parse_generic_inst_str(&raw_name)
-            {
-                let parts: Vec<String> = args
-                    .iter()
-                    .map(|a| {
-                        a.display()
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '_' {
-                                    c
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .collect::<String>()
-                    })
-                    .collect();
-                format!("{}__{}", b, parts.join("__"))
-            } else {
-                let _ = &mut ty_copy;
-                raw_name.clone()
-            };
-            if !concrete_impls.contains(&(raw_name.clone(), ob.required_trait.clone()))
-                && !concrete_impls.contains(&(mangled_name, ob.required_trait.clone()))
-            {
+        for (ob, ty) in bound_obligations.into_iter().zip(bound_types) {
+            let raw_name = ob.concrete_ty.display();
+            if !concrete_impls.contains(&(ty.display(), ob.required_trait.clone())) {
                 res.diagnostics.push(Diagnostic {
                     code: "TRAIT_BOUND_NOT_SATISFIED".into(),
                     severity: "ERROR".into(),

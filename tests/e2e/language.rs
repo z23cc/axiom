@@ -1781,7 +1781,7 @@ fn main() -> u64 {
     let out_bin = temp_path("axiom_wave7_b3_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm b3");
     assert!(
-        built.llvm_ir.contains("__ax_drop_glue_Option__Vec"),
+        built.llvm_ir.contains("__ax_drop_glue_Option$Vec"),
         "expected synthesized recursive enum drop glue in LLVM IR"
     );
     let out = Command::new(&built.bin_path).output().expect("exec b3");

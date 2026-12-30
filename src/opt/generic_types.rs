@@ -3,9 +3,9 @@
 //!
 //! 1. `monomorphize_generic_types(m)`:
 //!    Instantiates concrete `StructDef` / `TypestateDef` items for every concrete type
-//!    instantiation (e.g., `Pair<u64, f64>` -> `Pair__u64__f64`, `Option<u64>` -> `Option__u64`,
-//!    `Result<u64, u64>` -> `Result__u64__u64`, `Box<Point>` -> `Box__Point`, and nested
-//!    `Box<Option<u64>>` -> `Box__Option__u64`), rewrites all references across types,
+//!    instantiation (e.g., `Pair<u64, f64>` -> `Pair$u64$f64`, `Option<u64>` -> `Option$u64`,
+//!    `Result<u64, u64>` -> `Result$u64$u64`, `Box<Point>` -> `Box$Point`, and nested
+//!    `Box<Option<u64>>` -> `Box$Option$u64`), rewrites all references across types,
 //!    expressions, and match patterns, and removes the generic template declarations.
 //!    Zero boxing, zero vtables, zero runtime overhead.
 //!
@@ -34,6 +34,11 @@ pub fn has_generic_adts(m: &Module) -> bool {
 }
 
 pub fn monomorphize_generic_types(m: &mut Module) -> usize {
+    monomorphize_with(m, &mut [])
+}
+
+/// Also writes each of `types` as the module names it afterwards.
+pub(crate) fn monomorphize_with(m: &mut Module, types: &mut [TypeExpr]) -> usize {
     if !has_generic_adts(m) {
         return 0;
     }
@@ -82,6 +87,10 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
         }
         ctx.rewrite_item(&mut it);
         kept_items.push(it);
+    }
+
+    for ty in types {
+        ctx.rewrite_type(ty);
     }
 
     // Drain newly instantiated items to a fixed point (handles nested generics & generic impl methods!)
@@ -137,6 +146,8 @@ fn resolve_tuple_literals(m: &mut Module) {
         declared: &'a crate::verify::expr_ty::DeclaredTypes,
         fn_param_tys: &'a BTreeMap<String, Vec<TypeExpr>>,
         struct_field_tys: &'a BTreeMap<String, BTreeMap<String, TypeExpr>>,
+        /// What the function returns.
+        ret_ty: TypeExpr,
     }
 
     impl<'a> TupleResolver<'a> {
@@ -167,24 +178,18 @@ fn resolve_tuple_literals(m: &mut Module) {
             &self,
             blk: &mut Block,
             env: &BTreeMap<String, TypeExpr>,
-            ret_ty: &TypeExpr,
             tail_expected: Option<&TypeExpr>,
         ) {
             let mut local_env = env.clone();
             for st in &mut blk.stmts {
-                self.resolve_stmt(st, &mut local_env, ret_ty);
+                self.resolve_stmt(st, &mut local_env);
             }
             if let Some(ref mut t) = blk.tail {
                 self.resolve_expr(t, &local_env, tail_expected);
             }
         }
 
-        fn resolve_stmt(
-            &self,
-            st: &mut Stmt,
-            env: &mut BTreeMap<String, TypeExpr>,
-            ret_ty: &TypeExpr,
-        ) {
+        fn resolve_stmt(&self, st: &mut Stmt, env: &mut BTreeMap<String, TypeExpr>) {
             match st {
                 Stmt::Let {
                     name, ty, value, ..
@@ -211,7 +216,7 @@ fn resolve_tuple_literals(m: &mut Module) {
                     self.resolve_expr(value, env, target_ty.as_ref());
                 }
                 Stmt::Return { value: Some(v), .. } => {
-                    self.resolve_expr(v, env, Some(ret_ty));
+                    self.resolve_expr(v, env, Some(&self.ret_ty));
                 }
                 Stmt::Fail {
                     message: Some(v), ..
@@ -226,9 +231,9 @@ fn resolve_tuple_literals(m: &mut Module) {
                     ..
                 } => {
                     self.resolve_expr(cond, env, Some(&TypeExpr::Bool));
-                    self.resolve_block(then_blk, env, ret_ty, None);
+                    self.resolve_block(then_blk, env, None);
                     if let Some(eb) = else_blk {
-                        self.resolve_block(eb, env, ret_ty, None);
+                        self.resolve_block(eb, env, None);
                     }
                 }
                 Stmt::While {
@@ -245,7 +250,7 @@ fn resolve_tuple_literals(m: &mut Module) {
                     if let Some(d) = decreases {
                         self.resolve_expr(d, env, None);
                     }
-                    self.resolve_block(body, env, ret_ty, None);
+                    self.resolve_block(body, env, None);
                 }
                 Stmt::ForRange {
                     var,
@@ -265,7 +270,7 @@ fn resolve_tuple_literals(m: &mut Module) {
                     self.resolve_expr(end, env, Some(&TypeExpr::U64));
                     let mut inner = env.clone();
                     inner.insert(var.clone(), TypeExpr::U64);
-                    self.resolve_block(body, &inner, ret_ty, None);
+                    self.resolve_block(body, &inner, None);
                 }
                 Stmt::ForIn {
                     var, iter, body, ..
@@ -277,12 +282,12 @@ fn resolve_tuple_literals(m: &mut Module) {
                             inner.insert(var.clone(), elem);
                         }
                     }
-                    self.resolve_block(body, &inner, ret_ty, None);
+                    self.resolve_block(body, &inner, None);
                 }
                 Stmt::Parallel { body, .. }
                 | Stmt::Spawn { body, .. }
                 | Stmt::Arena { body, .. } => {
-                    self.resolve_block(body, env, ret_ty, None);
+                    self.resolve_block(body, env, None);
                 }
                 _ => {}
             }
@@ -303,16 +308,9 @@ fn resolve_tuple_literals(m: &mut Module) {
                     for (i, (_, fe)) in fields.iter_mut().enumerate() {
                         let exp_i = exp_args.as_ref().and_then(|v| v.get(i));
                         self.resolve_expr(fe, env, exp_i);
-                        let inferred = self.infer_ty(fe, env);
-                        let chosen = match (inferred, exp_i) {
-                            (None, Some(ex)) => ex.clone(),
-                            (Some(TypeExpr::U64), Some(ex @ (TypeExpr::I64 | TypeExpr::F64))) => {
-                                ex.clone()
-                            }
-                            (Some(inf), _) => inf,
-                            (None, None) => TypeExpr::U64,
-                        };
-                        concrete.push(chosen.display());
+                        let inferred = || Some(self.declared.widened(self.infer_ty(fe, env)?));
+                        let chosen = exp_i.cloned().or_else(inferred);
+                        concrete.push(chosen.unwrap_or(TypeExpr::U64).display());
                     }
                     *name = format!("{}<{}>", name, concrete.join(","));
                 }
@@ -364,9 +362,8 @@ fn resolve_tuple_literals(m: &mut Module) {
                     ..
                 } => {
                     self.resolve_expr(cond, env, Some(&TypeExpr::Bool));
-                    let dummy_ret = expected.cloned().unwrap_or(TypeExpr::Unit);
-                    self.resolve_block(then_blk, env, &dummy_ret, expected);
-                    self.resolve_block(else_blk, env, &dummy_ret, expected);
+                    self.resolve_block(then_blk, env, expected);
+                    self.resolve_block(else_blk, env, expected);
                 }
                 Expr::Match {
                     scrutinee, arms, ..
@@ -457,18 +454,18 @@ fn resolve_tuple_literals(m: &mut Module) {
                     self.resolve_expr(body, &cenv, None);
                 }
                 Expr::TierRpc { body, .. } => {
-                    let dummy_ret = expected.cloned().unwrap_or(TypeExpr::Unit);
-                    self.resolve_block(body, env, &dummy_ret, expected);
+                    self.resolve_block(body, env, expected);
                 }
                 _ => {}
             }
         }
     }
 
-    let resolver = TupleResolver {
+    let resolver = |ret_ty: &TypeExpr| TupleResolver {
         declared: &declared,
         fn_param_tys: &fn_param_tys,
         struct_field_tys: &struct_field_tys,
+        ret_ty: ret_ty.clone(),
     };
 
     for item in &mut m.items {
@@ -479,7 +476,7 @@ fn resolve_tuple_literals(m: &mut Module) {
                     env.insert(p.name.clone(), p.ty.clone());
                 }
                 let ret = f.ret_ty.clone();
-                resolver.resolve_block(&mut f.body, &env, &ret, Some(&ret));
+                resolver(&ret).resolve_block(&mut f.body, &env, Some(&ret));
             }
             Item::Impl(im) if im.type_params.is_empty() => {
                 let self_ty = TypeExpr::Named(im.target_ty.clone());
@@ -496,12 +493,12 @@ fn resolve_tuple_literals(m: &mut Module) {
                         }
                     }
                     let ret = mf.ret_ty.clone();
-                    resolver.resolve_block(&mut mf.body, &env, &ret, Some(&ret));
+                    resolver(&ret).resolve_block(&mut mf.body, &env, Some(&ret));
                 }
             }
             Item::Test(t) => {
                 let env = BTreeMap::new();
-                resolver.resolve_block(&mut t.body, &env, &TypeExpr::Unit, None);
+                resolver(&TypeExpr::Unit).resolve_block(&mut t.body, &env, None);
             }
             _ => {}
         }
@@ -576,7 +573,7 @@ impl GenericMonoCtx {
             if sdef.type_params.len() != norm_args.len() {
                 return None;
             }
-            let mangled = mangle_adt_name(base, &norm_args);
+            let mangled = instance_name(base, &norm_args);
             if self.instantiated_names.insert(mangled.clone()) {
                 let mut subst = BTreeMap::new();
                 for (tp, arg) in sdef.type_params.iter().zip(norm_args.iter()) {
@@ -612,7 +609,7 @@ impl GenericMonoCtx {
             if tdef.type_params.len() != norm_args.len() {
                 return None;
             }
-            let mangled = mangle_adt_name(base, &norm_args);
+            let mangled = instance_name(base, &norm_args);
             if self.instantiated_names.insert(mangled.clone()) {
                 let mut subst = BTreeMap::new();
                 for (tp, arg) in tdef.type_params.iter().zip(norm_args.iter()) {
@@ -695,6 +692,14 @@ impl GenericMonoCtx {
         match ty {
             TypeExpr::Named(n) => {
                 *n = self.rewrite_generic_name_str(n);
+                // The state of an enum, which was text in the brackets of another type.
+                let state = parse_generic_inst_str(n)
+                    .filter(|(base, _)| !self.aliases.brackets.hold_types(base));
+                if let Some((base, args)) = state {
+                    if let [TypeExpr::Named(variant)] = args.as_slice() {
+                        *ty = TypeExpr::Typestate(base, variant.clone());
+                    }
+                }
             }
             TypeExpr::Typestate(base, arg) => {
                 if self.is_generic_adt(base) {
@@ -971,24 +976,21 @@ impl GenericMonoCtx {
     }
 }
 
-fn sanitize_type_ident(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else if !out.ends_with('_') {
-            out.push('_');
+/// The name of the copy of `base` for `args`. No name in a program has a `$`, and two different
+/// lists of arguments never give the same name.
+fn instance_name(base: &str, args: &[TypeExpr]) -> String {
+    let mut name = base.to_string();
+    for arg in args {
+        name.push('$');
+        for c in arg.display().chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '$') {
+                name.push(c);
+            } else {
+                name.push_str(&format!("${:02x}", c as u32));
+            }
         }
     }
-    out.trim_end_matches('_').to_string()
-}
-
-fn mangle_adt_name(base: &str, args: &[TypeExpr]) -> String {
-    let parts: Vec<String> = args
-        .iter()
-        .map(|a| sanitize_type_ident(&a.display()))
-        .collect();
-    format!("{}__{}", base, parts.join("__"))
+    name
 }
 
 /// The base and the arguments of `raw` if it is the text of one generic type, not of a union.
