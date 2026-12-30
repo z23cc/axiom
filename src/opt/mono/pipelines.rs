@@ -58,13 +58,14 @@ impl Builder<'_> {
             return step.as_closure();
         };
         let span = *span;
+        let is_function = needs_function(params, body, self.types, self.vars);
         out.extend(keep_values(
             (&*params, &mut **body, span),
             (0, later),
             self.types,
             self.vars,
         ));
-        if !needs_function(params, body, self.types, self.vars) {
+        if !is_function {
             return step.as_closure();
         }
         let name = format!("$pipeline_step_{}", self.next());
