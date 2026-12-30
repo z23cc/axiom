@@ -103,10 +103,15 @@ fn checker_selection_never_silently_falls_back() {
             Some("cannot run carcara"),
         );
     }
-    cli(
-        &mut replay(&dir, Some("other"), true),
-        Some("expected --checker builtin|carcara|both"),
-    );
+    let other = replay(&dir, Some("other"), true)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&other.stderr);
+    let reason = "--checker needs one of builtin, carcara, both, not 'other'";
+    assert!(said.contains(reason), "{other:?}");
+    assert_eq!(other.status.code(), Some(2), "{other:?}");
+    assert!(other.stdout.is_empty(), "{other:?}");
     cli(
         Command::new(env!("CARGO_BIN_EXE_axiom")).args([
             "prove",

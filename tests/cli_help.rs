@@ -130,7 +130,23 @@ fn a_command_starts_only_with_a_line_that_fits_it() {
             "cluster-sim main.ax --drop-pct 200",
             "--drop-pct needs a whole number from 0 to 100, not '200'",
         ),
-        ("cluster-sim main.ax --nodse 5", "unknown option '--nodse'"),
+        (
+            "cluster-sim main.ax --nodse 5",
+            "unknown option '--nodse'. Valid options: --nodes, --seeds, --drop-pct, --dup-pct, --seed, --json",
+        ),
+        (
+            "run app.ax --fast",
+            "unknown option '--fast'. Valid options: --jit, --fn, --seed, --db",
+        ),
+        (
+            "fmt app.ax --json",
+            "unknown option '--json'. Valid options: none",
+        ),
+        (
+            "prove app.ax --bad",
+            "unknown option '--bad'. Valid options: --fn, --noninterference, --alethe, --checker, --json",
+        ),
+        ("compare --json", "--quick and --json need --arena"),
         (
             "fuzz main.ax --iters abc",
             "--iters needs a whole number from 1 on, not 'abc'",
@@ -161,7 +177,7 @@ fn a_command_starts_only_with_a_line_that_fits_it() {
         let error = format!("axiom {command}: {reason}\n");
         let (code, out, err) = axiom(&folder, line);
         let said = err.replace("See axiom --help\n", "");
-        if (code, out.as_str(), said) != (Some(1), "", error) {
+        if (code, out.as_str(), said) != (Some(2), "", error) {
             wrong.push((line, code, out, err));
         }
     }
@@ -299,16 +315,13 @@ fn every_command_knows_the_options_that_the_usage_text_names() {
     }
     for (command, option) in named {
         // No command starts with an option that it gets twice.
-        let (_, out, err) = axiom(&folder, &format!("{command} main.ax {option} {option}"));
+        let (code, out, err) = axiom(&folder, &format!("{command} main.ax {option} {option}"));
         let known = [
             format!("axiom {command}: {option} may only be given once"),
             format!("axiom {command}: {option} needs "),
-            format!("duplicate {option}"),
-            format!("expected {option} <value>"),
         ];
-        let said = out + &err;
-        if !known.iter().any(|text| said.contains(text)) {
-            wrong.push((command, option, said));
+        if code != Some(2) || !known.iter().any(|text| err.starts_with(text)) {
+            wrong.push((command, option, out + &err));
         }
     }
     std::fs::remove_dir_all(folder).unwrap();

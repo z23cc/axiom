@@ -50,14 +50,16 @@ fn product_shares_public_inputs_and_checks_both_implementations() {
 fn proof_commands_fail_closed() {
     let src = "module m fn f(x: u64) -> u64 ensures |r| { r == x } { x }";
     assert_eq!(prove(src, &[], 0)["status"], "PROVEN");
-    for flags in [
-        &["--fn", "f"][..],
-        &["--non-interference"],
-        &["--alethe"],
-        &["--noninterference"],
+    for (flag, reason) in [
+        ("--fn=f", "--fn may only be given once"),
+        ("--non-interference", "unknown option '--non-interference'"),
+        ("--alethe", "--alethe needs a value"),
     ] {
-        assert_eq!(prove(src, flags, 2)["status"], "ERROR");
+        let args = ["prove", "--fn", "f", "--json", flag];
+        let (out, err) = support::cli(src, &args, 2);
+        assert!(out.is_empty() && err.contains(reason), "{flag}: {out}{err}");
     }
+    assert_eq!(prove(src, &["--noninterference"], 2)["status"], "ERROR");
     assert_eq!(
         prove(&src.replace("r == x", "r != x"), &[], 2)["status"],
         "ERROR"

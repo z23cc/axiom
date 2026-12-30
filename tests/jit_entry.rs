@@ -85,7 +85,7 @@ fn invalid_jit_entry_never_runs_main() {
             "--fn may only be given once",
         ),
     ] {
-        let (out, err) = cli(source, args, 1);
+        let (out, err) = cli(source, args, 2);
         assert!(out.is_empty(), "{out}");
         assert!(err.contains(expected), "{err}");
     }

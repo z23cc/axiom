@@ -57,6 +57,23 @@ fn every_impl_of_a_type_is_part_of_its_semantic_node() {
 }
 
 #[test]
+fn the_check_of_a_method_has_the_hash_of_the_impls_of_its_type() {
+    let source = format!(
+        "{DECLS}\nimpl S {{ fn a(self) -> u64 {{ 1 }} }}\nimpl Tr for S {{ fn m(self) -> u64 {{ 2 }} }}"
+    );
+    let (out, _) = cli(&source, &["check", "--json"], 0);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let symbols = report["symbols"].as_array().unwrap();
+    let impls = symbols.iter().find(|s| s["name"] == "impl::S").unwrap();
+    let hash = impls["hash"].as_str().unwrap();
+    let checks = report["tier1_verifications"].as_array().unwrap();
+    for method in ["a", "m"] {
+        let symbol = format!("m.S.{method}{hash}");
+        assert!(checks.iter().any(|c| c["symbol"] == symbol), "{out}");
+    }
+}
+
+#[test]
 fn overlapping_impls_and_duplicate_methods_are_rejected() {
     for (items, code) in [
         (r#"impl<T> Tr for Box<T> { fn m(self) -> u64 { 1 } } impl Tr for Box<u64> { fn m(self) -> u64 { 2 } }
