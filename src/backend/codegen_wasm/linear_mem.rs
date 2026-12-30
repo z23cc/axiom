@@ -49,7 +49,6 @@ pub(super) fn emit_wasm_body_from_full_ssa(
 
     let mut val_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
     let mut param_map: BTreeMap<ValueId, u32> = BTreeMap::new();
-    let mut needs_heap = false;
 
     for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
         full_ssa_wasm_val_ty(pty)?;
@@ -104,15 +103,12 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     if !matches!(ty, TypeExpr::Unit) && layout.type_expr_word_width(ty) == 0 {
                         return None;
                     }
-                    needs_heap = true;
                 }
                 SsaOp::StructInit { name, .. } => {
                     layout.struct_widths.get(name)?;
-                    needs_heap = true;
                 }
                 SsaOp::VariantInit { typestate, .. } => {
                     layout.enum_widths.get(typestate)?;
-                    needs_heap = true;
                 }
                 SsaOp::FieldGet {
                     struct_name,
@@ -129,22 +125,14 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         .get(struct_name)?
                         .get(*field_idx)?;
                 }
-                SsaOp::Load { ty, .. } => {
-                    if is_linear_mem_agg(ty, layout) {
-                        needs_heap = true;
-                    }
-                }
-                SsaOp::Store { .. } => {}
+                SsaOp::Load { .. } | SsaOp::Store { .. } => {}
                 SsaOp::MethodCall {
                     receiver_val: Some(_),
                     method,
                     args,
                     ..
                 } if matches!(method.as_str(), "push" | "push_unchecked" | "__set_len")
-                    && args.len() == 1 =>
-                {
-                    needs_heap = true;
-                }
+                    && args.len() == 1 => {}
                 SsaOp::RuntimeCall { callee, args } => match callee.as_str() {
                     "axiom_str_len" | "axiom_str_to_u64" if args.len() == 1 => {}
                     "axiom_str_byte_at"
@@ -159,33 +147,19 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_str_eq_slice" if args.len() == 4 => {}
                     "axiom_str_slice_eq" if args.len() == 5 => {}
                     "axiom_str_trim" | "axiom_str_to_lower" | "axiom_str_to_upper"
-                        if args.len() == 1 =>
-                    {
-                        needs_heap = true;
-                    }
+                        if args.len() == 1 => {}
                     "axiom_str_concat" | "axiom_str_split" | "axiom_str_join"
-                        if args.len() == 2 =>
-                    {
-                        needs_heap = true;
-                    }
-                    "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {
-                        needs_heap = true;
-                    }
+                        if args.len() == 2 => {}
+                    "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {}
                     "axiom_vec_new" | "axiom_vec_u8_new" | "axiom_map_new" | "axiom_smap_new"
                     | "axiom_strbuf_new"
-                        if args.is_empty() =>
-                    {
-                        needs_heap = true;
-                    }
+                        if args.is_empty() => {}
                     "axiom_vec_with_capacity"
                     | "axiom_vec_u8_with_capacity"
                     | "axiom_map_with_capacity"
                     | "axiom_smap_with_capacity"
                     | "axiom_strbuf_with_capacity"
-                        if args.len() == 1 =>
-                    {
-                        needs_heap = true;
-                    }
+                        if args.len() == 1 => {}
                     "axiom_vec_reserve"
                     | "axiom_vec_u8_reserve"
                     | "axiom_map_reserve"
@@ -199,40 +173,25 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_strbuf_push_str"
                     | "axiom_strbuf_push_byte"
                     | "axiom_strbuf_push_u64"
-                        if args.len() == 2 =>
-                    {
-                        needs_heap = true;
-                    }
-                    "axiom_strbuf_push_slice" if args.len() == 4 => {
-                        needs_heap = true;
-                    }
-                    "axiom_map_set" | "axiom_smap_set" if args.len() == 3 => {
-                        needs_heap = true;
-                    }
+                        if args.len() == 2 => {}
+                    "axiom_strbuf_push_slice" if args.len() == 4 => {}
+                    "axiom_map_set" | "axiom_smap_set" if args.len() == 3 => {}
                     "axiom_map_get" | "axiom_map_has" | "axiom_map_remove" | "axiom_smap_get"
                     | "axiom_smap_has" | "axiom_smap_remove"
                         if args.len() == 2 => {}
                     "axiom_map_keys" | "axiom_map_values" | "axiom_smap_keys"
                     | "axiom_smap_values"
-                        if args.len() == 1 =>
-                    {
-                        needs_heap = true;
-                    }
+                        if args.len() == 1 => {}
                     "axiom_vec_contains" | "axiom_vec_contains_f64" | "axiom_vec_contains_str"
                         if args.len() == 2 => {}
                     "axiom_io_argc" | "axiom_time_now_ns" | "axiom_time_now_ms"
                         if is_wasi && args.is_empty() => {}
                     "axiom_io_arg" | "axiom_io_env" | "axiom_io_read_file"
                     | "axiom_fs_read_text"
-                        if is_wasi && args.len() == 1 =>
-                    {
-                        needs_heap = true;
-                    }
+                        if is_wasi && args.len() == 1 => {}
                     "axiom_io_exit" if is_wasi && args.len() == 1 => {}
                     "axiom_fs_write_text" if is_wasi && args.len() == 2 => {}
-                    "axiom_vec_slice" if args.len() == 3 => {
-                        needs_heap = true;
-                    }
+                    "axiom_vec_slice" if args.len() == 3 => {}
                     "axiom_vec_pop"
                     | "axiom_vec_sort"
                     | "axiom_vec_sort_f64"
@@ -267,10 +226,6 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 op => return Some(Err(unsupported(op))),
             }
         }
-    }
-
-    if needs_heap {
-        mem_pool.uses_heap = true;
     }
 
     let ret_wty = wasm_val_ty(&f.ret_ty);
@@ -529,13 +484,16 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 }
                 SsaOp::Alloca(aty) => {
                     let w = layout.type_expr_word_width(aty).max(1) as u32;
-                    emit_wasm_bump_alloc(w * 8, &sc, &mut code);
+                    emit_wasm_alloc_const(w * 8, &sc, rt_helpers, mem_pool, &mut code);
+                    code.push(0x20);
+                    write_u32_leb(&mut code, sc.ptr);
+                    code.push(0xAD); // i64.extend_i32_u
                 }
                 SsaOp::StructInit { name, fields } => {
                     let total_w = *layout.struct_widths.get(name)? as u32;
                     let flayout = layout.struct_field_layouts.get(name)?;
-                    emit_wasm_bump_alloc(total_w.max(1) * 8, &sc, &mut code);
-                    code.push(0x1A); // drop (we reload `sc.ptr` at end)
+                    let size = total_w.max(1) * 8;
+                    emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
                     for (fi, fv) in fields.iter().enumerate() {
                         let (_, ref fty, off_w, fw) = flayout[fi];
                         let byte_off = (off_w * 8) as u32;
@@ -590,9 +548,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     fields,
                 } => {
                     let total_w = layout.enum_widths.get(typestate).copied().unwrap_or(1) as u32;
-                    emit_wasm_bump_alloc(total_w.max(1) * 8, &sc, &mut code);
-                    code.push(0x1A); // drop
-                                     // Store tag at offset 0
+                    let size = total_w.max(1) * 8;
+                    emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
+                    // Store tag at offset 0
                     code.push(0x20);
                     write_u32_leb(&mut code, sc.ptr);
                     code.push(0x42);
@@ -759,8 +717,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 SsaOp::Load { ptr, ty } => {
                     if is_linear_mem_agg(ty, layout) {
                         let w = layout.type_expr_word_width(ty).max(1);
-                        emit_wasm_bump_alloc((w * 8) as u32, &sc, &mut code);
-                        code.push(0x1A); // drop
+                        let size = (w * 8) as u32;
+                        emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
                         get(ptr, &mut code)?;
                         code.push(0xA7);
                         code.push(0x21);
@@ -1004,7 +962,17 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     has_result = false;
                     let v = args[0].1;
                     let vty = val_tys.get(&v)?;
-                    emit_wasm_vec_push(*h, v, vty, false, &val_locals, &sc, &mut code)?;
+                    emit_wasm_vec_push(
+                        *h,
+                        v,
+                        vty,
+                        false,
+                        &val_locals,
+                        &sc,
+                        rt_helpers,
+                        mem_pool,
+                        &mut code,
+                    )?;
                 }
                 SsaOp::Print { args } => {
                     has_result = false;

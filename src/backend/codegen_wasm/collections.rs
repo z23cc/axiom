@@ -20,6 +20,9 @@ pub(super) enum RtHelper {
     MulI64,
     DivI64,
     BumpAlloc,
+    HostAlloc,
+    VecWithCap,
+    VecU8WithCap,
     VecPush,
     VecSort,
     VecSortF64,
@@ -83,7 +86,9 @@ pub(super) enum RtHelper {
 impl RtHelper {
     pub(super) fn signature(self) -> (Vec<u8>, Vec<u8>) {
         match self {
-            RtHelper::BumpAlloc => (vec![VAL_I32], vec![VAL_I32]),
+            RtHelper::BumpAlloc => (vec![VAL_I64], vec![VAL_I32]),
+            RtHelper::HostAlloc => (vec![VAL_I32], vec![VAL_I32]),
+            RtHelper::VecWithCap | RtHelper::VecU8WithCap => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecPush => (vec![VAL_I64, VAL_I64], vec![]),
             RtHelper::VecSort
             | RtHelper::VecSortF64
@@ -134,7 +139,7 @@ impl RtHelper {
             ),
             RtHelper::StrBufNew => (vec![], vec![VAL_I64]),
             RtHelper::StrBufWithCap => (vec![VAL_I64], vec![VAL_I64]),
-            RtHelper::StrBufReserve => (vec![VAL_I32, VAL_I32], vec![]),
+            RtHelper::StrBufReserve => (vec![VAL_I32, VAL_I64], vec![]),
             RtHelper::StrBufPushByte | RtHelper::StrBufPushStr | RtHelper::StrBufPushU64 => {
                 (vec![VAL_I64, VAL_I64], vec![])
             }
@@ -174,7 +179,10 @@ impl WasmRtHelpers {
             RtHelper::BumpAlloc => {
                 mem_pool.uses_heap = true;
             }
-            RtHelper::VecPush
+            RtHelper::HostAlloc
+            | RtHelper::VecWithCap
+            | RtHelper::VecU8WithCap
+            | RtHelper::VecPush
             | RtHelper::VecSlice
             | RtHelper::StrAlloc
             | RtHelper::StrTrim
@@ -332,6 +340,9 @@ impl WasmRtHelpers {
             | RtHelper::MulI64
             | RtHelper::DivI64 => emit_integer(helper),
             RtHelper::BumpAlloc => emit_bump_alloc(),
+            RtHelper::HostAlloc => emit_host_alloc(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::VecWithCap => emit_vec_with_cap(self.idx(RtHelper::BumpAlloc), false),
+            RtHelper::VecU8WithCap => emit_vec_with_cap(self.idx(RtHelper::BumpAlloc), true),
             RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::BumpAlloc)),
             RtHelper::VecSort => emit_vec_sort(VecSortKind::U64, 0),
             RtHelper::VecSortF64 => emit_vec_sort(VecSortKind::F64, 0),
@@ -631,6 +642,32 @@ impl WasmAsm {
     fn i64_shr_u(&mut self) {
         self.buf.push(0x88);
     }
+    fn i64_shl(&mut self) {
+        self.buf.push(0x86);
+    }
+    fn i64_and(&mut self) {
+        self.buf.push(0x83);
+    }
+    fn i64_or(&mut self) {
+        self.buf.push(0x84);
+    }
+    fn select(&mut self) {
+        self.buf.push(0x1B);
+    }
+    fn unreachable(&mut self) {
+        self.buf.push(0x00);
+    }
+
+    /// Pops a u64 and traps unless it fits 32 bits.
+    fn trap_unless_u32(&mut self) {
+        self.i64_const(32);
+        self.i64_shr_u();
+        self.i64_eqz();
+        self.i32_eqz();
+        self.if_void();
+        self.unreachable();
+        self.end();
+    }
     fn v128_const_zero(&mut self) {
         self.buf
             .extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -791,40 +828,100 @@ fn emit_integer(helper: RtHelper) -> Vec<u8> {
     w.finish(&[VAL_I64])
 }
 
-/// `(sz: i32) -> (ptr: i32)` 8-byte-aligned linear-memory bump allocator with auto `memory.grow`.
+/// `(size: i64) -> (ptr: i32)`: the only place that moves the heap pointer. The block is aligned to
+/// 8 bytes and holds zeros, because no memory is used twice. A request that does not fit traps.
 fn emit_bump_alloc() -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // params: 0=sz; locals: 1=ptr, 2=end
+    // params: 0=size; locals: 1=end(i64), 2=ptr(i32), 3=memory(i64)
     a.local_get(0);
-    a.i32_const(7);
-    a.i32_add();
-    a.i32_const(-8);
-    a.i32_and();
+    a.i64_const(7);
+    a.i64_add();
+    a.i64_const(-8);
+    a.i64_and();
     a.global_get(0);
-    a.local_tee(1);
-    a.i32_add();
     a.local_tee(2);
-    a.memory_size();
-    a.i32_const(16);
-    a.i32_shl();
-    a.i32_gt_u();
-    a.if_void();
-    a.local_get(2);
-    a.memory_size();
-    a.i32_const(16);
-    a.i32_shl();
-    a.i32_sub();
-    a.i32_const(65535);
-    a.i32_add();
-    a.i32_const(16);
-    a.i32_shr_u();
-    a.memory_grow();
-    a.drop_();
-    a.end();
-    a.local_get(2);
-    a.global_set(0);
+    a.i64_extend_i32_u();
+    a.i64_add();
+    a.local_tee(1);
+    a.local_get(0); // the sum above wraps for a size close to 2^64
+    a.i64_or();
+    a.trap_unless_u32();
+
     a.local_get(1);
-    a.finish(&[VAL_I32, VAL_I32])
+    a.memory_size();
+    a.i64_extend_i32_u();
+    a.i64_const(16);
+    a.i64_shl();
+    a.local_tee(3);
+    a.i64_gt_u();
+    a.if_void();
+    a.local_get(1);
+    a.local_get(3);
+    a.i64_sub();
+    a.i64_const(65535);
+    a.i64_add();
+    a.i64_const(16);
+    a.i64_shr_u();
+    a.i32_wrap_i64();
+    a.memory_grow();
+    a.i32_const(-1);
+    a.i32_eq();
+    a.if_void();
+    a.unreachable();
+    a.end();
+    a.end();
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.global_set(0);
+    a.local_get(2);
+    a.finish(&[VAL_I64, VAL_I32, VAL_I64])
+}
+
+/// `(size: i32) -> (ptr: i32)`: the allocator as JavaScript calls it.
+fn emit_host_alloc(bump_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.local_get(0);
+    a.i64_extend_i32_u();
+    a.call(bump_alloc_idx);
+    a.finish(&[])
+}
+
+/// `(capacity: i64) -> (vec: i64)`: header `[data: i32, len: i32, cap: i32, pad: i32]`. The data of
+/// a packed vector has room for the length before it and a NUL after it, so that it can become a str.
+fn emit_vec_with_cap(bump_alloc_idx: u32, packed: bool) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=capacity; locals: 1=hdr(i32)
+    a.local_get(0);
+    a.trap_unless_u32();
+    a.i64_const(16);
+    a.call(bump_alloc_idx);
+    a.local_set(1);
+    a.local_get(0);
+    a.i64_eqz();
+    a.i32_eqz();
+    a.if_void();
+    a.local_get(1);
+    a.local_get(0);
+    if packed {
+        a.i64_const(5);
+        a.i64_add();
+        a.call(bump_alloc_idx);
+        a.i32_const(4);
+        a.i32_add();
+    } else {
+        a.i64_const(3);
+        a.i64_shl();
+        a.call(bump_alloc_idx);
+    }
+    a.i32_store(0);
+    a.local_get(1);
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.i32_store(8);
+    a.end();
+    a.local_get(1);
+    a.i64_extend_i32_u();
+    a.finish(&[VAL_I32])
 }
 
 /// `(len: i32) -> (str_handle: i64)` allocates `[len: u32][len bytes][0]` in linear memory.
@@ -832,8 +929,9 @@ fn emit_str_alloc(bump_alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=len; locals: 1=dst
     a.local_get(0);
-    a.i32_const(5);
-    a.i32_add();
+    a.i64_extend_i32_u();
+    a.i64_const(5);
+    a.i64_add();
     a.call(bump_alloc_idx);
     a.local_tee(1);
     a.local_get(0);
@@ -1218,8 +1316,9 @@ fn emit_str_trim(bump_alloc_idx: u32) -> Vec<u8> {
     a.local_get(2);
     a.i32_sub();
     a.local_tee(5); // n
-    a.i32_const(5);
-    a.i32_add();
+    a.i64_extend_i32_u();
+    a.i64_const(5);
+    a.i64_add();
     a.call(bump_alloc_idx);
     a.local_tee(6); // dst
     a.local_get(5);
@@ -1267,7 +1366,7 @@ fn emit_str_replace(bump_alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=s, 1=from, 2=to
     // locals: 3=sp, 4=fp, 5=tp, 6=slen, 7=flen, 8=tlen, 9=count, 10=i, 11=j, 12=ok,
-    //         13=out_len, 14=dst, 15=w, 16=limit
+    //         13=out_len, 14=dst, 15=w, 16=limit, 17=out_len(i64)
     a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(3);
@@ -1373,19 +1472,28 @@ fn emit_str_replace(bump_alloc_idx: u32) -> Vec<u8> {
 
     // out_len = slen + count * tlen - count * flen
     a.local_get(6);
+    a.i64_extend_i32_u();
     a.local_get(9);
+    a.i64_extend_i32_u();
     a.local_get(8);
-    a.i32_mul();
-    a.i32_add();
+    a.i64_extend_i32_u();
+    a.i64_mul();
+    a.i64_add();
     a.local_get(9);
+    a.i64_extend_i32_u();
     a.local_get(7);
-    a.i32_mul();
-    a.i32_sub();
-    a.local_tee(13);
-    a.i32_const(5);
-    a.i32_add();
+    a.i64_extend_i32_u();
+    a.i64_mul();
+    a.i64_sub();
+    a.local_tee(17);
+    a.i64_const(5);
+    a.i64_add();
     a.call(bump_alloc_idx);
-    a.local_tee(14); // dst
+    a.local_set(14); // dst
+    a.local_get(17);
+    a.i32_wrap_i64();
+    a.local_set(13);
+    a.local_get(14);
     a.local_get(13);
     a.i32_store(0);
 
@@ -1507,7 +1615,9 @@ fn emit_str_replace(bump_alloc_idx: u32) -> Vec<u8> {
 
     a.local_get(14);
     a.i64_extend_i32_u();
-    a.finish(&[VAL_I32; 14])
+    let mut locals = [VAL_I32; 15];
+    locals[14] = VAL_I64;
+    a.finish(&locals)
 }
 
 /// `(src: i64, start: i64, len: i64, lit: i64) -> (eq: i32)`
@@ -1720,10 +1830,10 @@ fn emit_key_eq_i32(
 fn emit_map_new(bump_alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // locals: 0=hdr, 1=entries
-    a.i32_const(16);
+    a.i64_const(16);
     a.call(bump_alloc_idx);
     a.local_set(0);
-    a.i32_const(16 * 24);
+    a.i64_const(16 * 24);
     a.call(bump_alloc_idx);
     a.local_set(1);
 
@@ -1788,8 +1898,9 @@ fn emit_map_set(
     a.i32_const(1);
     a.i32_shl();
     a.local_tee(5); // cap *= 2
-    a.i32_const(24);
-    a.i32_mul();
+    a.i64_extend_i32_u();
+    a.i64_const(24);
+    a.i64_mul();
     a.call(bump_alloc_idx);
     a.local_set(4); // new entries (zero-filled!)
     a.local_get(5);
@@ -2458,6 +2569,8 @@ fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // param: 0=cap_i64(i64); locals: 1=cap(i32), 2=hdr(i32), 3=buf(i32)
     a.local_get(0);
+    a.trap_unless_u32();
+    a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(1);
     a.i32_const(64);
@@ -2467,12 +2580,13 @@ fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
     a.local_set(1);
     a.end();
 
-    a.i32_const(16);
+    a.i64_const(16);
     a.call(bump_idx);
     a.local_set(2);
     a.local_get(1);
-    a.i32_const(8);
-    a.i32_add();
+    a.i64_extend_i32_u();
+    a.i64_const(8);
+    a.i64_add();
     a.call(bump_idx);
     a.local_set(3);
 
@@ -2500,46 +2614,34 @@ fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
     a.finish(&[VAL_I32, VAL_I32, VAL_I32])
 }
 
-/// `(sb: i32, need: i32) -> ()` ensures `sb.cap >= need`.
+/// `(sb: i32, need: i64) -> ()` ensures `sb.cap >= need`, or traps.
 fn emit_strbuf_reserve(bump_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // params: 0=sb, 1=need
-    // locals: 2=cap, 3=ncap, 4=ndata, 5=odata, 6=len, 7=i
+    // params: 0=sb, 1=need(i64)
+    // locals: 2=cap(i64), 3=ncap(i64), 4=ndata, 5=odata, 6=len, 7=i
     a.local_get(0);
     a.i32_load(8);
+    a.i64_extend_i32_u();
     a.local_tee(2);
     a.local_get(1);
-    a.i32_ge_u();
+    a.i64_ge_u();
     a.if_void();
     a.ret();
     a.end();
 
+    // ncap = max(cap * 2, need)
     a.local_get(2);
+    a.i64_const(1);
+    a.i64_shl();
     a.local_tee(3);
-    a.i32_const(64);
-    a.i32_lt_u();
-    a.if_void();
-    a.i32_const(64);
-    a.local_set(3);
-    a.end();
-
-    a.block();
-    a.loop_();
+    a.local_get(1);
     a.local_get(3);
     a.local_get(1);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(3);
-    a.i32_const(1);
-    a.i32_shl();
-    a.local_set(3);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(3);
-    a.i32_const(8);
-    a.i32_add();
+    a.i64_gt_u();
+    a.select();
+    a.local_tee(3);
+    a.i64_const(8);
+    a.i64_add();
     a.call(bump_idx);
     a.local_set(4); // ndata
     a.local_get(0);
@@ -2587,8 +2689,19 @@ fn emit_strbuf_reserve(bump_idx: u32) -> Vec<u8> {
     a.i32_store(0);
     a.local_get(0);
     a.local_get(3);
+    a.i32_wrap_i64();
     a.i32_store(8);
-    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+    a.finish(&[VAL_I64, VAL_I64, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+}
+
+/// Pushes the length `len + n` of a buffer that grows. The sum does not fit 32 bits when the memory
+/// is almost full, so it is only safe to use in 32 bits after `StrBufReserve` has seen it.
+fn emit_strbuf_need(a: &mut WasmAsm, len: u32, n: u32) {
+    a.local_get(len);
+    a.i64_extend_i32_u();
+    a.local_get(n);
+    a.i64_extend_i32_u();
+    a.i64_add();
 }
 
 /// `(sb: i64, b: i64) -> ()`
@@ -2611,7 +2724,10 @@ fn emit_strbuf_push_byte(reserve_idx: u32) -> Vec<u8> {
     a.local_set(4);
 
     a.local_get(2);
-    a.local_get(4);
+    a.local_get(3);
+    a.i64_extend_i32_u();
+    a.i64_const(1);
+    a.i64_add();
     a.call(reserve_idx);
 
     a.local_get(2);
@@ -2674,7 +2790,7 @@ fn emit_strbuf_push_str(reserve_idx: u32) -> Vec<u8> {
     a.local_set(6);
 
     a.local_get(2);
-    a.local_get(6);
+    emit_strbuf_need(&mut a, 5, 4);
     a.call(reserve_idx);
 
     a.local_get(2);
@@ -2779,7 +2895,7 @@ fn emit_strbuf_push_slice(reserve_idx: u32) -> Vec<u8> {
     a.local_set(11); // nlen
 
     a.local_get(4);
-    a.local_get(11);
+    emit_strbuf_need(&mut a, 10, 9);
     a.call(reserve_idx);
 
     a.local_get(4);
@@ -2880,7 +2996,7 @@ fn emit_strbuf_push_u64(reserve_idx: u32, push_byte_idx: u32) -> Vec<u8> {
     a.local_set(6);
 
     a.local_get(2);
-    a.local_get(6);
+    emit_strbuf_need(&mut a, 5, 4);
     a.call(reserve_idx);
 
     a.local_get(2);
@@ -2974,8 +3090,9 @@ fn emit_vec_push(bump_alloc_idx: u32) -> Vec<u8> {
     a.local_set(5);
     a.end();
     a.local_get(5);
-    a.i32_const(3);
-    a.i32_shl();
+    a.i64_extend_i32_u();
+    a.i64_const(3);
+    a.i64_shl();
     a.call(bump_alloc_idx);
     a.local_set(6); // new_data
     a.i32_const(0);
@@ -3264,7 +3381,7 @@ fn emit_map_proj(bump_alloc_idx: u32, field_offset: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // param: 0=map(i64)
     // locals: 1=mhdr, 2=entries, 3=cap, 4=vhdr, 5=vdata, 6=vcap, 7=i, 8=out_len, 9=ep (all i32)
-    a.i32_const(16);
+    a.i64_const(16);
     a.call(bump_alloc_idx);
     a.local_set(4); // vhdr
 
@@ -3291,8 +3408,9 @@ fn emit_map_proj(bump_alloc_idx: u32, field_offset: u32) -> Vec<u8> {
     a.local_set(6);
     a.end();
     a.local_get(6);
-    a.i32_const(3);
-    a.i32_shl();
+    a.i64_extend_i32_u();
+    a.i64_const(3);
+    a.i64_shl();
     a.call(bump_alloc_idx);
     a.local_set(5); // vdata
 
@@ -3364,7 +3482,7 @@ fn emit_str_split(bump_alloc_idx: u32, str_alloc_idx: u32, vec_push_idx: u32) ->
     // params: 0=s(i64), 1=delim(i64)
     // locals: 2=vhdr, 3=sp, 4=slen, 5=dp, 6=dlen, 7=cur, 8=hit, 9=k, 10=part_len,
     //         11=part_p, 12=matched (all i32); 13=vhdr64(i64), 14=part64(i64)
-    a.i32_const(16);
+    a.i64_const(16);
     a.call(bump_alloc_idx);
     a.local_tee(2);
     a.i64_extend_i32_u();
@@ -3740,7 +3858,7 @@ fn emit_vec_contains_str(str_eq_idx: u32) -> Vec<u8> {
 fn emit_str_join(str_alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=vec, 1=sep
-    // locals: 2=vhdr, 3=vdata, 4=vlen, 5=sp, 6=slen, 7=total, 8=i, 9=elem_p, 10=elem_len, 11=out_p, 12=pos, 13=k (i32); 14=out64(i64)
+    // locals: 2=vhdr, 3=vdata, 4=vlen, 5=sp, 6=slen, 8=i, 9=elem_p, 10=elem_len, 11=out_p, 12=pos, 13=k (i32); 7=total, 14=out64 (i64)
     a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(2);
@@ -3781,8 +3899,10 @@ fn emit_str_join(str_alloc_idx: u32) -> Vec<u8> {
     a.local_get(4);
     a.i32_const(1);
     a.i32_sub();
+    a.i64_extend_i32_u();
     a.local_get(6);
-    a.i32_mul();
+    a.i64_extend_i32_u();
+    a.i64_mul();
     a.local_set(7); // total
     a.i32_const(0);
     a.local_set(8); // i = 0
@@ -3804,7 +3924,8 @@ fn emit_str_join(str_alloc_idx: u32) -> Vec<u8> {
     a.local_get(7);
     a.local_get(9);
     a.i32_load(0);
-    a.i32_add();
+    a.i64_extend_i32_u();
+    a.i64_add();
     a.local_set(7);
     a.end();
     a.local_get(8);
@@ -3816,6 +3937,9 @@ fn emit_str_join(str_alloc_idx: u32) -> Vec<u8> {
     a.end();
 
     a.local_get(7);
+    a.trap_unless_u32();
+    a.local_get(7);
+    a.i32_wrap_i64();
     a.call(str_alloc_idx);
     a.local_tee(14);
     a.i32_wrap_i64();
@@ -3918,7 +4042,7 @@ fn emit_str_join(str_alloc_idx: u32) -> Vec<u8> {
 
     a.local_get(14);
     a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
         VAL_I32, VAL_I32, VAL_I64,
     ])
 }
@@ -4032,11 +4156,13 @@ fn emit_wasi_arg(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
 
     // Allocate argv (argc * 4) and argv_buf (buf_sz)
     a.local_get(1);
-    a.i32_const(2);
-    a.i32_shl();
+    a.i64_extend_i32_u();
+    a.i64_const(2);
+    a.i64_shl();
     a.call(bump_alloc_idx);
     a.local_set(3);
     a.local_get(2);
+    a.i64_extend_i32_u();
     a.call(bump_alloc_idx);
     a.local_set(4);
 
@@ -4129,7 +4255,7 @@ fn emit_vec_slice(bump_alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=vec, 1=start, 2=end
     // locals: 3=vp(i32), 4=vlen(i32), 5=s(i32), 6=e(i32), 7=cnt(i32), 8=nv(i32), 9=ndata(i32), 10=sdata(i32), 11=i(i32)
-    a.i32_const(12);
+    a.i64_const(16);
     a.call(bump_alloc_idx);
     a.local_set(8); // nv
     a.local_get(0);
@@ -4197,8 +4323,9 @@ fn emit_vec_slice(bump_alloc_idx: u32) -> Vec<u8> {
     a.local_get(5);
     a.i32_sub();
     a.local_tee(7); // cnt
-    a.i32_const(3);
-    a.i32_shl();
+    a.i64_extend_i32_u();
+    a.i64_const(3);
+    a.i64_shl();
     a.call(bump_alloc_idx);
     a.local_set(9); // ndata
     a.local_get(3);
@@ -4360,11 +4487,13 @@ fn emit_wasi_env(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     a.local_set(4); // buf_sz
 
     a.local_get(3);
-    a.i32_const(2);
-    a.i32_shl();
+    a.i64_extend_i32_u();
+    a.i64_const(2);
+    a.i64_shl();
     a.call(bump_alloc_idx);
     a.local_set(5); // ptrs
     a.local_get(4);
+    a.i64_extend_i32_u();
     a.call(bump_alloc_idx);
     a.local_set(6); // buf
     a.local_get(5);
@@ -4565,7 +4694,7 @@ fn emit_wasi_fs_read(
     a.i32_wrap_i64();
     a.local_set(4); // sb (header: [data: i32, len: i32, cap: i32]; data is Axiom str [str_len, bytes..., 0])
 
-    a.i32_const(4096);
+    a.i64_const(4096);
     a.call(bump_alloc_idx);
     a.local_set(5); // chunk
 
@@ -4593,11 +4722,10 @@ fn emit_wasi_fs_read(
 
     // Reserve space in sb: cur_len + nread
     a.local_get(4);
-    a.local_get(4);
     a.i32_load(4);
-    a.local_tee(7); // cur_len
-    a.local_get(6);
-    a.i32_add();
+    a.local_set(7); // cur_len
+    a.local_get(4);
+    emit_strbuf_need(&mut a, 7, 6);
     a.call(strbuf_reserve_idx);
     a.local_get(4);
     a.i32_load(0);

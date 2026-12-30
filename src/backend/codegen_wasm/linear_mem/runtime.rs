@@ -261,20 +261,23 @@ pub(super) fn emit_wasm_runtime_call(
             write_u32_leb(code, 0);
             code.push(0x22); // sc.len = len1
             write_u32_leb(code, sc.len);
+            code.push(0xAD);
             get(&args[1].1, code)?;
             code.push(0xA7);
             code.push(0x28); // len2
             code.push(0x02);
             write_u32_leb(code, 0);
-            code.push(0x6A); // tot = len1 + len2
-            code.push(0x22); // sc.aux = tot
+            code.push(0xAD);
+            code.push(0x7C); // tot = len1 + len2
+            code.push(0x22); // sc.i64a = tot
+            write_u32_leb(code, sc.i64a);
+            code.extend([0x42, 5, 0x7C]); // tot + 5
+            emit_wasm_alloc(sc.ptr, rt_helpers, mem_pool, code);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+            code.push(0xA7);
+            code.push(0x21); // sc.aux = tot
             write_u32_leb(code, sc.aux);
-            code.push(0x41);
-            write_i64_sleb(code, 5);
-            code.push(0x6A);
-            code.push(0x21); // sc.sz = tot + 5
-            write_u32_leb(code, sc.sz);
-            emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, code);
             // store tot at [sc.ptr + 0]
             code.push(0x20);
             write_u32_leb(code, sc.ptr);
@@ -378,15 +381,15 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x1B); // select -> clamped_end (i64)
             get(&args[1].1, code)?; // start
             code.push(0x7D); // clamped_end - start
-            code.push(0xA7); // i32.wrap_i64 -> n
-            code.push(0x22); // sc.len = n
+            code.push(0x22); // sc.i64a = n
+            write_u32_leb(code, sc.i64a);
+            code.push(0xA7);
+            code.push(0x21); // sc.len = n
             write_u32_leb(code, sc.len);
-            code.push(0x41);
-            write_i64_sleb(code, 5);
-            code.push(0x6A);
-            code.push(0x21); // sc.sz = n + 5
-            write_u32_leb(code, sc.sz);
-            emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, code);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+            code.extend([0x42, 5, 0x7C]); // n + 5
+            emit_wasm_alloc(sc.ptr, rt_helpers, mem_pool, code);
             // store n at [sc.ptr + 0]
             code.push(0x20);
             write_u32_leb(code, sc.ptr);
@@ -433,23 +436,8 @@ pub(super) fn emit_wasm_runtime_call(
         SsaOp::RuntimeCall { callee, .. }
             if matches!(callee.as_str(), "axiom_vec_new" | "axiom_vec_u8_new") =>
         {
-            emit_wasm_bump_alloc(16, sc, code);
-            code.push(0x1A); // drop
-                             // Zero 16-byte header [data=0, len=0, cap=0, pad=0]
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x42);
-            write_i64_sleb(code, 0);
-            code.push(0x37);
-            code.push(0x03);
-            write_u32_leb(code, 0);
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x42);
-            write_i64_sleb(code, 0);
-            code.push(0x37);
-            code.push(0x03);
-            write_u32_leb(code, 8);
+            // The new block holds zeros: [data=0, len=0, cap=0, pad=0]
+            emit_wasm_alloc_const(16, sc, rt_helpers, mem_pool, code);
             code.push(0x20);
             write_u32_leb(code, sc.ptr);
             code.push(0xAD);
@@ -467,6 +455,8 @@ pub(super) fn emit_wasm_runtime_call(
                 callee == "axiom_vec_u8_push",
                 val_locals,
                 sc,
+                rt_helpers,
+                mem_pool,
                 code,
             )?;
         }
@@ -643,74 +633,14 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_vec_with_capacity" | "axiom_vec_u8_with_capacity"
             ) =>
         {
-            // Allocate 16-byte header + optional `cap * stride` data buffer in linear memory.
             get(&args[0].1, code)?;
-            code.push(0xA7); // i32.wrap_i64
-            code.push(0x21);
-            write_u32_leb(code, sc.len); // sc.len = cap (i32)
-            emit_wasm_bump_alloc(16, sc, code);
-            code.push(0x1A); // drop
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x21);
-            write_u32_leb(code, sc.aux); // sc.aux = hdr ptr
-                                         // Zero header [data=0, len=0, cap=0, pad=0]
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0x42);
-            write_i64_sleb(code, 0);
-            code.push(0x37);
-            code.push(0x03);
-            write_u32_leb(code, 0);
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0x42);
-            write_i64_sleb(code, 0);
-            code.push(0x37);
-            code.push(0x03);
-            write_u32_leb(code, 8);
-            // if cap > 0: alloc cap * stride bytes and store data & cap
-            code.push(0x20);
-            write_u32_leb(code, sc.len);
-            code.push(0x41);
-            write_i64_sleb(code, 0);
-            code.push(0x4B); // i32.gt_u
-            code.push(0x04); // if (void)
-            code.push(0x40);
-            let bump_idx = rt_helpers.require(RtHelper::BumpAlloc, mem_pool);
-            code.push(0x20);
-            write_u32_leb(code, sc.len);
-            let packed = callee == "axiom_vec_u8_with_capacity";
-            if packed {
-                packed_storage_size(code, sc.sz);
+            let helper = if callee == "axiom_vec_u8_with_capacity" {
+                RtHelper::VecU8WithCap
             } else {
-                code.extend([0x41, 3, 0x74]); // capacity * 8
-            }
-            code.push(0x10); // call $bump_alloc
-            write_u32_leb(code, bump_idx);
-            if packed {
-                code.extend([0x41, 4, 0x6a]); // data = allocation + 4
-            }
-            code.push(0x21);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x36); // i32.store offset=0 (data)
-            code.push(0x02);
-            write_u32_leb(code, 0);
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0x20);
-            write_u32_leb(code, sc.len);
-            code.push(0x36); // i32.store offset=8 (cap)
-            code.push(0x02);
-            write_u32_leb(code, 8);
-            code.push(0x0B); // end if
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0xAD); // i64.extend_i32_u
+                RtHelper::VecWithCap
+            };
+            code.push(0x10);
+            write_u32_leb(code, rt_helpers.require(helper, mem_pool));
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_find_byte" => {
             // (s, byte, from) -> i64 index or -1
@@ -976,9 +906,8 @@ pub(super) fn emit_wasm_runtime_call(
                 write_u32_leb(code, sc.src);
                 code.push(0x20);
                 write_u32_leb(code, sc.len);
-                code.extend([0x41, 5, 0x6a, 0x21]); // length prefix and NUL
-                write_u32_leb(code, sc.sz);
-                emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, code);
+                code.extend([0xAD, 0x42, 5, 0x7C]); // length prefix and NUL
+                emit_wasm_alloc(sc.ptr, rt_helpers, mem_pool, code);
                 code.push(0x20);
                 write_u32_leb(code, sc.ptr);
                 code.extend([0x41, 4, 0x6a, 0x21]);

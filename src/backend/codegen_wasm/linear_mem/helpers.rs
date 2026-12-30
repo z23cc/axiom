@@ -99,72 +99,30 @@ pub(super) struct ScratchLocals {
     pub(super) f64a: u32, // f64
 }
 
-/// Dynamic bump-allocation of `sz_local` bytes (rounded up to 8-byte alignment) from
-/// global 0 (`$heap_ptr`) with automatic `memory.grow`, writing the `i32` base pointer
-/// into `dst_ptr_local` and leaving stack depth unchanged.
-pub(super) fn emit_wasm_bump_alloc_dyn(
-    sz_local: u32,
-    dst_ptr_local: u32,
-    end_local: u32,
+/// Pops the size (`i64`) and leaves the address of a new block in `dst` (`i32`).
+pub(super) fn emit_wasm_alloc(
+    dst: u32,
+    helpers: &mut WasmRtHelpers,
+    mem_pool: &mut WasmMemPool,
     out: &mut Vec<u8>,
 ) {
-    out.push(0x20); // local.get sz_local
-    write_u32_leb(out, sz_local);
-    out.push(0x41); // i32.const 7
-    write_i64_sleb(out, 7);
-    out.push(0x6A); // i32.add
-    out.push(0x41); // i32.const -8
-    write_i64_sleb(out, -8);
-    out.push(0x71); // i32.and
-    out.push(0x23); // global.get 0 ($heap_ptr)
-    write_u32_leb(out, 0);
-    out.push(0x22); // local.tee dst_ptr_local
-    write_u32_leb(out, dst_ptr_local);
-    out.push(0x6A); // i32.add
-    out.push(0x22); // local.tee end_local
-    write_u32_leb(out, end_local);
-    out.push(0x3F); // memory.size 0
-    out.push(0x00);
-    out.push(0x41); // i32.const 16
-    write_i64_sleb(out, 16);
-    out.push(0x74); // i32.shl (current memory bytes)
-    out.push(0x4B); // i32.gt_u
-    out.push(0x04); // if (void)
-    out.push(0x40);
-    out.push(0x20); // local.get end_local
-    write_u32_leb(out, end_local);
-    out.push(0x3F); // memory.size 0
-    out.push(0x00);
-    out.push(0x41); // i32.const 16
-    write_i64_sleb(out, 16);
-    out.push(0x74); // i32.shl
-    out.push(0x6B); // i32.sub
-    out.push(0x41); // i32.const 65535
-    write_i64_sleb(out, 65535);
-    out.push(0x6A); // i32.add
-    out.push(0x41); // i32.const 16
-    write_i64_sleb(out, 16);
-    out.push(0x76); // i32.shr_u
-    out.push(0x40); // memory.grow 0
-    out.push(0x00);
-    out.push(0x1A); // drop
-    out.push(0x0B); // end if
-    out.push(0x20); // local.get end_local
-    write_u32_leb(out, end_local);
-    out.push(0x24); // global.set 0
-    write_u32_leb(out, 0);
+    out.push(0x10);
+    write_u32_leb(out, helpers.require(RtHelper::BumpAlloc, mem_pool));
+    out.push(0x21); // local.set
+    write_u32_leb(out, dst);
 }
 
-/// Constant-size bump allocation leaving `i32` base pointer in `sc.ptr` and pushing `i64` ptr.
-pub(super) fn emit_wasm_bump_alloc(nbytes: u32, sc: &ScratchLocals, out: &mut Vec<u8>) {
-    out.push(0x41); // i32.const nbytes
+/// Leaves the address of a new block of `nbytes` in `sc.ptr`.
+pub(super) fn emit_wasm_alloc_const(
+    nbytes: u32,
+    sc: &ScratchLocals,
+    helpers: &mut WasmRtHelpers,
+    mem_pool: &mut WasmMemPool,
+    out: &mut Vec<u8>,
+) {
+    out.push(0x42); // i64.const
     write_i64_sleb(out, nbytes as i64);
-    out.push(0x21); // local.set sc.sz
-    write_u32_leb(out, sc.sz);
-    emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, out);
-    out.push(0x20); // local.get sc.ptr
-    write_u32_leb(out, sc.ptr);
-    out.push(0xAD); // i64.extend_i32_u
+    emit_wasm_alloc(sc.ptr, helpers, mem_pool, out);
 }
 
 /// Copy `len_loc` bytes from `src_loc` to `dst_loc` using `idx_loc` as loop counter.
@@ -219,18 +177,8 @@ pub(super) fn emit_wasm_memcpy_bytes(
     out.push(0x0B); // end block
 }
 
-// Keep Vec indexing relative to the first byte, with space for the Wasm
-// str length prefix and terminator when a uniquely owned buffer is frozen.
-pub(super) fn packed_storage_size(code: &mut Vec<u8>, scratch: u32) {
-    code.push(0x22); // local.tee capacity
-    write_u32_leb(code, scratch);
-    code.extend([0x41, 0x00, 0x48, 0x04, 0x40, 0x00, 0x0b]); // trap on negative i32
-    code.push(0x20);
-    write_u32_leb(code, scratch);
-    code.extend([0x41, 5, 0x6a]); // capacity + sizeof(i32) + 1
-}
-
 /// Emit inline linear-memory `Vec.push(h, val)` (header `[data: i32, len: i32, cap: i32, pad: i32]`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_wasm_vec_push(
     h_vid: ValueId,
     val_vid: ValueId,
@@ -238,6 +186,8 @@ pub(super) fn emit_wasm_vec_push(
     packed: bool,
     val_locals: &BTreeMap<ValueId, u32>,
     sc: &ScratchLocals,
+    helpers: &mut WasmRtHelpers,
+    mem_pool: &mut WasmMemPool,
     code: &mut Vec<u8>,
 ) -> Option<()> {
     let shift = if packed { 0 } else { 3 };
@@ -271,31 +221,27 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x46); // i32.eq
     code.push(0x04); // if (void)
     code.push(0x40);
-    // new_cap (sc.idx) = if cap == 0 { 8 } else { cap * 2 }
+    // new_cap (sc.i64a) = if cap == 0 { 8 } else { cap * 2 }
     code.push(0x20);
     write_u32_leb(code, sc.idx);
     code.push(0x45); // i32.eqz
-    code.push(0x04); // if (result i32)
-    code.push(VAL_I32);
-    code.push(0x41);
+    code.push(0x04); // if (result i64)
+    code.push(VAL_I64);
+    code.push(0x42);
     write_i64_sleb(code, 8);
     code.push(0x05); // else
     code.push(0x20);
     write_u32_leb(code, sc.idx);
-    code.push(0x41);
-    write_i64_sleb(code, 1);
-    code.push(0x74); // i32.shl (*2)
+    code.extend([0xAD, 0x42, 1, 0x86]); // i64(cap) << 1
     code.push(0x0B); // end if
-    code.push(0x22); // local.tee sc.idx (new_cap)
-    write_u32_leb(code, sc.idx);
+    code.push(0x22); // local.tee sc.i64a (new_cap)
+    write_u32_leb(code, sc.i64a);
     if packed {
-        packed_storage_size(code, sc.sz);
+        code.extend([0x42, 5, 0x7C]); // new_cap + length prefix + NUL
     } else {
-        code.extend([0x41, 3, 0x74]); // new_cap * 8
+        code.extend([0x42, 3, 0x86]); // new_cap * 8
     }
-    code.push(0x21);
-    write_u32_leb(code, sc.sz);
-    emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, code);
+    emit_wasm_alloc(sc.ptr, helpers, mem_pool, code);
     if packed {
         code.push(0x20);
         write_u32_leb(code, sc.ptr);
@@ -329,7 +275,8 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x20);
     write_u32_leb(code, sc.aux);
     code.push(0x20);
-    write_u32_leb(code, sc.idx);
+    write_u32_leb(code, sc.i64a);
+    code.push(0xA7); // i32.wrap_i64
     code.push(0x36); // i32.store offset=8
     code.push(0x02);
     write_u32_leb(code, 8);

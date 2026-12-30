@@ -305,7 +305,7 @@ fn emit_wasm_module_impl(
                 if export_str_abi {
                     abi_exports.push((
                         "axiom_alloc",
-                        rt_helpers.require(RtHelper::BumpAlloc, &mut mem_pool),
+                        rt_helpers.require(RtHelper::HostAlloc, &mut mem_pool),
                     ));
                     abi_exports.push((
                         "axiom_str_alloc",
