@@ -2349,14 +2349,21 @@ impl<'a> SmtBuilder<'a> {
                     if elem_ty != TypeExpr::U64 {
                         return Some((SymVal::Opaque(elem_ty), None));
                     }
-                    if let Some(n) = stmt::known_vec_len(&len, state, &self.symbols) {
+                    if let Some(bound) = stmt::known_vec_len(&len, state, &self.symbols) {
+                        let n = bound.max;
                         if n == 0 {
                             return Some((SymVal::Int("0".into(), TypeExpr::U64), None));
                         }
                         if n <= 16 {
                             let mut parts = Vec::with_capacity(n);
                             for i in 0..n {
-                                let el = format!("(select {arr} {i})");
+                                // Guard the value before constraining its domain: an
+                                // absent slot contributes zero and its storage is unconstrained.
+                                let el = if bound.exact {
+                                    format!("(select {arr} {i})")
+                                } else {
+                                    format!("(ite (< {i} {len}) (select {arr} {i}) 0)")
+                                };
                                 if ty_name == "Vec<u8>" {
                                     state
                                         .assumptions

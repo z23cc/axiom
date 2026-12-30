@@ -953,30 +953,62 @@ fn parse_const_i128(s: &str, symbols: &Symbols) -> Option<i128> {
     eval_smt(s, symbols, 0)
 }
 
-/// Resolve only the current length term. Follow the exact updates emitted
-/// by eval_tracked_container_method, never a variable name across a havoc.
-pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> Option<usize> {
-    fn resolve(len: &str, state: &SymState, symbols: &Symbols, depth: u8) -> Option<usize> {
+pub(super) struct VecLen {
+    pub max: usize,
+    pub exact: bool,
+}
+
+/// Follow only the current length term and its exact updates, never a
+/// variable name across a havoc. Only unconditional comparisons count.
+pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> Option<VecLen> {
+    fn resolve(len: &str, state: &SymState, symbols: &Symbols, depth: u8) -> Option<VecLen> {
         let next = depth.checked_sub(1)?;
-        if let Ok(n) = len.parse() {
-            return Some(n);
+        if let Ok(max) = len.parse() {
+            return Some(VecLen { max, exact: true });
         }
-        if let Some(n) = state.assumptions.iter().find_map(|a| {
-            let eq = a.strip_prefix("(= ")?.strip_suffix(')')?;
-            let other = eq
-                .strip_prefix(len)
-                .and_then(|s| s.strip_prefix(' '))
-                .or_else(|| eq.strip_suffix(len)?.strip_suffix(' '))?;
-            other.parse().ok()
-        }) {
-            return Some(n);
+        let mut upper: Option<usize> = None;
+        for assumption in &state.assumptions {
+            let Some(inner) = assumption
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+            else {
+                continue;
+            };
+            let Some((op, args)) = inner.split_once(' ') else {
+                continue;
+            };
+            let left = args.strip_prefix(len).and_then(|s| s.strip_prefix(' '));
+            let right = args.strip_suffix(len).and_then(|s| s.strip_suffix(' '));
+            let bound = match op {
+                "=" => left.or(right),
+                "<=" | "<" => left,
+                ">=" | ">" => right,
+                _ => None,
+            };
+            let Some(mut max) = bound.and_then(|s| s.parse::<usize>().ok()) else {
+                continue;
+            };
+            if op == "=" {
+                return Some(VecLen { max, exact: true });
+            }
+            if matches!(op, "<" | ">") {
+                max = max.saturating_sub(1);
+            }
+            upper = Some(upper.map_or(max, |old| old.min(max)));
+        }
+        if let Some(max) = upper.filter(|&n| n <= 16) {
+            return Some(VecLen { max, exact: false });
         }
         let previous = |term| resolve(term, state, symbols, next);
         if let Some(&idx) = symbols.by_name.get(len) {
             return previous(symbols.list[idx].term.as_deref()?);
         }
         if let Some(old) = len.strip_prefix("(+ ").and_then(|s| s.strip_suffix(" 1)")) {
-            return previous(old)?.checked_add(1);
+            let old = previous(old)?;
+            return Some(VecLen {
+                max: old.max.checked_add(1)?,
+                ..old
+            });
         }
         if let Some(pop) = len.strip_prefix("(ite ") {
             let args = split_smt_args(pop.strip_suffix(')')?);
@@ -985,13 +1017,20 @@ pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> O
             };
             let old = test.strip_prefix("(= ")?.strip_suffix(" 0)")?;
             if dec.strip_prefix("(- ")?.strip_suffix(" 1)")? == old {
-                return Some(previous(old)?.saturating_sub(1));
+                let old = previous(old)?;
+                return Some(VecLen {
+                    max: old.max.saturating_sub(1),
+                    ..old
+                });
             }
         }
         None
     }
     if let Some(n) = parse_const_i128(len, symbols) {
-        return usize::try_from(n).ok();
+        return Some(VecLen {
+            max: usize::try_from(n).ok()?,
+            exact: true,
+        });
     }
     resolve(len, state, symbols, 32)
 }
