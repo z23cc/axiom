@@ -44,12 +44,8 @@ pub(super) fn close_inherited_descriptors(command: &mut Command) {
     extern "C" {
         fn getpid() -> i32;
         fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
-        fn getdtablesize() -> i32;
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
     const PROC_PIDLISTFDS: i32 = 1;
-    const F_SETFD: i32 = 2;
-    const FD_CLOEXEC: i32 = 1;
     // The new process must not allocate.
     let mut list = vec![Open { fd: 0, kind: 0 }; 1024];
     // SAFETY: these calls are async-signal-safe and only change the new process.
@@ -59,13 +55,9 @@ pub(super) fn close_inherited_descriptors(command: &mut Command) {
             let used = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, list.as_mut_ptr().cast(), size);
             if used > 0 && used < size {
                 let count = used as usize / std::mem::size_of::<Open>();
-                for open in list[..count].iter().filter(|open| open.fd > 2) {
-                    fcntl(open.fd, F_SETFD, FD_CLOEXEC);
-                }
+                close_on_exec(list[..count].iter().map(|open| open.fd));
             } else {
-                for fd in 3..getdtablesize() {
-                    fcntl(fd, F_SETFD, FD_CLOEXEC);
-                }
+                close_on_exec(0..MANY);
             }
             Ok(())
         });
@@ -80,10 +72,13 @@ pub(super) fn close_inherited_descriptors(command: &mut Command) {
     }
     const CLOSE_RANGE: i64 = 436;
     const CLOSE_RANGE_CLOEXEC: i64 = 4;
-    // SAFETY: this only changes the new process. A kernel before 5.11 refuses it.
+    // SAFETY: these calls are async-signal-safe and only change the new process.
     unsafe {
         command.pre_exec(|| {
-            syscall(CLOSE_RANGE, 3i64, i64::from(u32::MAX), CLOSE_RANGE_CLOEXEC);
+            // Kernels before 5.11 refuse it.
+            if syscall(CLOSE_RANGE, 3i64, i64::from(u32::MAX), CLOSE_RANGE_CLOEXEC) != 0 {
+                close_on_exec(0..MANY);
+            }
             Ok(())
         });
     }
@@ -91,6 +86,24 @@ pub(super) fn close_inherited_descriptors(command: &mut Command) {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn close_inherited_descriptors(_: &mut Command) {}
+
+/// More descriptors than a process has open.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MANY: i32 = 1 << 16;
+
+/// Closes these `descriptors`, but not the standard ones, when the new process starts its program.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn close_on_exec(descriptors: impl Iterator<Item = i32>) {
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    for fd in descriptors.filter(|&fd| fd > 2) {
+        // SAFETY: this changes no memory, and nothing if `fd` is not open.
+        unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+    }
+}
 
 impl Z3Session {
     fn spawn() -> Result<Self, String> {
