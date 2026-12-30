@@ -124,7 +124,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
     let mut tokens = Vec::new();
 
     while i < len {
-        let ch = bytes[i] as char;
+        let ch = src[i..].chars().next().unwrap();
 
         // Whitespace
         if ch == ' ' || ch == '\t' || ch == '\r' {
@@ -150,21 +150,26 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
 
         // Block comments
         if ch == '/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            col += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    col = 1;
-                } else {
-                    col += 1;
-                }
-                i += 1;
+            let Some(size) = src[i + 2..].find("*/") else {
+                return Err(LexError {
+                    message: "unterminated block comment".into(),
+                    span: Span {
+                        line,
+                        col,
+                        start: i,
+                        end: len,
+                    },
+                });
+            };
+            let end = i + 2 + size + 2;
+            let text = &src[i..end];
+            if let Some(last) = text.rfind('\n') {
+                line += text.matches('\n').count();
+                col = 1 + text[last + 1..].chars().count();
+            } else {
+                col += text.chars().count();
             }
-            if i + 1 < len {
-                i += 2;
-                col += 2;
-            }
+            i = end;
             continue;
         }
 
@@ -220,20 +225,31 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                     closed = true;
                     break;
                 }
-                if c == '\\' && i + 1 < len {
-                    i += 1;
-                    col += 1;
-                    let esc = bytes[i] as char;
-                    match esc {
-                        'n' => s.push('\n'),
-                        't' => s.push('\t'),
-                        'r' => s.push('\r'),
-                        '"' => s.push('"'),
-                        '\\' => s.push('\\'),
-                        other => s.push(other),
-                    }
-                    i += 1;
-                    col += 1;
+                if c == '\\' {
+                    let Some(escaped) = src[i + 1..].chars().next() else {
+                        break;
+                    };
+                    s.push(match escaped {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '"' | '\\' => escaped,
+                        _ => {
+                            return Err(LexError {
+                                message: format!(
+                                    "unknown escape `\\{escaped}` in a string: use \\n, \\t, \\r, \\\" or \\\\"
+                                ),
+                                span: Span {
+                                    line,
+                                    col,
+                                    start: i,
+                                    end: i + 1 + escaped.len_utf8(),
+                                },
+                            });
+                        }
+                    });
+                    i += 2;
+                    col += 2;
                 } else {
                     if c == '\n' {
                         line += 1;
@@ -581,7 +597,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 line: start_line,
                 col: start_col,
                 start,
-                end: i + 1,
+                end: i + ch.len_utf8(),
             },
         });
     }
