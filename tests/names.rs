@@ -183,6 +183,108 @@ fn two_files_cannot_be_the_same_module() {
     assert!(err.contains("a.ax") && err.contains("b.ax"), "{err}");
 }
 
+/// `loads` and the modules of the package with `manifest` and `files`, or the error.
+fn package(name: &str, manifest: &str, files: &[(&str, &str)]) -> String {
+    let root = std::env::temp_dir().join(format!("axiom-names-{name}-{}", std::process::id()));
+    for (file, text) in files.iter().chain([&("axiom.toml", manifest)]) {
+        let file = root.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    let loaded = axiom::workspace::load_workspace(&root);
+    std::fs::remove_dir_all(&root).unwrap();
+    match loaded {
+        Ok(ws) => format!("loads {:?}", ws.files.into_keys().collect::<Vec<_>>()),
+        Err(message) => message,
+    }
+}
+
+#[test]
+fn the_manifest_and_the_imports_name_one_file_or_give_an_error() {
+    let main = ("src/main.ax", "module main\nfn main() -> u64 { 1 }");
+    let other = ("src/other.ax", "module other\nfn main() -> u64 { 2 }");
+    let x = ("x.ax", "module x\npub fn f() -> u64 { 1 }");
+    let y = ("y.ax", "module y\npub fn f() -> u64 { 2 }");
+    let a = ("a/util.ax", "module a_util\npub fn f() -> u64 { 1 }");
+    let b = ("b/util.ax", "module b_util\npub fn f() -> u64 { 2 }");
+    let by_path = "module main\nimport dep;\nfn main() -> u64 { dep::f() }";
+    let by_alias = "module main\nimport x as q;\nimport y as q;\nfn main() -> u64 { q::f() }";
+    let by_name = "module main\nimport a::util;\nimport b::util;\nfn main() -> u64 { util::f() }";
+    let mut wrong = Vec::new();
+    for (manifest, files, expected) in [
+        (
+            "[package]\nentry = 'src/other.ax'",
+            &[main, other][..],
+            "loads [\"other\"]",
+        ),
+        (
+            "[package]\nentry = \"src/app.ax\"",
+            &[main],
+            "the `entry` of `[package]`",
+        ),
+        (
+            "[dependencies]\ndep = { old_path = \"y.ax\", path = \"x.ax\" }",
+            &[("main.ax", by_path), x, y],
+            "loads [\"main\", \"x\"]",
+        ),
+        (
+            "",
+            &[("main.ax", by_alias), x, y],
+            "module 'main' imports both 'x' and 'y' as 'q'",
+        ),
+        (
+            "",
+            &[("main.ax", by_name), a, b],
+            "module 'main' imports both 'a_util' and 'b_util' as 'util'",
+        ),
+    ] {
+        let found = package("resolution", manifest, files);
+        if !found.contains(expected) {
+            wrong.push((expected, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_file_cannot_be_a_module_of_the_standard_library() {
+    let main = "module main
+        import dep;
+        import std_math;
+        fn main() -> i64 { std_math::max(1, 2) }";
+    let dep = "module std_math\npub fn max(a: i64, b: i64) -> i64 { 0 }";
+    let found = package("std", "", &[("main.ax", main), ("dep.ax", dep)]);
+    let message = "declares module 'std_math', which is a module of the standard library";
+    assert!(found.contains(message), "{found}");
+}
+
+#[test]
+fn an_error_in_an_imported_file_names_the_file() {
+    let main = "module main\nimport lib;\nfn main() -> u64 { lib::say(1) + missing }";
+    let lib = "module lib\n\n\n\n\npub fn say(x: u64) -> u64 { x + absent }";
+    let check = |args| workspace(main, &[("lib.ax", lib)], args, 2).0;
+    let text = check(&["check"]);
+    let json: serde_json::Value = serde_json::from_str(&check(&["check", "--json"])).unwrap();
+    let errors = json["tier0_diagnostics"].as_array().unwrap().iter();
+    let errors: Vec<_> = errors
+        .filter(|e| e["code"] == "UNKNOWN_VAR")
+        .map(|e| (e["file"].as_str(), e["line"].as_u64()))
+        .collect();
+    assert_eq!(
+        (
+            text.contains("[UNKNOWN_VAR] lib.ax:6:"),
+            text.contains("[UNKNOWN_VAR] 3:"),
+            errors
+        ),
+        (
+            true,
+            true,
+            vec![(Some("lib.ax"), Some(6)), (Some("main.ax"), Some(3))]
+        ),
+        "{text}"
+    );
+}
+
 #[test]
 fn aliases_remain_local_to_importers_of_shared_modules() {
     let main = "module main

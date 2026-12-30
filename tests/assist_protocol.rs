@@ -104,6 +104,36 @@ fn mcp_captures_returns_the_cli_report() {
 }
 
 #[test]
+fn mcp_check_links_the_standard_library_and_refuses_other_imports() {
+    let std = "module m\nimport std_math;\nfn main() -> i64 { std_math::max(1, 2) }";
+    let other = "module m\nimport lib;\nfn main() -> u64 { 1 }";
+    let [std, other] = [std, other].map(|source| call("axiom_check", json!({"source":source})));
+    assert_eq!(
+        (&std["status"], &other["status"], &other["error"]),
+        (
+            &json!("OK"),
+            &Value::Null,
+            &json!("module 'm' imports 'lib', which is not in the source that was given. Name its folder or file.")
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_symbols_reads_each_file_of_a_folder_with_a_link_to_itself_once() {
+    let root = std::env::temp_dir().join(format!("axiom-mcp-link-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.ax"), "module a\nfn main() -> u64 { 1 }").unwrap();
+    std::os::unix::fs::symlink(".", root.join("again")).unwrap();
+    let symbols = call("axiom_symbols", json!({"root":root}));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        (&symbols["files_indexed"], &symbols["count"]),
+        (&json!(1), &json!(1))
+    );
+}
+
+#[test]
 fn lsp_hover_and_disabled_actions_offer_guidance_without_applying_changes() {
     let hole = "module draft\nfn f(x: u64) -> u64 { ?answer }";
     let complete = ["--alethe", "--noninterference", "captures", "--strength"];
