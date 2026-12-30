@@ -2256,18 +2256,15 @@ impl SsaFn {
             if !bit_step_ok {
                 continue;
             }
-            // Verify no side effects in body and no external uses of body insts or bit_phi
-            // The matched bit counter runs from 0 to 8. Other checked
-            // operations (including unused results) must keep their traps.
-            if self.blocks[body]
-                .insts
-                .iter()
-                .any(|i| !i.op.is_pure() || (Some(i.id) != bit_next && i.may_overflow()))
+            // The header and the body go away. Only the matched bit counter, which runs from 0 to 8,
+            // may be an operation that can fault, and nothing outside may use their values.
+            let replaced = || [hdr, body].into_iter().flat_map(|b| &self.blocks[b].insts);
+            if replaced()
+                .any(|i| !i.op.is_hoistable_pure() || (Some(i.id) != bit_next && i.may_overflow()))
             {
                 continue;
             }
-            let mut internal_defs: BTreeSet<ValueId> =
-                self.blocks[body].insts.iter().map(|i| i.id).collect();
+            let mut internal_defs: BTreeSet<ValueId> = replaced().map(|i| i.id).collect();
             internal_defs.insert(bit_phi.id);
             let mut leaked = false;
             for &b in &rpo {
