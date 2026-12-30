@@ -262,6 +262,8 @@ fn settle_draft(take p: Payment<Pending>, actor_id: u64) -> Payment<Settled> | P
     requires {
         p.amount > 0,
         p.from != p.to,
+        p.from < Accounts.len(),
+        p.to < Accounts.len(),
         Accounts[p.from].owner == actor_id,
     }
     ensures |result| {
