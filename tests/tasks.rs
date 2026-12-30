@@ -217,6 +217,42 @@ fn a_task_keeps_its_channel_alive_after_the_function_returns() {
 }
 
 #[test]
+fn a_task_keeps_a_channel_alive_that_a_match_arm_binds() {
+    let send = "spawn { gate.recv(); d.send(k + 6); out.send(d.recv()); }";
+    for code in [
+        "match c { d => if k == 2 { SEND 1 } else { 0 } }",
+        "match (k, c) { (0, _) => 0, (n, d) => if n == 2 { SEND 1 } else { 0 } }",
+        "match (k, c) { (n, d) if n == 2 => if n > 0 { SEND 1 } else { 0 }, _ => 0 }",
+        "match (H { c: c, n: k }).c { d => if k == 2 { SEND 1 } else { 0 } }",
+        "match c { e => match e { d => if k == 2 { SEND 1 } else { 0 } } }",
+        "match c { e => if k == 2 { let d = e; SEND 1 } else { 0 } }",
+        "match c { d => if k == 2 { SEND return 1; } else { 0 } }",
+        "match c { d => if k == 2 { spawn { SEND } 1 } else { 0 } }",
+    ] {
+        let code = code.replace("SEND", send);
+        // One allocation is live while the task waits, and none when it has ended.
+        runs(
+            &format!(
+                "module m
+                 struct H {{ c: Channel<u64>, n: u64 }}
+                 fn go(k: u64, gate: Channel<u64>, out: Channel<u64>) -> u64 {{
+                     let c = Channel<u64>.new(); {code}
+                 }}
+                 fn main() -> u64 {{
+                     let gate = Channel<u64>.new(); let out = Channel<u64>.new();
+                     let l0 = Mem.live_allocs(); let r = go(2, gate, out);
+                     let held = Mem.live_allocs() - l0;
+                     gate.send(0); Task.join_all();
+                     r * 1000 + held * 100 + (Mem.live_allocs() - l0) * 10 + out.recv()
+                 }}"
+            ),
+            ALL,
+            "1108",
+        );
+    }
+}
+
+#[test]
 fn a_task_gets_a_variable_of_every_type_that_the_compiler_can_find() {
     for (items, body, value) in [
         (
