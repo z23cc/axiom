@@ -29,6 +29,10 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) expanding_enums: BTreeSet<String>,
     /// The functions of which a condition is being evaluated, outermost first.
     pub(super) conditions_of: Vec<String>,
+    /// How many fields with a condition the unknown values so far have.
+    pub(super) refined_fields: usize,
+    /// Whether a proof could follow each of these conditions.
+    pub(super) knows_fields: bool,
     pub(super) obligations: Vec<Obligation>,
     pub(super) unsupported_reason: Option<String>,
     pub(super) cur_fn_name: String,
@@ -479,34 +483,58 @@ impl<'a> SmtBuilder<'a> {
                     };
                     return container.expect("a vector or a map");
                 }
-                let mut fields = BTreeMap::new();
-                if let Some(sdef) = self.structs.get(sname) {
-                    for f in &sdef.fields {
-                        let f_smt = format!("{}.{}", prefix, f.name);
-                        let f_human = format!("{}.{}", human_prefix, f.name);
-                        let v = self.make_param_val(&f_smt, &f_human, &f.ty, assumptions, inspect);
-                        fields.insert(f.name.clone(), v);
-                    }
-                }
+                let fields = self.structs.get(sname).map_or(&[][..], |s| &s.fields);
+                let fields =
+                    self.any_fields(sname, fields, (prefix, human_prefix), assumptions, inspect);
                 SymVal::Struct(sname.clone(), fields)
             }
             TypeExpr::Typestate(ts_name, var_name) => {
-                let mut fields = BTreeMap::new();
-                if let Some(ts) = self.typestates.get(ts_name) {
-                    if let Some(vdef) = ts.variants.iter().find(|v| &v.name == var_name) {
-                        for f in &vdef.fields {
-                            let f_smt = format!("{}.{}", prefix, f.name);
-                            let f_human = format!("{}.{}", human_prefix, f.name);
-                            let v =
-                                self.make_param_val(&f_smt, &f_human, &f.ty, assumptions, inspect);
-                            fields.insert(f.name.clone(), v);
-                        }
-                    }
-                }
+                let variants = self.typestates.get(ts_name).map(|t| &t.variants);
+                let variant = variants.and_then(|all| all.iter().find(|v| &v.name == var_name));
+                let fields = variant.map_or(&[][..], |v| &v.fields);
+                let fields = self.any_fields(
+                    ts_name,
+                    fields,
+                    (prefix, human_prefix),
+                    assumptions,
+                    inspect,
+                );
                 SymVal::Variant(ts_name.clone(), var_name.clone(), fields)
             }
             TypeExpr::Union(_) => SymVal::Unit,
         }
+    }
+
+    /// A value for each of the `fields` of `owner`. Every engine checks the condition of a field
+    /// where it stores one, so each value meets its condition.
+    fn any_fields(
+        &mut self,
+        owner: &str,
+        fields: &[FieldDef],
+        (prefix, human_prefix): (&str, &str),
+        assumptions: &mut Vec<String>,
+        inspect: &mut Vec<(String, String)>,
+    ) -> BTreeMap<String, SymVal> {
+        let mut values = BTreeMap::new();
+        for f in fields {
+            let name = format!("{prefix}.{}", f.name);
+            let human = format!("{human_prefix}.{}", f.name);
+            let v = self.make_param_val(&name, &human, &f.ty, assumptions, inspect);
+            if self.is_refined(&f.ty) {
+                let mut state = SymState {
+                    assumptions: std::mem::take(assumptions),
+                    ..SymState::default()
+                };
+                let known = self.assume_at_entry(&mut state, &mut Vec::new(), |this, state| {
+                    this.refine(Some(owner), &human, &v, &f.ty, state)
+                });
+                *assumptions = state.assumptions;
+                self.refined_fields += 1;
+                self.knows_fields &= known;
+            }
+            values.insert(f.name.clone(), v);
+        }
+        values
     }
 
     /// The type of the values in a column, without aliases.

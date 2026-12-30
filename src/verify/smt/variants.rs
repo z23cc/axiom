@@ -35,14 +35,24 @@ impl SmtBuilder<'_> {
         let mut cases = Vec::with_capacity(count);
         for (i, variant) in def.variants.iter().enumerate() {
             let ty = TypeExpr::Typestate(def.name.clone(), variant.name.clone());
+            let mut facts = Vec::new();
+            let earlier = self.refined_fields;
             let value = self.make_param_val(
                 &format!("{prefix}.{}", variant.name),
                 &format!("{human}.{}", variant.name),
                 &ty,
-                assumptions,
+                &mut facts,
                 inspect,
             );
-            cases.push((format!("(= {tag} {i})"), value));
+            let guard = format!("(= {tag} {i})");
+            if self.refined_fields > earlier {
+                // Only a value of this variant meets the conditions of its fields.
+                for fact in &mut facts {
+                    *fact = format!("(=> {guard} {fact})");
+                }
+            }
+            assumptions.extend(facts);
+            cases.push((guard, value));
         }
         self.expanding_enums.remove(&def.name);
         SymVal::Variants(def.name.clone(), cases)

@@ -23,7 +23,7 @@ A container keeps the condition of its elements, so a `Vec<u64>` is not a `Vec<P
 
 One thing has neither a check nor an obligation yet, so do not count on the condition there: a value that a generic function computes and returns inside of another type, such as an `Option<T>` with `x + x`.
 
-A proof assumes the condition on the type of a parameter, but not one on the type of its fields. A function that needs one of those must say so in a `requires`.
+A proof assumes the condition on the type of a parameter, and on the type of each field that a struct or a variant declares. It does not assume the condition on a column of a table, on an element of a container, or on a type argument, such as the value in an `Option<Positive>`. A function that needs one of those must check the value or say so in a `requires`.
 
 A method is proven like a function, with the name `Type.method` in the report. It has no contract, so a caller follows its body, as it does for a function without a contract.
 

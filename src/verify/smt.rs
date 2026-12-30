@@ -427,6 +427,8 @@ fn verify_fn(
         inline_depth: 0,
         expanding_enums: BTreeSet::new(),
         conditions_of: Vec::new(),
+        refined_fields: 0,
+        knows_fields: true,
         obligations: Vec::new(),
         unsupported_reason: None,
         cur_fn_name: f.name.clone(),
@@ -461,6 +463,8 @@ fn verify_fn(
         init_state.vars.insert(p.name.clone(), v);
         init_state.declared.insert(p.name.clone(), p.ty.clone());
     }
+
+    check_entry |= builder.refined_fields > 0;
 
     // Encode `requires` as assumptions
     let req_snap = init_state.clone();
@@ -628,12 +632,12 @@ fn verify_fn(
             Z3Outcome::Unsat => {
                 proven += 1;
             }
-            Z3Outcome::Sat(_) if !knows_entry => {
+            Z3Outcome::Sat(_) if !(knows_entry && builder.knows_fields) => {
                 first_fallback.get_or_insert_with(|| {
                     format!(
                         "PRECONDITION_UNKNOWN: `{}` is not proven without a requires clause or a \
-                         refinement of a parameter that a proof does not follow; falling back to \
-                         Tier 2 simulation",
+                         refinement of a parameter or a field that a proof does not follow; \
+                         falling back to Tier 2 simulation",
                         ob.clause_label
                     )
                 });
