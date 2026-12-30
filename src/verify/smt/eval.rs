@@ -50,6 +50,7 @@ impl<'a> SmtBuilder<'a> {
         match v {
             SymVal::Int(s, ty) => SymVal::Int(self.symbols.short("Int", s), ty),
             SymVal::Bool(s) => SymVal::Bool(self.symbols.short("Bool", s)),
+            SymVal::Float(s) => SymVal::Float(self.symbols.short(fp::SORT, s)),
             SymVal::Vec {
                 arr,
                 len,
@@ -91,6 +92,7 @@ impl<'a> SmtBuilder<'a> {
         Some(match SymVal::same_int_ty(then, other) {
             (SymVal::Int(a, ty), SymVal::Int(b, _)) => self.short(SymVal::Int(ite(&a, &b), ty)),
             (SymVal::Bool(a), SymVal::Bool(b)) => self.short(SymVal::Bool(ite(&a, &b))),
+            (SymVal::Float(a), SymVal::Float(b)) => self.short(SymVal::Float(ite(&a, &b))),
             (SymVal::Struct(n, a), SymVal::Struct(m, b)) if n == m => {
                 SymVal::Struct(n, self.either_fields(cond, a, b)?)
             }
@@ -323,6 +325,13 @@ impl<'a> SmtBuilder<'a> {
                 self.symbols.declare(prefix, "Bool");
                 inspect.push((human_prefix.to_string(), prefix.to_string()));
                 SymVal::Bool(prefix.to_string())
+            }
+            TypeExpr::F64 if self.symbols.floats => {
+                // Inspect the input bits, since an SMT NaN has no unique payload.
+                let bits = format!("{prefix}!bits");
+                self.symbols.declare(&bits, "(_ BitVec 64)");
+                inspect.push((human_prefix.to_string(), bits.clone()));
+                fp::from_bits(&bits)
             }
             TypeExpr::F64 | TypeExpr::Str => SymVal::Opaque(ty.clone()),
             TypeExpr::Unit => SymVal::Unit,
@@ -1333,6 +1342,9 @@ impl<'a> SmtBuilder<'a> {
                 Some(SymVal::Int(s, ty))
             }
             Expr::BoolLit(b, _) => Some(SymVal::Bool(if *b { "true" } else { "false" }.into())),
+            Expr::FloatLit(bits, _) if self.symbols.floats => {
+                Some(fp::from_bits(&format!("#x{bits:016x}")))
+            }
             Expr::FloatLit(_, _) => Some(SymVal::Opaque(TypeExpr::F64)),
             Expr::StrLit(_, _) => Some(SymVal::Opaque(TypeExpr::Str)),
             Expr::UnitLit(_) => Some(SymVal::Unit),
@@ -1361,6 +1373,10 @@ impl<'a> SmtBuilder<'a> {
                 op, expr: inner, ..
             } => {
                 let v = self.eval_expr(inner, state, initial, check_safety)?;
+                if let SymVal::Float(term) = &v {
+                    return (*op == UnaryOp::Neg)
+                        .then(|| SymVal::Float(format!("(fp.neg {term})")));
+                }
                 match op {
                     UnaryOp::Not => Some(SymVal::Bool(format!("(not {})", v.smt_expr()?))),
                     UnaryOp::Neg if check_safety && v.is_float_or_str() => {
@@ -1403,6 +1419,9 @@ impl<'a> SmtBuilder<'a> {
             Expr::Binary { op, lhs, rhs, .. } => {
                 let lv = self.eval_expr(lhs, state, initial, check_safety)?;
                 let rv = self.eval_expr(rhs, state, initial, check_safety)?;
+                if let (SymVal::Float(a), SymVal::Float(b)) = (&lv, &rv) {
+                    return fp::binary(*op, a, b);
+                }
                 // Code can go on with any result. A contract about it is not provable.
                 if check_safety && (lv.is_float_or_str() || rv.is_float_or_str()) {
                     return self.fresh_val_of("opaque", expr, state);

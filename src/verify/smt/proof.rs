@@ -122,7 +122,11 @@ pub(crate) fn run(
     if !noninterference && f.ensures.is_empty() {
         return Err("expected a postcondition or --noninterference".into());
     }
-    if !f.type_params.is_empty()
+    if fp::supports(f) {
+        if export || noninterference {
+            return Err("f64 proofs do not support --alethe or --noninterference".into());
+        }
+    } else if !f.type_params.is_empty()
         || !f.uses.is_empty()
         || !f.fails.is_empty()
         || f.decreases.is_some()

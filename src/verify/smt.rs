@@ -1,5 +1,6 @@
 mod bv;
 mod eval;
+mod fp;
 mod octagon;
 pub(crate) mod proof;
 mod stmt;
@@ -455,7 +456,10 @@ fn verify_fn(
         },
         call_graph,
         drop_writers,
-        symbols: Symbols::default(),
+        symbols: Symbols {
+            floats: export.is_none() && fp::supports(f),
+            ..Symbols::default()
+        },
         fresh_counter: 0,
         inline_depth: 0,
         conditions_of: Vec::new(),
@@ -528,10 +532,12 @@ fn verify_fn(
     // Do this before the body, even for a requires-only function. A witness
     // allows verification to continue but is not a proof of any obligation.
     // Evidence generation keeps the independent entry check and the full query list.
-    let local = export.is_none();
-    if check_entry && !(local && octagon::entry_sat(&builder.symbols, &init_state.assumptions)) {
+    let integer_fast_path = export.is_none() && !builder.symbols.floats;
+    if check_entry
+        && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &init_state.assumptions))
+    {
         if let Err((status, reason)) =
-            check_preconditions(&builder.symbols, &init_state.assumptions, local)
+            check_preconditions(&builder.symbols, &init_state.assumptions, integer_fast_path)
         {
             return stopped(status, reason);
         }
@@ -667,7 +673,7 @@ fn verify_fn(
     let mut outcomes = Vec::with_capacity(total);
     let mut pending = Vec::new();
     for ob in &builder.obligations {
-        let result = if !local {
+        let result = if !integer_fast_path {
             None
         } else if octagon::proves(&builder.symbols, ob) {
             Some(Z3Outcome::Unsat)

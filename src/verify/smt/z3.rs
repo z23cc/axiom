@@ -14,6 +14,9 @@ fn declare_terms<'a>(
     symbols: &'a Symbols,
     terms: impl IntoIterator<Item = &'a String>,
 ) {
+    if symbols.floats {
+        script.push_str("(set-logic QF_BVFP)\n");
+    }
     for i in symbols.reached_by(terms) {
         let Symbol {
             name, sort, term, ..

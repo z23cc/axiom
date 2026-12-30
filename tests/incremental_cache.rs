@@ -440,7 +440,7 @@ fn mixed_cache_misses_keep_source_order_and_refinement_checks() {
 
 #[test]
 fn fallback_simulation_is_never_cached() {
-    let m = module("module m\nfn f(x: f64) -> f64 ensures |r| { r == x } { x }");
+    let m = module("module m\nfn f(x: f64) -> f64 ensures |r| { r == x } { x % 2.0 }");
     let mut db = IncrementalDb::new();
     assert_proof(db.check_incremental(&m), VerifyStatus::FallbackSim);
     let root = test_dir("proof-fallback");

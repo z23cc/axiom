@@ -6,7 +6,7 @@ After Tier 0 static checks pass, Tier 1 reports a status for each function. The 
 
 | Tier 1 status | Meaning | `check` and `check --incremental` exit code | Interpreter (`run`) | `run --jit` and `build` |
 | --- | --- | --- | --- | --- |
-| `PROVEN` | Z3 proved every generated obligation, with at least one checked. | 0 | Allowed | Allowed |
+| `PROVEN` | Tier 1 proved every generated obligation, with at least one checked. | 0 | Allowed | Allowed |
 | `UNCHECKED` | No local proof obligations were checked. | 0 | Allowed | Allowed |
 | `FALLBACK_SIM` | Verification was inconclusive, for example due to an unsupported expression or a solver timeout. | 2 | Checks contracts on executed paths | Blocked |
 | `PROOF_FAILED` | An obligation has a counterexample, or the input constraints are inconsistent. | 2 | Blocked | Blocked |
@@ -70,6 +70,16 @@ The native JIT returns an arithmetic error to its caller after joining child tas
 - `synth` requires a complete proof with at least one obligation per function, no remaining holes or static errors, and all tests passing for `fully_proven`.
 - `diff-verify` compares the return value and first arithmetic fault for supported scalar functions. Unsupported constructs can yield `UNCHECKED`.
 - `superopt` reports the fastest measured candidate separately from source equivalence. A winning time comes from three runs on one input. The Z3 checks in [the native rule tests](../src/backend/integer/rules.rs) cover selected integer guards and reductions. They leave register allocation and the rest of the compiler outside the proof.
+
+### Scalar floating-point contracts
+
+`check` and `prove` use Z3's `QF_BVFP` logic for pure, loop-free functions over `f64` and `bool` with no calls. The supported operations include comparisons, negation, addition, subtraction, multiplication, division, Boolean conditions, local bindings and branches. Arithmetic rounds to the nearest binary64 value with ties to even. The verifier excludes `@fast_math`, remainder and functions combining multiplication with addition or subtraction, where a backend could fuse operations and round only once.
+
+```axiom
+fn identity(x: f64) -> f64 requires { x == x } ensures |r| { r == x } { x + 0.0 }
+```
+
+Removing the precondition admits NaN, which compares unequal to itself. `check --json` reports each floating-point input in a counterexample as its exact 64 bits in hexadecimal. For example, `#x8000000000000000` is negative zero. Both zeros compare equal, but their reciprocals have opposite signs. Floating-point proofs do not support `--noninterference` or [Alethe export](certificates.md#per-function-alethe-evidence).
 
 ### Replaying a failure
 

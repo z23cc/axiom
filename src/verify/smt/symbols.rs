@@ -6,7 +6,8 @@ use super::*;
 pub(super) enum SymVal {
     Int(String, TypeExpr),
     Bool(String),
-    /// A value that no SMT term stands for, such as an `f64` or a `str`. The type has no alias
+    Float(String),
+    /// A value with no SMT term, e.g. a string or a float outside the supported subset. The type has no alias
     /// left: an integer must not hide here, because its operators can fault.
     Opaque(TypeExpr),
     Unit,
@@ -42,6 +43,7 @@ impl SymVal {
         match self {
             SymVal::Int(_, t) | SymVal::Opaque(t) => t.clone(),
             SymVal::Bool(_) => TypeExpr::Bool,
+            SymVal::Float(_) => TypeExpr::F64,
             SymVal::Unit => TypeExpr::Unit,
             SymVal::Struct(n, _) => TypeExpr::Named(n.clone()),
             SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
@@ -94,7 +96,7 @@ impl SymVal {
         }
     }
 
-    /// Whether it is a value whose operators cannot fault.
+    /// Opaque values whose operators cannot fault.
     pub(super) fn is_float_or_str(&self) -> bool {
         matches!(self, SymVal::Opaque(TypeExpr::F64 | TypeExpr::Str))
     }
@@ -113,6 +115,7 @@ pub(super) struct Symbol {
 
 #[derive(Default)]
 pub(super) struct Symbols {
+    pub(super) floats: bool,
     pub(super) list: Vec<Symbol>,
     pub(super) by_name: HashMap<String, usize>,
     pub(super) by_term: HashMap<String, usize>,

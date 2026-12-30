@@ -200,7 +200,7 @@ fn repeated_check_returns_an_independent_report_and_resets_early_cutoffs() {
 fn repeated_inline_check_retries_only_the_fallback_proof() {
     let mut daemon = AxiomDaemonEngine::new();
     let source = "module fallback
-        fn f(x: f64) -> f64 ensures |r| { r == x } { x }
+        fn f(x: f64) -> f64 ensures |r| { r == x } { x % 2.0 }
         fn main() -> u64 { 42 }";
     for hits in [0, 1] {
         let report = daemon.check_source_incremental(source).unwrap();
