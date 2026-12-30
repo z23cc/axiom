@@ -61,6 +61,14 @@ impl LlvmCodegen<'_> {
                 _ => Err(format!("unsupported float op {:?}", op)),
             };
         }
+        // Two containers are equal if they are the same one.
+        let [l, r] = [l, r].map(|side| match side.ty {
+            TypeExpr::Named(_) => LlvmVal {
+                reg: self.emit_llvm_coerce(&side, &TypeExpr::U64, ir),
+                ty: TypeExpr::U64,
+            },
+            _ => side,
+        });
         let is_signed = l.ty == TypeExpr::I64 || r.ty == TypeExpr::I64;
         let res_ty = if is_signed {
             TypeExpr::I64

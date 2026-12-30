@@ -847,6 +847,8 @@ pub enum Expr {
     },
     VecLit {
         elems: Vec<Expr>,
+        /// The type of the vector, once `lower_tries_and_ranges` has found it.
+        ty: Option<TypeExpr>,
         span: Span,
     },
 }

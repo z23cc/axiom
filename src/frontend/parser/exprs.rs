@@ -561,6 +561,7 @@ impl Parser {
                 self.expect(&TokenKind::RBracket, "']'")?;
                 Ok(Expr::VecLit {
                     elems,
+                    ty: None,
                     span: tok.span,
                 })
             }

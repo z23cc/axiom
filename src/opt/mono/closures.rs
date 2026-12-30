@@ -1,13 +1,250 @@
 use super::*;
+use crate::opt::concurrent::collect_free_vars_expr;
+use crate::opt::egraph::{collect_expr_mutated_vars, collect_stmt_mutated_vars, MutatedVars};
+use crate::verify::effects::collect_expr_calls;
+use crate::verify::expr_ty::{builtin_method_ty, DeclaredTypes};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 // ============================================================================
 
+type VarTys = BTreeMap<String, TypeExpr>;
+
+/// The functions that a pass makes out of closures, and the types that they and the module declare.
+struct Helpers {
+    types: DeclaredTypes,
+    fns: Vec<FnDef>,
+}
+
+impl Helpers {
+    fn new(types: DeclaredTypes) -> Self {
+        let fns = Vec::new();
+        Helpers { types, fns }
+    }
+
+    fn push(&mut self, f: FnDef) {
+        self.types.record_fn(&f);
+        self.fns.push(f);
+    }
+
+    fn ty_of(&self, e: &Expr, var_tys: &VarTys) -> Option<TypeExpr> {
+        let var = |name: &str| var_tys.get(name).cloned().map(Some);
+        let ty = self.types.expr_ty(e, &var)?;
+        Some(match self.types.resolve(&ty) {
+            // A variable that holds it can get another variant.
+            TypeExpr::Typestate(name, _) if matches!(e, Expr::VariantLit { .. }) => {
+                TypeExpr::Named(name.clone())
+            }
+            ty => ty.clone(),
+        })
+    }
+
+    /// The variables that hold the values of `captures` from statement `at` on. A closure reads
+    /// them where it is made, but a helper gets them where the closure is called. So a variable
+    /// that `changes` until then has its value in another one. The drop pass frees nothing that
+    /// has two names, so the other variables stay as they are.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_captures(
+        &self,
+        captures: &[String],
+        (at, changes): (usize, &LastChanges),
+        prefix: &str,
+        span: Span,
+        locals: &mut BTreeSet<String>,
+        var_tys: &mut VarTys,
+        out: &mut Vec<Stmt>,
+    ) -> Vec<String> {
+        let keep = |captured: &String| {
+            let ty = var_tys.get(captured).cloned();
+            let in_place = !ty.as_ref().is_some_and(|ty| self.types.is_container(ty));
+            if !changes.after(at, captured, in_place) {
+                return captured.clone();
+            }
+            let name = format!("{prefix}{captured}");
+            locals.insert(name.clone());
+            bind_ty(var_tys, &name, ty.clone());
+            out.push(Stmt::Let {
+                mutable: false,
+                name: name.clone(),
+                ty,
+                value: Expr::Var(captured.clone(), span),
+                span,
+            });
+            name
+        };
+        captures.iter().map(keep).collect()
+    }
+
+    /// The parameter of a function that was a closure for a captured variable. If the closure
+    /// `changes` a value in place, that can be a container that the variable stands for or has in
+    /// it. Then the parameter is `mut`, so that the passes after this one see it in the call.
+    fn capture(&self, name: &str, ty: Option<TypeExpr>, changes: bool, span: Span) -> Param {
+        let ty = ty.unwrap_or(TypeExpr::U64);
+        let has_container = matches!(
+            self.types.resolve(&ty),
+            TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_)
+        );
+        let mode = if changes && has_container {
+            ParamMode::Mut
+        } else {
+            ParamMode::Read
+        };
+        Param {
+            mode,
+            name: name.to_string(),
+            ty,
+            span,
+        }
+    }
+
+    /// If `made` makes the vector of a literal and `push` puts the first element in, gives the
+    /// vector the type for this element. Both have the span of the literal then. A program that
+    /// calls `Vec.new()` and `push` itself gets a vector of words.
+    fn retype_literal(&self, made: &mut Stmt, push: &Stmt, var_tys: &mut VarTys) {
+        let Stmt::Let {
+            name, ty, value, ..
+        } = made
+        else {
+            return;
+        };
+        let (
+            Expr::MethodCall {
+                receiver,
+                method,
+                span: literal,
+                ..
+            },
+            Stmt::ExprStmt {
+                expr:
+                    Expr::MethodCall {
+                        receiver: vector,
+                        method: push,
+                        args,
+                        ..
+                    },
+                span,
+            },
+        ) = (value, push)
+        else {
+            return;
+        };
+        if (receiver.as_str(), method.as_str(), push.as_str()) != ("Vec", "new", "push")
+            || vector != name
+            || span != literal
+        {
+            return;
+        }
+        let elem = args.first().and_then(|e| self.ty_of(&e.expr, var_tys));
+        let ctor = match elem {
+            Some(TypeExpr::F64) => "new_f64",
+            Some(TypeExpr::Str) => "new_str",
+            _ => return,
+        };
+        *method = ctor.into();
+        *ty = builtin_method_ty("Vec", ctor);
+        bind_ty(var_tys, name, ty.clone());
+    }
+}
+
+/// The start of the name of a function that was a closure in a call.
+const HOF_HELPER: &str = "__ax_hof_cb_";
+
+/// The start of the name of a function that was a closure in a variable.
+pub(crate) const CLOSURE_HELPER: &str = "__ax_closure_";
+
+/// Whether the closure with this `body` changes a value in place.
+fn changes_in_place(body: &Expr) -> bool {
+    let mut changes = LastChanges::default();
+    collect_expr_mutated_vars(body, &mut changes);
+    !changes.in_place.is_empty()
+}
+
+/// The body of a function that was a closure and has these parameters. A closure gives another
+/// value to its own variables only, and these are copies of the ones that it captured.
+fn closure_block(params: &[Param], body: Expr, span: Span) -> Block {
+    let by_reference = params.iter().filter(|p| p.mode == ParamMode::Mut);
+    let own = |p: &Param| Stmt::Let {
+        mutable: true,
+        name: p.name.clone(),
+        ty: Some(p.ty.clone()),
+        value: Expr::Var(p.name.clone(), span),
+        span,
+    };
+    Block {
+        stmts: by_reference.map(own).collect(),
+        tail: Some(Box::new(body)),
+        span,
+    }
+}
+
+/// The last statement of a block that changes each variable, for a block that makes closures. The
+/// tail of the block comes after the statements.
+#[derive(Default)]
+struct LastChanges {
+    at: usize,
+    rebound: BTreeMap<String, usize>,
+    in_place: BTreeMap<String, usize>,
+}
+
+impl LastChanges {
+    fn of(blk: &Block) -> Self {
+        let mut changes = LastChanges::default();
+        let makes_closure = |stmt: &Stmt| {
+            matches!(
+                stmt,
+                Stmt::Let {
+                    value: Expr::Closure { .. },
+                    ..
+                }
+            )
+        };
+        if blk.stmts.iter().any(makes_closure) {
+            for stmt in &blk.stmts {
+                collect_stmt_mutated_vars(stmt, &mut changes);
+                changes.at += 1;
+            }
+            if let Some(tail) = &blk.tail {
+                collect_expr_mutated_vars(tail, &mut changes);
+            }
+        }
+        changes
+    }
+
+    /// Whether a statement after `at` changes `name`, with or without a change `in_place`.
+    fn after(&self, at: usize, name: &str, in_place: bool) -> bool {
+        let is_after = |last: &BTreeMap<String, usize>| last.get(name).is_some_and(|&n| n > at);
+        is_after(&self.rebound) || (in_place && is_after(&self.in_place))
+    }
+}
+
+impl MutatedVars for LastChanges {
+    fn rebound(&mut self, name: &str) {
+        self.rebound.insert(name.to_string(), self.at);
+    }
+
+    fn changed_in_place(&mut self, name: &str) {
+        self.in_place.insert(name.to_string(), self.at);
+    }
+}
+
+/// Gives `name` the type `ty`, or no type if it is not known.
+fn bind_ty(var_tys: &mut VarTys, name: &str, ty: Option<TypeExpr>) {
+    match ty {
+        Some(ty) => var_tys.insert(name.to_string(), ty),
+        None => var_tys.remove(name),
+    };
+}
+
 struct ClosureDefunc {
     counter: usize,
-    generated: Vec<FnDef>,
+    helpers: Helpers,
     inlined: usize,
     fused_chains: usize,
     module_fns: BTreeMap<String, usize>,
+    /// Whether the code was a closure in a variable. Its vector literals were made for parameters
+    /// of type `u64`.
+    was_closure: bool,
 }
 
 enum IterStage {
@@ -106,10 +343,10 @@ fn subst_var_expr(e: &Expr, from: &str, to: &str) -> Expr {
             then_blk,
             else_blk,
             span,
-        } => Expr::IfExpr {
+        } if then_blk.stmts.is_empty() && else_blk.stmts.is_empty() => Expr::IfExpr {
             cond: Box::new(subst_var_expr(cond, from, to)),
             then_blk: Block {
-                stmts: then_blk.stmts.clone(),
+                stmts: Vec::new(),
                 tail: then_blk
                     .tail
                     .as_ref()
@@ -117,7 +354,7 @@ fn subst_var_expr(e: &Expr, from: &str, to: &str) -> Expr {
                 span: then_blk.span,
             },
             else_blk: Block {
-                stmts: else_blk.stmts.clone(),
+                stmts: Vec::new(),
                 tail: else_blk
                     .tail
                     .as_ref()
@@ -140,7 +377,21 @@ fn subst_var_expr(e: &Expr, from: &str, to: &str) -> Expr {
             body: Box::new(subst_var_expr(body, from, to)),
             span: *span,
         },
-        _ => e.clone(),
+        _ => {
+            let mut free = BTreeSet::new();
+            collect_free_vars_expr(e, &BTreeSet::new(), &mut free);
+            if !free.contains(from) {
+                return e.clone();
+            }
+            let span = e.span();
+            e.clone().in_block(vec![Stmt::Let {
+                mutable: false,
+                name: from.to_string(),
+                ty: None,
+                value: Expr::Var(to.to_string(), span),
+                span,
+            }])
+        }
     }
 }
 
@@ -385,162 +636,31 @@ fn build_fused_stage_stmts(
     }
 }
 
-type LocalClosureMap = BTreeMap<String, (String, Vec<String>, usize)>;
-
-fn infer_closure_expr_ty(e: &Expr, var_tys: &BTreeMap<String, TypeExpr>) -> TypeExpr {
-    match e {
-        Expr::FloatLit(_, _) => TypeExpr::F64,
-        Expr::BoolLit(_, _) => TypeExpr::Bool,
-        Expr::StrLit(_, _) => TypeExpr::Str,
-        Expr::Var(n, _) => var_tys.get(n).cloned().unwrap_or(TypeExpr::U64),
-        Expr::Unary { op, expr, .. } => match op {
-            UnaryOp::Not => TypeExpr::Bool,
-            UnaryOp::Neg => {
-                let t = infer_closure_expr_ty(expr, var_tys);
-                if t == TypeExpr::F64 {
-                    TypeExpr::F64
-                } else {
-                    TypeExpr::I64
-                }
-            }
-        },
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if matches!(
-                op,
-                BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or
-            ) {
-                return TypeExpr::Bool;
-            }
-            let lt = infer_closure_expr_ty(lhs, var_tys);
-            let rt = infer_closure_expr_ty(rhs, var_tys);
-            if lt == TypeExpr::F64 || rt == TypeExpr::F64 {
-                TypeExpr::F64
-            } else if lt == TypeExpr::I64 || rt == TypeExpr::I64 {
-                TypeExpr::I64
-            } else {
-                TypeExpr::U64
-            }
-        }
-        Expr::IfExpr { then_blk, .. } => then_blk
-            .tail
-            .as_deref()
-            .map(|t| infer_closure_expr_ty(t, var_tys))
-            .unwrap_or(TypeExpr::U64),
-        _ => TypeExpr::U64,
-    }
+/// A closure in a variable. Its parameters have the types that a call gives to them, so a helper
+/// is made by the first call with some types, and not before.
+struct LocalClosure {
+    params: Vec<String>,
+    body: Expr,
+    span: Span,
+    /// The variables around the closure that a helper needs, and their types.
+    captures: Vec<(String, Option<TypeExpr>)>,
+    /// The variables that hold the values of `captures`.
+    kept: Vec<String>,
+    /// Whether the body, or one of `callees`, changes a value in place.
+    changes: bool,
+    /// The closures around this one that the body calls.
+    callees: LocalClosureMap,
+    /// The names of the helpers that calls made, by the types of the parameters.
+    helpers: RefCell<HashMap<Vec<TypeExpr>, String>>,
 }
 
-fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
-    match e {
-        Expr::Var(n, _) => {
-            if !bound.contains(n) {
-                out.insert(n.clone());
-            }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
-        | Expr::TableIndex { key: expr, .. }
-        | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. }
-        | Expr::Old(expr, _) => collect_free_vars_expr(expr, bound, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_free_vars_expr(lhs, bound, out);
-            collect_free_vars_expr(rhs, bound, out);
-        }
-        Expr::Call { args, .. } => {
-            for a in args {
-                collect_free_vars_expr(&a.expr, bound, out);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            if !bound.contains(receiver) {
-                out.insert(receiver.clone());
-            }
-            for a in args {
-                collect_free_vars_expr(&a.expr, bound, out);
-            }
-        }
-        Expr::MethodCallExpr { receiver, args, .. } => {
-            collect_free_vars_expr(receiver, bound, out);
-            for a in args {
-                collect_free_vars_expr(&a.expr, bound, out);
-            }
-        }
-        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-            for (_, fe) in fields {
-                collect_free_vars_expr(fe, bound, out);
-            }
-        }
-        Expr::VecLit { elems, .. } => {
-            for el in elems {
-                collect_free_vars_expr(el, bound, out);
-            }
-        }
-        Expr::FormatStr { parts, .. } => {
-            for p in parts {
-                if let FormatPart::Expr(ex) = p {
-                    collect_free_vars_expr(ex, bound, out);
-                }
-            }
-        }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_free_vars_expr(scrutinee, bound, out);
-            fn add_pat_bound(pat: &Pattern, b: &mut BTreeSet<String>) {
-                match pat {
-                    Pattern::Bind(n) | Pattern::Variant { bind: Some(n), .. } => {
-                        b.insert(n.clone());
-                    }
-                    Pattern::Tuple(ps) | Pattern::Or(ps) => {
-                        for p in ps {
-                            add_pat_bound(p, b);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for a in arms {
-                let mut arm_bound = bound.clone();
-                add_pat_bound(&a.pattern, &mut arm_bound);
-                if let Some(g) = &a.guard {
-                    collect_free_vars_expr(g, &arm_bound, out);
-                }
-                collect_free_vars_expr(&a.body, &arm_bound, out);
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            collect_free_vars_expr(cond, bound, out);
-            if let Some(t) = &then_blk.tail {
-                collect_free_vars_expr(t, bound, out);
-            }
-            if let Some(t) = &else_blk.tail {
-                collect_free_vars_expr(t, bound, out);
-            }
-        }
-        _ => {}
-    }
-}
+type LocalClosureMap = BTreeMap<String, Rc<LocalClosure>>;
 
 enum HofArg {
     /// Concrete synthesized helper function `(caps..., fn_params...) -> ret`
     Helper {
         helper_fn: String,
-        captures: Vec<String>,
+        captures: Vec<CallArg>,
         arity: usize,
     },
     /// Direct top-level module function reference (`double`, `is_even`, etc.)
@@ -549,12 +669,11 @@ enum HofArg {
 
 fn subst_hof_expr(e: &mut Expr, fn_subst: &BTreeMap<String, HofArg>) {
     match e {
-        Expr::Call { callee, args, span } => {
+        Expr::Call { callee, args, .. } => {
             for a in args.iter_mut() {
                 subst_hof_expr(&mut a.expr, fn_subst);
             }
             if let Some(harg) = fn_subst.get(callee) {
-                let s = *span;
                 match harg {
                     HofArg::FnRef { target_fn, .. } => {
                         *callee = target_fn.clone();
@@ -564,17 +683,8 @@ fn subst_hof_expr(e: &mut Expr, fn_subst: &BTreeMap<String, HofArg>) {
                         captures,
                         ..
                     } => {
-                        let mut new_args: Vec<CallArg> = captures
-                            .iter()
-                            .map(|c| CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(c.clone(), s),
-                                span: s,
-                            })
-                            .collect();
-                        new_args.extend(std::mem::take(args));
                         *callee = helper_fn.clone();
-                        *args = new_args;
+                        args.splice(0..0, captures.iter().cloned());
                     }
                 }
             }
@@ -623,14 +733,7 @@ fn subst_hof_expr(e: &mut Expr, fn_subst: &BTreeMap<String, HofArg>) {
                                 } => {
                                     let ps: Vec<String> =
                                         (0..*arity).map(|i| format!("__hp_{i}")).collect();
-                                    let mut cargs: Vec<CallArg> = captures
-                                        .iter()
-                                        .map(|c| CallArg {
-                                            mode: ParamMode::Read,
-                                            expr: Expr::Var(c.clone(), s),
-                                            span: s,
-                                        })
-                                        .collect();
+                                    let mut cargs = captures.clone();
                                     for p in &ps {
                                         cargs.push(CallArg {
                                             mode: ParamMode::Read,
@@ -782,21 +885,43 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
         return 0;
     }
 
+    #[derive(Clone)]
+    struct LocalClosure {
+        params: Vec<String>,
+        body: Expr,
+        captures: Vec<String>,
+        /// The variables that hold the values of `captures`.
+        kept: Vec<String>,
+    }
+
     struct HofMono<'a> {
         templates: &'a BTreeMap<String, FnDef>,
         all_fns: &'a BTreeMap<String, usize>,
         counter: usize,
-        generated: Vec<FnDef>,
+        helpers: Helpers,
     }
 
     impl<'a> HofMono<'a> {
-        #[allow(clippy::too_many_arguments)]
+        fn captures(
+            params: &[String],
+            body: &Expr,
+            locals: &BTreeSet<String>,
+            local_closures: &BTreeMap<String, LocalClosure>,
+        ) -> Vec<String> {
+            let bound: BTreeSet<String> = params.iter().cloned().collect();
+            let mut free = BTreeSet::new();
+            collect_free_vars_expr(body, &bound, &mut free);
+            free.into_iter()
+                .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
+                .collect()
+        }
+
         fn rewrite_expr(
             &mut self,
             e: &mut Expr,
             locals: &BTreeSet<String>,
-            var_tys: &BTreeMap<String, TypeExpr>,
-            local_closures: &BTreeMap<String, (Vec<String>, Expr)>,
+            var_tys: &VarTys,
+            local_closures: &BTreeMap<String, LocalClosure>,
         ) {
             match e {
                 Expr::Call { callee, args, span } => {
@@ -813,45 +938,55 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     let mut fn_subst: BTreeMap<String, HofArg> = BTreeMap::new();
                     let mut non_fn_args: Vec<CallArg> = Vec::new();
                     let mut non_fn_params: Vec<Param> = Vec::new();
-                    let mut all_caps: Vec<String> = Vec::new();
-                    let mut all_caps_set: BTreeSet<String> = BTreeSet::new();
+                    let mut cap_params: Vec<Param> = Vec::new();
+                    let mut cap_args: Vec<CallArg> = Vec::new();
 
                     for (param, arg) in tpl.params.iter().zip(args.iter()) {
                         if let Some((fparams, fret)) = param.ty.parse_fn_type() {
                             // Resolve closure literal, local closure variable, or named module function
-                            let closure_opt: Option<(Vec<String>, Expr)> = match &arg.expr {
+                            let closure_opt = match &arg.expr {
                                 Expr::Closure { params, body, .. } => {
-                                    Some((params.clone(), (**body).clone()))
+                                    let captures =
+                                        Self::captures(params, body, locals, local_closures);
+                                    Some(LocalClosure {
+                                        params: params.clone(),
+                                        body: (**body).clone(),
+                                        kept: captures.clone(),
+                                        captures,
+                                    })
                                 }
                                 Expr::Var(vn, _) => local_closures.get(vn).cloned(),
                                 _ => None,
                             };
-                            if let Some((cparams, cbody)) = closure_opt {
-                                let bound: BTreeSet<String> = cparams.iter().cloned().collect();
-                                let mut free = BTreeSet::new();
-                                collect_free_vars_expr(&cbody, &bound, &mut free);
-                                let caps: Vec<String> = free
-                                    .into_iter()
-                                    .filter(|v| {
-                                        locals.contains(v) && !local_closures.contains_key(v)
-                                    })
-                                    .collect();
-                                for c in &caps {
-                                    if all_caps_set.insert(c.clone()) {
-                                        all_caps.push(c.clone());
-                                    }
-                                }
+                            if let Some(closure) = closure_opt {
+                                let (cparams, cbody) = (closure.params, closure.body);
                                 self.counter += 1;
-                                let helper_name = format!("__ax_hof_cb_{}", self.counter);
-                                let mut hparams: Vec<Param> = caps
+                                let helper_name = format!("{HOF_HELPER}{}", self.counter);
+                                let changes = changes_in_place(&cbody);
+                                let mut hparams: Vec<Param> = closure
+                                    .captures
                                     .iter()
-                                    .map(|c| Param {
-                                        mode: ParamMode::Read,
-                                        name: c.clone(),
-                                        ty: var_tys.get(c).cloned().unwrap_or(TypeExpr::U64),
-                                        span: s,
+                                    .zip(&closure.kept)
+                                    .map(|(c, kept)| {
+                                        let ty = var_tys.get(kept).cloned();
+                                        self.helpers.capture(c, ty, changes, s)
                                     })
                                     .collect();
+                                let mut caps = Vec::new();
+                                for (p, kept) in hparams.iter().zip(closure.kept) {
+                                    // `tpl` can have a variable with this name, too.
+                                    let cap = format!("__cap_{}_{}", self.counter, p.name);
+                                    let arg = |name| CallArg {
+                                        mode: p.mode,
+                                        ..CallArg::read(Expr::Var(name, s))
+                                    };
+                                    caps.push(arg(cap.clone()));
+                                    cap_args.push(arg(kept));
+                                    cap_params.push(Param {
+                                        name: cap,
+                                        ..p.clone()
+                                    });
+                                }
                                 for (pn, pty) in cparams.iter().zip(fparams.iter()) {
                                     hparams.push(Param {
                                         mode: ParamMode::Read,
@@ -860,7 +995,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                                         span: s,
                                     });
                                 }
-                                self.generated.push(FnDef {
+                                let body = closure_block(&hparams, cbody, s);
+                                self.helpers.push(FnDef {
                                     tier: Tier::Shared,
                                     reactive: false,
                                     memo: false,
@@ -878,11 +1014,7 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                                     ensures_bind: None,
                                     ensures: Vec::new(),
                                     decreases: None,
-                                    body: Block {
-                                        stmts: Vec::new(),
-                                        tail: Some(Box::new(cbody)),
-                                        span: s,
-                                    },
+                                    body,
                                     span: s,
                                 });
                                 fn_subst.insert(
@@ -919,21 +1051,10 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     let mut spec = tpl.clone();
                     spec.name = spec_name.clone();
                     spec.params = non_fn_params;
-                    for c in &all_caps {
-                        spec.params.push(Param {
-                            mode: ParamMode::Read,
-                            name: c.clone(),
-                            ty: var_tys.get(c).cloned().unwrap_or(TypeExpr::U64),
-                            span: s,
-                        });
-                        non_fn_args.push(CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::Var(c.clone(), s),
-                            span: s,
-                        });
-                    }
+                    spec.params.extend(cap_params);
+                    non_fn_args.extend(cap_args);
                     subst_hof_block(&mut spec.body, &fn_subst);
-                    self.generated.push(spec);
+                    self.helpers.push(spec);
                     *callee = spec_name;
                     *args = non_fn_args;
                 }
@@ -986,10 +1107,20 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                 } => {
                     self.rewrite_expr(scrutinee, locals, var_tys, local_closures);
                     for a in arms {
-                        if let Some(g) = &mut a.guard {
-                            self.rewrite_expr(g, locals, var_tys, local_closures);
+                        let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+                        let bound = {
+                            let var = |name: &str| var_tys.get(name).cloned().map(Some);
+                            let types = &self.helpers.types;
+                            types.pattern_vars(&a.pattern, scrutinee, &var)
+                        };
+                        for (name, ty) in bound {
+                            locals.insert(name.to_string());
+                            bind_ty(&mut var_tys, name, ty);
                         }
-                        self.rewrite_expr(&mut a.body, locals, var_tys, local_closures);
+                        if let Some(g) = &mut a.guard {
+                            self.rewrite_expr(g, &locals, &var_tys, local_closures);
+                        }
+                        self.rewrite_expr(&mut a.body, &locals, &var_tys, local_closures);
                     }
                 }
                 Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
@@ -1010,31 +1141,47 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
             &mut self,
             blk: &mut Block,
             locals: &mut BTreeSet<String>,
-            var_tys: &mut BTreeMap<String, TypeExpr>,
-            local_closures: &mut BTreeMap<String, (Vec<String>, Expr)>,
+            var_tys: &mut VarTys,
+            local_closures: &mut BTreeMap<String, LocalClosure>,
         ) {
-            for st in &mut blk.stmts {
-                match st {
+            let changes = LastChanges::of(blk);
+            let mut stmts = Vec::with_capacity(blk.stmts.len());
+            for (at, mut st) in std::mem::take(&mut blk.stmts).into_iter().enumerate() {
+                match &mut st {
                     Stmt::Let {
-                        name, ty, value, ..
+                        name,
+                        ty,
+                        value,
+                        span,
+                        ..
                     } => {
                         if let Expr::Closure { params, body, .. } = value {
-                            local_closures.insert(name.clone(), (params.clone(), (**body).clone()));
+                            let captures = Self::captures(params, body, locals, local_closures);
+                            self.counter += 1;
+                            let prefix = format!("__hof_captured_{}_", self.counter);
+                            let kept = self.helpers.keep_captures(
+                                &captures,
+                                (at, &changes),
+                                &prefix,
+                                *span,
+                                locals,
+                                var_tys,
+                                &mut stmts,
+                            );
+                            let closure = LocalClosure {
+                                params: params.clone(),
+                                body: (**body).clone(),
+                                captures,
+                                kept,
+                            };
+                            local_closures.insert(name.clone(), closure);
                         } else {
                             self.rewrite_expr(value, locals, var_tys, local_closures);
                             locals.insert(name.clone());
-                            if let Some(t) = ty {
-                                var_tys.insert(name.clone(), t.clone());
-                            } else {
-                                let inferred = match value {
-                                    Expr::FloatLit(_, _) => TypeExpr::F64,
-                                    Expr::StrLit(_, _) | Expr::FormatStr { .. } => TypeExpr::Str,
-                                    Expr::BoolLit(_, _) => TypeExpr::Bool,
-                                    _ => TypeExpr::U64,
-                                };
-                                var_tys.insert(name.clone(), inferred);
-                            }
+                            local_closures.remove(name);
                         }
+                        let ty = ty.clone().or_else(|| self.helpers.ty_of(value, var_tys));
+                        bind_ty(var_tys, name, ty);
                     }
                     Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
                         self.rewrite_expr(value, locals, var_tys, local_closures);
@@ -1123,7 +1270,9 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     }
                     _ => {}
                 }
+                stmts.push(st);
             }
+            blk.stmts = stmts;
             if let Some(t) = &mut blk.tail {
                 self.rewrite_expr(t, locals, var_tys, local_closures);
             }
@@ -1134,7 +1283,7 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
         templates: &hof_templates,
         all_fns: &all_fns,
         counter: 0,
-        generated: Vec::new(),
+        helpers: Helpers::new(DeclaredTypes::of(m)),
     };
     for it in &mut m.items {
         match it {
@@ -1157,10 +1306,10 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
             _ => {}
         }
     }
-    let created = hm.generated.len();
+    let created = hm.helpers.fns.len();
     m.items
         .retain(|it| !matches!(it, Item::Fn(f) if hof_templates.contains_key(&f.name)));
-    for gf in hm.generated {
+    for gf in hm.helpers.fns {
         m.items.push(Item::Fn(gf));
     }
     created
@@ -1176,14 +1325,16 @@ pub(super) fn defunctionalize_vec_closures(m: &mut Module, stats: &mut MonoStats
     }
     let mut df = ClosureDefunc {
         counter: 0,
-        generated: Vec::new(),
+        helpers: Helpers::new(DeclaredTypes::of(m)),
         inlined: hof_created,
         fused_chains: 0,
         module_fns,
+        was_closure: false,
     };
     for item in &mut m.items {
         match item {
             Item::Fn(f) => {
+                df.was_closure = f.name.starts_with(HOF_HELPER);
                 let mut locals = BTreeSet::new();
                 let mut var_tys = BTreeMap::new();
                 for p in &f.params {
@@ -1204,12 +1355,92 @@ pub(super) fn defunctionalize_vec_closures(m: &mut Module, stats: &mut MonoStats
     }
     stats.closures_inlined = df.inlined;
     stats.iterator_chains_fused = df.fused_chains;
-    for gf in df.generated {
+    for gf in df.helpers.fns {
         m.items.push(Item::Fn(gf));
     }
 }
 
 impl ClosureDefunc {
+    /// The function that runs `closure` on arguments of the types `arg_tys`.
+    fn helper_of(&mut self, closure: &LocalClosure, arg_tys: Vec<TypeExpr>) -> String {
+        if let Some(name) = closure.helpers.borrow().get(&arg_tys) {
+            return name.clone();
+        }
+        self.counter += 1;
+        let name = format!("{CLOSURE_HELPER}{}", self.counter);
+        let span = closure.span;
+        let mut params = self.captures(closure);
+        let mut var_tys = VarTys::new();
+        for (name, ty) in &closure.captures {
+            bind_ty(&mut var_tys, name, ty.clone());
+        }
+        for (name, ty) in closure.params.iter().zip(&arg_tys) {
+            params.push(Param {
+                mode: ParamMode::Read,
+                name: name.clone(),
+                ty: ty.clone(),
+                span,
+            });
+            var_tys.insert(name.clone(), ty.clone());
+        }
+        let locals = params.iter().map(|p| p.name.clone()).collect();
+        let mut body = closure.body.clone();
+        let around = std::mem::replace(&mut self.was_closure, true);
+        self.rewrite_expr(&mut body, &locals, &var_tys, &closure.callees);
+        self.was_closure = around;
+        let ret_ty = self.helpers.ty_of(&body, &var_tys);
+        let body = closure_block(&params, body, span);
+        self.helpers.push(FnDef {
+            tier: Tier::Shared,
+            reactive: false,
+            memo: false,
+            fast_math: false,
+            is_priv: false,
+            origin_module: None,
+            name: name.clone(),
+            type_params: Vec::new(),
+            type_bounds: Vec::new(),
+            params,
+            ret_ty: ret_ty.unwrap_or(TypeExpr::U64),
+            uses: Vec::new(),
+            fails: Vec::new(),
+            requires: Vec::new(),
+            ensures_bind: None,
+            ensures: Vec::new(),
+            decreases: None,
+            body,
+            span,
+        });
+        closure.helpers.borrow_mut().insert(arg_tys, name.clone());
+        name
+    }
+
+    /// The parameters of a helper of `closure` for what it captures.
+    fn captures(&self, closure: &LocalClosure) -> Vec<Param> {
+        let capture = |(name, ty): &(String, Option<TypeExpr>)| {
+            let (changes, span) = (closure.changes, closure.span);
+            self.helpers.capture(name, ty.clone(), changes, span)
+        };
+        closure.captures.iter().map(capture).collect()
+    }
+
+    /// Rewrites the `body` of a closure that a pipeline runs on words.
+    fn rewrite_stage(
+        &mut self,
+        params: &[&String],
+        body: &mut Expr,
+        locals: &BTreeSet<String>,
+        var_tys: &VarTys,
+        local_closures: &LocalClosureMap,
+    ) {
+        let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+        for param in params {
+            locals.insert(param.to_string());
+            var_tys.insert(param.to_string(), TypeExpr::U64);
+        }
+        let _ = self.rewrite_expr(body, &locals, &var_tys, local_closures);
+    }
+
     fn rewrite_block(
         &mut self,
         blk: &mut Block,
@@ -1217,8 +1448,9 @@ impl ClosureDefunc {
         var_tys: &mut BTreeMap<String, TypeExpr>,
         local_closures: &mut LocalClosureMap,
     ) {
+        let changes = LastChanges::of(blk);
         let mut kept_stmts = Vec::with_capacity(blk.stmts.len());
-        for mut stmt in std::mem::take(&mut blk.stmts) {
+        for (at, mut stmt) in std::mem::take(&mut blk.stmts).into_iter().enumerate() {
             match &mut stmt {
                 Stmt::Let {
                     name,
@@ -1228,94 +1460,48 @@ impl ClosureDefunc {
                     ..
                 } => {
                     // First-class local capturing closure: `let f = |x, y| x * scale + y + bias;`
-                    if let Expr::Closure {
-                        params,
-                        body,
-                        span: cspan,
-                    } = value
-                    {
-                        let s = *cspan;
-                        // Rewrite any nested calls to earlier local closures inside `body` FIRST,
-                        // so transitive outer captures (e.g. `bias`/`scale`) are discovered!
-                        let mut inner_locals = locals.clone();
-                        for p in params.iter() {
-                            inner_locals.insert(p.clone());
-                        }
-                        self.rewrite_expr(body, &inner_locals, var_tys, local_closures);
-
+                    if let Expr::Closure { params, body, .. } = value {
                         let bound: BTreeSet<String> = params.iter().cloned().collect();
-                        let mut free = BTreeSet::new();
-                        collect_free_vars_expr(body, &bound, &mut free);
-                        let captures: Vec<String> = free
-                            .into_iter()
-                            .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
+                        let mut used = BTreeSet::new();
+                        collect_free_vars_expr(body, &bound, &mut used);
+                        let mut called = BTreeSet::new();
+                        collect_expr_calls(body, &mut called);
+                        let called = called.iter().filter_map(|name| name.strip_prefix("fn:"));
+                        // `v.map(f)` uses `f`.
+                        let callees: LocalClosureMap = called
+                            .filter(|name| !bound.contains(*name))
+                            .chain(used.iter().map(String::as_str))
+                            .filter_map(|name| local_closures.get_key_value(name))
+                            .map(|(name, closure)| (name.clone(), closure.clone()))
                             .collect();
+                        used.retain(|v| locals.contains(v) && !local_closures.contains_key(v));
+                        used.extend(callees.values().flat_map(|f| f.kept.iter().cloned()));
+                        let used: Vec<String> = used.into_iter().collect();
 
                         self.counter += 1;
                         self.inlined += 1;
-                        let fn_name = format!("__ax_closure_{}", self.counter);
-                        let mut c_var_tys = var_tys.clone();
-                        let mut fn_params = Vec::new();
-                        for c in &captures {
-                            let cty = var_tys.get(c).cloned().unwrap_or(TypeExpr::U64);
-                            fn_params.push(Param {
-                                mode: ParamMode::Read,
-                                name: c.clone(),
-                                ty: cty,
-                                span: s,
-                            });
-                        }
-                        let inferred_param_ty = if captures
-                            .iter()
-                            .any(|c| var_tys.get(c) == Some(&TypeExpr::F64))
-                            || infer_closure_expr_ty(body, &c_var_tys) == TypeExpr::F64
-                        {
-                            TypeExpr::F64
-                        } else if captures
-                            .iter()
-                            .any(|c| var_tys.get(c) == Some(&TypeExpr::I64))
-                        {
-                            TypeExpr::I64
-                        } else {
-                            TypeExpr::U64
-                        };
-                        for p in params.iter() {
-                            c_var_tys.insert(p.clone(), inferred_param_ty.clone());
-                            fn_params.push(Param {
-                                mode: ParamMode::Read,
-                                name: p.clone(),
-                                ty: inferred_param_ty.clone(),
-                                span: s,
-                            });
-                        }
-                        let ret_ty = infer_closure_expr_ty(body, &c_var_tys);
-                        let helper = FnDef {
-                            tier: Tier::Shared,
-                            reactive: false,
-                            memo: false,
-                            fast_math: false,
-                            is_priv: false,
-                            origin_module: None,
-                            name: fn_name.clone(),
-                            type_params: Vec::new(),
-                            type_bounds: Vec::new(),
-                            params: fn_params,
-                            ret_ty,
-                            uses: Vec::new(),
-                            fails: Vec::new(),
-                            requires: Vec::new(),
-                            ensures_bind: None,
-                            ensures: Vec::new(),
-                            decreases: None,
-                            body: Block {
-                                stmts: Vec::new(),
-                                tail: Some(body.clone()),
-                                span: s,
-                            },
+                        let ty_of = |name: &String| var_tys.get(name).cloned();
+                        let captures = used.iter().map(|v| (v.clone(), ty_of(v))).collect();
+                        let kept = self.helpers.keep_captures(
+                            &used,
+                            (at, &changes),
+                            &format!("__captured_{}_", self.counter),
+                            *span,
+                            locals,
+                            var_tys,
+                            &mut kept_stmts,
+                        );
+                        let closure = LocalClosure {
+                            params: std::mem::take(params),
+                            body: (**body).clone(),
                             span: *span,
+                            captures,
+                            kept,
+                            changes: changes_in_place(body) || callees.values().any(|f| f.changes),
+                            callees,
+                            helpers: RefCell::default(),
                         };
-                        self.generated.push(helper);
-                        local_closures.insert(name.clone(), (fn_name, captures, params.len()));
+                        local_closures.insert(name.clone(), Rc::new(closure));
                         continue; // Erase zero-cost closure binding!
                     }
 
@@ -1323,11 +1509,10 @@ impl ClosureDefunc {
                     if produced_vec && ty.is_none() {
                         *ty = Some(TypeExpr::Named("Vec".into()));
                     }
-                    let inferred = ty
-                        .clone()
-                        .unwrap_or_else(|| infer_closure_expr_ty(value, var_tys));
-                    var_tys.insert(name.clone(), inferred);
+                    let ty = ty.clone().or_else(|| self.helpers.ty_of(value, var_tys));
+                    bind_ty(var_tys, name, ty);
                     locals.insert(name.clone());
+                    local_closures.remove(name);
                 }
                 Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
                     let _ = self.rewrite_expr(value, locals, var_tys, local_closures);
@@ -1398,6 +1583,9 @@ impl ClosureDefunc {
                 }
                 _ => {}
             }
+            if let (true, Some(made)) = (self.was_closure, kept_stmts.last_mut()) {
+                self.helpers.retype_literal(made, &stmt, var_tys);
+            }
             kept_stmts.push(stmt);
         }
         blk.stmts = kept_stmts;
@@ -1425,16 +1613,12 @@ impl ClosureDefunc {
             for st in &mut stages {
                 match st {
                     IterStage::Map { param, body } => {
-                        let mut inner_l = locals.clone();
-                        inner_l.insert(param.clone());
-                        let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                        self.rewrite_stage(&[param], body, locals, var_tys, local_closures);
                         let bound: BTreeSet<String> = [param.clone()].into_iter().collect();
                         collect_free_vars_expr(body, &bound, &mut free_captures);
                     }
                     IterStage::Filter { param, pred } => {
-                        let mut inner_l = locals.clone();
-                        inner_l.insert(param.clone());
-                        let _ = self.rewrite_expr(pred, &inner_l, var_tys, local_closures);
+                        self.rewrite_stage(&[param], pred, locals, var_tys, local_closures);
                         let bound: BTreeSet<String> = [param.clone()].into_iter().collect();
                         collect_free_vars_expr(pred, &bound, &mut free_captures);
                     }
@@ -1448,10 +1632,8 @@ impl ClosureDefunc {
             } = &mut sink
             {
                 let _ = self.rewrite_expr(init, locals, var_tys, local_closures);
-                let mut inner_l = locals.clone();
-                inner_l.insert(acc_var.clone());
-                inner_l.insert(elem_var.clone());
-                let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                let params = [&*acc_var, &*elem_var];
+                self.rewrite_stage(&params, body, locals, var_tys, local_closures);
                 let bound: BTreeSet<String> =
                     [acc_var.clone(), elem_var.clone()].into_iter().collect();
                 collect_free_vars_expr(body, &bound, &mut free_captures);
@@ -1704,7 +1886,7 @@ impl ClosureDefunc {
                         tail: Some(Box::new(Expr::Var("__fuse_out".into(), s))),
                         span: s,
                     };
-                    self.generated.push(FnDef {
+                    self.helpers.push(FnDef {
                         tier: Tier::Shared,
                         reactive: false,
                         memo: false,
@@ -2072,7 +2254,7 @@ impl ClosureDefunc {
                 span: s,
             });
 
-            self.generated.push(FnDef {
+            self.helpers.push(FnDef {
                 tier: Tier::Shared,
                 reactive: false,
                 memo: false,
@@ -2152,34 +2334,9 @@ impl ClosureDefunc {
                 if let Some(carg) = args.get_mut(closure_arg_idx) {
                     if let Expr::Var(cname, cspan) = &carg.expr {
                         let csp = *cspan;
-                        if let Some((synth_fn, cap_vars, arity)) = local_closures.get(cname) {
-                            let synth_params: Vec<String> =
-                                (0..*arity).map(|i| format!("__cp_{i}")).collect();
-                            let mut call_args: Vec<CallArg> = cap_vars
-                                .iter()
-                                .map(|c| CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(c.clone(), csp),
-                                    span: csp,
-                                })
-                                .collect();
-                            for p in &synth_params {
-                                call_args.push(CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(p.clone(), csp),
-                                    span: csp,
-                                });
-                            }
-                            carg.expr = Expr::Closure {
-                                params: synth_params,
-                                body: Box::new(Expr::Call {
-                                    callee: synth_fn.clone(),
-                                    args: call_args,
-                                    span: csp,
-                                }),
-                                span: csp,
-                            };
-                        } else if let Some(&arity) = self.module_fns.get(cname) {
+                        let closure = local_closures.get(cname);
+                        let arity = closure.map(|closure| closure.params.len());
+                        if let Some(arity) = arity.or(self.module_fns.get(cname).copied()) {
                             let synth_params: Vec<String> =
                                 (0..arity).map(|i| format!("__cp_{i}")).collect();
                             let call_args: Vec<CallArg> = synth_params
@@ -2207,9 +2364,8 @@ impl ClosureDefunc {
                     if let Expr::Closure { params, body, .. } = &mut args[0].expr {
                         if params.len() == 1 {
                             let elem_var = params[0].clone();
-                            let mut inner_l = locals.clone();
-                            inner_l.insert(elem_var.clone());
-                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                            let params = [&elem_var];
+                            self.rewrite_stage(&params, body, locals, var_tys, local_closures);
                             let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
                             collect_free_vars_expr(body, &bound, &mut free);
@@ -2339,7 +2495,7 @@ impl ClosureDefunc {
                                 },
                                 span: s,
                             };
-                            self.generated.push(helper);
+                            self.helpers.push(helper);
                             let mut call_args = vec![CallArg {
                                 mode: ParamMode::Read,
                                 expr: Expr::Var(receiver.clone(), s),
@@ -2365,9 +2521,8 @@ impl ClosureDefunc {
                     if let Expr::Closure { params, body, .. } = &mut args[0].expr {
                         if params.len() == 1 {
                             let elem_var = params[0].clone();
-                            let mut inner_l = locals.clone();
-                            inner_l.insert(elem_var.clone());
-                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                            let params = [&elem_var];
+                            self.rewrite_stage(&params, body, locals, var_tys, local_closures);
                             let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
                             collect_free_vars_expr(body, &bound, &mut free);
@@ -2488,7 +2643,7 @@ impl ClosureDefunc {
                                 },
                                 span: s,
                             };
-                            self.generated.push(helper);
+                            self.helpers.push(helper);
 
                             let mut call_args = vec![CallArg {
                                 mode: ParamMode::Read,
@@ -2514,9 +2669,8 @@ impl ClosureDefunc {
                     if let Expr::Closure { params, body, .. } = &mut args[0].expr {
                         if params.len() == 1 {
                             let elem_var = params[0].clone();
-                            let mut inner_l = locals.clone();
-                            inner_l.insert(elem_var.clone());
-                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                            let params = [&elem_var];
+                            self.rewrite_stage(&params, body, locals, var_tys, local_closures);
                             let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
                             collect_free_vars_expr(body, &bound, &mut free);
@@ -2644,7 +2798,7 @@ impl ClosureDefunc {
                                 },
                                 span: s,
                             };
-                            self.generated.push(helper);
+                            self.helpers.push(helper);
 
                             let mut call_args = vec![CallArg {
                                 mode: ParamMode::Read,
@@ -2672,10 +2826,8 @@ impl ClosureDefunc {
                         if params.len() == 2 {
                             let acc_var = params[0].clone();
                             let elem_var = params[1].clone();
-                            let mut inner_l = locals.clone();
-                            inner_l.insert(acc_var.clone());
-                            inner_l.insert(elem_var.clone());
-                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                            let params = [&acc_var, &elem_var];
+                            self.rewrite_stage(&params, body, locals, var_tys, local_closures);
                             let bound: BTreeSet<String> =
                                 [acc_var.clone(), elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
@@ -2789,7 +2941,7 @@ impl ClosureDefunc {
                                 },
                                 span: s,
                             };
-                            self.generated.push(helper);
+                            self.helpers.push(helper);
 
                             let mut call_args = vec![
                                 CallArg {
@@ -2873,20 +3025,18 @@ impl ClosureDefunc {
                 for a in args.iter_mut() {
                     let _ = self.rewrite_expr(&mut a.expr, locals, var_tys, local_closures);
                 }
-                if let Some((synth_fn, captures, arity)) = local_closures.get(callee) {
-                    if args.len() == *arity {
-                        let s = *span;
-                        let mut new_args: Vec<CallArg> = captures
-                            .iter()
-                            .map(|c| CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(c.clone(), s),
-                                span: s,
-                            })
-                            .collect();
-                        new_args.extend(std::mem::take(args));
-                        *callee = synth_fn.clone();
-                        *args = new_args;
+                if let Some(closure) = local_closures.get(callee) {
+                    if args.len() == closure.params.len() {
+                        let ty_of = |a: &CallArg| self.helpers.ty_of(&a.expr, var_tys);
+                        let tys = args.iter().map(|a| ty_of(a).unwrap_or(TypeExpr::U64));
+                        let tys = tys.collect();
+                        *callee = self.helper_of(closure, tys);
+                        let captures = self.captures(closure);
+                        let kept = closure.kept.iter().zip(captures).map(|(c, p)| CallArg {
+                            mode: p.mode,
+                            ..CallArg::read(Expr::Var(c.clone(), *span))
+                        });
+                        args.splice(0..0, kept);
                     }
                 }
                 false

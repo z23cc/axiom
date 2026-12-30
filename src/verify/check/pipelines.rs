@@ -199,20 +199,21 @@ impl Checker {
         env: &BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> Option<TypeExpr> {
-        let mut env = env.clone();
         let span = step.expr.span();
         let is_fn = |name: &String| !env.contains_key(name) && self.fns.contains_key(name);
         let in_variable = matches!(&step.expr, Expr::Var(name, _) if !is_fn(name));
         let ret = match step.expr.as_closure::<N>().filter(|_| !in_variable) {
             Some((names, body)) => {
+                let mut env = self.captured_env(env);
                 for (name, ty) in names.iter().zip(params) {
                     let param = self.new_var(ty, false, false, true);
                     self.bind(&mut env, name, param, f, span);
                 }
-                self.check_expr(&body, f, active_tier, &mut env, None, in_contract)
+                self.check_closure_body(&body, f, active_tier, env, None, in_contract)
             }
             None => {
-                let ty = self.check_expr(&step.expr, f, active_tier, &mut env, None, in_contract);
+                let env = &mut env.clone();
+                let ty = self.check_expr(&step.expr, f, active_tier, env, None, in_contract);
                 let sig = closure_sig(&ty).filter(|(takes, _)| in_variable && takes.len() == N);
                 let Some((takes, ret)) = sig else {
                     self.error(

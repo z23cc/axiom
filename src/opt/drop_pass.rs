@@ -15,6 +15,7 @@ use hoist::*;
 use provenance::*;
 
 use crate::ast::*;
+use crate::opt::mono::CLOSURE_HELPER;
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,9 +108,46 @@ pub(super) struct InterprocInfo {
     pub(super) fn_names: BTreeSet<String>,
     pub(super) table_names: BTreeSet<String>,
     pub(super) soa_ret_fns: BTreeSet<String>,
+    /// The functions that were closures and can return an argument that they do not own.
+    pub(super) lending_closures: BTreeSet<String>,
 }
 
 impl InterprocInfo {
+    /// Whether `f` can return a value that needs a drop, but belongs to a caller of `f`.
+    fn lends(&self, f: &FnDef) -> bool {
+        if self.kind_from_type(&f.ret_ty).is_none() {
+            return false;
+        }
+        let var_types = f.params.iter().map(|p| (p.name.clone(), p.ty.clone()));
+        let borrowed = f.params.iter().map(|p| p.name.clone()).collect();
+        let returned = block_tail_provenance(
+            &f.body,
+            &var_types.collect(),
+            &borrowed,
+            &BTreeSet::new(),
+            self,
+        );
+        returned.is_some_and(|provenance| provenance != Provenance::Owned)
+    }
+
+    /// The checker lets no function return what it only borrows. But it takes the arguments and the
+    /// result of a closure for words, so a closure can return an argument that is a container. The
+    /// program can do no more with it than with a word.
+    fn find_lending_closures(&mut self, m: &Module) {
+        loop {
+            let found = self.lending_closures.len();
+            for item in &m.items {
+                let Item::Fn(f) = item else { continue };
+                if f.name.starts_with(CLOSURE_HELPER) && self.lends(f) {
+                    self.lending_closures.insert(f.name.clone());
+                }
+            }
+            if self.lending_closures.len() == found {
+                return;
+            }
+        }
+    }
+
     pub(super) fn resolve_ty<'a>(&'a self, ty: &'a TypeExpr) -> &'a TypeExpr {
         resolve_alias_map(ty, &self.type_aliases)
     }
@@ -208,7 +246,7 @@ pub(super) fn infer_expr_type(
         Some(TypeExpr::Typestate(ts, _)) if matches!(peeled, Expr::VariantLit { .. }) => {
             Some(TypeExpr::Named(ts))
         }
-        // As in `infer_veclit_ctor`, where the type of the elements is not known.
+        // As in `veclit_ctor`, where the type of the elements is not known.
         None if matches!(peeled, Expr::VecLit { .. }) => Some(TypeExpr::Named("Vec".into())),
         other => other,
     }
@@ -698,7 +736,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     }
 
     let declared_types = DeclaredTypes::of(m);
-    let ip = InterprocInfo {
+    let mut ip = InterprocInfo {
         custom,
         drop_fn_names,
         struct_owned_fields,
@@ -713,7 +751,9 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         fn_names: existing_fns,
         table_names,
         soa_ret_fns,
+        lending_closures: BTreeSet::new(),
     };
+    ip.find_lending_closures(m);
 
     let mut inserted = 0usize;
     let mut moves_tracked = 0usize;

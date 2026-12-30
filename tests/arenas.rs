@@ -318,7 +318,7 @@ fn a_closure_cannot_keep_arena_memory() {
         // The closure gives back a vector that is not in the arena.
         (
             "fn keep(f: fn(u64) -> Vec<str>) -> u64 { arena { let mut w = f(1); w.push(f\"{6}\"); } 1 }",
-            "let mut v = Vec<str>.new(); keep(|x| v)",
+            "let c = Channel<Vec<str>>.new(); c.send(Vec<str>.new()); keep(|x| c.recv())",
             "keep — cannot store arena-scoped value (str) in 'w'",
         ),
         (

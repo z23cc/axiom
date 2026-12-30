@@ -1,5 +1,6 @@
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
+use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
@@ -634,6 +635,10 @@ fn lower_try_expr(
             for el in elems {
                 lower_try_expr(el, ret_kind, types, locals, pass);
             }
+            let known = types.expr_ty(e, &lookup(locals));
+            if let Expr::VecLit { ty, .. } = e {
+                *ty = known;
+            }
         }
         Expr::FormatStr { parts, .. } => {
             for p in parts {
@@ -721,6 +726,13 @@ impl<'a> Bounds<'a> {
             presize,
         }
     }
+
+    /// Forgets what is known about `name`, which stands for a new variable from here on.
+    fn hide(&mut self, name: &str) {
+        self.indices
+            .retain(|index, vec| index != name && vec != name);
+        self.limits.remove(name);
+    }
 }
 
 pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
@@ -789,29 +801,39 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
     }
 }
 
-fn infer_veclit_ctor(elems: &[Expr], ty_hint: Option<&TypeExpr>) -> (&'static str, &'static str) {
-    if let Some(TypeExpr::Named(n)) = ty_hint {
-        if n == "Vec<f64>" {
-            return ("new_f64", "Vec<f64>");
-        }
-        if n == "Vec<str>" {
-            return ("new_str", "Vec<str>");
-        }
-        if n == "Vec<u8>" {
-            return ("new_u8", "Vec<u8>");
-        }
-        if n == "Vec<f32>" {
-            return ("new_f32", "Vec<f32>");
-        }
-    }
-    if let Some(first) = elems.first() {
-        match first {
-            Expr::FloatLit(_, _) => return ("new_f64", "Vec<f64>"),
-            Expr::StrLit(_, _) | Expr::FormatStr { .. } => return ("new_str", "Vec<str>"),
-            _ => {}
-        }
-    }
-    ("new", "Vec")
+/// The constructor and the type of a vector literal, from the first of `types` that says that the
+/// elements are not plain words.
+fn veclit_ctor<const N: usize>(types: [Option<&TypeExpr>; N]) -> (&'static str, &'static str) {
+    let ctor = |ty: &TypeExpr| match ty {
+        TypeExpr::Named(name) => match name.as_str() {
+            "Vec<f64>" => Some(("new_f64", "Vec<f64>")),
+            "Vec<str>" => Some(("new_str", "Vec<str>")),
+            "Vec<u8>" => Some(("new_u8", "Vec<u8>")),
+            "Vec<f32>" => Some(("new_f32", "Vec<f32>")),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut known = types.into_iter().flatten();
+    known.find_map(ctor).unwrap_or(("new", "Vec"))
+}
+
+/// `name.push(e)` for each `e` of a vector literal.
+fn veclit_pushes(name: &str, elems: &mut Vec<Expr>, span: Span) -> Vec<Stmt> {
+    let push = |expr| Stmt::ExprStmt {
+        expr: Expr::MethodCall {
+            receiver: name.to_string(),
+            method: "push".into(),
+            args: vec![CallArg {
+                mode: ParamMode::Read,
+                expr,
+                span,
+            }],
+            span,
+        },
+        span,
+    };
+    std::mem::take(elems).into_iter().map(push).collect()
 }
 
 fn block_resizes_vec(blk: &Block, vname: &str) -> bool {
@@ -909,7 +931,7 @@ fn lower_ergo_expr(
     stats: &mut MonoStats,
 ) {
     match e {
-        Expr::VecLit { elems, span } => {
+        Expr::VecLit { elems, ty, span } => {
             let s = *span;
             for el in elems.iter_mut() {
                 lower_ergo_expr(
@@ -922,7 +944,7 @@ fn lower_ergo_expr(
                     stats,
                 );
             }
-            let (ctor, vty) = infer_veclit_ctor(elems, None);
+            let (ctor, vty) = veclit_ctor([ty.as_ref()]);
             *counter += 1;
             let tmp = format!("__veclit_{}", *counter);
             vec_kinds.insert(tmp.clone(), vty.to_string());
@@ -938,21 +960,7 @@ fn lower_ergo_expr(
                 },
                 span: s,
             });
-            for el in elems.iter() {
-                hoist.push(Stmt::ExprStmt {
-                    expr: Expr::MethodCall {
-                        receiver: tmp.clone(),
-                        method: "push".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: el.clone(),
-                            span: s,
-                        }],
-                        span: s,
-                    },
-                    span: s,
-                });
-            }
+            hoist.extend(veclit_pushes(&tmp, elems, s));
             *e = Expr::Var(tmp, s);
         }
         Expr::TableIndex { table, key, span } if !table_names.contains(table) => {
@@ -1107,11 +1115,25 @@ fn lower_ergo_expr(
                 counter,
                 stats,
             );
+            // The variables of a pattern can hide an index or its vector.
+            let unknown = Bounds::new(&[], safe_bounds.presize);
             for a in arms {
+                let bounds = match a.pattern {
+                    Pattern::Bind(_) | Pattern::Tuple(_) | Pattern::Or(_) => &unknown,
+                    Pattern::Variant { bind: Some(_), .. } => &unknown,
+                    _ => safe_bounds,
+                };
                 for e in a.guard.iter_mut().chain([&mut a.body]) {
-                    lower_ergo_in_place(e, table_names, vec_kinds, safe_bounds, counter, stats);
+                    lower_ergo_in_place(e, table_names, vec_kinds, bounds, counter, stats);
                 }
             }
+        }
+        Expr::Closure { params, body, .. } => {
+            // The parameters hide what these names stand for around the closure.
+            let mut kinds = vec_kinds.clone();
+            kinds.retain(|name, _| !params.contains(name));
+            let bounds = Bounds::new(&[], safe_bounds.presize);
+            lower_ergo_in_place(body, table_names, &mut kinds, &bounds, counter, stats);
         }
         _ => {}
     }
@@ -1456,8 +1478,22 @@ fn lower_ergo_block(
                 span,
                 ..
             } => {
-                safe_bounds.limits.remove(name.as_str());
-                if let Expr::VecLit { elems, .. } = value {
+                let mut used = BTreeSet::new();
+                if let Expr::VecLit { ty: known, .. } = &mut *value {
+                    if ty.is_some() {
+                        *known = ty.clone();
+                    }
+                    collect_free_vars_expr(value, &BTreeSet::new(), &mut used);
+                }
+                // `let v = [v[0], 1]` reads the `v` before it, so it is not made in the new `v`.
+                let in_place = !used.contains(name);
+                if let (
+                    Expr::VecLit {
+                        elems, ty: known, ..
+                    },
+                    true,
+                ) = (&mut *value, in_place)
+                {
                     let s = *span;
                     for el in elems.iter_mut() {
                         lower_ergo_expr(
@@ -1470,25 +1506,10 @@ fn lower_ergo_block(
                             stats,
                         );
                     }
-                    let (ctor, vty) = infer_veclit_ctor(elems, ty.as_ref());
-                    let vname = name.clone();
-                    let pushes: Vec<Stmt> = elems
-                        .iter()
-                        .map(|el| Stmt::ExprStmt {
-                            expr: Expr::MethodCall {
-                                receiver: vname.clone(),
-                                method: "push".into(),
-                                args: vec![CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: el.clone(),
-                                    span: s,
-                                }],
-                                span: s,
-                            },
-                            span: s,
-                        })
-                        .collect();
-                    vec_kinds.insert(vname, vty.to_string());
+                    let (ctor, vty) = veclit_ctor([ty.as_ref(), known.as_ref()]);
+                    let pushes = veclit_pushes(name, elems, s);
+                    vec_kinds.insert(name.clone(), vty.to_string());
+                    safe_bounds.hide(name);
                     if ty.is_none() {
                         *ty = Some(TypeExpr::Named(vty.to_string()));
                     }
@@ -1512,6 +1533,7 @@ fn lower_ergo_block(
                     counter,
                     stats,
                 );
+                safe_bounds.hide(name);
                 if let Some(TypeExpr::Named(n)) = ty {
                     vec_kinds.insert(name.clone(), n.clone());
                 } else if let Expr::MethodCall {
@@ -1655,7 +1677,7 @@ fn lower_ergo_block(
                     vn
                 };
                 let mut child_sb = safe_bounds.clone();
-                child_sb.limits.remove(var.as_str());
+                child_sb.hide(var);
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
                 let use_unchecked = !block_resizes_vec(body, &recv_name);
                 if use_unchecked {
@@ -1735,7 +1757,7 @@ fn lower_ergo_block(
                     stats,
                 );
                 let mut child_sb = safe_bounds.clone();
-                child_sb.limits.remove(var.as_str());
+                child_sb.hide(var);
                 if matches!(start, Expr::IntLit(0, _)) {
                     if let Expr::MethodCall {
                         receiver, method, ..
@@ -1779,7 +1801,7 @@ fn lower_ergo_block(
                     stats,
                 );
                 let mut child_sb = safe_bounds.clone();
-                child_sb.limits.remove(var.as_str());
+                child_sb.hide(var);
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);

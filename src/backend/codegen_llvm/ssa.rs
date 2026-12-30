@@ -712,7 +712,12 @@ impl LlvmCodegen<'_> {
         self.unbox_i64_to_ty(&raw, unwrapped, ir)
     }
 
-    fn emit_llvm_coerce(&mut self, val: &LlvmVal, target_ty: &TypeExpr, ir: &mut String) -> String {
+    pub(super) fn emit_llvm_coerce(
+        &mut self,
+        val: &LlvmVal,
+        target_ty: &TypeExpr,
+        ir: &mut String,
+    ) -> String {
         let from_lty = self.llvm_ty(&val.ty);
         let to_lty = self.llvm_ty(target_ty);
         if from_lty == to_lty {

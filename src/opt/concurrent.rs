@@ -1133,7 +1133,10 @@ fn collect_free_vars_block(blk: &Block, bound: &mut BTreeSet<String>, free: &mut
                 collect_free_vars_expr(value, &local_bound, free);
             }
             Stmt::ExprStmt { expr, .. } => collect_free_vars_expr(expr, &local_bound, free),
-            Stmt::Return { value: Some(v), .. } => collect_free_vars_expr(v, &local_bound, free),
+            Stmt::Return { value: Some(v), .. }
+            | Stmt::Fail {
+                message: Some(v), ..
+            } => collect_free_vars_expr(v, &local_bound, free),
             Stmt::If {
                 cond,
                 then_blk,
@@ -1189,7 +1192,11 @@ fn collect_free_vars_block(blk: &Block, bound: &mut BTreeSet<String>, free: &mut
     }
 }
 
-fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSet<String>) {
+pub(crate) fn collect_free_vars_expr(
+    e: &Expr,
+    bound: &BTreeSet<String>,
+    free: &mut BTreeSet<String>,
+) {
     match e {
         Expr::Var(v, _) => {
             if !bound.contains(v) {
@@ -1224,10 +1231,21 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSe
                 collect_free_vars_expr(&a.expr, bound, free);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_free_vars_expr(receiver, bound, free);
+            for a in args {
+                collect_free_vars_expr(&a.expr, bound, free);
+            }
+        }
         Expr::Call { args, .. } => {
             for a in args {
                 collect_free_vars_expr(&a.expr, bound, free);
             }
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut inner = bound.clone();
+            inner.extend(params.iter().cloned());
+            collect_free_vars_expr(body, &inner, free);
         }
         Expr::Binary { lhs, rhs, .. } => {
             collect_free_vars_expr(lhs, bound, free);
@@ -1238,7 +1256,13 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSe
         | Expr::Declassify { expr: x, .. }
         | Expr::Sanitize { expr: x, .. }
         | Expr::Comptime { expr: x, .. }
-        | Expr::Try { expr: x, .. } => collect_free_vars_expr(x, bound, free),
+        | Expr::Try { expr: x, .. }
+        | Expr::Old(x, _) => collect_free_vars_expr(x, bound, free),
+        Expr::VecLit { elems, .. } => {
+            for el in elems {
+                collect_free_vars_expr(el, bound, free);
+            }
+        }
         Expr::TableIndex { table, key, .. } => {
             if !bound.contains(table) {
                 free.insert(table.clone());

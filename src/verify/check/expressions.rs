@@ -3,7 +3,7 @@ use super::*;
 mod calls;
 mod methods;
 use super::maps::KeyUse;
-use crate::verify::expr_ty::{container_elem_ty, container_method_ty};
+use crate::verify::expr_ty::{container_elem_ty, container_method_ty, vec_elem_ty};
 
 impl Checker {
     pub(super) fn container_method_ty(
@@ -834,6 +834,7 @@ impl Checker {
                                         in_contract,
                                     );
                                 }
+                                self.refuse_moved_closure(cinfo.binding_id, f, *span);
                                 return match TypeExpr::parse(ret_s) {
                                     TypeExpr::Named(_) => TypeExpr::U64,
                                     ty => ty,
@@ -1163,12 +1164,12 @@ impl Checker {
                 res_ty
             }
             Expr::Closure { params, body, span } => {
-                let mut cenv = env.clone();
+                let mut cenv = self.captured_env(env);
                 for p in params {
                     let vi = self.new_var(TypeExpr::U64, false, false, true);
                     self.bind(&mut cenv, p, vi, f, *span);
                 }
-                let ret_ty = self.check_expr(body, f, active_tier, &mut cenv, None, in_contract);
+                let ret_ty = self.check_closure_body(body, f, active_tier, cenv, None, in_contract);
                 TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret_ty.display()))
             }
             Expr::Comptime { expr: inner, .. } => {
@@ -1422,6 +1423,16 @@ impl Checker {
                     let t = self.check_expr(el, f, active_tier, env, None, in_contract);
                     if elem_ty.is_none() {
                         elem_ty = Some(t);
+                    }
+                }
+                let elem_ty = elem_ty.map(|ty| match self.resolve_alias(&ty) {
+                    scalar @ (TypeExpr::F64 | TypeExpr::Str) => scalar.clone(),
+                    _ => ty,
+                });
+                // `[1.5]` is also a `Vec<Price>` for `type Price = f64`.
+                if let (Some(ty), Some(TypeExpr::Named(vec))) = (&elem_ty, expected) {
+                    if vec_elem_ty(vec).is_some_and(|elem| self.resolve_alias(&elem) == ty) {
+                        return TypeExpr::Named(vec.clone());
                     }
                 }
                 match elem_ty {

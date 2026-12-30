@@ -921,7 +921,19 @@ fn block_is_readonly_pure<'a>(blk: &'a Block, is_pure: &mut impl FnMut(&'a str) 
         .is_none_or(|t| expr_is_readonly_pure(t, is_pure))
 }
 
-fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
+struct PureFn {
+    ret_ty: TypeExpr,
+    /// Which parameters can be, or have in them, a container, which can have more than one name.
+    reads_container: Vec<bool>,
+}
+
+fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, PureFn> {
+    let reads_container = |p: &Param| {
+        !matches!(
+            p.ty,
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str
+        )
+    };
     let mut pure = BTreeMap::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
@@ -940,7 +952,11 @@ fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
                     p.mode == ParamMode::Read && !is_channel
                 })
             {
-                pure.insert(f.name.clone(), f.ret_ty.clone());
+                let pure_fn = PureFn {
+                    ret_ty: f.ret_ty.clone(),
+                    reads_container: f.params.iter().map(reads_container).collect(),
+                };
+                pure.insert(f.name.clone(), pure_fn);
             }
         }
     }
@@ -967,7 +983,42 @@ fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
     pure
 }
 
-fn collect_loop_mutated_vars(blk: &Block, mutated: &mut BTreeSet<String>) {
+/// What `collect_stmt_mutated_vars` finds.
+pub(crate) trait MutatedVars {
+    /// `name` stands for a new variable, or gets another value.
+    fn rebound(&mut self, name: &str);
+
+    /// The value in `name` can change in place.
+    fn changed_in_place(&mut self, name: &str);
+
+    fn bound(&mut self, name: &str, _ty: Option<&TypeExpr>, _value: &Expr) {
+        self.rebound(name);
+    }
+
+    fn method_called(&mut self, receiver: &str, method: &str) {
+        let is_module = matches!(receiver, "Str" | "Vec" | "Map" | "StrMap" | "StrBuf");
+        if !is_module && !is_readonly_method(method) {
+            self.changed_in_place(receiver);
+        }
+    }
+
+    /// The arguments follow, as uses.
+    fn called(&mut self, _callee: &str, _args: &[CallArg]) {}
+
+    fn used(&mut self, _name: &str) {}
+}
+
+impl MutatedVars for BTreeSet<String> {
+    fn rebound(&mut self, name: &str) {
+        self.insert(name.to_string());
+    }
+
+    fn changed_in_place(&mut self, name: &str) {
+        self.insert(name.to_string());
+    }
+}
+
+fn collect_loop_mutated_vars(blk: &Block, mutated: &mut impl MutatedVars) {
     for s in &blk.stmts {
         collect_stmt_mutated_vars(s, mutated);
     }
@@ -976,18 +1027,19 @@ fn collect_loop_mutated_vars(blk: &Block, mutated: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut BTreeSet<String>) {
+pub(crate) fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut impl MutatedVars) {
     match s {
-        Stmt::Let { name, value, .. } => {
-            mutated.insert(name.clone());
+        Stmt::Let {
+            name, ty, value, ..
+        } => {
+            mutated.bound(name, ty.as_ref(), value);
             collect_expr_mutated_vars(value, mutated);
         }
         Stmt::Assign { target, value, .. } => {
             match target {
-                LValue::Var(v, _)
-                | LValue::Field { base: v, .. }
-                | LValue::Index { base: v, .. } => {
-                    mutated.insert(v.clone());
+                LValue::Var(v, _) => mutated.rebound(v),
+                LValue::Field { base: v, .. } | LValue::Index { base: v, .. } => {
+                    mutated.changed_in_place(v);
                 }
                 LValue::TableField { key, .. } => collect_expr_mutated_vars(key, mutated),
             }
@@ -1031,7 +1083,7 @@ fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut BTreeSet<String>) {
             body,
             ..
         } => {
-            mutated.insert(var.clone());
+            mutated.rebound(var);
             collect_expr_mutated_vars(start, mutated);
             collect_expr_mutated_vars(end, mutated);
             collect_loop_mutated_vars(body, mutated);
@@ -1039,7 +1091,7 @@ fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut BTreeSet<String>) {
         Stmt::ForIn {
             var, iter, body, ..
         } => {
-            mutated.insert(var.clone());
+            mutated.rebound(var);
             collect_expr_mutated_vars(iter, mutated);
             collect_loop_mutated_vars(body, mutated);
         }
@@ -1050,33 +1102,48 @@ fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_args_mutated_vars(args: &[CallArg], mutated: &mut BTreeSet<String>) {
+fn collect_args_mutated_vars(args: &[CallArg], mutated: &mut impl MutatedVars) {
     for a in args {
-        if a.mode != ParamMode::Read {
-            mutated.extend(root_var(&a.expr).map(String::from));
+        if let (ParamMode::Mut | ParamMode::Take, Some(name)) = (a.mode, root_var(&a.expr)) {
+            mutated.changed_in_place(name);
         }
         collect_expr_mutated_vars(&a.expr, mutated);
     }
 }
 
-fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
+fn collect_pattern_mutated_vars(pattern: &Pattern, mutated: &mut impl MutatedVars) {
+    match pattern {
+        Pattern::Bind(name) => mutated.rebound(name),
+        Pattern::Variant { bind, .. } => bind.iter().for_each(|name| mutated.rebound(name)),
+        Pattern::Tuple(parts) | Pattern::Or(parts) => {
+            for part in parts {
+                collect_pattern_mutated_vars(part, mutated);
+            }
+        }
+        Pattern::Wildcard
+        | Pattern::Int(_)
+        | Pattern::Range { .. }
+        | Pattern::Bool(_)
+        | Pattern::Str(_) => {}
+    }
+}
+
+pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars) {
     match e {
         Expr::IntLit(..)
         | Expr::FloatLit(..)
         | Expr::BoolLit(..)
         | Expr::StrLit(..)
         | Expr::UnitLit(_)
-        | Expr::Var(..)
         | Expr::Hole { .. } => {}
+        Expr::Var(name, _) => mutated.used(name),
         Expr::MethodCall {
             receiver,
             method,
             args,
             ..
         } => {
-            if !is_readonly_method(method) {
-                mutated.insert(receiver.clone());
-            }
+            mutated.method_called(receiver, method);
             collect_args_mutated_vars(args, mutated);
         }
         Expr::MethodCallExpr {
@@ -1085,13 +1152,16 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
             args,
             ..
         } => {
-            if !is_readonly_method(method) {
-                mutated.extend(root_var(receiver).map(String::from));
+            if let (false, Some(name)) = (is_readonly_method(method), root_var(receiver)) {
+                mutated.changed_in_place(name);
             }
             collect_expr_mutated_vars(receiver, mutated);
             collect_args_mutated_vars(args, mutated);
         }
-        Expr::Call { args, .. } => collect_args_mutated_vars(args, mutated),
+        Expr::Call { callee, args, .. } => {
+            mutated.called(callee, args);
+            collect_args_mutated_vars(args, mutated);
+        }
         Expr::Binary { lhs, rhs, .. } => {
             collect_expr_mutated_vars(lhs, mutated);
             collect_expr_mutated_vars(rhs, mutated);
@@ -1103,8 +1173,11 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
         | Expr::Try { expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
-        | Expr::Closure { body: expr, .. } => collect_expr_mutated_vars(expr, mutated),
+        | Expr::Comptime { expr, .. } => collect_expr_mutated_vars(expr, mutated),
+        Expr::Closure { params, body, .. } => {
+            params.iter().for_each(|name| mutated.rebound(name));
+            collect_expr_mutated_vars(body, mutated);
+        }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, value) in fields {
                 collect_expr_mutated_vars(value, mutated);
@@ -1126,6 +1199,7 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
         Expr::Handle { body, arms, .. } => {
             collect_expr_mutated_vars(body, mutated);
             for arm in arms {
+                arm.params.iter().for_each(|name| mutated.rebound(name));
                 collect_expr_mutated_vars(&arm.body, mutated);
             }
         }
@@ -1144,6 +1218,7 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
         } => {
             collect_expr_mutated_vars(scrutinee, mutated);
             for arm in arms {
+                collect_pattern_mutated_vars(&arm.pattern, mutated);
                 if let Some(g) = &arm.guard {
                     collect_expr_mutated_vars(g, mutated);
                 }
@@ -1153,31 +1228,146 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
     }
 }
 
-fn expr_is_pure_loop_invariant(
-    e: &Expr,
-    mutated: &BTreeSet<String>,
-    pure_fns: &BTreeMap<String, TypeExpr>,
-) -> bool {
-    match e {
-        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) | Expr::StrLit(_, _) => {
-            true
+/// Finds the vectors of a function that have only one name.
+struct VectorNames<'f> {
+    pure_fns: &'f BTreeMap<String, PureFn>,
+    /// How often a `let` makes a new vector of scalars with this name, and how often the name
+    /// can stand for something else or give the vector another name.
+    counts: BTreeMap<String, (usize, isize)>,
+}
+
+impl VectorNames<'_> {
+    fn of(f: &FnDef, pure_fns: &BTreeMap<String, PureFn>) -> BTreeSet<String> {
+        let counts = BTreeMap::new();
+        let mut names = VectorNames { pure_fns, counts };
+        f.params.iter().for_each(|p| names.rebound(&p.name));
+        collect_loop_mutated_vars(&f.body, &mut names);
+        let counts = names.counts.into_iter();
+        let single = counts.filter(|(_, count)| *count == (1, 0));
+        single.map(|(name, _)| name).collect()
+    }
+
+    fn count(&mut self, name: &str) -> &mut (usize, isize) {
+        self.counts.entry(name.to_string()).or_default()
+    }
+}
+
+impl MutatedVars for VectorNames<'_> {
+    fn rebound(&mut self, name: &str) {
+        self.count(name).1 += 1;
+    }
+
+    fn changed_in_place(&mut self, _name: &str) {}
+
+    fn bound(&mut self, name: &str, ty: Option<&TypeExpr>, value: &Expr) {
+        let of_scalars = |ty: &TypeExpr| {
+            matches!(ty, TypeExpr::Named(name) if matches!(
+                name.as_str(),
+                "Vec" | "Vec<u64>" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
+            ))
+        };
+        match value {
+            Expr::MethodCall {
+                receiver, method, ..
+            } if receiver == "Vec"
+                && (method.starts_with("new") || method.starts_with("with_capacity"))
+                && ty.is_none_or(of_scalars) =>
+            {
+                self.count(name).0 += 1;
+            }
+            _ => self.rebound(name),
         }
-        Expr::Var(v, _) => !mutated.contains(v),
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_is_pure_loop_invariant(lhs, mutated, pure_fns)
-                && expr_is_pure_loop_invariant(rhs, mutated, pure_fns)
+    }
+
+    fn method_called(&mut self, receiver: &str, method: &str) {
+        let gives_no_name = matches!(
+            method,
+            "push"
+                | "set"
+                | "set_unchecked"
+                | "pop"
+                | "clear"
+                | "reserve"
+                | "sort"
+                | "reverse"
+                | "__drop"
+        );
+        if !gives_no_name && !is_readonly_method(method) {
+            self.rebound(receiver);
         }
-        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
-            expr_is_pure_loop_invariant(expr, mutated, pure_fns)
+    }
+
+    fn called(&mut self, callee: &str, args: &[CallArg]) {
+        // It returns a scalar, so its parameter is no other name after the call.
+        if self.pure_fns.contains_key(callee) {
+            for arg in args {
+                if let Expr::Var(name, _) = &arg.expr {
+                    self.count(name).1 -= 1;
+                }
+            }
         }
-        Expr::Call { callee, args, .. } => {
-            pure_fns.contains_key(callee)
-                && args.iter().all(|a| {
-                    a.mode == ParamMode::Read
-                        && expr_is_pure_loop_invariant(&a.expr, mutated, pure_fns)
-                })
+    }
+
+    fn used(&mut self, name: &str) {
+        self.rebound(name);
+    }
+}
+
+/// What the body of a loop changes.
+struct LoopChanges<'f> {
+    vars: BTreeSet<String>,
+    /// The changed value can have another name, too, if it is not in one of `single_names`.
+    in_place: bool,
+    single_names: &'f BTreeSet<String>,
+}
+
+impl MutatedVars for LoopChanges<'_> {
+    fn rebound(&mut self, name: &str) {
+        self.vars.rebound(name);
+    }
+
+    fn changed_in_place(&mut self, name: &str) {
+        self.vars.changed_in_place(name);
+        self.in_place = true;
+    }
+}
+
+impl LoopChanges<'_> {
+    /// Whether `callee` is pure and gives the same value in each turn of the loop for these `args`.
+    fn keep_call<'p>(
+        &self,
+        callee: &str,
+        args: &[CallArg],
+        pure_fns: &'p BTreeMap<String, PureFn>,
+    ) -> Option<&'p PureFn> {
+        let pure_fn = pure_fns.get(callee)?;
+        let has_one_name =
+            |e: &Expr| matches!(e, Expr::Var(name, _) if self.single_names.contains(name));
+        let is_fixed = |(arg, reads_container): (&CallArg, &bool)| {
+            arg.mode == ParamMode::Read
+                && !(self.in_place && *reads_container && !has_one_name(&arg.expr))
+                && self.keep_expr(&arg.expr, pure_fns)
+        };
+        let mut args = args.iter().zip(&pure_fn.reads_container);
+        args.all(is_fixed).then_some(pure_fn)
+    }
+
+    fn keep_expr(&self, e: &Expr, pure_fns: &BTreeMap<String, PureFn>) -> bool {
+        match e {
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StrLit(_, _) => true,
+            Expr::Var(v, _) => !self.vars.contains(v),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.keep_expr(lhs, pure_fns) && self.keep_expr(rhs, pure_fns)
+            }
+            Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+                self.keep_expr(expr, pure_fns)
+            }
+            Expr::Call { callee, args, .. } => self.keep_call(callee, args, pure_fns).is_some(),
+            _ => false,
         }
-        _ => false,
     }
 }
 
@@ -1185,12 +1375,12 @@ fn expr_is_pure_loop_invariant(
 /// leave the loop: a call after it does not always run, and hoisted it could trap for nothing.
 fn hoist_pure_calls_in_expr(
     e: &mut Expr,
-    mutated: &BTreeSet<String>,
-    pure_fns: &BTreeMap<String, TypeExpr>,
+    changes: &LoopChanges,
+    pure_fns: &BTreeMap<String, PureFn>,
     hoisted: &mut Vec<Stmt>,
     counter: &mut usize,
 ) -> bool {
-    let mut walk = |e: &mut Expr| hoist_pure_calls_in_expr(e, mutated, pure_fns, hoisted, counter);
+    let mut walk = |e: &mut Expr| hoist_pure_calls_in_expr(e, changes, pure_fns, hoisted, counter);
     match e {
         Expr::IntLit(..)
         | Expr::FloatLit(..)
@@ -1199,24 +1389,19 @@ fn hoist_pure_calls_in_expr(
         | Expr::UnitLit(_)
         | Expr::Var(..) => true,
         Expr::Call { callee, args, span } => {
-            if let Some(rty) = pure_fns.get(callee).cloned() {
-                if args.iter().all(|a| {
-                    a.mode == ParamMode::Read
-                        && expr_is_pure_loop_invariant(&a.expr, mutated, pure_fns)
-                }) {
-                    *counter += 1;
-                    let tmp = format!("__licm_pure_{}", *counter);
-                    let s = *span;
-                    let call_expr = std::mem::replace(e, Expr::Var(tmp.clone(), s));
-                    hoisted.push(Stmt::Let {
-                        mutable: false,
-                        name: tmp,
-                        ty: Some(rty),
-                        value: call_expr,
-                        span: s,
-                    });
-                    return true;
-                }
+            if let Some(pure_fn) = changes.keep_call(callee, args, pure_fns) {
+                *counter += 1;
+                let tmp = format!("__licm_pure_{}", *counter);
+                let s = *span;
+                let call_expr = std::mem::replace(e, Expr::Var(tmp.clone(), s));
+                hoisted.push(Stmt::Let {
+                    mutable: false,
+                    name: tmp,
+                    ty: Some(pure_fn.ret_ty.clone()),
+                    value: call_expr,
+                    span: s,
+                });
+                return true;
             }
             args.iter_mut().all(|a| walk(&mut a.expr))
         }
@@ -1245,7 +1430,8 @@ fn hoist_pure_calls_in_expr(
 
 fn hoist_pure_calls_in_block(
     blk: &mut Block,
-    pure_fns: &BTreeMap<String, TypeExpr>,
+    pure_fns: &BTreeMap<String, PureFn>,
+    single_names: &BTreeSet<String>,
     counter: &mut usize,
     total_hoisted: &mut usize,
 ) {
@@ -1260,13 +1446,16 @@ fn hoist_pure_calls_in_block(
                 body,
                 span,
             } => {
-                hoist_pure_calls_in_block(body, pure_fns, counter, total_hoisted);
-                let mut mutated = BTreeSet::new();
-                mutated.insert(var.clone());
-                collect_loop_mutated_vars(body, &mut mutated);
+                hoist_pure_calls_in_block(body, pure_fns, single_names, counter, total_hoisted);
+                let mut changes = LoopChanges {
+                    vars: BTreeSet::from([var.clone()]),
+                    in_place: false,
+                    single_names,
+                };
+                collect_loop_mutated_vars(body, &mut changes);
                 let mut hoisted = Vec::new();
                 let mut walk = |e: &mut Expr| {
-                    hoist_pure_calls_in_expr(e, &mutated, pure_fns, &mut hoisted, counter)
+                    hoist_pure_calls_in_expr(e, &changes, pure_fns, &mut hoisted, counter)
                 };
                 // Only hoist from unconditional prefix statements before any early exit / branch.
                 for bs in &mut body.stmts {
@@ -1340,9 +1529,8 @@ fn hoist_pure_calls_in_block(
             Stmt::If {
                 then_blk, else_blk, ..
             } => {
-                hoist_pure_calls_in_block(then_blk, pure_fns, counter, total_hoisted);
-                if let Some(eb) = else_blk {
-                    hoist_pure_calls_in_block(eb, pure_fns, counter, total_hoisted);
+                for blk in [Some(then_blk), else_blk.as_mut()].into_iter().flatten() {
+                    hoist_pure_calls_in_block(blk, pure_fns, single_names, counter, total_hoisted);
                 }
             }
             Stmt::While { body, .. }
@@ -1351,7 +1539,7 @@ fn hoist_pure_calls_in_block(
             | Stmt::Parallel { body, .. }
             | Stmt::Spawn { body, .. }
             | Stmt::Arena { body, .. } => {
-                hoist_pure_calls_in_block(body, pure_fns, counter, total_hoisted);
+                hoist_pure_calls_in_block(body, pure_fns, single_names, counter, total_hoisted);
             }
             _ => {}
         }
@@ -1365,12 +1553,18 @@ fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
     if pure_fns.is_empty() {
         return 0;
     }
-    let mut counter = 0usize;
-    let mut total = 0usize;
+    let any_reads_container = pure_fns.values().any(|f| f.reads_container.contains(&true));
+    let (mut counter, mut total) = (0, 0);
     for item in &mut m.items {
         if let Item::Fn(f) = item {
             if f.type_params.is_empty() && f.tier != Tier::Gpu {
-                hoist_pure_calls_in_block(&mut f.body, &pure_fns, &mut counter, &mut total);
+                let single_names = if any_reads_container {
+                    VectorNames::of(f, &pure_fns)
+                } else {
+                    BTreeSet::new()
+                };
+                let (counter, total) = (&mut counter, &mut total);
+                hoist_pure_calls_in_block(&mut f.body, &pure_fns, &single_names, counter, total);
             }
         }
     }
@@ -1400,5 +1594,39 @@ fn leaf(x: u64) -> u64 { match x { 0 => 1, _ => 2, } }
             pure.keys().map(String::as_str).collect::<Vec<_>>(),
             ["identity", "left", "right"]
         );
+    }
+
+    #[test]
+    fn a_loop_can_change_one_vector_and_keep_a_call_on_another_one() {
+        for (body, hoisted) in [
+            ("let w = Vec.new(); let mut v = Vec.new(); LOOP", 1),
+            ("let mut w = Vec.new(); w.push(1); let n = size(w); let mut v = Vec.new(); LOOP w.len()", 1),
+            ("let w = Vec.new(); let mut v = Vec.new(); LOOP w.__drop();", 1),
+            // `w` can be another name of `v`.
+            ("let mut w = Vec.new(); let mut v = w; LOOP", 0),
+            ("let w = Vec.new(); let mut v = Vec.new(); v = w; LOOP", 0),
+            ("let w = Vec.new(); let mut v = same(w); LOOP", 0),
+            ("let w = Vec.new(); let p = P { v: w }; let mut v = p.v; LOOP", 0),
+            ("let mut v = Vec.new(); let w = v; LOOP", 0),
+            ("let mut v = Vec.new(); let w = same(v); LOOP", 0),
+            ("let mut w = Vec.new(); let mut v = w.slice(0, 1); LOOP", 0),
+            ("let w = p; let mut v = Vec.new(); LOOP", 0),
+            ("let w = Vec.new(); let mut v = Vec.new(); for i in 0..9 { w.push(size(w)); }", 0),
+        ] {
+            let body = body.replace("LOOP", "for i in 0..9 { v.push(size(w)); }");
+            let source = format!(
+                "module m
+                 struct P {{ v: Vec<u64> }}
+                 fn size(v: Vec<u64>) -> u64 {{ v.len() }}
+                 fn same(v: Vec<u64>) -> Vec<u64> {{ v }}
+                 fn f(p: Vec<u64>) {{ {body} }}"
+            );
+            let mut module = crate::parser::parse_module(&source).unwrap();
+            assert_eq!(
+                hoist_pure_loop_invariant_calls(&mut module),
+                hoisted,
+                "{body}"
+            );
+        }
     }
 }

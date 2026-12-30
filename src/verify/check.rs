@@ -12,10 +12,12 @@ pub use arenas::{capture_report, CallbackCapture, CaptureReport, FunctionCapture
 
 use crate::ast::*;
 use crate::fmt;
+use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
-use crate::verify::expr_ty::builtin_method_ty;
+use crate::verify::effects::collect_expr_calls;
+use crate::verify::expr_ty::{builtin_method_ty, closure_sig};
 pub(crate) use arenas::unsafe_arenas;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,6 +357,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         loop_depth: 0,
         next_binding_id: 1,
         moved_bindings: BTreeMap::new(),
+        borrowing_closures: BTreeMap::new(),
         diagnostics: Vec::new(),
         holes: Vec::new(),
         hole_counter: 0,
@@ -715,6 +718,8 @@ struct Checker {
     loop_depth: usize,
     next_binding_id: usize,
     moved_bindings: BTreeMap<usize, usize>,
+    /// The closures that borrow the value of a variable.
+    borrowing_closures: BTreeMap<usize, Vec<usize>>,
     diagnostics: Vec<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
@@ -792,6 +797,55 @@ impl Checker {
                 info.moved_line = Some(line);
             }
             self.moved_bindings.entry(info.binding_id).or_insert(line);
+            // A closure cannot run without the value that it borrows.
+            let mut moved = vec![info.binding_id];
+            while let Some(id) = moved.pop() {
+                for closure in self.borrowing_closures.get(&id).into_iter().flatten() {
+                    self.moved_bindings.entry(*closure).or_insert(line);
+                    moved.push(*closure);
+                }
+            }
+            self.sync_env_moved(env);
+        }
+    }
+
+    /// Notes which variables of `env` the new `closure` with this `value` borrows.
+    pub(super) fn note_borrows(
+        &mut self,
+        closure: &VarInfo,
+        value: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let Expr::Closure { params, body, .. } = value else {
+            return;
+        };
+        let params = params.iter().cloned().collect();
+        let mut used = BTreeSet::new();
+        collect_free_vars_expr(body, &params, &mut used);
+        let mut called = BTreeSet::new();
+        collect_expr_calls(body, &mut called);
+        let called = called.iter().filter_map(|name| name.strip_prefix("fn:"));
+        for name in used.iter().map(String::as_str).chain(called) {
+            let Some(info) = env.get(name).filter(|_| !params.contains(name)) else {
+                continue;
+            };
+            if self.is_owned_heap_handle_ty(&info.ty) || closure_sig(&info.ty).is_some() {
+                let closures = self.borrowing_closures.entry(info.binding_id).or_default();
+                closures.push(closure.binding_id);
+            }
+        }
+    }
+
+    /// Refuses to run a closure when a value that it borrows is gone. `closure` is its binding id.
+    pub(super) fn refuse_moved_closure(&mut self, closure: usize, f: &FnDef, span: Span) {
+        if let Some(line) = self.moved_bindings.get(&closure) {
+            self.error(
+                "AFFINE_USE_AFTER_MOVE",
+                &f.name,
+                span,
+                format!("this closure uses a value that was moved at line {line}"),
+                vec!["run the closure before the value is moved".into()],
+            );
         }
     }
 
@@ -876,6 +930,17 @@ impl Checker {
         self.expr_may_borrow_handle(tail, &local_env)
     }
 
+    /// Whether the value of `arm` is a field of the variant that its pattern binds.
+    pub(super) fn moves_out_of_variant(arm: &MatchArm) -> bool {
+        let Pattern::Variant { bind: Some(b), .. } = &arm.pattern else {
+            return false;
+        };
+        let Expr::FieldAccess { expr, .. } = Self::peel_transparent_expr(&arm.body) else {
+            return false;
+        };
+        matches!(Self::peel_transparent_expr(expr), Expr::Var(v, _) if v == b)
+    }
+
     pub(super) fn expr_may_borrow_handle(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
         match Self::peel_transparent_expr(e) {
             Expr::Var(vn, _) => env.get(vn).is_some_and(|v| !v.owned),
@@ -895,6 +960,67 @@ impl Checker {
             }),
             _ => false,
         }
+    }
+
+    /// The variables that a closure captures out of `env`. It can run more than once, so it only
+    /// borrows them.
+    pub(super) fn captured_env(
+        &self,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> BTreeMap<String, VarInfo> {
+        let mut captured = env.clone();
+        for info in captured.values_mut() {
+            info.owned &= !self.is_owned_heap_handle_ty(&info.ty);
+        }
+        captured
+    }
+
+    /// The type of the `body` of a closure that sees the variables of `env`.
+    pub(super) fn check_closure_body(
+        &mut self,
+        body: &Expr,
+        f: &FnDef,
+        active_tier: Tier,
+        mut env: BTreeMap<String, VarInfo>,
+        expected: Option<&TypeExpr>,
+        in_contract: bool,
+    ) -> TypeExpr {
+        let before = self.diagnostics.len();
+        let ty = self.check_expr(body, f, active_tier, &mut env, expected, in_contract);
+        let borrows = match Self::peel_transparent_expr(body) {
+            // The check of the arm refuses to move a field out of a variant that is borrowed.
+            Expr::Match { arms, .. } => arms.iter().any(|arm| {
+                !Self::expr_always_terminates(&arm.body)
+                    && !Self::moves_out_of_variant(arm)
+                    && self.expr_may_borrow_handle(&arm.body, &env)
+            }),
+            body => self.expr_may_borrow_handle(body, &env),
+        };
+        if self.diagnostics.len() == before && self.is_owned_heap_handle_ty(&ty) && borrows {
+            self.error(
+                "MVS_BORROW_ESCAPE_RETURN",
+                &f.name,
+                body.span(),
+                format!(
+                    "a closure cannot return a value that it only borrows ({})",
+                    ty.display()
+                ),
+                vec![],
+            );
+        }
+        for d in &mut self.diagnostics[before..] {
+            if d.code == "MVS_BORROW_ESCAPE_RETURN" || d.code == "MVS_MOVE_FROM_BORROW" {
+                // `take` in the signature of the function would not change this.
+                let advice = d.message.find("; ").unwrap_or(d.message.len());
+                d.message.truncate(advice);
+                d.auto_patches.clear();
+                d.suggestions = vec!["a closure can run many times and only borrows what it \
+                                      uses: use the value outside of the closure, or make a new \
+                                      one in it"
+                    .into()];
+            }
+        }
+        ty
     }
 
     pub(super) fn types_branch_compatible(&self, t1: &TypeExpr, t2: &TypeExpr) -> bool {
@@ -1049,6 +1175,7 @@ impl Checker {
                 .push(tr.clone());
         }
         self.moved_bindings.clear();
+        self.borrowing_closures.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
             let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);

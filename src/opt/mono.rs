@@ -66,7 +66,7 @@ mod pipelines;
 mod traits;
 
 use closures::defunctionalize_vec_closures;
-pub(crate) use closures::{mark_merged_stages, merged_stage};
+pub(crate) use closures::{mark_merged_stages, merged_stage, CLOSURE_HELPER};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use effects::specialize_effects;
 use ergonomics::lower_ergonomics_and_bounds;

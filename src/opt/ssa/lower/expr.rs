@@ -1069,7 +1069,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(String::new()), *span)
                 }))
             }
-            Expr::VecLit { elems, span } => {
+            Expr::VecLit { elems, span, .. } => {
                 let v = self.emit_rt("axiom_vec_new", &[], TypeExpr::Named("Vec".into()), *span);
                 for el in elems {
                     let ev = self.lower_expr(el, env)?;

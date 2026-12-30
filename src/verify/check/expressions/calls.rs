@@ -397,20 +397,11 @@ impl Checker {
                         }
                     }
                     self.mark_var_moved(&mut arm_env, vn, vspan.line);
-                } else if let Expr::FieldAccess { expr: fbase, .. } = peeled_body {
+                } else if matches!(peeled_body, Expr::FieldAccess { .. }) {
                     // Allow destructuring partial move out of an owned enum variant binding
                     // (e.g. `match opt_vec { Option<Vec>.Some(s) => s.value, ... }`), transferring
                     // ownership cleanly while marking a local scrutinee variable as moved!
-                    let variant_bind_name = match &arm.pattern {
-                        Pattern::Variant { bind: Some(b), .. } => Some(b.as_str()),
-                        _ => None,
-                    };
-                    let moving_from_variant_bind = variant_bind_name.is_some()
-                        && matches!(
-                            Self::peel_transparent_expr(fbase),
-                            Expr::Var(bv, _) if Some(bv.as_str()) == variant_bind_name
-                        );
-                    if moving_from_variant_bind {
+                    if Self::moves_out_of_variant(arm) {
                         match Self::peel_transparent_expr(scrutinee) {
                             Expr::Var(sv, sspan) => {
                                 if let Some(sinfo) = base_env.get(sv).cloned() {
@@ -669,6 +660,7 @@ impl Checker {
             );
         }
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+        let mut closures = Vec::new();
         for (arg, param) in args.iter().zip(params_slice.iter()) {
             if param.ty == TypeExpr::Named("HttpHandler".into()) {
                 self.check_http_handler_arg(arg, f, env);
@@ -695,16 +687,19 @@ impl Checker {
                                 vec![],
                             );
                         }
-                        let mut cenv = env.clone();
+                        let closure = self.new_var(param.ty.clone(), false, false, false);
+                        self.note_borrows(&closure, &arg.expr, env);
+                        closures.push((closure.binding_id, *cspan));
+                        let mut cenv = self.captured_env(env);
                         for (pn, pty) in params.iter().zip(fparams.iter()) {
                             let vi = self.new_var(pty.clone(), false, false, false);
                             self.bind(&mut cenv, pn, vi, f, *cspan);
                         }
-                        let bty = self.check_expr(
+                        let bty = self.check_closure_body(
                             body,
                             f,
                             active_tier,
-                            &mut cenv,
+                            cenv,
                             Some(&fret),
                             in_contract,
                         );
@@ -725,6 +720,7 @@ impl Checker {
                     }
                     Expr::Var(vn, vspan) => {
                         if let Some(vinfo) = env.get(vn).cloned() {
+                            closures.push((vinfo.binding_id, *vspan));
                             if let Some((vp, vr)) = vinfo.ty.parse_fn_type() {
                                 if vp.len() != fparams.len() || !self.type_assignable(&vr, &fret) {
                                     self.error(
@@ -970,6 +966,10 @@ impl Checker {
                     self.mark_var_moved(env, vname, vspan.line);
                 }
             }
+        }
+        // The function runs the closures after all arguments have their values.
+        for (closure, span) in closures {
+            self.refuse_moved_closure(closure, f, span);
         }
         // Verify trait bounds on generic function calls!
         for (tp, req_trait) in &target_fn.type_bounds {

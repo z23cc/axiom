@@ -26,8 +26,20 @@ pub(crate) fn hides_fn(var: &VarTy) -> bool {
     }
 }
 
+const CLOSURE_PARAM: &str = "__Param";
+
+/// The name of the type of parameter `nth` of a closure in a variable. Each call decides the type.
+fn closure_param(nth: usize) -> String {
+    format!("{CLOSURE_PARAM}{nth}")
+}
+
+fn is_closure_param(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(name) if name.starts_with(CLOSURE_PARAM))
+}
+
 /// The types of the parameters of a closure of type `ty`, and what it returns. In a variable, the
-/// parameters of a closure are `u64`.
+/// checker takes the parameters of a closure as `u64`. `expr_ty` names them `closure_param` in
+/// what the closure returns.
 pub(crate) fn closure_sig(ty: &TypeExpr) -> Option<(Vec<TypeExpr>, TypeExpr)> {
     let TypeExpr::Named(name) = ty else {
         return None;
@@ -325,6 +337,30 @@ impl DeclaredTypes {
         }
     }
 
+    /// Whether `let b = a` makes `b` and `a` two names of one container, and not two values.
+    pub(crate) fn is_container(&self, ty: &TypeExpr) -> bool {
+        matches!(self.resolve(ty), TypeExpr::Named(name) if {
+            let name = base_name(name);
+            !self.fields.contains_key(name) && !self.variants.contains_key(name)
+        })
+    }
+
+    /// The type of a vector literal with a first element of type `elem`.
+    fn literal_ty(&self, elem: &TypeExpr) -> TypeExpr {
+        let name = elem.display();
+        TypeExpr::Named(match self.resolve(elem) {
+            TypeExpr::F64 => "Vec<f64>".into(),
+            TypeExpr::Str => "Vec<str>".into(),
+            TypeExpr::Named(_) | TypeExpr::Typestate(..)
+                if is_closure_param(elem)
+                    || instance(&self.fields, &name).is_some() && !self.tables.contains(&name) =>
+            {
+                format!("Vec<{name}>")
+            }
+            _ => "Vec".into(),
+        })
+    }
+
     pub(crate) fn is_i64(&self, ty: &TypeExpr) -> bool {
         self.resolve(ty) == &TypeExpr::I64
     }
@@ -566,7 +602,7 @@ impl DeclaredTypes {
     }
 
     /// All names that `pattern` binds in a `match` on `scrutinee`, and their types.
-    pub(super) fn pattern_vars<'p>(
+    pub(crate) fn pattern_vars<'p>(
         &self,
         pattern: &'p Pattern,
         scrutinee: &'p Expr,
@@ -714,7 +750,8 @@ impl<'e> Typer<'_, 'e> {
                     } else if any(&TypeExpr::I64) {
                         TypeExpr::I64
                     } else {
-                        TypeExpr::U64
+                        let param = sides.into_iter().flatten().find(is_closure_param);
+                        param.unwrap_or(TypeExpr::U64)
                     }
                 }
             },
@@ -771,9 +808,10 @@ impl<'e> Typer<'_, 'e> {
             }
             Expr::Closure { params, body, .. } => {
                 let outer = self.locals.len();
-                // The checker gives closure parameters this type.
-                let params_ty = params.iter().map(|p| (p.as_str(), Some(TypeExpr::U64)));
-                self.locals.extend(params_ty);
+                let param = |(nth, name): (usize, &'e String)| {
+                    (name.as_str(), Some(TypeExpr::Named(closure_param(nth))))
+                };
+                self.locals.extend(params.iter().enumerate().map(param));
                 let ret = self.expr(body);
                 self.locals.truncate(outer);
                 TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret?.display()))
@@ -789,20 +827,10 @@ impl<'e> Typer<'_, 'e> {
                     TypeExpr::Str
                 }
             }
-            Expr::VecLit { elems, .. } => TypeExpr::Named(match elems.first() {
-                None => "Vec".into(),
-                Some(first) => match self.expr(first)? {
-                    TypeExpr::F64 => "Vec<f64>".into(),
-                    TypeExpr::Str => "Vec<str>".into(),
-                    ty @ (TypeExpr::Named(_) | TypeExpr::Typestate(..))
-                        if instance(&types.fields, &ty.display()).is_some()
-                            && !types.tables.contains(&ty.display()) =>
-                    {
-                        format!("Vec<{}>", ty.display())
-                    }
-                    _ => "Vec".into(),
-                },
-            }),
+            Expr::VecLit { elems, .. } => match elems.first() {
+                None => TypeExpr::Named("Vec".into()),
+                Some(first) => types.literal_ty(&self.expr(first)?),
+            },
         })
     }
 
@@ -827,11 +855,20 @@ impl<'e> Typer<'_, 'e> {
         callee: &str,
         args: impl Fn(&mut Self) -> Vec<Option<TypeExpr>>,
     ) -> Option<TypeExpr> {
+        let types = self.types;
         let var = self.var(callee);
         if hides_fn(&var) {
-            return Some(closure_sig(&var??)?.1);
+            let (params, ret) = closure_sig(&var??)?;
+            let args = args(self).into_iter().zip(params).enumerate();
+            let arg = |(nth, (arg, param)): (usize, (Option<TypeExpr>, TypeExpr))| {
+                (closure_param(nth), arg.unwrap_or(param))
+            };
+            let args = args.map(arg).collect();
+            return Some(match container_elem_ty(&ret).filter(is_closure_param) {
+                Some(elem) => types.literal_ty(&subst_type_expr(&elem, &args)),
+                None => subst_type_expr(&ret, &args),
+            });
         }
-        let types = self.types;
         if let Some(sig) = types.fns.get(callee) {
             return types.returned(sig, &mut || args(self));
         }

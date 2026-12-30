@@ -1,0 +1,785 @@
+//! A value keeps its type in a vector literal and in a closure, also when the program does not
+//! write the type, on every engine.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{refused, runs, ENGINES};
+use support::cli;
+
+const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+
+const FNS: &str = r#"
+struct P { s: str, n: u64, f: f64, i: i64 }
+struct Names { all: Vec<str>, n: u64 }
+struct Shop { prices: Vec<Price> }
+enum E { A { s: str }, B }
+type Name = str
+type Price = f64
+fn p() -> P { P { s: "six", n: 6, f: 1.5, i: -3 } }
+fn id(s: str) -> str { s }
+fn name() -> Name { "nine" }
+fn price() -> Price { 2.25 }
+fn prices() -> Vec<Price> { [1.0, price()] }
+fn last(v: Vec<Price>) -> Price { v[v.len() - 1] }
+fn odd(n: u64) -> f64 { if n % 2 == 1 { 1.5 } else { 2.5 } }
+fn half(x: f64) -> f64 { x / 2.0 }
+fn more(mut p: P) { p.n += 1; }
+fn total(v: Vec<f64>) -> f64 { let mut sum = 0.0; for x in v { sum += x; } sum }
+fn size(v: Vec) -> u64 { v.len() }
+fn size_of(v: Vec<str>) -> u64 { v.len() }
+fn grow(mut v: Vec) -> u64 { v.push(7); 1 }
+fn words() -> Vec<str> { let mut v = Vec.new_str(); v.push("ab"); v.push("cd"); v }
+fn text(f: fn(u64) -> str) -> str { f(1) }
+fn of_text(f: fn(str) -> str) -> str { f("7") }
+fn both(f: fn(u64) -> str, g: fn(u64) -> str) -> str { Str.concat(f(1), g(2)) }
+fn number(f: fn(u64) -> u64) -> u64 { let t = 5; f(t) }
+fn number_of(t: u64, f: fn(u64) -> u64) -> u64 { f(t) }
+fn float(f: fn(f64) -> f64) -> f64 { f(2.5) }
+fn signed(f: fn(i64) -> i64) -> i64 { f(-2) }
+"#;
+
+/// In one program, checks that a function with each type and body returns the value.
+fn all_give(cases: &[(&str, &str, &str)]) {
+    let bodies: String = (cases.iter().enumerate())
+        .map(|(nth, (ty, body, _))| format!("fn case_{nth}() -> {ty} {{ {body} }}\n"))
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(nth, (_, _, value))| {
+            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+        })
+        .collect();
+    let source =
+        format!("module m\n{FNS}{bodies}fn main() -> u64 {{ let mut ok = 0; {checks} ok }}");
+    let ok = cases.len().to_string();
+    runs(&source, ENGINES, &ok);
+    runs(&source, &[LLVM], &ok);
+}
+
+#[test]
+fn a_vector_literal_holds_strings_without_a_written_type() {
+    all_give(&[
+        (
+            "str",
+            r#"let s = "a"; let v = [s, "b"]; f"{v[0]}{v[1]}""#,
+            r#""ab""#,
+        ),
+        (
+            "str",
+            r#"let s = f"{11}"; let v = [s]; f"{v[0]}""#,
+            r#""11""#,
+        ),
+        (
+            "str",
+            r#"let p = p(); let v = [p.s, p.s]; f"{v[1]}""#,
+            r#""six""#,
+        ),
+        ("str", r#"let v = [id("b")]; f"{v[0]}""#, r#""b""#),
+        (
+            "str",
+            r#"let v = [Str.trim(" b ")]; let t = v.get(0); f"{t}""#,
+            r#""b""#,
+        ),
+        (
+            "str",
+            r#"let a = words(); let v = [a[1], a.get(0)]; f"{v[0]}{v[1]}""#,
+            r#""cdab""#,
+        ),
+        (
+            "str",
+            r#"let n = p().n; let v = [if n > 1 { "8" } else { "9" }]; f"{v[0]}""#,
+            r#""8""#,
+        ),
+        (
+            "str",
+            r#"let n = p().n; let v = [match n { 6 => id("y"), _ => "z" }]; f"{v[0]}""#,
+            r#""y""#,
+        ),
+        (
+            "str",
+            r#"let e = E.A { s: "e" }; let v = [match e { E.A(a) => a.s, E.B => "z" }]; f"{v[0]}""#,
+            r#""e""#,
+        ),
+        (
+            "str",
+            r#"let mut m: Map<u64, str> = Map.new(); m.set(1, id("mm")); let v = [m.get(1)]; f"{v[0]}""#,
+            r#""mm""#,
+        ),
+        (
+            "str",
+            r#"let s = id("a"); let mut v = [s]; v.push("b"); f"{v[0]}{v[1]}""#,
+            r#""ab""#,
+        ),
+        (
+            "str",
+            r#"let p = p(); let v = if p.n > 1 { [p.s] } else { ["n"] }; f"{v[0]}""#,
+            r#""six""#,
+        ),
+        // The literal has no name.
+        (
+            "str",
+            r#"let p = p(); Str.join([p.s, id("8"), f"{p.n}"], ",")"#,
+            r#""six,8,6""#,
+        ),
+        (
+            "str",
+            r#"let p = p(); let w = Names { all: [p.s, p.s], n: 1 }; f"{w.all.get(1)}""#,
+            r#""six""#,
+        ),
+        (
+            "str",
+            r#"let p = p(); let mut out = ""; for x in [p.s, id("k")] { out = f"{out}{x}"; } out"#,
+            r#""sixk""#,
+        ),
+        (
+            "u64",
+            r#"let s = "11"; let v = [s, s]; Str.to_u64(v[0]) + Str.len(v[1])"#,
+            "13",
+        ),
+        (
+            "str",
+            r#"let v = [taint("t")]; sanitize(f"{v[0]}")"#,
+            r#""t""#,
+        ),
+        // The new `v` is made out of the one that it hides.
+        (
+            "str",
+            r#"let v = words(); let v = [v[1], v[0], "x"]; f"{v[0]}{v[1]}{v.len()}""#,
+            r#""cdab3""#,
+        ),
+        (
+            "str",
+            r#"let x = p().s; let x = [x, "b"]; let x = [x[1]]; f"{x[0]}{x.len()}""#,
+            r#""b1""#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_vector_literal_of_an_alias_holds_what_the_alias_stands_for() {
+    all_give(&[
+        (
+            "str",
+            r#"let v = [name(), "x"]; f"{v[0]}{v[1]}""#,
+            r#""ninex""#,
+        ),
+        // The checker takes the element for a string, too.
+        (
+            "str",
+            r#"let v = [name()]; let t = v[0]; if t == "nine" { t } else { "no" }"#,
+            r#""nine""#,
+        ),
+        ("f64", "let v = [price(), 1.0]; v[0]", "2.25"),
+        // The program writes a type with the alias.
+        (
+            "f64",
+            "let v: Vec<Price> = [price(), 1.0]; v[0] + v[1]",
+            "3.25",
+        ),
+        ("f64", "let v: Vec<Price> = [1.5]; v[0]", "1.5"),
+        (
+            "str",
+            r#"let v: Vec<Name> = [name(), "x"]; f"{v[0]}{v[1]}""#,
+            r#""ninex""#,
+        ),
+        (
+            "f64",
+            "let v = prices(); let w = Shop { prices: [price()] }; v[1] + w.prices.get(0)",
+            "4.5",
+        ),
+        ("f64", "last([price(), 1.5])", "1.5"),
+    ]);
+}
+
+#[test]
+fn a_vector_literal_holds_floats_without_a_written_type() {
+    all_give(&[
+        ("f64", "let p = p(); let v = [p.f, 2.5]; v[0] + v[1]", "4.0"),
+        ("f64", "let x = half(3.0); let v = [x]; v[0]", "1.5"),
+        ("f64", "let p = p(); total([p.f, half(3.0), 1.0])", "4.0"),
+        (
+            "f64",
+            "let p = p(); let mut sum = 0.0; for x in [p.f, 2.0] { sum += x; } sum",
+            "3.5",
+        ),
+        // The elements of these are words.
+        ("u64", "let p = p(); let v = [p.n, 1]; v[0] + v[1]", "7"),
+        (
+            "u64",
+            r#"let v = [Str.len("abc"), words().len()]; v[0] + v[1]"#,
+            "5",
+        ),
+        ("u64", "let mut v = []; v.push(p().n); v[0]", "6"),
+        ("u64", "let v = [[1, 2].len(), 2]; v[0]", "2"),
+    ]);
+}
+
+#[test]
+fn a_function_gets_what_its_closure_captures() {
+    all_give(&[
+        ("str", r#"let t = p().s; text(|x| f"{x}{t}")"#, r#""1six""#),
+        (
+            "str",
+            r#"let v = words(); let t = v[1]; text(|x| t)"#,
+            r#""cd""#,
+        ),
+        (
+            "str",
+            r#"let t = name(); text(|x| f"{x}{t}")"#,
+            r#""1nine""#,
+        ),
+        (
+            "str",
+            r#"let mut out = ""; for y in words() { let r = text(|x| f"{x}{y}"); out = f"{out}{r}"; } out"#,
+            r#""1ab1cd""#,
+        ),
+        (
+            "str",
+            r#"let mut out = ""; for y in ["a", "b"] { let r = of_text(|x| f"{x}{y}"); out = f"{out}{r}"; } out"#,
+            r#""7a7b""#,
+        ),
+        (
+            "str",
+            r#"let e = E.A { s: "e" }; let t = match e { E.A(a) => a.s, E.B => "z" }; text(|x| t)"#,
+            r#""e""#,
+        ),
+        (
+            "str",
+            r#"let e = E.A { s: "e" }; match e { E.A(a) => text(|x| f"{x}{a.s}"), E.B => "z" }"#,
+            r#""1e""#,
+        ),
+        (
+            "str",
+            r#"let a = p().s; let b = id("b"); both(|x| f"{x}{a}", |y| f"{b}{y}")"#,
+            r#""1sixb2""#,
+        ),
+        // The whole struct, a vector, and what another call with a closure returns.
+        (
+            "str",
+            r#"let p = p(); text(|x| f"{x}{p.s}{p.n}")"#,
+            r#""1six6""#,
+        ),
+        (
+            "str",
+            r#"let v = words(); let r = text(|x| v[x]); f"{r}{v.len()}""#,
+            r#""cd2""#,
+        ),
+        (
+            "str",
+            r#"let t = text(|x| f"{x}a"); text(|x| f"{x}{t}")"#,
+            r#""11a""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| f"{x}g"; let u = g(3); text(|x| f"{x}{u}")"#,
+            r#""13g""#,
+        ),
+        ("f64", "let t = p().f; float(|x| x + t)", "4.0"),
+        ("i64", "let t = p().i; signed(|x| x + t)", "-5"),
+        ("str", r#"let t = p().i; text(|x| f"{x}{t}")"#, r#""1-3""#),
+        (
+            "str",
+            r#"let t = p().n > 2; text(|x| f"{x}{t}")"#,
+            r#""1true""#,
+        ),
+    ]);
+}
+
+#[test]
+fn a_closure_in_a_variable_has_the_types_of_what_it_uses() {
+    all_give(&[
+        (
+            "str",
+            r#"let t = p().s; let g = |x| f"{x}{t}"; g(2)"#,
+            r#""2six""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| f"{x}!"; let r = g(2); f"{r}""#,
+            r#""2!""#,
+        ),
+        (
+            "str",
+            r#"let p = p(); let g = |x| p.s; let r = g(2); f"{r}""#,
+            r#""six""#,
+        ),
+        (
+            "str",
+            r#"let t = p().s; let g = |x| if x > 1 { t } else { "z" }; let r = g(2); f"{r}""#,
+            r#""six""#,
+        ),
+        (
+            "str",
+            r#"let v = words(); let g = |x| v[x]; let r = g(1); f"{r}""#,
+            r#""cd""#,
+        ),
+        ("u64", "let v = words(); let g = |x| v.len() + x; g(1)", "3"),
+        (
+            "str",
+            r#"let a = p().s; let b = id("b"); let g = |x, y| f"{a}{x}{b}{y}"; let r = g(1, 2); f"{r}""#,
+            r#""six1b2""#,
+        ),
+        ("f64", "let t = p().f; let g = |x| x * t; g(2.0)", "3.0"),
+        ("f64", "let p = p(); let g = |x| p.f * 2.0; g(1)", "3.0"),
+        ("i64", "let t = p().i; let g = |x| x + t; g(1)", "-2"),
+        (
+            "str",
+            r#"let t = p().i; let g = |x| x + t; let r = g(1); f"{r}""#,
+            r#""-2""#,
+        ),
+    ]);
+}
+
+/// What the body gives, or what it captures, does not say what the parameters are.
+#[test]
+fn the_parameters_of_a_closure_have_the_types_of_the_arguments() {
+    all_give(&[
+        (
+            "str",
+            r#"let g = |x| f"{x}!"; let r = g("a"); let t = g(2); let u = g(1.5); f"{r}{t}{u}""#,
+            r#""a!2!1.5!""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| x + x; let r = g(1.25); let t = g(-4); f"{r} {t}""#,
+            r#""2.5 -8""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| x / 2; let r = g(-5); f"{r}""#,
+            r#""-2""#,
+        ),
+        ("bool", "let t = p().i; let g = |x| x > t; g(3)", "true"),
+        ("f64", "let t = p().f; let g = |x| (x / 2) * t; g(3)", "1.5"),
+        ("f64", "let g = |n| odd((n / 2) * 2 - 1); g(3)", "1.5"),
+        (
+            "f64",
+            "let v = [1.5, 2.5, 3.5, 4.5]; let g = |i| v[(i / 2) * 2]; g(3)",
+            "3.5",
+        ),
+        ("f64", "let g = |n| odd(n); g(9007199254740993)", "1.5"),
+        // A closure gives its parameter to another one, and a pipeline gives an element.
+        (
+            "str",
+            r#"let g = |x| f"{x}!"; let h = |x| g(x); let r = h("a"); let t = h(2); f"{r}{t}""#,
+            r#""a!2!""#,
+        ),
+        (
+            "u64",
+            r#"let x = "abc"; let g = |y| y / 2; let v = [3, 5]; v.map(|x| g(x)).sum() + v.map(g).sum() + Str.len(x)"#,
+            "9",
+        ),
+    ]);
+}
+
+#[test]
+fn a_vector_literal_holds_what_a_closure_makes_of_its_arguments() {
+    all_give(&[
+        (
+            "str",
+            r#"let g = |x| x; let s = g("ab"); let v = [s, g("c")]; f"{v[0]}{v[1]}""#,
+            r#""abc""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| x; let h = |y| g(y); let v = [h("ab")]; f"{v[0]}""#,
+            r#""ab""#,
+        ),
+        (
+            "str",
+            r#"let g = |x, y| y; let v = [g(2, "ab")]; f"{v[0]}""#,
+            r#""ab""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| x + x; let v = [g(1.25)]; f"{v[0]}""#,
+            r#""2.5""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| x; let v = [g(4)]; let w = [g(1.5)]; f"{v[0]} {w[0]}""#,
+            r#""4 1.5""#,
+        ),
+        // The literal is in the closure.
+        (
+            "str",
+            r#"let g = |x| if x == x { let v = [x, x]; v[1] } else { x }; let v = [g("ab")]; let r = g(2.5); let t = g(3); f"{v[0]} {r} {t}""#,
+            r#""ab 2.5 3""#,
+        ),
+        (
+            "str",
+            r#"let g = |x| if x == x { let v = [x]; let w = [v[0], v[0]]; w[1] } else { x }; let r = of_text(g); f"{r}""#,
+            r#""7""#,
+        ),
+        // A range from what a closure gives is a signed one.
+        (
+            "u64",
+            "let g = |x| x + 1; let mut n = 0; for i in g(-4)..2 { n += 1; } n",
+            "5",
+        ),
+    ]);
+}
+
+#[test]
+fn a_closure_can_make_and_index_a_vector() {
+    all_give(&[
+        ("str", r#"let t = p().s; text(|x| Str.join([t, f"{x}"], "-"))"#, r#""six-1""#),
+        (
+            "str",
+            r#"let t = p().s; let k = 3; text(|x| if x > 0 { let u = f"{t}{x}"; let w = [u, t]; f"{w[0]}{w[1]}{k}" } else { t })"#,
+            r#""six1six3""#,
+        ),
+        (
+            "u64",
+            r#"let p = p(); let v = [1, 2, 3]; v.map(|x| x + Str.len(Str.join([p.s, f"{x}"], "-"))).sum()"#,
+            "21",
+        ),
+        ("u64", "let v = [10, 20, 30]; let at = [0, 2]; at.map(|i| v[i]).sum()", "40"),
+        ("u64", r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + Str.len(p.s))"#, "9"),
+        ("u64", r#"let v = [1, 2]; v.fold(0, |a, x| a + Str.to_u64(f"{x}{a}"))"#, "220"),
+        ("u64", "let v = [1, 2, 3]; v.map(|x| if x > 1 { let y = x * 2; y } else { x }).sum()", "11"),
+        ("u64", "let v = [1, 2, 3]; v.map(|x| match x { 1 => 5, k => k + x }).sum()", "15"),
+        // `i` is not the variable of the loop.
+        (
+            "u64",
+            "let v = [1, 0]; let mut sum = 0; for i in 0..v.len() { sum += v.map(|i| v[i]).sum() + i; } sum",
+            "3",
+        ),
+    ]);
+}
+
+/// The loop keeps its own `i` below the length of its own `v`, and these are other ones.
+#[test]
+fn an_index_is_checked_when_its_name_or_the_one_of_its_vector_is_hidden() {
+    for body in [
+        "sum += v.map(|i| v[i]).sum();",
+        "let i = 50; sum += v[i];",
+        "let v = [i]; sum += v[1];",
+        "let v = [v[0]]; sum += v[i];",
+        "for i in 1..3 { sum += v[i]; }",
+        "sum += match 9 { i => v[i] };",
+    ] {
+        let source = format!(
+            "module m\nfn main() -> u64 {{ let v = [1, 9]; let mut sum = 0; \
+            for i in 0..v.len() {{ {body} }} sum }}"
+        );
+        for args in ENGINES.iter().chain(&[LLVM]) {
+            let native = args.len() > 1;
+            cli(&source, args, if native { 102 } else { 2 });
+        }
+    }
+}
+
+#[test]
+fn a_closure_keeps_the_value_from_where_it_is_made() {
+    all_give(&[
+        (
+            "u64",
+            "let t = 7; let g = |x| x + t; let t = 9; g(1) + t",
+            "17",
+        ),
+        (
+            "u64",
+            "let mut t = 7; let g = |x| x + t; t = 9; g(1) + t",
+            "17",
+        ),
+        (
+            "u64",
+            "let t = 7; let g = |x| x + t; let mut r = 0; if t > 1 { let t = 9; r = g(t); } r",
+            "16",
+        ),
+        (
+            "u64",
+            "let t = 7; let g = |x| x + t; let h = |t| g(t) + t; h(1)",
+            "9",
+        ),
+        (
+            "u64",
+            "let v = [1, 2]; let t = 7; let g = |x| x + t; v.map(|t| g(t)).sum()",
+            "17",
+        ),
+        (
+            "u64",
+            "let t = 7; let g = |x| x + t; let t = 9; number(g) + t",
+            "21",
+        ),
+        // Now the name stands for a value of another type.
+        (
+            "str",
+            r#"let t = p().s; let g = |x| f"{x}{t}"; let t = 9; let r = g(t); f"{r}""#,
+            r#""9six""#,
+        ),
+        (
+            "str",
+            r#"let t = p().s; let g = |x| f"{x}{t}"; let t = 9; let r = text(g); f"{r}{t}""#,
+            r#""1six9""#,
+        ),
+        // `number` and `number_of` have a `t` of their own.
+        ("u64", "let t = 7; number(|x| x + t)", "12"),
+        ("u64", "let t = 7; number_of(1, |x| x + t)", "8"),
+        ("u64", "let t = p().s; number(|x| x + Str.len(t))", "8"),
+        // The name of the closure stands for a number.
+        (
+            "u64",
+            "let g = |x| x + 1; let g = g(4); let h = |y| y + g; h(2)",
+            "7",
+        ),
+    ]);
+}
+
+#[test]
+fn a_closure_keeps_the_vector_from_where_it_is_made() {
+    all_give(&[
+        (
+            "u64",
+            "let v = [4, 5]; let g = |x| v[0] + x; let v = [70]; g(1) + v[0]",
+            "75",
+        ),
+        (
+            "u64",
+            r#"let v = [4, 5]; let g = |x| v[0] + x; let v = "s"; number(g) + Str.len(v)"#,
+            "10",
+        ),
+        (
+            "str",
+            r#"let v = words(); let g = |x| v[x]; let v = 5; let r = text(g); f"{r}{v}""#,
+            r#""cd5""#,
+        ),
+        (
+            "u64",
+            "let v = [4, 5]; let g = |x| v[0] + x; let mut r = 0; for v in 0..3 { r += g(1) * v; } r",
+            "15",
+        ),
+        (
+            "u64",
+            "let v = [4, 5]; let g = |x| v[0] + x; let mut r = 0; if v.len() > 1 { let v = 9; r = g(v); } r",
+            "13",
+        ),
+        (
+            "u64",
+            "let v = [4, 5]; let g = |x| v[0] + x; let h = |v| g(v) + v; h(1)",
+            "6",
+        ),
+        (
+            "u64",
+            "let mut r = 0; for i in 0..3 { let v = [i, 2]; let g = |x| v[0] + x; let v = i + 10; r += g(1) * v; } r",
+            "68",
+        ),
+        // `v` stands for another vector from the second turn of the loop on.
+        (
+            "u64",
+            "let mut v = [4, 5]; let g = |x| v.len() + x; let mut r = 0; for i in 0..3 { r = r * 10 + g(i); v = [i]; } r",
+            "234",
+        ),
+        // The vector is the same one, and has a new element.
+        (
+            "u64",
+            "let mut v = [4, 5]; let g = |x| v.len() + x; v.push(6); v[0] = 7; g(1)",
+            "4",
+        ),
+        (
+            "u64",
+            "let mut v = [4]; let g = |x| v.len() + x; let mut r = 0; for i in 0..3 { v.push(i); r = r * 10 + g(1); } let v = 5; r + v",
+            "350",
+        ),
+        // A loop frees the vectors of its turns.
+        (
+            "u64",
+            "let before = Mem.live_allocs(); let mut r = 0; for i in 0..9 { let v = [i, 2]; let g = |x| v[1] + x; r += g(1); } r + Mem.live_allocs() - before",
+            "27",
+        ),
+    ]);
+}
+
+/// `size(v)` in the loop is not the same value in each turn.
+#[test]
+fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
+    let each = |change: &str| {
+        format!("let mut v = [1]; {change} let mut r = 0; for i in 0..3 {{ g(i); r = r * 10 + size(v); }} r")
+    };
+    let bodies = [
+        each("let g = |x| v.push(x);"),
+        each("let g = |x| v.push(x);").replace("size(v)", "v.len()"),
+        each("let g = |x| grow(mut v);"),
+        each("let h = |x| v.push(x); let g = |x| h(x);"),
+        each("let g = |x| if x < 9 { let mut u = v; u.push(x); x } else { 0 };"),
+        each("let h = |x| if x < 9 { v.push(x); x } else { 0 };").replace("g(i)", "number(h)"),
+        each("").replace("g(i)", "number(|x| if x < 9 { v.push(x); x } else { 0 })"),
+        each("let mut w = Names { all: words(), n: 1 }; let g = |x| if x < 9 { w.all.push(\"a\"); x } else { 0 };")
+            .replace("size(v)", "size_of(w.all) - 1"),
+    ];
+    let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "234"));
+    all_give(&cases);
+    // The closure has a copy of the variable, and of the fields of the struct.
+    all_give(&[
+        (
+            "u64",
+            &each("let g = |x| if x < 9 { v = [x, x]; x } else { 0 };"),
+            "111",
+        ),
+        (
+            "u64",
+            "let mut p = p(); let g = |x| if x < 9 { p.n += x; p.n } else { 0 }; g(1) * 100 + g(2) * 10 + p.n",
+            "786",
+        ),
+    ]);
+}
+
+/// A closure can return an argument that is a container. The owner frees it, and nothing else does.
+#[test]
+fn a_container_that_a_closure_returns_has_one_owner() {
+    // A second free would let the new vectors share memory with the old one.
+    let after = |code: &str, old: &str| {
+        format!("{code} let a = [7, 8]; let b = [3, 4]; {old} * 100 + a[0] * 10 + b[1]")
+    };
+    let of_vector = [
+        "let v = [1, 5]; let g = |x| x; let c = g(v);",
+        "let v = [1, 5]; let g = |x| x; g(v);",
+        "let v = [1, 5]; let g = |x| x; let c = g([2, 3]);",
+        "let v = [1, 5]; let g = |x| x; let h = |x| g(x); let c = h(v); let d = h(c);",
+        "let v = [1, 5]; let g = |x| x; let c = if v[0] == 1 { g(v) } else { g(v) };",
+        "let v = [1, 5]; let g = |x| if x == x { let y = x; y } else { x }; let c = g(v);",
+        "let v = [1, 5]; let g = |x| x; for i in 0..3 { let c = g(v); let d = g([i, i]); }",
+        "let v = [1, 5]; let g = |x| [x, 1]; for i in 0..3 { let c = g(i); g(i); }",
+    ];
+    let bodies = of_vector.map(|code| after(code, "v[1]"));
+    let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "574"));
+    all_give(&cases);
+    let of_struct = "let w = Names { all: words(), n: 5 }; let g = |x| x; let c = g(w); g(w);";
+    all_give(&[("u64", &after(of_struct, "w.all.len()"), "274")]);
+    // Two containers are equal if they are the same one.
+    all_give(&[
+        ("bool", "let v = [1]; let w = [1]; v == v && v != w", "true"),
+        (
+            "bool",
+            "let v = [1]; let g = |x| x; let h = |x| [x]; g(v) == g(v) && h(1) != h(1)",
+            "true",
+        ),
+        (
+            "bool",
+            "let g = |x| x; let c = g([1]); let d = [1]; let e = g([1]); c != d && c != e",
+            "true",
+        ),
+    ]);
+}
+
+/// A closure can run many times, so it must not give away what it captures.
+#[test]
+fn a_closure_only_borrows_the_containers_that_it_captures() {
+    let fns = r#"
+struct H { v: Vec }
+struct K { h: H }
+enum E { A { v: Vec }, B }
+fn keep(take v: Vec) -> Vec { v }
+fn eat(take v: Vec) -> u64 { v.len() }
+fn some() -> E { E.A { v: [1, 2] } }
+fn made(f: fn(u64) -> Vec) -> u64 { let v = f(1); v.len() }
+fn both(f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(1) }
+impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(1) } }
+"#;
+    let program = |code: &str| {
+        format!("module m\n{fns}fn main() -> u64 {{ let mut v = [1, 2]; {code} v.len() }}")
+    };
+    let returned = [
+        "let g = |x| v; g(1);",
+        "let g = |x| if x > 0 { [x] } else { v }; g(1);",
+        "let g = |x| if x > 0 { let w = v; w } else { [x] }; g(1);",
+        "let g = |x| if x > 0 { v.push(x); v } else { [x] }; g(1);",
+        "let g = |x| match x { 0 => v, _ => [x] }; g(1);",
+        "let h = H { v: [1] }; let g = |x| h; g(1);",
+        "let h = H { v: [1] }; let g = |x| h.v; g(1);",
+        "made(|x| v);",
+    ];
+    for code in returned {
+        let report = refused(&program(code), "MVS_BORROW_ESCAPE_RETURN");
+        assert!(report.contains("a closure can run many times"), "{report}");
+    }
+    let moved = [
+        "let g = |x| H { v: v }; g(1);",
+        "let g = |x| K { h: H { v: v } }; g(1);",
+        "let g = |x| E.A { v: v }; g(1);",
+        "let g = |x| keep(take v); g(1);",
+        "let g = |x| eat(take v); g(1);",
+        "made(|x| keep(take v));",
+        "let w = v; let n = w.map(|x| eat(take v)).sum();",
+        "let w = v; let n = w.filter(|x| if x > 0 { let h = H { v: v }; true } else { false }).count();",
+    ];
+    for code in moved {
+        let report = refused(&program(code), "MVS_MOVE_FROM_BORROW");
+        assert!(report.contains("a closure can run many times"), "{report}");
+    }
+    // It cannot run after they are moved.
+    let gone = [
+        "eat(take w); g(1);",
+        "g(eat(take w));",
+        "let h = |x| g(x) + 1; eat(take w); h(1);",
+        "let h = |x| if x > 0 { let k = |y| w[y]; k(x) } else { 0 }; eat(take w); h(1);",
+        "if v[0] == 1 { eat(take w); } g(1);",
+        "let u = if v[0] == 1 { w } else { [1] }; g(1);",
+        "for i in 0..1 { eat(take w); } g(1);",
+        "let h = H { v: w }; g(1);",
+        "eat(take w); both(g, take [1]);",
+        "both(g, take w);",
+        "both(|x| w[0] + x, take w);",
+        "both(|x| g(x), take w);",
+        "let h = H { v: [1] }; h.both(|x| w[0] + x, take w);",
+    ];
+    let program_with =
+        |code: &str| program(&format!("let w = [3, 4]; let g = |x| w[0] + x; {code}"));
+    for code in gone {
+        let report = refused(&program_with(code), "AFFINE_USE_AFTER_MOVE");
+        assert!(
+            report.contains("this closure uses a value that was moved"),
+            "{report}"
+        );
+    }
+    let code = "eat(take w); let n = v.map(g).sum();";
+    refused(&program_with(code), "AFFINE_USE_AFTER_MOVE");
+    // It can use them, and give away what it makes.
+    let used = [
+        "let w = [3]; let g = |x| w[0] + x; v.push(g(1)); eat(take w);",
+        "let w = [3]; let g = |x| x + 1; eat(take w); v.push(g(1));",
+        "let w = [3]; let g = |x| if x > 0 { let w = [x]; w[0] } else { 0 }; eat(take w); v.push(g(1));",
+        "let w = [3]; let g = |x| w[0] + x; if v[0] == 1 { let w = [4]; eat(take w); } v.push(g(1));",
+        "for i in 0..1 { let w = [3]; let g = |x| w[0] + x; v.push(g(1)); eat(take w); }",
+        "let w = [3]; v.push(both(|x| v[0] + x, take w));",
+        "let g = |x| if x > 0 { v.push(x); v.len() } else { v[0] }; g(5); g(0);",
+        "let g = |x| if x > 0 { let mut w = [x]; w.push(v[1]); H { v: w } } else { H { v: [x] } }; g(1); g(0); v.push(1);",
+        "v.push(made(|x| keep(take [x, v[0]])));",
+        "v.push(made(|x| match some() { E.A(a) => a.v, E.B => [x] }));",
+    ];
+    for code in used {
+        runs(&program(code), ENGINES, "3");
+        runs(&program(code), &[LLVM], "3");
+    }
+}
+
+#[test]
+fn a_closure_keeps_the_struct_from_where_it_is_made() {
+    all_give(&[
+        (
+            "str",
+            r#"let p = p(); let g = |x| p.s; let p = 5; let r = g(1); f"{r}{p}""#,
+            r#""six5""#,
+        ),
+        (
+            "str",
+            r#"let mut p = p(); let g = |x| p.s; p.s = "new"; let r = g(1); f"{r}{p.s}""#,
+            r#""sixnew""#,
+        ),
+        (
+            "u64",
+            "let mut p = p(); let g = |x| p.n + x; let mut r = 0; while p.n < 9 { p.n += 1; r += g(1); } r",
+            "21",
+        ),
+        (
+            "u64",
+            "let mut p = p(); let g = |x| p.n + x; more(mut p); g(1) + p.n",
+            "14",
+        ),
+        (
+            "u64",
+            "let w = Names { all: words(), n: 1 }; let g = |x| w.all.len() + x; let w = 5; g(1) + w",
+            "8",
+        ),
+    ]);
+}

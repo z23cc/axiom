@@ -227,6 +227,8 @@ pub(super) fn process_block(
                         let owner = projection_root(value);
                         if let Some(i) = stmt_temps.iter().position(|(t, _)| Some(t) == owner) {
                             local_owned.push(stmt_temps.remove(i));
+                        } else if is_lent(value, ip) {
+                            local_owned.append(&mut stmt_temps);
                         }
                     }
                 }

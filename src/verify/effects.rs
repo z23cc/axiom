@@ -498,7 +498,7 @@ fn collect_stmt_calls(stmt: &Stmt, out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_expr_calls(e: &Expr, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_expr_calls(e: &Expr, out: &mut BTreeSet<String>) {
     match e {
         Expr::IntLit(..)
         | Expr::FloatLit(..)

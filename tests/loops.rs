@@ -145,6 +145,9 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
         ),
         // A channel changes without `mut`.
         ("let x = pull(c); s = s * 10 + pending(c);", "210"),
+        // `w` and `v` are the same vector.
+        ("w.push(i); s = s * 10 + size(v);", "234"),
+        ("let mut u = v; u.push(i); s = s * 10 + size(w);", "234"),
     ] {
         runs(
             &format!(
@@ -155,6 +158,7 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
                  fn pending(c: Channel<u64>) -> u64 {{ c.len() }}
                  fn main() -> u64 {{
                      let mut p = P {{ v: [7] }};
+                     let mut v = [7]; let mut w = v;
                      let c: Channel<u64> = Channel.new(); for i in 0..3 {{ c.send(i); }}
                      let mut s: u64 = 0;
                      for i in 0..3 {{ {body} }}

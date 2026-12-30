@@ -72,6 +72,7 @@ impl Checker {
                 let owned = !(self.is_owned_heap_handle_ty(&final_ty)
                     && self.expr_may_borrow_handle(value, env));
                 let vi = self.new_var(final_ty, *mutable, linear, owned);
+                self.note_borrows(&vi, value, env);
                 self.bind(env, name, vi, f, *span);
             }
             Stmt::Assign {
