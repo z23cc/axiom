@@ -335,7 +335,14 @@ impl Parser {
                     span: tok.span,
                 })
             }
-            TokenKind::Match => self.parse_match(),
+            TokenKind::Match => {
+                let is_statement = self.pos == self.statement;
+                let value = self.parse_match()?;
+                if is_statement {
+                    self.expect_no_operator_after("match")?;
+                }
+                Ok(value)
+            }
             TokenKind::If => {
                 self.bump();
                 let cond = self.parse_expr_no_struct_lit()?;
@@ -752,8 +759,30 @@ impl Parser {
         let first = self.parse_single_pattern()?;
         if self.check(&TokenKind::Pipe) {
             let mut alts = vec![first];
+            let mut bound = pattern_binds(&alts[0]);
+            bound.sort_unstable();
+            let bound: Vec<String> = bound.into_iter().map(String::from).collect();
             while self.eat(&TokenKind::Pipe) {
-                alts.push(self.parse_single_pattern()?);
+                let span = self.peek().span;
+                let alt = self.parse_single_pattern()?;
+                let mut names = pattern_binds(&alt);
+                names.sort_unstable();
+                if names != bound {
+                    let list = |names: &[&str]| match names {
+                        [] => "nothing".to_string(),
+                        names => format!("'{}'", names.join("', '")),
+                    };
+                    let first: Vec<&str> = bound.iter().map(String::as_str).collect();
+                    return Err(ParseError {
+                        message: format!(
+                            "this alternative binds {}, and the first one binds {}: all have to bind the same names",
+                            list(&names),
+                            list(&first)
+                        ),
+                        span,
+                    });
+                }
+                alts.push(alt);
             }
             Ok(Pattern::Or(alts))
         } else {
@@ -975,10 +1004,12 @@ impl Parser {
                         span,
                     });
                 }
-                let mut inner = Parser::new(&expr_src)?;
+                // The spans in the hole count from its start.
+                let here = |e: ParseError| ParseError { span, ..e };
+                let mut inner = Parser::new(&expr_src).map_err(here)?;
                 inner.depth = self.depth;
-                let e = inner.parse_expr()?;
-                inner.expect_end()?;
+                let e = inner.parse_expr().map_err(here)?;
+                inner.expect_end().map_err(here)?;
                 self.height = self.height.max(inner.height);
                 parts.push(FormatPart::Expr(e));
             } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
@@ -999,6 +1030,8 @@ impl Parser {
 /// The names that a pattern binds. Each alternative of an or-pattern binds the same ones.
 fn pattern_binds(pat: &Pattern) -> Vec<&str> {
     match pat {
+        // `None` is the variant.
+        Pattern::Bind(name) if shorthand::enum_of(name).is_some() => Vec::new(),
         Pattern::Bind(name) => vec![name],
         Pattern::Variant { bind, .. } => bind.iter().map(String::as_str).collect(),
         Pattern::Tuple(pats) => pats.iter().flat_map(pattern_binds).collect(),

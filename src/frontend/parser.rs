@@ -41,6 +41,8 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     no_struct_lit: bool,
+    /// Where the last statement that is an expression starts.
+    statement: usize,
     /// The number of open `nested` calls.
     depth: usize,
     /// The height of the tallest tree that the innermost open `nested` call has built.
@@ -88,6 +90,7 @@ impl Parser {
             tokens,
             pos: 0,
             no_struct_lit: false,
+            statement: usize::MAX,
             depth: 0,
             height: 0,
             split_shr: Vec::new(),

@@ -316,9 +316,6 @@ impl Parser {
         let mut names = DistinctNames::new("method");
         let self_ty = TypeExpr::Named("Self".into());
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            if matches!(self.peek().kind, TokenKind::Ident(ref kw) if kw == "pub" || kw == "priv") {
-                self.bump();
-            }
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, name_span) = self.expect_ident("trait method name")?;
             names.add(&mname, name_span)?;

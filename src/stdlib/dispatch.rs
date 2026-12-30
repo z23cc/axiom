@@ -381,7 +381,7 @@ fn serve_interpreter_dynamic_router(
         .local_addr()
         .map_err(|e| RuntimeFault::RuntimeError(format!("local_addr failed: {}", e)))?
         .port();
-    std::thread::spawn(move || {
+    let serve = move || {
         for mut stream in listener.incoming().flatten() {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
             let mut buf = vec![0u8; 8192];
@@ -441,6 +441,8 @@ fn serve_interpreter_dynamic_router(
             );
             let _ = stream.write_all(http.as_bytes());
         }
-    });
+    };
+    let thread = crate::parser::pass_thread().spawn(serve);
+    thread.map_err(|e| RuntimeFault::RuntimeError(format!("no thread for HttpRouter: {e}")))?;
     Ok(bound_port)
 }

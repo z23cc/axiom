@@ -69,25 +69,13 @@ impl Parser {
                         tail = end_with_if(&mut stmts, stmt);
                         break;
                     }
-                    if has_value(&stmt)
-                        && !self.eat(&TokenKind::Semi)
-                        && matches!(
-                            self.peek().kind,
-                            TokenKind::Minus
-                                | TokenKind::LParen
-                                | TokenKind::LBracket
-                                | TokenKind::Pipe
-                                | TokenKind::OrOr
-                        )
-                    {
-                        return Err(ParseError {
-                            message: "this could go on with the value of the `if` before it, or start a new expression: put the `if` in parentheses, or a `;` after it".into(),
-                            span: self.peek().span,
-                        });
+                    if !self.eat(&TokenKind::Semi) && has_value(&stmt) {
+                        self.expect_no_operator_after("if")?;
                     }
                     stmts.push(stmt);
                 }
                 _ => {
+                    self.statement = self.pos;
                     let expr = self.parse_expr()?;
                     // Check assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `+%=`)
                     if matches!(
@@ -163,6 +151,26 @@ impl Parser {
 
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(Block { stmts, tail, span })
+    }
+
+    /// Refuses what can go on with the value of the `if` or `match` that starts a statement, or can
+    /// start a new expression.
+    pub(super) fn expect_no_operator_after(&self, what: &str) -> Result<(), ParseError> {
+        let next = self.peek();
+        if !matches!(
+            next.kind,
+            TokenKind::Minus
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::Pipe
+                | TokenKind::OrOr
+        ) {
+            return Ok(());
+        }
+        Err(ParseError {
+            message: format!("this could go on with the value of the `{what}` before it, or start a new expression: put the `{what}` in parentheses, or a `;` after it"),
+            span: next.span,
+        })
     }
 
     pub(super) fn expr_to_lvalue(&self, expr: Expr) -> Result<LValue, ParseError> {
@@ -656,9 +664,9 @@ impl Parser {
         let span = self.bump().span; // consume contextual `par_for`
         let (var, _) = self.expect_ident("parallel loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
-        let start = self.parse_expr()?;
+        let start = self.parse_expr_no_struct_lit()?;
         self.expect(&TokenKind::DotDot, "'..'")?;
-        let end = self.parse_expr()?;
+        let end = self.parse_expr_no_struct_lit()?;
         let reduce = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "reduce") {
             self.bump();
             self.expect(&TokenKind::LParen, "'('")?;

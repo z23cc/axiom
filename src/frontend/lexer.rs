@@ -141,10 +141,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
 
         // Line comments
         if ch == '/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-                col += 1;
-            }
+            let comment = src[i..].lines().next().unwrap_or_default();
+            i += comment.len();
+            col += comment.chars().count();
             continue;
         }
 

@@ -301,7 +301,7 @@ pub fn run_patch_tournament(
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(candidates.len());
         for (idx, body_src) in candidates.iter().enumerate() {
-            handles.push(s.spawn(move || {
+            let thread = crate::parser::pass_thread().spawn_scoped(s, move || {
                 let op = PatchOp::ReplaceBody {
                     fn_name: fn_name.to_string(),
                     body_src: body_src.clone(),
@@ -393,7 +393,8 @@ pub fn run_patch_tournament(
                         patched_source: String::new(),
                     },
                 }
-            }));
+            });
+            handles.push(thread.expect("start a tournament thread"));
         }
         for h in handles {
             if let Ok(r) = h.join() {
