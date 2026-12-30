@@ -673,14 +673,15 @@ entry:\n\
   %valid = icmp ult i64 %from, %len\n\
   br i1 %valid, label %pre, label %notfound\n\
 pre:\n\
-  %ch = trunc i64 %byte to i8\n\
   %remaining = sub nuw i64 %len, %from\n\
-  %long = icmp ugt i64 %remaining, 16\n\
-  %span = select i1 %long, i64 16, i64 %remaining\n\
-  %limit = add nuw i64 %from, %span\n\
+  %full = icmp uge i64 %remaining, 16\n\
+  br i1 %full, label %prefix, label %fallback\n\
+prefix:\n\
+  %ch = trunc i64 %byte to i8\n\
+  %limit = add nuw i64 %from, 16\n\
   br label %loop\n\
 loop:\n\
-  %i = phi i64 [ %from, %pre ], [ %inext, %step ]\n\
+  %i = phi i64 [ %from, %prefix ], [ %inext, %step ]\n\
   %p = getelementptr inbounds i8, ptr %s, i64 %i\n\
   %c = load i8, ptr %p, align 1, !tbaa !10\n\
   %eq = icmp eq i8 %c, %ch\n\
@@ -688,15 +689,14 @@ loop:\n\
 step:\n\
   %inext = add nuw i64 %i, 1\n\
   %cont = icmp ult i64 %inext, %limit\n\
-  br i1 %cont, label %loop, label %tail\n\
-tail:\n\
-  br i1 %long, label %simd, label %notfound\n\
+  br i1 %cont, label %loop, label %fallback\n\
 found:\n\
   ret i64 %i\n\
 notfound:\n\
   ret i64 -1\n\
-simd:\n\
-  %res = tail call i64 @axiom_str_find_byte(ptr %s, i64 %byte, i64 %limit)\n\
+fallback:\n\
+  %start = phi i64 [ %from, %pre ], [ %limit, %step ]\n\
+  %res = tail call i64 @axiom_str_find_byte(ptr %s, i64 %byte, i64 %start)\n\
   ret i64 %res\n\
 }\n\n",
     );
