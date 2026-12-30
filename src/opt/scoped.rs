@@ -45,11 +45,17 @@ pub(crate) trait ScopedWalk {
     fn walk_stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
         match stmt {
             Stmt::Let {
-                name, ty, value, ..
+                mutable,
+                name,
+                ty,
+                value,
+                ..
             } => {
                 self.expr(value, env);
-                let ty = ty.clone();
-                let ty = ty.or_else(|| self.types().expr_ty(value, &lookup(env)));
+                let ty = ty.clone().or_else(|| {
+                    let first = self.types().expr_ty(value, &lookup(env))?;
+                    Some(self.types().let_ty(*mutable, first))
+                });
                 self.bind(env, name, ty);
             }
             Stmt::Assign { target, value, .. } => {

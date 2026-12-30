@@ -639,13 +639,16 @@ impl DeclaredTypes {
     }
 
     /// The type of an `if` or `match` with these branches, which leaves out the ones that never
-    /// give a value. A `u64` branch converts to `i64` but not back.
+    /// give a value. A `u64` branch converts to `i64` but not back. The value meets the condition of
+    /// an alias only if every branch has that alias.
     fn join(&self, branches: impl IntoIterator<Item = Option<TypeExpr>>) -> Option<TypeExpr> {
         let mut joined: Option<TypeExpr> = None;
         let mut all_known = true;
+        let mut same = true;
         for branch in branches {
             joined = match (joined, branch) {
                 (Some(first), Some(next)) => {
+                    same &= first == next;
                     Some(match (self.resolve(&first), self.resolve(&next)) {
                         (TypeExpr::U64 | TypeExpr::I64, TypeExpr::F64) => next,
                         (TypeExpr::U64, TypeExpr::I64) => next,
@@ -665,9 +668,44 @@ impl DeclaredTypes {
             };
         }
         // An unknown branch can still widen these.
-        joined.filter(|ty| {
+        let joined = joined.filter(|ty| {
             all_known || !matches!(self.resolve(ty), TypeExpr::U64 | TypeExpr::Typestate(..))
+        })?;
+        Some(if same && all_known {
+            joined
+        } else {
+            self.aliases.expand(&joined)
         })
+    }
+
+    /// The type of a variable without a type of its own, from the type of its first value. A later
+    /// value does not have to meet the condition of an alias.
+    pub(crate) fn let_ty(&self, mutable: bool, first: TypeExpr) -> TypeExpr {
+        if mutable {
+            self.without_condition(first)
+        } else {
+            first
+        }
+    }
+
+    /// `ty` with the type behind every alias that it names.
+    pub(crate) fn expand(&self, ty: &TypeExpr) -> TypeExpr {
+        self.aliases.expand(ty)
+    }
+
+    /// `ty`, or the type behind it if it is an alias. This leaves the aliases in `Vec<Small>`,
+    /// because every element has to meet them.
+    pub(crate) fn without_condition(&self, ty: TypeExpr) -> TypeExpr {
+        let of_inner = |inner: Box<TypeExpr>| Box::new(self.without_condition(*inner));
+        match ty {
+            TypeExpr::Secret(owner, inner) => TypeExpr::Secret(owner, of_inner(inner)),
+            TypeExpr::Tainted(inner) => TypeExpr::Tainted(of_inner(inner)),
+            TypeExpr::Named(name) => {
+                let target = self.aliases.target(&name).cloned();
+                target.unwrap_or(TypeExpr::Named(name))
+            }
+            ty => ty,
+        }
     }
 }
 
@@ -1112,10 +1150,17 @@ impl<'e> Typer<'_, 'e> {
         let outer = self.locals.len();
         for stmt in &b.stmts {
             if let Stmt::Let {
-                name, ty, value, ..
+                mutable,
+                name,
+                ty,
+                value,
+                ..
             } = stmt
             {
-                let ty = ty.clone().or_else(|| self.expr(value));
+                let ty = ty.clone().or_else(|| {
+                    let first = self.expr(value)?;
+                    Some(self.types.let_ty(*mutable, first))
+                });
                 self.locals.push((name, ty));
             }
         }
