@@ -7,7 +7,7 @@
 use crate::ast::*;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::opt::generic_types::{map_module_types, Aliases, Rewrite};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct MonoStats {
@@ -31,6 +31,25 @@ pub struct MonoStats {
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
     crate::stdlib::link_referenced_stdlib(m);
+    // Even scalar functions need the drop pass for alpha renaming and
+    // short-circuit lowering. Only skip passes with no applicable constructs.
+    let scalar = is_scalar_module(m);
+    let mut stats = if scalar {
+        MonoStats::default()
+    } else {
+        lower_high_level_constructs(m)
+    };
+    let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
+    stats.auto_drops_inserted = drops;
+    stats.ownership_moves_tracked = moves;
+    if !scalar {
+        stats.auto_arenas_promoted = crate::opt::auto_arena::promote_non_escaping_arenas(m);
+        stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
+    }
+    stats
+}
+
+fn lower_high_level_constructs(m: &mut Module) -> MonoStats {
     // 1. Monomorphize generic functions FIRST (handles `fn unwrap_or<T>(o: Option<T>)` & `fn f<T: Trait>(x: T)`)
     let mut stats = MonoStats {
         generic_instances_created: monomorphize_generic_fns(m, OnUnknownType::KeepCall).instances,
@@ -48,12 +67,103 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
     stats.channel_structs_lowered = crate::opt::concurrent::lower_channel_structs(m);
-    let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
-    stats.auto_drops_inserted = drops;
-    stats.ownership_moves_tracked = moves;
-    stats.auto_arenas_promoted = crate::opt::auto_arena::promote_non_escaping_arenas(m);
-    stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
     stats
+}
+
+// This is a closed subset. Unknown syntax, indirect calls and function
+// values always use the general lowering path for the entire module.
+fn is_scalar_module(m: &Module) -> bool {
+    fn scalar(ty: &TypeExpr) -> bool {
+        matches!(
+            ty,
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Unit
+        )
+    }
+
+    fn block(b: &Block, names: &HashSet<&str>) -> bool {
+        b.stmts.iter().all(|s| match s {
+            Stmt::Let { ty, value, .. } => ty.as_ref().is_none_or(scalar) && expr(value, names),
+            Stmt::Assign {
+                target: LValue::Var(..),
+                value,
+                ..
+            }
+            | Stmt::Return {
+                value: Some(value), ..
+            }
+            | Stmt::ExprStmt { expr: value, .. } => expr(value, names),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                expr(cond, names)
+                    && block(then_blk, names)
+                    && else_blk.as_ref().is_none_or(|b| block(b, names))
+            }
+            _ => false,
+        }) && b.tail.as_deref().is_none_or(|e| expr(e, names))
+    }
+
+    fn expr(e: &Expr, names: &HashSet<&str>) -> bool {
+        match e {
+            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::UnitLit(..) => true,
+            Expr::Var(name, _) => !names.contains(name.as_str()),
+            Expr::Unary { expr: arg, .. } => expr(arg, names),
+            Expr::Binary { lhs, rhs, .. } => expr(lhs, names) && expr(rhs, names),
+            Expr::Call { callee, args, .. } => {
+                names.contains(callee.as_str())
+                    && args
+                        .iter()
+                        .all(|a| a.mode == ParamMode::Read && expr(&a.expr, names))
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => expr(cond, names) && block(then_blk, names) && block(else_blk, names),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                expr(scrutinee, names)
+                    && arms.iter().all(|arm| {
+                        matches!(
+                            arm.pattern,
+                            Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_)
+                        ) && arm.guard.is_none()
+                            && expr(&arm.body, names)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    let mut names = HashSet::new();
+    for item in &m.items {
+        let Item::Fn(f) = item else { return false };
+        if f.tier != Tier::Shared
+            || f.reactive
+            || !f.type_params.is_empty()
+            || !f.uses.is_empty()
+            || !f.fails.is_empty()
+            || !f.requires.is_empty()
+            || !f.ensures.is_empty()
+            || f.decreases.is_some()
+            || !scalar(&f.ret_ty)
+            || !f
+                .params
+                .iter()
+                .all(|p| p.mode == ParamMode::Read && scalar(&p.ty))
+        {
+            return false;
+        }
+        names.insert(f.name.as_str());
+    }
+    m.items
+        .iter()
+        .all(|item| matches!(item, Item::Fn(f) if block(&f.body, &names)))
 }
 
 // ============================================================================
