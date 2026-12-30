@@ -12,8 +12,8 @@ use super::*;
 
 /// Elements in one round of the loop: two `LDP`s of two registers with two lanes.
 const ROUND: u32 = 8;
-/// With fewer rounds than this, the setup and the final sums cost more than the lanes save.
-const MIN_ROUNDS: u32 = 2;
+/// With fewer elements than this, the setup and the final sums cost more than the lanes save.
+pub(super) const MIN_ELEMS: u32 = 2 * ROUND;
 
 /// `a * x + b` modulo 2^64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +61,37 @@ pub(super) struct ReductionRegs {
     pub(super) vec: u32,
     pub(super) iv: u32,
     pub(super) acc: u32,
+}
+
+pub(super) enum Kernel {
+    Affine(AffineReduction),
+    LaneSum(LaneSum),
+}
+
+/// A kernel to emit after the function, so that short vectors do not jump over it.
+pub(super) struct ColdKernel<'a> {
+    pub(super) kernel: Kernel,
+    pub(super) body: &'a [SsaInst],
+    pub(super) vals: ReductionValues,
+    pub(super) regs: ReductionRegs,
+    /// The branch that enters the kernel.
+    pub(super) entry: usize,
+    /// The scalar loop for four elements, which needs `iv <= X17`.
+    pub(super) scalar_rounds: usize,
+    /// The scalar loop for one element.
+    pub(super) scalar_hdr: usize,
+}
+
+pub(super) fn match_kernel(
+    ssa: &SsaFn,
+    body: &[SsaInst],
+    vals: &ReductionValues,
+    const_ints: &HashMap<ValueId, i128>,
+    val_types: &HashMap<ValueId, SsaType>,
+) -> Option<Kernel> {
+    match_affine_reduction(ssa, body, vals, const_ints, val_types)
+        .map(Kernel::Affine)
+        .or_else(|| match_lane_sum(ssa, body, vals, val_types).map(Kernel::LaneSum))
 }
 
 struct Matcher<'a> {
@@ -196,7 +227,7 @@ impl Matcher<'_> {
 }
 
 /// Matches a loop body that adds an affine map of each kept element, and does nothing else.
-pub(super) fn match_affine_reduction(
+fn match_affine_reduction(
     ssa: &SsaFn,
     body: &[SsaInst],
     vals: &ReductionValues,
@@ -344,7 +375,7 @@ impl LaneMatcher<'_> {
 }
 
 /// Matches a loop body that adds `f(t)` of each element, and does nothing else.
-pub(super) fn match_lane_sum(
+fn match_lane_sum(
     ssa: &SsaFn,
     body: &[SsaInst],
     vals: &ReductionValues,
@@ -373,45 +404,24 @@ pub(super) fn match_lane_sum(
         .then_some(LaneSum { lane, mask, offset })
 }
 
-/// Starts a kernel in front of the scalar loop for four elements, which needs `X17 = limit - 4`
-/// and `iv <= X17`. Sets `X1` and `X16` to the number of rounds and `X3` to the first element.
-/// Returns the branch that [`end_rounds`] patches for when there are too few rounds.
-pub(super) fn begin_rounds(words: &mut Vec<u32>, regs: &ReductionRegs) -> usize {
-    words.push(enc_sub_reg(16, 17, regs.iv));
+/// Starts a kernel, which needs `X17 = limit - 4`, and `X16 = X17 - iv` for [`MIN_ELEMS`] or more
+/// elements. Sets `X1` and `X16` to the number of rounds and `X3` to the first element.
+pub(super) fn begin_rounds(words: &mut Vec<u32>, regs: &ReductionRegs) {
     words.push(enc_add_imm(16, 16, 4));
     words.push(enc_lsr_imm(16, 16, ROUND.trailing_zeros())); // X16 = rounds
-    words.push(enc_cmp_imm(16, MIN_ROUNDS));
-    let skip_short = words.len();
-    words.push(0); // B.LO .short
     words.push(enc_mov_reg(1, 16));
     words.push(enc_ldr_x_uoff(3, regs.vec, 0));
     words.push(enc_add_reg_lsl(3, 3, regs.iv, 3)); // X3 = &data[iv]
-    skip_short
 }
 
 /// Moves `iv` to the first element after the whole rounds, which the register `rounds` counts, and
-/// falls through to the scalar loop. Returns the branch to patch for when fewer than four elements
-/// remain.
-pub(super) fn end_rounds(
-    words: &mut Vec<u32>,
-    regs: &ReductionRegs,
-    rounds: u32,
-    skip_short: usize,
-) -> usize {
-    words.push(enc_add_reg_lsl(
-        regs.iv,
-        regs.iv,
-        rounds,
-        ROUND.trailing_zeros(),
-    ));
-
-    words.push(enc_cmp_reg(regs.iv, 17));
-    let few_remain = words.len();
-    words.push(0); // B.HI
-
-    let short = words.len();
-    words[skip_short] = enc_b_cond(skip_short, short, COND_CC);
-    few_remain
+/// returns to the scalar loop for four elements or for one.
+pub(super) fn end_rounds(words: &mut Vec<u32>, cold: &ColdKernel, rounds: u32) {
+    let iv = cold.regs.iv;
+    words.push(enc_add_reg_lsl(iv, iv, rounds, ROUND.trailing_zeros()));
+    words.push(enc_cmp_reg(iv, 17));
+    words.push(enc_b_cond(words.len(), cold.scalar_rounds, COND_LS));
+    words.push(enc_b(words.len(), cold.scalar_hdr));
 }
 
 /// Sets `rd` to the sum of the lanes in the four registers from `first`.
@@ -424,11 +434,12 @@ fn emit_total(words: &mut Vec<u32>, first: u32, rd: u32) {
 }
 
 /// After [`begin_rounds`], sets `X0` to the sum of the elements, each with the mask in the register
-/// `mask`. Then `X4` is the number of rounds, because the scalar instructions can use `X16`.
+/// `mask`. Returns the register that then has the number of rounds, which is not `X16` because the
+/// scalar instructions can use it.
 ///
 /// Uses `X0`, `X1`, `X3`, `X4`, `V0..V3`, `V5` and `V24..V27`: the register allocator gives them to
 /// no value.
-pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) {
+pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) -> u32 {
     const MASK: u32 = 5;
     const SUMS: u32 = 24;
     if let Some(mask) = mask {
@@ -452,7 +463,9 @@ pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) {
     words.push(enc_b_cond(back, top, COND_NE));
 
     emit_total(words, SUMS, 0);
-    words.push(enc_mov_reg(4, 16));
+    const ROUNDS: u32 = 4;
+    words.push(enc_mov_reg(ROUNDS, 16));
+    ROUNDS
 }
 
 /// After [`emit_lane_sum`], adds `of_zero` to `acc` for each element but one.
@@ -463,15 +476,15 @@ pub(super) fn emit_offsets(words: &mut Vec<u32>, acc: u32, of_zero: u32) {
     words.push(enc_add_reg(acc, acc, 1));
 }
 
-/// Emits the whole kernel for an affine map with constants. See [`begin_rounds`] for what it needs
-/// and [`end_rounds`] for what it returns.
+/// After [`begin_rounds`], adds an affine map with constants to `acc` for each element that the filter
+/// keeps. Returns the register that has the number of rounds.
 ///
 /// Uses `X0..X3`, `X16`, `V0..V5` and `V24..V31`: the register allocator gives them to no value.
 pub(super) fn emit_affine_reduction(
     words: &mut Vec<u32>,
     plan: &AffineReduction,
     regs: &ReductionRegs,
-) -> usize {
+) -> u32 {
     const ELEMS: [u32; 2] = [0, 1];
     const MASKS: [u32; 2] = [2, 3];
     const WITH: u32 = 4;
@@ -483,7 +496,6 @@ pub(super) fn emit_affine_reduction(
     // Without a filter, the count is the number of elements.
     let counts = b != 0 && plan.filter.is_some();
 
-    let skip_short = begin_rounds(words, regs);
     if let Some(f) = plan.filter {
         emit_imm64_reg(words, 0, f.with);
         words.push(enc_dup_2d(WITH, 0));
@@ -566,7 +578,7 @@ pub(super) fn emit_affine_reduction(
         }
         add_times(words, 1, b);
     }
-    end_rounds(words, regs, 16, skip_short)
+    16
 }
 
 #[cfg(test)]

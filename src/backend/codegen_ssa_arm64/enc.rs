@@ -51,6 +51,10 @@ pub(super) fn enc_subs_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
     0xf100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 #[inline]
+pub(super) fn enc_subs_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xeb00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+#[inline]
 pub(super) fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9b00_7c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }

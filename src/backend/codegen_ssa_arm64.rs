@@ -38,8 +38,8 @@ mod unroll;
 
 use enc::*;
 use pipeline::{
-    begin_rounds, emit_affine_reduction, emit_lane_sum, emit_offsets, end_rounds,
-    match_affine_reduction, match_lane_sum, ReductionRegs, ReductionValues,
+    begin_rounds, emit_affine_reduction, emit_lane_sum, emit_offsets, end_rounds, match_kernel,
+    ColdKernel, Kernel, ReductionRegs, ReductionValues, MIN_ELEMS,
 };
 use regalloc::{allocate_arm64_regs, Arm64RegAlloc};
 use unroll::*;
@@ -1350,6 +1350,7 @@ fn emit_ssa_fn_arm64_inner(
     let mut b_patches: Vec<(usize, BlockId)> = Vec::new();
     let mut bcond_patches: Vec<(usize, BlockId, u32)> = Vec::new();
     let mut cbz_patches: Vec<(usize, BlockId, u32)> = Vec::new();
+    let mut cold_kernels: Vec<ColdKernel> = Vec::new();
 
     for &bid in &rpo {
         bb_offsets.insert(bid, words.len());
@@ -1488,20 +1489,63 @@ fn emit_ssa_fn_arm64_inner(
                             ))
                         })();
 
+                        // An affine pipeline does its whole NEON rounds first.
+                        let kernel = split_red
+                            .filter(|_| const_lim.is_none_or(|c| c >= i128::from(MIN_ELEMS)))
+                            .and_then(|(vec, _, elem, acc, acc_next, iv_next, delta, is_xor)| {
+                                if is_xor {
+                                    return None;
+                                }
+                                let body = &ssa.blocks[plan.body_chain[0]].insts;
+                                let vals = ReductionValues {
+                                    elem,
+                                    delta,
+                                    acc_next,
+                                    iv_next,
+                                };
+                                let regs = ReductionRegs {
+                                    vec,
+                                    iv: iv_reg,
+                                    acc,
+                                };
+                                let kernel =
+                                    match_kernel(ssa, body, &vals, &const_ints, &val_types)?;
+                                Some((kernel, body, vals, regs))
+                            });
+
                         let mut j_skip1 = None;
-                        let mut j_skip3 = None;
                         if let Some(c) = const_lim {
                             emit_imm64_reg(&mut words, 17, (c - 4) as u64);
                         } else {
                             let lim_reg = lim_reg_opt.unwrap();
-                            words.push(enc_cmp_imm(lim_reg, 4));
+                            if kernel.is_some() {
+                                words.push(enc_subs_imm(17, lim_reg, 4)); // X17 = limit - 4
+                            } else {
+                                words.push(enc_cmp_imm(lim_reg, 4));
+                            }
                             j_skip1 = Some(words.len());
                             words.push(0); // B.LO .scalar_hdr
-                            words.push(enc_sub_imm(17, lim_reg, 4)); // X17 = limit - 4
+                            if kernel.is_none() {
+                                words.push(enc_sub_imm(17, lim_reg, 4)); // X17 = limit - 4
+                            }
                         }
-                        words.push(enc_cmp_reg(iv_reg, 17));
-                        let j_skip2 = words.len();
-                        words.push(0); // B.HI .scalar_hdr
+                        let (j_skip2, skip2_cond);
+                        let mut j_kernel = 0;
+                        if kernel.is_some() {
+                            // One compare and a branch that short vectors do not take. The kernel
+                            // itself is after the function, away from the scalar loop.
+                            words.push(enc_subs_reg(16, 17, iv_reg)); // X16 = remaining - 4
+                            (j_skip2, skip2_cond) = (words.len(), COND_CC);
+                            words.push(0); // B.LO .scalar_hdr
+                            words.push(enc_cmp_imm(16, MIN_ELEMS - 4));
+                            j_kernel = words.len();
+                            words.push(0); // B.HS .kernel
+                        } else {
+                            words.push(enc_cmp_reg(iv_reg, 17));
+                            (j_skip2, skip2_cond) = (words.len(), COND_HI);
+                            words.push(0); // B.HI .scalar_hdr
+                        }
+                        let scalar_rounds = words.len();
 
                         if let Some((
                             vec_reg,
@@ -1514,67 +1558,6 @@ fn emit_ssa_fn_arm64_inner(
                             is_xor,
                         )) = split_red
                         {
-                            // An affine pipeline does its whole NEON rounds first.
-                            let body = &ssa.blocks[plan.body_chain[0]].insts;
-                            let vals = ReductionValues {
-                                elem: vget_id,
-                                delta: delta_val,
-                                acc_next,
-                                iv_next,
-                            };
-                            let regs = ReductionRegs {
-                                vec: vec_reg,
-                                iv: iv_reg,
-                                acc: acc_reg,
-                            };
-                            let affine = if is_xor {
-                                None
-                            } else {
-                                match_affine_reduction(ssa, body, &vals, &const_ints, &val_types)
-                            };
-                            let lane_sum = if is_xor || affine.is_some() {
-                                None
-                            } else {
-                                match_lane_sum(ssa, body, &vals, &val_types)
-                            };
-                            if let Some(red) = affine {
-                                j_skip3 = Some(emit_affine_reduction(&mut words, &red, &regs));
-                                loops_vectorized += 1;
-                            } else if let Some(sum) = lane_sum {
-                                let skip_short = begin_rounds(&mut words, &regs);
-                                let mask = match sum.mask {
-                                    Some(m) => Some(mat_gpr(&mut words, m, 0)?),
-                                    None => None,
-                                };
-                                emit_lane_sum(&mut words, mask);
-                                // Runs the map with X0 as the lane value.
-                                let mut map_x0 = |words: &mut Vec<u32>| -> Option<u32> {
-                                    for inst in body {
-                                        if inst.id == sum.lane {
-                                            store_gpr(words, *loc_of.get(&inst.id)?, 0);
-                                        } else if ![vget_id, acc_next, iv_next].contains(&inst.id) {
-                                            emit_inst(
-                                                words,
-                                                &mut call_patches,
-                                                &mut ext_call_patches,
-                                                &mut cold_oobs,
-                                                inst,
-                                            )?;
-                                        }
-                                    }
-                                    mat_gpr(words, delta_val, 15)
-                                };
-                                let of_sum = map_x0(&mut words)?;
-                                words.push(enc_add_reg(acc_reg, acc_reg, of_sum));
-                                if sum.offset {
-                                    emit_imm64_reg(&mut words, 0, 0);
-                                    let of_zero = map_x0(&mut words)?;
-                                    emit_offsets(&mut words, acc_reg, of_zero);
-                                }
-                                j_skip3 = Some(end_rounds(&mut words, &regs, 4, skip_short));
-                                loops_vectorized += 1;
-                            }
-
                             // Hoist `X3 = vec->data + (iv << 3)` + zero split accumulators `X0, X1, X2`
                             words.push(enc_ldr_x_uoff(3, vec_reg, 0));
                             words.push(enc_add_reg_lsl(3, 3, iv_reg, 3));
@@ -1670,9 +1653,17 @@ fn emit_ssa_fn_arm64_inner(
                         if let Some(s1) = j_skip1 {
                             words[s1] = enc_b_cond(s1, scalar_hdr, COND_CC);
                         }
-                        words[j_skip2] = enc_b_cond(j_skip2, scalar_hdr, COND_HI);
-                        if let Some(s3) = j_skip3 {
-                            words[s3] = enc_b_cond(s3, scalar_hdr, COND_HI);
+                        words[j_skip2] = enc_b_cond(j_skip2, scalar_hdr, skip2_cond);
+                        if let Some((kernel, body, vals, regs)) = kernel {
+                            cold_kernels.push(ColdKernel {
+                                kernel,
+                                body,
+                                vals,
+                                regs,
+                                entry: j_kernel,
+                                scalar_rounds,
+                                scalar_hdr,
+                            });
                         }
                         loops_unrolled += 1;
                     }
@@ -1776,6 +1767,53 @@ fn emit_ssa_fn_arm64_inner(
             }
             Terminator::Unreachable => {}
         }
+    }
+
+    for cold in &cold_kernels {
+        let start = words.len();
+        if start - cold.entry >= 1 << 18 {
+            return None;
+        }
+        words[cold.entry] = enc_b_cond(cold.entry, start, COND_CS);
+        let (vals, regs) = (&cold.vals, &cold.regs);
+        begin_rounds(&mut words, regs);
+        let rounds = match &cold.kernel {
+            Kernel::Affine(red) => emit_affine_reduction(&mut words, red, regs),
+            Kernel::LaneSum(sum) => {
+                let mask = match sum.mask {
+                    Some(m) => Some(mat_gpr(&mut words, m, 0)?),
+                    None => None,
+                };
+                let rounds = emit_lane_sum(&mut words, mask);
+                // Runs the map with X0 as the lane value.
+                let mut map_x0 = |words: &mut Vec<u32>| -> Option<u32> {
+                    for inst in cold.body {
+                        if inst.id == sum.lane {
+                            store_gpr(words, *loc_of.get(&inst.id)?, 0);
+                        } else if ![vals.elem, vals.acc_next, vals.iv_next].contains(&inst.id) {
+                            emit_inst(
+                                words,
+                                &mut call_patches,
+                                &mut ext_call_patches,
+                                &mut cold_oobs,
+                                inst,
+                            )?;
+                        }
+                    }
+                    mat_gpr(words, vals.delta, 15)
+                };
+                let of_sum = map_x0(&mut words)?;
+                words.push(enc_add_reg(regs.acc, regs.acc, of_sum));
+                if sum.offset {
+                    emit_imm64_reg(&mut words, 0, 0);
+                    let of_zero = map_x0(&mut words)?;
+                    emit_offsets(&mut words, regs.acc, of_zero);
+                }
+                rounds
+            }
+        };
+        end_rounds(&mut words, cold, rounds);
+        loops_vectorized += 1;
     }
 
     for (site, target) in b_patches {
