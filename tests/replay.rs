@@ -290,7 +290,7 @@ fn used_up_steps_are_inconclusive_and_never_a_failure() {
              test long {{ assert(count(7) == {rounds}); }}"
         )
     };
-    // A round takes 5 steps. Two calls use more than 10,000,000 steps, but none does alone.
+    // A round takes 6 steps. Two calls use more than 10,000,000 steps, but none does alone.
     let (enough, too_many) = (1_500_000, 9_000_000);
     let once = "requires { x == 7 }";
     let out_of_steps = "the step budget of the interpreter ran out";
@@ -319,6 +319,7 @@ fn used_up_steps_are_inconclusive_and_never_a_failure() {
 fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
     let source = "module inputs
         type Port = u64 where self >= 1 && self <= 65535;
+        type One = u64 where self == 1;
         enum Shape { Circle { r: u64 }, Empty }
         struct Host { port: Port }
         fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + Str.len(s) } { x.len() + Str.len(s) }
@@ -327,10 +328,18 @@ fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
         fn option(x: Option<u64>) -> u64 ensures |r| { r == x.unwrap_or(0) } { x.unwrap_or(0) }
         fn tuple(x: (u64, bool)) -> u64 ensures |r| { r <= x.0 } { if x.1 { x.0 } else { 0 } }
         fn refined(x: Port) -> bool ensures |r| { r } { x >= 1 && x <= 65535 }
-        fn field(x: Host) -> bool ensures |r| { r } { x.port >= 1 && x.port <= 65535 }";
+        fn port(x: u64) -> bool { x >= 1 && x <= 65535 }
+        fn field(x: Host) -> bool ensures |r| { r } { port(x.port) }
+        fn payload(x: Option<Port>) -> bool ensures |r| { r } { port(x.unwrap_or(1)) }
+        fn elements(x: Vec<Port>) -> bool ensures |r| { r } {
+            for i in 0..x.len() { if !port(x.get(i)) { return false; } }
+            true
+        }
+        fn keys(x: Map<Port, u64>) -> bool ensures |r| { r } { !x.has(0) }
+        fn values(x: Map<One, Port>) -> bool ensures |r| { r } { port(x.get_or(1, 1)) }";
     for mode in [&[][..], &["--jit"]] {
         let reports = sims(source, mode, 0);
-        assert_eq!(reports.len(), 7);
+        assert_eq!(reports.len(), 11);
         for report in reports {
             assert_eq!(report["status"], "SIM_VERIFIED", "{report}");
             assert!(report["valid_cases_run"].as_u64() > Some(100), "{report}");
