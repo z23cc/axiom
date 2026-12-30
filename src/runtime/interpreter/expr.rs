@@ -591,7 +591,8 @@ impl<'a> Interpreter<'a> {
             let symbol = external.link_name;
             let signature = external.c_signature;
             let signature = signature.expect("`Interpreter::new` resolves the C types");
-            for (arg, c) in evaluated.iter().zip(&signature.params) {
+            let params = external.params.iter().zip(&signature.params);
+            for (arg, (p, c)) in evaluated.iter_mut().zip(params) {
                 if let (Some(n), Some((least, most))) = (arg.as_i128(), c.range()) {
                     if n < least.into() || n > most.into() {
                         return Err(RuntimeFault::Overflow(format!(
@@ -599,6 +600,7 @@ impl<'a> Interpreter<'a> {
                         )));
                     }
                 }
+                *arg = self.conform(arg.clone(), &p.ty);
             }
             if let Some(res) = crate::stdlib::call_extern_runtime(
                 &symbol,

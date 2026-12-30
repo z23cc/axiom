@@ -301,6 +301,19 @@ fn main() -> i64 uses { Ffi } { sanitize(strcasecmp(\"a\", \"b\")) }";
     engines::runs(byte, &with_abs, "44");
     engines::runs(truth, &with_abs, "2");
     engines::runs(order, native, "-1");
+    // C reads the bits of a whole word: these are -1 and -10.
+    for (word, value) in [
+        ("18446744073709551615", "1"),
+        ("18446744073709551606", "10"),
+    ] {
+        let labs = format!(
+            "module m
+extern fn labs(x: i64) -> i64;
+fn f(x: u64) -> i64 uses {{ Ffi }} {{ sanitize(labs(x)) }}
+fn main() -> i64 uses {{ Ffi }} {{ f({word}) }}"
+        );
+        engines::runs(&labs, &with_abs, value);
+    }
 }
 
 #[test]
