@@ -18,9 +18,11 @@ mod ordered_map;
 mod pipeline;
 mod stmt;
 mod tasks;
+mod tensor;
 mod text;
 mod vector;
 use int_ty::{eval_bitwise, keep_int_ty, same_int_ty};
+pub(crate) use memory::checked;
 use memory::{Container, Owners};
 pub use ordered_map::OrderedMap;
 use tasks::{Program, Stack, Tasks};
@@ -677,11 +679,7 @@ impl<'a> Interpreter<'a> {
 
     /// Pays for `count` elements before a builtin makes them.
     fn spend(&mut self, count: usize) -> Result<(), RuntimeFault> {
-        self.world.steps = self.world.steps.saturating_add(count);
-        if self.world.steps > self.world.max_steps {
-            return Err(RuntimeFault::StepLimitExceeded);
-        }
-        Ok(())
+        self.world.spend(count)
     }
 }
 

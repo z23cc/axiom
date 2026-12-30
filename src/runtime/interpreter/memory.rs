@@ -54,7 +54,7 @@ impl Counters {
 
 /// Calls `f`, a function of the C runtime. Its fault ends the program and not the process. It jumps
 /// over the frame of `f`, which must not own anything that has to be dropped.
-pub(super) fn checked<R: Copy>(f: impl Fn() -> R) -> Result<R, RuntimeFault> {
+pub(crate) fn checked<R: Copy>(f: impl Fn() -> R) -> Result<R, RuntimeFault> {
     checked_call(f).map_err(|fault| RuntimeFault::RuntimeError(fault.to_string()))
 }
 
@@ -82,6 +82,8 @@ pub(super) fn reserve(count: u64, size: u64, refused: &str) -> Result<(), Runtim
 pub(super) struct Owners {
     /// The number of owners of each container. The runtime counts the containers in here as live.
     count: BTreeMap<Container, usize>,
+    /// The number of owners of each tensor. The runtime counts and frees them itself.
+    tensors: BTreeMap<usize, usize>,
     /// Whether a new container gets an owner.
     counting: bool,
     /// The counters when the program started. Other programs ran in this thread before.
@@ -92,6 +94,7 @@ impl Default for Owners {
     fn default() -> Self {
         Owners {
             count: BTreeMap::new(),
+            tensors: BTreeMap::new(),
             counting: true,
             start: Counters::now(),
         }
@@ -110,6 +113,11 @@ impl Drop for Owners {
     fn drop(&mut self) {
         for _ in self.count.keys() {
             unsafe { ax_mem_track_free() };
+        }
+        for (&tensor, &owners) in &self.tensors {
+            for _ in 0..owners {
+                unsafe { axiom_tensor_drop(tensor as *mut c_void) };
+            }
         }
     }
 }
@@ -165,6 +173,37 @@ impl VirtualWorld {
     pub(super) fn new_strbuf(&mut self) -> Value {
         self.strbufs.push(Vec::new());
         self.own(Value::StrBufHandle(self.strbufs.len() - 1))
+    }
+
+    /// Pays for `count` elements before a builtin makes them.
+    pub(super) fn spend(&mut self, count: usize) -> Result<(), RuntimeFault> {
+        self.steps = self.steps.saturating_add(count);
+        match self.steps > self.max_steps {
+            true => Err(RuntimeFault::StepLimitExceeded),
+            false => Ok(()),
+        }
+    }
+
+    /// Pays for the elements of a tensor before the runtime makes or reads it. A size that no tensor
+    /// can have is a fault of the runtime.
+    pub(super) fn spend_table(&mut self, rows: u64, cols: u64) -> Result<(), RuntimeFault> {
+        match rows.checked_mul(cols).and_then(|n| n.checked_mul(4)) {
+            Some(bytes) => self.spend(bytes as usize / 4),
+            None => Ok(()),
+        }
+    }
+
+    /// The tensor that `f`, a function of the C runtime, makes. It has one owner, unless an arena
+    /// frees it.
+    pub(crate) fn new_tensor(
+        &mut self,
+        f: impl Fn() -> *mut c_void,
+    ) -> Result<Value, RuntimeFault> {
+        let tensor = checked(f)? as usize;
+        if !tasks::in_arena() {
+            *self.owners.tensors.entry(tensor).or_insert(0) += 1;
+        }
+        Ok(Value::TensorPtr(tensor))
     }
 
     /// `v` with its own copy of every container in it. Nobody owns the copies.
@@ -232,7 +271,13 @@ impl VirtualWorld {
     /// An owner of `v` drops it.
     pub(super) fn release(&mut self, v: &Value) {
         if let Value::TensorPtr(p) = v {
-            unsafe { axiom_tensor_drop(*p as *mut c_void) };
+            if let Some(owners) = self.owners.tensors.get_mut(p) {
+                *owners -= 1;
+                if *owners == 0 {
+                    self.owners.tensors.remove(p);
+                }
+                unsafe { axiom_tensor_drop(*p as *mut c_void) };
+            }
         }
         let Some(container) = v.container() else {
             return;

@@ -228,6 +228,11 @@ impl<'a> Interpreter<'a> {
                 return Ok(value);
             }
         }
+        if receiver == "Tensor" {
+            if let Some(value) = self.make_tensor(method, &eval_args)? {
+                return Ok(value);
+            }
+        }
         if receiver == "Gpu" {
             let n = arg_u64(&eval_args, 0) as usize;
             self.spend(match method {
@@ -681,30 +686,6 @@ impl<'a> Interpreter<'a> {
                 )?;
                 Ok(self.world.new_strbuf())
             }
-            ("Tensor", "zeros") => {
-                let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let p = unsafe { crate::backend::jit_rt::axiom_tensor_zeros(r, c) };
-                Ok(Value::TensorPtr(p as usize))
-            }
-            ("Tensor", "fill") => {
-                let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let val = eval_args.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let p = unsafe { crate::backend::jit_rt::axiom_tensor_fill(r, c, val) };
-                Ok(Value::TensorPtr(p as usize))
-            }
-            ("Tensor", "arange") => {
-                let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let p = unsafe { crate::backend::jit_rt::axiom_tensor_arange(r, c) };
-                Ok(Value::TensorPtr(p as usize))
-            }
-            ("Tensor", "load_gguf") => {
-                let path = arg_text(&eval_args, 0);
-                let p = unsafe { crate::backend::jit_rt::axiom_tensor_load_gguf(path.as_ptr()) };
-                Ok(Value::TensorPtr(p as usize))
-            }
             ("Arena", "freed_bytes") => Ok(Value::U64(self.world.counters().freed_bytes)),
             ("Mem", "live_allocs") => Ok(Value::U64(self.world.counters().live_allocs)),
             ("Mem", "freed_allocs") => Ok(Value::U64(self.world.counters().freed_allocs)),
@@ -829,135 +810,7 @@ impl<'a> Interpreter<'a> {
                     };
                 }
                 if let Some(Value::TensorPtr(tp)) = place {
-                    let p = tp as *mut c_void;
-                    return match method {
-                        "rows" => Ok(Value::U64(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_rows(p)
-                        })),
-                        "cols" => Ok(Value::U64(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_cols(p)
-                        })),
-                        "get" => {
-                            let r = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            let c = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            Ok(Value::F64(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_get(p, r, c)
-                            }))
-                        }
-                        "set" => {
-                            let r = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            let c = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            let val = eval_args.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            unsafe { crate::backend::jit_rt::axiom_tensor_set(p, r, c, val) };
-                            Ok(Value::Unit)
-                        }
-                        "sum" => Ok(Value::F64(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_sum(p)
-                        })),
-                        "add" => {
-                            let b = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            Ok(Value::TensorPtr(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_add(p, b) as usize
-                            }))
-                        }
-                        "matmul" => {
-                            let b = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            Ok(Value::TensorPtr(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_matmul(p, b) as usize
-                            }))
-                        }
-                        "gelu" => Ok(Value::TensorPtr(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_gelu(p) as usize
-                        })),
-                        "softmax" => Ok(Value::TensorPtr(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_softmax(p) as usize
-                        })),
-                        "rmsnorm" => Ok(Value::TensorPtr(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_rmsnorm(p) as usize
-                        })),
-                        "mse_loss" => {
-                            let tgt = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            Ok(Value::F64(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_mse_loss(p, tgt)
-                            }))
-                        }
-                        "backward_mse" => {
-                            let tgt = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            Ok(Value::TensorPtr(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_backward_mse(p, tgt) as usize
-                            }))
-                        }
-                        "linear_backward_w" => {
-                            let dy = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            Ok(Value::TensorPtr(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_linear_backward_w(p, dy)
-                                    as usize
-                            }))
-                        }
-                        "sgd_step" => {
-                            let g = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            let lr = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.01);
-                            unsafe { crate::backend::jit_rt::axiom_tensor_sgd_step(p, g, lr) };
-                            Ok(Value::Unit)
-                        }
-                        "save_gguf" => {
-                            let path = arg_text(&eval_args, 0);
-                            let ok = unsafe {
-                                crate::backend::jit_rt::axiom_tensor_save_gguf(p, path.as_ptr())
-                            };
-                            Ok(Value::Bool(ok != 0))
-                        }
-                        "quantize_q4" => Ok(Value::TensorPtr(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_quantize_q4(p) as usize
-                        })),
-                        "matmul_q4" => {
-                            let xp = match eval_args.first() {
-                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
-                                _ => std::ptr::null_mut(),
-                            };
-                            Ok(Value::TensorPtr(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_matmul_q4(p, xp) as usize
-                            }))
-                        }
-                        "transpose" => Ok(Value::TensorPtr(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_transpose(p) as usize
-                        })),
-                        "silu" => Ok(Value::TensorPtr(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_silu(p) as usize
-                        })),
-                        "rope" => {
-                            let pos =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            Ok(Value::TensorPtr(unsafe {
-                                crate::backend::jit_rt::axiom_tensor_rope(p, pos) as usize
-                            }))
-                        }
-                        "argmax" => Ok(Value::U64(unsafe {
-                            crate::backend::jit_rt::axiom_tensor_argmax(p)
-                        })),
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Tensor method '{}'",
-                            method
-                        ))),
-                    };
+                    return self.call_tensor(tp as *mut c_void, method, &eval_args);
                 }
                 if let Some(recv_val) = place {
                     if let Some((fn_key, mode)) = self.method_of(&recv_val, method) {
