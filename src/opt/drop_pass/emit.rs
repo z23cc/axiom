@@ -2,12 +2,22 @@
 
 use super::*;
 
-/// No variable has this name. In `outer_live` it is before the owners that were made since the
-/// start of the body of a loop.
+/// No variable has these names. In `outer_live` they are before the owners that were made since the
+/// start of the body of a loop. A `return` in the body of a `par_for` only ends the turn.
 const LOOP_BODY: &str = "";
+const PARALLEL_TURN: &str = "par_for";
 
-/// The owners to drop on a jump out of a block, the last made first: a `return` leaves all of
-/// `outer_live`, a `break` or `continue` the part of it that is in the body of the loop.
+/// The part of `outer_live` that a jump leaves which goes to the last of these `marks`.
+fn owners_since<'a>(
+    outer_live: &'a [(String, Span)],
+    marks: &[&str],
+) -> Option<&'a [(String, Span)]> {
+    let mark = (outer_live.iter()).rposition(|(name, _)| marks.contains(&name.as_str()))?;
+    Some(&outer_live[mark + 1..])
+}
+
+/// The owners to drop on a jump out of a block, the last made first. `outer_live` are the ones
+/// outside of the block that the jump leaves.
 fn owners_left(
     stmt_temps: &[(String, Span)],
     local_owned: &[(String, Span)],
@@ -15,8 +25,8 @@ fn owners_left(
     escaped: &BTreeSet<String>,
     returned: Option<&str>,
 ) -> Vec<(String, Span)> {
-    let outer =
-        (outer_live.iter().rev()).filter(|(name, _)| name != LOOP_BODY && !escaped.contains(name));
+    let outer = (outer_live.iter().rev())
+        .filter(|(name, _)| name != LOOP_BODY && name != PARALLEL_TURN && !escaped.contains(name));
     let owners =
         (local_owned.iter().rev().chain(outer)).filter(|(name, _)| returned != Some(name.as_str()));
     stmt_temps.iter().rev().chain(owners).cloned().collect()
@@ -75,6 +85,10 @@ pub(super) fn process_block(
     }
 
     for mut stmt in orig {
+        let loop_mark = match stmt {
+            Stmt::ParFor { .. } => PARALLEL_TURN,
+            _ => LOOP_BODY,
+        };
         match &mut stmt {
             Stmt::Let {
                 name,
@@ -528,8 +542,8 @@ pub(super) fn process_block(
                     Expr::Var(vn, _) => Some(vn.as_str()),
                     _ => None,
                 });
-                let to_drop =
-                    owners_left(&stmt_temps, &local_owned, &outer_live, &escaped, ret_var);
+                let outer = owners_since(&outer_live, &[PARALLEL_TURN]).unwrap_or(&outer_live);
+                let to_drop = owners_left(&stmt_temps, &local_owned, outer, &escaped, ret_var);
                 if !to_drop.is_empty() {
                     if let Some(rv) = value.as_ref() {
                         // A local string may still refer to a StrBuf via as_str().
@@ -876,7 +890,7 @@ pub(super) fn process_block(
                 );
                 let mut live = outer_live.to_vec();
                 live.extend(local_owned.iter().cloned());
-                live.push((LOOP_BODY.into(), sp));
+                live.push((loop_mark.into(), sp));
                 process_block(
                     body,
                     in_arena,
@@ -997,8 +1011,8 @@ pub(super) fn process_block(
                 out.push(stmt);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {
-                let body = (outer_live.iter()).rposition(|(name, _)| name == LOOP_BODY);
-                let in_loop = &outer_live[body.unwrap_or(outer_live.len())..];
+                let marks = [LOOP_BODY, PARALLEL_TURN];
+                let in_loop = owners_since(&outer_live, &marks).unwrap_or_default();
                 for (v, dsp) in owners_left(&[], &local_owned, in_loop, &escaped, None) {
                     out.push(make_guarded_drop_stmt(&v, dsp, var_kinds, &flags, ip));
                     *inserted += 1;
