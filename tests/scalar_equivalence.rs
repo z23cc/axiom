@@ -137,6 +137,34 @@ fn gone(x: u64) -> u64 { x +% 1 }";
 }
 
 #[test]
+fn a_comparison_without_a_common_function_or_with_swapped_methods_shows_nothing() {
+    let one = "module m\nfn f(x: u64) -> u64 { x }";
+    let methods = "module m
+struct A { x: u64 }
+trait Up { fn go(x: u64) -> u64; }
+trait Down { fn go(x: u64) -> u64; }
+impl Up for A { fn go(x: u64) -> u64 { x +% 1 } }
+impl Down for A { fn go(x: u64) -> u64 { x -% 1 } }";
+    let swapped = methods
+        .replace("impl Up", "impl Other")
+        .replace("impl Down", "impl Up")
+        .replace("impl Other", "impl Down");
+    let mut faults = Vec::new();
+    for (old, new, equivalent) in [
+        (one, one, true),
+        ("module m", one, false),
+        (methods, methods, true),
+        (methods, &swapped, false),
+    ] {
+        let r = diff_verify_modules(old, new).unwrap();
+        if r.all_equivalent != equivalent {
+            faults.push(format!("{old}\n->\n{new}: {r:?}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn synthesis_rejects_absent_and_unchecked_proofs() {
     for source in [
         "module m",

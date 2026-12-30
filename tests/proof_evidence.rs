@@ -120,6 +120,15 @@ fn heal_passes_only_a_program_that_passes_check() {
 }
 
 #[test]
+fn a_type_that_is_defined_by_itself_is_an_error_and_no_crash() {
+    let src = "module m\ntype A = A;\nfn f(a: A) {}\n";
+    let (_, err) = support::cli(src, &["infer-specs"], 1);
+    assert!(err.contains("RECURSIVE_TYPE_ALIAS"), "{err}");
+    let (out, _) = support::cli(src, &["heal"], 2);
+    assert!(out.contains("FAILED"), "{out}");
+}
+
+#[test]
 fn verify_loop_passes_only_with_a_proof_or_a_test() {
     let tested = "fn id(x: u64) -> u64 { x } test \"id\" { assert_eq(id(1), 1); }";
     let programs = [

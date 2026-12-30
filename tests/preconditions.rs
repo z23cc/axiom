@@ -144,6 +144,19 @@ fn a_new_precondition_is_met_by_every_caller() {
             "{part} {low} fn main() -> u64 {{ 1 }}
              test \"zero\" {{ assert_eq(part(false, 0), 0); }}"
         ),
+        // Only a proof reads the measure. It has braces of its own around a call and before one.
+        format!(
+            "{part} {low} struct Boxed {{ v: u64 }}
+             fn main() -> u64 {{ let mut i = 0; while i < 3 decreases {{ Boxed {{ v: 9 + part(false, 0) }}.v - i }} {{ i += 1; }} i }}"
+        ),
+        format!(
+            "{part} {low} struct Boxed {{ v: u64 }}
+             fn main() -> u64 {{ let mut i = 0; while i < 3 decreases {{ Boxed {{ v: 9 }}.v + part(false, 0) - i }} {{ i += 1; }} i }}"
+        ),
+        format!(
+            "{part} {low} fn apply(f: fn(bool, u64) -> u64, x: u64) -> u64 {{ f(false, x) }}
+             fn main() -> str {{ f\"{{apply(part, 0)}}\" }}"
+        ),
     ];
     let mut faults = Vec::new();
     for source in sources.map(|items| format!("module m\n{items}\n")) {
@@ -166,9 +179,36 @@ fn a_new_precondition_is_met_by_every_caller() {
             if after != before {
                 faults.push(format!("{tool}: {before} is now {after}\n{text}"));
             }
+            if source.contains(part) && text.contains("requires") {
+                faults.push(format!("{tool}: a caller does not meet this\n{text}"));
+            }
         }
     }
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
+fn a_parameter_with_the_name_of_a_function_does_not_stop_its_repair() {
+    let source = "module m
+fn scale(x: i64) -> i64 ensures |r| { r <= 100 } { 100 / x }
+fn id(scale: i64) -> i64 { scale }
+fn main() -> i64 { id(3) }
+";
+    let healed = heal_source(source, false).unwrap();
+    for (tool, text) in [
+        (
+            "infer-specs",
+            infer_specs_source(source).unwrap().annotated_source,
+        ),
+        ("fix", auto_fix_source(source).unwrap().fixed_source),
+        ("heal", healed.healed_source.unwrap()),
+    ] {
+        let report = analyze_source(&text).unwrap();
+        let scale = report.tier1.iter().find(|v| v.fn_name == "scale").unwrap();
+        assert_eq!(scale.status, VerifyStatus::Proven, "{tool}: {text}");
+        assert!(text.contains("requires { x != 0 }"), "{tool}: {text}");
+        assert_eq!(outcome(&text), outcome(source), "{tool}: {text}");
+    }
 }
 
 #[test]

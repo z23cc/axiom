@@ -300,6 +300,38 @@ fn main() -> u64 { work(1337) }
 }
 
 #[test]
+fn ship_wants_a_program_without_holes_that_has_a_proof_or_a_test() {
+    let test = "test \"one\" { assert_eq(1, 1); }";
+    let proof = "fn half(x: u64) -> u64 ensures |r| { r <= x } { x / 2 }";
+    let hole = "fn todo(x: u64) -> u64 { ?todo }";
+    let mut faults = Vec::new();
+    for (items, refused) in [
+        (test.to_string(), None),
+        (proof.to_string(), None),
+        (format!("{test} {hole}"), Some("the hole `?todo`")),
+        ("fn half(x: u64) -> u64 { x / 2 }".into(), Some("no test")),
+    ] {
+        let src = format!("module m\n{items}\nfn main() -> u64 {{ 1 }}\n");
+        let bin = std::env::temp_dir().join(format!("axiom_ship_{}", std::process::id()));
+        match ship_project(&src, &bin, 100, true) {
+            Ok(rep) => {
+                let error = rep.error.unwrap_or_default();
+                let right = rep.shipped == refused.is_none();
+                if !right || !error.contains(refused.unwrap_or_default()) {
+                    faults.push(format!("{src}shipped: {} {error}", rep.shipped));
+                }
+            }
+            Err(e) => faults.push(format!("{src}{e}")),
+        }
+        if bin.exists() != refused.is_none() {
+            faults.push(format!("{src}binary: {}", bin.exists()));
+        }
+        let _ = std::fs::remove_file(&bin);
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn v19_self_hosted_compiler_self_certified_binary_and_vec_lit_arena() {
     let self_src = include_str!("../../bootstrap/axiomc_self.ax");
     let m = parse_module(self_src).expect("parse v19 axiomc_self.ax");

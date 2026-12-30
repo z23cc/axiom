@@ -66,6 +66,24 @@ fn transactional_patch_locks_axioms_rolls_back_buggy_and_commits_proven() {
 }
 
 #[test]
+fn a_patch_does_not_fill_a_hole_with_a_hole() {
+    let src = "module m\nfn f(x: u64) -> u64 { ?h1 }\n";
+    let mut faults = Vec::new();
+    for (expr, good) in [("1 + x", true), ("1 + ?h2", false), ("1 + ?h1", false)] {
+        let fill = PatchOp::FillHole {
+            fn_name: "f".into(),
+            hole_id: "h1".into(),
+            expr_src: expr.into(),
+        };
+        let rep = apply_transactional_patch(src, &fill).unwrap();
+        if rep.committed != good {
+            faults.push(format!("{expr}: {}", rep.summary));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
 fn incremental_engine_early_cutoff_skips_caller_reverification() {
     let base_src = r#"module inc_demo
 fn calc_fee(amount: u64, bps: u64) -> u64
@@ -203,6 +221,22 @@ fn autofix_fills_a_hole_only_with_a_proof_of_its_own_function() {
     let rep = auto_fix_source(&src).unwrap();
     assert!(rep.fully_proven, "{}", rep.fixed_source);
     assert_eq!(rep.fixed_source, src.replace("?todo", "cents * qty"));
+}
+
+#[test]
+fn autofix_keeps_only_the_changes_that_repair_something() {
+    // No guard and no precondition can prove `r == 7`, so `f1` needs only its missing error. The
+    // repair of `f2` makes the program better in the same round.
+    let src = "module m
+fn f1(a: u64, b: u64) -> u64 ensures |r| { r == 7 } { if a == 1 { fail Boom(\"no\"); } a + b }
+fn f2(x: u64, y: u64) -> u64 ensures |r| { r <= x } { x / y }
+";
+    let rep = auto_fix_source(src).unwrap();
+    let fixed = src
+        .replace("{ r == 7 } {", "{ r == 7 }\n    fails { Boom }\n{")
+        .replace("{ r <= x } {", "{ r <= x }\n    requires { y != 0 }\n{");
+    assert_eq!(rep.fixed_source, fixed, "{:?}", rep.applied_fixes);
+    assert_eq!(rep.applied_fixes.len(), 2, "{:?}", rep.applied_fixes);
 }
 
 #[test]

@@ -258,6 +258,53 @@ fn main() -> u64 { liba__scale(3) + libb__scale(4) }
 }
 
 #[test]
+fn a_function_gets_no_precondition_that_a_file_nobody_read_has_to_meet() {
+    // `part(false, 0)` returns 0, but the prover wants `d != 0` for the other branch.
+    let lib = "module lib
+pub fn part(c: bool, d: u64) -> u64 ensures |r| { r <= 10 } { if c { 10 / d } else { 0 } }
+";
+    let middle = "module middle\nimport lib;\nfn one() -> u64 { 1 }\n";
+    let through = "module top\nimport middle;\nfn main() -> u64 { part(false, 0) }\n";
+    let below = "module top\nimport sub::lib;\nfn main() -> u64 { part(false, 0) }\n";
+    let mut faults = Vec::new();
+    for (case, files) in [
+        ("no caller", vec![("sub/lib.ax", lib)]),
+        (
+            "through a third file",
+            vec![
+                ("sub/lib.ax", lib),
+                ("sub/middle.ax", middle),
+                ("sub/top.ax", through),
+            ],
+        ),
+        (
+            "from the parent folder",
+            vec![("sub/lib.ax", lib), ("top.ax", below)],
+        ),
+    ] {
+        for line in [
+            "infer-specs sub/lib.ax --write",
+            "heal sub/lib.ax --write",
+            "fix sub/lib.ax --write",
+        ] {
+            let folder = Folder::new(&files);
+            let (code, out) = folder.axiom(line);
+            let text = folder.read("sub/lib.ax");
+            if case == "no caller" {
+                if !text.contains("requires { d != 0 }") {
+                    faults.push(format!("{line}, {case}: no precondition\n{out}"));
+                }
+            } else if text != lib {
+                faults.push(format!("{line}, {case}: the file has changed\n{text}"));
+            } else if code == Some(0) || !out.contains("top.ax") {
+                faults.push(format!("{line}, {case}: exit {code:?}\n{out}"));
+            }
+        }
+    }
+    assert_none(faults);
+}
+
+#[test]
 fn qualified_calls_of_a_correct_project_stay_as_they_are() {
     let mut faults = Vec::new();
     for command in ["fix", "heal", "verify-loop", "ship"] {
