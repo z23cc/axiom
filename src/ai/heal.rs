@@ -16,7 +16,7 @@ use crate::ai::evidence;
 use crate::ast::{Item, Module};
 use crate::autofix::{auto_fix_source, AutoFixReport};
 use crate::check::check_module;
-use crate::frontend::namespaces::merge_namespaced_modules;
+use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
 use crate::infer_specs::{
     infer_module, infer_specs_source, own_modules, project_inferred_specs_to_files, InferredClause,
 };
@@ -286,7 +286,8 @@ pub fn heal_workspace(
     }
 
     // Stage 2: Bottom-up cross-file Z3 contract inference on the merged workspace
-    let unspecified = merge_namespaced_modules(&ws.entry_module, &working_files);
+    let entry = &ws.entry_module;
+    let unspecified = merge_namespaced_modules_with_aliases(entry, &working_files, &ws.aliases);
     let mut merged = unspecified.clone();
     let mut inferred = Vec::new();
     if !check_module(&merged).has_errors() {
@@ -302,7 +303,7 @@ pub fn heal_workspace(
     }
 
     // Stage 3: Final verification + static memory profile gate
-    let final_merged = merge_namespaced_modules(&ws.entry_module, &working_files);
+    let final_merged = merge_namespaced_modules_with_aliases(entry, &working_files, &ws.aliases);
     let after = Health::of(&final_merged);
     let no_regression = after.keeps(&ws.merged, &before, &final_merged, check_mem);
 
