@@ -536,31 +536,51 @@ pub struct WorkspaceContextPack {
     pub skeleton: String,
 }
 
-/// The names in a part of a program.
+/// The names in a part of a program, `f` as well as `lib::f`.
 fn words(part: &impl Hash) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
     visit_strings(part, |text| {
         // A number and a length come as their bytes, and 97 is not the name `a`.
         if !text.contains('\0') {
-            let names = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+            let names = text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':');
+            let names = names.map(|name| name.trim_matches(':'));
             words.extend(names.filter(|name| !name.is_empty()).map(String::from));
         }
     });
     words
 }
 
-/// What `item` declares, each with the names in it. The method `m` of the type `T` is `T__m`.
-fn declared(item: &Item) -> Vec<(String, BTreeSet<String>)> {
+/// Something that an item declares.
+struct Declared {
+    /// The method `m` of the type `T<A>` is `T__m`.
+    name: String,
+    method: Option<String>,
+    /// The names in it, for a method without its own.
+    refs: BTreeSet<String>,
+}
+
+fn declared(item: &Item) -> Vec<Declared> {
     let Item::Impl(im) = item else {
-        let name = fmt::item_name(item);
-        return name.map(|n| (n.into(), words(item))).into_iter().collect();
+        let name = fmt::item_name(item).map(String::from);
+        let one = name.map(|name| Declared {
+            name,
+            method: None,
+            refs: words(item),
+        });
+        return one.into_iter().collect();
     };
     let head = words(&(&im.trait_name, &im.target_ty));
+    let ty = im.target_ty.split('<').next().unwrap_or_default();
     let methods = im.methods.iter();
     methods
         .map(|f| {
-            let names = head.union(&words(f)).cloned().collect();
-            (format!("{}__{}", im.target_ty, f.name), names)
+            let mut f = f.clone();
+            let method = std::mem::take(&mut f.name);
+            Declared {
+                name: format!("{ty}__{method}"),
+                refs: head.union(&words(&f)).cloned().collect(),
+                method: Some(method),
+            }
         })
         .collect()
 }
@@ -607,21 +627,20 @@ pub fn build_workspace_context_pack(
     // functions never bleed across unrelated files while cross-file symbols resolve cleanly!
     let mut all_symbols: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut name_to_nodes: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    let mut methods: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
     let mut fn_nodes: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut raw_refs: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
 
     for (fi, (_, m, _)) in parsed.iter().enumerate() {
         for item in &m.items {
-            for (name, refs) in declared(item) {
+            for Declared { name, method, refs } in declared(item) {
                 let key = (fi, name.clone());
                 all_symbols.insert(key.clone());
                 if matches!(item, Item::Fn(_) | Item::Impl(_)) {
                     fn_nodes.insert(key.clone());
                 }
-                // A call names only the method, not its type.
-                if let (Item::Impl(_), Some((_, method))) = (item, name.rsplit_once("__")) {
-                    let nodes = name_to_nodes.entry(method.to_string()).or_default();
-                    nodes.push(key.clone());
+                if let Some(method) = method {
+                    methods.entry(method).or_default().push(key.clone());
                 }
                 name_to_nodes.entry(name).or_default().push(key.clone());
                 raw_refs.entry(key).or_default().extend(refs);
@@ -633,23 +652,32 @@ pub fn build_workspace_context_pack(
     let mut incoming: BTreeMap<(usize, String), BTreeSet<(usize, String)>> = BTreeMap::new();
     for (src_node, refs) in &raw_refs {
         for rname in refs {
-            let Some(targets) = name_to_nodes.get(rname) else {
-                continue;
+            let (module, name) = match rname.rsplit_once("::") {
+                Some((module, name)) => (Some(module), name),
+                None => (None, rname.as_str()),
             };
-            // Prefer same-file definition if present; never resolve `main` across files
-            let same_file: Vec<(usize, String)> = targets
+            let named = name_to_nodes.get(name).map_or(&[][..], Vec::as_slice);
+            // `lib::f` is the one in `lib`, and `f` the one in the same file. An alias of a module
+            // says nothing here, so every `f` counts then. No file calls the `main` of another.
+            let near: Vec<&(usize, String)> = named
                 .iter()
-                .filter(|(tfi, _)| *tfi == src_node.0)
-                .cloned()
+                .filter(|(file, _)| match module {
+                    Some(module) => parsed[*file].1.name == module,
+                    None => *file == src_node.0,
+                })
                 .collect();
-            let resolved: &[(usize, String)] = if !same_file.is_empty() {
-                &same_file
-            } else if rname == "main" {
-                &[]
+            let resolved = if !near.is_empty() {
+                near
+            } else if name == "main" {
+                vec![]
             } else {
-                targets
+                named.iter().collect()
             };
-            for tgt in resolved {
+            // A call of a method does not name its type, so each type with this method counts.
+            for tgt in resolved
+                .into_iter()
+                .chain(methods.get(name).into_iter().flatten())
+            {
                 outgoing
                     .entry(src_node.clone())
                     .or_default()
@@ -663,13 +691,22 @@ pub fn build_workspace_context_pack(
     }
 
     // Determine included symbol set (full workspace if focus_fn is None, else bounded BFS!)
-    let focus = focus_fn.map(|name| name.replace('.', "__"));
-    let included: BTreeSet<(usize, String)> = if let Some(target) = &focus {
+    let mut starts: BTreeSet<&(usize, String)> = BTreeSet::new();
+    if let Some(focus) = focus_fn {
+        let name = match focus.rsplit_once('.') {
+            Some((ty, method)) => format!("{}__{method}", ty.split('<').next().unwrap_or(ty)),
+            None => focus.to_string(),
+        };
+        starts.extend(name_to_nodes.get(&name).into_iter().flatten());
+        starts.extend(methods.get(&name).into_iter().flatten());
+        if starts.is_empty() {
+            return Err(format!("no file declares `{focus}`"));
+        }
+    }
+    let included: BTreeSet<(usize, String)> = if !starts.is_empty() {
         let mut keep = BTreeSet::new();
         let mut q: VecDeque<((usize, String), usize)> = VecDeque::new();
-        let starts = name_to_nodes.get(target);
-        let shown = focus_fn.unwrap_or_default();
-        for st in starts.ok_or_else(|| format!("no file declares `{shown}`"))? {
+        for &st in &starts {
             if keep.insert(st.clone()) {
                 q.push_back((st.clone(), 0));
             }
@@ -718,16 +755,13 @@ pub fn build_workspace_context_pack(
         let mut file_syms = 0usize;
 
         for item in &m.items {
-            let mut names: Vec<String> = declared(item).into_iter().map(|(name, _)| name).collect();
-            names.retain(|name| included.contains(&(fi, name.clone())));
+            let mut names: Vec<(usize, String)> =
+                declared(item).into_iter().map(|d| (fi, d.name)).collect();
+            names.retain(|name| included.contains(name));
             if names.is_empty() {
                 continue;
             }
-            let starts = focus.as_ref().and_then(|name| name_to_nodes.get(name));
-            let focused = starts
-                .into_iter()
-                .flatten()
-                .any(|(file, name)| *file == fi && names.contains(name));
+            let focused = names.iter().any(|name| starts.contains(name));
             let tag = if focused { " [FOCUS]" } else { "" };
             file_buf.push_str(&outline(m, item, &csg, tag));
             file_syms += names.len();
