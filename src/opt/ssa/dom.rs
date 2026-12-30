@@ -406,6 +406,12 @@ impl SsaFn {
             Ok(())
         };
 
+        let types = self.value_types_map();
+        let kind = |ty: &SsaType| match ty {
+            SsaType::I64 => std::mem::discriminant(&SsaType::U64),
+            SsaType::Agg(_) => std::mem::discriminant(&SsaType::Ptr(String::new())),
+            ty => std::mem::discriminant(ty),
+        };
         for &bid in &order {
             let bb = &self.blocks[bid];
             for phi in &bb.phis {
@@ -421,6 +427,12 @@ impl SsaFn {
                     }
                     // Operand `v` must dominate `pred` (at end of `pred`)
                     check_dom(pred, usize::MAX, v)?;
+                    if types[v].map(kind) != Some(kind(&phi.ty)) {
+                        return Err(format!(
+                            "SSA violation in `{}`: phi %v{} has another type than %v{v}",
+                            self.name, phi.id
+                        ));
+                    }
                 }
             }
             for (idx, inst) in bb.insts.iter().enumerate() {

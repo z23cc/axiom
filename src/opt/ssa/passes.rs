@@ -1,3 +1,4 @@
+use super::alias::{vec_use, VecAliases, VecUse};
 use super::*;
 
 type NaturalLoop = (BlockId, BlockId, BTreeSet<BlockId>);
@@ -1043,30 +1044,17 @@ impl SsaFn {
             {
                 continue;
             }
-            // Collect resized vecs inside loop so VecLen is only hoisted when safe
-            let mut resized_vecs: BTreeSet<String> = BTreeSet::new();
-            let mut resized_vec_vals: BTreeSet<ValueId> = BTreeSet::new();
-            for &lb in loop_blocks {
-                for inst in &self.blocks[lb].insts {
-                    if let SsaOp::MethodCall {
-                        receiver_name,
-                        receiver_val,
-                        method,
-                        ..
-                    } = &inst.op
-                    {
-                        if matches!(
-                            method.as_str(),
-                            "push" | "push_unchecked" | "pop" | "__set_len"
-                        ) {
-                            if !receiver_name.is_empty() {
-                                resized_vecs.insert(receiver_name.clone());
-                            }
-                            if let Some(rv) = receiver_val {
-                                resized_vec_vals.insert(*rv);
-                            }
-                        }
-                    }
+            // A length can only leave the loop if nothing in the loop changes it.
+            let mut fixed_vecs: HashSet<ValueId> = HashSet::new();
+            if !self.is_full_ssa {
+                let insts = || loop_blocks.iter().flat_map(|&lb| &self.blocks[lb].insts);
+                fixed_vecs.extend(insts().filter_map(|i| match i.op {
+                    SsaOp::VecLen { vec_val, .. } => Some(vec_val),
+                    _ => None,
+                }));
+                if !fixed_vecs.is_empty() {
+                    let aliases = VecAliases::new(self);
+                    fixed_vecs.retain(|&vec| !insts().any(|i| aliases.may_resize(&i.op, vec)));
                 }
             }
 
@@ -1090,15 +1078,9 @@ impl SsaFn {
                     let old = std::mem::take(&mut self.blocks[lb].insts);
                     for inst in old {
                         let safe_op = match &inst.op {
-                            SsaOp::VecLen { vec_name, vec_val } => {
-                                !self.is_full_ssa
-                                    && !resized_vecs.contains(vec_name)
-                                    && !resized_vec_vals.contains(vec_val)
-                            }
+                            SsaOp::VecLen { vec_val, .. } => fixed_vecs.contains(vec_val),
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
-                            other => {
-                                other.is_hoistable_pure() && !inst.may_overflow(&self.proven_ops)
-                            }
+                            other => other.is_hoistable_pure() && !inst.may_overflow(&self.proven_ops),
                         };
                         let nontrivial = !matches!(
                             inst.op,
@@ -1183,114 +1165,85 @@ impl SsaFn {
     }
 
     fn run_ssa_bounds_elision(&mut self, loops: &[NaturalLoop], defs: &[Option<(BlockId, usize)>]) {
+        let mut aliases = None;
         for &(_preheader, header, ref loop_blocks) in loops {
             let definition = |v: &ValueId| {
                 let (bb, idx) = defs[*v]?;
                 Some(&self.blocks[bb].insts[idx].op)
             };
             // Check header terminator: `br cond` where `cond = Lt(iv_phi, VecLen(v))`
-            let bound_vec: Option<(ValueId, String, ValueId)> = if let Terminator::Branch {
+            let Terminator::Branch {
                 cond,
-                ..
+                then_bb,
+                else_bb,
             } = self.blocks[header].term
-            {
-                if let Some(SsaOp::BinOp {
-                    op: BinOp::Lt,
-                    lhs,
-                    rhs,
-                }) = definition(&cond)
-                {
-                    if let Some(SsaOp::VecLen {
-                        vec_name, vec_val, ..
-                    }) = definition(rhs)
-                    {
-                        // Verify `lhs` is a header phi initialized to 0 and incremented by 1
-                        let is_zero_to_len_iv = self.blocks[header].phis.iter().any(|phi| {
-                            if phi.id != *lhs {
-                                return false;
-                            }
-                            let mut has_zero = false;
-                            let mut has_step1 = false;
-                            for &(pred, v) in &phi.incoming {
-                                if !loop_blocks.contains(&pred) {
-                                    if matches!(definition(&v), Some(SsaOp::ConstInt(0))) {
-                                        has_zero = true;
-                                    }
-                                } else if let Some(SsaOp::BinOp {
-                                    op: BinOp::Add | BinOp::WrapAdd,
-                                    lhs: a,
-                                    rhs: b,
-                                }) = definition(&v)
-                                {
-                                    if (*a == phi.id
-                                        && matches!(definition(b), Some(SsaOp::ConstInt(1))))
-                                        || (*b == phi.id
-                                            && matches!(definition(a), Some(SsaOp::ConstInt(1))))
-                                    {
-                                        has_step1 = true;
-                                    }
-                                }
-                            }
-                            has_zero && has_step1
-                        });
-                        if is_zero_to_len_iv {
-                            Some((*lhs, vec_name.clone(), *vec_val))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let Some((iv_id, vname, len_vec_val)) = bound_vec else {
+            else {
                 continue;
             };
-
-            // Ensure the vector is NOT resized or aliased via mut/call inside the loop.
-            let resized = loop_blocks.iter().any(|&lb| {
-                self.blocks[lb].insts.iter().any(|i| match &i.op {
-                    SsaOp::MethodCall {
-                        receiver_name,
-                        receiver_val,
-                        method,
-                        ..
-                    } if matches!(
-                        method.as_str(),
-                        "push" | "push_unchecked" | "pop" | "reserve" | "__set_len"
-                    ) && (receiver_name == &vname || *receiver_val == Some(len_vec_val)) =>
-                    {
-                        true
-                    }
-                    SsaOp::RuntimeCall { callee, args }
-                        if matches!(
-                            callee.as_str(),
-                            "axiom_vec_push"
-                                | "axiom_vec_pop"
-                                | "axiom_vec_clear"
-                                | "axiom_vec_reserve"
-                                | "axiom_vec_drop"
-                        ) && (self.is_full_ssa
-                            || args.iter().any(|(_, v)| *v == len_vec_val)) =>
-                    {
-                        true
-                    }
-                    SsaOp::Call { .. } | SsaOp::ExternCall { .. } if self.is_full_ssa => true,
-                    SsaOp::Store { .. } if self.is_full_ssa => true,
-                    _ => false,
-                })
+            if !loop_blocks.contains(&then_bb) || loop_blocks.contains(&else_bb) {
+                continue;
+            }
+            let Some(SsaOp::BinOp {
+                op: BinOp::Lt,
+                lhs: iv_id,
+                rhs: len,
+            }) = definition(&cond)
+            else {
+                continue;
+            };
+            let Some(&SsaOp::VecLen {
+                vec_val: len_vec_val,
+                ..
+            }) = definition(len)
+            else {
+                continue;
+            };
+            // Verify `iv_id` is a header phi initialized to 0 and incremented by 1
+            let iv_id = *iv_id;
+            let is_one = |v: &ValueId| matches!(definition(v), Some(SsaOp::ConstInt(1)));
+            let is_zero_to_len_iv = self.blocks[header].phis.iter().any(|phi| {
+                phi.id == iv_id
+                    && phi.incoming.iter().all(|(pred, v)| match definition(v) {
+                        Some(SsaOp::ConstInt(0)) => !loop_blocks.contains(pred),
+                        Some(SsaOp::BinOp {
+                            op: BinOp::Add | BinOp::WrapAdd,
+                            lhs,
+                            rhs,
+                        }) => {
+                            loop_blocks.contains(pred)
+                                && ((*lhs == iv_id && is_one(rhs))
+                                    || (*rhs == iv_id && is_one(lhs)))
+                        }
+                        _ => false,
+                    })
             });
+            if !is_zero_to_len_iv {
+                continue;
+            }
+
+            // The length must still be right when the loop uses it: nothing after `v.len()` and
+            // nothing in the loop may resize `v`.
+            let aliases = aliases.get_or_insert_with(|| VecAliases::new(self));
+            let resizes = |i: &SsaInst| aliases.may_resize(&i.op, len_vec_val);
+            let (len_bb, len_idx) = defs[*len].expect("`len` has a definition");
+            let mut resized = self.blocks[len_bb].insts[len_idx..].iter().any(resizes);
+            let mut seen = BTreeSet::from([len_bb]);
+            let mut work = vec![header];
+            work.extend(loop_blocks);
+            while let Some(bb) = work.pop().filter(|_| !resized) {
+                if seen.insert(bb) {
+                    resized = self.blocks[bb].insts.iter().any(resizes);
+                    work.extend(&self.blocks[bb].preds);
+                }
+            }
+            if loop_blocks.contains(&len_bb) {
+                resized |= self.blocks[len_bb].insts.iter().any(resizes);
+            }
             if resized {
                 continue;
             }
 
-            // The name is not enough: the body can give it another vector.
-            for &lb in loop_blocks {
+            for &lb in loop_blocks.iter().filter(|&&lb| lb != header) {
                 for inst in &mut self.blocks[lb].insts {
                     match &mut inst.op {
                         SsaOp::VecGet {
@@ -1362,25 +1315,10 @@ impl SsaFn {
         };
 
         let is_mutating_or_escaping_use = |op: &SsaOp, v: ValueId| -> bool {
-            match op {
-                SsaOp::VecLen { .. } | SsaOp::VecGet { .. } | SsaOp::VecSet { .. } => false,
-                SsaOp::MethodCall {
-                    receiver_val: Some(rv),
-                    method,
-                    args,
-                    ..
-                } if *rv == v && !args.iter().any(|(_, a)| *a == v) => !matches!(
-                    method.as_str(),
-                    "len" | "get" | "get_unchecked" | "set" | "set_unchecked" | "sum"
-                ),
-                SsaOp::RuntimeCall { callee, args } if args.len() == 1 && args[0].1 == v => {
-                    !matches!(
-                        callee.as_str(),
-                        "axiom_vec_len" | "axiom_vec_sum" | "axiom_vec_sum_f64" | "axiom_vec_bytes"
-                    )
-                }
-                _ => op.operands().contains(&v),
-            }
+            let uses = op.operands().into_iter().filter(|&used| used == v).count();
+            let harmless =
+                matches!(vec_use(op), Some((vec, VecUse::Read | VecUse::Write(_))) if vec == v);
+            uses > usize::from(harmless)
         };
 
         let types = self.value_types_map();

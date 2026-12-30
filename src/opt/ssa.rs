@@ -24,6 +24,7 @@ use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod affine;
+mod alias;
 mod cfg_build;
 mod desugar;
 mod dom;
