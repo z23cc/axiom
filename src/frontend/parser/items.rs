@@ -583,7 +583,7 @@ impl Parser {
             let _ = self.eat(&TokenKind::Comma);
             self.expect(&TokenKind::RBrace, "'}'")?;
         } else {
-            *decreases = Some(self.parse_expr()?);
+            *decreases = Some(self.parse_expr_no_struct_lit()?);
         }
         Ok(true)
     }
