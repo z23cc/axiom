@@ -397,6 +397,20 @@ impl<'a> SmtBuilder<'a> {
         Some(())
     }
 
+    /// The length of a text or a container. No memory holds more than `i64::MAX` bytes.
+    fn any_len(
+        &mut self,
+        prefix: &str,
+        human_prefix: &str,
+        assumptions: &mut Vec<String>,
+        inspect: &mut Vec<(String, String)>,
+    ) -> String {
+        let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
+        assumptions.extend([i64_domain(&len), format!("(>= {len} 0)")]);
+        inspect.push((format!("{human_prefix}.len"), len.clone()));
+        len
+    }
+
     pub(super) fn make_param_val(
         &mut self,
         prefix: &str,
@@ -432,10 +446,7 @@ impl<'a> SmtBuilder<'a> {
             TypeExpr::F64 => SymVal::Opaque(TypeExpr::F64),
             TypeExpr::Str => {
                 let id = self.symbols.fresh(prefix, "Int");
-                let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
-                // No memory holds a longer text.
-                assumptions.extend([i64_domain(&len), format!("(>= {len} 0)")]);
-                inspect.push((format!("{human_prefix}.len"), len.clone()));
+                let len = self.any_len(prefix, human_prefix, assumptions, inspect);
                 SymVal::Text { id, len }
             }
             TypeExpr::Unit => SymVal::Unit,
@@ -456,9 +467,7 @@ impl<'a> SmtBuilder<'a> {
                     );
                 }
                 if vec_elem_ty(sname).is_some() || tracked_map_val_ty(sname).is_some() {
-                    let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
-                    assumptions.push(u64_domain(&len));
-                    inspect.push((format!("{human_prefix}.len"), len.clone()));
+                    let len = self.any_len(prefix, human_prefix, assumptions, inspect);
                     let container = match self.any_vec(prefix, sname, len.clone()) {
                         None => self.any_map(prefix, sname, len),
                         vec => vec,

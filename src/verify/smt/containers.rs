@@ -424,6 +424,7 @@ impl SmtBuilder<'_> {
                 ty_name,
                 val_ty,
             } => match (method, args) {
+                ("clear", []) => Some((SymVal::Unit, self.empty_container(&ty_name))),
                 ("has", [_]) => {
                     let key = Self::word(values.next()?)?;
                     let present = self.has_key(&has, &len, &key, state);
