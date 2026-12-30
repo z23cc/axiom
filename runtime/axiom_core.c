@@ -6,6 +6,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1639,6 +1640,14 @@ typedef struct {
     AxArenaFrame* arena;
     uint32_t jit_slot;
 } AxMap;
+
+#if defined(__aarch64__)
+// The ARM64 direct JIT loads these fields in emit_map_get.
+_Static_assert(offsetof(AxMap, ctrl) == 0 && offsetof(AxMap, entries) == 8 &&
+               offsetof(AxMap, cap) == 32 && sizeof(AxMapEntry) == 16 &&
+               offsetof(AxMapEntry, key) == 0 && offsetof(AxMapEntry, val) == 8,
+               "Update the ARM64 Map.get probe for the new table layout");
+#endif
 
 static inline void ax_map_set_ctrl(AxMap* m, uint64_t idx, uint8_t tag) {
     m->ctrl[idx] = tag;

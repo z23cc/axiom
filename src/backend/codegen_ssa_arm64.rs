@@ -179,6 +179,51 @@ pub fn emit_ssa_fn_arm64_obj(ssa: &SsaFn) -> Option<SsaArm64Code> {
     emit_ssa_fn_arm64_inner(ssa, true, true)
 }
 
+// AxMap and ax_swiss_hash_u64 in axiom_core.c. Probe the mirrored first
+// group only. Keep X0/X1 intact for the runtime on misses or tag collisions.
+fn emit_map_get(words: &mut Vec<u32>, fallback: u64) {
+    let null = words.len();
+    words.push(0);
+    words.push(enc_ldr_x_uoff(4, 0, 4)); // cap
+    words.push(0xa940_0c02); // LDP X2, X3, [X0] (ctrl, entries)
+    let empty = words.len();
+    words.push(0);
+    words.push(enc_sub_imm(4, 4, 1));
+    emit_imm64_reg(words, 7, 0xff51_afd7_ed55_8ccd);
+    words.push(0xca41_8425); // EOR X5, X1, X1, LSR #33
+    words.push(enc_mul(5, 5, 7));
+    words.push(0xca45_84a5); // EOR X5, X5, X5, LSR #33
+    words.push(0x8a45_1c86); // AND X6, X4, X5, LSR #7
+    words.push(0x9240_18a5); // AND X5, X5, #127
+    words.push(0x3ce6_6840); // LDR Q0, [X2, X6]
+    words.push(0x4e01_0ca1); // DUP V1.16B, W5
+    words.push(0x6e21_8c00); // CMEQ V0.16B, V0.16B, V1.16B
+    words.push(0x0f0c_8400); // SHRN V0.8B, V0.8H, #4 (four bits per match)
+    words.push(enc_fmov_x_from_d(7, 0));
+    let miss = words.len();
+    words.push(0);
+    words.push(0xdac0_00e7); // RBIT X7, X7
+    words.push(0xdac0_10e7); // CLZ X7, X7
+    words.push(0x8b47_08c6); // ADD X6, X6, X7, LSR #2
+    words.push(enc_and_reg(6, 6, 4));
+    words.push(enc_add_reg_lsl(3, 3, 6, 4));
+    words.push(enc_ldr_x_uoff(2, 3, 0));
+    words.push(enc_cmp_reg(2, 1));
+    let collision = words.len();
+    words.push(0);
+    words.push(enc_ldr_x_uoff(0, 3, 1));
+    let hit = words.len();
+    words.push(0);
+    let slow = words.len();
+    emit_imm64_reg(words, 16, fallback);
+    words.push(enc_blr(16));
+    words[null] = enc_cbz(0, null, slow);
+    words[empty] = enc_cbz(4, empty, slow);
+    words[miss] = enc_cbz(7, miss, slow);
+    words[collision] = enc_b_cond(collision, slow, COND_NE);
+    words[hit] = enc_b(hit, words.len());
+}
+
 fn emit_ssa_fn_arm64_inner(
     ssa: &SsaFn,
     allow_jit_rt: bool,
@@ -1002,6 +1047,25 @@ fn emit_ssa_fn_arm64_inner(
                 words[j_null] = enc_cbz(15, j_null, done);
                 words[j_done] = enc_b(j_done, done);
             }
+            SsaOp::RuntimeCall { callee, args }
+                if !obj_reloc
+                    && callee == "axiom_map_get"
+                    && args.len() == 2
+                    && matches!(inst.ty, SsaType::U64 | SsaType::I64) =>
+            {
+                for (rd, (_, value)) in args.iter().enumerate() {
+                    let rd = rd as u32;
+                    let src = mat_gpr(words, *value, rd)?;
+                    if src != rd {
+                        words.push(enc_mov_reg(rd, src));
+                    }
+                }
+                let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
+                emit_map_get(words, addr);
+                if let Some(dst) = dst_opt {
+                    store_gpr(words, dst, 0);
+                }
+            }
             SsaOp::RuntimeCall { callee, args } | SsaOp::Call { callee, args, .. } => {
                 // Stage all args (u64/i64/bool & f64 raw bits) via stack push/pop into X0..X7!
                 for (_, av) in args {
@@ -1815,4 +1879,31 @@ pub(super) fn jit_fault_stub(words: &mut Vec<u32>, fault: Fault) {
         crate::backend::jit_rt::axiom_integer_fault as *const () as usize as u64,
     );
     words.push(enc_blr(16));
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn jit_map_get_checks_the_full_key_and_reloads_after_growth() {
+    use crate::codegen_arm64::{jit_run_arm64, JitValue};
+
+    // 0 and 3704 share the tag and initial slot for a 16-entry AxMap.
+    let module = crate::parser::parse_module(
+        "module map_probe
+        fn main() -> u64 {
+            let mut m = Map.new();
+            m.set(0, 42);
+            let missing = m.get(3704);
+            m.set(3704, 11);
+            let collision = m.get(3704);
+            for i in 1..256 { m.set(i, i + 1); }
+            m.set(3704, 99);
+            let mut sum = missing + collision + m.get(3704);
+            for i in 0..256 { sum += m.get(i); }
+            sum + m.get(5000)
+        }",
+    )
+    .unwrap();
+    let result = jit_run_arm64(&module).unwrap();
+    assert_eq!(result.ssa_direct_fns, 1);
+    assert_eq!(result.value, JitValue::U64(11 + 99 + 42 + 255 * 258 / 2));
 }
