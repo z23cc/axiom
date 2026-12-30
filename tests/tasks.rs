@@ -1236,6 +1236,120 @@ fn branches_that_change_the_same_container_run_one_after_another() {
     }
 }
 
+/// On the engines of `--jit` and `--fast`, the branches of these programs still wait forever.
+#[test]
+fn a_branch_waits_for_a_message_of_another_branch() {
+    const LLVM: &[&str] = ALL[ALL.len() - 1];
+    for (body, value) in [
+        ("parallel { d.send(c.recv() + 1); c.send(6); } d.recv()", "7"),
+        ("parallel { pass(c, d); six(c); } d.recv()", "7"),
+        // Each one waits for the next one.
+        (
+            "let e = Channel<u64>.new();
+             parallel { e.send(d.recv() * 2); pass(c, d); c.send(6); }
+             e.recv()",
+            "14",
+        ),
+        (
+            "parallel { parallel { pass(c, d); if d.len() > 9 { d.recv(); } } c.send(6); } d.recv()",
+            "7",
+        ),
+        (
+            "let mut s = 0;
+             parallel {
+                 for i in 0..5 { d.send(c.recv() * 2); }
+                 for i in 0..5 { c.send(i); s = s * 10 + d.recv(); }
+             }
+             s",
+            "2468",
+        ),
+    ] {
+        runs(&talk(body), &[ENGINES[0], LLVM], value);
+    }
+    // The join waits for the task of its branch, and not for the other branch.
+    let join = "parallel {
+            pass(c, d);
+            if c.len() == 0 { spawn { d.send(5); } Task.join_all(); c.send(d.len()); }
+        }
+        d.recv() * 10 + d.recv()";
+    runs(&talk(join), &ENGINES[..1], "52");
+}
+
+fn talk(body: &str) -> String {
+    format!(
+        "module m
+         fn pass(from: Channel<u64>, to: Channel<u64>) {{ to.send(from.recv() + 1); }}
+         fn six(to: Channel<u64>) {{ to.send(6); }}
+         fn main() -> u64 {{
+             let c = Channel<u64>.new(); let d = Channel<u64>.new(); {body}
+         }}"
+    )
+}
+
+#[test]
+fn a_fault_in_a_branch_ends_the_program() {
+    faults(
+        &talk("parallel { d.send(c.recv()); c.send(d.recv()); } 1"),
+        "deadlock: every task waits",
+    );
+    // The first branch waits when the second one faults.
+    faults(
+        &talk(
+            "let v = [1]; let mut a = 0;
+             parallel { pass(c, d); for i in 0..3 { a += v[i]; } }
+             a",
+        ),
+        "Vec index 1 out of bounds",
+    );
+}
+
+#[test]
+fn a_parallel_block_runs_often_and_deep() {
+    for (body, value) in [
+        (
+            "let mut a = 0; let mut b = 0;
+             for i in 0..3000 { parallel { if i < 9999 { a += 1; } if i < 9999 { b += 2; } } }
+             a * 10 + b",
+            36000,
+        ),
+        ("fib(15)", 610),
+        ("down(300)", 300),
+    ] {
+        let source = format!("{DEEP}\nfn main() -> u64 {{ {body} }}");
+        engines::agree(&source, value);
+    }
+    // A branch counts the calls around its block, so these few blocks are too deep.
+    faults(
+        &format!("{DEEP}\nfn main() -> u64 {{ calls(9800) }}"),
+        "more than 10000 calls deep",
+    );
+    runs(
+        "module m
+         fn main() -> u64 {
+             let c = Channel<u64>.new();
+             parallel { spawn { c.send(4); } c.send(5); }
+             c.recv() + c.recv()
+         }",
+        ALL,
+        "9",
+    );
+}
+
+const DEEP: &str = "module m
+fn fib(n: u64) -> u64 {
+    if n < 2 { return n; }
+    let mut a = 0; let mut b = 0;
+    parallel { a = fib(n - 1); b = fib(n - 2); }
+    a + b
+}
+fn down(n: u64) -> u64 {
+    if n == 0 { return 0; }
+    let mut a = 0; let mut b = 0;
+    parallel { a = down(n - 1); b = 1; }
+    a + b
+}
+fn calls(n: u64) -> u64 { if n == 0 { down(300) } else { calls(n - 1) + 1 } }";
+
 #[test]
 fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
     for (body, value) in [
