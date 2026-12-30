@@ -1348,4 +1348,233 @@ mod sqlite {
         rpc(port, "add", json!([1.5]));
         db.check("(SELECT typeof(x) = 'real' AND x = 1.5 FROM F)");
     }
+
+    const LIB: (&str, &str) = (
+        "lib.ax",
+        "module lib
+         pub durable table T { n: u64, up: Key<T> }
+         pub fn put(n: u64) -> u64 uses { T } { let k = T.insert(n, 0); T.len() }
+         pub fn total() -> u64 uses { T } { T.sum(n) }",
+    );
+    const USE_LIB: (&str, &str) = (
+        "main.ax",
+        "module main
+         import lib;
+         fn main() -> u64 uses { lib::T } { lib::put(5) * 1000 + lib::total() }",
+    );
+    /// The tables of `LIB` and their record as a version without the names of modules made them.
+    const OLD_T: &str =
+        "CREATE TABLE T (__key INTEGER PRIMARY KEY, n INTEGER NOT NULL, up INTEGER NOT NULL);
+        INSERT INTO T VALUES (0, 10, 0), (1, 20, 1);";
+    const RECORD: &str =
+        "CREATE TABLE __axiom_schema (name TEXT PRIMARY KEY, columns TEXT NOT NULL);";
+    const RECORD_T: &str = "INSERT INTO __axiom_schema VALUES ('T', 'n: u64, up: Key<T>');";
+
+    fn sum_module(module: &str, table: &str, n: u64) -> String {
+        format!(
+            "module {module}
+             pub durable table {table} {{ n: u64 }}
+             pub fn put() -> u64 uses {{ {table} }} {{ let k = {table}.insert({n}); {table}.sum(n) }}"
+        )
+    }
+
+    fn sum_table(table: &str, n: u64) -> String {
+        format!(
+            "CREATE TABLE {table} (__key INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+             INSERT INTO {table} VALUES (0, {n});
+             INSERT INTO __axiom_schema VALUES ('{table}', 'n: u64');"
+        )
+    }
+
+    impl Database {
+        /// The value of the program in `files`, or the error.
+        fn run(&self, files: &[(&str, &str)]) -> Result<u64, String> {
+            for (name, text) in files {
+                fs::write(self.dir.join(name), text).unwrap();
+            }
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"))
+                .args(["run", "main.ax", "--db", "test.db"])
+                .current_dir(&self.dir)
+                .output()
+                .unwrap();
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+            }
+            let out = String::from_utf8(out.stdout).unwrap();
+            let (_, value) = out.trim_end().rsplit_once(' ').unwrap();
+            Ok(value.parse().unwrap_or_else(|_| panic!("{out}")))
+        }
+
+        /// The commands that the refusal of the program prints. It leaves the file as it is.
+        fn commands(&self, files: &[(&str, &str)]) -> Vec<String> {
+            let before = fs::read(self.path()).unwrap();
+            let error = self.run(files).expect_err("the old table is not reported");
+            assert!(error.contains("Nothing was changed"), "{error}");
+            assert_eq!(fs::read(self.path()).unwrap(), before, "{error}");
+            let quoted = error.split('`').skip(1).step_by(2);
+            let sql = quoted.filter(|s| s.starts_with("BEGIN;") || s.starts_with("CREATE "));
+            sql.map(String::from).collect()
+        }
+    }
+
+    /// Runs the program in `files` on the tables of `old`. While it is refused with `count`
+    /// commands, runs the one at the next place of `choices`. Then it has `value`.
+    #[track_caller]
+    fn migrates(
+        files: &[(&str, &str)],
+        old: &str,
+        choices: &[(usize, usize)],
+        value: u64,
+    ) -> Database {
+        let db = Database::new();
+        db.open().exec(old).unwrap();
+        for (choice, count) in choices {
+            let commands = db.commands(files);
+            assert_eq!(commands.len(), *count, "{commands:#?}");
+            db.open().exec(&commands[*choice]).unwrap();
+        }
+        assert_eq!(db.run(files), Ok(value));
+        db
+    }
+
+    #[test]
+    fn a_table_without_the_name_of_its_module_is_kept_by_the_printed_command() {
+        let files = [LIB, USE_LIB];
+        let old = format!("{RECORD}{OLD_T}{RECORD_T}");
+        let db = migrates(&files, &old, &[(0, 2)], 3035);
+        db.check("(SELECT group_concat(n) = '10,20,5' AND group_concat(up) = '0,1,0' FROM lib__T)");
+        db.check("(SELECT group_concat(name) = 'lib__T' FROM __axiom_schema)");
+        let db = migrates(&files, &old, &[(1, 2)], 1005);
+        db.check("(SELECT group_concat(n) = '10,20' FROM T)");
+        // A database that is older than the record of the types.
+        migrates(&files, OLD_T, &[(0, 2)], 3035);
+
+        // Tables of three modules refer to the old one.
+        let lib2 = (
+            "lib2.ax",
+            "module lib2\nimport lib;\npub durable table U { k: Key<T>, f: f64 }",
+        );
+        let main = (
+            "main.ax",
+            "module main
+             import lib;
+             import lib2;
+             durable table E { k: Key<lib::T>, n: u64 }
+             fn main() -> u64 uses { lib::T, lib2::U, E } {
+                 let k = lib::T.insert(7, 0);
+                 let e = E.insert(k, 3);
+                 let u = lib2::U.insert(k, 2.5);
+                 lib2::U.len() * 1000000 + E.len() * 100000 + lib::put(5) * 1000 + lib::total()
+             }",
+        );
+        let old = format!(
+            "{old}
+             CREATE TABLE U (__key INTEGER PRIMARY KEY, k INTEGER NOT NULL, f REAL NOT NULL);
+             INSERT INTO U VALUES (0, 1, 1.5);
+             INSERT INTO __axiom_schema VALUES ('U', 'f: f64, k: Key<T>');
+             CREATE TABLE E (__key INTEGER PRIMARY KEY, k INTEGER NOT NULL, n INTEGER NOT NULL);
+             INSERT INTO E VALUES (0, 1, 4);
+             INSERT INTO __axiom_schema VALUES ('E', 'k: Key<T>, n: u64');"
+        );
+        let db = migrates(&[LIB, lib2, main], &old, &[(0, 2)], 2_204_042);
+        db.check("(SELECT group_concat(k || ':' || n) = '1:4,2:3' FROM E)");
+        db.check("(SELECT group_concat(k || ':' || f) = '1:1.5,2:2.5' FROM lib2__U)");
+    }
+
+    #[test]
+    fn an_old_table_that_can_belong_to_more_than_one_module_is_the_choice_of_the_user() {
+        let (a, b) = (sum_module("a", "T", 7), sum_module("b", "T", 100));
+        let main = "module main
+            import a;
+            import b;
+            fn main() -> u64 uses { a::T, b::T } { a::put() * 1000 + b::put() }";
+        let files = [("a.ax", &a[..]), ("b.ax", &b), ("main.ax", main)];
+        let old = format!("{RECORD}{}", sum_table("T", 11));
+        for (choice, value) in [(0, 18_100), (1, 7_111), (2, 7_100)] {
+            migrates(&files, &old, &[(choice, 3)], value);
+        }
+
+        // The new name of one table is the old name of the other.
+        let b = sum_module("b", "a__T", 100);
+        let main = main.replace("b::T", "b::a__T");
+        let files = [("a.ax", &a[..]), ("b.ax", &b), ("main.ax", &main)];
+        let old = format!("{RECORD}{}{}", sum_table("T", 11), sum_table("a__T", 200));
+        migrates(&files, &old, &[(0, 2), (0, 2)], 18_300);
+    }
+
+    #[test]
+    fn the_name_of_a_module_can_end_with_the_separator() {
+        let lib = sum_module("a_", "T", 42);
+        let main = "module main\nimport a_;\nfn main() -> u64 uses { a_::T } { a_::put() }";
+        let old = format!("{RECORD}{}", sum_table("T", 42));
+        migrates(&[("a_.ax", &lib), ("main.ax", main)], &old, &[(0, 2)], 84);
+    }
+
+    #[test]
+    fn a_key_of_a_table_that_is_not_stored_can_have_its_old_name() {
+        let lib = "module volatile
+            pub table V { n: u64 }
+            pub durable table H { k: Key<V> }
+            pub fn go() -> u64 uses { V, H } { let v = V.insert(5); let h = H.insert(v); H.len() }";
+        let main = "module main
+            import volatile;
+            fn main() -> u64 uses { volatile::V, volatile::H } { volatile::go() }";
+        let old = format!(
+            "{RECORD}
+             CREATE TABLE H (__key INTEGER PRIMARY KEY, k INTEGER NOT NULL);
+             INSERT INTO H VALUES (0, 0);
+             INSERT INTO __axiom_schema VALUES ('H', 'k: Key<V>');"
+        );
+        migrates(
+            &[("volatile.ax", lib), ("main.ax", main)],
+            &old,
+            &[(0, 2)],
+            2,
+        );
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_the_old_one_is_not_renamed() {
+        let files = [LIB, USE_LIB];
+        // The types differ, so the only command is the one that starts without the rows.
+        let other =
+            OLD_T.to_owned() + "INSERT INTO __axiom_schema VALUES ('T', 'n: i64, up: Key<T>');";
+        let db = migrates(&files, &format!("{RECORD}{other}"), &[(0, 1)], 1005);
+        db.check("(SELECT group_concat(n) = '10,20' FROM T)");
+
+        let new = "CREATE TABLE lib__T (__key INTEGER PRIMARY KEY, n INTEGER NOT NULL, up INTEGER NOT NULL);
+            INSERT INTO lib__T VALUES (0, 300, 0);
+            INSERT INTO __axiom_schema VALUES ('lib__T', 'n: u64, up: Key<lib__T>');";
+        let db = migrates(
+            &files,
+            &format!("{RECORD}{OLD_T}{RECORD_T}{new}"),
+            &[],
+            2305,
+        );
+        db.check("(SELECT group_concat(n) = '10,20' FROM T)");
+
+        let subject = "CREATE TABLE T (subject TEXT); INSERT INTO T VALUES ('x');";
+        let db = migrates(&files, subject, &[], 1005);
+        db.check("(SELECT group_concat(subject) = 'x' FROM T)");
+
+        for table in ["user____axiom_schema", "Branch__T"] {
+            let main = format!(
+                "module main
+                 durable table {table} {{ n: u64 }}
+                 fn main() -> u64 uses {{ {table} }} {{ let k = {table}.insert(8); {table}.sum(n) }}"
+            );
+            let old = format!("{RECORD}{OLD_T}{RECORD_T}");
+            let db = migrates(&[("main.ax", &main)], &old, &[], 8);
+            db.check("(SELECT group_concat(n) = '10,20' FROM T)");
+        }
+
+        // The table of the entry always had this name.
+        let main = USE_LIB.1.replace(
+            "fn main() -> u64 uses { lib::T } {",
+            "durable table T { n: u64, up: Key<T> }
+             fn main() -> u64 uses { lib::T, T } { T.sum(n) * 100000 +",
+        );
+        let old = format!("{RECORD}{OLD_T}{RECORD_T}");
+        migrates(&[LIB, ("main.ax", &main)], &old, &[], 3_001_005);
+    }
 }
