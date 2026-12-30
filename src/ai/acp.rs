@@ -28,7 +28,6 @@ use crate::sim::FnSimReport;
 use crate::smt::{verify_module, FnVerification, VerifyStatus};
 use crate::synth::strength;
 use crate::util::rpc;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::LazyLock;
@@ -51,75 +50,6 @@ impl FullCheckReport {
     pub fn allows_codegen(&self) -> bool {
         allows_codegen(&self.tier0, &self.tier1)
     }
-
-    pub(crate) fn for_codegen<'a>(&self, module: &'a Module) -> Cow<'a, Module> {
-        guarded_module(&self.tier1, Cow::Borrowed(module))
-    }
-}
-
-/// A caller without a proof may never have entered the SMT encoder. Guard its
-/// callees after binding the arguments, before the body can rely on them.
-pub(crate) fn guarded_module<'a>(
-    tier1: &[FnVerification],
-    mut module: Cow<'a, Module>,
-) -> Cow<'a, Module> {
-    use crate::verify::effects::collect_block_calls;
-    if !module
-        .items
-        .iter()
-        .any(|it| matches!(it, Item::Fn(f) if !f.requires.is_empty()))
-    {
-        return module;
-    }
-    let proven: BTreeSet<_> = tier1
-        .iter()
-        .filter(|v| v.status == VerifyStatus::Proven)
-        .map(|v| v.fn_name.as_str())
-        .collect();
-    let mut calls = BTreeSet::from(["fn:main".to_string()]);
-    for item in &module.items {
-        match item {
-            Item::Fn(f) if !proven.contains(f.name.as_str()) => {
-                collect_block_calls(&f.body, &mut calls)
-            }
-            Item::Impl(i) => {
-                for method in &i.methods {
-                    collect_block_calls(&method.body, &mut calls);
-                }
-            }
-            _ => {}
-        }
-    }
-    for i in 0..module.items.len() {
-        let Item::Fn(f) = &module.items[i] else {
-            continue;
-        };
-        if f.requires.is_empty() || !calls.contains(&format!("fn:{}", f.name)) {
-            continue;
-        }
-        // Delay cloning a borrowed AST until a guard is actually necessary.
-        let Item::Fn(f) = &mut module.to_mut().items[i] else {
-            unreachable!()
-        };
-        // Move, don't copy. An llvm.assume before the assertion could erase the guard.
-        let guards = std::mem::take(&mut f.requires).into_iter().map(|expr| {
-            let span = expr.span();
-            Stmt::ExprStmt {
-                expr: Expr::Call {
-                    callee: "assert".into(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr,
-                        span,
-                    }],
-                    span,
-                },
-                span,
-            }
-        });
-        f.body.stmts.splice(0..0, guards);
-    }
-    module
 }
 
 pub fn analyze_source(src: &str) -> Result<FullCheckReport, String> {

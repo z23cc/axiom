@@ -7,6 +7,34 @@ use crate::opt::mono::merged_stage;
 // PRE-PASS 1: Alpha-rename shadowed bindings so every local has a unique name.
 // ============================================================================
 
+/// Renames the free variable `from` of `e` to `to`. What `e` itself binds under one of these names
+/// gets a new name, so it cannot hide the variable.
+pub(crate) fn rename_free(e: &mut Expr, from: &str, to: &str) {
+    let mut used = BTreeSet::from([from.to_string(), to.to_string()]);
+    let rename = BTreeMap::from([(from.to_string(), to.to_string())]);
+    alpha_rename_expr(e, &mut used, &rename, &InterprocInfo::default(), &mut 0);
+}
+
+/// Gives a new name to a binding whose name is in use already, and adds it to `rename`.
+fn bind(
+    name: &mut String,
+    used: &mut BTreeSet<String>,
+    rename: &mut BTreeMap<String, String>,
+    counter: &mut usize,
+) {
+    if used.insert(name.clone()) {
+        return;
+    }
+    let fresh = loop {
+        *counter += 1;
+        let fresh = format!("__ax_sh_{counter}_{name}");
+        if used.insert(fresh.clone()) {
+            break fresh;
+        }
+    };
+    rename.insert(std::mem::replace(name, fresh.clone()), fresh);
+}
+
 pub(super) fn alpha_rename_block(
     blk: &mut Block,
     used: &mut BTreeSet<String>,
@@ -19,13 +47,7 @@ pub(super) fn alpha_rename_block(
         match stmt {
             Stmt::Let { name, value, .. } => {
                 alpha_rename_expr(value, used, &rename, ip, counter);
-                if !used.insert(name.clone()) {
-                    *counter += 1;
-                    let fresh = format!("__ax_sh_{}_{}", *counter, name);
-                    used.insert(fresh.clone());
-                    rename.insert(name.clone(), fresh.clone());
-                    *name = fresh;
-                }
+                bind(name, used, &mut rename, counter);
             }
             Stmt::Assign { target, value, .. } => {
                 match target {
@@ -87,13 +109,7 @@ pub(super) fn alpha_rename_block(
             } => {
                 alpha_rename_expr(iter, used, &rename, ip, counter);
                 let mut inner = rename.clone();
-                if !used.insert(var.clone()) {
-                    *counter += 1;
-                    let fresh = format!("__ax_sh_{}_{}", *counter, var);
-                    used.insert(fresh.clone());
-                    inner.insert(var.clone(), fresh.clone());
-                    *var = fresh;
-                }
+                bind(var, used, &mut inner, counter);
                 alpha_rename_block(body, used, &inner, ip, counter);
             }
             Stmt::ForRange {
@@ -106,13 +122,7 @@ pub(super) fn alpha_rename_block(
                 alpha_rename_expr(start, used, &rename, ip, counter);
                 alpha_rename_expr(end, used, &rename, ip, counter);
                 let mut inner = rename.clone();
-                if !used.insert(var.clone()) {
-                    *counter += 1;
-                    let fresh = format!("__ax_sh_{}_{}", *counter, var);
-                    used.insert(fresh.clone());
-                    inner.insert(var.clone(), fresh.clone());
-                    *var = fresh;
-                }
+                bind(var, used, &mut inner, counter);
                 alpha_rename_block(body, used, &inner, ip, counter);
             }
             Stmt::ParFor {
@@ -131,13 +141,7 @@ pub(super) fn alpha_rename_block(
                     }
                 }
                 let mut inner = rename.clone();
-                if !used.insert(var.clone()) {
-                    *counter += 1;
-                    let fresh = format!("__ax_sh_{}_{}", *counter, var);
-                    used.insert(fresh.clone());
-                    inner.insert(var.clone(), fresh.clone());
-                    *var = fresh;
-                }
+                bind(var, used, &mut inner, counter);
                 alpha_rename_block(body, used, &inner, ip, counter);
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
@@ -258,13 +262,7 @@ pub(super) fn alpha_rename_expr(
                 ) {
                     match pat {
                         Pattern::Bind(b) | Pattern::Variant { bind: Some(b), .. } => {
-                            if !used.insert(b.clone()) {
-                                *counter += 1;
-                                let fresh = format!("__ax_sh_{}_{}", *counter, b);
-                                used.insert(fresh.clone());
-                                arm_rename.insert(b.clone(), fresh.clone());
-                                *b = fresh;
-                            }
+                            bind(b, used, arm_rename, counter);
                         }
                         Pattern::Tuple(ps) | Pattern::Or(ps) => {
                             for p in ps {
@@ -286,13 +284,7 @@ pub(super) fn alpha_rename_expr(
             for arm in arms {
                 let mut arm_rename = rename.clone();
                 for p in &mut arm.params {
-                    if !used.insert(p.clone()) {
-                        *counter += 1;
-                        let fresh = format!("__ax_sh_{}_{}", *counter, p);
-                        used.insert(fresh.clone());
-                        arm_rename.insert(p.clone(), fresh.clone());
-                        *p = fresh;
-                    }
+                    bind(p, used, &mut arm_rename, counter);
                 }
                 alpha_rename_expr(&mut arm.body, used, &arm_rename, ip, counter);
             }
@@ -300,13 +292,7 @@ pub(super) fn alpha_rename_expr(
         Expr::Closure { params, body, .. } => {
             let mut c_rename = rename.clone();
             for p in params {
-                if !used.insert(p.clone()) {
-                    *counter += 1;
-                    let fresh = format!("__ax_sh_{}_{}", *counter, p);
-                    used.insert(fresh.clone());
-                    c_rename.insert(p.clone(), fresh.clone());
-                    *p = fresh;
-                }
+                bind(p, used, &mut c_rename, counter);
             }
             alpha_rename_expr(body, used, &c_rename, ip, counter);
         }

@@ -364,6 +364,7 @@ impl<'a> Interpreter<'a> {
     pub fn new(m: &'a Module, seed: u64) -> Self {
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
+        crate::opt::contracts::require_refinements(&mut lowered);
         let mut templates = lowered.items.clone();
         templates.retain(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()));
         monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);

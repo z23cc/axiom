@@ -325,6 +325,13 @@ impl Emitter {
                 self.line("continue;");
                 return Ok(true);
             }
+            Stmt::ExprStmt {
+                expr: Expr::Call { callee, args, .. },
+                ..
+            } if callee == "assert" && args.len() == 1 => {
+                let holds = self.value(&args[0].expr, env)?.coerce(Ty::Bool);
+                self.fault_if(&format!("!{}", holds.code));
+            }
             Stmt::ExprStmt { expr, .. } => {
                 self.expr(expr, env)?;
             }

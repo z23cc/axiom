@@ -257,7 +257,6 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             if cert_flag && !matches!(target.as_str(), "x86_64-fast" | "arm64-fast" | "native") {
                 cert_error("unsupported certificate target");
             }
-            let module = acp::guarded_module(&checks.tier1, Cow::Borrowed(&ws.merged));
             let proven: BTreeSet<String> = checks
                 .tier1
                 .iter()
@@ -293,11 +292,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let (built_res, used_obj_link) = match compile_to_x86_64_fast(&module, &out_bin) {
+                let (built_res, used_obj_link) = match compile_to_x86_64_fast(&ws.merged, &out_bin)
+                {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-                            &module, &out_bin,
+                            &ws.merged, &out_bin,
                         ),
                         true,
                     ),
@@ -306,7 +306,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
-                                &module,
+                                &ws.merged,
                                 &path.display().to_string(),
                                 "x86_64",
                                 &res.fn_pc_ranges,
@@ -355,11 +355,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let (built_res, used_obj_link) = match compile_to_arm64_fast(&module, &out_bin) {
+                let (built_res, used_obj_link) = match compile_to_arm64_fast(&ws.merged, &out_bin) {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-                            &module, &out_bin,
+                            &ws.merged, &out_bin,
                         ),
                         true,
                     ),
@@ -368,7 +368,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
-                                &module,
+                                &ws.merged,
                                 &path.display().to_string(),
                                 "arm64",
                                 &res.fn_pc_ranges,
@@ -421,11 +421,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}.wasm", ws.merged.name)));
                 let wasm_res = if target == "wasi" {
-                    emit_wasi_module(&module)
+                    emit_wasi_module(&ws.merged)
                 } else if str_abi {
-                    emit_wasm_module_with_str_abi(&module, &BTreeMap::new())
+                    emit_wasm_module_with_str_abi(&ws.merged, &BTreeMap::new())
                 } else {
-                    emit_wasm_module(&module, &BTreeMap::new())
+                    emit_wasm_module(&ws.merged, &BTreeMap::new())
                 };
                 match wasm_res {
                     Ok(res) => {
@@ -456,7 +456,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
 
             if args.iter().any(|a| a == "--emit-ssa") {
-                let mut m_ssa = module.into_owned();
+                let mut m_ssa = ws.merged.clone();
                 let _ = crate::mono::specialize_module(&mut m_ssa);
                 let ssa_mod = crate::ssa::lower_and_optimize_module(&m_ssa);
                 print!("{}", ssa_mod.dump());
@@ -471,7 +471,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let run_after = args.iter().any(|a| a == "--run");
 
             match compile_to_native_with_debug(
-                &module,
+                &ws.merged,
                 &proven,
                 &out_bin,
                 emit_ll,
@@ -618,9 +618,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         && crate::verify::expr_ty::DeclaredTypes::of(&ws.merged)
                             .resolve(&entry.ret_ty)
                             == &TypeExpr::Unit;
-                let module = acp::guarded_module(&report.tier1, Cow::Owned(ws.merged));
                 drop(report);
-                match jit_run_native_input(module, &fn_name) {
+                match jit_run_native_input(Cow::Owned(ws.merged), &fn_name) {
                     Ok(res) => {
                         let seed_tag = explicit_seed
                             .map(|s| format!(" | virtual-hal=0x{s:016x}"))

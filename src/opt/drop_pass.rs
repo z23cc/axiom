@@ -9,6 +9,8 @@ mod hoist;
 mod provenance;
 mod views;
 
+pub(crate) use desugar::rename_free;
+
 use collect::*;
 use desugar::*;
 use emit::*;
@@ -90,6 +92,7 @@ pub(super) fn resolve_alias_map<'a>(
     ty
 }
 
+#[derive(Default)]
 pub(super) struct InterprocInfo {
     /// Struct names that need drop (either explicit `impl Drop` or nested owned fields).
     pub(super) custom: Vec<String>,
