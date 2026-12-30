@@ -19,28 +19,45 @@ pub fn format_module(m: &Module) -> String {
     }
     for item in &m.items {
         out.push('\n');
-        let sym_name = match item {
-            Item::Fn(f) => Some(f.name.as_str()),
-            Item::Struct(s) => Some(s.name.as_str()),
-            Item::Table(t) => Some(t.name.as_str()),
-            Item::Typestate(ts) => Some(ts.name.as_str()),
-            Item::Effect(e) => Some(e.name.as_str()),
-            Item::ExternFn(ef) => Some(ef.name.as_str()),
-            Item::TypeAlias(ta) => Some(ta.name.as_str()),
-            Item::Trait(tr) => Some(tr.name.as_str()),
-            _ => None,
-        };
-        if let Some(sn) = sym_name {
-            if m.public_symbols.contains(sn) {
-                out.push_str("pub ");
-            } else if m.private_symbols.contains(sn) {
-                out.push_str("priv ");
-            }
-        }
+        out.push_str(visibility(m, item));
         out.push_str(&format_item(item));
         out.push('\n');
     }
     out
+}
+
+/// The name that `item` declares.
+pub(crate) fn item_name(item: &Item) -> Option<&str> {
+    match item {
+        Item::Fn(f) => Some(&f.name),
+        Item::Struct(s) => Some(&s.name),
+        Item::Table(t) => Some(&t.name),
+        Item::Typestate(ts) => Some(&ts.name),
+        Item::Effect(e) => Some(&e.name),
+        Item::ExternFn(ef) => Some(&ef.name),
+        Item::TypeAlias(ta) => Some(&ta.name),
+        Item::Trait(tr) => Some(&tr.name),
+        Item::Test(_) | Item::Impl(_) => None,
+    }
+}
+
+fn visibility(m: &Module, item: &Item) -> &'static str {
+    match item_name(item) {
+        Some(name) if m.public_symbols.contains(name) => "pub ",
+        Some(name) if m.private_symbols.contains(name) => "priv ",
+        _ => "",
+    }
+}
+
+/// An item of `m` as a program writes it, without the bodies of functions and tests.
+pub(crate) fn outline(m: &Module, item: &Item) -> String {
+    let text = match item {
+        Item::Fn(f) => format_fn_signature(f),
+        Item::Impl(im) => format_impl(im, false),
+        Item::Test(test) => format!("test {}", quote(&test.name)),
+        _ => format_item(item),
+    };
+    format!("{}{text}", visibility(m, item))
 }
 
 pub fn format_item(item: &Item) -> String {
@@ -68,7 +85,7 @@ pub fn format_item(item: &Item) -> String {
             format_expr(predicate)
         ),
         Item::Trait(tr) => format_trait(tr),
-        Item::Impl(im) => format_impl(im),
+        Item::Impl(im) => format_impl(im, true),
     }
 }
 
@@ -275,7 +292,7 @@ fn format_trait(tr: &TraitDef) -> String {
     out
 }
 
-fn format_impl(im: &ImplDef) -> String {
+fn format_impl(im: &ImplDef, include_bodies: bool) -> String {
     let ImplDef {
         type_params,
         trait_name,
@@ -295,9 +312,10 @@ fn format_impl(im: &ImplDef) -> String {
     );
     for f in methods {
         let vis = if f.is_priv { "priv " } else { "" };
+        let end = if include_bodies { "" } else { ";" };
         out.push_str(&format!(
-            "    {vis}{}\n",
-            format_fn(f, Some(target_ty), 1, true)
+            "    {vis}{}{end}\n",
+            format_fn(f, Some(target_ty), 1, include_bodies)
         ));
     }
     out.push('}');

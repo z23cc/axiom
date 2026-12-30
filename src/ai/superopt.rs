@@ -216,6 +216,8 @@ pub struct RepoSpecIndex {
     pub spec_tokens_est: usize,
     pub token_savings_pct: f64,
     pub files: Vec<RepoSpecFile>,
+    /// The files that are not in the map, and why.
+    pub skipped: Vec<(String, String)>,
     pub index_markdown: String,
 }
 
@@ -245,143 +247,48 @@ fn collect_ax_files(root: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn extract_module_spec_text(m: &Module, csg: &SemanticGraph) -> (String, usize, usize) {
-    let mut out = format!("module {};\n", m.name);
+    let pure = if m.pure_modules.contains(&m.name) {
+        "pure "
+    } else {
+        ""
+    };
+    let mut out = format!("{pure}module {}\n", m.name);
+    for import in &m.imports {
+        out.push_str(&format!("import {import};\n"));
+    }
     let mut fn_count = 0usize;
     let mut symbol_count = 0usize;
 
     for item in &m.items {
         match item {
-            Item::Struct(s) => {
-                symbol_count += 1;
-                let tp = if s.type_params.is_empty() {
-                    String::new()
-                } else {
-                    format!("<{}>", s.type_params.join(", "))
-                };
-                let fs: Vec<String> = s
-                    .fields
-                    .iter()
-                    .map(|fd| format!("{}: {}", fd.name, fd.ty.display()))
-                    .collect();
-                out.push_str(&format!(
-                    "struct {}{} {{ {} }}\n",
-                    s.name,
-                    tp,
-                    fs.join(", ")
-                ));
-            }
-            Item::Trait(tr) => {
-                symbol_count += 1;
-                let ms: Vec<String> = tr
-                    .methods
-                    .iter()
-                    .map(|msig| {
-                        let ps: Vec<String> = msig
-                            .params
-                            .iter()
-                            .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
-                            .collect();
-                        format!(
-                            "fn {}({}) -> {}",
-                            msig.name,
-                            ps.join(", "),
-                            msig.ret_ty.display()
-                        )
-                    })
-                    .collect();
-                out.push_str(&format!("trait {} {{ {} }}\n", tr.name, ms.join("; ")));
-            }
-            Item::Table(t) => {
-                symbol_count += 1;
-                let cols: Vec<String> = t
-                    .fields
-                    .iter()
-                    .map(|c| format!("{}: {}", c.name, c.ty.display()))
-                    .collect();
-                out.push_str(&format!("table {} {{ {} }}\n", t.name, cols.join(", ")));
-            }
-            Item::Typestate(ts) => {
-                symbol_count += 1;
-                let tp = if ts.type_params.is_empty() {
-                    String::new()
-                } else {
-                    format!("<{}>", ts.type_params.join(", "))
-                };
-                let vs: Vec<String> = ts.variants.iter().map(|v| v.name.clone()).collect();
-                out.push_str(&format!(
-                    "typestate {}{} {{ variants: [{}] }}\n",
-                    ts.name,
-                    tp,
-                    vs.join(", ")
-                ));
-            }
-            Item::Effect(ef) => {
-                symbol_count += 1;
-                let ops: Vec<String> = ef.ops.iter().map(|o| o.name.clone()).collect();
-                out.push_str(&format!("effect {} {{ {} }}\n", ef.name, ops.join(", ")));
-            }
-            Item::TypeAlias(ta) => {
-                symbol_count += 1;
-                out.push_str(&format!("type {} = {};\n", ta.name, ta.base_ty.display()));
-            }
-            Item::ExternFn(ef) => {
-                symbol_count += 1;
-                let ps: Vec<String> = ef
-                    .params
-                    .iter()
-                    .map(|p| format!("{}: {}", p.name, p.ty.display()))
-                    .collect();
-                out.push_str(&format!(
-                    "extern fn {}({}) -> {};\n",
-                    ef.name,
-                    ps.join(", "),
-                    ef.ret_ty.display()
-                ));
-            }
-            Item::Fn(f) => {
-                fn_count += 1;
-                symbol_count += 1;
-                let hash = csg
-                    .nodes
-                    .get(&f.name)
-                    .map(|n| n.hash.as_str())
-                    .unwrap_or("");
-                let sig = fmt::format_fn_signature(f)
-                    .lines()
-                    .map(|l| l.trim())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                out.push_str(&format!("{} // {}\n", sig, hash));
-            }
-            Item::Impl(im) => {
-                symbol_count += 1;
-                let ms: Vec<String> = im
-                    .methods
-                    .iter()
-                    .map(|m| {
-                        fn_count += 1;
-                        fmt::format_fn_signature(m)
-                            .lines()
-                            .map(|l| l.trim())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .collect();
-                if im.trait_name.is_empty() {
-                    out.push_str(&format!("impl {} {{ {} }}\n", im.target_ty, ms.join("; ")));
-                } else {
-                    out.push_str(&format!(
-                        "impl {} for {} {{ {} }}\n",
-                        im.trait_name,
-                        im.target_ty,
-                        ms.join("; ")
-                    ));
-                }
-            }
-            Item::Test(_) => {}
+            Item::Test(_) => continue,
+            Item::Fn(_) => fn_count += 1,
+            Item::Impl(im) => fn_count += im.methods.len(),
+            _ => {}
         }
+        symbol_count += 1;
+        let text = fmt::outline(m, item);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        out.push_str(&lines.join(" "));
+        if let Item::Fn(f) = item {
+            let hash = csg.nodes.get(&f.name).map_or("", |n| n.hash.as_str());
+            out.push_str(&format!(" // {hash}"));
+        }
+        out.push('\n');
     }
     (out, fn_count, symbol_count)
+}
+
+/// The text and the program of the file `path`.
+pub(crate) fn read_module(path: &Path) -> Result<(String, Module), String> {
+    let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    match parse_module(&src) {
+        Ok(m) => Ok((src, m)),
+        Err(e) => Err(format!(
+            "parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )),
+    }
 }
 
 /// Build a Spec-First Whole-Repo Semantic Index across a directory or single `.ax` file,
@@ -403,15 +310,8 @@ pub fn build_repo_spec_index(root: &Path) -> Result<RepoSpecIndex, String> {
         root.display()
     );
 
+    let mut skipped = Vec::new();
     for fp in &ax_files {
-        let Ok(src) = fs::read_to_string(fp) else {
-            continue;
-        };
-        let Ok(m) = parse_module(&src) else {
-            continue;
-        };
-        let csg = SemanticGraph::build(&m);
-        let (spec_text, fn_cnt, sym_cnt) = extract_module_spec_text(&m, &csg);
         let rel = fp.strip_prefix(root).unwrap_or(fp).display().to_string();
         let rel_display = if rel.is_empty() {
             fp.file_name()
@@ -421,6 +321,16 @@ pub fn build_repo_spec_index(root: &Path) -> Result<RepoSpecIndex, String> {
         } else {
             rel
         };
+        let (src, m) = match read_module(fp) {
+            Ok(read) => read,
+            Err(why) => {
+                md.push_str(&format!("## {rel_display}\nNot in this map: {why}\n\n"));
+                skipped.push((rel_display, why));
+                continue;
+            }
+        };
+        let csg = SemanticGraph::build(&m);
+        let (spec_text, fn_cnt, sym_cnt) = extract_module_spec_text(&m, &csg);
         let rb = src.len();
         let sb = spec_text.len();
         raw_bytes += rb;
@@ -468,6 +378,7 @@ pub fn build_repo_spec_index(root: &Path) -> Result<RepoSpecIndex, String> {
         spec_tokens_est,
         token_savings_pct,
         files,
+        skipped,
         index_markdown: md,
     })
 }
@@ -509,6 +420,7 @@ pub fn build_source_spec_index(source: &str) -> Result<RepoSpecIndex, String> {
             symbol_count: sym_cnt,
             spec_text,
         }],
+        skipped: Vec::new(),
         index_markdown: md,
     })
 }
@@ -529,9 +441,16 @@ pub fn render_repo_spec_json(idx: &RepoSpecIndex) -> String {
             )
         })
         .collect();
+    let skipped = idx.skipped.iter();
+    let skipped = skipped.map(|(path, why)| {
+        let (path, why) = (json::esc(path), json::esc(why));
+        format!("{{\"path\": {path}, \"error\": {why}}}")
+    });
+    let skipped: Vec<String> = skipped.collect();
     format!(
-        "{{\n  \"root\": {},\n  \"files_indexed\": {},\n  \"total_symbols\": {},\n  \"total_functions\": {},\n  \"raw_bytes\": {},\n  \"spec_bytes\": {},\n  \"raw_tokens_est\": {},\n  \"spec_tokens_est\": {},\n  \"token_savings_pct\": {:.2},\n  \"files\": {},\n  \"index_markdown\": {}\n}}",
+        "{{\n  \"root\": {},\n  \"skipped\": {},\n  \"files_indexed\": {},\n  \"total_symbols\": {},\n  \"total_functions\": {},\n  \"raw_bytes\": {},\n  \"spec_bytes\": {},\n  \"raw_tokens_est\": {},\n  \"spec_tokens_est\": {},\n  \"token_savings_pct\": {:.2},\n  \"files\": {},\n  \"index_markdown\": {}\n}}",
         json::esc(&idx.root),
+        json::raw_array(&skipped),
         idx.files_indexed,
         idx.total_symbols,
         idx.total_functions,

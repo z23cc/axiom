@@ -13,6 +13,7 @@ use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::{Interpreter, TraceEvent, Value};
 use crate::smt::VerifyStatus;
+use crate::superopt::read_module;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -461,6 +462,17 @@ pub struct ContextPack {
     pub skeleton: String,
 }
 
+/// An item without bodies, under a comment with its hash and `tag`.
+fn outline(m: &Module, item: &Item, csg: &SemanticGraph, tag: &str) -> String {
+    let node = fmt::item_name(item).and_then(|name| csg.nodes.get(name));
+    let head = node.map_or(String::new(), |node| format!("// {}{tag}\n", node.hash));
+    let body = match item {
+        Item::Fn(_) => " { /* ... */ }",
+        _ => "",
+    };
+    format!("{head}{}{body}\n", fmt::outline(m, item))
+}
+
 pub fn build_context_pack(m: &Module) -> ContextPack {
     let full_src = fmt::format_module(m);
     let csg = SemanticGraph::build(m);
@@ -473,87 +485,7 @@ pub fn build_context_pack(m: &Module) -> ContextPack {
     skel.push('\n');
 
     for item in &m.items {
-        match item {
-            Item::Struct(s) => {
-                let h = csg
-                    .nodes
-                    .get(&s.name)
-                    .map(|n| n.hash.as_str())
-                    .unwrap_or("");
-                skel.push_str(&format!("// {}\nstruct {} {{ ", h, s.name));
-                for (i, f) in s.fields.iter().enumerate() {
-                    if i > 0 {
-                        skel.push_str(", ");
-                    }
-                    skel.push_str(&format!("{}: {}", f.name, f.ty.display()));
-                }
-                skel.push_str(" }\n");
-            }
-            Item::Table(t) => {
-                let h = csg
-                    .nodes
-                    .get(&t.name)
-                    .map(|n| n.hash.as_str())
-                    .unwrap_or("");
-                skel.push_str(&format!(
-                    "// {}\n{}table {} {{ ",
-                    h,
-                    if t.durable { "durable " } else { "" },
-                    t.name
-                ));
-                for (i, f) in t.fields.iter().enumerate() {
-                    if i > 0 {
-                        skel.push_str(", ");
-                    }
-                    skel.push_str(&format!("{}: {}", f.name, f.ty.display()));
-                }
-                skel.push_str(" }\n");
-            }
-            Item::Typestate(ts) => {
-                let kw = if ts.is_linear { "typestate" } else { "enum" };
-                let vars: Vec<&str> = ts.variants.iter().map(|v| v.name.as_str()).collect();
-                skel.push_str(&format!("{} {} {{ {} }}\n", kw, ts.name, vars.join(", ")));
-            }
-            Item::Effect(e) => {
-                let ops: Vec<String> = e
-                    .ops
-                    .iter()
-                    .map(|op| format!("fn {}(...) -> {}", op.name, op.ret_ty.display()))
-                    .collect();
-                skel.push_str(&format!("effect {} {{ {} }}\n", e.name, ops.join("; ")));
-            }
-            Item::ExternFn(ef) => {
-                let ps: Vec<String> = ef
-                    .params
-                    .iter()
-                    .map(|p| format!("{}: {}", p.name, p.ty.display()))
-                    .collect();
-                skel.push_str(&format!(
-                    "extern fn {}({}) -> {}\n",
-                    ef.name,
-                    ps.join(", "),
-                    ef.ret_ty.display()
-                ));
-            }
-            Item::Fn(f) => {
-                let h = csg
-                    .nodes
-                    .get(&f.name)
-                    .map(|n| n.hash.as_str())
-                    .unwrap_or("");
-                skel.push_str(&format!(
-                    "// {}\n{} {{ /* ... */ }}\n",
-                    h,
-                    fmt::format_fn_signature(f)
-                ));
-            }
-            Item::Test(t) => {
-                skel.push_str(&format!("test \"{}\"\n", t.name));
-            }
-            Item::TypeAlias(_) | Item::Trait(_) | Item::Impl(_) => {
-                skel.push_str(&format!("{}\n", fmt::format_item(item)));
-            }
-        }
+        skel.push_str(&outline(m, item, &csg, ""));
     }
 
     let raw_tokens = (full_src.len() / 4).max(1);
@@ -789,20 +721,21 @@ pub fn build_workspace_context_pack(
 
     let mut parsed: Vec<(String, Module, usize)> = Vec::new();
     let mut raw_bytes_total = 0usize;
+    let mut skel = String::new();
     for fp in &files {
-        let Ok(src) = fs::read_to_string(fp) else {
-            continue;
-        };
-        raw_bytes_total += src.len();
-        if let Ok(m) = parse_module(&src) {
-            let rel = fp
-                .strip_prefix(root)
-                .ok()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(fp)
-                .display()
-                .to_string();
-            parsed.push((rel, m, src.len()));
+        let rel = fp
+            .strip_prefix(root)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(fp)
+            .display()
+            .to_string();
+        match read_module(fp) {
+            Ok((src, m)) => {
+                raw_bytes_total += src.len();
+                parsed.push((rel, m, src.len()));
+            }
+            Err(why) => skel.push_str(&format!("// === file: {rel} is not in this pack: {why}\n")),
         }
     }
     if parsed.is_empty() {
@@ -935,14 +868,15 @@ pub fn build_workspace_context_pack(
     }
 
     // Determine included symbol set (full workspace if focus_fn is None, else bounded BFS!)
-    let included: BTreeSet<(usize, String)> = if let Some(target) = focus_fn {
+    let focus = focus_fn.map(|name| name.replace('.', "__"));
+    let included: BTreeSet<(usize, String)> = if let Some(target) = &focus {
         let mut keep = BTreeSet::new();
         let mut q: VecDeque<((usize, String), usize)> = VecDeque::new();
-        if let Some(starts) = name_to_nodes.get(target) {
-            for st in starts {
-                if keep.insert(st.clone()) {
-                    q.push_back((st.clone(), 0));
-                }
+        let starts = name_to_nodes.get(target);
+        let shown = focus_fn.unwrap_or_default();
+        for st in starts.ok_or_else(|| format!("no file declares `{shown}`"))? {
+            if keep.insert(st.clone()) {
+                q.push_back((st.clone(), 0));
             }
         }
         while let Some((cur, depth)) = q.pop_front() {
@@ -980,7 +914,6 @@ pub fn build_workspace_context_pack(
         all_symbols.clone()
     };
 
-    let mut skel = String::new();
     let mut files_included = 0usize;
     let mut symbols_included = 0usize;
 
@@ -990,94 +923,20 @@ pub fn build_workspace_context_pack(
         let mut file_syms = 0usize;
 
         for item in &m.items {
-            match item {
-                Item::Struct(s) if included.contains(&(fi, s.name.clone())) => {
-                    let h = csg
-                        .nodes
-                        .get(&s.name)
-                        .map(|n| n.hash.as_str())
-                        .unwrap_or("");
-                    file_buf.push_str(&format!("// {}\nstruct {} {{ ", h, s.name));
-                    for (i, f) in s.fields.iter().enumerate() {
-                        if i > 0 {
-                            file_buf.push_str(", ");
-                        }
-                        file_buf.push_str(&format!("{}: {}", f.name, f.ty.display()));
-                    }
-                    file_buf.push_str(" }\n");
-                    file_syms += 1;
-                }
-                Item::Table(t) if included.contains(&(fi, t.name.clone())) => {
-                    let h = csg
-                        .nodes
-                        .get(&t.name)
-                        .map(|n| n.hash.as_str())
-                        .unwrap_or("");
-                    file_buf.push_str(&format!(
-                        "// {}\n{}table {} {{ ",
-                        h,
-                        if t.durable { "durable " } else { "" },
-                        t.name
-                    ));
-                    for (i, f) in t.fields.iter().enumerate() {
-                        if i > 0 {
-                            file_buf.push_str(", ");
-                        }
-                        file_buf.push_str(&format!("{}: {}", f.name, f.ty.display()));
-                    }
-                    file_buf.push_str(" }\n");
-                    file_syms += 1;
-                }
-                Item::Typestate(ts) if included.contains(&(fi, ts.name.clone())) => {
-                    let kw = if ts.is_linear { "typestate" } else { "enum" };
-                    let vars: Vec<&str> = ts.variants.iter().map(|v| v.name.as_str()).collect();
-                    file_buf.push_str(&format!("{} {} {{ {} }}\n", kw, ts.name, vars.join(", ")));
-                    file_syms += 1;
-                }
-                Item::Effect(e) if included.contains(&(fi, e.name.clone())) => {
-                    let ops: Vec<String> = e
-                        .ops
-                        .iter()
-                        .map(|op| format!("fn {}(...) -> {}", op.name, op.ret_ty.display()))
-                        .collect();
-                    file_buf.push_str(&format!("effect {} {{ {} }}\n", e.name, ops.join("; ")));
-                    file_syms += 1;
-                }
-                Item::ExternFn(ef) if included.contains(&(fi, ef.name.clone())) => {
-                    let ps: Vec<String> = ef
-                        .params
-                        .iter()
-                        .map(|p| format!("{}: {}", p.name, p.ty.display()))
-                        .collect();
-                    file_buf.push_str(&format!(
-                        "extern fn {}({}) -> {}\n",
-                        ef.name,
-                        ps.join(", "),
-                        ef.ret_ty.display()
-                    ));
-                    file_syms += 1;
-                }
-                Item::Fn(f) if included.contains(&(fi, f.name.clone())) => {
-                    let h = csg
-                        .nodes
-                        .get(&f.name)
-                        .map(|n| n.hash.as_str())
-                        .unwrap_or("");
-                    let tag = if focus_fn == Some(f.name.as_str()) {
-                        " [FOCUS]"
-                    } else {
-                        ""
-                    };
-                    file_buf.push_str(&format!(
-                        "// {}{}\n{} {{ /* ... */ }}\n",
-                        h,
-                        tag,
-                        fmt::format_fn_signature(f)
-                    ));
-                    file_syms += 1;
-                }
-                _ => {}
+            let mut names: Vec<String> =
+                fmt::item_name(item).map(String::from).into_iter().collect();
+            if let Item::Impl(im) = item {
+                let methods = im.methods.iter();
+                names.extend(methods.map(|f| format!("{}__{}", im.target_ty, f.name)));
             }
+            names.retain(|name| included.contains(&(fi, name.clone())));
+            if names.is_empty() {
+                continue;
+            }
+            let focused = focus.as_ref().is_some_and(|name| names.contains(name));
+            let tag = if focused { " [FOCUS]" } else { "" };
+            file_buf.push_str(&outline(m, item, &csg, tag));
+            file_syms += names.len();
         }
 
         if file_syms > 0 {
