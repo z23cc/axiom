@@ -355,9 +355,8 @@ impl<'a> Interpreter<'a> {
             LValue::TableField {
                 table, key, field, ..
             } => {
+                let idx = self.eval_expr(key, env)?.row_index()?;
                 let rhs = self.eval_expr(value, env)?;
-                let kval = self.eval_expr(key, env)?;
-                let idx = kval.row_index()?;
                 let label = format!("{}[{}].{}", table, idx, field);
                 let rows = self.world.tables.get_mut(table).ok_or_else(|| {
                     RuntimeFault::RuntimeError(format!("table '{}' empty", table))
@@ -400,24 +399,24 @@ impl<'a> Interpreter<'a> {
                 match bval {
                     Value::VecHandle(id) => {
                         let index = arg_u64(&[iv], 0);
+                        let rhs = self.eval_expr(value, env)?;
                         let new = if op == AssignOp::Assign {
-                            self.eval_expr(value, env)?
+                            rhs
                         } else {
                             let old = self.world.vecs[id].get(index)?;
                             let old = self.element(Container::Vec(id), Some(old));
-                            let rhs = self.eval_expr(value, env)?;
                             apply_assign_op(&old, op, &rhs, base)?
                         };
                         self.world.vecs[id].set(index, &new)?;
                     }
                     Value::MapHandle(id) => {
                         let key = MapKey::new(iv)?;
+                        let rhs = self.eval_expr(value, env)?;
                         let new = if op == AssignOp::Assign {
-                            self.eval_expr(value, env)?
+                            rhs
                         } else {
                             let stored = self.world.maps[id].get(&key).cloned();
                             let old = self.element(Container::Map(id), stored);
-                            let rhs = self.eval_expr(value, env)?;
                             apply_assign_op(&old, op, &rhs, base)?
                         };
                         self.world.maps[id].insert(key, new);
