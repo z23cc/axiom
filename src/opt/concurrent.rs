@@ -99,14 +99,27 @@ impl Outliner<'_> {
         }
     }
 
+    /// The type of the value of a `let`.
+    fn value_ty(&self, value: &Expr, vars: &Vars) -> Option<TypeExpr> {
+        if let Some(ty) = self.types.expr_ty(value, &|name| lookup(vars, name)) {
+            return Some(ty);
+        }
+        match value {
+            // `for x in v` copies a vector with `slice`, also one that has no `slice` for programs.
+            Expr::MethodCall {
+                receiver, method, ..
+            } if method == "slice" => vars.get(receiver).cloned().flatten(),
+            // It always leaves the function, so nothing uses the variable.
+            _ => expr_always_terminates(value).then_some(TypeExpr::Unit),
+        }
+    }
+
     fn stmt(&mut self, mut stmt: Stmt, vars: &mut Vars, out: &mut Vec<Stmt>) {
         match &mut stmt {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                let ty = ty
-                    .clone()
-                    .or_else(|| self.types.expr_ty(value, &|name| lookup(vars, name)));
+                let ty = ty.clone().or_else(|| self.value_ty(value, vars));
                 self.expr(value, vars);
                 vars.insert(name.clone(), ty);
             }
@@ -148,11 +161,14 @@ impl Outliner<'_> {
                 body,
                 ..
             } => {
-                let ty = self.types.range_ty(start, end, &|name| lookup(vars, name));
+                let outer = &|name: &str| lookup(vars, name);
+                let known =
+                    [&*start, &*end].map(|bound| self.types.expr_ty(bound, outer).is_some());
+                let ty = (known == [true, true]).then(|| self.types.range_ty(start, end, outer));
                 self.expr(start, vars);
                 self.expr(end, vars);
                 let mut inner = vars.clone();
-                inner.insert(var.clone(), Some(ty));
+                inner.insert(var.clone(), ty);
                 self.block(body, &mut inner);
             }
             Stmt::ForIn {

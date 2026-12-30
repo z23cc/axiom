@@ -1023,10 +1023,10 @@ impl<'e> Typer<'_, 'e> {
         if types.tables.contains(receiver) {
             return Some(table_method_ty(receiver, method));
         }
-        // `Vec<Point>.new()` / `Vec<Point>.with_capacity(n)`
+        // `Vec<Point>.new()` / `Map<u64, i64>.with_capacity(n)`
         let is_container = container_method_ty(receiver, "len").is_some();
-        ((method == "new" || (method == "with_capacity" && receiver.starts_with("Vec<")))
-            && is_container)
+        let has_capacity = receiver.starts_with("Vec<") || receiver.starts_with("Map<");
+        ((method == "new" || (method == "with_capacity" && has_capacity)) && is_container)
             .then(|| subst_type_expr(&TypeExpr::Named(receiver.into()), &Subst::new()))
     }
 
