@@ -981,10 +981,11 @@ fn other_programs(
     Ok((programs, broken))
 }
 
-/// The files that can use a symbol of `owner`: those of its project, of the open folders and of
-/// the folders above it.
+/// The files that can use a symbol of `owner`: those of its project and of the open folders.
+/// Without a project, those next to it and those above that name the way down to it.
 fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>, String> {
     let here = state.path_of(uri);
+    let sources = state.sources();
     let mut files: Vec<PathBuf> = state.docs.keys().map(|uri| state.path_of(uri)).collect();
     for root in state.roots.iter().filter(|root| root.is_dir()) {
         files.extend(walk_ax_files(root)?);
@@ -994,11 +995,18 @@ fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>
         let projects = folders().filter(|d| d.join("axiom.toml").is_file());
         if let Some(project) = projects.last() {
             files.extend(walk_ax_files(project)?);
+            continue;
         }
+        let mut below = None;
         for folder in folders() {
+            let names_below = |path: &Path| {
+                below.is_none_or(|name| has_word(&sources.read(path).unwrap_or_default(), name))
+            };
             let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
             let paths = entries.map(|entry| entry.path());
-            files.extend(paths.filter(|p| p.extension().is_some_and(|e| e == "ax")));
+            let programs = paths.filter(|p| p.extension().is_some_and(|e| e == "ax"));
+            files.extend(programs.filter(|path| names_below(path)));
+            below = Some(folder.file_name().and_then(|n| n.to_str()).unwrap_or(""));
         }
     }
     files = files.iter().map(|path| canonical(path)).collect();
