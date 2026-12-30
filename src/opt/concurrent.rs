@@ -1,521 +1,383 @@
-//! Axiom v2.2 Concurrent Ownership & Multi-Threaded Lowering Pass (`concurrent.rs`).
+//! Turns every `spawn { ... }` into a function of its own.
 //!
-//! `outline_spawns`: Outlines every `spawn { ... }` block (AFTER `drop_pass` inserts atomic
-//! `Channel.__retain()` and worker-side `__drop()`) into a real top-level pthread worker
-//! `fn __ax_spawn_worker_K(__ctx: Ctx) -> u64` invoked via `Task.spawn(worker, ctx)` —
-//! unlocking true concurrent OS pthreads across LLVM Native, Apple Silicon ARM64 `MAP_JIT`,
-//! AND Linux x86_64 `mmap` JIT from a single shared lowering pass!
+//! It runs after `drop_pass`, which has put the `Channel.__retain()` of the parent and the drops of
+//! the task into the code. The body becomes `fn __ax_spawn_worker_K(__ctx) -> u64`, and the
+//! statement starts it with `Task.spawn_inline` or `Task.spawn`. No backend lowers a `spawn` itself.
 
 use crate::ast::*;
-use crate::verify::expr_ty::DeclaredTypes;
+use crate::verify::expr_ty::{DeclaredTypes, VarTy};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The type of a heap block of words that goes to another thread or through a channel, and the
 /// receiver of its methods. No program can have a type with this name.
 pub(crate) const CTX: &str = "%Ctx";
 
-fn ctx_get_method_for_ty(ty: &TypeExpr) -> &'static str {
+/// The words that a task gets without a heap block.
+const INLINE_WORDS: usize = 4;
+
+fn ctx_getter(ty: &TypeExpr) -> &'static str {
     match ty {
         TypeExpr::F64 => "get_f64",
         TypeExpr::I64 => "get_i64",
         TypeExpr::Bool => "get_bool",
-        TypeExpr::Str => "get_ptr",
-        TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => "get_ptr",
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => ctx_get_method_for_ty(inner),
-        _ => "get_u64",
+        TypeExpr::Str | TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => {
+            "get_ptr"
+        }
+        TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::Unit => "get_u64",
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => ctx_getter(inner),
     }
 }
 
-fn infer_local_ty(
-    e: &Expr,
-    ty_ann: Option<&TypeExpr>,
-    vars: &BTreeMap<String, TypeExpr>,
-    types: &DeclaredTypes,
-) -> TypeExpr {
-    if let Some(t) = ty_ann {
-        return t.clone();
+fn static_call(receiver: &str, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    Expr::MethodCall {
+        receiver: receiver.into(),
+        method: method.into(),
+        args: args.into_iter().map(CallArg::read).collect(),
+        span,
     }
-    if let Expr::MethodCall {
-        receiver, method, ..
-    } = e
-    {
-        if receiver == CTX {
-            return match method.as_str() {
-                "alloc" | "get_ptr" => TypeExpr::Named(CTX.into()),
-                "get_f64" => TypeExpr::F64,
-                "get_i64" => TypeExpr::I64,
-                "get_bool" => TypeExpr::Bool,
-                _ => TypeExpr::U64,
-            };
+}
+
+fn expr_stmt(expr: Expr) -> Stmt {
+    let span = expr.span();
+    Stmt::ExprStmt { expr, span }
+}
+
+/// Outlines every `spawn` of the module and returns their number. A `spawn` stays if it uses a
+/// variable of unknown type, and then the lowering to SSA refuses the function.
+pub fn outline_spawns(m: &mut Module) -> usize {
+    let mut outliner = Outliner {
+        types: &DeclaredTypes::of(m),
+        structs: BTreeMap::new(),
+        workers: Vec::new(),
+    };
+    for item in &m.items {
+        if let Item::Struct(sd) = item {
+            if sd.type_params.is_empty() {
+                let fields = sd.fields.iter().map(|f| (f.name.clone(), f.ty.clone()));
+                outliner.structs.insert(sd.name.clone(), fields.collect());
+            }
         }
     }
-    types
-        .expr_ty(e, &|name| vars.get(name).cloned().map(Some))
-        .unwrap_or(TypeExpr::U64)
-}
-
-/// Outlines every `Stmt::Spawn` into a real top-level pthread worker function
-/// `fn __ax_spawn_worker_K(__ctx: Ctx) -> u64` + `Task.spawn(worker, ctx)`.
-/// Returns the number of `spawn` workers outlined.
-pub fn outline_spawns(m: &mut Module) -> usize {
-    let types = DeclaredTypes::of(m);
-    let mut struct_defs: BTreeMap<String, Vec<(String, TypeExpr)>> = BTreeMap::new();
-    let mut table_names: BTreeSet<String> = BTreeSet::new();
-    for item in &m.items {
+    for item in &mut m.items {
         match item {
-            Item::Struct(sd) if sd.type_params.is_empty() => {
-                struct_defs.insert(
-                    sd.name.clone(),
-                    sd.fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.ty.clone()))
-                        .collect(),
-                );
-            }
-            Item::Table(t) => {
-                table_names.insert(t.name.clone());
+            Item::Fn(f) if f.type_params.is_empty() => {
+                let params = f.params.iter();
+                let mut vars = params
+                    .map(|p| (p.name.clone(), Some(p.ty.clone())))
+                    .collect();
+                outliner.block(&mut f.body, &mut vars);
             }
             _ => {}
         }
     }
-
-    let mut workers: Vec<FnDef> = Vec::new();
-    let mut counter = 0usize;
-
-    for item in &mut m.items {
-        if let Item::Fn(f) = item {
-            if !f.type_params.is_empty() {
-                continue;
-            }
-            let mut vars: BTreeMap<String, TypeExpr> = BTreeMap::new();
-            for p in &f.params {
-                vars.insert(p.name.clone(), p.ty.clone());
-            }
-            outline_spawns_in_block(
-                &mut f.body,
-                &mut vars,
-                &types,
-                &struct_defs,
-                &table_names,
-                &mut workers,
-                &mut counter,
-            );
-        }
-    }
-
+    let workers = outliner.workers;
     let count = workers.len();
-    for w in workers {
-        m.items.push(Item::Fn(w));
-    }
+    m.items.extend(workers.into_iter().map(Item::Fn));
     count
 }
 
-#[allow(clippy::too_many_arguments)]
-fn outline_spawns_in_block(
-    blk: &mut Block,
-    vars: &mut BTreeMap<String, TypeExpr>,
-    types: &DeclaredTypes,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-    table_names: &BTreeSet<String>,
-    workers: &mut Vec<FnDef>,
-    counter: &mut usize,
-) {
-    let orig = std::mem::take(&mut blk.stmts);
-    let mut out = Vec::with_capacity(orig.len());
+/// The variables of a function at one place. The type of a variable can be unknown.
+type Vars = BTreeMap<String, Option<TypeExpr>>;
 
-    for mut stmt in orig {
+struct Outliner<'a> {
+    types: &'a DeclaredTypes,
+    structs: BTreeMap<String, Vec<(String, TypeExpr)>>,
+    workers: Vec<FnDef>,
+}
+
+impl Outliner<'_> {
+    fn scoped(&mut self, blk: &mut Block, vars: &Vars) {
+        self.block(blk, &mut vars.clone());
+    }
+
+    fn block(&mut self, blk: &mut Block, vars: &mut Vars) {
+        for stmt in std::mem::take(&mut blk.stmts) {
+            self.stmt(stmt, vars, &mut blk.stmts);
+        }
+        if let Some(tail) = &mut blk.tail {
+            self.expr(tail, vars);
+        }
+    }
+
+    fn stmt(&mut self, mut stmt: Stmt, vars: &mut Vars, out: &mut Vec<Stmt>) {
         match &mut stmt {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                let vty = infer_local_ty(value, ty.as_ref(), vars, types);
-                vars.insert(name.clone(), vty);
-                out.push(stmt);
+                let ty = ty
+                    .clone()
+                    .or_else(|| self.types.expr_ty(value, &|name| lookup(vars, name)));
+                self.expr(value, vars);
+                vars.insert(name.clone(), ty);
             }
+            Stmt::Assign { target, value, .. } => {
+                if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
+                    self.expr(key, vars);
+                }
+                self.expr(value, vars);
+            }
+            Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
+                value.iter_mut().for_each(|v| self.expr(v, vars));
+            }
+            Stmt::ExprStmt { expr, .. } => self.expr(expr, vars),
             Stmt::If {
-                then_blk, else_blk, ..
+                cond,
+                then_blk,
+                else_blk,
+                ..
             } => {
-                let mut v1 = vars.clone();
-                outline_spawns_in_block(
-                    then_blk,
-                    &mut v1,
-                    types,
-                    struct_defs,
-                    table_names,
-                    workers,
-                    counter,
-                );
-                if let Some(eb) = else_blk {
-                    let mut v2 = vars.clone();
-                    outline_spawns_in_block(
-                        eb,
-                        &mut v2,
-                        types,
-                        struct_defs,
-                        table_names,
-                        workers,
-                        counter,
-                    );
-                }
-                out.push(stmt);
+                self.expr(cond, vars);
+                self.scoped(then_blk, vars);
+                else_blk.iter_mut().for_each(|b| self.scoped(b, vars));
             }
-            Stmt::While { body, .. } | Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
-                let mut vb = vars.clone();
-                outline_spawns_in_block(
-                    body,
-                    &mut vb,
-                    types,
-                    struct_defs,
-                    table_names,
-                    workers,
-                    counter,
-                );
-                out.push(stmt);
+            Stmt::While { cond, body, .. } => {
+                self.expr(cond, vars);
+                self.scoped(body, vars);
             }
-            Stmt::ForRange { var, body, .. } | Stmt::ParFor { var, body, .. } => {
-                let mut vb = vars.clone();
-                vb.insert(var.clone(), TypeExpr::U64);
-                outline_spawns_in_block(
-                    body,
-                    &mut vb,
-                    types,
-                    struct_defs,
-                    table_names,
-                    workers,
-                    counter,
-                );
-                out.push(stmt);
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
             }
+            | Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let ty = self.types.range_ty(start, end, &|name| lookup(vars, name));
+                self.expr(start, vars);
+                self.expr(end, vars);
+                let mut inner = vars.clone();
+                inner.insert(var.clone(), Some(ty));
+                self.block(body, &mut inner);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                self.expr(iter, vars);
+                let mut inner = vars.clone();
+                inner.insert(var.clone(), None);
+                self.block(body, &mut inner);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => self.scoped(body, vars),
             Stmt::Spawn { body, span } => {
-                let sp = *span;
-                // Recursively outline any nested spawns first
-                let mut vb = vars.clone();
-                outline_spawns_in_block(
-                    body,
-                    &mut vb,
-                    types,
-                    struct_defs,
-                    table_names,
-                    workers,
-                    counter,
-                );
-
-                // Collect outer variables actually referenced inside `body`
-                let mut free_vars = BTreeSet::new();
-                collect_free_vars_block(body, &BTreeSet::new(), &mut free_vars);
-
-                let mut captured: Vec<(String, TypeExpr)> = Vec::new();
-                for vn in free_vars {
-                    if table_names.contains(&vn) {
-                        continue;
-                    }
-                    if let Some(vty) = vars.get(&vn) {
-                        captured.push((vn, vty.clone()));
-                    }
-                }
-
-                // Count total 64-bit capture words (flattening any captured struct fields!)
-                let mut total_words = 0usize;
-                for (_, ty) in &captured {
-                    if let TypeExpr::Named(sn) = ty {
-                        if let Some(flds) = struct_defs.get(sn) {
-                            total_words += flds.len();
-                            continue;
-                        }
-                    }
-                    total_words += 1;
-                }
-
-                *counter += 1;
-                let wname = format!("__ax_spawn_worker_{}", *counter);
-                let ctx_var = format!("__ax_sp_ctx_{}", *counter);
-
-                // Build worker function body: unpack ctx slots -> Ctx.free(__ctx) -> body -> 0
-                let mut w_stmts: Vec<Stmt> = Vec::new();
-                let mut slot_idx = 0usize;
-                for (vn, ty) in &captured {
-                    if let TypeExpr::Named(sn) = ty {
-                        if let Some(flds) = struct_defs.get(sn) {
-                            let mut slit = Vec::with_capacity(flds.len());
-                            for (fname, fty) in flds {
-                                let getter = ctx_get_method_for_ty(fty);
-                                slit.push((
-                                    fname.clone(),
-                                    Expr::MethodCall {
-                                        receiver: CTX.into(),
-                                        method: getter.into(),
-                                        args: vec![
-                                            CallArg {
-                                                mode: ParamMode::Read,
-                                                expr: Expr::Var("__ctx".into(), sp),
-                                                span: sp,
-                                            },
-                                            CallArg {
-                                                mode: ParamMode::Read,
-                                                expr: Expr::IntLit(slot_idx as i128, sp),
-                                                span: sp,
-                                            },
-                                        ],
-                                        span: sp,
-                                    },
-                                ));
-                                slot_idx += 1;
-                            }
-                            w_stmts.push(Stmt::Let {
-                                mutable: true,
-                                name: vn.clone(),
-                                ty: Some(ty.clone()),
-                                value: Expr::StructLit {
-                                    name: sn.clone(),
-                                    fields: slit,
-                                    span: sp,
-                                },
-                                span: sp,
-                            });
-                            continue;
-                        }
-                    }
-                    let getter = ctx_get_method_for_ty(ty);
-                    w_stmts.push(Stmt::Let {
-                        mutable: true,
-                        name: vn.clone(),
-                        ty: Some(ty.clone()),
-                        value: Expr::MethodCall {
-                            receiver: CTX.into(),
-                            method: getter.into(),
-                            args: vec![
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var("__ctx".into(), sp),
-                                    span: sp,
-                                },
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::IntLit(slot_idx as i128, sp),
-                                    span: sp,
-                                },
-                            ],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    slot_idx += 1;
-                }
-                let inline_eligible = total_words <= 4;
-                if !inline_eligible {
-                    w_stmts.push(Stmt::ExprStmt {
-                        expr: Expr::MethodCall {
-                            receiver: CTX.into(),
-                            method: "free".into(),
-                            args: vec![CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var("__ctx".into(), sp),
-                                span: sp,
-                            }],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                }
-                w_stmts.extend(body.stmts.clone());
-                if let Some(t) = &body.tail {
-                    w_stmts.push(Stmt::ExprStmt {
-                        expr: (**t).clone(),
-                        span: sp,
-                    });
-                }
-
-                workers.push(FnDef {
-                    name: wname.clone(),
-                    type_params: Vec::new(),
-                    type_bounds: Vec::new(),
-                    tier: Tier::Shared,
-                    reactive: false,
-                    memo: false,
-                    fast_math: false,
-                    is_priv: false,
-                    origin_module: None,
-                    params: vec![Param {
-                        mode: ParamMode::Read,
-                        name: "__ctx".into(),
-                        ty: TypeExpr::Named(CTX.into()),
-                        span: sp,
-                    }],
-                    ret_ty: TypeExpr::U64,
-                    uses: Vec::new(),
-                    fails: Vec::new(),
-                    requires: Vec::new(),
-                    ensures_bind: None,
-                    ensures: Vec::new(),
-                    decreases: None,
-                    body: Block {
-                        stmts: w_stmts,
-                        tail: Some(Box::new(Expr::IntLit(0, sp))),
-                        span: sp,
-                    },
-                    span: sp,
-                });
-
-                if inline_eligible {
-                    // Wave 10 zero-malloc fast path: pass up to 4 capture words inline inside
-                    // `AxWsTask.inline_ctx[4]` via `Task.spawn_inline(wname, w0, w1, w2, w3)` —
-                    // zero `Ctx.alloc` / `calloc` and zero `Ctx.free`!
-                    let mut inline_args = Vec::with_capacity(5);
-                    inline_args.push(CallArg {
-                        mode: ParamMode::Read,
-                        expr: Expr::Var(wname, sp),
-                        span: sp,
-                    });
-                    for (vn, ty) in &captured {
-                        if let TypeExpr::Named(sn) = ty {
-                            if let Some(flds) = struct_defs.get(sn) {
-                                for (fname, _) in flds {
-                                    inline_args.push(CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::FieldAccess {
-                                            expr: Box::new(Expr::Var(vn.clone(), sp)),
-                                            field: fname.clone(),
-                                            span: sp,
-                                        },
-                                        span: sp,
-                                    });
-                                }
-                                continue;
-                            }
-                        }
-                        inline_args.push(CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::Var(vn.clone(), sp),
-                            span: sp,
-                        });
-                    }
-                    while inline_args.len() < 5 {
-                        inline_args.push(CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::IntLit(0, sp),
-                            span: sp,
-                        });
-                    }
-                    out.push(Stmt::ExprStmt {
-                        expr: Expr::MethodCall {
-                            receiver: "Task".into(),
-                            method: "spawn_inline".into(),
-                            args: inline_args,
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                } else {
-                    // Emit parent-side heap context pack & `Task.spawn(wname, ctx)` (> 4 words).
-                    out.push(Stmt::Let {
-                        mutable: false,
-                        name: ctx_var.clone(),
-                        ty: Some(TypeExpr::Named(CTX.into())),
-                        value: Expr::MethodCall {
-                            receiver: CTX.into(),
-                            method: "alloc".into(),
-                            args: vec![CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::IntLit(total_words.max(1) as i128, sp),
-                                span: sp,
-                            }],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    let mut p_idx = 0usize;
-                    for (vn, ty) in &captured {
-                        if let TypeExpr::Named(sn) = ty {
-                            if let Some(flds) = struct_defs.get(sn) {
-                                for (fname, _) in flds {
-                                    out.push(Stmt::ExprStmt {
-                                        expr: Expr::MethodCall {
-                                            receiver: CTX.into(),
-                                            method: "set".into(),
-                                            args: vec![
-                                                CallArg {
-                                                    mode: ParamMode::Read,
-                                                    expr: Expr::Var(ctx_var.clone(), sp),
-                                                    span: sp,
-                                                },
-                                                CallArg {
-                                                    mode: ParamMode::Read,
-                                                    expr: Expr::IntLit(p_idx as i128, sp),
-                                                    span: sp,
-                                                },
-                                                CallArg {
-                                                    mode: ParamMode::Read,
-                                                    expr: Expr::FieldAccess {
-                                                        expr: Box::new(Expr::Var(vn.clone(), sp)),
-                                                        field: fname.clone(),
-                                                        span: sp,
-                                                    },
-                                                    span: sp,
-                                                },
-                                            ],
-                                            span: sp,
-                                        },
-                                        span: sp,
-                                    });
-                                    p_idx += 1;
-                                }
-                                continue;
-                            }
-                        }
-                        out.push(Stmt::ExprStmt {
-                            expr: Expr::MethodCall {
-                                receiver: CTX.into(),
-                                method: "set".into(),
-                                args: vec![
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::Var(ctx_var.clone(), sp),
-                                        span: sp,
-                                    },
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::IntLit(p_idx as i128, sp),
-                                        span: sp,
-                                    },
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::Var(vn.clone(), sp),
-                                        span: sp,
-                                    },
-                                ],
-                                span: sp,
-                            },
-                            span: sp,
-                        });
-                        p_idx += 1;
-                    }
-                    out.push(Stmt::ExprStmt {
-                        expr: Expr::MethodCall {
-                            receiver: "Task".into(),
-                            method: "spawn".into(),
-                            args: vec![
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(wname, sp),
-                                    span: sp,
-                                },
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(ctx_var, sp),
-                                    span: sp,
-                                },
-                            ],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
+                self.scoped(body, vars);
+                if let Some(start) = self.outline(body, *span, vars) {
+                    out.extend(start);
+                    return;
                 }
             }
-            _ => out.push(stmt),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+        out.push(stmt);
+    }
+
+    fn expr(&mut self, e: &mut Expr, vars: &Vars) {
+        match e {
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Var(..)
+            | Expr::Hole { .. } => {}
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr(lhs, vars);
+                self.expr(rhs, vars);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::TableIndex { key: expr, .. }
+            | Expr::Old(expr, _)
+            | Expr::Declassify { expr, .. }
+            | Expr::Sanitize { expr, .. }
+            | Expr::Comptime { expr, .. }
+            | Expr::Try { expr, .. } => self.expr(expr, vars),
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+                args.iter_mut().for_each(|a| self.expr(&mut a.expr, vars));
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.expr(receiver, vars);
+                args.iter_mut().for_each(|a| self.expr(&mut a.expr, vars));
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                fields.iter_mut().for_each(|(_, v)| self.expr(v, vars));
+            }
+            Expr::VecLit { elems, .. } => elems.iter_mut().for_each(|v| self.expr(v, vars)),
+            Expr::FormatStr { parts, .. } => {
+                for part in parts {
+                    if let FormatPart::Expr(part) = part {
+                        self.expr(part, vars);
+                    }
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.expr(cond, vars);
+                self.scoped(then_blk, vars);
+                self.scoped(else_blk, vars);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                for arm in arms {
+                    let mut inner = vars.clone();
+                    let outer = |name: &str| lookup(vars, name);
+                    for (name, ty) in self.types.pattern_vars(&arm.pattern, scrutinee, &outer) {
+                        inner.insert(name.into(), ty);
+                    }
+                    arm.guard.iter_mut().for_each(|g| self.expr(g, &inner));
+                    self.expr(&mut arm.body, &inner);
+                }
+                self.expr(scrutinee, vars);
+            }
+            Expr::Handle { body, arms, .. } => {
+                self.expr(body, vars);
+                for arm in arms {
+                    let mut inner = vars.clone();
+                    inner.extend(arm.params.iter().map(|p| (p.clone(), None)));
+                    self.expr(&mut arm.body, &inner);
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                let mut inner = vars.clone();
+                inner.extend(params.iter().map(|p| (p.clone(), None)));
+                self.expr(body, &inner);
+            }
+            Expr::TierRpc { body, .. } => self.scoped(body, vars),
         }
     }
 
-    blk.stmts = out;
+    /// The statements that start a task with this body, which becomes a function.
+    fn outline(&mut self, body: &Block, sp: Span, vars: &Vars) -> Option<Vec<Stmt>> {
+        let mut used = BTreeSet::new();
+        collect_free_vars_block(body, &BTreeSet::new(), &mut used);
+
+        // The words that the parent sends, and the statements that make variables of them again.
+        let mut words = Vec::new();
+        let mut unpack = Vec::new();
+        for (name, ty) in vars.iter().filter(|(name, _)| used.contains(*name)) {
+            let ty = ty.as_ref()?;
+            let mut word = |value: Expr, ty: &TypeExpr| {
+                let nth = Expr::IntLit(words.len() as i128, sp);
+                words.push(value);
+                let ctx = Expr::Var("__ctx".into(), sp);
+                static_call(CTX, ctx_getter(self.types.resolve(ty)), vec![ctx, nth], sp)
+            };
+            let var = || Expr::Var(name.clone(), sp);
+            let value = match self.types.resolve(ty) {
+                TypeExpr::Named(of) if self.structs.contains_key(of) => {
+                    let fields = self.structs[of].iter().map(|(field, ty)| {
+                        let value = Expr::FieldAccess {
+                            expr: Box::new(var()),
+                            field: field.clone(),
+                            span: sp,
+                        };
+                        (field.clone(), word(value, ty))
+                    });
+                    Expr::StructLit {
+                        name: of.clone(),
+                        fields: fields.collect(),
+                        span: sp,
+                    }
+                }
+                _ => word(var(), ty),
+            };
+            unpack.push(Stmt::Let {
+                mutable: true,
+                name: name.clone(),
+                ty: Some(ty.clone()),
+                value,
+                span: sp,
+            });
+        }
+
+        let nth = self.workers.len() + 1;
+        let worker = format!("__ax_spawn_worker_{nth}");
+        let inline = words.len() <= INLINE_WORDS;
+        let mut stmts = unpack;
+        if !inline {
+            let ctx = Expr::Var("__ctx".into(), sp);
+            stmts.push(expr_stmt(static_call(CTX, "free", vec![ctx], sp)));
+        }
+        stmts.extend(body.stmts.iter().cloned());
+        stmts.extend(body.tail.iter().map(|tail| expr_stmt((**tail).clone())));
+        self.workers.push(FnDef {
+            name: worker.clone(),
+            type_params: Vec::new(),
+            type_bounds: Vec::new(),
+            tier: Tier::Shared,
+            reactive: false,
+            memo: false,
+            fast_math: false,
+            is_priv: false,
+            origin_module: None,
+            params: vec![Param {
+                mode: ParamMode::Read,
+                name: "__ctx".into(),
+                ty: TypeExpr::Named(CTX.into()),
+                span: sp,
+            }],
+            ret_ty: TypeExpr::U64,
+            uses: Vec::new(),
+            fails: Vec::new(),
+            requires: Vec::new(),
+            ensures_bind: None,
+            ensures: Vec::new(),
+            decreases: None,
+            body: Block {
+                stmts,
+                tail: Some(Box::new(Expr::IntLit(0, sp))),
+                span: sp,
+            },
+            span: sp,
+        });
+
+        let worker = Expr::Var(worker, sp);
+        if inline {
+            words.resize(INLINE_WORDS, Expr::IntLit(0, sp));
+            words.insert(0, worker);
+            return Some(vec![expr_stmt(static_call(
+                "Task",
+                "spawn_inline",
+                words,
+                sp,
+            ))]);
+        }
+        let ctx = format!("__ax_sp_ctx_{nth}");
+        let size = Expr::IntLit(words.len() as i128, sp);
+        let mut start = vec![Stmt::Let {
+            mutable: false,
+            name: ctx.clone(),
+            ty: Some(TypeExpr::Named(CTX.into())),
+            value: static_call(CTX, "alloc", vec![size], sp),
+            span: sp,
+        }];
+        let ctx = Expr::Var(ctx, sp);
+        for (nth, word) in words.into_iter().enumerate() {
+            let args = vec![ctx.clone(), Expr::IntLit(nth as i128, sp), word];
+            start.push(expr_stmt(static_call(CTX, "set", args, sp)));
+        }
+        start.push(expr_stmt(static_call(
+            "Task",
+            "spawn",
+            vec![worker, ctx],
+            sp,
+        )));
+        Some(start)
+    }
+}
+
+fn lookup(vars: &Vars, name: &str) -> VarTy {
+    vars.get(name).cloned()
 }
 
 fn collect_free_vars_block(blk: &Block, bound: &BTreeSet<String>, free: &mut BTreeSet<String>) {
@@ -608,7 +470,10 @@ pub(crate) fn collect_free_vars_stmt(
         Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
             collect_free_vars_block(body, bound, free);
         }
-        _ => {}
+        Stmt::Return { value: None, .. }
+        | Stmt::Fail { message: None, .. }
+        | Stmt::Break(_)
+        | Stmt::Continue(_) => {}
     }
 }
 
@@ -741,6 +606,20 @@ pub(crate) fn collect_free_vars_expr(
                 collect_free_vars_expr(&a.body, &ab, free);
             }
         }
-        _ => {}
+        Expr::Handle { body, arms, .. } => {
+            collect_free_vars_expr(body, bound, free);
+            for arm in arms {
+                let mut inner = bound.clone();
+                inner.extend(arm.params.iter().cloned());
+                collect_free_vars_expr(&arm.body, &inner, free);
+            }
+        }
+        Expr::TierRpc { body, .. } => collect_free_vars_block(body, bound, free),
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Hole { .. } => {}
     }
 }

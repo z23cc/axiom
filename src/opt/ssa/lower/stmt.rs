@@ -512,13 +512,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         tail: None,
                         span: body.span,
                     };
-                    let worker = self.build_ctx_worker(
-                        &tname,
-                        SsaWorkerKind::ParTask,
-                        &cap_meta,
-                        &single,
-                        *span,
-                    )?;
+                    let worker = self.build_ctx_worker(&tname, &cap_meta, &single, *span)?;
                     self.extra_workers.push(worker);
                     workers.push(tname);
                 }
@@ -532,32 +526,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 );
                 Ok(false)
             }
-            Stmt::Spawn { body, span } => {
-                let mut captured: Vec<(String, TypeExpr, ValueId)> = Vec::new();
-                for (name, slot) in env.iter() {
-                    if self.is_capturable_ty(&slot.ty) {
-                        let v = self.emit_load(slot.ptr, &slot.ty, *span);
-                        captured.push((name.clone(), slot.ty.clone(), v));
-                    }
-                }
-                let cap_meta: Vec<(String, TypeExpr)> = captured
-                    .iter()
-                    .map(|(n, t, _)| (n.clone(), t.clone()))
-                    .collect();
-                *self.par_counter += 1;
-                let wname = format!("__axiom_spawn_{}", *self.par_counter);
-                let worker =
-                    self.build_ctx_worker(&wname, SsaWorkerKind::Spawn, &cap_meta, body, *span)?;
-                self.extra_workers.push(worker);
-                self.emit_ty(
-                    TypeExpr::Unit,
-                    SsaOp::SpawnCall {
-                        worker: wname,
-                        captures: captured.into_iter().map(|(_, _, v)| v).collect(),
-                    },
-                    *span,
-                );
-                Ok(false)
+            Stmt::Spawn { .. } => {
+                Err("ssa lower: the type of a variable that a `spawn` uses is not known".into())
             }
             Stmt::ForIn { .. } => Err("ssa lower: unlowered `for-in`".into()),
             Stmt::Arena { body, span } => {
@@ -796,7 +766,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     fn build_ctx_worker(
         &mut self,
         wname: &str,
-        kind: SsaWorkerKind,
         captured: &[(String, TypeExpr)],
         body: &Block,
         span: Span,
@@ -831,16 +800,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 },
             );
         }
-        if kind == SsaWorkerKind::Spawn && !captured.is_empty() {
-            sub.emit_ty(
-                TypeExpr::Unit,
-                SsaOp::RuntimeCall {
-                    callee: "free".into(),
-                    args: vec![(ParamMode::Read, ctx_ptr)],
-                },
-                span,
-            );
-        }
         let (term, _) = sub.lower_block(body, &mut wenv)?;
         if !term && !sub.is_terminated(sub.cur_bb) {
             sub.set_term(sub.cur_bb, Terminator::Return(None));
@@ -864,7 +823,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             var_types: BTreeMap::new(),
             is_full_ssa: true,
             param_modes: vec![ParamMode::Read],
-            worker_kind: Some(kind),
+            worker_kind: Some(SsaWorkerKind::ParTask),
         };
         ssa.rebuild_cfg_edges();
         ssa.compute_dominators();
