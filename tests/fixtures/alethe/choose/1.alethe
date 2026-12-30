@@ -1,0 +1,9 @@
+(
+(assume a0 (and (>= a 0) (<= a 18446744073709551615)))
+(assume a1 (and (>= b 0) (<= b 18446744073709551615)))
+(assume a2 (>= a 5))
+(assume a3 (! (>= b 5) :named @p_1))
+(assume a4 (not left))
+(assume a5 (! (not @p_1) :named @p_2))
+(step t0 (cl) :rule resolution :premises (a3 a5))
+)

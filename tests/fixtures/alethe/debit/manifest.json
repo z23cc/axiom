@@ -1,0 +1,35 @@
+{
+  "format": "axiom-alethe-1",
+  "compiler": "c63f80db83a9f378",
+  "module": "ledger",
+  "function": "debit",
+  "property": "tier1",
+  "sources": {
+    "ledger": "cd790ce2d10d1ba65ca4a12f2eaf3801c9e7da831b82288ffb14a9d9b4f7dcde"
+  },
+  "cvc5": "cvc5 1.5.0 [git 2a078f0 on branch HEAD]",
+  "carcara": "carcara 1.2.0",
+  "rules_sha256": "b7203aac497b061ea29bedd966057e6ee6d0fc659d1741ca51f7d5e8b677c5f3",
+  "obligations": [
+    {
+      "clause": "arithmetic safety: (balance - amount)",
+      "problem_sha256": "bdec8d746071093ac5fb5e385444c397205207b475463a46d51d7c78b6127514",
+      "proof_sha256": "7ee6c578766c6fbd42a9e6c5a513b55c533fca563a9757c089cab8f372668997"
+    },
+    {
+      "clause": "ensures[0]: (r < balance)",
+      "problem_sha256": "eb80aa3a2fdba612ed2d1784170a67e8a608214f0af89e7f856096cd52793666",
+      "proof_sha256": "9854d326a412e579289397430648d1162a60d5c299fdb4a26f0a2825d66d91fc"
+    },
+    {
+      "clause": "ensures[1]: (r == (balance - amount))",
+      "problem_sha256": "6b728a5567e222d39631155ca0de59e8abb13deb712bd9bb353f6cf741faa5c3",
+      "proof_sha256": "6cca653be479d3933f241d1cf13ad911a016613c23e8e0e7e4fdd0443259e8ce"
+    },
+    {
+      "clause": "ensures[2]: ((r + amount) == balance)",
+      "problem_sha256": "2d2122005937d1e8d0c8a8c5ba9bf49e64e10bfbfbb5b89795b2eab675b38ad9",
+      "proof_sha256": "a922a1e31ec2c125eba96abcf2206024425d38a391053ec6ae606fe777f6589f"
+    }
+  ]
+}

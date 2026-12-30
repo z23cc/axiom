@@ -1,0 +1,8 @@
+(set-logic QF_LIA)
+(declare-const available Int)
+(declare-const requested Int)
+(define-fun !2 () Bool (ite (<= requested available) (= (ite (<= requested available) (- available requested) available) (- available requested)) (= (ite (<= requested available) (- available requested) available) available)))
+(assert (and (>= available 0) (<= available 18446744073709551615)))
+(assert (and (>= requested 0) (<= requested 18446744073709551615)))
+(assert (not !2))
+(check-sat)

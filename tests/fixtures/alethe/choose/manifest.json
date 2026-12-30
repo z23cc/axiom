@@ -1,0 +1,25 @@
+{
+  "format": "axiom-alethe-1",
+  "compiler": "c63f80db83a9f378",
+  "module": "proof_views",
+  "function": "choose",
+  "property": "tier1",
+  "sources": {
+    "proof_views": "994afc97290240e2411f2c0415920f00e9512ef34c750f43a9e38af820df3ff9"
+  },
+  "cvc5": "cvc5 1.5.0 [git 2a078f0 on branch HEAD]",
+  "carcara": "carcara 1.2.0",
+  "rules_sha256": "b7203aac497b061ea29bedd966057e6ee6d0fc659d1741ca51f7d5e8b677c5f3",
+  "obligations": [
+    {
+      "clause": "ensures[0]: (r >= 5)",
+      "problem_sha256": "6296cc8bc14b92029fdb7b3c6170a80d98352127cd62790a0167243d544e2933",
+      "proof_sha256": "def407423b38c1746de2cd9a698be4aebc6b300111406901835e29a36b6325a2"
+    },
+    {
+      "clause": "ensures[0]: (r >= 5)",
+      "problem_sha256": "fe45556833afe837a56cd85cd179145eff5b660d91adb35ea47539b8d5e356a4",
+      "proof_sha256": "408eeb2763a4b2868b7cbad9618e3c906f5b272a0159c11159ad803c8b73463f"
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 //! Optional, per-function SMT evidence. Only a successful recheck of *every*
 //! obligation publishes a manifest. Ordinary builds need neither external tool.
+//! Replay uses the built-in checker unless asked for Carcara.
+use crate::alethe;
 use crate::sha256::sha256_hex;
 use crate::smt::{proof, VerifyStatus};
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,9 @@ struct Manifest {
     property: String,
     sources: BTreeMap<String, String>,
     cvc5: String,
-    carcara: String,
+    /// Absent when only the built-in checker, identified by `compiler`, ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carcara: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rules_sha256: Option<String>,
     obligations: Vec<Evidence>,
@@ -31,6 +35,30 @@ struct Evidence {
     clause: String,
     problem_sha256: String,
     proof_sha256: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Checker {
+    Builtin,
+    Carcara,
+    Both,
+}
+
+impl Checker {
+    fn parse(name: &str) -> Result<Checker, String> {
+        [Checker::Builtin, Checker::Carcara, Checker::Both]
+            .into_iter()
+            .find(|c| c.name() == name)
+            .ok_or_else(|| format!("expected --checker builtin|carcara|both, got {name}"))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Checker::Builtin => "builtin",
+            Checker::Carcara => "carcara",
+            Checker::Both => "both",
+        }
+    }
 }
 
 fn execute(cmd: &mut Command) -> Result<String, String> {
@@ -65,19 +93,48 @@ fn require_valid(reply: &str) -> Result<(), String> {
     }
 }
 
+/// Rules are part of the checker configuration. Never read them from the bundle.
+fn pinned_rules(digest: Option<&str>) -> Result<Option<&'static str>, String> {
+    match digest {
+        Some(d) if d != sha256_hex(LINEAR_RULES.as_bytes()) => {
+            Err("unsupported rewrite rule digest".into())
+        }
+        Some(_) => Ok(Some(LINEAR_RULES)),
+        None => Ok(None),
+    }
+}
+
+/// `problem` and `proof` are the exact bytes covered by the manifest digests.
+fn check_evidence(
+    checker: Checker,
+    dir: &Path,
+    id: usize,
+    rules: Option<&str>,
+    problem: &[u8],
+    proof: &[u8],
+) -> Result<(), String> {
+    if checker != Checker::Carcara {
+        let text = |bytes| std::str::from_utf8(bytes).map_err(|e| e.to_string());
+        let rules = pinned_rules(rules)?.unwrap_or_default();
+        text(problem)
+            .and_then(|problem| alethe::check(problem, text(proof)?, rules))
+            .map_err(|e| format!("obligation {id}: built-in checker: {e}"))?;
+    }
+    if checker != Checker::Builtin {
+        check_files(dir, id, rules)?;
+    }
+    Ok(())
+}
+
 fn check_files(dir: &Path, id: usize, rules: Option<&str>) -> Result<(), String> {
     let mut cmd = Command::new("carcara");
     cmd.current_dir(dir)
         .args(["check", &format!("{id}.alethe"), &format!("{id}.smt2")]);
-    if let Some(digest) = rules {
-        if digest != sha256_hex(LINEAR_RULES.as_bytes()) {
-            return Err("unsupported rewrite rule digest".into());
-        }
-        // Rules are part of the checker configuration. Never read them from the bundle.
+    if let Some(rules) = pinned_rules(rules)? {
         const _: () = assert!(LINEAR_RULES.len() < 4096);
         let (input, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
         writer
-            .write_all(LINEAR_RULES.as_bytes())
+            .write_all(rules.as_bytes())
             .map_err(|e| e.to_string())?;
         drop(writer);
         cmd.args(["--rare-file", "/dev/stdin"]).stdin(input);
@@ -91,6 +148,7 @@ fn write_bundle(
     dir: &Path,
     mut manifest: Manifest,
     queries: Vec<proof::Query>,
+    checker: Checker,
 ) -> Result<String, String> {
     fs::create_dir(dir).map_err(|e| format!("expected a new evidence directory: {e}"))?;
     // Keep every input available for diagnosis if a checker stops at an earlier clause.
@@ -112,7 +170,14 @@ fn write_bundle(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("obligation {id}: cvc5 did not supply an unsat proof"))?;
         fs::write(dir.join(format!("{id}.alethe")), bytes).map_err(|e| e.to_string())?;
-        check_files(dir, id, manifest.rules_sha256.as_deref())?;
+        check_evidence(
+            checker,
+            dir,
+            id,
+            manifest.rules_sha256.as_deref(),
+            query.problem.as_bytes(),
+            bytes.as_bytes(),
+        )?;
         manifest.obligations.push(Evidence {
             clause: query.clause,
             problem_sha256: sha256_hex(query.problem.as_bytes()),
@@ -124,7 +189,7 @@ fn write_bundle(
     Ok(sha256_hex(&bytes))
 }
 
-fn replay(dir: &Path, digest: &str) -> Result<Value, String> {
+fn replay(dir: &Path, digest: &str, checker: Checker) -> Result<Value, String> {
     let bytes = fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())?;
     if sha256_hex(&bytes) != digest {
         return Err("manifest digest mismatch".into());
@@ -134,17 +199,28 @@ fn replay(dir: &Path, digest: &str) -> Result<Value, String> {
         return Err("unsupported or empty evidence manifest".into());
     }
     for (id, ob) in m.obligations.iter().enumerate() {
-        for (ext, expected) in [("smt2", &ob.problem_sha256), ("alethe", &ob.proof_sha256)] {
+        let read = |ext: &str, expected: &str| {
             let bytes = fs::read(dir.join(format!("{id}.{ext}"))).map_err(|e| e.to_string())?;
-            if sha256_hex(&bytes) != *expected {
+            if sha256_hex(&bytes) != expected {
                 return Err(format!("digest mismatch for {id}.{ext}"));
             }
-        }
-        check_files(dir, id, m.rules_sha256.as_deref())?;
+            Ok(bytes)
+        };
+        let problem = read("smt2", &ob.problem_sha256)?;
+        let proof = read("alethe", &ob.proof_sha256)?;
+        check_evidence(
+            checker,
+            dir,
+            id,
+            m.rules_sha256.as_deref(),
+            &problem,
+            &proof,
+        )?;
     }
     Ok(
         json!({"status":"VALID", "function":m.function, "property":m.property,
-        "manifest_sha256":digest, "obligations":m.obligations.len()}),
+        "manifest_sha256":digest, "obligations":m.obligations.len(),
+        "checker":checker.name()}),
     )
 }
 
@@ -155,7 +231,8 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
     while let Some(flag) = rest.next() {
         let value = match (cmd, flag) {
             (_, "--json") | ("prove", "--noninterference") => "",
-            ("prove", "--fn" | "--alethe") | ("replay-proof", "--digest") => rest
+            ("prove", "--fn" | "--alethe" | "--checker")
+            | ("replay-proof", "--digest" | "--checker") => rest
                 .next()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
                 .ok_or_else(|| format!("expected {flag} <value>"))?,
@@ -165,9 +242,17 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
             return Err(format!("duplicate {flag}"));
         }
     }
+    let checker = options.get("--checker").map(|c| Checker::parse(c));
+    let checker = checker.transpose()?;
     if cmd == "replay-proof" {
-        return replay(path, options.get("--digest").ok_or("missing --digest")?);
+        let digest = options.get("--digest").ok_or("missing --digest")?;
+        return replay(path, digest, checker.unwrap_or(Checker::Builtin));
     }
+    if checker.is_some() && !options.contains_key("--alethe") {
+        return Err("--checker needs --alethe".into());
+    }
+    // A new bundle gets an independent audit by default.
+    let checker = checker.unwrap_or(Checker::Carcara);
     let ws = crate::workspace::load_workspace(path)?;
     let tier0 = crate::check::check_module(&ws.merged);
     if let Some(d) = tier0.diagnostics.iter().find(|d| d.severity == "ERROR") {
@@ -218,13 +303,17 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
                 .map(|(name, (_, src, _))| (name.clone(), sha256_hex(src.as_bytes())))
                 .collect(),
             cvc5: version("cvc5")?,
-            carcara: version("carcara")?,
+            carcara: match checker {
+                Checker::Builtin => None,
+                _ => Some(version("carcara")?),
+            },
             rules_sha256: Some(sha256_hex(LINEAR_RULES.as_bytes())),
             obligations: vec![],
         };
-        let digest = write_bundle(Path::new(dir), manifest, queries)?;
+        let digest = write_bundle(Path::new(dir), manifest, queries, checker)?;
         report["manifest_sha256"] = json!(digest);
         report["alethe"] = json!("VALID");
+        report["checker"] = json!(checker.name());
     }
     Ok(report)
 }

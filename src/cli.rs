@@ -50,10 +50,13 @@ Verify & Proof
   axiom captures     <file.ax|dir> [--json]
       Summarize effects, callbacks and how parameter memory escapes.
   axiom prove        <file.ax|dir> --fn NAME
-                     [--noninterference] [--alethe NEW_DIR] [--json]
+                     [--noninterference] [--alethe NEW_DIR]
+                     [--checker carcara|builtin|both] [--json]
       --noninterference checks public return independence from secrets.
       --alethe writes proof evidence to a new directory for replay.
-  axiom replay-proof <dir> --digest MANIFEST_SHA256 [--json]
+  axiom replay-proof <dir> --digest MANIFEST_SHA256
+                     [--checker builtin|carcara|both] [--json]
+      Replay needs no external tools unless --checker selects Carcara.
   axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only)
                      [--json]
   axiom audit        <file.ax|dir> [--json]
