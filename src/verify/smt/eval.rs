@@ -51,6 +51,29 @@ pub(super) enum Mode {
 }
 
 impl<'a> SmtBuilder<'a> {
+    /// Adds to `state` what `condition` assumes about the start of the function, but leaves out
+    /// what depends on a value that a proof does not follow. Returns whether that was nothing.
+    pub(super) fn assume_at_entry(
+        &mut self,
+        state: &mut SymState,
+        condition: impl FnOnce(&mut Self, &mut SymState) -> Option<()>,
+    ) -> bool {
+        let earlier = self.unsupported_reason.take();
+        let mut next = state.clone();
+        let known = self.in_mode(Mode::HasRun, |this| condition(this, &mut next));
+        let reason = std::mem::replace(&mut self.unsupported_reason, earlier);
+        if known.is_none() || reason.is_some() {
+            return false;
+        }
+        let learned = next.assumptions.split_off(state.assumptions.len());
+        let (left_out, followed): (Vec<_>, Vec<_>) = learned
+            .into_iter()
+            .partition(|fact| self.symbols.mentions_untracked(fact));
+        next.assumptions.extend(followed);
+        *state = next;
+        left_out.is_empty()
+    }
+
     /// Marks every constant that `make` creates as untracked.
     pub(super) fn untracked<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let first = self.symbols.list.len();
@@ -66,6 +89,10 @@ impl<'a> SmtBuilder<'a> {
             SymVal::Int(s, ty) => SymVal::Int(self.symbols.short("Int", s), ty),
             SymVal::Bool(s) => SymVal::Bool(self.symbols.short("Bool", s)),
             SymVal::Float(s) => SymVal::Float(self.symbols.short(fp::SORT, s)),
+            SymVal::Text { id, len } => SymVal::Text {
+                id: self.symbols.short("Int", id),
+                len: self.symbols.short("Int", len),
+            },
             SymVal::Vec {
                 arr,
                 len,
@@ -108,6 +135,12 @@ impl<'a> SmtBuilder<'a> {
             (SymVal::Int(a, ty), SymVal::Int(b, _)) => self.short(SymVal::Int(ite(&a, &b), ty)),
             (SymVal::Bool(a), SymVal::Bool(b)) => self.short(SymVal::Bool(ite(&a, &b))),
             (SymVal::Float(a), SymVal::Float(b)) => self.short(SymVal::Float(ite(&a, &b))),
+            (SymVal::Text { id: a, len: m }, SymVal::Text { id: b, len: n }) => {
+                self.short(SymVal::Text {
+                    id: ite(&a, &b),
+                    len: ite(&m, &n),
+                })
+            }
             (SymVal::Struct(n, a), SymVal::Struct(m, b)) if n == m => {
                 SymVal::Struct(n, self.either_fields(cond, a, b)?)
             }
@@ -393,7 +426,15 @@ impl<'a> SmtBuilder<'a> {
                 inspect.push((human_prefix.to_string(), bits.clone()));
                 fp::from_bits(&bits)
             }
-            TypeExpr::F64 | TypeExpr::Str => SymVal::Opaque(ty.clone()),
+            TypeExpr::F64 => SymVal::Opaque(TypeExpr::F64),
+            TypeExpr::Str => {
+                let id = self.symbols.fresh(prefix, "Int");
+                let len = self.symbols.fresh(&format!("{prefix}.len"), "Int");
+                // No memory holds a longer text.
+                assumptions.extend([i64_domain(&len), format!("(>= {len} 0)")]);
+                inspect.push((format!("{human_prefix}.len"), len.clone()));
+                SymVal::Text { id, len }
+            }
             TypeExpr::Unit => SymVal::Unit,
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
                 self.make_param_val(prefix, human_prefix, inner, assumptions, inspect)
@@ -474,6 +515,10 @@ impl<'a> SmtBuilder<'a> {
         match ty {
             TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::I64 => {}
             TypeExpr::Bool => return Some(SymVal::Bool(cell)),
+            TypeExpr::Str => {
+                let facts = &mut state.assumptions;
+                return Some(self.untracked(|this| this.fresh_val_for_type(field, &ty, facts)));
+            }
             _ => return Some(SymVal::Opaque(ty)),
         }
         if ty != TypeExpr::I64 {
@@ -1356,7 +1401,7 @@ impl<'a> SmtBuilder<'a> {
                 Some(fp::from_bits(&format!("#x{bits:016x}")))
             }
             Expr::FloatLit(_, _) => Some(SymVal::Opaque(TypeExpr::F64)),
-            Expr::StrLit(_, _) => Some(SymVal::Opaque(TypeExpr::Str)),
+            Expr::StrLit(text, _) => Some(self.symbols.literal(text)),
             Expr::UnitLit(_) => Some(SymVal::Unit),
             Expr::Hole { .. } => {
                 self.unsupported_reason =
@@ -1421,6 +1466,13 @@ impl<'a> SmtBuilder<'a> {
                 let rv = self.eval_expr(rhs, state, initial)?;
                 if let (SymVal::Float(a), SymVal::Float(b)) = (&lv, &rv) {
                     return fp::binary(*op, a, b);
+                }
+                if let (BinOp::Eq | BinOp::Ne, Some(same)) = (op, same_text(&lv, &rv, state)) {
+                    return Some(SymVal::Bool(if *op == BinOp::Eq {
+                        same
+                    } else {
+                        format!("(not {same})")
+                    }));
                 }
                 if lv.is_float_or_str() || rv.is_float_or_str() {
                     return self.fresh_val_of("opaque", expr, state);
@@ -1616,6 +1668,13 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
                 let recv_val = state.vars.get(receiver).cloned();
+                let texts: Vec<_> = match &recv_val {
+                    None if receiver == "Str" => values.iter().collect(),
+                    text => text.iter().chain(&values).collect(),
+                };
+                if let Some(v) = text_method(method, &texts, state) {
+                    return Some(v);
+                }
                 let effects = self.call_method(receiver, recv_val, method, args, values, state)?;
                 self.untracked(|this| this.havoc(&effects, method, state))?;
                 self.fresh_val_of(method, expr, state)
@@ -1662,6 +1721,9 @@ impl<'a> SmtBuilder<'a> {
                         return Some(ret_val);
                     }
                 }
+                if let Some(v) = text_method(method, &[&recv_val], state) {
+                    return Some(v);
+                }
                 let root = root_var(receiver).unwrap_or("");
                 let effects =
                     self.call_method(root, Some(recv_val), method, args, values, state)?;
@@ -1704,6 +1766,11 @@ impl<'a> SmtBuilder<'a> {
                 let ty = self.types.match_ty(scrutinee, arms, &state.var_tys())?;
                 Some(self.conform(v, &ty))
             }
+            Expr::TierRpc { body, .. } => match &body.tail {
+                _ if !body.stmts.is_empty() => None,
+                Some(tail) => self.eval_expr(tail, state, initial),
+                None => Some(SymVal::Unit),
+            },
             Expr::IfExpr {
                 cond,
                 then_blk,
@@ -1945,6 +2012,25 @@ impl<'a> SmtBuilder<'a> {
         args.iter()
             .map(|arg| self.eval_binding(&arg.expr, state, initial))
             .collect()
+    }
+}
+
+/// Whether `a` and `b` have the same text, if both are a `str`.
+fn same_text(a: &SymVal, b: &SymVal, state: &mut SymState) -> Option<String> {
+    let (SymVal::Text { id: a, len: m }, SymVal::Text { id: b, len: n }) = (a, b) else {
+        return None;
+    };
+    let same = format!("(= {a} {b})");
+    state.assume(format!("(=> {same} (= {m} {n}))"));
+    Some(same)
+}
+
+/// The result of a method of `str`, if a proof follows it.
+fn text_method(method: &str, args: &[&SymVal], state: &mut SymState) -> Option<SymVal> {
+    match (method, args) {
+        ("len", [SymVal::Text { len, .. }]) => Some(SymVal::Int(len.clone(), TypeExpr::U64)),
+        ("eq", [a, b]) => same_text(a, b, state).map(SymVal::Bool),
+        _ => None,
     }
 }
 

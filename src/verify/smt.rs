@@ -470,6 +470,7 @@ fn verify_fn(
     }
     builder.initial_columns = init_state.tables.clone();
     let mut check_entry = !f.requires.is_empty();
+    let mut knows_entry = true;
 
     for p in &f.params {
         if p.mode == ParamMode::Take {
@@ -482,8 +483,8 @@ fn verify_fn(
         init_state.assumptions.extend(assump);
         init_state.inspect_exprs.extend(insp);
         let given = init_state.assumptions.len();
-        let _ = builder.in_mode(Mode::HasRun, |builder| {
-            builder.refine(Some(&f.name), &p.name, &v, &p.ty, &mut init_state)
+        knows_entry &= builder.assume_at_entry(&mut init_state, |builder, state| {
+            builder.refine(Some(&f.name), &p.name, &v, &p.ty, state)
         });
         check_entry |= init_state.assumptions.len() > given;
         init_state.vars.insert(p.name.clone(), v);
@@ -492,13 +493,13 @@ fn verify_fn(
 
     // Encode `requires` as assumptions
     let req_snap = init_state.clone();
-    builder.in_mode(Mode::HasRun, |builder| {
-        for req in &f.requires {
-            if let Some(holds) = builder.eval_scalar(req, &mut init_state, &req_snap) {
-                init_state.assume(holds);
-            }
-        }
-    });
+    for req in &f.requires {
+        knows_entry &= builder.assume_at_entry(&mut init_state, |builder, state| {
+            let holds = builder.eval_scalar(req, state, &req_snap)?;
+            state.assume(holds);
+            Some(())
+        });
+    }
 
     let stopped = |status, reason| FnVerification {
         fn_name: f.name.clone(),
@@ -516,13 +517,6 @@ fn verify_fn(
     // allows verification to continue but is not a proof of any obligation.
     // Evidence generation keeps the independent entry check and the full query list.
     let integer_fast_path = export.is_none() && !builder.symbols.floats;
-    if check_entry && builder.symbols.mention_untracked(&init_state.assumptions) {
-        return fallback(
-            "PRECONDITION_UNKNOWN: a requires clause or a refinement of a parameter depends on a \
-             value that a proof does not follow"
-                .into(),
-        );
-    }
     if check_entry
         && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &init_state.assumptions))
     {
@@ -662,6 +656,16 @@ fn verify_fn(
         match outcome {
             Z3Outcome::Unsat => {
                 proven += 1;
+            }
+            Z3Outcome::Sat(_) if !knows_entry => {
+                first_fallback.get_or_insert_with(|| {
+                    format!(
+                        "PRECONDITION_UNKNOWN: `{}` is not proven without a requires clause or a \
+                         refinement of a parameter that a proof does not follow; falling back to \
+                         Tier 2 simulation",
+                        ob.clause_label
+                    )
+                });
             }
             Z3Outcome::Sat(_) if builder.symbols.depends_on_untracked(ob) => {
                 first_fallback.get_or_insert_with(|| {

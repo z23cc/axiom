@@ -63,6 +63,10 @@ impl<'a> SmtBuilder<'a> {
                     return Some(());
                 }
             }
+            if let Some(Expr::TierRpc { body, .. }) = tail {
+                out_paths.extend(self.exec_tier_block(body, cur, initial)?);
+                return Some(());
+            }
             if let Some(Expr::Try { expr: inner, .. }) = tail {
                 let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
                 for (mut pstate, raw) in paths {
@@ -100,6 +104,18 @@ impl<'a> SmtBuilder<'a> {
                                 out_paths.push(pstate);
                             }
                         }
+                    }
+                    return Some(());
+                }
+                if let Expr::TierRpc { body, .. } = value {
+                    for mut path in self.exec_tier_block(body, cur, initial)? {
+                        if path.failed {
+                            out_paths.push(path);
+                            continue;
+                        }
+                        let v = path.return_val.take()?;
+                        self.let_var(name, ty.as_ref(), v, &mut path)?;
+                        self.exec_stmts(rest, tail, path, initial, out_paths)?;
                     }
                     return Some(());
                 }
@@ -330,6 +346,19 @@ impl<'a> SmtBuilder<'a> {
                 );
                 None
             }
+            Stmt::ExprStmt {
+                expr: Expr::TierRpc { body, .. },
+                ..
+            } => {
+                for path in self.exec_tier_block(body, cur, initial)? {
+                    if path.failed {
+                        out_paths.push(path);
+                    } else {
+                        self.exec_stmts(rest, tail, path, initial, out_paths)?;
+                    }
+                }
+                Some(())
+            }
             Stmt::ExprStmt { expr, .. } => {
                 self.eval_expr(expr, &mut cur, initial)?;
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
@@ -455,6 +484,22 @@ impl<'a> SmtBuilder<'a> {
         )?;
         for path in paths.iter_mut().filter(|p| !p.has_left()) {
             path.leave_scope(depth);
+        }
+        Some(paths)
+    }
+
+    /// `exec_block` for a block that runs on another tier.
+    fn exec_tier_block(
+        &mut self,
+        block: &Block,
+        state: SymState,
+        initial: &SymState,
+    ) -> Option<Vec<SymState>> {
+        let paths = self.exec_block(block, state, initial)?;
+        if paths.iter().any(|path| path.returned) {
+            self.unsupported_reason =
+                Some("a proof does not follow a `return` or `?` that ends a tier block".into());
+            return None;
         }
         Some(paths)
     }

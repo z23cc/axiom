@@ -7,7 +7,12 @@ pub(super) enum SymVal {
     Int(String, TypeExpr),
     Bool(String),
     Float(String),
-    /// A value with no SMT term, e.g. a string or a float outside the supported subset. The type has no alias
+    /// A `str`. Two of them have the same number `id` if and only if they have the same text.
+    Text {
+        id: String,
+        len: String,
+    },
+    /// A value with no SMT term, e.g. a float outside the supported subset. The type has no alias
     /// left: an integer must not hide here, because its operators can fault.
     Opaque(TypeExpr),
     Unit,
@@ -45,6 +50,7 @@ impl SymVal {
             SymVal::Int(_, t) | SymVal::Opaque(t) => t.clone(),
             SymVal::Bool(_) => TypeExpr::Bool,
             SymVal::Float(_) => TypeExpr::F64,
+            SymVal::Text { .. } => TypeExpr::Str,
             SymVal::Unit => TypeExpr::Unit,
             SymVal::Struct(n, _) | SymVal::Variants(n, _) => TypeExpr::Named(n.clone()),
             SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
@@ -108,9 +114,9 @@ impl SymVal {
         }
     }
 
-    /// Opaque values whose operators cannot fault.
+    /// Whether the operators have no SMT form and cannot fault.
     pub(super) fn is_float_or_str(&self) -> bool {
-        matches!(self, SymVal::Opaque(TypeExpr::F64 | TypeExpr::Str))
+        matches!(self, SymVal::Opaque(TypeExpr::F64) | SymVal::Text { .. })
     }
 }
 
@@ -151,9 +157,20 @@ pub(super) struct Symbols {
     pub(super) by_term: HashMap<String, usize>,
     /// The results of `array_sources`.
     pub(super) sources: HashMap<String, BTreeSet<usize>>,
+    /// The numbers of the string literals.
+    pub(super) texts: HashMap<String, usize>,
 }
 
 impl Symbols {
+    pub(super) fn literal(&mut self, text: &str) -> SymVal {
+        let next = self.texts.len();
+        let id = *self.texts.entry(text.to_string()).or_insert(next);
+        SymVal::Text {
+            id: id.to_string(),
+            len: text.len().to_string(),
+        }
+    }
+
     /// A longer term gets a name. Each step of a program copies the terms it reads, so without
     /// names a term can double in size at every step.
     pub(super) const MAX_TERM: usize = 200;
@@ -269,8 +286,8 @@ impl Symbols {
         }
     }
 
-    pub(super) fn mention_untracked(&self, terms: &[String]) -> bool {
-        let mentioned = self.reached_by(terms);
+    pub(super) fn mentions_untracked(&self, term: &String) -> bool {
+        let mentioned = self.reached_by([term]);
         mentioned.iter().any(|&i| self.list[i].untracked)
     }
 }
