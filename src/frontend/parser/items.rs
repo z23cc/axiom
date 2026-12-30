@@ -607,9 +607,14 @@ impl Parser {
         } else {
             None
         };
+        let link_name = if self.eat(&TokenKind::Eq) {
+            self.expect_ident("C symbol")?.0
+        } else {
+            name.clone()
+        };
         let _ = self.eat(&TokenKind::Semi);
         Ok(ExternFnDef {
-            link_name: name.clone(),
+            link_name,
             name,
             params,
             ret_ty,

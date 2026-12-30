@@ -182,24 +182,6 @@ fn single_type_source(name: &str) -> String {
     }
 }
 
-/// Where the bracket ends that is open at the start of `text`.
-fn closing(text: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut before = ' ';
-    for (at, ch) in text.char_indices() {
-        if ch == open {
-            depth += 1;
-        } else if ch == close && !(ch == '>' && before == '-') {
-            if depth == 0 {
-                return Some(at);
-            }
-            depth -= 1;
-        }
-        before = ch;
-    }
-    None
-}
-
 fn format_type_params(params: &[String]) -> String {
     if params.is_empty() {
         String::new()
@@ -249,7 +231,7 @@ fn format_extern_fn(ef: &ExternFnDef) -> String {
         params,
         ret_ty,
         uses,
-        link_name: _,
+        link_name,
         trusted_stdlib: _,
         is_priv: _,
         origin_module: _,
@@ -260,12 +242,18 @@ fn format_extern_fn(ef: &ExternFnDef) -> String {
         .as_ref()
         .map(|effects| format!(" uses {{ {} }}", effects.join(", ")))
         .unwrap_or_default();
+    let symbol = if link_name == name {
+        String::new()
+    } else {
+        format!(" = {link_name}")
+    };
     format!(
-        "extern fn {}({}) -> {}{};",
+        "extern fn {}({}) -> {}{}{};",
         name,
         format_params(params, None),
         type_source(ret_ty),
-        uses
+        uses,
+        symbol
     )
 }
 

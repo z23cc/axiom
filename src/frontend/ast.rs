@@ -132,7 +132,7 @@ pub struct HandlerArm {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExternFnDef {
     pub name: String,
-    /// The C symbol. Joining modules can change `name`.
+    /// The C symbol: `name`, or what stands after the `=`. Joining modules can change `name`.
     pub link_name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
@@ -281,8 +281,14 @@ impl TypeExpr {
         let TypeExpr::Named(n) = self else {
             return None;
         };
-        let inner = n.strip_prefix("Fn<(")?.strip_suffix('>')?;
-        let (pstr, rstr) = inner.split_once(")->")?;
+        let inner = n.strip_prefix("Fn<(")?;
+        let (pstr, rest) = inner.split_at(closing(inner, '(', ')')?);
+        let rstr = rest.strip_prefix(")->")?;
+        // Only one function type: `Fn<()->A> | Fn<()->B>` is a union.
+        let rstr = rstr.strip_suffix('>')?;
+        if closing(rstr, '<', '>').is_some() {
+            return None;
+        }
         let params = if pstr.trim().is_empty() {
             Vec::new()
         } else {
@@ -399,19 +405,40 @@ pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
+    let mut before = ' ';
     for (i, ch) in text.char_indices() {
         match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
+            '<' | '(' => depth += 1,
+            '>' if before == '-' => {}
+            '>' | ')' => depth = depth.saturating_sub(1),
             _ if ch == separator && depth == 0 => {
                 parts.push(&text[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
+        before = ch;
     }
     parts.push(&text[start..]);
     parts
+}
+
+/// Where the bracket ends that is open at the start of `text`, the text of a type.
+pub(crate) fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut before = ' ';
+    for (at, ch) in text.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close && !(ch == '>' && before == '-') {
+            if depth == 0 {
+                return Some(at);
+            }
+            depth -= 1;
+        }
+        before = ch;
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
