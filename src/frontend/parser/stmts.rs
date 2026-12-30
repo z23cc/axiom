@@ -430,81 +430,61 @@ impl Parser {
             let iter_expr = self.parse_expr_no_struct_lit()?;
             let mut body = self.parse_block()?;
 
-            // Indexed iteration sugar: `for (i, x) in v.enumerate() { ... }`
-            let enum_target: Option<(Option<String>, Option<Expr>)> = match &iter_expr {
+            // Indexed iteration sugar: `for (i, x) in v.enumerate() { ... }` is
+            // `for x in v` with a counter.
+            let items = match &iter_expr {
                 Expr::MethodCall {
                     receiver,
                     method,
                     args,
-                    ..
+                    span,
                 } if method == "enumerate" && args.is_empty() => {
-                    Some((Some(receiver.clone()), None))
+                    Some(Expr::Var(receiver.clone(), *span))
                 }
                 Expr::MethodCallExpr {
                     receiver,
                     method,
                     args,
                     ..
-                } if method == "enumerate" && args.is_empty() => {
-                    Some((None, Some((**receiver).clone())))
-                }
+                } if method == "enumerate" && args.is_empty() => Some((**receiver).clone()),
                 _ => None,
             };
-            if let Some((direct_recv, expr_recv)) = enum_target {
+            if let Some(iter) = items {
                 let id = span.start;
-                let idx_var = k_bind
-                    .map(|(k, _)| k)
-                    .unwrap_or_else(|| format!("__ei_{id}"));
+                let count = format!("__ei_{id}");
                 let mut scope_stmts = Vec::new();
-                let vec_var = if let Some(rv) = direct_recv {
-                    rv
-                } else {
-                    let vv = format!("__ev_{id}");
+                if let Some((index, sp)) = k_bind {
                     scope_stmts.push(Stmt::Let {
-                        mutable: false,
-                        name: vv.clone(),
-                        ty: None,
-                        value: expr_recv.unwrap(),
+                        mutable: true,
+                        name: count.clone(),
+                        ty: Some(TypeExpr::U64),
+                        value: Expr::IntLit(0, span),
                         span,
                     });
-                    vv
-                };
-                if let Some((vname, vsp)) = v_bind {
-                    let mut prefix = vec![Stmt::Let {
-                        mutable: false,
-                        name: vname,
-                        ty: None,
-                        value: Expr::MethodCall {
-                            receiver: vec_var.clone(),
-                            method: "get_unchecked".into(),
-                            args: vec![CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(idx_var.clone(), vsp),
-                                span: vsp,
-                            }],
-                            span: vsp,
+                    // The step comes first, so that a `continue` in the body cannot skip it.
+                    let step = [
+                        Stmt::Let {
+                            mutable: false,
+                            name: index,
+                            ty: None,
+                            value: Expr::Var(count.clone(), sp),
+                            span: sp,
                         },
-                        span: vsp,
-                    }];
-                    prefix.extend(body.stmts);
-                    body.stmts = prefix;
+                        Stmt::Assign {
+                            target: LValue::Var(count, sp),
+                            op: AssignOp::AddAssign,
+                            value: Expr::IntLit(1, sp),
+                            span: sp,
+                        },
+                    ];
+                    body.stmts.splice(0..0, step);
                 }
-                let loop_stmt = Stmt::ForRange {
-                    var: idx_var,
-                    start: Expr::IntLit(0, span),
-                    end: Expr::MethodCall {
-                        receiver: vec_var,
-                        method: "len".into(),
-                        args: Vec::new(),
-                        span,
-                    },
+                scope_stmts.push(Stmt::ForIn {
+                    var: v_bind.map_or_else(|| format!("__ev_{id}"), |(v, _)| v),
+                    iter,
                     body,
                     span,
-                };
-                if scope_stmts.is_empty() {
-                    return Ok(loop_stmt);
-                }
-                scope_stmts.push(loop_stmt);
+                });
                 return Ok(Stmt::If {
                     cond: Expr::BoolLit(true, span),
                     then_blk: Block {
