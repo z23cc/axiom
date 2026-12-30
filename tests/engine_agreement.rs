@@ -1280,6 +1280,52 @@ fn a_function_can_call_itself_twice() {
 }
 
 #[test]
+fn a_name_ends_with_its_block() {
+    for (body, value) in [
+        ("if true { let double = |x| x * 5; } double(2)", 4),
+        ("for i in 0..2 { let double = |x| x * 5; } double(2)", 4),
+        (
+            "let mut i = 0; while i < 2 { let double = |x| x * 5; i += 1; } double(2)",
+            4,
+        ),
+        (
+            "for i in 0..5 { let double = |x| x * 5; if i == 1 { break; } } double(2)",
+            4,
+        ),
+        (
+            "for i in 0..5 { let double = |x| x * 5; if i < 9 { continue; } } double(2)",
+            4,
+        ),
+        (
+            "let five = if true { let double = |x| x * 5; double(1) } else { 0 };
+             double(2) * 10 + five",
+            45,
+        ),
+        ("arena { let double = |x| x * 5; } double(2)", 4),
+        // A loop variable that has the name of a type.
+        (
+            "for One in [Ten { x: 10 }] { let k = One.val(); } One.val()",
+            1,
+        ),
+        ("for One in [Ten { x: 10 }] { break; } One.val()", 1),
+        ("for One in [Ten { x: 10 }] { continue; } One.val()", 1),
+    ] {
+        agree(
+            &format!(
+                "module names
+                 struct One {{ x: u64 }}
+                 impl One {{ fn val() -> u64 {{ 1 }} }}
+                 struct Ten {{ x: u64 }}
+                 impl Ten {{ fn val(self) -> u64 {{ self.x }} }}
+                 fn double(x: u64) -> u64 {{ x * 2 }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
 fn a_text_is_read_inside_its_length_and_a_buffer_grows() {
     agree(
         "module digits

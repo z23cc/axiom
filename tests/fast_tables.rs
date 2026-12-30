@@ -208,13 +208,14 @@ fn a_table_that_cannot_grow_ends_the_program() {
         "fill_seq(2305843009213693953, 0)",
         // The size fits in 64 bits, but no host can allocate it.
         "reserve(400000000000000)",
+        "fill_seq(400000000000000, 0)",
     ] {
         let source = format!(
             "module capacity
              table T {{ x: u64, }}
              fn main() -> u64 uses {{ T }} {{ let _k = T.insert(1); T.{op}; T.len() }}"
         );
-        for args in &ALL[1..] {
+        for args in ALL {
             let exit = if args[0] == "run" { 1 } else { 101 };
             let (out, err) = support::cli(&source, args, exit);
             assert!(

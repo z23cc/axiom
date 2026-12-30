@@ -291,7 +291,7 @@ fn an_offset_past_the_end_reads_nothing() {
     runs(parse, ALL, "0");
 
     // The JIT has none of these functions.
-    for args in ALL.iter().filter(|args| args[0] == "build") {
+    for args in ALL.iter().filter(|args| !args.contains(&"--jit")) {
         for (body, value) in [
             // `start + len` wraps to a small number.
             ("yes(Str.slice_eq(s, big, 3, big, 3))", "0"),
@@ -373,7 +373,7 @@ fn a_buffer_that_cannot_exist_ends_the_program() {
                  let mut b = StrBuf.with_capacity({capacity}); b.push_str(\"x\"); b.len()
              }}"
         );
-        for args in &ALL[1..] {
+        for args in ALL {
             let exit = if args[0] == "run" { 1 } else { 102 };
             let (out, err) = support::cli(&source, args, exit);
             assert!(
@@ -423,10 +423,147 @@ fn a_missing_text_entry_is_the_empty_text() {
                  bits
              }}"
         );
-        for args in &ALL[1..] {
+        for args in ALL {
             let (out, _) = support::cli(&source, args, 0);
             assert!(out.contains("bits 31\n<  >\n"), "{args:?} {key}: {out}");
         }
+    }
+}
+
+/// `of` makes a text of two bytes and `bytes` reads a text as digits in base 1000.
+fn on_bytes(body: &str) -> String {
+    format!(
+        "module on_bytes
+         fn of(a: u64, b: u64) -> str {{
+             let mut t = StrBuf.new(); t.push_byte(a); t.push_byte(b); t.as_str()
+         }}
+         fn bytes(s: str) -> u64 {{
+             let mut n = 0;
+             for i in 0..s.len() {{ n = n * 1000 + Str.byte_at(s, i); }}
+             n
+         }}
+         fn yes(b: bool) -> u64 {{ if b {{ 1 }} else {{ 0 }} }}
+         fn main() -> u64 uses {{ Fs, Io }} {{ {body} }}"
+    )
+}
+
+#[test]
+fn a_text_keeps_bytes_that_are_not_utf_8() {
+    for (body, value) in [
+        ("bytes(of(255, 128))", 255128),
+        ("yes(of(195, 169) == \"é\")", 1),
+        ("bytes(Str.slice(\"é\", 1, 2))", 169),
+        (
+            "yes(Str.concat(Str.slice(\"é\", 0, 1), Str.slice(\"é\", 1, 2)) == \"é\")",
+            1,
+        ),
+        (
+            "bytes(Str.concat(of(255, 128), Str.slice(\"é\", 0, 1)))",
+            255128195,
+        ),
+        (
+            "let mut t = StrBuf.new(); t.push_str(\"a\"); t.push_str(of(255, 128));
+             bytes(t.as_str())",
+            97255128,
+        ),
+        ("let s = of(255, 128); bytes(f\"<{s}>\")", 60255128062),
+        (
+            "let p = Str.split(\"é\", \"\"); bytes(p[0]) * 1000 + bytes(p[1])",
+            195169,
+        ),
+        (
+            "bytes(Str.replace(\"aé\", Str.slice(\"é\", 0, 1), \"x\"))",
+            97120169,
+        ),
+        ("bytes(Str.to_lower(of(255, 65)))", 255097),
+        ("yes(Str.contains(\"é\", Str.slice(\"é\", 1, 2)))", 1),
+        (
+            "let mut v: Vec<str> = [Str.slice(of(255, 1), 0, 1), Str.slice(of(128, 1), 0, 1)];
+             v.sort(); bytes(v[0]) * 1000 + bytes(v[1])",
+            128255,
+        ),
+    ] {
+        engines::agree(&on_bytes(body), value);
+    }
+    for body in [
+        "let s = Fs.read_text(\"bytes.txt\");
+         s.len() * 1000000 + Str.byte_at(s, 0) * 1000 + Str.byte_at(s, 1)",
+        "bytes(Io.read_file(\"bytes.txt\")) + 2000000",
+    ] {
+        let write = "Fs.write_text(\"bytes.txt\", of(255, 128));";
+        runs(&on_bytes(&format!("{write} {body}")), ALL, "2255128");
+    }
+}
+
+#[test]
+fn a_text_ends_at_its_first_zero_byte() {
+    for (body, value) in [
+        (
+            "Str.len(s) * 1000 + Str.len(Str.concat(s, \"x\")) * 100 + b.len() * 10 + yes(s == \"A\")",
+            "3231",
+        ),
+        (
+            "let mut m = Map<str, u64>.new(); m.set(s, 5); m.get(\"A\") * 10 + m.len()",
+            "51",
+        ),
+        (
+            "let mut t = StrBuf.new(); t.push_str(s); t.push_byte(67); t.len()",
+            "2",
+        ),
+        ("let t = f\"<{s}>\"; t.len()", "3"),
+        ("yes(Str.contains(s, \"B\"))", "0"),
+        (
+            "Fs.write_text(\"zero.txt\", s); Io.read_file(\"zero.txt\").len()",
+            "1",
+        ),
+    ] {
+        let source = on_bytes(&format!(
+            "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(66);
+             let s = b.as_str(); {body}"
+        ));
+        runs(&source, ALL, value);
+    }
+}
+
+#[test]
+fn a_byte_is_found_after_a_zero_byte() {
+    for (body, value) in [
+        ("yes(Str.find_byte(s, 55, 0) == 2)", 1),
+        ("yes(Str.find_byte(s, 0, 0) == 1)", 1),
+        ("Str.parse_u64_at(s, 2)", 7),
+    ] {
+        let source = on_bytes(&format!(
+            "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(55);
+             let s = b.as_str(); {body}"
+        ));
+        engines::agree(&source, value);
+    }
+}
+
+#[test]
+fn trim_removes_the_same_characters_on_every_engine() {
+    for (body, value) in [
+        ("bytes(Str.trim(\"\u{a0}a\u{a0}\"))", 194160097194160),
+        ("bytes(Str.trim(\" \t\u{3000}a\r\n \"))", 227128128097),
+        ("Str.to_u64(\"\u{a0}7\")", 0),
+    ] {
+        engines::agree(&on_bytes(body), value);
+    }
+    for byte in [11, 12] {
+        let source = on_bytes(&format!(
+            "let s = Str.concat(of({byte}, 97), of({byte}, {byte})); bytes(Str.trim(s))"
+        ));
+        let results: Vec<_> = ALL
+            .iter()
+            .map(|args| {
+                let (out, _) = support::cli(&source, args, 0);
+                out.trim_end().rsplit(' ').next().unwrap().to_string()
+            })
+            .collect();
+        assert!(
+            results.iter().all(|r| r == &results[0]),
+            "{byte}: {results:?}"
+        );
     }
 }
 

@@ -185,6 +185,27 @@ mod sqlite {
     }
 
     #[test]
+    fn a_text_column_takes_only_utf_8() {
+        let mut db = Database::new();
+        let port = db.start(&module(
+            "
+            @server durable table S { s: str }
+            @server fn add(a: u64, b: u64) -> u64 uses { S } {
+                let mut text = StrBuf.new();
+                text.push_byte(a);
+                text.push_byte(b);
+                S.insert(text.as_str());
+                0
+            }
+        ",
+        ));
+        reply(post(port, "add", r#"{"args":[255,128]}"#), 500);
+        db.check("NOT EXISTS (SELECT 1 FROM S)");
+        rpc(port, "add", json!([195, 169]));
+        db.check("(SELECT count(*) = 1 AND max(hex(s)) = 'C3A9' FROM S)");
+    }
+
+    #[test]
     fn unsupported_columns_prevent_creation_and_startup() {
         let db = Database::new();
         for ty in ["Point", "Color", "Option<u64>"] {
