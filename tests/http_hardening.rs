@@ -361,6 +361,38 @@ fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
 }
 
 #[test]
+fn a_jit_server_ends_although_a_handler_waits_for_a_silent_peer() {
+    for mode in MODES {
+        let gate = Gate::new();
+        let silent = Gate::new();
+        let source = program(
+            &format!(
+                r#"fn slow(_param: str, _body: str) -> str uses {{ Net }} {{
+                    let _r = sanitize(Net.http_get("127.0.0.1", {}, "/"));
+                    "x"
+                }}"#,
+                silent.port()
+            ),
+            &format!(
+                r#"let r = HttpRouter.new();
+                r.route_fn("GET", "/slow", slow);
+                let port = r.{mode}(0);"#
+            ),
+            gate.port(),
+        );
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(jit(&source)));
+        let (port, waiting) = gate.told();
+        let mut client = connect(port);
+        client.write_all(b"GET /slow HTTP/1.1\r\n\r\n").unwrap();
+        let _peer = silent.accept();
+        go_on(waiting);
+        let run = result.recv_timeout(TIMEOUT);
+        assert_eq!(run, Ok(Ok(u64::from(port))), "{mode}");
+    }
+}
+
+#[test]
 fn a_fault_in_a_jit_handler_fails_the_program_and_not_the_process() {
     for mode in MODES {
         let start = router(&format!("let port = r.{mode}(0);"));

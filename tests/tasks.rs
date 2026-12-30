@@ -664,6 +664,162 @@ fn the_branches_of_a_parallel_block_run_at_the_same_time() {
 }
 
 #[test]
+fn a_part_of_a_parallel_loop_can_wait_for_another_task() {
+    for (functions, body, value) in [
+        (
+            "fn go(i: u64, c: Channel<u64>) -> unit uses { Task } {
+                 spawn { c.send(work(100000 + i)); } Task.join_all();
+             }",
+            "par_for i in 0..2048 { if i % 128 == 0 { go(i, a); } } a.len()",
+            "16",
+        ),
+        (
+            "",
+            "par_for i in 0..2048 {
+                 if i == 0 { a.send(work(1000000)); }
+                 if i == 2047 { wait(a, b); }
+             }
+             b.len()",
+            "1",
+        ),
+        // The last part of the loop, which sends, has no iteration that waits.
+        (
+            "fn give(a: Channel<u64>) -> unit { for i in 0..64 { a.send(i); } }",
+            "par_for i in 0..4096 {
+                 if i < 2048 && i % 32 == 0 { wait(a, b); }
+                 if i == 4095 { give(a); }
+             }
+             b.len()",
+            "64",
+        ),
+    ] {
+        // The interpreter runs the loop in order, and has too few steps for the work.
+        runs(
+            &format!(
+                "module m
+                 fn work(n: u64) -> u64 {{
+                     let mut s = 1; for k in 0..n {{ s = (s *% 31 +% k) % 1000003; }} s
+                 }}
+                 fn wait(a: Channel<u64>, b: Channel<u64>) -> unit {{ b.send(a.recv()); }}
+                 {functions}
+                 fn main() -> u64 uses {{ Task }} {{
+                     let a = Channel<u64>.new(); let b = Channel<u64>.new(); {body}
+                 }}"
+            ),
+            &ALL[1..],
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_recursive_parallel_block_needs_no_thread_for_each_branch() {
+    runs(
+        "module m
+         fn fib(n: u64, out: Channel<u64>) -> unit {
+             if n < 2 { out.send(n); } else {
+                 let c = Channel<u64>.new();
+                 parallel { fib(n - 1, c); fib(n - 2, c); }
+                 out.send(c.recv() + c.recv());
+             }
+         }
+         fn main() -> u64 { let out = Channel<u64>.new(); fib(24, out); out.recv() }",
+        &ALL[1..],
+        "46368",
+    );
+}
+
+#[test]
+fn main_can_end_while_the_parts_of_a_task_wait() {
+    for (count, task) in [
+        (1, "par_for i in 0..4096 { c.send(a.recv() + 1); }"),
+        (
+            4,
+            "par_for i in 0..1024 { if i % 64 == 0 { c.send(a.recv()); } }",
+        ),
+        (
+            4,
+            "parallel { c.send(a.recv()); a.send(c.recv()); c.send(a.recv()); }",
+        ),
+    ] {
+        runs(
+            &format!(
+                "module m
+                 fn main() -> u64 uses {{ Task }} {{
+                     let a = Channel<u64>.new(); let c = Channel<u64>.new();
+                     for _i in 0..{count} {{ spawn {{ {task} }} }}
+                     5
+                 }}"
+            ),
+            ALL,
+            "5",
+        );
+    }
+    let source = "module m
+        fn first(a: Channel<u64>) -> unit uses { Console } { Console.print(\"got\", a.recv()); }
+        fn last(a: Channel<u64>) -> unit {
+            let mut n = 1; for k in 0..20000000 { n = (n *% 31 +% k) % 1000003; }
+            if n < 1000003 { a.send(7); }
+        }
+        fn go(a: Channel<u64>) -> unit uses { Console } {
+            par_for i in 0..4096 { if i == 0 { first(a); } if i == 4095 { last(a); } }
+        }
+        fn main() -> u64 uses { Console, Task } {
+            let a = Channel<u64>.new(); spawn { go(a); } 5
+        }";
+    for args in &ALL[1..] {
+        let (out, err) = cli(source, args, 0);
+        let got: Vec<_> = out.lines().filter(|l| l.starts_with("got")).collect();
+        assert_eq!(got, ["got 7"], "{args:?}: {out}{err}");
+    }
+}
+
+#[test]
+fn too_many_waiting_tasks_are_a_fault() {
+    let source = "module m
+        fn main() -> u64 uses { Task } {
+            let a = Channel<u64>.new(); let b = Channel<u64>.new();
+            for _i in 0..3000 { spawn { b.send(a.recv() + 1); } }
+            for i in 0..3000 { spawn { a.send(i); } }
+            Task.join_all();
+            b.len()
+        }";
+    // The interpreter needs no thread for a task that waits.
+    for args in &ALL[1..] {
+        let exit = if args.contains(&"--jit") { 1 } else { 102 };
+        let (out, err) = cli(source, args, exit);
+        assert!(
+            format!("{out}{err}").contains("too many tasks wait at the same time"),
+            "{args:?}: {out}{err}"
+        );
+    }
+}
+
+#[test]
+fn tasks_that_wait_for_a_reply_leave_their_threads_to_the_server() {
+    runs(
+        "module m
+         fn answer(_p: str, _b: str) -> str uses { Task } {
+             let c = Channel<u64>.new(); spawn { c.send(5); }
+             if c.recv() == 5 { \"answer!\" } else { \"\" }
+         }
+         fn get(port: u64, out: Channel<u64>) -> unit uses { Net } {
+             let r = sanitize(Net.http_get(\"127.0.0.1\", port, \"/a\")); out.send(r.len());
+         }
+         fn main() -> u64 uses { Net, Task } {
+             let out = Channel<u64>.new();
+             let r = HttpRouter.new(); r.route_fn(\"GET\", \"/a\", answer);
+             let port: u64 = r.serve(0);
+             for _i in 0..40 { spawn { get(port, out); } }
+             let mut s = 0; for _i in 0..40 { s = s + out.recv(); }
+             s
+         }",
+        &ALL[1..],
+        "280",
+    );
+}
+
+#[test]
 fn a_message_that_never_comes_is_a_fault() {
     for body in [
         "let c = Channel<u64>.new(); c.recv()",
@@ -709,6 +865,27 @@ fn a_deep_recursion_does_not_need_a_deep_stack() {
     }
     let source = format!("{REC}\ntest \"deep\" {{ assert(rec(3000) == 3000); }}");
     cli(&source, &["test"], 0);
+}
+
+#[test]
+fn an_arena_can_follow_one_at_the_end_of_a_deep_recursion() {
+    runs(
+        "module m
+         fn deep(n: u64) -> u64 {
+             if n == 0 {
+                 let mut s: u64 = 0; arena { let mut v = Vec.new(); v.push(7); s = v.get(0); }
+                 return s;
+             }
+             1 + deep(n - 1)
+         }
+         fn main() -> u64 {
+             let mut t: u64 = deep(1500);
+             arena { let mut v = Vec.new(); v.push(3); t = t + v.get(0); }
+             t
+         }",
+        ALL,
+        "1510",
+    );
 }
 
 #[test]
