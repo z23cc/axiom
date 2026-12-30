@@ -40,6 +40,11 @@ pub const ALL: &[&[&str]] = &[
 #[allow(dead_code)]
 pub fn agree(source: &str, value: u64) {
     runs(source, ALL, &value.to_string());
+    wasm_gives(source, value);
+}
+
+#[allow(dead_code)]
+pub fn wasm_gives(source: &str, value: u64) {
     assert_eq!(wasm_main(source), value.to_string(), "Wasm: {source}");
 }
 
