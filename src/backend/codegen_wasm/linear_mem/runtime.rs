@@ -445,11 +445,8 @@ pub(super) fn emit_wasm_runtime_call(
         SsaOp::RuntimeCall { callee, .. }
             if matches!(callee.as_str(), "axiom_vec_new" | "axiom_vec_u8_new") =>
         {
-            // The new block holds zeros: [data=0, len=0, cap=0, pad=0]
-            emit_wasm_alloc_const(16, sc, rt_helpers, mem_pool, code);
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0xAD);
+            code.push(0x10);
+            write_u32_leb(code, rt_helpers.require(RtHelper::VecNew, mem_pool));
         }
         SsaOp::RuntimeCall { callee, args }
             if matches!(callee.as_str(), "axiom_vec_push" | "axiom_vec_u8_push") =>
@@ -867,21 +864,43 @@ pub(super) fn emit_wasm_runtime_call(
         SsaOp::RuntimeCall { callee, .. }
             if matches!(
                 callee.as_str(),
-                "axiom_vec_drop"
-                    | "axiom_vec_u8_drop"
-                    | "axiom_vec_u8_reserve"
-                    | "axiom_map_drop"
-                    | "axiom_smap_drop"
-                    | "axiom_strbuf_drop"
+                "axiom_vec_u8_reserve"
                     | "axiom_vec_reserve"
                     | "axiom_map_reserve"
                     | "axiom_smap_reserve"
+            ) =>
+        {
+            // A container grows when it has to, so a hint about its size changes nothing.
+            has_result = false;
+        }
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(
+                callee.as_str(),
+                "axiom_vec_drop"
+                    | "axiom_vec_u8_drop"
+                    | "axiom_strbuf_drop"
+                    | "axiom_map_drop"
+                    | "axiom_smap_drop"
+                    | "axiom_smap_clear"
                     | "axiom_arena_enter"
                     | "axiom_arena_exit"
             ) =>
         {
-            // Linear-memory bump arena: drop/reserve/arena markers are zero-cost no-ops.
             has_result = false;
+            for (_, av) in args {
+                get(av, code)?;
+            }
+            let helper = match callee.as_str() {
+                "axiom_vec_drop" | "axiom_vec_u8_drop" => RtHelper::VecDrop,
+                "axiom_strbuf_drop" => RtHelper::StrBufDrop,
+                "axiom_map_drop" => RtHelper::MapDrop,
+                "axiom_smap_drop" => RtHelper::SMapDrop,
+                "axiom_smap_clear" => RtHelper::SMapClear,
+                "axiom_arena_enter" => RtHelper::ScopeEnter,
+                _ => RtHelper::ScopeExit,
+            };
+            code.push(0x10);
+            write_u32_leb(code, rt_helpers.require(helper, mem_pool));
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_len" => {
             get(&args[0].1, code)?;
@@ -954,6 +973,7 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x02);
             write_u32_leb(code, 0);
             code.push(0xAD); // i64.extend_i32_u
+            push_scope(code);
             code.push(0x10);
             write_u32_leb(code, rt_helpers.require(RtHelper::StrCopy, mem_pool));
         }
@@ -1050,7 +1070,10 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x42);
             write_i64_sleb(code, 3);
             code.push(0x86); // i64.shl: words to bytes
-            emit_wasm_alloc(sc.ptr, rt_helpers, mem_pool, code);
+            code.push(0x10);
+            write_u32_leb(code, rt_helpers.require(RtHelper::CallAlloc, mem_pool));
+            code.push(0x21);
+            write_u32_leb(code, sc.ptr);
             for (_, arg) in &args[..2] {
                 get(arg, code)?;
                 word_from_wasm(full_ssa_wasm_val_ty(val_tys.get(arg)?)?, code);
@@ -1159,7 +1182,6 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_smap_get"
                     | "axiom_smap_has"
                     | "axiom_smap_remove"
-                    | "axiom_smap_clear"
                     | "axiom_smap_keys"
                     | "axiom_smap_values"
             ) =>
@@ -1193,7 +1215,7 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_map_get" => (RtHelper::MapGet, false),
                 "axiom_map_has" => (RtHelper::MapHas, false),
                 "axiom_map_remove" => (RtHelper::MapRemove, false),
-                "axiom_map_clear" | "axiom_smap_clear" => (RtHelper::MapClear, true),
+                "axiom_map_clear" => (RtHelper::MapClear, true),
                 "axiom_map_keys" => (RtHelper::MapKeys, false),
                 "axiom_smap_keys" => (RtHelper::SMapKeys, false),
                 "axiom_map_values" | "axiom_smap_values" => (RtHelper::MapValues, false),

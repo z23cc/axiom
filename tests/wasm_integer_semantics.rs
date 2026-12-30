@@ -233,6 +233,12 @@ fn run(cap: u64) -> u64 {
     for x in keep { t += x; }
     t * 1000 + s
 }
+fn hold(n: u64, cap: u64) -> u64 {
+    let mut v = Vec.with_capacity(cap);
+    v.push(n);
+    if n == 0 { return 0; }
+    hold(n - 1, cap) + v.get(0)
+}
 fn main() -> u64 { run(16777212) }
 "#;
     let wasm = emit_wasm_module(&parse_module(heap_wrap).unwrap(), &Default::default()).unwrap();
@@ -241,7 +247,11 @@ fn main() -> u64 { run(16777212) }
         r#"
         const fresh = () => new WebAssembly.Instance(wasm, { env }).exports;
         assert.equal(fresh().run(16n), 32496561n);
-        assert.throws(() => fresh().main(), /unreachable/);
+        assert.equal(fresh().main(), 32496561n);
+        assert.equal(fresh().hold(33n, 16n), 561n);
+        const full = fresh();
+        assert.throws(() => full.hold(33n, 16777212n), /unreachable/);
+        assert.equal(full.main(), 32496561n);
         "#,
     );
 

@@ -1,4 +1,4 @@
-//! WebAssembly linear-memory type mapping, bump allocator, memcpy, and Vec push helpers.
+//! WebAssembly linear-memory type mapping, frames, memcpy, and Vec push helpers.
 
 use super::*;
 
@@ -95,16 +95,7 @@ pub(super) fn emit_store_field(
         out.push(0xA7); // i32.wrap_i64
         out.push(0x21); // local.set
         write_u32_leb(out, sc.src);
-        for k in 0..*words as u32 {
-            out.push(0x20);
-            write_u32_leb(out, sc.ptr);
-            out.push(0x20);
-            write_u32_leb(out, sc.src);
-            out.extend([0x29, 0x03]); // i64.load
-            write_u32_leb(out, k * 8);
-            out.extend([0x37, 0x03]); // i64.store
-            write_u32_leb(out, byte_off + k * 8);
-        }
+        emit_copy_words(sc.src, sc.ptr, byte_off, *words as u32, out);
         return Some(());
     }
     out.push(0x20);
@@ -197,23 +188,109 @@ pub(super) fn emit_wasm_alloc(
     mem_pool: &mut WasmMemPool,
     out: &mut Vec<u8>,
 ) {
+    push_scope(out);
     out.push(0x10);
-    write_u32_leb(out, helpers.require(RtHelper::BumpAlloc, mem_pool));
+    write_u32_leb(out, helpers.require(RtHelper::Alloc, mem_pool));
     out.push(0x21); // local.set
     write_u32_leb(out, dst);
 }
 
-/// Leaves the address of a new block of `nbytes` in `sc.ptr`.
-pub(super) fn emit_wasm_alloc_const(
-    nbytes: u32,
-    sc: &ScratchLocals,
-    helpers: &mut WasmRtHelpers,
-    mem_pool: &mut WasmMemPool,
-    out: &mut Vec<u8>,
-) {
-    out.push(0x42); // i64.const
-    write_i64_sleb(out, nbytes as i64);
-    emit_wasm_alloc(sc.ptr, helpers, mem_pool, out);
+/// The places in the frame of a function, one for each instruction or phi that makes an aggregate
+/// or the address of a `mut` variable. An instruction that runs again uses its place again.
+pub(super) struct Frame {
+    pub(super) locals: FrameLocals,
+    /// The offset in bytes and the number of words.
+    places: BTreeMap<ValueId, (u32, u32)>,
+    size: u32,
+}
+
+impl Frame {
+    pub(super) fn new(locals: FrameLocals) -> Self {
+        Frame {
+            locals,
+            places: BTreeMap::new(),
+            size: 0,
+        }
+    }
+
+    pub(super) fn add(&mut self, value: ValueId, words: usize) {
+        let words = words.max(1) as u32;
+        self.places.insert(value, (self.size, words));
+        self.size += words * 8;
+    }
+
+    /// Every phi in `phis` that has a place keeps the address of it from here on.
+    pub(super) fn enter(
+        &self,
+        phis: &[(ValueId, u32)],
+        helpers: &mut WasmRtHelpers,
+        mem_pool: &mut WasmMemPool,
+        out: &mut Vec<u8>,
+    ) {
+        if self.size == 0 {
+            return;
+        }
+        let grow = helpers.require(RtHelper::StackGrow, mem_pool);
+        self.locals.enter(self.size, grow, out);
+        for &(phi, local) in phis {
+            if self.places.contains_key(&phi) {
+                self.push_address(phi, out);
+                out.extend([0xAD, 0x21]); // i64.extend_i32_u, local.set
+                write_u32_leb(out, local);
+            }
+        }
+    }
+
+    pub(super) fn leave(&self, out: &mut Vec<u8>) {
+        if self.size > 0 {
+            self.locals.leave(out);
+        }
+    }
+
+    /// Pushes the address of the place of `value` (`i32`).
+    pub(super) fn push_address(&self, value: ValueId, out: &mut Vec<u8>) {
+        out.push(0x20); // local.get
+        write_u32_leb(out, self.locals.address);
+        out.push(0x41); // i32.const
+        write_i64_sleb(out, self.places[&value].0.into());
+        out.push(0x6A); // i32.add
+    }
+
+    /// Pops the address of an aggregate (`i64`), copies it to the place of `value` and pushes the
+    /// address of that.
+    pub(super) fn keep(&self, value: ValueId, sc: &ScratchLocals, out: &mut Vec<u8>) {
+        out.extend([0xA7, 0x21]); // i32.wrap_i64, local.set
+        write_u32_leb(out, sc.src);
+        self.push_address(value, out);
+        out.push(0x21);
+        write_u32_leb(out, sc.ptr);
+        emit_copy_words(sc.src, sc.ptr, 0, self.places[&value].1, out);
+        out.push(0x20);
+        write_u32_leb(out, sc.ptr);
+        out.push(0xAD); // i64.extend_i32_u
+    }
+}
+
+/// Copies `words` words from the address in `src` to `offset` bytes after the address in `dst`.
+pub(super) fn emit_copy_words(src: u32, dst: u32, offset: u32, words: u32, out: &mut Vec<u8>) {
+    for at in (0..words).map(|k| k * 8) {
+        out.push(0x20);
+        write_u32_leb(out, dst);
+        out.push(0x20);
+        write_u32_leb(out, src);
+        out.extend([0x29, 0x03]); // i64.load
+        write_u32_leb(out, at);
+        out.extend([0x37, 0x03]); // i64.store
+        write_u32_leb(out, offset + at);
+    }
+}
+
+/// The number of words of an aggregate, or `None` for a value that fits a local.
+pub(super) fn aggregate_words(ty: &SsaType, layout: &NativeTypeLayout) -> Option<usize> {
+    match ty {
+        SsaType::Agg(ty) if is_linear_mem_agg(ty, layout) => Some(layout.type_expr_word_width(ty)),
+        _ => None,
+    }
 }
 
 /// Copy `len_loc` bytes from `src_loc` to `dst_loc` using `idx_loc` as loop counter.
@@ -290,7 +367,7 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0xA7);
     code.push(0x21);
     write_u32_leb(code, sc.aux);
-    // sc.len = len, sc.idx = cap
+    // sc.len = len
     code.push(0x20);
     write_u32_leb(code, sc.aux);
     code.push(0x28); // i32.load offset=4
@@ -304,73 +381,21 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x28); // i32.load offset=8
     code.push(0x02);
     write_u32_leb(code, 8);
-    code.push(0x22);
-    write_u32_leb(code, sc.idx);
     // if len == cap { grow }
     code.push(0x20);
     write_u32_leb(code, sc.len);
     code.push(0x46); // i32.eq
     code.push(0x04); // if (void)
     code.push(0x40);
-    // new_cap (sc.i64a) = if cap == 0 { 8 } else { cap * 2 }
     code.push(0x20);
-    write_u32_leb(code, sc.idx);
-    code.push(0x45); // i32.eqz
-    code.push(0x04); // if (result i64)
-    code.push(VAL_I64);
-    code.push(0x42);
-    write_i64_sleb(code, 8);
-    code.push(0x05); // else
-    code.push(0x20);
-    write_u32_leb(code, sc.idx);
-    code.extend([0xAD, 0x42, 1, 0x86]); // i64(cap) << 1
-    code.push(0x0B); // end if
-    code.push(0x22); // local.tee sc.i64a (new_cap)
-    write_u32_leb(code, sc.i64a);
-    if packed {
-        code.extend([0x42, 5, 0x7C]); // new_cap + length prefix + NUL
+    write_u32_leb(code, sc.aux);
+    code.push(0x10);
+    let grow = if packed {
+        RtHelper::VecU8Grow
     } else {
-        code.extend([0x42, 3, 0x86]); // new_cap * 8
-    }
-    emit_wasm_alloc(sc.ptr, helpers, mem_pool, code);
-    if packed {
-        code.push(0x20);
-        write_u32_leb(code, sc.ptr);
-        code.extend([0x41, 4, 0x6a, 0x21]); // data = allocation + 4
-        write_u32_leb(code, sc.ptr);
-    }
-    // Copy old_len * stride bytes from old_data (sc.src) to new_data (sc.ptr)
-    code.push(0x20);
-    write_u32_leb(code, sc.aux);
-    code.push(0x28); // i32.load offset=0 (old_data)
-    code.push(0x02);
-    write_u32_leb(code, 0);
-    code.push(0x21);
-    write_u32_leb(code, sc.src);
-    code.push(0x20);
-    write_u32_leb(code, sc.len);
-    code.push(0x41);
-    write_i64_sleb(code, shift);
-    code.push(0x74); // i32.shl
-    code.push(0x21);
-    write_u32_leb(code, sc.sz);
-    emit_wasm_memcpy_bytes(sc.ptr, sc.src, sc.sz, sc.end, code);
-    // h.data = new_data, h.cap = new_cap
-    code.push(0x20);
-    write_u32_leb(code, sc.aux);
-    code.push(0x20);
-    write_u32_leb(code, sc.ptr);
-    code.push(0x36); // i32.store offset=0
-    code.push(0x02);
-    write_u32_leb(code, 0);
-    code.push(0x20);
-    write_u32_leb(code, sc.aux);
-    code.push(0x20);
-    write_u32_leb(code, sc.i64a);
-    code.push(0xA7); // i32.wrap_i64
-    code.push(0x36); // i32.store offset=8
-    code.push(0x02);
-    write_u32_leb(code, 8);
+        RtHelper::VecGrow
+    };
+    write_u32_leb(code, helpers.require(grow, mem_pool));
     code.push(0x0B); // end if (len == cap)
 
     // data[len] = val

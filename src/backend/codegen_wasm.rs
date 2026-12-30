@@ -20,7 +20,7 @@ mod desugar;
 mod linear_mem;
 mod print;
 mod validate;
-use collections::{RtHelper, WasmRtHelpers};
+use collections::{memory, RtHelper, WasmRtHelpers};
 use linear_mem::{
     collect_reachable_internal_helpers, emit_wasm_body_from_full_ssa, wasm_param_val_ty,
 };
@@ -37,7 +37,7 @@ const IMPORT_CLOCK_NOW: u32 = 0;
 const IMPORT_CONSOLE_STR: u32 = 1;
 
 /// Module-level WebAssembly linear memory pool: deduplicated static UTF-8 strings
-/// (`[u32 len][utf8 bytes][0]` starting at byte offset 1024) + bump-allocator heap base.
+/// (`[u32 len][utf8 bytes][0]` starting at byte offset 1024), before the heap.
 #[derive(Default)]
 struct WasmMemPool {
     str_addrs: BTreeMap<String, u32>,
@@ -203,6 +203,7 @@ fn emit_wasm_module_impl(
         ssa_compiled_fns,
         simd_loops_vectorized,
         backend_exports,
+        user_fns,
     ) = 'compile: {
         for include_helpers in [true, false] {
             if include_helpers && candidate_helpers.is_empty() {
@@ -257,18 +258,22 @@ fn emit_wasm_module_impl(
                 fn_type_indices.push(type_index(&mut types, (params, results)));
             }
             let mut rpc_type_indices = Vec::new();
+            let mut rpc_signatures = BTreeMap::new();
             for (idx, (name, f)) in (rpc_base..).zip(rpc) {
                 fn_indices.insert(name.clone(), idx);
                 let params = f.params.iter().map(wasm_param_val_ty).collect();
                 let sig = (params, vec![wasm_val_ty(&f.ret_ty)]);
-                rpc_type_indices.push(type_index(&mut types, sig));
+                rpc_type_indices.push(type_index(&mut types, sig.clone()));
+                rpc_signatures.insert(idx, sig);
             }
 
             let mut mem_pool = WasmMemPool::default();
-            let mut rt_helpers = WasmRtHelpers::new(import_count + fns.len() as u32);
+            let mut rt_helpers =
+                WasmRtHelpers::new(import_count + fns.len() as u32, rpc_signatures);
             let mut code_bodies: Vec<Vec<u8>> = Vec::new();
             let mut simd_loops_vectorized = 0usize;
             let mut helpers_ok = true;
+            let mut uses_memory: BTreeSet<&str> = BTreeSet::new();
 
             for (idx, f) in fns.iter().enumerate() {
                 let is_export = idx < export_count;
@@ -281,6 +286,9 @@ fn emit_wasm_module_impl(
                         ssa.merge_linear_blocks();
                         emit_wasm_body_from_ssa(f, &ssa, &fn_indices, &fn_defs_map, &mut rt_helpers)
                     });
+                if scalar.is_none() {
+                    uses_memory.insert(&f.name);
+                }
                 let body = match (scalar, &type_layout, &lowered[&f.name]) {
                     (Some(body), ..) => Ok(body),
                     (_, Err(reason), _) | (_, _, Err(reason)) => Err(reason.clone()),
@@ -321,7 +329,7 @@ fn emit_wasm_module_impl(
                     ));
                     abi_exports.push((
                         "axiom_str_alloc",
-                        rt_helpers.require(RtHelper::StrAlloc, &mut mem_pool),
+                        rt_helpers.require(RtHelper::HostStrAlloc, &mut mem_pool),
                     ));
                     abi_exports.push((
                         "axiom_str_ptr",
@@ -332,6 +340,19 @@ fn emit_wasm_module_impl(
                         rt_helpers.require(RtHelper::StrByteLen, &mut mem_pool),
                     ));
                 }
+                // WASI calls the program only once, and its imports do not call it.
+                let boundary = (mem_pool.uses_heap && !is_wasi).then(|| {
+                    [
+                        RtHelper::FromHost,
+                        RtHelper::ScopeEnter,
+                        RtHelper::ScopeExit,
+                    ]
+                    .map(|helper| rt_helpers.require(helper, &mut mem_pool))
+                });
+                let str_copy = (boundary.is_some() && export_str_abi).then(|| {
+                    let copy = rt_helpers.require(RtHelper::StrCopy, &mut mem_pool);
+                    (copy, mem_pool.heap_base())
+                });
                 rt_helpers.emit_into(&mut types, &mut fn_type_indices, &mut code_bodies);
                 if is_wasi {
                     let entry = fn_indices
@@ -348,6 +369,22 @@ fn emit_wasm_module_impl(
                     code_bodies.push(sbody);
                     abi_exports.push(("_start", start_idx));
                 }
+                let mut user_fns: Vec<u32> =
+                    (import_count..).take(exported_candidates.len()).collect();
+                if let Some(boundary) = boundary {
+                    add_callers(&mut uses_memory, &lowered);
+                    for (at, f) in exported_candidates.iter().enumerate() {
+                        if !uses_memory.contains(f.name.as_str()) {
+                            continue;
+                        }
+                        let copy = str_copy.filter(|_| !is_wasm_scalar_ty(&f.ret_ty));
+                        let params = f.params.len() as u32;
+                        let body = memory::emit_export(params, user_fns[at], copy, boundary);
+                        user_fns[at] = import_count + code_bodies.len() as u32;
+                        fn_type_indices.push(fn_type_indices[at]);
+                        code_bodies.push(body);
+                    }
+                }
                 break 'compile (
                     types,
                     fn_type_indices,
@@ -357,6 +394,7 @@ fn emit_wasm_module_impl(
                     ssa_compiled_fns,
                     simd_loops_vectorized,
                     abi_exports,
+                    user_fns,
                 );
             }
         }
@@ -421,15 +459,18 @@ fn emit_wasm_module_impl(
     write_u32_leb(&mut sec5, mem_pool.heap_base().div_ceil(WASM_PAGE));
     write_section(&mut wasm, 5, &sec5);
 
-    // Section 6: Global (`$heap_ptr: mut i32` bump allocator, emitted only when needed)
+    // Section 6: Global (the state of the heap and the stack, emitted only when needed)
     if mem_pool.uses_heap {
+        let globals = memory::globals(mem_pool.heap_base());
         let mut sec6 = Vec::new();
-        write_u32_leb(&mut sec6, 1);
-        sec6.push(VAL_I32);
-        sec6.push(0x01); // mutable
-        sec6.push(0x41); // i32.const heap_base
-        write_i64_sleb(&mut sec6, mem_pool.heap_base() as i64);
-        sec6.push(0x0B); // end init expr
+        write_u32_leb(&mut sec6, globals.len() as u32);
+        for first_value in globals {
+            sec6.push(VAL_I32);
+            sec6.push(0x01); // mutable
+            sec6.push(0x41); // i32.const
+            write_i64_sleb(&mut sec6, first_value.into());
+            sec6.push(0x0B); // end init expr
+        }
         write_section(&mut wasm, 6, &sec6);
     }
 
@@ -439,9 +480,10 @@ fn emit_wasm_module_impl(
     let backend_owns = |name: &str| {
         name == WASM_MEMORY_EXPORT || backend_exports.iter().any(|(owned, _)| *owned == name)
     };
-    let user_exports: Vec<(&str, u32)> = (import_count..)
-        .zip(&exported_candidates)
-        .map(|(idx, f)| (f.name.as_str(), idx))
+    let user_exports: Vec<(&str, u32)> = exported_candidates
+        .iter()
+        .zip(user_fns)
+        .map(|(f, idx)| (f.name.as_str(), idx))
         .filter(|(name, _)| public.contains(name) && !backend_owns(name))
         .collect();
     let mut sec7 = Vec::new();
@@ -502,6 +544,28 @@ fn type_index(types: &mut Vec<WasmSignature>, sig: WasmSignature) -> u32 {
         types.push(sig);
         types.len() - 1
     }) as u32
+}
+
+/// Adds every function that calls one of `fns`, directly or not.
+fn add_callers<'a>(
+    fns: &mut BTreeSet<&'a str>,
+    lowered: &'a BTreeMap<String, Result<SsaFn, String>>,
+) {
+    loop {
+        let calls_one = |ssa: &SsaFn| {
+            let mut ops = ssa.blocks.iter().flat_map(|bb| &bb.insts).map(|i| &i.op);
+            ops.any(|op| matches!(op, SsaOp::Call { callee, .. } if fns.contains(callee.as_str())))
+        };
+        let callers: Vec<&str> = lowered
+            .iter()
+            .filter(|(name, ssa)| !fns.contains(name.as_str()) && ssa.iter().any(calls_one))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if callers.is_empty() {
+            return;
+        }
+        fns.extend(callers);
+    }
 }
 
 fn uses_host_value(ssa: &SsaFn) -> bool {
@@ -720,7 +784,7 @@ fn emit_wasm_body_from_ssa(
 
         match bb.term {
             Terminator::Jump(tgt) => {
-                emit_wasm_phi_copies(bb.id, tgt, ssa, &val_locals, &mut code);
+                emit_wasm_phi_copies(bb.id, tgt, ssa, &val_locals, &|_| None, &mut code);
                 if let Some(pc) = pc_local {
                     code.push(0x41);
                     write_i64_sleb(&mut code, tgt as i64);
@@ -746,7 +810,7 @@ fn emit_wasm_body_from_ssa(
                 }
                 code.push(0x04); // if (void)
                 code.push(0x40);
-                emit_wasm_phi_copies(bb.id, then_bb, ssa, &val_locals, &mut code);
+                emit_wasm_phi_copies(bb.id, then_bb, ssa, &val_locals, &|_| None, &mut code);
                 code.push(0x41);
                 write_i64_sleb(&mut code, then_bb as i64);
                 code.push(0x21);
@@ -754,7 +818,7 @@ fn emit_wasm_body_from_ssa(
                 code.push(0x0C); // br 2 (back to loop header)
                 write_u32_leb(&mut code, 2);
                 code.push(0x05); // else
-                emit_wasm_phi_copies(bb.id, else_bb, ssa, &val_locals, &mut code);
+                emit_wasm_phi_copies(bb.id, else_bb, ssa, &val_locals, &|_| None, &mut code);
                 code.push(0x41);
                 write_i64_sleb(&mut code, else_bb as i64);
                 code.push(0x21);
@@ -839,32 +903,56 @@ fn emit_wasm_coerce(from: &SsaType, to: &SsaType, out: &mut Vec<u8>) -> Option<(
     Some(())
 }
 
+/// `words` gives the size of an aggregate. The local of a phi with one is the address of the memory
+/// that belongs to the phi.
 fn emit_wasm_phi_copies(
     from_bb: usize,
     to_bb: usize,
     ssa: &SsaFn,
     val_locals: &BTreeMap<ValueId, u32>,
+    words: &dyn Fn(ValueId) -> Option<usize>,
     out: &mut Vec<u8>,
 ) {
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut pairs: Vec<(u32, u32, Option<usize>)> = Vec::new();
     for phi in &ssa.blocks[to_bb].phis {
         if let Some(&(_, src_v)) = phi.incoming.iter().find(|&&(p, _)| p == from_bb) {
             if let (Some(&dst_l), Some(&src_l)) = (val_locals.get(&phi.id), val_locals.get(&src_v))
             {
                 if dst_l != src_l {
-                    pairs.push((dst_l, src_l));
+                    pairs.push((dst_l, src_l, words(phi.id)));
                 }
             }
         }
     }
-    // Push all incoming values first, then pop in reverse for true parallel-copy semantics!
-    for &(_, src_l) in &pairs {
+    let address = |local: u32, out: &mut Vec<u8>| {
         out.push(0x20); // local.get
-        write_u32_leb(out, src_l);
+        write_u32_leb(out, local);
+        out.push(0xA7); // i32.wrap_i64
+    };
+    // Push all incoming values first, then pop in reverse for true parallel-copy semantics!
+    for &(dst_l, src_l, words) in &pairs {
+        let Some(words) = words else {
+            out.push(0x20); // local.get
+            write_u32_leb(out, src_l);
+            continue;
+        };
+        for k in 0..words as u32 {
+            address(dst_l, out);
+            address(src_l, out);
+            out.extend([0x29, 0x03]); // i64.load
+            write_u32_leb(out, k * 8);
+        }
     }
-    for &(dst_l, _) in pairs.iter().rev() {
-        out.push(0x21); // local.set
-        write_u32_leb(out, dst_l);
+    for &(dst_l, _, words) in pairs.iter().rev() {
+        let Some(words) = words else {
+            out.push(0x21); // local.set
+            write_u32_leb(out, dst_l);
+            continue;
+        };
+        for k in (0..words as u32).rev() {
+            out.extend([0x37, 0x03]); // i64.store
+            write_u32_leb(out, k * 8);
+        }
     }
 }
 
@@ -1181,7 +1269,7 @@ fn emit_wasm_ssa_inst(
         }
         SsaOp::GlobalClockNow => {
             out.push(0x10);
-            write_u32_leb(out, IMPORT_CLOCK_NOW);
+            write_u32_leb(out, arithmetic.helpers.clock_now());
         }
         SsaOp::Call { callee, args, .. } => {
             let target_idx = *fn_indices.get(callee)?;

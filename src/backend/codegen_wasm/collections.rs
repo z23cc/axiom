@@ -6,12 +6,14 @@
 
 use super::print::{LIMBS_SLOT, LINE_SLOT};
 use super::{
-    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CONSOLE_STR, VAL_F64, VAL_I32, VAL_I64,
+    type_index, write_i64_sleb, write_u32_leb, WasmMemPool, WasmSignature, IMPORT_CLOCK_NOW,
+    IMPORT_CONSOLE_STR, VAL_F64, VAL_I32, VAL_I64,
 };
 use crate::ast::BinOp;
 use std::collections::BTreeMap;
 
 mod map;
+pub(super) mod memory;
 
 const VAL_V128: u8 = 0x7B;
 
@@ -24,10 +26,30 @@ pub(super) enum RtHelper {
     MulU64,
     MulI64,
     DivI64,
-    BumpAlloc,
+    Alloc,
+    AllocZero,
+    Carve,
+    Free,
+    FreeLarge,
+    CopyWords,
+    ScopeEnter,
+    ScopeExit,
+    CallAlloc,
+    StackGrow,
+    FromHost,
     HostAlloc,
+    HostStrAlloc,
+    /// A call of the import with this index.
+    RpcCall(u32),
+    ClockNow,
+    ConsoleStr,
+    VecNew,
     VecWithCap,
     VecU8WithCap,
+    VecGrow,
+    VecU8Grow,
+    VecDrop,
+    StrBufDrop,
     VecPush,
     VecSort,
     VecSortF64,
@@ -85,19 +107,38 @@ pub(super) enum RtHelper {
     MapClear,
     MapKeys,
     MapValues,
+    MapDrop,
     SMapFind,
     SMapSet,
     SMapGet,
     SMapHas,
     SMapRemove,
+    SMapClear,
     SMapKeys,
+    SMapDrop,
 }
 
 impl RtHelper {
-    pub(super) fn signature(self) -> (Vec<u8>, Vec<u8>) {
+    fn signature(self, rpc: &BTreeMap<u32, WasmSignature>) -> WasmSignature {
         match self {
-            RtHelper::BumpAlloc => (vec![VAL_I64], vec![VAL_I32]),
-            RtHelper::HostAlloc => (vec![VAL_I32], vec![VAL_I32]),
+            RtHelper::Alloc | RtHelper::AllocZero => (vec![VAL_I64, VAL_I32], vec![VAL_I32]),
+            RtHelper::Carve | RtHelper::HostAlloc | RtHelper::StackGrow => {
+                (vec![VAL_I32], vec![VAL_I32])
+            }
+            RtHelper::CallAlloc => (vec![VAL_I64], vec![VAL_I32]),
+            RtHelper::Free | RtHelper::FreeLarge | RtHelper::VecGrow | RtHelper::VecU8Grow => {
+                (vec![VAL_I32], vec![])
+            }
+            RtHelper::CopyWords => (vec![VAL_I32, VAL_I32, VAL_I32], vec![]),
+            RtHelper::ScopeEnter | RtHelper::ScopeExit | RtHelper::FromHost => (vec![], vec![]),
+            RtHelper::RpcCall(import) => rpc[&import].clone(),
+            RtHelper::ClockNow | RtHelper::VecNew => (vec![], vec![VAL_I64]),
+            RtHelper::ConsoleStr => (vec![VAL_I32, VAL_I32], vec![]),
+            RtHelper::VecDrop
+            | RtHelper::StrBufDrop
+            | RtHelper::MapDrop
+            | RtHelper::SMapDrop
+            | RtHelper::SMapClear => (vec![VAL_I64], vec![]),
             RtHelper::VecWithCap | RtHelper::VecU8WithCap => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecPush => (vec![VAL_I64, VAL_I64], vec![]),
             RtHelper::VecSort
@@ -129,7 +170,8 @@ impl RtHelper {
             }
             RtHelper::WasiExit => (vec![VAL_I64], vec![]),
             RtHelper::WasiFsWrite => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
-            RtHelper::StrAlloc => (vec![VAL_I32], vec![VAL_I64]),
+            RtHelper::StrAlloc | RtHelper::HostStrAlloc => (vec![VAL_I32], vec![VAL_I64]),
+            RtHelper::StrCopy => (vec![VAL_I64, VAL_I32], vec![VAL_I64]),
             RtHelper::StrPtr | RtHelper::StrByteLen => (vec![VAL_I64], vec![VAL_I32]),
             RtHelper::StrEqI32 | RtHelper::StrGtI32 => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
             RtHelper::StrHashI32 => (vec![VAL_I64], vec![VAL_I32]),
@@ -137,7 +179,6 @@ impl RtHelper {
                 (vec![VAL_I64, VAL_I64], vec![VAL_I64])
             }
             RtHelper::StrToU64
-            | RtHelper::StrCopy
             | RtHelper::StrTrim
             | RtHelper::StrToLower
             | RtHelper::StrToUpper => (vec![VAL_I64], vec![VAL_I64]),
@@ -169,18 +210,64 @@ impl RtHelper {
             RtHelper::MapHas | RtHelper::MapRemove => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
         }
     }
+
+    /// The helpers that the body of this one calls.
+    fn calls(self) -> &'static [RtHelper] {
+        use RtHelper::*;
+        match self {
+            Alloc => &[Carve],
+            AllocZero | ScopeEnter | CallAlloc | StackGrow => &[Alloc],
+            StrAlloc | StrTrim | StrReplace => &[Alloc],
+            VecNew | VecWithCap | VecU8WithCap | StrBufWithCap => &[Alloc],
+            VecSlice => &[VecWithCap, CopyWords],
+            Free => &[FreeLarge],
+            ScopeExit | VecDrop | StrBufDrop | MapDrop | SMapDrop | SMapClear => &[Free],
+            FromHost => &[ScopeExit],
+            HostAlloc => &[FromHost, Alloc],
+            HostStrAlloc => &[FromHost, StrAlloc],
+            StrCopy => &[Alloc, CopyWords],
+            VecGrow | VecU8Grow | StrBufReserve => &[Alloc, CopyWords, Free],
+            VecPush => &[VecGrow],
+            VecSortStr => &[StrGtI32],
+            VecContainsStr => &[StrEqI32],
+            StrJoin | StrToLower | StrToUpper => &[StrAlloc],
+            StrSplit => &[VecNew, StrAlloc, VecPush],
+            StrBufNew => &[StrBufWithCap],
+            StrBufPushByte | StrBufPushStr | StrBufPushSlice => &[StrBufReserve],
+            StrBufPushU64 => &[StrBufReserve, StrBufPushByte],
+            PrintBegin => &[StrBufNew, VecNew],
+            PrintEnd => &[ConsoleStr],
+            WasiPrintEnd => &[StrBufPushByte],
+            WasiArg | WasiEnv => &[Alloc, StrAlloc, Free],
+            WasiFsRead => &[Alloc, StrAlloc, StrBufWithCap, StrBufReserve, Free],
+            MapNew => &[Alloc, AllocZero],
+            MapGrow => &[Alloc, AllocZero, Free],
+            MapSet => &[MapFind, MapGrow],
+            MapGet | MapHas | MapRemove => &[MapFind],
+            MapKeys | MapValues => &[VecWithCap],
+            SMapFind => &[StrHashI32, StrEqI32],
+            SMapSet => &[SMapFind, MapGrow, StrCopy],
+            SMapGet | SMapHas => &[SMapFind],
+            SMapRemove => &[SMapFind, Free],
+            SMapKeys => &[VecWithCap, StrCopy],
+            _ => &[],
+        }
+    }
 }
 
 pub(super) struct WasmRtHelpers {
     base_fn_idx: u32,
+    /// The signature of each import that calls an endpoint, by its index.
+    rpc: BTreeMap<u32, WasmSignature>,
     indices: BTreeMap<RtHelper, u32>,
     order: Vec<RtHelper>,
 }
 
 impl WasmRtHelpers {
-    pub(super) fn new(base_fn_idx: u32) -> Self {
+    pub(super) fn new(base_fn_idx: u32, rpc: BTreeMap<u32, WasmSignature>) -> Self {
         Self {
             base_fn_idx,
+            rpc,
             indices: BTreeMap::new(),
             order: Vec::new(),
         }
@@ -191,124 +278,10 @@ impl WasmRtHelpers {
             return idx;
         }
         // Register dependencies first (strictly acyclic DAG).
-        match helper {
-            RtHelper::BumpAlloc => {
-                mem_pool.uses_heap = true;
-            }
-            RtHelper::HostAlloc
-            | RtHelper::VecWithCap
-            | RtHelper::VecU8WithCap
-            | RtHelper::VecPush
-            | RtHelper::VecSlice
-            | RtHelper::StrAlloc
-            | RtHelper::StrTrim
-            | RtHelper::StrReplace
-            | RtHelper::StrBufWithCap
-            | RtHelper::StrBufReserve
-            | RtHelper::MapNew
-            | RtHelper::MapGrow => {
-                self.require(RtHelper::BumpAlloc, mem_pool);
-            }
-            RtHelper::MapKeys | RtHelper::MapValues => {
-                self.require(RtHelper::VecWithCap, mem_pool);
-            }
-            RtHelper::SMapKeys => {
-                self.require(RtHelper::VecWithCap, mem_pool);
-                self.require(RtHelper::StrCopy, mem_pool);
-            }
-            RtHelper::MapGet | RtHelper::MapHas | RtHelper::MapRemove => {
-                self.require(RtHelper::MapFind, mem_pool);
-            }
-            RtHelper::MapSet => {
-                self.require(RtHelper::MapFind, mem_pool);
-                self.require(RtHelper::MapGrow, mem_pool);
-            }
-            RtHelper::VecSortStr => {
-                self.require(RtHelper::StrGtI32, mem_pool);
-            }
-            RtHelper::VecContainsStr => {
-                self.require(RtHelper::StrEqI32, mem_pool);
-            }
-            RtHelper::StrCopy | RtHelper::StrJoin | RtHelper::StrToLower | RtHelper::StrToUpper => {
-                self.require(RtHelper::StrAlloc, mem_pool);
-            }
-            RtHelper::StrSplit => {
-                self.require(RtHelper::BumpAlloc, mem_pool);
-                self.require(RtHelper::StrAlloc, mem_pool);
-                self.require(RtHelper::VecPush, mem_pool);
-            }
-            RtHelper::StrBufNew => {
-                self.require(RtHelper::StrBufWithCap, mem_pool);
-            }
-            RtHelper::PrintBegin => {
-                self.require(RtHelper::StrBufNew, mem_pool);
-                self.require(RtHelper::VecWithCap, mem_pool);
-            }
-            RtHelper::WasiPrintEnd => {
-                self.require(RtHelper::StrBufPushByte, mem_pool);
-            }
-            RtHelper::StrBufPushByte | RtHelper::StrBufPushStr | RtHelper::StrBufPushSlice => {
-                self.require(RtHelper::StrBufReserve, mem_pool);
-            }
-            RtHelper::StrBufPushU64 => {
-                self.require(RtHelper::StrBufReserve, mem_pool);
-                self.require(RtHelper::StrBufPushByte, mem_pool);
-            }
-            RtHelper::SMapFind => {
-                self.require(RtHelper::StrHashI32, mem_pool);
-                self.require(RtHelper::StrEqI32, mem_pool);
-            }
-            RtHelper::SMapSet => {
-                self.require(RtHelper::SMapFind, mem_pool);
-                self.require(RtHelper::MapGrow, mem_pool);
-                self.require(RtHelper::StrCopy, mem_pool);
-            }
-            RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
-                self.require(RtHelper::SMapFind, mem_pool);
-            }
-            RtHelper::WasiArg | RtHelper::WasiEnv => {
-                self.require(RtHelper::BumpAlloc, mem_pool);
-                self.require(RtHelper::StrAlloc, mem_pool);
-            }
-            RtHelper::WasiFsRead => {
-                self.require(RtHelper::BumpAlloc, mem_pool);
-                self.require(RtHelper::StrAlloc, mem_pool);
-                self.require(RtHelper::StrBufWithCap, mem_pool);
-                self.require(RtHelper::StrBufReserve, mem_pool);
-            }
-            RtHelper::AddU64
-            | RtHelper::AddI64
-            | RtHelper::SubU64
-            | RtHelper::SubI64
-            | RtHelper::MulU64
-            | RtHelper::MulI64
-            | RtHelper::DivI64
-            | RtHelper::WasiExit
-            | RtHelper::WasiFsWrite => {}
-            RtHelper::VecSort
-            | RtHelper::VecSortF64
-            | RtHelper::VecReverse
-            | RtHelper::VecContains
-            | RtHelper::VecContainsF64
-            | RtHelper::VecSumSimd
-            | RtHelper::VecSumF64Simd
-            | RtHelper::PrintEnd
-            | RtHelper::WasiArgc
-            | RtHelper::WasiClockNs
-            | RtHelper::WasiClockMs
-            | RtHelper::WasiRandU64
-            | RtHelper::StrPtr
-            | RtHelper::StrByteLen
-            | RtHelper::StrEqI32
-            | RtHelper::StrGtI32
-            | RtHelper::StrHashI32
-            | RtHelper::StrContains
-            | RtHelper::StrToU64
-            | RtHelper::StrEqSlice
-            | RtHelper::StrSliceEq
-            | RtHelper::MapFind
-            | RtHelper::MapClear => {}
+        for &needed in helper.calls() {
+            self.require(needed, mem_pool);
         }
+        mem_pool.uses_heap |= helper == RtHelper::Carve;
         self.register(helper)
     }
 
@@ -324,12 +297,17 @@ impl WasmRtHelpers {
             (BinOp::Mul, true) => RtHelper::MulI64,
             _ => return None,
         };
-        Some(
-            self.indices
-                .get(&helper)
-                .copied()
-                .unwrap_or_else(|| self.register(helper)),
-        )
+        Some(self.without_needs(helper))
+    }
+
+    /// The function that calls the import `clock_now`.
+    pub(super) fn clock_now(&mut self) -> u32 {
+        self.without_needs(RtHelper::ClockNow)
+    }
+
+    fn without_needs(&mut self, helper: RtHelper) -> u32 {
+        let known = self.indices.get(&helper).copied();
+        known.unwrap_or_else(|| self.register(helper))
     }
 
     fn register(&mut self, helper: RtHelper) -> u32 {
@@ -343,23 +321,16 @@ impl WasmRtHelpers {
         self.indices[&helper]
     }
 
-    /// Emit all required helper signatures + code bodies into the module tables.
+    /// Emit all required helper signatures + code bodies into the module tables. A program with a
+    /// heap must have `FromHost`, because every call to the host uses it.
     pub(super) fn emit_into(
         &self,
-        types: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        types: &mut Vec<WasmSignature>,
         fn_type_indices: &mut Vec<u32>,
         code_bodies: &mut Vec<Vec<u8>>,
     ) {
         for &h in &self.order {
-            let sig = h.signature();
-            let tidx = if let Some(pos) = types.iter().position(|t| t == &sig) {
-                pos as u32
-            } else {
-                let pos = types.len() as u32;
-                types.push(sig);
-                pos
-            };
-            fn_type_indices.push(tidx);
+            fn_type_indices.push(type_index(types, h.signature(&self.rpc)));
             code_bodies.push(self.emit_body(h));
         }
     }
@@ -373,46 +344,80 @@ impl WasmRtHelpers {
             | RtHelper::MulU64
             | RtHelper::MulI64
             | RtHelper::DivI64 => emit_integer(helper),
-            RtHelper::BumpAlloc => emit_bump_alloc(),
-            RtHelper::HostAlloc => emit_host_alloc(self.idx(RtHelper::BumpAlloc)),
-            RtHelper::VecWithCap => emit_vec_with_cap(self.idx(RtHelper::BumpAlloc), false),
-            RtHelper::VecU8WithCap => emit_vec_with_cap(self.idx(RtHelper::BumpAlloc), true),
-            RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::Alloc => memory::emit_alloc(self.idx(RtHelper::Carve)),
+            RtHelper::AllocZero => memory::emit_alloc_zero(self.idx(RtHelper::Alloc)),
+            RtHelper::Carve => memory::emit_carve(),
+            RtHelper::Free => memory::emit_free(self.idx(RtHelper::FreeLarge)),
+            RtHelper::FreeLarge => memory::emit_free_large(),
+            RtHelper::CopyWords => memory::emit_copy_words(),
+            RtHelper::ScopeEnter => memory::emit_scope_enter(self.idx(RtHelper::Alloc)),
+            RtHelper::ScopeExit => memory::emit_scope_exit(self.idx(RtHelper::Free)),
+            RtHelper::CallAlloc => memory::emit_call_alloc(self.idx(RtHelper::Alloc)),
+            RtHelper::StackGrow => memory::emit_stack_grow(self.idx(RtHelper::Alloc)),
+            RtHelper::FromHost => memory::emit_from_host(self.idx(RtHelper::ScopeExit)),
+            RtHelper::HostAlloc => {
+                emit_host_alloc(self.idx(RtHelper::FromHost), self.idx(RtHelper::Alloc))
+            }
+            RtHelper::HostStrAlloc => {
+                emit_host_str_alloc(self.idx(RtHelper::FromHost), self.idx(RtHelper::StrAlloc))
+            }
+            RtHelper::RpcCall(import) => self.host_call(import, helper),
+            RtHelper::ClockNow => self.host_call(IMPORT_CLOCK_NOW, helper),
+            RtHelper::ConsoleStr => self.host_call(IMPORT_CONSOLE_STR, helper),
+            RtHelper::VecNew => emit_vec_new(self.idx(RtHelper::Alloc)),
+            RtHelper::VecWithCap => emit_vec_with_cap(self.idx(RtHelper::Alloc), false),
+            RtHelper::VecU8WithCap => emit_vec_with_cap(self.idx(RtHelper::Alloc), true),
+            RtHelper::VecGrow | RtHelper::VecU8Grow => emit_vec_grow(
+                self.idx(RtHelper::Alloc),
+                self.idx(RtHelper::CopyWords),
+                self.idx(RtHelper::Free),
+                helper == RtHelper::VecU8Grow,
+            ),
+            RtHelper::VecDrop => memory::emit_drop(self.idx(RtHelper::Free), VEC_DATA),
+            RtHelper::StrBufDrop => memory::emit_drop(self.idx(RtHelper::Free), 0),
+            RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::VecGrow)),
             RtHelper::VecSort => emit_vec_sort(VecSortKind::U64, 0),
             RtHelper::VecSortF64 => emit_vec_sort(VecSortKind::F64, 0),
             RtHelper::VecSortStr => emit_vec_sort(VecSortKind::Str, self.idx(RtHelper::StrGtI32)),
             RtHelper::VecReverse => emit_vec_reverse(),
-            RtHelper::VecSlice => emit_vec_slice(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::VecSlice => emit_vec_slice(
+                self.idx(RtHelper::VecWithCap),
+                self.idx(RtHelper::CopyWords),
+            ),
             RtHelper::VecContains => emit_vec_contains(false, 0),
             RtHelper::VecContainsF64 => emit_vec_contains(true, 0),
             RtHelper::VecContainsStr => emit_vec_contains_str(self.idx(RtHelper::StrEqI32)),
             RtHelper::VecSumSimd => emit_vec_sum_simd(),
             RtHelper::VecSumF64Simd => emit_vec_sum_f64_simd(),
-            RtHelper::PrintBegin => emit_print_begin(
-                self.idx(RtHelper::StrBufNew),
-                self.idx(RtHelper::VecWithCap),
-            ),
-            RtHelper::PrintEnd => emit_print_end(),
+            RtHelper::PrintBegin => {
+                emit_print_begin(self.idx(RtHelper::StrBufNew), self.idx(RtHelper::VecNew))
+            }
+            RtHelper::PrintEnd => emit_print_end(self.idx(RtHelper::ConsoleStr)),
             RtHelper::WasiPrintEnd => emit_wasi_print_end(self.idx(RtHelper::StrBufPushByte)),
             RtHelper::WasiArgc => emit_wasi_argc(),
-            RtHelper::WasiArg => {
-                emit_wasi_arg(self.idx(RtHelper::BumpAlloc), self.idx(RtHelper::StrAlloc))
-            }
+            RtHelper::WasiArg => emit_wasi_arg(
+                self.idx(RtHelper::Alloc),
+                self.idx(RtHelper::StrAlloc),
+                self.idx(RtHelper::Free),
+            ),
             RtHelper::WasiClockNs => emit_wasi_clock_ns(),
             RtHelper::WasiClockMs => emit_wasi_clock_ms(),
             RtHelper::WasiRandU64 => emit_wasi_rand_u64(),
-            RtHelper::WasiEnv => {
-                emit_wasi_env(self.idx(RtHelper::BumpAlloc), self.idx(RtHelper::StrAlloc))
-            }
+            RtHelper::WasiEnv => emit_wasi_env(
+                self.idx(RtHelper::Alloc),
+                self.idx(RtHelper::StrAlloc),
+                self.idx(RtHelper::Free),
+            ),
             RtHelper::WasiExit => emit_wasi_exit(),
             RtHelper::WasiFsRead => emit_wasi_fs_read(
-                self.idx(RtHelper::BumpAlloc),
+                self.idx(RtHelper::Alloc),
                 self.idx(RtHelper::StrAlloc),
                 self.idx(RtHelper::StrBufWithCap),
                 self.idx(RtHelper::StrBufReserve),
+                self.idx(RtHelper::Free),
             ),
             RtHelper::WasiFsWrite => emit_wasi_fs_write(),
-            RtHelper::StrAlloc => emit_str_alloc(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrAlloc => emit_str_alloc(self.idx(RtHelper::Alloc)),
             RtHelper::StrPtr => emit_str_ptr(),
             RtHelper::StrByteLen => emit_str_byte_len(),
             RtHelper::StrEqI32 => emit_str_eq_i32(),
@@ -420,10 +425,10 @@ impl WasmRtHelpers {
             RtHelper::StrHashI32 => emit_str_hash_i32(),
             RtHelper::StrContains => emit_str_contains(),
             RtHelper::StrToU64 => emit_str_to_u64(),
-            RtHelper::StrTrim => emit_str_trim(self.idx(RtHelper::BumpAlloc)),
-            RtHelper::StrReplace => emit_str_replace(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrTrim => emit_str_trim(self.idx(RtHelper::Alloc)),
+            RtHelper::StrReplace => emit_str_replace(self.idx(RtHelper::Alloc)),
             RtHelper::StrSplit => emit_str_split(
-                self.idx(RtHelper::BumpAlloc),
+                self.idx(RtHelper::VecNew),
                 self.idx(RtHelper::StrAlloc),
                 self.idx(RtHelper::VecPush),
             ),
@@ -433,8 +438,12 @@ impl WasmRtHelpers {
             RtHelper::StrEqSlice => emit_str_eq_slice(),
             RtHelper::StrSliceEq => emit_str_slice_eq(),
             RtHelper::StrBufNew => emit_strbuf_new(self.idx(RtHelper::StrBufWithCap)),
-            RtHelper::StrBufWithCap => emit_strbuf_with_cap(self.idx(RtHelper::BumpAlloc)),
-            RtHelper::StrBufReserve => emit_strbuf_reserve(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrBufWithCap => emit_strbuf_with_cap(self.idx(RtHelper::Alloc)),
+            RtHelper::StrBufReserve => emit_strbuf_reserve(
+                self.idx(RtHelper::Alloc),
+                self.idx(RtHelper::CopyWords),
+                self.idx(RtHelper::Free),
+            ),
             RtHelper::StrBufPushByte => emit_strbuf_push_byte(self.idx(RtHelper::StrBufReserve)),
             RtHelper::StrBufPushStr => emit_strbuf_push_str(self.idx(RtHelper::StrBufReserve)),
             RtHelper::StrBufPushSlice => emit_strbuf_push_slice(self.idx(RtHelper::StrBufReserve)),
@@ -442,11 +451,19 @@ impl WasmRtHelpers {
                 self.idx(RtHelper::StrBufReserve),
                 self.idx(RtHelper::StrBufPushByte),
             ),
-            RtHelper::StrCopy => emit_str_copy(self.idx(RtHelper::StrAlloc)),
-            RtHelper::MapNew => map::emit_new(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrCopy => {
+                emit_str_copy(self.idx(RtHelper::Alloc), self.idx(RtHelper::CopyWords))
+            }
+            RtHelper::MapNew => {
+                map::emit_new(self.idx(RtHelper::Alloc), self.idx(RtHelper::AllocZero))
+            }
             RtHelper::MapFind => map::emit_find(map::Keys::Words),
             RtHelper::SMapFind => map::emit_find(self.text_keys()),
-            RtHelper::MapGrow => map::emit_grow(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::MapGrow => map::emit_grow(
+                self.idx(RtHelper::Alloc),
+                self.idx(RtHelper::AllocZero),
+                self.idx(RtHelper::Free),
+            ),
             RtHelper::MapSet => map::emit_set(
                 self.idx(RtHelper::MapFind),
                 self.idx(RtHelper::MapGrow),
@@ -461,13 +478,21 @@ impl WasmRtHelpers {
             ),
             RtHelper::MapGet | RtHelper::MapHas | RtHelper::MapRemove => {
                 let find = self.idx(RtHelper::MapFind);
-                map::emit_lookup(helper, find, map::Keys::Words)
+                map::emit_lookup(helper, find, None, map::Keys::Words)
             }
-            RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
+            RtHelper::SMapGet | RtHelper::SMapHas => {
                 let find = self.idx(RtHelper::SMapFind);
-                map::emit_lookup(helper, find, self.text_keys())
+                map::emit_lookup(helper, find, None, self.text_keys())
             }
-            RtHelper::MapClear => map::emit_clear(),
+            RtHelper::SMapRemove => {
+                let find = self.idx(RtHelper::SMapFind);
+                let free = Some(self.idx(RtHelper::Free));
+                map::emit_lookup(helper, find, free, self.text_keys())
+            }
+            RtHelper::MapClear => map::emit_clear(None),
+            RtHelper::SMapClear => map::emit_clear(Some(self.idx(RtHelper::Free))),
+            RtHelper::MapDrop => map::emit_drop(self.idx(RtHelper::Free), false),
+            RtHelper::SMapDrop => map::emit_drop(self.idx(RtHelper::Free), true),
             RtHelper::MapKeys => map::emit_project(self.idx(RtHelper::VecWithCap), map::KEY, None),
             RtHelper::SMapKeys => map::emit_project(
                 self.idx(RtHelper::VecWithCap),
@@ -478,6 +503,11 @@ impl WasmRtHelpers {
                 map::emit_project(self.idx(RtHelper::VecWithCap), map::VALUE, None)
             }
         }
+    }
+
+    fn host_call(&self, import: u32, helper: RtHelper) -> Vec<u8> {
+        let from_host = self.indices.get(&RtHelper::FromHost).copied();
+        memory::emit_host_call(import, &helper.signature(&self.rpc).0, from_host)
     }
 
     fn text_keys(&self) -> map::Keys {
@@ -606,6 +636,9 @@ impl WasmAsm {
 
     fn i32_eqz(&mut self) {
         self.buf.push(0x45);
+    }
+    fn i32_clz(&mut self) {
+        self.buf.push(0x67);
     }
     fn i32_eq(&mut self) {
         self.buf.push(0x46);
@@ -886,91 +919,127 @@ fn emit_integer(helper: RtHelper) -> Vec<u8> {
     w.finish(&[VAL_I64])
 }
 
-/// `(size: i64) -> (ptr: i32)`: the only place that moves the heap pointer. The block is aligned to
-/// 8 bytes and holds zeros, because no memory is used twice. A request that does not fit traps.
-fn emit_bump_alloc() -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // params: 0=size; locals: 1=end(i64), 2=ptr(i32), 3=memory(i64)
-    a.local_get(0);
-    a.i64_const(7);
-    a.i64_add();
-    a.i64_const(-8);
-    a.i64_and();
-    a.global_get(0);
-    a.local_tee(2);
-    a.i64_extend_i32_u();
-    a.i64_add();
-    a.local_tee(1);
-    a.local_get(0); // the sum above wraps for a size close to 2^64
-    a.i64_or();
-    a.trap_unless_u32();
-
-    a.local_get(1);
-    a.memory_size();
-    a.i64_extend_i32_u();
-    a.i64_const(16);
-    a.i64_shl();
-    a.local_tee(3);
-    a.i64_gt_u();
-    a.if_void();
-    a.local_get(1);
-    a.local_get(3);
-    a.i64_sub();
-    a.i64_const(65535);
-    a.i64_add();
-    a.i64_const(16);
-    a.i64_shr_u();
-    a.i32_wrap_i64();
-    a.memory_grow();
-    a.i32_const(-1);
-    a.i32_eq();
-    a.if_void();
-    a.unreachable();
-    a.end();
-    a.end();
-    a.local_get(1);
-    a.i32_wrap_i64();
-    a.global_set(0);
-    a.local_get(2);
-    a.finish(&[VAL_I64, VAL_I32, VAL_I64])
-}
-
 /// `(size: i32) -> (ptr: i32)`: the allocator as JavaScript calls it.
-fn emit_host_alloc(bump_alloc_idx: u32) -> Vec<u8> {
+fn emit_host_alloc(from_host_idx: u32, alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
+    a.call(from_host_idx);
     a.local_get(0);
     a.i64_extend_i32_u();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.finish(&[])
 }
 
-/// `(capacity: i64) -> (vec: i64)`: header `[data: i32, len: i32, cap: i32, pad: i32]`. The data of
-/// a packed vector has room for the length before it and a NUL after it, so that it can become a str.
-fn emit_vec_with_cap(bump_alloc_idx: u32, packed: bool) -> Vec<u8> {
+/// `(len: i32) -> (str: i64)`: `emit_str_alloc` as JavaScript calls it.
+fn emit_host_str_alloc(from_host_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.call(from_host_idx);
+    a.local_get(0);
+    a.call(str_alloc_idx);
+    a.finish(&[])
+}
+
+/// Pushes nothing and puts the address of the header of a new empty vector into local `vec`.
+fn emit_vec_header(a: &mut WasmAsm, vec: u32, alloc_idx: u32) {
+    a.i64_const(16);
+    a.alloc(alloc_idx);
+    a.local_set(vec);
+    for offset in [0, 8] {
+        a.local_get(vec);
+        a.i64_const(0);
+        a.i64_store(offset);
+    }
+}
+
+/// `() -> (vec: i64)`
+fn emit_vec_new(alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    emit_vec_header(&mut a, 0, alloc_idx);
+    a.local_get(0);
+    a.i64_extend_i32_u();
+    a.finish(&[VAL_I32])
+}
+
+/// The data of every vector begins this many bytes after its block, whether it holds words or bytes:
+/// a vector that is made for words can get its elements as bytes. The length of a `str` fits before
+/// it.
+const VEC_DATA: i32 = 8;
+
+/// Pushes the size of the block for the capacity in local `capacity`. A vector of bytes has room for
+/// the NUL that ends a `str`.
+fn push_vec_block_size(a: &mut WasmAsm, capacity: u32, packed: bool) {
+    a.local_get(capacity);
+    a.i64_const(if packed { 0 } else { 3 });
+    a.i64_shl();
+    a.i64_const(i64::from(VEC_DATA) + i64::from(packed));
+    a.i64_add();
+}
+
+/// `(vec: i32) -> ()`: doubles the capacity.
+fn emit_vec_grow(alloc_idx: u32, copy_idx: u32, free_idx: u32, packed: bool) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 1=capacity(i64), 2=new block, 3=old block
+    a.local_get(0);
+    a.i32_load(8);
+    a.i64_extend_i32_u();
+    a.i64_const(1);
+    a.i64_shl();
+    a.local_tee(1);
+    a.i64_eqz();
+    a.if_void();
+    a.i64_const(8);
+    a.local_set(1);
+    a.end();
+    push_vec_block_size(&mut a, 1, packed);
+    a.local_get(0);
+    a.call(alloc_idx);
+    a.local_set(2);
+    a.local_get(0);
+    a.i32_load(0);
+    a.local_tee(3);
+    a.if_void();
+    a.local_get(3);
+    a.i32_const(VEC_DATA);
+    a.i32_sub();
+    a.local_tee(3);
+    a.local_get(2);
+    a.local_get(0);
+    a.i32_load(4);
+    a.i32_const(if packed { 0 } else { 3 });
+    a.i32_shl();
+    a.i32_const(VEC_DATA);
+    a.i32_add();
+    a.call(copy_idx);
+    a.local_get(3);
+    a.call(free_idx);
+    a.end();
+    a.local_get(0);
+    a.local_get(2);
+    a.i32_const(VEC_DATA);
+    a.i32_add();
+    a.i32_store(0);
+    a.local_get(0);
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.i32_store(8);
+    a.finish(&[VAL_I64, VAL_I32, VAL_I32])
+}
+
+/// `(capacity: i64) -> (vec: i64)`: header `[data: i32, len: i32, cap: i32, pad: i32]`.
+fn emit_vec_with_cap(alloc_idx: u32, packed: bool) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=capacity; locals: 1=hdr(i32)
     a.local_get(0);
     a.trap_unless_u32();
-    a.i64_const(16);
-    a.call(bump_alloc_idx);
-    a.local_set(1);
+    emit_vec_header(&mut a, 1, alloc_idx);
     a.local_get(0);
     a.i64_eqz();
     a.i32_eqz();
     a.if_void();
     a.local_get(1);
-    a.local_get(0);
-    if packed {
-        a.i64_const(5);
-        a.i64_add();
-        a.call(bump_alloc_idx);
-        a.i32_const(4);
-        a.i32_add();
-    } else {
-        a.i64_const(3);
-        a.i64_shl();
-        a.call(bump_alloc_idx);
-    }
+    push_vec_block_size(&mut a, 0, packed);
+    a.alloc(alloc_idx);
+    a.i32_const(VEC_DATA);
+    a.i32_add();
     a.i32_store(0);
     a.local_get(1);
     a.local_get(0);
@@ -983,14 +1052,14 @@ fn emit_vec_with_cap(bump_alloc_idx: u32, packed: bool) -> Vec<u8> {
 }
 
 /// `(len: i32) -> (str_handle: i64)` allocates `[len: u32][len bytes][0]` in linear memory.
-fn emit_str_alloc(bump_alloc_idx: u32) -> Vec<u8> {
+fn emit_str_alloc(alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=len; locals: 1=dst
     a.local_get(0);
     a.i64_extend_i32_u();
     a.i64_const(5);
     a.i64_add();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_tee(1);
     a.local_get(0);
     a.i32_store(0);
@@ -1004,42 +1073,30 @@ fn emit_str_alloc(bump_alloc_idx: u32) -> Vec<u8> {
     a.finish(&[VAL_I32])
 }
 
-/// `(s: i64) -> (copy: i64)`
-fn emit_str_copy(str_alloc_idx: u32) -> Vec<u8> {
+/// `(s: i64, neighbour: i32) -> (copy: i64)`: the copy lives as long as the scope of `neighbour`.
+fn emit_str_copy(alloc_idx: u32, copy_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // locals: 1=source, 2=length, 3=copy, 4=i
+    // locals: 2=source, 3=copy
     a.local_get(0);
     a.i32_wrap_i64();
-    a.local_tee(1);
-    a.i32_load(0);
     a.local_tee(2);
-    a.call(str_alloc_idx);
-    a.i32_wrap_i64();
-    a.local_set(3);
-    a.block();
-    a.loop_();
-    a.local_get(4);
-    a.local_get(2);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(3);
-    a.local_get(4);
-    a.i32_add();
+    a.i32_load(0);
+    a.i64_extend_i32_u();
+    a.i64_const(5);
+    a.i64_add();
     a.local_get(1);
-    a.local_get(4);
+    a.call(alloc_idx);
+    a.local_set(3);
+    a.local_get(2);
+    a.local_get(3);
+    a.local_get(2);
+    a.i32_load(0);
+    a.i32_const(5);
     a.i32_add();
-    a.i32_load8_u(4);
-    a.i32_store8(4);
-    a.local_get(4);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(4);
-    a.br(0);
-    a.end();
-    a.end();
+    a.call(copy_idx);
     a.local_get(3);
     a.i64_extend_i32_u();
-    a.finish(&[VAL_I32; 4])
+    a.finish(&[VAL_I32, VAL_I32])
 }
 
 /// `(s: i64) -> (utf8_byte_ptr: i32)` returns linear-memory offset of the first UTF-8 byte.
@@ -1388,7 +1445,7 @@ fn emit_str_to_u64() -> Vec<u8> {
 }
 
 /// `(s: i64) -> (trimmed: i64)`
-fn emit_str_trim(bump_alloc_idx: u32) -> Vec<u8> {
+fn emit_str_trim(alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=s; locals: 1=p, 2=start, 3=end, 4=b, 5=n, 6=dst, 7=i
     a.local_get(0);
@@ -1452,7 +1509,7 @@ fn emit_str_trim(bump_alloc_idx: u32) -> Vec<u8> {
     a.i64_extend_i32_u();
     a.i64_const(5);
     a.i64_add();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_tee(6); // dst
     a.local_get(5);
     a.i32_store(0);
@@ -1495,7 +1552,7 @@ fn emit_str_trim(bump_alloc_idx: u32) -> Vec<u8> {
 }
 
 /// `(s: i64, from: i64, to: i64) -> (replaced: i64)`
-fn emit_str_replace(bump_alloc_idx: u32) -> Vec<u8> {
+fn emit_str_replace(alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=s, 1=from, 2=to
     // locals: 3=sp, 4=fp, 5=tp, 6=slen, 7=flen, 8=tlen, 9=count, 10=i, 11=j, 12=ok,
@@ -1621,7 +1678,7 @@ fn emit_str_replace(bump_alloc_idx: u32) -> Vec<u8> {
     a.local_tee(17);
     a.i64_const(5);
     a.i64_add();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_set(14); // dst
     a.local_get(17);
     a.i32_wrap_i64();
@@ -2095,22 +2152,23 @@ fn emit_vec_sum_f64_simd() -> Vec<u8> {
 }
 
 /// `() -> i64`: the empty `StrBuf` that every `Console.print` writes its line in.
-fn emit_print_begin(strbuf_new_idx: u32, vec_with_cap_idx: u32) -> Vec<u8> {
+fn emit_print_begin(strbuf_new_idx: u32, vec_new_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // locals: 0=line(i64)
+    // locals: 0=line(i64), 1=scope
     a.i32_const(LINE_SLOT);
     a.i64_load(0);
     a.local_tee(0);
     a.i64_eqz();
     a.if_void();
+    a.open_root_scope(1);
     a.i32_const(LINE_SLOT);
     a.call(strbuf_new_idx);
     a.local_tee(0);
     a.i64_store(0);
     a.i32_const(LIMBS_SLOT);
-    a.i64_const(0);
-    a.call(vec_with_cap_idx);
+    a.call(vec_new_idx);
     a.i64_store(0);
+    a.back_to_scope(1);
     a.end();
 
     a.local_get(0);
@@ -2123,11 +2181,11 @@ fn emit_print_begin(strbuf_new_idx: u32, vec_with_cap_idx: u32) -> Vec<u8> {
     a.i32_const(0);
     a.i32_store(0);
     a.local_get(0);
-    a.finish(&[VAL_I64])
+    a.finish(&[VAL_I64, VAL_I32])
 }
 
 /// `(line: i64)`: gives the line to the host, which ends it.
-fn emit_print_end() -> Vec<u8> {
+fn emit_print_end(console_str_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // locals: 1=data(i32)
     a.local_get(0);
@@ -2138,7 +2196,7 @@ fn emit_print_end() -> Vec<u8> {
     a.i32_add();
     a.local_get(1);
     a.i32_load(0);
-    a.call(IMPORT_CONSOLE_STR);
+    a.call(console_str_idx);
     a.finish(&[VAL_I32])
 }
 
@@ -2209,9 +2267,8 @@ fn emit_strbuf_new(with_cap_idx: u32) -> Vec<u8> {
 
 /// `StrBuf.with_capacity(cap: i64) -> i64`:
 /// Header (16B): `[data_i32 (0), len_i32 (4), cap_i32 (8), pad (12)]`.
-/// `data` directly uses WASM `Str` layout `[len_i32 (0), bytes... (4..4+len), NUL]` so
-/// `as_str()` is O(1) zero-copy!
-fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
+/// `data` has the layout of a `str`: `[len_i32 (0), bytes... (4..4+len), NUL]`.
+fn emit_strbuf_with_cap(alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // param: 0=cap_i64(i64); locals: 1=cap(i32), 2=hdr(i32), 3=buf(i32)
     a.local_get(0);
@@ -2227,13 +2284,13 @@ fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
     a.end();
 
     a.i64_const(16);
-    a.call(bump_idx);
+    a.alloc(alloc_idx);
     a.local_set(2);
     a.local_get(1);
     a.i64_extend_i32_u();
     a.i64_const(8);
     a.i64_add();
-    a.call(bump_idx);
+    a.alloc(alloc_idx);
     a.local_set(3);
 
     a.local_get(2);
@@ -2261,10 +2318,10 @@ fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
 }
 
 /// `(sb: i32, need: i64) -> ()` ensures `sb.cap >= need`, or traps.
-fn emit_strbuf_reserve(bump_idx: u32) -> Vec<u8> {
+fn emit_strbuf_reserve(alloc_idx: u32, copy_idx: u32, free_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=sb, 1=need(i64)
-    // locals: 2=cap(i64), 3=ncap(i64), 4=ndata, 5=odata, 6=len, 7=i
+    // locals: 2=cap(i64), 3=ncap(i64), 4=ndata, 5=odata
     a.local_get(0);
     a.i32_load(8);
     a.i64_extend_i32_u();
@@ -2288,47 +2345,20 @@ fn emit_strbuf_reserve(bump_idx: u32) -> Vec<u8> {
     a.local_tee(3);
     a.i64_const(8);
     a.i64_add();
-    a.call(bump_idx);
+    a.local_get(0);
+    a.call(alloc_idx);
     a.local_set(4); // ndata
     a.local_get(0);
     a.i32_load(0);
-    a.local_set(5); // odata
+    a.local_tee(5); // odata
+    a.local_get(4);
     a.local_get(0);
     a.i32_load(4);
-    a.local_set(6); // len
-
-    a.i32_const(0);
-    a.local_set(7);
-    a.block();
-    a.loop_();
-    a.local_get(7);
-    a.local_get(6);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(4);
-    a.local_get(7);
+    a.i32_const(5); // the length before the text and the NUL after it
     a.i32_add();
+    a.call(copy_idx);
     a.local_get(5);
-    a.local_get(7);
-    a.i32_add();
-    a.i32_load8_u(4);
-    a.i32_store8(4);
-    a.local_get(7);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(7);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(4);
-    a.local_get(6);
-    a.i32_store(0);
-    a.local_get(4);
-    a.local_get(6);
-    a.i32_add();
-    a.i32_const(0);
-    a.i32_store8(4);
+    a.call(free_idx);
 
     a.local_get(0);
     a.local_get(4);
@@ -2337,7 +2367,7 @@ fn emit_strbuf_reserve(bump_idx: u32) -> Vec<u8> {
     a.local_get(3);
     a.i32_wrap_i64();
     a.i32_store(8);
-    a.finish(&[VAL_I64, VAL_I64, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+    a.finish(&[VAL_I64, VAL_I64, VAL_I32, VAL_I32])
 }
 
 /// Pushes the length `len + n` of a buffer that grows. The sum does not fit 32 bits when the memory
@@ -2690,10 +2720,10 @@ fn emit_strbuf_push_u64(reserve_idx: u32, push_byte_idx: u32) -> Vec<u8> {
 }
 
 /// `(vec: i64, val: i64) -> ()`: push an i64 word onto a linear-memory Vec with 2x growth.
-fn emit_vec_push(bump_alloc_idx: u32) -> Vec<u8> {
+fn emit_vec_push(grow_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=vec(i64), 1=val(i64)
-    // locals: 2=hdr(i32), 3=data(i32), 4=len(i32), 5=cap(i32), 6=new_data(i32), 7=i(i32)
+    // locals: 2=hdr(i32), 3=data(i32), 4=len(i32)
     a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(2);
@@ -2703,74 +2733,19 @@ fn emit_vec_push(bump_alloc_idx: u32) -> Vec<u8> {
     a.end();
 
     a.local_get(2);
-    a.i32_load(0);
-    a.local_set(3); // data
-    a.local_get(2);
     a.i32_load(4);
-    a.local_set(4); // len
+    a.local_tee(4); // len
     a.local_get(2);
     a.i32_load(8);
-    a.local_set(5); // cap
-
-    a.local_get(4);
-    a.local_get(5);
     a.i32_eq();
     a.if_void();
-    a.local_get(5);
-    a.i32_eqz();
-    a.if_void();
-    a.i32_const(16);
-    a.local_set(5);
-    a.else_();
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_shl();
-    a.local_set(5);
-    a.end();
-    a.local_get(5);
-    a.i64_extend_i32_u();
-    a.i64_const(3);
-    a.i64_shl();
-    a.call(bump_alloc_idx);
-    a.local_set(6); // new_data
-    a.i32_const(0);
-    a.local_set(7);
-    a.block();
-    a.loop_();
-    a.local_get(7);
-    a.local_get(4);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(6);
-    a.local_get(7);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.local_get(3);
-    a.local_get(7);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.i64_load(0);
-    a.i64_store(0);
-    a.local_get(7);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(7);
-    a.br(0);
-    a.end();
-    a.end();
     a.local_get(2);
-    a.local_get(6);
-    a.i32_store(0);
-    a.local_get(2);
-    a.local_get(5);
-    a.i32_store(8);
-    a.local_get(6);
-    a.local_set(3);
+    a.call(grow_idx);
     a.end();
 
-    a.local_get(3);
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_tee(3); // data
     a.local_get(4);
     a.i32_const(3);
     a.i32_shl();
@@ -2782,7 +2757,7 @@ fn emit_vec_push(bump_alloc_idx: u32) -> Vec<u8> {
     a.i32_const(1);
     a.i32_add();
     a.i32_store(4);
-    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32])
 }
 
 /// `(a: i64, b: i64) -> i32`: returns 1 iff string `a` > string `b` lexicographically.
@@ -3015,16 +2990,15 @@ fn emit_vec_sort(kind: VecSortKind, str_gt_idx: u32) -> Vec<u8> {
 }
 
 /// `(s: i64, delim: i64) -> (vec: i64)`: split string `s` by `delim` into `Vec<str>`.
-fn emit_str_split(bump_alloc_idx: u32, str_alloc_idx: u32, vec_push_idx: u32) -> Vec<u8> {
+fn emit_str_split(vec_new_idx: u32, str_alloc_idx: u32, vec_push_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=s(i64), 1=delim(i64)
     // locals: 2=vhdr, 3=sp, 4=slen, 5=dp, 6=dlen, 7=cur, 8=hit, 9=k, 10=part_len,
     //         11=part_p, 12=matched (all i32); 13=vhdr64(i64), 14=part64(i64)
-    a.i64_const(16);
-    a.call(bump_alloc_idx);
-    a.local_tee(2);
-    a.i64_extend_i32_u();
-    a.local_set(13);
+    a.call(vec_new_idx);
+    a.local_tee(13);
+    a.i32_wrap_i64();
+    a.local_set(2);
 
     a.local_get(0);
     a.i32_wrap_i64();
@@ -3665,7 +3639,7 @@ fn emit_wasi_argc() -> Vec<u8> {
 }
 
 /// WASI preview1 (`args_sizes_get` = func 1, `args_get` = func 2): `(idx: i64) -> str (i64)`.
-fn emit_wasi_arg(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
+fn emit_wasi_arg(alloc_idx: u32, str_alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // param: 0=idx(i64)
     // locals: 1=argc(i32), 2=buf_sz(i32), 3=argv(i32), 4=buf(i32), 5=cstr(i32),
@@ -3697,11 +3671,11 @@ fn emit_wasi_arg(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     a.i64_extend_i32_u();
     a.i64_const(2);
     a.i64_shl();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_set(3);
     a.local_get(2);
     a.i64_extend_i32_u();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_set(4);
 
     a.local_get(3);
@@ -3769,6 +3743,10 @@ fn emit_wasi_arg(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     a.end();
     a.end();
 
+    for block in [3, 4] {
+        a.local_get(block);
+        a.call(free_idx);
+    }
     a.local_get(9);
     a.finish(&[
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64,
@@ -3789,131 +3767,50 @@ fn emit_wasi_clock_ns() -> Vec<u8> {
 }
 
 /// `(vec: i64, start: i64, end: i64) -> new_vec (i64)`: slices `[start..end)` into a fresh AxVec.
-fn emit_vec_slice(bump_alloc_idx: u32) -> Vec<u8> {
+fn emit_vec_slice(with_cap_idx: u32, copy_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=vec, 1=start, 2=end
-    // locals: 3=vp(i32), 4=vlen(i32), 5=s(i32), 6=e(i32), 7=cnt(i32), 8=nv(i32), 9=ndata(i32), 10=sdata(i32), 11=i(i32)
-    a.i64_const(16);
-    a.call(bump_alloc_idx);
-    a.local_set(8); // nv
+    // locals: 3=source, 4=its length, 5=start, 6=end, then count, 7=new(i64)
     a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(3);
-    a.i32_eqz();
-    a.if_void();
-    a.local_get(8);
-    a.i32_const(0);
-    a.i32_store(0);
-    a.local_get(8);
-    a.i32_const(0);
-    a.i32_store(4);
-    a.local_get(8);
-    a.i32_const(0);
-    a.i32_store(8);
-    a.local_get(8);
-    a.i64_extend_i32_u();
-    a.ret();
-    a.end();
-
-    a.local_get(3);
     a.i32_load(4);
-    a.local_set(4); // vlen
-    a.local_get(1);
-    a.local_get(4);
-    a.i64_extend_i32_u();
-    a.i64_ge_u();
-    a.local_get(1);
-    a.local_get(2);
-    a.i64_ge_u();
-    a.i32_or();
-    a.if_void();
-    a.local_get(8);
-    a.i32_const(0);
-    a.i32_store(0);
-    a.local_get(8);
-    a.i32_const(0);
-    a.i32_store(4);
-    a.local_get(8);
-    a.i32_const(0);
-    a.i32_store(8);
-    a.local_get(8);
-    a.i64_extend_i32_u();
-    a.ret();
-    a.end();
-
-    a.local_get(1);
-    a.i32_wrap_i64();
-    a.local_set(5); // s
-    a.local_get(2);
-    a.local_get(4);
-    a.i64_extend_i32_u();
-    a.i64_gt_u();
-    a.if_void();
-    a.local_get(4);
-    a.local_set(6);
-    a.else_();
-    a.local_get(2);
-    a.i32_wrap_i64();
-    a.local_set(6);
-    a.end();
-
+    a.local_set(4);
+    for (param, local) in [(1, 5), (2, 6)] {
+        emit_clamp_index(param, 4, &mut a.buf);
+        a.local_set(local);
+    }
     a.local_get(6);
     a.local_get(5);
     a.i32_sub();
-    a.local_tee(7); // cnt
+    a.i32_const(0);
+    a.local_get(6);
+    a.local_get(5);
+    a.i32_gt_u();
+    a.select();
+    a.local_tee(6);
     a.i64_extend_i32_u();
-    a.i64_const(3);
-    a.i64_shl();
-    a.call(bump_alloc_idx);
-    a.local_set(9); // ndata
+    a.call(with_cap_idx);
+    a.local_set(7);
     a.local_get(3);
     a.i32_load(0);
-    a.local_set(10); // sdata
-
-    a.i32_const(0);
-    a.local_set(11);
-    a.block();
-    a.loop_();
-    a.local_get(11);
-    a.local_get(7);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(9);
-    a.local_get(11);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.local_get(10);
     a.local_get(5);
-    a.local_get(11);
-    a.i32_add();
     a.i32_const(3);
     a.i32_shl();
     a.i32_add();
-    a.i64_load(0);
-    a.i64_store(0);
-    a.local_get(11);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(11);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(8);
-    a.local_get(9);
-    a.i32_store(0);
-    a.local_get(8);
     a.local_get(7);
+    a.i32_wrap_i64();
+    a.i32_load(0);
+    a.local_get(6);
+    a.i32_const(3);
+    a.i32_shl();
+    a.call(copy_idx);
+    a.local_get(7);
+    a.i32_wrap_i64();
+    a.local_get(6);
     a.i32_store(4);
-    a.local_get(8);
     a.local_get(7);
-    a.i32_store(8);
-    a.local_get(8);
-    a.i64_extend_i32_u();
-    a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
-    ])
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64])
 }
 
 /// WASI preview1 (`clock_time_get` = func 3): monotonic clock milliseconds `() -> i64`.
@@ -3944,8 +3841,14 @@ fn emit_wasi_rand_u64() -> Vec<u8> {
 }
 
 /// WASI preview1 (`environ_sizes_get` = func 5, `environ_get` = func 6): `(name: i64) -> str (i64)`.
-fn emit_wasi_env(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
+fn emit_wasi_env(alloc_idx: u32, str_alloc_idx: u32, free_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
+    let free_blocks = |a: &mut WasmAsm| {
+        for block in [5, 6] {
+            a.local_get(block);
+            a.call(free_idx);
+        }
+    };
     // param: 0=name(i64)
     // locals: 1=kp(i32), 2=klen(i32), 3=cnt(i32), 4=buf_sz(i32), 5=ptrs(i32), 6=buf(i32),
     //         7=i(i32), 8=cstr(i32), 9=j(i32), 10=ok(i32), 11=vlen(i32), 12=out_p(i32), 13=out64(i64)
@@ -3983,11 +3886,11 @@ fn emit_wasi_env(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     a.i64_extend_i32_u();
     a.i64_const(2);
     a.i64_shl();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_set(5); // ptrs
     a.local_get(4);
     a.i64_extend_i32_u();
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_set(6); // buf
     a.local_get(5);
     a.local_get(6);
@@ -4106,6 +4009,7 @@ fn emit_wasi_env(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     a.br(0);
     a.end();
     a.end();
+    free_blocks(&mut a);
     a.local_get(13);
     a.ret();
     a.end();
@@ -4118,6 +4022,7 @@ fn emit_wasi_env(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     a.end();
     a.end();
 
+    free_blocks(&mut a);
     a.i32_const(0);
     a.call(str_alloc_idx);
     a.finish(&[
@@ -4137,10 +4042,11 @@ fn emit_wasi_exit() -> Vec<u8> {
 
 /// WASI preview1 (`path_open`=8, `fd_read`=9, `fd_close`=10): read file from preopen fd 3 -> `str`.
 fn emit_wasi_fs_read(
-    bump_alloc_idx: u32,
+    alloc_idx: u32,
     str_alloc_idx: u32,
     strbuf_with_cap_idx: u32,
     strbuf_reserve_idx: u32,
+    free_idx: u32,
 ) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // param: 0=path(i64)
@@ -4188,7 +4094,7 @@ fn emit_wasi_fs_read(
     a.local_set(4); // sb (header: [data: i32, len: i32, cap: i32]; data is Axiom str [str_len, bytes..., 0])
 
     a.i64_const(4096);
-    a.call(bump_alloc_idx);
+    a.alloc(alloc_idx);
     a.local_set(5); // chunk
 
     a.block();
@@ -4274,9 +4180,13 @@ fn emit_wasi_fs_read(
     a.call(10); // fd_close(fd)
     a.drop_();
 
+    a.local_get(5);
+    a.call(free_idx);
     a.local_get(4);
-    a.i32_load(0); // sb.data IS an Axiom str handle!
+    a.i32_load(0); // the data of the buffer is the result, so only the header goes
     a.i64_extend_i32_u();
+    a.local_get(4);
+    a.call(free_idx);
     a.finish(&[
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
     ])

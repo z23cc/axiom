@@ -1,15 +1,15 @@
 //! WebAssembly 1.0 Full-SSA linear-memory compiler:
-//! Compiles Full-SSA functions with bump-allocated structs, payload enums (`match`),
+//! Compiles Full-SSA functions with structs and payload enums (`match`) in the frame of the call,
 //! dynamic `str` (`len`, `byte_at`, `eq`, `concat`, `slice`, `starts_with`, `ends_with`),
 //! dynamic `Vec` (`new`, `push`, `get`, `set`, `len`, `pop`, `sum`, `sum_f64`), `mut`
 //! references, and internal helper calls directly to standalone `.wasm` bytecode.
 
+use super::collections::memory::{push_scope, FrameLocals};
 use super::collections::{emit_clamp_index, RtHelper, WasmRtHelpers};
 use super::print::{emit_print, prints_f64, F64_TEXT};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
-    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, TRAP_UNLESS, VAL_F64, VAL_I32,
-    VAL_I64,
+    write_i64_sleb, write_u32_leb, WasmMemPool, TRAP_UNLESS, VAL_F64, VAL_I32, VAL_I64,
 };
 use crate::ast::*;
 use crate::backend::layout::{FieldLayout, NativeTypeLayout};
@@ -29,8 +29,8 @@ use simd::{
     wasm_simd_loop_supported, SelectVecLocals, SimdLocals, VAL_V128,
 };
 
-/// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory (static UTF-8 strings +
-/// `$heap_ptr` auto-growing bump allocator for structs, payload enums, `Str.*`, and `Vec.*`).
+/// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory: static UTF-8 strings, a frame for
+/// structs, payload enums and `mut` variables, and the heap for `Str.*`, `Vec.*` and `Map.*`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_wasm_body_from_full_ssa(
     f: &FnDef,
@@ -338,18 +338,46 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         select_simd_locals.insert(hdr, SelectVecLocals { vec_ptrs, v_vals });
     }
 
+    let mut frame = Frame::new(FrameLocals {
+        address: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
+        stack: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
+        stack_end: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
+    });
+    let words = |v: ValueId| aggregate_words(val_tys.get(&v)?, layout);
+    let mut phi_locals = Vec::new();
+
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
             if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(phi.id) {
                 let wty = full_ssa_wasm_val_ty(&phi.ty)?;
-                e.insert(alloc_local(wty, &mut next_local, &mut extra_local_types));
+                let local = alloc_local(wty, &mut next_local, &mut extra_local_types);
+                e.insert(local);
+                if let Some(words) = words(phi.id) {
+                    frame.add(phi.id, words);
+                    phi_locals.push((phi.id, local));
+                }
             }
         }
         for inst in &bb.insts {
             if let SsaOp::Param(pi, _) | SsaOp::ParamPtr(pi, _) = inst.op {
                 val_locals.insert(inst.id, pi as u32);
                 continue;
+            }
+            match &inst.op {
+                SsaOp::Alloca(ty) => frame.add(inst.id, layout.type_expr_word_width(ty)),
+                SsaOp::StructInit { name, .. } => {
+                    frame.add(inst.id, *layout.struct_widths.get(name)?);
+                }
+                SsaOp::VariantInit { typestate, .. } => {
+                    frame.add(inst.id, *layout.enum_widths.get(typestate)?);
+                }
+                SsaOp::Load { .. } | SsaOp::Call { .. } => {
+                    if let Some(words) = words(inst.id) {
+                        frame.add(inst.id, words);
+                    }
+                }
+                _ => {}
             }
             if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(inst.id) {
                 let wty = full_ssa_wasm_val_ty(&inst.ty)?;
@@ -366,6 +394,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     };
 
     let mut code = Vec::new();
+    frame.enter(&phi_locals, rt_helpers, mem_pool, &mut code);
     if let Some(pc) = pc_local {
         code.push(0x41);
         write_i64_sleb(&mut code, ssa.entry as i64);
@@ -394,7 +423,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
             (simd_loops.get(&bid), &simd_locals, pc_local)
         {
             emit_wasm_simd_loop(sl, &sc, simdl, &val_locals, &val_tys, &mut code)?;
-            emit_wasm_phi_copies(sl.cond_bb, sl.end_bb, ssa, &val_locals, &mut code);
+            emit_wasm_phi_copies(sl.cond_bb, sl.end_bb, ssa, &val_locals, &words, &mut code);
             code.push(0x41);
             write_i64_sleb(&mut code, sl.end_bb as i64);
             code.push(0x21);
@@ -456,6 +485,23 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     let to = SsaType::from_type_expr(to_ty);
                     emit_wasm_coerce(val_tys.get(val)?, &to, &mut code)?;
                 }
+                // The container that gets this value can live longer than the frame.
+                SsaOp::BoxI64(v) if words(*v).is_some() => {
+                    let words = words(*v)? as u32;
+                    code.push(0x42);
+                    write_i64_sleb(&mut code, i64::from(words) * 8);
+                    code.push(0x10);
+                    write_u32_leb(&mut code, rt_helpers.require(RtHelper::CallAlloc, mem_pool));
+                    code.push(0x21);
+                    write_u32_leb(&mut code, sc.ptr);
+                    get(v, &mut code)?;
+                    code.extend([0xA7, 0x21]);
+                    write_u32_leb(&mut code, sc.src);
+                    emit_copy_words(sc.src, sc.ptr, 0, words, &mut code);
+                    code.push(0x20);
+                    write_u32_leb(&mut code, sc.ptr);
+                    code.push(0xAD); // i64.extend_i32_u
+                }
                 SsaOp::BoxI64(v) => {
                     get(v, &mut code)?;
                     match full_ssa_wasm_val_ty(val_tys.get(v)?)? {
@@ -494,26 +540,27 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     write_u32_leb(&mut code, target_idx);
                     let ret = SsaType::from_type_expr(&callee_def.ret_ty);
                     emit_wasm_coerce(&ret, &inst.ty, &mut code)?;
+                    if words(inst.id).is_some() {
+                        frame.keep(inst.id, &sc, &mut code);
+                    }
                 }
                 SsaOp::ExternCall { callee, args, .. } => {
                     for av in args {
                         get(av, &mut code)?;
                     }
+                    let call = RtHelper::RpcCall(*fn_indices.get(callee)?);
                     code.push(0x10);
-                    write_u32_leb(&mut code, *fn_indices.get(callee)?);
+                    write_u32_leb(&mut code, rt_helpers.require(call, mem_pool));
                 }
-                SsaOp::Alloca(aty) => {
-                    let w = layout.type_expr_word_width(aty).max(1) as u32;
-                    emit_wasm_alloc_const(w * 8, &sc, rt_helpers, mem_pool, &mut code);
-                    code.push(0x20);
-                    write_u32_leb(&mut code, sc.ptr);
+                SsaOp::Alloca(_) => {
+                    frame.push_address(inst.id, &mut code);
                     code.push(0xAD); // i64.extend_i32_u
                 }
                 SsaOp::StructInit { name, fields } => {
-                    let total_w = *layout.struct_widths.get(name)? as u32;
                     let flayout = layout.struct_field_layouts.get(name)?;
-                    let size = total_w.max(1) * 8;
-                    emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
+                    frame.push_address(inst.id, &mut code);
+                    code.push(0x21);
+                    write_u32_leb(&mut code, sc.ptr);
                     for (fv, field) in fields.iter().zip(flayout) {
                         let value = (*val_locals.get(fv)?, val_tys.get(fv)?);
                         emit_store_field(value, field, 0, layout, &sc, &mut code)?;
@@ -527,9 +574,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     variant_idx,
                     fields,
                 } => {
-                    let total_w = layout.enum_widths.get(typestate).copied().unwrap_or(1) as u32;
-                    let size = total_w.max(1) * 8;
-                    emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
+                    frame.push_address(inst.id, &mut code);
+                    code.push(0x21);
+                    write_u32_leb(&mut code, sc.ptr);
                     // Store tag at offset 0
                     code.push(0x20);
                     write_u32_leb(&mut code, sc.ptr);
@@ -645,29 +692,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 }
                 SsaOp::Load { ptr, ty } => {
                     if is_linear_mem_agg(ty, layout) {
-                        let w = layout.type_expr_word_width(ty);
-                        let size = (w.max(1) * 8) as u32;
-                        emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
                         get(ptr, &mut code)?;
-                        code.push(0xA7);
-                        code.push(0x21);
-                        write_u32_leb(&mut code, sc.src);
-                        for k in 0..w {
-                            let off = (k * 8) as u32;
-                            code.push(0x20);
-                            write_u32_leb(&mut code, sc.ptr);
-                            code.push(0x20);
-                            write_u32_leb(&mut code, sc.src);
-                            code.push(0x29);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                            code.push(0x37);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                        }
-                        code.push(0x20);
-                        write_u32_leb(&mut code, sc.ptr);
-                        code.push(0xAD);
+                        frame.keep(inst.id, &sc, &mut code);
                     } else {
                         get(ptr, &mut code)?;
                         code.push(0xA7);
@@ -696,11 +722,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 SsaOp::Store { ptr, val } => {
                     has_result = false;
                     let vty = val_tys.get(val)?;
-                    if matches!(vty, SsaType::Agg(te) if is_linear_mem_agg(te, layout)) {
-                        let SsaType::Agg(te) = vty else {
-                            unreachable!()
-                        };
-                        let w = layout.type_expr_word_width(te);
+                    if let Some(words) = aggregate_words(vty, layout) {
                         get(ptr, &mut code)?;
                         code.push(0xA7);
                         code.push(0x21);
@@ -709,19 +731,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         code.push(0xA7);
                         code.push(0x21);
                         write_u32_leb(&mut code, sc.src);
-                        for k in 0..w {
-                            let off = (k * 8) as u32;
-                            code.push(0x20);
-                            write_u32_leb(&mut code, sc.ptr);
-                            code.push(0x20);
-                            write_u32_leb(&mut code, sc.src);
-                            code.push(0x29);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                            code.push(0x37);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                        }
+                        emit_copy_words(sc.src, sc.ptr, 0, words as u32, &mut code);
                     } else {
                         get(ptr, &mut code)?;
                         code.push(0xA7);
@@ -936,14 +946,13 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     code.push(0x00);
                 }
                 SsaOp::GlobalClockNow => {
-                    if is_wasi {
-                        let h = rt_helpers.require(RtHelper::WasiClockNs, mem_pool);
-                        code.push(0x10);
-                        write_u32_leb(&mut code, h);
+                    let clock = if is_wasi {
+                        rt_helpers.require(RtHelper::WasiClockNs, mem_pool)
                     } else {
-                        code.push(0x10);
-                        write_u32_leb(&mut code, IMPORT_CLOCK_NOW);
-                    }
+                        rt_helpers.clock_now()
+                    };
+                    code.push(0x10);
+                    write_u32_leb(&mut code, clock);
                 }
                 SsaOp::GlobalRandNext => {
                     if is_wasi {
@@ -1004,7 +1013,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
 
         match bb.term {
             Terminator::Jump(tgt) => {
-                emit_wasm_phi_copies(bb.id, tgt, ssa, &val_locals, &mut code);
+                emit_wasm_phi_copies(bb.id, tgt, ssa, &val_locals, &words, &mut code);
                 if let Some(pc) = pc_local {
                     code.push(0x41);
                     write_i64_sleb(&mut code, tgt as i64);
@@ -1030,7 +1039,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 }
                 code.push(0x04);
                 code.push(0x40);
-                emit_wasm_phi_copies(bb.id, then_bb, ssa, &val_locals, &mut code);
+                emit_wasm_phi_copies(bb.id, then_bb, ssa, &val_locals, &words, &mut code);
                 code.push(0x41);
                 write_i64_sleb(&mut code, then_bb as i64);
                 code.push(0x21);
@@ -1038,7 +1047,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 code.push(0x0C);
                 write_u32_leb(&mut code, 2);
                 code.push(0x05);
-                emit_wasm_phi_copies(bb.id, else_bb, ssa, &val_locals, &mut code);
+                emit_wasm_phi_copies(bb.id, else_bb, ssa, &val_locals, &words, &mut code);
                 code.push(0x41);
                 write_i64_sleb(&mut code, else_bb as i64);
                 code.push(0x21);
@@ -1057,6 +1066,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 } else {
                     emit_wasm_zero(ret_wty, &mut code);
                 }
+                frame.leave(&mut code);
                 if pc_local.is_some() {
                     code.push(0x0F);
                 }
