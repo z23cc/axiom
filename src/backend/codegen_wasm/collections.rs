@@ -11,6 +11,8 @@ use super::{
 use crate::ast::BinOp;
 use std::collections::BTreeMap;
 
+mod map;
+
 const VAL_V128: u8 = 0x7B;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +52,7 @@ pub(super) enum RtHelper {
     WasiFsRead,
     WasiFsWrite,
     StrAlloc,
+    StrCopy,
     StrPtr,
     StrByteLen,
     StrEqI32,
@@ -73,6 +76,8 @@ pub(super) enum RtHelper {
     StrBufPushSlice,
     StrBufPushU64,
     MapNew,
+    MapFind,
+    MapGrow,
     MapSet,
     MapGet,
     MapHas,
@@ -80,10 +85,12 @@ pub(super) enum RtHelper {
     MapClear,
     MapKeys,
     MapValues,
+    SMapFind,
     SMapSet,
     SMapGet,
     SMapHas,
     SMapRemove,
+    SMapKeys,
 }
 
 impl RtHelper {
@@ -130,6 +137,7 @@ impl RtHelper {
                 (vec![VAL_I64, VAL_I64], vec![VAL_I64])
             }
             RtHelper::StrToU64
+            | RtHelper::StrCopy
             | RtHelper::StrTrim
             | RtHelper::StrToLower
             | RtHelper::StrToUpper => (vec![VAL_I64], vec![VAL_I64]),
@@ -147,7 +155,13 @@ impl RtHelper {
             }
             RtHelper::StrBufPushSlice => (vec![VAL_I64, VAL_I64, VAL_I64, VAL_I64], vec![]),
             RtHelper::MapNew => (vec![], vec![VAL_I64]),
-            RtHelper::MapKeys | RtHelper::MapValues => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::MapFind | RtHelper::SMapFind => {
+                (vec![VAL_I64, VAL_I64, VAL_I32], vec![VAL_I32])
+            }
+            RtHelper::MapGrow => (vec![VAL_I32], vec![]),
+            RtHelper::MapKeys | RtHelper::SMapKeys | RtHelper::MapValues => {
+                (vec![VAL_I64], vec![VAL_I64])
+            }
             RtHelper::MapSet | RtHelper::SMapSet => (vec![VAL_I64, VAL_I64, VAL_I64], vec![]),
             RtHelper::MapGet | RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
                 (vec![VAL_I64, VAL_I64], vec![VAL_I64])
@@ -192,10 +206,22 @@ impl WasmRtHelpers {
             | RtHelper::StrBufWithCap
             | RtHelper::StrBufReserve
             | RtHelper::MapNew
-            | RtHelper::MapKeys
-            | RtHelper::MapValues
-            | RtHelper::MapSet => {
+            | RtHelper::MapGrow => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
+            }
+            RtHelper::MapKeys | RtHelper::MapValues => {
+                self.require(RtHelper::VecWithCap, mem_pool);
+            }
+            RtHelper::SMapKeys => {
+                self.require(RtHelper::VecWithCap, mem_pool);
+                self.require(RtHelper::StrCopy, mem_pool);
+            }
+            RtHelper::MapGet | RtHelper::MapHas | RtHelper::MapRemove => {
+                self.require(RtHelper::MapFind, mem_pool);
+            }
+            RtHelper::MapSet => {
+                self.require(RtHelper::MapFind, mem_pool);
+                self.require(RtHelper::MapGrow, mem_pool);
             }
             RtHelper::VecSortStr => {
                 self.require(RtHelper::StrGtI32, mem_pool);
@@ -203,7 +229,7 @@ impl WasmRtHelpers {
             RtHelper::VecContainsStr => {
                 self.require(RtHelper::StrEqI32, mem_pool);
             }
-            RtHelper::StrJoin | RtHelper::StrToLower | RtHelper::StrToUpper => {
+            RtHelper::StrCopy | RtHelper::StrJoin | RtHelper::StrToLower | RtHelper::StrToUpper => {
                 self.require(RtHelper::StrAlloc, mem_pool);
             }
             RtHelper::StrSplit => {
@@ -228,14 +254,17 @@ impl WasmRtHelpers {
                 self.require(RtHelper::StrBufReserve, mem_pool);
                 self.require(RtHelper::StrBufPushByte, mem_pool);
             }
-            RtHelper::SMapSet => {
-                self.require(RtHelper::BumpAlloc, mem_pool);
+            RtHelper::SMapFind => {
                 self.require(RtHelper::StrHashI32, mem_pool);
                 self.require(RtHelper::StrEqI32, mem_pool);
             }
+            RtHelper::SMapSet => {
+                self.require(RtHelper::SMapFind, mem_pool);
+                self.require(RtHelper::MapGrow, mem_pool);
+                self.require(RtHelper::StrCopy, mem_pool);
+            }
             RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
-                self.require(RtHelper::StrHashI32, mem_pool);
-                self.require(RtHelper::StrEqI32, mem_pool);
+                self.require(RtHelper::SMapFind, mem_pool);
             }
             RtHelper::WasiArg | RtHelper::WasiEnv => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
@@ -277,9 +306,7 @@ impl WasmRtHelpers {
             | RtHelper::StrToU64
             | RtHelper::StrEqSlice
             | RtHelper::StrSliceEq
-            | RtHelper::MapGet
-            | RtHelper::MapHas
-            | RtHelper::MapRemove
+            | RtHelper::MapFind
             | RtHelper::MapClear => {}
         }
         self.register(helper)
@@ -415,41 +442,48 @@ impl WasmRtHelpers {
                 self.idx(RtHelper::StrBufReserve),
                 self.idx(RtHelper::StrBufPushByte),
             ),
-            RtHelper::MapNew => emit_map_new(self.idx(RtHelper::BumpAlloc)),
-            RtHelper::MapKeys => emit_map_proj(self.idx(RtHelper::BumpAlloc), 8),
-            RtHelper::MapValues => emit_map_proj(self.idx(RtHelper::BumpAlloc), 16),
-            RtHelper::MapSet => emit_map_set(false, self.idx(RtHelper::BumpAlloc), 0, 0),
-            RtHelper::SMapSet => emit_map_set(
-                true,
-                self.idx(RtHelper::BumpAlloc),
-                self.idx(RtHelper::StrHashI32),
-                self.idx(RtHelper::StrEqI32),
+            RtHelper::StrCopy => emit_str_copy(self.idx(RtHelper::StrAlloc)),
+            RtHelper::MapNew => map::emit_new(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::MapFind => map::emit_find(map::Keys::Words),
+            RtHelper::SMapFind => map::emit_find(self.text_keys()),
+            RtHelper::MapGrow => map::emit_grow(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::MapSet => map::emit_set(
+                self.idx(RtHelper::MapFind),
+                self.idx(RtHelper::MapGrow),
+                None,
+                map::Keys::Words,
             ),
-            RtHelper::MapGet => emit_map_lookup(false, MapLookupOp::Get, VAL_I64, 0, 0),
-            RtHelper::MapHas => emit_map_lookup(false, MapLookupOp::Has, VAL_I32, 0, 0),
-            RtHelper::MapRemove => emit_map_lookup(false, MapLookupOp::Remove, VAL_I32, 0, 0),
-            RtHelper::MapClear => emit_map_clear(),
-            RtHelper::SMapGet => emit_map_lookup(
-                true,
-                MapLookupOp::Get,
-                VAL_I64,
-                self.idx(RtHelper::StrHashI32),
-                self.idx(RtHelper::StrEqI32),
+            RtHelper::SMapSet => map::emit_set(
+                self.idx(RtHelper::SMapFind),
+                self.idx(RtHelper::MapGrow),
+                Some(self.idx(RtHelper::StrCopy)),
+                self.text_keys(),
             ),
-            RtHelper::SMapHas => emit_map_lookup(
-                true,
-                MapLookupOp::Has,
-                VAL_I64,
-                self.idx(RtHelper::StrHashI32),
-                self.idx(RtHelper::StrEqI32),
+            RtHelper::MapGet | RtHelper::MapHas | RtHelper::MapRemove => {
+                let find = self.idx(RtHelper::MapFind);
+                map::emit_lookup(helper, find, map::Keys::Words)
+            }
+            RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
+                let find = self.idx(RtHelper::SMapFind);
+                map::emit_lookup(helper, find, self.text_keys())
+            }
+            RtHelper::MapClear => map::emit_clear(),
+            RtHelper::MapKeys => map::emit_project(self.idx(RtHelper::VecWithCap), map::KEY, None),
+            RtHelper::SMapKeys => map::emit_project(
+                self.idx(RtHelper::VecWithCap),
+                map::KEY,
+                Some(self.idx(RtHelper::StrCopy)),
             ),
-            RtHelper::SMapRemove => emit_map_lookup(
-                true,
-                MapLookupOp::Remove,
-                VAL_I64,
-                self.idx(RtHelper::StrHashI32),
-                self.idx(RtHelper::StrEqI32),
-            ),
+            RtHelper::MapValues => {
+                map::emit_project(self.idx(RtHelper::VecWithCap), map::VALUE, None)
+            }
+        }
+    }
+
+    fn text_keys(&self) -> map::Keys {
+        map::Keys::Text {
+            hash: self.idx(RtHelper::StrHashI32),
+            eq: self.idx(RtHelper::StrEqI32),
         }
     }
 }
@@ -968,6 +1002,44 @@ fn emit_str_alloc(bump_alloc_idx: u32) -> Vec<u8> {
     a.local_get(1);
     a.i64_extend_i32_u();
     a.finish(&[VAL_I32])
+}
+
+/// `(s: i64) -> (copy: i64)`
+fn emit_str_copy(str_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 1=source, 2=length, 3=copy, 4=i
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_load(0);
+    a.local_tee(2);
+    a.call(str_alloc_idx);
+    a.i32_wrap_i64();
+    a.local_set(3);
+    a.block();
+    a.loop_();
+    a.local_get(4);
+    a.local_get(2);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(3);
+    a.local_get(4);
+    a.i32_add();
+    a.local_get(1);
+    a.local_get(4);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_store8(4);
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(4);
+    a.br(0);
+    a.end();
+    a.end();
+    a.local_get(3);
+    a.i64_extend_i32_u();
+    a.finish(&[VAL_I32; 4])
 }
 
 /// `(s: i64) -> (utf8_byte_ptr: i32)` returns linear-memory offset of the first UTF-8 byte.
@@ -1856,415 +1928,6 @@ fn emit_str_slice_eq() -> Vec<u8> {
 
     a.i32_const(1);
     a.finish(&[VAL_I32, VAL_I64, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
-}
-
-fn emit_key_hash_i32(a: &mut WasmAsm, key_local: u32, is_str_key: bool, str_hash_idx: u32) {
-    a.local_get(key_local);
-    if is_str_key {
-        a.call(str_hash_idx);
-    } else {
-        a.i64_const(0x9e37_79b9_7f4a_7c15u64 as i64);
-        a.i64_mul();
-        a.i64_const(32);
-        a.i64_shr_u();
-        a.i32_wrap_i64();
-    }
-}
-
-fn emit_key_eq_i32(
-    a: &mut WasmAsm,
-    ek_local: u32,
-    key_local: u32,
-    is_str_key: bool,
-    str_eq_idx: u32,
-) {
-    a.local_get(ek_local);
-    a.local_get(key_local);
-    if is_str_key {
-        a.call(str_eq_idx);
-    } else {
-        a.i64_eq();
-    }
-}
-
-/// `() -> (handle: i64)`: header `[entries: i32, len: i32, cap: i32, used: i32]` with 16 slots.
-fn emit_map_new(bump_alloc_idx: u32) -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // locals: 0=hdr, 1=entries
-    a.i64_const(16);
-    a.call(bump_alloc_idx);
-    a.local_set(0);
-    a.i64_const(16 * 24);
-    a.call(bump_alloc_idx);
-    a.local_set(1);
-
-    a.local_get(0);
-    a.local_get(1);
-    a.i32_store(0);
-    a.local_get(0);
-    a.i32_const(0);
-    a.i32_store(4);
-    a.local_get(0);
-    a.i32_const(16);
-    a.i32_store(8);
-    a.local_get(0);
-    a.i32_const(0);
-    a.i32_store(12);
-
-    a.local_get(0);
-    a.i64_extend_i32_u();
-    a.finish(&[VAL_I32, VAL_I32])
-}
-
-/// `(h: i64, key: i64, val: i64) -> ()` open-addressing hash map set with automatic 2x rehash.
-fn emit_map_set(
-    is_str_key: bool,
-    bump_alloc_idx: u32,
-    str_hash_idx: u32,
-    str_eq_idx: u32,
-) -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // params: 0=h, 1=key, 2=val
-    // locals: 3=hdr, 4=entries, 5=cap, 6=mask, 7=slot, 8=ep, 9=first_tomb,
-    //         10=old_entries, 11=old_cap, 12=i (all i32);
-    //         13=st, 14=rk, 15=rv (all i64)
-    a.local_get(0);
-    a.i32_wrap_i64();
-    a.local_tee(3);
-    a.i32_eqz();
-    a.if_void();
-    a.ret();
-    a.end();
-
-    a.local_get(3);
-    a.i32_load(8);
-    a.local_set(5); // cap
-
-    // Rehash if (used + 1) * 2 > cap
-    a.local_get(3);
-    a.i32_load(12);
-    a.i32_const(1);
-    a.i32_add();
-    a.i32_const(1);
-    a.i32_shl();
-    a.local_get(5);
-    a.i32_gt_u();
-    a.if_void();
-    a.local_get(3);
-    a.i32_load(0);
-    a.local_set(10); // old_entries
-    a.local_get(5);
-    a.local_set(11); // old_cap
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_shl();
-    a.local_tee(5); // cap *= 2
-    a.i64_extend_i32_u();
-    a.i64_const(24);
-    a.i64_mul();
-    a.call(bump_alloc_idx);
-    a.local_set(4); // new entries (zero-filled!)
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_sub();
-    a.local_set(6); // mask
-
-    a.i32_const(0);
-    a.local_set(12); // i = 0
-    a.block();
-    a.loop_();
-    a.local_get(12);
-    a.local_get(11);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(10);
-    a.local_get(12);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.local_tee(8);
-    a.i64_load(0);
-    a.i64_const(1);
-    a.i64_eq();
-    a.if_void();
-    a.local_get(8);
-    a.i64_load(8);
-    a.local_set(14); // rk
-    a.local_get(8);
-    a.i64_load(16);
-    a.local_set(15); // rv
-    emit_key_hash_i32(&mut a, 14, is_str_key, str_hash_idx);
-    a.local_get(6);
-    a.i32_and();
-    a.local_set(7); // slot
-    a.block();
-    a.loop_();
-    a.local_get(4);
-    a.local_get(7);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.local_tee(8);
-    a.i64_load(0);
-    a.i64_eqz();
-    a.br_if(1);
-    a.local_get(7);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_get(6);
-    a.i32_and();
-    a.local_set(7);
-    a.br(0);
-    a.end();
-    a.end();
-    a.local_get(8);
-    a.i64_const(1);
-    a.i64_store(0);
-    a.local_get(8);
-    a.local_get(14);
-    a.i64_store(8);
-    a.local_get(8);
-    a.local_get(15);
-    a.i64_store(16);
-    a.end();
-    a.local_get(12);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(12);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(3);
-    a.local_get(4);
-    a.i32_store(0);
-    a.local_get(3);
-    a.local_get(5);
-    a.i32_store(8);
-    a.local_get(3);
-    a.local_get(3);
-    a.i32_load(4);
-    a.i32_store(12); // used = len
-    a.end();
-
-    // Probe and insert/update
-    a.local_get(3);
-    a.i32_load(0);
-    a.local_set(4);
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_sub();
-    a.local_set(6);
-    emit_key_hash_i32(&mut a, 1, is_str_key, str_hash_idx);
-    a.local_get(6);
-    a.i32_and();
-    a.local_set(7);
-    a.i32_const(-1);
-    a.local_set(9); // first_tomb = -1
-
-    a.block();
-    a.loop_();
-    a.local_get(4);
-    a.local_get(7);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.local_tee(8);
-    a.i64_load(0);
-    a.local_tee(13);
-    a.i64_eqz();
-    a.if_void();
-    a.local_get(9);
-    a.i32_const(-1);
-    a.i32_ne();
-    a.if_void();
-    a.local_get(4);
-    a.local_get(9);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.local_set(8);
-    a.else_();
-    a.local_get(3);
-    a.local_get(3);
-    a.i32_load(12);
-    a.i32_const(1);
-    a.i32_add();
-    a.i32_store(12); // used++
-    a.end();
-    a.local_get(8);
-    a.i64_const(1);
-    a.i64_store(0);
-    a.local_get(8);
-    a.local_get(1);
-    a.i64_store(8);
-    a.local_get(8);
-    a.local_get(2);
-    a.i64_store(16);
-    a.local_get(3);
-    a.local_get(3);
-    a.i32_load(4);
-    a.i32_const(1);
-    a.i32_add();
-    a.i32_store(4); // len++
-    a.ret();
-    a.end();
-
-    a.local_get(13);
-    a.i64_const(1);
-    a.i64_eq();
-    a.if_void();
-    a.local_get(8);
-    a.i64_load(8);
-    a.local_set(14);
-    emit_key_eq_i32(&mut a, 14, 1, is_str_key, str_eq_idx);
-    a.if_void();
-    a.local_get(8);
-    a.local_get(2);
-    a.i64_store(16);
-    a.ret();
-    a.end();
-    a.else_();
-    a.local_get(9);
-    a.i32_const(-1);
-    a.i32_eq();
-    a.if_void();
-    a.local_get(7);
-    a.local_set(9);
-    a.end();
-    a.end();
-
-    a.local_get(7);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_get(6);
-    a.i32_and();
-    a.local_set(7);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
-        VAL_I64, VAL_I64, VAL_I64,
-    ])
-}
-
-#[derive(Clone, Copy)]
-enum MapLookupOp {
-    Get,
-    Has,
-    Remove,
-}
-
-fn emit_map_lookup(
-    is_str_key: bool,
-    op: MapLookupOp,
-    ret_wty: u8,
-    str_hash_idx: u32,
-    str_eq_idx: u32,
-) -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    let emit_const = |asm: &mut WasmAsm, v: i32| {
-        if ret_wty == VAL_I32 {
-            asm.i32_const(v);
-        } else {
-            asm.i64_const(v as i64);
-        }
-    };
-    // params: 0=h, 1=key
-    // locals: 2=hdr, 3=entries, 4=mask, 5=slot, 6=ep (i32); 7=st, 8=rk (i64)
-    a.local_get(0);
-    a.i32_wrap_i64();
-    a.local_tee(2);
-    a.i32_eqz();
-    a.if_void();
-    emit_const(&mut a, 0);
-    a.ret();
-    a.end();
-
-    a.local_get(2);
-    a.i32_load(0);
-    a.local_set(3);
-    a.local_get(2);
-    a.i32_load(8);
-    a.i32_const(1);
-    a.i32_sub();
-    a.local_set(4);
-    emit_key_hash_i32(&mut a, 1, is_str_key, str_hash_idx);
-    a.local_get(4);
-    a.i32_and();
-    a.local_set(5);
-
-    a.block();
-    a.loop_();
-    a.local_get(3);
-    a.local_get(5);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.local_tee(6);
-    a.i64_load(0);
-    a.local_tee(7);
-    a.i64_eqz();
-    a.if_void();
-    emit_const(&mut a, 0);
-    a.ret();
-    a.end();
-
-    a.local_get(7);
-    a.i64_const(1);
-    a.i64_eq();
-    a.if_void();
-    a.local_get(6);
-    a.i64_load(8);
-    a.local_set(8);
-    emit_key_eq_i32(&mut a, 8, 1, is_str_key, str_eq_idx);
-    a.if_void();
-    match op {
-        MapLookupOp::Get => {
-            a.local_get(6);
-            a.i64_load(16);
-            a.ret();
-        }
-        MapLookupOp::Has => {
-            emit_const(&mut a, 1);
-            a.ret();
-        }
-        MapLookupOp::Remove => {
-            a.local_get(6);
-            a.i64_const(2); // tombstone
-            a.i64_store(0);
-            a.local_get(6);
-            a.i64_const(0);
-            a.i64_store(16);
-            a.local_get(2);
-            a.local_get(2);
-            a.i32_load(4);
-            a.i32_const(1);
-            a.i32_sub();
-            a.i32_store(4);
-            emit_const(&mut a, 1);
-            a.ret();
-        }
-    }
-    a.end();
-    a.end();
-
-    a.local_get(5);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_get(4);
-    a.i32_and();
-    a.local_set(5);
-    a.br(0);
-    a.end();
-    a.end();
-
-    emit_const(&mut a, 0);
-    a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64, VAL_I64,
-    ])
 }
 
 /// WebAssembly SIMD128 (`v128`) 2-lane `i64x2.add` reduction for `Vec.sum` (`(vec: i64) -> i64`).
@@ -3351,106 +3014,6 @@ fn emit_vec_sort(kind: VecSortKind, str_gt_idx: u32) -> Vec<u8> {
     ])
 }
 
-/// `(map: i64) -> (vec: i64)`: project occupied Map/SMap slots (`field_offset`: 8=keys, 16=values).
-fn emit_map_proj(bump_alloc_idx: u32, field_offset: u32) -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // param: 0=map(i64)
-    // locals: 1=mhdr, 2=entries, 3=cap, 4=vhdr, 5=vdata, 6=vcap, 7=i, 8=out_len, 9=ep (all i32)
-    a.i64_const(16);
-    a.call(bump_alloc_idx);
-    a.local_set(4); // vhdr
-
-    a.local_get(0);
-    a.i32_wrap_i64();
-    a.local_tee(1);
-    a.i32_eqz();
-    a.if_void();
-    a.local_get(4);
-    a.i64_extend_i32_u();
-    a.ret();
-    a.end();
-
-    a.local_get(1);
-    a.i32_load(0);
-    a.local_set(2); // entries
-    a.local_get(1);
-    a.i32_load(4);
-    a.local_tee(6); // vcap = len
-    a.i32_const(4);
-    a.i32_lt_u();
-    a.if_void();
-    a.i32_const(4);
-    a.local_set(6);
-    a.end();
-    a.local_get(6);
-    a.i64_extend_i32_u();
-    a.i64_const(3);
-    a.i64_shl();
-    a.call(bump_alloc_idx);
-    a.local_set(5); // vdata
-
-    a.local_get(4);
-    a.local_get(5);
-    a.i32_store(0);
-    a.local_get(4);
-    a.local_get(6);
-    a.i32_store(8);
-
-    a.local_get(1);
-    a.i32_load(8);
-    a.local_set(3); // cap
-    a.i32_const(0);
-    a.local_set(7); // i
-    a.i32_const(0);
-    a.local_set(8); // out_len
-
-    a.block();
-    a.loop_();
-    a.local_get(7);
-    a.local_get(3);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(2);
-    a.local_get(7);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.local_tee(9); // ep
-    a.i64_load(0);
-    a.i64_const(1);
-    a.i64_eq();
-    a.if_void();
-    a.local_get(5);
-    a.local_get(8);
-    a.i32_const(3);
-    a.i32_shl();
-    a.i32_add();
-    a.local_get(9);
-    a.i64_load(field_offset);
-    a.i64_store(0);
-    a.local_get(8);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(8);
-    a.end();
-    a.local_get(7);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(7);
-    a.br(0);
-    a.end();
-    a.end();
-
-    a.local_get(4);
-    a.local_get(8);
-    a.i32_store(4);
-    a.local_get(4);
-    a.i64_extend_i32_u();
-    a.finish(&[
-        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
-    ])
-}
-
 /// `(s: i64, delim: i64) -> (vec: i64)`: split string `s` by `delim` into `Vec<str>`.
 fn emit_str_split(bump_alloc_idx: u32, str_alloc_idx: u32, vec_push_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
@@ -4351,51 +3914,6 @@ fn emit_vec_slice(bump_alloc_idx: u32) -> Vec<u8> {
     a.finish(&[
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
     ])
-}
-
-/// `(map: i64) -> ()`: clears len and all entry states in a WASM linear-memory Map/SMap.
-fn emit_map_clear() -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // param: 0=m; locals: 1=mp(i32), 2=entries(i32), 3=cap(i32), 4=i(i32)
-    a.local_get(0);
-    a.i32_wrap_i64();
-    a.local_tee(1);
-    a.i32_eqz();
-    a.if_void();
-    a.ret();
-    a.end();
-    a.local_get(1);
-    a.i32_load(0);
-    a.local_set(2); // entries
-    a.local_get(1);
-    a.i32_load(8);
-    a.local_set(3); // cap
-    a.local_get(1);
-    a.i32_const(0);
-    a.i32_store(4); // len = 0
-    a.i32_const(0);
-    a.local_set(4);
-    a.block();
-    a.loop_();
-    a.local_get(4);
-    a.local_get(3);
-    a.i32_ge_u();
-    a.br_if(1);
-    a.local_get(2);
-    a.local_get(4);
-    a.i32_const(24);
-    a.i32_mul();
-    a.i32_add();
-    a.i32_const(0);
-    a.i32_store(0); // state = EMPTY (0)
-    a.local_get(4);
-    a.i32_const(1);
-    a.i32_add();
-    a.local_set(4);
-    a.br(0);
-    a.end();
-    a.end();
-    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32])
 }
 
 /// WASI preview1 (`clock_time_get` = func 3): monotonic clock milliseconds `() -> i64`.
