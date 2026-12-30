@@ -16,6 +16,7 @@ use crate::ast::*;
 use crate::backend::codegen_llvm::{compile_to_native, emit_llvm_ir};
 use crate::backend::codegen_x86_64::jit_run_native;
 use crate::backend::jit_rt::{axiom_mem_freed_allocs, axiom_mem_live_allocs};
+use crate::backend::worker::program_starts;
 use crate::json::esc;
 use crate::opt::mono::specialize_module;
 use crate::opt::soa_vec::{name_in_columns, vector_of_column};
@@ -804,7 +805,14 @@ fn measure_live_memory(m: &Module, proven_fns: &BTreeSet<String>) -> Option<Live
         return None;
     }
 
-    // 1. Measure native JIT tracked heap leak delta (`Mem.live_allocs()` / `Mem.freed_allocs()`).
+    // 1. Compile to a temporary native binary. Only the program counts for its time limit.
+    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let bin_path =
+        std::env::temp_dir().join(format!("axiom_mem_prof_{}_{}", std::process::id(), seq));
+    let compiled = compile_to_native(m, proven_fns, &bin_path, false);
+    program_starts();
+
+    // 2. Measure native JIT tracked heap leak delta (`Mem.live_allocs()` / `Mem.freed_allocs()`).
     let (jit_live_delta, jit_freed_delta) = {
         let live_before = unsafe { axiom_mem_live_allocs() } as i64;
         let freed_before = unsafe { axiom_mem_freed_allocs() };
@@ -821,11 +829,7 @@ fn measure_live_memory(m: &Module, proven_fns: &BTreeSet<String>) -> Option<Live
         }
     };
 
-    // 2. Compile to temporary native binary and run under OS `/usr/bin/time`.
-    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let bin_path =
-        std::env::temp_dir().join(format!("axiom_mem_prof_{}_{}", std::process::id(), seq));
-    let compiled = compile_to_native(m, proven_fns, &bin_path, false);
+    // 3. Run the binary under OS `/usr/bin/time`.
     if compiled.is_err() {
         let _ = fs::remove_file(&bin_path);
         return Some(LiveMemSample {
