@@ -125,89 +125,11 @@ impl<'a> Interpreter<'a> {
                     return Ok(Value::U64(total));
                 }
                 "gpu_apply" => {
-                    let gpu_fn = match args.get(1).map(|a| &a.expr) {
-                        Some(Expr::Var(n, _)) => n.clone(),
-                        _ => {
-                            return Err(RuntimeFault::RuntimeError(
-                                "gpu_apply expects @gpu fn name".into(),
-                            ))
-                        }
-                    };
-                    let extra_arg = if let Some(a2) = args.get(2) {
-                        Some(self.eval_expr(&a2.expr, env)?)
-                    } else {
-                        None
-                    };
-                    let n = self
-                        .world
-                        .tables
-                        .get(receiver)
-                        .map(|r| r.len())
-                        .unwrap_or(0);
-                    for idx in 0..n {
-                        let cur_val = self.world.tables[receiver][idx]
-                            .get(&col_name)
-                            .cloned()
-                            .unwrap_or(Value::U64(0));
-                        let mut cargs = match &extra_arg {
-                            Some(ea) => vec![cur_val, ea.clone()],
-                            None => vec![cur_val],
-                        };
-                        let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
-                        if let Some(rows) = self.world.tables.get_mut(receiver) {
-                            let new_val = keep_int_ty(rows[idx].get(&col_name), new_val);
-                            rows[idx].insert(col_name.clone(), new_val);
-                        }
-                    }
+                    self.gpu_apply(receiver, args, 1, env)?;
                     return Ok(Value::Unit);
                 }
                 "gpu_apply2" => {
-                    let col_b = match args.get(1).map(|a| &a.expr) {
-                        Some(Expr::Var(n, _)) => n.clone(),
-                        _ => {
-                            return Err(RuntimeFault::RuntimeError(
-                                "gpu_apply2 expects second column name".into(),
-                            ))
-                        }
-                    };
-                    let gpu_fn = match args.get(2).map(|a| &a.expr) {
-                        Some(Expr::Var(n, _)) => n.clone(),
-                        _ => {
-                            return Err(RuntimeFault::RuntimeError(
-                                "gpu_apply2 expects @gpu fn name".into(),
-                            ))
-                        }
-                    };
-                    let extra_arg = if let Some(a3) = args.get(3) {
-                        Some(self.eval_expr(&a3.expr, env)?)
-                    } else {
-                        None
-                    };
-                    let n = self
-                        .world
-                        .tables
-                        .get(receiver)
-                        .map(|r| r.len())
-                        .unwrap_or(0);
-                    for idx in 0..n {
-                        let va = self.world.tables[receiver][idx]
-                            .get(&col_name)
-                            .cloned()
-                            .unwrap_or(Value::U64(0));
-                        let vb = self.world.tables[receiver][idx]
-                            .get(&col_b)
-                            .cloned()
-                            .unwrap_or(Value::U64(0));
-                        let mut cargs = match &extra_arg {
-                            Some(ea) => vec![va, vb, ea.clone()],
-                            None => vec![va, vb],
-                        };
-                        let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
-                        if let Some(rows) = self.world.tables.get_mut(receiver) {
-                            let new_val = keep_int_ty(rows[idx].get(&col_name), new_val);
-                            rows[idx].insert(col_name.clone(), new_val);
-                        }
-                    }
+                    self.gpu_apply(receiver, args, 2, env)?;
                     return Ok(Value::Unit);
                 }
                 _ => unreachable!(),

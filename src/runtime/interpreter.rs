@@ -8,6 +8,7 @@ use std::ffi::{c_void, CStr};
 use std::sync::Arc;
 
 mod expr;
+mod gpu;
 mod input;
 mod int_ty;
 pub(crate) mod live;
