@@ -57,10 +57,12 @@ impl Checker<'_> {
         let (a, b) = (plain(a), plain(b));
         let is_open =
             |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if self.active_type_params.contains(n));
-        let is_number = |ty: &TypeExpr| ty.is_numeric() || matches!(ty, TypeExpr::Key(_));
+        let is_word =
+            |ty: &TypeExpr| matches!(ty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Key(_));
         is_open(&a)
             || is_open(&b)
-            || (is_number(&a) && is_number(&b))
+            || (is_word(&a) && is_word(&b))
+            || (a.is_numeric() && b.is_numeric())
             || self.types_branch_compatible(&a, &b)
             || self
                 .enum_of(&a)
