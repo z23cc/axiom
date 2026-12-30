@@ -1018,10 +1018,10 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     }
                     let s = *span;
                     let mut fn_subst: BTreeMap<String, HofArg> = BTreeMap::new();
-                    let mut non_fn_args: Vec<CallArg> = Vec::new();
-                    let mut non_fn_params: Vec<Param> = Vec::new();
-                    let mut cap_params: Vec<Param> = Vec::new();
-                    let mut cap_args: Vec<CallArg> = Vec::new();
+                    // What a closure captures stands where the closure stood, so that it is read
+                    // before the arguments after it run.
+                    let mut spec_args: Vec<CallArg> = Vec::new();
+                    let mut spec_params: Vec<Param> = Vec::new();
 
                     for (param, arg) in tpl.params.iter().zip(args.iter()) {
                         if let Some((fparams, fret)) = param.ty.parse_fn_type() {
@@ -1079,8 +1079,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                                         ..CallArg::read(Expr::Var(name, s))
                                     };
                                     caps.push(arg(cap.clone()));
-                                    cap_args.push(arg(kept));
-                                    cap_params.push(Param {
+                                    spec_args.push(arg(kept));
+                                    spec_params.push(Param {
                                         name: cap,
                                         ..p.clone()
                                     });
@@ -1139,8 +1139,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                                 return;
                             }
                         } else {
-                            non_fn_params.push(param.clone());
-                            non_fn_args.push(arg.clone());
+                            spec_params.push(param.clone());
+                            spec_args.push(arg.clone());
                         }
                     }
 
@@ -1148,13 +1148,11 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     let spec_name = format!("{}__hof_{}", tpl.name, self.counter);
                     let mut spec = tpl.clone();
                     spec.name = spec_name.clone();
-                    spec.params = non_fn_params;
-                    spec.params.extend(cap_params);
-                    non_fn_args.extend(cap_args);
+                    spec.params = spec_params;
                     subst_hof_block(&mut spec.body, &fn_subst);
                     self.helpers.push(spec);
                     *callee = spec_name;
-                    *args = non_fn_args;
+                    *args = spec_args;
                 }
                 Expr::Binary { lhs, rhs, .. } => {
                     self.rewrite_expr(lhs, locals, var_tys, local_closures);
