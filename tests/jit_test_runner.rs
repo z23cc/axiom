@@ -93,12 +93,12 @@ fn the_jit_agrees_with_the_interpreter_on_every_test() {
 #[test]
 fn a_fault_that_only_jit_code_has_fails_the_test() {
     let source = r#"module capacity
-        test "capacity" { let v = Vec.with_capacity(u64.MAX); assert_eq(v.len(), 0); }"#;
+        test "capacity" { let v = Vec.with_capacity(1_125_899_906_842_624); assert_eq(v.len(), 0); }"#;
     verdicts(source, &["test"], 0);
     let (names, out) = verdicts(source, &["test", "--jit"], 1);
     assert_eq!(names, [vec![], vec!["capacity".to_string()]], "{out}");
     assert!(
-        out.contains("only in JIT code: Vec capacity overflow"),
+        out.contains("only in JIT code: Vec allocation failed"),
         "{out}"
     );
 }

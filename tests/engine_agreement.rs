@@ -437,7 +437,7 @@ fn assert_eq_compares_like_an_assertion() {
         struct Pair { x: u64, y: u64 }
         fn main() -> u64 { assert_eq(Pair { x: 1, y: 2 }, Pair { x: 1, y: 3 }); 42 }";
     stops(source, "assertion failed", 102);
-    let (_, err) = support::cli(source, &["run"], 2);
+    let (_, err) = support::cli(source, &["run"], 1);
     assert!(err.contains("assert_eq failed"), "{err}");
 }
 
