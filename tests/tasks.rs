@@ -611,6 +611,365 @@ fn join_all_waits_for_the_tasks_after_a_parallel_loop() {
     );
 }
 
+const PARALLEL: &str = "module m
+struct P { x: u64, y: u64 }
+struct D { p: P, t: (u64, u64), v: Vec }
+enum E { A { n: u64 }, B }
+impl P { fn add(mut self, n: u64) { self.x += n; } fn sum(self) -> u64 { self.x + self.y } }
+fn inc(mut x: u64) { x += 5; }
+fn put(mut p: P, n: u64) { p.x = n; }";
+
+#[test]
+fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
+    for (body, value) in [
+        (
+            "let mut a = 0; let mut b = 0;
+             parallel { for i in 0..10 { a += i; } for i in 0..10 { b += i * 2; } }
+             a * 1000 + b",
+            45090,
+        ),
+        (
+            "let mut a: i64 = 0; let mut b = true;
+             parallel { for i in 0..3 { a -= 5; } if b { b = false; } }
+             if a == -15 && !b { 42 } else { 0 }",
+            42,
+        ),
+        // Only a loop with more than 1024 turns is split.
+        (
+            "let mut a = 0; let mut b = 0;
+             parallel {
+                 par_for i in 0..3000 reduce(+: a) { a += i; }
+                 par_for i in 0..10 reduce(+: b) { b += i * 2; }
+             }
+             a * 1000 + b",
+            4498500090,
+        ),
+        (
+            "let mut a = 1; let mut b = 0;
+             for k in 0..5 { parallel { if k < 9 { a = a * 2; } if k < 9 { b += k; } } }
+             a * 100 + b",
+            3210,
+        ),
+        // The condition of the loop reads what a branch sets.
+        (
+            "let mut a = 0; let mut b = 0;
+             while a < 10 { parallel { if b < 99 { b += 2; } if a < 50 { a += 1; } } }
+             a * 100 + b",
+            1020,
+        ),
+        (
+            "let mut a = 0; let mut b = 0; let mut c = 0;
+             parallel {
+                 parallel { if a == 0 { a = 1; } if b == 0 { b = 2; } }
+                 if c == 0 { c = 3; }
+             }
+             a * 100 + b * 10 + c",
+            123,
+        ),
+        (
+            "let mut a = 0.5; let mut b = \"b\";
+             parallel { if a < 1.0 { a = 2.25; } if b == \"b\" { b = Str.concat(b, \"cd\"); } }
+             if a == 2.25 && b == \"bcd\" { 42 } else { 0 }",
+            42,
+        ),
+        (
+            "let mut a = 0; let mut b = 1; parallel { inc(mut a); inc(mut b); } a * 100 + b",
+            506,
+        ),
+        (
+            "let mut p = P { x: 1, y: 2 }; let mut q = P { x: 3, y: 4 };
+             parallel { if p.x == 1 { p = P { x: 7, y: 8 }; } for i in 0..3 { q.y += 1; } }
+             p.x * 1000 + p.y * 100 + q.x * 10 + q.y",
+            7837,
+        ),
+        (
+            "let mut p = P { x: 1, y: 2 }; let mut q = P { x: 3, y: 4 };
+             parallel { inc(mut p.y); q.add(6); }
+             p.x * 1000 + p.y * 100 + q.x * 10 + q.y",
+            1794,
+        ),
+        (
+            "let k = 1; let mut a: Option<u64> = None; let mut b: E = E.A { n: 2 };
+             parallel { if k == 1 { a = Some(7); } if k == 1 { b = E.B; } }
+             let x = match a { Some(n) => n, None => 0 };
+             let y = match b { E.A(s) => s.n, E.B => 5 };
+             x * 10 + y",
+            75,
+        ),
+        (
+            "let mut n = 0;
+             for r in 0..50 { arena {
+                 let mut a = [1]; let mut b = [2];
+                 parallel { if a.len() == 1 { a = [r, 2, 3]; } if b.len() == 1 { b = [1, r]; } }
+                 let other = [9, 9, 9, 9];
+                 n += a.sum() + b.sum() + other.len();
+             } }
+             n",
+            2950,
+        ),
+        // The block is itself in a worker.
+        (
+            "let mut s = 0;
+             par_for i in 0..1500 reduce(+: s) {
+                 let mut a = 0; let mut b = 0;
+                 parallel { if i < 9999 { a = i; } if i < 9999 { b = 1; } }
+                 s += a + b;
+             }
+             s",
+            1125750,
+        ),
+        // The function has a value that is not a number.
+        (
+            "let p = P { x: 1, y: 2 }; let mut a = 0; let mut b = 0;
+             parallel { a = 5; b = 6; }
+             a * 100 + b * 10 + p.x",
+            561,
+        ),
+    ] {
+        let source = format!("{PARALLEL}\nfn main() -> u64 {{ {body} }}");
+        engines::agree(&source, value);
+    }
+
+    let each = |text: fn(u64) -> String| (0..20).map(text).collect::<String>();
+    let source = format!(
+        "module m fn main() -> u64 {{ {} parallel {{ {} }} 0 {} }}",
+        each(|i| format!("let mut v{i} = {i}; ")),
+        each(|i| format!("if v{i} < 99 {{ v{i} = v{i} * 2 + 1; }} ")),
+        each(|i| format!("+ v{i} * {} ", i + 1)),
+    );
+    engines::agree(&source, 5530);
+}
+
+#[test]
+fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
+    for (body, value) in [
+        (
+            "let d = D { p: P { x: 1, y: 2 }, t: (3, 4), v: [1, 2] }; let mut s = 0;
+             par_for i in 0..1500 reduce(+: s) {
+                 let (a, b) = d.t; s += d.p.x + d.p.y + a + b + d.v.len();
+             }
+             s",
+            18000,
+        ),
+        (
+            "let t = (3, 4); let e: E = E.A { n: 4 }; let mut s = 0;
+             par_for i in 0..1500 reduce(+: s) {
+                 let (a, b) = t; s += a * b + match e { E.A(v) => v.n, E.B => 0 };
+             }
+             s",
+            24000,
+        ),
+        (
+            "let p = P { x: 3, y: 4 }; let o: Option<u64> = Some(5); let mut s = 0;
+             par_for i in 0..1500 reduce(+: s) { s += p.sum() + match o { Some(n) => n, None => 0 }; }
+             s",
+            18000,
+        ),
+        // Each loop sees the value of its time.
+        (
+            "let mut p = P { x: 0, y: 4 }; let mut s = 0;
+             for k in 0..2 { p.x = k; par_for i in 0..1100 reduce(+: s) { s += p.x * 10 + p.y; } }
+             s",
+            19800,
+        ),
+        (
+            "let p = P { x: 3, y: 4 }; let t = (6, 7);
+             let e: E = E.A { n: 4 }; let o: Option<u64> = Some(5);
+             let k = 1; let mut a = 0; let mut b = 0; let mut c = 0; let mut d = 0;
+             parallel {
+                 if k == 1 { a = p.x + p.y; }
+                 if k == 1 { b = match e { E.A(v) => v.n, E.B => 0 }; }
+                 if k == 1 { c = match o { Some(n) => n, None => 0 }; }
+                 if k == 1 { let (x, y) = t; d = x + y; }
+             }
+             a * 10000 + b * 1000 + c * 100 + d",
+            74513,
+        ),
+    ] {
+        let source = format!("{PARALLEL}\nfn main() -> u64 {{ {body} }}");
+        engines::agree(&source, value);
+    }
+}
+
+#[test]
+fn the_value_at_the_end_of_a_parallel_block_runs() {
+    for (body, value) in [
+        (
+            "let mut a = 0; let mut b = 0; let mut p = P { x: 1, y: 2 };
+             parallel { if a == 0 { a = 5; } if b == 0 { b = 6; } put(mut p, 30) }
+             a * 1000 + b * 100 + p.x * 10 + p.y",
+            5902,
+        ),
+        (
+            "let mut a = 0; let mut p = P { x: 1, y: 2 };
+             parallel { a = 5; put(mut p, 30) }
+             a * 1000 + p.x * 10 + p.y",
+            5302,
+        ),
+        // It runs after the `let` that it reads, and the outer `n` stays as it is.
+        (
+            "let n = 1; let mut a = 0; let mut p = P { x: 1, y: 2 };
+             parallel { let n = 30; if a == 0 { a = 4; } put(mut p, n) }
+             a * 10000 + p.x * 100 + n",
+            43001,
+        ),
+    ] {
+        let source = format!("{PARALLEL}\nfn main() -> u64 {{ {body} }}");
+        engines::agree(&source, value);
+    }
+    runs(
+        "module m fn main() -> u64 {
+             let c = Channel<u64>.new(); parallel { c.send(1); c.send(2); c.send(4) } c.len()
+         }",
+        engines::ALL,
+        "3",
+    );
+}
+
+#[test]
+fn a_parallel_block_can_end_the_function_or_the_loop_around_it() {
+    for (body, main, value) in [
+        (
+            "parallel { if k > 2 { return 5; } if k > 100 { return 6; } } 9",
+            "f(3) * 10 + f(1)",
+            59,
+        ),
+        (
+            "let mut a = 0; parallel { if k > 5 { return 99; } a = 4; } a",
+            "f(6) * 10 + f(1)",
+            994,
+        ),
+        (
+            "let mut b = 0;
+             parallel { for i in 0..9 { if i == k { return i + 20; } } if b == 0 { b = 3; } }
+             b",
+            "f(4) * 10 + f(50)",
+            243,
+        ),
+        (
+            "let mut b = 0; let mut c = 0;
+             parallel {
+                 parallel { if k == 4 { return 24; } if c == 0 { c = 2; } }
+                 if b == 0 { b = 1; }
+             }
+             b + c",
+            "f(4) * 10 + f(50)",
+            243,
+        ),
+    ] {
+        let source =
+            format!("module m fn f(k: u64) -> u64 {{ {body} }} fn main() -> u64 {{ {main} }}");
+        engines::agree(&source, value);
+    }
+
+    for (exit, value) in [("break", 84), ("continue", 189)] {
+        let source = format!(
+            "module m
+             fn main() -> u64 {{
+                 let mut a = 0; let mut b = 0;
+                 for i in 0..10 {{
+                     parallel {{ if i == 4 {{ {exit}; }} if i < 99 {{ a += 2; }} }}
+                     b += 1;
+                 }}
+                 a * 10 + b
+             }}"
+        );
+        engines::agree(&source, value);
+    }
+
+    let source = format!(
+        "{PARALLEL}
+         fn point(k: u64) -> P {{
+             let mut b = 0;
+             parallel {{ if k == 4 {{ return P {{ x: 3, y: k }}; }} if b == 0 {{ b = 1; }} }}
+             P {{ x: 1, y: b }}
+         }}
+         fn text(k: u64) -> str {{
+             let mut b = 0; parallel {{ if k == 4 {{ return \"four\"; }} if b == 0 {{ b = 1; }} }} \"no\"
+         }}
+         fn main() -> u64 {{
+             let p = point(4); let q = point(2);
+             (p.x * 1000 + p.y * 100 + q.x * 10 + q.y) * 100 + text(4).len() * 10 + text(2).len()
+         }}"
+    );
+    engines::agree(&source, 341142);
+}
+
+#[test]
+fn a_return_in_a_par_for_ends_the_turn() {
+    for (body, value) in [
+        (
+            "par_for i in 0..4004 reduce(+: n) { if i % 4 == 0 { return 7; } n += 1; } n",
+            3003,
+        ),
+        (
+            "par_for i in 0..1500 reduce(+: n) { n += if i % 4 == 0 { return 7; } else { 1 }; } n",
+            1125,
+        ),
+        (
+            "par_for i in 0..1100 reduce(+: n) {
+                 let mut k = 0;
+                 while true { k += 1; if i % 4 == 0 { return k; } if k == 2 { break; } }
+                 n += k;
+             }
+             n",
+            1650,
+        ),
+        (
+            "par_for i in 0..1500 reduce(+: n) {
+                 arena {
+                     let v = [i, 2];
+                     arena { let w = [1]; if i % 4 == 0 { return v.len() + w.len(); } }
+                     n += v.len();
+                 }
+             }
+             n",
+            2250,
+        ),
+        (
+            "par_for i in 0..1100 reduce(+: n) {
+                 par_for j in 0..4 reduce(+: n) { if j == 1 { return 7; } n += 1; }
+                 if i % 2 == 0 { return 7; }
+                 n += 10;
+             }
+             n",
+            8800,
+        ),
+        (
+            "par_for i in 0..1100 reduce(+: n) {
+                 let mut a = 0; let mut b = 0;
+                 parallel { if i < 9999 { a = 1; } if i < 9999 { b = 2; } }
+                 if i % 4 == 0 { return a; }
+                 n += a + b;
+             }
+             n",
+            2475,
+        ),
+        (
+            "par_for i in 0..1100 reduce(+: n) {
+                 let mut b = 0;
+                 parallel { if i % 4 == 0 { return 7; } if i < 9999 { b = 2; } }
+                 n += b;
+             }
+             n",
+            1650,
+        ),
+        // The branch goes on after its loop, and the function after the block.
+        (
+            "let mut k = 0;
+             parallel {
+                 par_for i in 0..1500 reduce(+: n) { if i % 4 == 0 { return 7; } n += 1; }
+                 if k == 0 { k = 5; }
+             }
+             n * 10 + k",
+            11255,
+        ),
+    ] {
+        let source = format!("module m fn main() -> u64 {{ let mut n = 0; {body} }}");
+        engines::agree(&source, value);
+    }
+}
+
 /// On Linux, a thread that waits for the tasks runs some of them itself.
 #[test]
 fn a_task_does_not_use_the_arena_of_the_thread_that_waits() {
