@@ -2154,6 +2154,14 @@ fn migrate_gives_a_program_or_a_reason_for_deep_input() {
     assert!(faults.is_empty(), "{faults:#?}");
 }
 
+/// The module `t` that `axiom bindgen` writes for `header`. It passes `axiom check`.
+fn bound(header: &str) -> String {
+    let (out, _) = support::cli(header, &["bindgen", "--module", "t"], 0);
+    let module = out[out.find("module t\n").unwrap()..].to_string();
+    support::cli(&module, &["check"], 0);
+    module
+}
+
 /// Every one of `wanted` is a line of `module`.
 fn has_lines(module: &str, wanted: &[&str]) {
     let lines: BTreeSet<&str> = module.lines().map(str::trim).collect();
@@ -2162,6 +2170,178 @@ fn has_lines(module: &str, wanted: &[&str]) {
         .filter(|line| !lines.contains(*line))
         .collect();
     assert!(missing.is_empty(), "missing: {missing:#?}\n{module}");
+}
+
+#[test]
+fn bindgen_gives_a_constant_the_value_that_c_gives_it() {
+    let module = bound(
+        r#"
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#define PICK 7
+#else
+#define PICK 8
+#endif
+#if 0
+#define DEAD 7
+#endif
+#ifdef NEVER_DEFINED
+#define SEP 92
+#else
+#define SEP 47
+#endif
+#define GONE 3
+#undef GONE
+#define MODE 0755
+#define BASE 40
+#define NEXT (BASE + 2)
+#define ALIAS NEXT
+#define SHIFTED (1 << 4 | 3)
+#define NEGATIVE (-5)
+#define ONES (~0u)
+#define BIG 18446744073709551615ULL
+#define LETTER 'A'
+#define NAME "hi"
+#define HALF 1.5
+enum color { RED, GREEN = 1 << 3, BLUE, SAME = GREEN, CHAR = 'x', OCTAL = 010 };
+enum { WORD = sizeof(int) * 2, AFTER };
+int ok(void);
+"#,
+    );
+    has_lines(
+        &module,
+        &[
+            "pub fn PICK() -> u64 { 7 }",
+            "pub fn SEP() -> u64 { 47 }",
+            "pub fn MODE() -> u64 { 493 }",
+            "pub fn BASE() -> u64 { 40 }",
+            "pub fn NEXT() -> u64 { 42 }",
+            "pub fn ALIAS() -> u64 { 42 }",
+            "pub fn SHIFTED() -> u64 { 19 }",
+            "pub fn NEGATIVE() -> i64 { -5 }",
+            "pub fn ONES() -> u64 { 4294967295 }",
+            "pub fn BIG() -> u64 { 18446744073709551615 }",
+            "pub fn LETTER() -> u64 { 65 }",
+            "pub fn RED() -> u64 { 0 }",
+            "pub fn GREEN() -> u64 { 8 }",
+            "pub fn BLUE() -> u64 { 9 }",
+            "pub fn SAME() -> u64 { 8 }",
+            "pub fn CHAR() -> u64 { 120 }",
+            "pub fn OCTAL() -> u64 { 8 }",
+            "pub fn WORD() -> u64 { 8 }",
+            "pub fn AFTER() -> u64 { 9 }",
+            "// Not bound: NAME: its value is not an integer constant",
+            "// Not bound: HALF: its value is not an integer constant",
+        ],
+    );
+    for absent in ["DEAD", "GONE"] {
+        assert!(!module.contains(absent), "{absent}: {module}");
+    }
+}
+
+#[test]
+fn bindgen_binds_only_a_function_with_an_exact_type() {
+    let module = bound(
+        r#"
+#include <stdarg.h>
+typedef struct { int quot; int rem; } div_x;
+typedef struct { unsigned flags : 3; int z; } bits;
+struct pt { int x, y; };
+int plain(int a, unsigned int b, unsigned short c, unsigned char d, long e, float f);
+int ptr_pt(struct pt *p);
+div_x by_value(int n);
+int takes_pt(int n, struct pt p);
+bits make_bits(void);
+long double wide(long double x);
+int many(const char *fmt, ...);
+int listed(const char *fmt, va_list ap);
+"#,
+    );
+    has_lines(
+        &module,
+        &[
+            "pub extern fn plain(a: i32, b: u32, c: u16, d: u8, e: i64, f: f32) -> i32",
+            "pub extern fn ptr_pt(p: Ptr) -> i32",
+            "x: i32,",
+            "y: i32,",
+            "// Not bound: bits: `flags` is a bit field",
+            "// Not bound: by_value: result: `struct div_x` is passed by value",
+            "// Not bound: takes_pt: parameter 2: `struct pt` is passed by value",
+            "// Not bound: make_bits: result: `struct bits` is passed by value",
+            "// Not bound: wide: parameter 1: Axiom has no type like `long double`",
+            "// Not bound: many: it takes any number of arguments",
+            "// Not bound: listed: parameter 2: it is a list of any number of arguments",
+        ],
+    );
+    assert_eq!(module.matches("extern fn").count(), 2, "{module}");
+}
+
+#[test]
+fn a_macro_cannot_put_text_into_the_module() {
+    let module = bound(
+        "#define INJECT 1); } fn evil() -> u64 { 666 }
+#define OPEN (1
+#define SEMI 1; int evil = 2
+#define CLOSE }; enum { evil = 9
+#define GOOD 4
+int ok(void);
+",
+    );
+    has_lines(
+        &module,
+        &[
+            "pub fn GOOD() -> u64 { 4 }",
+            "// Not bound: INJECT: its value is not an integer constant",
+            "// Not bound: OPEN: its value is not an integer constant",
+            "// Not bound: SEMI: its value is not an integer constant",
+            "// Not bound: CLOSE: its value is not an integer constant",
+            "pub extern fn ok() -> i32",
+        ],
+    );
+    assert!(!module.contains("evil"), "{module}");
+}
+
+#[test]
+fn bindgen_gives_each_thing_its_own_name() {
+    let module = bound(
+        "#define DbT 5
+typedef struct db db_t;
+db_t *db_open(int n);
+void db_close(db_t *p);
+int db_get(db_t *p, int key);
+int words(int match, int type, int fn, int self, int a);
+int twice(int match, int arg0, int);
+int match(int x);
+int type(int x);
+",
+    );
+    has_lines(
+        &module,
+        &[
+            "pub fn DbT() -> u64 { 5 }",
+            "pub struct DbT2 {",
+            "impl Drop for DbT2 {",
+            "pub extern fn words(arg0: i32, arg1: i32, arg2: i32, arg3: i32, a: i32) -> i32",
+            "pub extern fn twice(arg0: i32, arg0_: i32, arg2: i32) -> i32",
+            "// Not bound: match: its name is a word of the language",
+            "// Not bound: type: its name is a word of the language",
+        ],
+    );
+}
+
+#[test]
+fn bindgen_refuses_a_wrong_header_and_a_wrong_module_name() {
+    for header in ["int f(int x;\n", "int f(missing_t x);\n"] {
+        let (out, err) = support::cli(header, &["bindgen", "--module", "t"], 1);
+        assert!(out.is_empty(), "{header}: {out}");
+        assert!(err.contains("the header is not valid C"), "{header}: {err}");
+    }
+    let header = "int f(int x);\n";
+    for name in ["match", "a b", "x; fn y", "1a", "a-b", "u64"] {
+        let (out, err) = support::cli(header, &["bindgen", "--module", name], 1);
+        assert!(out.is_empty(), "{name:?}: {out}");
+        assert!(err.starts_with("bindgen error: "), "{name:?}: {err}");
+    }
+    bound(header);
 }
 
 #[test]
