@@ -8,18 +8,33 @@ fn below(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The variables of a block, with what their names meant before.
+type Hidden = Vec<(String, Option<Value>)>;
+
+fn end_scope(env: &mut BTreeMap<String, Value>, hidden: Hidden) {
+    for (name, before) in hidden.into_iter().rev() {
+        match before {
+            Some(value) => env.insert(name, value),
+            None => env.remove(&name),
+        };
+    }
+}
+
 impl<'a> Interpreter<'a> {
     pub(super) fn exec_block(
         &mut self,
         blk: &Block,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
-        match self.exec_stmts(blk, env) {
-            Err(RuntimeFault::ReturnFromExpr(v)) => Ok(ControlFlow::Return(*v)),
-            Err(RuntimeFault::BreakFromExpr) => Ok(ControlFlow::Break),
-            Err(RuntimeFault::ContinueFromExpr) => Ok(ControlFlow::Continue),
-            flow => flow,
-        }
+        let mut hidden = Hidden::new();
+        let flow = match self.exec_stmts(blk, env, &mut hidden) {
+            Err(RuntimeFault::ReturnFromExpr(v)) => ControlFlow::Return(*v),
+            Err(RuntimeFault::BreakFromExpr) => ControlFlow::Break,
+            Err(RuntimeFault::ContinueFromExpr) => ControlFlow::Continue,
+            flow => flow?,
+        };
+        end_scope(env, hidden);
+        Ok(flow)
     }
 
     /// Evaluates a body that native code compiles as its own function (a closure, a handler
@@ -70,10 +85,11 @@ impl<'a> Interpreter<'a> {
         value
     }
 
-    pub(super) fn exec_stmts(
+    fn exec_stmts(
         &mut self,
         blk: &Block,
         env: &mut BTreeMap<String, Value>,
+        hidden: &mut Hidden,
     ) -> Result<ControlFlow, RuntimeFault> {
         for stmt in &blk.stmts {
             // The drop pass added these to the program, so they use no fuel.
@@ -117,7 +133,7 @@ impl<'a> Interpreter<'a> {
                     } else {
                         String::new()
                     };
-                    env.insert(name.clone(), v);
+                    hidden.push((name.clone(), env.insert(name.clone(), v)));
                     if self.world.trace_enabled {
                         self.world.record_trace(
                             span.line,
@@ -243,6 +259,9 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let s = self.eval_expr(start, env)?.as_i128().unwrap_or(0) as u64;
                     let e = self.eval_expr(end, env)?.as_i128().unwrap_or(0) as u64;
+                    if s < e {
+                        hidden.push((var.clone(), env.get(var).cloned()));
+                    }
                     for i in s..e {
                         self.tick()?;
                         if let Some(probe) = &mut self.probe {
@@ -264,6 +283,7 @@ impl<'a> Interpreter<'a> {
                 Stmt::ForIn {
                     var, iter, body, ..
                 } => {
+                    hidden.push((var.clone(), env.get(var).cloned()));
                     if let ControlFlow::Return(v) = self.exec_for_in(var, iter, body, env)? {
                         return Ok(ControlFlow::Return(v));
                     }
