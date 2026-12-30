@@ -563,6 +563,31 @@ impl Parser {
         Ok(exprs)
     }
 
+    /// Parses a `decreases` clause, if there is one. A function or loop has at most one.
+    pub(super) fn parse_decreases_opt(
+        &mut self,
+        decreases: &mut Option<Expr>,
+    ) -> Result<bool, ParseError> {
+        if !matches!(&self.peek().kind, TokenKind::Ident(s) if s == "decreases") {
+            return Ok(false);
+        }
+        let span = self.bump().span;
+        if decreases.is_some() {
+            return Err(ParseError {
+                message: "a second `decreases`: a function or loop has only one measure".into(),
+                span,
+            });
+        }
+        if self.eat(&TokenKind::LBrace) {
+            *decreases = Some(self.parse_expr()?);
+            let _ = self.eat(&TokenKind::Comma);
+            self.expect(&TokenKind::RBrace, "'}'")?;
+        } else {
+            *decreases = Some(self.parse_expr()?);
+        }
+        Ok(true)
+    }
+
     pub(super) fn parse_extern_fn(&mut self) -> Result<ExternFnDef, ParseError> {
         let span = self.expect(&TokenKind::Extern, "'extern'")?.span;
         self.expect(&TokenKind::Fn, "'fn'")?;
@@ -698,26 +723,36 @@ impl Parser {
                 fails.extend(self.parse_ident_brace_list()?);
             } else if self.eat(&TokenKind::Requires) {
                 requires.extend(self.parse_clause_list()?);
-            } else if self.eat(&TokenKind::Ensures) {
-                if self.eat(&TokenKind::Pipe) {
+            } else if self.check(&TokenKind::Ensures) {
+                let clause_span = self.bump().span;
+                let bind = if self.eat(&TokenKind::Pipe) {
                     let (b, _) = self.expect_ident("ensures result binding")?;
                     self.expect(&TokenKind::Pipe, "'|'")?;
-                    ensures_bind = Some(b);
+                    Some(b)
+                } else {
+                    None
+                };
+                let first = ensures_bind.get_or_insert_with(|| bind.clone());
+                if *first != bind {
+                    let name = |b: &Option<String>| match b {
+                        Some(b) => format!("`ensures |{b}|`"),
+                        None => "`ensures` without a name".into(),
+                    };
+                    return Err(ParseError {
+                        message: format!(
+                            "every `ensures` of a function must give the result the same name: found {} after {}",
+                            name(&bind),
+                            name(first)
+                        ),
+                        span: clause_span,
+                    });
                 }
                 ensures.extend(self.parse_clause_list()?);
-            } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "decreases") {
-                self.bump();
-                if self.eat(&TokenKind::LBrace) {
-                    decreases = Some(self.parse_expr()?);
-                    let _ = self.eat(&TokenKind::Comma);
-                    self.expect(&TokenKind::RBrace, "'}'")?;
-                } else {
-                    decreases = Some(self.parse_expr()?);
-                }
-            } else {
+            } else if !self.parse_decreases_opt(&mut decreases)? {
                 break;
             }
         }
+        let ensures_bind = ensures_bind.flatten();
 
         let body = self.parse_block()?;
         Ok(FnDef {

@@ -362,16 +362,7 @@ impl Parser {
         loop {
             if self.eat(&TokenKind::Invariant) {
                 invariants.extend(self.parse_clause_list()?);
-            } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "decreases") {
-                self.bump();
-                if self.eat(&TokenKind::LBrace) {
-                    decreases = Some(self.parse_expr()?);
-                    let _ = self.eat(&TokenKind::Comma);
-                    self.expect(&TokenKind::RBrace, "'}'")?;
-                } else {
-                    decreases = Some(self.parse_expr()?);
-                }
-            } else {
+            } else if !self.parse_decreases_opt(&mut decreases)? {
                 break;
             }
         }
