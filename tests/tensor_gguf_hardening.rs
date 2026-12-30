@@ -195,3 +195,116 @@ fn gguf_readers_reject_damaged_or_unsupported_tensors() {
         check_readers(case, &bytes, 0, 0, 0.0);
     }
 }
+
+#[test]
+fn empty_tensor_round_trips_with_weights_and_metadata() {
+    check(
+        r#"module empty_layer
+import std_gguf;
+fn main() -> u64 uses { Fs } {
+    let g = Gguf.new();
+    g.set_meta_u64("layers", 2);
+    g.add_tensor("empty", Tensor.zeros(0, 4));
+    g.add_tensor("weights", Tensor.fill(2, 4, 3.0));
+    if !g.save("empty.gguf") { return 1; }
+    let saved = Gguf.open("empty.gguf");
+    if saved.count() != 2 || saved.get_meta_u64("layers") != 2 { return 2; }
+    let empty = saved.get_tensor("empty");
+    if empty.rows() != 0 || empty.cols() != 4 { return 3; }
+    let w = saved.get_tensor("weights");
+    if w.rows() != 2 || w.cols() != 4 || w.sum() != 24.0 { return 4; }
+    0
+}"#,
+    );
+}
+
+#[test]
+fn parallel_q4_updates_change_every_row_and_product() {
+    check(
+        r#"module parallel_weights
+fn main() -> u64 {
+    let q = Tensor.zeros(4096, 32).quantize_q4();
+    par_for i in 0..4096 { q.set(i, 0, 2.0); }
+    if q.sum() != 8192.0 { return 1; }
+    let x = Tensor.fill(1, 32, 1.0);
+    let product = q.matmul_q4(x);
+    if product.rows() != 1 || product.cols() != 4096 { return 2; }
+    for i in 0..4096 {
+        let value = product.get(0, i);
+        if !(value > 1.99 && value < 2.01) { return 3; }
+    }
+    0
+}"#,
+    );
+}
+
+#[test]
+fn arena_tensor_load_gguf_releases_each_result() {
+    check(
+        r#"module arena_load
+fn main() -> u64 uses { Fs } {
+    let w = Tensor.fill(2, 4, 3.0);
+    let saved = w.save_gguf("arena.gguf");
+    let before = Mem.live_allocs();
+    for i in 0..100 {
+        let mut sum: f64 = 0.0;
+        arena {
+            let t = Tensor.load_gguf("arena.gguf");
+            sum = t.sum();
+        }
+        if sum != 24.0 { return 1; }
+        if Mem.live_allocs() != before { return 2; }
+    }
+    if w.sum() == 24.0 { 0 } else { 3 }
+}"#,
+    );
+}
+
+#[test]
+fn open_large_metadata_archive_preserves_values() {
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(32_000u64.to_le_bytes());
+    for i in 0..32_000u64 {
+        let key = format!("layer.{i}");
+        bytes.extend((key.len() as u64).to_le_bytes());
+        bytes.extend(key.as_bytes());
+        bytes.extend(10u32.to_le_bytes()); // GGUF_TYPE_UINT64
+        bytes.extend((i + 1).to_le_bytes());
+    }
+    let path = std::env::temp_dir().join(format!("axiom-{}-metadata.gguf", std::process::id()));
+    fs::write(&path, bytes).unwrap();
+    check(&format!(
+        r#"module metadata
+import std_gguf;
+fn main() -> u64 uses {{ Fs }} {{
+    let g = Gguf.open({path:?});
+    if g.get_meta_u64("layer.0") != 1 {{ return 1; }}
+    if g.get_meta_u64("layer.16000") != 16001 {{ return 2; }}
+    if g.get_meta_u64("layer.31999") != 32000 {{ return 3; }}
+    0
+}}"#
+    ));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn save_with_oversized_name_preserves_existing_file() {
+    let path = std::env::temp_dir().join(format!("axiom-{}-keep.gguf", std::process::id()));
+    let sentinel = b"existing-gguf-contents";
+    fs::write(&path, sentinel).unwrap();
+    let long_name = "k".repeat(4097);
+    check(&format!(
+        r#"module keep_existing
+import std_gguf;
+fn main() -> u64 uses {{ Fs }} {{
+    let g = Gguf.new();
+    g.set_meta_u64({long_name:?}, 7);
+    if g.save({path:?}) {{ return 1; }}
+    0
+}}"#
+    ));
+    assert_eq!(fs::read(&path).unwrap(), sentinel);
+    fs::remove_file(path).unwrap();
+}

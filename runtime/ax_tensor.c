@@ -40,15 +40,21 @@ static void* ax_tensor_buffer(size_t bytes, int arena, int zero) {
     return mem;
 }
 
+typedef struct {
+    AxTensor base;
+    uint8_t q4_dirty;
+} AxTensorBox;
+
 static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_init) {
     size_t bytes = ax_float_bytes(rows, cols);
-    AxTensor* t = ax_arena_alloc_aligned(sizeof(*t), _Alignof(AxTensor));
-    int arena = t != NULL;
-    if (!arena) t = calloc(1, sizeof(*t));
-    if (!t) axiom_integer_fault(1);
+    AxTensorBox* box = ax_arena_alloc_aligned(sizeof(*box), _Alignof(AxTensorBox));
+    int arena = box != NULL;
+    if (!arena) box = calloc(1, sizeof(*box));
+    if (!box) axiom_integer_fault(1);
+    AxTensor* t = &box->base;
     t->data = ax_tensor_buffer(bytes, arena, zero_init);
     if (!t->data) {
-        if (!arena) free(t);
+        if (!arena) free(box);
         axiom_integer_fault(1);
     }
     t->rows = rows;
@@ -58,11 +64,16 @@ static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_ini
     return t;
 }
 
-static float* ax_tensor_mut_data(AxTensor* t) {
-    if (!t->is_arena) free(t->q4_data);
-    t->q4_data = NULL;
-    t->q4_blocks_per_row = 0;
-    return t->data;
+static int ax_tensor_has_q4(const AxTensor* t) {
+    const AxTensorBox* box = (const AxTensorBox*)t;
+    return t && t->q4_data && !__atomic_load_n(&box->q4_dirty, __ATOMIC_ACQUIRE);
+}
+
+static void ax_tensor_mark_q4_dirty(AxTensor* t) {
+    AxTensorBox* box = (AxTensorBox*)t;
+    if (t->q4_data && !__atomic_load_n(&box->q4_dirty, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&box->q4_dirty, 1, __ATOMIC_RELEASE);
+    }
 }
 
 void axiom_tensor_drop(void* tp) {
@@ -70,7 +81,7 @@ void axiom_tensor_drop(void* tp) {
     if (!t || t->is_arena) return;
     free(t->data);
     free(t->q4_data);
-    free(t);
+    free((AxTensorBox*)t);
     ax_mem_track_free();
 }
 
@@ -118,7 +129,8 @@ double axiom_tensor_get(void* tp, uint64_t r, uint64_t c) {
 void axiom_tensor_set(void* tp, uint64_t r, uint64_t c, double val) {
     AxTensor* t = (AxTensor*)tp;
     if (!t || r >= t->rows || c >= t->cols) return;
-    ax_tensor_mut_data(t)[r * t->cols + c] = (float)val;
+    t->data[r * t->cols + c] = (float)val;
+    ax_tensor_mark_q4_dirty(t);
 }
 
 double axiom_tensor_sum(void* tp) {
@@ -276,12 +288,41 @@ void axiom_tensor_sgd_step(void* param_p, void* grad_p, double lr) {
     AxTensor* g = (AxTensor*)grad_p;
     if (!p || !g || p->rows != g->rows || p->cols != g->cols) return;
     uint64_t n = p->rows * p->cols;
-    float* data = ax_tensor_mut_data(p);
     float lrf = (float)lr;
-    for (uint64_t i = 0; i < n; i++) data[i] -= lrf * g->data[i];
+    for (uint64_t i = 0; i < n; i++) p->data[i] -= lrf * g->data[i];
+    ax_tensor_mark_q4_dirty(p);
 }
 
 // === v1.9 Programmable Q4_0 Quantization, LLM Ops (Transpose/SiLU/RoPE/Argmax) & Multi-Tensor GGUF ===
+#ifndef AXIOM_METAL
+static uint16_t ax_f32_to_f16_rne(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    uint32_t exp = (bits >> 23) & 0xFFu;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        return (uint16_t)(sign | (mant ? (0x7E00u | (mant >> 13)) : 0x7C00u));
+    }
+    int32_t e = (int32_t)exp - 112;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        uint32_t sig = mant | 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t q = sig >> shift;
+        uint32_t rem = sig & ((1u << shift) - 1u);
+        uint32_t half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (q & 1u))) q++;
+        return (uint16_t)(sign | q);
+    }
+    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+    uint32_t q = ((uint32_t)e << 10) | (mant >> 13);
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) q++;
+    return (uint16_t)(sign | q);
+}
+#endif
+
 static uint64_t ax_q4_stride(uint64_t cols) {
     return cols / 32 + (cols % 32 != 0);
 }
@@ -322,8 +363,7 @@ void* axiom_tensor_quantize_q4(void* tp) {
 #ifdef AXIOM_METAL
             blk->scale = ax_f32_to_f16(sc);
 #else
-            _Float16 half_scale = (_Float16)sc;
-            memcpy(&blk->scale, &half_scale, sizeof(half_scale));
+            blk->scale = ax_f32_to_f16_rne(sc);
 #endif
             float rsc = ax_f16_to_f32(blk->scale);
             for (uint64_t k = 0; k < 16; k++) {
@@ -350,7 +390,7 @@ void* axiom_tensor_matmul_q4(void* wp, void* xp) {
     if (!w || !x || w->cols != x->cols || w->rows == 0 || x->rows == 0) return ax_tensor_alloc(0, 0);
     if (!w->cols) return ax_tensor_alloc(0, 0);
     AxTensor* tmp_q4 = NULL;
-    if (!w->q4_data) {
+    if (!ax_tensor_has_q4(w)) {
         tmp_q4 = axiom_tensor_quantize_q4(w);
         w = tmp_q4;
     }
@@ -453,7 +493,7 @@ uint64_t axiom_tensor_argmax(void* tp) {
 static AxTensor* ax_tensor_clone(const AxTensor* src) {
     AxTensor* dst = ax_tensor_alloc_impl(src->rows, src->cols, 0);
     memcpy(dst->data, src->data, ax_float_bytes(src->rows, src->cols));
-    if (src->q4_data) {
+    if (ax_tensor_has_q4(src)) {
         size_t bytes = ax_alloc_q4(dst);
         memcpy(dst->q4_data, src->q4_data, bytes);
     }
@@ -595,8 +635,47 @@ typedef struct {
 typedef struct {
     AxGgufEntry* entries;
     AxGgufMeta* meta;
-    size_t count, capacity, meta_count, meta_capacity;
+    size_t* meta_index;
+    size_t count, capacity, meta_count, meta_capacity, meta_buckets;
 } AxGguf;
+
+static uint64_t ax_gguf_hash(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static size_t* ax_gguf_meta_slot(AxGguf* g, const char* key) {
+    size_t mask = g->meta_buckets - 1;
+    size_t pos = (size_t)ax_gguf_hash(key) & mask;
+    while (g->meta_index[pos]) {
+        size_t idx = g->meta_index[pos] - 1;
+        if (!strcmp(g->meta[idx].key, key)) return &g->meta_index[pos];
+        pos = (pos + 1) & mask;
+    }
+    return &g->meta_index[pos];
+}
+
+static int ax_gguf_rehash_meta(AxGguf* g) {
+    size_t next = 16, bytes;
+    if ((g->meta_buckets && __builtin_mul_overflow(g->meta_buckets, 2, &next)) ||
+        !ax_tensor_bytes(next, 1, sizeof(*g->meta_index), &bytes)) return 0;
+    size_t* table = calloc(next, sizeof(*table));
+    if (!table) return 0;
+    size_t mask = next - 1;
+    for (size_t i = 0; i < g->meta_count; i++) {
+        size_t pos = (size_t)ax_gguf_hash(g->meta[i].key) & mask;
+        while (table[pos]) pos = (pos + 1) & mask;
+        table[pos] = i + 1;
+    }
+    free(g->meta_index);
+    g->meta_index = table;
+    g->meta_buckets = next;
+    return 1;
+}
 
 static void* ax_gguf_grow(void* array, size_t* capacity, size_t elem) {
     size_t next = 8, bytes;
@@ -635,30 +714,44 @@ void axiom_gguf_drop(void* gp) {
     for (size_t i = 0; i < g->meta_count; i++) free(g->meta[i].key);
     free(g->entries);
     free(g->meta);
+    free(g->meta_index);
     free(g);
     ax_mem_track_free();
 }
 
 static AxGgufMeta* ax_gguf_meta(AxGguf* g, const char* key) {
-    if (g && key)
-        for (size_t i = 0; i < g->meta_count; i++)
-            if (!strcmp(g->meta[i].key, key)) return &g->meta[i];
-    return NULL;
+    if (!g || !key || !g->meta_buckets) return NULL;
+    size_t slot = *ax_gguf_meta_slot(g, key);
+    return slot ? &g->meta[slot - 1] : NULL;
 }
 
-void axiom_gguf_set_meta_u64(void* gp, const char* key, uint64_t value) {
-    AxGguf* g = gp;
-    if (!g || !key) return;
+static int ax_gguf_set_meta(AxGguf* g, const char* key, uint64_t value) {
+    if (!g || !key) return 1;
     AxGgufMeta* m = ax_gguf_meta(g, key);
     if (m) {
         m->value = value;
-        return;
+        return 1;
     }
-    if (g->meta_count == g->meta_capacity)
-        g->meta = ax_gguf_grow(g->meta, &g->meta_capacity, sizeof(*g->meta));
+    if (g->meta_count >= g->meta_buckets / 2 && !ax_gguf_rehash_meta(g)) return 0;
+    if (g->meta_count == g->meta_capacity) {
+        size_t next = 8, bytes;
+        if ((g->meta_capacity && __builtin_mul_overflow(g->meta_capacity, 2, &next)) ||
+            !ax_tensor_bytes(next, 1, sizeof(*g->meta), &bytes)) return 0;
+        AxGgufMeta* p = realloc(g->meta, bytes);
+        if (!p) return 0;
+        g->meta = p;
+        g->meta_capacity = next;
+    }
     char* copy = ax_strdup(key);
-    if (!copy) axiom_integer_fault(1);
-    g->meta[g->meta_count++] = (AxGgufMeta){copy, value};
+    if (!copy) return 0;
+    size_t idx = g->meta_count++;
+    g->meta[idx] = (AxGgufMeta){copy, value};
+    *ax_gguf_meta_slot(g, copy) = idx + 1;
+    return 1;
+}
+
+void axiom_gguf_set_meta_u64(void* gp, const char* key, uint64_t value) {
+    if (!ax_gguf_set_meta(gp, key, value)) axiom_integer_fault(1);
 }
 
 uint64_t axiom_gguf_get_meta_u64(void* gp, const char* key) {
@@ -670,9 +763,9 @@ static void ax_gguf_add(AxGguf* g, const char* name, AxTensor* t, int q4) {
     if (!g || !name || !t) return;
     AxGgufEntry* e = ax_gguf_entry(g, name);
     void* arena = ax_arena_leave();
-    e->tensor = q4 && !t->q4_data ? axiom_tensor_quantize_q4(t) : ax_tensor_clone(t);
+    e->tensor = q4 && !ax_tensor_has_q4(t) ? axiom_tensor_quantize_q4(t) : ax_tensor_clone(t);
     ax_arena_return(arena);
-    e->q4 = q4 && e->tensor->q4_data;
+    e->q4 = q4 && ax_tensor_has_q4(e->tensor);
 }
 
 void axiom_gguf_add_tensor(void* gp, const char* name, void* tp) {
@@ -725,6 +818,25 @@ static int ax_gguf_write_name(FILE* f, const char* name) {
     return len <= 4096 && fwrite(&len, 8, 1, f) && fwrite(name, 1, len, f) == len;
 }
 
+static int ax_gguf_validate(AxGguf* g, size_t alignment) {
+    for (size_t i = 0; i < g->meta_count; i++) {
+        if (!g->meta[i].key || strlen(g->meta[i].key) > 4096) return 0;
+    }
+    uint64_t offset = 0;
+    for (size_t i = 0; i < g->count; i++) {
+        AxGgufEntry* e = &g->entries[i];
+        AxTensor* t = e->tensor;
+        if (!e->name || strlen(e->name) > 4096 || !t) return 0;
+        int use_q4 = e->q4 && ax_tensor_has_q4(t);
+        const void* data = use_q4 ? (const void*)t->q4_data : (const void*)t->data;
+        size_t bytes, padded;
+        if (!data || !ax_gguf_bytes(t->rows, t->cols, use_q4, &bytes) ||
+            !ax_align_size(bytes, alignment, &padded) ||
+            __builtin_add_overflow(offset, padded, &offset)) return 0;
+    }
+    return 1;
+}
+
 static int ax_gguf_write(FILE* f, AxGguf* g, size_t alignment) {
     uint32_t version = 3;
     uint64_t count = g->count, meta_count = g->meta_count;
@@ -740,12 +852,13 @@ static int ax_gguf_write(FILE* f, AxGguf* g, size_t alignment) {
     for (size_t i = 0; i < g->count; i++) {
         AxGgufEntry* e = &g->entries[i];
         AxTensor* t = e->tensor;
-        uint32_t rank = 2, dtype = e->q4 ? 2 : 0;
+        int use_q4 = e->q4 && ax_tensor_has_q4(t);
+        uint32_t rank = 2, dtype = use_q4 ? 2 : 0;
         size_t bytes, padded;
         if (!ax_gguf_write_name(f, e->name) || !fwrite(&rank, 4, 1, f) ||
             !fwrite(&t->cols, 8, 1, f) || !fwrite(&t->rows, 8, 1, f) ||
             !fwrite(&dtype, 4, 1, f) || !fwrite(&offset, 8, 1, f) ||
-            !ax_gguf_bytes(t->rows, t->cols, e->q4, &bytes) ||
+            !ax_gguf_bytes(t->rows, t->cols, use_q4, &bytes) ||
             !ax_align_size(bytes, alignment, &padded) ||
             __builtin_add_overflow(offset, padded, &offset)) return 0;
     }
@@ -753,10 +866,11 @@ static int ax_gguf_write(FILE* f, AxGguf* g, size_t alignment) {
     for (size_t i = 0; i < g->count; i++) {
         AxGgufEntry* e = &g->entries[i];
         AxTensor* t = e->tensor;
-        const void* data = e->q4 ? (void*)t->q4_data : (void*)t->data;
+        int use_q4 = e->q4 && ax_tensor_has_q4(t);
+        const void* data = use_q4 ? (const void*)t->q4_data : (const void*)t->data;
         size_t bytes;
-        if (!data || !ax_gguf_bytes(t->rows, t->cols, e->q4, &bytes) ||
-            fwrite(data, 1, bytes, f) != bytes || !ax_gguf_pad(f, alignment)) return 0;
+        if (!data || !ax_gguf_bytes(t->rows, t->cols, use_q4, &bytes) ||
+            (bytes && fwrite(data, 1, bytes, f) != bytes) || !ax_gguf_pad(f, alignment)) return 0;
     }
     return 1;
 }
@@ -764,7 +878,7 @@ static int ax_gguf_write(FILE* f, AxGguf* g, size_t alignment) {
 uint64_t axiom_gguf_save(void* gp, const char* path) {
     if (!gp || !path) return 0;
     size_t alignment = ax_gguf_alignment(gp);
-    if (!alignment) return 0;
+    if (!alignment || !ax_gguf_validate(gp, alignment)) return 0;
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
     int ok = ax_gguf_write(f, gp, alignment);
@@ -784,12 +898,14 @@ typedef struct {
 } AxGgufReader;
 
 static int ax_read(AxGgufReader* r, void* dst, size_t n) {
+    if (!n) return 1;
     if (n > r->size - r->pos || fread(dst, 1, n, r->file) != n) return 0;
     r->pos += n;
     return 1;
 }
 
 static int ax_skip(AxGgufReader* r, uint64_t n) {
+    if (!n) return 1;
     if (n > r->size - r->pos || fseek(r->file, (long)n, SEEK_CUR)) return 0;
     r->pos += n;
     return 1;
@@ -829,8 +945,7 @@ static int ax_read_meta(AxGgufReader* r, AxGguf* g) {
     if (type == 4 || type == 10) {
         uint64_t value = 0;
         if (!ax_read(r, &value, type == 4 ? 4 : 8)) return 0;
-        axiom_gguf_set_meta_u64(g, key, value);
-        return 1;
+        return ax_gguf_set_meta(g, key, value);
     }
     return strcmp(key, "general.alignment") && ax_skip_values(r, type, 1, 0);
 }
@@ -842,7 +957,9 @@ typedef struct {
 
 static int ax_span_order(const void* a, const void* b) {
     const AxGgufSpan *x = a, *y = b;
-    return (x->offset > y->offset) - (x->offset < y->offset);
+    if (x->offset != y->offset) return (x->offset > y->offset) - (x->offset < y->offset);
+    if (x->bytes != y->bytes) return (x->bytes > y->bytes) - (x->bytes < y->bytes);
+    return (x->index > y->index) - (x->index < y->index);
 }
 
 static void ax_q4_decode(AxTensor* t) {
@@ -866,7 +983,7 @@ static int ax_read_entries(AxGgufReader* r, AxGguf* g, AxGgufSpan* spans,
         s->index = i;
         if (!ax_read_name(r, name) || !ax_read(r, &rank, 4) || rank < 1 || rank > 2 ||
             !ax_read(r, &s->cols, 8) || (rank == 2 && !ax_read(r, &s->rows, 8)) ||
-            !s->rows || !s->cols || !ax_read(r, &dtype, 4) || (dtype != 0 && dtype != 2) ||
+            !ax_read(r, &dtype, 4) || (dtype != 0 && dtype != 2) ||
             !ax_read(r, &s->offset, 8) || s->offset % alignment ||
             !ax_gguf_bytes(s->rows, s->cols, dtype == 2, &s->bytes)) return 0;
         ax_gguf_entry(g, name)->q4 = dtype == 2;
@@ -935,8 +1052,14 @@ void* axiom_tensor_load_gguf(const char* path) {
     AxGguf* g = axiom_gguf_open(path);
     AxTensor* t = NULL;
     if (g->count) {
-        t = g->entries[0].tensor;
-        g->entries[0].tensor = NULL;
+        void* arena = ax_arena_leave();
+        ax_arena_return(arena);
+        if (arena) {
+            t = ax_tensor_clone(g->entries[0].tensor);
+        } else {
+            t = g->entries[0].tensor;
+            g->entries[0].tensor = NULL;
+        }
     }
     axiom_gguf_drop(g);
     return t ? t : ax_tensor_alloc(0, 0);
