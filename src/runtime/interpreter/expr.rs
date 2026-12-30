@@ -224,10 +224,7 @@ impl<'a> Interpreter<'a> {
                     let stored = self.world.vecs[id].get(arg_u64(&[kv], 0))?;
                     Ok(self.element(Container::Vec(id), Some(stored)))
                 }
-                Value::MapHandle(id) => {
-                    let stored = self.world.maps[id].get(&MapKey::new(kv)?).cloned();
-                    Ok(self.element(Container::Map(id), stored))
-                }
+                Value::MapHandle(id) => self.map_value(id, &MapKey::new(kv)?),
                 other => Err(RuntimeFault::RuntimeError(format!(
                     "cannot index {}",
                     other.display()

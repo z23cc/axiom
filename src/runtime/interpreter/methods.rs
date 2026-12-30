@@ -747,8 +747,8 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "get" => {
-                            let stored = map.get(&key()?).cloned();
-                            Ok(self.element(Container::Map(mid), stored))
+                            let k = key()?;
+                            self.map_value(mid, &k)
                         }
                         "get_or" => {
                             let k = key()?;

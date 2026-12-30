@@ -486,8 +486,7 @@ impl<'a> Interpreter<'a> {
                         let new = if op == AssignOp::Assign {
                             rhs
                         } else {
-                            let stored = self.world.maps[id].get(&key).cloned();
-                            let old = self.element(Container::Map(id), stored);
+                            let old = self.map_value(id, &key)?;
                             apply_assign_op(&old, op, &rhs, base)?
                         };
                         self.world.maps[id].insert(key, new);

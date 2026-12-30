@@ -119,6 +119,25 @@ impl Interpreter<'_> {
         }
     }
 
+    /// The value of `key` in the map `id`. A key that is not there has the value 0, false or "", and
+    /// no other type has one.
+    pub(super) fn map_value(&mut self, id: usize, key: &MapKey) -> Result<Value, RuntimeFault> {
+        let map = Container::Map(id);
+        let stored = self.world.maps[id].get(key).cloned();
+        if stored.is_none() {
+            let ty = self
+                .world
+                .elem_tys
+                .get(&map)
+                .map(|ty| self.types.resolve(ty));
+            if let Some(TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_)) = ty {
+                let missing = "the key is not in the map";
+                return Err(RuntimeFault::RuntimeError(missing.into()));
+            }
+        }
+        Ok(self.element(map, stored))
+    }
+
     /// What native code has in a place of type `ty` that nobody wrote.
     pub(super) fn zero(&self, ty: &TypeExpr) -> Value {
         match self.types.resolve(ty) {
