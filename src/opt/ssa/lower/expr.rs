@@ -388,6 +388,21 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     }
                     return Ok(eq);
                 }
+                // `lower_struct_eq` compares these field by field. One word of them says nothing.
+                if [&lty, &rty].into_iter().any(|ty| match ty {
+                    TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => {
+                        self.module.is_aggregate(name)
+                    }
+                    TypeExpr::Union(_) => true,
+                    _ => false,
+                }) {
+                    return Err(format!(
+                        "ssa lower: '{}' on {} and {}",
+                        op.as_str(),
+                        lty.display(),
+                        rty.display()
+                    ));
+                }
                 let out_ty = match op {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         TypeExpr::Bool
