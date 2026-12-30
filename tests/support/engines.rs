@@ -1,5 +1,5 @@
 //! Programs that have the same value on every engine, or that no engine runs.
-use crate::support::{cli, workspace};
+use crate::support::{cli, workspace, write_files};
 
 #[allow(dead_code)]
 #[cfg(any(
@@ -72,10 +72,8 @@ pub fn agree_in(source: &str, files: &[(&str, &str)], value: u64) {
     runs_in(source, files, ALL, &value.to_string());
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("axiom-wasm-{}-{id}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    for (name, text) in files.iter().chain([&("main.ax", source)]) {
-        std::fs::write(root.join(name), text).unwrap();
-    }
+    write_files(&root, files);
+    write_files(&root, &[("main.ax", source)]);
     let program = axiom::workspace::load_workspace(&root.join("main.ax"));
     std::fs::remove_dir_all(root).unwrap();
     let print = "process.stdout.write(main().toString());";

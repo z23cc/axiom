@@ -1,3 +1,5 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 use axiom::check::{check_module, CheckResult};
 use axiom::incremental::IncrementalDb;
@@ -193,8 +195,6 @@ fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
              fn f(x: Vec) -> u64 { x.len() }
              fn g() -> u64 { let v: Vec = Vec.new(); f(v) }",
             "type Map = Map<I, I>; type I = u64;",
-            "struct Box<T> { v: T }
-             type Box__u64 = Box<u64>; fn f(x: Box__u64) -> u64 { x.v }",
         ] {
             for command in ["check", "run"] {
                 let (out, err) = cli(&program(items), &[command], 2);
@@ -205,6 +205,16 @@ fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
             }
         }
     });
+}
+
+#[test]
+fn an_alias_can_have_the_name_of_the_copy_that_it_means() {
+    let main = "module main
+        struct Box<T> { v: T }
+        type Box__u64 = Box<u64>;
+        fn f(x: Box__u64) -> u64 { x.v }
+        fn main() -> u64 { f(Box<u64> { v: 41 }) + 1 }";
+    engines::agree(main, 42);
 }
 
 fn within_minute(run: impl FnOnce() + Send + 'static) {

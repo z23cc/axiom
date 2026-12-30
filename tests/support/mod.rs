@@ -1,6 +1,7 @@
 mod process;
 
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,10 +19,8 @@ pub fn workspace(
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("axiom-cli-{}-{id}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    fs::write(root.join("main.ax"), source).unwrap();
-    for (name, text) in files {
-        fs::write(root.join(name), text).unwrap();
-    }
+    write_files(&root, files);
+    write_files(&root, &[("main.ax", source)]);
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
     command.args([args[0], "main.ax"]).args(&args[1..]);
@@ -33,4 +32,13 @@ pub fn workspace(
         "{args:?}: {source}\n{status}\nstdout: {out}\nstderr: {err}"
     );
     (out, err)
+}
+
+/// Writes each file, also one with a folder in its name.
+pub fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
 }

@@ -63,6 +63,19 @@ fn a_module_does_not_use_the_items_of_its_importer() {
         let error = (code.into(), "lib.ax".into(), line);
         assert!(found.contains(&error), "{error:?}: {found:?}");
     }
+
+    let peek = "module peek
+        pub fn look() -> u64 uses { data } { data.len() }
+        pub fn wipe() uses { data } { data.clear(); }";
+    let main = "module main
+        import peek;
+        durable table data { n: u64 }
+        fn main() -> u64 uses { data } { let k = data.insert(5); peek::wipe(); data.len() }";
+    let found = errors(main, &[("peek.ax", peek)]);
+    for line in [2, 3] {
+        let error = ("UNKNOWN_RECEIVER".into(), "peek.ax".into(), line);
+        assert!(found.contains(&error), "{error:?}: {found:?}");
+    }
 }
 
 #[test]
@@ -342,54 +355,224 @@ fn an_item_can_have_the_name_that_joining_gives_to_another_one() {
 }
 
 #[test]
-fn a_method_and_a_function_cannot_have_one_name_in_the_compiled_program() {
+fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
     let lib = "module lib
-pub struct A { v: u64 }
-impl A { fn get(self) -> u64 { self.v } }
-pub fn read(a: A) -> u64 { a.get() }";
-    let main = "module main
-        import lib;
-        fn lib__A__get() -> u64 { 4 }
-        fn main() -> u64 { let a = lib::A { v: 3 }; let n = a.get() * 10 + lib__A__get(); n + lib::read(a) * 100 }";
-    agree_in(main, &[("lib.ax", lib)], 334);
-
-    let method = "function 'A__get' has the name of the method 'get'";
-    let of_lib = "function 'lib__A__get' has the name of the method 'get'";
-    for (main, files, line, message) in [
+        pub struct A { v: u64 }
+        impl A { fn get(self) -> u64 { self.v } }
+        pub fn read(a: A) -> u64 { a.get() }";
+    let get = "pub fn get(x: u64) -> u64 { x + 999 }";
+    let (s, box_u64) = (
+        format!("module S\n{get}"),
+        format!("module Box__u64\n{get}"),
+    );
+    let generic = "struct Box<T> { s: str, v: T }
+        impl<T> Box<T> { fn get(self) -> u64 { Str.len(self.s) } }
+        fn boxed() -> u64 { let b = Box<u64> { s: \"hello\", v: 42 }; b.get() * 10000 }";
+    let show = "module b
+        import a;
+        pub trait Show { fn show(self) -> u64; }
+        impl Show for a::Foo { fn show(self) -> u64 { self.x + 10 } }
+        pub fn call_show(f: a::Foo) -> u64 { f.show() }";
+    for (main, files, value) in [
         (
-            "module main\nstruct A { v: u64 }\nimpl A { fn get(self) -> u64 { self.v } }\nfn A__get() -> u64 { 4 }\nfn main() -> u64 { 1 }",
-            &[][..],
-            4,
-            method,
+            "import lib;
+             fn lib__A__get() -> u64 { 4 }
+             fn main() -> u64 { let a = lib::A { v: 3 }; let n = a.get() * 10 + lib__A__get(); n + lib::read(a) * 100 }",
+            &[("lib.ax", lib)][..],
+            334,
         ),
         (
-            "module main\nstruct A<T> { v: T }\nfn A__get() -> u64 { 4 }\nimpl<T> A<T> { fn get(self) -> u64 { 1 } }\nfn main() -> u64 { 1 }",
+            "struct A { v: u64 }
+             impl A { fn get(self) -> u64 { self.v } }
+             fn A__get() -> u64 { 4 }
+             fn main() -> u64 { let a = A { v: 3 }; a.get() * 10 + A__get() }",
             &[],
-            3,
-            method,
+            34,
         ),
         (
-            "module main\nimport lib;\nimport lib__A;\nfn main() -> u64 { 1 }",
-            &[("lib.ax", lib), ("lib__A.ax", "module lib__A\n\npub fn get() -> u64 { 4 }")],
-            3,
-            of_lib,
+            "struct A<T> { v: T }
+             fn A__get() -> u64 { 4 }
+             impl<T> A<T> { fn get(self) -> T { self.v } }
+             fn main() -> u64 { let a = A<u64> { v: 3 }; a.get() * 10 + A__get() }",
+            &[],
+            34,
         ),
         (
-            "module main\nimport a;\nimport a__b;\nfn main() -> u64 { a::b__c() + a__b::c() }",
+            "import lib;
+             import lib__A;
+             fn main() -> u64 { let a = lib::A { v: 3 }; a.get() * 10 + lib__A::get() }",
+            &[("lib.ax", lib), ("lib__A.ax", "module lib__A\npub fn get() -> u64 { 4 }")],
+            34,
+        ),
+        (
+            "import a;
+             import a__b;
+             fn main() -> u64 { a::b__c() * 100 + a__b::c() }",
             &[
-                ("a.ax", "module a\npub fn b__c() -> u64 { 30 }"),
-                ("a__b.ax", "module a__b\n\npub fn c() -> u64 { 4 }"),
+                ("a.ax", "module a\npub fn b__c() -> u64 { 10 }"),
+                ("a__b.ax", "module a__b\npub fn c() -> u64 { 20 }"),
             ],
-            3,
-            "function 'a__b__c' has the name of the function on line 2",
+            1020,
+        ),
+        (
+            "import S;
+             struct S { s: str }
+             impl S { fn get(self) -> u64 { Str.len(self.s) } }
+             fn main() -> u64 { let v = S { s: \"hello\" }; v.get() * 10000 + S::get(1) }",
+            &[("S.ax", &s)],
+            51_000,
+        ),
+        // The compiler adds the type `Bytes` of the library, also without an import.
+        (
+            "import Bytes;
+             fn main() -> u64 { let b = Bytes.from_str(\"hello\"); b.len() * 10000 + Bytes::len(1) }",
+            &[("Bytes.ax", "module Bytes\npub fn len(x: u64) -> u64 { x + 999 }")],
+            51_000,
+        ),
+        (
+            "import Bytes;
+             fn main() -> u64 { Bytes::from_str(1) }",
+            &[("Bytes.ax", "module Bytes\npub fn from_str(x: u64) -> u64 { x + 999 }")],
+            1000,
+        ),
+        (
+            "import Vec;
+             import Str;
+             fn main() -> u64 {
+                 let mut v = [1, 2];
+                 v.push(3);
+                 v.len() * 100000 + Vec::len(1) * 10 + Vec::push(1) + \"abc\".len() + Str::len(1)
+             }",
+            &[
+                ("Str.ax", "module Str\npub fn len(x: u64) -> u64 { x + 999 }"),
+                ("Vec.ax", "module Vec\npub fn len(x: u64) -> u64 { x + 999 }\npub fn push(x: u64) -> u64 { x + 1 }"),
+            ],
+            311_005,
+        ),
+        // The copies of a generic item get their names later.
+        (
+            &format!("{generic}\nfn Box__u64__get(x: u64) -> u64 {{ x + 999 }}\nfn main() -> u64 {{ boxed() + Box__u64__get(1) }}"),
+            &[],
+            51_000,
+        ),
+        (
+            &format!("import Box__u64;\n{generic}\nfn main() -> u64 {{ boxed() + Box__u64::get(1) }}"),
+            &[("Box__u64.ax", &box_u64)],
+            51_000,
+        ),
+        (
+            "import a;
+             import b;
+             fn a__Foo__show() -> u64 { 500 }
+             fn main() -> u64 { b::call_show(a::Foo { x: 3 }) * 1000 + a__Foo__show() }",
+            &[("a.ax", "module a\npub struct Foo { pub x: u64 }"), ("b.ax", show)],
+            13_500,
+        ),
+        // The variable `f` of the import takes the short name from the function.
+        (
+            "import lib;
+             fn f() -> u64 { 10 }
+             fn main__f() -> u64 { 20 }
+             fn main() -> u64 { f() * 10000 + main__f() * 100 + lib::g() }",
+            &[("lib.ax", "module lib\npub fn g() -> u64 { let f = 1; f }")],
+            102_001,
         ),
     ] {
-        let found = errors(main, files);
-        let codes: Vec<_> = found.iter().map(|(code, _, line)| (&code[..], *line)).collect();
-        assert_eq!(codes, [("DUPLICATE_DEFINITION", line)], "{main}");
-        let (out, _) = workspace(main, files, &["check"], 2);
-        assert!(out.contains(message), "{main}\n{out}");
+        agree_in(&format!("module main\n{main}"), files, value);
     }
+
+    // Wasm has no tables.
+    let table = |module: &str, name: &str, n: u64| {
+        format!(
+            "module {module}
+             pub table {name} {{ n: u64 }}
+             pub fn f() -> u64 uses {{ {name} }} {{ let k = {name}.insert({n}); {name}.sum(n) }}"
+        )
+    };
+    let (a, b) = (table("a", "b__T", 10), table("a__b", "T", 20));
+    let main = "module main
+        import a;
+        import a__b;
+        fn main() -> u64 uses { a::b__T, a__b::T } { a::f() * 100 + a__b::f() }";
+    runs_in(main, &[("a.ax", &a), ("a__b.ax", &b)], ALL, "1020");
+}
+
+#[test]
+fn a_name_with_its_module_means_the_item_next_to_a_variable_of_the_name() {
+    let lib = [("lib.ax", "module lib\npub fn foo(x: i64) -> i64 { x * 10 }")];
+    let main = "module main
+        import lib;
+        fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+        fn twice(x: i64) -> i64 { x * 2 }
+        fn imported() -> i64 { let first = foo(5); let foo = |x| x + 1; first * 10000 + apply(foo, 5) * 100 + lib::foo(5) }
+        fn own() -> i64 { let twice = |x| x * 3; twice(2) * 100 + main::twice(2) }
+        fn before() -> i64 { let foo = foo(5); foo + foo(2) }
+        fn twice__local(x: i64) -> i64 { x + 900 }
+        fn with_item() -> i64 { let twice = |x| x + 1; twice(5) * 1000000 + main::twice(5) * 1000 + twice__local(5) }
+        fn with_variable() -> i64 { let foo__local = 1000; let foo = 5; let y = lib::foo(2); foo__local + foo + y }
+        fn main() -> i64 {
+            if imported() != 500650 { return 1; }
+            if own() != 604 { return 2; }
+            if before() != 70 { return 3; }
+            if with_item() != 6010905 { return 4; }
+            if with_variable() != 1025 { return 5; }
+            42
+        }";
+    agree_in(main, &lib, 42);
+
+    let main = "module main
+        import lib;
+        fn compute(x: i64) -> i64 requires { x > 0 && x < 100 } ensures |foo| { foo == lib::foo(x) } { foo(x) }
+        fn main() -> i64 { compute(5) }";
+    agree_in(main, &lib, 50);
+    let (out, _) = workspace(main, &lib, &["check"], 0);
+    assert!(out.contains("Proven (SMT_T1)  compute#"), "{out}");
+}
+
+#[test]
+fn an_import_with_as_gives_the_alias_only() {
+    let files = [
+        ("util.ax", "module util\npub fn f() -> u64 { 100 }"),
+        ("bar/util.ax", "module bar_util\npub fn f() -> u64 { 200 }"),
+    ];
+    for imports in [
+        "import util; import bar::util as u2;",
+        "import bar::util as u2; import util;",
+    ] {
+        let main =
+            format!("module main\n{imports}\nfn main() -> u64 {{ util::f() * 1000 + u2::f() }}");
+        agree_in(&main, &files, 100_200);
+    }
+}
+
+#[test]
+fn a_private_item_of_an_import_does_not_hide_a_built_in_type() {
+    let lib = "module lib
+        priv struct Option { z: u64 }
+        priv struct Tuple2 { z: u64 }
+        priv type u8 = u64;
+        pub fn helper() -> u64 { 1 }";
+    let main = "module main
+        import lib;
+        fn f(b: u8) -> Option<u64> { Some(b + lib::helper()) }
+        fn main() -> u64 { let t = (1, 2); match f(5) { Some(v) => v + t.1, None => 0 } }";
+    agree_in(main, &[("lib.ax", lib)], 8);
+}
+
+#[test]
+fn an_effect_of_two_imports_is_named_with_its_module() {
+    let module = |name: &str, n: u64| {
+        format!("module {name}\ntable Accounts {{ x: u64 }}\npub fn f() -> u64 uses {{ Accounts }} {{ {n} }}")
+    };
+    let (a, b) = (module("a", 1), module("b", 2));
+    let files = [("a.ax", &a[..]), ("b.ax", &b)];
+    let main =
+        "module main\nimport a;\nimport b;\nfn main() -> u64 uses { b::Accounts } { b::f() }";
+    agree_in(main, &files, 2);
+    let main = main.replace("b::Accounts", "Accounts");
+    let (out, _) = workspace(&main, &files, &["check"], 2);
+    let error = "[AMBIGUOUS_NAME] 4:1: Accounts — 'Accounts' can be 'a::Accounts' or 'b::Accounts'";
+    assert!(out.contains(error), "{out}");
 }
 
 #[test]
@@ -430,6 +613,14 @@ fn a_program_can_define_a_name_of_the_library() {
             42
         }";
     agree_in(main, &[("lib.ax", lib)], 42);
+
+    let main = "module main
+        struct Bytes { n: u64 }
+        impl Bytes { fn len(self) -> u64 { self.n + 1 } }
+        enum Option<T> { Some { value: T }, None }
+        fn f(b: bool) -> Option<u64> { if b { return Some(4); } None }
+        fn main() -> u64 { let b = Bytes { n: 6 }; let o = match f(true) { Some(v) => v, None => 0 }; b.len() * 10 + o }";
+    agree_in(main, &[], 74);
 }
 
 #[test]
@@ -459,12 +650,25 @@ fn an_extern_function_keeps_its_c_symbol() {
         fn free(x: u64) -> u64 { x + 1 }
         fn main() -> u64 uses { Ffi } { let b = alloc_buffer(41); free(b.size) }";
     runs_in(main, &[], ALL, "42");
-    // The interpreter has this one, but not the JIT.
-    let labs = [("a.ax", "module a\npub extern fn labs(x: i64) -> i64 uses { Ffi };\npub extern fn abs(x: i64) -> i64 uses { Ffi };")];
+    // The interpreter has these two, but not the JIT.
+    let labs = [
+        (
+            "a.ax",
+            "module a
+             type Long = i64;
+             pub extern fn labs(x: Long) -> i64 uses { Ffi };
+             pub extern fn abs(x: i64) -> i64 uses { Ffi };",
+        ),
+        (
+            "b.ax",
+            "module b\npub extern fn labs(x: i64) -> i64 uses { Ffi };",
+        ),
+    ];
     let main = "module main
         import a;
-        fn main() -> i64 uses { Ffi } { sanitize(a::labs(-3)) * 10 + sanitize(a::abs(-4)) }";
-    runs_in(main, &labs, &[&["run"], ALL[ALL.len() - 1]], "34");
+        import b;
+        fn main() -> i64 uses { Ffi } { sanitize(a::labs(-3)) * 100 + sanitize(b::labs(-1)) * 10 + sanitize(a::abs(-4)) }";
+    runs_in(main, &labs, &[&["run"], ALL[ALL.len() - 1]], "314");
     // One symbol is one function.
     let main = "module main\nimport a;\nfn main() -> u64 { 1 }\nextern fn llabs(x: u64) -> i64;";
     let found = errors(main, &[("a.ax", &a)]);
