@@ -9,6 +9,7 @@
 //! Certificate Metadata in a single closed-loop call.
 
 use crate::acp::{self, FullCheckReport};
+use crate::ai::evidence::proof_complete;
 use crate::ast::{Item, Module};
 use crate::autofix::auto_fix_source;
 use crate::fuzzer::fuzz_module;
@@ -475,7 +476,9 @@ pub fn render_cert_verify_human(rep: &CertVerifyReport) -> String {
 #[derive(Debug, Clone)]
 pub struct VerifyLoopReport {
     pub module_name: String,
+    /// Nothing failed, and a proof or a test shows something.
     pub passed: bool,
+    pub failed: bool,
     pub final_source: String,
     pub phases: Vec<String>,
     pub fixes_applied: Vec<String>,
@@ -621,12 +624,17 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     // Phase 7: Proof-Carrying Certificate Metadata
     let csg_merkle_root = compute_csg_merkle_root(&report);
     let capabilities_allowed = collect_module_capabilities(&module);
-    let passed =
-        tier0_errors == 0 && z3_failed_fns.is_empty() && tests_passed == tests_total && fuzz_passed;
+    let evidence = report.tier1.iter().any(proof_complete) || tests_passed > 0;
+    let failed = tier0_errors > 0
+        || !report.tier0.holes.is_empty()
+        || !z3_failed_fns.is_empty()
+        || tests_passed < tests_total
+        || !fuzz_passed;
 
     Ok(VerifyLoopReport {
         module_name: module.name,
-        passed,
+        passed: evidence && !failed,
+        failed,
         final_source: cur_src,
         phases,
         fixes_applied,
@@ -679,6 +687,8 @@ pub fn render_verify_loop_human(rep: &VerifyLoopReport) -> String {
         "  Verdict:       {}\n",
         if rep.passed {
             "✓ ALL VERIFIED & PROOF-READY"
+        } else if !rep.failed {
+            "○ NOTHING VERIFIED: no function has a proof and no test ran"
         } else {
             "✗ VERIFICATION FAILED"
         }
