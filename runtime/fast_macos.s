@@ -16,6 +16,9 @@ _axiom_link_abs:
 .globl _axiom_link_labs
 _axiom_link_labs:
     b _labs
+.globl _axiom_link_llabs
+_axiom_link_llabs:
+    b _llabs
 .globl _axiom_link_strlen
 _axiom_link_strlen:
     b _strlen

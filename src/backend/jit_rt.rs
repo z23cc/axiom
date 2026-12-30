@@ -274,6 +274,7 @@ extern "C" {
     pub fn axiom_hal_is_virtual() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
+    fn axiom_console_f64(value: f64);
     pub fn axiom_io_argc() -> u64;
     pub fn axiom_io_arg(idx: u64) -> *const i8;
     pub fn axiom_io_read_file(path: *const i8) -> *const i8;
@@ -567,6 +568,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_rand_next_u64" => (axiom_rand_next_u64 as *const () as usize as u64, false),
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
+        "axiom_console_f64" => (axiom_console_f64 as *const () as usize as u64, false),
         "axiom_io_argc" => (axiom_io_argc as *const () as usize as u64, false),
         "axiom_io_arg" => (axiom_io_arg as *const () as usize as u64, false),
         "axiom_io_read_file" => (axiom_io_read_file as *const () as usize as u64, false),

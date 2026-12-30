@@ -908,7 +908,16 @@ impl X86Emitter {
                         self.emit_write_literal(lit.as_bytes());
                     } else {
                         let ty = layout.val_types.get(a).cloned().unwrap_or(SsaType::U64);
-                        if ty == SsaType::Str {
+                        if ty == SsaType::F64 {
+                            if !self.obj_mode && !self.jit_mode {
+                                return Err(
+                                    "printing f64 requires the linked x86-64 runtime".into()
+                                );
+                            }
+                            self.emit_load_val_word_rax(layout, *a, 0);
+                            self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                            self.emit_x86_ext_rt_call("axiom_console_f64")?;
+                        } else if ty == SsaType::Str {
                             // Inline NUL-terminated strlen + Linux SYS_write(1, RSI, RDX)
                             self.emit_load_val_word_rax(layout, *a, 0);
                             self.emit(&[0x48, 0x89, 0xc6]); // MOV RSI, RAX

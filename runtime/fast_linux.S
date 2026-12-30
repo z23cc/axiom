@@ -15,6 +15,10 @@ axiom_link_abs:
 .type axiom_link_labs,@function
 axiom_link_labs:
     jmp labs@PLT
+.globl axiom_link_llabs
+.type axiom_link_llabs,@function
+axiom_link_llabs:
+    jmp llabs@PLT
 .globl axiom_link_strlen
 .type axiom_link_strlen,@function
 axiom_link_strlen:

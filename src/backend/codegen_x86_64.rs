@@ -1096,6 +1096,9 @@ pub fn compile_to_x86_64_fast(
         .ok_or_else(|| "`x86_64-fast` requires a `fn main()` entry point".to_string())?;
     let main_kind = ValKind::from_type(&main_fn.ret_ty);
 
+    if main_kind == ValKind::Float {
+        return Err("printing an f64 result requires the linked x86-64 runtime".into());
+    }
     emitter.emit_start_stub(main_kind);
     emitter.emit_functions(&m)?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
@@ -1130,7 +1133,7 @@ pub fn compile_to_x86_64_obj_bytes(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<X86ObjOutput, String> {
-    let (obj, emitter, opt_stats) = emit_object(module, proven_fns)?;
+    let (obj, emitter, opt_stats, _) = emit_object(module, proven_fns)?;
     Ok((
         obj,
         emitter.obj_ext_calls,
@@ -1143,7 +1146,7 @@ pub fn compile_to_x86_64_obj_bytes(
 fn emit_object(
     module: &Module,
     proven_fns: &BTreeSet<String>,
-) -> Result<(Vec<u8>, X86Emitter, OptStats), String> {
+) -> Result<(Vec<u8>, X86Emitter, OptStats, usize), String> {
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
@@ -1169,6 +1172,8 @@ fn emit_object(
     if emitter.memo_fn_count > 0 {
         return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
     }
+    // Finalization adds fault handlers, print stubs and pooled strings.
+    let functions_end = emitter.code.len();
     emitter.finalize()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
@@ -1177,7 +1182,7 @@ fn emit_object(
         "main",
         &emitter.obj_ext_calls,
     );
-    Ok((obj, emitter, opt_stats))
+    Ok((obj, emitter, opt_stats, functions_end))
 }
 
 /// Compile ANY full-runtime Axiom module directly to a relocatable x86_64 ELF64 `.o` (ZERO LLVM!)
@@ -1188,10 +1193,10 @@ pub fn compile_to_x86_64_fast_linked(
     out_bin: &Path,
 ) -> Result<X86FastBuildResult, String> {
     let t0 = Instant::now();
-    let (obj, emitter, opt_stats) = emit_object(module, proven_fns)?;
+    let (obj, emitter, opt_stats, functions_end) = emit_object(module, proven_fns)?;
     let (elf_bytes, base) = crate::backend::native_obj::link(&obj, out_bin, false)?;
     let code_bytes = emitter.code.len();
-    let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, code_bytes, base);
+    let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, functions_end, base);
     Ok(X86FastBuildResult {
         bin_path: out_bin.to_path_buf(),
         code_bytes,
@@ -1215,7 +1220,10 @@ fn compute_x86_elf64_pc_ranges(
     code_end_bytes: usize,
     text_base: u64,
 ) -> Vec<(String, u64, u64)> {
-    let mut ordered: Vec<(&String, usize)> = fn_offsets.iter().map(|(k, &v)| (k, v)).collect();
+    let mut ordered: Vec<(&String, usize)> = fn_offsets
+        .iter()
+        .filter_map(|(name, &offset)| (offset < code_end_bytes).then_some((name, offset)))
+        .collect();
     ordered.sort_by_key(|(_, off)| *off);
     let mut out = Vec::with_capacity(ordered.len());
     for (idx, (name, start_b)) in ordered.iter().enumerate() {
@@ -1224,13 +1232,11 @@ fn compute_x86_elf64_pc_ranges(
             .map(|(_, next_b)| *next_b)
             .unwrap_or(code_end_bytes)
             .max(*start_b + 1);
-        if !name.starts_with("__axiom_print_") {
-            out.push((
-                (*name).clone(),
-                text_base + (*start_b as u64),
-                text_base + (end_b as u64),
-            ));
-        }
+        out.push((
+            (*name).clone(),
+            text_base + (*start_b as u64),
+            text_base + (end_b as u64),
+        ));
     }
     out
 }

@@ -1582,6 +1582,7 @@ pub fn compile_to_arm64_fast_linked(
     if emitter.memo_fn_count > 0 {
         return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
     }
+    let functions_end = emitter.words.len();
     emitter.finalize_code()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
@@ -1598,8 +1599,7 @@ pub fn compile_to_arm64_fast_linked(
         &emitter.obj_ext_calls,
     );
     let (bin_len, base) = crate::backend::native_obj::link(&obj, out_bin, needs_metal)?;
-    let fn_pc_ranges =
-        compute_arm64_macho_pc_ranges(&emitter.fn_offsets, emitter.words.len(), base);
+    let fn_pc_ranges = compute_arm64_macho_pc_ranges(&emitter.fn_offsets, functions_end, base);
 
     Ok(Arm64FastBuildResult {
         bin_path: out_bin.to_path_buf(),
@@ -1626,7 +1626,10 @@ fn compute_arm64_macho_pc_ranges(
     code_end_words: usize,
     text_base: u64,
 ) -> Vec<(String, u64, u64)> {
-    let mut ordered: Vec<(&String, usize)> = fn_offsets.iter().map(|(k, &v)| (k, v)).collect();
+    let mut ordered: Vec<(&String, usize)> = fn_offsets
+        .iter()
+        .filter_map(|(name, &offset)| (offset < code_end_words).then_some((name, offset)))
+        .collect();
     ordered.sort_by_key(|(_, off)| *off);
     let mut out = Vec::with_capacity(ordered.len());
     for (idx, (name, start_w)) in ordered.iter().enumerate() {
@@ -1635,13 +1638,11 @@ fn compute_arm64_macho_pc_ranges(
             .map(|(_, next_w)| *next_w)
             .unwrap_or(code_end_words)
             .max(*start_w + 1);
-        if !name.starts_with("__axiom_print_") {
-            out.push((
-                (*name).clone(),
-                text_base + (*start_w as u64) * 4,
-                text_base + (end_w as u64) * 4,
-            ));
-        }
+        out.push((
+            (*name).clone(),
+            text_base + (*start_w as u64) * 4,
+            text_base + (end_w as u64) * 4,
+        ));
     }
     out
 }

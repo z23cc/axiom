@@ -1913,6 +1913,11 @@ void axiom_print_ret_f64(double v) {
     printf("[Axiom Native] %g\n", v);
 }
 
+// The fast backend writes adjacent arguments directly to stdout.
+void axiom_console_f64(double v) {
+    dprintf(STDOUT_FILENO, "%g", v);
+}
+
 uint64_t axiom_io_argc(void) {
     return (uint64_t)g_axiom_argc;
 }

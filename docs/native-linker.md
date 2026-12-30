@@ -35,7 +35,9 @@ SHA-256 signature itself. This signature supplies no developer identity.
 Programs supported by the freestanding emitters can still be built for
 either target without a runtime bundle. For programs needing the runtime,
 a missing bundle or an unresolved call stops the build before replacing the
-output. Use the LLVM target for external libraries outside the bundled ABI.
+output. The bundled C entry points are `abs`, `labs`, `llabs`, `malloc`,
+`free`, `strlen` and `strstr`. Use the LLVM target for other external
+libraries or symbols.
 
 ## Building the compiler
 

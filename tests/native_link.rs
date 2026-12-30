@@ -14,7 +14,21 @@ fn test_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn check_app(app: &Path, expected: u64) {
+fn build_fast(root: &Path, tmp: &Path, source: &str, flags: &[&str]) -> String {
+    fs::write(root.join("main.ax"), source).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(root)
+        .env("TMPDIR", tmp)
+        .env("PATH", "/nonexistent")
+        .args(["build", "main.ax", "--fast", "-o", "./app"])
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    String::from_utf8(built.stdout).unwrap()
+}
+
+fn run_app(app: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
         let signature = Command::new("codesign")
@@ -26,10 +40,7 @@ fn check_app(app: &Path, expected: u64) {
     }
     let run = Command::new(app).output().unwrap();
     assert!(run.status.success(), "{run:?}");
-    assert_eq!(
-        String::from_utf8(run.stdout).unwrap(),
-        format!("[Axiom Native] {expected}\n")
-    );
+    String::from_utf8(run.stdout).unwrap()
 }
 
 #[test]
@@ -49,19 +60,8 @@ fn fast_links_runtime_without_external_tools() {
                 m.get(7) + 2
             }}"
         );
-        fs::write(root.join("main.ax"), source).unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .current_dir(&root)
-            .env("TMPDIR", &tmp)
-            .env("PATH", "/nonexistent")
-            .args(["build", "main.ax", "--fast", "-o", "./app"])
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "{built:?}");
-        assert!(
-            String::from_utf8_lossy(&built.stdout).contains("built-in linker"),
-            "{built:?}"
-        );
+        let built = build_fast(&root, &tmp, &source, &[]);
+        assert!(built.contains("built-in linker"), "{built}");
         for entry in fs::read_dir(tmp).unwrap() {
             let path = entry.unwrap().path();
             let file = path.file_name().unwrap().to_string_lossy();
@@ -70,7 +70,7 @@ fn fast_links_runtime_without_external_tools() {
                 "unexpected linker artifact: {path:?}"
             );
         }
-        check_app(&app, expected);
+        assert_eq!(run_app(&app), format!("[Axiom Native] {expected}\n"));
         fs::read(&app).unwrap()
     };
 
@@ -78,6 +78,49 @@ fn fast_links_runtime_without_external_tools() {
     fs::remove_file(&app).unwrap();
     assert!(first == build("repeat", 40, 42), "non-deterministic binary");
     assert!(first != build("overwrite", 91, 93), "stale binary");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fast_links_libc_llabs() {
+    let root = test_dir("ffi");
+    let source = "module demo
+        extern fn llabs(x: i64) -> i64;
+        fn main() -> i64 uses { Ffi } { let raw = llabs(-42); sanitize(raw) }";
+    let built = build_fast(&root, &root, source, &[]);
+    assert!(built.contains("built-in linker"), "{built}");
+    assert_eq!(run_app(&root.join("app")), "[Axiom Native] 42\n");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fast_prints_float_return_value() {
+    let root = test_dir("float");
+    build_fast(&root, &root, "module demo\nfn main() -> f64 { 1.5 }", &[]);
+    let output = run_app(&root.join("app"));
+    assert!(output.ends_with(" 1.5\n"), "{output}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fast_console_prints_values_without_debug_map_helpers() {
+    let root = test_dir("console");
+    let source = "module demo
+        fn main() -> u64 uses { Console } {
+            let mut m = Map.new();
+            m.set(7, 42);
+            Console.print(m.get(7));
+            Console.print(1.5);
+            42
+        }";
+    build_fast(&root, &root, source, &["--debug"]);
+    let app = root.join("app");
+    assert_eq!(run_app(&app), "42\n1.5\n[Axiom Native] 42\n");
+    let map = axiom::debug_map::inspect_debug_binary(&app).unwrap();
+    let names: Vec<_> = map.functions.iter().map(|f| f.fn_name.as_str()).collect();
+    assert_eq!(names, ["main"]);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -139,7 +182,7 @@ fn links_runtime_call_beyond_32_kib() {
     let root = test_dir("large");
     let app = root.join("app");
     native_obj::link_native_object_with_runtime(&print_object(), &app).unwrap();
-    check_app(&app, 42);
+    assert_eq!(run_app(&app), "[Axiom Native] 42\n");
     fs::remove_dir_all(root).unwrap();
 }
 
