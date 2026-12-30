@@ -729,22 +729,16 @@ impl WasmAsm {
         self.buf.push(0x61);
     }
 
-    /// Push `1` iff byte in `b_local` is ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
+    /// Push `1` iff the byte in `b_local` is whitespace as in C `isspace`: a space or 9 to 13.
     fn emit_is_ascii_ws(&mut self, b_local: u32) {
         self.local_get(b_local);
         self.i32_const(32);
         self.i32_eq();
         self.local_get(b_local);
         self.i32_const(9);
-        self.i32_eq();
-        self.i32_or();
-        self.local_get(b_local);
-        self.i32_const(13);
-        self.i32_eq();
-        self.i32_or();
-        self.local_get(b_local);
-        self.i32_const(10);
-        self.i32_eq();
+        self.i32_sub();
+        self.i32_const(5);
+        self.i32_lt_u();
         self.i32_or();
     }
 }

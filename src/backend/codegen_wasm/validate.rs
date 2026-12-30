@@ -144,7 +144,7 @@ impl Module {
                     let start = r.i32_const_expr()? as u32 as u64;
                     let len = r.u32()? as usize;
                     r.take(len)?;
-                    let pages = self.memory_pages.unwrap_or(0) as u64;
+                    let pages = self.memory_pages.ok_or("there is no memory")? as u64;
                     if start + len as u64 > pages * WASM_PAGE as u64 {
                         return Err(format!("{len} bytes of data do not fit {pages} pages"));
                     }
