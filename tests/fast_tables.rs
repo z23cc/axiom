@@ -143,6 +143,63 @@ fn native_and_jit_report_bounds_and_capacity_faults() {
     }
 }
 
+fn rows(body: &str) -> String {
+    format!(
+        "module rows
+         table T {{ x: u64, on: bool, rate: f64, name: str, }}
+         fn row(n: u64) uses {{ T }} {{ let _key = T.insert(n, true, 1.5, \"a\"); }}
+         fn main() -> u64 uses {{ T }} {{ row(1); {body} }}"
+    )
+}
+
+#[test]
+fn every_engine_stops_at_a_key_that_is_not_a_row() {
+    for (key, body) in [
+        (1, "T[1].x"),
+        (1, "if T[1].on { 1 } else { 0 }"),
+        (1, "if T[1].rate > 1.0 { 1 } else { 0 }"),
+        (1, "Str.len(T[1].name)"),
+        (1, "T[1].x = 2; 0"),
+        (1, "T[1].on = false; 0"),
+        (1, "T[1].rate = 2.5; 0"),
+        (1, "T[1].name = \"b\"; 0"),
+        (1, "T[1].x += 1; 0"),
+        (0, "T.clear(); T[0].x"),
+        (u64::MAX, "T[18446744073709551615].x"),
+        (u64::MAX, "T[18446744073709551615].x = 2; 0"),
+        (3, "row(2); row(3); for i in 0..4 { T[i].x = 7; } 0"),
+    ] {
+        let source = rows(body);
+        for args in ALL {
+            let exit = if args[0] == "run" { 1 } else { 101 };
+            let fault = if *args == ["run"] {
+                format!("table 'T' index {key} out of bounds")
+            } else {
+                "table index out of bounds".to_string()
+            };
+            let (out, err) = support::cli(&source, args, exit);
+            assert!(
+                format!("{out}{err}").contains(&fault),
+                "{args:?}: {source}\n{out}{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_loop_over_all_rows_reads_and_writes_each_one() {
+    for limit in ["T.len()", "3"] {
+        let body = format!(
+            "row(2); row(3);
+             let mut sum = 0;
+             for i in 0..{limit} {{ T[i].x += 10; }}
+             for i in 0..{limit} {{ if T[i].on && T[i].rate == 1.5 {{ sum += T[i].x; }} }}
+             sum"
+        );
+        runs(&rows(&body), ALL, "36");
+    }
+}
+
 #[test]
 fn a_table_that_cannot_grow_ends_the_program() {
     for op in [
