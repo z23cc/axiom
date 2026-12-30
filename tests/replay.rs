@@ -662,6 +662,61 @@ fn a_simulation_has_a_network_of_its_own() {
 }
 
 #[test]
+fn a_router_in_a_simulation_is_inconclusive_and_never_a_failure() {
+    let reason = "a simulation has no HttpRouter, because it listens on a port of this computer";
+    for mode in ["serve", "serve_async"] {
+        let serve = format!(
+            r#"module router
+               fn port(x: u64) -> u64 uses {{ Net }} ensures |r| {{ r > 0 }} {{
+                   let mut r = HttpRouter.new(); r.route("/", "hi"); r.{mode}(0)
+               }}"#
+        );
+        for args in [&[][..], &["--jit"]] {
+            let sim = &sims(&serve, args, 3)[0];
+            assert_eq!(sim["status"], "SIM_INCONCLUSIVE", "{sim}");
+            assert_eq!(sim["inconclusive"], reason);
+        }
+        let fuzz = &report(&serve, &["fuzz", "--json"], 3)["functions"][0];
+        assert_eq!(fuzz["status"], "INCONCLUSIVE", "{fuzz}");
+        assert_eq!(fuzz["reason"], reason);
+
+        // `axiom test` runs nothing while a contract has no proof.
+        let serve = serve.replace("ensures |r| { r > 0 }", "");
+        let test = format!("{serve}\ntest \"serves\" {{ assert(port(1) > 0); }}");
+        let (out, _) = support::cli(&test, &["test"], 1);
+        assert!(
+            out.contains(&format!("INCONCLUSIVE: {reason}\n")),
+            "{mode}: {out}"
+        );
+        assert!(out.contains("0 failed; 1 inconclusive"), "{mode}: {out}");
+
+        for place in ["on_init", "on_message", "node_metric", "expected"] {
+            let serves = |name: &str| if name == place { "port(1)" } else { "0" };
+            let cluster = format!(
+                "{serve}
+                 fn on_init(node: u64, n: u64) uses {{ Net }} {{
+                     if node == 0 {{ Net.send(1, 1, 7); }} let _p = {};
+                 }}
+                 fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) uses {{ Net }} {{
+                     let _p = {};
+                 }}
+                 fn node_metric(node: u64) -> u64 uses {{ Net }} {{ {} }}
+                 fn expected_cluster_sum(n: u64) -> u64 uses {{ Net }} {{ {} }}",
+                serves("on_init"),
+                serves("on_message"),
+                serves("node_metric"),
+                serves("expected"),
+            );
+            let args = ["cluster-sim", "--seed", "sim://cluster:0x1/2/0/0"];
+            let (out, err) = support::cli(&cluster, &args, 1);
+            assert_eq!(out, "", "{mode} in {place}");
+            let error = format!("cluster-sim error: {reason}\n");
+            assert_eq!(err, error, "{mode} in {place}");
+        }
+    }
+}
+
+#[test]
 fn native_code_gets_the_random_numbers_of_the_seed() {
     let source = "module lucky
         fn f(x: u64) -> u64 uses { Rand } ensures |r| { r != 1337 } { Rand.next_u64() % 2000 }";
