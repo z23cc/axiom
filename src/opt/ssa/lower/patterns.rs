@@ -135,15 +135,19 @@ impl FullLowerCtx<'_, '_> {
                 }
                 self.cur_bb = end_bb;
             }
-            if !found.keys().eq(shared.keys()) {
+            let mut names = found.iter().zip(&shared);
+            let is_same =
+                |((name, slot), (other, to)): ((&String, &VarSlot), (&String, &VarSlot))| {
+                    name == other && self.have_same_fields(&slot.ty, &to.ty)
+                };
+            if found.len() != shared.len() || !names.all(is_same) {
                 return Err(format!(
-                    "ssa lower: line {}: every alternative of a pattern with `|` has to bind the same names",
+                    "ssa lower: line {}: every alternative of a pattern with `|` has to bind the same names to values of the same type; write one arm for each",
                     span.line
                 ));
             }
             for (slot, to) in found.values().zip(shared.values()) {
                 let val = self.emit_load(slot.ptr, &slot.ty, span);
-                let val = self.coerce(val, &to.ty, span);
                 self.emit_store(to.ptr, val, span);
             }
             self.set_term(end_bb, Terminator::Jump(ok_bb));
@@ -153,6 +157,20 @@ impl FullLowerCtx<'_, '_> {
         self.cur_bb = ok_bb;
         env.extend(shared);
         Ok(())
+    }
+
+    /// Two variants of one enum can stand for each other if their fields are the same.
+    fn have_same_fields(&self, a: &TypeExpr, b: &TypeExpr) -> bool {
+        let fields = |ty: &TypeExpr| {
+            let TypeExpr::Typestate(name, variant) = ty else {
+                return None;
+            };
+            let variants = &self.module.typestates.get(name.as_str())?.variants;
+            let fields = &variants.iter().find(|v| &v.name == variant)?.fields;
+            let fields = fields.iter().map(|f| (f.name.clone(), f.ty.clone()));
+            Some((name.clone(), fields.collect::<Vec<_>>()))
+        };
+        a == b || fields(a).is_some_and(|a| Some(a) == fields(b))
     }
 
     fn bind(&mut self, name: &str, val: ValueId, ty: TypeExpr, env: &mut Env, span: Span) {
@@ -169,9 +187,24 @@ impl FullLowerCtx<'_, '_> {
         }
     }
 
+    /// A number of a pattern can be one that the type of `val` does not have.
     fn require(&mut self, op: BinOp, val: ValueId, n: i128, fail_bb: BlockId, span: Span) {
-        let n = self.emit_ty(self.val_ty(val), SsaOp::ConstInt(n), span);
-        let holds = self.binary(&TypeExpr::Bool, op, val, n, span);
+        let ty = self.val_ty(val);
+        let (least, most) = match ty {
+            TypeExpr::I64 => (i64::MIN.into(), i64::MAX.into()),
+            _ => (0, u64::MAX.into()),
+        };
+        let holds = if (least..=most).contains(&n) {
+            let n = self.emit_ty(ty, SsaOp::ConstInt(n), span);
+            self.binary(&TypeExpr::Bool, op, val, n, span)
+        } else {
+            let always = match op {
+                BinOp::Ge => n < least,
+                BinOp::Lt | BinOp::Le => n > most,
+                _ => false,
+            };
+            self.emit_ty(TypeExpr::Bool, SsaOp::ConstBool(always), span)
+        };
         self.go_on_if(holds, fail_bb);
     }
 
