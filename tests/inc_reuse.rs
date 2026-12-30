@@ -6,7 +6,10 @@
 use axiom::codegen_arm64::JitValue;
 use axiom::inc_jit::AxiomDaemonEngine;
 use axiom::jit_rt::VirtualHalGuard;
+use axiom::parser::parse_module;
+use axiom::smt::VerifyStatus;
 use serde_json::{json, Value};
+use std::fs;
 
 #[test]
 fn exact_repeat_executes_again_and_recovers_after_a_runtime_fault() {
@@ -61,8 +64,11 @@ fn cached_calls_follow_body_edits_and_function_reordering() {
 }
 
 fn request(daemon: &mut AxiomDaemonEngine, source: &str) -> Value {
-    let line = json!({"cmd": "run", "source": source}).to_string();
-    let (reply, shutdown) = daemon.handle_request_line(&line);
+    dispatch(daemon, &json!({"cmd": "run", "source": source}))
+}
+
+fn dispatch(daemon: &mut AxiomDaemonEngine, request: &Value) -> Value {
+    let (reply, shutdown) = daemon.handle_request_line(&request.to_string());
     assert!(!shutdown);
     serde_json::from_str(&reply).unwrap()
 }
@@ -111,4 +117,97 @@ fn warm_run_rechecks_dependencies_and_rejects_invalid_edits_before_jit() {
     assert_eq!(restored["cache_hits"], 3);
     assert_eq!(restored["z3_cache_hits"], 3);
     assert_eq!(daemon.jit.total_runs, 3);
+}
+
+#[test]
+fn direct_jit_replacement_invalidates_the_daemons_linked_code() {
+    let mut daemon = AxiomDaemonEngine::new();
+    let source = r#"module strings
+        fn number() -> u64 { Str.to_u64("41") }
+        fn main() -> u64 { number() + 1 }"#;
+    let other = parse_module(&source.replace("41", "73")).unwrap();
+
+    let first = daemon.run_source(source).unwrap();
+    assert_eq!(first.value, JitValue::U64(42));
+    let replaced = daemon.jit.run_incremental(&other).unwrap();
+    assert_eq!(replaced.value, JitValue::U64(74));
+    assert_eq!((replaced.cache_hits, replaced.recompiled_fns), (1, 1));
+
+    let restored = daemon.run_source(source).unwrap();
+    assert_eq!(restored.value, first.value);
+    assert_eq!((restored.cache_hits, restored.recompiled_fns), (1, 1));
+}
+
+#[test]
+fn repeated_check_returns_an_independent_report_and_resets_early_cutoffs() {
+    let mut daemon = AxiomDaemonEngine::new();
+    let original = "module reports
+        fn identity(x: u64) -> u64 ensures |r| { r == x } { x }
+        fn main() -> u64 ensures |r| { r == 42 } { identity(42) }";
+    let edited = original.replace("{ x }", "{ let y = x; y }");
+    let cold = daemon.check_source_incremental(original).unwrap();
+    assert_eq!((cold.cache_hits, cold.z3_invocations), (0, 2));
+
+    let mut changed = daemon.check_source_incremental(&edited).unwrap();
+    assert_eq!((changed.cache_hits, changed.z3_invocations), (1, 1));
+    assert_eq!(changed.early_cutoffs, 1);
+    assert_ne!(
+        changed.full_hashes["identity"],
+        cold.full_hashes["identity"]
+    );
+    let hashes = std::mem::take(&mut changed.full_hashes);
+    changed.tier0.stopped = true;
+    changed.verifications[0].status = VerifyStatus::ProofFailed;
+
+    let repeat = daemon.check_source_incremental(&edited).unwrap();
+    assert_eq!((repeat.cache_hits, repeat.z3_invocations), (2, 0));
+    assert_eq!(repeat.early_cutoffs, 0);
+    assert_eq!(repeat.full_hashes, hashes);
+    assert_eq!(repeat.spec_hashes, cold.spec_hashes);
+    assert!(!repeat.tier0.stopped && !repeat.tier0.has_errors());
+    assert_eq!(repeat.verifications.len(), 2);
+    for v in repeat.verifications {
+        assert_eq!(v.status, VerifyStatus::Proven);
+        assert!(!v.note.unwrap_or_default().contains("EARLY CUTOFF"));
+    }
+    assert_eq!(daemon.run_source(&edited).unwrap().value, JitValue::U64(42));
+}
+
+#[test]
+fn repeated_inline_check_retries_only_the_fallback_proof() {
+    let mut daemon = AxiomDaemonEngine::new();
+    let source = "module fallback
+        fn f(x: i64) -> i64 ensures |r| { r == x } { x | 1 }
+        fn main() -> u64 { 42 }";
+    for hits in [0, 1] {
+        let report = daemon.check_source_incremental(source).unwrap();
+        assert_eq!(report.verifications[0].status, VerifyStatus::FallbackSim);
+        assert_eq!((report.cache_hits, report.z3_invocations), (hits, 1));
+    }
+    assert_eq!(daemon.run_source(source).unwrap_err(), "f: FALLBACK_SIM");
+    assert_eq!(daemon.jit.total_runs, 0);
+}
+
+#[test]
+fn repeated_path_request_reloads_an_edited_import() {
+    let mut daemon = AxiomDaemonEngine::new();
+    let root = std::env::temp_dir().join(format!("axiom-run-import-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let entry = root.join("main.ax");
+    fs::write(
+        &entry,
+        "module main\nimport helper;\nfn main() -> u64 { helper::answer() }",
+    )
+    .unwrap();
+    let run = json!({"cmd": "run", "path": entry});
+    for value in [42, 73] {
+        fs::write(
+            root.join("helper.ax"),
+            format!("module helper\npub fn answer() -> u64 {{ {value} }}"),
+        )
+        .unwrap();
+        let reply = dispatch(&mut daemon, &run);
+        assert_eq!(reply["value"], value.to_string(), "{reply}");
+    }
+    fs::remove_dir_all(root).unwrap();
 }
