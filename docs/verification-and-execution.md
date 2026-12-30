@@ -19,7 +19,7 @@ A condition in a `type` holds for every value of that type at every moment. Each
 
 A method is proven like a function, with the name `Type.method` in the report. It has no contract, so a caller follows its body, as it does for a function without a contract.
 
-The key of a table row is its number, and a program can compare a key with a `u64` by `<`, `<=`, `>` and `>=`. A read or write of `T[k]` in a function with a contract adds the obligation `k < T.len()`, also inside of the contract. A function that gets a key therefore needs `requires { k < T.len() }`. A proof knows that `T.insert(..)` adds one row and returns its key. After any other change of the number of rows, such as `T.clear()`, it does not know the number.
+The key of a table row is its number, and a program can compare a key with a `u64` by `<`, `<=`, `>` and `>=`. A read or write of `T[k]` in a function with a contract adds the obligation `k < T.len()`, also inside of the contract. A function that gets a key therefore needs `requires { k < T.len() }`. A proof knows that `T.insert(..)` adds one row and returns its key. After any other change of the number of rows, such as `T.clear()`, it does not know the number. A caller of a function with a contract knows only what the contract says about the table. If such a function writes a cell and keeps the rows, its `ensures` needs `T.len() == old(T.len())`.
 
 A proof result is stored between runs only under a key that belongs to the user and the installed solvers (`axiom/proof.key` in `$XDG_STATE_HOME` or `~/.local/state`). A stored result without a valid seal is ignored.
 
