@@ -17,7 +17,8 @@ fn definitions(m: &Module) -> impl Iterator<Item = &TableDef> {
 /// function that made it.
 pub(super) fn check_column(t: &TableDef, field: &FieldDef, ty: &TypeExpr) -> Result<(), String> {
     use TypeExpr::*;
-    if matches!(ty, U64 | I64 | Key(_) | F64 | Bool | Str) {
+    let is_word = |ty: &TypeExpr| matches!(ty, U64 | I64 | Key(_) | F64 | Bool | Str);
+    if is_word(ty) || matches!(ty, Union(types) if types.iter().all(is_word)) {
         return Ok(());
     }
     Err(format!(
