@@ -313,6 +313,7 @@ extern "C" {
     pub fn axiom_strbuf_len(sb: *mut c_void) -> u64;
     pub fn axiom_strbuf_clear(sb: *mut c_void);
     pub fn axiom_strbuf_as_str(sb: *mut c_void) -> *const i8;
+    pub fn axiom_strbuf_borrow_str(sb: *mut c_void) -> *const i8;
     pub fn axiom_strbuf_drop(sb: *mut c_void);
     pub fn axiom_str_trim(s: *const i8) -> *const i8;
     pub fn axiom_str_starts_with(s: *const i8, pfx: *const i8) -> u64;
@@ -663,6 +664,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_strbuf_len" => (axiom_strbuf_len as *const () as usize as u64, false),
         "axiom_strbuf_clear" => (axiom_strbuf_clear as *const () as usize as u64, false),
         "axiom_strbuf_as_str" => (axiom_strbuf_as_str as *const () as usize as u64, false),
+        "axiom_strbuf_borrow_str" => (axiom_strbuf_borrow_str as *const () as usize as u64, false),
         "axiom_strbuf_drop" => (axiom_strbuf_drop as *const () as usize as u64, false),
         "axiom_str_trim" => (axiom_str_trim as *const () as usize as u64, false),
         "axiom_str_starts_with" => (axiom_str_starts_with as *const () as usize as u64, false),

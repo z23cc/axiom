@@ -318,6 +318,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_strbuf_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare void @axiom_strbuf_clear(ptr)\n");
     header.push_str("declare ptr @axiom_strbuf_as_str(ptr)\n");
+    header.push_str("declare ptr @axiom_strbuf_borrow_str(ptr) nounwind willreturn\n");
     header.push_str("declare void @axiom_strbuf_drop(ptr)\n");
     header
         .push_str("declare i64 @axiom_str_find_byte(ptr, i64, i64) readonly nounwind willreturn\n");
@@ -330,6 +331,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_f64_to_str(double)\n");
     header.push_str("declare void @axiom_print_ret_f64(double)\n");
+    header.push_str("declare void @axiom_console_f64_stdio(double)\n");
     header.push_str("declare ptr @axiom_bool_to_str(i64)\n");
     header.push_str("declare i64 @axiom_str_eq(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_str_contains(ptr, ptr) readonly nounwind willreturn\n");
@@ -1313,6 +1315,7 @@ impl LlvmCodegen<'_> {
             }
             ssa.merge_linear_blocks();
             ssa.hoist_affine_maps();
+            crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa);
             let saved = (
                 self.tmp_counter,
                 self.lbl_counter,
@@ -1338,9 +1341,11 @@ impl LlvmCodegen<'_> {
                 let (mut full_ssa, mut workers) =
                     lowering.lower_full_native(f, &mut self.par_counter)?;
                 full_ssa.hoist_affine_maps();
-                workers
-                    .iter_mut()
-                    .for_each(crate::ssa::SsaFn::hoist_affine_maps);
+                crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
+                workers.iter_mut().for_each(|w| {
+                    w.hoist_affine_maps();
+                    crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(w);
+                });
                 self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
                 for w in &workers {
                     let wir = self.emit_worker_ssa_fn(w)?;

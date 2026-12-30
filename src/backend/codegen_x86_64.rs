@@ -751,7 +751,8 @@ impl X86Emitter {
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
-            if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(mut ssa_fn) = lowering.for_codegen(f) {
+                crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
@@ -802,7 +803,12 @@ impl X86Emitter {
             }
         }
 
-        let (full_ssa, extra_workers) = lowering.lower_full_native(f, &mut self.par_counter)?;
+        let (mut full_ssa, mut extra_workers) =
+            lowering.lower_full_native(f, &mut self.par_counter)?;
+        crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
+        for w in &mut extra_workers {
+            crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(w);
+        }
         let mut simd_loops = detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode);
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
@@ -812,7 +818,8 @@ impl X86Emitter {
             && simd_loops.is_empty()
             && extra_workers.is_empty()
         {
-            if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(mut ssa_fn) = lowering.for_codegen(f) {
+                crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
@@ -1288,7 +1295,8 @@ pub(crate) fn compile_single_fn_x86_64_jit(
             }
         }
     }
-    if let Some(ssa_fn) = lowering.for_codegen(f) {
+    if let Some(mut ssa_fn) = lowering.for_codegen(f) {
+        crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
         if let Some(c) = crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64(&ssa_fn) {
             let entry = CachedX86FnCode {
                 bytes: c.bytes.clone(),
@@ -1316,10 +1324,11 @@ pub(crate) fn compile_single_fn_x86_64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
+    let (mut full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }
+    crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
     let mut emitter = X86Emitter::new(module)?;
     emitter.jit_mode = true;
     emitter.emit_full_ssa_fn(&full_ssa, None)?;

@@ -241,7 +241,7 @@ fn a_scan_measures_a_large_text_once() {
     let source = r#"module m
         fn main() -> u64 {
           let mut text = StrBuf.new();
-          while text.len() < 4000000 { text.push_byte(97); }
+          while Str.len(text.as_str()) < 4000000 { text.push_byte(97); }
           let s = text.as_str();
           let mut copy = StrBuf.new();
           let mut sum = 0;
@@ -414,4 +414,36 @@ fn find_byte_reaches_the_last_byte_from_short_and_long_offsets() {
             42
         }"#;
     runs(source, ENGINES, "42");
+}
+
+#[test]
+fn a_scan_with_reused_key_buffer_keeps_the_text_length_cached() {
+    let source = r#"module scan_key
+        fn main() -> u64 {
+            let mut text = StrBuf.new();
+            while Str.len(text.as_str()) < 4000000 {
+                text.push_str("alpha beta gamma delta ");
+            }
+            let s = text.as_str();
+            let mut m = Map<str, u64>.new();
+            m.set("alpha", 1);
+            m.set("beta", 2);
+            m.set("gamma", 3);
+            m.set("delta", 4);
+            let mut key = StrBuf.new();
+            let mut i = 0;
+            let mut sum = 0;
+            while i < Str.len(s) {
+                let b = Str.byte_at(s, i);
+                if b == 32 {
+                    sum = sum + m.get_or(key.as_str(), 0);
+                    key.clear();
+                } else {
+                    key.push_byte(b);
+                }
+                i = i + 1;
+            }
+            sum
+        }"#;
+    gives_compiled(source, "1739140");
 }

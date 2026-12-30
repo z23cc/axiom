@@ -1295,9 +1295,8 @@ impl LlvmCodegen<'_> {
                             v.reg
                         ));
                     } else if lty == "double" {
-                        let fs = self.tmp();
                         ir.push_str(&format!(
-                            "  {fs} = call ptr @axiom_f64_to_str(double {})\n  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {fs})\n",
+                            "  call void @axiom_console_f64_stdio(double {})\n",
                             v.reg
                         ));
                     } else if lty == "i1" {

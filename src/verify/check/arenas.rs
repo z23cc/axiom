@@ -1510,7 +1510,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                 self.store(&arg.expr, last, receiver.target, span, keeper);
                 Memory::PLAIN
             }
-            ("get" | "get_unchecked" | "pop" | "as_str", _) => receiver.value,
+            ("get" | "get_unchecked" | "pop", _) => receiver.value,
             // The last argument is for a key that the map does not have.
             ("get_or", _) => receiver.value.or(last),
             _ => self.fresh(),

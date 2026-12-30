@@ -249,7 +249,19 @@ static inline AxStrLen* ax_str_len_lookup(AxStrLen* recent, const char* s) {
 }
 
 static inline void ax_str_len_insert(AxStrLen* recent, const char* s, size_t len) {
-    memmove(recent + 1, recent, (AX_STR_LEN_SLOTS - 1) * sizeof(*recent));
+    unsigned evict = AX_STR_LEN_SLOTS - 1;
+    for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i) {
+        if (recent[i].ptr == s) {
+            evict = i;
+            break;
+        }
+        if (recent[i].ptr == NULL && evict == AX_STR_LEN_SLOTS - 1) {
+            evict = i;
+        }
+    }
+    if (evict > 0) {
+        memmove(recent + 1, recent, evict * sizeof(*recent));
+    }
     recent[0] = (AxStrLen){ s, len };
 }
 
@@ -739,6 +751,17 @@ void axiom_strbuf_clear(void* sbp) {
     ax_str_len_forget(sb->data, sb->cap);
     sb->len = 0;
     if (sb->data) sb->data[0] = '\0';
+}
+
+// Zero-allocation borrowed view for compiler-verified non-escaping reads.
+const char* axiom_strbuf_borrow_str(void* sbp) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb || !sb->data || sb->len == 0) return "";
+    AxStrLen* recent = ax_str_len();
+    AxStrLen* known = ax_str_len_lookup(recent, sb->data);
+    if (known) known->len = sb->len;
+    else ax_str_len_insert(recent, sb->data, sb->len);
+    return sb->data;
 }
 
 // Return an independent immutable snapshot so later mutations or drops of the
@@ -2151,9 +2174,19 @@ void axiom_console_f64(double v) {
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(STDOUT_FILENO, tmp + off, len - off);
-        if (w <= 0) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
         off += (size_t)w;
     }
+}
+
+void axiom_console_f64_stdio(double v) {
+    char tmp[400];
+    axiom_format_f64(v, tmp, sizeof(tmp));
+    fputs(tmp, stdout);
 }
 
 uint64_t axiom_io_argc(void) {

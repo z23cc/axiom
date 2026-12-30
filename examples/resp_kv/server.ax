@@ -21,11 +21,11 @@ fn serve(server: Ptr, limit: u64) -> u64 uses { Ffi, Net } {
         let fed = kv.feed(input, limit - served);
         served = served + fed.commands;
         if fed.close {
-            axiom_tcp_hangup(server, kv.reply());
+            arena { axiom_tcp_hangup(server, kv.reply()); }
         } else if fed.used == 0 && Str.len(input) < unread {
             axiom_tcp_hangup(server, "-ERR Protocol error: zero byte\r\n");
         } else {
-            axiom_tcp_reply(server, fed.used, kv.reply());
+            arena { axiom_tcp_reply(server, fed.used, kv.reply()); }
         }
     }
     served

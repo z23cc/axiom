@@ -599,6 +599,24 @@ struct LoopIterScan {
     has_heap_alloc: bool,
 }
 
+fn is_strbuf_borrowing_method(receiver: &str, method: &str, arg_idx: usize) -> bool {
+    match (receiver, method) {
+        (
+            "Str",
+            "len" | "eq" | "contains" | "starts_with" | "ends_with" | "byte_at" | "find_byte"
+            | "count_byte" | "parse_u64_at" | "to_u64" | "eq_slice" | "slice_eq" | "slice"
+            | "concat" | "trim" | "replace" | "split" | "to_lower" | "to_upper",
+        )
+        | ("Out", "str" | "slice" | "write_file" | "write_exec_file")
+        | ("Console", "print")
+        | ("Io", "read_file" | "read_sibling" | "env")
+        | ("Fs", "read_text" | "write_text")
+        | ("Json", "get_u64" | "get_str" | "parse") => true,
+        (_, "get" | "get_or" | "has" | "remove" | "set") if arg_idx == 0 => true,
+        _ => false,
+    }
+}
+
 fn scan_loop_iter_block(
     blk: &Block,
     outer_tys: &BTreeMap<String, Option<TypeExpr>>,
@@ -611,7 +629,7 @@ fn scan_loop_iter_block(
     for s in &blk.stmts {
         match s {
             Stmt::Let { name, value, .. } => {
-                scan_loop_iter_expr(value, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(value, outer_tys, locals, false, false, scan);
                 locals.insert(name.clone());
             }
             Stmt::Assign { target, value, .. } => {
@@ -635,7 +653,7 @@ fn scan_loop_iter_block(
                             return;
                         }
                         if let LValue::Index { index, .. } = target {
-                            scan_loop_iter_expr(index, outer_tys, locals, false, scan);
+                            scan_loop_iter_expr(index, outer_tys, locals, false, false, scan);
                         }
                     }
                     LValue::TableField { .. } => {
@@ -643,10 +661,10 @@ fn scan_loop_iter_block(
                         return;
                     }
                 }
-                scan_loop_iter_expr(value, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(value, outer_tys, locals, false, false, scan);
             }
             Stmt::ExprStmt { expr, .. } => {
-                scan_loop_iter_expr(expr, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(expr, outer_tys, locals, false, false, scan);
             }
             Stmt::If {
                 cond,
@@ -654,7 +672,7 @@ fn scan_loop_iter_block(
                 else_blk,
                 ..
             } => {
-                scan_loop_iter_expr(cond, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(cond, outer_tys, locals, false, false, scan);
                 let mut tl = locals.clone();
                 scan_loop_iter_block(then_blk, outer_tys, &mut tl, scan);
                 if let Some(eb) = else_blk {
@@ -684,7 +702,7 @@ fn scan_loop_iter_block(
         }
     }
     if let Some(t) = &blk.tail {
-        scan_loop_iter_expr(t, outer_tys, locals, false, scan);
+        scan_loop_iter_expr(t, outer_tys, locals, false, false, scan);
     }
 }
 
@@ -693,6 +711,7 @@ fn scan_loop_iter_expr(
     outer_tys: &BTreeMap<String, Option<TypeExpr>>,
     locals: &BTreeSet<String>,
     in_strbuf_push: bool,
+    in_borrowing_arg: bool,
     scan: &mut LoopIterScan,
 ) {
     if scan.disqualified {
@@ -705,7 +724,7 @@ fn scan_loop_iter_expr(
             }
             for p in parts {
                 if let FormatPart::Expr(ex) = p {
-                    scan_loop_iter_expr(ex, outer_tys, locals, false, scan);
+                    scan_loop_iter_expr(ex, outer_tys, locals, false, false, scan);
                 }
             }
         }
@@ -723,7 +742,8 @@ fn scan_loop_iter_expr(
                 return;
             }
             let (is_ctor, _) = is_arena_ctor(receiver, method);
-            if is_ctor || is_str_alloc_call(receiver, method) {
+            let is_copying_as_str = method == "as_str" && args.is_empty() && !in_borrowing_arg;
+            if is_ctor || is_str_alloc_call(receiver, method) || is_copying_as_str {
                 scan.has_heap_alloc = true;
             }
             // If calling a method on an outer variable, only allow read-only queries so no
@@ -736,12 +756,19 @@ fn scan_loop_iter_expr(
                 return;
             }
             let sb_push = method == "push_str" && args.len() == 1;
-            for a in args {
+            for (idx, a) in args.iter().enumerate() {
                 if a.mode != ParamMode::Read {
                     scan.disqualified = true;
                     return;
                 }
-                scan_loop_iter_expr(&a.expr, outer_tys, locals, sb_push, scan);
+                let borrows = is_strbuf_borrowing_method(receiver, method, idx)
+                    || (sb_push
+                        && !matches!(
+                            &a.expr,
+                            Expr::MethodCall { receiver: r, method: m, .. }
+                                if m == "as_str" && r == receiver
+                        ));
+                scan_loop_iter_expr(&a.expr, outer_tys, locals, sb_push, borrows, scan);
             }
         }
         Expr::Call { callee, args, .. } => {
@@ -754,7 +781,7 @@ fn scan_loop_iter_expr(
                     scan.disqualified = true;
                     return;
                 }
-                scan_loop_iter_expr(&a.expr, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(&a.expr, outer_tys, locals, false, false, scan);
             }
         }
         Expr::MethodCallExpr {
@@ -769,34 +796,41 @@ fn scan_loop_iter_expr(
                 scan.disqualified = true;
                 return;
             }
-            scan_loop_iter_expr(receiver, outer_tys, locals, false, scan);
-            for a in args {
+            if method == "as_str" && args.is_empty() && !in_borrowing_arg {
+                scan.has_heap_alloc = true;
+            }
+            scan_loop_iter_expr(receiver, outer_tys, locals, false, false, scan);
+            for (idx, a) in args.iter().enumerate() {
                 if a.mode != ParamMode::Read {
                     scan.disqualified = true;
                     return;
                 }
-                scan_loop_iter_expr(&a.expr, outer_tys, locals, false, scan);
+                let borrows = is_strbuf_borrowing_method("", method, idx);
+                scan_loop_iter_expr(&a.expr, outer_tys, locals, false, borrows, scan);
             }
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            scan_loop_iter_expr(lhs, outer_tys, locals, false, scan);
-            scan_loop_iter_expr(rhs, outer_tys, locals, false, scan);
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let borrows = matches!(op, crate::ast::BinOp::Eq | crate::ast::BinOp::Ne);
+            scan_loop_iter_expr(lhs, outer_tys, locals, false, borrows, scan);
+            scan_loop_iter_expr(rhs, outer_tys, locals, false, borrows, scan);
         }
         Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Sanitize { expr, .. }
         | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. } => scan_loop_iter_expr(expr, outer_tys, locals, false, scan),
+        | Expr::Try { expr, .. } => {
+            scan_loop_iter_expr(expr, outer_tys, locals, false, false, scan)
+        }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, v) in fields {
-                scan_loop_iter_expr(v, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(v, outer_tys, locals, false, false, scan);
             }
         }
         Expr::VecLit { elems, .. } => {
             scan.has_heap_alloc = true;
             for el in elems {
-                scan_loop_iter_expr(el, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(el, outer_tys, locals, false, false, scan);
             }
         }
         Expr::IfExpr {
@@ -805,7 +839,7 @@ fn scan_loop_iter_expr(
             else_blk,
             ..
         } => {
-            scan_loop_iter_expr(cond, outer_tys, locals, false, scan);
+            scan_loop_iter_expr(cond, outer_tys, locals, false, false, scan);
             let mut tl = locals.clone();
             scan_loop_iter_block(then_blk, outer_tys, &mut tl, scan);
             let mut el = locals.clone();
@@ -814,12 +848,12 @@ fn scan_loop_iter_expr(
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            scan_loop_iter_expr(scrutinee, outer_tys, locals, false, scan);
+            scan_loop_iter_expr(scrutinee, outer_tys, locals, false, false, scan);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    scan_loop_iter_expr(g, outer_tys, locals, false, scan);
+                    scan_loop_iter_expr(g, outer_tys, locals, false, false, scan);
                 }
-                scan_loop_iter_expr(&arm.body, outer_tys, locals, false, scan);
+                scan_loop_iter_expr(&arm.body, outer_tys, locals, false, false, scan);
             }
         }
         Expr::TableIndex { .. } | Expr::TierRpc { .. } | Expr::Handle { .. } => {

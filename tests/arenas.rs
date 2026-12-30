@@ -608,3 +608,74 @@ fn a_container_grows_where_it_was_made() {
         &cases,
     );
 }
+
+#[test]
+fn a_strbuf_snapshot_in_an_arena_cannot_escape() {
+    let p = "struct P { s: str, n: u64 }";
+    let mk = "fn mk(sb: StrBuf) -> str { sb.as_str() }";
+    all_escape(&[
+        (
+            "",
+            "let mut sb = StrBuf.new(); sb.push_str(\"12\"); let mut s = \"1\"; arena { s = sb.as_str(); } Str.to_u64(s)",
+            "outer variable 's'",
+        ),
+        (
+            p,
+            "let mut sb = StrBuf.new(); sb.push_str(\"12\"); let mut p = P { s: \"1\", n: 1 }; arena { p.s = sb.as_str(); } Str.to_u64(p.s)",
+            "in 'p'",
+        ),
+        (
+            "",
+            "let mut sb = StrBuf.new(); sb.push_str(\"12\"); let mut v = Vec<str>.new(); arena { v.push(sb.as_str()); } v.len()",
+            "in 'v'",
+        ),
+        (
+            mk,
+            "let mut sb = StrBuf.new(); sb.push_str(\"12\"); let mut s = \"1\"; arena { s = mk(sb); } Str.to_u64(s)",
+            "outer variable 's'",
+        ),
+    ]);
+}
+
+#[test]
+fn automatic_arena_handles_strbuf_snapshots_safely() {
+    // An escaping snapshot in a loop must not get an automatic arena that frees `last`.
+    let escaping = program(
+        JUNK,
+        "let mut sb = StrBuf.new(); let mut last = \"0\"; let mut i = 0;
+         while i < 5 {
+             sb.clear();
+             sb.push_u64(i + 40);
+             let t = sb.as_str();
+             last = t;
+             i = i + 1;
+         }
+         junk();
+         Str.to_u64(last)",
+    );
+    assert_eq!(automatic(&escaping), 0, "{escaping}");
+    runs(&escaping, ENGINES, "44");
+    runs(&escaping, &[LLVM], "44");
+
+    // A copying snapshot passed to a non-escaping function in a loop promotes an automatic arena.
+    let copying = program(
+        "fn measure(s: str) -> u64 { Str.len(s) }",
+        "let mut sb = StrBuf.new(); sb.push_str(\"hello\"); let mut n = 0;
+         for _i in 0..5 { n = n + measure(sb.as_str()); }
+         n",
+    );
+    assert_eq!(automatic(&copying), 1, "{copying}");
+    runs(&copying, ENGINES, "25");
+    runs(&copying, &[LLVM], "25");
+
+    // A pure borrowed query in a loop stays borrow-only without adding an automatic arena.
+    let borrowing = program(
+        "",
+        "let mut sb = StrBuf.new();
+         while Str.len(sb.as_str()) < 5 { sb.push_byte(97); }
+         sb.len()",
+    );
+    assert_eq!(automatic(&borrowing), 0, "{borrowing}");
+    runs(&borrowing, ENGINES, "5");
+    runs(&borrowing, &[LLVM], "5");
+}

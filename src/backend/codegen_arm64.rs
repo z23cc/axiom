@@ -1013,7 +1013,8 @@ impl Arm64Emitter {
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
-            if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(mut ssa_fn) = lowering.for_codegen(f) {
+                crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 let ssa_code_opt = if ssa_uses_parse_u64_at(&ssa_fn) {
                     None
@@ -1079,7 +1080,12 @@ impl Arm64Emitter {
         }
 
         // Lower 100% of Axiom constructs into unified Middle-End SSA IR
-        let (full_ssa, extra_workers) = lowering.lower_full_native(f, &mut self.par_counter)?;
+        let (mut full_ssa, mut extra_workers) =
+            lowering.lower_full_native(f, &mut self.par_counter)?;
+        crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
+        for w in &mut extra_workers {
+            crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(w);
+        }
 
         let use_fn_cache = !self.obj_mode
             && (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa))
@@ -1097,7 +1103,10 @@ impl Arm64Emitter {
         // Borrow the promoted IR. Keep the alternate lowering alive only when needed.
         let promoted = can_try_direct && is_direct_eligible(&full_ssa, with_rt);
         let alternate = if can_try_direct && !promoted && !tried_direct {
-            lowering.for_codegen(f)
+            lowering.for_codegen(f).map(|mut s| {
+                crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut s);
+                s
+            })
         } else {
             None
         };
@@ -1655,7 +1664,8 @@ pub(crate) fn compile_single_fn_arm64_jit(
             }
         }
     }
-    if let Some(ssa_fn) = lowering.for_codegen(f) {
+    if let Some(mut ssa_fn) = lowering.for_codegen(f) {
+        crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa_fn);
         if !ssa_uses_parse_u64_at(&ssa_fn) {
             if let Some(c) = crate::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn) {
                 let entry = CachedFnCode {
@@ -1687,10 +1697,11 @@ pub(crate) fn compile_single_fn_arm64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
+    let (mut full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }
+    crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut full_ssa);
     let mut emitter = Arm64Emitter::new(module)?;
     emitter.jit_mode = true;
     emitter.emit_full_ssa_fn(&full_ssa, None)?;
