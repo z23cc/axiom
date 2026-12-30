@@ -3467,3 +3467,83 @@ fn a_struct_drops_after_a_handler_arm_reads_its_field() {
         assert!(out.trim_end().ends_with(" 5"), "{args:?}\n{out}");
     }
 }
+
+#[test]
+fn a_loop_without_overflow_checks_still_overflows() {
+    // The largest step that fits five times, and the next one.
+    let fifth = "3689348814741910323";
+    let next = "3689348814741910324";
+    let max = "18446744073709551615";
+    let step = "assert(a <= 5);
+        let mut s = 0;
+        let mut i = 0;
+        while i < a { s = s + b; i = i + 1; }
+        s";
+    let elements = "let v = [a, b];
+        let mut s = 0;
+        let mut i = 0;
+        while i < v.len() { s = s + v.get(i); i = i + 1; }
+        s";
+    let bytes = "let mut v: Vec<u8> = Vec.new();
+        for k in 0..a { v.push(255); }
+        let mut s = b;
+        let mut i = 0;
+        while i < v.len() { s = s + v.get(i); i = i + 1; }
+        s";
+    let filter = "assert(a <= 1000);
+        let mut n = b;
+        let mut i = 0;
+        while i < a { if i % 3 == 0 { n = n + 1; } i = i + 1; }
+        n";
+    let square = "assert(a <= 4294967296); a * a";
+    let early = "let mut i = 0;
+        while i < a { if i == b { break; } i = i + 1; }
+        i - a";
+    let last = "let mut i = 18446744073709551610; while i <= a { i = i + 1; } i";
+    let wraps = "let mut s = 18446744073709551610;
+        let mut i = 0;
+        while i < a { s = s + 1; i = i +% 9223372036854775808; }
+        s";
+    for (body, args, value) in [
+        (step, ["5", fifth], Some(u64::MAX)),
+        (step, ["5", next], None),
+        (elements, [max, "0"], Some(u64::MAX)),
+        (elements, [max, "1"], None),
+        (bytes, ["100", "18446744073709526115"], Some(u64::MAX)),
+        (bytes, ["100", "18446744073709526116"], None),
+        (filter, ["1000", "18446744073709551281"], Some(u64::MAX)),
+        (filter, ["1000", "18446744073709551282"], None),
+        (square, ["4294967295", "0"], Some(18446744065119617025)),
+        (square, ["4294967296", "0"], None),
+        (early, ["4", "4"], Some(0)),
+        (early, ["4", "3"], None),
+        (last, ["18446744073709551614", "0"], Some(u64::MAX)),
+        (last, [max, "0"], None),
+        (wraps, ["0", "0"], Some(u64::MAX - 5)),
+        (wraps, [max, "0"], None),
+    ] {
+        // The compiler does not see the arguments, which come from a vector.
+        let source = format!(
+            "module sums
+             fn f(a: u64, b: u64) -> u64 {{ {body} }}
+             fn main() -> u64 {{
+                 let args = [{}];
+                 if f(args.get(0), args.get(1)) == {} {{ 42 }} else {{ 7 }}
+             }}",
+            args.join(", "),
+            value.unwrap_or(0)
+        );
+        if value.is_some() {
+            agree(&source, 42);
+            continue;
+        }
+        let fault = if body == early {
+            "underflow"
+        } else {
+            "overflow"
+        };
+        let (_, err) = support::cli(&source, &["run"], 1);
+        assert!(err.contains(fault), "{source}\n{err}");
+        stops(&source, fault, 101);
+    }
+}

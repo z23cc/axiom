@@ -473,6 +473,7 @@ struct Count {
     checks_fewer: usize,
     runs: usize,
     faults: usize,
+    overflows: usize,
     too_long: usize,
 }
 
@@ -533,6 +534,7 @@ fn examine(source: &str, args: &[[u64; 2]], count: &mut Count) {
             }
             count.runs += 1;
             count.faults += usize::from(result.is_err());
+            count.overflows += usize::from(matches!(result, Err("overflow" | "underflow")));
             assert_eq!(result, expected, "f{args:?}\n{source}\n{}", ssa.dump());
         }
     }
@@ -577,4 +579,440 @@ fn a_counter_that_wraps_in_an_inner_loop_counts_no_rounds() {
         &[[5, u64::MAX], [5, 0], [3, 1]],
         &mut Count::default(),
     );
+}
+
+/// The code of `f` that the backends get: the full form, and the direct form if it has one.
+fn compiled(source: &str) -> Vec<SsaFn> {
+    let module = parse_module(source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("no function\n{source}")
+    };
+    let lowering = SsaLowering::new(&module);
+    let full = lowering.lower_full(f, &mut 0).unwrap().0;
+    lowering.for_codegen(f).into_iter().chain([full]).collect()
+}
+
+/// The arithmetic that still has its overflow check.
+fn checked(ssa: &SsaFn) -> Vec<BinOp> {
+    (ssa.blocks.iter().flat_map(|bb| &bb.insts))
+        .filter(|inst| inst.may_overflow())
+        .filter_map(|inst| match inst.op {
+            SsaOp::BinOp { op, .. } => Some(op),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has(ssa: &SsaFn, found: fn(&SsaOp) -> bool) -> bool {
+    (ssa.blocks.iter().flat_map(|bb| &bb.insts)).any(|inst| found(&inst.op))
+}
+
+#[test]
+fn these_loops_keep_no_overflow_check() {
+    const MAX: u64 = u64::MAX;
+    // `f` with other parameters than two numbers has no arguments here, and does not run.
+    let programs: &[(&str, &str, &[[u64; 2]])] = &[
+        (
+            "sum of the bytes of a vector",
+            "fn f(v: Vec<u8>) -> u64 {
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < v.len() { s = s + v.get(i); i = i + 1; }
+                s
+            }",
+            &[],
+        ),
+        (
+            "sum of the bytes of a text",
+            "fn f(t: str) -> u64 {
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < Str.len(t) { s = s + Str.byte_at(t, i); i = i + 1; }
+                s
+            }",
+            &[],
+        ),
+        (
+            "sum of the bytes of a vector of its own",
+            "fn f(a: u64, b: u64) -> u64 {
+                let mut v: Vec<u8> = Vec.new();
+                v.push(255); v.push(a % 256); v.push(b % 256);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < v.len() { s = s + v.get(i); i = i + 1; }
+                s
+            }",
+            &[[255, 255], [0, MAX]],
+        ),
+        (
+            "count of a filter without a limit",
+            "fn f(v: Vec<u64>, m: u64) -> u64 {
+                let mut n: u64 = 0;
+                let mut i: u64 = 0;
+                while i < m { if v.get(i) > 9 { n = n + 1; } i = i + 1; }
+                n
+            }",
+            &[],
+        ),
+        (
+            "count of a filter over a vector of its own",
+            "fn f(a: u64, b: u64) -> u64 {
+                let mut v: Vec<u64> = Vec.new();
+                v.push(b); v.push(10); v.push(9);
+                let mut n: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { if v.get(i) > 9 { n = n + 1; } i = i + 1; }
+                n
+            }",
+            &[[3, MAX], [2, 0], [MAX, 10]],
+        ),
+        (
+            "elements below an assert",
+            "fn f(a: u64, b: u64) -> u64 {
+                let mut v: Vec<u64> = Vec.new();
+                v.push(a); v.push(b);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < v.len() { let x = v.get(i); assert(x <= 1000); s = s + x; i = i + 1; }
+                s
+            }",
+            &[[1000, 1000], [1000, 1001]],
+        ),
+        (
+            "elements below a smaller limit",
+            "fn f(a: u64, b: u64) -> u64 {
+                let mut v: Vec<u64> = Vec.new();
+                v.push(a); v.push(b);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < v.len() {
+                    let x = v.get(i);
+                    let y = if x < 1000 { x } else { 1000 };
+                    s = s + y;
+                    i = i + 1;
+                }
+                s
+            }",
+            &[[999, 1000], [MAX, MAX]],
+        ),
+        (
+            "a limit from an assert before the loop",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { s = s + i; i = i + 1; }
+                s
+            }",
+            &[[1000, 0], [1001, 0]],
+        ),
+        (
+            "the largest step that fits",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 5);
+                assert(b <= 3689348814741910323);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { s = s + b; i = i + 1; }
+                s
+            }",
+            &[[5, MAX / 5], [5, MAX / 5 + 1]],
+        ),
+        (
+            "nested loops",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000);
+                assert(b <= 1000);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a {
+                    let mut j: u64 = 0;
+                    while j < b { s = s + i * j; j = j + 1; }
+                    i = i + 1;
+                }
+                s
+            }",
+            &[[40, 40], [3, 1000]],
+        ),
+        (
+            "a counter that goes down",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000000);
+                let mut s: u64 = b & 7;
+                let mut i: u64 = a;
+                while i > 0 { i = i - 1; s = s + 5; }
+                s
+            }",
+            &[[200, 7], [0, MAX]],
+        ),
+        (
+            "a counter that goes by two",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1001);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { s = s + 3; i = i + 2; }
+                s
+            }",
+            &[[1000, 0], [1001, 0]],
+        ),
+        (
+            "a counter that goes up and down",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1001);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { s = s + 3; i = i + 5 - 3; }
+                s
+            }",
+            &[[1000, 0], [1001, 0]],
+        ),
+        (
+            "a sum that grows only in the inner loop",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a {
+                    let mut j: u64 = 0;
+                    while j < 10 { s = s + (b & 255); j = j + 1; }
+                    i = i + 1;
+                }
+                s
+            }",
+            &[[100, 255], [1, MAX]],
+        ),
+        (
+            "a loop with a break",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { if i == b { break; } s = s + 7; i = i + 1; }
+                s
+            }",
+            &[[1000, 3], [100, MAX]],
+        ),
+        (
+            "a loop with a continue",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { i = i + 1; if i == b { continue; } s = s + 7; }
+                s
+            }",
+            &[[1000, 3], [100, MAX]],
+        ),
+        (
+            "a filter without a branch",
+            "fn f(a: u64, b: u64) -> u64 {
+                assert(a <= 1000);
+                let mut s: u64 = 0;
+                let mut i: u64 = 0;
+                while i < a { if ((i ^ b) & 1) == 1 { s = s + 7; } i = i + 1; }
+                s
+            }",
+            &[[1000, 0], [999, 1]],
+        ),
+    ];
+    let mut count = Count::default();
+    for (name, function, args) in programs {
+        let source = format!("module m\n{function}");
+        let forms = compiled(&source);
+        for ssa in &forms {
+            assert_eq!(checked(ssa), [], "{name}\n{source}\n{}", ssa.dump());
+            // The loop is still there.
+            let adds = has(ssa, |op| {
+                matches!(
+                    op,
+                    SsaOp::BinOp {
+                        op: BinOp::WrapAdd,
+                        ..
+                    }
+                )
+            });
+            assert!(adds, "{name}\n{}", ssa.dump());
+        }
+        if *name == "a filter without a branch" {
+            let select = has(&forms[0], |op| matches!(op, SsaOp::Select { .. }));
+            assert!(select, "{}", forms[0].dump());
+        }
+        examine(&source, args, &mut count);
+    }
+}
+
+#[test]
+fn these_loops_keep_their_overflow_check() {
+    const MAX: u64 = u64::MAX;
+    use BinOp::{Add, Mul, Sub};
+    // The first arguments overflow, the second ones do not.
+    let programs: &[(&str, BinOp, &str, [[u64; 2]; 2])] = &[
+        (
+            "sum of any elements",
+            Add,
+            "let mut v: Vec<u64> = Vec.new();
+            v.push(a); v.push(b);
+            let mut s: u64 = 0;
+            let mut i: u64 = 0;
+            while i < v.len() { s = s + v.get(i); i = i + 1; }
+            s",
+            [[MAX, 1], [MAX, 0]],
+        ),
+        (
+            "a step of any size",
+            Add,
+            "assert(a <= 1000);
+            let mut s: u64 = 0;
+            let mut i: u64 = 0;
+            while i < a { s = s + b; i = i + 1; }
+            s",
+            [[2, MAX], [1, MAX]],
+        ),
+        (
+            "a step that is one too large",
+            Add,
+            "assert(a <= 5);
+            assert(b <= 3689348814741910324);
+            let mut s: u64 = 0;
+            let mut i: u64 = 0;
+            while i < a { s = s + b; i = i + 1; }
+            s",
+            [[5, MAX / 5 + 1], [5, MAX / 5]],
+        ),
+        (
+            "a counter that wraps",
+            Add,
+            "let mut s: u64 = 18446744073709551610;
+            let mut i: u64 = 0;
+            while i < a { s = s + 1; i = i +% 9223372036854775808; }
+            s",
+            [[MAX, 0], [0, 0]],
+        ),
+        (
+            "a counter that can stand still",
+            Add,
+            "assert(a <= 3);
+            let mut s: u64 = 18446744073709551610;
+            let mut i: u64 = 0;
+            while i < a { s = s + 1; if b > 5 { i = i + 1; } }
+            s",
+            [[3, 5], [3, 6]],
+        ),
+        (
+            "a counter that is set back",
+            Add,
+            "assert(a <= 3);
+            let mut s: u64 = 18446744073709551610;
+            let mut i: u64 = 0;
+            while i < a { s = s + 1; i = i + 1; if b > 5 { i = 0; } }
+            s",
+            [[3, 6], [3, 5]],
+        ),
+        (
+            "a sum that doubles",
+            Add,
+            "assert(a <= 100);
+            let mut x: u64 = 1;
+            let mut i: u64 = 0;
+            while i < a { x = x + x; i = i + 1; }
+            x",
+            [[64, 0], [63, 0]],
+        ),
+        (
+            "a sum before its assert",
+            Add,
+            "let y = a + 5;
+            assert(a < 10);
+            y",
+            [[MAX, 0], [9, 0]],
+        ),
+        (
+            "a test of one branch after the join",
+            Add,
+            "let mut y: u64 = b;
+            if a >= 10 { y = 1; }
+            (a + 5) ^ y",
+            [[MAX, 0], [9, 0]],
+        ),
+        (
+            "a test that one side of an or replaces",
+            Add,
+            "let mut y: u64 = 0;
+            if a < 10 || b == 0 { y = a + 5; }
+            y",
+            [[MAX, 0], [9, 1]],
+        ),
+        (
+            "a test that does not hold",
+            Add,
+            "let mut y: u64 = 0;
+            if !(a < 10) { y = a + 5; }
+            y",
+            [[MAX, 0], [9, 0]],
+        ),
+        (
+            "a counter that a continue sets back",
+            Add,
+            "assert(a <= 3);
+            let mut s: u64 = 18446744073709551610;
+            let mut i: u64 = 0;
+            while i < a { s = s + 1; if b > 5 { i = 0; continue; } i = i + 1; }
+            s",
+            [[3, 6], [3, 5]],
+        ),
+        (
+            "all rounds of an inner loop",
+            Add,
+            "assert(a <= 5);
+            assert(b <= 1229782938247303442);
+            let mut s: u64 = 0;
+            let mut i: u64 = 0;
+            while i < a {
+                let mut j: u64 = 0;
+                while j < 3 { s = s + b; j = j + 1; }
+                i = i + 1;
+            }
+            s",
+            [[5, MAX / 15 + 1], [5, MAX / 15]],
+        ),
+        (
+            "a loop that a break leaves early",
+            Sub,
+            "let mut i: u64 = 0;
+            while i < a { if i == b { break; } i = i + 1; }
+            i - a",
+            [[4, 3], [4, 4]],
+        ),
+        (
+            "a square",
+            Mul,
+            "assert(a <= 4294967296);
+            a * a",
+            [[1 << 32, 0], [u32::MAX as u64, 0]],
+        ),
+        (
+            "the last step of a counter",
+            Add,
+            "let mut i: u64 = 18446744073709551610;
+            while i <= a { i = i + 1; }
+            i",
+            [[MAX, 0], [MAX - 1, 0]],
+        ),
+    ];
+    for (name, op, body, args) in programs {
+        let source = format!("module m\nfn f(a: u64, b: u64) -> u64 {{\n{body}\n}}");
+        for ssa in compiled(&source) {
+            assert_eq!(checked(&ssa), [*op], "{name}\n{source}\n{}", ssa.dump());
+        }
+        let mut count = Count::default();
+        examine(&source, args, &mut count);
+        let once_in_each_form = (count.forms, 2 * count.forms, count.forms);
+        assert!(count.forms > 0, "{name}");
+        assert_eq!(
+            (count.overflows, count.runs, count.faults),
+            once_in_each_form,
+            "{name}\n{source}"
+        );
+    }
 }
