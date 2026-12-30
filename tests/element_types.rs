@@ -178,6 +178,107 @@ fn a_vector_converts_numbers() {
     gives(&floats("f32"), "7");
 }
 
+/// 300 is 44 as a `u8`, and 4 - 5 is below zero only as an `i64`.
+#[test]
+fn an_element_has_the_type_that_the_program_declares() {
+    let below = |x: &str| format!("if {x} < 0 {{ 1 }} else {{ 0 }}");
+    let bytes = "let mut v = Vec<Vec<u8>>.new(); v.push([300]);";
+    let signed = "let mut v = Vec<Vec<i64>>.new(); v.push([4]);";
+    let maps = "let mut v = Vec<Map<u64, i64>>.new(); v.push(Map.new()); let mut w = v[0];";
+    let byte_map = "let mut m = Map<u64, Vec<u8>>.new(); m[1] = [300];";
+    let signed_map = "let mut m = Map<u64, Vec<i64>>.new(); m[1] = [4];";
+    for (body, value) in [
+        (format!("{bytes} let w = v[0]; w[0]"), "44"),
+        (format!("{bytes} let w = v.get(0); w[0]"), "44"),
+        (
+            format!("{bytes} let mut n = 0; for w in v {{ n += w[0]; }} n"),
+            "44",
+        ),
+        (
+            format!("{bytes} v.set(0, [299]); let mut w = v[0]; w[0] += 2; w[0]"),
+            "45",
+        ),
+        (
+            "let v: Vec<Vec<u8>> = [[300]]; let w = v[0]; w[0]".to_string(),
+            "44",
+        ),
+        (
+            "let v: Vec<Vec<Vec<u8>>> = [[[300]]]; let w = v[0]; let x = w[0]; x[0]".to_string(),
+            "44",
+        ),
+        (format!("{signed} let w = v[0]; {}", below("w[0] - 5")), "1"),
+        (
+            format!("{signed} let mut w = v[0]; w[0] -= 5; {}", below("w[0]")),
+            "1",
+        ),
+        (format!("{maps} w[1] = 4; {}", below("w[1] - 5")), "1"),
+        (format!("{maps} w[1] -= 5; {}", below("w[1]")), "1"),
+        (format!("{byte_map} let w = m[1]; w[0]"), "44"),
+        (format!("{byte_map} let w = m.get(1); w[0]"), "44"),
+        (format!("{byte_map} let w = m.get_or(1, [7]); w[0]"), "44"),
+        (format!("{byte_map} let w = m.get_or(2, [299]); w[0]"), "43"),
+        (
+            format!("{signed_map} let w = m[1]; {}", below("w[0] - 5")),
+            "1",
+        ),
+        (
+            "let c = Channel<Vec<Vec<u8>>>.new(); c.send([[300]]);
+             let v = c.recv(); let w = v[0]; w[0]"
+                .to_string(),
+            "44",
+        ),
+    ] {
+        // The native engines do not support these containers, or lose their elements.
+        runs(&main_of(&body), &[ENGINES[0]], value);
+    }
+    for (body, value) in [
+        (
+            "let mut m = Map<u64, Vec<u8>>.new(); m.set(1, [300]); let w = m.get(1); w[0]"
+                .to_string(),
+            "44",
+        ),
+        (
+            format!(
+                "let mut m = Map<u64, Vec<i64>>.new(); m.set(1, [-4]); let w = m.get(1); {}",
+                below("w[0]")
+            ),
+            "1",
+        ),
+        (
+            format!(
+                "let c = Channel<Map<u64, i64>>.new(); c.send(Map.new());
+                 let mut w = c.recv(); w[1] = 4; {}",
+                below("w[1] - 5")
+            ),
+            "1",
+        ),
+        (
+            "let mut v = Vec<P>.new(); v.push(P { n: 10, m: 2 });
+             let mut p = v[0]; p.n += 5; v.set(0, p); v[0].n"
+                .to_string(),
+            "15",
+        ),
+        (
+            "let c = Channel<Vec<u8>>.new(); c.send([300]); let w = c.recv(); w[0]".to_string(),
+            "44",
+        ),
+        (
+            format!(
+                "let mut m = Map<u64, i64>.new(); m[1] = 4; let x = m[1]; {}",
+                below("x - 5")
+            ),
+            "1",
+        ),
+        (format!("let v: Vec<i64> = [-1]; {}", below("v[0]")), "1"),
+        (
+            "let mut v = Vec<Small>.new(); v.push(3); v[0] += 5; v[0]".to_string(),
+            "8",
+        ),
+    ] {
+        gives(&body, value);
+    }
+}
+
 #[test]
 fn every_vector_checks_its_index() {
     for (ty, value, vec) in [

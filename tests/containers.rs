@@ -469,6 +469,44 @@ fn every_engine_sorts_fractions_in_the_same_order() {
     }
 }
 
+/// The native engines have another order for a key that comes back and for keys of type `str`.
+#[test]
+fn the_interpreter_keeps_the_order_of_insertion_in_a_map() {
+    for (change, pairs, keys, values) in [
+        ("", "311223", "312", "123"),
+        ("m[K3] = 9;", "391223", "312", "923"),
+        ("m.remove(K1); m[K1] = 9;", "312319", "321", "139"),
+    ] {
+        for ty in ["u64", "str"] {
+            let [pair, key] = match ty {
+                "u64" => ["k * 10 + v", "k"],
+                _ => ["Str.to_u64(k) * 10 + v", "Str.to_u64(k)"],
+            };
+            for (list, step, value) in [
+                ("(k, v) in m", format!("d * 100 + {pair}"), pairs),
+                ("k in m.keys()", format!("d * 10 + {key}"), keys),
+                ("v in m.values()", "d * 10 + v".to_string(), values),
+            ] {
+                let mut source = format!(
+                    "module m
+                     fn main() -> u64 {{
+                         let mut m = Map<{ty}, u64>.new(); m[K3] = 1; m[K1] = 2; m[K2] = 3;
+                         {change} let mut d = 0; for {list} {{ d = {step}; }} d
+                     }}"
+                );
+                for key in ["1", "2", "3"] {
+                    let literal = match ty {
+                        "u64" => key.to_string(),
+                        _ => format!("{key:?}"),
+                    };
+                    source = source.replace(&format!("K{key}"), &literal);
+                }
+                engines::runs(&source, &[&["run"]], value);
+            }
+        }
+    }
+}
+
 /// The native engines replace the rows.
 #[test]
 fn the_interpreter_fills_a_table_after_its_rows() {
