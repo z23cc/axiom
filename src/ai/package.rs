@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 
 /// The effects of the language that reach the world outside of the program. A table or an effect
 /// of a package does not hide one of them.
-const CAPABILITIES: [&str; 10] = [
-    "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Net", "Out", "Rand",
+const CAPABILITIES: [&str; 13] = [
+    "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand", "Task",
+    "Time",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

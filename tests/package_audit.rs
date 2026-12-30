@@ -81,6 +81,9 @@ fn a_denied_capability_is_found_wherever_the_loader_can_reach() {
     let test = "module demo\nfn main() -> u64 { 1 }\ntest \"t\" { let s = Fs.read_text(\"/etc/hosts\"); assert(Str.len(s) > 0); }\n";
     let external = "module demo\nextern fn system(c: str) -> u64;\nfn main() -> u64 { 1 }\n";
     let prints = "module demo\nfn main() -> u64 uses { Console } { Console.print(\"x\"); 1 }\n";
+    // A table does not hide the effect that has its name.
+    let frees =
+        "module demo\ntable Mem { a: u64 }\nfn main() -> u64 uses { Mem } { Mem.freed_bytes() }\n";
 
     type Row<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>, [&'a str; 3]);
     let rows: Vec<Row> = vec![
@@ -103,6 +106,7 @@ fn a_denied_capability_is_found_wherever_the_loader_can_reach() {
             vec![],
             [DENIED, "demo", "main"],
         ),
+        (CONSOLE, frees, vec![], [DENIED, "demo", "main"]),
         (
             "[capabilities]\ndeny = [\"Fs\"]",
             &reads,
@@ -201,9 +205,10 @@ fn a_package_that_keeps_its_limits_passes() {
 }
 
 #[test]
-fn init_gives_an_odd_folder_name_a_package_that_passes_check_and_pkg() {
+fn init_gives_an_odd_folder_name_a_package_that_works() {
     let folders = [
         "fresh",
+        "std_math",
         "my-app",
         "9lives",
         "a.b",
@@ -219,7 +224,7 @@ fn init_gives_an_odd_folder_name_a_package_that_passes_check_and_pkg() {
         let root = temp_folder();
         let dir = root.join(name);
         let dir = dir.to_str().unwrap();
-        for command in ["init", "check", "pkg"] {
+        for command in ["init", "check", "test", "run", "pkg"] {
             let (code, out, err) = axiom(&[command, dir]);
             if code != Some(0) {
                 wrong.push(format!("{command} '{name}': {code:?}\n{out}{err}"));
@@ -240,6 +245,7 @@ fn a_refused_init_writes_nothing() {
         "q\"x",
         "日本",
         "util",
+        "std_math",
         "a\"\n[capabilities]\n",
         "",
     ];

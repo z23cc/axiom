@@ -104,7 +104,7 @@ impl Sources {
     /// from sibling paths, `src/`, `axiom.toml` `[dependencies]`, or embedded stdlib)
     /// or a package/directory containing `axiom.toml` or `.ax` modules.
     pub fn load(&self, path: &Path) -> Result<LoadedWorkspace, LoadError> {
-        let one_file = !(self.disk && path.is_dir());
+        let one_file = !(self.disk && path.is_dir() || self.is_file(&path.join("axiom.toml")));
         let mut loader = Loader {
             sources: self,
             one_file,
