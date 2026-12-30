@@ -1353,6 +1353,15 @@ fn main() -> u64 { g(9, mk(6)) }"#,
         ),
         (
             r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn pick(n: u64) -> E<A> | E<B> { match n { 0 => mk(0), _ => mk(1) } }
+fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y + 100 } }
+fn main() -> u64 { g(pick(0)) * 1000 + g(pick(1)) }"#,
+            5106_u64,
+        ),
+        (
+            r#"module m
 fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(None) * 10 + f(Some(4)) }"#,
             421_u64,
@@ -1465,20 +1474,6 @@ fn uncalled_wasm_only_errors_do_not_block_build() {
             "unexpected wasm error for {called}: {err}"
         );
     }
-}
-
-#[test]
-fn match_returning_enum_state_union_agrees() {
-    agree(
-        r#"module m
-enum E { A { x: u64 }, B { y: u64 } }
-fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
-fn pick(n: u64) -> E<A> | E<B> { match n { 0 => mk(0), _ => mk(1) } }
-fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y + 100 } }
-fn main() -> u64 { g(pick(0)) * 1000 + g(pick(1)) }
-"#,
-        5106,
-    );
 }
 
 #[test]
