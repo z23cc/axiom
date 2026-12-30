@@ -1,3 +1,5 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 use support::cli;
 
@@ -150,6 +152,106 @@ fn old_reads_a_container_as_it_was_on_entry() {
         fn main() -> u64 { let mut v = [7]; f(mut v, \"ab\", 3) }";
     let (out, _) = cli(recursive, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 1"), "{out}");
+}
+
+/// What no proof follows is checked only by the interpreter.
+#[test]
+fn a_condition_reads_the_program_and_changes_nothing() {
+    for (items, value) in [
+        (
+            "fn f(r: Vec, s: str) -> u64 ensures |n| { n + Str.len(s) == old(r).len() + Str.len(s) } { r.len() }
+             fn main() -> u64 { f(Range.new(0, 5), \"ab\") }",
+            "5",
+        ),
+        (
+            "fn f(n: u64, s: str) -> u64 requires { Str.len(s) > 0 && old(n) == n } ensures { old(n) == n } {
+                 if n == 0 { 0 } else { f(n - 1, s) }
+             }
+             fn main() -> u64 { f(2, \"a\") }",
+            "0",
+        ),
+        (
+            "effect Rate { fn rate(x: u64) -> u64; }
+             fn callee(y: u64) -> u64 uses { Rate } { Rate.rate(y) }
+             fn f(mut a: u64, s: str) -> u64
+                 ensures |r| { handle callee(r) with Rate { rate(x) => x + old(a) } == Str.len(s) + 14 }
+             { a = 99; 11 }
+             fn main() -> u64 { let mut a: u64 = 5; f(mut a, \"ab\") }",
+            "11",
+        ),
+        (
+            "fn f(ch: Channel<u64>, s: str) -> u64 ensures { ch.len() + Str.len(s) == old(ch).len() + 1 } { ch.recv() }
+             fn main() -> u64 { let ch: Channel<u64> = Channel.new(); ch.send(42); f(ch, \"ab\") }",
+            "42",
+        ),
+        (
+            "fn f(mut v: Vec<u64>, s: str)
+                 ensures { Str.len(s) == 1 && Range.new(0, v.len()).all(|i| v[i] == old(v[i]) + 1) }
+             { let mut i = 0; while i < v.len() { v[i] = v[i] + 1; i += 1; } }
+             fn main() -> u64 { let mut v: Vec<u64> = [1, 2, 3]; f(mut v, \"a\"); v[2] }",
+            "4",
+        ),
+        (
+            "fn f(n: i64, s: str) -> i64 ensures |r| { Str.len(s) == 0 || n <= 0 || r == n + old(f(n - 1, s)) } {
+                 if n <= 0 { 0 } else { n + f(n - 1, s) }
+             }
+             fn main() -> i64 { f(6, \"a\") }",
+            "21",
+        ),
+        (
+            "fn f(v: Vec<u64>, s: str) ensures { Str.len(s) == 1 && old(v).len() == [1, 2].len() } {}
+             fn main() -> u64 { let live = Mem.live_allocs(); f([1, 2], \"a\"); Mem.live_allocs() - live }",
+            "0",
+        ),
+        (
+            "fn main() -> u64 {
+                 let mut i: u64 = 0;
+                 while i < 3 invariant { if true { let i: u64 = 500; i == 500 } else { false } } { i += 1; }
+                 i
+             }",
+            "3",
+        ),
+        (
+            "fn main() -> u64 {
+                 let mut i: u64 = 0;
+                 while i < 3 invariant {
+                     if true { let mut sum: i64 = 0; for k in -2..2 { sum += k; } sum == -2 } else { false }
+                 } { i += 1; }
+                 i
+             }",
+            "3",
+        ),
+        (
+            "fn main() -> u64 {
+                 let v: Vec<u64> = [1, 2, 3]; let mut i: u64 = 0;
+                 while i < 1 invariant { v.map(|x| x > 1).count() == 3 } { i += 1; }
+                 i
+             }",
+            "1",
+        ),
+        (
+            "fn main() -> u64 { let mut x: f64 = 3.0; while x > 0.0 decreases { x } { x = x - 1.0; } 1 }",
+            "1",
+        ),
+    ] {
+        engines::runs(&format!("module m\n{items}"), &[&["run"]], value);
+    }
+    for (body, value) in [
+        (
+            "let i: u64 = 100;
+             if true { let mut i: u64 = 0; while i < 3 invariant { i <= 3 } { i += 1; } }
+             i",
+            "100",
+        ),
+        (
+            "let mut i: u64 = 0; while i < 4 invariant { [1, 2].len() == 2 } { i += 1; }
+             Mem.live_allocs()",
+            "0",
+        ),
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        engines::runs(&source, engines::ALL, value);
+    }
 }
 
 #[test]

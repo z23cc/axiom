@@ -64,6 +64,11 @@ fn a_run_that_uses_up_its_steps_is_inconclusive() {
     let (out, err) = support::cli(source, &["run"], 3);
     assert_eq!(out, "before\n", "{err}");
     assert!(err.contains("Inconclusive"), "{err}");
+
+    let product = "module m
+        fn main() -> u64 { if Gpu.matmul_f32(400) > 0.0 { 1 } else { 0 } }";
+    let (_, err) = support::cli(product, &["run"], 3);
+    assert!(err.contains("Inconclusive"), "{err}");
 }
 
 #[test]

@@ -425,6 +425,13 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
             "12",
         ),
         ("let mut s = S { n: 1 }; s.add(s.bump())".to_string(), "1"),
+        // A container and the receiver of a `mut self` method are read after the arguments.
+        ("let mut s = S { n: 1 }; s.grow(s.bump())".to_string(), "50"),
+        (format!("{vec} v.get(renew(mut v))"), "99"),
+        (format!("{vec} v[renew(mut v)] = 77; v[0]"), "77"),
+        (format!("{vec} v.set(renew(mut v), 77); v[0]"), "77"),
+        (format!("{vec} v.push(renew(mut v)); v.len()"), "2"),
+        (format!("{vec} v.fold(raise(mut v), |a, x| a + x)"), "100"),
     ] {
         runs(
             &format!(
@@ -432,8 +439,11 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
                  impl S {{
                      fn bump(mut self) -> u64 {{ self.n = 50; 0 }}
                      fn add(self, k: u64) -> u64 {{ self.n + k }}
+                     fn grow(mut self, k: u64) -> u64 {{ self.n = self.n + k; self.n }}
                  }}
                  fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
+                 fn renew(mut v: Vec<u64>) -> u64 {{ v = [99]; 0 }}
+                 fn raise(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 0 }}
                  fn main() -> u64 {{ {body} }}"
             ),
             value,
@@ -441,9 +451,37 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
     }
 }
 
-/// Native code reads the old element before the value, and takes the key of a table after it.
 #[test]
-fn the_interpreter_takes_a_key_then_the_value_then_the_old_element() {
+fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
+    for (body, value) in [
+        (
+            "let mut v: Vec<u8> = Vec.new_u8(); v.push(1); size(v); v.push(300); v[1] + v.bytes() * 100",
+            "244",
+        ),
+        (
+            "let mut v: Vec<f64> = [1.5, 2.25]; size(v); if v.sum() > 3.0 { 1 } else { 0 }",
+            "1",
+        ),
+        (
+            r#"let mut v: Vec<str> = ["b", "a"]; size(v); v.sort(); if Str.eq(v[0], "a") { 1 } else { 0 }"#,
+            "1",
+        ),
+        ("let v = [1, [2, 3]]; v.len()", "2"),
+    ] {
+        runs(
+            &format!(
+                "fn size<T>(v: Vec<T>) -> u64 {{ v.len() }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// Native code reads the old element before the value, takes the key of a table after it, and
+/// folds the vector from before the call.
+#[test]
+fn the_interpreter_reads_an_element_after_the_key_and_the_value() {
     for (body, value) in [
         ("let mut v = [5]; v[0] += wipe(mut v); v[0]", "101"),
         (
@@ -455,6 +493,7 @@ fn the_interpreter_takes_a_key_then_the_value_then_the_old_element() {
             "T[log(mut c, 1)].n += log(mut c, 2); c * 10 + T[1].n",
             "128",
         ),
+        ("let mut v = [5]; v.fold(renew(mut v), |a, x| a + x)", "99"),
     ] {
         let source = format!(
             "module m
@@ -462,6 +501,7 @@ fn the_interpreter_takes_a_key_then_the_value_then_the_old_element() {
              fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
              fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
              fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
+             fn renew(mut v: Vec<u64>) -> u64 {{ v = [99]; 0 }}
              fn main() -> u64 uses {{ T }} {{
                  T.insert(5); T.insert(6); let mut c = 0; {body}
              }}"

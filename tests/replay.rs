@@ -673,6 +673,8 @@ fn steps_used_up_outside_of_a_message_are_inconclusive() {
         let stopped = report(&source, &args, 3);
         assert_eq!(stopped["status"], "CLUSTER_INCONCLUSIVE", "{functions}");
         assert_eq!(stopped["out_of_steps_seeds"], 1, "{functions}");
+        let reason = &stopped["last_run"]["stop_reason"];
+        assert_eq!(reason, "out_of_steps", "{functions}");
     }
 }
 

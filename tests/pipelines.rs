@@ -248,6 +248,20 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
     runs(source, &[&["run"], LLVM], "33012");
 }
 
+/// Native code has no `Range.new`.
+#[test]
+fn a_range_in_a_variable_can_be_cut_and_searched() {
+    for (body, value) in [
+        ("r.slice(1, 4).len()", "3"),
+        ("r.slice(1, 4).sum()", "12"),
+        ("r.slice(1, 4).slice(1, 3).get(0)", "4"),
+        ("if r.contains(2) && !r.contains(7) { 1 } else { 0 }", "1"),
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ let r = Range.new(2, 7); {body} }}");
+        runs(&source, &[&["run"]], value);
+    }
+}
+
 #[test]
 fn a_contract_can_have_a_signed_pipeline() {
     let program = |n: &str| {
