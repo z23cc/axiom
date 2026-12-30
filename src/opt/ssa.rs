@@ -35,6 +35,7 @@ mod liveness;
 mod lower;
 mod normalize;
 mod passes;
+mod ranges;
 mod reconstruct;
 pub mod simd;
 
