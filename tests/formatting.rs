@@ -189,7 +189,7 @@ let x = (if v.len()>1 { 1 } else { 2 }).max(3);
 b\t\"\\";
   let n = [i64.MIN, u64.MAX, 0xFF, 1_000]; let q = ?; let z = ?name ;
   Box<fn(u64) -> u64>.field; match x { St<Box<fn() -> u64>> => 1, St<A | B>(q) => 2, St<A | B>.C => 3 };
-  match (Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open> => - - 1, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
+  match (Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open>(q) => - - 1, St<Open> => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
   @server { 1 }; @edge { 2 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
   t.0 = 3; t.0.1; (0..10).len();  x = a - b - c * (d - e) +% f << 2 & 1 | 7 ^ 3; !!a;
