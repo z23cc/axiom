@@ -83,10 +83,10 @@ pub(crate) fn type_source(ty: &TypeExpr) -> String {
             .iter()
             .map(|alt| {
                 let text = type_source(alt);
-                if text.starts_with("fn(") {
-                    format!("({text})")
-                } else {
-                    text
+                match alt {
+                    TypeExpr::Union(_) => format!("({text})"),
+                    _ if text.starts_with("fn(") => format!("({text})"),
+                    _ => text,
                 }
             })
             .collect::<Vec<_>>()
@@ -126,14 +126,41 @@ fn type_name_source(name: &str) -> String {
             continue;
         };
         out.push_str(before);
-        out.push_str(&format!(
+        rest = &ret[ret_end + 1..];
+        let text = format!(
             "fn({}) -> {}",
             type_name_source(params),
             type_name_source(&ret[..ret_end])
-        ));
-        rest = &ret[ret_end + 1..];
+        );
+        if before.ends_with("| ") || rest.starts_with(" |") {
+            out.push_str(&format!("({text})"));
+        } else {
+            out.push_str(&text);
+        }
     }
     out + rest
+}
+
+/// The name of a type where the parser does not go on after a `|`.
+fn single_type_source(name: &str) -> String {
+    let text = type_name_source(name);
+    let mut depth = 0usize;
+    let mut before = ' ';
+    let union = text.chars().any(|ch| {
+        match ch {
+            '(' | '<' => depth += 1,
+            '>' if before == '-' => {}
+            ')' | '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        before = ch;
+        ch == '|' && depth == 0
+    });
+    if union {
+        format!("({text})")
+    } else {
+        text
+    }
 }
 
 /// Where the bracket ends that is open at the start of `text`.
@@ -254,11 +281,11 @@ fn format_impl(im: &ImplDef) -> String {
         methods,
         span: _,
     } = im;
-    let target = type_name_source(target_ty);
+    let target = single_type_source(target_ty);
     let of_trait = if trait_name.is_empty() {
         String::new()
     } else {
-        format!("{} for ", type_name_source(trait_name))
+        format!("{} for ", single_type_source(trait_name))
     };
     let mut out = format!(
         "impl{} {of_trait}{target} {{\n",
@@ -711,7 +738,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::StrLit(s, _) => quote(s),
         Expr::UnitLit(_) => "()".into(),
-        Expr::Var(n, _) => n.clone(),
+        Expr::Var(n, _) => type_name_source(n),
         Expr::Old(inner, _) => format!("old({})", expr_at(inner, level)),
         Expr::Hole { name, .. } => match name {
             Some(n) => format!("?{}", n),
@@ -924,9 +951,15 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             bind,
         } => {
             let name = type_name_source(typestate);
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let state = if variant.chars().all(word) {
+                format!("{name}.{variant}")
+            } else {
+                format!("{name}<{}>", type_name_source(variant))
+            };
             match bind {
-                Some(b) => format!("{name}.{variant}({b})"),
-                None => format!("{name}.{variant}"),
+                Some(b) => format!("{state}({b})"),
+                None => state,
             }
         }
     }

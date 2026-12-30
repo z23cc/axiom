@@ -80,6 +80,8 @@ fn programs() -> Vec<(String, String)> {
     for dir in ["src", "tests"] {
         let mut paths = Vec::new();
         files(&root.join(dir), "rs", &mut paths);
+        // The programs in this file have tests of their own.
+        paths.retain(|path| !path.ends_with(file!()));
         for path in paths {
             let src = std::fs::read_to_string(&path).unwrap();
             for (nth, text) in rust_strings(&src).into_iter().enumerate() {
@@ -169,6 +171,7 @@ let x = (if v.len()>1 { 1 } else { 2 }).max(3);
      kept
 b\t\"\\";
   let n = [i64.MIN, u64.MAX, 0xFF, 1_000]; let q = ?; let z = ?name ;
+  Box<fn(u64) -> u64>.field; match x { St<Box<fn() -> u64>> => 1, St<A | B>(q) => 2, St<A | B>.C => 3 };
   match (Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open> => - - 1, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
   @server { 1 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
@@ -177,6 +180,8 @@ b\t\"\\";
   if a { b } else { (if c { d; } else { }) }
 }
 impl<T> Show for Box<T> { priv fn a(mut self, x: u64) uses { E } { } pub fn b(self : Box<T>) { } }
+impl (i64 | u64) { } impl (A | Vec<(B | C)>) for fn() -> u64 { }
+type Nested = ((i64 | u64) | str) where true type Inner = Vec<str | (fn(u64) -> u64) | (fn() -> (bool | str))> where true
 trait Show { fn a(take self) -> u64  fn b(self: Self); }
 enum Shape { Empty, Dot { priv x: u64, y: Key<T> } A }
 durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: (T), b: Vec<fn() -> u64> }
@@ -190,4 +195,19 @@ priv fn last() { } /* the end */ // of it"##;
 fn every_form_of_the_language_survives_formatting_and_printing() {
     let faults = check("hard", HARD);
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
+fn formatting_refuses_what_it_would_change() {
+    for src in [
+        // The last byte is a token to the lexer, until a line break follows it.
+        "module m\nfn f() {\n/* comment }",
+        "module m\ntype T = Res where x/* comment ?",
+        // The parser gives the tuple a name with its position, which the layout changes.
+        "module m\nfn f(p: (u64, u64), __tup_71: (u64, u64)) -> (u64, u64) {\n        let (a, b) = p;\n    __tup_71\n}\n",
+        "module m\nfn f() -> str { \"__tup_1\" }\n",
+        "module m\nfn f(s: S) -> str { f\"a{s.__map_2_1}\" }\n",
+    ] {
+        assert!(format_source(src).is_err(), "{src}");
+    }
 }

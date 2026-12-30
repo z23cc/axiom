@@ -1,7 +1,7 @@
 //! Layout of source text. Works on the tokens and comments of the text, never on the AST, so every
 //! token and every comment stays as the user wrote it.
 
-use crate::ast::Module;
+use crate::ast::{Module, Span};
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::{parse_module, ParseError};
 use std::collections::HashMap;
@@ -24,7 +24,8 @@ fn normal_comment(text: &str) -> String {
 }
 
 /// Whether two modules are the same program. Positions do not count, and neither do the numbers in
-/// the names that the parser makes up from a position (`__tup_57`).
+/// the names that the parser makes up from a position (`__tup_57`). A text of the user that looks
+/// like such a name counts as one, so a tool that writes refuses these texts (`pieces`).
 pub fn same_program(a: &Module, b: &Module) -> bool {
     same_meaning(a, b)
 }
@@ -67,6 +68,15 @@ fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
                 && rest.iter().all(|b| b.is_ascii_digit() || *b == b'_')
         })
     })
+}
+
+/// Whether the user has written a text that `made_up_prefix` takes for a name of the parser.
+fn looks_made_up(token: &TokenKind) -> bool {
+    let (TokenKind::Ident(text) | TokenKind::Str(text)) = token else {
+        return false;
+    };
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| made_up_prefix(word.as_bytes()).is_some())
 }
 
 impl Hasher for Fingerprint {
@@ -143,6 +153,15 @@ fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;
     for Token { kind, span } in tokens {
+        if looks_made_up(&kind) {
+            return Err(ParseError {
+                message: format!(
+                    "`{}` looks like a name that the compiler makes up",
+                    &src[span.start..span.end]
+                ),
+                span,
+            });
+        }
         let gap = loop {
             let rest = &src[at..span.start];
             let (gap, rest) = rest.split_at(rest.len() - rest.trim_start().len());
@@ -152,7 +171,10 @@ fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
             let len = if rest.starts_with("//") {
                 rest.find('\n').unwrap_or(rest.len())
             } else {
-                rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
+                rest[2..].find("*/").ok_or_else(|| ParseError {
+                    message: "a comment without `*/` in front of this".into(),
+                    span,
+                })? + 4
             };
             out.push(Piece {
                 token: None,
@@ -175,7 +197,7 @@ fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
 
 /// `src` with one style of indentation, spacing and blank lines. Line breaks stay where they are.
 pub fn format_source(src: &str) -> Result<String, ParseError> {
-    parse_module(src)?;
+    let module = parse_module(src)?;
     let pieces = pieces(src)?;
     let mut out = String::with_capacity(src.len());
     // The indentation of the line that has the bracket, for each open bracket.
@@ -221,6 +243,17 @@ pub fn format_source(src: &str) -> Result<String, ParseError> {
         }
     }
     out.push('\n');
+    if !same_program(&parse_module(&out)?, &module) {
+        return Err(ParseError {
+            message: "the formatter cannot keep the meaning of this program".into(),
+            span: Span {
+                line: 1,
+                col: 1,
+                start: 0,
+                end: 0,
+            },
+        });
+    }
     Ok(out)
 }
 
