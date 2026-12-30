@@ -15,8 +15,9 @@ use z3::*;
 
 use crate::ast::*;
 use crate::fmt;
-use crate::frontend::fn_key::{is_name_char, visit_strings};
+use crate::frontend::fn_key::visit_strings;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_types::subst_fn_types;
 use crate::verify::effects::{root_var, CallGraph, EffectScan, Effects, MethodTable};
 use crate::verify::expr_ty::{base_name, container_method_ty, DeclaredTypes, VarTy};
 use crate::z3_pool;
@@ -88,7 +89,49 @@ pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
         monomorphize_generic_fns(concrete.to_mut(), OnUnknownType::KeepCall);
         crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());
     }
+    rename_hiding_type_params(&mut concrete);
     concrete
+}
+
+/// In `fn f<T>` the name `T` is the parameter, also where the module declares a type `T`. Gives
+/// such a parameter a name that no type can have, so that a name has one meaning in a proof.
+fn rename_hiding_type_params(m: &mut Cow<'_, Module>) {
+    let declared: BTreeSet<String> = m.items.iter().filter_map(type_name).cloned().collect();
+    let hides = |f: &FnDef| f.type_params.iter().any(|p| declared.contains(p));
+    let is_affected = |item: &Item| match item {
+        Item::Fn(f) => hides(f),
+        Item::Impl(i) => i.methods.iter().any(hides),
+        _ => false,
+    };
+    if !m.items.iter().any(is_affected) {
+        return;
+    }
+    for item in &mut m.to_mut().items {
+        let fns = match item {
+            Item::Fn(f) => std::slice::from_mut(f),
+            Item::Impl(i) => &mut i.methods[..],
+            _ => continue,
+        };
+        for f in fns.iter_mut().filter(|f| hides(f)) {
+            let mut names = BTreeMap::new();
+            for param in f.type_params.iter_mut().filter(|p| declared.contains(*p)) {
+                let own = format!("{param}$");
+                names.insert(param.clone(), TypeExpr::Named(own.clone()));
+                *param = own;
+            }
+            subst_fn_types(f, &names);
+        }
+    }
+}
+
+fn type_name(item: &Item) -> Option<&String> {
+    match item {
+        Item::Struct(s) => Some(&s.name),
+        Item::Table(t) => Some(&t.name),
+        Item::Typestate(t) => Some(&t.name),
+        Item::TypeAlias(t) => Some(&t.name),
+        _ => None,
+    }
 }
 
 pub fn verify_module(m: &Module) -> Vec<FnVerification> {
