@@ -2,8 +2,8 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use axiom::ast::{Item, Tier};
-use axiom::parser::parse_module;
+use axiom::ast::{BinOp, Expr, Item, Tier};
+use axiom::parser::{parse_expr_str, parse_module};
 use engines::{agree, runs, ENGINES};
 
 /// `source` has an error at `§`. The message can name the place of `¶`.
@@ -424,4 +424,118 @@ fn an_item_has_every_modifier_that_it_takes() {
         panic!("{table}")
     };
     assert!(t.durable && t.tier == Tier::Server);
+}
+
+#[test]
+fn a_binary_operator_groups_by_its_level_and_then_to_the_left() {
+    let levels: [&[&str]; 9] = [
+        &["||"],
+        &["&&"],
+        &["|"],
+        &["^"],
+        &["&"],
+        &["==", "!=", "<", "<=", ">", ">="],
+        &["<<", ">>"],
+        &["+", "-", "+%", "-%"],
+        &["*", "*%", "/", "%"],
+    ];
+    let of = |source: &str| match parse_expr_str(source).unwrap() {
+        Expr::Binary { op, lhs, rhs, .. } => (op, *lhs, *rhs),
+        other => panic!("{source}: {other:?}"),
+    };
+    let is_pair = |expr: &Expr, op: BinOp| matches!(expr, Expr::Binary { op: o, .. } if *o == op);
+    for (i, first) in levels.iter().enumerate() {
+        for (j, second) in levels.iter().enumerate() {
+            for (first, second) in first
+                .iter()
+                .flat_map(|a| second.iter().map(move |b| (a, b)))
+            {
+                let source = format!("a {first} b {second} c");
+                let (first, second) = (
+                    of(&format!("a {first} b")).0,
+                    of(&format!("a {second} b")).0,
+                );
+                let (op, lhs, rhs) = of(&source);
+                let right = op == first && is_pair(&rhs, second) && matches!(lhs, Expr::Var(..));
+                let left = op == second && is_pair(&lhs, first) && matches!(rhs, Expr::Var(..));
+                assert_eq!((left, right), (j <= i, j > i), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_binary_operator_has_the_value_of_its_level() {
+    // The comment is the value of the other grouping.
+    let cases = [
+        ("yes(true || false && false)", 1),     // 0
+        ("yes(false && no() == 1 || true)", 1), // 0
+        ("1 | 1 ^ 1", 1),                       // 0
+        ("1 ^ 1 & 0", 1),                       // 0
+        ("yes(1 < 1 << 1)", 1),
+        ("yes(3 > 2 == true)", 1),
+        ("1 << 1 + 1", 4),    // 3
+        ("2 + 3 * 4", 14),    // 20
+        ("10 - 3 - 2", 5),    // 9
+        ("10 - 3 + 2", 9),    // 5
+        ("10 - 4 +% 1", 7),   // 5
+        ("100 / 10 / 5", 2),  // 50
+        ("20 % 7 % 5", 1),    // 0
+        ("12 / 2 * 3", 18),   // 2
+        ("7 / 2 *% 2", 6),    // 1
+        ("64 >> 2 >> 1", 8),  // 32
+        ("1 << 2 << 1", 8),   // 16
+        ("16 >> 1 << 2", 32), // 4
+    ];
+    let checks: String = (cases.iter().enumerate())
+        .map(|(i, (code, value))| format!("if ({code}) != {value} {{ return {i}; }}\n"))
+        .collect();
+    let negative = "let n: i64 = 5; if -n + 2 != -3 || -n * 2 + 1 != -9 { return 98; }";
+    runs(
+        &format!(
+            "module m
+             fn yes(b: bool) -> u64 {{ if b {{ 1 }} else {{ 0 }} }}
+             fn no() -> u64 {{ 0 }}
+             fn main() -> u64 {{ {checks} {negative} 42 }}"
+        ),
+        ENGINES,
+        "42",
+    );
+}
+
+/// After a capital name and `<` the parser first tries type arguments, where `>>` ends two lists.
+#[test]
+fn a_shift_after_a_comparison_stays_a_shift() {
+    let cases = [
+        ("let N = a; if N < b >> 1 { 1 } else { 2 }", 1),
+        ("let N = a; if N < b >> 2 { 1 } else { 2 }", 2),
+        ("let N = a; if N < (b >> 1) { b >> 1 } else { 2 }", 4),
+        ("let N = a; let x = N < b >> 1 && N < c >> 5; if x { 1 } else { 2 }", 2),
+        ("if a < b >> 1 { 1 } else { 2 }", 1),
+        ("if a < (b >> 1) { 1 } else { 2 }", 1),
+        ("if a < b >> 2 { 1 } else { 2 }", 2),
+        ("let x = a < b >> 1; if x && a < b >> a { 1 } else { 2 }", 2),
+        ("if a < b >> 1 && b < c >> 2 { 1 } else { 2 }", 1),
+        ("let w = W<W<u64>> { v: W<u64> { v: a } }; if w.v.v < b >> 1 { b >> 2 } else { 9 }", 2),
+        ("let w = W<Vec<u64>> { v: [a, b] }; if w.v.len() < b >> 1 { w.v.get(1) >> 1 } else { 9 }", 4),
+        ("if a < b >> 1 { let w = W<Vec<u64>> { v: [a] }; same(w.v.get(0)) } else { 9 }", 3),
+        ("b >> 1 >> 1", 2),
+    ];
+    let functions: String = (cases.iter().enumerate())
+        .map(|(i, (code, _))| format!("fn f{i}(a: u64, b: u64, c: u64) -> u64 {{ {code} }}\n"))
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(i, (_, value))| format!("if f{i}(3, 8, 64) != {value} {{ return {i}; }}\n"))
+        .collect();
+    // Only the interpreter has a vector of vectors.
+    let vectors = "module m
+        fn main() -> u64 { let v = Vec<Vec<u64>>.new(); let b = 8; if v.len() < b >> 3 { b >> 2 } else { 9 } }";
+    runs(vectors, &ENGINES[..1], "2");
+    agree(
+        &format!(
+            "module m\nstruct W<T> {{ v: T }}\nfn same<T>(x: T) -> T {{ x }}
+             {functions}fn main() -> u64 {{ {checks} 42 }}"
+        ),
+        42,
+    );
 }
