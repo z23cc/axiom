@@ -82,8 +82,8 @@ struct Closure {
     /// The type of the result is the one of the argument. The checker assumes `u64` for it, and
     /// refuses a `str` or `f64` of this kind where it needs that type.
     is_guess: bool,
-    /// A function cannot get a closure that runs another one.
-    runs_closure: bool,
+    /// A function cannot get a closure that runs another one, or that changes what it captured.
+    can_pass: bool,
     max: u64,
     captures: BTreeSet<String>,
     is_outdated: bool,
@@ -123,6 +123,8 @@ struct Generator<'r> {
     scope: Scope,
     /// The variables and closures that the expressions since the last reset use.
     used: BTreeSet<String>,
+    /// Whether they change one of them.
+    changes: bool,
     /// How often the current statement runs, and an estimate of the steps of all of them.
     turns: u64,
     steps: u64,
@@ -136,6 +138,7 @@ pub(super) fn program(rng: &mut Rng, allowed: Allowed) -> (String, BTreeSet<&'st
         names: 0,
         scope: Scope::new(),
         used: BTreeSet::new(),
+        changes: false,
         turns: 1,
         steps: 0,
     };
@@ -509,6 +512,7 @@ impl Generator<'_> {
         };
         scope.insert(param.clone(), what);
         self.used.clear();
+        self.changes = false;
         let (body, ret, is_guess) = self.closure_body(&scope, &param, param_ty);
         let mut captures = std::mem::take(&mut self.used);
         captures.remove(&param);
@@ -522,7 +526,7 @@ impl Generator<'_> {
             param: param_ty,
             ret,
             is_guess,
-            runs_closure,
+            can_pass: param_ty == Ty::U64 && !runs_closure && !self.changes,
             max: body.max,
             captures,
             is_outdated: false,
@@ -586,6 +590,7 @@ impl Generator<'_> {
         });
         let (name, ty, _) = *self.rng.pick(&vars)?;
         self.used.insert(name.clone());
+        self.changes = true;
         self.seen.insert("closure that changes its capture");
         let (then, max) = match self.rng.range(0, 5) {
             _ if ty == Ty::Struct => (format!("{name}.n += {x}; {name}.n"), 1_001 * MAX_INT),
@@ -616,11 +621,10 @@ impl Generator<'_> {
             .rng
             .pick(&[numbered.as_str(), "a", "b", "c"])
             .map(|name| name.to_string())?;
-        let can_pass = closure.param == Ty::U64 && !closure.runs_closure;
-        let value = if can_pass && closure.ret == Ty::Str && self.rng.percent(40) {
+        let value = if closure.can_pass && closure.ret == Ty::Str && self.rng.percent(40) {
             self.seen.insert("closure passed to a function");
             value(format!("hs({name})"), closure.max * 2 + 1)
-        } else if can_pass && closure.ret == Ty::U64 && self.rng.percent(40) {
+        } else if closure.can_pass && closure.ret == Ty::U64 && self.rng.percent(40) {
             self.seen.insert("closure passed to a function");
             value(format!("hu({name})"), closure.max + 1)
         } else {

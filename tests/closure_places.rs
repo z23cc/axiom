@@ -221,17 +221,15 @@ fn a_loop_sees_what_a_closure_changes_in_every_place() {
     const G: &str = "let mut v = [1]; let g = |x| if x < 9 { v.push(x); x } else { 0 }; let mut r = 0; for i in 0..3 {";
     let of_v = |inner: &str| format!("{G} {inner} r = r * 10 + size(v); }} r");
     let of_pipeline = |call: &str| {
-        format!("let w = [1]; let mut v = [1]; let mut r = 0; for i in 0..3 {{ {call} r = r * 10 + size(v); }} r")
+        format!("let w = [1]; let mut v = [1]; let g = |x| if x < 9 {{ v.push(x); x }} else {{ 0 }}; let mut r = 0; for i in 0..3 {{ {call} r = r * 10 + size(v); }} r")
     };
     let bodies = [
         of_v(r#"let s = f"{g(i)}";"#),
         of_v("let s = match i { 7 => 0, _ => g(i) };"),
         of_v(r#"let p = P { s: "a", n: g(i), f: 1.0 };"#),
         of_v("let k = g; arena { k(i); }"),
-        of_pipeline(
-            r#"let p = P { s: "a", n: w.fold(0, |a, x| if x < 9 { v.push(x); x } else { 0 }), f: 1.0 };"#,
-        ),
-        of_pipeline("let u = w.any(|x| if x < 9 { v.push(x); false } else { false });"),
+        of_pipeline(r#"let p = P { s: "a", n: w.fold(g(i), |a, x| a + x), f: 1.0 };"#),
+        of_pipeline("let u = g(if w.any(|x| x < 9) { i } else { 9 });"),
     ];
     let cases: Vec<_> = (bodies.iter())
         .map(|body| ("u64", body.as_str(), "234"))

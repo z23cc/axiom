@@ -3,9 +3,11 @@ mod comparisons;
 mod concurrency;
 mod conditions;
 mod contracts;
+mod effects;
 mod elements;
 mod expressions;
 mod impls;
+mod lending;
 mod maps;
 mod match_coverage;
 mod names;
@@ -27,6 +29,7 @@ use crate::opt::generic_types::{
 use crate::verify::effects::CallGraph;
 use crate::verify::{builtins, expr_ty::closure_sig};
 pub(crate) use arenas::unsafe_arenas;
+use effects::{ClosureFacts, ClosureFrame};
 use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -110,6 +113,8 @@ struct ClosureCode {
     params: BTreeSet<String>,
     body: Expr,
     env: BTreeMap<String, VarInfo>,
+    facts: ClosureFacts,
+    in_contract: bool,
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
@@ -339,7 +344,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
                 "CONCURRENT_",
                 "IMMUTABLE_",
                 "UNSUPPORTED_MAP_KEY",
-                "PURE_EFFECT_VIOLATION",
+                "UNDECLARED_EFFECT",
             ]
             .iter()
             .any(|family| d.code.starts_with(family));
@@ -412,7 +417,6 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
     let mut seen_trait_impls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut checker = Checker {
         module: m,
-        purity: (!m.pure_modules.is_empty()).then(Box::<purity::Graph>::default),
         structs,
         tables,
         typestates,
@@ -424,7 +428,13 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         impl_methods,
         impl_traits,
         handled_effects: Vec::new(),
+        closure: None,
+        closure_facts: BTreeMap::new(),
+        named_closure: None,
+        kept: BTreeSet::new(),
+        lent: BTreeSet::new(),
         in_contract: false,
+        contract_from: 0,
         call_graph: None,
         active_type_params: BTreeSet::new(),
         active_type_bounds: BTreeMap::new(),
@@ -464,9 +474,6 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                             vec!["rename the user function".into()],
                         );
                     }
-                }
-                if let Some(g) = &mut checker.purity {
-                    g.enter(m, f, f.name.clone(), false);
                 }
                 checker.check_fn(f);
             }
@@ -618,6 +625,22 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                                         }
                                     }
                                 }
+                                let hidden = imp_m.uses.iter().filter(|e| !req_m.uses.contains(e));
+                                for effect in hidden {
+                                    checker.error(
+                                        "TRAIT_SIGNATURE_MISMATCH",
+                                        &im.target_ty,
+                                        imp_m.span,
+                                        format!(
+                                            "method `{}` in `impl {tname} for {}` uses `{effect}`, but trait `{tname}` does not declare that",
+                                            req_m.name, im.target_ty
+                                        ),
+                                        vec![format!(
+                                            "add `{effect}` to `uses {{ ... }}` on `fn {}` in trait `{tname}`",
+                                            req_m.name
+                                        )],
+                                    );
+                                }
                                 let rret = norm_ty(&checker, &req_m.ret_ty);
                                 let iret = norm_ty(&checker, &imp_m.ret_ty);
                                 if rret != iret {
@@ -698,9 +721,6 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                     {
                         continue;
                     }
-                    if let Some(g) = &mut checker.purity {
-                        g.enter(m, mf, format!("{}.{}", im.target_ty, mf.name), true);
-                    }
                     checker.check_fn(mf);
                 }
                 checker.active_type_params = saved_impl_tps;
@@ -734,28 +754,19 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                     span: td.span,
                 });
                 synth.requires.push(td.predicate.clone());
-                // The graph has functions only, and would count this one as a part of the last.
-                let graph = checker.purity.take();
                 checker.check_fn(&synth);
-                checker.purity = graph;
             }
             Item::Test(t) => {
                 let name = format!("test::{}", t.name);
                 let mut synth = FnDef::of_body(name, &m.name, t.body.clone(), t.span);
                 synth.origin_module.clone_from(&t.origin_module);
                 synth.uses = builtins::all_effects(m).into_iter().collect();
-                // A test harness may exercise effects, even when testing a pure module.
-                let graph = checker.purity.take();
                 checker.check_fn(&synth);
-                checker.purity = graph;
             }
             _ => {}
         }
     }
 
-    if let Some(graph) = checker.purity {
-        graph.report(&mut checker.diagnostics);
-    }
     let res = CheckResult {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
@@ -766,7 +777,6 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
 
 struct Checker<'m> {
     module: &'m Module,
-    purity: Option<Box<purity::Graph>>,
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
@@ -778,8 +788,19 @@ struct Checker<'m> {
     impl_methods: BTreeMap<(String, String), FnDef>,
     impl_traits: BTreeSet<(String, String)>,
     handled_effects: Vec<String>,
+    closure: Option<ClosureFrame>,
+    /// What the closures of the function do, by the place of each.
+    closure_facts: BTreeMap<(usize, usize), ClosureFacts>,
+    /// The closure that a `let` gives a name. What it does counts where that name is used.
+    named_closure: Option<Span>,
+    /// The new values that something takes, by the place of the expression that makes each.
+    kept: BTreeSet<effects::Place>,
+    /// The variables that hold what the caller of the function only lent to it.
+    lent: BTreeSet<usize>,
     /// Whether the code is a part of a contract, also inside of its blocks and closures.
     in_contract: bool,
+    /// A contract only borrows the variables with a smaller binding id.
+    contract_from: usize,
     /// Built for the first contract that calls a function which uses a table.
     call_graph: Option<CallGraph>,
     active_type_params: BTreeSet<String>,
@@ -1010,19 +1031,14 @@ impl Checker<'_> {
         &mut self,
         var: &VarInfo,
         value: &Expr,
+        f: &FnDef,
         env: &BTreeMap<String, VarInfo>,
     ) {
         let value = Self::peel_transparent_expr(value);
-        // Rebinding a borrowed handle to a mutable local must not convert a
-        // read-only parameter into a way of modifying the caller's state.
-        if self.purity.is_some()
-            && var.mutable
-            && self.is_owned_heap_handle_ty(&var.ty)
-            && self.expr_may_borrow_handle(value, env)
-        {
-            if let Some(graph) = &mut self.purity {
-                graph.effect("mutable alias to borrowed storage", value.span());
-            }
+        if var.mutable {
+            self.check_borrowed_change(value, &var.ty, f, env, value.span());
+        } else {
+            self.note_borrow(var.binding_id..var.binding_id + 1, value, env);
         }
         let borrows = |ty| self.is_owned_heap_handle_ty(ty) || closure_sig(ty).is_some();
         if !borrows(&var.ty) {
@@ -1049,9 +1065,12 @@ impl Checker<'_> {
         }
         self.moves.set_value(var.binding_id, others);
         let code = match value {
-            Expr::Closure { params, body, .. } => {
+            Expr::Closure { params, body, span } => {
                 let names = names.iter().map(|n| n.strip_prefix("fn:").unwrap_or(n));
+                let facts = self.closure_facts.get(&(span.line, span.col));
                 Some(Rc::new(ClosureCode {
+                    facts: facts.cloned().unwrap_or_default(),
+                    in_contract: self.in_contract,
                     params: params.iter().cloned().collect(),
                     body: (**body).clone(),
                     env: names
@@ -1252,7 +1271,7 @@ impl Checker<'_> {
         captured
     }
 
-    /// The type of the `body` of a closure that sees the variables of `env`.
+    /// The type of the `body` of a closure that sees the variables of `env`, and what it does.
     pub(super) fn check_closure_body(
         &mut self,
         body: &Expr,
@@ -1261,14 +1280,15 @@ impl Checker<'_> {
         mut env: BTreeMap<String, VarInfo>,
         expected: Option<&TypeExpr>,
         in_contract: bool,
-    ) -> TypeExpr {
+    ) -> (TypeExpr, ClosureFacts) {
         let before = self.diagnostics.len();
         let moves = self.moves.clone();
-        let changes = self.changes.len();
-        let ty = self.check_expr(body, f, active_tier, &mut env, expected, in_contract);
+        self.keep(body);
+        let (ty, facts) = self.in_closure(|checker| {
+            checker.check_expr(body, f, active_tier, &mut env, expected, in_contract)
+        });
         // What it assigns to a variable that it captures changes only its own copy.
         self.moves = moves;
-        self.changes.truncate(changes);
         let borrows = match Self::peel_transparent_expr(body) {
             // The check of the arm refuses to move a field out of a variant that is borrowed.
             Expr::Match { arms, .. } => arms.iter().any(|arm| {
@@ -1302,7 +1322,7 @@ impl Checker<'_> {
                     .into()];
             }
         }
-        ty
+        (ty, facts)
     }
 
     pub(super) fn types_branch_compatible(&self, t1: &TypeExpr, t2: &TypeExpr) -> bool {
@@ -1459,6 +1479,9 @@ impl Checker<'_> {
         self.moves = Moves::default();
         self.borrowing_tails.clear();
         self.closure_code.clear();
+        self.closure_facts.clear();
+        self.lent.clear();
+        self.kept.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
             let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);
@@ -1472,6 +1495,9 @@ impl Checker<'_> {
                 linear,
                 owned,
             );
+            if p.mode == ParamMode::Read {
+                self.lent.insert(vi.binding_id);
+            }
             self.bind(&mut env, &p.name, vi, f, p.span);
         }
 
@@ -1519,6 +1545,9 @@ impl Checker<'_> {
         }
 
         // Check body
+        if let Some(tail) = &f.body.tail {
+            self.keep(tail);
+        }
         let body_ty = self.check_block(&f.body, f, f.tier, &mut env, Some(&f.ret_ty));
         if let Some(ref tail) = f.body.tail {
             let peeled_tail = Self::peel_transparent_expr(tail);
@@ -1745,31 +1774,6 @@ impl Checker<'_> {
             ty
         } else {
             TypeExpr::Unit
-        }
-    }
-
-    fn require_effect(&mut self, eff: &str, f: &FnDef, span: Span) {
-        if let Some(g) = &mut self.purity {
-            g.effect(eff, span);
-        }
-        if self.leaves_contract(eff) {
-            self.contract_effect(&format!("uses `{eff}`"), f, span);
-            return;
-        }
-        if !f.uses.iter().any(|u| u == eff) && !self.handled_effects.iter().any(|h| h == eff) {
-            self.error(
-                "UNDECLARED_EFFECT",
-                &f.name,
-                span,
-                format!(
-                    "function '{}' uses capability '{}' which is not declared in `uses {{ ... }}`",
-                    f.name, eff
-                ),
-                vec![format!(
-                    "add `{}` to `uses {{ {} }}` on function '{}'",
-                    eff, eff, f.name
-                )],
-            );
         }
     }
 
@@ -2010,6 +2014,10 @@ impl Checker<'_> {
                         && hf.params[1].mode == ParamMode::Read
                         && hf.params[1].ty == TypeExpr::Str
                         && hf.ret_ty == TypeExpr::Str;
+                    // The handler runs after this, for a request.
+                    for effect in &hf.uses {
+                        self.require_call_effect(hname, effect, f, *hspan);
+                    }
                     if !sig_ok {
                         self.error(
                             "ROUTE_FN_SIGNATURE_MISMATCH",
@@ -2163,35 +2171,31 @@ impl Checker<'_> {
     fn collect_drop_effects(
         &self,
         ty: &TypeExpr,
-        drops: &mut Vec<String>,
         out: &mut BTreeSet<String>,
         visiting: &mut BTreeSet<String>,
     ) {
         match self.resolve_alias(ty) {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-                self.collect_drop_effects(inner, drops, out, visiting);
+                self.collect_drop_effects(inner, out, visiting);
             }
             resolved @ TypeExpr::Named(name) => {
                 if !visiting.insert(name.clone()) {
                     return;
                 }
                 if let Some(drop) = self.custom_drop(resolved) {
-                    if self.purity.is_some() {
-                        drops.push(format!("{name}.drop"));
-                    }
                     for effect in &drop.uses {
                         out.insert(effect.clone());
                     }
                 }
                 if let Some(st) = self.structs.get(name) {
                     for field in &st.fields {
-                        self.collect_drop_effects(&field.ty, drops, out, visiting);
+                        self.collect_drop_effects(&field.ty, out, visiting);
                     }
                 }
                 if let Some(ts) = self.typestates.get(name) {
                     for v in &ts.variants {
                         for field in &v.fields {
-                            self.collect_drop_effects(&field.ty, drops, out, visiting);
+                            self.collect_drop_effects(&field.ty, out, visiting);
                         }
                     }
                 }
@@ -2204,7 +2208,7 @@ impl Checker<'_> {
                 if let Some(ts) = self.typestates.get(name) {
                     for v in &ts.variants {
                         for field in &v.fields {
-                            self.collect_drop_effects(&field.ty, drops, out, visiting);
+                            self.collect_drop_effects(&field.ty, out, visiting);
                         }
                     }
                 }
@@ -2217,13 +2221,7 @@ impl Checker<'_> {
     fn require_drop_effects(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
         let mut effects = BTreeSet::new();
         let mut visiting = BTreeSet::new();
-        let mut drops = Vec::new();
-        self.collect_drop_effects(ty, &mut drops, &mut effects, &mut visiting);
-        if let Some(g) = &mut self.purity {
-            for drop in drops {
-                g.call(&drop, span);
-            }
-        }
+        self.collect_drop_effects(ty, &mut effects, &mut visiting);
         for effect in effects {
             self.require_effect(&effect, f, span);
         }

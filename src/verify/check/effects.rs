@@ -1,0 +1,381 @@
+//! Where the effects of the code go. A signature tells everything that its function does, so each
+//! effect ends in a contract that refuses it, in the `handle` around it, in the closure that has
+//! it, or in the `uses` of the function.
+use super::*;
+
+/// What a closure does when it runs.
+#[derive(Clone, Default)]
+pub(super) struct ClosureFacts {
+    pub(super) uses: BTreeSet<String>,
+    /// The variables that it captures and changes, with the binding id of each.
+    pub(super) changes: BTreeMap<usize, String>,
+}
+
+/// The closure whose body is checked now.
+pub(super) struct ClosureFrame {
+    /// The variables with a smaller binding id are from around the closure.
+    first_id: usize,
+    /// The names in the closure for parts of these variables.
+    borrows: BTreeSet<usize>,
+    facts: ClosureFacts,
+}
+
+impl ClosureFrame {
+    pub(super) fn is_captured(&self, var: usize) -> bool {
+        var < self.first_id || self.borrows.contains(&var)
+    }
+}
+
+/// Where an expression is in the source: its span, and how many calls come before it in a chain
+/// like `a().b().c()`, which all have the span of the first.
+pub(super) type Place = (usize, usize, usize, usize, usize);
+
+fn place(e: &Expr) -> Place {
+    let span = e.span();
+    let (mut first, mut calls) = (e, 0);
+    while let Expr::MethodCallExpr { receiver, .. } = first {
+        (first, calls) = (receiver, calls + 1);
+    }
+    (span.start, span.end, span.line, span.col, calls)
+}
+
+fn quoted(names: impl IntoIterator<Item = String>) -> String {
+    let names: Vec<_> = names.into_iter().map(|name| format!("`{name}`")).collect();
+    names.join(", ")
+}
+
+impl Checker<'_> {
+    pub(super) fn require_effect(&mut self, effect: &str, f: &FnDef, span: Span) {
+        if self.leaves_contract(effect) {
+            self.contract_effect(&format!("uses `{effect}`"), f, span);
+        } else if !self.takes_effect(effect, f) {
+            self.error(
+                "UNDECLARED_EFFECT",
+                &f.name,
+                span,
+                format!(
+                    "function '{}' uses capability '{effect}' which is not declared in `uses {{ ... }}`",
+                    f.name
+                ),
+                self.effect_advice(effect, f),
+            );
+        }
+    }
+
+    /// Requires the `effect` of what is called `name` here.
+    pub(super) fn require_call_effect(&mut self, name: &str, effect: &str, f: &FnDef, span: Span) {
+        if self.leaves_contract(effect) {
+            self.contract_effect(&format!("calls '{name}', which uses `{effect}`"), f, span);
+        } else if !self.takes_effect(effect, f) {
+            self.error(
+                "UNDECLARED_EFFECT",
+                &f.name,
+                span,
+                format!(
+                    "calling '{name}' requires effect '{effect}', which is not declared in '{}'`s `uses {{ ... }}`",
+                    f.name
+                ),
+                self.effect_advice(effect, f),
+            );
+        }
+    }
+
+    /// Whether something around the code accounts for its `effect`.
+    fn takes_effect(&mut self, effect: &str, f: &FnDef) -> bool {
+        if self.handled_effects.iter().any(|h| h == effect) {
+            return true;
+        }
+        if let Some(closure) = &mut self.closure {
+            closure.facts.uses.insert(effect.to_string());
+            return true;
+        }
+        f.uses.iter().any(|u| u == effect)
+    }
+
+    fn effect_advice(&self, effect: &str, f: &FnDef) -> Vec<String> {
+        let origin = f.origin_module.as_ref().unwrap_or(&self.module.name);
+        if self.module.pure_modules.contains(origin) {
+            return vec![format!(
+                "'{origin}' is a pure module: do this in another module and pass the result as a value"
+            )];
+        }
+        vec![format!(
+            "add `{effect}` to `uses {{ ... }}` on function '{}'",
+            f.name
+        )]
+    }
+
+    /// Requires what a callee with only a signature can do: a function parameter, or the method of
+    /// a trait bound.
+    pub(super) fn call_signature(&mut self, name: &str, uses: &[String], f: &FnDef, span: Span) {
+        for effect in uses {
+            if self.in_contract && self.tables.contains_key(effect) {
+                let what = format!("calls '{name}', which can change a table");
+                self.contract_effect(&what, f, span);
+            }
+            self.require_call_effect(name, effect, f, span);
+        }
+    }
+
+    /// Checks `body` as the body of a closure, and tells what it does each time that it runs.
+    pub(super) fn in_closure<T>(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> T,
+    ) -> (T, ClosureFacts) {
+        // The closure can also run outside of a `handle` that is around it here.
+        let handled = std::mem::take(&mut self.handled_effects);
+        let outer = self.closure.replace(ClosureFrame {
+            first_id: self.next_binding_id,
+            borrows: BTreeSet::new(),
+            facts: ClosureFacts::default(),
+        });
+        let changes = self.changes.len();
+        let checked = check(self);
+        self.changes.truncate(changes);
+        let closure = std::mem::replace(&mut self.closure, outer);
+        self.handled_effects = handled;
+        (checked, closure.map(|c| c.facts).unwrap_or_default())
+    }
+
+    /// Adds what a closure does to what this code does.
+    pub(super) fn run_closure(&mut self, name: &str, facts: &ClosureFacts, f: &FnDef, span: Span) {
+        for effect in &facts.uses {
+            self.require_call_effect(name, effect, f, span);
+        }
+        for (var, name) in &facts.changes {
+            self.note_change(*var, name);
+        }
+    }
+
+    /// Checks the call of the closure in the variable `name`. Without its code it was counted where
+    /// it was made.
+    pub(super) fn call_closure(
+        &mut self,
+        name: &str,
+        closure: usize,
+        f: &FnDef,
+        active_tier: Tier,
+        span: Span,
+    ) {
+        let Some(code) = self.closure_code.get(&closure).cloned() else {
+            return;
+        };
+        if !self.observes(name, &code, f, active_tier, span) {
+            return;
+        }
+        self.run_closure(name, &code.facts, f, span);
+    }
+
+    /// Whether the contract that runs the closure `code` from around it may do so. The check of the
+    /// closure did not know of the contract.
+    fn observes(
+        &mut self,
+        name: &str,
+        code: &ClosureCode,
+        f: &FnDef,
+        active_tier: Tier,
+        span: Span,
+    ) -> bool {
+        if !self.in_contract || code.in_contract {
+            return true;
+        }
+        let (reported, holes) = (self.diagnostics.len(), self.holes.len());
+        let mut env = code.env.clone();
+        for param in &code.params {
+            let id = self.new_var(TypeExpr::U64, false, false, false).binding_id;
+            env.insert(param.clone(), Self::closure_param(id));
+        }
+        self.check_observer(&code.body, f, active_tier, &env, None);
+        self.holes.truncate(holes);
+        let found = self.diagnostics.split_off(reported);
+        let refused = found.iter().find(|d| d.code == "CONTRACT_EFFECT");
+        if let Some(refused) = refused {
+            let what = format!(
+                "runs the closure '{name}', which does more at line {}: {}",
+                refused.line, refused.message
+            );
+            self.contract_effect(&what, f, span);
+        }
+        refused.is_none()
+    }
+
+    /// Refuses a callback that does more than its caller tells. `place` runs it, and its type there
+    /// has only the effects `declared`.
+    pub(super) fn check_callback(
+        &mut self,
+        (callback, facts): (&str, &ClosureFacts),
+        (place, declared): (&str, &[String]),
+        f: &FnDef,
+        span: Span,
+    ) {
+        let (leaving, uses): (Vec<_>, Vec<_>) =
+            (facts.uses.iter().cloned()).partition(|e| self.leaves_contract(e));
+        for effect in leaving {
+            self.contract_effect(&format!("runs {callback}, which uses `{effect}`"), f, span);
+        }
+        let undeclared: Vec<_> = uses.into_iter().filter(|e| !declared.contains(e)).collect();
+        if !undeclared.is_empty() {
+            let uses = quoted(undeclared.iter().cloned());
+            let allowed = match declared {
+                [] => "a callback without effects".to_string(),
+                _ => format!(
+                    "a callback that uses only {}",
+                    quoted(declared.iter().cloned())
+                ),
+            };
+            self.error(
+                "CALLBACK_EFFECT",
+                &f.name,
+                span,
+                format!("{callback} uses {uses}, but {place} takes {allowed}"),
+                vec![
+                    "do this in a `for` loop or a `match` of this function".into(),
+                    format!(
+                        "or let a function of your own declare it: `f: fn(...) -> ... uses {{ {} }}`",
+                        undeclared.join(", ")
+                    ),
+                ],
+            );
+        }
+        if !facts.changes.is_empty() {
+            let changes = quoted(facts.changes.values().cloned());
+            self.error(
+                "CALLBACK_EFFECT",
+                &f.name,
+                span,
+                format!(
+                    "{callback} changes {changes}, but a callback can only read what it captures"
+                ),
+                vec!["let the callback return the new value, or use a `for` loop".into()],
+            );
+        }
+    }
+
+    /// Checks the closure in the variable `name` as a callback.
+    pub(super) fn check_closure_callback(
+        &mut self,
+        (name, closure): (&str, usize),
+        place: (&str, &[String]),
+        f: &FnDef,
+        active_tier: Tier,
+        span: Span,
+    ) {
+        let Some(code) = self.closure_code.get(&closure).cloned() else {
+            self.error(
+                "CALLBACK_EFFECT",
+                &f.name,
+                span,
+                format!("'{name}' can hold one of several closures, so its effects are not known"),
+                vec!["make one closure and let its body choose what to do".into()],
+            );
+            return;
+        };
+        if self.observes(name, &code, f, active_tier, span) {
+            let callback = format!("the closure '{name}'");
+            self.check_callback((&callback, &code.facts), place, f, span);
+        }
+    }
+
+    /// Checks the function `callee` as a callback.
+    pub(super) fn check_fn_callback(
+        &mut self,
+        callee: &FnDef,
+        place: (&str, &[String]),
+        f: &FnDef,
+        span: Span,
+    ) {
+        self.check_contract_call(&callee.name, callee, f, span);
+        let uses = callee.uses.iter().cloned().collect();
+        let facts = ClosureFacts {
+            uses,
+            ..ClosureFacts::default()
+        };
+        let callback = format!("function '{}'", callee.name);
+        self.check_callback((&callback, &facts), place, f, span);
+        let changed = callee.params.iter().find(|p| p.mode != ParamMode::Read);
+        if let Some(param) = changed {
+            let mode = match param.mode {
+                ParamMode::Mut => "mut",
+                _ => "take",
+            };
+            self.error(
+                "CALLBACK_EFFECT",
+                &f.name,
+                span,
+                format!(
+                    "{callback} declares `{mode} {}`, but a callback only reads its arguments",
+                    param.name
+                ),
+                vec!["let the callback return the new value".into()],
+            );
+        }
+    }
+
+    /// Notes that something else takes the value of `e`, so nothing drops it here.
+    pub(super) fn keep(&mut self, e: &Expr) {
+        let e = Self::peel_transparent_expr(e);
+        match e {
+            Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::MethodCallExpr { .. }
+            | Expr::Try { .. } => {
+                self.kept.insert(place(e));
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                self.kept.insert(place(e));
+                fields.iter().for_each(|(_, value)| self.keep(value));
+            }
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => {
+                let tails = [then_blk, else_blk].map(|block| block.tail.as_deref());
+                tails.into_iter().flatten().for_each(|tail| self.keep(tail));
+            }
+            Expr::Match { arms, .. } => arms.iter().for_each(|arm| self.keep(&arm.body)),
+            _ => {}
+        }
+    }
+
+    /// Requires the effects of dropping the value of `e`, if `e` makes a new one of type `ty` that
+    /// nothing takes.
+    pub(super) fn check_dropped(
+        &mut self,
+        e: &Expr,
+        ty: &TypeExpr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        if self.makes_new(e, env) && !self.kept.contains(&place(e)) {
+            self.require_drop_effects(ty, f, e.span());
+        }
+    }
+
+    fn makes_new(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        match e {
+            Expr::Call { .. } | Expr::StructLit { .. } | Expr::VariantLit { .. } => true,
+            Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => self.roots(e, env).is_empty(),
+            Expr::Try { expr, .. } => self.makes_new(expr, env),
+            _ => false,
+        }
+    }
+
+    /// Notes that this code changes the variable `var`, called `name`.
+    pub(super) fn note_change(&mut self, var: usize, name: &str) {
+        self.changes.push(var);
+        if let Some(closure) = &mut self.closure {
+            if closure.is_captured(var) {
+                closure.facts.changes.insert(var, name.to_string());
+            }
+        }
+    }
+
+    pub(super) fn note_captured_borrow(&mut self, vars: std::ops::Range<usize>) {
+        if let Some(closure) = &mut self.closure {
+            closure.borrows.extend(vars);
+        }
+    }
+
+    pub(super) fn is_captured(&self, var: usize) -> bool {
+        (self.closure.as_ref()).is_some_and(|closure| closure.is_captured(var))
+    }
+}

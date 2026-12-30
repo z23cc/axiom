@@ -82,7 +82,7 @@ fn cases() -> u64 {
 
 const MAIN: &str = "fn main() -> u64 { cases() }";
 const NATIVE_MAIN: &str = r#"
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let before = Mem.live_allocs();
     let result = cases();
     if result != 0 { return result; }

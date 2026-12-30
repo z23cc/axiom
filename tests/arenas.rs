@@ -307,9 +307,10 @@ fn a_closure_cannot_keep_arena_memory() {
         ),
         // The arena is in the function that runs the closure.
         (
-            "fn each(n: u64, f: fn(u64) -> u64) -> u64 { let mut t = 0; for i in 0..n { arena { t = t + f(i); } } t }",
-            "let mut v = Vec<str>.new(); each(4, |x| if true { v.push(f\"{x}\"); 1 } else { 0 })",
-            "in 'v', which lives on after `arena { ... }` ('each' runs this closure in an arena",
+            "table T { s: str }
+             fn each(n: u64, f: fn(u64) -> u64 uses { T }) -> u64 uses { T } { let mut t = 0; for i in 0..n { arena { t = t + f(i); } } t }",
+            "each(4, |x| if true { T.insert(f\"{x}\"); 1 } else { 0 })",
+            "in table 'T', which lives on after `arena { ... }` ('each' runs this closure in an arena",
         ),
         (
             "fn fill(f: fn(u64) -> str) -> u64 { let mut v = Vec<str>.new(); arena { v.push(f(1)); } v.len() }",
@@ -322,20 +323,21 @@ fn a_closure_cannot_keep_arena_memory() {
             "outer variable 's'",
         ),
         (
-            "fn put(v: Vec<str>, f: fn(Vec<str>) -> u64) -> u64 { arena { f(v); } v.len() }",
-            "let mut v = Vec<str>.new(); put(v, |a| if true { let mut w = a; w.push(f\"{12}\"); 1 } else { 0 })",
-            "",
+            "fn put(mut v: Vec<str>) -> u64 { let f = |x| v.push(f\"{x}\"); arena { f(12); } v.len() }",
+            "let mut v = Vec<str>.new(); put(mut v)",
+            "put — cannot store arena-scoped value (str) in 'v'",
         ),
         // The closure gives back a vector that is not in the arena.
         (
-            "fn keep(f: fn(u64) -> Vec<str>) -> u64 { arena { let mut w = f(1); w.push(f\"{6}\"); } 1 }",
+            "fn keep(f: fn(u64) -> Vec<str> uses { Task }) -> u64 uses { Task } { arena { let mut w = f(1); w.push(f\"{6}\"); } 1 }",
             "let c = Channel<Vec<str>>.new(); c.send(Vec<str>.new()); keep(|x| c.recv())",
             "keep — cannot store arena-scoped value (str) in 'w'",
         ),
         (
             "table T { s: str }
+             fn apply(f: fn(u64) -> u64 uses { T }) -> u64 uses { T } { f(3) }
              fn note(x: u64) -> u64 uses { T } { T.insert(f\"{x}\"); x }",
-            "let v = [1, 2, 3]; let mut n = 0; arena { n = v.map(note).sum(); } n",
+            "let mut n = 0; arena { n = apply(note); } n",
             "'note'",
         ),
         // The task can still run when the arena is gone.
@@ -443,11 +445,10 @@ fn automatic(source: &str) -> usize {
 
 #[test]
 fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
-    let fns = "fn put(v: Vec<str>, i: u64) { let mut w = v; w.push(f\"{i + 40}\"); }
-         fn put_all(v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m.set(i, 40); let mut w = v; w.push(f\"{m.get(i) + i}\"); w.len() }
+    let fns = "fn put(mut v: Vec<str>, i: u64) { let mut w = v; w.push(f\"{i + 40}\"); }
+         fn put_all(mut v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m.set(i, 40); let mut w = v; w.push(f\"{m.get(i) + i}\"); w.len() }
          fn add(mut v: Vec<str>, s: str) -> u64 { v.push(s); 1 }
-         fn call(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
-         fn each(n: u64, f: fn(u64) -> u64) -> u64 { let mut t = 0; for i in 0..n { let s = f\"{i}\"; t = t + f(Str.to_u64(s)); } t }\n";
+         fn each(n: u64, mut v: Vec<str>) -> u64 { let f = |x| add(mut v, f\"{x + 40}\"); let mut t = 0; for i in 0..n { let s = f\"{i}\"; t = t + f(Str.to_u64(s)); } t }\n";
     let cases = [
         // `w` is another name for the container.
         ("let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w[0] = f\"{i + 40}\"; } junk(); Str.to_u64(v.get(0))", 42),
@@ -455,11 +456,11 @@ fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
         ("let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = m; w.set(1, f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1))", 42),
         ("let mut m = Map<u64, Vec<str>>.new(); m.set(1, [\"1\"]); for i in 0..3 { let mut w = m.get(1); w.push(f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1).get(3))", 42),
         // A function keeps it, in the arena of the loop or in its own.
-        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { put(v, i); let k = f\"{i}\"; } junk(); Str.to_u64(v.get(2))", 40),
-        ("let mut v = [\"12\", \"13\"]; let mut n = 0; for i in 0..3 { n = n + put_all(v, i); } junk(); n * 100 + Str.to_u64(v.get(2))", 1240),
+        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { put(mut v, i); let k = f\"{i}\"; } junk(); Str.to_u64(v.get(2))", 40),
+        ("let mut v = [\"12\", \"13\"]; let mut n = 0; for i in 0..3 { n = n + put_all(mut v, i); } junk(); n * 100 + Str.to_u64(v.get(2))", 1240),
         // A closure keeps it.
-        ("let mut v = Vec<str>.new(); let mut t = 0; for i in 0..4 { let s = f\"{i}\"; t = t + call(|x| add(mut v, f\"{x + 40}\"), i); } junk(); t * 100 + Str.to_u64(v.get(0))", 440),
-        ("let mut v = Vec<str>.new(); let n = each(4, |x| add(mut v, f\"{x + 40}\")); junk(); n * 100 + Str.to_u64(v.get(0))", 440),
+        ("let mut v = Vec<str>.new(); let mut t = 0; for i in 0..4 { let s = f\"{i}\"; let f = |x| add(mut v, f\"{x + 40}\"); t = t + f(i); } junk(); t * 100 + Str.to_u64(v.get(0))", 440),
+        ("let mut v = Vec<str>.new(); let n = each(4, mut v); junk(); n * 100 + Str.to_u64(v.get(0))", 440),
     ];
     for (body, value) in cases {
         let source = program(&format!("{JUNK}{fns}"), body);

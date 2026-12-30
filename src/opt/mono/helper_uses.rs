@@ -49,6 +49,9 @@ pub(in crate::opt) fn infer(m: &mut Module, generated: impl Fn(&FnDef) -> bool) 
             .iter()
             .map(|p| (p.name.clone(), Some(p.ty.clone())))
             .collect();
+        for param in f.params.iter().filter(|p| p.mode == ParamMode::Take) {
+            scan.drops(Some(&param.ty));
+        }
         scan.rewrite_block(&mut f.body, &mut env);
         for callee in scan.calls {
             callers.entry(callee).or_default().push(&f.name);
@@ -91,6 +94,12 @@ impl Scan<'_> {
         }
     }
 
+    fn drops(&mut self, ty: Option<&TypeExpr>) {
+        if let Some(ty) = ty {
+            self.uses.extend(self.types.drop_effects(ty));
+        }
+    }
+
     fn instance(&mut self, ty: &TypeExpr, method: &str) {
         if let TypeExpr::Named(owner) = self.types.resolve(ty) {
             self.method(owner, method, false);
@@ -118,8 +127,27 @@ impl TypedWalk for Scan<'_> {
         }
     }
 
+    fn on_let(&mut self, ty: Option<&TypeExpr>) {
+        self.drops(ty);
+    }
+
     fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env) {
         self.walk_expr(expr, env);
+        if self.types.has_drop_effects()
+            && matches!(
+                expr,
+                Expr::Call { .. }
+                    | Expr::MethodCall { .. }
+                    | Expr::MethodCallExpr { .. }
+                    | Expr::StructLit { .. }
+                    | Expr::VariantLit { .. }
+            )
+        {
+            // Not each of these values is dropped here. An effect too many only keeps the helper
+            // from being taken for a pure function.
+            let ty = self.types.expr_ty(expr, &lookup(env));
+            self.drops(ty.as_ref());
+        }
         match expr {
             Expr::Call { callee, .. } => {
                 if let Some(ef) = self.types.extern_fn(callee) {

@@ -23,6 +23,10 @@ impl Checker<'_> {
                 value,
                 span,
             } => {
+                if let Expr::Closure { span, .. } = Self::peel_transparent_expr(value) {
+                    self.named_closure = Some(*span);
+                }
+                self.keep(value);
                 let vty = self.check_expr(value, f, active_tier, env, ty.as_ref(), false);
                 let final_ty = if let Some(ann) = ty {
                     if !self.type_assignable(&vty, ann) {
@@ -79,8 +83,7 @@ impl Checker<'_> {
                     && self.expr_may_borrow_handle(value, env));
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
                 vi.guessed = guessed;
-                self.note_value(&vi, value, env);
-                self.check_contract_alias(&vi, value, f, env);
+                self.note_value(&vi, value, f, env);
                 self.bind(env, name, vi, f, *span);
             }
             Stmt::Assign {
@@ -92,6 +95,7 @@ impl Checker<'_> {
                 let target_ty = match target {
                     LValue::Var(name, tspan) => {
                         if let Some(info) = env.get(name).cloned() {
+                            self.note_change(info.binding_id, name);
                             if self.type_needs_drop(&info.ty) {
                                 self.error(
                                     "DROP_OVERWRITE",
@@ -124,7 +128,6 @@ impl Checker<'_> {
                                     vec![format!("declare parameter as `mut {}` or `let mut {}`", name, name)],
                                 );
                             }
-                            self.changes.push(info.binding_id);
                             info.ty
                         } else {
                             self.error(
@@ -168,6 +171,7 @@ impl Checker<'_> {
                                     )],
                                 );
                             }
+                            self.note_change(info.binding_id, base);
                             let fty = self.lookup_field_type(
                                 &info.ty,
                                 field,
@@ -184,7 +188,6 @@ impl Checker<'_> {
                                     vec![],
                                 );
                             }
-                            self.changes.push(info.binding_id);
                             fty
                         } else {
                             self.error(
@@ -258,7 +261,7 @@ impl Checker<'_> {
                                     vec![format!("declare `let mut {} = ...;`", base)],
                                 );
                             }
-                            self.changes.push(vinfo.binding_id);
+                            self.note_change(vinfo.binding_id, base);
                             container_elem_ty(&vinfo.ty).unwrap_or(TypeExpr::U64)
                         } else {
                             self.error(
@@ -273,7 +276,7 @@ impl Checker<'_> {
                     }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
-                if matches!(target, LValue::Index { .. }) {
+                if matches!(target, LValue::Index { .. } | LValue::TableField { .. }) {
                     self.keep_value(value, &target_ty, f, env, false);
                 }
                 if closure_sig(self.resolve_alias(&target_ty)).is_some() {
@@ -327,11 +330,10 @@ impl Checker<'_> {
                 if let LValue::Var(name, _) = target {
                     if let Some(info) = env.get(name).cloned() {
                         let borrows = self.expr_may_borrow_handle(value, env);
-                        self.note_value(&info, value, env);
+                        self.note_value(&info, value, f, env);
                         if borrows && self.is_owned_heap_handle_ty(&info.ty) {
                             self.moves.borrowed.insert(info.binding_id);
                         }
-                        self.check_contract_alias(&info, value, f, env);
                         if !self.moves.moved.contains_key(&info.binding_id) {
                             let info = VarInfo {
                                 moved: false,
@@ -344,6 +346,9 @@ impl Checker<'_> {
                 }
             }
             Stmt::Return { value, span } => {
+                if let Some(v) = value {
+                    self.keep(v);
+                }
                 let rty = match value {
                     Some(v) => self.check_expr(v, f, active_tier, env, Some(&f.ret_ty), false),
                     None => TypeExpr::Unit,
@@ -549,6 +554,7 @@ impl Checker<'_> {
                 let owned = !self.is_owned_heap_handle_ty(&elem_ty);
                 let mut vi = self.new_var(elem_ty, false, false, owned);
                 vi.guessed = Self::is_guess(iter, env);
+                self.note_borrow(vi.binding_id..vi.binding_id + 1, iter, env);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));
                 self.sync_env_moved(env);
@@ -795,7 +801,8 @@ impl Checker<'_> {
                         true,
                     );
                 } else {
-                    self.check_expr_or_pipeline(expr, f, active_tier, env, None, false);
+                    let ty = self.check_expr_or_pipeline(expr, f, active_tier, env, None, false);
+                    self.check_dropped(expr, &ty, f, env);
                 }
             }
         }

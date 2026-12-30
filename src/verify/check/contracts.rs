@@ -17,6 +17,18 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
         expected: &TypeExpr,
     ) -> TypeExpr {
+        self.check_observer(clause, f, active_tier, env, Some(expected))
+    }
+
+    /// The type of `clause`, which runs in a contract and only borrows the variables of `env`.
+    pub(super) fn check_observer(
+        &mut self,
+        clause: &Expr,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &BTreeMap<String, VarInfo>,
+        expected: Option<&TypeExpr>,
+    ) -> TypeExpr {
         let mut env = self.captured_env(env);
         for info in env.values_mut() {
             info.mutable = false;
@@ -26,8 +38,10 @@ impl Checker<'_> {
         let handled = std::mem::take(&mut self.handled_effects);
         // A loop in a contract has a contract of its own.
         let outer = std::mem::replace(&mut self.in_contract, true);
+        let from = std::mem::replace(&mut self.contract_from, self.next_binding_id);
         let before = self.diagnostics.len();
-        let ty = self.check_expr(clause, f, active_tier, &mut env, Some(expected), true);
+        let ty = self.check_expr(clause, f, active_tier, &mut env, expected, true);
+        self.contract_from = from;
         self.in_contract = outer;
         self.handled_effects = handled;
         self.moves = moves;
@@ -76,7 +90,7 @@ impl Checker<'_> {
             && !self.handled_effects.iter().any(|h| h == effect)
     }
 
-    /// Refuses that a contract runs `callee`, called `name` there, if that has an effect.
+    /// Refuses that a contract runs `callee`, called `name` there, if that can change a table.
     pub(super) fn check_contract_call(
         &mut self,
         name: &str,
@@ -86,12 +100,6 @@ impl Checker<'_> {
     ) {
         if !self.in_contract {
             return;
-        }
-        for effect in &callee.uses {
-            if self.leaves_contract(effect) {
-                let what = format!("calls '{name}', which uses `{effect}`");
-                self.contract_effect(&what, f, span);
-            }
         }
         let uses_table = callee.uses.iter().any(|e| self.tables.contains_key(e));
         if uses_table && self.changes_table(name, callee) {
@@ -111,43 +119,6 @@ impl Checker<'_> {
             let what = format!("calls '{table}.{method}', which changes the table");
             self.contract_effect(&what, f, span);
         }
-    }
-
-    /// Refuses a mutable name in a contract for what `value` only borrows from the program.
-    pub(super) fn check_contract_alias(
-        &mut self,
-        var: &VarInfo,
-        value: &Expr,
-        f: &FnDef,
-        env: &BTreeMap<String, VarInfo>,
-    ) {
-        if self.in_contract
-            && var.mutable
-            && self.is_owned_heap_handle_ty(&var.ty)
-            && self.contract_borrows(value, env)
-        {
-            let what = "can change what it only borrows through a `mut` name";
-            self.contract_effect(what, f, value.span());
-        }
-    }
-
-    /// Refuses a mutating method in a contract on a `receiver` without a name, such as `v[0]`.
-    pub(super) fn check_contract_element(
-        &mut self,
-        receiver: &Expr,
-        f: &FnDef,
-        env: &BTreeMap<String, VarInfo>,
-        span: Span,
-    ) {
-        if self.in_contract && self.contract_borrows(receiver, env) {
-            self.contract_effect("changes an element that it only borrows", f, span);
-        }
-    }
-
-    fn contract_borrows(&self, value: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
-        let value = Self::peel_transparent_expr(value);
-        matches!(value, Expr::TableIndex { table, .. } if env.contains_key(table))
-            || self.expr_may_borrow_handle(value, env)
     }
 
     /// The signature does not tell a function that writes a table from one that reads it.

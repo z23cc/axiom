@@ -613,8 +613,8 @@ fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
         each("let g = |x| grow(mut v);"),
         each("let h = |x| v.push(x); let g = |x| h(x);"),
         each("let g = |x| if x < 9 { let mut u = v; u.push(x); x } else { 0 };"),
-        each("let h = |x| if x < 9 { v.push(x); x } else { 0 };").replace("g(i)", "number(h)"),
-        each("").replace("g(i)", "number(|x| if x < 9 { v.push(x); x } else { 0 })"),
+        each("let h = |x| if x < 9 { v.push(x); x } else { 0 }; let g = h;"),
+        each("let g = |x| if x < 9 { v.push(x); x } else { 0 };").replace("g(i)", "number_of(g(i), |x| x)"),
         each("let mut w = Names { all: words(), n: 1 }; let g = |x| if x < 9 { w.all.push(\"a\"); x } else { 0 };")
             .replace("size(v)", "size_of(w.all) - 1"),
     ];

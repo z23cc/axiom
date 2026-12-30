@@ -1,11 +1,10 @@
 # Collections
 
 Use `import std_collections;` to load the module. Construct each mutable
-collection locally with `let mut`. Its methods update that instance. No
-constructor accepts a shared backing map or vector. `std_collections` is a pure
-module. Both ordinary and pure callers must own the collection exclusively
-when calling a `mut self` method. Do not forward a borrowed collection or
-pass the receiver again as an argument. See [pure modules](pure-modules.md).
+collection with `let mut`. Its methods update that instance. No constructor
+accepts a shared backing map or vector. A function that changes the collection
+of its caller takes it as `mut`. Do not pass the receiver again as an argument.
+See [changes to an argument](pure-modules.md#changes-to-an-argument).
 
 ```axiom
 pure module demo

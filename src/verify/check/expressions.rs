@@ -684,9 +684,6 @@ impl Checker<'_> {
                         in_contract,
                     )
                 } else if let Some(ef) = self.extern_fns.get(callee).cloned() {
-                    if let Some(g) = &mut self.purity {
-                        g.effect(&format!("extern {callee}"), *span);
-                    }
                     if (ef.is_priv || ef.trusted_stdlib)
                         && !Self::same_module(&f.origin_module, &ef.origin_module)
                         && !self.diagnostics.iter().any(|d| {
@@ -783,12 +780,8 @@ impl Checker<'_> {
                     }
                 } else if let Some(cinfo) = env.get(callee).cloned() {
                     if let Some((fparams, fret)) = cinfo.ty.fn_signature() {
-                        // The built-in combinators check their callbacks at each call
-                        // site. Their specialized bodies are shared across callers.
-                        if f.origin_module.as_deref() != Some("<stdlib>/std_result") {
-                            if let Some(g) = &mut self.purity {
-                                g.effect(&format!("unverified callback {callee}"), *span);
-                            }
+                        if let TypeExpr::Fn { uses, .. } = &cinfo.ty {
+                            self.call_signature(callee, uses, f, *span);
                         }
                         if args.len() != fparams.len() {
                             self.error(
@@ -862,6 +855,7 @@ impl Checker<'_> {
                                     );
                                 }
                                 self.refuse_moved_closure(cinfo.binding_id, f, *span);
+                                self.call_closure(callee, cinfo.binding_id, f, active_tier, *span);
                                 return match TypeExpr::parse(ret_s) {
                                     TypeExpr::Named(_) => TypeExpr::U64,
                                     ty => ty,
@@ -931,9 +925,6 @@ impl Checker<'_> {
                     self.require_effect("Net", f, *span);
                 } else {
                     self.contract_effect("calls another tier", f, *span);
-                    if let Some(g) = &mut self.purity {
-                        g.effect("RPC", *span);
-                    }
                 }
                 let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
                 if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
@@ -1210,12 +1201,22 @@ impl Checker<'_> {
                 res_ty
             }
             Expr::Closure { params, body, span } => {
+                let has_name = self.named_closure.take() == Some(*span);
                 let mut cenv = self.captured_env(env);
                 for p in params {
                     let id = self.new_var(TypeExpr::U64, false, false, false).binding_id;
                     self.bind(&mut cenv, p, Self::closure_param(id), f, *span);
                 }
-                let ret_ty = self.check_closure_body(body, f, active_tier, cenv, None, in_contract);
+                let (ret_ty, facts) =
+                    self.check_closure_body(body, f, active_tier, cenv, None, in_contract);
+                if has_name {
+                    self.closure_facts.insert((span.line, span.col), facts);
+                } else {
+                    // Nothing tells later which closure runs.
+                    let handled = std::mem::take(&mut self.handled_effects);
+                    self.run_closure("closure", &facts, f, *span);
+                    self.handled_effects = handled;
+                }
                 TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret_ty.display()))
             }
             Expr::Comptime { expr: inner, .. } => {
@@ -1245,6 +1246,7 @@ impl Checker<'_> {
                     span: f.span,
                 };
                 let saved_handled = std::mem::take(&mut self.handled_effects);
+                let outer = self.closure.take();
                 let prev_diag = self.diagnostics.len();
                 let ty = self.check_expr(
                     inner,
@@ -1255,6 +1257,7 @@ impl Checker<'_> {
                     false,
                 );
                 self.handled_effects = saved_handled;
+                self.closure = outer;
                 for d in &mut self.diagnostics[prev_diag..] {
                     if d.code == "UNDECLARED_EFFECT" {
                         d.code = "COMPTIME_IMPURE".into();
@@ -1267,6 +1270,8 @@ impl Checker<'_> {
                 ty
             }
             Expr::Try { expr: inner, span } => {
+                // One part of the value goes to the caller, the other is the value of `e`.
+                self.keep(inner);
                 let inner_ty = self.check_expr(inner, f, active_tier, env, None, in_contract);
                 let Some(kind) = self.classify_try_ty(&inner_ty) else {
                     // Legacy `fails { ... }` transparent propagation (e.g. `checked_div(a, b)?`)

@@ -234,12 +234,13 @@ impl Checker<'_> {
         for arm in arms {
             let mut arm_env = base_env.clone();
             self.moves = base.clone();
+            let first_bound = self.next_binding_id;
             match &arm.pattern {
                 Pattern::Bind(bname) => {
                     // Binding an owned scrutinee in `match` borrows it; it does not transfer ownership.
                     let mut vi = self.new_var(sty.clone(), false, false, !scrut_is_owned);
                     vi.guessed = Self::is_guess(scrutinee, &base_env);
-                    self.note_value(&vi, scrutinee, &base_env);
+                    self.note_value(&vi, scrutinee, f, &base_env);
                     self.bind(&mut arm_env, bname, vi, f, span);
                 }
                 Pattern::Variant {
@@ -253,7 +254,7 @@ impl Checker<'_> {
                         false,
                         true,
                     );
-                    self.note_value(&vi, scrutinee, &base_env);
+                    self.note_value(&vi, scrutinee, f, &base_env);
                     self.bind(&mut arm_env, bname, vi, f, span);
                 }
                 Pattern::Str(_) => {
@@ -313,6 +314,7 @@ impl Checker<'_> {
                 }
                 _ => {}
             }
+            self.note_borrow(first_bound..self.next_binding_id, scrutinee, &base_env);
             if let Some(ref g) = arm.guard {
                 let gty = self.check_expr(
                     g,
@@ -472,9 +474,6 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
-        if let Some(g) = &mut self.purity {
-            g.call(call_name, span);
-        }
         if target_fn.is_priv
             && !Self::same_module(&f.origin_module, &target_fn.origin_module)
             && !self.diagnostics.iter().any(|d| {
@@ -544,25 +543,8 @@ impl Checker<'_> {
         }
         // Check Effects propagation
         self.check_contract_call(call_name, target_fn, f, span);
-        for eff in &target_fn.uses {
-            if !f.uses.contains(eff)
-                && !self.handled_effects.contains(eff)
-                && !self.leaves_contract(eff)
-            {
-                self.error(
-                    "UNDECLARED_EFFECT",
-                    &f.name,
-                    span,
-                    format!(
-                        "calling '{}' requires effect '{}', which is not declared in '{}'`s `uses {{ ... }}`",
-                        call_name, eff, f.name
-                    ),
-                    vec![format!(
-                        "add `{}` to `uses {{ ... }}` on function '{}'",
-                        eff, f.name
-                    )],
-                );
-            }
+        for effect in &target_fn.uses {
+            self.require_call_effect(call_name, effect, f, span);
         }
         // Check Failures propagation
         for err in &target_fn.fails {
@@ -604,7 +586,15 @@ impl Checker<'_> {
                 self.check_http_handler_arg(arg, f, env);
                 continue;
             }
-            if let Some((fparams, fret)) = param.ty.fn_signature() {
+            if let TypeExpr::Fn {
+                params: fparams,
+                ret: fret,
+                uses: declared,
+            } = &param.ty
+            {
+                let fret = fret.as_ref();
+                let place = format!("parameter '{}' of '{call_name}'", param.name);
+                let place = (place.as_str(), declared.as_slice());
                 match &arg.expr {
                     Expr::Closure {
                         params,
@@ -626,22 +616,24 @@ impl Checker<'_> {
                             );
                         }
                         let closure = self.new_var(param.ty.clone(), false, false, false);
-                        self.note_value(&closure, &arg.expr, env);
+                        self.note_value(&closure, &arg.expr, f, env);
                         closures.push((closure.binding_id, *cspan));
                         let mut cenv = self.captured_env(env);
                         for (pn, pty) in params.iter().zip(fparams.iter()) {
                             let vi = self.new_var(pty.clone(), false, false, false);
+                            self.lent.insert(vi.binding_id);
                             self.bind(&mut cenv, pn, vi, f, *cspan);
                         }
-                        let bty = self.check_closure_body(
+                        let (bty, facts) = self.check_closure_body(
                             body,
                             f,
                             active_tier,
                             cenv,
-                            Some(&fret),
+                            Some(fret),
                             in_contract,
                         );
-                        if !self.type_assignable(&bty, &fret) {
+                        self.check_callback(("this closure", &facts), place, f, *cspan);
+                        if !self.type_assignable(&bty, fret) {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
@@ -659,7 +651,7 @@ impl Checker<'_> {
                     Expr::Var(vn, vspan) => {
                         if let Some(vinfo) = env.get(vn).cloned() {
                             closures.push((vinfo.binding_id, *vspan));
-                            if self.is_owned_heap_handle_ty(&fret) && self.closure_lends(&vinfo) {
+                            if self.is_owned_heap_handle_ty(fret) && self.closure_lends(&vinfo) {
                                 self.error(
                                     "MVS_BORROW_ESCAPE_RETURN",
                                     &f.name,
@@ -671,14 +663,19 @@ impl Checker<'_> {
                                     vec!["return a new value from the closure".into()],
                                 );
                             }
-                            if let Some((vp, vr)) = vinfo.ty.fn_signature() {
-                                if target_fn.origin_module.as_deref() == Some("<stdlib>/std_result")
-                                {
-                                    if let Some(g) = &mut self.purity {
-                                        g.effect(&format!("unverified callback {vn}"), *vspan);
-                                    }
-                                }
-                                if vp.len() != fparams.len() || !self.type_assignable(&vr, &fret) {
+                            if let TypeExpr::Fn {
+                                params: vp,
+                                ret: vr,
+                                uses,
+                            } = &vinfo.ty
+                            {
+                                let facts = ClosureFacts {
+                                    uses: uses.iter().cloned().collect(),
+                                    ..ClosureFacts::default()
+                                };
+                                let callback = format!("function '{vn}'");
+                                self.check_callback((&callback, &facts), place, f, *vspan);
+                                if vp.len() != fparams.len() || !self.type_assignable(vr, fret) {
                                     self.error(
                                         "TYPE_MISMATCH",
                                         &f.name,
@@ -692,8 +689,11 @@ impl Checker<'_> {
                                         vec![],
                                     );
                                 }
-                            } else if !matches!(&vinfo.ty, TypeExpr::Named(n) if n.starts_with("__Closure<"))
+                            } else if matches!(&vinfo.ty, TypeExpr::Named(n) if n.starts_with("__Closure<"))
                             {
+                                let closure = (vn.as_str(), vinfo.binding_id);
+                                self.check_closure_callback(closure, place, f, active_tier, *vspan);
+                            } else {
                                 self.error(
                                     "TYPE_MISMATCH",
                                     &f.name,
@@ -707,12 +707,9 @@ impl Checker<'_> {
                                 );
                             }
                         } else if let Some(fn_arg) = self.fns.get(vn).copied() {
-                            if let Some(g) = &mut self.purity {
-                                g.call(vn, *vspan);
-                            }
-                            self.check_contract_call(vn, fn_arg, f, *vspan);
+                            self.check_fn_callback(fn_arg, place, f, *vspan);
                             if fn_arg.params.len() != fparams.len()
-                                || !self.type_assignable(&fn_arg.ret_ty, &fret)
+                                || !self.type_assignable(&fn_arg.ret_ty, fret)
                             {
                                 self.error(
                                     "TYPE_MISMATCH",
@@ -790,6 +787,9 @@ impl Checker<'_> {
                     )],
                 );
             }
+            if param.mode == ParamMode::Take {
+                self.keep(&arg.expr);
+            }
             let expected = subst_type_expr(&param.ty, &generic_subst);
             let is_known = !is_open(&param.ty, type_params, &generic_subst);
             let aty = self.check_expr(
@@ -845,9 +845,10 @@ impl Checker<'_> {
                 );
             }
             if arg.mode == ParamMode::Mut {
-                if let Some(root) = expr_root_var(&arg.expr) {
+                let root = expr_root_var(&arg.expr);
+                self.check_part_change(root.as_deref(), &arg.expr, &aty, f, env, arg.span);
+                if let Some(root) = root {
                     if let Some(info) = env.get(&root) {
-                        self.changes.push(info.binding_id);
                         if !info.mutable {
                             self.error(
                                 "MVS_IMMUTABLE_BORROW_AS_MUT",

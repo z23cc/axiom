@@ -1,11 +1,98 @@
-# Pure modules
+# Pure by default
 
-A source file can start with `pure module name`. Every function and method
-defined there, including private helpers, must pass the Tier 0 effect check.
-An ordinary module can import a pure one. A pure module can call a helper
-from an ordinary module if its reachable operations pass the same check.
-The checker resolves imported names before following calls. An unused
-effectful sibling in an imported file does not disqualify a helper.
+A function without `uses` does nothing but compute its result. The result
+depends only on the arguments, and the caller sees no other change. This holds
+in every module, so a signature is enough to tell what a call can do.
+
+```axiom
+module demo
+
+fn count(log: Vec) -> u64 { log.len() }
+
+fn append(mut log: Vec, x: u64) { log.push(x); }
+
+fn stamp() -> u64 uses { Clock } { Clock.now_ms() }
+
+fn main() -> u64 uses { Clock } {
+    let mut log = Vec.new();
+    append(mut log, stamp());
+    count(log)
+}
+```
+
+Here `count` only reads its argument, `append` also changes `log`, and `stamp`
+reads the clock. `main` calls `stamp`, so it declares `Clock` too.
+
+A function can still change its own variables and build its own containers.
+Purity makes no promise of termination, freedom from arithmetic faults or a
+proved postcondition. Inspect the separate Tier 1 results.
+
+## Effects
+
+Declare each effect of a function in `uses`, including the effects of the
+functions that it calls. `UNDECLARED_EFFECT` reports a missing one, and
+`axiom fix` can add it.
+
+| Effect | Operations |
+| --- | --- |
+| `Clock` | Reading the time |
+| `Rand` | Random numbers |
+| `Console`, `Out` | Printing, and the output buffer |
+| `Io`, `Fs` | Arguments, environment, files and process exit |
+| `Net` | Network calls and `@server { }` |
+| `Task` | `spawn`, `parallel`, `Task` and channels |
+| `Gpu` | `Gpu` kernels |
+| `Mem` | Counters of allocations and arenas |
+| `AuditLog` | Audit entries |
+| `Ffi` | Calls to an `extern fn` |
+| The name of a table | Reading or changing that table |
+| The name of an `effect` | Its operations, unless a `handle` provides them |
+
+Dropping a value runs its `Drop` implementation, so a function that drops one
+declares the effects of `drop`. A return via `?` can drop a value too. Tensor
+arithmetic has no effect. Its methods that change the tensor need a `mut`
+binding.
+
+Contracts can only observe. `requires`, `ensures` and `invariant` cannot use an
+effect or change a value, even in a function that declares the effect.
+
+## Changes to an argument
+
+A container has one storage for all its names. A function that takes a container
+without `mut` or `take` only borrows it, so it cannot
+
+- change it through another name, as in `let mut w = v; w.push(1);`,
+- change something that it holds, as in `v[0].push(1)`,
+- keep it in another container, which could change it later.
+
+`MVS_IMMUTABLE_BORROW_AS_MUT` and `MVS_MOVE_FROM_BORROW` report these. Declare
+the parameter as `mut` to change the caller's value, or as `take` to own it. Use
+`v.slice(0, v.len())` for a copy. Numbers and structs without containers are
+copied, so a change to such a copy stays local.
+
+A method with `mut self` needs a `mut` receiver. Its other arguments cannot be
+part of the receiver. Bind a computed size to a local before the call. See
+[collections](std-collections.md) for an example.
+
+## Function values
+
+A function type tells the effects of the function, as in
+`f: fn(u64) -> u64 uses { Console }`. Without `uses` it accepts only functions
+without effects. A callback can read what it captures but cannot change it.
+`CALLBACK_EFFECT` reports a function or a closure that does more.
+
+The callbacks of `map`, `filter`, `fold` and the methods of `Option` and `Result`
+have no effects. Use a `for` loop or a `match` to do more for each element. A
+closure in a local variable can have effects and change what it captures. They
+belong to the function that calls it.
+
+## Pure modules
+
+A source file can start with `pure module name`. No function in it can declare
+`uses`, and it cannot declare an `extern fn`. `PURE_EFFECT_VIOLATION` reports
+these. All other rules are the same as in an ordinary module, so `mut`
+parameters are allowed, and functions from other modules can be called if they
+have no effects. Tests in the file can use effects.
 
 Try [the quota example](../examples/pure_core.ax).
 
@@ -13,38 +100,6 @@ Try [the quota example](../examples/pure_core.ax).
 axiom check examples/pure_core.ax --strength --json
 axiom run examples/pure_core.ax
 ```
-
-A function can build and modify a local vector or string buffer, and can
-consume an owned input with `take`. General `mut` parameters are forbidden.
-A method may take `mut self` to update its fields, mutate its own containers
-or reborrow the receiver for another method. Its helpers and implicit drops
-must pass the same effect check.
-
-At every call to such a method, including calls from ordinary modules,
-use an exclusively owned mutable binding or a field rooted in one. A pure
-method can also reborrow its own `mut self`. Borrowed aliases and external
-`mut` parameters cannot supply the receiver. Keep other arguments independent
-of the receiver. For example, bind a computed size to a local before passing
-it to a mutating method on the same collection. These checks run at compile
-time. See [collections](std-collections.md) for an example.
-
-`PURE_EFFECT_VIOLATION` identifies a forbidden operation or a call path to
-one. Keep these operations in the outer module.
-
-- Declared capabilities, table access, file and network operations, clock
-  and random input, and calls to external functions, even with `uses {}`.
-- Task and channel operations, RPC, reactive functions, GPU and tensor
-  operations, and observations of allocation or arena counters.
-- Implicit drops that reach these operations. A return via `?` can run a
-  destructor.
-- Calls through unknown function parameters and unresolved trait dispatch.
-  A local closure with a checked body can be used instead.
-
-Tests are harnesses and may use effects. The functions they call still
-undergo the same checks. Signatures are checked before specialization.
-Generic method bodies are checked on their concrete instantiations.
-A pure declaration makes no promise of termination, freedom from arithmetic
-faults or a proved postcondition. Inspect the separate Tier 1 results.
 
 ## Matching inputs
 
@@ -79,9 +134,7 @@ fn main() -> u64 {
 ```
 
 Both `Option` and `Result` support `map`, `and_then`, `unwrap_or` and
-early return via `?`. Use `Result.map_err` to transform an error. The
-checker examines inline closures and named functions at the call site.
-Passing on a callback of unknown effect from a pure caller is rejected.
+early return via `?`. Use `Result.map_err` to transform an error.
 Normal ownership rules still apply when a variant contains an owned value.
 
 `Bytes.with_capacity(n)` reserves room for byte elements on native backends.

@@ -189,6 +189,7 @@ impl GenericMonomorphizer {
 pub(super) trait TypedWalk {
     fn types(&self) -> &DeclaredTypes;
     fn on_stmt(&mut self, _stmt: &Stmt) {}
+    fn on_let(&mut self, _ty: Option<&TypeExpr>) {}
 
     /// Has to call `walk_expr` for the parts of `expr`.
     fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env);
@@ -212,6 +213,7 @@ pub(super) trait TypedWalk {
                 let ty = ty
                     .clone()
                     .or_else(|| self.types().expr_ty(value, &lookup(env)));
+                self.on_let(ty.as_ref());
                 env.insert(name.clone(), ty);
             }
             Stmt::Assign { target, value, .. } => {
@@ -679,6 +681,18 @@ impl GenericMonomorphizer {
         spec.name = name.clone();
         spec.type_params.clear();
         spec.type_bounds.clear();
+        // The template does not know the types of the values that it drops.
+        let owns = |p: &Param| match &p.ty {
+            TypeExpr::Fn { .. } => true,
+            _ => p.mode != ParamMode::Read,
+        };
+        if spec.params.iter().any(owns) {
+            for effect in subst.values().flat_map(|ty| self.types.drop_effects(ty)) {
+                if !spec.uses.contains(&effect) {
+                    spec.uses.push(effect);
+                }
+            }
+        }
         subst_fn_types(&mut spec, &subst);
         self.types.record_fn(&spec);
         let caller = std::mem::replace(&mut self.cur_caller, name.clone());

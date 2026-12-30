@@ -234,18 +234,16 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
          }";
     runs(source, ENGINES, "17200");
     runs(source, &[LLVM], "17200");
-    // It keeps a key as a number. The JIT has no tables.
+    // A step can give nothing.
     let source = "module m
-         table T { n: u64 }
          fn note(x: u64) { let seen = x; }
-         fn main() -> u64 uses { T } {
+         fn main() -> u64 {
              let v = [5, 6, 7];
-             let keys = v.map(|x| T.insert(x));
              v.map(|x| note(x));
-             let mut s = 0; for k in keys { s = s * 10 + k; }
-             (keys.len() * 10 + v.map(|x| note(x)).count()) * 1000 + s
+             v.map(|x| note(x)).count()
          }";
-    runs(source, &[&["run"], LLVM], "33012");
+    runs(source, ENGINES, "3");
+    runs(source, &[LLVM], "3");
 }
 
 /// Native code has no `Range.new`.

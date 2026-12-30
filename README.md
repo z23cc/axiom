@@ -59,9 +59,10 @@ treating a successful command as evidence.
 
 ## From a pure function to a program
 
-[Pure modules](docs/pure-modules.md) allow local mutation. The compiler
-checks reachable helpers, callbacks and implicit drops for effects. Put
-network or storage work in a host that calls the pure code.
+[Functions are pure by default](docs/pure-modules.md). A signature tells each
+effect in `uses` and each argument that the function changes. In a
+`pure module` no function has effects. Put network or storage work in a host
+that calls the pure code.
 
 [Axiom Ledger](examples/ledger/README.md) takes that approach. A transfer
 returns a new state and an optional event. Repeating the latest successful

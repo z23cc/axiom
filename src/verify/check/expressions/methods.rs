@@ -168,11 +168,6 @@ impl Checker<'_> {
         let op = builtins::lookup(receiver, method, true);
         if let Some(op) = op {
             self.check_op(op, args.len(), 0, f, *span);
-            if receiver == "Tensor" {
-                if let Some(g) = &mut self.purity {
-                    g.effect(receiver, *span);
-                }
-            }
         } else if builtins::is_module(receiver) {
             self.error(
                 "UNKNOWN_METHOD",
@@ -397,8 +392,11 @@ impl Checker<'_> {
                                 return ty;
                             }
                         }
-                        if self.check_instance_op(n, method, args.len(), f, *span) && !vinfo.mutable
-                        {
+                        let writes = self.check_instance_op(n, method, args.len(), f, *span);
+                        if writes {
+                            self.note_change(vinfo.binding_id, other);
+                        }
+                        if writes && !vinfo.mutable {
                             self.error("IMMUTABLE_MUTATION",&f.name,*span,format!("cannot call mutating method '{other}.{method}' on immutable {n}"),vec![format!("declare `let mut {other} = ...;`")]);
                         }
                         if vec_elem_ty(n).is_some() {
@@ -427,11 +425,6 @@ impl Checker<'_> {
                             return self.container_method_ty(n, method, &f.name, *span);
                         }
                         if n == "Tensor" || n == "StrBuf" || parse_channel_elem_ty(n).is_some() {
-                            if n == "Tensor" {
-                                if let Some(g) = &mut self.purity {
-                                    g.effect(n, *span);
-                                }
-                            }
                             if let (Some(elem), "send", [arg]) =
                                 (parse_channel_elem_ty(n), method.as_str(), args)
                             {
@@ -476,12 +469,8 @@ impl Checker<'_> {
                                 }
                             }
                             if let Some(msig) = found_sig {
-                                if let Some(g) = &mut self.purity {
-                                    g.effect(
-                                        &format!("unresolved trait call {tp}.{method}"),
-                                        *span,
-                                    );
-                                }
+                                let name = format!("{tp}.{method}");
+                                self.call_signature(&name, &msig.uses, f, *span);
                                 let mut self_subst = BTreeMap::new();
                                 self_subst.insert("Self".to_string(), TypeExpr::Named(tp.clone()));
                                 let expected_params =
@@ -574,7 +563,10 @@ impl Checker<'_> {
                                         );
                             } else if let Some(self_param) = mf.params.first() {
                                 if self_param.mode == ParamMode::Mut {
-                                    self.check_mut_receiver(Some(other), &mf, args, f, env, *span);
+                                    let receiver = Expr::Var(other.to_string(), *span);
+                                    let call = format!("{tname}.{method}");
+                                    self.check_receiver_overlap((&receiver, &call), args, f, env);
+                                    self.note_change(vinfo.binding_id, other);
                                 }
                                 if self_param.mode == ParamMode::Mut && !vinfo.mutable {
                                     self.error(
@@ -780,6 +772,7 @@ impl Checker<'_> {
                             }
                         }
                         let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        self.keep_value(&a.expr, &aty, f, env, in_contract);
                         if aty.is_tainted() {
                             self.error(
                                 "INFO_FLOW_TAINTED_SINK",
@@ -916,14 +909,8 @@ impl Checker<'_> {
             }
 
             let writes = self.check_instance_op(n, method, args.len(), f, *span);
-            // A container read such as v.get(i) borrows storage without a named root.
-            if writes && root_var.is_none() && self.expr_may_borrow_handle(receiver, env) {
-                if let Some(graph) = &mut self.purity {
-                    graph.effect("write through borrowed container", *span);
-                }
-            }
-            if writes && root_var.is_none() {
-                self.check_contract_element(receiver, f, env, *span);
+            if writes {
+                self.check_part_change(root_var.as_deref(), receiver, &rty, f, env, *span);
             }
             if writes && !root_mut {
                 self.error(
@@ -948,11 +935,6 @@ impl Checker<'_> {
                 return self.container_method_ty(n, method, &f.name, *span);
             }
             if parse_channel_elem_ty(n).is_some() || n == "Tensor" || n == "StrBuf" {
-                if n != "StrBuf" {
-                    if let Some(g) = &mut self.purity {
-                        g.effect(n, *span);
-                    }
-                }
                 if let (Some(elem_ty), "send", [a]) =
                     (parse_channel_elem_ty(n), method.as_str(), args)
                 {
@@ -990,7 +972,9 @@ impl Checker<'_> {
                     );
                 } else if let Some(self_param) = mf.params.first() {
                     if self_param.mode == ParamMode::Mut {
-                        self.check_mut_receiver(root_var.as_deref(), &mf, args, f, env, *span);
+                        let call = format!("{tname}.{method}");
+                        self.check_receiver_overlap((receiver, &call), args, f, env);
+                        self.check_part_change(root_var.as_deref(), receiver, &rty, f, env, *span);
                     }
                     if self_param.mode == ParamMode::Mut && !root_mut {
                         self.error(

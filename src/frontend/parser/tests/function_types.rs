@@ -34,7 +34,7 @@ fn formatting_keeps_uses_on_each_signature() {
         }
         extern fn register(f: fn() uses { Fs }) -> u64;
         fn apply(f: fn(u64) -> bool uses { Rand, Console, Rand }) -> bool
-            uses { Net } { f(1) }";
+            uses { Console, Net, Rand } { f(1) }";
     let predicate = signature(vec![TypeExpr::U64], TypeExpr::Bool, &["Console", "Rand"]);
     let nested = signature(
         vec![predicate.clone(), TypeExpr::Str],
@@ -60,7 +60,7 @@ fn formatting_keeps_uses_on_each_signature() {
         assert_eq!(ext.params[0].ty, notify);
         assert!(ext.uses.is_none());
         assert_eq!(apply.params[0].ty, predicate);
-        assert_eq!(apply.uses, ["Net"]);
+        assert_eq!(apply.uses, ["Console", "Net", "Rand"]);
         let result = check_module(&module);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
     }
@@ -69,7 +69,7 @@ fn formatting_keeps_uses_on_each_signature() {
 #[test]
 fn formatting_preserves_callback_argument_errors() {
     let source = "module callbacks
-        fn bad(f: fn(u64) -> bool uses { Console }) -> bool { f(true) }";
+        fn bad(f: fn(u64) -> bool uses { Console }) -> bool uses { Console } { f(true) }";
     for module in before_and_after_format(source) {
         let result = check_module(&module);
         let errors: Vec<_> = result

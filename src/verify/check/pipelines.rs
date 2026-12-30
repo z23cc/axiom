@@ -48,6 +48,7 @@ impl Checker<'_> {
         in_contract: bool,
     ) -> TypeExpr {
         let ty = self.check_expr_or_pipeline(e, f, active_tier, env, expected, in_contract);
+        self.check_dropped(e, &ty, f, env);
         match pipeline_elem_ty(&ty) {
             None | Some(TypeExpr::U64) => ty,
             Some(elem) => {
@@ -81,7 +82,8 @@ impl Checker<'_> {
         let (ty, wrong) = match (method, args) {
             ("map", [step]) => {
                 let params = [elem.clone()];
-                let ret = self.returned_by(step, params, f, active_tier, env, in_contract);
+                let ret =
+                    self.returned_by((step, method), params, f, active_tier, env, in_contract);
                 let ret = ret.unwrap_or(TypeExpr::U64);
                 if is_plain(&ret) {
                     (pipeline_ty(&ret), None)
@@ -95,7 +97,8 @@ impl Checker<'_> {
             }
             ("filter" | "any" | "all" | "find", [step]) => {
                 let params = [elem.clone()];
-                let ret = self.returned_by(step, params, f, active_tier, env, in_contract);
+                let ret =
+                    self.returned_by((step, method), params, f, active_tier, env, in_contract);
                 let ty = match method {
                     "filter" => pipeline_ty(elem),
                     "find" => TypeExpr::I64,
@@ -127,7 +130,8 @@ impl Checker<'_> {
                     self.diagnostics.truncate(reported);
                     self.holes.truncate(holes);
                     let params = [acc.clone(), elem.clone()];
-                    let ret = self.returned_by(step, params, f, active_tier, env, in_contract);
+                    let ret =
+                        self.returned_by((step, method), params, f, active_tier, env, in_contract);
                     ret.unwrap_or_else(|| acc.clone())
                 });
                 let init_name = init.display();
@@ -189,10 +193,10 @@ impl Checker<'_> {
         Some(ty)
     }
 
-    /// The type that the closure `step` returns for parameters of types `params`.
+    /// The type that the closure `step` of `method` returns for parameters of types `params`.
     fn returned_by<const N: usize>(
         &mut self,
-        step: &CallArg,
+        (step, method): (&CallArg, &str),
         params: [TypeExpr; N],
         f: &FnDef,
         active_tier: Tier,
@@ -200,6 +204,8 @@ impl Checker<'_> {
         in_contract: bool,
     ) -> Option<TypeExpr> {
         let span = step.expr.span();
+        let place = format!("`{method}`");
+        let place = (place.as_str(), &[][..]);
         let is_fn = |name: &String| !env.contains_key(name) && self.fns.contains_key(name);
         let in_variable = matches!(&step.expr, Expr::Var(name, _) if !is_fn(name));
         let ret = match step.expr.as_closure::<N>().filter(|_| !in_variable) {
@@ -210,17 +216,16 @@ impl Checker<'_> {
                     let param = self.new_var(ty, false, false, owned);
                     self.bind(&mut env, name, param, f, span);
                 }
-                self.check_closure_body(&body, f, active_tier, env, None, in_contract)
+                let (ret, facts) =
+                    self.check_closure_body(&body, f, active_tier, env, None, in_contract);
+                self.check_callback(("this closure", &facts), place, f, span);
+                ret
             }
             None => {
-                if let (Some(g), Expr::Var(name, _)) = (&mut self.purity, &step.expr) {
-                    if env
-                        .get(name)
-                        .is_some_and(|v| !self.closure_code.contains_key(&v.binding_id))
-                    {
-                        g.effect(&format!("unverified callback {name}"), span);
-                    }
-                }
+                let closure = match &step.expr {
+                    Expr::Var(name, _) => env.get(name).cloned().map(|var| (name, var)),
+                    _ => None,
+                };
                 let env = &mut env.clone();
                 let ty = self.check_expr(&step.expr, f, active_tier, env, None, in_contract);
                 let sig = closure_sig(&ty).filter(|(takes, _)| in_variable && takes.len() == N);
@@ -247,6 +252,23 @@ impl Checker<'_> {
                         vec!["write the closure in the call, not in a variable".into()],
                     );
                     return None;
+                }
+                if let Some((name, var)) = closure {
+                    match &var.ty {
+                        TypeExpr::Fn { uses, .. } => {
+                            let uses = uses.iter().cloned().collect();
+                            let facts = ClosureFacts {
+                                uses,
+                                ..ClosureFacts::default()
+                            };
+                            let callback = format!("function '{name}'");
+                            self.check_callback((&callback, &facts), place, f, span);
+                        }
+                        _ => {
+                            let closure = (name.as_str(), var.binding_id);
+                            self.check_closure_callback(closure, place, f, active_tier, span);
+                        }
+                    }
                 }
                 ret
             }

@@ -244,6 +244,8 @@ pub(crate) struct DeclaredTypes {
     fns: BTreeMap<String, Signature>,
     /// By the name of the type without its arguments, and the name of the method.
     methods: BTreeMap<(String, String), Vec<Method>>,
+    /// What runs when a value goes out of scope, by the name of its type without its arguments.
+    drops: BTreeMap<String, Vec<String>>,
     /// By the name of the method, what each trait that has it says that it returns.
     trait_methods: BTreeMap<String, Vec<TypeExpr>>,
 }
@@ -301,6 +303,10 @@ impl DeclaredTypes {
             Item::Fn(f) => self.record_fn(f),
             Item::Impl(im) => {
                 let base = base_name(&im.target_ty).to_string();
+                if im.trait_name == "Drop" {
+                    let uses = im.methods.iter().flat_map(|f| f.uses.iter().cloned());
+                    self.drops.entry(base.clone()).or_default().extend(uses);
+                }
                 for f in &im.methods {
                     let method = Method {
                         target: TypeExpr::Named(im.target_ty.clone()),
@@ -326,6 +332,22 @@ impl DeclaredTypes {
     pub(crate) fn record_fn(&mut self, f: &FnDef) {
         let sig = Signature::new(f, &f.params);
         self.fns.insert(f.name.clone(), sig);
+    }
+
+    pub(crate) fn has_drop_effects(&self) -> bool {
+        self.drops.values().any(|uses| !uses.is_empty())
+    }
+
+    /// What drops of values of type `ty` do.
+    pub(crate) fn drop_effects(&self, ty: &TypeExpr) -> BTreeSet<String> {
+        let mut effects = BTreeSet::new();
+        for (name, uses) in &self.drops {
+            let is = |part: &TypeExpr| matches!(part, TypeExpr::Named(n) | TypeExpr::Typestate(n, _) if base_name(n) == name);
+            if !uses.is_empty() && self.has_part(ty, &is) {
+                effects.extend(uses.iter().cloned());
+            }
+        }
+        effects
     }
 
     pub(crate) fn extern_fn(&self, name: &str) -> Option<&ExternFnDef> {
