@@ -70,13 +70,16 @@ struct Column<'m> {
     name: &'m str,
     ty: &'m TypeExpr,
     codec: Codec,
-    /// The table of a `Key` under its declared name, if no table of the module has that name now.
+    /// The declared name of the table of a `Key`, if that table is not stored and no table of the
+    /// module has that name now.
+    #[cfg_attr(not(feature = "sqlite"), expect(dead_code))]
     old_target: Option<&'m str>,
 }
 
 struct DurableTable<'m> {
     name: &'m str,
     /// The name in the source, which older versions stored for a table of an imported module.
+    #[cfg_attr(not(feature = "sqlite"), expect(dead_code))]
     declared: &'m str,
     columns: Vec<Column<'m>>,
 }
@@ -86,11 +89,11 @@ fn durable_tables(m: &Module) -> Result<Vec<DurableTable<'_>>, String> {
     // `u32` and the like are aliases in the standard library.
     let linked = crate::stdlib::with_referenced_stdlib(m);
     let types = DeclaredTypes::of(&linked);
-    let declared: BTreeMap<&str, &str> = m
+    let all: BTreeMap<&str, &TableDef> = m
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Table(t) => Some((t.name.as_str(), t.declared.as_str())),
+            Item::Table(t) => Some((t.name.as_str(), t)),
             _ => None,
         })
         .collect();
@@ -121,14 +124,15 @@ fn durable_tables(m: &Module) -> Result<Vec<DurableTable<'_>>, String> {
                 format!("column `{}` of durable table `{}` has {e}", f.name, t.name)
             })?;
             let old_target = match &codec {
-                Codec::Key(table) => declared.get(table.as_str()).copied(),
+                Codec::Key(table) => all.get(table.as_str()).filter(|t| !t.durable),
                 _ => None,
             };
+            let old_target = old_target.map(|t| t.declared.as_str());
             columns.push(Column {
                 name: &f.name,
                 ty: &f.ty,
                 codec,
-                old_target: old_target.filter(|old| !declared.contains_key(old)),
+                old_target: old_target.filter(|old| !all.contains_key(old)),
             });
         }
         tables.push(DurableTable {
@@ -856,7 +860,7 @@ mod store {
             self.check_old_names(tables, has_record)?;
             let mut unrecorded = Vec::new();
             for t in tables {
-                let found = self.check_table(t, t.name).map_err(|e| {
+                let found = self.check_table(t, t.name, &[]).map_err(|e| {
                     format!(
                         "the database has another schema for durable table `{}`: {e}. Nothing was changed. Migrate the table or use another database",
                         t.name
@@ -882,10 +886,11 @@ mod store {
             Ok(())
         }
 
-        /// Whether anything in the database has this name.
+        /// Whether no new table can have this name.
         fn exists(&self, name: &str) -> Result<bool, String> {
-            let mut found =
-                self.prepare("SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE")?;
+            let mut found = self.prepare(
+                "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type <> 'trigger'",
+            )?;
             found.bind([&Cell::Text(name.into())])?;
             found.step()
         }
@@ -903,83 +908,112 @@ mod store {
         /// Older versions stored the table `T` of a module `lib` as `T`, not as `lib__T`. A new empty
         /// table would hide those rows. Only the user knows whether they belong to this program.
         fn check_old_names(&self, tables: &[DurableTable], has_record: bool) -> Result<(), String> {
-            let mut old: BTreeMap<&str, Vec<&DurableTable>> = BTreeMap::new();
+            let mut claims: Vec<(&str, &DurableTable)> = Vec::new();
             for t in tables {
-                let in_entry = |o: &DurableTable| o.name == t.declared && o.declared == t.declared;
-                if !tables.iter().any(in_entry)
-                    && !self.exists(t.name)?
-                    && self.is_durable(t.declared)?
-                {
-                    old.entry(t.declared).or_default().push(t);
+                if self.exists(t.name)? {
+                    continue;
+                }
+                let mut names = vec![t.declared];
+                if t.declared == t.name {
+                    // `axiom split` writes the long names into the source of the server.
+                    let ends = t.name.char_indices().map(|(at, _)| t.name.split_at(at));
+                    names = ends
+                        .filter(|(module, _)| module.ends_with("__"))
+                        .map(|(_, name)| name)
+                        .collect();
+                }
+                for old in names {
+                    if self.is_durable(old)? {
+                        claims.push((old, t));
+                    }
                 }
             }
             let rename = |old: &str, new: &str| {
                 let mut sql = format!("ALTER TABLE \"{old}\" RENAME TO \"{new}\";");
                 if has_record {
+                    // The keys go on to mean the rows of the same table.
                     sql.push_str(&format!(
-                        " UPDATE OR REPLACE {SCHEMA_TABLE} SET name = '{new}' WHERE name = '{old}';"
+                        " UPDATE OR REPLACE {SCHEMA_TABLE} SET name = '{new}' WHERE name = '{old}'; UPDATE {SCHEMA_TABLE} SET columns = replace(columns, ': Key<{old}>', ': Key<{new}>');"
                     ));
                 }
                 sql
             };
-            let create = |tables: &[&DurableTable]| {
-                let sql: String = tables.iter().map(|t| create_table_sql(t)).collect();
+            let create = |claims: &[(&str, &DurableTable)]| {
+                let new: BTreeMap<&str, &DurableTable> =
+                    claims.iter().map(|(_, t)| (t.name, *t)).collect();
+                let sql: String = new.values().map(|t| create_table_sql(t)).collect();
                 sql.split_whitespace().collect::<Vec<_>>().join(" ")
             };
-            for (old, new) in &old {
-                let owner = tables.iter().find(|t| t.name == *old);
-                if owner.is_none() && new.len() == 1 {
+            let owner = |old: &str| tables.iter().find(|t| t.name == old);
+            let mut fitting = Vec::new();
+            for (old, t) in &claims {
+                let Err(e) = self.check_table(t, old, &claims) else {
+                    fitting.push((*old, *t));
                     continue;
-                }
-                let mut choices = Vec::new();
-                for t in new {
-                    choices.push(format!(
-                        "If the rows belong to `{}`, run `BEGIN; {} COMMIT;`",
+                };
+                let is_only = claims.iter().filter(|(name, _)| name == old).count() == 1;
+                if is_only && owner(old).is_none() && t.declared != t.name {
+                    return Err(format!(
+                        "an older version stored durable table `{}` as `{old}`, which has another schema: {e}. Nothing was changed. If `{old}` is another table, run `{}`",
                         t.name,
-                        rename(old, t.name)
+                        create(&[(old, t)])
                     ));
                 }
-                let other = owner.map_or("another table".into(), |t| {
+            }
+            for (old, t) in &fitting {
+                let related = fitting.iter().copied();
+                let related: Vec<_> = related
+                    .filter(|(name, other)| name == old || other.name == t.name)
+                    .collect();
+                if owner(old).is_none() && related.len() == 1 {
+                    continue;
+                }
+                let choices = related.iter().map(|(old, t)| {
+                    format!(
+                        "If the rows of `{old}` belong to `{}`, run `BEGIN; {} COMMIT;`",
+                        t.name,
+                        rename(old, t.name)
+                    )
+                });
+                let choices: Vec<String> = choices.collect();
+                let other = owner(old).map_or("another table".into(), |t| {
                     let module = t.name.strip_suffix(t.declared).unwrap_or_default();
-                    let module = module.strip_suffix("__").unwrap_or(module);
-                    format!("table `{}` of module `{module}`", t.declared)
+                    match module.strip_suffix("__") {
+                        Some(module) => format!("table `{}` of module `{module}`", t.declared),
+                        None => format!("table `{}` of the program itself", t.declared),
+                    }
                 });
                 return Err(format!(
                     "the durable table `{old}` can be from an older version, which stored a table without the name of its module. Nothing was changed. {}. If they belong to {other}, run `{}`",
                     choices.join(". "),
-                    create(new)
+                    create(&related)
                 ));
             }
-            if old.is_empty() {
+            if fitting.is_empty() {
                 return Ok(());
             }
             let (mut found, mut sql) = (Vec::new(), String::new());
-            for (old, new) in &old {
-                let new = new[0];
-                self.check_table(new, old).map_err(|e| {
-                    format!(
-                        "an older version stored durable table `{}` as `{old}`, which has another schema: {e}. Nothing was changed. If `{old}` is another table, run `{}`",
-                        new.name,
-                        create(&[new])
-                    )
-                })?;
+            for (old, new) in &fitting {
                 found.push(format!("`{}` as `{old}`", new.name));
                 sql.push_str(&rename(old, new.name));
                 sql.push(' ');
             }
-            let new: Vec<&DurableTable> = old.values().flatten().copied().collect();
             Err(format!(
                 "an older version stored durable table {}. Nothing was changed. To keep the rows, run `BEGIN; {sql}COMMIT;`. If they belong to another program, run `{}` to start without them",
                 found.join(", "),
-                create(&new)
+                create(&fitting)
             ))
         }
 
-        /// What is there of the table under `name`, if `t` can take it over once its rows are
-        /// checked.
-        fn check_table(&self, t: &DurableTable, name: &str) -> Result<Found, String> {
+        /// What is there of the table under the name `table`, if `t` can take it over once its rows are
+        /// checked. `claims` has the old names of tables that a rename would give to the module.
+        fn check_table(
+            &self,
+            t: &DurableTable,
+            table: &str,
+            claims: &[(&str, &DurableTable)],
+        ) -> Result<Found, String> {
             let mut out = Found::default();
-            let table = name;
             let name = Cell::Text(table.into());
             let mut existing = self.prepare(
                 "SELECT name, type FROM sqlite_master
@@ -1060,9 +1094,15 @@ mod store {
                 if now == was {
                     continue;
                 }
-                let old_target = c.old_target.filter(|old| was == format!("Key<{old}>"));
-                if let Some(old) = old_target {
-                    if table != t.name || !self.exists(old)? {
+                let is_was = |old: &str| was == format!("Key<{old}>");
+                let is_claimed = |(old, target): &(&str, &DurableTable)| {
+                    is_was(old) && c.codec == Codec::Key(target.name.into())
+                };
+                if claims.iter().any(is_claimed) {
+                    continue;
+                }
+                if let Some(old) = c.old_target.filter(|old| is_was(old)) {
+                    if !self.is_durable(old)? {
                         continue;
                     }
                 }
