@@ -132,6 +132,8 @@ fn contracts_cannot_mutate_or_consume_program_state() {
         "if x > 0 { let mut w = #v; w.push(1); true } else { true }",
         "if x > 0 { T[k].#v = 1; true } else { true }",
         "if x > 0 { let key = #T.insert(1); true } else { true }",
+        // A table has no such method.
+        "#T.exists(k)",
         "#put(k)",
         "#write(k)",
     ]);

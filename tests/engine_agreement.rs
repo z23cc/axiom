@@ -580,7 +580,43 @@ fn numbers_of_mixed_sign_have_one_meaning() {
 }
 
 #[test]
+fn a_key_compares_with_a_number_as_the_number_of_its_row() {
+    // The key is 2: below 3, equal to 2 and above 1.
+    runs(
+        "module m
+         table T { v: u64 }
+         fn bits(k: Key<T>, n: u64) -> u64 {
+             let mut b = 0;
+             if k < n { b += 1; } if k <= n { b += 2; } if k > n { b += 4; } if k >= n { b += 8; }
+             if n < k { b += 16; } if n <= k { b += 32; } if n > k { b += 64; } if n >= k { b += 128; }
+             b
+         }
+         fn below(k: Key<T>, n: u64) -> Key<T> requires { k < n, k <= n, n > k, n >= k }
+             ensures |r| { r < n, r <= n, n > r, n >= r } { k }
+         fn above(k: Key<T>, n: u64) -> Key<T> requires { k > n, k >= n, n < k, n <= k }
+             ensures |r| { r > n, r >= n, n < r, n <= r } { k }
+         fn main() -> u64 uses { T } {
+             T.insert(5); T.insert(6); let k = T.insert(7);
+             let b = below(k, 3); let a = above(k, 1);
+             bits(k, 3) * 1000000 + bits(k, 2) * 1000 + bits(k, 1) + T[b].v + T[a].v
+         }",
+        ALL,
+        "195170074",
+    );
+}
+
+#[test]
 fn comparisons_without_one_meaning_are_refused() {
+    for expr in ["k + 1 < 3", "k < 1.0", "k < -1", "1.0 >= k", "k < j"] {
+        let source = format!(
+            "module m
+             table T {{ v: u64 }}
+             table U {{ v: u64 }}
+             fn f(k: Key<T>, j: Key<U>) -> bool {{ {expr} }}
+             fn main() -> u64 {{ 0 }}"
+        );
+        refused(&source, "TYPE_MISMATCH");
+    }
     for (source, code) in [
         (
             r#"struct P { x: u64, y: u64 }

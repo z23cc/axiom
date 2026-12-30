@@ -505,9 +505,9 @@ fn refined_type_predicate_is_checked_in_every_place() {
         ),
         (
             "table T { c: Small }
-             fn f(id: Key<T>) -> u64 uses { T } { T[id].c = 50; T[id].c }",
+             fn f(id: Key<T>) -> u64 uses { T } requires { id < T.len() } { T[id].c = 50; T[id].c }",
             "table T { c: Small }
-             fn f(id: Key<T>) -> u64 uses { T } { T[id].c = 5; T[id].c }",
+             fn f(id: Key<T>) -> u64 uses { T } requires { id < T.len() } { T[id].c = 5; T[id].c }",
         ),
         (
             "struct P { x: u64 }
@@ -532,6 +532,42 @@ fn refined_type_predicate_is_checked_in_every_place() {
     ] {
         verify_f(wrong, VerifyStatus::ProofFailed);
         verify_f(right, VerifyStatus::Proven);
+    }
+}
+
+#[test]
+fn an_insert_checks_the_refined_columns() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    for contract in ["", "ensures |r| { r == 1 }"] {
+        for (value, fault) in [
+            ("50, 2", Some("refinement_violated(Small)")),
+            ("5, 2", None),
+            ("x, 2", Some("refinement_violated(Small)")),
+            ("if x < 10 { x } else { 9 }, 2", None),
+            ("5, 1", Some("refinement_violated(Even)")),
+            ("Row { d: 2, c: 50 }", Some("refinement_violated(Small)")),
+            ("Row { d: 2, c: 5 }", None),
+        ] {
+            let source = program(&format!(
+                "type Small = u64 where self < 10;
+                 type Even = u64 where self % 2 == 0;
+                 struct Row {{ d: u64, c: u64 }}
+                 table T {{ c: Small, d: Even }}
+                 fn f(x: u64) -> u64 uses {{ T }} {contract} {{ T.insert({value}); 1 }}"
+            ));
+            let m = parse_module(&source).unwrap();
+            let check = check_module(&m);
+            assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+            let f = verify_module(&m).remove(0);
+            let expected = match fault {
+                Some(_) => VerifyStatus::ProofFailed,
+                None => VerifyStatus::Proven,
+            };
+            assert_eq!(f.status, expected, "{source}\n{f:?}");
+            let found = f.counterexample.as_ref().map(|c| c.fault.as_str());
+            assert_eq!(found, fault, "{source}");
+        }
     }
 }
 

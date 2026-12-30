@@ -189,7 +189,7 @@ fn loop_proofs_account_for_indirect_writes() {
         (
             "table T { v: u64 }
              fn put(k: Key<T>) uses { T } { T[k].v = 7; }
-             fn f(k: Key<T>) -> u64 uses { T } CLAIM {
+             fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } CLAIM {
                  T[k].v = 0; let mut i: u64 = 0;
                  while i < 3 invariant { i <= 3 && (T[k].v == 0 || T[k].v == 7) } decreases 3 - i { put(k); i += 1; }
                  T[k].v
@@ -249,19 +249,185 @@ fn table_contracts_distinguish_pre_call_and_post_call_values() {
     check_pairs(&[
         (
             "table T { v: u64 }
-             fn put(k: Key<T>) uses { T } ensures { T[k].v == old(T[k].v) +% 1 } { T[k].v = T[k].v +% 1; }
-             fn f(k: Key<T>) -> u64 uses { T } CLAIM { put(k); T[k].v }",
+             fn put(k: Key<T>) uses { T } requires { k < T.len() }
+                 ensures { T.len() == old(T.len()), T[k].v == old(T[k].v) +% 1 } { T[k].v = T[k].v +% 1; }
+             fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } CLAIM { put(k); T[k].v }",
             "r == old(T[k].v)",
             "r == old(T[k].v) +% 1",
         ),
         (
             "table T { v: u64 }
-             fn put(k: Key<T>) uses { T } ensures { true } { T[k].v = 7; }
-             fn f(k: Key<T>) -> u64 uses { T } CLAIM { put(k); T[k].v % 10 }",
+             fn put(k: Key<T>) uses { T } requires { k < T.len() }
+                 ensures { T.len() == old(T.len()) } { T[k].v = 7; }
+             fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } CLAIM { put(k); T[k].v % 10 }",
             "r == old(T[k].v) % 10",
             "r <= 9",
         ),
     ]);
+}
+
+#[test]
+fn a_row_of_a_table_must_exist() {
+    for (params, body) in [
+        ("requires { GUARD } ensures |r| { r >= 0 }", "T[k].v"),
+        ("requires { GUARD } ensures |r| { r == 1 }", "T[k].v = 1; 1"),
+        ("requires { GUARD } ensures { T[k].v >= 0 }", "1"),
+        (
+            "ensures |r| { r >= 0 }",
+            "if GUARD { T[k].v = 1; T[k].v } else { 0 }",
+        ),
+    ] {
+        for (guard, proven) in [
+            ("true", false),
+            ("k <= T.len()", false),
+            ("k < T.len()", true),
+        ] {
+            let source = format!(
+                "module m
+                 table T {{ v: u64 }}
+                 fn f(k: Key<T>) -> u64 uses {{ T }} {params} {{ {body} }}"
+            )
+            .replace("GUARD", guard);
+            let m = axiom::parser::parse_module(&source).unwrap();
+            let check = axiom::check::check_module(&m);
+            assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+            let f = verify_module(&m).remove(0);
+            if proven {
+                assert_eq!(f.status, Proven, "{source}\n{f:?}");
+                continue;
+            }
+            assert_eq!(f.status, ProofFailed, "{source}\n{f:?}");
+            let example = f.counterexample.unwrap();
+            assert_eq!(example.fault, "table_row_out_of_bounds", "{source}");
+            assert_eq!(
+                example.violated_clause, "table bounds safety: T[k]",
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_insert_adds_one_row_with_its_values() {
+    let two = "let a = T.insert(1, 0); let b = T.insert(2, 0);";
+    for (insert, wrong, right) in [
+        (
+            "T.insert(3, -4)",
+            "T.len() == old(T.len())",
+            "T.len() == old(T.len()) + 1",
+        ),
+        (
+            "T.insert(3, -4)",
+            "r < old(T.len())",
+            "r < T.len() && r >= old(T.len())",
+        ),
+        (
+            "T.insert(3, -4)",
+            "T[r].v == 4",
+            "T[r].v == 3 && T[r].w == -4",
+        ),
+        // The fields of a struct go to the columns with their names.
+        (
+            "T.insert(Row { w: -4, v: 3 })",
+            "T[r].w == 3",
+            "T[r].v == 3 && T[r].w == -4",
+        ),
+        (
+            "T.insert(3, -4)",
+            "T[k].v == 3",
+            "T[k].v == old(T[k].v) && T[k].w == old(T[k].w)",
+        ),
+        (&format!("{two} a"), "T[r].v == 2", "T[r].v == 1"),
+        (
+            &format!("{two} b"),
+            "T.len() == old(T.len()) + 1",
+            "T.len() == old(T.len()) + 2 && T[r].v == 2",
+        ),
+    ] {
+        let source = format!(
+            "struct Row {{ w: i64, v: u64 }}
+             table T {{ v: u64, w: i64 }}
+             fn f(k: Key<T>) -> Key<T> uses {{ T }} requires {{ k < T.len() }} CLAIM {{ {insert} }}"
+        );
+        check_pairs(&[(&source, wrong, right)]);
+    }
+}
+
+#[test]
+fn every_insert_changes_the_number_of_rows_for_the_caller() {
+    let items = "table T { v: u64 }
+        struct S { n: u64 }
+        impl S { fn add(self) uses { T } { T.insert(self.n); } }
+        fn put() uses { T } { T.insert(1); }";
+    for (body, right) in [
+        (
+            "if n > 0 { T.insert(1); }",
+            "n > 0 || T.len() == old(T.len())",
+        ),
+        (
+            "let mut i: u64 = 0;
+             while i < n invariant { i <= n, T.len() == old(T.len()) + i } decreases n - i {
+                 T.insert(i); i += 1;
+             }",
+            "T.len() == old(T.len()) + n",
+        ),
+        ("put();", "T.len() == old(T.len()) + 1"),
+        (
+            "let s = S { n: n }; s.add();",
+            "T.len() == old(T.len()) + 1",
+        ),
+        ("@server { T.insert(1); };", "T.len() == old(T.len()) + 1"),
+    ] {
+        let source = format!(
+            "{items}
+             @client fn f(n: u64) -> u64 uses {{ T, Net }} CLAIM {{ {body} 0 }}"
+        );
+        check_pairs(&[(&source, "T.len() == old(T.len())", right)]);
+    }
+}
+
+#[test]
+fn a_caller_knows_of_the_rows_what_the_contract_says() {
+    for (contract, body, status) in [
+        ("true", "T[k].v = 7;", ProofFailed),
+        ("T.len() >= old(T.len())", "T.insert(1);", Proven),
+    ] {
+        let source = format!(
+            "table T {{ v: u64 }}
+             fn put(k: Key<T>) uses {{ T }} requires {{ k < T.len() }} ensures {{ {contract} }} {{ {body} }}
+             fn f(k: Key<T>) -> u64 uses {{ T }} requires {{ k < T.len() }} CLAIM {{ put(k); T[k].v % 10 }}"
+        );
+        assert_statuses(
+            &source.replace("CLAIM", "ensures |r| { r <= 9 }"),
+            &[("put", Proven), ("f", status)],
+        );
+    }
+}
+
+#[test]
+fn a_proof_does_not_know_the_rows_after_a_clear() {
+    for (claim, body) in [
+        ("r == 3", "let j = T.insert(3); T.clear(); T[j].v"),
+        ("r >= 0", "T.clear(); T[k].v"),
+        ("T.len() == old(T.len())", "T.clear(); 0"),
+    ] {
+        let source = format!(
+            "table T {{ v: u64 }}
+             fn f(k: Key<T>) -> u64 uses {{ T }} requires {{ k < T.len() }} CLAIM {{ {body} }}"
+        );
+        assert_claim(&source, claim, FallbackSim);
+    }
+}
+
+#[test]
+fn an_insert_leaves_the_other_tables_alone() {
+    check_pairs(&[(
+        "table T { v: u64 }
+         table U { v: u64 }
+         fn f(k: Key<T>) -> u64 uses { T, U } requires { k < T.len() } CLAIM { U.insert(7); 0 }",
+        "U.len() == old(U.len())",
+        "T.len() == old(T.len()) && T[k].v == old(T[k].v)",
+    )]);
 }
 
 #[test]
@@ -335,7 +501,7 @@ fn aliased_table_columns_require_arithmetic_guards() {
             let source = format!(
                 "type Cnt = u64 where self >= 0;
                  table T {{ v: Cnt }}
-                 fn f(k: Key<T>{params}) -> u64 uses {{ T }} CLAIM {{
+                 fn f(k: Key<T>{params}) -> u64 uses {{ T }} requires {{ k < T.len() }} CLAIM {{
                      if {condition} {{ 1 }} else {{ 0 }}
                  }}"
             );
@@ -607,7 +773,7 @@ fn loops_forget_only_written_columns_and_check_invariant_calls() {
     for (field, status) in [("w", Proven), ("v", ProofFailed)] {
         let source = format!(
             "table T {{ v: u64, w: u64 }}
-             fn f(k: Key<T>) -> u64 uses {{ T }} CLAIM {{
+             fn f(k: Key<T>) -> u64 uses {{ T }} requires {{ k < T.len() }} CLAIM {{
                  let mut i: u64 = 0;
                  while i < 3 invariant {{ i <= 3 }} decreases 3 - i {{ T[k].v = 3; i = i + 1; }}
                  T[k].{field}
@@ -641,7 +807,7 @@ fn table_writes_in_handlers_and_destructors_need_simulation() {
              effect E {{ fn op(k: Key<T>) -> u64; }}
              fn w(j: Key<T>) -> u64 uses {{ T }} {{ T[j].v = 3; 0 }}
              {callee}
-             fn f(k: Key<T>) -> u64 uses {{ T, E }} CLAIM {{
+             fn f(k: Key<T>) -> u64 uses {{ T, E }} requires {{ k < T.len() }} CLAIM {{
                  T[k].v = 1; let z = {call}; T[k].v
              }}
              fn main() -> u64 uses {{ T }} {{
@@ -655,13 +821,13 @@ fn table_writes_in_handlers_and_destructors_need_simulation() {
          struct S { id: Key<T> }
          impl Drop for S { fn drop(self) uses { T } { T[self.id].v = 9; } }
          fn g(k: Key<T>) -> u64 uses { T } { let s = S { id: k }; 0 }
-         fn f(k: Key<T>) -> u64 uses { T } ensures |r| { r == 1 } {
+         fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } ensures |r| { r == 1 } {
              T[k].v = 1; let z = g(k); T[k].v
          }
-         fn local(k: Key<T>) -> u64 uses { T } ensures |r| { T[k].v == 1 } {
+         fn local(k: Key<T>) -> u64 uses { T } requires { k < T.len() } ensures |r| { T[k].v == 1 } {
              T[k].v = 1; let s = S { id: k }; 0
          }
-         fn borrow(s: S) -> u64 uses { T } ensures |r| { T[s.id].v == 1 } {
+         fn borrow(s: S) -> u64 uses { T } requires { s.id < T.len() } ensures |r| { T[s.id].v == 1 } {
              T[s.id].v = 1; 0
          }",
         &[
@@ -1030,7 +1196,8 @@ fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
          @client fn d(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 100 } {
              let x2 = @server { if x > 5 { return 1; } x }; x2
          }
-         @client fn put(k: Key<T>, x: u64) -> u64 uses { T } ensures |r| { T[k].n == x && r == x } {
+         @client fn put(k: Key<T>, x: u64) -> u64 uses { T } requires { k < T.len() }
+             ensures |r| { T[k].n == x && r == x } {
              @server { T[k].n = x; }; T[k].n
          }",
         &[
@@ -1235,8 +1402,10 @@ fn trait_generic_table_and_value_methods_prove_in_callers() {
                  fn wipe(self) uses { T } { T[0].a = self.n; }
                  fn drop2(take self) -> u64 { self.n }
              }
-             fn f(x: A) -> u64 uses { T } ensures |r| { r == old(T[0].a) } { x.wipe(); T[0].a }
-             fn g(x: A) -> u64 uses { T } ensures |r| { r == x.n } { x.wipe(); T[0].a }",
+             fn f(x: A) -> u64 uses { T } requires { T.len() > 0 }
+                 ensures |r| { r == old(T[0].a) } { x.wipe(); T[0].a }
+             fn g(x: A) -> u64 uses { T } requires { T.len() > 0 }
+                 ensures |r| { r == x.n } { x.wipe(); T[0].a }",
             &[("f", ProofFailed), ("g", Proven)],
         ),
         (
