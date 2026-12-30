@@ -1101,6 +1101,7 @@ impl Arm64Emitter {
                         self.obj_ext_calls.push((f_off + *rel, msym));
                     }
                     self.ssa_direct_fns += 1;
+                    self.simd_loops_vectorized += ssa_code.loops_vectorized;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
                     self.ssa_spills_used += ssa_code.spills_used;
                     self.ssa_f64_ops += ssa_code.f64_ops;
@@ -1125,7 +1126,7 @@ impl Arm64Emitter {
                             needs_print_u64: false,
                             needs_print_i64: false,
                             needs_print_f64: false,
-                            simd_loops: 0,
+                            simd_loops: ssa_code.loops_vectorized as u32,
                             regalloc_reused: ssa_code.reused_regs as u32,
                             spills_avoided: ssa_code.spills_avoided as u32,
                             ssa_direct: true,
@@ -1195,6 +1196,7 @@ impl Arm64Emitter {
                     self.obj_ext_calls.push((f_off + *rel, msym));
                 }
                 self.ssa_direct_fns += 1;
+                self.simd_loops_vectorized += ssa_code.loops_vectorized;
                 self.ssa_loops_unrolled += ssa_code.loops_unrolled;
                 self.ssa_spills_used += ssa_code.spills_used;
                 self.ssa_f64_ops += ssa_code.f64_ops;
@@ -1211,7 +1213,7 @@ impl Arm64Emitter {
                         needs_print_u64: false,
                         needs_print_i64: false,
                         needs_print_f64: false,
-                        simd_loops: 0,
+                        simd_loops: ssa_code.loops_vectorized as u32,
                         regalloc_reused: ssa_code.reused_regs as u32,
                         spills_avoided: ssa_code.spills_avoided as u32,
                         ssa_direct: true,

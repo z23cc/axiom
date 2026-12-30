@@ -22,6 +22,7 @@ pub struct SsaArm64Code {
     pub call_patches: Vec<(usize, String)>,
     pub ext_call_patches: Vec<(usize, String)>,
     pub loops_unrolled: usize,
+    pub loops_vectorized: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
     pub spills_avoided: usize,
@@ -261,6 +262,7 @@ fn emit_ssa_fn_arm64_inner(
     let mut call_patches: Vec<(usize, String)> = Vec::new();
     let mut ext_call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
+    let mut loops_vectorized = 0usize;
     let mut f64_ops = 0usize;
 
     // Save frame pointer (whenever calls OR spills exist!) + callee-saved GPR & FPR pairs!
@@ -1525,6 +1527,7 @@ fn emit_ssa_fn_arm64_inner(
                                     acc: acc_reg,
                                 };
                                 j_skip3 = Some(emit_affine_reduction(&mut words, &red, &regs));
+                                loops_vectorized += 1;
                             }
 
                             // Hoist `X3 = vec->data + (iv << 3)` + zero split accumulators `X0, X1, X2`
@@ -1792,6 +1795,7 @@ fn emit_ssa_fn_arm64_inner(
         call_patches,
         ext_call_patches,
         loops_unrolled,
+        loops_vectorized,
         regs_allocated: loc_of.len(),
         reused_regs,
         spills_avoided,

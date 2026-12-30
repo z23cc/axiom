@@ -402,6 +402,11 @@ mod tests {
                 )
             });
             assert_eq!(found, expected, "{path}: {source}");
+            assert_eq!(
+                code.loops_vectorized,
+                usize::from(expected),
+                "{path}: {source}"
+            );
         }
     }
 
