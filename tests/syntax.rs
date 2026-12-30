@@ -258,3 +258,63 @@ fn a_path_with_colons_is_no_pattern() {
         "123",
     );
 }
+
+#[test]
+fn an_operator_cannot_follow_the_value_of_an_if() {
+    let function = |code: &str| format!("module m\nfn f(c: bool, n: i64) -> i64 {{ {code} }}");
+    for first in [
+        "if c { 5 } else { 6 }",
+        "if c { 5 } else if n < 3 { 6 } else { 7 }",
+        "if c { if n < 3 { 4 } else { 5 } } else { 6 }",
+        "if c { 5 } else { return 1; }",
+        "if c { return 1; } else { 6 }",
+        "n = 2; if c { g() } else { h() }",
+        "while c { if c { 5 } else { 6 } NEXT }",
+    ] {
+        let with = |next| match first.contains("NEXT") {
+            true => first.replace("NEXT", &format!("§{next}")),
+            false => format!("{first}\n §{next}"),
+        };
+        for next in ["- 1", "-n", "(1)", "(n, n)", "[1]", "|x| x", "|| true"] {
+            refused(
+                &function(&with(next)),
+                "this could go on with the value of the `if` before it, or start a new expression: put the `if` in parentheses, or a `;` after it",
+            );
+        }
+    }
+    let cases = [
+        // The `if` is an operand.
+        ("(if c { 5 } else { 6 }) - 1", 4, 5),
+        ("(if c { 5 } else if n < 3 { 6 } else { 7 }) - 1", 4, 6),
+        ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
+        ("match n { 3 => if c { 5 } else { 6 } - 1, _ => 0 }", 4, 5),
+        // The value is dropped.
+        ("if c { g() } else { g() }; -n", -3, -3),
+        ("if c { 5 } else if n < 3 { 6 } else { 7 }; (n)", 3, 3),
+        // The `if` has no value.
+        ("if c { n = 1; } -n", -1, -3),
+        ("if c { n = 1; } else { n = 2; } -n", -1, -2),
+        ("if c { 5 } else { n = 1; } -n", -3, -1),
+        ("if c { n = 1; } else { 5 } (n)", 1, 3),
+        ("if c { return 8; } -n", 8, -3),
+        ("if c { v.push(1) } -n", -3, -3),
+        ("if c { v.push(1) } (n + v.len())", 4, 3),
+        ("if c { v.push(1) } [1, 2].len()", 2, 2),
+        ("if c { g() } else if n < 3 { g() } -n", -3, -3),
+        ("if c { 5 } else { 6 } g()", 7, 7),
+    ];
+    let functions: String = (cases.iter().enumerate())
+        .map(|(i, (code, _, _))| {
+            format!("fn f{i}(c: bool, k: i64) -> i64 {{ let mut n = k; let mut v = Vec<u64>.new(); {code} }}\n")
+        })
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(i, (_, yes, no))| {
+            format!("if f{i}(true, 3) != {yes} || f{i}(false, 3) != {no} {{ return {i}; }}\n")
+        })
+        .collect();
+    agree(
+        &format!("module m\nfn g() -> i64 {{ 7 }}\n{functions}fn main() -> u64 {{ {checks} 42 }}"),
+        42,
+    );
+}
