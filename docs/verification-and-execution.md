@@ -15,7 +15,7 @@ Tier 1 checks the function's input constraints separately from its body. An impo
 
 A proof does not follow every value: the result of a method, an element of a container of structs and the bytes of a text are examples. A `requires` clause or a parameter type that depends on such a value is left out of the assumptions. The function is `PROVEN` if its obligations hold without it. If one does not, the note says `PRECONDITION_UNKNOWN` and the status is `FALLBACK_SIM`. A caller cannot prove such a clause either. For a `str`, a proof knows the length in bytes, `==`, `!=` and `Str.eq`.
 
-A condition in a `type` holds for every value of that type at every moment. Each write to a variable, field or column of the type, each argument and each result is an obligation, also in a function without a contract. A write to a part, such as `p.a = 0`, must keep the condition on `p`. A condition inside a type argument, as in `Vec<Positive>`, is not checked.
+A condition in a `type` holds for every value of that type at every moment. Each write to a variable, field or column of the type, each argument and each result is an obligation, also in a function without a contract. A write to a part, such as `p.a = 0`, must keep the condition on `p`. A condition inside a type argument, as in `Vec<Positive>`, is not checked. Neither is one in the body of a method or a test, in an arm of `handle`, or for the values of `Table.insert`.
 
 A proof result is stored between runs only under a key that belongs to the user and the installed solvers (`axiom/proof.key` in `$XDG_STATE_HOME` or `~/.local/state`). A stored result without a valid seal is ignored.
 
