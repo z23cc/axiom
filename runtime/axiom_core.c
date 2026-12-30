@@ -2120,6 +2120,14 @@ void axiom_print_ret_i64(int64_t v) {
     printf("[Axiom Native] %lld\n", (long long)v);
 }
 
+void axiom_print_ret_bool(uint64_t v) {
+    printf("[Axiom Native] %s\n", v ? "true" : "false");
+}
+
+double axiom_f64_rem(double a, double b) {
+    return fmod(a, b);
+}
+
 static size_t ax_write_str_fit(char* out, size_t cap, const char* s) {
     size_t n = strlen(s);
     if (cap == 0) return 0;

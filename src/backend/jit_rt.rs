@@ -292,6 +292,7 @@ extern "C" {
     pub fn axiom_http_router_serve_async(r: *mut c_void, port: u64) -> u64;
     pub fn axiom_u64_to_str(v: u64) -> *const i8;
     pub fn axiom_i64_to_str(v: i64) -> *const i8;
+    pub fn axiom_f64_rem(a: f64, b: f64) -> f64;
     pub fn axiom_f64_to_str(v: f64) -> *const i8;
     pub fn axiom_bool_to_str(v: u64) -> *const i8;
 
@@ -644,6 +645,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         ),
         "axiom_u64_to_str" => (axiom_u64_to_str as *const () as usize as u64, false),
         "axiom_i64_to_str" => (axiom_i64_to_str as *const () as usize as u64, false),
+        "axiom_f64_rem" => (axiom_f64_rem as *const () as usize as u64, true),
         "axiom_f64_to_str" => (axiom_f64_to_str as *const () as usize as u64, false),
         "axiom_bool_to_str" => (axiom_bool_to_str as *const () as usize as u64, false),
         "axiom_str_len" => (axiom_str_len as *const () as usize as u64, false),

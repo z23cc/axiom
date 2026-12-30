@@ -41,20 +41,33 @@ pub(crate) fn jit_entry<'a>(
     Ok(f)
 }
 
+/// The type of the result that the entry point shows, without its labels.
+fn shown_result(entry: &crate::ast::FnDef) -> Result<&crate::ast::TypeExpr, String> {
+    use crate::ast::TypeExpr::*;
+
+    let mut ty = &entry.ret_ty;
+    while let Secret(_, inner) | Tainted(inner) = ty {
+        ty = inner;
+    }
+    match ty {
+        U64 | I64 | F64 | Bool | Key(_) | Unit => Ok(ty),
+        _ => Err(format!(
+            "line {}: the entry '{}' has the unsupported return type '{}'; a compiled program shows a number, a `bool` or nothing",
+            entry.span.line,
+            entry.name,
+            ty.display()
+        )),
+    }
+}
+
 /// Decode the single result register using the specialized function's return type.
 fn jit_entry_kind(module: &crate::ast::Module, entry: &str) -> Result<u8, String> {
     use crate::ast::TypeExpr;
 
-    let f = jit_entry(module, entry)?;
-    match f.ret_ty {
-        TypeExpr::I64 => Ok(1),
-        TypeExpr::F64 => Ok(2),
-        TypeExpr::Bool => Ok(3),
-        TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::Unit => Ok(0),
-        // Aggregate results can require a hidden return buffer the stub cannot supply.
-        _ => Err(format!(
-            "JIT entry '{entry}' has unsupported return type '{}' (expected a scalar or unit)",
-            f.ret_ty.display()
-        )),
-    }
+    Ok(match shown_result(jit_entry(module, entry)?)? {
+        TypeExpr::I64 => 1,
+        TypeExpr::F64 => 2,
+        TypeExpr::Bool => 3,
+        _ => 0,
+    })
 }

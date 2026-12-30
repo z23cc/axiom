@@ -1377,7 +1377,8 @@ impl Arm64Emitter {
                     self.emit(enc_fmov_d_from_x(0, 0));
                     "_axiom_print_ret_f64"
                 }
-                _ => "_axiom_print_ret_u64",
+                ValKind::Bool => "_axiom_print_ret_bool",
+                ValKind::Unsigned => "_axiom_print_ret_u64",
             };
             let pr_site = self.emit(0x9400_0000);
             self.obj_ext_calls.push((pr_site, helper.into()));
@@ -1447,9 +1448,9 @@ pub fn compile_to_arm64_fast(
             _ => None,
         })
         .ok_or_else(|| "`--fast` backend requires a `fn main()` entry point".to_string())?;
-    let main_kind = ValKind::from_type(&main_fn.ret_ty);
-    if main_kind == ValKind::Float {
-        return Err("printing an f64 result requires the linked ARM64 runtime".into());
+    let main_kind = ValKind::from_type(super::shown_result(main_fn)?);
+    if matches!(main_kind, ValKind::Float | ValKind::Bool) {
+        return Err("printing an f64 or bool result requires the linked ARM64 runtime".into());
     }
 
     emitter.emit_start_stub(main_kind);
@@ -1507,7 +1508,7 @@ pub fn compile_to_arm64_fast_linked(
             _ => None,
         })
         .ok_or_else(|| "`--fast` backend requires a `fn main()` entry point".to_string())?;
-    let main_kind = ValKind::from_type(&main_fn.ret_ty);
+    let main_kind = ValKind::from_type(super::shown_result(main_fn)?);
     let is_unit = main_fn.ret_ty == TypeExpr::Unit;
 
     emitter.emit_obj_entry_stub(main_kind, is_unit);

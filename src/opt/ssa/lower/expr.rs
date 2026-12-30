@@ -175,6 +175,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 } else {
                     (l, r)
                 };
+                if *op == BinOp::Mod && out_ty == TypeExpr::F64 {
+                    return Ok(self.emit_rt("axiom_f64_rem", &[l, r], out_ty, *span));
+                }
                 Ok(self.emit_ty(
                     out_ty,
                     SsaOp::BinOp {

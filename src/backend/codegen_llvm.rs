@@ -169,25 +169,19 @@ pub fn emit_llvm_ir_with_debug(
 
     // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
     if let Some(main_f) = cg.fns.get("main") {
+        let shown = crate::backend::shown_result(main_f)?;
         let ret_ty = cg.llvm_ty(&main_f.ret_ty);
         body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
         body_ir.push_str("  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n");
-        if ret_ty == "i64" {
-            let fmt = if cg.is_i64(&main_f.ret_ty) {
-                "i64"
-            } else {
-                "u64"
-            };
-            body_ir.push_str("  %res = call i64 @axiom_fn_main()\n");
-            body_ir.push_str(&format!(
-                "  call i32 (ptr, ...) @printf(ptr @.fmt_ret_{fmt}, i64 %res)\n"
-            ));
-        } else if ret_ty == "double" {
-            body_ir.push_str("  %res = call double @axiom_fn_main()\n");
-            body_ir.push_str("  call void @axiom_print_ret_f64(double %res)\n");
-        } else {
-            body_ir.push_str(&format!("  %res = call {} @axiom_fn_main()\n", ret_ty));
-        }
+        body_ir.push_str(&format!("  %res = call {ret_ty} @axiom_fn_main()\n"));
+        body_ir.push_str(match shown {
+            TypeExpr::I64 => "  call i32 (ptr, ...) @printf(ptr @.fmt_ret_i64, i64 %res)\n",
+            TypeExpr::F64 => "  call void @axiom_print_ret_f64(double %res)\n",
+            TypeExpr::Bool => {
+                "  %word = zext i1 %res to i64\n  call void @axiom_print_ret_bool(i64 %word)\n"
+            }
+            _ => "  call i32 (ptr, ...) @printf(ptr @.fmt_ret_u64, i64 %res)\n",
+        });
         body_ir.push_str("  ret i32 0\n}\n");
     }
 
@@ -339,7 +333,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_u64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_f64_to_str(double)\n");
+    header.push_str("declare double @axiom_f64_rem(double, double)\n");
     header.push_str("declare void @axiom_print_ret_f64(double)\n");
+    header.push_str("declare void @axiom_print_ret_bool(i64)\n");
     header.push_str("declare void @axiom_console_f64_stdio(double)\n");
     header.push_str("declare ptr @axiom_bool_to_str(i64)\n");
     header.push_str("declare i64 @axiom_str_eq(ptr, ptr) readonly nounwind willreturn\n");

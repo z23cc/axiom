@@ -411,7 +411,11 @@ impl X86Emitter {
                     self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
                     "axiom_print_ret_i64"
                 }
-                ValKind::Unsigned | ValKind::Bool => {
+                ValKind::Bool => {
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                    "axiom_print_ret_bool"
+                }
+                ValKind::Unsigned => {
                     self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
                     "axiom_print_ret_u64"
                 }
@@ -1094,10 +1098,10 @@ pub fn compile_to_x86_64_fast(
             _ => None,
         })
         .ok_or_else(|| "`x86_64-fast` requires a `fn main()` entry point".to_string())?;
-    let main_kind = ValKind::from_type(&main_fn.ret_ty);
+    let main_kind = ValKind::from_type(super::shown_result(main_fn)?);
 
-    if main_kind == ValKind::Float {
-        return Err("printing an f64 result requires the linked x86-64 runtime".into());
+    if matches!(main_kind, ValKind::Float | ValKind::Bool) {
+        return Err("printing an f64 or bool result requires the linked x86-64 runtime".into());
     }
     emitter.emit_start_stub(main_kind);
     emitter.emit_functions(&m)?;
@@ -1157,7 +1161,7 @@ fn emit_object(module: &Module) -> Result<(Vec<u8>, X86Emitter, OptStats, usize)
             _ => None,
         })
         .ok_or_else(|| "`x86_64-fast` backend requires a `fn main()` entry point".to_string())?;
-    let main_kind = ValKind::from_type(&main_fn.ret_ty);
+    let main_kind = ValKind::from_type(super::shown_result(main_fn)?);
     let is_unit = main_fn.ret_ty == TypeExpr::Unit;
 
     emitter.emit_obj_entry_stub(main_kind, is_unit);
