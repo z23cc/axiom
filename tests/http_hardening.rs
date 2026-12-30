@@ -893,6 +893,33 @@ fn a_fault_in_a_handler_of_the_interpreter_fails_its_request_only() {
 }
 
 #[test]
+fn a_fault_in_a_handler_needs_no_reader_of_stderr() {
+    for mode in MODES {
+        let source = format!(
+            r#"module m
+            fn part(param: str, _body: str) -> str {{ f"{{10 / Str.to_u64(param)}}" }}
+            fn main() -> u64 uses {{ Net }} {{
+                let r = HttpRouter.new();
+                r.route_fn("GET", "/part/:n", part);
+                let port = r.{mode}(0);
+                let failed = sanitize(Net.http_get("127.0.0.1", port, "/part/0"));
+                Str.len(failed) * 10 + Str.to_u64(sanitize(Net.http_get("127.0.0.1", port, "/part/2")))
+            }}"#
+        );
+        let file = std::env::temp_dir().join(format!("axiom-stderr-{}", std::process::id()));
+        std::fs::write(&file, source).unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut run = Command::new(env!("CARGO_BIN_EXE_axiom"));
+        let run = run.arg("run").arg(&file).stderr(writer).output().unwrap();
+        std::fs::remove_file(file).unwrap();
+        let out = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(run.status.code(), Some(0), "{mode}: {}\n{out}", run.status);
+        assert!(out.trim_end().ends_with("=> 5"), "{mode}: {out}");
+    }
+}
+
+#[test]
 fn a_server_goes_on_whatever_its_clients_do() {
     let fixed = "let port: u64 = Net.http_serve(0, \"ROOT\");";
     let [serve, serve_async] = MODES.map(pages);
