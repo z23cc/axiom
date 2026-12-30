@@ -1078,13 +1078,10 @@ fn custom_gpu_default_and_measured_thresholds_match_cpu() {
     while i < k { v = v + k; i += 1; }
     v
 }
-@gpu fn twenty(x: u64, k: u64) -> u64 {
-    let mut a = (x % 65521) * 31 + k;
-    a += k;
-    let b = (a % 32749) * 37 + a / 3;
-    let c = (b % 16381) * 41 + b / 5;
-    let d = (c % 8191) * 43 + c / 7;
-    (d % 4093) * 47 + d / 11
+@gpu fn three(x: u64, k: u64) -> u64 {
+    let mut v = x + k;
+    v += k;
+    v + k
 }
 @gpu fn floating(x: u64, k: u64) -> u64 {
     let f: f64 = 1.5;
@@ -1115,7 +1112,7 @@ fn main() -> u64 uses { Console, Data, Gpu, Io } {
     Console.print("SUM", Data.sum(a));
     Data.gpu_apply(a, repeated, 3);
     Console.print("SUM", Data.sum(a));
-    Data.gpu_apply(a, twenty, 3);
+    Data.gpu_apply(a, three, 3);
     Console.print("SUM", Data.sum(a));
     Data.gpu_apply(a, floating, 3);
     0
@@ -1128,14 +1125,14 @@ fn main() -> u64 uses { Console, Data, Gpu, Io } {
     let cases = [
         ("axiom_kernel_light", 65_536, 262_144),
         ("axiom_kernel2_light2", 65_536, 262_144),
-        ("axiom_kernel_straight", 65_536, 262_144),
+        ("axiom_kernel_straight", 65_536, 65_536),
         ("axiom_kernel_looped", 65_536, 65_536),
-        ("axiom_kernel_select", 262_144, 262_144),
+        ("axiom_kernel_select", 65_536, 262_144),
         ("axiom_kernel_compound", 65_536, 262_144),
         ("axiom_kernel_shift", 65_536, 262_144),
         ("axiom_kernel_signed_map", 65_536, 262_144),
         ("axiom_kernel_repeated", 65_536, 65_536),
-        ("axiom_kernel_twenty", 65_536, 65_536),
+        ("axiom_kernel_three", 65_536, 65_536),
         ("axiom_kernel_floating", 65_536, 262_144),
     ];
     for rows in [262_143_u64, 262_144, 65_535, 65_536] {

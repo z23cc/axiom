@@ -1224,31 +1224,22 @@ static void custom_trace(const char* name, uint64_t len, const char* device,
             (unsigned long long)threshold, (unsigned long long)init_ns);
 }
 
-// Rows from which Metal is picked when it is not forced. Short loop-free
-// kernels only win on Metal from about 262144 rows
-// (bench/performance/gpu_crossover.py, M5 Max). CPU code traps on overflow and
-// division by zero while Metal does not, and MSL floats are narrower, so by
-// default the limit is raised only for u64 kernels made of comparisons, selects
-// and bitwise operators. AXIOM_GPU_DEVICE=measured opts in the other short
-// kernels. The choice must never depend on timing.
+// Rows from which Metal is picked when it is not forced. The CPU traps on
+// overflow and division by zero, MSL floats are narrower and bool columns are
+// read differently, so moving a kernel between devices can change its result.
+// The source text does not carry enough type information to rule that out, so
+// the default stays at 65536 rows. AXIOM_GPU_DEVICE=measured opts loop-free
+// kernels with at most two arithmetic operators in to 262144, near where
+// a warm M5 Max broke even (bench/performance/gpu_crossover.py). The choice must never depend on timing.
 // The matched spellings are the ones codegen_metal.rs emits.
 static uint64_t custom_threshold(const char* source, bool measured) {
-    static const char* const divergent[] = {
-        "<<", ">>", "(-", ".", "float", " long ", "(long ",
-    };
-    if (!source || strstr(source, "for (") || strstr(source, "while (")) return 65536;
+    if (!measured || !source || strstr(source, "for (") || strstr(source, "while (")) return 65536;
     unsigned ops = 0;
     // Counts "a + b" and "a += b", not pointer types or includes.
     for (const char* p = source; (p = strchr(p, ' ')); p++) {
         if (p[1] && strchr("+-*/%", p[1])) ops++;
     }
-    // Longer kernels than the measured ones keep the lower limit.
-    if (measured) return ops <= 19 ? 262144 : 65536;
-    if (ops) return 65536;
-    for (size_t i = 0; i < sizeof(divergent) / sizeof(divergent[0]); i++) {
-        if (strstr(source, divergent[i])) return 65536;
-    }
-    return 262144;
+    return ops <= 2 ? 262144 : 65536;
 }
 
 static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
