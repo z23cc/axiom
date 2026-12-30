@@ -1,3 +1,5 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
 use axiom::runtime::{
@@ -147,4 +149,43 @@ fn node_wasm() {
     let output = node.wait_with_output().unwrap();
     assert!(output.status.success(), "Node/V8: {output:?}");
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "0");
+}
+
+/// The bytes are 1, 2, .. 9, so that a wrong offset or byte order gives another value.
+#[test]
+fn a_read_past_the_end_gives_0_at_every_offset() {
+    let mut bodies = String::new();
+    let mut checks = String::new();
+    for (nth, (reader, last, value)) in [
+        ("read_u16_le", 7, 0x0908_u64),
+        ("read_u16_be", 7, 0x0809),
+        ("read_u32_le", 5, 0x0908_0706),
+        ("read_u32_be", 5, 0x0607_0809),
+        ("read_u64_le", 1, 0x0908_0706_0504_0302),
+        ("read_u64_be", 1, 0x0203_0405_0607_0809),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bodies += &format!(
+            "fn case_{nth}(b: Bytes) -> u64 {{
+                 if b.{reader}({last}) != {value} {{ return 1; }}
+                 for off in {last} + 1..12 {{ if b.{reader}(off) != 0 {{ return 2; }} }}
+                 for back in 0..9 {{ if b.{reader}(U64.MAX - back) != 0 {{ return 3; }} }}
+                 let none = Bytes.new();
+                 if none.{reader}(0) != 0 || none.{reader}(U64.MAX) != 0 {{ return 4; }}
+                 0
+             }}\n"
+        );
+        checks += &format!(
+            "let got_{nth} = case_{nth}(b); if got_{nth} != 0 {{ return {nth}0 + got_{nth}; }}\n"
+        );
+    }
+    engines::agree(
+        &format!(
+            "module offsets\n{bodies}
+             fn main() -> u64 {{ let b = Bytes.from_hex(\"010203040506070809\"); {checks} 42 }}"
+        ),
+        42,
+    );
 }
