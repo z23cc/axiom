@@ -146,6 +146,7 @@ impl SsaFn {
                 Terminator::Return(_) | Terminator::Unreachable
             );
         let mut lat = vec![Lat::Top; self.next_val];
+        let types = self.value_types_map();
         let eval_inst = |inst: &SsaInst, lat: &[Lat]| -> Lat {
             let get = |v: ValueId| lat[v].clone();
             match &inst.op {
@@ -170,14 +171,18 @@ impl SsaFn {
                     }
                     match (a, b) {
                         (Lat::Int(x), Lat::Int(y)) => {
-                            // Operands may have another integer type than the result.
-                            let wrap = |n: i128| wrap_int(&inst.ty, n);
+                            // A `u64` that meets an `i64` is an `i64`.
+                            let signed = [*lhs, *rhs]
+                                .iter()
+                                .any(|&v| types[v] == Some(&SsaType::I64));
+                            let ty = if signed { SsaType::I64 } else { SsaType::U64 };
+                            let wrap = |n: i128| wrap_int(&ty, n);
                             let (x, y) = (wrap(x), wrap(y));
                             let exact = |r: Option<i128>| match r {
                                 Some(r) if wrap(r) == r => Lat::Int(r),
                                 _ => Lat::Overdefined,
                             };
-                            match op {
+                            let folded = match op {
                                 BinOp::Add => exact(x.checked_add(y)),
                                 BinOp::Sub => exact(x.checked_sub(y)),
                                 BinOp::Mul => exact(x.checked_mul(y)),
@@ -198,6 +203,10 @@ impl SsaFn {
                                 BinOp::Gt => Lat::Bool(x > y),
                                 BinOp::Ge => Lat::Bool(x >= y),
                                 _ => Lat::Overdefined,
+                            };
+                            match folded {
+                                Lat::Int(n) => Lat::Int(wrap_int(&inst.ty, n)),
+                                other => other,
                             }
                         }
                         (Lat::Float(x), Lat::Float(y)) => match op {
