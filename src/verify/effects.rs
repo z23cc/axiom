@@ -7,6 +7,9 @@ use super::expr_ty::{base_name, DeclaredTypes};
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The number of rows of a table, as one of its columns. No field can have this name.
+pub(super) const ROWS: &str = "len()";
+
 /// Variables and table columns that may hold a new value afterwards. Names bound inside the
 /// code are included when that cannot be told apart cheaply, which only makes a proof harder.
 #[derive(Debug, Default)]
@@ -93,8 +96,12 @@ impl EffectScan<'_> {
     }
 
     fn whole_table(&self, name: &str, out: &mut Effects) {
-        for field in self.tables.get(name).into_iter().flat_map(|t| &t.fields) {
-            out.columns.insert((name.to_string(), field.name.clone()));
+        let Some(table) = self.tables.get(name) else {
+            return;
+        };
+        let fields = table.fields.iter().map(|field| field.name.as_str());
+        for column in fields.chain([ROWS]) {
+            out.columns.insert((name.to_string(), column.to_string()));
         }
     }
 
@@ -114,8 +121,7 @@ impl EffectScan<'_> {
     ) {
         Self::mut_args(args, out);
         if self.tables.contains_key(receiver) {
-            // A new row does not change the rows a proof can already name.
-            if !matches!(method, "insert" | "len" | "sum" | "exists" | "reserve") {
+            if !matches!(method, "len" | "sum" | "reserve") {
                 self.whole_table(receiver, out);
             }
             return;

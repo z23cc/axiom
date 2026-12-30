@@ -7,6 +7,7 @@ mod octagon;
 pub(crate) mod proof;
 mod stmt;
 mod symbols;
+mod tables;
 mod variants;
 mod z3;
 
@@ -20,7 +21,7 @@ use crate::fmt;
 use crate::frontend::fn_key::visit_strings;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::opt::generic_types::subst_fn_types;
-use crate::verify::effects::{root_var, CallGraph, EffectScan, Effects, MethodTable};
+use crate::verify::effects::{root_var, CallGraph, EffectScan, Effects, MethodTable, ROWS};
 use crate::verify::expr_ty::{base_name, container_method_ty, DeclaredTypes, VarTy};
 use crate::z3_pool;
 use std::borrow::Cow;
@@ -429,11 +430,7 @@ fn verify_fn(
     };
 
     let mut init_state = SymState::default();
-    for table in tables.values() {
-        for field in &table.fields {
-            builder.havoc_column(&table.name, &field.name, "", &mut init_state);
-        }
-    }
+    builder.havoc_tables("", &mut init_state);
     builder.initial_columns = init_state.tables.clone();
     let mut check_entry = !f.requires.is_empty();
     let mut knows_entry = true;

@@ -492,16 +492,12 @@ impl<'a> SmtBuilder<'a> {
                 let rhs = self.eval_binding(value, state, initial)?;
                 let human_key = fmt::format_expr(key);
                 let place = format!("{table}[{human_key}].{field}");
+                self.require_row(table, &at, &human_key, state)?;
                 let old = self.select_cell(table, field, &at, &human_key, state)?;
                 let new = self.compound_assign(&place, old, op, rhs, value, state)?;
                 let types = self.types;
                 self.refine(None, &place, &new, types.field(table, field)?, state)?;
-                if let Some(new) = new.smt_expr() {
-                    let sort = column_sort(&self.column_ty(table, field)?);
-                    let column = state.tables.get_mut(&(table.clone(), field.clone()))?;
-                    let updated = format!("(store {column} {at} {new})");
-                    *column = self.symbols.short(sort, updated);
-                }
+                self.store_cell(table, field, &at, &new, state)?;
             }
             LValue::Index { base, index, .. } => {
                 let at = self.eval_expr(index, state, initial)?;

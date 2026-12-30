@@ -548,13 +548,17 @@ impl<'a> SmtBuilder<'a> {
         prefix: &str,
         state: &mut SymState,
     ) {
-        let Some(ty) = self.column_ty(table, field) else {
-            return;
-        };
         let label = format!("{prefix}_{table}.{field}");
-        let arr = match int_range(&ty) {
-            Some(range) => self.symbols.fresh_array(&label, range),
-            None => self.symbols.fresh(&label, column_sort(&ty)),
+        let arr = if field == ROWS {
+            let facts = &mut state.assumptions;
+            self.any_len(&format!("{prefix}_{table}"), "", facts, &mut Vec::new())
+        } else if let Some(ty) = self.column_ty(table, field) {
+            match int_range(&ty) {
+                Some(range) => self.symbols.fresh_array(&label, range),
+                None => self.symbols.fresh(&label, column_sort(&ty)),
+            }
+        } else {
+            return;
         };
         state
             .tables
@@ -586,14 +590,7 @@ impl<'a> SmtBuilder<'a> {
             self.havoc_column(table, field, prefix, state);
         }
         if effects.runs_handler {
-            let tables = self.tables;
-            self.untracked(|this| {
-                for table in tables.values() {
-                    for field in &table.fields {
-                        this.havoc_column(&table.name, &field.name, prefix, state);
-                    }
-                }
-            });
+            self.untracked(|this| this.havoc_tables(prefix, state));
         }
         Some(())
     }
@@ -639,7 +636,10 @@ impl<'a> SmtBuilder<'a> {
         }
         for ((column, a), b) in then_state.tables.iter().zip(other_state.tables.values()) {
             if a != b {
-                let sort = column_sort(&self.column_ty(&column.0, &column.1)?);
+                let sort = match column.1.as_str() {
+                    ROWS => "Int",
+                    field => column_sort(&self.column_ty(&column.0, field)?),
+                };
                 let merged = self.symbols.short(sort, format!("(ite {cond} {a} {b})"));
                 state.tables.insert(column.clone(), merged);
             } else {
@@ -1688,6 +1688,7 @@ impl<'a> SmtBuilder<'a> {
                         let kval = self.eval_expr(key, state, initial)?;
                         let ksmt = kval.smt_expr()?;
                         let human_key = fmt::format_expr(key);
+                        self.require_row(table, &ksmt, &human_key, state)?;
                         return self.select_cell(table, field, &ksmt, &human_key, state);
                     }
                 }
@@ -1762,6 +1763,13 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
                 let recv_val = state.vars.get(receiver).cloned();
+                if recv_val.is_none() && self.tables.contains_key(receiver) {
+                    match method.as_str() {
+                        "len" => return self.table_len(receiver, state),
+                        "insert" => return self.insert_row(receiver, values, state),
+                        _ => {}
+                    }
+                }
                 if recv_val.is_some() || receiver == "Str" {
                     let texts: Vec<_> = recv_val.iter().chain(&values).collect();
                     if let Some(v) = text_method(method, &texts, state) {
