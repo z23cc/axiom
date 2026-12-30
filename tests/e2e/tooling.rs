@@ -2100,3 +2100,170 @@ fn migrate_gives_a_program_or_a_reason_for_deep_input() {
     std::fs::remove_dir_all(&root).unwrap();
     assert!(faults.is_empty(), "{faults:#?}");
 }
+
+/// Every one of `wanted` is a line of `module`.
+fn has_lines(module: &str, wanted: &[&str]) {
+    let lines: BTreeSet<&str> = module.lines().map(str::trim).collect();
+    let missing: Vec<&&str> = wanted
+        .iter()
+        .filter(|line| !lines.contains(*line))
+        .collect();
+    assert!(missing.is_empty(), "missing: {missing:#?}\n{module}");
+}
+
+#[test]
+fn the_repo_map_shows_what_a_program_declares() {
+    let plain = "pure module a
+import std_math;
+pub type Small=u64 where self<10;
+priv struct Point{x:u64,y:i64}
+struct Pair<A,B>{a:A,b:B}
+pub enum Shape{Dot,Circle{r:u64}}
+typestate Door{Open{key:u64},Closed}
+effect Mail{fn send(to:str,n:u64)->bool;}
+trait Area{fn area(self)->u64;}
+durable table Users{owner:u64,name:str}
+extern fn labs(n:i64)->i64;
+";
+    let source = format!(
+        "{plain}impl Area for Point{{fn area(self)->u64{{self.x}}}}
+impl Point{{pub fn twice(self)->u64{{self.x*2}} priv fn half(self)->u64{{self.x/2}}}}
+pub fn boom(x:Small)->u64 requires{{x>0}} ensures|r|{{r>0}} fails{{Boom}} uses{{Console}}{{x}}
+fn caller(p:Point)->u64{{p.twice()}}
+"
+    );
+    let map = |source: &str| {
+        let index = axiom::superopt::build_source_spec_index(source).unwrap();
+        let (_, map) = index.index_markdown.split_once("```axiom\n").unwrap();
+        map.split("```").next().unwrap().to_string()
+    };
+    let shown = map(&source);
+    has_lines(
+        &shown,
+        &[
+            "pub type Small = u64 where (self < 10);",
+            "priv struct Point { x: u64, y: i64, }",
+            "struct Pair<A, B> { a: A, b: B, }",
+            "pub enum Shape { Dot, Circle { r: u64 }, }",
+            "typestate Door { Open { key: u64 }, Closed, }",
+            "effect Mail { fn send(to: str, n: u64) -> bool; }",
+            "trait Area { fn area(self) -> u64; }",
+            "impl Area for Point { fn area(self) -> u64; }",
+            "impl Point { fn twice(self) -> u64; priv fn half(self) -> u64; }",
+            "durable table Users { owner: u64, name: str, }",
+        ],
+    );
+    let boom = "pub fn boom(x: Small) -> u64 uses { Console } fails { Boom } requires { (x > 0) } ensures |r| { (r > 0) } // #";
+    assert!(shown.contains(boom), "{shown}");
+    assert!(
+        shown.contains("\nfn caller(p: Point) -> u64 // #"),
+        "{shown}"
+    );
+
+    // Without bodies the map is the program, as `axiom fmt` prints it.
+    let (formatted, _) = support::cli(plain, &["fmt"], 0);
+    let canonical = |text: &str| fmt::format_module(&parse_module(text).unwrap());
+    assert_eq!(canonical(&map(plain)), canonical(&formatted));
+}
+
+#[test]
+fn a_file_that_is_not_in_the_map_is_listed_with_the_reason() {
+    let root = std::env::temp_dir().join(format!("axiom-map-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("good.ax"), "module good\nfn f() -> u64 { 1 }\n").unwrap();
+    std::fs::write(root.join("bad.ax"), "module bad\nfn f( { }\n").unwrap();
+    std::fs::write(root.join("sub/bytes.ax"), b"module bytes\n// \xff\n").unwrap();
+    let index = axiom::superopt::build_repo_spec_index(&root).unwrap();
+    let json = axiom::superopt::render_repo_spec_json(&index);
+    let pack = build_workspace_context_pack(&root, None, 1).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let map = &index.index_markdown;
+    assert!(map.contains("fn f() -> u64"), "{map}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut listed = BTreeMap::new();
+    for file in json["skipped"].as_array().unwrap_or(&Vec::new()) {
+        let text = |key: &str| file[key].as_str().unwrap().to_string();
+        listed.insert(text("path"), text("error"));
+    }
+    for (file, reason) in [
+        ("bad.ax", "parse error at 2:7: "),
+        ("sub/bytes.ax", "stream did not contain valid UTF-8"),
+    ] {
+        let mapped = format!("## {file}\nNot in this map: {reason}");
+        assert!(map.contains(&mapped), "{file}: {map}");
+        let packed = format!("{file} is not in this pack: {reason}");
+        assert!(pack.skeleton.contains(&packed), "{file}: {}", pack.skeleton);
+        assert!(
+            listed.get(file).is_some_and(|why| why.starts_with(reason)),
+            "{file}: {json}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_with_only_wrong_files_names_them() {
+    let root = std::env::temp_dir().join(format!("axiom-wrong-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("bad.ax"), "module bad\nfn f( { }\n").unwrap();
+    std::fs::write(root.join("worse.ax"), "module worse\nstruct {\n").unwrap();
+    let map = axiom::superopt::build_repo_spec_index(&root);
+    let pack = build_workspace_context_pack(&root, None, 1);
+    std::fs::remove_dir_all(&root).unwrap();
+    for shown in [
+        map.map_or_else(|e| e, |index| index.index_markdown),
+        pack.map_or_else(|e| e, |pack| pack.skeleton),
+    ] {
+        for part in ["bad.ax", "parse error at 2:7", "worse.ax", "error at 2:8"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn a_context_pack_shows_who_can_use_an_item() {
+    let source = "module a
+        pub fn open() -> u64 { 1 }
+        priv fn hidden() -> u64 { 2 }
+        fn plain() -> u64 { open() + hidden() }
+    ";
+    for args in [&["context-pack"][..], &["context-pack", "--focus", "plain"]] {
+        let (out, _) = support::cli(source, args, 0);
+        has_lines(
+            &out,
+            &[
+                "pub fn open() -> u64 { /* ... */ }",
+                "priv fn hidden() -> u64 { /* ... */ }",
+                "fn plain() -> u64 { /* ... */ }",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_context_pack_needs_a_focus_that_exists() {
+    let source = "module a
+        struct Point { x: u64 }
+        impl Point { fn twice(self) -> u64 { self.x * 2 } }
+        fn caller(p: Point) -> u64 { p.twice() }
+        fn other() -> u64 { 1 }
+    ";
+    let pack = |focus: &str, exit| support::cli(source, &["context-pack", "--focus", focus], exit);
+    for (focus, shown) in [
+        ("caller", "[FOCUS]\nfn caller(p: Point) -> u64"),
+        (
+            "Point.twice",
+            "[FOCUS]\nimpl Point {\n    fn twice(self) -> u64;",
+        ),
+    ] {
+        let (out, _) = pack(focus, 0);
+        assert!(out.contains(shown), "{focus}: {out}");
+        assert!(!out.contains("fn other"), "{focus}: {out}");
+    }
+    for focus in ["nothing", "Point.nothing", "Other.twice"] {
+        let (out, err) = pack(focus, 1);
+        assert!(out.is_empty(), "{focus}: {out}");
+        let reason = format!("no file declares `{focus}`");
+        assert!(err.contains(&reason), "{focus}: {err}");
+    }
+}
