@@ -2606,3 +2606,136 @@ fn a_closure_that_changes_something_reads_before_the_later_arguments() {
         agree(&logged(items, body), value);
     }
 }
+
+/// `{1}{2}` calculates two parts, and `{{1}}{2}` has the text `{1}` and one part.
+#[test]
+fn two_comptime_texts_that_look_alike_have_two_values() {
+    agree(
+        "module m
+         fn main() -> u64 {
+             let a = comptime(f\"{1}{2}\"); let b = comptime(f\"{{1}}{2}\");
+             a.len() * 10 + b.len()
+         }",
+        24,
+    );
+}
+
+/// `i < v.len()` says nothing about `v[i]` when something else can make the vector shorter.
+#[test]
+fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
+    for body in [
+        "let mut w = v; for i in 0..v.len() { s += v[i]; w.clear(); }",
+        "let mut w = v; for i in 0..v.len() { w.clear(); v[i] = 7; }",
+        "for i in 0..v.len() { s += v[i]; cut(v); }",
+        "for i in 0..v.len() { v[i] = 7; cut(v); }",
+        "let mut w = v; s = sum(v, mut w);",
+        "let mut w = v; let f = |x| if true { w.clear(); x } else { 0 };
+         for i in 0..v.len() { s += f(1) + v[i]; }",
+        // Another vector with the name.
+        "for i in 0..v.len() { let v = [5]; s += v[i]; }",
+    ] {
+        let source = format!(
+            "module m
+             fn cut(v: Vec<u64>) {{ let mut w = v; w.pop(); }}
+             fn sum(v: Vec<u64>, mut w: Vec<u64>) -> u64 {{
+                 let mut s = 0; for i in 0..v.len() {{ w.clear(); s += v[i]; }} s
+             }}
+             fn main() -> u64 {{ let mut v = [1, 2, 3, 4]; let mut s = 0; {body} s }}"
+        );
+        stops(&source, "out of bounds", 102);
+        let (out, err) = support::cli(&source, &["run"], 1);
+        assert!(err.contains("out of bounds"), "{source}\n{out}{err}");
+    }
+}
+
+/// `for x in v` gives the elements that `v` had before the loop.
+#[test]
+fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
+    let items = "struct Bytes8 { v: Vec<u8> }
+         struct Floats { v: Vec<f32> }
+         fn bytes() -> Vec<u8> { let mut v = Vec.new_u8(); for i in 1..5 { v.push(i); } v }
+         fn floats() -> Vec<f32> {
+             let mut v = Vec.new_f32(); v.push(1.0); v.push(2.0); v.push(3.0); v.push(4.0); v
+         }
+         fn set(v: Vec<u64>) -> u64 { let mut w = v; w[3] = 100; 0 }
+         fn each(v: Vec<u64>, f: fn(u64) -> u64) -> u64 {
+             let mut s = 0; for x in v { s += f(x); } s
+         }";
+    let program = |body: &str| format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+    let numbers = "let mut v = [1, 2, 3, 4]; let mut s = 0;";
+    for body in [
+        format!("{numbers} let mut w = v; for x in v {{ w[3] = 100; s += x; }} s"),
+        format!("{numbers} let mut w = v; for x in v {{ if x == 2 {{ w.clear(); }} s += x; }} s"),
+        // New elements stand where the old ones were.
+        format!(
+            "{numbers} let mut w = v;
+             for x in v {{ if x == 1 {{ w.clear(); for i in 0..4 {{ w.push(9); }} }} s += x; }}
+             s"
+        ),
+        format!("{numbers} for x in v {{ let mut w = v; w[3] = 100; s += x; }} s"),
+        format!(
+            "{numbers} let mut m = Map<u64, Vec<u64>>.new(); m.set(0, v);
+             for x in v {{ let mut w = m.get(0); w[3] = 100; s += x; }}
+             s"
+        ),
+        format!("{numbers} for x in v {{ s += x + set(v); }} s"),
+        format!("{numbers} each(v, |x| if true {{ v[3] = 100; x }} else {{ 0 }})"),
+        "let mut v = bytes(); let mut s = 0; for x in v { v[3] = 100; s += x; } s".to_string(),
+        "let mut h = Bytes8 { v: bytes() }; let mut s = 0;
+         for x in h.v { h.v.set(3, 100); s += x; }
+         s"
+        .to_string(),
+        "let mut v = [\"abc\", \"defghij\"]; let mut w = v; let mut s = 0;
+         for x in v { w[1] = \"\"; s += x.len(); }
+         s"
+        .to_string(),
+    ] {
+        agree(&program(&body), 10);
+    }
+
+    // Wasm does not build these.
+    for body in [
+        "let mut h = Bytes8 { v: bytes() }; let mut s = 0;
+         for x in h.v { h.v.pop(); s += x; }
+         s",
+        "let mut h = Floats { v: floats() }; let mut s = 0.0;
+         for x in h.v { h.v.set(3, 100.0); s += x; }
+         if s == 10.0 { 10 } else { 0 }",
+        "let mut h = Floats { v: floats() }; let mut s = 0.0;
+         for x in h.v { h.v.pop(); s += x; }
+         if s == 10.0 { 10 } else { 0 }",
+        "let mut v = floats(); let mut w = v; let mut s = 0.0;
+         for x in v { w[3] = 100.0; s += x; }
+         if s == 10.0 { 10 } else { 0 }",
+        "let mut v = [1.5, 8.5]; let mut w = v; let mut s = 0.0;
+         for x in v { w[1] = 100.0; s += x; }
+         if s == 10.0 { 10 } else { 0 }",
+    ] {
+        runs(&program(body), ALL, "10");
+    }
+}
+
+/// Each alternative of `|` can be a variant of a generic enum.
+#[test]
+fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
+    agree(
+        "module m
+         enum Box<T> { Full { v: T }, Empty, Off }
+         fn short(a: Option<u64>) -> u64 { match a { None | Some(_) => 1, _ => 0 } }
+         fn long(a: Option<u64>) -> u64 {
+             match a { Option<u64>.None | Option<u64>.Some(_) => 1, _ => 0 }
+         }
+         fn pair(a: Option<u64>, b: u64) -> u64 { match (a, b) { (None | Some(_), 1) => 1, _ => 2 } }
+         fn result(a: Result<u64, u64>) -> u64 { match a { Ok(_) | Err(_) => 1, _ => 0 } }
+         fn own(a: Box<u64>) -> u64 { match a { Box<u64>.Full(_) | Box<u64>.Empty => 1, _ => 2 } }
+         fn main() -> u64 {
+             let mut r = short(Some(3)) * 10 + short(None);
+             r = r * 100 + long(Some(3)) * 10 + long(None);
+             r = r * 1000 + pair(Some(3), 1) * 100 + pair(None, 1) * 10 + pair(None, 3);
+             r = r * 100 + result(Ok(3)) * 10 + result(Err(3));
+             r * 1000 + own(Box<u64>.Full { v: 3 }) * 100 + own(Box<u64>.Empty) * 10
+                 + own(Box<u64>.Off)
+         }",
+        111111211112,
+    );
+}
