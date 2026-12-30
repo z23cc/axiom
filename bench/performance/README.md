@@ -61,3 +61,20 @@ done
 ```
 
 The expected sum is `3*n*(n+1)/2 + 12*n`. Each process runs a single-column kernel followed by two invocations of the same dual-column kernel. Group completed Metal records by actual thread count and cache hit or miss. On macOS, `pipeline_ns` includes cache lock time and any required compilation. `dispatch_ns` is elapsed host time from commit through completion. It excludes encoding, buffer creation and device initialization. CPU records describe fallback and do not time the CPU loop. Check the device field even when requesting Metal.
+
+## Cross-language arena
+
+Use two release binaries with the same arena harness. Older builds that print
+`ARENA` lines before the report must first receive the harness fix. Each build
+gets a separate cache and one warm-up. The script alternates execution order,
+checks the seven workloads across all detected engines and compares Axiom
+compilation and execution P50/P95. Use at least 20 pairs to interpret P95.
+
+```sh
+python3 bench/performance/arena.py "$baseline/target/release/axiom" target/release/axiom \
+    --runs 20 --max-regression-pct 10 > arena.json
+```
+
+The optional threshold requires at least five pairs. Exit status 1 indicates
+an execution median over the allowed regression or a zero baseline median.
+Compilation times are reported separately. Omit the threshold for exploratory runs.

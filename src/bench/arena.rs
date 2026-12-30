@@ -147,10 +147,18 @@ impl Drop for TempArenaDir {
     }
 }
 
+const NATIVE_MAIN: &str = r#"fn main() -> u64 uses { Console } {
+    let t0 = Time.now_ns();
+    let res = bench();
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
+    res
+}
+"#;
+
 struct WorkloadSpec {
     id: &'static str,
     title: &'static str,
-    axiom_src: String,
+    axiom_kernel: String,
     c_src: String,
     rust_src: String,
     go_src: String,
@@ -171,7 +179,7 @@ fn build_workloads(cfg: ArenaConfig) -> Vec<WorkloadSpec> {
     let w1 = WorkloadSpec {
         id: "soa_particles",
         title: "SoA Particle Projection (64B struct, read 2/8 fields)",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_soa
 struct Particle {{
     id: u64,
@@ -200,12 +208,6 @@ fn bench() -> u64 {{
     let exp_f = ({n} * {passes}) * 1.75;
     let diff = if acc > exp_f {{ acc - exp_f }} else {{ exp_f - acc }};
     if diff < 1.0 {{ {n} * {passes} * 7 / 4 }} else {{ 0 }}
-}}
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
 }}
 "#
         ),
@@ -316,7 +318,7 @@ print(f"ARENA {{res}} {{us}}")
     let w2 = WorkloadSpec {
         id: "proven_vec_sum",
         title: "Z3-Proven Bounds-Free Vec Sum (PGO-SMT)",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_proven_sum
 fn sum_proven(v: Vec, n: u64) -> u64
     requires {{ n <= v.len() && n <= 10000000 }}
@@ -343,12 +345,6 @@ fn bench() -> u64 {{
         total = total +% sum_proven(v, n);
     }}
     total
-}}
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
 }}
 "#
         ),
@@ -441,7 +437,7 @@ print(f"ARENA {{total}} {{us}}")
     let w3 = WorkloadSpec {
         id: "fused_iter_pipeline",
         title: "Zero-Cost Fused Iterator (`filter().map().fold()`)",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_fused_iter
 fn bench() -> u64 {{
     let n = {n};
@@ -458,12 +454,6 @@ fn bench() -> u64 {{
         total = total +% s;
     }}
     total
-}}
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
 }}
 "#
         ),
@@ -557,15 +547,13 @@ print(f"ARENA {{total}} {{us}}")
     let w4 = WorkloadSpec {
         id: "work_stealing_parallel",
         title: "Work-Stealing Multi-Core Reduction (`par_for reduce`)",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_ws_par
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
+fn bench() -> u64 {{
     let mut total = 0;
     par_for i in 0..{par_limit} reduce(+%: total) {{
         total = total +% ((i *% 2654435761) >> 16);
     }}
-    Console.print("ARENA", total, (Time.now_ns() - t0) / 1000);
     total
 }}
 "#
@@ -666,7 +654,7 @@ print(f"ARENA {{acc}} {{us}}")
     let w5 = WorkloadSpec {
         id: "hash_map_heavy",
         title: "SwissTable 16B SIMD HashMap (`Map.with_capacity` + lookups)",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_hashmap
 fn bench() -> u64 {{
     let n = {map_n};
@@ -681,12 +669,6 @@ fn bench() -> u64 {{
         }}
     }}
     acc
-}}
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
 }}
 "#
         ),
@@ -789,7 +771,7 @@ print(f"ARENA {{acc}} {{us}}")
     let w6 = WorkloadSpec {
         id: "json_str_pipeline",
         title: "Zero-Copy NDJSON `StrBuf` + 16B SIMD Scan & Parse",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_json_str
 fn bench() -> u64 {{
     let n = {json_n};
@@ -811,12 +793,6 @@ fn bench() -> u64 {{
         }}
     }}
     total
-}}
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
 }}
 "#
         ),
@@ -974,7 +950,7 @@ print(f"ARENA {{total}} {{us}}")
     let w7 = WorkloadSpec {
         id: "channel_pipeline",
         title: "4-Producer Lock-Free MPMC Channel Pipeline",
-        axiom_src: format!(
+        axiom_kernel: format!(
             r#"module arena_channel_pipeline
 fn bench() -> u64 {{
     let k = {chan_k};
@@ -989,12 +965,6 @@ fn bench() -> u64 {{
     }}
     Task.join_all();
     total
-}}
-fn main() -> u64 uses {{ Console }} {{
-    let t0 = Time.now_ns();
-    let res = bench();
-    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
-    res
 }}
 "#
         ),
@@ -1136,7 +1106,9 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
     let has_go = has_tool("go", "version");
     let has_py = cfg.run_python && has_tool("python3", "--version");
 
-    let mut detected_tools = vec!["axiom-jit".into(), "axiom-llvm".into()];
+    let mut detected_tools = vec!["axiom-llvm".into()];
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    detected_tools.push("axiom-jit".into());
     if clang_bin.is_some() {
         detected_tools.push("clang -O3".into());
     }
@@ -1154,7 +1126,8 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
     let mut workloads = Vec::with_capacity(specs.len());
 
     for spec in &specs {
-        let m = parse_module(&spec.axiom_src)
+        let axiom_src = format!("{}{NATIVE_MAIN}", spec.axiom_kernel);
+        let m = parse_module(&axiom_src)
             .map_err(|e| format!("arena parse `{}` failed: {}", spec.id, e.message))?;
         let chk = check_module(&m);
         if chk.has_errors() {
@@ -1170,8 +1143,8 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
             .map(|v| v.fn_name.clone())
             .collect();
 
-        let ax_loc = non_empty_loc(&spec.axiom_src);
-        let ax_tok = est_tokens(&spec.axiom_src);
+        let ax_loc = non_empty_loc(&axiom_src);
+        let ax_tok = est_tokens(&axiom_src);
         let mut entries = Vec::new();
 
         // 1. Axiom LLVM Native (PGO-SMT + noalias + @llvm.assume + SoA + -O3)
@@ -1207,33 +1180,35 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
             est_tokens: ax_tok,
         });
 
-        // 2. Axiom Native In-Process JIT (sub-ms codegen, zero LLVM/clang!)
-        #[cfg(target_arch = "aarch64")]
+        // The JIT times the entry itself. Only the native executable needs a clock and stdout.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            // Strip Console.print from JIT timing copy so we measure pure in-process execution cleanly
-            let jit_src = spec
-                .axiom_src
-                .replace("uses { Console }", "")
-                .replace("Console.print(\"ARENA\", res, us);", "");
-            if let Ok(jm) = parse_module(&jit_src) {
-                if let Ok(jit) =
-                    crate::backend::codegen_arm64::jit_run_arm64_with_proofs(&jm, &proven)
-                {
-                    if let crate::backend::codegen_arm64::JitValue::U64(ck) = jit.value {
-                        if ck == expected_checksum {
-                            entries.push(EngineResult {
-                                engine: "Axiom (ARM64 JIT)".into(),
-                                compile_ms: jit.compile_us as f64 / 1000.0,
-                                run_ms: jit.exec_ns as f64 / 1_000_000.0,
-                                checksum: ck,
-                                safety: spec.safety_axiom.into(),
-                                loc: ax_loc,
-                                est_tokens: ax_tok,
-                            });
-                        }
-                    }
-                }
+            use crate::backend::codegen_arm64::{jit_run_arm64_with_proofs, JitValue};
+            let jit_src = format!("{}fn main() -> u64 {{ bench() }}", spec.axiom_kernel);
+            let jm = parse_module(&jit_src)
+                .map_err(|e| format!("arena JIT parse `{}` failed: {}", spec.id, e.message))?;
+            let mut kernel_proofs = proven.clone();
+            kernel_proofs.remove("main");
+            let jit = jit_run_arm64_with_proofs(&jm, &kernel_proofs)
+                .map_err(|e| format!("arena JIT `{}` failed: {e}", spec.id))?;
+            let JitValue::U64(ck) = jit.value else {
+                return Err(format!("arena JIT `{}` did not return u64", spec.id));
+            };
+            if ck != expected_checksum {
+                return Err(format!(
+                    "JIT checksum mismatch on `{}`: expected {expected_checksum}, got {ck}",
+                    spec.id
+                ));
             }
+            entries.push(EngineResult {
+                engine: "Axiom (ARM64 JIT)".into(),
+                compile_ms: jit.compile_us as f64 / 1000.0,
+                run_ms: jit.exec_ns as f64 / 1_000_000.0,
+                checksum: ck,
+                safety: spec.safety_axiom.into(),
+                loc: ax_loc,
+                est_tokens: ax_tok,
+            });
         }
 
         // 3. C (`clang -O3`)
