@@ -111,3 +111,44 @@ fn signed_right_shift_masks_the_count_and_preserves_the_sign() {
         VerifyStatus::Proven,
     );
 }
+
+#[test]
+fn right_shift_past_mask_width_cannot_hide_underflow() {
+    let v = check(
+        "fn f(x: u64) -> u64 requires { x == 1 } ensures |r| { r == 1 }
+         { if (((x & 1) >> 4) | 0) == 0 { return 0 - x; } 1 }",
+        VerifyStatus::ProofFailed,
+    );
+    assert!(v.counterexample.unwrap().fault.starts_with("u64_underflow"));
+}
+
+#[test]
+fn right_shift_past_mask_width_cannot_satisfy_nonzero_entry() {
+    let v = check(
+        "fn f(x: u64) -> u64 requires { (((x & 1) >> 4) | 0) == 1 } { x }",
+        VerifyStatus::ProofFailed,
+    );
+    assert!(v.note.unwrap().starts_with("UNSATISFIABLE_PRECONDITION"));
+}
+
+#[test]
+fn right_shift_at_or_beyond_mask_width_clears_all_bits() {
+    for (mask, shift) in [(1, 4), (3, 2), (255, 63)] {
+        check(
+            &format!(
+                "fn f(x: u64) -> u64 ensures |r| {{ r == 0 }}
+                 {{ ((x & {mask}) >> {shift}) | 0 }}"
+            ),
+            VerifyStatus::Proven,
+        );
+    }
+}
+
+#[test]
+fn oversized_mask_literal_falls_back_instead_of_truncating() {
+    check(
+        "fn f(a: u64) -> u64 requires { a == 18446744073709551615 }
+         ensures |r| { r == 9223372036854775807 } { (a & 36893488147419103230) >> 1 }",
+        VerifyStatus::FallbackSim,
+    );
+}

@@ -1313,6 +1313,13 @@ impl<'a> SmtBuilder<'a> {
     ) -> Option<SymVal> {
         match expr {
             Expr::IntLit(v, _) => {
+                // Out-of-word literals have different interpretations across
+                // execution engines. This does not bound arithmetic in contracts.
+                if !(i64::MIN as i128..=u64::MAX as i128).contains(v) {
+                    self.unsupported_reason =
+                        Some(format!("integer literal {v} is outside the i64/u64 range"));
+                    return None;
+                }
                 let s = if *v < 0 {
                     format!("(- {})", v.unsigned_abs())
                 } else {
@@ -1566,10 +1573,11 @@ impl<'a> SmtBuilder<'a> {
                         Some(SymVal::wrapped(num_ty, &format!("(bv2int {bits})")))
                     }
                     BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                        if *op == BinOp::BitAnd && num_ty == TypeExpr::U64 {
+                        if *op == BinOp::BitAnd {
                             if let Expr::IntLit(mask, _) = rhs.as_ref() {
                                 if *mask > 0
                                     && *mask <= u64::MAX as i128
+                                    && (num_ty == TypeExpr::U64 || *mask <= i64::MAX as i128)
                                     && (*mask & (*mask + 1)) == 0
                                 {
                                     return Some(SymVal::Int(

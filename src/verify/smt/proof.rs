@@ -262,4 +262,16 @@ mod tests {
             .unwrap();
         check_query(fault, "sat");
     }
+
+    #[test]
+    fn signed_constant_mask_exports_as_linear_integer_arithmetic() {
+        let src = "module m fn f(x: i64) -> i64 ensures |r| { r >= 0 } { x & 7 }";
+        let (result, queries) = export(src, "f");
+        assert_eq!(result.status, VerifyStatus::Proven, "{result:?}");
+        assert_eq!(queries.len(), 1);
+        let query = &queries[0];
+        assert!(!query.problem.contains("int2bv"));
+        assert!(!query.problem.contains("bv2int"));
+        check_query(query, "unsat");
+    }
 }

@@ -87,8 +87,11 @@ impl Encoder<'_> {
                 // SMT div by 2^n floors, even for negative dividends.
                 if *op == "div" {
                     let width = x.width;
+                    // A larger shift has the same sign fill. Encoding n directly
+                    // in a narrow operand (e.g. 4 in two bits) can wrap it to 0.
+                    let shift = n.min(width);
                     Some(Int {
-                        term: format!("(bvashr {} (_ bv{n} {width}))", x.term),
+                        term: format!("(bvashr {} (_ bv{shift} {width}))", x.term),
                         width,
                     })
                 } else if n == 0 {
