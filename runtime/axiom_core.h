@@ -100,6 +100,18 @@ uint64_t axiom_ws_pool_workers(void);
 uint64_t axiom_ws_pool_executed(void);
 uint64_t axiom_ws_pool_steals(void);
 
+// Emitted as a constant by codegen_llvm. The source is NULL and cpu_reason set
+// when Metal cannot reproduce the CPU result.
+typedef struct {
+    const char* name;
+    const char* source;
+    const char* cpu_reason;
+    uint64_t flags;
+} AxGpuKernel;
+#define AX_GPU_CHECKED 1u // Rows can fault. The source defines axiom_first_fault.
+#define AX_GPU_SHORT 2u   // Loop free with at most two arithmetic operators.
+
+// Both take and return 64-bit column slots.
 typedef uint64_t (*axiom_gpu_cpu_fallback_fn)(uint64_t, uint64_t);
 typedef uint64_t (*axiom_gpu_cpu_fallback2_fn)(uint64_t, uint64_t, uint64_t);
 

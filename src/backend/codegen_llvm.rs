@@ -2,7 +2,7 @@ mod operations;
 mod ssa;
 
 use crate::ast::*;
-use crate::backend::codegen_metal::compile_gpu_fn_to_msl;
+use crate::backend::codegen_metal::{compile_gpu_fn, GpuKernelBody};
 use crate::opt::egraph::{optimize_module_for_codegen, OptStats};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -105,6 +105,7 @@ pub fn emit_llvm_ir_with_debug(
         str_lits: Vec::new(),
         str_indices: HashMap::new(),
         metal_kernels: Vec::new(),
+        gpu_kernels: BTreeSet::new(),
         extra_fn_ir: String::new(),
         par_counter: 0,
         tmp_counter: 0,
@@ -226,8 +227,8 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_parallel_tasks(i64, ptr, ptr)\n");
     header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
-    header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
-    header.push_str("declare void @axiom_gpu_run_custom_msl2(ptr, ptr, i64, i64, ptr, ptr, ptr)\n");
+    header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr)\n");
+    header.push_str("declare void @axiom_gpu_run_custom_msl2(ptr, ptr, i64, i64, ptr, ptr)\n");
     header.push_str("declare double @axiom_gpu_matmul_f32(i64)\n");
     header.push_str("declare double @axiom_gpu_matmul_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_matmul_f16_relu(i64)\n");
@@ -960,6 +961,8 @@ struct LlvmCodegen<'a> {
     str_lits: Vec<Rc<str>>,
     str_indices: HashMap<Rc<str>, usize>,
     metal_kernels: Vec<String>,
+    // Includes kernels that only run on the CPU, which `metal_kernels` omits.
+    gpu_kernels: BTreeSet<String>,
     extra_fn_ir: String,
     par_counter: usize,
     tmp_counter: usize,

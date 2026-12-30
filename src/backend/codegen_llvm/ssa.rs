@@ -1636,27 +1636,14 @@ impl LlvmCodegen<'_> {
                 gpu_fn,
                 extra,
             } => {
-                let gfn = self
-                    .fns
-                    .get(gpu_fn.as_str())
-                    .copied()
-                    .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
-                let compiled = compile_gpu_fn_to_msl(gfn)?;
-                if !self.metal_kernels.contains(&compiled.kernel_name) {
-                    self.metal_kernels.push(compiled.kernel_name.clone());
-                }
-                let msl_sym = self.intern_str(&compiled.msl_source);
-                let kname_sym = self.intern_str(&compiled.kernel_name);
-                let arg1_reg = match extra {
-                    Some(id) => get(id)?.reg,
-                    None => "0".into(),
-                };
+                let extra = extra.as_ref().map(get).transpose()?;
+                let (kernel, fallback, arg1) = self.emit_gpu_kernel(gpu_fn, 1, extra, ir)?;
                 let ptr = self.tmp();
                 let len = self.tmp();
                 ir.push_str(&format!(
                     "  {ptr} = load ptr, ptr @tbl_{table}_col_{col}\n\
                        {len} = load i64, ptr @tbl_{table}_len\n\
-                       call void @axiom_gpu_run_custom_msl(ptr {ptr}, i64 {len}, i64 {arg1_reg}, ptr {msl_sym}, ptr {kname_sym}, ptr @axiom_fn_{gpu_fn})\n"
+                       call void @axiom_gpu_run_custom_msl(ptr {ptr}, i64 {len}, i64 {arg1}, ptr {kernel}, ptr {fallback})\n"
                 ));
                 Ok("0".into())
             }
@@ -1667,21 +1654,8 @@ impl LlvmCodegen<'_> {
                 gpu_fn,
                 extra,
             } => {
-                let gfn = self
-                    .fns
-                    .get(gpu_fn.as_str())
-                    .copied()
-                    .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
-                let compiled = crate::backend::codegen_metal::compile_gpu_fn2_to_msl(gfn)?;
-                if !self.metal_kernels.contains(&compiled.kernel_name) {
-                    self.metal_kernels.push(compiled.kernel_name.clone());
-                }
-                let msl_sym = self.intern_str(&compiled.msl_source);
-                let kname_sym = self.intern_str(&compiled.kernel_name);
-                let arg1_reg = match extra {
-                    Some(id) => get(id)?.reg,
-                    None => "0".into(),
-                };
+                let extra = extra.as_ref().map(get).transpose()?;
+                let (kernel, fallback, arg1) = self.emit_gpu_kernel(gpu_fn, 2, extra, ir)?;
                 let ptr_a = self.tmp();
                 let ptr_b = self.tmp();
                 let len = self.tmp();
@@ -1689,10 +1663,82 @@ impl LlvmCodegen<'_> {
                     "  {ptr_a} = load ptr, ptr @tbl_{table}_col_{col_a}\n\
                        {ptr_b} = load ptr, ptr @tbl_{table}_col_{col_b}\n\
                        {len} = load i64, ptr @tbl_{table}_len\n\
-                       call void @axiom_gpu_run_custom_msl2(ptr {ptr_a}, ptr {ptr_b}, i64 {len}, i64 {arg1_reg}, ptr {msl_sym}, ptr {kname_sym}, ptr @axiom_fn_{gpu_fn})\n"
+                       call void @axiom_gpu_run_custom_msl2(ptr {ptr_a}, ptr {ptr_b}, i64 {len}, i64 {arg1}, ptr {kernel}, ptr {fallback})\n"
                 ));
                 Ok("0".into())
             }
         }
+    }
+
+    /// Emit the kernel descriptor and CPU row function of a `@gpu fn` on first use.
+    /// Returns both symbols and the scalar argument as a 64-bit slot.
+    fn emit_gpu_kernel(
+        &mut self,
+        gpu_fn: &str,
+        columns: usize,
+        extra: Option<LlvmVal>,
+        ir: &mut String,
+    ) -> Result<(String, String, String), String> {
+        let f = self
+            .fns
+            .get(gpu_fn)
+            .copied()
+            .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
+        let compiled = compile_gpu_fn(f, columns)?;
+        let kernel = format!("@__{}", compiled.kernel_name);
+        let fallback = format!("@__axiom_cpu_row{columns}_{gpu_fn}");
+        let arg = match (extra, f.params.get(columns)) {
+            (Some(v), Some(p)) => {
+                let reg = self.emit_llvm_coerce(&v, &p.ty, ir);
+                self.box_ty_to_i64(&reg, &p.ty, ir)
+            }
+            _ => "0".into(),
+        };
+        if !self.gpu_kernels.insert(compiled.kernel_name.clone()) {
+            return Ok((kernel, fallback, arg));
+        }
+
+        let name = self.intern_str(&compiled.kernel_name);
+        let short = u64::from(compiled.short) << 1;
+        let (source, reason, flags) = match &compiled.body {
+            GpuKernelBody::Direct(msl) => (self.intern_str(msl), "null".into(), short),
+            GpuKernelBody::Checked(msl) => (self.intern_str(msl), "null".into(), short | 1),
+            GpuKernelBody::CpuOnly(reason) => ("null".into(), self.intern_str(reason), short),
+        };
+        if !matches!(compiled.body, GpuKernelBody::CpuOnly(_)) {
+            self.metal_kernels.push(compiled.kernel_name);
+        }
+
+        // Columns hold 64-bit slots, but bool and f64 functions use other
+        // registers and widths, so the runtime cannot call them directly.
+        let mut body = String::new();
+        let mut args = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let lty = self.llvm_ty(&p.ty);
+            if p.mode == ParamMode::Mut || lty.starts_with('%') {
+                return Err(format!(
+                    "@gpu fn `{gpu_fn}` parameter `{}` must be a scalar value",
+                    p.name
+                ));
+            }
+            let reg = self.unbox_i64_to_ty(&format!("%slot{i}"), &p.ty, &mut body);
+            args.push(format!("{lty} {reg}"));
+        }
+        let ret = self.llvm_ty(&f.ret_ty);
+        if ret.starts_with('%') {
+            return Err(format!("@gpu fn `{gpu_fn}` must return a scalar value"));
+        }
+        body.push_str(&format!(
+            "  %result = call {ret} @axiom_fn_{gpu_fn}({})\n",
+            args.join(", ")
+        ));
+        let result = self.box_ty_to_i64("%result", &f.ret_ty, &mut body);
+        let slots: Vec<_> = (0..=columns).map(|i| format!("i64 %slot{i}")).collect();
+        self.extra_fn_ir.push_str(&format!(
+            "{kernel} = private constant {{ ptr, ptr, ptr, i64 }} {{ ptr {name}, ptr {source}, ptr {reason}, i64 {flags} }}\n\
+             define internal i64 {fallback}({}) {{\n{body}  ret i64 {result}\n}}\n\n",
+            slots.join(", ")
+        ));
+        Ok((kernel, fallback, arg))
     }
 }

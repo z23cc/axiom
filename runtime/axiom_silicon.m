@@ -46,7 +46,7 @@ static id<MTLComputePipelineState> g_tensor_matmul_f32_pso = nil;
 static id<MTLComputePipelineState> g_tensor_add_f32_pso = nil;
 static id<MTLComputePipelineState> g_tensor_gelu_f32_pso = nil;
 static id<MTLComputePipelineState> g_reduce_f32_pso = nil;
-static NSMutableDictionary<NSArray*, id<MTLComputePipelineState>>* g_custom_psos = nil;
+static NSMutableDictionary<NSArray*, NSArray<id<MTLComputePipelineState>>*>* g_custom_psos = nil;
 static id<MTLBuffer> g_mm_buf_a = nil;
 static id<MTLBuffer> g_mm_buf_b = nil;
 static id<MTLBuffer> g_mm_buf_c = nil;
@@ -1213,45 +1213,47 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
 
 // Both @gpu entry points use the same pipeline and dispatch policy. Only
 // report a Metal execution after the command buffer actually completed.
+// cpu_from is the first row left to the CPU.
 static void custom_trace(const char* name, uint64_t len, const char* device,
                          const char* reason, const char* cache, NSUInteger threads,
                          uint64_t pipeline_ns, uint64_t dispatch_ns,
-                         uint64_t threshold, uint64_t init_ns) {
+                         uint64_t threshold, uint64_t init_ns, uint64_t cpu_from) {
     fprintf(stderr, "[axiom-gpu] kernel=%s rows=%llu device=%s reason=%s cache=%s threads=%lu"
-                    " pipeline_ns=%llu dispatch_ns=%llu threshold=%llu init_ns=%llu\n",
+                    " pipeline_ns=%llu dispatch_ns=%llu threshold=%llu init_ns=%llu cpu_from=%llu\n",
             name ? name : "-", (unsigned long long)len, device, reason, cache, (unsigned long)threads,
             (unsigned long long)pipeline_ns, (unsigned long long)dispatch_ns,
-            (unsigned long long)threshold, (unsigned long long)init_ns);
+            (unsigned long long)threshold, (unsigned long long)init_ns,
+            (unsigned long long)cpu_from);
 }
 
-// Rows from which Metal is picked when it is not forced. The CPU traps on
-// overflow and division by zero, MSL floats are narrower and bool columns are
-// read differently, so moving a kernel between devices can change its result.
-// The source text does not carry enough type information to rule that out, so
-// the default stays at 65536 rows. AXIOM_GPU_DEVICE=measured opts loop-free
-// kernels with at most two arithmetic operators in to 262144, near where
-// a warm M5 Max broke even (bench/performance/gpu_crossover.py). The choice must never depend on timing.
-// The matched spellings are the ones codegen_metal.rs emits.
-static uint64_t custom_threshold(const char* source, bool measured) {
-    if (!measured || !source || strstr(source, "for (") || strstr(source, "while (")) return 65536;
-    unsigned ops = 0;
-    // Counts "a + b" and "a += b", not pointer types or includes.
-    for (const char* p = source; (p = strchr(p, ' ')); p++) {
-        if (p[1] && strchr("+-*/%", p[1])) ops++;
-    }
-    return ops <= 2 ? 262144 : 65536;
+// Call with the g_custom_psos lock held.
+static id<MTLComputePipelineState> custom_pso(id<MTLLibrary> lib, NSString* name) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    return fn ? [g_dev newComputePipelineStateWithFunction:fn error:NULL] : nil;
 }
 
-static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
-                         const char* source, const char* name) {
+// Runs the leading rows of a map on Metal and returns how many. The caller
+// continues on the CPU from there, so a faulting row traps with the usual
+// message after the rows before it are written and with later rows untouched.
+//
+// Metal is picked from 65536 rows when it is not forced. AXIOM_GPU_DEVICE=measured
+// raises that to 262144 for short kernels, near where a warm M5 Max broke even
+// (bench/performance/gpu_crossover.py). The choice must never depend on timing.
+static uint64_t custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
+                             const AxGpuKernel* k) {
+    const char* name = k->name;
+    const char* source = k->source;
+    bool checked = k->flags & AX_GPU_CHECKED;
     const char* device = getenv("AXIOM_GPU_DEVICE");
     const char* trace = getenv("AXIOM_GPU_TRACE");
     bool timing = trace && !strcmp(trace, "1");
     const char* reason = NULL;
-    uint64_t threshold = custom_threshold(source, device && !strcmp(device, "measured"));
+    bool measured = device && !strcmp(device, "measured");
+    uint64_t threshold = measured && (k->flags & AX_GPU_SHORT) ? 262144 : 65536;
     uint64_t init_ns = 0;
     if (device && !strcmp(device, "cpu")) reason = "forced";
     else if (len < threshold && !(device && !strcmp(device, "metal"))) reason = "threshold";
+    else if (k->cpu_reason) reason = k->cpu_reason;
     else if (!source || !name) reason = "no_source";
     // thread_position_in_grid is uint in the emitted kernels.
     else if (len > UINT32_MAX) reason = "grid_limit";
@@ -1262,70 +1264,85 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
         if (!g_dev || !g_queue) reason = "unavailable";
     }
     if (reason) {
-        if (timing) custom_trace(name, len, "cpu", reason, "none", 0, 0, 0, threshold, init_ns);
-        return false;
+        if (timing) custom_trace(name, len, "cpu", reason, "none", 0, 0, 0, threshold, init_ns, 0);
+        return 0;
     }
     @autoreleasepool {
         NSString* kernel = [NSString stringWithUTF8String:name];
         NSString* src = [NSString stringWithUTF8String:source];
         if (!kernel || !src) {
-            if (timing) custom_trace(name, len, "cpu", "invalid_source", "none", 0, 0, 0, threshold, init_ns);
-            return false;
+            if (timing) custom_trace(name, len, "cpu", "invalid_source", "none", 0, 0, 0, threshold, init_ns, 0);
+            return 0;
         }
         // Names can be reused by another module. Compile options are fixed.
         NSArray* key = @[kernel, src];
-        id<MTLComputePipelineState> pso;
+        // Checked kernels have two passes: find the first fault, then write.
+        NSArray<id<MTLComputePipelineState>>* psos;
         const char* cache;
         uint64_t start = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         @synchronized (g_custom_psos) {
-            pso = g_custom_psos[key];
-            cache = pso ? "hit" : "miss";
-            if (!pso) {
+            psos = g_custom_psos[key];
+            cache = psos ? "hit" : "miss";
+            if (!psos) {
                 id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:NULL];
-                id<MTLFunction> fn = [lib newFunctionWithName:kernel];
-                if (fn) pso = [g_dev newComputePipelineStateWithFunction:fn error:NULL];
-                if (pso) g_custom_psos[key] = pso;
+                id<MTLComputePipelineState> check = checked ? custom_pso(lib, @"axiom_first_fault") : nil;
+                id<MTLComputePipelineState> write = custom_pso(lib, kernel);
+                if (write && !checked) psos = @[write];
+                if (write && check) psos = @[check, write];
+                if (psos) g_custom_psos[key] = psos;
             }
         }
         uint64_t pipeline_ns = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start : 0;
-        if (!pso) {
-            if (timing) custom_trace(name, len, "cpu", "pipeline", cache, 0, pipeline_ns, 0, threshold, init_ns);
-            return false;
+        if (!psos) {
+            if (timing) custom_trace(name, len, "cpu", "pipeline", cache, 0, pipeline_ns, 0, threshold, init_ns, 0);
+            return 0;
         }
         size_t bytes = align_page((size_t)len * sizeof(uint64_t));
         id<MTLBuffer> first = [g_dev newBufferWithBytesNoCopy:a length:bytes options:MTLResourceStorageModeShared deallocator:nil];
-        id<MTLBuffer> second = b ? [g_dev newBufferWithBytesNoCopy:b length:bytes options:MTLResourceStorageModeShared deallocator:nil] : nil;
-        if (!first || (b && !second)) {
-            if (timing) custom_trace(name, len, "cpu", "buffer", cache, 0, pipeline_ns, 0, threshold, init_ns);
-            return false;
+        // One buffer for one column, or Metal would not order the two passes.
+        id<MTLBuffer> second = !b || a == b ? first
+            : [g_dev newBufferWithBytesNoCopy:b length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+        const uint32_t no_fault = UINT32_MAX;
+        id<MTLBuffer> stop = checked ? [g_dev newBufferWithBytes:&no_fault length:sizeof(no_fault)
+                                                         options:MTLResourceStorageModeShared] : nil;
+        if (!first || !second || (checked && !stop)) {
+            if (timing) custom_trace(name, len, "cpu", "buffer", cache, 0, pipeline_ns, 0, threshold, init_ns, 0);
+            return 0;
         }
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) {
-            if (timing) custom_trace(name, len, "cpu", "encoder", cache, 0, pipeline_ns, 0, threshold, init_ns);
-            return false;
+            if (timing) custom_trace(name, len, "cpu", "encoder", cache, 0, pipeline_ns, 0, threshold, init_ns, 0);
+            return 0;
         }
         NSUInteger threads = 256;
         const char* size = getenv("AXIOM_GPU_THREADS");
         if (size && !strcmp(size, "64")) threads = 64;
         if (size && !strcmp(size, "128")) threads = 128;
-        threads = MIN(threads, pso.maxTotalThreadsPerThreadgroup);
-        [enc setComputePipelineState:pso];
+        for (id<MTLComputePipelineState> pso in psos) {
+            threads = MIN(threads, pso.maxTotalThreadsPerThreadgroup);
+        }
         [enc setBuffer:first offset:0 atIndex:0];
         if (b) [enc setBuffer:second offset:0 atIndex:1];
         [enc setBytes:&arg length:sizeof(arg) atIndex:b ? 2 : 1];
-        [enc setBytes:&len length:sizeof(len) atIndex:b ? 3 : 2];
-        [enc dispatchThreads:MTLSizeMake((NSUInteger)len, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        if (checked) [enc setBuffer:stop offset:0 atIndex:b ? 3 : 2];
+        // A serial encoder finishes the check before the second pass reads stop.
+        for (id<MTLComputePipelineState> pso in psos) {
+            [enc setComputePipelineState:pso];
+            [enc dispatchThreads:MTLSizeMake((NSUInteger)len, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        }
         [enc endEncoding];
         if (timing) start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cmd commit];
         [cmd waitUntilCompleted];
         bool completed = cmd.status == MTLCommandBufferStatusCompleted;
+        uint64_t done = completed && checked ? MIN(len, (uint64_t)*(const uint32_t*)[stop contents]) : len;
         if (timing) {
             uint64_t dispatch_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-            custom_trace(name, len, "metal", completed ? "completed" : "failed", cache, threads,
-                         pipeline_ns, dispatch_ns, threshold, init_ns);
+            const char* ran = done == len ? "metal" : done ? "mixed" : "cpu";
+            custom_trace(name, len, ran, !completed ? "failed" : done == len ? "completed" : "replay",
+                         cache, threads, pipeline_ns, dispatch_ns, threshold, init_ns, done);
         }
         if (!completed) {
             // The kernel may already have written a prefix. Retrying on CPU
@@ -1333,7 +1350,7 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
             fprintf(stderr, "Axiom: Metal execution failed for %s\n", name);
             abort();
         }
-        return true;
+        return done;
     }
 }
 
@@ -1341,14 +1358,13 @@ void axiom_gpu_run_custom_msl(
     uint64_t* col,
     uint64_t len,
     uint64_t arg1,
-    const char* msl_src,
-    const char* kernel_name,
+    const AxGpuKernel* kernel,
     axiom_gpu_cpu_fallback_fn fallback)
 {
     if (len == 0 || col == NULL) return;
-    if (custom_metal(col, NULL, len, arg1, msl_src, kernel_name)) return;
+    uint64_t done = custom_metal(col, NULL, len, arg1, kernel);
     if (fallback != NULL) {
-        for (uint64_t i = 0; i < len; i++) {
+        for (uint64_t i = done; i < len; i++) {
             col[i] = fallback(col[i], arg1);
         }
     }
@@ -1886,14 +1902,13 @@ void axiom_gpu_run_custom_msl2(
     uint64_t* col_b,
     uint64_t len,
     uint64_t arg1,
-    const char* msl_src,
-    const char* kernel_name,
+    const AxGpuKernel* kernel,
     axiom_gpu_cpu_fallback2_fn fallback)
 {
     if (len == 0 || col_a == NULL || col_b == NULL) return;
-    if (custom_metal(col_a, col_b, len, arg1, msl_src, kernel_name)) return;
+    uint64_t done = custom_metal(col_a, col_b, len, arg1, kernel);
     if (fallback != NULL) {
-        for (uint64_t i = 0; i < len; i++) {
+        for (uint64_t i = done; i < len; i++) {
             col_a[i] = fallback(col_a[i], col_b[i], arg1);
         }
     }

@@ -38,13 +38,11 @@ void axiom_gpu_run_custom_msl(
     uint64_t* col,
     uint64_t len,
     uint64_t arg1,
-    const char* msl_src,
-    const char* kernel_name,
+    const AxGpuKernel* kernel,
     axiom_gpu_cpu_fallback_fn fallback)
 {
-    (void)msl_src;
     if (len == 0 || col == NULL || fallback == NULL) return;
-    custom_trace(kernel_name, len);
+    custom_trace(kernel->name, len);
     for (uint64_t i = 0; i < len; i++) {
         col[i] = fallback(col[i], arg1);
     }
@@ -91,13 +89,11 @@ void axiom_gpu_run_custom_msl2(
     uint64_t* col_b,
     uint64_t len,
     uint64_t arg1,
-    const char* msl_src,
-    const char* kernel_name,
+    const AxGpuKernel* kernel,
     axiom_gpu_cpu_fallback2_fn fallback)
 {
-    (void)msl_src;
     if (len == 0 || col_a == NULL || col_b == NULL || fallback == NULL) return;
-    custom_trace(kernel_name, len);
+    custom_trace(kernel->name, len);
     for (uint64_t i = 0; i < len; i++) {
         col_a[i] = fallback(col_a[i], col_b[i], arg1);
     }

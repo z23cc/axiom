@@ -1121,7 +1121,8 @@ fn main() -> u64 uses { Console, Data, Gpu, Io } {
     let module = parse_module(&[kernels, main].concat()).unwrap();
     let bin = std::env::temp_dir().join(format!("axiom_gpu_limits_{}", std::process::id()));
     let built = compile_to_native(&module, &BTreeSet::new(), &bin, false).unwrap();
-    // Kernel, default limit, measured limit. Only the last map uses floating point.
+    // Kernel, default limit, measured limit. The last map uses floating point,
+    // never runs on Metal and so has no measured limit.
     let cases = [
         ("axiom_kernel_light", 65_536, 262_144),
         ("axiom_kernel2_light2", 65_536, 262_144),
@@ -1133,7 +1134,7 @@ fn main() -> u64 uses { Console, Data, Gpu, Io } {
         ("axiom_kernel_signed_map", 65_536, 262_144),
         ("axiom_kernel_repeated", 65_536, 65_536),
         ("axiom_kernel_three", 65_536, 65_536),
-        ("axiom_kernel_floating", 65_536, 262_144),
+        ("axiom_kernel_floating", 65_536, 65_536),
     ];
     for rows in [262_143_u64, 262_144, 65_535, 65_536] {
         let run = |mode: &str| {
@@ -1171,7 +1172,7 @@ fn main() -> u64 uses { Console, Data, Gpu, Io } {
         }
     }
 
-    // With the device unset, x + u64::MAX must still try Metal. CPU fallback can trap.
+    // With the device unset, x + u64::MAX must still try Metal before the CPU traps.
     let overflow = Command::new(&built.bin_path)
         .arg("100000")
         .env_remove("AXIOM_GPU_DEVICE")
