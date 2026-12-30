@@ -705,13 +705,14 @@ void ax_jit_call(void* run, axiom_par_task_fn fn, void* ctx) {
 
 // A handler can start another server, so look again after each one.
 static void ax_jit_stop_servers(AxJitFault* run) {
-    atomic_store_explicit(&run->io_ends_us, ax_platform_timer_us() + 1000000, memory_order_release);
-    for (;;) {
+    for (int first = 1;; first = 0) {
         pthread_mutex_lock(&run->lock);
         AxJitServer* server = run->servers;
         if (server) run->servers = server->next;
         pthread_mutex_unlock(&run->lock);
         if (!server) return;
+        if (first)
+            atomic_store_explicit(&run->io_ends_us, ax_platform_timer_us() + 1000000, memory_order_release);
         server->stop(server);
     }
 }
@@ -740,7 +741,7 @@ int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out) {
     if (g_ax_mem_scope && __atomic_load_n(&g_ax_mem_scope->active_spawns, __ATOMIC_ACQUIRE) > 0)
         ax_wait_for_spawns(g_ax_mem_scope, NULL);
     // Only now can no task start a server or wait for the reply of one.
-    if (fault.servers) ax_jit_stop_servers(&fault);
+    ax_jit_stop_servers(&fault);
     // A child may already have finished before the join check. Discard
     // cached lengths before JIT handles or code addresses can be reused.
     ax_str_len_forget_all();

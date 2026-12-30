@@ -448,7 +448,10 @@ static uint64_t ax_now_ms(void) { return ax_platform_timer_us() / 1000; }
 static size_t ax_tcp_unsent(const AxTcpConn* c) { return c->out_len - c->out_start; }
 
 static void ax_tcp_free(AxTcpServer* s, AxTcpConn* c) {
-    // Signal EOF even if a concurrent fork still holds a copy of this descriptor.
+    // A concurrent fork can still hold a copy of this descriptor. Then close neither signals EOF nor
+    // takes it out of epoll, whose next event would name the freed connection.
+    ax_tcp_watch(s, c->fd, c, c->interest, 0);
+    c->interest = 0;
     shutdown(c->fd, SHUT_WR);
     // Closing with unread bytes resets the connection, and the client can lose the last replies.
     char rest[4096];
@@ -1105,6 +1108,7 @@ static void* ax_http_loop(void* raw) {
     s->ready_first = s->ready_last = NULL;
     for (AxTcpConn *c = s->conns, *next; c; c = next) {
         next = c->next;
+        c->ready = 0;
         if (c->busy) continue;
         c->closing = 1;
         c->linger = 0;

@@ -61,7 +61,11 @@ impl Gate {
 }
 
 fn go_on(mut gate: TcpStream) {
-    gate.write_all(b"HTTP/1.1 200 OK\r\n\r\nok").unwrap();
+    if let Err(e) = gate.write_all(b"HTTP/1.1 200 OK\r\n\r\nok") {
+        // A fault in another thread of the program ends its wait early.
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        assert!(matches!(e.kind(), BrokenPipe | ConnectionReset), "{e}");
+    }
 }
 
 struct Native {
@@ -311,6 +315,48 @@ fn a_jit_server_ends_with_its_program() {
         },
     );
     assert!(run.is_ok(), "{run:?}");
+}
+
+#[test]
+fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
+    for mode in MODES {
+        let gate = Gate::new();
+        let inner = Gate::new();
+        let source = program(
+            &format!(
+                r#"fn hello(param: str, _body: str) -> str {{ f"hi {{param}}" }}
+                fn nested(_param: str, _body: str) -> str uses {{ Net }} {{
+                    let go = sanitize(Net.http_get("127.0.0.1", {}, "/0"));
+                    let r = HttpRouter.new();
+                    r.route_fn("GET", "/hi/:n", hello);
+                    f"{{r.{mode}(0)}}"
+                }}"#,
+                inner.port()
+            ),
+            &format!(
+                r#"let r = HttpRouter.new();
+                r.route_fn("GET", "/nested", nested);
+                let port = r.{mode}(0);"#
+            ),
+            gate.port(),
+        );
+        let run = std::thread::spawn(move || jit(&source));
+        let (port, waiting) = gate.told();
+        let mut client = connect(port);
+        client.write_all(b"GET /nested HTTP/1.1\r\n\r\n").unwrap();
+        let (_, handler) = inner.told();
+        go_on(waiting);
+        // `main` ends now, and the run waits for the handler, which only then starts its server.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!run.is_finished());
+        go_on(handler);
+        assert_eq!(run.join().unwrap(), Ok(u64::from(port)));
+        let (status, second) = read_reply(&mut client);
+        assert_eq!(status, 200);
+        let second: u16 = second.parse().unwrap();
+        assert_ne!(second, 0);
+        assert!(TcpStream::connect(("127.0.0.1", second)).is_err());
+    }
 }
 
 #[test]

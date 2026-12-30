@@ -5,14 +5,14 @@
 #define AX_EVENT_QUEUE
 typedef struct epoll_event AxEvent;
 
-static int ax_queue_open(void) { return epoll_create1(0); }
+static inline int ax_queue_open(void) { return epoll_create1(0); }
 #elif defined(__APPLE__)
 #include <sys/event.h>
 #include <sys/time.h>
 #define AX_EVENT_QUEUE
 typedef struct kevent AxEvent;
 
-static int ax_queue_open(void) { return kqueue(); }
+static inline int ax_queue_open(void) { return kqueue(); }
 #else
 #include <poll.h>
 #endif
