@@ -1,0 +1,23 @@
+module replay
+
+import ledger;
+
+fn replay() -> Result<Transition, LedgerError> {
+    let start = initial(50, 10);
+    let first = Command { id: 1, from: 0, amount: 12 };
+    let sent = apply(start, first)?;
+    let retry = apply(sent.state, first)?;
+    let duplicate = match retry.event {
+        Option<Event>.None => true,
+        Option<Event>.Some(_) => false,
+    };
+    if !duplicate { return reject(2); }
+    apply(retry.state, Command { id: 3, from: 1, amount: 4 })
+}
+
+fn main() -> u64 {
+    match replay() {
+        Result<Transition, LedgerError>.Ok(ok) => ok.value.state.left,
+        Result<Transition, LedgerError>.Err(err) => err.error.code,
+    }
+}

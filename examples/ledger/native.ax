@@ -1,0 +1,18 @@
+module native
+import ledger;
+import gateway;
+
+// This loopback preview uses a fixed account and a fresh state per request.
+fn preview(_param: str, body: str) -> str {
+    let reply = dispatch_request(initial(100, 0), 0, body);
+    reply.body
+}
+
+fn main() -> u64 uses { Net } {
+    let mut router = HttpRouter.new();
+    router.route_fn("POST", "/preview", preview);
+    let port = router.serve(0);
+    let body = "{\"id\":1,\"from\":0,\"amount\":42}";
+    let result = sanitize(Net.http_post("127.0.0.1", port, "/preview", body));
+    if Str.eq(result, "{\"code\":0,\"left\":58,\"right\":42,\"event\":true}") { 42 } else { 0 }
+}

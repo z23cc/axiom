@@ -1,0 +1,91 @@
+# Offline two-account ledger
+
+Import `ledger` and start with `initial(left, right)`. All balances, request IDs,
+account numbers and amounts are unsigned 64-bit integers. Keep the entire
+returned `State` between calls, including `last_id`, `last_from` and
+`last_amount`. The initial request ID marker is zero.
+
+`apply(state, command) -> Result<Transition, LedgerError>` takes a
+`Command { id, from, amount }`. Source 0 moves funds from left to right.
+Source 1 moves them from right to left. Amounts must be positive.
+
+- A new ID must exceed the last successful ID. Gaps are allowed. On success,
+  replace the state with `transition.state`. The returned `transition.event`
+  is `Some(Event)` containing the accepted ID, source and amount.
+- An exact retry of the last successful command returns the same state and
+  `None`. Only this one command is remembered. Once a later ID succeeds,
+  the old ID is stale. The maximum ID cannot be incremented or wrapped.
+- On `Err`, keep the input state. No event or new state is returned.
+  A failed new ID can be reused until a success reaches or passes it.
+
+The first matching error wins.
+
+| Code | Condition |
+| --- | --- |
+| 1 | Zero ID or ID older than the last success |
+| 2 | Last successful ID reused with a different source or amount |
+| 3 | Source outside 0 and 1 |
+| 4 | Zero amount |
+| 5 | Source balance below the amount |
+| 6 | Destination balance would exceed the maximum u64 |
+
+The module performs no storage or I/O. A host must serialize updates to a
+given state and persist the replay fields with the balances. Deliver events
+only for committed changes.
+
+## Replay from the repository root
+
+With the Axiom CLI on PATH, run
+
+```sh
+axiom check examples/ledger/replay.ax --strength
+axiom run examples/ledger/replay.ax
+axiom build examples/ledger/replay.ax --target native -o /tmp/ledger-replay --run
+axiom build examples/ledger/replay.ax --target wasm -o /tmp/ledger-replay.wasm
+node -e '
+const bytes = require("node:fs").readFileSync("/tmp/ledger-replay.wasm")
+const unexpected = () => { throw Error("unexpected host call") }
+const env = { rpc_call: unexpected, clock_now: unexpected, console_i64: unexpected }
+console.log(new WebAssembly.Instance(new WebAssembly.Module(bytes), { env }).exports.main())
+'
+```
+
+Starting at (50, 10), ID 1 transfers 12 to the right, its retry changes
+nothing, and ID 3 transfers 4 back. The final balances are (42, 18).
+The example returns the left balance, printed as `42n` by Node.
+
+The scalar contracts prove exact subtraction and addition under their
+respective bounds. Each change has the same magnitude, so conservation
+does not require forming a potentially overflowing sum of both balances.
+The strength report covers `debit` and `credit`. The branching logic in
+`apply` is tested separately and has no whole-function SMT proof.
+
+## A JSON transfer through two hosts
+
+`gateway.ax` takes the current state, the account authorized by the host
+and a JSON body. It returns the new state and the response as values.
+For example, from balances (100, 0) and account 0 send
+
+```json
+{"id":1,"from":0,"amount":42}
+```
+
+The response is `{"code":0,"left":58,"right":42,"event":true}`.
+Pass the resulting state to the same call and only `event` changes to
+false. A malformed request, absent field or invalid field type gives
+code 7. A principal mismatch gives code 8. Both preserve the input state.
+The [JSON reader](../../docs/std-json-value.md) selects the first
+occurrence of a repeated key.
+
+```sh
+axiom build examples/ledger/native.ax --target native -o /tmp/ledger-local --run
+axiom build examples/ledger/edge.ax --target wasi -o /tmp/ledger-edge.wasm
+node examples/ledger/edge.cjs /tmp/ledger-edge.wasm
+```
+
+The native example starts a local HttpRouter, posts to `/preview` and
+checks the reply. It uses a fixed account and initializes a fresh preview
+per request. The WASI example applies and retries a command in memory.
+Each prints 42 on success. Neither host authenticates users or persists
+funds. A production host must authenticate the principal independently,
+serialize state updates and commit the event with the state.

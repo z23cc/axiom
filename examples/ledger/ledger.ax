@@ -1,0 +1,67 @@
+pure module ledger
+
+struct State {
+    left: u64,
+    right: u64,
+    last_id: u64,
+    last_from: u64,
+    last_amount: u64,
+}
+
+struct Command { id: u64, from: u64, amount: u64 }
+struct Event { id: u64, from: u64, amount: u64 }
+struct Transition { state: State, event: Option<Event> }
+struct LedgerError { code: u64 }
+
+fn initial(left: u64, right: u64) -> State {
+    State { left: left, right: right, last_id: 0, last_from: 0, last_amount: 0 }
+}
+
+fn debit(balance: u64, amount: u64) -> u64
+    requires { amount > 0, amount <= balance }
+    ensures |r| { r < balance, r == balance - amount, r + amount == balance }
+{
+    balance - amount
+}
+
+fn credit(balance: u64, amount: u64) -> u64
+    requires { amount > 0, amount <= 18446744073709551615 - balance }
+    ensures |r| { r > balance, r == balance + amount, r - amount == balance }
+{
+    balance + amount
+}
+
+fn reject(code: u64) -> Result<Transition, LedgerError> {
+    Result<Transition, LedgerError>.Err { error: LedgerError { code: code } }
+}
+
+fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
+    if command.id == 0 || command.id < state.last_id { return reject(1); }
+    if command.id == state.last_id {
+        if command.from != state.last_from || command.amount != state.last_amount {
+            return reject(2);
+        }
+        return Result<Transition, LedgerError>.Ok { value: Transition { state: state, event: Option<Event>.None } };
+    }
+    if command.from > 1 { return reject(3); }
+    if command.amount == 0 { return reject(4); }
+
+    let forward = command.from == 0;
+    let source = if forward { state.left } else { state.right };
+    let destination = if forward { state.right } else { state.left };
+    if command.amount > source { return reject(5); }
+    if command.amount > 18446744073709551615 - destination { return reject(6); }
+    let remaining = debit(source, command.amount);
+    let received = credit(destination, command.amount);
+
+    let next = State {
+        left: if forward { remaining } else { received },
+        right: if forward { received } else { remaining },
+        last_id: command.id,
+        last_from: command.from,
+        last_amount: command.amount,
+    };
+    let event = Event { id: command.id, from: command.from, amount: command.amount };
+    let change = Transition { state: next, event: Option<Event>.Some { value: event } };
+    Result<Transition, LedgerError>.Ok { value: change }
+}

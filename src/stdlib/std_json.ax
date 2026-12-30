@@ -21,7 +21,7 @@ fn __json_is_hex(b: u64) -> bool {
     (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
 }
 
-fn __json_skip_ws(s: str, pos: u64, n: u64) -> u64 {
+pub fn __json_skip_ws(s: str, pos: u64, n: u64) -> u64 {
     let mut i: u64 = pos;
     while i < n && __json_is_ws(Str.byte_at(s, i)) {
         i = i + 1;
@@ -44,7 +44,7 @@ fn __json_match_lit(s: str, pos: u64, n: u64, lit: str) -> bool {
     true
 }
 
-fn __json_skip_string(s: str, pos: u64, n: u64) -> u64 {
+pub fn __json_skip_string(s: str, pos: u64, n: u64) -> u64 {
     if pos >= n || Str.byte_at(s, pos) != 0x22 {
         return n + 1;
     }
@@ -141,7 +141,7 @@ fn __json_skip_number(s: str, pos: u64, n: u64) -> u64 {
     i
 }
 
-fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
+pub fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
     if depth > 64 {
         return n + 1;
     }
@@ -232,7 +232,7 @@ fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
     __json_skip_number(s, p, n)
 }
 
-fn __json_u64_to_str(v: u64) -> str {
+pub fn __json_u64_to_str(v: u64) -> str {
     if v == 0 {
         return "0";
     }
@@ -279,6 +279,13 @@ fn __json_escape_str(s: str) -> str {
                 }
             }
         }
+        if b < 0x20 && !needs_esc {
+            let hex: str = "0123456789abcdef";
+            let hi: u64 = b / 16;
+            let lo: u64 = b % 16;
+            rep = Str.concat("\\u00", Str.concat(Str.slice(hex, hi, hi + 1), Str.slice(hex, lo, lo + 1)));
+            needs_esc = true;
+        }
         if needs_esc {
             if i > chunk_start {
                 out = Str.concat(out, Str.slice(s, chunk_start, i));
@@ -297,7 +304,7 @@ fn __json_escape_str(s: str) -> str {
     out
 }
 
-fn __json_unescape_str(s: str, start: u64, end: u64) -> str {
+pub fn __json_unescape_str(s: str, start: u64, end: u64) -> str {
     let mut has_bs: bool = false;
     let mut scan: u64 = start;
     while scan < end {

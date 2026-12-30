@@ -21,6 +21,7 @@ pub(crate) fn module_source(name: &str) -> Option<&'static str> {
         "std_collections" => Some(include_str!("std_collections.ax")),
         "std_codec" => Some(include_str!("std_codec.ax")),
         "std_bytes" => Some(include_str!("std_bytes.ax")),
+        "std_json_value" => Some(include_str!("std_json_value.ax")),
         "std_json" => Some(include_str!("std_json.ax")),
         "std_http" => Some(include_str!("std_http.ax")),
         "std_gguf" => Some(include_str!("std_gguf.ax")),

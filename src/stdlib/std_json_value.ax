@@ -1,0 +1,259 @@
+pure module std_json_value
+
+pub struct JsonBuilder {
+    priv fields: str,
+}
+
+pub fn json_builder() -> JsonBuilder {
+    JsonBuilder { fields: "" }
+}
+
+fn __jv_quote(s: str) -> str {
+    Str.concat("\"", Str.concat(Json.escape(s), "\""))
+}
+
+fn __jv_add(b: JsonBuilder, key: str, encoded: str) -> JsonBuilder {
+    let mut prefix: str = b.fields;
+    if Str.len(prefix) != 0 {
+        prefix = Str.concat(prefix, ",");
+    }
+    let field: str = Str.concat(__jv_quote(key), Str.concat(":", encoded));
+    JsonBuilder { fields: Str.concat(prefix, field) }
+}
+
+pub fn json_add_str(b: JsonBuilder, key: str, value: str) -> JsonBuilder {
+    __jv_add(b, key, __jv_quote(value))
+}
+
+pub fn json_add_bool(b: JsonBuilder, key: str, value: bool) -> JsonBuilder {
+    if value {
+        return __jv_add(b, key, "true");
+    }
+    __jv_add(b, key, "false")
+}
+
+pub fn json_add_u64(b: JsonBuilder, key: str, value: u64) -> JsonBuilder {
+    __jv_add(b, key, __json_u64_to_str(value))
+}
+
+pub fn json_finish(b: JsonBuilder) -> str {
+    Str.concat("{", Str.concat(b.fields, "}"))
+}
+
+// Empty text is never a JSON token, including for null and the empty string.
+pub struct JsonValue {
+    priv raw: str,
+}
+
+pub fn json_value(s: str) -> JsonValue {
+    let n: u64 = Str.len(s);
+    let start: u64 = __json_skip_ws(s, 0, n);
+    let end: u64 = __json_skip_value(s, start, n, 0);
+    if end > n || __json_skip_ws(s, end, n) != n {
+        return JsonValue { raw: "" };
+    }
+    JsonValue { raw: Str.slice(s, start, end) }
+}
+
+pub fn json_valid(v: JsonValue) -> bool {
+    Str.len(v.raw) != 0
+}
+
+pub fn json_is_bool(v: JsonValue) -> bool {
+    Str.eq(v.raw, "true") || Str.eq(v.raw, "false")
+}
+
+pub fn json_as_bool(v: JsonValue) -> bool {
+    Str.eq(v.raw, "true")
+}
+
+pub fn json_is_u64(v: JsonValue) -> bool {
+    let s: str = v.raw;
+    let n: u64 = Str.len(s);
+    if n == 0 || n > 20 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    let mut smaller: bool = n < 20;
+    while i < n {
+        let c: u64 = Str.byte_at(s, i);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        if !smaller {
+            let limit: u64 = Str.byte_at("18446744073709551615", i);
+            if c > limit {
+                return false;
+            }
+            smaller = c < limit;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn json_as_u64(v: JsonValue) -> u64 {
+    if json_is_u64(v) {
+        return Str.to_u64(v.raw);
+    }
+    0
+}
+
+fn __jv_hex(c: u64) -> u64 {
+    if c <= 57 {
+        return c - 48;
+    }
+    if c <= 70 {
+        return c - 55;
+    }
+    c - 87
+}
+
+// Str has no scalar constructor. Fail closed on unrepresentable escapes.
+// The result retains its quotes so an empty decoded string is unambiguous.
+fn __jv_decode(s: str, start: u64, end: u64) -> str {
+    let ascii: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let mut i: u64 = start + 1;
+    let mut chunk: u64 = i;
+    let mut out: str = "\"";
+    while i < end - 1 {
+        if Str.byte_at(s, i) == 92 {
+            out = Str.concat(out, Str.slice(s, chunk, i));
+            let esc: u64 = Str.byte_at(s, i + 1);
+            if esc == 117 {
+                let mut c: u64 = 0;
+                let mut j: u64 = i + 2;
+                while j < i + 6 {
+                    c = c * 16 + __jv_hex(Str.byte_at(s, j));
+                    j = j + 1;
+                }
+                if c >= 32 && c <= 126 {
+                    out = Str.concat(out, Str.slice(ascii, c - 32, c - 31));
+                } else {
+                    if c != 9 && c != 10 && c != 13 {
+                        return "";
+                    }
+                    let controls: str = "\t\n  \r";
+                    out = Str.concat(out, Str.slice(controls, c - 9, c - 8));
+                }
+                i = i + 6;
+            } else {
+                if esc == 98 || esc == 102 {
+                    return "";
+                }
+                out = Str.concat(out, __json_unescape_str(s, i, i + 2));
+                i = i + 2;
+            }
+            chunk = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if chunk == start + 1 {
+        return Str.slice(s, start, end);
+    }
+    Str.concat(out, Str.slice(s, chunk, end))
+}
+
+pub fn json_is_str(v: JsonValue) -> bool {
+    let n: u64 = Str.len(v.raw);
+    if n < 2 || Str.byte_at(v.raw, 0) != 34 {
+        return false;
+    }
+    Str.len(__jv_decode(v.raw, 0, n)) != 0
+}
+
+pub fn json_as_str(v: JsonValue) -> str {
+    let n: u64 = Str.len(v.raw);
+    if n < 2 || Str.byte_at(v.raw, 0) != 34 {
+        return "";
+    }
+    let decoded: str = __jv_decode(v.raw, 0, n);
+    if Str.len(decoded) == 0 {
+        return "";
+    }
+    Str.slice(decoded, 1, Str.len(decoded) - 1)
+}
+
+// The root scan already checked each delimiter and the entire suffix.
+fn __jv_child(s: str, object: bool, key: str, index: u64) -> JsonValue {
+    let n: u64 = Str.len(s);
+    if n < 2 {
+        return JsonValue { raw: "" };
+    }
+    let first: u64 = Str.byte_at(s, 0);
+    if (object && first != 123) || (!object && first != 91) {
+        return JsonValue { raw: "" };
+    }
+    let mut p: u64 = __json_skip_ws(s, 1, n);
+    let mut i: u64 = 0;
+    while p < n - 1 {
+        let mut hit: bool = i == index;
+        if object {
+            let after: u64 = __json_skip_string(s, p, n);
+            let decoded: str = __jv_decode(s, p, after);
+            hit = false;
+            if Str.len(decoded) >= 2 {
+                hit = Str.eq(Str.slice(decoded, 1, Str.len(decoded) - 1), key);
+            }
+            let colon: u64 = __json_skip_ws(s, after, n);
+            p = __json_skip_ws(s, colon + 1, n);
+        }
+        let end: u64 = __json_skip_value(s, p, n, 0);
+        if hit {
+            return JsonValue { raw: Str.slice(s, p, end) };
+        }
+        let sep: u64 = __json_skip_ws(s, end, n);
+        p = __json_skip_ws(s, sep + 1, n);
+        i = i + 1;
+    }
+    JsonValue { raw: "" }
+}
+
+pub fn json_field(v: JsonValue, key: str) -> JsonValue {
+    __jv_child(v.raw, true, key, 0)
+}
+
+pub fn json_at(v: JsonValue, index: u64) -> JsonValue {
+    __jv_child(v.raw, false, "", index)
+}
+
+enum JsonReadError { InvalidDocument, Missing, ExpectedU64, ExpectedBool, ExpectedStr }
+
+pub fn json_parse_value(text: str) -> Result<JsonValue, JsonReadError> {
+    let value = json_value(text);
+    if !json_valid(value) {
+        return Result<JsonValue, JsonReadError>.Err { error: JsonReadError.InvalidDocument };
+    }
+    Result<JsonValue, JsonReadError>.Ok { value: value }
+}
+
+pub fn json_read_u64(v: JsonValue) -> Result<u64, JsonReadError> {
+    if !json_valid(v) {
+        return Result<u64, JsonReadError>.Err { error: JsonReadError.Missing };
+    }
+    if !json_is_u64(v) {
+        return Result<u64, JsonReadError>.Err { error: JsonReadError.ExpectedU64 };
+    }
+    Result<u64, JsonReadError>.Ok { value: json_as_u64(v) }
+}
+
+pub fn json_read_bool(v: JsonValue) -> Result<bool, JsonReadError> {
+    if !json_valid(v) {
+        return Result<bool, JsonReadError>.Err { error: JsonReadError.Missing };
+    }
+    if !json_is_bool(v) {
+        return Result<bool, JsonReadError>.Err { error: JsonReadError.ExpectedBool };
+    }
+    Result<bool, JsonReadError>.Ok { value: json_as_bool(v) }
+}
+
+pub fn json_read_str(v: JsonValue) -> Result<str, JsonReadError> {
+    if !json_valid(v) {
+        return Result<str, JsonReadError>.Err { error: JsonReadError.Missing };
+    }
+    if !json_is_str(v) {
+        return Result<str, JsonReadError>.Err { error: JsonReadError.ExpectedStr };
+    }
+    Result<str, JsonReadError>.Ok { value: json_as_str(v) }
+}

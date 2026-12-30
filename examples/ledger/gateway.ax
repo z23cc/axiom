@@ -1,0 +1,47 @@
+pure module gateway
+import ledger;
+import std_json_value;
+
+struct Reply { state: State, body: str }
+
+fn encode_reply(state: State, code: u64, emitted: bool) -> Reply {
+    let a = json_add_u64(json_builder(), "code", code);
+    let b = json_add_u64(a, "left", state.left);
+    let c = json_add_u64(b, "right", state.right);
+    let d = json_add_bool(c, "event", emitted);
+    Reply { state: state, body: json_finish(d) }
+}
+
+fn decode_command(body: str) -> Result<Command, JsonReadError> {
+    let request = json_parse_value(body)?;
+    let id = json_read_u64(json_field(request, "id"))?;
+    let from = json_read_u64(json_field(request, "from"))?;
+    let amount = json_read_u64(json_field(request, "amount"))?;
+    Result<Command, JsonReadError>.Ok { value: Command { id: id, from: from, amount: amount } }
+}
+
+// The host supplies the caller's account independently of the request body.
+fn dispatch_request(state: State, principal: u64, body: str) -> Reply {
+    match decode_command(body) {
+        Result<Command, JsonReadError>.Err(_) => encode_reply(state, 7, false),
+        Result<Command, JsonReadError>.Ok(c) => authorize(state, principal, c.value),
+    }
+}
+
+fn authorize(state: State, principal: u64, cmd: Command) -> Reply {
+    if principal > 1 || cmd.from != principal {
+        return encode_reply(state, 8, false);
+    }
+    match apply(state, cmd) {
+        Result<Transition, LedgerError>.Err(e) => encode_reply(state, e.error.code, false),
+        Result<Transition, LedgerError>.Ok(ok) => accepted_reply(ok.value),
+    }
+}
+
+fn accepted_reply(next: Transition) -> Reply {
+    let emitted = match next.event {
+        Option<Event>.Some(_) => true,
+        Option<Event>.None => false,
+    };
+    encode_reply(next.state, 0, emitted)
+}
