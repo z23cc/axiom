@@ -1602,8 +1602,7 @@ fn a_broken_precondition_stops_whoever_calls() {
             "(weight(op) < 5)",
         ),
         (
-            "type Two = u64 where self < 2
-             fn draw(mut host: Host, n: Two) { host.n = host.n -% n; }
+            "fn draw(mut host: Host, n: u64) requires { n < 2 } { host.n = host.n -% n; }
              impl Host { fn go(self, n: u64) -> u64 {
                  let mut host = Host { n: 10 };
                  draw(mut host, n);
@@ -1616,8 +1615,7 @@ fn a_broken_precondition_stops_whoever_calls() {
             "(n < 2)",
         ),
         (
-            "type Two = u64 where self < 2
-             fn eat(take v: Vec<u64>, n: Two) -> u64 { n +% v.len() }
+            "fn eat(take v: Vec<u64>, n: u64) -> u64 requires { n < 2 } { n +% v.len() }
              impl Host { fn go(self, n: u64) -> u64 { let v = [5, 6, 7]; eat(take v, n) } }
              fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
             "1",
@@ -1631,26 +1629,6 @@ fn a_broken_precondition_stops_whoever_calls() {
 #[test]
 fn a_refined_parameter_type_is_a_precondition() {
     checks_at_entry(&[
-        (
-            "type Two = u64 where self < 2
-             fn pick<T>(a: T, i: Two) -> T { a }
-             impl Host { fn go(self, n: u64) -> u64 { pick(5, n) } }
-             fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
-            "1",
-            5,
-            "2",
-            "(i < 2)",
-        ),
-        (
-            "type Two = u64 where self < 2
-             struct Pair<T> { a: T }
-             impl<T> Pair<T> { fn pick(self, i: Two) -> T { self.a } }
-             fn main() -> u64 { let pair = Pair<u64> { a: 3 }; pair.pick(K) }",
-            "1",
-            3,
-            "2",
-            "(i < 2)",
-        ),
         // The first condition guards the division in the second one.
         (
             "type Port = u64 where self > 0
@@ -1697,41 +1675,75 @@ fn a_refined_parameter_type_is_a_precondition() {
                  let clean = sanitize(p);
                  if clean < 1000 { clean + 10 } else { 20 }
              }
-             fn main() -> u64 { open(K) }",
+             fn main() -> u64 { apply(open, K) }",
             "5",
             15,
             "0",
             "(p > 0)",
         ),
     ]);
+    a_direct_call_checks_at_entry(
+        "type Two = u64 where self < 2
+         fn pick<T>(a: T, i: Two) -> T { a }",
+        ("", "pick(5, K)"),
+        ("1", 5),
+        ("2", "(i < 2)"),
+    );
+    a_direct_call_checks_at_entry(
+        "type Two = u64 where self < 2
+         struct Pair<T> { a: T }
+         impl<T> Pair<T> { fn pick(self, i: Two) -> T { self.a } }",
+        ("let pair = Pair<u64> { a: 3 };", "pair.pick(K)"),
+        ("1", 3),
+        ("2", "(i < 2)"),
+    );
+}
+
+/// `check` refuses the bad argument in a function. It does not prove the body of a test, so the
+/// run of a test stops at the entry of the callee.
+fn a_direct_call_checks_at_entry(
+    items: &str,
+    (receiver, call): (&str, &str),
+    (good, value): (&str, u64),
+    (bad, clause): (&str, &str),
+) {
+    let main = |k: &str| {
+        let call = call.replace("K", k);
+        format!("module entry\n{items}\nfn main() -> u64 {{ {receiver} {call} }}")
+    };
+    agree(&main(good), value);
+    let (out, _) = support::cli(&main(bad), &["check"], 2);
+    assert!(out.contains("violated: refinement"), "{items}\n{out}");
+
+    let call = call.replace("K", bad);
+    let test = format!("module entry\n{items}\ntest \"go\" {{ {receiver} let _r = {call}; }}");
+    for args in [&["test"][..], &["test", "--jit"]] {
+        let (out, _) = support::cli(&test, args, 1);
+        let fault = format!("requires violated: {clause}");
+        assert!(out.contains(&fault), "{args:?}: {test}\n{out}");
+    }
 }
 
 #[test]
 fn a_type_parameter_hides_only_the_alias_with_its_name() {
     // `A` hides the alias in the parameter list, but not in the definition of `B`.
-    checks_at_entry(&[
-        (
-            "type A = u64 where self > 0
-             type B = A where self < 10
-             fn pick<A>(x: B, _tag: A) -> u64 ensures |r| { r > 100 } { x + 100 }
-             fn main() -> u64 { match 0 { _ => pick(K, 999) } }",
-            "3",
-            103,
-            "0",
-            "(x > 0)",
-        ),
-        (
-            "type A = u64 where self > 0
-             type B = A where self < 10
-             struct S<A> { base: A }
-             impl<A> S<A> { fn pick(self, x: B, _tag: A) -> u64 { x +% 100 } }
-             fn main() -> u64 { let s = S<u64> { base: 0 }; s.pick(K, 0) }",
-            "3",
-            103,
-            "0",
-            "(x > 0)",
-        ),
-    ]);
+    a_direct_call_checks_at_entry(
+        "type A = u64 where self > 0
+         type B = A where self < 10
+         fn pick<A>(x: B, _tag: A) -> u64 ensures |r| { r > 100 } { x + 100 }",
+        ("", "pick(K, 999)"),
+        ("3", 103),
+        ("0", "(x > 0)"),
+    );
+    a_direct_call_checks_at_entry(
+        "type A = u64 where self > 0
+         type B = A where self < 10
+         struct S<A> { base: A }
+         impl<A> S<A> { fn pick(self, x: B, _tag: A) -> u64 { x +% 100 } }",
+        ("let s = S<u64> { base: 0 };", "s.pick(K, 0)"),
+        ("3", 103),
+        ("0", "(x > 0)"),
+    );
     for program in [
         "struct Pair<T> { a: T }
          impl<T> Pair<T> { fn same(self, x: T) -> T { x } }
