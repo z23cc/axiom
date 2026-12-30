@@ -97,10 +97,36 @@ pub struct IncrementalCheckReport {
 
 #[derive(Debug, Clone)]
 struct VerifiedSource {
-    source: Box<str>,
-    module: Arc<Module>,
+    source: Arc<str>,
     report: Arc<IncrementalCheckReport>,
     warm: bool,
+}
+
+// Keep the AST for one request only. A repeat check or linked run needs no AST,
+// but an interpreter test or a JIT cache miss still needs the original module.
+pub(crate) enum ModuleInput<'a> {
+    Borrowed(&'a Module),
+    Loaded(Module),
+    Inline {
+        source: Arc<str>,
+        parsed: Option<Module>,
+    },
+}
+
+impl ModuleInput<'_> {
+    pub(crate) fn module(&mut self) -> Result<&Module, String> {
+        match self {
+            Self::Borrowed(m) => Ok(m),
+            Self::Loaded(m) => Ok(m),
+            Self::Inline { source, parsed } => {
+                if parsed.is_none() {
+                    *parsed =
+                        Some(crate::frontend::parser::parse_module(source).map_err(|e| e.message)?);
+                }
+                Ok(parsed.as_ref().unwrap())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -211,7 +237,7 @@ impl IncrementalDb {
     pub(crate) fn check_source(
         &mut self,
         source: &str,
-    ) -> Result<(Arc<Module>, Arc<IncrementalCheckReport>), String> {
+    ) -> Result<(ModuleInput<'static>, Arc<IncrementalCheckReport>), String> {
         let start = Instant::now();
         if let Some(hit) = self.source.as_mut().filter(|s| &*s.source == source) {
             let report = Arc::make_mut(&mut hit.report);
@@ -225,21 +251,34 @@ impl IncrementalDb {
                 hit.warm = true;
             }
             report.elapsed_us = start.elapsed().as_micros();
-            return Ok((hit.module.clone(), hit.report.clone()));
+            return Ok((
+                ModuleInput::Inline {
+                    source: hit.source.clone(),
+                    parsed: None,
+                },
+                hit.report.clone(),
+            ));
         }
-        let module =
-            Arc::new(crate::frontend::parser::parse_module(source).map_err(|e| e.message)?);
+        let module = crate::frontend::parser::parse_module(source).map_err(|e| e.message)?;
         let report = Arc::new(self.check_incremental(&module));
         // Inconclusive results (including missing solvers) must be retried.
         if !report.tier0.has_errors() && report.verifications.iter().all(|v| cacheable(&v.status)) {
+            let source = Arc::<str>::from(source);
             self.source = Some(VerifiedSource {
-                source: source.into(),
-                module: module.clone(),
+                source: source.clone(),
                 report: report.clone(),
                 warm: false,
             });
+            Ok((
+                ModuleInput::Inline {
+                    source,
+                    parsed: Some(module),
+                },
+                report,
+            ))
+        } else {
+            Ok((ModuleInput::Loaded(module), report))
         }
-        Ok((module, report))
     }
 
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {

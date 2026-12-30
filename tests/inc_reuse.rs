@@ -211,3 +211,23 @@ fn repeated_path_request_reloads_an_edited_import() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_repeated_test_request_still_runs_every_test() {
+    let mut daemon = AxiomDaemonEngine::new();
+    let src = r#"module rerun
+        fn main() -> u64 { 42 }
+        test "passes" { assert(main() == 42); }
+        test "fails" { assert(main() == 41); }"#;
+    assert_eq!(
+        dispatch(&mut daemon, &json!({"cmd":"check","source":src}))["ok"],
+        true
+    );
+    for _ in 0..2 {
+        let reply = dispatch(&mut daemon, &json!({"cmd":"test","source":src}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["passed"], 1, "{reply}");
+        assert_eq!(reply["failed"], 1, "{reply}");
+        assert_eq!(reply["z3_cache_hits"], 1, "{reply}");
+    }
+}
