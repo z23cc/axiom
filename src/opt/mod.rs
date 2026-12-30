@@ -7,6 +7,7 @@ pub mod generic_fns;
 pub(crate) mod generic_growth;
 pub mod generic_types;
 pub mod mono;
+pub(crate) mod shorthand;
 pub mod soa_vec;
 pub mod ssa;
 

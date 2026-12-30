@@ -5,7 +5,10 @@ mod dispatch;
 pub(crate) use dispatch::{call_extern_runtime, Resources};
 
 use crate::ast::*;
+use crate::opt::shorthand;
+use crate::verify::check::Diagnostic;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     ffi::c_void,
     sync::{
@@ -93,30 +96,68 @@ fn parsed_stdlib(mod_name: &str) -> Option<&'static Module> {
 
 /// Scan `m` for references to standard-library resource types (`Json`/`JsonDoc`, `HttpRouter`,
 /// `Gguf`, `KvCache`, `Tokenizer`) and inject only the referenced stdlib `.ax` modules.
-/// Idempotent and skips any type already defined in `m`.
+/// Idempotent and skips any type already defined in `m`. Also writes out `Some(x)` and the like,
+/// here so that no user of a linked module can miss it.
 pub fn link_referenced_stdlib(m: &mut Module) {
-    let (items, pure) = referenced_items(m);
-    m.items.extend(items);
-    m.pure_modules.extend(pure);
+    let refs = referenced_items(m);
+    link(m, refs);
 }
 
 /// Checking an already linked module should not copy every function body.
-pub(crate) fn with_referenced_stdlib(m: &Module) -> std::borrow::Cow<'_, Module> {
-    let (extra, pure) = referenced_items(m);
-    if extra.is_empty() {
-        return std::borrow::Cow::Borrowed(m);
-    }
-    let mut linked = m.clone();
-    linked.items.extend(extra);
-    linked.pure_modules.extend(pure);
-    std::borrow::Cow::Owned(linked)
+pub(crate) fn with_referenced_stdlib(m: &Module) -> Cow<'_, Module> {
+    linked_with_diagnostics(m).0
 }
 
-fn referenced_items(m: &Module) -> (Vec<Item>, BTreeSet<String>) {
+/// `with_referenced_stdlib`, and what is wrong with the uses of `Some(x)` and the like.
+pub(crate) fn linked_with_diagnostics(m: &Module) -> (Cow<'_, Module>, Vec<Diagnostic>) {
+    let refs = referenced_items(m);
+    if refs.items.is_empty() && !refs.shorthand {
+        return (Cow::Borrowed(m), Vec::new());
+    }
+    let mut linked = m.clone();
+    let diagnostics = link(&mut linked, refs);
+    (Cow::Owned(linked), diagnostics)
+}
+
+fn link(m: &mut Module, refs: Referenced) -> Vec<Diagnostic> {
+    m.items.extend(refs.items);
+    m.pure_modules.extend(refs.pure);
+    if refs.shorthand {
+        shorthand::desugar(m)
+    } else {
+        Vec::new()
+    }
+}
+
+struct Referenced {
+    items: Vec<Item>,
+    pure: BTreeSet<String>,
+    /// Whether `Some(x)` or the like is in the module.
+    shorthand: bool,
+}
+
+/// How `collect_expr_refs` notes the use of `Some`, which is not the name of a type.
+fn shorthand_ref(name: &str) -> String {
+    format!("{name}()")
+}
+
+fn referenced_items(m: &Module) -> Referenced {
     let mut pure = BTreeSet::new();
     let mut extra = Vec::new();
     let mut refs = BTreeSet::new();
     collect_module_refs(m, &mut refs);
+
+    // Only `desugar` can remove these patterns, whatever the names in them mean.
+    let patterns = refs.iter().filter_map(|name| shorthand::pattern_enum(name));
+    let patterns: Vec<_> = patterns.map(String::from).collect();
+    let mut has_shorthand = !patterns.is_empty();
+    refs.extend(patterns);
+    for name in shorthand::CONSTRUCTORS {
+        if refs.contains(&shorthand_ref(name)) && !shorthand::is_defined(m, name) {
+            has_shorthand = true;
+            refs.extend(shorthand::enum_of(name).map(String::from));
+        }
+    }
 
     let mut defined_structs = BTreeSet::new();
     let mut defined_typestates = BTreeSet::new();
@@ -254,7 +295,11 @@ fn referenced_items(m: &Module) -> (Vec<Item>, BTreeSet<String>) {
             extra.push(item.clone());
         }
     }
-    (extra, pure)
+    Referenced {
+        items: extra,
+        pure,
+        shorthand: has_shorthand,
+    }
 }
 
 /// Prune uncalled `<stdlib>/*` helper functions not reachable from `main` (post-monomorphization).
@@ -574,11 +619,20 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
                     collect_block_refs(eb, out);
                 }
             }
-            Stmt::While { cond, body, .. }
-            | Stmt::ForIn {
-                iter: cond, body, ..
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
             } => {
-                collect_expr_refs(cond, out);
+                for e in std::iter::once(cond).chain(invariants).chain(decreases) {
+                    collect_expr_refs(e, out);
+                }
+                collect_block_refs(body, out);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                collect_expr_refs(iter, out);
                 collect_block_refs(body, out);
             }
             Stmt::ForRange {
@@ -602,7 +656,32 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_pattern_refs(pattern: &Pattern, out: &mut BTreeSet<String>) {
+    match pattern {
+        Pattern::Variant { typestate, .. } => {
+            collect_named_ref(typestate, out);
+        }
+        Pattern::Bind(name) if shorthand::enum_of(name).is_some() => {
+            out.insert(shorthand_ref(name));
+        }
+        Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
+            for pattern in patterns {
+                collect_pattern_refs(pattern, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
+    if let Expr::Var(name, _)
+    | Expr::Call { callee: name, .. }
+    | Expr::MethodCall { receiver: name, .. } = e
+    {
+        if shorthand::enum_of(name).is_some() {
+            out.insert(shorthand_ref(name));
+        }
+    }
     if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
         match method.as_str() {
             "get_opt" | "find_opt" | "find_byte_opt" => {
@@ -674,9 +753,7 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         } => {
             collect_expr_refs(scrutinee, out);
             for a in arms {
-                if let Pattern::Variant { typestate, .. } = &a.pattern {
-                    collect_named_ref(typestate, out);
-                }
+                collect_pattern_refs(&a.pattern, out);
                 if let Some(g) = &a.guard {
                     collect_expr_refs(g, out);
                 }

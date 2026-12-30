@@ -108,8 +108,15 @@ struct ClosureCode {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
-    let linked = crate::stdlib::with_referenced_stdlib(m);
+    let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     let mut res = check_module_linked(&linked);
+    // A shorthand of the wrong type goes on as a value of that type, so these say it again.
+    let is_repeated = |d: &Diagnostic| {
+        let mut wrong = shorthand.iter();
+        d.code.ends_with("TYPE_MISMATCH") && wrong.any(|s| s.line == d.line && s.symbol == d.symbol)
+    };
+    res.diagnostics.retain(|d| !is_repeated(d));
+    res.diagnostics.splice(0..0, shorthand);
     // Not in `linked`: a program can have its own `Option`. First, because more errors follow from
     // the wrong one of the two.
     res.diagnostics.splice(0..0, names::duplicate_names(m));

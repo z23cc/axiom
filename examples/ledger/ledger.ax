@@ -32,7 +32,7 @@ fn credit(balance: u64, amount: u64) -> u64
 }
 
 fn reject(code: u64) -> Result<Transition, LedgerError> {
-    Result<Transition, LedgerError>.Err { error: LedgerError { code } }
+    Err(LedgerError { code })
 }
 
 fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
@@ -41,7 +41,7 @@ fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
         if command.from != state.last_from || command.amount != state.last_amount {
             return reject(2);
         }
-        return Result<Transition, LedgerError>.Ok { value: Transition { state, event: Option<Event>.None } };
+        return Ok(Transition { state, event: None });
     }
     if command.from > 1 { return reject(3); }
     if command.amount == 0 { return reject(4); }
@@ -62,6 +62,5 @@ fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
         last_amount: command.amount,
     };
     let event = Event { id: command.id, from: command.from, amount: command.amount };
-    let change = Transition { state: next, event: Option<Event>.Some { value: event } };
-    Result<Transition, LedgerError>.Ok { value: change }
+    Ok(Transition { state: next, event: Some(event) })
 }

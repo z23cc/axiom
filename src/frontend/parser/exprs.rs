@@ -3,6 +3,7 @@
 use super::{parse_expr_str, ParseError, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
+use crate::opt::shorthand;
 
 impl Parser {
     // Expressions with precedence climbing
@@ -950,13 +951,26 @@ impl Parser {
                     let (sub, _) = self.expect_ident("qualified enum/typestate name")?;
                     ts = format!("{}::{}", ts, sub);
                 }
+                // `Some(v)`, `Ok(v)` and `Err(e)` bind the value in the variant.
+                if matches!(ts.as_str(), "Some" | "Ok" | "Err") && self.eat(&TokenKind::LParen) {
+                    let bind = if self.eat(&TokenKind::Underscore) {
+                        None
+                    } else {
+                        Some(self.expect_ident("name or `_`")?.0)
+                    };
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    return Ok(shorthand::pattern(ts, bind));
+                }
                 if self.check(&TokenKind::If)
                     || self.check(&TokenKind::FatArrow)
                     || self.check(&TokenKind::Comma)
                     || self.check(&TokenKind::RParen)
                     || self.check(&TokenKind::Pipe)
                 {
-                    return Ok(Pattern::Bind(ts));
+                    return Ok(match ts.as_str() {
+                        "None" => shorthand::pattern(ts, None),
+                        _ => Pattern::Bind(ts),
+                    });
                 }
                 let variant = if self.eat(&TokenKind::Lt) {
                     let mut targs = Vec::new();
