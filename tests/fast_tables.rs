@@ -286,7 +286,32 @@ fn fast_and_llvm_stage_one_emit_identical_sample_ir() {
         "/examples/bootstrap/bootstrap_target.ax"
     );
     let dir = TestDir::new("stage1");
-    dir.build(COMPILER);
+    // Provide only `z3` on PATH (no clang/cc/ld/codesign) so bootstrap contracts can be verified
+    // on a cold proof cache while still proving zero-Clang built-in linking.
+    let z3_path = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|p| p.join("z3"))
+                .find(|p| p.is_file())
+        })
+        .expect("z3 must be on PATH to verify bootstrap/axiomc_self.ax contracts");
+    let z3_only_bin = dir.0.join("z3-only-bin");
+    fs::create_dir(&z3_only_bin).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&z3_path, z3_only_bin.join("z3")).unwrap();
+
+    let compiler_copy = dir.0.join("axiomc_self.ax");
+    fs::copy(COMPILER, &compiler_copy).unwrap();
+    let out = dir
+        .fast(compiler_copy.to_str().unwrap())
+        .env("PATH", &z3_only_bin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("built-in linker"),
+        "{out:?}"
+    );
     let fast = dir.run().args([SAMPLE, "fast.ll"]).output().unwrap();
     assert!(fast.status.success(), "{fast:?}");
     let ir = fs::read_to_string(dir.0.join("fast.ll")).unwrap();
