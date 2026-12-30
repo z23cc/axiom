@@ -67,8 +67,15 @@ pub(super) fn optimize_block(
 
     // Z3-Proven Closed-Form Loop Synthesis (linear, quadratic, ForRange, AND nested O(n^2)->O(1)!):
     let mut stmts: Vec<Stmt> = Vec::with_capacity(blk.stmts.len());
+    let mark = scope.enter();
     for stmt in blk.stmts.drain(..) {
-        if let Some(synth_stmts) = try_synthesize_closed_form_loop(&stmt, &stmts) {
+        if let Stmt::Let {
+            name, ty, value, ..
+        } = &stmt
+        {
+            scope.bind_let(name, ty.as_ref(), value);
+        }
+        if let Some(synth_stmts) = try_synthesize_closed_form_loop(&stmt, &stmts, scope) {
             stmts.extend(synth_stmts);
             stats.closed_form_loops_synthesized += 1;
             stats.translation_validations_proven += 1;
@@ -76,6 +83,7 @@ pub(super) fn optimize_block(
             stmts.push(stmt);
         }
     }
+    scope.leave(mark);
     blk.stmts = stmts;
 }
 

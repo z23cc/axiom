@@ -243,3 +243,25 @@ pub(super) fn bind(name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) ->
         span,
     }
 }
+
+/// The numbers identify the column. The name helps to read the output.
+pub(super) fn column_name(vector: &str, number: usize, nth: usize) -> String {
+    format!("__soa_{}__{number}_{nth}", name_in_columns(vector))
+}
+
+/// The name of a vector in the names of its columns. The drop pass gives `__soa_read_` a meaning.
+pub(crate) fn name_in_columns(vector: &str) -> &str {
+    let clashes = format!("__soa_{vector}__").contains("__soa_read_");
+    if clashes {
+        "v"
+    } else {
+        vector
+    }
+}
+
+/// The name and the number of the vector that has this column.
+pub(crate) fn vector_of_column(column: &str) -> Option<(&str, usize)> {
+    let (vector, numbers) = column.strip_prefix("__soa_")?.rsplit_once("__")?;
+    let (number, _) = numbers.split_once('_')?;
+    Some((vector, number.parse().ok()?))
+}

@@ -2,22 +2,89 @@
 
 use super::*;
 
+/// The largest modulus for which the product of two matrices of residues fits in `ty`. A sum has at
+/// most three products of two residues before the next `%`.
+fn largest_modulus(ty: &TypeExpr) -> i128 {
+    const UNSIGNED: i128 = 1 << 31;
+    const SIGNED: i128 = 1 << 30;
+    const _: () = assert!(3 * (UNSIGNED - 1) * (UNSIGNED - 1) <= u64::MAX as i128);
+    const _: () = assert!(3 * (SIGNED - 1) * (SIGNED - 1) <= i64::MAX as i128);
+    if *ty == TypeExpr::U64 {
+        UNSIGNED
+    } else {
+        SIGNED
+    }
+}
+
+/// `f(n)` or `f(n, m)` on numbers of one type, without effects.
+fn is_pure_recurrence_signature(f: &FnDef) -> bool {
+    !f.memo
+        && f.type_params.is_empty()
+        && f.uses.is_empty()
+        && f.fails.is_empty()
+        && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
+        && matches!(f.params.len(), 1 | 2)
+        && (f.params.iter()).all(|p| p.mode == ParamMode::Read && p.ty == f.ret_ty)
+}
+
+/// The body with the matrix loop `fast` in the place of the recursion in `body`. Z3 proves the matrix
+/// laws over the integers, so with a modulus the loop is right only where no product overflows and
+/// where residues are not negative. The recursion stays for every other modulus.
+fn with_fast_path(
+    body: &Block,
+    base: &[Stmt],
+    fast: Block,
+    m: Option<&str>,
+    ty: &TypeExpr,
+) -> Block {
+    let mut stmts = base.to_vec();
+    let Some(m) = m else {
+        stmts.extend(fast.stmts);
+        return Block { stmts, ..fast };
+    };
+    let s = fast.span;
+    let m = || Expr::Var(m.to_string(), s);
+    let when = |cond, stmts| Stmt::If {
+        cond,
+        then_blk: Block {
+            stmts,
+            tail: None,
+            span: s,
+        },
+        else_blk: None,
+        span: s,
+    };
+    let is = |n| bin(BinOp::Eq, m(), Expr::IntLit(n, s), s);
+    let zero = Stmt::Return {
+        value: Some(bin(BinOp::Mod, Expr::IntLit(0, s), m(), s)),
+        span: s,
+    };
+    stmts.push(when(bin(BinOp::Or, is(0), is(1), s), vec![zero]));
+
+    let above = bin(BinOp::Gt, m(), Expr::IntLit(1, s), s);
+    let limit = Expr::IntLit(largest_modulus(ty), s);
+    let below = bin(BinOp::Le, m(), limit, s);
+    let mut loop_stmts = fast.stmts;
+    loop_stmts.push(Stmt::Return {
+        value: fast.tail.map(|tail| *tail),
+        span: s,
+    });
+    stmts.push(when(bin(BinOp::And, above, below, s), loop_stmts));
+    stmts.extend_from_slice(&body.stmts[base.len()..]);
+    Block {
+        stmts,
+        tail: body.tail.clone(),
+        span: s,
+    }
+}
+
 /// Z3-Verified O(log n) Matrix Fast-Pow Recurrence Synthesis:
 /// Detects pure Fibonacci `f(n) = if n < 2 { n } else { f(n-1) + f(n-2) }`
 /// AND pure Modular Fibonacci `f(n, m) = if n < 2 { n % m } else { (f(n-1, m) + f(n-2, m)) % m }`,
 /// verifies the symmetric 2x2 Fibonacci Q-matrix multiplication/associativity laws in Z3,
 /// and synthesizes a subtraction-free O(log n)-iteration, O(1)-memory matrix exponentiation loop!
 pub(super) fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
-    if f.memo
-        || !f.type_params.is_empty()
-        || !f.uses.is_empty()
-        || !f.fails.is_empty()
-        || !matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
-        || !(f.params.len() == 1 || f.params.len() == 2)
-        || f.params
-            .iter()
-            .any(|p| p.mode != ParamMode::Read || !matches!(p.ty, TypeExpr::U64 | TypeExpr::I64))
-    {
+    if !is_pure_recurrence_signature(f) {
         return false;
     }
 
@@ -134,58 +201,20 @@ pub(super) fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
         }
     };
 
-    let mut stmts = vec![if_stmt.clone()];
-    if let Some(ref mp) = matched_mod {
-        stmts.push(Stmt::If {
-            cond: bin(BinOp::Le, Expr::Var(mp.clone(), s), Expr::IntLit(1, s), s),
-            then_blk: Block {
-                stmts: vec![Stmt::Return {
-                    value: Some(wrap_mod(Expr::IntLit(0, s))),
-                    span: s,
-                }],
-                tail: None,
-                span: s,
-            },
-            else_blk: None,
-            span: s,
-        });
-    }
-
-    stmts.push(Stmt::Let {
+    let state = |name: &str, value| Stmt::Let {
         mutable: true,
-        name: "__fk".into(),
+        name: name.into(),
         ty: Some(f.ret_ty.clone()),
-        value: Expr::Var(n_param, s),
+        value,
         span: s,
-    });
-    stmts.push(Stmt::Let {
-        mutable: true,
-        name: "__rb".into(),
-        ty: Some(f.ret_ty.clone()),
-        value: Expr::IntLit(0, s),
-        span: s,
-    });
-    stmts.push(Stmt::Let {
-        mutable: true,
-        name: "__rc".into(),
-        ty: Some(f.ret_ty.clone()),
-        value: Expr::IntLit(1, s),
-        span: s,
-    });
-    stmts.push(Stmt::Let {
-        mutable: true,
-        name: "__mb".into(),
-        ty: Some(f.ret_ty.clone()),
-        value: Expr::IntLit(1, s),
-        span: s,
-    });
-    stmts.push(Stmt::Let {
-        mutable: true,
-        name: "__mc".into(),
-        ty: Some(f.ret_ty.clone()),
-        value: Expr::IntLit(0, s),
-        span: s,
-    });
+    };
+    let mut stmts = vec![
+        state("__fk", Expr::Var(n_param, s)),
+        state("__rb", Expr::IntLit(0, s)),
+        state("__rc", Expr::IntLit(1, s)),
+        state("__mb", Expr::IntLit(1, s)),
+        state("__mc", Expr::IntLit(0, s)),
+    ];
 
     let rb = Expr::Var("__rb".into(), s);
     let rc = Expr::Var("__rc".into(), s);
@@ -312,11 +341,13 @@ pub(super) fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
         span: s,
     });
 
-    f.body = Block {
+    let fast = Block {
         stmts,
         tail: Some(Box::new(rb)),
         span: s,
     };
+    let base = std::slice::from_ref(if_stmt);
+    f.body = with_fast_path(&f.body, base, fast, matched_mod.as_deref(), &f.ret_ty);
     true
 }
 
@@ -391,16 +422,7 @@ fn is_rec_sub_call(
 /// Verifies the k×k companion matrix step identity over Real (QF_NRA) in Z3 and synthesizes an
 /// O(k^3 log n) binary matrix exponentiation loop with O(1) memory!
 pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
-    if f.memo
-        || !f.type_params.is_empty()
-        || !f.uses.is_empty()
-        || !f.fails.is_empty()
-        || !matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
-        || !(f.params.len() == 1 || f.params.len() == 2)
-        || f.params
-            .iter()
-            .any(|p| p.mode != ParamMode::Read || !matches!(p.ty, TypeExpr::U64 | TypeExpr::I64))
-    {
+    if !is_pure_recurrence_signature(f) {
         return false;
     }
 
@@ -506,8 +528,7 @@ pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
             return false;
         }
 
-        f.body = synthesize_companion_matrix_body(
-            base_stmts,
+        let fast = synthesize_companion_matrix_loop(
             2,
             &[c1, c2, 0],
             &n_param,
@@ -515,6 +536,7 @@ pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
             &ty,
             s,
         );
+        f.body = with_fast_path(&f.body, base_stmts, fast, matched_mod.as_deref(), &ty);
         return true;
     }
 
@@ -545,8 +567,7 @@ pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
             return false;
         }
 
-        f.body = synthesize_companion_matrix_body(
-            base_stmts,
+        let fast = synthesize_companion_matrix_loop(
             3,
             &[c1, c2, c3],
             &n_param,
@@ -554,6 +575,7 @@ pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
             &ty,
             s,
         );
+        f.body = with_fast_path(&f.body, base_stmts, fast, matched_mod.as_deref(), &ty);
         return true;
     }
 
@@ -728,8 +750,8 @@ fn extract_linear_rec_terms(
 /// C^n projection computed future terms that could overflow before f(n).
 /// Here the starting vector is strictly positive for exact recurrences.
 /// Every entry of every power used is therefore bounded by f(n).
-fn synthesize_companion_matrix_body(
-    base_stmts: &[Stmt],
+/// With a modulus, `largest_modulus` bounds it instead.
+fn synthesize_companion_matrix_loop(
     k: usize,
     c: &[i128; 3],
     n_param: &str,
@@ -745,28 +767,7 @@ fn synthesize_companion_matrix_body(
         }
     };
 
-    let mut stmts = base_stmts.to_vec();
-    if let Some(mp) = m_param {
-        stmts.push(Stmt::If {
-            cond: bin(
-                BinOp::Le,
-                Expr::Var(mp.to_string(), s),
-                Expr::IntLit(1, s),
-                s,
-            ),
-            then_blk: Block {
-                stmts: vec![Stmt::Return {
-                    value: Some(wrap_mod(Expr::IntLit(0, s))),
-                    span: s,
-                }],
-                tail: None,
-                span: s,
-            },
-            else_blk: None,
-            span: s,
-        });
-    }
-
+    let mut stmts = Vec::new();
     stmts.push(Stmt::Let {
         mutable: true,
         name: "__fk".into(),

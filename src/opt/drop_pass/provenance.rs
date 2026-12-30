@@ -66,6 +66,11 @@ pub(super) fn is_soa_read_binding(name: &str) -> bool {
     name.starts_with("__soa_read_") || name.contains("__soa_read_")
 }
 
+/// Whether a variable of this type holds the columns of a returned vector of structs.
+pub(super) fn is_returned_soa_vec(ty: Option<&TypeExpr>) -> bool {
+    matches!(ty, Some(TypeExpr::Named(name)) if name.starts_with("__SoaVec_"))
+}
+
 /// Whether `e` calls a closure that can return one of its arguments.
 pub(super) fn is_lent(e: &Expr, ip: &InterprocInfo) -> bool {
     matches!(peel_transparent(e), Expr::Call { callee, .. } if ip.lending_closures.contains(callee))
@@ -91,10 +96,8 @@ pub(super) fn block_tail_provenance(
             name, ty, value, ..
         } = st
         {
-            if let Expr::Call { callee, .. } = value {
-                if ip.soa_ret_fns.contains(callee) {
-                    local_soa.insert(name.clone());
-                }
+            if is_returned_soa_vec(ty.as_ref()) {
+                local_soa.insert(name.clone());
             }
             if let Some(t) = ty
                 .clone()
@@ -350,10 +353,8 @@ pub(super) fn mark_owned_arms_set_flag_block(
             name, ty, value, ..
         } = st
         {
-            if let Expr::Call { callee, .. } = value {
-                if ip.soa_ret_fns.contains(callee) {
-                    local_soa.insert(name.clone());
-                }
+            if is_returned_soa_vec(ty.as_ref()) {
+                local_soa.insert(name.clone());
             }
             if let Some(t) = ty
                 .clone()

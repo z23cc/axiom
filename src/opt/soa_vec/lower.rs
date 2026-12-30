@@ -294,11 +294,7 @@ impl<'p> Lowering<'p> {
     fn new_vector(&mut self, layout: &Rc<Layout>, name: &str, made_here: bool) -> VectorId {
         self.found.next += 1;
         let number = self.found.next;
-        // The numbers identify the column. The name helps to read the output, and `mem_profile`
-        // counts the columns by it. The drop pass gives `__soa_read_` a meaning.
-        let clashes = format!("__soa_{name}__").contains("__soa_read_");
-        let name = if clashes { "v" } else { name };
-        let column = |nth| format!("__soa_{name}__{number}_{nth}");
+        let column = |nth| column_name(name, number, nth);
         self.vectors.push(Vector {
             layout: layout.clone(),
             columns: (0..layout.columns.len()).map(column).collect(),

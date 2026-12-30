@@ -83,6 +83,13 @@ struct Items {
     static_methods: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// The name in the source of a variable that has the name `unique` now.
+pub(crate) fn source_name(unique: &str) -> &str {
+    let renamed = unique.strip_prefix("$local_");
+    let renamed = renamed.and_then(|name| name.rsplit_once('_'));
+    renamed.map_or(unique, |(name, _)| name)
+}
+
 /// What a variable without a known type gets if it cannot have a closure.
 const NO_CLOSURE: TypeExpr = TypeExpr::U64;
 

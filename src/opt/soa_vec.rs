@@ -22,6 +22,7 @@ mod replaced;
 mod walk;
 
 use layout::*;
+pub(crate) use layout::{name_in_columns, vector_of_column};
 use lower::*;
 use replaced::ReplacedParams;
 

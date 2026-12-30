@@ -18,6 +18,8 @@ use crate::backend::codegen_x86_64::jit_run_native;
 use crate::backend::jit_rt::{axiom_mem_freed_allocs, axiom_mem_live_allocs};
 use crate::json::esc;
 use crate::opt::mono::specialize_module;
+use crate::opt::soa_vec::{name_in_columns, vector_of_column};
+use crate::opt::unique_names::source_name;
 use crate::parser::parse_module;
 use crate::smt::{verify_module, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -654,10 +656,20 @@ fn count_soa_dead_cols(orig: &Module, spec: &Module) -> usize {
             {
                 let mut kept_cols: BTreeSet<String> = BTreeSet::new();
                 collect_soa_col_lets(&sf.body, &mut kept_cols);
-                for (vname, fcnt) in orig_soa_vars {
-                    let prefix = format!("__soa_{vname}_");
-                    let k = kept_cols.iter().filter(|c| c.starts_with(&prefix)).count();
-                    if k > 0 && k <= fcnt {
+                let mut kept: BTreeMap<(&str, usize), usize> = BTreeMap::new();
+                for (vector, number) in kept_cols.iter().filter_map(|c| vector_of_column(c)) {
+                    let name = name_in_columns(source_name(vector));
+                    *kept.entry((name, number)).or_default() += 1;
+                }
+                for (vname, fcnt) in &orig_soa_vars {
+                    // Vectors with one name have their numbers in the order of the source.
+                    let name = name_in_columns(vname);
+                    let vector = kept.range((name, 0)..=(name, usize::MAX)).next();
+                    let Some((vector, k)) = vector.map(|(vector, k)| (*vector, *k)) else {
+                        continue;
+                    };
+                    kept.remove(&vector);
+                    if k <= *fcnt {
                         total_expected += fcnt;
                         total_kept += k;
                     }

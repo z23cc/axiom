@@ -246,3 +246,20 @@ fn main() -> u64 {{
         assert!(err.contains("line 9: only the interpreter runs"), "{err}");
     }
 }
+
+#[test]
+fn the_memory_profile_counts_unused_columns_for_each_vector() {
+    let source = "module m
+struct P { a: u64, b: u64, c: u64 }
+struct Q { a: u64, b: u64 }
+fn main() -> u64 {
+    let mut n = 0;
+    if n == 0 { let mut v = Vec<P>.new(); v.push(P { a: 1, b: 2, c: 3 }); n += v[0].a; }
+    if n == 1 { let mut v = Vec<Q>.new(); v.push(Q { a: 1, b: 2 }); n += v[0].a + v[0].b; }
+    let mut read_v = Vec<P>.new();
+    read_v.push(P { a: 1, b: 2, c: 3 });
+    n + read_v[0].c
+}";
+    let profile = axiom::mem_profile::profile_memory_source(source, false).unwrap();
+    assert_eq!(profile.soa_dead_cols_eliminated, 4);
+}

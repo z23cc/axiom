@@ -112,7 +112,6 @@ pub(super) struct InterprocInfo {
     pub(super) static_methods: BTreeSet<(String, String)>,
     pub(super) fn_names: BTreeSet<String>,
     pub(super) table_names: BTreeSet<String>,
-    pub(super) soa_ret_fns: BTreeSet<String>,
     /// The functions that were closures and can return an argument that they do not own.
     pub(super) lending_closures: BTreeSet<String>,
 }
@@ -698,7 +697,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     let mut fn_take_params = BTreeMap::new();
     let mut impl_method_take_params = BTreeMap::new();
     let mut static_methods = BTreeSet::new();
-    let mut soa_ret_fns = BTreeSet::new();
 
     for item in &m.items {
         if let Item::Impl(im) = item {
@@ -728,11 +726,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
         if let Item::Fn(f) = item {
             fn_ret_types.insert(f.name.clone(), f.ret_ty.clone());
-            if let TypeExpr::Named(n) = &f.ret_ty {
-                if n.starts_with("__SoaVec_") {
-                    soa_ret_fns.insert(f.name.clone());
-                }
-            }
             let takes: Vec<bool> = f.params.iter().map(|p| p.mode == ParamMode::Take).collect();
             if takes.iter().any(|&t| t) {
                 fn_take_params.insert(f.name.clone(), takes);
@@ -766,7 +759,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         static_methods,
         fn_names: existing_fns,
         table_names,
-        soa_ret_fns,
         lending_closures: BTreeSet::new(),
     };
     ip.find_lending_closures(m);

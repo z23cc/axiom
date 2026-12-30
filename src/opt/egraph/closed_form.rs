@@ -10,12 +10,19 @@ use super::*;
 ///      `while i < n { let mut j = 0; <synthesized inner if j_lim > 0 { acc += ...; j = ... }>; i += 1; }`
 ///
 /// Every closed-form polynomial is inductively verified by Z3 before replacing the loop! Z3 only sees
-/// the polynomial. That the loop adds up this polynomial, from 0, and does nothing else is for the
-/// matching here to make sure of.
+/// the polynomial, over the reals. The rest is for the code here to make sure of:
+///   - The loop adds up this polynomial, from 0, and does nothing else.
+///   - The total, the variable and the limits are `u64`. All terms are then positive, so the total
+///     only grows, and the loop overflows exactly if its last total does not fit. A signed total can
+///     take a sum of terms that does not fit, or meet a limit below 0.
+///   - No intermediate value of the formula is larger than one that the loop computes, so that the
+///     formula overflows only if the loop does.
 pub(super) fn try_synthesize_closed_form_loop(
     stmt: &Stmt,
     prev_stmts: &[Stmt],
+    scope: &U64Scope<'_>,
 ) -> Option<Vec<Stmt>> {
+    let is_u64_var = |name: &str| scope.is_u64(&Expr::Var(name.into(), Span::default()));
     // Handle `for i in 0..n { acc += poly(i); }` AND `for i in 0..n { acc = acc + poly(i); }` directly!
     if let Stmt::ForRange {
         var,
@@ -62,6 +69,9 @@ pub(super) fn try_synthesize_closed_form_loop(
         if acc_var == var || !is_fixed(end, &[var, acc_var]) {
             return None;
         }
+        if !is_u64_var(acc_var) || !scope.is_u64(end) {
+            return None;
+        }
         let term = match_poly3_in_var(term_expr, var)?;
         return build_poly3_closed_form(acc_var, None, end, false, term, *span);
     }
@@ -104,7 +114,7 @@ pub(super) fn try_synthesize_closed_form_loop(
         _ => return None,
     };
 
-    if !starts_at_zero(&i_var, prev_stmts) {
+    if !starts_at_zero(&i_var, prev_stmts) || !is_u64_var(&i_var) || !scope.is_u64(&limit_expr) {
         return None;
     }
 
@@ -123,6 +133,9 @@ pub(super) fn try_synthesize_closed_form_loop(
         if acc_var == i_var || !is_fixed(&limit_expr, &[&i_var, &acc_var]) {
             return None;
         }
+        if !is_u64_var(&acc_var) {
+            return None;
+        }
         if step == 1 {
             return build_poly3_closed_form(
                 &acc_var,
@@ -134,7 +147,8 @@ pub(super) fn try_synthesize_closed_form_loop(
             );
         }
         // Step-s (s >= 2) affine closed-form synthesis:
-        // Visits i = 0, s, 2s, ..., (t-1)s where t = ceil(m / s) = (m + s - 1) / s.
+        // Visits i = 0, s, 2s, ..., (t-1)s where t = ceil(m / s) = (m - 1) / s + 1 for m > 0.
+        // `m + s - 1` can overflow, but nothing in this form can.
         // Sum_{j=0}^{t-1} (a1 * s * j + a0) = (a1 * s) * t*(t-1)/2 + a0 * t, final i = t * s!
         let (a3, a2, a1, a0) = term;
         if a3 == 0 && a2 == 0 && step >= 2 {
@@ -159,12 +173,9 @@ pub(super) fn try_synthesize_closed_form_loop(
             }
             let s = *span;
             let m_expr = make_m_expr(&limit_expr, inclusive, s);
-            let t_expr = bin(
-                BinOp::Div,
-                bin(BinOp::Add, m_expr.clone(), Expr::IntLit(step - 1, s), s),
-                Expr::IntLit(step, s),
-                s,
-            );
+            let last = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
+            let rounds = bin(BinOp::Div, last, Expr::IntLit(step, s), s);
+            let t_expr = bin(BinOp::Add, rounds, Expr::IntLit(1, s), s);
             let mut terms = Vec::new();
             if ks != 0 {
                 let half = triangular(&t_expr, s);
@@ -274,6 +285,9 @@ pub(super) fn try_synthesize_closed_form_loop(
             || acc_var == j_var
             || !is_fixed(&limit_expr, &[&i_var, acc_var, j_var])
         {
+            return None;
+        }
+        if !is_u64_var(acc_var) || !scope.is_u64(inner_lim) || !scope.is_u64(delta_expr) {
             return None;
         }
 

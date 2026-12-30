@@ -192,7 +192,7 @@ pub(super) fn process_block(
                     &flags,
                     moves_tracked,
                 );
-                if matches!(ty, Some(TypeExpr::Named(n)) if n.starts_with("__SoaVec_")) {
+                if is_returned_soa_vec(ty.as_ref()) {
                     soa_ret_vars.insert(bname.clone());
                 }
                 let inferred_ty = ty
