@@ -218,6 +218,32 @@ fn drop_runs_once_with_the_last_value_first() {
     );
 }
 
+#[test]
+fn a_server_block_drops_each_value_once() {
+    let source = "module m
+        struct G { id: u64 }
+        impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
+        fn eat(take g: G) -> u64 uses { Console } { g.id }
+        @client fn takes(k: u64) -> u64 uses { Console } {
+            let g = G { id: k }; let n = @server { eat(take g) }; n + 1
+        }
+        @client fn makes(k: u64) -> u64 uses { Console } {
+            let g = G { id: k }; @server { let s = G { id: k + 1 }; g.id + s.id }
+        }
+        @client fn can_take(k: u64) -> u64 uses { Console } {
+            let g = G { id: k }; let n = @server { if k > 20 { eat(take g) } else { 0 } }; n + 1
+        }
+        fn main() -> u64 uses { Console } { takes(10) + makes(20) + can_take(30) + can_take(4) }";
+    for args in engines::ALL {
+        let (out, _) = cli(source, args, 0);
+        let printed: Vec<&str> = (out.lines())
+            .filter(|line| line.parse::<u64>().is_ok())
+            .collect();
+        assert_eq!(printed, ["10", "21", "20", "30", "4"], "{args:?}\n{out}");
+        assert!(out.trim_end().ends_with(" 84"), "{args:?}\n{out}");
+    }
+}
+
 /// The checker refuses to use a variable after a branch that moves it, also when that branch
 /// leaves the loop. The drops have to be right without it.
 #[test]

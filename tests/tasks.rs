@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{runs, ALL, ENGINES};
+use engines::{refused, runs, ALL, ENGINES};
 use support::cli;
 
 const REC: &str = "module m
@@ -214,6 +214,104 @@ fn a_task_keeps_its_channel_alive_after_the_function_returns() {
         ALL,
         "1108",
     );
+}
+
+#[test]
+fn a_task_gets_a_variable_of_every_type_that_the_compiler_can_find() {
+    for (items, body, value) in [
+        (
+            "",
+            "let c = Channel<u64>.new(); let mut m = Map<i64, u64>.with_capacity(4);
+             m.set(-1, 42); let x = m.get(-1); spawn { c.send(x); } c.recv()",
+            "42",
+        ),
+        (
+            "",
+            "let c = Channel<u64>.new(); let mut v = Vec<i64>.new(); v.push(-8);
+             for x in v { v.set(0, -1); spawn { if x == -8 { c.send(1); } else { c.send(0); } } }
+             c.recv()",
+            "1",
+        ),
+        (
+            "fn go(first: bool) -> u64 {
+                 let x = if first { return 1; } else { return 2; }; spawn { let y = x; } 0
+             }",
+            "go(true) * 10 + go(false)",
+            "12",
+        ),
+        // The bounds of the loop are i64, so `/` is signed.
+        (
+            "",
+            "let c = Channel<i64>.new(); let mut m = Map<u64, i64>.with_capacity(4); m.set(0, 0);
+             let lo = -4 + m.get(0); let hi = -3 + m.get(0);
+             for x in lo..hi { spawn { c.send(x / 2); } }
+             if c.recv() == -2 { 1 } else { 0 }",
+            "1",
+        ),
+    ] {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        runs(&source, ALL, value);
+    }
+}
+
+#[test]
+fn a_loop_with_a_spawn_reads_the_elements_from_before_the_loop() {
+    runs(
+        "module m
+         struct P { a: u64, b: u64 }
+         fn main() -> u64 {
+             let c = Channel<u64>.new(); let mut n: u64 = 0;
+             let mut v = Vec<i64>.new(); v.push(-8); v.push(-3);
+             for x in v {
+                 v.push(x); spawn { if x / 2 < 0 { c.send(1); } else { c.send(100); } } n += c.recv();
+             }
+             let mut ps = Vec<P>.new(); ps.push(P { a: 1, b: 2 });
+             for p in ps {
+                 ps.push(P { a: 9, b: 9 }); let b = p.b; spawn { c.send(b); } n += c.recv() * 10;
+             }
+             n * 100 + v.len() * 10 + ps.len()
+         }",
+        ALL,
+        "2242",
+    );
+}
+
+/// The compiler makes a `slice` for a loop that sets elements of its vector. Programs cannot.
+#[test]
+fn a_vector_of_i64_has_no_slice() {
+    refused(
+        "module m
+         fn main() -> u64 { let mut v = Vec<i64>.new(); v.push(-8); let w = v.slice(0, 1); 1 }",
+        "UNKNOWN_METHOD",
+    );
+}
+
+#[test]
+fn a_spawn_in_a_server_block_can_take_a_vector_of_the_function() {
+    for (block, body, value) in [
+        (
+            "if k == 2 { spawn { eat(take v, c); } 1 } else { 0 }",
+            "for i in 0..50 { s += go(2, c) + c.recv() + go(3, c); }",
+            "150",
+        ),
+        (
+            "let w = mk(k); spawn { eat(take v, c); } w.get(0)",
+            "for i in 0..200 { s += go(2, c) + c.recv(); }",
+            "800",
+        ),
+    ] {
+        runs(
+            &format!(
+                "module m
+                 fn mk(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
+                 fn eat(take v: Vec<u64>, c: Channel<u64>) {{ c.send(v.get(0)); }}
+                 @client fn go(k: u64, c: Channel<u64>) -> u64 {{ let v = mk(k); @server {{ {block} }} }}
+                 fn main() -> u64 {{ let c = Channel<u64>.new(); let mut s: u64 = 0; {body} s }}"
+            ),
+            ALL,
+            value,
+        );
+    }
 }
 
 /// Without a checked entry a receiver sleeps with no time limit, so that a lost wakeup is a hang.
