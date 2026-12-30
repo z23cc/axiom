@@ -273,7 +273,7 @@ fn workspace_reports_an_alias_cycle_across_imports() {
         .unwrap();
         let ws = load_workspace(&a).unwrap();
         fs::remove_dir_all(root).unwrap();
-        assert_cycles(&check_module(&ws.merged), &[(5, "B -> A -> B")]);
+        assert_cycles(&check_module(&ws.merged), &[(5, "b__B -> A -> b__B")]);
     });
 }
 

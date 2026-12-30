@@ -17,15 +17,15 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
         .filter(|v| v.status == VerifyStatus::Proven)
         .map(|v| v.fn_name.clone())
         .collect();
-    assert!(proven.contains("is_digit"));
-    assert!(proven.contains("is_ident_cont"));
+    assert!(proven.contains("lexer__is_digit"));
+    assert!(proven.contains("lexer__is_ident_cont"));
 
     // 2. Stage-0 compiles `bootstrap/axiomc.ax` -> standalone native binary `axiomc_stage1`!
     let stage1_bin = temp_path("axiom_test_stage1_compiler");
     let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)
         .expect("Stage-0 compile axiomc_stage1");
-    assert!(built.soa_tables.contains(&"Tokens".to_string()));
-    assert!(built.soa_tables.contains(&"AstNodes".to_string()));
+    assert!(built.soa_tables.contains(&"lexer__Tokens".to_string()));
+    assert!(built.soa_tables.contains(&"parser__AstNodes".to_string()));
 
     // 3. Stage-1 (written 100% in Axiom!) compiles `examples/bootstrap/bootstrap_target.ax` -> LLVM IR!
     let stage1_ll = temp_path("axiom_test_stage1_out.ll");

@@ -711,17 +711,6 @@ fn draft() -> u64 { todo_later() }",
         ),
         (
             &[
-                ("a.ax", "module a\npub fn @foo(x: u64) -> u64 { x + 100 }"),
-                ("b.ax", "module b\npub fn foo(x: u64) -> u64 { x + 200 }\npub fn bar(x: u64) -> u64 { x + 900 }"),
-                ("c.ax", "module c\npub fn viac(x: u64) -> u64 { foo(x) }"),
-                ("m1.ax", "module m1\nimport a;\nimport c;\nfn main() -> u64 { viac(1) }"),
-                ("m2.ax", "module m2\nimport b;\nimport c;\nfn main() -> u64 { viac(1) }"),
-            ],
-            "bar",
-            "'foo' is another symbol in 'm2.ax'",
-        ),
-        (
-            &[
                 (
                     "lib.ax",
                     "module lib
@@ -916,6 +905,157 @@ fn main() -> u64 { let w = mk(); 1 }",
         match rename_marked("renamed", open, files, new) {
             Ok((after, expected)) if after == expected => {}
             found => wrong.push((files[0].0, new, found)),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_rename_leaves_every_program_right_that_has_another_symbol_of_the_name() {
+    let library = |f: &str, t: &str| {
+        format!(
+            "module lib
+pub table {t} {{ v: u64 }}
+pub fn {f}(x: u64) -> u64 uses {{ {t} }} {{ let k = {t}.insert(x); {t}[k].v }}
+pub fn sum() -> u64 uses {{ {t} }} {{ let f = 1; let g = |x| x + f; {t}.sum(v) + g(0) }}"
+        )
+    };
+    let direct = |own: &str, f: &str, t: &str| {
+        format!(
+            "module main
+import lib;
+import two;
+fn {own}(x: u64) -> u64 {{ x }}
+table T {{ w: u64 }}
+fn key(k: Key<lib::{t}>) -> u64 uses {{ lib::{t} }} {{ lib::{t}[k].v }}
+fn main() -> u64 uses {{ lib::{t}, T }} {{ let k = T.insert(1); lib::{f}(2) + {own}(3) + two::f(4) + T[k].w }}"
+        )
+    };
+    let between = |f: &str, t: &str| {
+        format!(
+            "module between
+import lib as l;
+pub fn g() -> u64 uses {{ {t} }} {{ {f}(1) + l::{f}(2) + l::{t}.sum(v) }}"
+        )
+    };
+    let two = "module two\npub fn f(x: u64) -> u64 { x + 9 }";
+    let indirect = "module app
+import between;
+import two;
+fn main() -> u64 { f(1) + two::f(2) }";
+    let mut wrong = Vec::new();
+    for (file, old, [own, f, t]) in [
+        ("lib.ax", "@f", ["f", "@f", "T"]),
+        ("lib.ax", "@T", ["f", "f", "@T"]),
+        ("main.ax", "@f", ["@f", "f", "T"]),
+        ("between.ax", "@f", ["f", "@f", "T"]),
+    ] {
+        let mut files = [
+            ("lib.ax", library(f, t)),
+            ("main.ax", direct(own, f, t)),
+            ("between.ax", between(f, t)),
+            ("two.ax", two.to_owned()),
+            ("app.ax", indirect.to_owned()),
+        ];
+        files.sort_by_key(|(name, _)| *name != file);
+        let files: Vec<_> = files.iter().map(|(f, t)| (*f, &t[..])).collect();
+        let new = if old == "@T" { "Renamed" } else { "renamed" };
+        let found = rename_marked("same-name", &[""], &files, new);
+        let right = matches!(&found, Ok((after, expected)) if after == expected);
+        let after = found.clone().map_or(Vec::new(), |(after, _)| after);
+        let after: Vec<_> = files
+            .iter()
+            .zip(&after)
+            .map(|(f, t)| (f.0, &t[..]))
+            .collect();
+        let folder = Folder::new("same-name-after", &after);
+        for (name, _) in &after {
+            let program = crate::workspace::load_workspace(&folder.0.join(name)).unwrap();
+            let errors = crate::check::check_module(&program.merged).diagnostics;
+            if !errors.is_empty() {
+                wrong.push((file, old, format!("{name}: {errors:?}")));
+            }
+        }
+        if !right {
+            wrong.push((file, old, format!("{found:#?}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn definition_and_references_go_to_the_module_that_a_name_means() {
+    let lib = "module lib\npub fn f(x: u64) -> u64 { x }\npub fn g() -> u64 { f(1) }";
+    let main = "module main
+import lib;
+fn f(x: u64) -> u64 { x + 1 }
+fn main() -> u64 { f(2) + lib::f(3) + lib::g() }";
+    let app = "module app
+import lib;
+import two;
+fn main() -> u64 { f(4) + two::h(5) }
+fn local(f: u64) -> u64 { f + 6 }";
+    let two = "module two\npriv fn f(x: u64) -> u64 { x + 2 }\npub fn h(x: u64) -> u64 { f(x) }";
+    let files = [
+        ("lib.ax", lib),
+        ("main.ax", main),
+        ("app.ax", app),
+        ("two.ax", two),
+    ];
+    let folder = Folder::new("definitions", &files);
+    let root = folder.0.canonicalize().unwrap();
+    let mut editor = Editor::default();
+    let params = json!({"workspaceFolders": [{"uri": path_to_file_uri(&root)}]});
+    editor.send(json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":params}));
+    for (file, text) in files {
+        editor.show(&path_to_file_uri(&root.join(file)), text);
+    }
+    let place = |file: &str, needle: &str, skip: usize| {
+        let (_, text) = files.iter().find(|(name, _)| *name == file).unwrap();
+        let at = u16_place(text, needle);
+        let column = at["character"].as_u64().unwrap() + skip as u64;
+        (
+            file.to_owned(),
+            json!({"line": at["line"], "character": column}),
+        )
+    };
+    let of_lib = [
+        place("lib.ax", "f(x: u64)", 0),
+        place("lib.ax", "f(1)", 0),
+        place("main.ax", "lib::f(3)", 5),
+        place("app.ax", "f(4)", 0),
+    ];
+    let of_main = [
+        place("main.ax", "f(x: u64)", 0),
+        place("main.ax", "f(2)", 0),
+    ];
+    let of_two = [
+        place("two.ax", "f(x: u64)", 0),
+        place("two.ax", "f(x) }", 0),
+    ];
+    let mut wrong = Vec::new();
+    for same in [&of_lib[..], &of_main, &of_two] {
+        for (file, at) in same {
+            let uri = path_to_file_uri(&root.join(file));
+            let mut found = |method| {
+                let result = editor.ask(method, &uri, at.clone(), "")["result"].take();
+                let all = result.as_array().cloned().unwrap_or(vec![result]);
+                let mut all: Vec<_> = (all.iter())
+                    .map(|l| {
+                        let uri = l["uri"].as_str().unwrap_or_default();
+                        let (_, file) = uri.rsplit_once('/').unwrap_or_default();
+                        (file.to_owned(), l["range"]["start"].clone())
+                    })
+                    .collect();
+                all.sort_by_key(|(file, at)| (file.clone(), at.to_string()));
+                all
+            };
+            let mut expected = same.to_vec();
+            expected.sort_by_key(|(file, at)| (file.clone(), at.to_string()));
+            let found = (found("definition"), found("references"));
+            if found != (vec![same[0].clone()], expected) {
+                wrong.push((file, at, found));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

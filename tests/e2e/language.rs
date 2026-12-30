@@ -4657,8 +4657,8 @@ fn main() -> u64 uses { Io, Clock, Rand } {
     let sd_pos = wrep
         .topo_order
         .iter()
-        .position(|n| n == "safe_div")
-        .expect("safe_div in topo");
+        .position(|n| n == "math__safe_div")
+        .expect("math__safe_div in topo");
     let rt_pos = wrep
         .topo_order
         .iter()
@@ -4666,7 +4666,7 @@ fn main() -> u64 uses { Io, Clock, Rand } {
         .expect("ratio in topo");
     assert!(
         sd_pos < rt_pos,
-        "leaf `safe_div` must be inferred before caller `ratio`: {:?}",
+        "leaf `math__safe_div` must be inferred before caller `ratio`: {:?}",
         wrep.topo_order
     );
     assert!(
