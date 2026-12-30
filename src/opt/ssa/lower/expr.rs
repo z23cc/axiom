@@ -334,14 +334,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             Expr::Var(name, span) => {
                 if let Some(slot) = env.get(name).cloned() {
                     Ok(self.emit_load(slot.ptr, &slot.ty, *span))
-                } else if self.module.fns.contains_key(name.as_str()) {
+                } else if self.module.fns.contains_key(name.as_str()) && !self.is_total(name) {
                     Ok(self.emit_ty(
                         TypeExpr::Named("HttpHandler".into()),
                         SsaOp::FnAddr(name.clone()),
                         *span,
                     ))
                 } else {
-                    Err(format!("ssa lower: unknown var '{name}'"))
+                    Err(self.unknown_var(name))
                 }
             }
             Expr::Unary {

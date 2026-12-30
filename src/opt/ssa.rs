@@ -862,8 +862,17 @@ pub(crate) struct SsaLowering<'a> {
     fns: HashMap<&'a str, &'a FnDef>,
     extern_fns: HashMap<&'a str, &'a ExternFnDef>,
     sigs: BTreeMap<String, FnSigInfo>,
+    /// The target has no threads: `par_for` is a loop, and `parallel` runs in order.
+    one_thread: bool,
 }
 impl<'a> SsaLowering<'a> {
+    pub(crate) fn for_one_thread(module: &'a Module) -> Self {
+        Self {
+            one_thread: true,
+            ..Self::new(module)
+        }
+    }
+
     pub(crate) fn new(module: &'a Module) -> Self {
         let mut index = Self {
             structs: HashMap::new(),
@@ -872,6 +881,7 @@ impl<'a> SsaLowering<'a> {
             fns: HashMap::new(),
             extern_fns: HashMap::new(),
             sigs: collect_fn_sigs(module),
+            one_thread: false,
         };
         for item in &module.items {
             match item {

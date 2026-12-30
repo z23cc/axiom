@@ -7,10 +7,12 @@ mod expr;
 mod methods;
 mod parallel;
 mod promote;
+mod reduce;
 mod stmt;
 mod text;
 
 use self::promote::optimize_full_ssa;
+use self::reduce::Reduction;
 use super::*;
 use crate::opt::concurrent::CTX;
 use crate::opt::mono::REFUSED_CALL;
@@ -46,10 +48,16 @@ struct FullLowerCtx<'m, 'c> {
     loop_stack: Vec<(Option<BlockId>, BlockId, usize)>,
     current_ret_ty: TypeExpr,
     worker: Option<SsaWorkerKind>,
-    /// The body can end before its last statement: `return`, or the end of a loop around the worker.
+    /// A branch of `parallel` ends more than itself: the function, or a loop around the block.
     leaves: bool,
     /// The slots of a worker whose values do not go back to the parent.
     read_only: BTreeSet<ValueId>,
+    /// The part of the accumulator in a `par_for` worker. It is not in the environment, so that
+    /// nothing but `lower_term` can use it.
+    reduction: Option<Reduction>,
+    /// The next turn of the `par_for` around this code, and the arenas that are open there. A
+    /// `return` in the body ends the turn.
+    turn: Option<(BlockId, usize)>,
 }
 
 pub(super) fn lower_fn_to_full_ssa(
@@ -179,6 +187,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             worker: None,
             leaves: false,
             read_only: BTreeSet::new(),
+            reduction: None,
+            turn: None,
+        }
+    }
+
+    /// Leaves the arenas inside of the outer `depth` ones.
+    fn exit_arenas(&mut self, depth: usize, span: Span) {
+        for _ in depth..self.arena_depth {
+            self.emit_rt("axiom_arena_exit", &[], TypeExpr::Unit, span);
         }
     }
 

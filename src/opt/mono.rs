@@ -31,6 +31,7 @@ pub struct MonoStats {
 pub fn specialize_module(m: &mut Module) -> MonoStats {
     crate::stdlib::link_referenced_stdlib(m);
     crate::opt::contracts::check_at_entry(m);
+    crate::opt::reduction::name_terms(m);
     // Even scalar functions need the drop pass for alpha renaming and
     // short-circuit lowering. Only skip passes with no applicable constructs.
     let scalar = is_scalar_module(m);

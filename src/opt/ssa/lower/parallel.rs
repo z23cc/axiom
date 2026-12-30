@@ -113,9 +113,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         span: Span,
         env: &mut Env,
     ) -> Result<bool, String> {
-        let branches = Branch::all(body);
-        if branches.len() >= 2 && self.lower_branches(&branches, span, env)? {
-            return Ok(false);
+        if !self.module.one_thread {
+            let branches = Branch::all(body);
+            if branches.len() >= 2 && self.lower_branches(&branches, span, env)? {
+                return Ok(false);
+            }
         }
         let (terminated, _) = self.lower_block(body, &mut env.clone())?;
         Ok(terminated)
@@ -191,16 +193,20 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let start = self.coerce(start, &TypeExpr::U64, span);
         let end = self.coerce(end, &TypeExpr::U64, span);
 
-        let reduction = reduce
-            .as_ref()
-            .and_then(|(name, op)| env.get(name).map(|slot| (name, *op, slot.clone())));
+        let total = reduce.as_ref();
+        let total = total.map(|reduce| self.reduction_of(reduce, env, span));
+        let total = total.transpose()?;
+        if self.module.one_thread {
+            return self.lower_turns_in_place(var, (start, end), total, body, env, span);
+        }
         let mut uses = vars_of_block(body);
         uses.remove(var);
-        if let Some((name, ..)) = &reduction {
-            uses.remove(*name);
+        let mut shared = Vec::new();
+        if let (Some((name, _)), Some(total)) = (reduce, &total) {
+            uses.remove(name);
+            shared = self.shared_words(total, span);
         }
         let captures = self.captures(env, &uses, &BTreeSet::new());
-        let red_idx = captures.len();
         let worker = self.build_worker(
             SsaWorkerKind::ParFor,
             &captures,
@@ -210,39 +216,19 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let &[lo, hi, ctx_ptr] = params else {
                     return Err("ssa lower: a `par_for` worker has three parameters".into());
                 };
-                let sum = reduction.as_ref().map(|(name, op, slot)| {
-                    let shared = sub.load_word(ctx_ptr, red_idx, span);
-                    let zero = sub.default_val(&slot.ty, span);
-                    let local = sub.new_slot(&slot.ty, zero, span);
-                    let ty = slot.ty.clone();
-                    wenv.insert(name.to_string(), VarSlot { ptr: local, ty });
-                    (*op, slot.ty.clone(), shared, local)
-                });
+                sub.reduction = total.as_ref().map(|total| sub.empty_part(total, span));
                 sub.lower_chunk(var, (lo, hi), body, wenv, span)?;
-                if let Some((op, ty, shared, local)) = sum {
-                    let part = sub.emit_load(local, &ty, span);
-                    let add = match (op, &ty) {
-                        (BinOp::BitXor, _) => "axiom_atomic_xor_u64",
-                        (_, TypeExpr::F64) => "axiom_atomic_add_f64",
-                        _ => "axiom_atomic_add_u64",
-                    };
-                    sub.emit_rt(add, &[shared, part], TypeExpr::Unit, span);
+                if let Some(part) = sub.reduction.take() {
+                    let slots = captures.len()..captures.len() + shared.len();
+                    let slots: Vec<ValueId> =
+                        slots.map(|idx| sub.load_word(ctx_ptr, idx, span)).collect();
+                    sub.publish_part(&part, &slots, span);
                 }
                 Ok(())
             },
         )?;
-        if worker.leaves {
-            return Err(format!(
-                "ssa lower: line {}: `return` and `break` cannot leave a `par_for`",
-                span.line
-            ));
-        }
         let mut words = self.capture_words(&captures, env, span);
-        if let Some((_, _, slot)) = &reduction {
-            let zero = self.default_val(&slot.ty, span);
-            words.push(self.new_slot(&slot.ty, zero, span));
-        }
-        let shared = words.last().copied();
+        words.extend(&shared);
         let call = SsaOp::ParForCall {
             start,
             end,
@@ -251,11 +237,32 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         };
         self.add_worker(worker);
         self.emit_ty(TypeExpr::Unit, call, span);
-        if let (Some((name, op, slot)), Some(shared)) = (reduction, shared) {
-            let rhs = self.emit_load(shared, &slot.ty, span);
-            let lhs = self.emit_load(slot.ptr, &slot.ty, span);
-            let sum = self.emit_ty(slot.ty.clone(), SsaOp::BinOp { op, lhs, rhs }, span);
-            self.emit_store(slot.ptr, sum, span);
+        if let Some(total) = total {
+            self.take_parts(&total, &shared, span);
+            self.store_total(&total, env, span);
+        }
+        Ok(())
+    }
+
+    fn lower_turns_in_place(
+        &mut self,
+        var: &str,
+        turns: (ValueId, ValueId),
+        total: Option<Reduction>,
+        body: &Block,
+        env: &Env,
+        span: Span,
+    ) -> Result<(), String> {
+        let mut inner = env.clone();
+        if let Some(total) = &total {
+            inner.remove(&total.name);
+        }
+        let outer = std::mem::replace(&mut self.reduction, total);
+        let loops = std::mem::take(&mut self.loop_stack);
+        self.lower_chunk(var, turns, body, &mut inner, span)?;
+        self.loop_stack = loops;
+        if let Some(total) = std::mem::replace(&mut self.reduction, outer) {
+            self.store_total(&total, env, span);
         }
         Ok(())
     }
@@ -293,19 +300,25 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         self.cur_bb = body_bb;
         let ty = TypeExpr::U64;
         env.insert(var.to_string(), VarSlot { ptr: turn, ty });
-        let (terminated, _) = self.lower_block(body, env)?;
-        if !terminated && !self.is_terminated(self.cur_bb) {
-            let lhs = self.emit_load(turn, &TypeExpr::U64, span);
-            let rhs = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(1), span);
-            let next = SsaOp::BinOp {
-                op: BinOp::WrapAdd,
-                lhs,
-                rhs,
-            };
-            let next = self.emit_ty(TypeExpr::U64, next, span);
-            self.emit_store(turn, next, span);
-            self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
+        let step_bb = self.new_block("pf_step");
+        let outer_turn = self.turn.replace((step_bb, self.arena_depth));
+        self.lower_block(body, env)?;
+        self.turn = outer_turn;
+        if !self.is_terminated(self.cur_bb) {
+            self.set_term(self.cur_bb, Terminator::Jump(step_bb));
         }
+
+        self.cur_bb = step_bb;
+        let lhs = self.emit_load(turn, &TypeExpr::U64, span);
+        let rhs = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(1), span);
+        let next = SsaOp::BinOp {
+            op: BinOp::WrapAdd,
+            lhs,
+            rhs,
+        };
+        let next = self.emit_ty(TypeExpr::U64, next, span);
+        self.emit_store(turn, next, span);
+        self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
         self.cur_bb = end_bb;
         Ok(())
     }
@@ -375,7 +388,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         words
     }
 
-    fn new_slot(&mut self, ty: &TypeExpr, val: ValueId, span: Span) -> ValueId {
+    pub(super) fn new_slot(&mut self, ty: &TypeExpr, val: ValueId, span: Span) -> ValueId {
         let slot = self.emit_alloca(ty, span);
         self.emit_store(slot, val, span);
         slot

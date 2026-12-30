@@ -54,6 +54,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Ok(false)
             }
             Stmt::Assign {
+                target: LValue::Var(name, _),
+                value,
+                span,
+                ..
+            } if !env.contains_key(name) => {
+                self.lower_term(name, value, env, *span)?;
+                Ok(false)
+            }
+            Stmt::Assign {
                 target,
                 op,
                 value,
@@ -65,7 +74,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         let slot = env
                             .get(vname)
                             .cloned()
-                            .ok_or_else(|| format!("ssa lower: unknown var '{vname}'"))?;
+                            .ok_or_else(|| self.unknown_var(vname))?;
                         self.check_writable(vname, slot.ptr)?;
                         let new_val = if *op == AssignOp::Assign {
                             self.coerce(rhs, &slot.ty, *span)
@@ -202,6 +211,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Ok(false)
             }
             Stmt::Return { value, span } => {
+                if let Some((next_turn, arenas)) = self.turn {
+                    if let Some(value) = value {
+                        self.lower_expr(value, env)?;
+                    }
+                    self.exit_arenas(arenas, *span);
+                    self.set_term(self.cur_bb, Terminator::Jump(next_turn));
+                    return Ok(true);
+                }
                 self.leaves = true;
                 let rv = if let Some(vexpr) = value {
                     let v = self.lower_expr(vexpr, env)?;
@@ -213,16 +230,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     let rty = self.current_ret_ty.clone();
                     Some(self.default_val(&rty, *span))
                 };
-                for _ in 0..self.arena_depth {
-                    self.emit_ty(
-                        TypeExpr::Unit,
-                        SsaOp::RuntimeCall {
-                            callee: "axiom_arena_exit".into(),
-                            args: Vec::new(),
-                        },
-                        *span,
-                    );
-                }
+                self.exit_arenas(0, *span);
                 self.set_term(self.cur_bb, Terminator::Return(rv));
                 Ok(true)
             }
@@ -417,7 +425,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Ok(term)
             }
             Stmt::Break(_) | Stmt::Continue(_)
-                if self.worker.is_some() && self.loop_stack.is_empty() =>
+                if self.worker == Some(SsaWorkerKind::ParTask) && self.loop_stack.is_empty() =>
             {
                 self.leaves = true;
                 self.set_term(self.cur_bb, Terminator::Return(None));
@@ -427,16 +435,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let Some(&(_, break_bb, loop_arena)) = self.loop_stack.last() else {
                     return Err("ssa lower: `break` outside of loop".into());
                 };
-                for _ in loop_arena..self.arena_depth {
-                    self.emit_ty(
-                        TypeExpr::Unit,
-                        SsaOp::RuntimeCall {
-                            callee: "axiom_arena_exit".into(),
-                            args: Vec::new(),
-                        },
-                        *span,
-                    );
-                }
+                self.exit_arenas(loop_arena, *span);
                 self.set_term(self.cur_bb, Terminator::Jump(break_bb));
                 Ok(true)
             }
@@ -449,16 +448,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.loop_stack.last_mut().unwrap().0 = Some(step);
                     step
                 });
-                for _ in loop_arena..self.arena_depth {
-                    self.emit_ty(
-                        TypeExpr::Unit,
-                        SsaOp::RuntimeCall {
-                            callee: "axiom_arena_exit".into(),
-                            args: Vec::new(),
-                        },
-                        *span,
-                    );
-                }
+                self.exit_arenas(loop_arena, *span);
                 self.set_term(self.cur_bb, Terminator::Jump(cont_bb));
                 Ok(true)
             }
