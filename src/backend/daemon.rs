@@ -2,10 +2,11 @@
 
 use crate::ast::Item;
 use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
+use crate::backend::worker::{self, Worker};
 use crate::json::{self, esc, Value};
 use crate::smt::VerifyStatus;
 use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb, ModuleInput};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -119,6 +120,7 @@ impl AxiomDaemonEngine {
     fn run(&mut self, request: &Value) -> Result<String, String> {
         let (m, report) = self.check_request(request)?;
         blocked_function(&report)?;
+        worker::program_starts();
         let r = self.jit.run_impl(m, "main")?;
         Ok(format!(
             "{{\"ok\":true,\"value\":{},\"compile_us\":{},\"exec_ns\":{},\"cache_hits\":{},\"recompiled_fns\":{},\"parallel_threads\":{},\"z3_cache_hits\":{},\"z3_invocations\":{}}}",
@@ -199,39 +201,81 @@ impl AxiomDaemonEngine {
     /// Run a local Unix Domain Socket JSON-line server (`axiom daemon --socket <path>`).
     #[cfg(unix)]
     pub fn serve_unix_socket(&mut self, socket_path: &Path) -> Result<(), String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-
-        let _ = std::fs::remove_file(socket_path);
-        let listener = UnixListener::bind(socket_path).map_err(|e| {
-            format!(
-                "failed binding axiomd socket {}: {}",
-                socket_path.display(),
-                e
-            )
-        })?;
-        eprintln!(
-            "⚡ axiomd v3.2 resident engine listening on {}",
-            socket_path.display()
-        );
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else {
-                continue;
-            };
-            let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            let (resp, shutdown) = self.handle_request_line(&line);
-            let _ = stream.write_all(resp.as_bytes());
-            if shutdown {
-                break;
-            }
-        }
-        let _ = std::fs::remove_file(socket_path);
-        Ok(())
+        serve(socket_path, |line| self.handle_request_line(line))
     }
+}
+
+/// `axiom daemon`: the engine, with the programs that it runs, is in the worker.
+#[cfg(unix)]
+pub fn run_daemon(socket_path: &Path, cache_dir: Option<PathBuf>) -> Result<(), String> {
+    let mut args = vec!["daemon".to_owned()];
+    args.extend(cache_dir.map(|dir| dir.display().to_string()));
+    let mut worker = Worker::new(args);
+    serve(socket_path, |line| {
+        let outcome = worker.ask(line, Some(worker::REQUEST));
+        let mut reply = outcome
+            .result
+            .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}\n", esc(&e)));
+        if !outcome.output.is_empty() {
+            let end = reply.rfind('}').unwrap_or(0);
+            reply.insert_str(end, &format!(",\"output\":{}", esc(&outcome.output)));
+        }
+        let request = json::parse(line).unwrap_or(Value::Null);
+        let shutdown = request.get("cmd").and_then(Value::as_str) == Some("shutdown");
+        (reply, shutdown)
+    })
+}
+
+/// The process that `run_daemon` starts.
+#[cfg(unix)]
+pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {
+    let mut engine = AxiomDaemonEngine::new();
+    if let Some(dir) = cache_dir {
+        engine.load_cache_from_dir(dir);
+    }
+    worker::serve(|line| {
+        let (reply, shutdown) = engine.handle_request_line(line);
+        if let Some(dir) = cache_dir.filter(|_| shutdown) {
+            let _ = engine.save_cache_to_dir(dir);
+        }
+        reply
+    })
+}
+
+#[cfg(unix)]
+fn serve(socket_path: &Path, mut answer: impl FnMut(&str) -> (String, bool)) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let _ = std::fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path).map_err(|e| {
+        format!(
+            "failed binding axiomd socket {}: {}",
+            socket_path.display(),
+            e
+        )
+    })?;
+    eprintln!(
+        "⚡ axiomd v3.2 resident engine listening on {}",
+        socket_path.display()
+    );
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let mut line = String::new();
+        let mut reader = BufReader::new(&stream);
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        let (resp, shutdown) = answer(&line);
+        let _ = stream.write_all(resp.as_bytes());
+        if shutdown {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(socket_path);
+    Ok(())
 }
 
 /// Send a single JSON-line request to a running `axiomd` Unix socket, returning the reply line.

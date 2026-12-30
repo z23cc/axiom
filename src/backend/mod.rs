@@ -15,6 +15,7 @@ pub mod native_obj;
 pub(crate) mod strbuf_borrow;
 mod table;
 pub mod tier_split;
+pub mod worker;
 
 /// Both native JIT stubs call a zero-argument function.
 pub(crate) fn jit_entry<'a>(

@@ -4,6 +4,7 @@ mod proof;
 
 use crate::ast::*;
 use crate::autofix::{auto_fix_source, render_autofix_json};
+use crate::backend::worker::{self, Worker};
 use crate::check::{check_module, CheckResult, Diagnostic, TypedHoleInfo};
 use crate::cluster_sim::{render_cluster_sim_json, simulate_cluster, ChaosConfig};
 use crate::codegen_arm64::compile_to_arm64_fast;
@@ -1370,17 +1371,64 @@ fn linked(source: &str) -> Result<Module, LoadError> {
 }
 
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
+///
+/// A tool can run a program of the user, so every tool runs in the worker.
 pub fn run_mcp_stdio_server() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let mut state = McpState::default();
+    let mut worker = Worker::new(vec!["mcp".into()]);
 
     for line in stdin.lock().lines().map_while(Result::ok) {
-        if let Some(resp) = handle_mcp_message(&mut state, &line) {
+        let message = json::parse(&line).unwrap_or(json::Value::Null);
+        let method = message.get("method").and_then(json::Value::as_str);
+        let resp = match method {
+            Some("tools/call") => Some(call_in_worker(&mut worker, &message, &line)),
+            _ => handle_mcp_message(&mut McpState::default(), &line),
+        };
+        if let Some(resp) = resp {
             let _ = writeln!(stdout, "{}", resp);
             let _ = stdout.flush();
         }
     }
+}
+
+fn call_in_worker(worker: &mut Worker, message: &json::Value, line: &str) -> String {
+    let writes = message
+        .get("params")
+        .and_then(|p| p.get("arguments")?.get("write"));
+    // Never stop a tool in the middle of the files that it writes.
+    let limit = (writes != Some(&json::Value::Bool(true))).then_some(worker::REQUEST);
+    let outcome = worker.ask(line, limit);
+    let mut reply = match outcome.result {
+        Ok(reply) => reply,
+        Err(e) => tool_reply(
+            &message.rpc_id().unwrap_or_else(|| "null".into()),
+            &format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)),
+        ),
+    };
+    if !outcome.output.is_empty() {
+        let block = format!(
+            ",{{\"type\":\"text\",\"text\":{}}}",
+            json::esc(&format!("Output of the program:\n{}", outcome.output))
+        );
+        if let Some(end) = reply.rfind(']') {
+            reply.insert_str(end, &block);
+        }
+    }
+    reply
+}
+
+fn tool_reply(id: &str, text: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
+        json::esc(text)
+    )
+}
+
+/// The process that `run_mcp_stdio_server` starts for the tools.
+pub fn run_mcp_worker() -> io::Result<()> {
+    let mut state = McpState::default();
+    worker::serve(|line| handle_mcp_message(&mut state, line).unwrap_or_default())
 }
 
 /// Process one JSON-RPC 2.0 MCP line against `state` and return an optional JSON response line.
@@ -1390,6 +1438,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
         if !report.allows_codegen() {
             return Err(render_check_human(&report));
         }
+        worker::program_starts();
         Ok(jit_run_native(module)?)
     }
 
@@ -1583,6 +1632,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                                         json::esc(&render_check_human(&report))
                                     )
                                 } else {
+                                    worker::program_starts();
                                     match state.jit.run_incremental(&m) {
                                         Ok(r) => format!(
                                             "{{\"ok\": true, \"value\": {}, \"compile_us\": {}, \"exec_ns\": {}, \"total_us\": {}, \"insn_count\": {}, \"fn_cache_hits\": {}, \"recompiled_fns\": {}, \"z3_cache_hits\": {}}}",
@@ -1899,11 +1949,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                     "axiom_call_hierarchy" => nav::handle_axiom_call_hierarchy(args, &source),
                     other => format!("{{\"error\": \"unknown tool {}\"}}", other),
                 };
-                Some(format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
-                    id,
-                    json::esc(&result_text)
-                ))
+                Some(tool_reply(&id, &result_text))
             }
             _ => Some(format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}",

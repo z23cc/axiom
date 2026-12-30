@@ -73,6 +73,12 @@ For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and 
 
 An arithmetic fault, a failed assertion, a declared `fail` or an index out of bounds ends the program. The native JIT returns the fault to its caller after joining child tasks, so `axiom test --jit`, the daemon and the MCP server report it and go on. `run --jit` prints it as an error and exits with code 1. On a fault the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries print the fault on standard error and exit with code 101 for arithmetic and 102 for the others. WebAssembly traps.
 
+### Programs in a server
+
+`axiom mcp`, `axiom daemon` and `axiom studio` run a program in a process of its own. A program may run for 3 seconds, a whole MCP or daemon request may take 120 seconds, and both may use 4 GiB of memory. An MCP tool that writes files has no time limit. A program that breaks a limit or crashes gives an error, and the server goes on without its caches. The first 64 KiB of the output come back as data: as a second text block in MCP, and as `output` in the daemon. Use `axiom run` for a program that needs more.
+
+`axiom studio` prints an address with a secret after `#`. The page works only with this complete address, and requests from other sites are refused.
+
 ### Scope of proof tools
 
 - `synth` requires a complete proof with at least one obligation per function, no remaining holes or static errors, and all tests passing for `fully_proven`.

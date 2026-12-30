@@ -1,0 +1,415 @@
+//! Programs of the user run outside of the servers, in a process group with limits.
+//!
+//! A [`Worker`] is a second process of this compiler that keeps its caches between requests. What
+//! it prints is data for the answer. The answer has a channel of its own, and each request has a
+//! random name that the worker repeats, so a program that opens the channel cannot answer.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{parent_id, CommandExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long a program may run.
+const PROGRAM: Duration = Duration::from_secs(3);
+/// How long a whole request may take, with its proofs.
+pub const REQUEST: Duration = Duration::from_secs(120);
+/// How much memory all processes of a request may use together.
+const MEMORY: u64 = 4 << 30;
+/// How much of the output is kept.
+const OUTPUT: usize = 64 << 10;
+const TICK: Duration = Duration::from_millis(50);
+
+const STARTED: u8 = 1;
+const ANSWER: u8 = 2;
+type Nonce = [u8; 16];
+
+const POLLIN: i16 = 1;
+const SIGKILL: i32 = 9;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+extern "C" {
+    #[cfg(target_os = "macos")]
+    fn poll(fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
+    #[cfg(not(target_os = "macos"))]
+    fn poll(fds: *mut PollFd, count: std::ffi::c_ulong, timeout_ms: i32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+    fn fflush(stream: *mut c_void) -> i32;
+}
+
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Waits until one of the streams has something to read, at most `timeout`.
+fn ready<const N: usize>(streams: [&UnixStream; N], timeout: Duration) -> [bool; N] {
+    let mut fds = streams.map(|s| PollFd {
+        fd: s.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `fds` holds N entries for the time of the call.
+    let found = unsafe { poll(fds.as_mut_ptr(), N as _, timeout.as_millis() as i32) };
+    fds.map(|f| found > 0 && f.revents != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn memory_of_group(group: u32) -> u64 {
+    extern "C" {
+        fn proc_listpids(kind: u32, of: u32, buffer: *mut c_void, bytes: i32) -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
+    }
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PHYSICAL_FOOTPRINT: usize = 9;
+    let mut pids = [0i32; 256];
+    let bytes = std::mem::size_of_val(&pids) as i32;
+    // SAFETY: the kernel writes at most `bytes` bytes.
+    let written = unsafe { proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), bytes) };
+    let count = usize::try_from(written).unwrap_or(0) / std::mem::size_of::<i32>();
+    pids[..count]
+        .iter()
+        .map(|&pid| {
+            // `struct rusage_info_v0`: a UUID and ten counters.
+            let mut usage = [0u64; 12];
+            // SAFETY: flavor 0 fills exactly these 96 bytes.
+            let ok = unsafe { proc_pid_rusage(pid, 0, usage.as_mut_ptr().cast()) } == 0;
+            u64::from(ok) * usage[PHYSICAL_FOOTPRINT]
+        })
+        .sum()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memory_of_group(group: u32) -> u64 {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let resident = |process: std::fs::DirEntry| {
+        let stat = std::fs::read_to_string(process.path().join("stat")).ok()?;
+        // The name in parentheses can hold any character. The fields after it are numbers.
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        (fields.get(2)?.parse::<u32>().ok()? == group).then_some(())?;
+        fields.get(21)?.parse::<u64>().ok()
+    };
+    processes.flatten().filter_map(resident).sum::<u64>() * 4096
+}
+
+enum Turn {
+    Ended(ExitStatus),
+    Spoke,
+    Quiet,
+}
+
+/// A process with everything that it starts. All of it ends with this value.
+struct Group {
+    child: Child,
+    output: UnixStream,
+    printed: Vec<u8>,
+    cut: bool,
+    measured: Instant,
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // SAFETY: `child` was started as the leader of this group.
+        unsafe { kill(-(self.child.id() as i32), SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+impl Group {
+    fn start(mut command: Command, stdin: Stdio) -> io::Result<Group> {
+        let (output, theirs) = UnixStream::pair()?;
+        let child = command
+            .process_group(0)
+            .stdin(stdin)
+            .stdout(OwnedFd::from(theirs.try_clone()?))
+            .stderr(OwnedFd::from(theirs))
+            .spawn()?;
+        Ok(Group {
+            child,
+            output,
+            printed: Vec::new(),
+            cut: false,
+            measured: Instant::now(),
+        })
+    }
+
+    /// Keeps what was printed. It stops now and then, so that a program that prints without end
+    /// does not keep the limits from being looked at.
+    fn collect(&mut self) {
+        let mut buffer = [0; 1 << 16];
+        for _ in 0..64 {
+            if !ready([&self.output], Duration::ZERO)[0] {
+                break;
+            }
+            match self.output.read(&mut buffer) {
+                Ok(n) if n > 0 => {
+                    let kept = n.min(OUTPUT - self.printed.len());
+                    self.printed.extend_from_slice(&buffer[..kept]);
+                    self.cut |= kept < n;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn output(&mut self) -> String {
+        self.collect();
+        let mut text = String::from_utf8_lossy(&std::mem::take(&mut self.printed)).into_owned();
+        if std::mem::take(&mut self.cut) {
+            text.push_str("\n[the rest of the output is not shown]");
+        }
+        text
+    }
+
+    fn turn(&mut self, channel: Option<&UnixStream>, end: &Option<End>) -> Result<Turn, String> {
+        let [printed, spoke] = match channel {
+            Some(channel) => ready([&self.output, channel], TICK),
+            None => [ready([&self.output], TICK)[0], false],
+        };
+        if printed {
+            self.collect();
+        }
+        if spoke {
+            return Ok(Turn::Spoke);
+        }
+        if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(Turn::Ended(status));
+        }
+        if let Some(end) = end.as_ref().filter(|end| end.since.elapsed() > end.limit) {
+            let seconds = end.limit.as_secs();
+            return Err(format!("the {} was stopped after {seconds} s", end.what));
+        }
+        if self.measured.elapsed() > TICK {
+            self.measured = Instant::now();
+            if memory_of_group(self.child.id()) > MEMORY {
+                let gib = MEMORY >> 30;
+                return Err(format!("stopped at {gib} GiB of memory"));
+            }
+        }
+        Ok(Turn::Quiet)
+    }
+}
+
+/// What became of a request, and what the program printed.
+pub struct Outcome<T> {
+    pub result: Result<T, String>,
+    pub output: String,
+}
+
+struct End {
+    what: &'static str,
+    since: Instant,
+    limit: Duration,
+}
+
+fn end_of(what: &'static str, limit: Duration) -> End {
+    End {
+        what,
+        since: Instant::now(),
+        limit,
+    }
+}
+
+/// Runs a built program to its end.
+pub fn run(command: Command) -> Outcome<ExitStatus> {
+    let mut group = match Group::start(command, Stdio::null()) {
+        Ok(group) => group,
+        Err(e) => {
+            return Outcome {
+                result: Err(e.to_string()),
+                output: String::new(),
+            }
+        }
+    };
+    let end = Some(end_of("program", PROGRAM));
+    let result = loop {
+        match group.turn(None, &end) {
+            Ok(Turn::Ended(status)) => break Ok(status),
+            Ok(_) => {}
+            Err(why) => break Err(why),
+        }
+    };
+    Outcome {
+        result,
+        output: group.output(),
+    }
+}
+
+/// The compiler in a process of its own. A request that breaks it costs its caches, not the server.
+pub struct Worker {
+    args: Vec<String>,
+    running: Option<(Group, UnixStream)>,
+}
+
+impl Worker {
+    /// `args` are the arguments after `axiom worker`.
+    pub fn new(args: Vec<String>) -> Self {
+        Worker {
+            args,
+            running: None,
+        }
+    }
+
+    fn started(&mut self) -> io::Result<&mut (Group, UnixStream)> {
+        if let Some((group, _)) = &mut self.running {
+            if group.child.try_wait()?.is_some() {
+                self.running = None;
+            }
+        }
+        if self.running.is_none() {
+            let (channel, theirs) = UnixStream::pair()?;
+            let mut command = Command::new(std::env::current_exe()?);
+            command.arg("worker").args(&self.args);
+            let group = Group::start(command, OwnedFd::from(theirs).into())?;
+            self.running = Some((group, channel));
+        }
+        self.running
+            .as_mut()
+            .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    /// Answers `request`. Without a `limit` only a program that starts has one.
+    pub fn ask(&mut self, request: &str, limit: Option<Duration>) -> Outcome<String> {
+        let (result, output) = match self.started() {
+            Ok((group, channel)) => {
+                let result = exchange(group, channel, request, limit);
+                (result, group.output())
+            }
+            Err(e) => (Err(format!("cannot start a worker: {e}")), String::new()),
+        };
+        if result.is_err() {
+            self.running = None;
+        }
+        Outcome { result, output }
+    }
+}
+
+fn exchange(
+    group: &mut Group,
+    channel: &mut UnixStream,
+    request: &str,
+    limit: Option<Duration>,
+) -> Result<String, String> {
+    let fault = |e: io::Error| format!("the connection to the worker broke: {e}");
+    let nonce: Nonce = random().map_err(fault)?;
+    send(channel, &nonce, ANSWER, request.as_bytes()).map_err(fault)?;
+    let mut end = limit.map(|limit| end_of("request", limit));
+    let mut incoming = Vec::new();
+    let mut buffer = [0; 1 << 16];
+    let mut open = true;
+    loop {
+        match group.turn(open.then_some(&*channel), &end)? {
+            Turn::Quiet => {}
+            Turn::Ended(status) => {
+                return Err(format!("the program ended its process ({status})"));
+            }
+            Turn::Spoke => {
+                let n = channel.read(&mut buffer).map_err(fault)?;
+                open = n > 0;
+                incoming.extend_from_slice(&buffer[..n]);
+                while let Some((kind, text)) = take_frame(&mut incoming, &nonce)? {
+                    if kind == ANSWER {
+                        return String::from_utf8(text).map_err(|e| e.to_string());
+                    }
+                    end = Some(end_of("program", PROGRAM));
+                }
+            }
+        }
+    }
+}
+
+fn send(channel: &mut UnixStream, nonce: &Nonce, kind: u8, text: &[u8]) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(HEAD + text.len());
+    frame.extend_from_slice(nonce);
+    frame.push(kind);
+    frame.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    frame.extend_from_slice(text);
+    channel.write_all(&frame)
+}
+
+const HEAD: usize = 16 + 1 + 8;
+
+fn head(bytes: &[u8; HEAD]) -> (Nonce, u8, usize) {
+    let (mut nonce, mut length) = ([0; 16], [0; 8]);
+    nonce.copy_from_slice(&bytes[..16]);
+    length.copy_from_slice(&bytes[17..]);
+    (nonce, bytes[16], u64::from_le_bytes(length) as usize)
+}
+
+/// The first frame, once it is complete. Only the worker knows the nonce.
+fn take_frame(incoming: &mut Vec<u8>, nonce: &Nonce) -> Result<Option<(u8, Vec<u8>)>, String> {
+    if incoming.iter().zip(nonce).any(|(a, b)| a != b) {
+        return Err("the program wrote to the channel of the worker".into());
+    }
+    let Some(bytes) = incoming.first_chunk() else {
+        return Ok(None);
+    };
+    let (_, kind, length) = head(bytes);
+    let end = HEAD + length;
+    if incoming.len() < end {
+        return Ok(None);
+    }
+    let text = incoming[HEAD..end].to_vec();
+    incoming.drain(..end);
+    Ok(Some((kind, text)))
+}
+
+/// The request that this process works on, when it is a worker.
+static CURRENT: Mutex<Option<(UnixStream, Nonce)>> = Mutex::new(None);
+
+/// Call this right before a program starts. From here on its own limit counts.
+pub fn program_starts() {
+    if let Ok(Some((channel, nonce))) = CURRENT.lock().as_deref_mut() {
+        let _ = send(channel, nonce, STARTED, &[]);
+    }
+}
+
+/// The main loop of a worker: answers requests until the server is gone.
+pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
+    let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    // SAFETY: replaces the standard input, which this process has not read.
+    if unsafe { dup2(File::open("/dev/null")?.as_raw_fd(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let server = parent_id();
+    thread::spawn(move || {
+        while parent_id() == server {
+            thread::sleep(TICK);
+        }
+        // SAFETY: the group holds this worker and what it started.
+        unsafe { kill(0, SIGKILL) }
+    });
+    let mut bytes = [0; HEAD];
+    loop {
+        match channel.read_exact(&mut bytes) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            read => read?,
+        }
+        let (nonce, _, length) = head(&bytes);
+        let mut request = vec![0; length];
+        channel.read_exact(&mut request)?;
+        let request = String::from_utf8(request).map_err(io::Error::other)?;
+        let current = Some((channel.try_clone()?, nonce));
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = current;
+        let text = answer(&request);
+        io::stdout().flush()?;
+        // SAFETY: a null stream means every stream of the C library.
+        unsafe { fflush(std::ptr::null_mut()) };
+        send(&mut channel, &nonce, ANSWER, text.as_bytes())?;
+    }
+}

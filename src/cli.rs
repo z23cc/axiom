@@ -163,6 +163,18 @@ pub fn run() {
         acp::run_mcp_stdio_server();
         return;
     }
+    if cmd == "worker" {
+        let served = match args.get(2).map(String::as_str) {
+            Some("mcp") => acp::run_mcp_worker(),
+            Some("daemon") => crate::daemon::run_worker(args.get(3).map(Path::new)),
+            _ => Err(std::io::Error::other("only the servers start a worker")),
+        };
+        if let Err(e) = served {
+            eprintln!("worker: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     if cmd == "init" {
         let dir = Path::new(args.get(2).map(String::as_str).unwrap_or("."));
         let pkg_name = flag_val(&args, "--name").unwrap_or_else(|| {
@@ -213,15 +225,7 @@ pub fn run() {
         {
             let sock = flag_val(&args, "--socket").unwrap_or_else(|| "/tmp/axiomd.sock".into());
             let cache_dir = flag_val(&args, "--cache-dir").map(PathBuf::from);
-            let mut daemon = crate::daemon::AxiomDaemonEngine::new();
-            if let Some(ref dir) = cache_dir {
-                daemon.load_cache_from_dir(dir);
-            }
-            let res = daemon.serve_unix_socket(Path::new(&sock));
-            if let Some(ref dir) = cache_dir {
-                let _ = daemon.save_cache_to_dir(dir);
-            }
-            if let Err(e) = res {
+            if let Err(e) = crate::daemon::run_daemon(Path::new(&sock), cache_dir) {
                 eprintln!("daemon error: {}", e);
                 process::exit(1);
             }
