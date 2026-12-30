@@ -197,6 +197,26 @@ fn a_second_name_of_a_closure_is_the_same_closure() {
 }
 
 #[test]
+fn a_closure_takes_its_arguments_in_the_types_of_its_place() {
+    const FNS: &str = "fn gg(g: fn(i64) -> i64) -> i64 { g(5) }
+        fn gv(g: fn(Vec<i64>) -> i64) -> i64 { g([-7, 8]) }
+        fn gr(g: fn(u64) -> i64) -> i64 { g(3) - 9 }
+        fn g2(g: fn(i64, u64) -> i64) -> i64 { g(5, 6) }";
+    for (body, value) in [
+        ("gg(|a| a - 7)", "-2"),
+        ("gv(|v| v.get(0) / 2)", "-3"),
+        ("gr(|a| a)", "-6"),
+        ("g2(|a, b| a - 7)", "-2"),
+        ("let c = 7; gg(|a| a - c)", "-2"),
+        ("let h = |a| a - 7; gg(h) * 10 + gg(h)", "-22"),
+    ] {
+        let source = format!("module m\n{FNS}\nfn main() -> i64 {{ {body} }}");
+        runs(&source, ENGINES, value);
+        runs(&source, &[LLVM], value);
+    }
+}
+
+#[test]
 fn a_loop_sees_what_a_closure_changes_in_every_place() {
     const G: &str = "let mut v = [1]; let g = |x| if x < 9 { v.push(x); x } else { 0 }; let mut r = 0; for i in 0..3 {";
     let of_v = |inner: &str| format!("{G} {inner} r = r * 10 + size(v); }} r");
