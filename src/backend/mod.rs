@@ -17,6 +17,19 @@ mod table;
 pub mod tier_split;
 pub mod worker;
 
+/// The runtime function that adds a value of type `ty` to the line of `Console.print`.
+pub(crate) fn console_part(ty: &crate::opt::ssa::SsaType) -> &'static str {
+    use crate::opt::ssa::SsaType;
+
+    match ty {
+        SsaType::Str => "axiom_console_str",
+        SsaType::F64 => "axiom_console_f64",
+        SsaType::Bool => "axiom_console_bool",
+        SsaType::I64 => "axiom_console_i64",
+        _ => "axiom_console_u64",
+    }
+}
+
 /// Both native JIT stubs call a zero-argument function.
 pub(crate) fn jit_entry<'a>(
     module: &'a crate::ast::Module,

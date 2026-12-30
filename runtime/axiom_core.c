@@ -2541,27 +2541,78 @@ void axiom_print_ret_f64(double v) {
     printf("[Axiom Native] %s\n", tmp);
 }
 
-// The fast backend writes adjacent arguments directly to stdout.
-void axiom_console_f64(double v) {
-    char tmp[400];
-    size_t len = axiom_format_f64(v, tmp, sizeof(tmp));
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(STDOUT_FILENO, tmp + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (w == 0) break;
-        off += (size_t)w;
+// A `Console.print` adds its values to the line of the thread and writes the line in one piece, so
+// the lines of several tasks do not mix.
+static __thread struct {
+    char* spill;  // A line that does not fit into `small`.
+    size_t len, cap, parts;
+    char small[256];
+} tl_console;
+
+static void ax_console_add(const char* s, size_t n) {
+    size_t sep = tl_console.parts++ > 0, need;
+    if (__builtin_add_overflow(tl_console.len + sep, n, &need)) ax_fault(102, "Console line too long");
+    char* line = tl_console.spill ? tl_console.spill : tl_console.small;
+    if (need > (tl_console.spill ? tl_console.cap : sizeof(tl_console.small))) {
+        size_t cap = need > (size_t)PTRDIFF_MAX / 2 ? need : need * 2;
+        char* grown = (char*)realloc(tl_console.spill, cap);
+        if (!grown) ax_fault(102, "Console allocation failed");
+        if (!tl_console.spill) memcpy(grown, tl_console.small, tl_console.len);
+        tl_console.spill = line = grown;
+        tl_console.cap = cap;
     }
+    if (sep) line[tl_console.len] = ' ';
+    if (n) memcpy(line + tl_console.len + sep, s, n);
+    tl_console.len = need;
 }
 
-void axiom_console_f64_stdio(double v) {
-    char tmp[400];
-    axiom_format_f64(v, tmp, sizeof(tmp));
-    fputs(tmp, stdout);
+void axiom_console_str(const char* s) { ax_console_add(s, s ? strlen(s) : 0); }
+
+void axiom_console_bool(uint64_t v) { axiom_console_str(axiom_bool_to_str(v)); }
+
+void axiom_console_u64(uint64_t v) {
+    char tmp[24];
+    ax_console_add(tmp, (size_t)snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v));
 }
+
+void axiom_console_i64(int64_t v) {
+    char tmp[24];
+    ax_console_add(tmp, (size_t)snprintf(tmp, sizeof(tmp), "%lld", (long long)v));
+}
+
+void axiom_console_f64(double v) {
+    char tmp[400];
+    ax_console_add(tmp, axiom_format_f64(v, tmp, sizeof(tmp)));
+}
+
+static void ax_console_end(void (*put)(const char* line, size_t len)) {
+    tl_console.parts = 0;
+    ax_console_add("\n", 1);
+    put(tl_console.spill ? tl_console.spill : tl_console.small, tl_console.len);
+    free(tl_console.spill);
+    tl_console.spill = NULL;
+    tl_console.len = tl_console.parts = 0;
+}
+
+static void ax_console_put(const char* line, size_t len) {
+    // One `write` can take a part of a long line only.
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    while (len > 0) {
+        ssize_t w = write(STDOUT_FILENO, line, len);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        line += w;
+        len -= (size_t)w;
+    }
+    pthread_mutex_unlock(&mu);
+}
+
+static void ax_console_put_stdio(const char* line, size_t len) { fwrite(line, 1, len, stdout); }
+
+// The direct backends write the line at once, LLVM programs into the buffer of stdout.
+void axiom_console_end(void) { ax_console_end(ax_console_put); }
+void axiom_console_end_stdio(void) { ax_console_end(ax_console_put_stdio); }
 
 uint64_t axiom_io_argc(void) {
     return (uint64_t)g_axiom_argc;

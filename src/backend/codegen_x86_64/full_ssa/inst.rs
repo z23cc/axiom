@@ -939,6 +939,20 @@ impl X86Emitter {
                 self.emit(&[0x48, 0xff, 0xc1]); // INC RCX
                 self.emit(&[0x49, 0x89, 0x4b, 0x08]); // MOV [R11 + 8], RCX  (len = len + 1)
             }
+            SsaOp::Print { args } if self.jit_mode || self.obj_mode => {
+                for a in args {
+                    let ty = layout.val_types.get(a).unwrap_or(&SsaType::U64);
+                    self.emit_load_val_word_rax(layout, *a, 0);
+                    if *ty == SsaType::F64 {
+                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                    } else {
+                        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                    }
+                    self.emit_x86_ext_rt_call(crate::backend::console_part(ty))?;
+                }
+                self.emit_x86_ext_rt_call("axiom_console_end")?;
+            }
+            // Without the runtime there is one thread, and no other output between the pieces.
             SsaOp::Print { args } => {
                 for (idx, a) in args.iter().enumerate() {
                     if idx > 0 {
@@ -949,14 +963,7 @@ impl X86Emitter {
                     } else {
                         let ty = layout.val_types.get(a).cloned().unwrap_or(SsaType::U64);
                         if ty == SsaType::F64 {
-                            if !self.obj_mode && !self.jit_mode {
-                                return Err(
-                                    "printing f64 requires the linked x86-64 runtime".into()
-                                );
-                            }
-                            self.emit_load_val_word_rax(layout, *a, 0);
-                            self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
-                            self.emit_x86_ext_rt_call("axiom_console_f64")?;
+                            return Err("printing f64 requires the linked x86-64 runtime".into());
                         } else if ty == SsaType::Str {
                             // Inline NUL-terminated strlen + Linux SYS_write(1, RSI, RDX)
                             self.emit_load_val_word_rax(layout, *a, 0);

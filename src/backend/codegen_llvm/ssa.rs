@@ -1292,38 +1292,23 @@ impl LlvmCodegen<'_> {
                 Ok("0".into())
             }
             SsaOp::Print { args } => {
-                for (idx, a) in args.iter().enumerate() {
-                    if idx > 0 {
-                        ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_sp)\n");
-                    }
+                for a in args {
                     let v = get(a)?;
-                    let (fmt, arg) = match v.ty {
+                    let (part, arg) = match v.ty {
                         TypeExpr::Str => ("str", format!("ptr {}", v.reg)),
-                        TypeExpr::F64 => {
-                            ir.push_str(&format!(
-                                "  call void @axiom_console_f64_stdio(double {})\n",
-                                v.reg
-                            ));
-                            continue;
-                        }
+                        TypeExpr::F64 => ("f64", format!("double {}", v.reg)),
                         TypeExpr::I64 => ("i64", format!("i64 {}", v.reg)),
                         TypeExpr::U64 => ("u64", format!("i64 {}", v.reg)),
                         TypeExpr::Bool => {
                             let ext = self.tmp();
-                            let text = self.tmp();
-                            ir.push_str(&format!(
-                                "  {ext} = zext i1 {} to i64\n  {text} = call ptr @axiom_bool_to_str(i64 {ext})\n",
-                                v.reg
-                            ));
-                            ("str", format!("ptr {text}"))
+                            ir.push_str(&format!("  {ext} = zext i1 {} to i64\n", v.reg));
+                            ("bool", format!("i64 {ext}"))
                         }
                         _ => return Err(format!("llvm ssa: `{}` has no text", v.ty.display())),
                     };
-                    ir.push_str(&format!(
-                        "  call i32 (ptr, ...) @printf(ptr @.fmt_{fmt}, {arg})\n"
-                    ));
+                    ir.push_str(&format!("  call void @axiom_console_{part}({arg})\n"));
                 }
-                ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_nl)\n");
+                ir.push_str("  call void @axiom_console_end_stdio()\n");
                 Ok("0".into())
             }
             SsaOp::Assert { cond, fault } => {

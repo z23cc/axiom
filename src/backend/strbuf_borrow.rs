@@ -262,8 +262,6 @@ fn op_safe_while_borrowed(op: &SsaOp) -> bool {
                 | "axiom_json_doc_get_u64"
                 | "axiom_json_doc_get_str"
                 | "axiom_json_doc_get_bool"
-                | "axiom_console_f64"
-                | "axiom_console_f64_stdio"
         ),
         _ => false,
     }
@@ -333,8 +331,8 @@ mod tests {
             }"#,
         );
         assert!(
-            ir.contains("call void @axiom_console_f64_stdio("),
-            "expected stack-buffered axiom_console_f64_stdio in IR"
+            ir.contains("call void @axiom_console_f64(double"),
+            "expected stack-buffered axiom_console_f64 in IR"
         );
         assert!(
             !ir.contains("call ptr @axiom_f64_to_str("),

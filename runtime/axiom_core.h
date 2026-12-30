@@ -158,7 +158,7 @@ const char* axiom_strbuf_as_str(void* sbp);
 const char* axiom_strbuf_borrow_str(void* sbp);
 void axiom_strbuf_drop(void* sbp);
 size_t axiom_format_f64(double v, char* out, size_t cap);
-void axiom_console_f64_stdio(double v);
+const char* axiom_bool_to_str(uint64_t v);
 uint64_t axiom_ws_pool_workers(void);
 uint64_t axiom_ws_pool_executed(void);
 uint64_t axiom_ws_pool_steals(void);

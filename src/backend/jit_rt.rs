@@ -344,7 +344,12 @@ extern "C" {
     pub fn axiom_hal_is_virtual() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
-    fn axiom_console_f64(value: f64);
+    fn axiom_console_str(s: *const i8);
+    fn axiom_console_u64(v: u64);
+    fn axiom_console_i64(v: i64);
+    fn axiom_console_bool(v: u64);
+    fn axiom_console_f64(v: f64);
+    fn axiom_console_end();
     fn axiom_format_f64(value: f64, out: *mut c_char, cap: usize) -> usize;
     fn axiom_out_reset();
     fn axiom_out_str(s: *const i8);
@@ -707,7 +712,12 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_rand_range" => (axiom_rand_range as *const () as usize as u64, false),
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
+        "axiom_console_str" => (axiom_console_str as *const () as usize as u64, false),
+        "axiom_console_u64" => (axiom_console_u64 as *const () as usize as u64, false),
+        "axiom_console_i64" => (axiom_console_i64 as *const () as usize as u64, false),
+        "axiom_console_bool" => (axiom_console_bool as *const () as usize as u64, false),
         "axiom_console_f64" => (axiom_console_f64 as *const () as usize as u64, false),
+        "axiom_console_end" => (axiom_console_end as *const () as usize as u64, false),
         "axiom_out_reset" => (axiom_out_reset as *const () as usize as u64, false),
         "axiom_out_str" => (axiom_out_str as *const () as usize as u64, false),
         "axiom_out_u64" => (axiom_out_u64 as *const () as usize as u64, false),

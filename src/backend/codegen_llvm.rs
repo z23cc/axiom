@@ -338,7 +338,12 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare double @axiom_f64_rem(double, double)\n");
     header.push_str("declare void @axiom_print_ret_f64(double)\n");
     header.push_str("declare void @axiom_print_ret_bool(i64)\n");
-    header.push_str("declare void @axiom_console_f64_stdio(double)\n");
+    header.push_str("declare void @axiom_console_str(ptr)\n");
+    header.push_str("declare void @axiom_console_u64(i64)\n");
+    header.push_str("declare void @axiom_console_i64(i64)\n");
+    header.push_str("declare void @axiom_console_bool(i64)\n");
+    header.push_str("declare void @axiom_console_f64(double)\n");
+    header.push_str("declare void @axiom_console_end_stdio()\n");
     header.push_str("declare ptr @axiom_bool_to_str(i64)\n");
     header.push_str("declare i64 @axiom_str_eq(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_str_contains(ptr, ptr) readonly nounwind willreturn\n");
@@ -469,11 +474,6 @@ pub fn emit_llvm_ir_with_debug(
     header.push('\n');
 
     header.push_str("@__axiom_audit_seq = internal global i64 0\n");
-    header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
-    header.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
-    header.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
-    header.push_str("@.fmt_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
-    header.push_str("@.fmt_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n");
     let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
     let (ret_i64_esc, ret_i64_len) = llvm_escape_cstr("[Axiom Native] %lld\n");
     header.push_str(&format!(

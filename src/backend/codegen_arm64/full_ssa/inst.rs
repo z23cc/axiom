@@ -1030,6 +1030,18 @@ impl Arm64Emitter {
                 self.emit(0x9100_056b); // ADD X11, X11, #1
                 self.emit(0xf900_052b); // STR X11, [X9, #8]  (len = len + 1)
             }
+            SsaOp::Print { args } if self.jit_mode || self.obj_mode => {
+                for a in args {
+                    let ty = layout.val_types.get(a).unwrap_or(&SsaType::U64);
+                    self.emit_load_val_word(layout, *a, 0, 0);
+                    if *ty == SsaType::F64 {
+                        self.emit(enc_fmov_d_from_x(0, 0));
+                    }
+                    self.emit_ext_rt_call(crate::backend::console_part(ty))?;
+                }
+                self.emit_ext_rt_call("axiom_console_end")?;
+            }
+            // Without the runtime there is one thread, and no other output between the pieces.
             SsaOp::Print { args } => {
                 for (idx, a) in args.iter().enumerate() {
                     if idx > 0 {
@@ -1040,7 +1052,7 @@ impl Arm64Emitter {
                     } else {
                         let ty = layout.val_types.get(a).cloned().unwrap_or(SsaType::U64);
                         if ty == SsaType::Str {
-                            // Inline NUL-terminated strlen + macOS SVC #0x80 write (works in both --fast and --jit!)
+                            // Inline NUL-terminated strlen + macOS SVC #0x80 write
                             self.emit_load_val_word(layout, *a, 0, 1); // X1 = ptr
                             let j_null = self.emit(0);
                             self.emit(0xd280_0002); // MOVZ X2, #0 (len)
@@ -1056,12 +1068,7 @@ impl Arm64Emitter {
                             let done = self.words.len();
                             self.words[j_null] = enc_cbz(1, j_null, done);
                         } else if ty == SsaType::F64 {
-                            if !self.obj_mode && !self.jit_mode {
-                                return Err("printing f64 requires the linked ARM64 runtime".into());
-                            }
-                            self.emit_load_val_word(layout, *a, 0, 0);
-                            self.emit(enc_fmov_d_from_x(0, 0));
-                            self.emit_ext_rt_call("axiom_console_f64")?;
+                            return Err("printing f64 requires the linked ARM64 runtime".into());
                         } else if ty == SsaType::Bool {
                             self.emit_load_val_word(layout, *a, 0, 0);
                             let j_false = self.emit(0);
