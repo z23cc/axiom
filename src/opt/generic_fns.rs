@@ -52,9 +52,13 @@ pub struct GenericFns {
 pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> GenericFns {
     let mut templates = BTreeMap::new();
     let mut names = BTreeSet::new();
+    let mut result_helpers = BTreeSet::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
             names.insert(f.name.clone());
+            if f.origin_module.as_deref() == Some("<stdlib>/std_result") {
+                result_helpers.insert(f.name.clone());
+            }
             if !f.type_params.is_empty() {
                 templates.insert(f.name.clone(), f.clone());
             }
@@ -62,6 +66,7 @@ pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> Ge
     }
     let mut mono = GenericMonomorphizer {
         templates,
+        result_helpers,
         types: DeclaredTypes::default(),
         on_unknown,
         instances: BTreeMap::new(),
@@ -73,7 +78,7 @@ pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> Ge
         endless: Vec::new(),
         endless_fns: BTreeSet::new(),
     };
-    if !mono.templates.is_empty() {
+    if !mono.result_helpers.is_empty() || !mono.templates.is_empty() {
         mono.types = DeclaredTypes::of(m);
         for item in &mut m.items {
             mono.rewrite_item(item);
@@ -98,6 +103,7 @@ pub(crate) fn lookup(env: &Env) -> impl Fn(&str) -> VarTy + '_ {
 }
 
 struct GenericMonomorphizer {
+    result_helpers: BTreeSet<String>,
     templates: BTreeMap<String, FnDef>,
     types: DeclaredTypes,
     on_unknown: OnUnknownType,
@@ -266,6 +272,88 @@ impl GenericMonomorphizer {
         }
     }
 
+    // Resolve these methods before generic ADTs lose their type arguments.
+    // Ordinary function specialization then handles the callback's return type.
+    fn result_method(&mut self, expr: &mut Expr, env: &Env) {
+        if self.result_helpers.is_empty() {
+            return;
+        }
+        let (Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. }) = &*expr else {
+            return;
+        };
+        if !matches!(
+            method.as_str(),
+            "map" | "map_err" | "and_then" | "get_opt" | "find_opt" | "find_byte_opt"
+        ) {
+            return;
+        }
+        let ty;
+        let owner = if matches!(&*expr, Expr::MethodCall { receiver, .. } if receiver == "Str" && !env.contains_key(receiver))
+        {
+            "Str"
+        } else {
+            ty = match &*expr {
+                Expr::MethodCall { receiver, .. } => env.get(receiver).cloned().flatten(),
+                Expr::MethodCallExpr { receiver, .. } => self.types.expr_ty(receiver, &lookup(env)),
+                _ => unreachable!(),
+            };
+            let Some(ty) = &ty else { return };
+            let (TypeExpr::Named(name) | TypeExpr::Typestate(name, _)) = self.types.resolve(ty)
+            else {
+                return;
+            };
+            match name.split('<').next() {
+                Some(owner @ ("Option" | "Result" | "Vec" | "Map")) => owner,
+                _ => return,
+            }
+        };
+        let callee = format!("__axiom_{}_{method}", owner.to_ascii_lowercase());
+        if !self.result_helpers.contains(&callee) {
+            return;
+        }
+        let span = expr.span();
+        let (receiver, method, mut args) = match std::mem::replace(expr, Expr::UnitLit(span)) {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => (
+                (owner != "Str").then_some(Expr::Var(receiver, span)),
+                method,
+                args,
+            ),
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => (Some(*receiver), method, args),
+            _ => unreachable!(),
+        };
+        if method != "get_opt" {
+            if let [arg] = args.as_mut_slice() {
+                if let Expr::Var(name, sp) = &arg.expr {
+                    if !env.contains_key(name) {
+                        let (params, body) = arg.expr.as_closure::<1>().unwrap();
+                        arg.expr = Expr::Closure {
+                            params: params.into(),
+                            body: Box::new(body),
+                            span: *sp,
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(receiver) = receiver {
+            args.insert(0, CallArg::read(receiver));
+        }
+        let callee = self
+            .instantiate(&callee, &args, env, span)
+            .unwrap_or(callee);
+        *expr = Expr::Call { callee, args, span };
+    }
+
     fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env) {
         match expr {
             Expr::Call { callee, args, span } => {
@@ -376,6 +464,7 @@ impl GenericMonomorphizer {
             | Expr::Var(..)
             | Expr::Hole { .. } => {}
         }
+        self.result_method(expr, env);
     }
 
     /// The name of the copy of `callee` for these arguments, if `callee` is generic and the
@@ -404,6 +493,15 @@ impl GenericMonomorphizer {
             Err(partial) if self.on_unknown == OnUnknownType::AssumeU64 => partial,
             Err(_) => return None,
         };
+        // C fixes the storage layout. T is the value a read produces, which
+        // can be wider than the storage element (u8 -> u64, f32 -> f64).
+        if self.result_helpers.contains(callee) && callee.starts_with("__axiom_vec_") {
+            let TypeExpr::Named(container) = subst.get("C")? else {
+                return None;
+            };
+            let element = vec_elem_ty(container)?;
+            subst.insert("T".into(), element);
+        }
         for (type_param, required_trait) in &template.type_bounds {
             if let Some(concrete_ty) = subst.get(type_param) {
                 self.bounds.push(BoundCheckObligation {

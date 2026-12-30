@@ -827,7 +827,13 @@ impl<'e> Typer<'_, 'e> {
                 self.locals.extend(params.iter().enumerate().map(param));
                 let ret = self.expr(body);
                 self.locals.truncate(outer);
-                TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret?.display()))
+                // A variant literal returns the enum, not another generic argument
+                // named after the variant (e.g. Option<bool><Some>).
+                let ret = match ret? {
+                    TypeExpr::Typestate(name, _) if name.contains('<') => name,
+                    other => other.display(),
+                };
+                TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret))
             }
             Expr::FormatStr { parts, .. } => {
                 let tainted = parts.iter().any(|p| match p {
@@ -1307,7 +1313,7 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
         "u8" => TypeExpr::U64,
         "f32" => TypeExpr::F64,
         // The checker refuses these scalar types because of this.
-        "i64" | "bool" | "unit" => TypeExpr::Named(elem.into()),
+        "bool" | "unit" => TypeExpr::Named(elem.into()),
         _ => TypeExpr::parse(elem),
     })
 }

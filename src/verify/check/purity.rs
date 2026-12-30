@@ -1,0 +1,124 @@
+//! Collect resolved edges during type checking. A module boundary is checked on
+//! the original owners even when an import was renamed or monomorphized.
+use super::*;
+use std::collections::VecDeque;
+
+fn belongs(m: &Module, origin: &Option<String>) -> bool {
+    m.pure_modules.contains(origin.as_ref().unwrap_or(&m.name))
+}
+
+fn violation(name: &str, span: Span, path: &str) -> Diagnostic {
+    Diagnostic {
+        code: "PURE_EFFECT_VIOLATION".into(),
+        severity: "ERROR".into(),
+        symbol: name.into(),
+        line: span.line,
+        col: span.col,
+        message: format!("pure module forbids {path}"),
+        suggestions: vec![
+            "pass state as a value and perform external operations in an ordinary module".into(),
+        ],
+        auto_patches: vec![],
+    }
+}
+
+// Check signatures before instantiation, including unused generic methods.
+pub(super) fn check_declarations(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
+    let check = |f: &FnDef, name: &str, diagnostics: &mut Vec<Diagnostic>| {
+        if belongs(m, &f.origin_module) {
+            if let Some(arg) = f.params.iter().find(|p| p.mode == ParamMode::Mut) {
+                diagnostics.push(violation(
+                    name,
+                    arg.span,
+                    &format!("mutable parameter '{}'", arg.name),
+                ));
+            }
+            if !f.uses.is_empty() {
+                diagnostics.push(violation(
+                    name,
+                    f.span,
+                    &format!("declared effects of {name}: {}", f.uses.join(", ")),
+                ));
+            }
+        }
+    };
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => check(f, &f.name, diagnostics),
+            Item::Impl(im) => {
+                for f in &im.methods {
+                    check(f, &format!("{}.{}", im.target_ty, f.name), diagnostics);
+                }
+            }
+            Item::ExternFn(f) if belongs(m, &f.origin_module) => {
+                diagnostics.push(violation(&f.name, f.span, "extern declaration"))
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Graph {
+    current: String,
+    roots: BTreeSet<String>,
+    callers: BTreeMap<String, Vec<(String, Span)>>,
+    causes: BTreeMap<String, (Span, String)>,
+}
+
+impl Graph {
+    pub(super) fn enter(&mut self, m: &Module, f: &FnDef, name: String) {
+        self.current = name;
+        if f.uses.is_empty() && belongs(m, &f.origin_module) {
+            self.roots.insert(self.current.clone());
+        }
+        if let Some(effect) = f.uses.first() {
+            self.effect(effect, f.span);
+        }
+        if f.reactive {
+            self.effect("reactive function", f.span);
+        }
+    }
+
+    pub(super) fn effect(&mut self, effect: &str, span: Span) {
+        self.causes
+            .entry(self.current.clone())
+            .or_insert_with(|| (span, effect.to_owned()));
+    }
+
+    pub(super) fn call(&mut self, callee: &str, span: Span) {
+        self.callers
+            .entry(callee.into())
+            .or_default()
+            .push((self.current.clone(), span));
+    }
+
+    pub(super) fn report(mut self, diagnostics: &mut Vec<Diagnostic>) {
+        // Propagate one shortest witness per symbol, including recursive components.
+        let mut pending: VecDeque<_> = self.causes.keys().cloned().collect();
+        let mut via = BTreeMap::new();
+        while let Some(name) = pending.pop_front() {
+            if let Some(edges) = self.callers.remove(&name) {
+                for (caller, span) in edges {
+                    if !self.causes.contains_key(&caller) && !via.contains_key(&caller) {
+                        pending.push_back(caller.clone());
+                        via.insert(caller, (span, name.clone()));
+                    }
+                }
+            }
+        }
+        for root in &self.roots {
+            let Some((span, _)) = via.get(root).or_else(|| self.causes.get(root)) else {
+                continue;
+            };
+            let mut path = vec![root.as_str()];
+            let mut node = root;
+            while let Some((_, next)) = via.get(node) {
+                path.push(next);
+                node = next;
+            }
+            path.push(&self.causes[node].1);
+            diagnostics.push(violation(root, *span, &path.join(" -> ")));
+        }
+    }
+}

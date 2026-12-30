@@ -2,17 +2,26 @@ module std_bytes
 
 // Pure-Axiom owned byte buffer (zero C FFI, automatic recursive drop glue!).
 pub struct Bytes {
-    priv data: Vec,
+    priv data: Vec<u8>,
+}
+
+// Byte offset of the invalid symbol, or the input length for a truncated group.
+pub struct BytesError {
+    offset: u64,
 }
 
 impl Bytes {
     pub fn new() -> Bytes {
-        Bytes { data: Vec.new() }
+        Bytes { data: Vec<u8>.new() }
+    }
+
+    pub fn with_capacity(n: u64) -> Bytes {
+        Bytes { data: Vec<u8>.with_capacity(n) }
     }
 
     pub fn from_str(s: str) -> Bytes {
-        let mut out = Vec.new();
         let n: u64 = Str.len(s);
+        let mut out = Vec<u8>.with_capacity(n);
         let mut i: u64 = 0;
         while i < n {
             out.push(Str.byte_at(s, i));
@@ -40,7 +49,8 @@ impl Bytes {
     pub fn slice(self, start: u64, end: u64) -> Bytes {
         let n: u64 = self.data.len();
         let hi: u64 = if end < n { end } else { n };
-        let mut out = Vec.new();
+        let size: u64 = if start < hi { hi - start } else { 0 };
+        let mut out = Vec<u8>.with_capacity(size);
         let mut i: u64 = start;
         while i < hi {
             out.push(self.data.get(i));
@@ -203,22 +213,45 @@ impl Bytes {
     pub fn to_hex(self) -> str {
         let alphabet: str = "0123456789abcdef";
         let n: u64 = self.data.len();
-        let mut out: str = "";
+        let mut out = StrBuf.with_capacity(n * 2);
         let mut i: u64 = 0;
         while i < n {
             let b: u64 = self.data.get(i);
             let hi: u64 = (b >> 4) & 0x0F;
             let lo: u64 = b & 0x0F;
-            out = Str.concat(out, Str.slice(alphabet, hi, hi + 1));
-            out = Str.concat(out, Str.slice(alphabet, lo, lo + 1));
+            out.push_byte(Str.byte_at(alphabet, hi));
+            out.push_byte(Str.byte_at(alphabet, lo));
             i = i + 1;
         }
-        out
+        // Copy the borrowed view before the buffer drops.
+        Str.slice(out.as_str(), 0, out.len())
+    }
+
+    pub fn try_from_hex(hex: str) -> Result<Bytes, BytesError> {
+        let n: u64 = Str.len(hex);
+        let mut out = Vec<u8>.with_capacity(n / 2);
+        let mut i: u64 = 0;
+        while i < n {
+            let hi: u64 = __bytes_hex_nibble(Str.byte_at(hex, i));
+            if hi == 16 {
+                return Result<Bytes, BytesError>.Err { error: BytesError { offset: i } };
+            }
+            if i + 1 == n {
+                return Result<Bytes, BytesError>.Err { error: BytesError { offset: n } };
+            }
+            let lo: u64 = __bytes_hex_nibble(Str.byte_at(hex, i + 1));
+            if lo == 16 {
+                return Result<Bytes, BytesError>.Err { error: BytesError { offset: i + 1 } };
+            }
+            out.push((hi << 4) | lo);
+            i = i + 2;
+        }
+        Result<Bytes, BytesError>.Ok { value: Bytes { data: out } }
     }
 
     pub fn from_hex(hex: str) -> Bytes {
-        let mut out = Vec.new();
         let n: u64 = Str.len(hex);
+        let mut out = Vec<u8>.with_capacity(n / 2);
         let mut i: u64 = 0;
         while i + 1 < n {
             let hi: u64 = __bytes_hex_nibble(Str.byte_at(hex, i));
@@ -236,7 +269,7 @@ impl Bytes {
     pub fn to_base64(self) -> str {
         let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let n: u64 = self.data.len();
-        let mut out: str = "";
+        let mut out = StrBuf.with_capacity(((n + 2) / 3) * 4);
         let mut i: u64 = 0;
         while i + 3 <= n {
             let b0: u64 = self.data.get(i);
@@ -246,10 +279,10 @@ impl Bytes {
             let c1: u64 = ((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F);
             let c2: u64 = ((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03);
             let c3: u64 = b2 & 0x3F;
-            out = Str.concat(out, Str.slice(alphabet, c0, c0 + 1));
-            out = Str.concat(out, Str.slice(alphabet, c1, c1 + 1));
-            out = Str.concat(out, Str.slice(alphabet, c2, c2 + 1));
-            out = Str.concat(out, Str.slice(alphabet, c3, c3 + 1));
+            out.push_byte(Str.byte_at(alphabet, c0));
+            out.push_byte(Str.byte_at(alphabet, c1));
+            out.push_byte(Str.byte_at(alphabet, c2));
+            out.push_byte(Str.byte_at(alphabet, c3));
             i = i + 3;
         }
         let rem: u64 = n - i;
@@ -257,9 +290,9 @@ impl Bytes {
             let b0: u64 = self.data.get(i);
             let c0: u64 = (b0 >> 2) & 0x3F;
             let c1: u64 = (b0 & 0x03) << 4;
-            out = Str.concat(out, Str.slice(alphabet, c0, c0 + 1));
-            out = Str.concat(out, Str.slice(alphabet, c1, c1 + 1));
-            out = Str.concat(out, "==");
+            out.push_byte(Str.byte_at(alphabet, c0));
+            out.push_byte(Str.byte_at(alphabet, c1));
+            out.push_str("==");
         } else {
             if rem == 2 {
                 let b0: u64 = self.data.get(i);
@@ -267,18 +300,56 @@ impl Bytes {
                 let c0: u64 = (b0 >> 2) & 0x3F;
                 let c1: u64 = ((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F);
                 let c2: u64 = (b1 & 0x0F) << 2;
-                out = Str.concat(out, Str.slice(alphabet, c0, c0 + 1));
-                out = Str.concat(out, Str.slice(alphabet, c1, c1 + 1));
-                out = Str.concat(out, Str.slice(alphabet, c2, c2 + 1));
-                out = Str.concat(out, "=");
+                out.push_byte(Str.byte_at(alphabet, c0));
+                out.push_byte(Str.byte_at(alphabet, c1));
+                out.push_byte(Str.byte_at(alphabet, c2));
+                out.push_str("=");
             }
         }
-        out
+        // Copy the borrowed view before the buffer drops.
+        Str.slice(out.as_str(), 0, out.len())
+    }
+
+    // Standard alphabet, complete quartets and zero unused bits.
+    pub fn try_from_base64(b64: str) -> Result<Bytes, BytesError> {
+        let n: u64 = Str.len(b64);
+        if n % 4 != 0 {
+            return Result<Bytes, BytesError>.Err { error: BytesError { offset: n } };
+        }
+        let mut out = Vec<u8>.with_capacity(n / 4 * 3);
+        let mut buf: u64 = 0;
+        let mut bits: u64 = 0;
+        let mut i: u64 = 0;
+        while i < n {
+            let ch: u64 = Str.byte_at(b64, i);
+            if ch == 0x3D {
+                if !((bits == 2 && i + 1 == n) || (bits == 4 && i + 2 == n && Str.byte_at(b64, i + 1) == 0x3D)) {
+                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: i } };
+                }
+                if buf != 0 {
+                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: i - 1 } };
+                }
+                break;
+            }
+            let v: u64 = __bytes_b64_val(ch);
+            if v == 64 {
+                return Result<Bytes, BytesError>.Err { error: BytesError { offset: i } };
+            }
+            buf = (buf << 6) | v;
+            bits = bits + 6;
+            if bits >= 8 {
+                bits = bits - 8;
+                out.push(buf >> bits);
+                buf = buf & ((1 << bits) - 1);
+            }
+            i = i + 1;
+        }
+        Result<Bytes, BytesError>.Ok { value: Bytes { data: out } }
     }
 
     pub fn from_base64(b64: str) -> Bytes {
-        let mut out = Vec.new();
         let n: u64 = Str.len(b64);
+        let mut out = Vec<u8>.with_capacity(n / 4 * 3 + 2);
         let mut buf: u64 = 0;
         let mut bits: u64 = 0;
         let mut i: u64 = 0;

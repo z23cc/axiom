@@ -101,7 +101,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     }
                 }
                 SsaOp::Alloca(ty) => {
-                    if layout.type_expr_word_width(ty) == 0 {
+                    // Unit-valued matches in generated enum drops use a scratch
+                    // slot. Emission below allocates at least one Wasm word.
+                    if !matches!(ty, TypeExpr::Unit) && layout.type_expr_word_width(ty) == 0 {
                         return None;
                     }
                     needs_heap = true;
@@ -171,12 +173,14 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {
                         needs_heap = true;
                     }
-                    "axiom_vec_new" | "axiom_map_new" | "axiom_smap_new" | "axiom_strbuf_new"
+                    "axiom_vec_new" | "axiom_vec_u8_new" | "axiom_map_new" | "axiom_smap_new"
+                    | "axiom_strbuf_new"
                         if args.is_empty() =>
                     {
                         needs_heap = true;
                     }
                     "axiom_vec_with_capacity"
+                    | "axiom_vec_u8_with_capacity"
                     | "axiom_map_with_capacity"
                     | "axiom_smap_with_capacity"
                     | "axiom_strbuf_with_capacity"
@@ -184,10 +188,16 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     {
                         needs_heap = true;
                     }
-                    "axiom_vec_reserve" | "axiom_map_reserve" | "axiom_smap_reserve"
+                    "axiom_vec_reserve"
+                    | "axiom_vec_u8_reserve"
+                    | "axiom_map_reserve"
+                    | "axiom_smap_reserve"
                         if args.len() == 2 => {}
                     "axiom_arena_enter" | "axiom_arena_exit" if args.is_empty() => {}
+                    "axiom_vec_u8_get" | "axiom_vec_u8_get_unchecked" if args.len() == 2 => {}
+                    "axiom_vec_u8_set" | "axiom_vec_u8_set_unchecked" if args.len() == 3 => {}
                     "axiom_vec_push"
+                    | "axiom_vec_u8_push"
                     | "axiom_strbuf_push_str"
                     | "axiom_strbuf_push_byte"
                     | "axiom_strbuf_push_u64"
@@ -234,6 +244,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_vec_sum"
                     | "axiom_vec_sum_f64"
                     | "axiom_vec_len"
+                    | "axiom_vec_u8_len"
+                    | "axiom_vec_u8_bytes"
+                    | "axiom_vec_u8_drop"
                     | "axiom_vec_drop"
                     | "axiom_map_len"
                     | "axiom_smap_len"
@@ -982,7 +995,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     has_result = false;
                     let v = args[0].1;
                     let vty = val_tys.get(&v)?;
-                    emit_wasm_vec_push(*h, v, vty, &val_locals, &sc, &mut code)?;
+                    emit_wasm_vec_push(*h, v, vty, false, &val_locals, &sc, &mut code)?;
                 }
                 SsaOp::Print { args } => {
                     has_result = false;

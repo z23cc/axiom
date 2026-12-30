@@ -6,7 +6,12 @@ use crate::lexer::TokenKind;
 
 impl Parser {
     pub(super) fn parse_module(&mut self) -> Result<Module, ParseError> {
-        let name = if self.eat(&TokenKind::Module) {
+        let pure = matches!(&self.peek().kind, TokenKind::Ident(word) if word == "pure");
+        if pure {
+            self.bump();
+        }
+        let name = if pure || self.check(&TokenKind::Module) {
+            self.expect(&TokenKind::Module, "module")?;
             let (n, _) = self.expect_ident("module name")?;
             let _ = self.eat(&TokenKind::Semi);
             n
@@ -67,6 +72,7 @@ impl Parser {
             items.push(item);
         }
         Ok(Module {
+            pure_modules: pure.then(|| name.clone()).into_iter().collect(),
             name,
             imports,
             items,

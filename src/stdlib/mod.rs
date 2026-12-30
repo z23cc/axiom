@@ -128,6 +128,13 @@ fn referenced_items(m: &Module) -> Vec<Item> {
         }
     }
 
+    // Bytes brings its own generic dependencies even for an inferred receiver.
+    let want_bytes = refs.contains("Bytes") || refs.contains("BytesError");
+    if want_bytes && !defined_structs.contains("Bytes") {
+        refs.insert("u8".into());
+        refs.insert("Result".into());
+    }
+
     // Selectively link built-in compact numeric refinement types (`u8`, `u16`, `u32`, `i32`, `f32`)
     // without clobbering any user-defined alias of the same name.
     if ["u8", "u16", "u32", "i32", "f32"]
@@ -153,6 +160,18 @@ fn referenced_items(m: &Module) -> Vec<Item> {
         if let Some(items) = parsed_stdlib_items("std_result") {
             for item in items {
                 let keep = match item {
+                    Item::Fn(f) => f
+                        .name
+                        .strip_prefix("__axiom_")
+                        .and_then(|name| name.split_once('_'))
+                        .is_some_and(|(owner, method)| {
+                            let wanted = if owner == "result" {
+                                want_result
+                            } else {
+                                want_option
+                            };
+                            wanted && refs.contains(&format!(".{method}"))
+                        }),
                     Item::Typestate(ts) if ts.name == "Option" => want_option,
                     Item::Typestate(ts) if ts.name == "Result" => want_result,
                     Item::Impl(im) if im.target_ty.starts_with("Option<") => want_option,
@@ -202,7 +221,7 @@ fn referenced_items(m: &Module) -> Vec<Item> {
             refs.contains("KvCache") || refs.contains("KvStore"),
             "KvCache",
         ),
-        ("std_bytes", refs.contains("Bytes"), "Bytes"),
+        ("std_bytes", want_bytes, "Bytes"),
         ("std_tokenizer", refs.contains("Tokenizer"), "Tokenizer"),
     ];
 
@@ -571,6 +590,18 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
 }
 
 fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
+    if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = e {
+        match method.as_str() {
+            "get_opt" | "find_opt" | "find_byte_opt" => {
+                out.insert("Option".into());
+                out.insert(format!(".{method}"));
+            }
+            "map" | "map_err" | "and_then" => {
+                out.insert(format!(".{method}"));
+            }
+            _ => {}
+        }
+    }
     match e {
         Expr::MethodCall { receiver, args, .. } => {
             collect_named_ref(receiver, out);

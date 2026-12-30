@@ -10,6 +10,15 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &mut BTreeMap<String, VarInfo>,
     ) {
+        if let Some(g) = &mut self.purity {
+            match stmt {
+                Stmt::Spawn { span, .. } => g.effect("spawn", *span),
+                Stmt::Parallel { span, .. } | Stmt::ParFor { span, .. } => {
+                    g.effect("parallel", *span)
+                }
+                _ => {}
+            }
+        }
         match stmt {
             Stmt::Let {
                 mutable,
@@ -429,10 +438,14 @@ impl Checker<'_> {
                     );
                 }
                 let base = self.moves.clone();
-                self.check_block(then_blk, f, active_tier, &mut env.clone(), None);
+                let mut then_env = env.clone();
+                self.refine_match_bounds(&mut then_env, cond, true);
+                self.check_block(then_blk, f, active_tier, &mut then_env, None);
                 let then_moves = std::mem::replace(&mut self.moves, base.clone());
                 if let Some(eb) = else_blk {
-                    self.check_block(eb, f, active_tier, &mut env.clone(), None);
+                    let mut else_env = env.clone();
+                    self.refine_match_bounds(&mut else_env, cond, false);
+                    self.check_block(eb, f, active_tier, &mut else_env, None);
                 }
                 let else_moves = std::mem::take(&mut self.moves);
 
@@ -445,6 +458,9 @@ impl Checker<'_> {
                 ];
                 self.moves = Moves::after_paths(paths.into_iter().flatten()).unwrap_or(base);
                 self.sync_env_moved(env);
+                if then_term != else_term {
+                    self.refine_match_bounds(env, cond, else_term);
+                }
                 if then_term && else_term {
                     for v in env.values_mut() {
                         v.moved = true;

@@ -1037,6 +1037,7 @@ impl LlvmCodegen<'_> {
                     || matches!(
                         n.as_str(),
                         "Vec"
+                            | "Vec<i64>"
                             | "Vec<f64>"
                             | "Vec<str>"
                             | "Vec<u8>"
@@ -1527,7 +1528,7 @@ impl LlvmCodegen<'_> {
                     TypeExpr::Named(n)
                         if matches!(
                             n.as_str(),
-                            "Vec" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
+                            "Vec" | "Vec<i64>" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
                         )
                 );
                 if !is_vec {

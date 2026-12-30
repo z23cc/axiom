@@ -5,6 +5,14 @@ use crate::verify::expr_ty::{
     table_method_ty, vec_elem_arg, vec_elem_ty, view_projection_ty, view_receiver, wrong_elem,
 };
 
+// A checked and an unchecked store have the same effect on a borrowed value.
+fn mutates_vector(method: &str) -> bool {
+    matches!(
+        method,
+        "push" | "set" | "set_unchecked" | "pop" | "reserve" | "sort" | "reverse" | "clear"
+    )
+}
+
 impl Checker<'_> {
     /// Checks the arguments of `method` on `vector`, which has the type `vec_ty`.
     #[allow(clippy::too_many_arguments)]
@@ -109,6 +117,15 @@ impl Checker<'_> {
         let receiver = &receiver.to_string();
         let method = &method.to_string();
         let span = &span;
+        if let Some(g) = &mut self.purity {
+            if matches!(
+                receiver.as_str(),
+                "Time" | "Gpu" | "Task" | "Channel" | "Mem" | "Arena" | "Tensor"
+            ) || receiver.starts_with("Channel<")
+            {
+                g.effect(receiver, *span);
+            }
+        }
         // Built-in system effects & table operations!
         let builtin_ty = builtin_method_ty(receiver, method).unwrap_or(TypeExpr::Unit);
         match receiver.as_str() {
@@ -384,11 +401,7 @@ impl Checker<'_> {
                         }
                         let vec = (&vector, "Vec");
                         self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if matches!(
-                            method.as_str(),
-                            "push" | "set" | "pop" | "reserve" | "sort" | "reverse" | "clear"
-                        ) && !vinfo.mutable
-                        {
+                        if mutates_vector(method) && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -405,11 +418,7 @@ impl Checker<'_> {
                     if vinfo.ty == TypeExpr::Named("Vec<f64>".into()) {
                         let vec = (&vector, "Vec<f64>");
                         self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if matches!(
-                            method.as_str(),
-                            "push" | "set" | "reserve" | "sort" | "reverse" | "clear"
-                        ) && !vinfo.mutable
-                        {
+                        if mutates_vector(method) && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -426,11 +435,7 @@ impl Checker<'_> {
                     if vinfo.ty == TypeExpr::Named("Vec<str>".into()) {
                         let vec = (&vector, "Vec<str>");
                         self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if matches!(
-                            method.as_str(),
-                            "push" | "set" | "reserve" | "sort" | "reverse" | "clear"
-                        ) && !vinfo.mutable
-                        {
+                        if mutates_vector(method) && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -447,11 +452,7 @@ impl Checker<'_> {
                     if vinfo.ty == TypeExpr::Named("Vec<u8>".into()) {
                         let vec = (&vector, "Vec<u8>");
                         self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if matches!(
-                            method.as_str(),
-                            "push" | "set" | "set_unchecked" | "pop" | "reserve"
-                        ) && !vinfo.mutable
-                        {
+                        if mutates_vector(method) && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -468,11 +469,7 @@ impl Checker<'_> {
                     if vinfo.ty == TypeExpr::Named("Vec<f32>".into()) {
                         let vec = (&vector, "Vec<f32>");
                         self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                        if matches!(
-                            method.as_str(),
-                            "push" | "set" | "set_unchecked" | "pop" | "reserve"
-                        ) && !vinfo.mutable
-                        {
+                        if mutates_vector(method) && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -504,11 +501,7 @@ impl Checker<'_> {
                                 env,
                                 in_contract,
                             );
-                            if matches!(
-                                method.as_str(),
-                                "push" | "set" | "set_unchecked" | "reserve"
-                            ) && !vinfo.mutable
-                            {
+                            if mutates_vector(method) && !vinfo.mutable {
                                 self.error(
                                     "IMMUTABLE_MUTATION",
                                     &f.name,
@@ -553,6 +546,9 @@ impl Checker<'_> {
                     }
                     if let TypeExpr::Named(ref cn) = vinfo.ty {
                         if let Some(elem_ty) = parse_channel_elem_ty(cn) {
+                            if let Some(g) = &mut self.purity {
+                                g.effect("Channel", *span);
+                            }
                             if method == "send" {
                                 if let Some(a) = args.first() {
                                     self.check_sent(
@@ -581,6 +577,9 @@ impl Checker<'_> {
                         }
                     }
                     if vinfo.ty == TypeExpr::Named("Tensor".into()) {
+                        if let Some(g) = &mut self.purity {
+                            g.effect("Tensor", *span);
+                        }
                         if method == "save_gguf" {
                             self.require_effect("Fs", f, *span);
                         }
@@ -628,6 +627,12 @@ impl Checker<'_> {
                                 }
                             }
                             if let Some(msig) = found_sig {
+                                if let Some(g) = &mut self.purity {
+                                    g.effect(
+                                        &format!("unresolved trait call {tp}.{method}"),
+                                        *span,
+                                    );
+                                }
                                 let mut self_subst = BTreeMap::new();
                                 self_subst.insert("Self".to_string(), TypeExpr::Named(tp.clone()));
                                 let expected_params =
@@ -1067,18 +1072,7 @@ impl Checker<'_> {
             if n == "Vec" {
                 let vec = (receiver, "Vec");
                 self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                if matches!(
-                    method.as_str(),
-                    "push"
-                        | "set"
-                        | "set_unchecked"
-                        | "pop"
-                        | "reserve"
-                        | "sort"
-                        | "reverse"
-                        | "clear"
-                ) && !root_mut
-                {
+                if mutates_vector(method) && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,
@@ -1095,18 +1089,7 @@ impl Checker<'_> {
             if n == "Vec<f64>" || n == "Vec<str>" || (n.starts_with("Vec<") && n.ends_with('>')) {
                 let vec = (receiver, n.as_str());
                 self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                if matches!(
-                    method.as_str(),
-                    "push"
-                        | "set"
-                        | "set_unchecked"
-                        | "pop"
-                        | "reserve"
-                        | "sort"
-                        | "reverse"
-                        | "clear"
-                ) && !root_mut
-                {
+                if mutates_vector(method) && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,
@@ -1137,6 +1120,11 @@ impl Checker<'_> {
                 return self.container_method_ty(n, method, &f.name, *span);
             }
             if parse_channel_elem_ty(n).is_some() || n == "Tensor" || n == "StrBuf" {
+                if n != "StrBuf" {
+                    if let Some(g) = &mut self.purity {
+                        g.effect(n, *span);
+                    }
+                }
                 if n == "Tensor" && method == "save_gguf" {
                     self.require_effect("Fs", f, *span);
                 }

@@ -2,6 +2,9 @@ use crate::ast::*;
 
 pub fn format_module(m: &Module) -> String {
     let mut out = String::new();
+    if m.pure_modules.contains(&m.name) {
+        out.push_str("pure ");
+    }
     out.push_str(&format!("module {}\n", m.name));
     if !m.imports.is_empty() {
         out.push('\n');

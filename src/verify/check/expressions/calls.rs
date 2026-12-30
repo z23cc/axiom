@@ -228,22 +228,13 @@ impl Checker<'_> {
         let base = self.moves.clone();
         let mut paths = Vec::new();
         let mut arm_ty: Option<TypeExpr> = None;
-        let mut covered_variants: BTreeSet<String> = BTreeSet::new();
-        let mut has_wildcard = false;
+        self.check_match_coverage(scrutinee, &sty, arms, f, span, env);
         let scrut_is_owned = self.is_owned_heap_handle_ty(&sty);
         for arm in arms {
             let mut arm_env = base_env.clone();
             self.moves = base.clone();
             match &arm.pattern {
-                Pattern::Wildcard => {
-                    if arm.guard.is_none() {
-                        has_wildcard = true;
-                    }
-                }
                 Pattern::Bind(bname) => {
-                    if arm.guard.is_none() {
-                        has_wildcard = true;
-                    }
                     // Binding an owned scrutinee in `match` borrows it; it does not transfer ownership.
                     let mut vi = self.new_var(sty.clone(), false, false, !scrut_is_owned);
                     vi.guessed = Self::is_guess(scrutinee, &base_env);
@@ -253,21 +244,16 @@ impl Checker<'_> {
                 Pattern::Variant {
                     typestate,
                     variant,
-                    bind,
+                    bind: Some(bname),
                 } => {
-                    if arm.guard.is_none() {
-                        covered_variants.insert(variant.clone());
-                    }
-                    if let Some(bname) = bind {
-                        let vi = self.new_var(
-                            TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                            false,
-                            false,
-                            true,
-                        );
-                        self.note_value(&vi, scrutinee, &base_env);
-                        self.bind(&mut arm_env, bname, vi, f, span);
-                    }
+                    let vi = self.new_var(
+                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                        false,
+                        false,
+                        true,
+                    );
+                    self.note_value(&vi, scrutinee, &base_env);
+                    self.bind(&mut arm_env, bname, vi, f, span);
                 }
                 Pattern::Str(_) => {
                     let resolved = self.resolve_alias(&sty);
@@ -317,38 +303,11 @@ impl Checker<'_> {
                     }
                 }
                 Pattern::Or(alts) => {
-                    fn or_is_irrefutable(p: &Pattern) -> bool {
-                        match p {
-                            Pattern::Wildcard | Pattern::Bind(_) => true,
-                            Pattern::Tuple(ps) => ps.iter().all(or_is_irrefutable),
-                            Pattern::Or(ps) => ps.iter().any(or_is_irrefutable),
-                            _ => false,
-                        }
-                    }
-                    if arm.guard.is_none() && alts.iter().any(or_is_irrefutable) {
-                        has_wildcard = true;
-                    }
                     for alt in alts {
-                        if let Pattern::Variant { variant, .. } = alt {
-                            if arm.guard.is_none() {
-                                covered_variants.insert(variant.clone());
-                            }
-                        }
                         self.check_sub_pattern(alt, &sty, &mut arm_env, f, arm.span);
                     }
                 }
                 Pattern::Tuple(pats) => {
-                    fn pattern_is_irrefutable(p: &Pattern) -> bool {
-                        match p {
-                            Pattern::Wildcard | Pattern::Bind(_) => true,
-                            Pattern::Tuple(ps) => ps.iter().all(pattern_is_irrefutable),
-                            Pattern::Or(ps) => ps.iter().any(pattern_is_irrefutable),
-                            _ => false,
-                        }
-                    }
-                    if arm.guard.is_none() && pats.iter().all(pattern_is_irrefutable) {
-                        has_wildcard = true;
-                    }
                     self.bind_tuple_pattern(pats, &sty, &mut arm_env, f, arm.span);
                 }
                 _ => {}
@@ -495,40 +454,6 @@ impl Checker<'_> {
         }
         self.moves = Moves::after_paths(paths.into_iter()).unwrap_or(base);
         self.sync_env_moved(env);
-        // Exhaustiveness check for `enum` sum types!
-        if !has_wildcard {
-            let enum_name = match &sty {
-                TypeExpr::Named(n) => Some(n.as_str()),
-                TypeExpr::Typestate(n, _) => Some(n.as_str()),
-                _ => None,
-            };
-            if let Some(ename) = enum_name {
-                if let Some(ts_def) = self.typestates.get(ename) {
-                    if !ts_def.is_linear {
-                        let missing: Vec<String> = ts_def
-                            .variants
-                            .iter()
-                            .filter(|v| !covered_variants.contains(&v.name))
-                            .map(|v| format!("{}.{}", ename, v.name))
-                            .collect();
-                        if !missing.is_empty() {
-                            self.error(
-                                "MATCH_NON_EXHAUSTIVE",
-                                &f.name,
-                                span,
-                                format!(
-                                    "non-exhaustive match on enum '{}': missing variants [{}]",
-                                    ename,
-                                    missing.join(", ")
-                                ),
-                                vec!["add arms for all missing variants or a `_ => ...` wildcard"
-                                    .into()],
-                            );
-                        }
-                    }
-                }
-            }
-        }
         arm_ty.unwrap_or(TypeExpr::Unit)
     }
 
@@ -545,6 +470,9 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
+        if let Some(g) = &mut self.purity {
+            g.call(call_name, span);
+        }
         if target_fn.is_priv
             && !Self::same_module(&f.origin_module, &target_fn.origin_module)
             && !self.diagnostics.iter().any(|d| {
@@ -725,6 +653,12 @@ impl Checker<'_> {
                         if let Some(vinfo) = env.get(vn).cloned() {
                             closures.push((vinfo.binding_id, *vspan));
                             if let Some((vp, vr)) = vinfo.ty.parse_fn_type() {
+                                if target_fn.origin_module.as_deref() == Some("<stdlib>/std_result")
+                                {
+                                    if let Some(g) = &mut self.purity {
+                                        g.effect(&format!("unverified callback {vn}"), *vspan);
+                                    }
+                                }
                                 if vp.len() != fparams.len() || !self.type_assignable(&vr, &fret) {
                                     self.error(
                                         "TYPE_MISMATCH",
@@ -754,6 +688,9 @@ impl Checker<'_> {
                                 );
                             }
                         } else if let Some(fn_arg) = self.fns.get(vn).copied() {
+                            if let Some(g) = &mut self.purity {
+                                g.call(vn, *vspan);
+                            }
                             if fn_arg.params.len() != fparams.len()
                                 || !self.type_assignable(&fn_arg.ret_ty, &fret)
                             {

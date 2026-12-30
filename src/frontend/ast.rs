@@ -27,6 +27,8 @@ pub struct Module {
     pub items: Vec<Item>,
     pub public_symbols: std::collections::BTreeSet<String>,
     pub private_symbols: std::collections::BTreeSet<String>,
+    /// Original modules whose functions must stay pure after workspace linking.
+    pub pure_modules: std::collections::BTreeSet<String>,
     pub visibility_violations: Vec<VisibilityViolation>,
 }
 

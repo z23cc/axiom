@@ -212,6 +212,14 @@ impl Checker<'_> {
                 self.check_closure_body(&body, f, active_tier, env, None, in_contract)
             }
             None => {
+                if let (Some(g), Expr::Var(name, _)) = (&mut self.purity, &step.expr) {
+                    if env
+                        .get(name)
+                        .is_some_and(|v| !self.closure_code.contains_key(&v.binding_id))
+                    {
+                        g.effect(&format!("unverified callback {name}"), span);
+                    }
+                }
                 let env = &mut env.clone();
                 let ty = self.check_expr(&step.expr, f, active_tier, env, None, in_contract);
                 let sig = closure_sig(&ty).filter(|(takes, _)| in_variable && takes.len() == N);

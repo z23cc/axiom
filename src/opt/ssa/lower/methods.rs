@@ -663,8 +663,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Net", "http_post") => {
                 Some(self.emit_rt("axiom_net_http_post", &eval_args, TypeExpr::Str, span))
             }
-            ("Vec", "new") => {
-                Some(self.emit_rt("axiom_vec_new", &[], TypeExpr::Named("Vec".into()), span))
+            ("Vec" | "Vec<i64>", "new") => {
+                Some(self.emit_rt("axiom_vec_new", &[], TypeExpr::Named(receiver.into()), span))
             }
             ("Vec", "new_f64") => Some(self.emit_rt(
                 "axiom_vec_new",
@@ -690,12 +690,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 TypeExpr::Named("Vec<f32>".into()),
                 span,
             )),
-            ("Vec", "with_capacity") => {
+            ("Vec" | "Vec<i64>", "with_capacity") => {
                 let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                 Some(self.emit_rt(
                     "axiom_vec_with_capacity",
                     &[cap],
-                    TypeExpr::Named("Vec".into()),
+                    TypeExpr::Named(receiver.into()),
                     span,
                 ))
             }
@@ -895,7 +895,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             // The checker does not know the types of all values that a closure gets or returns, or
             // that a generic function gets.
             if let (
-                "Vec" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>",
+                "Vec" | "Vec<i64>" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>",
                 Some(elem),
                 Some(&v),
             ) = (
@@ -918,14 +918,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
             }
             match n.as_str() {
-                "Vec" => {
+                "Vec" | "Vec<i64>" => {
                     return match method {
                         "push" => {
-                            let val = if self.val_ty(eval_args[0]) == TypeExpr::U64 {
-                                eval_args[0]
-                            } else {
-                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span)
-                            };
+                            let val =
+                                if n == "Vec<i64>" || self.val_ty(eval_args[0]) == TypeExpr::U64 {
+                                    eval_args[0]
+                                } else {
+                                    self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span)
+                                };
                             Ok(self.emit_ty(
                                 TypeExpr::Unit,
                                 SsaOp::MethodCall {
@@ -941,7 +942,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "get" | "get_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_ty(
-                                TypeExpr::U64,
+                                if n == "Vec<i64>" {
+                                    TypeExpr::I64
+                                } else {
+                                    TypeExpr::U64
+                                },
                                 SsaOp::VecGet {
                                     vec_name: receiver.into(),
                                     vec_val: h,
@@ -953,11 +958,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         }
                         "set" | "set_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
-                            let val = if self.val_ty(eval_args[1]) == TypeExpr::U64 {
-                                eval_args[1]
-                            } else {
-                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span)
-                            };
+                            let val =
+                                if n == "Vec<i64>" || self.val_ty(eval_args[1]) == TypeExpr::U64 {
+                                    eval_args[1]
+                                } else {
+                                    self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span)
+                                };
                             Ok(self.emit_ty(
                                 TypeExpr::Unit,
                                 SsaOp::VecSet {

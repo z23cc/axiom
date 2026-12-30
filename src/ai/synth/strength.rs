@@ -80,6 +80,7 @@ fn prove(f: FnDef) -> FnVerification {
         items: vec![Item::Fn(f)],
         public_symbols: BTreeSet::new(),
         private_symbols: BTreeSet::new(),
+        pure_modules: BTreeSet::new(),
         visibility_violations: vec![],
     };
     crate::smt::verify_module(&m).pop().unwrap()

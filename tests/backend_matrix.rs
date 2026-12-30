@@ -234,3 +234,97 @@ fn main() -> u64 {
 }
 "#
 );
+
+#[test]
+fn bytes_with_capacity_uses_packed_storage() {
+    use axiom::runtime::interpreter::Value;
+
+    let module = axiom::parser::parse_module(
+        r#"module packed_bytes
+fn make(n: u64) -> Bytes {
+    let mut b = Bytes.with_capacity(n);
+    b.push(0);
+    b.push(511);
+    b.push(128);
+    b
+}
+"#,
+    )
+    .unwrap();
+    let mut interp = axiom::runtime::Interpreter::new(&module, 0);
+    let result = interp.call_fn("make", &mut [Value::U64(64)]).unwrap();
+    let Value::Struct(_, fields) = result else {
+        panic!("expected Bytes, got {result:?}");
+    };
+    let Some(Value::VecU8Handle(index)) = fields.get("data") else {
+        panic!("expected packed Bytes.data, got {fields:?}");
+    };
+    assert_eq!(interp.world.vec_u8s[*index], [0, 255, 128]);
+}
+
+case!(
+    bytes_round_trip,
+    0_u64,
+    r#"module bytes_round_trip
+fn decoded(result: Result<Bytes, BytesError>, expected: Bytes) -> bool {
+    match result {
+        Result<Bytes, BytesError>.Ok(ok) => ok.value.eq(expected),
+        Result<Bytes, BytesError>.Err(_) => false,
+    }
+}
+fn round_trip(b: Bytes, hex: str, b64: str) -> bool {
+    let h = b.to_hex();
+    let s = b.to_base64();
+    Str.eq(h, hex) && Str.eq(s, b64)
+        && decoded(Bytes.try_from_hex(h), b)
+        && decoded(Bytes.try_from_base64(s), b)
+}
+fn main() -> u64 {
+    let mut b = Bytes.with_capacity(2);
+    if b.len() != 0 || !round_trip(b, "", "") { return 1; }
+    b.push(0x1fb);
+    if !round_trip(b, "fb", "+w==") { return 2; }
+    b.push(0);
+    b.set(1, 0x1ff);
+    if !round_trip(b, "fbff", "+/8=") { return 3; }
+    b.push(0x80);
+    if !round_trip(b, "fbff80", "+/+A") { return 4; }
+    b.push(0);
+    if !round_trip(b, "fbff8000", "+/+AAA==") { return 5; }
+    if !decoded(Bytes.try_from_hex("fBFF8000"), b) { return 6; }
+    let mut z = Bytes.with_capacity(0);
+    z.push(0xff);
+    if !z.eq(b.slice(1, 2)) { return 7; }
+    0
+}
+"#
+);
+
+case!(
+    bytes_strict_and_lenient,
+    0_u64,
+    r#"module bytes_strict_and_lenient
+fn bad_hex(s: str) -> bool {
+    let r: Result<Bytes, BytesError> = Bytes.try_from_hex(s);
+    r.is_err()
+}
+fn bad_base64(s: str) -> bool {
+    let r: Result<Bytes, BytesError> = Bytes.try_from_base64(s);
+    r.is_err()
+}
+fn main() -> u64 {
+    if !bad_hex("410") || !bad_hex("g1") || !bad_hex("414z") || !bad_hex("41  42") { return 1; }
+    if !bad_base64("Q") || !bad_base64("QQ") || !bad_base64("QUI") { return 2; }
+    if !bad_base64("Q!I=") || !bad_base64("Q I=") || !bad_base64("-_8=") { return 3; }
+    if !bad_base64("=AAA") || !bad_base64("Q===") || !bad_base64("QQ=A") { return 4; }
+    if !bad_base64("QQ==QUJD") || !bad_base64("QUI=QUJD") { return 5; }
+    // QR== and QUJ= have the same data as QQ== and QUI= but nonzero unused bits.
+    if !bad_base64("QR==") || !bad_base64("QUJ=") { return 6; }
+    let ab = Bytes.from_str("AB");
+    if !Bytes.from_hex("41!42f").eq(ab) { return 7; }
+    if !Bytes.from_base64("Q !UI").eq(ab) { return 8; }
+    if !Bytes.from_base64("QUJ=QUJD").eq(ab) { return 9; }
+    0
+}
+"#
+);

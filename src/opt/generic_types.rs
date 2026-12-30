@@ -652,6 +652,10 @@ impl GenericMonoCtx {
     }
 
     fn rewrite_generic_name_str(&mut self, raw: &str) -> String {
+        // Preserve the physical element type just as Aliases::expand does.
+        if matches!(raw, "Vec<u8>" | "Vec<f32>") {
+            return raw.to_owned();
+        }
         let Some((base, args)) = parse_generic_inst_str(raw) else {
             return raw.to_string();
         };
@@ -673,6 +677,14 @@ impl GenericMonoCtx {
     }
 
     fn rewrite_type(&mut self, ty: &mut TypeExpr) {
+        if let Some((mut params, mut ret)) = ty.parse_fn_type() {
+            for param in &mut params {
+                self.rewrite_type(param);
+            }
+            self.rewrite_type(&mut ret);
+            *ty = TypeExpr::fn_type(&params, &ret);
+            return;
+        }
         match ty {
             TypeExpr::Named(n) => {
                 *n = self.rewrite_generic_name_str(n);
@@ -887,6 +899,12 @@ impl GenericMonoCtx {
                 }
             }
             Expr::Call { args, .. } => {
+                for a in args {
+                    self.rewrite_expr(&mut a.expr);
+                }
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.rewrite_expr(receiver);
                 for a in args {
                     self.rewrite_expr(&mut a.expr);
                 }

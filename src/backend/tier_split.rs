@@ -124,6 +124,7 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
         items: server_items,
         public_symbols: std::collections::BTreeSet::new(),
         private_symbols: std::collections::BTreeSet::new(),
+        pure_modules: m.pure_modules.clone(),
         visibility_violations: Vec::new(),
     };
     let client_module = Module {
@@ -132,6 +133,7 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
         items: client_items,
         public_symbols: std::collections::BTreeSet::new(),
         private_symbols: std::collections::BTreeSet::new(),
+        pure_modules: m.pure_modules.clone(),
         visibility_violations: Vec::new(),
     };
 

@@ -966,6 +966,7 @@ fn build_harness_module(base_mod: &Module, target_fn: &FnDef, args: &[i64]) -> M
         items,
         public_symbols: BTreeSet::new(),
         private_symbols: BTreeSet::new(),
+        pure_modules: base_mod.pure_modules.clone(),
         visibility_violations: Vec::new(),
     }
 }

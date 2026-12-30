@@ -229,10 +229,12 @@ pub(super) fn emit_wasm_vec_push(
     h_vid: ValueId,
     val_vid: ValueId,
     val_ty: &SsaType,
+    packed: bool,
     val_locals: &BTreeMap<ValueId, u32>,
     sc: &ScratchLocals,
     code: &mut Vec<u8>,
 ) -> Option<()> {
+    let shift = if packed { 0 } else { 3 };
     let h_loc = *val_locals.get(&h_vid)?;
     let v_loc = *val_locals.get(&val_vid)?;
     // sc.aux = h (i32)
@@ -280,14 +282,14 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x0B); // end if
     code.push(0x22); // local.tee sc.idx (new_cap)
     write_u32_leb(code, sc.idx);
-    // sc.sz = new_cap * 8
+    // sc.sz = new_cap * stride
     code.push(0x41);
-    write_i64_sleb(code, 3);
+    write_i64_sleb(code, shift);
     code.push(0x74); // i32.shl
     code.push(0x21);
     write_u32_leb(code, sc.sz);
     emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, code);
-    // Copy old_len * 8 bytes from old_data (sc.src) to new_data (sc.ptr)
+    // Copy old_len * stride bytes from old_data (sc.src) to new_data (sc.ptr)
     code.push(0x20);
     write_u32_leb(code, sc.aux);
     code.push(0x28); // i32.load offset=0 (old_data)
@@ -298,8 +300,8 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x20);
     write_u32_leb(code, sc.len);
     code.push(0x41);
-    write_i64_sleb(code, 3);
-    code.push(0x74); // i32.shl (*8)
+    write_i64_sleb(code, shift);
+    code.push(0x74); // i32.shl
     code.push(0x21);
     write_u32_leb(code, sc.sz);
     emit_wasm_memcpy_bytes(sc.ptr, sc.src, sc.sz, sc.end, code);
@@ -329,7 +331,7 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x20);
     write_u32_leb(code, sc.len);
     code.push(0x41);
-    write_i64_sleb(code, 3);
+    write_i64_sleb(code, shift);
     code.push(0x74); // i32.shl
     code.push(0x6A); // i32.add
     code.push(0x20); // local.get v_loc
@@ -339,8 +341,8 @@ pub(super) fn emit_wasm_vec_push(
         VAL_I32 => code.push(0xAD), // i64.extend_i32_u
         _ => {}
     }
-    code.push(0x37); // i64.store align=3 offset=0
-    code.push(0x03);
+    code.push(if packed { 0x3C } else { 0x37 }); // i64.store8 / i64.store
+    code.push(shift as u8);
     write_u32_leb(code, 0);
 
     // h.len = len + 1

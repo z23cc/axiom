@@ -430,7 +430,9 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0xAD);
             code.push(0x0B); // end if
         }
-        SsaOp::RuntimeCall { callee, .. } if callee == "axiom_vec_new" => {
+        SsaOp::RuntimeCall { callee, .. }
+            if matches!(callee.as_str(), "axiom_vec_new" | "axiom_vec_u8_new") =>
+        {
             emit_wasm_bump_alloc(16, sc, code);
             code.push(0x1A); // drop
                              // Zero 16-byte header [data=0, len=0, cap=0, pad=0]
@@ -452,19 +454,61 @@ pub(super) fn emit_wasm_runtime_call(
             write_u32_leb(code, sc.ptr);
             code.push(0xAD);
         }
-        SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_push" => {
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(callee.as_str(), "axiom_vec_push" | "axiom_vec_u8_push") =>
+        {
             has_result = false;
             let v = args[1].1;
             let vty = val_tys.get(&v)?;
-            emit_wasm_vec_push(args[0].1, v, vty, val_locals, sc, code)?;
+            emit_wasm_vec_push(
+                args[0].1,
+                v,
+                vty,
+                callee == "axiom_vec_u8_push",
+                val_locals,
+                sc,
+                code,
+            )?;
         }
-        SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_len" => {
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(
+                callee.as_str(),
+                "axiom_vec_len" | "axiom_vec_u8_len" | "axiom_vec_u8_bytes"
+            ) =>
+        {
             get(&args[0].1, code)?;
             code.push(0xA7);
             code.push(0x28);
             code.push(0x02);
             write_u32_leb(code, 4);
             code.push(0xAD);
+        }
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(
+                callee.as_str(),
+                "axiom_vec_u8_get"
+                    | "axiom_vec_u8_get_unchecked"
+                    | "axiom_vec_u8_set"
+                    | "axiom_vec_u8_set_unchecked"
+            ) =>
+        {
+            if !callee.ends_with("_unchecked") {
+                get(&args[1].1, code)?;
+                get(&args[0].1, code)?;
+                code.extend([0xA7, 0x28, 2, 4, 0xAD]); // header.len as i64
+                code.extend([0x5A, 0x04, 0x40, 0x00, 0x0B]); // trap if index >= len
+            }
+            get(&args[0].1, code)?;
+            code.extend([0xA7, 0x28, 2, 0]); // header.data
+            get(&args[1].1, code)?;
+            code.extend([0xA7, 0x6A]); // data + index
+            if let Some((_, val)) = args.get(2) {
+                has_result = false;
+                get(val, code)?;
+                code.extend([0x3C, 0, 0]); // i64.store8
+            } else {
+                code.extend([0x31, 0, 0]); // i64.load8_u
+            }
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_pop" => {
             get(&args[0].1, code)?;
@@ -593,8 +637,13 @@ pub(super) fn emit_wasm_runtime_call(
                 write_u32_leb(code, sc.f64a);
             }
         }
-        SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_with_capacity" => {
-            // Allocate 16-byte header + optional `cap * 8` data buffer in linear memory.
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(
+                callee.as_str(),
+                "axiom_vec_with_capacity" | "axiom_vec_u8_with_capacity"
+            ) =>
+        {
+            // Allocate 16-byte header + optional `cap * stride` data buffer in linear memory.
             get(&args[0].1, code)?;
             code.push(0xA7); // i32.wrap_i64
             code.push(0x21);
@@ -620,7 +669,7 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x37);
             code.push(0x03);
             write_u32_leb(code, 8);
-            // if cap > 0: alloc cap * 8 bytes and store data & cap
+            // if cap > 0: alloc cap * stride bytes and store data & cap
             code.push(0x20);
             write_u32_leb(code, sc.len);
             code.push(0x41);
@@ -632,8 +681,15 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x20);
             write_u32_leb(code, sc.len);
             code.push(0x41);
-            write_i64_sleb(code, 3);
-            code.push(0x74); // i32.shl (* 8)
+            write_i64_sleb(
+                code,
+                if callee == "axiom_vec_u8_with_capacity" {
+                    0
+                } else {
+                    3
+                },
+            );
+            code.push(0x74); // i32.shl
             code.push(0x10); // call $bump_alloc
             write_u32_leb(code, bump_idx);
             code.push(0x21);
@@ -876,6 +932,8 @@ pub(super) fn emit_wasm_runtime_call(
             if matches!(
                 callee.as_str(),
                 "axiom_vec_drop"
+                    | "axiom_vec_u8_drop"
+                    | "axiom_vec_u8_reserve"
                     | "axiom_map_drop"
                     | "axiom_smap_drop"
                     | "axiom_strbuf_drop"

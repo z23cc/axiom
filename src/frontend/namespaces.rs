@@ -148,6 +148,10 @@ pub fn merge_namespaced_modules_with_aliases(
         items,
         public_symbols: BTreeSet::new(),
         private_symbols: BTreeSet::new(),
+        pure_modules: files
+            .values()
+            .flat_map(|(_, _, m)| m.pure_modules.iter().cloned())
+            .collect(),
         visibility_violations,
     }
 }

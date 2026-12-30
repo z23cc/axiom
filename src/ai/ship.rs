@@ -520,6 +520,10 @@ fn analyze_modules_impact(
         items: Vec::new(),
         public_symbols: BTreeSet::new(),
         private_symbols: BTreeSet::new(),
+        pure_modules: parsed_files
+            .iter()
+            .flat_map(|(_, _, m)| m.pure_modules.iter().cloned())
+            .collect(),
         visibility_violations: Vec::new(),
     };
     let mut sym_file: BTreeMap<String, String> = BTreeMap::new();

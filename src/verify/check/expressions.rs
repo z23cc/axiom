@@ -667,6 +667,9 @@ impl Checker<'_> {
                         in_contract,
                     )
                 } else if let Some(ef) = self.extern_fns.get(callee).cloned() {
+                    if let Some(g) = &mut self.purity {
+                        g.effect(&format!("extern {callee}"), *span);
+                    }
                     if (ef.is_priv || ef.trusted_stdlib)
                         && !Self::same_module(&f.origin_module, &ef.origin_module)
                         && !self.diagnostics.iter().any(|d| {
@@ -763,6 +766,13 @@ impl Checker<'_> {
                     }
                 } else if let Some(cinfo) = env.get(callee).cloned() {
                     if let Some((fparams, fret)) = cinfo.ty.parse_fn_type() {
+                        // The built-in combinators check their callbacks at each call
+                        // site. Their specialized bodies are shared across callers.
+                        if f.origin_module.as_deref() != Some("<stdlib>/std_result") {
+                            if let Some(g) = &mut self.purity {
+                                g.effect(&format!("unverified callback {callee}"), *span);
+                            }
+                        }
                         if args.len() != fparams.len() {
                             self.error(
                                 "ARG_COUNT_MISMATCH",
@@ -900,6 +910,9 @@ impl Checker<'_> {
                 .check_expr(inner, f, active_tier, env, None, in_contract)
                 .sanitized(),
             Expr::TierRpc { tier, body, span } => {
+                if let Some(g) = &mut self.purity {
+                    g.effect("RPC", *span);
+                }
                 let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
                 if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
                     self.error(
@@ -955,6 +968,7 @@ impl Checker<'_> {
                 }
                 let base = self.moves.clone();
                 let mut then_env = env.clone();
+                self.refine_match_bounds(&mut then_env, cond, true);
                 let t1 = self.check_block(then_blk, f, active_tier, &mut then_env, expected);
                 if let Some(ref tail) = then_blk.tail {
                     if self.is_owned_heap_handle_ty(&t1) {
@@ -997,6 +1011,7 @@ impl Checker<'_> {
                 let then_moves = std::mem::replace(&mut self.moves, base.clone());
 
                 let mut else_env = env.clone();
+                self.refine_match_bounds(&mut else_env, cond, false);
                 let t2 = self.check_block(else_blk, f, active_tier, &mut else_env, expected);
                 if let Some(ref tail) = else_blk.tail {
                     if self.is_owned_heap_handle_ty(&t2) {

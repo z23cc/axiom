@@ -132,6 +132,7 @@ pub(crate) fn run(
         items: vec![],
         public_symbols: BTreeSet::new(),
         private_symbols: BTreeSet::new(),
+        pure_modules: m.pure_modules.clone(),
         visibility_violations: vec![],
     };
     let target = if noninterference {

@@ -4,8 +4,10 @@ mod conditions;
 mod expressions;
 mod impls;
 mod maps;
+mod match_coverage;
 mod names;
 mod pipelines;
+mod purity;
 mod statements;
 
 pub use arenas::{capture_report, CallbackCapture, CaptureReport, FunctionCaptures, NamedCallback};
@@ -88,6 +90,7 @@ struct VarInfo {
     /// Whether `ty` can be wrong: it comes from a parameter or the result of a closure in a
     /// variable, which are `u64` here whatever the calls pass.
     guessed: bool,
+    match_bounds: Option<(i128, i128)>,
     mutable: bool,
     linear: bool,
     owned: bool,
@@ -108,6 +111,9 @@ pub fn check_module(m: &Module) -> CheckResult {
     // Not in `linked`: a program can have its own `Option`. First, because more errors follow from
     // the wrong one of the two.
     res.diagnostics.splice(0..0, names::duplicate_names(m));
+    if !m.pure_modules.is_empty() {
+        purity::check_declarations(m, &mut res.diagnostics);
+    }
     res.diagnostics.extend(impls::duplicate_impls(&linked));
     res.diagnostics.extend(conditions::circular_conditions(m));
     res
@@ -279,6 +285,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
                 "CONCURRENT_",
                 "IMMUTABLE_",
                 "UNSUPPORTED_MAP_KEY",
+                "PURE_EFFECT_VIOLATION",
             ]
             .iter()
             .any(|family| d.code.starts_with(family));
@@ -350,6 +357,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
 
     let mut seen_trait_impls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut checker = Checker {
+        purity: (!m.pure_modules.is_empty()).then(Box::<purity::Graph>::default),
         structs,
         tables,
         typestates,
@@ -422,6 +430,9 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                             vec!["rename the user function".into()],
                         );
                     }
+                }
+                if let Some(g) = &mut checker.purity {
+                    g.enter(m, f, f.name.clone());
                 }
                 checker.check_fn(f);
             }
@@ -653,6 +664,9 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                     {
                         continue;
                     }
+                    if let Some(g) = &mut checker.purity {
+                        g.enter(m, mf, format!("{}.{}", im.target_ty, mf.name));
+                    }
                     checker.check_fn(mf);
                 }
                 checker.active_type_params = saved_impl_tps;
@@ -698,12 +712,18 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                     body: t.body.clone(),
                     span: t.span,
                 };
+                // A test harness may exercise effects, even when testing a pure module.
+                let graph = checker.purity.take();
                 checker.check_fn(&synth);
+                checker.purity = graph;
             }
             _ => {}
         }
     }
 
+    if let Some(graph) = checker.purity {
+        graph.report(&mut checker.diagnostics);
+    }
     let res = CheckResult {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
@@ -713,6 +733,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
 }
 
 struct Checker<'m> {
+    purity: Option<Box<purity::Graph>>,
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
@@ -884,6 +905,7 @@ impl Checker<'_> {
             binding_id: id,
             ty,
             guessed: false,
+            match_bounds: None,
             mutable,
             linear,
             owned,
@@ -943,11 +965,22 @@ impl Checker<'_> {
         value: &Expr,
         env: &BTreeMap<String, VarInfo>,
     ) {
+        let value = Self::peel_transparent_expr(value);
+        // Rebinding a borrowed handle to a mutable local must not convert a
+        // read-only parameter into a way of modifying the caller's state.
+        if self.purity.is_some()
+            && var.mutable
+            && self.is_owned_heap_handle_ty(&var.ty)
+            && self.expr_may_borrow_handle(value, env)
+        {
+            if let Some(graph) = &mut self.purity {
+                graph.effect("mutable alias to borrowed storage", value.span());
+            }
+        }
         let borrows = |ty| self.is_owned_heap_handle_ty(ty) || closure_sig(ty).is_some();
         if !borrows(&var.ty) {
             return;
         }
-        let value = Self::peel_transparent_expr(value);
         let mut names = BTreeSet::new();
         if matches!(value, Expr::Var(..) | Expr::Closure { .. })
             || self.expr_may_borrow_handle(value, env)
@@ -1083,6 +1116,7 @@ impl Checker<'_> {
                 let vi = VarInfo {
                     ty: inferred_ty,
                     guessed: false,
+                    match_bounds: None,
                     mutable: *mutable,
                     linear: false,
                     moved: false,
@@ -1387,6 +1421,10 @@ impl Checker<'_> {
             }
         }
 
+        for req in &f.requires {
+            self.refine_match_bounds(&mut env, req, true);
+        }
+
         // Typecheck ensures clauses
         let mut ens_env = env.clone();
         if let Some(ref bind) = f.ensures_bind {
@@ -1634,6 +1672,9 @@ impl Checker<'_> {
     }
 
     fn require_effect(&mut self, eff: &str, f: &FnDef, span: Span) {
+        if let Some(g) = &mut self.purity {
+            g.effect(eff, span);
+        }
         if !f.uses.iter().any(|u| u == eff) && !self.handled_effects.iter().any(|h| h == eff) {
             self.error(
                 "UNDECLARED_EFFECT",
@@ -2041,31 +2082,35 @@ impl Checker<'_> {
     fn collect_drop_effects(
         &self,
         ty: &TypeExpr,
+        drops: &mut Vec<String>,
         out: &mut BTreeSet<String>,
         visiting: &mut BTreeSet<String>,
     ) {
         match self.resolve_alias(ty) {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-                self.collect_drop_effects(inner, out, visiting);
+                self.collect_drop_effects(inner, drops, out, visiting);
             }
             resolved @ TypeExpr::Named(name) => {
                 if !visiting.insert(name.clone()) {
                     return;
                 }
                 if let Some(drop) = self.custom_drop(resolved) {
+                    if self.purity.is_some() {
+                        drops.push(format!("{name}.drop"));
+                    }
                     for effect in &drop.uses {
                         out.insert(effect.clone());
                     }
                 }
                 if let Some(st) = self.structs.get(name) {
                     for field in &st.fields {
-                        self.collect_drop_effects(&field.ty, out, visiting);
+                        self.collect_drop_effects(&field.ty, drops, out, visiting);
                     }
                 }
                 if let Some(ts) = self.typestates.get(name) {
                     for v in &ts.variants {
                         for field in &v.fields {
-                            self.collect_drop_effects(&field.ty, out, visiting);
+                            self.collect_drop_effects(&field.ty, drops, out, visiting);
                         }
                     }
                 }
@@ -2078,7 +2123,7 @@ impl Checker<'_> {
                 if let Some(ts) = self.typestates.get(name) {
                     for v in &ts.variants {
                         for field in &v.fields {
-                            self.collect_drop_effects(&field.ty, out, visiting);
+                            self.collect_drop_effects(&field.ty, drops, out, visiting);
                         }
                     }
                 }
@@ -2091,7 +2136,13 @@ impl Checker<'_> {
     fn require_drop_effects(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
         let mut effects = BTreeSet::new();
         let mut visiting = BTreeSet::new();
-        self.collect_drop_effects(ty, &mut effects, &mut visiting);
+        let mut drops = Vec::new();
+        self.collect_drop_effects(ty, &mut drops, &mut effects, &mut visiting);
+        if let Some(g) = &mut self.purity {
+            for drop in drops {
+                g.call(&drop, span);
+            }
+        }
         for effect in effects {
             self.require_effect(&effect, f, span);
         }
