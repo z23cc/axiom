@@ -1180,6 +1180,11 @@ int axiom_checked_entry(uint64_t (*entry)(void*), void* ctx, uint64_t* out, char
     tl_task_group = prev_group;
     tl_parent_group = prev_parent;
 
+    AxMemScope* caller_scope = prev_scope ? prev_scope : &g_root_mem_scope;
+    __atomic_add_fetch(&caller_scope->live, __atomic_load_n(&scope.live, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&caller_scope->freed, __atomic_load_n(&scope.freed, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&caller_scope->arena_freed, __atomic_load_n(&scope.arena_freed, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+
     int code = atomic_load_explicit(&run.code, memory_order_acquire);
     if (code == AX_RUN_EXIT) *out = run.exit_status;
     else if (code) memcpy(text, run.text, sizeof(run.text));
