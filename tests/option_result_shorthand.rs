@@ -477,16 +477,36 @@ fn main() -> u64 { match Some(1) { Some(g) => g(), None => 0 } }
     );
 }
 
+/// The interpreter gives 42. A compiled value does not say which member of its union it has, so the
+/// other engines do not build the program.
+fn only_interpreted(source: &str) {
+    support::cli(source, &["check"], 0);
+    engines::runs(source, &[&["run"]], "42");
+    for args in &engines::ALL[1..] {
+        let (_, err) = support::cli(source, args, 1);
+        assert!(
+            err.contains("ssa lower: line ") && err.contains("use an enum with a variant for each"),
+            "{args:?}: {source}\n{err}"
+        );
+    }
+    let module = axiom::parser::parse_module(source).unwrap();
+    let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+    assert!(
+        err.contains("use an enum with a variant for each"),
+        "{source}\n{err}"
+    );
+}
+
 #[test]
 fn union_members_are_selected_by_payload_type_in_either_order() {
     for ty in ["Option<u64> | Option<str>", "Option<str> | Option<u64>"] {
-        check_and_run(&format!(
+        only_interpreted(&format!(
             r#"module number
 fn f(x: {ty}) -> u64 {{ match x {{ Option<u64>.Some(n) => n.value, _ => 0 }} }}
 fn main() -> u64 {{ f(Some(42)) }}
 "#
         ));
-        check_and_run(&format!(
+        only_interpreted(&format!(
             r#"module text
 fn f(x: {ty}) -> u64 {{
     match x {{ Option<str>.Some(s) => if Str.eq(s.value, "yes") {{ 42 }} else {{ 1 }}, _ => 0 }}
@@ -495,7 +515,7 @@ fn main() -> u64 {{ f(Some("yes")) }}
 "#
         ));
     }
-    check_and_run(
+    only_interpreted(
         r#"module typed_number
 fn f(x: Option<u64> | Option<i64>) -> u64 {
     match x { Option<u64>.Some(n) => n.value, _ => 0 }
@@ -503,7 +523,7 @@ fn f(x: Option<u64> | Option<i64>) -> u64 {
 fn main() -> u64 { let n: u64 = 42; f(Some(n)) }
 "#,
     );
-    check_and_run(
+    only_interpreted(
         r#"module empty_vec
 fn f(x: Option<Vec<str>> | Option<u64>) -> u64 { 42 }
 fn main() -> u64 { f(Some([])) }
@@ -535,7 +555,7 @@ fn unions_reject_ambiguous_values_patterns_and_unrelated_payloads() {
 
 #[test]
 fn bare_variants_match_the_only_option_in_a_union() {
-    check_and_run_with_wasm(
+    only_interpreted(
         r#"module bare_union
 fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(None) }

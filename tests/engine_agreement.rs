@@ -1476,12 +1476,6 @@ fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y + 100 } }
 fn main() -> u64 { g(pick(0)) * 1000 + g(pick(1)) }"#,
             5106_u64,
         ),
-        (
-            r#"module m
-fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
-fn main() -> u64 { f(None) * 10 + f(Some(4)) }"#,
-            421_u64,
-        ),
     ];
 
     for (source, expected) in cases {
@@ -1499,22 +1493,28 @@ fn main() -> u64 { f(None) * 10 + f(Some(4)) }"#,
         );
     }
 
-    for mixed in [
-        r#"module m
+    for (mixed, message) in [
+        (
+            r#"module m
 fn pick(b: bool) -> u64 | f64 { if b { return 1; } 1.5 }
 fn main() -> u64 { let x: u64 | f64 = pick(true); 0 }
 "#,
-        r#"module m
+            "a union of different types",
+        ),
+        (
+            r#"module m
 fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
 fn main() -> u64 { f(7) }
 "#,
+            "cannot hold a value of type `Option__u64 | u64`",
+        ),
     ] {
         let module = parse_module(mixed).unwrap();
         let check = axiom::check::check_module(&module);
         assert!(!check.has_errors(), "{:?}", check.diagnostics);
         let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
         assert!(
-            err.contains("a union of different types"),
+            err.contains(message),
             "unexpected wasm error for {mixed}: {err}"
         );
     }
@@ -1616,7 +1616,7 @@ fn main() -> u64 { f(E2.C { z: 7 }) }
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
     let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
     assert!(
-        err.contains("a union of different types is not available on Wasm"),
+        err.contains("line 6: a compiled program cannot hold a value of type `E1 | E2`"),
         "unexpected wasm error: {err}"
     );
 }
