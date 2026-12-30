@@ -1,17 +1,17 @@
 # Compiler and runtime comparisons
 
-Run from the repository root on a native JIT host with Python 3, Rust, Clang and Z3 installed. Use two release builds on the same machine. To compare the current checkout against the pre-optimization revision, build the baseline outside the working tree.
+Run from the repository root on a native JIT host with Python 3, Rust, Clang and Z3 installed. Use two release builds on the same machine. Build the baseline outside the working tree. The default is the revision immediately before runtime starts were supported. Set `BASELINE_REV=ab2295f` for the earlier comparison that includes literal starts and dynamic upper bounds.
 
 ```sh
 baseline=$(mktemp -d)
-git archive ab2295f | tar -x -C "$baseline"
+git archive "${BASELINE_REV:-4ca3c4a}" | tar -x -C "$baseline"
 (cd "$baseline" && cargo build --locked --release)
 cargo build --locked --release
 python3 bench/performance/compare.py "$baseline/target/release/axiom" \
-    target/release/axiom --runs 11 > samples.csv
+    target/release/axiom --runs 25 > samples.csv
 ```
 
-The script alternates the two binaries after one warm-up per case and prints medians to stderr. CSV rows contain individual measurements. Compare on an idle machine. Process startup and OS scheduling can dominate small cases.
+The script alternates the two binaries after one warm-up per case and prints P50/P95 to stderr for each populated measurement column. P50 is the median and P95 is the nearest-rank percentile. Use at least 20 runs for tail measurements. Repeat `--case NAME` to select workloads. The bootstrap comparison runs when `self` is included. CSV rows contain individual measurements. Compare on an idle machine. Process startup and OS scheduling can dominate small cases.
 
 | Mode | What it measures |
 |---|---|
@@ -34,5 +34,30 @@ The last four CSV columns are wall time in milliseconds, peak resident memory in
 
 Allocation counters can change with storage reuse. Map iteration order can change when the table rehashes at different times. Native Vec and Map capacity overflow and allocation failures now report a panic with exit code 102.
 
+## Targeted vector comparisons
 
-The `dynamic_fill` AOT case takes a runtime bound and pushes one value per step of three, starting at seven. Check RSS and results around capacity cutoffs. The `checked_map` cold and warm JIT cases add two vectors over 1,024 different prefixes. Each prefix exercises the checked map kernel, including the scalar tail.
+```sh
+python3 bench/performance/compare.py "$baseline/target/release/axiom" target/release/axiom \
+    --runs 25 --case window --case dynamic_fill --case vector_loops \
+    --case checked_map --case v32 > vectors.csv
+```
+
+- `window` receives both endpoints at runtime. `dynamic_fill` has the same upper bound and a literal start. Both append the same 524,331 values from 7 up to 1,572,999 in steps of three. Each executable must return 412387904493. Use `4ca3c4a` as the baseline to isolate support for runtime starts.
+- `vector_loops` compiles 100 functions with indexed input and preallocated output in the same loop. `checked_map` adds two vectors over 1,024 prefixes and exercises the checked map kernel and scalar tails. `v32` supplies a mixed workload. Warm runs reuse a cache directory. Functions with runtime dependencies may still be recompiled.
+
+## Custom Metal dispatch
+
+```sh
+gpu_dir=$(mktemp -d)
+target/release/axiom build bench/performance/gpu_dispatch.ax --no-cache -o "$gpu_dir/dispatch"
+for n in 65535 65536 65537 1000000; do
+    for device in cpu auto metal; do
+        for threads in 64 128 256; do
+            AXIOM_GPU_TRACE=1 AXIOM_GPU_DEVICE="$device" AXIOM_GPU_THREADS="$threads" \
+                "$gpu_dir/dispatch" "$n"
+        done
+    done
+done
+```
+
+The expected sum is `3*n*(n+1)/2 + 12*n`. Each process runs a single-column kernel followed by two invocations of the same dual-column kernel. Group completed Metal records by actual thread count and cache hit or miss. On macOS, `pipeline_ns` includes cache lock time and any required compilation. `dispatch_ns` is elapsed host time from commit through completion. It excludes encoding, buffer creation and device initialization. CPU records describe fallback and do not time the CPU loop. Check the device field even when requesting Metal.

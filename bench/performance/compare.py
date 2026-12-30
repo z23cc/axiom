@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from math import ceil
 from pathlib import Path
 from platform import machine
 from statistics import median
@@ -36,6 +37,17 @@ def fixtures(folder):
     chain.extend(f"fn f{i}(x: u64) -> u64 {{ f{i - 1}(x) }}" for i in range(1, 1001))
     chain.append("fn main() -> u64 { f1000(0) }")
     (folder / "chain.ax").write_text("\n".join(chain))
+
+    # Exercise both checked indexing and proven capacity in the same SSA.
+    copies = ["module vector_loops"]
+    for i in range(100):
+        copies.append(
+            f"fn copy{i}(v: Vec) -> u64 {{ let n = v.len(); let mut out = Vec.with_capacity(n); "
+            f"for j in 0..n {{ out.push(v.get(j) +% {i}); }} out.sum() }}"
+        )
+    copies.append("fn main() -> u64 { let mut v = Vec.new(); for j in 0..64 { v.push(j); }")
+    copies.append(" +% ".join(f"copy{i}(v)" for i in range(100)) + " }")
+    (folder / "vector_loops.ax").write_text("\n".join(copies))
 
     for name, cap, count in (
         ("sparse", 4000000, 128),
@@ -74,6 +86,7 @@ def run(command, cache):
     env = dict(os.environ, TMPDIR=str(cache), AXIOM_PROOF_CACHE_DIR=str(cache))
     start = perf_counter_ns()
     with subprocess.Popen(command, stdout=subprocess.PIPE, env=env) as child:
+        assert child.stdout is not None
         output = child.stdout.read().decode()
         _, status, usage = os.wait4(child.pid, 0)
         elapsed = (perf_counter_ns() - start) / 1e6
@@ -91,7 +104,7 @@ def measure(version, folder, case, mode, expected, trial):
     src = folder / f"{case}.ax"
     jit_ms = exec_ms = ""
     if mode == "aot":
-        args = ["1572999"] if case == "dynamic_fill" else []
+        args = {"dynamic_fill": ["1572999"], "window": ["7", "1572999"]}.get(case, [])
         out, wall, rss = run([folder / case, *args], folder)
     elif mode == "build":
         _, wall, rss = run(
@@ -118,14 +131,18 @@ def measure(version, folder, case, mode, expected, trial):
                 raise RuntimeError(out)
         else:
             out, wall, rss = run(cmd, folder)
-        jit_ms = float(re.search(r"compile=([.0-9]+)", out)[1])
-        exec_ms = float(re.search(r"exec=([.0-9]+)", out)[1]) / 1000
+        compile_time = re.search(r"compile=([.0-9]+)", out)
+        exec_time = re.search(r"exec=([.0-9]+)", out)
+        if not compile_time or not exec_time:
+            raise RuntimeError(f"missing JIT timings: {out}")
+        jit_ms = float(compile_time[1])
+        exec_ms = float(exec_time[1]) / 1000
     if int(out.split()[-1]) != expected:
         raise RuntimeError((case, expected, out))
     return wall, rss, jit_ms, exec_ms
 
 
-def compare(root, versions, runs):
+def compare(root, versions, runs, selected=None):
     dirs = [root / "baseline", root / "candidate"]
     sources = {
         "ledger": ROOT / "examples/soa_perf_bench.ax",
@@ -135,6 +152,7 @@ def compare(root, versions, runs):
         "reserve": HERE / "reserve.ax",
         "multi_fill": HERE / "multi_fill.ax",
         "dynamic_fill": HERE / "dynamic_fill.ax",
+        "window": HERE / "window.ax",
         "checked_map": HERE / "checked_map.ax",
         "reduction": HERE / "reduction.ax",
     }
@@ -163,6 +181,8 @@ def compare(root, versions, runs):
         ("v32", 2611, ("cold", "warm")),
         ("project", None, ("check",)),
         ("dynamic_fill", 412387904493, ("aot",)),
+        ("window", 412387904493, ("aot",)),
+        ("vector_loops", sum(i + j for i in range(100) for j in range(64)), ("cold", "warm")),
         ("checked_map", 301080591, ("cold", "warm")),
         ("ledger", 500014500000, ("aot",)),
         ("self", None, ("build",)),
@@ -179,6 +199,11 @@ def compare(root, versions, runs):
         ("dense", 750055),
     ]:
         cases.append((name, expected, ("aot", "warm")))
+    if selected:
+        unknown = set(selected) - {name for name, _, _ in cases}
+        if unknown:
+            raise ValueError(f"unknown workloads: {sorted(unknown)}")
+        cases = [case for case in cases if case[0] in selected]
     for name, expected, modes in cases:
         for mode in modes:
             if mode == "aot":
@@ -207,9 +232,12 @@ def compare(root, versions, runs):
                     name,
                     mode,
                     folder.name,
-                    *(round(median(col), 4) for col in zip(*group) if col[0] != ""),
+                    *(f"{median(col):.4f}/{sorted(col)[ceil(0.95 * runs) - 1]:.4f}"
+                      for col in zip(*group) if col[0] != ""),
                     file=sys.stderr,
                 )
+    if selected and "self" not in selected:
+        return
     for folder in dirs:
         run([folder / "cc", dirs[0] / "self.ax", folder / "next.ll"], folder)
     ir = [(f / "next.ll").read_bytes() for f in dirs]
@@ -221,6 +249,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs=2)
     parser.add_argument("--runs", type=int, default=11)
+    parser.add_argument("--case", action="append", help="only run this workload (repeatable)")
     args = parser.parse_args()
     if (sys.platform, machine()) not in {
         ("darwin", "arm64"),
@@ -228,4 +257,4 @@ if __name__ == "__main__":
     } or args.runs < 1:
         parser.error("requires a supported JIT host and at least one run")
     with tempfile.TemporaryDirectory() as temp:
-        compare(Path(temp), [p.resolve() for p in args.binaries], args.runs)
+        compare(Path(temp), [p.resolve() for p in args.binaries], args.runs, args.case)

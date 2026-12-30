@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <time.h>
 
 // Note: `axiom_parallel_fill_seq` lives in `axiom_core.c` (pure C GCD `dispatch_apply_f`)
 // so CPU-only binaries never pull in Metal.framework / Foundation.framework.
@@ -1213,17 +1214,19 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
 // Both @gpu entry points use the same pipeline and dispatch policy. Only
 // report a Metal execution after the command buffer actually completed.
 static void custom_trace(const char* name, uint64_t len, const char* device,
-                         const char* reason, const char* cache, NSUInteger threads) {
-    const char* trace = getenv("AXIOM_GPU_TRACE");
-    if (trace && strcmp(trace, "1") == 0) {
-        fprintf(stderr, "[axiom-gpu] kernel=%s rows=%llu device=%s reason=%s cache=%s threads=%lu\n",
-                name ? name : "-", (unsigned long long)len, device, reason, cache, (unsigned long)threads);
-    }
+                         const char* reason, const char* cache, NSUInteger threads,
+                         uint64_t pipeline_ns, uint64_t dispatch_ns) {
+    fprintf(stderr, "[axiom-gpu] kernel=%s rows=%llu device=%s reason=%s cache=%s threads=%lu"
+                    " pipeline_ns=%llu dispatch_ns=%llu\n",
+            name ? name : "-", (unsigned long long)len, device, reason, cache, (unsigned long)threads,
+            (unsigned long long)pipeline_ns, (unsigned long long)dispatch_ns);
 }
 
 static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
                          const char* source, const char* name) {
     const char* device = getenv("AXIOM_GPU_DEVICE");
+    const char* trace = getenv("AXIOM_GPU_TRACE");
+    bool timing = trace && !strcmp(trace, "1");
     const char* reason = NULL;
     if (device && !strcmp(device, "cpu")) reason = "forced";
     else if (len < 65536 && !(device && !strcmp(device, "metal"))) reason = "threshold";
@@ -1235,20 +1238,21 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
         if (!g_dev || !g_queue) reason = "unavailable";
     }
     if (reason) {
-        custom_trace(name, len, "cpu", reason, "none", 0);
+        if (timing) custom_trace(name, len, "cpu", reason, "none", 0, 0, 0);
         return false;
     }
     @autoreleasepool {
         NSString* kernel = [NSString stringWithUTF8String:name];
         NSString* src = [NSString stringWithUTF8String:source];
         if (!kernel || !src) {
-            custom_trace(name, len, "cpu", "invalid_source", "none", 0);
+            if (timing) custom_trace(name, len, "cpu", "invalid_source", "none", 0, 0, 0);
             return false;
         }
         // Names can be reused by another module. Compile options are fixed.
         NSArray* key = @[kernel, src];
         id<MTLComputePipelineState> pso;
         const char* cache;
+        uint64_t start = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         @synchronized (g_custom_psos) {
             pso = g_custom_psos[key];
             cache = pso ? "hit" : "miss";
@@ -1259,21 +1263,22 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
                 if (pso) g_custom_psos[key] = pso;
             }
         }
+        uint64_t pipeline_ns = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start : 0;
         if (!pso) {
-            custom_trace(name, len, "cpu", "pipeline", cache, 0);
+            if (timing) custom_trace(name, len, "cpu", "pipeline", cache, 0, pipeline_ns, 0);
             return false;
         }
         size_t bytes = align_page((size_t)len * sizeof(uint64_t));
         id<MTLBuffer> first = [g_dev newBufferWithBytesNoCopy:a length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         id<MTLBuffer> second = b ? [g_dev newBufferWithBytesNoCopy:b length:bytes options:MTLResourceStorageModeShared deallocator:nil] : nil;
         if (!first || (b && !second)) {
-            custom_trace(name, len, "cpu", "buffer", cache, 0);
+            if (timing) custom_trace(name, len, "cpu", "buffer", cache, 0, pipeline_ns, 0);
             return false;
         }
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) {
-            custom_trace(name, len, "cpu", "encoder", cache, 0);
+            if (timing) custom_trace(name, len, "cpu", "encoder", cache, 0, pipeline_ns, 0);
             return false;
         }
         NSUInteger threads = 256;
@@ -1289,16 +1294,21 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
         [enc dispatchThreads:MTLSizeMake((NSUInteger)len, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         [enc endEncoding];
+        if (timing) start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cmd commit];
         [cmd waitUntilCompleted];
-        if (cmd.status != MTLCommandBufferStatusCompleted) {
+        bool completed = cmd.status == MTLCommandBufferStatusCompleted;
+        if (timing) {
+            uint64_t dispatch_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+            custom_trace(name, len, "metal", completed ? "completed" : "failed", cache, threads,
+                         pipeline_ns, dispatch_ns);
+        }
+        if (!completed) {
             // The kernel may already have written a prefix. Retrying on CPU
             // could apply a non-idempotent map twice.
-            custom_trace(name, len, "metal", "failed", cache, threads);
             fprintf(stderr, "Axiom: Metal execution failed for %s\n", name);
             abort();
         }
-        custom_trace(name, len, "metal", "completed", cache, threads);
         return true;
     }
 }

@@ -977,27 +977,23 @@ fn main() -> u64 uses {{ Fs }} {{
 
 #[test]
 fn custom_gpu_dispatch_reports_only_completed_work_and_matches_cpu() {
-    let src = r#"module dispatch
-table Data { a: u64, b: u64 }
-@gpu fn bump(x: u64, k: u64) -> u64 { x + k }
-@gpu fn add_col(x: u64, y: u64, k: u64) -> u64 { x + y + k }
-fn main() -> u64 uses { Data, Gpu } {
-    Data.fill_seq(65537, 1);
-    Data.gpu_apply(a, bump, 2);
-    Data.gpu_apply2(a, b, add_col, 3);
-    Data.gpu_apply2(a, b, add_col, 7);
-    Data.sum(a)
-}
-"#;
+    let src = include_str!("../../bench/performance/gpu_dispatch.ax");
     let module = parse_module(src).unwrap();
     let bin = std::env::temp_dir().join(format!("axiom_gpu_trace_{}", std::process::id()));
     let built = compile_to_native(&module, &BTreeSet::new(), &bin, false).unwrap();
-    let n = 65537_u64;
-    for mode in ["cpu", "auto"] {
+    for (n, mode, size) in [
+        (65535_u64, "auto", "128"),
+        (65536, "auto", "128"),
+        (65537, "auto", "128"),
+        (65537, "cpu", "128"),
+        (65535, "metal", "64"),
+        (1_000_000, "metal", "256"),
+    ] {
         let run = Command::new(&built.bin_path)
+            .arg(n.to_string())
             .env("AXIOM_GPU_DEVICE", mode)
             .env("AXIOM_GPU_TRACE", "1")
-            .env("AXIOM_GPU_THREADS", "128")
+            .env("AXIOM_GPU_THREADS", size)
             .output()
             .unwrap();
         let trace = String::from_utf8_lossy(&run.stderr);
@@ -1010,12 +1006,23 @@ fn main() -> u64 uses { Data, Gpu } {
             .collect();
         assert_eq!(lines.len(), 3, "{trace}");
         for line in &lines {
-            assert!(line.contains("rows=65537"));
+            assert!(line.contains(&format!("rows={n} ")), "{trace}");
+            if cfg!(target_os = "macos") && mode == "auto" {
+                assert_eq!(line.contains("reason=threshold"), n < 65536, "{trace}");
+            }
             if mode == "cpu" || !cfg!(target_os = "macos") {
                 assert!(line.contains("device=cpu"), "{trace}");
             }
             if line.contains("device=metal") {
-                assert!(line.contains("reason=completed") && line.contains("threads=128"));
+                assert!(line.contains("reason=completed"), "{trace}");
+                let field = |key: &str| {
+                    line.split_whitespace()
+                        .find_map(|s| s.strip_prefix(key)?.parse::<u64>().ok())
+                        .unwrap()
+                };
+                assert!((1..=size.parse::<u64>().unwrap()).contains(&field("threads=")));
+                field("pipeline_ns=");
+                field("dispatch_ns=");
             }
         }
         if lines[1].contains("device=metal") {

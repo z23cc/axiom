@@ -267,31 +267,16 @@ fn expr_calls_fn(e: &Expr, name: &str) -> bool {
 
 /// Detect all NEON/SSE2 vectorizable reduction loops directly on a lowered `SsaFn`.
 pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> HashMap<BlockId, SsaSimdLoop> {
-    // A candidate header contains just the IV load and the comparison.
-    // Do not scan instructions or allocate a slot set for straight-line code.
-    let mut candidates = ssa
-        .blocks
-        .iter()
-        .filter(|bb| {
-            bb.insts.len() == 2
-                && bb.phis.is_empty()
-                && matches!(bb.term, Terminator::Branch { .. })
-        })
-        .peekable();
-    if candidates.peek().is_none() {
-        return HashMap::new();
-    }
-    let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
-    for bb in &ssa.blocks {
-        for inst in &bb.insts {
-            if matches!(inst.op, SsaOp::Alloca(_)) {
-                alloca_ids.insert(inst.id);
-            }
-        }
-    }
+    let mut slots = None;
     let mut out = HashMap::new();
-    for bb in candidates {
-        if let Some(info) = match_simd_loop(ssa, bb.id, jit_mode, &alloca_ids) {
+    for bb in &ssa.blocks {
+        if bb.insts.len() != 2
+            || !bb.phis.is_empty()
+            || !matches!(bb.term, Terminator::Branch { .. })
+        {
+            continue;
+        }
+        if let Some(info) = match_simd_loop(ssa, bb, jit_mode, &mut slots) {
             out.insert(bb.id, info);
         }
     }
@@ -300,14 +285,11 @@ pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> HashMap<BlockId, Ss
 
 fn match_simd_loop(
     ssa: &SsaFn,
-    cond_bb: BlockId,
+    cblk: &BasicBlock,
     jit_mode: bool,
-    alloca_ids: &BTreeSet<ValueId>,
+    slots: &mut Option<BTreeSet<ValueId>>,
 ) -> Option<SsaSimdLoop> {
-    let cblk = ssa.blocks.get(cond_bb)?;
-    if !cblk.phis.is_empty() || cblk.insts.len() != 2 {
-        return None;
-    }
+    let cond_bb = cblk.id;
     let SsaOp::Load {
         ptr: iv_slot,
         ty: ref iv_ty,
@@ -315,9 +297,6 @@ fn match_simd_loop(
     else {
         return None;
     };
-    if !alloca_ids.contains(&iv_slot) {
-        return None;
-    }
     let cur_val = cblk.insts[0].id;
     let SsaOp::BinOp {
         op: BinOp::Lt,
@@ -409,6 +388,20 @@ fn match_simd_loop(
         }
     }
     if prefix.len() < 3 {
+        return None;
+    }
+
+    // Ordinary branches can also have a two-instruction header. Only
+    // index the function after a backedge and unit increment have matched.
+    let alloca_ids = slots.get_or_insert_with(|| {
+        ssa.blocks
+            .iter()
+            .flat_map(|bb| &bb.insts)
+            .filter(|i| matches!(i.op, SsaOp::Alloca(_)))
+            .map(|i| i.id)
+            .collect()
+    });
+    if !alloca_ids.contains(&iv_slot) {
         return None;
     }
 

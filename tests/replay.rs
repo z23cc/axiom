@@ -239,3 +239,99 @@ fn ident(x: i64) -> i64 ensures |r| { r != -53 } { x }
     let fixed = run(source, &["sim", "--seed", seed, "--json"]);
     assert_eq!(&fixed["tier2_simulations"][0]["failure"], failure);
 }
+
+#[test]
+fn cluster_distinguishes_checks_from_drops_and_the_step_limit() {
+    let source = include_str!("../examples/distributed_idempotent.ax");
+    let simulate = |seed: &str| {
+        let (out, _) = support::cli(source, &["cluster-sim", "--seed", seed, "--json"], 0);
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let lost = simulate("sim://cluster:0x1/3/100/0");
+    assert_eq!(lost["status"], "CLUSTER_INCONCLUSIVE");
+    assert_eq!(lost["total_drops"], 2);
+    assert_eq!(lost["total_deliveries"], 0);
+    assert_eq!(lost["invariant_checks"], 0);
+    assert_eq!(lost["unchecked_seeds"], 1);
+    assert_eq!(lost["last_run"]["stop_reason"], "quiescent");
+    assert_eq!(lost["last_run"]["final_sum"], 2850);
+    assert_eq!(lost["last_run"]["expected_sum"], 3000);
+    assert_eq!(
+        lost,
+        simulate(lost["last_run"]["replay_seed"].as_str().unwrap())
+    );
+
+    let complete = simulate("sim://cluster:0x1/3/0/0");
+    assert_eq!(complete["status"], "CLUSTER_VERIFIED");
+    assert_eq!(complete["invariant_checks"], 2);
+    assert_eq!(complete["last_run"]["final_sum"], 3000);
+    assert_eq!(complete["last_run"]["pending_messages"], 0);
+
+    let limited = simulate("sim://cluster:0x1/3/0/100");
+    assert_eq!(limited["status"], "CLUSTER_INCONCLUSIVE");
+    assert_eq!(limited["step_limit_seeds"], 1);
+    assert_eq!(limited["invariant_checks"], 80);
+    assert_eq!(limited["last_run"]["stop_reason"], "step_limit");
+    assert_eq!(limited["last_run"]["pending_messages"], 2);
+}
+
+#[test]
+fn cluster_never_treats_missing_failed_or_overflowing_metrics_as_success() {
+    let src = r#"module metrics
+        fn on_init(node: u64, n: u64) uses { Net } {
+            if node == 0 { Net.send(1, 0, 0, 0); }
+        }
+        fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) {}
+        fn node_metric(node: u64) -> u64 { 18446744073709551615 }
+    "#;
+    let args = ["cluster-sim", "--seed", "sim://cluster:0x1/2/0/0", "--json"];
+    let (out, _) = support::cli(src, &args, 0);
+    let no_target: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(no_target["status"], "CLUSTER_INCONCLUSIVE");
+    assert_eq!(no_target["total_deliveries"], 1);
+    assert_eq!(no_target["invariant_checks"], 0);
+    let with_target =
+        format!("{src}fn expected_cluster_sum(n: u64) -> u64 {{ 18446744073709551615 }}");
+    let exceeded = run(&with_target, &args);
+    assert!(exceeded["failure"]["fault"]
+        .as_str()
+        .unwrap()
+        .contains("36893488147419103230"));
+    assert_eq!(exceeded["invariant_checks"], 1);
+    let broken = with_target.replacen("18446744073709551615", "1 / node", 1);
+    let failed = run(&broken, &args);
+    assert!(failed["failure"]["fault"]
+        .as_str()
+        .unwrap()
+        .contains("node_metric failed"));
+    assert_eq!(failed["invariant_checks"], 0);
+}
+
+#[test]
+fn max_replicas_converge_after_every_update_arrives_despite_duplicates() {
+    use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
+    let module =
+        axiom::parser::parse_module(include_str!("../examples/distributed_max.ax")).unwrap();
+    let mut duplicates = 0;
+    for seed in 1..=32 {
+        let report = simulate_cluster(
+            &module,
+            ChaosConfig {
+                num_nodes: 3,
+                seeds: 1,
+                drop_pct: 0,
+                dup_pct: 40,
+                fixed_seed: Some(seed),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.status, "CLUSTER_VERIFIED");
+        let last = report.last_run.unwrap();
+        assert_eq!(last.stop_reason, "quiescent");
+        assert_eq!(last.deliveries, 6 + report.total_duplicates);
+        // No version exceeds three, so nine requires all three replicas to agree.
+        assert_eq!(last.final_sum, Some(9), "seed {seed}");
+        duplicates += report.total_duplicates;
+    }
+    assert!(duplicates > 0);
+}

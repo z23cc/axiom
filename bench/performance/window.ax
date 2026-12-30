@@ -1,0 +1,10 @@
+module window
+fn fill(first: u64, n: u64) -> u64 {
+    let mut v = Vec.new();
+    let mut i: u64 = first;
+    while i < n { v.push(i); i += 3; }
+    v.sum() + v.len()
+}
+fn main() -> u64 uses { Io } {
+    fill(Str.parse_u64_at(Io.arg(1), 0), Str.parse_u64_at(Io.arg(2), 0))
+}

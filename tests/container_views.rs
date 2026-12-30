@@ -45,9 +45,43 @@ fn exact_sums_use_the_current_length() {
             ("reversed", Proven),
             ("bad", ProofFailed),
             ("unknown", FallbackSim),
-            ("changed", FallbackSim),
+            ("changed", ProofFailed),
             ("bounded", Proven),
             ("too_big", FallbackSim),
+        ],
+    );
+}
+
+#[test]
+fn exact_input_length_follows_push_and_pop_without_reusing_stale_facts() {
+    verify(
+        r#"module mutations
+        fn append(mut v: Vec, x: u64) -> u64 requires { v.len() == 0 }
+            ensures |r| { r == x } { v.push(x); v.sum() }
+        fn truncate(mut v: Vec<u8>) -> u64 requires { 0 == v.len() }
+            ensures |r| { r == 1 } { v.push(257); v.sum() }
+        fn remove(mut v: Vec) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
+        fn empty(mut v: Vec) -> u64 requires { v.len() == 0 }
+            ensures |r| { r == 42 } { let x = v.pop(); v.push(42); v.sum() }
+        fn replace(mut v: Vec) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.push(42); v.sum() }
+        fn unknown(mut v: Vec) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 42 } { v.push(42); v.sum() }
+        fn limit(mut v: Vec<u8>) -> u64 requires { v.len() == 15 }
+            ensures |r| { r <= 4080 } { v.push(255); v.sum() }
+        fn over(mut v: Vec<u8>) -> u64 requires { v.len() == 16 }
+            ensures |r| { r <= 4335 } { v.push(255); v.sum() }
+        "#,
+        &[
+            ("append", Proven),
+            ("truncate", Proven),
+            ("remove", Proven),
+            ("empty", Proven),
+            ("replace", ProofFailed),
+            ("unknown", FallbackSim),
+            ("limit", Proven),
+            ("over", FallbackSim),
         ],
     );
 }

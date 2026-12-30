@@ -1135,14 +1135,14 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
     let (prefix, pushes, start, end, step, index) = match last {
         Stmt::ForRange {
             var,
-            start: Expr::IntLit(first, _),
+            start: first,
             end,
             body,
             ..
         } if body.tail.is_none() => (
             before,
             body.stmts.as_slice(),
-            *first,
+            &*first,
             &*end,
             1,
             var.as_str(),
@@ -1168,7 +1168,7 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
                     name,
                     ty: None | Some(TypeExpr::U64),
                     mutable: true,
-                    value: Expr::IntLit(first, _),
+                    value: first,
                     ..
                 },
                 prefix,
@@ -1207,12 +1207,18 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
                 }
                 _ => return,
             };
-            (prefix, pushes, *first, &**rhs, step, i.as_str())
+            (prefix, pushes, &*first, &**rhs, step, i.as_str())
         }
         _ => return,
     };
+    // Read a parameter only if it is still in scope at the constructors.
+    // Never move the evaluation of a call or a mutable load ahead of them.
+    let base = match start {
+        Expr::IntLit(a, _) if u64::try_from(*a).is_ok() => Some(*a),
+        Expr::Var(a, _) if a != index && bounds.limits.contains(a.as_str()) => None,
+        _ => return,
+    };
     if pushes.is_empty()
-        || !(0..=u64::MAX as i128).contains(&start)
         || !(1..=u64::MAX as i128).contains(&step)
         || matches!(end, Expr::Var(n, _) if n == index)
     {
@@ -1263,6 +1269,12 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
                     value: Expr::IntLit(n, _),
                     ..
                 }) if name == bound => Some(*n),
+                Some(Stmt::Let {
+                    name,
+                    mutable: false,
+                    ty: Some(TypeExpr::U64),
+                    ..
+                }) if name == bound => None,
                 _ if bounds.limits.contains(bound.as_str()) => None,
                 _ => return,
             }
@@ -1305,9 +1317,14 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
         bytes_per_trip += bytes * times;
         planned.push((method, ctor, args, times, *span));
     }
-    let max_trips = ((8 << 20) / bytes_per_trip).min((u64::MAX as i128 - start) / step);
-    let upper = start + max_trips * step;
-    if max_trips == 0 || limit.is_some_and(|n| n <= start || n > upper) {
+    let origin = base.unwrap_or(0);
+    let max_trips = ((8 << 20) / bytes_per_trip).min((u64::MAX as i128 - origin) / step);
+    let upper = origin + max_trips * step;
+    if max_trips == 0
+        || limit.is_some_and(|n| {
+            n <= origin || u64::try_from(n).is_err() || (base.is_some() && n > upper)
+        })
+    {
         return;
     }
 
@@ -1317,15 +1334,15 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
         if max_trips < min_trips {
             continue;
         }
-        let capacity = if let Some(n) = limit {
-            let trips = (n - start - 1) / step + 1;
+        let capacity = if let (Some(a), Some(n)) = (base, limit) {
+            let trips = (n - a - 1) / step + 1;
             if trips < min_trips {
                 continue;
             }
             Expr::IntLit(trips * times, span)
         } else {
             // The exclusive bound must exceed the previous iteration's index.
-            let lower = start + (min_trips - 1) * step;
+            let lower = origin + (min_trips - 1) * step;
             guarded_capacity(end, lower, upper, start, step, times, span)
         };
         *method = ctor.into();
@@ -1342,7 +1359,7 @@ fn guarded_capacity(
     end: &Expr,
     lower: i128,
     upper: i128,
-    start: i128,
+    start: &Expr,
     step: i128,
     times: i128,
     span: Span,
@@ -1359,21 +1376,43 @@ fn guarded_capacity(
         tail: Some(Box::new(expr)),
         span,
     };
-    let guard = binary(
-        BinOp::And,
-        binary(BinOp::Gt, end.clone(), int(lower)),
-        binary(BinOp::Le, end.clone(), int(upper)),
-    );
-    let trips = if step == 1 {
-        if start == 0 {
-            end.clone()
-        } else {
-            binary(BinOp::WrapSub, end.clone(), int(start))
-        }
+    let dynamic = matches!(start, Expr::Var(..));
+    let distance = if matches!(start, Expr::IntLit(0, _)) {
+        end.clone()
     } else {
-        let delta = binary(BinOp::WrapSub, end.clone(), int(start + 1));
+        binary(BinOp::WrapSub, end.clone(), start.clone())
+    };
+    // One unsigned comparison for lower < x <= upper. After subtracting
+    // lower + 1, smaller inputs wrap above the entire accepted interval.
+    let bound = if dynamic {
+        distance.clone()
+    } else {
+        end.clone()
+    };
+    let offset = binary(BinOp::WrapSub, bound, int(lower + 1));
+    let mut guard = binary(BinOp::Lt, offset, int(upper - lower));
+    let trips = if step == 1 {
+        distance
+    } else {
+        let delta = match start {
+            Expr::IntLit(a, _) => binary(BinOp::WrapSub, end.clone(), int(a + 1)),
+            _ => binary(BinOp::WrapSub, distance, int(1)),
+        };
         binary(BinOp::WrapAdd, binary(BinOp::Div, delta, int(step)), int(1))
     };
+    if dynamic {
+        // The budget also bounds trips * step by u64::MAX. A reversed
+        // window wraps to a distance larger than MAX - start, so the
+        // final-increment check rejects both reversal and overshoot.
+        let fits = if step == 1 {
+            binary(BinOp::Gt, end.clone(), start.clone())
+        } else {
+            let room = binary(BinOp::WrapSub, int(u64::MAX as i128), start.clone());
+            let advance = binary(BinOp::WrapMul, trips.clone(), int(step));
+            binary(BinOp::Le, advance, room)
+        };
+        guard = binary(BinOp::And, guard, fits);
+    }
     let count = if times == 1 {
         trips
     } else {

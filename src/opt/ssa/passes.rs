@@ -128,8 +128,7 @@ impl SsaFn {
                 let loops = self.detect_natural_loops();
                 if !loops.is_empty() {
                     self.run_licm(&loops);
-                    self.run_ssa_bounds_elision(&loops);
-                    self.elide_capacity_checks(&loops);
+                    self.elide_vector_checks(&loops, true);
                 }
                 if convert_diamonds {
                     self.if_convert_diamonds();
@@ -1177,35 +1176,53 @@ impl SsaFn {
     // PASS 4: SSA INDUCTION-VARIABLE BOUNDS-CHECK ELIMINATION
     // ========================================================================
 
-    fn run_ssa_bounds_elision(&mut self, loops: &[NaturalLoop]) {
-        if !self.blocks.iter().flat_map(|bb| &bb.insts).any(|i| {
-            matches!(
-                i.op,
-                SsaOp::VecGet {
-                    unchecked: false,
-                    ..
-                } | SsaOp::VecSet {
-                    unchecked: false,
-                    ..
-                }
-            )
-        }) {
+    fn elide_vector_checks(&mut self, loops: &[NaturalLoop], check_bounds: bool) {
+        if loops.is_empty() {
             return;
         }
-        // Map ValueId -> SsaOp for quick lookup
-        let mut def_ops: HashMap<ValueId, SsaOp> = HashMap::new();
-        for bb in &self.blocks {
-            for inst in &bb.insts {
-                if matches!(
-                    inst.op,
-                    SsaOp::BinOp { .. } | SsaOp::ConstInt(_) | SsaOp::VecLen { .. }
-                ) {
-                    def_ops.insert(inst.id, inst.op.clone());
+        let mut bounds = false;
+        let mut pushes = false;
+        for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
+            match &inst.op {
+                SsaOp::VecGet {
+                    unchecked: false, ..
                 }
+                | SsaOp::VecSet {
+                    unchecked: false, ..
+                } if check_bounds => bounds = true,
+                SsaOp::MethodCall { method, .. } if method == "push" => pushes = true,
+                _ => continue,
+            }
+            if pushes && (bounds || !check_bounds) {
+                break;
             }
         }
+        if !bounds && !pushes {
+            return;
+        }
 
+        // SSA ids are dense. Bounds elision only changes unchecked flags,
+        // so positions survive until capacity elision inserts length stores.
+        let mut defs = vec![None; self.next_val];
+        for bb in &self.blocks {
+            for (idx, inst) in bb.insts.iter().enumerate() {
+                defs[inst.id] = Some((bb.id, idx));
+            }
+        }
+        if bounds {
+            self.run_ssa_bounds_elision(loops, &defs);
+        }
+        if pushes {
+            self.elide_capacity_checks(loops, &defs);
+        }
+    }
+
+    fn run_ssa_bounds_elision(&mut self, loops: &[NaturalLoop], defs: &[Option<(BlockId, usize)>]) {
         for &(_preheader, header, ref loop_blocks) in loops {
+            let definition = |v: &ValueId| {
+                let (bb, idx) = defs[*v]?;
+                Some(&self.blocks[bb].insts[idx].op)
+            };
             // Check header terminator: `br cond` where `cond = Lt(iv_phi, VecLen(v))`
             let bound_vec: Option<(ValueId, String, ValueId)> = if let Terminator::Branch {
                 cond,
@@ -1216,11 +1233,11 @@ impl SsaFn {
                     op: BinOp::Lt,
                     lhs,
                     rhs,
-                }) = def_ops.get(&cond)
+                }) = definition(&cond)
                 {
                     if let Some(SsaOp::VecLen {
                         vec_name, vec_val, ..
-                    }) = def_ops.get(rhs)
+                    }) = definition(rhs)
                     {
                         // Verify `lhs` is a header phi initialized to 0 and incremented by 1
                         let is_zero_to_len_iv = self.blocks[header].phis.iter().any(|phi| {
@@ -1231,19 +1248,19 @@ impl SsaFn {
                             let mut has_step1 = false;
                             for &(pred, v) in &phi.incoming {
                                 if !loop_blocks.contains(&pred) {
-                                    if matches!(def_ops.get(&v), Some(SsaOp::ConstInt(0))) {
+                                    if matches!(definition(&v), Some(SsaOp::ConstInt(0))) {
                                         has_zero = true;
                                     }
                                 } else if let Some(SsaOp::BinOp {
                                     op: BinOp::Add | BinOp::WrapAdd,
                                     lhs: a,
                                     rhs: b,
-                                }) = def_ops.get(&v)
+                                }) = definition(&v)
                                 {
                                     if (*a == phi.id
-                                        && matches!(def_ops.get(b), Some(SsaOp::ConstInt(1))))
+                                        && matches!(definition(b), Some(SsaOp::ConstInt(1))))
                                         || (*b == phi.id
-                                            && matches!(def_ops.get(a), Some(SsaOp::ConstInt(1))))
+                                            && matches!(definition(a), Some(SsaOp::ConstInt(1))))
                                     {
                                         has_step1 = true;
                                     }
@@ -1359,63 +1376,18 @@ impl SsaFn {
             self.rebuild_cfg_edges();
             self.compute_dominators();
         }
-        self.elide_capacity_checks(&self.detect_natural_loops());
+        self.elide_vector_checks(&self.detect_natural_loops(), false);
     }
 
-    fn elide_capacity_checks(&mut self, loops: &[NaturalLoop]) {
-        if loops.is_empty()
-            || !self.blocks.iter().flat_map(|bb| &bb.insts).any(|i| {
-                matches!(
-                    &i.op, SsaOp::MethodCall { method, .. } if method == "push"
-                )
-            })
-        {
-            return;
-        }
+    fn elide_capacity_checks(&mut self, loops: &[NaturalLoop], defs: &[Option<(BlockId, usize)>]) {
         let all_loop_headers: BTreeSet<BlockId> = loops.iter().map(|&(_, h, _)| h).collect();
-
-        let mut def_ops: HashMap<ValueId, SsaOp> = HashMap::new();
-        let mut vec_cap_defs: HashMap<ValueId, (BlockId, usize, ValueId)> = HashMap::new();
-        for bb in &self.blocks {
-            for (idx, inst) in bb.insts.iter().enumerate() {
-                if matches!(
-                    inst.op,
-                    SsaOp::Copy(_)
-                        | SsaOp::Coerce { .. }
-                        | SsaOp::BinOp { .. }
-                        | SsaOp::ConstInt(_)
-                ) {
-                    def_ops.insert(inst.id, inst.op.clone());
-                }
-                match &inst.op {
-                    SsaOp::MethodCall {
-                        receiver_val: None,
-                        receiver_name,
-                        method,
-                        args,
-                        ..
-                    } if receiver_name == "Vec"
-                        && matches!(method.as_str(), "with_capacity" | "with_capacity_f64")
-                        && args.len() == 1 =>
-                    {
-                        vec_cap_defs.insert(inst.id, (bb.id, idx, args[0].1));
-                    }
-                    SsaOp::RuntimeCall { callee, args }
-                        if callee == "axiom_vec_with_capacity" && args.len() == 1 =>
-                    {
-                        vec_cap_defs.insert(inst.id, (bb.id, idx, args[0].1));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if vec_cap_defs.is_empty() {
-            return;
-        }
-
+        let definition = |v: &ValueId| {
+            let (bb, idx) = defs[*v]?;
+            Some(&self.blocks[bb].insts[idx].op)
+        };
         let peel = |mut v: ValueId| -> ValueId {
             for _ in 0..8 {
-                match def_ops.get(&v) {
+                match definition(&v) {
                     Some(SsaOp::Copy(inner)) | Some(SsaOp::Coerce { val: inner, .. }) => {
                         v = *inner;
                     }
@@ -1425,7 +1397,7 @@ impl SsaFn {
             v
         };
         let const_int = |v: ValueId| -> Option<i128> {
-            match def_ops.get(&peel(v)) {
+            match definition(&peel(v)) {
                 Some(SsaOp::ConstInt(c)) => Some(*c),
                 _ => None,
             }
@@ -1499,7 +1471,7 @@ impl SsaFn {
                 op: BinOp::Lt,
                 lhs,
                 rhs,
-            }) = def_ops.get(&cond)
+            }) = definition(&cond)
             else {
                 continue;
             };
@@ -1521,7 +1493,7 @@ impl SsaFn {
                         op: BinOp::Add | BinOp::WrapAdd,
                         lhs: a,
                         rhs: b,
-                    }) = def_ops.get(&peel(v))
+                    }) = definition(&peel(v))
                     {
                         if (peel(*a) == phi.id && const_int(*b) == Some(1))
                             || (peel(*b) == phi.id && const_int(*a) == Some(1))
@@ -1559,8 +1531,28 @@ impl SsaFn {
                 if sites.len() != 1 {
                     continue;
                 }
-                let Some(&(def_bb, def_idx, cap_val)) = vec_cap_defs.get(&vec_v) else {
+                let Some((def_bb, def_idx)) = defs[vec_v] else {
                     continue;
+                };
+                let cap_val = match &self.blocks[def_bb].insts[def_idx].op {
+                    SsaOp::MethodCall {
+                        receiver_val: None,
+                        receiver_name,
+                        method,
+                        args,
+                        ..
+                    } if receiver_name == "Vec"
+                        && matches!(method.as_str(), "with_capacity" | "with_capacity_f64")
+                        && args.len() == 1 =>
+                    {
+                        args[0].1
+                    }
+                    SsaOp::RuntimeCall { callee, args }
+                        if callee == "axiom_vec_with_capacity" && args.len() == 1 =>
+                    {
+                        args[0].1
+                    }
+                    _ => continue,
                 };
                 if !same_bound(cap_val, limit) {
                     continue;

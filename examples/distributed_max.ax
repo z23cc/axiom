@@ -1,0 +1,27 @@
+module distributed_max
+
+// Each replica starts with its own version and broadcasts it once.
+// Taking the maximum makes delivery order and duplicates immaterial.
+table Replica { version: u64 }
+
+fn expected_cluster_sum(n: u64) -> u64 { n * n }
+
+fn on_init(node: u64, n: u64) uses { Replica, Net } {
+    let version = node + 1;
+    let key = Replica.insert(version);
+    for dst in 0..n {
+        if dst != node {
+            Net.send(dst, 1, version, node);
+        }
+    }
+}
+
+fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64)
+    uses { Replica }
+{
+    if payload > Replica[0].version {
+        Replica[0].version = payload;
+    }
+}
+
+fn node_metric(node: u64) -> u64 uses { Replica } { Replica[0].version }

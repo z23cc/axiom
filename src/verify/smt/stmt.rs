@@ -953,21 +953,47 @@ fn parse_const_i128(s: &str, symbols: &Symbols) -> Option<i128> {
     eval_smt(s, symbols, 0)
 }
 
-/// A small, *exact* length. Only use an unconditional equality about this
-/// particular SMT term. In particular, an entry fact about v!len does not
-/// constrain the new length after a push or a loop havoc.
+/// Resolve only the current length term. Follow the exact updates emitted
+/// by eval_tracked_container_method, never a variable name across a havoc.
 pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> Option<usize> {
+    fn resolve(len: &str, state: &SymState, symbols: &Symbols, depth: u8) -> Option<usize> {
+        let next = depth.checked_sub(1)?;
+        if let Ok(n) = len.parse() {
+            return Some(n);
+        }
+        if let Some(n) = state.assumptions.iter().find_map(|a| {
+            let eq = a.strip_prefix("(= ")?.strip_suffix(')')?;
+            let other = eq
+                .strip_prefix(len)
+                .and_then(|s| s.strip_prefix(' '))
+                .or_else(|| eq.strip_suffix(len)?.strip_suffix(' '))?;
+            other.parse().ok()
+        }) {
+            return Some(n);
+        }
+        let previous = |term| resolve(term, state, symbols, next);
+        if let Some(&idx) = symbols.by_name.get(len) {
+            return previous(symbols.list[idx].term.as_deref()?);
+        }
+        if let Some(old) = len.strip_prefix("(+ ").and_then(|s| s.strip_suffix(" 1)")) {
+            return previous(old)?.checked_add(1);
+        }
+        if let Some(pop) = len.strip_prefix("(ite ") {
+            let args = split_smt_args(pop.strip_suffix(')')?);
+            let [test, "0", dec] = args.as_slice() else {
+                return None;
+            };
+            let old = test.strip_prefix("(= ")?.strip_suffix(" 0)")?;
+            if dec.strip_prefix("(- ")?.strip_suffix(" 1)")? == old {
+                return Some(previous(old)?.saturating_sub(1));
+            }
+        }
+        None
+    }
     if let Some(n) = parse_const_i128(len, symbols) {
         return usize::try_from(n).ok();
     }
-    state.assumptions.iter().find_map(|a| {
-        let eq = a.strip_prefix("(= ")?.strip_suffix(')')?;
-        let other = eq
-            .strip_prefix(len)
-            .and_then(|s| s.strip_prefix(' '))
-            .or_else(|| eq.strip_suffix(len)?.strip_suffix(' '))?;
-        other.parse().ok()
-    })
+    resolve(len, state, symbols, 32)
 }
 
 fn eval_const_expr(expr: &Expr, state: &SymState, symbols: &Symbols) -> Option<ConstVal> {

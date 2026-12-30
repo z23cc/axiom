@@ -245,3 +245,67 @@ fn unrelated_cache_capacity_does_not_observe_vector_growth() {
     let m = specialize(&src, 1);
     assert_capacity(&capacity(m, "v"), 56, 17);
 }
+
+#[test]
+fn runtime_start_guards_distance_and_last_increment() {
+    let window = include_str!("../bench/performance/window.ax");
+    let src = window.split("fn main").next().unwrap();
+    for stride in [1u64, 3, 19, u64::MAX / 17] {
+        let source = src.replace("i += 3", &format!("i += {stride}"));
+        let m = capacity(specialize(&source, 1), "v");
+        let mut vm = Interpreter::new(&m, 0);
+        for start in [0u64, 7, u64::MAX - 100, u64::MAX] {
+            for end in [
+                0,
+                7,
+                55,
+                56,
+                58,
+                59,
+                7 + 3 * 1048576,
+                8 + 3 * 1048576,
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
+                let trips = end.saturating_sub(start).div_ceil(stride);
+                let expected =
+                    if (17..=1048576).contains(&trips) && trips <= (u64::MAX - start) / stride {
+                        trips
+                    } else {
+                        0
+                    };
+                let result = vm
+                    .call_fn("fill", &mut [Value::U64(start), Value::U64(end)])
+                    .unwrap();
+                assert_eq!(result, Value::U64(expected), "{start}..{end} by {stride}");
+            }
+        }
+    }
+    let source = format!(
+        "{src}\nfn main() -> u64 {{ fill(58, 7) + fill(7, 56) + fill(7, 58) + fill(7, 59) }}"
+    );
+    engines::runs(&source, engines::ENGINES, "1691");
+    for rejected in [
+        src.replace("first: u64", "mut first: u64"),
+        src.replace("first: u64", "first: i64"),
+        src.replace("= first;", "= first + 1;"),
+        src.replace("let mut v", "let first = n; let mut v"),
+    ] {
+        specialize(&rejected, 0);
+    }
+}
+
+#[test]
+fn range_over_a_read_parameter_and_a_local_limit() {
+    let src = "module slice
+        fn fill(start: u64, size: u64) -> u64 {
+            let end: u64 = size + 1;
+            let mut v = Vec.new();
+            for i in start..end { v.push(i); }
+            v.len()
+        }";
+    specialize(src, 1);
+    specialize(&src.replace("let end:", "let mut end:"), 0);
+    let source = format!("{src}\nfn main() -> u64 {{ fill(7, 30) + fill(30, 7) }}");
+    engines::runs(&source, engines::ENGINES, "24");
+}

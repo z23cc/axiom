@@ -76,15 +76,30 @@ pub struct ClusterFailure {
     pub shrunk_trace: Vec<ClusterEvent>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClusterRun {
+    pub replay_seed: String,
+    pub stop_reason: &'static str,
+    pub pending_messages: usize,
+    pub deliveries: usize,
+    pub invariant_checks: usize,
+    pub expected_sum: Option<u64>,
+    pub final_sum: Option<u128>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClusterSimReport {
     pub module_name: String,
-    pub status: String, // "CLUSTER_VERIFIED" | "CLUSTER_BUG_FOUND"
+    pub status: String,
     pub nodes: usize,
     pub seeds_tested: usize,
     pub total_deliveries: usize,
     pub total_drops: usize,
     pub total_duplicates: usize,
+    pub invariant_checks: usize,
+    pub unchecked_seeds: usize,
+    pub step_limit_seeds: usize,
+    pub last_run: Option<ClusterRun>,
     pub failure: Option<ClusterFailure>,
 }
 
@@ -199,6 +214,8 @@ struct Cluster<'a> {
     in_flight: Vec<NetMessage>,
     expected_sum: Option<u64>,
     deliveries: usize,
+    checks: usize,
+    last_sum: Option<u128>,
 }
 
 impl<'a> Cluster<'a> {
@@ -224,6 +241,8 @@ impl<'a> Cluster<'a> {
             in_flight,
             expected_sum,
             deliveries: 0,
+            checks: 0,
+            last_sum: None,
         })
     }
 
@@ -236,16 +255,20 @@ impl<'a> Cluster<'a> {
         if action == Action::Drop {
             return Ok(());
         }
-        if let Some(node) = self.nodes.get_mut(msg.dst as usize) {
-            let mut args = [msg.dst, msg.src, msg.kind, msg.payload, msg.msg_id].map(Value::U64);
-            node.call_fn("on_message", &mut args)
-                .map_err(|fault| format!("node {} fault: {}", msg.dst, fault.display()))?;
-            self.in_flight.append(&mut node.world.outbox);
-            self.deliveries += 1;
-        }
+        let Some(node) = self.nodes.get_mut(msg.dst as usize) else {
+            return Err(format!("unknown destination node {}", msg.dst));
+        };
+        self.last_sum = None;
+        let mut args = [msg.dst, msg.src, msg.kind, msg.payload, msg.msg_id].map(Value::U64);
+        node.call_fn("on_message", &mut args)
+            .map_err(|fault| format!("node {} fault: {}", msg.dst, fault.display()))?;
+        self.in_flight.append(&mut node.world.outbox);
+        self.deliveries += 1;
         if let Some(exp) = self.expected_sum {
-            let actual = measure_cluster_sum(&mut self.nodes);
-            if actual > exp {
+            let actual = measure_cluster_sum(&mut self.nodes)?;
+            self.last_sum = Some(actual);
+            self.checks += 1;
+            if actual > u128::from(exp) {
                 return Err(format!(
                     "GLOBAL CONSERVATION VIOLATED: cluster sum {actual} > expected {exp} (duplicate/non-idempotent credit!)"
                 ));
@@ -274,14 +297,31 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
     } else {
         cfg.seeds
     };
-    let mut total_deliveries = 0usize;
-    let mut total_drops = 0usize;
-    let mut total_duplicates = 0usize;
+    let mut report = ClusterSimReport {
+        module_name: m.name.clone(),
+        status: "CLUSTER_INCONCLUSIVE".into(),
+        nodes: cfg.num_nodes,
+        seeds_tested: 0,
+        total_deliveries: 0,
+        total_drops: 0,
+        total_duplicates: 0,
+        invariant_checks: 0,
+        unchecked_seeds: 0,
+        step_limit_seeds: 0,
+        last_run: None,
+        failure: None,
+    };
 
     for idx in 0..count {
         let seed = cfg.fixed_seed.unwrap_or_else(|| {
             0xC105_7E00_0001u64.wrapping_add((idx as u64).wrapping_mul(0x9E3779B97F4A7C15))
         });
+        let replay_seed = || {
+            format!(
+                "sim://cluster:0x{seed:016x}/{}/{}/{}",
+                cfg.num_nodes, cfg.drop_pct, cfg.dup_pct
+            )
+        };
         let mut net_rng = VirtualWorld::new(seed);
         // Compute expected global conservation target if provided
         let expected_sum: Option<u64> = if has_expected {
@@ -289,7 +329,8 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
             let mut a = vec![Value::U64(cfg.num_nodes as u64)];
             match probe.call_fn("expected_cluster_sum", &mut a) {
                 Ok(Value::U64(v)) => Some(v),
-                _ => None,
+                Ok(_) => return Err("expected_cluster_sum must return u64".into()),
+                Err(e) => return Err(format!("expected_cluster_sum failed: {}", e.display())),
             }
         } else {
             None
@@ -304,10 +345,10 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
             let pick = (net_rng.next_u64() as usize) % cluster.in_flight.len();
             let roll = net_rng.next_u64() % 100;
             let action = if roll < cfg.drop_pct {
-                total_drops += 1;
+                report.total_drops += 1;
                 Action::Drop
             } else if roll < cfg.drop_pct.saturating_add(cfg.dup_pct) {
-                total_duplicates += 1;
+                report.total_duplicates += 1;
                 Action::Duplicate
             } else {
                 Action::Deliver
@@ -316,53 +357,73 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
             let msg = cluster.in_flight[pick].clone();
             trace.push(Step { action, msg });
             if let Err(fault) = cluster.apply(pick, action) {
-                let original_steps = trace.len();
-                let shrunk_trace =
-                    shrink_cluster_trace(m, cfg.num_nodes, seed, expected_sum, trace, &fault);
-                return Ok(ClusterSimReport {
-                    module_name: m.name.clone(),
-                    status: "CLUSTER_BUG_FOUND".into(),
-                    nodes: cfg.num_nodes,
-                    seeds_tested: idx + 1,
-                    total_deliveries: total_deliveries + cluster.deliveries,
-                    total_drops,
-                    total_duplicates,
-                    failure: Some(ClusterFailure {
-                        replay_seed: format!(
-                            "sim://cluster:0x{seed:016x}/{}/{}/{}",
-                            cfg.num_nodes, cfg.drop_pct, cfg.dup_pct
-                        ),
-                        fault,
-                        original_steps,
-                        shrunk_trace,
-                    }),
+                report.status = "CLUSTER_BUG_FOUND".into();
+                report.failure = Some(ClusterFailure {
+                    replay_seed: replay_seed(),
+                    original_steps: trace.len(),
+                    shrunk_trace: shrink_cluster_trace(
+                        m,
+                        cfg.num_nodes,
+                        seed,
+                        expected_sum,
+                        trace,
+                        &fault,
+                    ),
+                    fault,
                 });
+                break;
             }
         }
-        total_deliveries += cluster.deliveries;
-    }
-
-    Ok(ClusterSimReport {
-        module_name: m.name.clone(),
-        status: "CLUSTER_VERIFIED".into(),
-        nodes: cfg.num_nodes,
-        seeds_tested: count,
-        total_deliveries,
-        total_drops,
-        total_duplicates,
-        failure: None,
-    })
-}
-
-fn measure_cluster_sum(nodes: &mut [Interpreter]) -> u64 {
-    let mut sum = 0u64;
-    for (nid, node) in nodes.iter_mut().enumerate() {
-        let mut args = vec![Value::U64(nid as u64)];
-        if let Ok(Value::U64(v)) = node.call_fn("node_metric", &mut args) {
-            sum = sum.saturating_add(v);
+        report.seeds_tested += 1;
+        report.total_deliveries += cluster.deliveries;
+        report.invariant_checks += cluster.checks;
+        report.unchecked_seeds += usize::from(cluster.checks == 0);
+        let stop_reason = if report.failure.is_some() {
+            "fault"
+        } else if cluster.in_flight.is_empty() {
+            "quiescent"
+        } else {
+            report.step_limit_seeds += 1;
+            "step_limit"
+        };
+        if report.failure.is_some() || idx + 1 == count {
+            // A final snapshot after all messages were dropped is diagnostic.
+            // It is not a delivery and contributes no invariant check.
+            let final_sum = if report.failure.is_none() && cluster.checks == 0 && has_expected {
+                Some(measure_cluster_sum(&mut cluster.nodes)?)
+            } else {
+                cluster.last_sum
+            };
+            report.last_run = Some(ClusterRun {
+                replay_seed: replay_seed(),
+                stop_reason,
+                pending_messages: cluster.in_flight.len(),
+                deliveries: cluster.deliveries,
+                invariant_checks: cluster.checks,
+                expected_sum,
+                final_sum,
+            });
+            break;
         }
     }
-    sum
+    if report.failure.is_none() && report.invariant_checks > 0 && report.step_limit_seeds == 0 {
+        report.status = "CLUSTER_VERIFIED".into();
+    }
+    Ok(report)
+}
+
+fn measure_cluster_sum(nodes: &mut [Interpreter]) -> Result<u128, String> {
+    // A saturated u64 total would hide a violation when the target is u64::MAX.
+    let mut sum = 0u128;
+    for (nid, node) in nodes.iter_mut().enumerate() {
+        let mut args = [Value::U64(nid as u64)];
+        match node.call_fn("node_metric", &mut args) {
+            Ok(Value::U64(v)) => sum += u128::from(v),
+            Ok(_) => return Err(format!("node_metric on node {nid} must return u64")),
+            Err(e) => return Err(format!("node_metric failed on node {nid}: {}", e.display())),
+        }
+    }
+    Ok(sum)
 }
 
 /// Keep the terminal event. Any earlier failure, different fault, or event
@@ -423,6 +484,22 @@ pub fn render_cluster_sim_human(rep: &ClusterSimReport) -> String {
         "  Topology: {} nodes | Seeds tested: {} | Deliveries: {} | Faults injected: {} drops, {} duplicates\n",
         rep.nodes, rep.seeds_tested, rep.total_deliveries, rep.total_drops, rep.total_duplicates
     ));
+    out.push_str(&format!(
+        "  Sum upper-bound checks: {} | Unchecked seeds: {} | Step limit reached: {}\n",
+        rep.invariant_checks, rep.unchecked_seeds, rep.step_limit_seeds
+    ));
+    if let Some(last) = &rep.last_run {
+        out.push_str(&format!(
+            "  Last run: {} | Pending: {} | Final sum: {} | Target: {} ({})\n",
+            last.stop_reason,
+            last.pending_messages,
+            last.final_sum
+                .map_or_else(|| "unavailable".into(), |n| n.to_string()),
+            last.expected_sum
+                .map_or_else(|| "none".into(), |n| n.to_string()),
+            last.replay_seed
+        ));
+    }
     if let Some(ref f) = rep.failure {
         out.push_str(&format!("  ✗ CLUSTER_BUG_FOUND ({})\n", f.replay_seed));
         out.push_str(&format!("    fault: {}\n", f.fault));
@@ -434,10 +511,12 @@ pub fn render_cluster_sim_human(rep: &ClusterSimReport) -> String {
         for (i, ev) in f.shrunk_trace.iter().enumerate() {
             out.push_str(&format!("      Step {}: {}\n", i + 1, ev.display()));
         }
+    } else if rep.invariant_checks == 0 {
+        out.push_str("  CLUSTER_INCONCLUSIVE: no sum upper-bound check ran.\n");
+    } else if rep.step_limit_seeds > 0 {
+        out.push_str("  CLUSTER_INCONCLUSIVE: messages remained at the step limit.\n");
     } else {
-        out.push_str(
-            "  ◉ Cluster-Verified: 0 global invariant violations across all chaotic schedules!\n",
-        );
+        out.push_str("  CLUSTER_VERIFIED: no violation in the observed checks.\n");
     }
     out
 }
@@ -457,7 +536,7 @@ pub fn render_cluster_sim_json(rep: &ClusterSimReport) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\n  \"module\": {},\n  \"status\": {},\n  \"nodes\": {},\n  \"seeds_tested\": {},\n  \"total_deliveries\": {},\n  \"total_drops\": {},\n  \"total_duplicates\": {},\n  \"failure\": {}\n}}",
+        "{{\n  \"module\": {},\n  \"status\": {},\n  \"nodes\": {},\n  \"seeds_tested\": {},\n  \"total_deliveries\": {},\n  \"total_drops\": {},\n  \"total_duplicates\": {},\n  \"invariant_checks\": {},\n  \"unchecked_seeds\": {},\n  \"step_limit_seeds\": {},\n  \"last_run\": {},\n  \"failure\": {}\n}}",
         json::esc(&rep.module_name),
         json::esc(&rep.status),
         rep.nodes,
@@ -465,6 +544,10 @@ pub fn render_cluster_sim_json(rep: &ClusterSimReport) -> String {
         rep.total_deliveries,
         rep.total_drops,
         rep.total_duplicates,
+        rep.invariant_checks,
+        rep.unchecked_seeds,
+        rep.step_limit_seeds,
+        serde_json::to_string(&rep.last_run).expect("serialize cluster outcome"),
         fail_json
     )
 }
