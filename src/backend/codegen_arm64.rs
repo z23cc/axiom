@@ -16,8 +16,9 @@ use crate::backend::codegen_ssa_arm64::{
     is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
 };
 use crate::backend::layout::NativeTypeLayout;
+use crate::backend::table::{codegen_keys, Tables};
 use crate::egraph::{optimize_module_for_codegen, OptStats};
-use crate::frontend::fn_key::{codegen_keys, Digest};
+use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
 use fn_cache::{CachedFnCode, Mode};
@@ -440,6 +441,7 @@ struct Arm64Emitter {
     words: Vec<u32>,
     fn_offsets: HashMap<String, usize>,
     layout: NativeTypeLayout,
+    tables: Tables,
     call_patches: Vec<(usize, String)>,
     fn_addr_patches: Vec<(usize, String)>,
     adrp_patches: Vec<(usize, usize)>,
@@ -473,20 +475,14 @@ struct Arm64Emitter {
 
 impl Arm64Emitter {
     fn new(m: &Module) -> Result<Self, String> {
-        for item in &m.items {
-            if let Item::Table(t) = item {
-                return Err(format!(
-                    "`--fast` direct ARM64 backend does not support SoA table `{}` yet — use default `axiom build` (LLVM + Metal/SQLite runtime)",
-                    t.name
-                ));
-            }
-        }
+        let tables = Tables::new(m)?;
         let layout = NativeTypeLayout::from_module(m, "--fast")?;
 
         Ok(Self {
             words: Vec::with_capacity(512),
             fn_offsets: HashMap::new(),
             layout,
+            tables,
             call_patches: Vec::new(),
             fn_addr_patches: Vec::new(),
             adrp_patches: Vec::new(),
@@ -727,11 +723,12 @@ impl Arm64Emitter {
         self.emit(0xd65f_03c0); // RET
     }
 
-    fn new_scratch(layout: NativeTypeLayout, jit_mode: bool) -> Self {
+    fn new_scratch(layout: NativeTypeLayout, tables: Tables, jit_mode: bool) -> Self {
         Self {
             words: Vec::with_capacity(256),
             fn_offsets: HashMap::new(),
             layout,
+            tables,
             call_patches: Vec::new(),
             fn_addr_patches: Vec::new(),
             adrp_patches: Vec::new(),
@@ -902,6 +899,7 @@ impl Arm64Emitter {
         let n_threads = max_threads.min(misses.len() / 4).max(1);
         let chunk_len = misses.len().div_ceil(n_threads);
         let layout_template = &self.layout;
+        let tables = &self.tables;
         let jit_mode = self.jit_mode;
         let lowering_ref = &lowering;
 
@@ -909,7 +907,11 @@ impl Arm64Emitter {
             let mut handles = Vec::with_capacity(n_threads);
             for chunk in misses.chunks(chunk_len) {
                 handles.push(s.spawn(move || {
-                    let mut scratch = Arm64Emitter::new_scratch(layout_template.clone(), jit_mode);
+                    let mut scratch = Arm64Emitter::new_scratch(
+                        layout_template.clone(),
+                        tables.clone(),
+                        jit_mode,
+                    );
                     let mut out = Vec::with_capacity(chunk.len());
                     for &(f, key) in chunk {
                         scratch.emit_function_uncached(f, lowering_ref, key, None)?;

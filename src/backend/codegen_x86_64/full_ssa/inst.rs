@@ -1116,8 +1116,45 @@ impl X86Emitter {
                 )?;
                 self.emit_store_val_word_rax(layout, inst.id, 0);
             }
-            SsaOp::TableOp(_)
-            | SsaOp::GlobalAuditRecord
+            SsaOp::TableOp(op) => {
+                use crate::backend::table::Word;
+                let call = self.tables.plan(op)?;
+                if !self.obj_mode && !self.jit_mode {
+                    return Err("table operations require the linked runtime".into());
+                }
+                let bytes = call
+                    .buffer
+                    .as_ref()
+                    .map_or(0, |words| words.len().div_ceil(2) * 16);
+                if let Some(words) = call.buffer {
+                    self.emit(&[0x48, 0x81, 0xec]); // SUB RSP, bytes
+                    self.emit_u32(bytes as u32);
+                    for (i, word) in words.into_iter().enumerate() {
+                        match word {
+                            Word::Imm(n) => self.emit_imm64_rax(n),
+                            Word::Val(v) => self.emit_load_val_word_rax(layout, v, 0),
+                        }
+                        self.emit_store_rsp_word_rax(i);
+                    }
+                    self.emit_mov_rr(X86_ARG_REGS[call.args.len()], 4);
+                }
+                for (i, word) in call.args.into_iter().enumerate() {
+                    match word {
+                        Word::Imm(n) => {
+                            self.emit_imm64_rax(n);
+                            self.emit_mov_rr(X86_ARG_REGS[i], 0);
+                        }
+                        Word::Val(v) => self.emit_load_val_word_argreg(layout, v, 0, i),
+                    }
+                }
+                self.emit_x86_ext_rt_call(call.symbol)?;
+                if bytes != 0 {
+                    self.emit(&[0x48, 0x81, 0xc4]); // ADD RSP, bytes
+                    self.emit_u32(bytes as u32);
+                }
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::GlobalAuditRecord
             | SsaOp::MethodCall { .. }
             | SsaOp::LoadVar(_)
             | SsaOp::StoreVar(_, _) => {

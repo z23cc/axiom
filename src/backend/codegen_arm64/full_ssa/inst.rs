@@ -1200,8 +1200,38 @@ impl Arm64Emitter {
                 )?;
                 self.emit_store_val_word(layout, inst.id, 0, 0);
             }
-            SsaOp::TableOp(_)
-            | SsaOp::GlobalAuditRecord
+            SsaOp::TableOp(op) => {
+                use crate::backend::table::Word;
+                let call = self.tables.plan(op)?;
+                if !self.obj_mode && !self.jit_mode {
+                    return Err("table operations require the linked runtime".into());
+                }
+                let bytes = call
+                    .buffer
+                    .as_ref()
+                    .map_or(0, |words| words.len().div_ceil(2) * 16);
+                self.emit_sub_sp_imm(bytes);
+                if let Some(words) = call.buffer {
+                    for (i, word) in words.into_iter().enumerate() {
+                        match word {
+                            Word::Imm(n) => self.emit_imm64(n),
+                            Word::Val(v) => self.emit_load_val_word(layout, v, 0, 0),
+                        }
+                        self.emit_str_sp_word(0, i);
+                    }
+                    self.emit(enc_add_imm(call.args.len() as u32, 31, 0)); // MOV Xn, SP
+                }
+                for (i, word) in call.args.into_iter().enumerate() {
+                    match word {
+                        Word::Imm(n) => self.emit_imm64_reg(i as u32, n),
+                        Word::Val(v) => self.emit_load_val_word(layout, v, 0, i as u32),
+                    }
+                }
+                self.emit_ext_rt_call(call.symbol)?;
+                self.emit_add_sp_imm(bytes);
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::GlobalAuditRecord
             | SsaOp::MethodCall { .. }
             | SsaOp::LoadVar(_)
             | SsaOp::StoreVar(_, _) => {

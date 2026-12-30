@@ -38,6 +38,7 @@ typedef struct {
     uint32_t count;
     uint32_t capacity;
     AxJitHandle* handles;
+    struct AxTables* tables;
 } AxJitFault;
 typedef struct {
     // Arithmetic faults are synchronous. Saving the signal mask would
@@ -50,6 +51,14 @@ static _Thread_local AxJitGuard* tl_jit_guard;
 static inline AxJitFault* ax_current_fault(void) {
     return tl_jit_guard ? tl_jit_guard->fault : NULL;
 }
+
+// All callbacks in a checked entry share one set of tables until the final join.
+struct AxTables** axiom_table_slot(void) {
+    static struct AxTables* native;
+    AxJitFault* run = ax_current_fault();
+    return run ? &run->tables : &native;
+}
+void axiom_tables_drop(struct AxTables*);
 
 // One-based slots are independent of arena ownership. Swap-remove keeps
 // release constant-time regardless of the order in which values die.
@@ -110,7 +119,9 @@ _Noreturn void axiom_integer_fault(int fault) {
         siglongjmp(tl_jit_guard->target, 1);
     }
     const char *reason = fault == 1 ? "arithmetic overflow" :
-                         fault == 2 ? "arithmetic underflow" : "division by zero";
+                         fault == 2 ? "arithmetic underflow" :
+                         fault == 4 ? "table index out of bounds" :
+                         fault == 5 ? "table capacity exceeded" : "division by zero";
     fprintf(stderr, "[Axiom Panic] %s\n", reason);
     exit(101);
 }
@@ -699,6 +710,7 @@ int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out) {
             h.drop(h.handle);
         }
     }
+    if (fault.tables) axiom_tables_drop(fault.tables);
     if (fault.handles != local) free(fault.handles);
     pthread_mutex_destroy(&fault.lock);
     return code;

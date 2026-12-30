@@ -7,7 +7,8 @@
 use crate::ast::*;
 use crate::backend::codegen_arm64::{compile_single_fn_arm64_jit, JitValue};
 use crate::backend::codegen_x86_64::compile_single_fn_x86_64_jit;
-use crate::frontend::fn_key::{codegen_keys, Digest};
+use crate::backend::table::codegen_keys;
+use crate::frontend::fn_key::Digest;
 use crate::opt::mono::specialize_module;
 use crate::opt::ssa::SsaLowering;
 use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb, ModuleInput};

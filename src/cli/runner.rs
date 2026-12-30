@@ -47,11 +47,40 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     let stage2_bin = tmp.join("axiom_cli_stage2");
     let stage3_ll = tmp.join("axiom_cli_stage3.ll");
 
-    let built = compile_to_native_with_opt_level(&ws.merged, &proven, &stage1_bin, false, "-O0")?;
+    let fast = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
+            &ws.merged,
+            &proven,
+            &stage1_bin,
+        )
+        .map(|result| result.compile_us / 1000)
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
+            &ws.merged,
+            &proven,
+            &stage1_bin,
+        )
+        .map(|result| result.compile_us / 1000)
+    } else {
+        Err("no built-in linker for this host".into())
+    };
+    let (backend, compile_ms) = match fast {
+        Ok(ms) => ("built-in linker", ms),
+        Err(reason) => {
+            eprintln!("  [Stage-0] Using LLVM for Stage-1: {reason}");
+            let built =
+                compile_to_native_with_opt_level(&ws.merged, &proven, &stage1_bin, false, "-O0")?;
+            ("LLVM", built.compile_ms)
+        }
+    };
+    let tables = ws
+        .merged
+        .items
+        .iter()
+        .filter(|item| matches!(item, Item::Table(_)))
+        .count();
     println!(
-        "  [Stage-0 -> Stage-1] Built native compiler ({} SoA tables) in {} ms",
-        built.soa_tables.len(),
-        built.compile_ms
+        "  [Stage-0 -> Stage-1] Built native compiler ({tables} SoA tables, {backend}) in {compile_ms} ms"
     );
 
     let t1 = Instant::now();

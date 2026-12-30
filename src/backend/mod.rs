@@ -11,6 +11,7 @@ mod integer;
 pub mod jit_rt;
 pub(crate) mod layout;
 pub mod native_obj;
+mod table;
 pub mod tier_split;
 
 /// Both native JIT stubs call a zero-argument function.

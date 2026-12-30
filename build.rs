@@ -35,6 +35,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rustc-env=AXIOM_BUILD_ID={}", build_id());
     println!("cargo:rerun-if-changed=runtime/axiom_core.c");
+    println!("cargo:rerun-if-changed=runtime/ax_table.c");
     println!("cargo:rerun-if-changed=runtime/ax_json.c");
     println!("cargo:rerun-if-changed=runtime/ax_tensor.c");
     println!("cargo:rerun-if-changed=runtime/ax_net.c");
@@ -61,6 +62,7 @@ fn main() {
     };
     let sources = [
         ("runtime/axiom_core.c", out_dir.join("axiom_core.o")),
+        ("runtime/ax_table.c", out_dir.join("ax_table.o")),
         ("runtime/ax_json.c", out_dir.join("ax_json.o")),
         ("runtime/ax_tensor.c", out_dir.join("ax_tensor.o")),
         ("runtime/ax_net.c", out_dir.join("ax_net.o")),

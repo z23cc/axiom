@@ -11,9 +11,10 @@ pub(crate) mod intrinsics;
 use self::fn_cache::{CachedX86FnCode, Mode};
 use crate::ast::*;
 use crate::backend::layout::NativeTypeLayout;
+use crate::backend::table::{codegen_keys, Tables};
 use crate::codegen_arm64::Arm64JitResult;
 use crate::egraph::{optimize_module_for_codegen, OptStats};
-use crate::frontend::fn_key::{codegen_keys, Digest};
+use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
@@ -117,6 +118,7 @@ struct X86Emitter {
     code: Vec<u8>,
     fn_offsets: HashMap<String, usize>,
     layout: NativeTypeLayout,
+    tables: Tables,
     call_patches: Vec<(usize, String)>,
     fn_addr_patches: Vec<(usize, String)>,
     str_patches: Vec<(usize, Vec<u8>)>,
@@ -148,20 +150,14 @@ struct X86Emitter {
 
 impl X86Emitter {
     fn new(m: &Module) -> Result<Self, String> {
-        for item in &m.items {
-            if let Item::Table(t) = item {
-                return Err(format!(
-                    "`x86_64-fast` backend does not support SoA table `{}` yet — use `axiom build`",
-                    t.name
-                ));
-            }
-        }
+        let tables = Tables::new(m)?;
         let layout = NativeTypeLayout::from_module(m, "x86_64-fast")?;
 
         Ok(Self {
             code: Vec::with_capacity(2048),
             fn_offsets: HashMap::new(),
             layout,
+            tables,
             call_patches: Vec::new(),
             fn_addr_patches: Vec::new(),
             str_patches: Vec::new(),
@@ -455,11 +451,12 @@ impl X86Emitter {
     // Unified SSA Function Emission (Fast-Path 3-Op SSA + General Full-SSA)
     // ========================================================================
 
-    fn new_scratch(layout: NativeTypeLayout, jit_mode: bool) -> Self {
+    fn new_scratch(layout: NativeTypeLayout, tables: Tables, jit_mode: bool) -> Self {
         Self {
             code: Vec::with_capacity(512),
             fn_offsets: HashMap::new(),
             layout,
+            tables,
             call_patches: Vec::new(),
             fn_addr_patches: Vec::new(),
             str_patches: Vec::new(),
@@ -627,6 +624,7 @@ impl X86Emitter {
         let n_threads = max_threads.min(misses.len() / 4).max(1);
         let chunk_len = misses.len().div_ceil(n_threads);
         let layout_template = &self.layout;
+        let tables = &self.tables;
         let jit_mode = self.jit_mode;
         let lowering_ref = &lowering;
 
@@ -634,7 +632,8 @@ impl X86Emitter {
             let mut handles = Vec::with_capacity(n_threads);
             for chunk in misses.chunks(chunk_len) {
                 handles.push(s.spawn(move || {
-                    let mut scratch = X86Emitter::new_scratch(layout_template.clone(), jit_mode);
+                    let mut scratch =
+                        X86Emitter::new_scratch(layout_template.clone(), tables.clone(), jit_mode);
                     let mut out = Vec::with_capacity(chunk.len());
                     for &(f, key, param_slots) in chunk {
                         scratch.emit_function_uncached(f, lowering_ref, key, param_slots)?;

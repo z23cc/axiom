@@ -13,6 +13,16 @@ extern "C" {
     pub fn malloc(size: usize) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
 
+    fn axiom_table_load(id: u64, width: u64, col: u64, key: u64) -> u64;
+    fn axiom_table_store(id: u64, width: u64, col: u64, key: u64, value: u64);
+    fn axiom_table_insert(id: u64, width: u64, row: *const u64) -> u64;
+    fn axiom_table_len(id: u64, width: u64) -> u64;
+    fn axiom_table_clear(id: u64, width: u64);
+    fn axiom_table_reserve(id: u64, width: u64, cap: u64);
+    fn axiom_table_fill_seq(id: u64, width: u64, n: u64, start: u64, kinds: *const u64);
+    fn axiom_table_sum(id: u64, width: u64, col: u64) -> u64;
+    fn axiom_table_add_all(id: u64, width: u64, col: u64, delta: u64);
+
     // Arena Vec
     fn axiom_checked_reduce(src: *const u64, n: u64, acc: u64, sub: u64) -> u64;
     fn axiom_checked_map(a: *const u64, b: *const u64, dst: *mut u64, n: u64, sub: u64);
@@ -304,6 +314,8 @@ pub(crate) fn checked_entry(entry: extern "C" fn() -> u64) -> Result<u64, String
         0 => Ok(value),
         1 => Err("arithmetic overflow".into()),
         2 => Err("arithmetic underflow".into()),
+        4 => Err("table index out of bounds".into()),
+        5 => Err("table capacity exceeded".into()),
         _ => Err("division by zero".into()),
     }
 }
@@ -312,6 +324,15 @@ pub(crate) fn checked_entry(entry: extern "C" fn() -> u64) -> Result<u64, String
 /// Returns `(raw_fn_addr, returns_f64_in_fp_reg)`.
 pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
     let pair = match sym {
+        "axiom_table_load" => (axiom_table_load as *const () as usize as u64, false),
+        "axiom_table_store" => (axiom_table_store as *const () as usize as u64, false),
+        "axiom_table_insert" => (axiom_table_insert as *const () as usize as u64, false),
+        "axiom_table_len" => (axiom_table_len as *const () as usize as u64, false),
+        "axiom_table_clear" => (axiom_table_clear as *const () as usize as u64, false),
+        "axiom_table_reserve" => (axiom_table_reserve as *const () as usize as u64, false),
+        "axiom_table_fill_seq" => (axiom_table_fill_seq as *const () as usize as u64, false),
+        "axiom_table_sum" => (axiom_table_sum as *const () as usize as u64, false),
+        "axiom_table_add_all" => (axiom_table_add_all as *const () as usize as u64, false),
         "axiom_checked_reduce" => (axiom_checked_reduce as *const () as usize as u64, false),
         "axiom_checked_map" => (axiom_checked_map as *const () as usize as u64, false),
         "axiom_checked_map_range" => (axiom_checked_map_range as *const () as usize as u64, false),
