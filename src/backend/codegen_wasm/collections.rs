@@ -618,6 +618,9 @@ impl WasmAsm {
     fn i64_lt_s(&mut self) {
         self.buf.push(0x53);
     }
+    fn i64_lt_u(&mut self) {
+        self.buf.push(0x54);
+    }
     fn i64_gt_u(&mut self) {
         self.buf.push(0x56);
     }
@@ -1177,10 +1180,10 @@ fn emit_str_contains() -> Vec<u8> {
     ])
 }
 
-/// `(s: i64) -> (val: i64)` parses leading-whitespace-tolerant unsigned ASCII decimal.
+/// `(s: i64) -> (val: i64)`: the u64 that the whole trimmed text spells in decimal, or 0.
 fn emit_str_to_u64() -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // params: 0=s; locals: 1=p(i32), 2=len(i32), 3=i(i32), 4=b(i32), 5=acc(i64)
+    // params: 0=s; locals: 1=p(i32), 2=len(i32), 3=i(i32), 4=b(i32), 5=acc(i64), 6=digit(i64)
     a.local_get(0);
     a.i32_wrap_i64();
     a.local_tee(1);
@@ -1207,6 +1210,29 @@ fn emit_str_to_u64() -> Vec<u8> {
     a.i32_const(1);
     a.i32_add();
     a.local_set(3);
+    a.br(0);
+    a.end();
+    a.end();
+
+    // Leave whitespace at the end out of the length
+    a.block();
+    a.loop_();
+    a.local_get(2);
+    a.local_get(3);
+    a.i32_le_u();
+    a.br_if(1);
+    a.local_get(1);
+    a.local_get(2);
+    a.i32_add();
+    a.i32_load8_u(3);
+    a.local_set(4);
+    a.emit_is_ascii_ws(4);
+    a.i32_eqz();
+    a.br_if(1);
+    a.local_get(2);
+    a.i32_const(1);
+    a.i32_sub();
+    a.local_set(2);
     a.br(0);
     a.end();
     a.end();
@@ -1249,16 +1275,30 @@ fn emit_str_to_u64() -> Vec<u8> {
     a.i32_const(57);
     a.i32_gt_u();
     a.i32_or();
-    a.br_if(1);
     a.local_get(5);
-    a.i64_const(10);
-    a.i64_mul();
+    a.i64_const((u64::MAX / 10) as i64);
+    a.i64_gt_u();
+    a.i32_or();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
     a.local_get(4);
     a.i32_const(48);
     a.i32_sub();
     a.i64_extend_i32_u();
+    a.local_tee(6);
+    a.local_get(5);
+    a.i64_const(10);
+    a.i64_mul();
     a.i64_add();
-    a.local_set(5);
+    a.local_tee(5);
+    a.local_get(6);
+    a.i64_lt_u();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
     a.local_get(3);
     a.i32_const(1);
     a.i32_add();
@@ -1268,7 +1308,7 @@ fn emit_str_to_u64() -> Vec<u8> {
     a.end();
 
     a.local_get(5);
-    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64])
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64, VAL_I64])
 }
 
 /// `(s: i64) -> (trimmed: i64)`
