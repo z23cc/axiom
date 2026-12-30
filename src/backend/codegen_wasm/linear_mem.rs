@@ -421,9 +421,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 }
                 SsaOp::Coerce { val, to_ty } => {
                     get(val, &mut code)?;
-                    let from_w = full_ssa_wasm_val_ty(val_tys.get(val)?)?;
-                    let to_w = wasm_val_ty(to_ty);
-                    emit_wasm_coerce(from_w, to_w, &mut code)?;
+                    let to = SsaType::from_type_expr(to_ty);
+                    emit_wasm_coerce(val_tys.get(val)?, &to, &mut code)?;
                 }
                 SsaOp::BoxI64(v) => {
                     get(v, &mut code)?;
@@ -451,20 +450,18 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     for (i, (mode, av)) in args.iter().enumerate() {
                         get(av, &mut code)?;
                         if let Some(p) = callee_def.params.get(i) {
-                            let from_w = full_ssa_wasm_val_ty(val_tys.get(av)?)?;
-                            let to_w = if *mode == ParamMode::Mut {
-                                VAL_I64
+                            let to = if *mode == ParamMode::Mut || p.mode == ParamMode::Mut {
+                                SsaType::U64
                             } else {
-                                wasm_param_val_ty(p)
+                                SsaType::from_type_expr(&p.ty)
                             };
-                            emit_wasm_coerce(from_w, to_w, &mut code)?;
+                            emit_wasm_coerce(val_tys.get(av)?, &to, &mut code)?;
                         }
                     }
                     code.push(0x10); // call
                     write_u32_leb(&mut code, target_idx);
-                    let ret_w = wasm_val_ty(&callee_def.ret_ty);
-                    let dst_w = full_ssa_wasm_val_ty(&inst.ty)?;
-                    emit_wasm_coerce(ret_w, dst_w, &mut code)?;
+                    let ret = SsaType::from_type_expr(&callee_def.ret_ty);
+                    emit_wasm_coerce(&ret, &inst.ty, &mut code)?;
                 }
                 SsaOp::ExternCall { callee, args, .. } => {
                     code.push(0x41); // i32.const endpoint
@@ -1160,8 +1157,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     let rloc = *val_locals.get(&rv)?;
                     code.push(0x20);
                     write_u32_leb(&mut code, rloc);
-                    let src_wty = full_ssa_wasm_val_ty(val_tys.get(&rv)?)?;
-                    emit_wasm_coerce(src_wty, ret_wty, &mut code)?;
+                    let ret = SsaType::from_type_expr(&f.ret_ty);
+                    emit_wasm_coerce(val_tys.get(&rv)?, &ret, &mut code)?;
                 } else {
                     emit_wasm_zero(ret_wty, &mut code);
                 }

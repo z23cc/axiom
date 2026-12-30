@@ -780,8 +780,8 @@ fn emit_wasm_body_from_ssa(
                     let rloc = *val_locals.get(&rv)?;
                     code.push(0x20);
                     write_u32_leb(&mut code, rloc);
-                    let src_wty = ssa_wasm_val_ty(val_tys.get(&rv)?)?;
-                    emit_wasm_coerce(src_wty, ret_wty, &mut code)?;
+                    let ret = SsaType::from_type_expr(&f.ret_ty);
+                    emit_wasm_coerce(val_tys.get(&rv)?, &ret, &mut code)?;
                 } else {
                     emit_wasm_zero(ret_wty, &mut code);
                 }
@@ -832,19 +832,20 @@ fn emit_wasm_zero(wty: u8, out: &mut Vec<u8>) {
     }
 }
 
-fn emit_wasm_coerce(from: u8, to: u8, out: &mut Vec<u8>) -> Option<()> {
-    if from == to {
-        return Some(());
-    }
-    match (from, to) {
+fn emit_wasm_coerce(from: &SsaType, to: &SsaType, out: &mut Vec<u8>) -> Option<()> {
+    use linear_mem::full_ssa_wasm_val_ty as word_ty;
+    match (word_ty(from)?, word_ty(to)?) {
+        (from_w, to_w) if from_w == to_w => {}
         (VAL_I32, VAL_I64) => out.push(0xAD), // i64.extend_i32_u
         (VAL_I64, VAL_I32) => {
             out.push(0x42);
             write_i64_sleb(out, 0);
             out.push(0x52); // i64.ne
         }
-        (VAL_I64, VAL_F64) => out.push(0xB9), // f64.convert_i64_s
-        (VAL_F64, VAL_I64) => out.push(0xB0), // i64.trunc_f64_s
+        (VAL_I64, VAL_F64) if *from == SsaType::I64 => out.push(0xB9), // f64.convert_i64_s
+        (VAL_I64, VAL_F64) => out.push(0xBA),                          // f64.convert_i64_u
+        (VAL_F64, VAL_I64) if *to == SsaType::I64 => out.push(0xB0),   // i64.trunc_f64_s
+        (VAL_F64, VAL_I64) => out.push(0xB1),                          // i64.trunc_f64_u
         _ => return None,
     }
     Some(())
@@ -1055,9 +1056,8 @@ fn emit_wasm_ssa_tree_val(
         }
         SsaOp::Coerce { val, to_ty } => {
             emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, arithmetic, out)?;
-            let from_w = ssa_wasm_val_ty(val_tys.get(val)?)?;
-            let to_w = wasm_val_ty(to_ty);
-            emit_wasm_coerce(from_w, to_w, out)?;
+            let to = SsaType::from_type_expr(to_ty);
+            emit_wasm_coerce(val_tys.get(val)?, &to, out)?;
         }
         SsaOp::UnaryOp { op, val } => {
             let vty = val_tys.get(val)?;
@@ -1141,9 +1141,8 @@ fn emit_wasm_ssa_inst(
         SsaOp::Copy(v) => get(v, out)?,
         SsaOp::Coerce { val, to_ty } => {
             get(val, out)?;
-            let from_w = ssa_wasm_val_ty(val_tys.get(val)?)?;
-            let to_w = wasm_val_ty(to_ty);
-            emit_wasm_coerce(from_w, to_w, out)?;
+            let to = SsaType::from_type_expr(to_ty);
+            emit_wasm_coerce(val_tys.get(val)?, &to, out)?;
         }
         SsaOp::UnaryOp { op, val } => {
             let vty = val_tys.get(val)?;
@@ -1196,9 +1195,8 @@ fn emit_wasm_ssa_inst(
             for (i, (_, av)) in args.iter().enumerate() {
                 get(av, out)?;
                 if let Some(p) = callee_def.params.get(i) {
-                    let from_w = ssa_wasm_val_ty(val_tys.get(av)?)?;
-                    let to_w = wasm_val_ty(&p.ty);
-                    emit_wasm_coerce(from_w, to_w, out)?;
+                    let to = SsaType::from_type_expr(&p.ty);
+                    emit_wasm_coerce(val_tys.get(av)?, &to, out)?;
                 }
             }
             out.push(0x10);
