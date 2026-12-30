@@ -91,7 +91,7 @@ pub(super) fn proof_problem(symbols: &Symbols, ob: &Obligation) -> String {
 /// `"sat"`, `"unknown"`), letting the caller skip individual Z3 queries for every `"unsat"`.
 pub(super) fn batch_precheck_obligations(
     symbols: &Symbols,
-    obs: &[Obligation],
+    obs: &[&Obligation],
 ) -> Option<Vec<String>> {
     if obs.len() < 2 {
         return None;
@@ -114,17 +114,15 @@ pub(super) fn batch_precheck_obligations(
     z3_pool::query_z3_batch_statuses(&header, &checks).ok()
 }
 
-/// Returns `true` iff every obligation in `obs` is mathematically proven (`unsat`) by Z3.
+/// Loop inference can use the same local proofs as the final obligation check.
 pub(super) fn all_obligations_unsat(symbols: &Symbols, obs: &[Obligation]) -> bool {
-    if obs.is_empty() {
-        return true;
-    }
-    if obs.len() == 1 {
-        return matches!(check_obligation_with_z3(symbols, &obs[0]), Z3Outcome::Unsat);
-    }
-    match batch_precheck_obligations(symbols, obs) {
-        Some(statuses) if statuses.len() == obs.len() => statuses.iter().all(|s| s == "unsat"),
-        _ => obs
+    let pending: Vec<_> = obs
+        .iter()
+        .filter(|ob| !octagon::proves(symbols, ob))
+        .collect();
+    match batch_precheck_obligations(symbols, &pending) {
+        Some(statuses) if statuses.len() == pending.len() => statuses.iter().all(|s| s == "unsat"),
+        _ => pending
             .iter()
             .all(|ob| matches!(check_obligation_with_z3(symbols, ob), Z3Outcome::Unsat)),
     }

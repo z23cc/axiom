@@ -900,7 +900,7 @@ enum ConstVal {
     Bool(bool),
 }
 
-fn split_smt_args(inner: &str) -> Vec<&str> {
+pub(super) fn split_smt_args(inner: &str) -> Vec<&str> {
     let mut args = Vec::new();
     let mut depth = 0i32;
     let mut start: Option<usize> = None;
