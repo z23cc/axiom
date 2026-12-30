@@ -1,483 +1,245 @@
-//! Struct-of-Arrays (SoA) column layout, encoding, push/set/read/pack AST builders.
+//! Which columns a vector of a struct has, and how a field is kept in its column.
 
 use super::*;
 
-#[derive(Debug, Clone)]
-pub(super) struct SoaColumn {
-    pub(super) col_suffix: String,
-    pub(super) path: Vec<String>,
-    pub(super) leaf_ty: TypeExpr,
+/// How a column keeps the values of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Repr {
+    /// `u64`, `u16` and `u32`.
+    Word,
+    /// `i64` and `i32`. Not every engine has a `Vec<i64>`, so the column holds the bits, and each
+    /// read gives them their type back.
+    Signed,
+    /// `bool`, as 0 or 1.
+    Flag,
+    Float,
+    Text,
+    /// `u8`, packed.
+    Byte,
+    /// `f32`, packed.
+    Single,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct SoaStructLayout {
-    pub(super) struct_name: String,
-    pub(super) columns: Vec<SoaColumn>,
-}
-
-pub(super) struct SoaSignatures {
-    /// fn_name -> Vec<Option<(ParamMode, SoaStructLayout)>> aligned with original `f.params`
-    pub(super) param_layouts: BTreeMap<String, Vec<Option<(ParamMode, SoaStructLayout)>>>,
-    /// fn_name -> SoaStructLayout for functions returning `Vec<S>`
-    pub(super) ret_layouts: BTreeMap<String, SoaStructLayout>,
-}
-
-pub(super) fn soa_ret_struct_name(sname: &str) -> String {
-    format!("__SoaVec_{}", sname)
-}
-
-pub(super) fn extract_vec_inner_struct(
-    ty: &TypeExpr,
-    layouts: &BTreeMap<String, SoaStructLayout>,
-) -> Option<String> {
-    if let TypeExpr::Named(n) = ty {
-        if let Some(inner) = n.strip_prefix("Vec<").and_then(|r| r.strip_suffix('>')) {
-            if layouts.contains_key(inner) {
-                return Some(inner.to_string());
-            }
-        }
-    }
-    None
-}
-
-pub(super) fn flatten_struct_fields(
-    sdef: &StructDef,
-    all_structs: &BTreeMap<String, StructDef>,
-    prefix_path: &mut Vec<String>,
-    out_cols: &mut Vec<SoaColumn>,
-    depth: usize,
-) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    for fd in &sdef.fields {
-        prefix_path.push(fd.name.clone());
-        match &fd.ty {
-            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str => {
-                out_cols.push(SoaColumn {
-                    col_suffix: prefix_path.join("__"),
-                    path: prefix_path.clone(),
-                    leaf_ty: fd.ty.clone(),
-                });
-            }
-            TypeExpr::Named(compact)
-                if matches!(compact.as_str(), "u8" | "u16" | "u32" | "i32" | "f32") =>
-            {
-                out_cols.push(SoaColumn {
-                    col_suffix: prefix_path.join("__"),
-                    path: prefix_path.clone(),
-                    leaf_ty: fd.ty.clone(),
-                });
-            }
-            TypeExpr::Named(nested) if all_structs.contains_key(nested) => {
-                let nsub = &all_structs[nested];
-                if !flatten_struct_fields(nsub, all_structs, prefix_path, out_cols, depth + 1) {
-                    prefix_path.pop();
-                    return false;
-                }
-            }
-            _ => {
-                prefix_path.pop();
-                return false;
-            }
-        }
-        prefix_path.pop();
-    }
-    true
-}
-
-pub(super) fn col_var_name(vec_var: &str, col_suffix: &str) -> String {
-    format!("__soa_{}_{}", vec_var, col_suffix)
-}
-
-pub(super) fn col_vec_ctor_and_ty(field_ty: &TypeExpr) -> (&'static str, &'static str) {
-    match field_ty {
-        TypeExpr::F64 => ("new_f64", "Vec<f64>"),
-        TypeExpr::Str => ("new_str", "Vec<str>"),
-        TypeExpr::Named(n) if n == "u8" => ("new_u8", "Vec<u8>"),
-        TypeExpr::Named(n) if n == "f32" => ("new_f32", "Vec<f32>"),
-        _ => ("new", "Vec"),
-    }
-}
-
-pub(super) fn col_vec_with_cap_ctor_and_ty(field_ty: &TypeExpr) -> (&'static str, &'static str) {
-    match field_ty {
-        TypeExpr::F64 => ("with_capacity_f64", "Vec<f64>"),
-        TypeExpr::Str => ("with_capacity_str", "Vec<str>"),
-        TypeExpr::Named(n) if n == "u8" => ("with_capacity_u8", "Vec<u8>"),
-        TypeExpr::Named(n) if n == "f32" => ("with_capacity_f32", "Vec<f32>"),
-        _ => ("with_capacity", "Vec"),
-    }
-}
-
-pub(super) fn encode_field_for_col(field_ty: &TypeExpr, val: Expr, span: Span) -> Expr {
-    if *field_ty == TypeExpr::Bool {
-        Expr::IfExpr {
-            cond: Box::new(val),
-            then_blk: Block {
-                stmts: Vec::new(),
-                tail: Some(Box::new(Expr::IntLit(1, span))),
-                span,
+impl Repr {
+    fn of(ty: &TypeExpr) -> Option<Repr> {
+        Some(match ty {
+            TypeExpr::U64 => Repr::Word,
+            TypeExpr::I64 => Repr::Signed,
+            TypeExpr::F64 => Repr::Float,
+            TypeExpr::Bool => Repr::Flag,
+            TypeExpr::Str => Repr::Text,
+            TypeExpr::Named(name) => match name.as_str() {
+                "u8" => Repr::Byte,
+                "u16" | "u32" => Repr::Word,
+                "i32" => Repr::Signed,
+                "f32" => Repr::Single,
+                _ => return None,
             },
-            else_blk: Block {
-                stmts: Vec::new(),
-                tail: Some(Box::new(Expr::IntLit(0, span))),
-                span,
-            },
-            span,
-        }
-    } else {
-        val
+            TypeExpr::Unit
+            | TypeExpr::Key(_)
+            | TypeExpr::Typestate(..)
+            | TypeExpr::Union(_)
+            | TypeExpr::Secret(..)
+            | TypeExpr::Tainted(_) => return None,
+        })
     }
-}
 
-pub(super) fn decode_field_from_col(field_ty: &TypeExpr, get_expr: Expr, span: Span) -> Expr {
-    if *field_ty == TypeExpr::Bool {
-        Expr::Binary {
-            op: BinOp::Ne,
-            lhs: Box::new(get_expr),
-            rhs: Box::new(Expr::IntLit(0, span)),
-            span,
-        }
-    } else {
-        get_expr
-    }
-}
-
-pub(super) fn extract_vec_struct_name(
-    ty: Option<&TypeExpr>,
-    value: &Expr,
-    layouts: &BTreeMap<String, SoaStructLayout>,
-) -> Option<String> {
-    if let Some(t) = ty {
-        if let Some(s) = extract_vec_inner_struct(t, layouts) {
-            return Some(s);
-        }
-    }
-    match value {
-        Expr::MethodCall {
-            receiver, method, ..
-        } if method == "new" || method == "with_capacity" => {
-            if let Some(inner) = receiver
-                .strip_prefix("Vec<")
-                .and_then(|r| r.strip_suffix('>'))
-            {
-                if layouts.contains_key(inner) {
-                    return Some(inner.to_string());
-                }
-            }
-            None
-        }
-        Expr::VecLit { elems, .. } => {
-            if let Some(Expr::StructLit { name, .. }) = elems.first() {
-                if layouts.contains_key(name) {
-                    return Some(name.clone());
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Extract leaf field expression along `path` directly from nested `StructLit` (zero temporary struct!).
-pub(super) fn extract_from_struct_lit<'a>(e: &'a Expr, path: &[String]) -> Option<&'a Expr> {
-    if path.is_empty() {
-        return Some(e);
-    }
-    if let Expr::StructLit { fields, .. } = e {
-        let (_, sub) = fields.iter().find(|(fnm, _)| fnm == &path[0])?;
-        return extract_from_struct_lit(sub, &path[1..]);
-    }
-    None
-}
-
-pub(super) fn build_field_chain_from_var(root_var: &str, path: &[String], span: Span) -> Expr {
-    let mut cur = Expr::Var(root_var.to_string(), span);
-    for seg in path {
-        cur = Expr::FieldAccess {
-            expr: Box::new(cur),
-            field: seg.clone(),
-            span,
+    pub(super) fn vec_ty(self) -> TypeExpr {
+        let name = match self {
+            Repr::Word | Repr::Signed | Repr::Flag => "Vec",
+            Repr::Float => "Vec<f64>",
+            Repr::Text => "Vec<str>",
+            Repr::Byte => "Vec<u8>",
+            Repr::Single => "Vec<f32>",
         };
+        TypeExpr::Named(name.into())
     }
-    cur
-}
 
-pub(super) fn emit_soa_push_stmts(
-    vname: &str,
-    layout: &SoaStructLayout,
-    elem_expr: Expr,
-    span: Span,
-    counter: &mut usize,
-    out: &mut Vec<Stmt>,
-) {
-    let all_in_lit = layout
-        .columns
-        .iter()
-        .all(|c| extract_from_struct_lit(&elem_expr, &c.path).is_some());
-    if all_in_lit {
-        for col in &layout.columns {
-            let fexpr = extract_from_struct_lit(&elem_expr, &col.path).unwrap();
-            let encoded = encode_field_for_col(&col.leaf_ty, fexpr.clone(), span);
-            out.push(Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver: col_var_name(vname, &col.col_suffix),
-                    method: "push".into(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr: encoded,
-                        span,
-                    }],
-                    span,
-                },
-                span,
-            });
-        }
-    } else {
-        *counter += 1;
-        let tmp = format!("__soa_elem_{}", *counter);
-        out.push(Stmt::Let {
-            mutable: false,
-            name: tmp.clone(),
-            ty: Some(TypeExpr::Named(layout.struct_name.clone())),
-            value: elem_expr,
-            span,
-        });
-        for col in &layout.columns {
-            let fval = build_field_chain_from_var(&tmp, &col.path, span);
-            let encoded = encode_field_for_col(&col.leaf_ty, fval, span);
-            out.push(Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver: col_var_name(vname, &col.col_suffix),
-                    method: "push".into(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr: encoded,
-                        span,
-                    }],
-                    span,
-                },
-                span,
-            });
+    /// The type of a variable that holds the value of the field.
+    pub(super) fn value_ty(self) -> TypeExpr {
+        match self {
+            Repr::Word | Repr::Byte => TypeExpr::U64,
+            Repr::Signed => TypeExpr::I64,
+            Repr::Flag => TypeExpr::Bool,
+            Repr::Float | Repr::Single => TypeExpr::F64,
+            Repr::Text => TypeExpr::Str,
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_soa_set_stmts(
-    vname: &str,
-    layout: &SoaStructLayout,
-    idx_expr: Expr,
-    val_expr: Expr,
-    unchecked: bool,
-    span: Span,
-    counter: &mut usize,
-    out: &mut Vec<Stmt>,
-) {
-    let idx_ref = match &idx_expr {
-        Expr::Var(_, _) | Expr::IntLit(_, _) => idx_expr,
-        _ => {
-            *counter += 1;
-            let idx_tmp = format!("__soa_idx_{}", *counter);
-            out.push(Stmt::Let {
-                mutable: false,
-                name: idx_tmp.clone(),
-                ty: Some(TypeExpr::U64),
-                value: idx_expr,
-                span,
-            });
-            Expr::Var(idx_tmp, span)
-        }
-    };
-    let set_method = if unchecked { "set_unchecked" } else { "set" };
-    let all_in_lit = layout
-        .columns
-        .iter()
-        .all(|c| extract_from_struct_lit(&val_expr, &c.path).is_some());
-    if all_in_lit {
-        for col in &layout.columns {
-            let fexpr = extract_from_struct_lit(&val_expr, &col.path).unwrap();
-            let encoded = encode_field_for_col(&col.leaf_ty, fexpr.clone(), span);
-            out.push(Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver: col_var_name(vname, &col.col_suffix),
-                    method: set_method.into(),
-                    args: vec![
-                        CallArg {
-                            mode: ParamMode::Read,
-                            expr: idx_ref.clone(),
-                            span,
-                        },
-                        CallArg {
-                            mode: ParamMode::Read,
-                            expr: encoded,
-                            span,
-                        },
-                    ],
-                    span,
-                },
-                span,
-            });
-        }
-    } else {
-        *counter += 1;
-        let tmp = format!("__soa_val_{}", *counter);
-        out.push(Stmt::Let {
-            mutable: false,
-            name: tmp.clone(),
-            ty: Some(TypeExpr::Named(layout.struct_name.clone())),
-            value: val_expr,
-            span,
-        });
-        for col in &layout.columns {
-            let fval = build_field_chain_from_var(&tmp, &col.path, span);
-            let encoded = encode_field_for_col(&col.leaf_ty, fval, span);
-            out.push(Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver: col_var_name(vname, &col.col_suffix),
-                    method: set_method.into(),
-                    args: vec![
-                        CallArg {
-                            mode: ParamMode::Read,
-                            expr: idx_ref.clone(),
-                            span,
-                        },
-                        CallArg {
-                            mode: ParamMode::Read,
-                            expr: encoded,
-                            span,
-                        },
-                    ],
-                    span,
-                },
-                span,
-            });
-        }
+    pub(super) fn is_float(self) -> bool {
+        self.value_ty() == TypeExpr::F64
     }
-}
 
-pub(super) fn build_nested_struct_lit(
-    sname: &str,
-    all_structs: &BTreeMap<String, StructDef>,
-    vname: &str,
-    prefix: &mut Vec<String>,
-    idx_ref: &Expr,
-    get_method: &str,
-    span: Span,
-) -> Expr {
-    let sdef = &all_structs[sname];
-    let mut fields = Vec::with_capacity(sdef.fields.len());
-    for fd in &sdef.fields {
-        prefix.push(fd.name.clone());
-        let val = match &fd.ty {
-            TypeExpr::Named(sub) if all_structs.contains_key(sub) => {
-                build_nested_struct_lit(sub, all_structs, vname, prefix, idx_ref, get_method, span)
-            }
-            leaf_ty => {
-                let col_suffix = prefix.join("__");
-                let get_call = Expr::MethodCall {
-                    receiver: col_var_name(vname, &col_suffix),
-                    method: get_method.into(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr: idx_ref.clone(),
-                        span,
-                    }],
+    /// The runtime copies a whole column of any other kind with `slice`.
+    pub(super) fn is_packed(self) -> bool {
+        matches!(self, Repr::Byte | Repr::Single)
+    }
+
+    /// `Vec.new()` or `Vec.with_capacity(capacity)` for the column.
+    pub(super) fn constructor(self, capacity: Option<Expr>, span: Span) -> Expr {
+        let suffix = match self {
+            Repr::Word | Repr::Signed | Repr::Flag => "",
+            Repr::Float => "_f64",
+            Repr::Text => "_str",
+            Repr::Byte => "_u8",
+            Repr::Single => "_f32",
+        };
+        let method = match capacity {
+            Some(_) => format!("with_capacity{suffix}"),
+            None => format!("new{suffix}"),
+        };
+        method_call("Vec", &method, capacity.into_iter().collect(), span)
+    }
+
+    /// The element that stands for `value` in the column.
+    pub(super) fn encode(self, value: Expr) -> Expr {
+        let span = value.span();
+        match (self, value) {
+            (Repr::Flag, Expr::BoolLit(flag, _)) => Expr::IntLit(flag.into(), span),
+            (Repr::Flag, value) => {
+                let word = |n| Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(Expr::IntLit(n, span))),
                     span,
                 };
-                decode_field_from_col(leaf_ty, get_call, span)
+                Expr::IfExpr {
+                    cond: Box::new(value),
+                    then_blk: word(1),
+                    else_blk: word(0),
+                    span,
+                }
             }
-        };
-        fields.push((fd.name.clone(), val));
-        prefix.pop();
-    }
-    Expr::StructLit {
-        name: sname.to_string(),
-        fields,
-        span,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_soa_struct_read(
-    vname: &str,
-    layout: &SoaStructLayout,
-    all_structs: &BTreeMap<String, StructDef>,
-    idx_expr: Expr,
-    unchecked: bool,
-    span: Span,
-    counter: &mut usize,
-    _hoist: &mut Vec<Stmt>,
-) -> Expr {
-    let mut stmts = Vec::new();
-    let idx_ref = match &idx_expr {
-        Expr::Var(_, _) | Expr::IntLit(_, _) => idx_expr,
-        _ => {
-            *counter += 1;
-            let idx_tmp = format!("__soa_idx_{}", *counter);
-            stmts.push(Stmt::Let {
-                mutable: false,
-                name: idx_tmp.clone(),
-                ty: Some(TypeExpr::U64),
-                value: idx_expr,
-                span,
-            });
-            Expr::Var(idx_tmp, span)
+            (_, value) => value,
         }
-    };
-    let get_method = if unchecked { "get_unchecked" } else { "get" };
-    let lit = build_nested_struct_lit(
-        &layout.struct_name,
-        all_structs,
-        vname,
-        &mut Vec::new(),
-        &idx_ref,
-        get_method,
-        span,
-    );
-    // Bind through `__soa_read_*` inside an inline block so `drop_pass` recognizes this as
-    // a borrowed container read (never a freshly constructed owner) without speculating past
-    // short-circuit or branch conditions.
-    *counter += 1;
-    let read_tmp = format!("__soa_read_{}", *counter);
-    stmts.push(Stmt::Let {
-        mutable: false,
-        name: read_tmp.clone(),
-        ty: Some(TypeExpr::Named(layout.struct_name.clone())),
-        value: lit,
-        span,
-    });
-    Expr::IfExpr {
-        cond: Box::new(Expr::BoolLit(true, span)),
-        then_blk: Block {
-            stmts,
-            tail: Some(Box::new(Expr::Var(read_tmp, span))),
+    }
+
+    /// The value of the field for the `element` of the column. The bits in a `Signed` column are
+    /// an `i64` only in a variable of type `value_ty`.
+    pub(super) fn decode(self, element: Expr) -> Expr {
+        let span = element.span();
+        match self {
+            Repr::Flag => Expr::Binary {
+                op: BinOp::Ne,
+                lhs: Box::new(element),
+                rhs: Box::new(Expr::IntLit(0, span)),
+                span,
+            },
+            Repr::Word | Repr::Signed | Repr::Float | Repr::Text | Repr::Byte | Repr::Single => {
+                element
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Column {
+    /// `["pos", "x"]` for the field `x` of the field `pos`.
+    pub(super) path: Vec<String>,
+    pub(super) repr: Repr,
+}
+
+#[derive(Debug)]
+pub(super) struct Layout {
+    pub(super) struct_name: String,
+    pub(super) columns: Vec<Column>,
+}
+
+impl Layout {
+    /// None if a field has a type that no column holds.
+    pub(super) fn of(
+        struct_name: &str,
+        structs: &BTreeMap<String, StructDef>,
+        types: &DeclaredTypes,
+    ) -> Option<Self> {
+        let mut columns = Vec::new();
+        let def = &structs[struct_name];
+        flatten(def, structs, types, &mut Vec::new(), &mut columns)?;
+        (!columns.is_empty()).then(|| Layout {
+            struct_name: struct_name.into(),
+            columns,
+        })
+    }
+
+    pub(super) fn column(&self, path: &[String]) -> Option<usize> {
+        self.columns.iter().position(|c| c.path == path)
+    }
+
+    /// The struct that holds the columns while a function returns the vector.
+    pub(super) fn returned_struct(&self) -> String {
+        format!("__SoaVec_{}", self.struct_name)
+    }
+
+    pub(super) fn returned_ty(&self) -> TypeExpr {
+        TypeExpr::Named(self.returned_struct())
+    }
+
+    pub(super) fn returned_field(nth: usize) -> String {
+        format!("c{nth}")
+    }
+
+    pub(super) fn returned_def(&self, span: Span) -> StructDef {
+        let field = |(nth, column): (usize, &Column)| FieldDef {
+            name: Self::returned_field(nth),
+            ty: column.repr.vec_ty(),
+            is_priv: false,
             span,
-        },
-        else_blk: Block {
-            stmts: Vec::new(),
-            tail: None,
+        };
+        StructDef {
+            name: self.returned_struct(),
+            type_params: Vec::new(),
+            fields: self.columns.iter().enumerate().map(field).collect(),
+            origin_module: None,
             span,
-        },
+        }
+    }
+}
+
+const MAX_NESTING: usize = 5;
+
+fn flatten(
+    def: &StructDef,
+    structs: &BTreeMap<String, StructDef>,
+    types: &DeclaredTypes,
+    path: &mut Vec<String>,
+    columns: &mut Vec<Column>,
+) -> Option<()> {
+    if path.len() >= MAX_NESTING {
+        return None;
+    }
+    for field in &def.fields {
+        path.push(field.name.clone());
+        let ty = types.resolve(&field.ty);
+        if let Some(repr) = Repr::of(ty) {
+            columns.push(Column {
+                path: path.clone(),
+                repr,
+            });
+        } else {
+            let TypeExpr::Named(name) = ty else {
+                return None;
+            };
+            flatten(structs.get(name)?, structs, types, path, columns)?;
+        }
+        path.pop();
+    }
+    Some(())
+}
+
+pub(super) fn method_call(receiver: &str, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+    Expr::MethodCall {
+        receiver: receiver.into(),
+        method: method.into(),
+        args: args.into_iter().map(CallArg::read).collect(),
         span,
     }
 }
 
-pub(super) fn build_soa_ret_pack(vname: &str, layout: &SoaStructLayout, span: Span) -> Expr {
-    let fields = layout
-        .columns
-        .iter()
-        .map(|col| {
-            (
-                col.col_suffix.clone(),
-                Expr::Var(col_var_name(vname, &col.col_suffix), span),
-            )
-        })
-        .collect();
-    Expr::StructLit {
-        name: soa_ret_struct_name(&layout.struct_name),
-        fields,
+pub(super) fn bind(name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) -> Stmt {
+    Stmt::Let {
+        mutable: false,
+        name: name.into(),
+        ty,
+        value,
         span,
     }
 }

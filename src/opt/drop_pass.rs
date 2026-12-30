@@ -737,6 +737,17 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
     }
 
+    // The columns of a returned vector of structs belong to the caller, which takes them out of
+    // the struct. It has no drop of its own.
+    for item in &m.items {
+        if let Item::Struct(sd) = item {
+            if sd.name.starts_with("__SoaVec_") {
+                let columns = sd.fields.iter().map(|f| f.name.clone()).collect();
+                struct_owned_fields.insert(sd.name.clone(), columns);
+            }
+        }
+    }
+
     let declared_types = DeclaredTypes::of(m);
     let mut ip = InterprocInfo {
         custom,

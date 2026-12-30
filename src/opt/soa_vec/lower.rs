@@ -1,1134 +1,1450 @@
-//! Block and expression lowering for Struct-of-Arrays (SoA) `Vec<MyStruct>` rewriting.
+//! Rewrites one function to columns, in one walk that knows what each name stands for.
+//!
+//! A vector has a number, not a name: `let w = v` gives the number of `v` another name, and a
+//! new `let v` hides it. Every struct that is read from a vector is read where the program reads
+//! it, so later writes to the vector cannot change it.
 
+use super::dead_columns::{MadeHere, INDEX_CHECK};
+use super::walk::{expr_parts, stmt_parts, Part};
 use super::*;
+use crate::opt::mono::REFUSED_CALL;
+use crate::verify::expr_ty::{hides_fn, vec_elem_ty, VarTy};
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn lower_soa_block(
-    blk: &mut Block,
-    all_structs: &BTreeMap<String, StructDef>,
-    layouts: &BTreeMap<String, SoaStructLayout>,
-    sigs: &SoaSignatures,
-    cur_ret_soa: Option<&SoaStructLayout>,
-    is_fn_root: bool,
-    soa_vars: &mut BTreeMap<String, SoaStructLayout>,
-    counter: &mut usize,
-    lowered_count: &mut usize,
-) {
-    let mut orig = std::mem::take(&mut blk.stmts);
-    let mut out = Vec::with_capacity(orig.len());
-    let mut stmt_idx = 0usize;
-    while stmt_idx < orig.len() {
-        // Case 0: Zero-materialization local SoA element binding (`let p = ps.get[_unchecked](i)` or `let p = ps[i]`)
-        // when `p` is immutable and only projected to leaf fields (`p.x`, `p.pos.x`) in the rest of this block!
-        let local_soa_bind = match &orig[stmt_idx] {
-            Stmt::Let {
-                mutable: false,
-                name,
-                value:
-                    Expr::MethodCall {
-                        receiver,
-                        method,
-                        args,
-                        ..
-                    },
-                span,
-                ..
-            } if matches!(method.as_str(), "get" | "get_unchecked") && args.len() == 1 => {
-                soa_vars.get(receiver.as_str()).cloned().map(|layout| {
-                    (
-                        name.clone(),
-                        receiver.clone(),
-                        args[0].expr.clone(),
-                        method.clone(),
-                        *span,
-                        layout,
-                    )
-                })
-            }
-            Stmt::Let {
-                mutable: false,
-                name,
-                value: Expr::TableIndex { table, key, .. },
-                span,
-                ..
-            } => soa_vars.get(table.as_str()).cloned().map(|layout| {
-                (
-                    name.clone(),
-                    table.clone(),
-                    (**key).clone(),
-                    "get".to_string(),
-                    *span,
-                    layout,
-                )
-            }),
-            _ => None,
+pub(super) struct SigParam {
+    pub(super) mode: ParamMode,
+    pub(super) ty: TypeExpr,
+    pub(super) layout: Option<Rc<Layout>>,
+}
+
+/// What a caller sees of a function. The parameters of a method do not count `self`.
+pub(super) struct Signature {
+    pub(super) params: Vec<SigParam>,
+    pub(super) returned: Option<Rc<Layout>>,
+}
+
+impl Signature {
+    fn has_columns(&self) -> bool {
+        self.returned.is_some() || self.params.iter().any(|p| p.layout.is_some())
+    }
+}
+
+/// What the module declared before this pass changed it.
+pub(super) struct Program {
+    pub(super) structs: BTreeMap<String, StructDef>,
+    pub(super) layouts: BTreeMap<String, Rc<Layout>>,
+    pub(super) types: DeclaredTypes,
+    pub(super) fns: BTreeMap<String, Signature>,
+    pub(super) methods: BTreeMap<(String, String), Signature>,
+}
+
+impl Program {
+    pub(super) fn vector_layout(&self, ty: &TypeExpr) -> Option<Rc<Layout>> {
+        let TypeExpr::Named(name) = self.types.resolve(ty) else {
+            return None;
         };
-        if let Some((p_name, vname, mut idx_expr, get_method, s, layout)) = local_soa_bind {
-            let rem_stmts = &orig[stmt_idx + 1..];
-            let tail_ref = blk.tail.as_deref();
-            let leaf_only = rem_stmts
-                .iter()
-                .all(|rs| stmt_var_only_leaf_paths(rs, &p_name, &layout))
-                && tail_ref.is_none_or(|t| expr_var_only_leaf_paths(t, &p_name, &layout));
-            if leaf_only && !slice_mutates_soa_var(rem_stmts, tail_ref, &vname) {
-                let mut hoist = Vec::new();
-                lower_soa_expr(
-                    &mut idx_expr,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                out.extend(hoist);
-                *counter += 1;
-                let idx_var = format!("__soa_bind_i_{}", *counter);
-                out.push(Stmt::Let {
-                    mutable: false,
-                    name: idx_var.clone(),
-                    ty: Some(TypeExpr::U64),
-                    value: idx_expr,
-                    span: s,
-                });
-                for rs in &mut orig[stmt_idx + 1..] {
-                    replace_leaf_paths_stmt_with_method(
-                        rs,
-                        &p_name,
-                        &vname,
-                        &idx_var,
-                        &layout,
-                        &get_method,
-                    );
+        let elem = name.strip_prefix("Vec<")?.strip_suffix('>')?;
+        self.struct_layout(&TypeExpr::Named(elem.into()))
+    }
+
+    fn struct_layout(&self, ty: &TypeExpr) -> Option<Rc<Layout>> {
+        match self.types.resolve(ty) {
+            TypeExpr::Named(name) => self.layouts.get(name).cloned(),
+            _ => None,
+        }
+    }
+}
+
+type VectorId = usize;
+type ElementId = usize;
+
+#[derive(Clone)]
+enum Binding {
+    Vector(VectorId),
+    /// A struct that was read from a vector, as one variable for each field that is used.
+    Element(ElementId),
+    Other(Option<TypeExpr>),
+}
+
+struct Vector {
+    layout: Rc<Layout>,
+    columns: Vec<String>,
+    /// The columns start with a constructor in this function.
+    made_here: bool,
+    /// More than one variable of the program stands for this vector.
+    shared: bool,
+    reassigned: Option<Span>,
+}
+
+struct Element {
+    layout: Rc<Layout>,
+    used: BTreeSet<usize>,
+    /// The program needs the struct itself.
+    whole: bool,
+}
+
+/// Where the fields of an element are read.
+struct Read {
+    element: ElementId,
+    /// The variable of the program.
+    name: String,
+    columns: Vec<String>,
+    /// A variable or a literal.
+    index: Expr,
+    checked: bool,
+    span: Span,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Grown,
+    /// An element has another value, or the variable another vector.
+    Replaced,
+}
+
+/// What the tail of a block is.
+#[derive(Clone)]
+enum Tail {
+    Value,
+    /// The vector that leaves the block. A vector older than `first` keeps its owner outside, so
+    /// it cannot leave.
+    Vector {
+        layout: Rc<Layout>,
+        first: VectorId,
+    },
+}
+
+pub(super) struct Lowering<'p> {
+    program: &'p Program,
+    next: &'p mut usize,
+    scope: Vec<(String, Binding)>,
+    vectors: Vec<Vector>,
+    elements: Vec<Element>,
+    changes: Vec<(VectorId, Change)>,
+    /// The vectors with elements that a closure or a handler can replace whenever it runs.
+    replaced_in_closures: BTreeSet<VectorId>,
+    closures: usize,
+    returned: Option<Rc<Layout>>,
+}
+
+impl<'p> Lowering<'p> {
+    pub(super) fn new(program: &'p Program, next: &'p mut usize) -> Self {
+        Self {
+            program,
+            next,
+            scope: Vec::new(),
+            vectors: Vec::new(),
+            elements: Vec::new(),
+            changes: Vec::new(),
+            replaced_in_closures: BTreeSet::new(),
+            closures: 0,
+            returned: None,
+        }
+    }
+
+    /// Returns how many vectors the function handles.
+    pub(super) fn function(mut self, f: &mut FnDef, self_ty: Option<&str>) -> usize {
+        for param in std::mem::take(&mut f.params) {
+            if let Some(layout) = self.program.vector_layout(&param.ty) {
+                let id = self.new_vector(&layout, &param.name, false);
+                for (name, column) in self.vectors[id].columns.iter().zip(&layout.columns) {
+                    f.params.push(Param {
+                        mode: param.mode,
+                        name: name.clone(),
+                        ty: column.repr.vec_ty(),
+                        span: param.span,
+                    });
                 }
-                if let Some(t) = &mut blk.tail {
-                    replace_leaf_paths_expr_with_method(
-                        t,
-                        &p_name,
-                        &vname,
-                        &idx_var,
-                        &layout,
-                        &get_method,
-                    );
-                }
-                *lowered_count += 1;
-                stmt_idx += 1;
-                continue;
+                self.declare(param.name, Binding::Vector(id));
+            } else {
+                let ty = match self_ty {
+                    Some(target) if param.name == "self" => TypeExpr::Named(target.into()),
+                    _ => param.ty.clone(),
+                };
+                self.declare(param.name.clone(), Binding::Other(Some(ty)));
+                f.params.push(param);
             }
         }
-        let mut stmt = std::mem::replace(
-            &mut orig[stmt_idx],
-            Stmt::ExprStmt {
-                expr: Expr::UnitLit(Span::default()),
-                span: Span::default(),
+        for clause in f.requires.iter_mut().chain(&mut f.decreases) {
+            self.expr(clause);
+        }
+        let params = self.scope.len();
+        if let Some(result) = &f.ensures_bind {
+            self.declare(result.clone(), Binding::Other(Some(f.ret_ty.clone())));
+        }
+        for clause in &mut f.ensures {
+            self.expr(clause);
+        }
+        self.scope.truncate(params);
+
+        self.returned = self.program.vector_layout(&f.ret_ty);
+        let tail = match &self.returned {
+            Some(layout) => {
+                f.ret_ty = layout.returned_ty();
+                Tail::Vector {
+                    layout: layout.clone(),
+                    first: 0,
+                }
+            }
+            None => Tail::Value,
+        };
+        self.body(&mut f.body, tail)
+    }
+
+    pub(super) fn test(self, body: &mut Block) -> usize {
+        self.body(body, Tail::Value)
+    }
+
+    fn body(mut self, body: &mut Block, tail: Tail) -> usize {
+        self.block(body, tail);
+        for vector in self.vectors.iter().filter(|v| v.shared) {
+            if let Some(span) = vector.reassigned {
+                let what = "an assignment to one of two variables that share a vector of";
+                let expr = refusal(what, &vector.layout, span);
+                body.stmts.insert(0, Stmt::ExprStmt { expr, span });
+            }
+        }
+        let columns = |v: &Vector| -> MadeHere {
+            let float = v.layout.columns.iter().map(|c| c.repr.is_float());
+            v.columns.iter().cloned().zip(float).collect()
+        };
+        let made_here = self.vectors.iter().filter(|v| v.made_here).map(columns);
+        dead_columns::remove(body, &made_here.collect::<Vec<_>>(), self.next);
+        self.vectors.len()
+    }
+
+    // --- Names -------------------------------------------------------------------------------
+
+    fn fresh(&mut self, what: &str) -> String {
+        *self.next += 1;
+        format!("__ax_soa_{what}_{}", self.next)
+    }
+
+    fn declare(&mut self, name: String, binding: Binding) {
+        self.scope.push((name, binding));
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        let mut found = self.scope.iter().rev();
+        found.find(|(n, _)| n == name).map(|(_, binding)| binding)
+    }
+
+    fn vector(&self, name: &str) -> Option<VectorId> {
+        match self.lookup(name) {
+            Some(Binding::Vector(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn element(&self, name: &str) -> Option<ElementId> {
+        match self.lookup(name) {
+            Some(Binding::Element(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn var_ty(&self, name: &str) -> VarTy {
+        let ty = match self.lookup(name)? {
+            Binding::Vector(id) => {
+                let elem = &self.vectors[*id].layout.struct_name;
+                Some(TypeExpr::Named(format!("Vec<{elem}>")))
+            }
+            Binding::Element(id) => {
+                let layout = &self.elements[*id].layout;
+                Some(TypeExpr::Named(layout.struct_name.clone()))
+            }
+            Binding::Other(ty) => ty.clone(),
+        };
+        Some(ty)
+    }
+
+    /// The type of an expression that is not rewritten yet.
+    fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
+        self.program.types.expr_ty(e, &|name| self.var_ty(name))
+    }
+
+    fn layout_of(&self, e: &Expr) -> Option<Rc<Layout>> {
+        self.program.vector_layout(&self.ty_of(e)?)
+    }
+
+    fn new_vector(&mut self, layout: &Rc<Layout>, name: &str, made_here: bool) -> VectorId {
+        *self.next += 1;
+        let number = *self.next;
+        // The numbers identify the column. The name helps to read the output, and `mem_profile`
+        // counts the columns by it. The drop pass gives `__soa_read_` a meaning.
+        let name = if name == "read" { "v" } else { name };
+        let column = |nth| format!("__soa_{name}__{number}_{nth}");
+        self.vectors.push(Vector {
+            layout: layout.clone(),
+            columns: (0..layout.columns.len()).map(column).collect(),
+            made_here,
+            shared: false,
+            reassigned: None,
+        });
+        self.vectors.len() - 1
+    }
+
+    fn new_element(&mut self, layout: &Rc<Layout>) -> ElementId {
+        self.elements.push(Element {
+            layout: layout.clone(),
+            used: BTreeSet::new(),
+            whole: false,
+        });
+        self.elements.len() - 1
+    }
+
+    fn changed(&mut self, id: VectorId, change: Change) {
+        self.changes.push((id, change));
+        if self.closures > 0 && change == Change::Replaced {
+            self.replaced_in_closures.insert(id);
+        }
+    }
+
+    // --- Vectors -----------------------------------------------------------------------------
+
+    /// The vector that `value` is. If it is a new one, `out` declares its columns.
+    fn bind_vector(
+        &mut self,
+        mut value: Expr,
+        layout: &Rc<Layout>,
+        name: &str,
+        out: &mut Vec<Stmt>,
+    ) -> VectorId {
+        let span = value.span();
+        if let Expr::Var(var, _) = &value {
+            if let Some(id) = self.vector(var) {
+                return id;
+            }
+        }
+        match value {
+            Expr::VecLit { elems, .. } => {
+                let id = self.construct(layout, name, None, span, out);
+                for elem in elems {
+                    self.push(id, elem, span, out);
+                }
+                id
+            }
+            Expr::MethodCall { args, .. } if is_constructor(&value) => {
+                let capacity = args.into_iter().next().map(|arg| {
+                    let mut capacity = arg.expr;
+                    self.expr(&mut capacity);
+                    self.settle("cap", TypeExpr::U64, capacity, out)
+                });
+                self.construct(layout, name, capacity, span, out)
+            }
+            Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::MethodCallExpr { .. }
+            | Expr::IfExpr { .. }
+            | Expr::Match { .. } => {
+                let first = self.vectors.len();
+                self.pack(&mut value, layout, first);
+                let whole = self.fresh("vec");
+                out.push(bind(&whole, Some(layout.returned_ty()), value, span));
+                let id = self.new_vector(layout, name, false);
+                for (nth, column) in layout.columns.iter().enumerate() {
+                    out.push(Stmt::Let {
+                        mutable: true,
+                        name: self.vectors[id].columns[nth].clone(),
+                        ty: Some(column.repr.vec_ty()),
+                        value: Expr::FieldAccess {
+                            expr: Box::new(Expr::Var(whole.clone(), span)),
+                            field: Layout::returned_field(nth),
+                            span,
+                        },
+                        span,
+                    });
+                }
+                id
+            }
+            _ => {
+                let expr = refusal("this use of a vector of", layout, span);
+                out.push(Stmt::ExprStmt { expr, span });
+                self.construct(layout, name, None, span, out)
+            }
+        }
+    }
+
+    fn construct(
+        &mut self,
+        layout: &Rc<Layout>,
+        name: &str,
+        capacity: Option<Expr>,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> VectorId {
+        let id = self.new_vector(layout, name, true);
+        for (name, column) in self.vectors[id].columns.iter().zip(&layout.columns) {
+            out.push(Stmt::Let {
+                mutable: true,
+                name: name.clone(),
+                ty: Some(column.repr.vec_ty()),
+                value: column.repr.constructor(capacity.clone(), span),
+                span,
+            });
+        }
+        id
+    }
+
+    /// Turns `e`, which is a vector, into the struct that a function returns for it.
+    fn pack(&mut self, e: &mut Expr, layout: &Rc<Layout>, first: VectorId) {
+        let tail = Tail::Vector {
+            layout: layout.clone(),
+            first,
+        };
+        match e {
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.expr(cond);
+                self.block(then_blk, tail.clone());
+                self.block(else_blk, tail);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.arms(scrutinee, arms, &mut |lowering, body| {
+                lowering.pack(body, layout, first)
+            }),
+            _ => {
+                let mut stmts = Vec::new();
+                self.pack_after(e, layout, first, &mut stmts);
+                in_block(e, stmts);
+            }
+        }
+    }
+
+    /// `pack` for a place that can run statements before `e`.
+    fn pack_after(
+        &mut self,
+        e: &mut Expr,
+        layout: &Rc<Layout>,
+        first: VectorId,
+        out: &mut Vec<Stmt>,
+    ) {
+        let span = e.span();
+        match e {
+            Expr::IfExpr { .. } | Expr::Match { .. } => self.pack(e, layout, first),
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. }
+                if !is_constructor(e) =>
+            {
+                self.call(e)
+            }
+            _ => {
+                let value = std::mem::replace(e, Expr::UnitLit(span));
+                let id = self.bind_vector(value, layout, "ret", out);
+                *e = if id < first {
+                    refusal("a second owner for a vector of", layout, span)
+                } else {
+                    let column = |(nth, name): (usize, &String)| {
+                        let field = Layout::returned_field(nth);
+                        (field, Expr::Var(name.clone(), span))
+                    };
+                    let columns = self.vectors[id].columns.iter().enumerate();
+                    Expr::StructLit {
+                        name: layout.returned_struct(),
+                        fields: columns.map(column).collect(),
+                        span,
+                    }
+                };
+            }
+        }
+    }
+
+    /// `method` on the vector `id`, or None if no vector of structs has it. Only `get` and `len`
+    /// give a value.
+    fn vector_method(
+        &mut self,
+        id: VectorId,
+        method: &str,
+        args: Vec<CallArg>,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> Option<Expr> {
+        let mut args = args.into_iter().map(|arg| arg.expr);
+        let value = match (method, args.next(), args.next(), args.next()) {
+            ("len", None, None, None) => {
+                method_call(&self.vectors[id].columns[0], "len", Vec::new(), span)
+            }
+            ("get" | "get_unchecked", Some(index), None, None) => {
+                self.read_struct(id, index, method == "get", span)
+            }
+            ("push", Some(value), None, None) => {
+                self.push(id, value, span, out);
+                Expr::UnitLit(span)
+            }
+            ("set" | "set_unchecked", Some(mut index), Some(value), None) => {
+                self.expr(&mut index);
+                let index = self.settle("i", TypeExpr::U64, index, out);
+                let fields = self.fields(id, value, out, is_quiet);
+                self.set(id, index, fields, span, out);
+                Expr::UnitLit(span)
+            }
+            ("reserve", Some(mut capacity), None, None) => {
+                self.expr(&mut capacity);
+                let capacity = self.settle("cap", TypeExpr::U64, capacity, out);
+                for column in &self.vectors[id].columns {
+                    let expr = method_call(column, "reserve", vec![capacity.clone()], span);
+                    out.push(Stmt::ExprStmt { expr, span });
+                }
+                Expr::UnitLit(span)
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    fn push(&mut self, id: VectorId, value: Expr, span: Span, out: &mut Vec<Stmt>) {
+        for (nth, value) in self.fields(id, value, out, is_simple) {
+            let repr = self.vectors[id].layout.columns[nth].repr;
+            let column = &self.vectors[id].columns[nth];
+            let expr = method_call(column, "push", vec![repr.encode(value)], span);
+            out.push(Stmt::ExprStmt { expr, span });
+        }
+        self.changed(id, Change::Grown);
+    }
+
+    /// Each `set` checks the index, so the first one stops the program before any field changes.
+    fn set(
+        &mut self,
+        id: VectorId,
+        index: Expr,
+        fields: Vec<(usize, Expr)>,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
+        for (nth, value) in fields {
+            let repr = self.vectors[id].layout.columns[nth].repr;
+            let column = &self.vectors[id].columns[nth];
+            let args = vec![index.clone(), repr.encode(value)];
+            let expr = method_call(column, "set", args, span);
+            out.push(Stmt::ExprStmt { expr, span });
+        }
+        self.changed(id, Change::Replaced);
+    }
+
+    // --- Structs -----------------------------------------------------------------------------
+
+    /// The value for each column of a struct that goes into the vector `id`. Nothing is stored
+    /// before all fields have their value, and `out` computes them in the order of the program.
+    /// If `stays` holds for all of them, they need no variables.
+    fn fields(
+        &mut self,
+        id: VectorId,
+        value: Expr,
+        out: &mut Vec<Stmt>,
+        stays: fn(&Expr) -> bool,
+    ) -> Vec<(usize, Expr)> {
+        let layout = self.vectors[id].layout.clone();
+        let mut found = Vec::new();
+        let mut stmts = Vec::new();
+        self.split(value, &layout, &mut Vec::new(), &mut found, &mut stmts);
+
+        let mut values = BTreeMap::new();
+        for stmt in &stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } if stays(value) => {
+                    values.insert(name.clone(), value.clone());
+                }
+                _ => {
+                    out.extend(stmts);
+                    return found;
+                }
+            }
+        }
+        for (_, field) in &mut found {
+            let mut root = field;
+            while let Expr::FieldAccess { expr, .. } = root {
+                root = expr;
+            }
+            if let Expr::Var(name, _) = root {
+                if let Some(value) = values.get(name) {
+                    *root = value.clone();
+                }
+            }
+        }
+        found
+    }
+
+    /// `path` is the field that `value` belongs to, and empty for the whole struct.
+    fn split(
+        &mut self,
+        mut value: Expr,
+        layout: &Rc<Layout>,
+        path: &mut Vec<String>,
+        found: &mut Vec<(usize, Expr)>,
+        out: &mut Vec<Stmt>,
+    ) {
+        let span = value.span();
+        if let Some(nth) = layout.column(path) {
+            self.expr(&mut value);
+            let ty = layout.columns[nth].repr.value_ty();
+            found.push((nth, self.settle("f", ty, value, out)));
+            return;
+        }
+        if let Expr::StructLit { fields, .. } = value {
+            for (name, value) in fields {
+                path.push(name);
+                self.split(value, layout, path, found, out);
+                path.pop();
+            }
+            return;
+        }
+        let all = 0..layout.columns.len();
+        if path.is_empty() {
+            let copied = match &value {
+                Expr::Var(name, _) => self.element(name),
+                _ => None,
+            };
+            let copied = copied.or_else(|| {
+                let (id, index, checked) = self.element_read(&value)?;
+                let read = self.start_read(id, String::new(), index, checked, span, out);
+                self.elements[read.element].used.extend(all.clone());
+                let element = read.element;
+                out.extend(self.finish_read(read));
+                Some(element)
+            });
+            if let Some(element) = copied {
+                self.elements[element].used.extend(all.clone());
+                found.extend(all.map(|nth| (nth, Expr::Var(field_name(element, nth), span))));
+                return;
+            }
+        }
+        self.expr(&mut value);
+        let ty = path.is_empty().then(|| layout.struct_name.clone());
+        let whole = self.fresh("struct");
+        out.push(bind(&whole, ty.map(TypeExpr::Named), value, span));
+        for nth in all {
+            if let Some(rest) = layout.columns[nth].path.strip_prefix(path.as_slice()) {
+                let part = |expr, field: &String| Expr::FieldAccess {
+                    expr: Box::new(expr),
+                    field: field.clone(),
+                    span,
+                };
+                let field = rest.iter().fold(Expr::Var(whole.clone(), span), part);
+                found.push((nth, field));
+            }
+        }
+    }
+
+    /// A literal, or a variable that `out` declares with the value of `e`.
+    fn settle(&mut self, what: &str, ty: TypeExpr, e: Expr, out: &mut Vec<Stmt>) -> Expr {
+        if is_literal(&e) {
+            return e;
+        }
+        let span = e.span();
+        let name = self.fresh(what);
+        out.push(bind(&name, Some(ty), e, span));
+        Expr::Var(name, span)
+    }
+
+    /// `v[i]`, `v.get(i)` or `v.get_unchecked(i)`: the vector, the index and whether the read
+    /// checks it.
+    fn element_read(&self, e: &Expr) -> Option<(VectorId, Expr, bool)> {
+        match e {
+            Expr::TableIndex { table, key, .. } => {
+                Some((self.vector(table)?, (**key).clone(), true))
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if matches!(method.as_str(), "get" | "get_unchecked") => match args.as_slice() {
+                [index] => {
+                    let id = self.vector(receiver)?;
+                    Some((id, index.expr.clone(), method == "get"))
+                }
+                _ => None,
             },
-        );
-        stmt_idx += 1;
-        let mut hoist = Vec::new();
-        match &mut stmt {
+            _ => None,
+        }
+    }
+
+    fn start_read(
+        &mut self,
+        id: VectorId,
+        name: String,
+        mut index: Expr,
+        checked: bool,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> Read {
+        self.expr(&mut index);
+        if !matches!(index, Expr::Var(..)) {
+            index = self.settle("i", TypeExpr::U64, index, out);
+        }
+        let layout = self.vectors[id].layout.clone();
+        Read {
+            element: self.new_element(&layout),
+            name,
+            columns: self.vectors[id].columns.clone(),
+            index,
+            checked,
+            span,
+        }
+    }
+
+    /// The statements that read the fields that the program uses, now that all uses are known.
+    /// All columns have the same length, so one check is enough.
+    fn finish_read(&mut self, read: Read) -> Vec<Stmt> {
+        let span = read.span;
+        let element = &self.elements[read.element];
+        let layout = element.layout.clone();
+        let whole = element.whole;
+        let used: Vec<usize> = match whole {
+            true => (0..layout.columns.len()).collect(),
+            false => element.used.iter().copied().collect(),
+        };
+        let mut checked = read.checked;
+        let mut get = |column: &String| {
+            let method = if checked { "get" } else { "get_unchecked" };
+            checked = false;
+            method_call(column, method, vec![read.index.clone()], span)
+        };
+        let mut stmts = Vec::new();
+        for nth in &used {
+            let repr = layout.columns[*nth].repr;
+            let value = repr.decode(get(&read.columns[*nth]));
+            let name = field_name(read.element, *nth);
+            stmts.push(bind(&name, Some(repr.value_ty()), value, span));
+        }
+        if used.is_empty() && read.checked {
+            let check = get(&read.columns[0]);
+            *self.next += 1;
+            let name = format!("{INDEX_CHECK}{}", self.next);
+            stmts.push(bind(&name, None, check, span));
+        }
+        if whole {
+            let value = self.whole_struct(read.element, span);
+            let ty = TypeExpr::Named(layout.struct_name.clone());
+            stmts.push(bind(&read.name, Some(ty), value, span));
+        }
+        stmts
+    }
+
+    /// The struct with the fields of `element`. The drop pass knows by the name `__soa_read_`
+    /// that the vector still owns it.
+    fn whole_struct(&mut self, element: ElementId, span: Span) -> Expr {
+        let layout = self.elements[element].layout.clone();
+        *self.next += 1;
+        let name = format!("__soa_read_{}", self.next);
+        let ty = TypeExpr::Named(layout.struct_name.clone());
+        let mut columns = 0..layout.columns.len();
+        let value = self.struct_lit(&layout.struct_name, element, &mut columns, span);
+        let read = bind(&name, Some(ty), value, span);
+        Expr::Var(name, span).in_block(vec![read])
+    }
+
+    /// `columns` are in the order of the fields.
+    fn struct_lit(
+        &self,
+        name: &str,
+        element: ElementId,
+        columns: &mut std::ops::Range<usize>,
+        span: Span,
+    ) -> Expr {
+        let layout = &self.elements[element].layout;
+        let field = |field: &FieldDef| {
+            let nested = match self.program.types.resolve(&field.ty) {
+                TypeExpr::Named(name) if self.program.structs.contains_key(name) => Some(name),
+                _ => None,
+            };
+            let value = match nested {
+                Some(name) => self.struct_lit(name, element, columns, span),
+                None => {
+                    let nth = columns.next().expect("a column for each field");
+                    debug_assert_eq!(layout.columns[nth].path.last(), Some(&field.name));
+                    Expr::Var(field_name(element, nth), span)
+                }
+            };
+            (field.name.clone(), value)
+        };
+        Expr::StructLit {
+            name: name.into(),
+            fields: self.program.structs[name]
+                .fields
+                .iter()
+                .map(field)
+                .collect(),
+            span,
+        }
+    }
+
+    fn read_struct(&mut self, id: VectorId, index: Expr, checked: bool, span: Span) -> Expr {
+        let mut stmts = Vec::new();
+        let read = self.start_read(id, String::new(), index, checked, span, &mut stmts);
+        let element = read.element;
+        self.elements[element].used = (0..self.elements[element].layout.columns.len()).collect();
+        stmts.extend(self.finish_read(read));
+        let mut value = self.whole_struct(element, span);
+        in_block(&mut value, stmts);
+        value
+    }
+
+    /// Rewrites a field of an element to a read of its column.
+    fn projection(&mut self, e: &mut Expr) -> bool {
+        let span = e.span();
+        let Some((root, path)) = field_chain(e) else {
+            return false;
+        };
+        if let Expr::Var(name, _) = root {
+            let Some(element) = self.element(name) else {
+                return false;
+            };
+            let Some(nth) = self.elements[element].layout.column(&path) else {
+                return false;
+            };
+            self.elements[element].used.insert(nth);
+            *e = Expr::Var(field_name(element, nth), span);
+            return true;
+        }
+        let Some((id, mut index, checked)) = self.element_read(root) else {
+            return false;
+        };
+        let Some(nth) = self.vectors[id].layout.column(&path) else {
+            return false;
+        };
+        self.expr(&mut index);
+        let method = if checked { "get" } else { "get_unchecked" };
+        let element = method_call(&self.vectors[id].columns[nth], method, vec![index], span);
+        let repr = self.vectors[id].layout.columns[nth].repr;
+        *e = repr.decode(element);
+        if repr == Repr::Signed {
+            let name = self.fresh("f");
+            let read = bind(&name, Some(repr.value_ty()), e.clone(), span);
+            *e = Expr::Var(name, span).in_block(vec![read]);
+        }
+        true
+    }
+
+    // --- Statements --------------------------------------------------------------------------
+
+    fn block(&mut self, block: &mut Block, tail: Tail) {
+        let outside = self.scope.len();
+        let mut out = Vec::with_capacity(block.stmts.len());
+        let mut reads = Vec::new();
+        for stmt in std::mem::take(&mut block.stmts) {
+            self.stmt(stmt, &mut out, &mut reads);
+        }
+        if let Some(value) = &mut block.tail {
+            match &tail {
+                Tail::Value => self.expr(value),
+                Tail::Vector { layout, first } => {
+                    self.pack_after(value, layout, *first, &mut out);
+                }
+            }
+        }
+        for (at, read) in reads.into_iter().rev() {
+            let stmts = self.finish_read(read);
+            out.splice(at..at, stmts);
+        }
+        block.stmts = out;
+        self.scope.truncate(outside);
+    }
+
+    fn part(&mut self, part: Part<'_>) {
+        match part {
+            Part::Expr(e) => self.expr(e),
+            Part::Block(b) => self.block(b, Tail::Value),
+        }
+    }
+
+    /// `reads` gets the reads that belong at some place in `out` once the block is complete.
+    fn stmt(&mut self, mut stmt: Stmt, out: &mut Vec<Stmt>, reads: &mut Vec<(usize, Read)>) {
+        match stmt {
             Stmt::Let {
+                mutable,
                 name,
                 ty,
-                value,
+                mut value,
                 span,
-                ..
             } => {
-                // Case 1: Receiving a returned `Vec<S>` from a user function (`let ps = make_particles(10);`)!
-                if let Expr::Call { callee, .. } = value {
-                    if let Some(ret_layout) = sigs.ret_layouts.get(callee).cloned() {
-                        let s = *span;
-                        let vname = name.clone();
-                        lower_soa_expr(
-                            value,
-                            all_structs,
-                            layouts,
-                            sigs,
-                            soa_vars,
-                            &mut hoist,
-                            counter,
-                            lowered_count,
-                        );
-                        *counter += 1;
-                        let tmp = format!("__soa_ret_{}", *counter);
-                        out.extend(hoist);
-                        out.push(Stmt::Let {
-                            mutable: false,
-                            name: tmp.clone(),
-                            ty: Some(TypeExpr::Named(soa_ret_struct_name(
-                                &ret_layout.struct_name,
-                            ))),
-                            value: value.clone(),
-                            span: s,
-                        });
-                        for col in &ret_layout.columns {
-                            let (_, vty) = col_vec_ctor_and_ty(&col.leaf_ty);
-                            out.push(Stmt::Let {
-                                mutable: true,
-                                name: col_var_name(&vname, &col.col_suffix),
-                                ty: Some(TypeExpr::Named(vty.to_string())),
-                                value: Expr::FieldAccess {
-                                    expr: Box::new(Expr::Var(tmp.clone(), s)),
-                                    field: col.col_suffix.clone(),
-                                    span: s,
-                                },
-                                span: s,
-                            });
-                        }
-                        soa_vars.insert(vname, ret_layout);
-                        *lowered_count += 1;
-                        continue;
-                    }
+                let known = ty.clone().or_else(|| self.ty_of(&value));
+                let layout = known.as_ref().and_then(|t| self.program.vector_layout(t));
+                if let Some(layout) = layout {
+                    let old = self.vectors.len();
+                    let id = self.bind_vector(value, &layout, &name, out);
+                    self.vectors[id].shared |= id < old;
+                    self.declare(name, Binding::Vector(id));
+                    return;
                 }
-                // Case 2: Local `Vec<S>.new()` / `[S { ... }]` construction!
-                if let Some(sname) = extract_vec_struct_name(ty.as_ref(), value, layouts) {
-                    let layout = layouts[&sname].clone();
-                    let s = *span;
-                    let vname = name.clone();
-                    let mut cap_arg: Option<Expr> = None;
-                    let init_elems: Vec<Expr> = match value {
-                        Expr::VecLit { elems, .. } => {
-                            let mut es = std::mem::take(elems);
-                            for el in &mut es {
-                                lower_soa_expr(
-                                    el,
-                                    all_structs,
-                                    layouts,
-                                    sigs,
-                                    soa_vars,
-                                    &mut hoist,
-                                    counter,
-                                    lowered_count,
-                                );
-                            }
-                            es
-                        }
-                        Expr::MethodCall { method, args, .. }
-                            if method == "with_capacity" && !args.is_empty() =>
-                        {
-                            let mut c = args[0].expr.clone();
-                            lower_soa_expr(
-                                &mut c,
-                                all_structs,
-                                layouts,
-                                sigs,
-                                soa_vars,
-                                &mut hoist,
-                                counter,
-                                lowered_count,
-                            );
-                            cap_arg = Some(c);
-                            Vec::new()
-                        }
-                        _ => Vec::new(),
-                    };
-                    out.extend(hoist);
-                    let cap_var = if let Some(cap_e) = cap_arg {
-                        *counter += 1;
-                        let cname = format!("__soa_cap_{}", *counter);
-                        out.push(Stmt::Let {
-                            mutable: false,
-                            name: cname.clone(),
-                            ty: Some(TypeExpr::U64),
-                            value: cap_e,
-                            span: s,
-                        });
-                        Some(cname)
-                    } else {
-                        None
-                    };
-                    for col in &layout.columns {
-                        let (ctor, vty, ctor_args) = if let Some(ref cname) = cap_var {
-                            let (wc, vt) = col_vec_with_cap_ctor_and_ty(&col.leaf_ty);
-                            (
-                                wc,
-                                vt,
-                                vec![CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(cname.clone(), s),
-                                    span: s,
-                                }],
-                            )
-                        } else {
-                            let (nc, vt) = col_vec_ctor_and_ty(&col.leaf_ty);
-                            (nc, vt, Vec::new())
-                        };
-                        out.push(Stmt::Let {
-                            mutable: true,
-                            name: col_var_name(&vname, &col.col_suffix),
-                            ty: Some(TypeExpr::Named(vty.to_string())),
-                            value: Expr::MethodCall {
-                                receiver: "Vec".into(),
-                                method: ctor.into(),
-                                args: ctor_args,
-                                span: s,
-                            },
-                            span: s,
-                        });
-                    }
-                    for el in init_elems {
-                        emit_soa_push_stmts(&vname, &layout, el, s, counter, &mut out);
-                    }
-                    soa_vars.insert(vname, layout);
-                    *lowered_count += 1;
-                    continue;
+                if let (false, Some((id, index, checked))) = (mutable, self.element_read(&value)) {
+                    let read = self.start_read(id, name.clone(), index, checked, span, out);
+                    self.declare(name, Binding::Element(read.element));
+                    reads.push((out.len(), read));
+                    return;
                 }
-                lower_soa_expr(
+                self.expr(&mut value);
+                self.declare(name.clone(), Binding::Other(known));
+                out.push(Stmt::Let {
+                    mutable,
+                    name,
+                    ty,
                     value,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                out.extend(hoist);
-                out.push(stmt);
+                    span,
+                });
             }
-            Stmt::ExprStmt { expr, span } => {
-                if let Expr::MethodCall {
-                    receiver,
-                    method,
-                    args,
-                    ..
-                } = expr
-                {
-                    if let Some(layout) = soa_vars.get(receiver.as_str()).cloned() {
-                        let vname = receiver.clone();
-                        let s = *span;
-                        for a in args.iter_mut() {
-                            lower_soa_expr(
-                                &mut a.expr,
-                                all_structs,
-                                layouts,
-                                sigs,
-                                soa_vars,
-                                &mut hoist,
-                                counter,
-                                lowered_count,
-                            );
+            Stmt::ExprStmt { mut expr, span } => {
+                if let Expr::MethodCall { receiver, .. } = &expr {
+                    if let Some(id) = self.vector(receiver) {
+                        let Expr::MethodCall { method, args, .. } = expr else {
+                            unreachable!()
+                        };
+                        let layout = self.vectors[id].layout.clone();
+                        match self.vector_method(id, &method, args, span, out) {
+                            Some(Expr::UnitLit(_)) => {}
+                            Some(expr) => out.push(Stmt::ExprStmt { expr, span }),
+                            None => {
+                                let expr = refused_method(&method, &layout, span);
+                                out.push(Stmt::ExprStmt { expr, span });
+                            }
                         }
-                        match method.as_str() {
-                            "reserve" if !args.is_empty() => {
-                                let cap_e = args.remove(0).expr;
-                                out.extend(hoist);
-                                *counter += 1;
-                                let cname = format!("__soa_cap_{}", *counter);
-                                out.push(Stmt::Let {
-                                    mutable: false,
-                                    name: cname.clone(),
-                                    ty: Some(TypeExpr::U64),
-                                    value: cap_e,
-                                    span: s,
-                                });
-                                for col in &layout.columns {
-                                    out.push(Stmt::ExprStmt {
-                                        expr: Expr::MethodCall {
-                                            receiver: col_var_name(&vname, &col.col_suffix),
-                                            method: "reserve".into(),
-                                            args: vec![CallArg {
-                                                mode: ParamMode::Read,
-                                                expr: Expr::Var(cname.clone(), s),
-                                                span: s,
-                                            }],
-                                            span: s,
-                                        },
-                                        span: s,
-                                    });
-                                }
-                                continue;
-                            }
-                            "push" if !args.is_empty() => {
-                                let arg = args.remove(0).expr;
-                                out.extend(hoist);
-                                emit_soa_push_stmts(&vname, &layout, arg, s, counter, &mut out);
-                                continue;
-                            }
-                            "set" | "set_unchecked" if args.len() >= 2 => {
-                                let unchecked = method == "set_unchecked";
-                                let idx = args[0].expr.clone();
-                                let val = args[1].expr.clone();
-                                out.extend(hoist);
-                                emit_soa_set_stmts(
-                                    &vname, &layout, idx, val, unchecked, s, counter, &mut out,
-                                );
-                                continue;
-                            }
-                            _ => {}
-                        }
+                        return;
                     }
                 }
-                lower_soa_expr(
-                    expr,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                out.extend(hoist);
-                out.push(stmt);
+                if let Some(layout) = self.layout_of(&expr) {
+                    self.bind_vector(expr, &layout, "unused", out);
+                    return;
+                }
+                self.expr(&mut expr);
+                out.push(Stmt::ExprStmt { expr, span });
             }
             Stmt::Assign {
-                target,
+                target: LValue::Index { base, index, span },
+                value,
+                ..
+            } if self.vector(&base).is_some() => {
+                let id = self.vector(&base).unwrap();
+                let mut index = *index;
+                // The program computes the index after the fields.
+                let stays = if is_quiet(&index) {
+                    is_quiet
+                } else {
+                    is_literal
+                };
+                let fields = self.fields(id, value, out, stays);
+                self.expr(&mut index);
+                let index = self.settle("i", TypeExpr::U64, index, out);
+                self.set(id, index, fields, span, out);
+            }
+            Stmt::Assign {
+                target: LValue::Var(name, _),
+                op,
                 value,
                 span,
-                ..
-            } => {
-                lower_soa_expr(
-                    value,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                if let LValue::Index { base, index, .. } = target {
-                    if let Some(layout) = soa_vars.get(base.as_str()).cloned() {
-                        let vname = base.clone();
-                        let s = *span;
-                        lower_soa_expr(
-                            index,
-                            all_structs,
-                            layouts,
-                            sigs,
-                            soa_vars,
-                            &mut hoist,
-                            counter,
-                            lowered_count,
-                        );
-                        let idx_e = (**index).clone();
-                        let val_e = value.clone();
-                        out.extend(hoist);
-                        emit_soa_set_stmts(
-                            &vname, &layout, idx_e, val_e, false, s, counter, &mut out,
-                        );
-                        continue;
-                    }
+            } if self.vector(&name).is_some() => {
+                let id = self.vector(&name).unwrap();
+                let layout = self.vectors[id].layout.clone();
+                let first = self.vectors.len();
+                let new = self.bind_vector(value, &layout, &name, out);
+                if new < first {
+                    let expr = refusal("a second owner for a vector of", &layout, span);
+                    out.push(Stmt::ExprStmt { expr, span });
+                    return;
                 }
-                match target {
-                    LValue::TableField { key, .. } => {
-                        lower_soa_expr(
-                            key,
-                            all_structs,
-                            layouts,
-                            sigs,
-                            soa_vars,
-                            &mut hoist,
-                            counter,
-                            lowered_count,
-                        );
-                    }
-                    LValue::Index { index, .. } => {
-                        lower_soa_expr(
-                            index,
-                            all_structs,
-                            layouts,
-                            sigs,
-                            soa_vars,
-                            &mut hoist,
-                            counter,
-                            lowered_count,
-                        );
-                    }
-                    _ => {}
+                for nth in 0..layout.columns.len() {
+                    out.push(Stmt::Assign {
+                        target: LValue::Var(self.vectors[id].columns[nth].clone(), span),
+                        op,
+                        value: Expr::Var(self.vectors[new].columns[nth].clone(), span),
+                        span,
+                    });
                 }
-                out.extend(hoist);
-                out.push(stmt);
+                self.vectors[id].reassigned = Some(span);
+                self.changed(id, Change::Replaced);
             }
             Stmt::ForIn {
                 var,
                 iter,
                 body,
                 span,
-            } => {
-                if let Expr::Var(vname, _) = iter {
-                    if let Some(layout) = soa_vars.get(vname.as_str()).cloned() {
-                        let s = *span;
-                        let vname = vname.clone();
-                        let mut child_soa = soa_vars.clone();
-                        lower_soa_block(
-                            body,
-                            all_structs,
-                            layouts,
-                            sigs,
-                            cur_ret_soa,
-                            false,
-                            &mut child_soa,
-                            counter,
-                            lowered_count,
-                        );
-                        *counter += 1;
-                        let idx_name = format!("__soa_i_{}", *counter);
-                        let len_name = format!("__soa_n_{}", *counter);
-                        let first_col = col_var_name(&vname, &layout.columns[0].col_suffix);
-
-                        let loop_stmts = if var_only_used_via_leaf_paths(body, var, &layout) {
-                            // Zero-Materialization SoA Scalar Replacement!
-                            // Replaces `p.pos.x` directly with `__soa_ps_pos__x.get_unchecked(__soa_i)`.
-                            replace_leaf_paths_block(body, var, &vname, &idx_name, &layout);
-                            std::mem::take(&mut body.stmts)
-                        } else {
-                            let mut dummy_hoist = Vec::new();
-                            let elem_lit = build_soa_struct_read(
-                                &vname,
-                                &layout,
-                                all_structs,
-                                Expr::Var(idx_name.clone(), s),
-                                true,
-                                s,
-                                counter,
-                                &mut dummy_hoist,
-                            );
-                            let mut ls = Vec::with_capacity(1 + body.stmts.len());
-                            ls.push(Stmt::Let {
-                                mutable: false,
-                                name: var.clone(),
-                                ty: Some(TypeExpr::Named(layout.struct_name.clone())),
-                                value: elem_lit,
-                                span: s,
-                            });
-                            ls.extend(std::mem::take(&mut body.stmts));
-                            ls
-                        };
-
-                        out.push(Stmt::Let {
-                            mutable: false,
-                            name: len_name.clone(),
-                            ty: Some(TypeExpr::U64),
-                            value: Expr::MethodCall {
-                                receiver: first_col,
-                                method: "len".into(),
-                                args: Vec::new(),
-                                span: s,
-                            },
-                            span: s,
-                        });
-                        out.push(Stmt::ForRange {
-                            var: idx_name,
-                            start: Expr::IntLit(0, s),
-                            end: Expr::Var(len_name, s),
-                            body: Block {
-                                stmts: loop_stmts,
-                                tail: body.tail.take(),
-                                span: body.span,
-                            },
-                            span: s,
-                        });
-                        continue;
-                    }
-                }
-                lower_soa_expr(
-                    iter,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                let mut child_soa = soa_vars.clone();
-                lower_soa_block(
-                    body,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    cur_ret_soa,
-                    false,
-                    &mut child_soa,
-                    counter,
-                    lowered_count,
-                );
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::Return { value, span } => {
-                if let Some(v) = value {
-                    if let (Some(ret_layout), Expr::Var(vn, _)) = (cur_ret_soa, &*v) {
-                        if soa_vars.contains_key(vn) {
-                            *v = build_soa_ret_pack(vn, ret_layout, *span);
-                            out.push(stmt);
-                            continue;
-                        }
-                    }
-                    lower_soa_expr(
-                        v,
-                        all_structs,
-                        layouts,
-                        sigs,
-                        soa_vars,
-                        &mut hoist,
-                        counter,
-                        lowered_count,
-                    );
-                }
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::Fail { message, .. } => {
-                if let Some(m) = message {
-                    lower_soa_expr(
-                        m,
-                        all_structs,
-                        layouts,
-                        sigs,
-                        soa_vars,
-                        &mut hoist,
-                        counter,
-                        lowered_count,
-                    );
-                }
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                lower_soa_expr(
-                    cond,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                let mut c1 = soa_vars.clone();
-                lower_soa_block(
-                    then_blk,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    cur_ret_soa,
-                    false,
-                    &mut c1,
-                    counter,
-                    lowered_count,
-                );
-                if let Some(eb) = else_blk {
-                    let mut c2 = soa_vars.clone();
-                    lower_soa_block(
-                        eb,
-                        all_structs,
-                        layouts,
-                        sigs,
-                        cur_ret_soa,
-                        false,
-                        &mut c2,
-                        counter,
-                        lowered_count,
-                    );
-                }
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::While { cond, body, .. } => {
-                lower_soa_expr(
-                    cond,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                let mut c = soa_vars.clone();
-                lower_soa_block(
-                    body,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    cur_ret_soa,
-                    false,
-                    &mut c,
-                    counter,
-                    lowered_count,
-                );
-                out.extend(hoist);
-                out.push(stmt);
-            }
+            } => self.for_in(var, iter, body, span, out),
             Stmt::ForRange {
-                start, end, body, ..
+                ref var,
+                ref mut start,
+                ref mut end,
+                ref mut body,
+                ..
             }
             | Stmt::ParFor {
-                start, end, body, ..
+                ref var,
+                ref mut start,
+                ref mut end,
+                ref mut body,
+                ..
             } => {
-                lower_soa_expr(
-                    start,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                lower_soa_expr(
-                    end,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    &mut hoist,
-                    counter,
-                    lowered_count,
-                );
-                let mut c = soa_vars.clone();
-                lower_soa_block(
-                    body,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    cur_ret_soa,
-                    false,
-                    &mut c,
-                    counter,
-                    lowered_count,
-                );
-                out.extend(hoist);
+                let ty = {
+                    let types = &self.program.types;
+                    types.range_ty(start, end, &|name| self.var_ty(name))
+                };
+                self.expr(start);
+                self.expr(end);
+                self.declare(var.clone(), Binding::Other(Some(ty)));
+                self.block(body, Tail::Value);
+                self.scope.pop();
                 out.push(stmt);
             }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                let mut c = soa_vars.clone();
-                lower_soa_block(
-                    body,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    cur_ret_soa,
-                    false,
-                    &mut c,
-                    counter,
-                    lowered_count,
-                );
+            Stmt::Return {
+                value: Some(ref mut value),
+                ..
+            } if self.returned.is_some() => {
+                let layout = self.returned.clone().unwrap();
+                self.pack_after(value, &layout, 0, out);
                 out.push(stmt);
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {
+            _ => {
+                stmt_parts(&mut stmt, &mut |part| self.part(part));
                 out.push(stmt);
             }
         }
     }
-    if let Some(ref mut tail) = blk.tail {
-        if is_fn_root {
-            if let (Some(ret_layout), Expr::Var(vn, vspan)) = (cur_ret_soa, tail.as_ref()) {
-                if soa_vars.contains_key(vn) {
-                    **tail = build_soa_ret_pack(vn, ret_layout, *vspan);
-                    blk.stmts = out;
-                    return;
-                }
-            }
-        }
-        let mut hoist = Vec::new();
-        lower_soa_expr(
-            tail,
-            all_structs,
-            layouts,
-            sigs,
-            soa_vars,
-            &mut hoist,
-            counter,
-            lowered_count,
-        );
-        out.extend(hoist);
-    }
-    blk.stmts = out;
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn lower_soa_expr(
-    e: &mut Expr,
-    all_structs: &BTreeMap<String, StructDef>,
-    layouts: &BTreeMap<String, SoaStructLayout>,
-    sigs: &SoaSignatures,
-    soa_vars: &BTreeMap<String, SoaStructLayout>,
-    hoist: &mut Vec<Stmt>,
-    counter: &mut usize,
-    lowered_count: &mut usize,
-) {
-    // Normalize `Vec<u64|f64|str|u8|f32>.new()` and `.with_capacity(n)`
-    if let Expr::MethodCall {
-        receiver,
-        method,
-        args,
-        ..
-    } = e
-    {
-        if method == "new" {
-            match receiver.as_str() {
-                "Vec<u64>" => {
-                    *receiver = "Vec".into();
-                    return;
-                }
-                "Vec<f64>" => {
-                    *receiver = "Vec".into();
-                    *method = "new_f64".into();
-                    return;
-                }
-                "Vec<str>" => {
-                    *receiver = "Vec".into();
-                    *method = "new_str".into();
-                    return;
-                }
-                "Vec<u8>" => {
-                    *receiver = "Vec".into();
-                    *method = "new_u8".into();
-                    return;
-                }
-                "Vec<f32>" => {
-                    *receiver = "Vec".into();
-                    *method = "new_f32".into();
-                    return;
-                }
-                _ => {}
-            }
-        } else if method == "with_capacity" {
-            let mapped = match receiver.as_str() {
-                "Vec<u64>" => Some("with_capacity"),
-                "Vec<f64>" => Some("with_capacity_f64"),
-                "Vec<str>" => Some("with_capacity_str"),
-                "Vec<u8>" => Some("with_capacity_u8"),
-                "Vec<f32>" => Some("with_capacity_f32"),
+    fn for_in(
+        &mut self,
+        var: String,
+        mut iter: Expr,
+        mut body: Block,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) {
+        let Some(layout) = self.layout_of(&iter) else {
+            let elem = match self.ty_of(&iter) {
+                Some(TypeExpr::Named(name)) => vec_elem_ty(&name),
                 _ => None,
             };
-            if let Some(m) = mapped {
-                for a in args.iter_mut() {
-                    lower_soa_expr(
-                        &mut a.expr,
-                        all_structs,
-                        layouts,
-                        sigs,
-                        soa_vars,
-                        hoist,
-                        counter,
-                        lowered_count,
-                    );
+            self.expr(&mut iter);
+            self.declare(var.clone(), Binding::Other(elem));
+            self.block(&mut body, Tail::Value);
+            self.scope.pop();
+            out.push(Stmt::ForIn {
+                var,
+                iter,
+                body,
+                span,
+            });
+            return;
+        };
+        let id = self.bind_vector(iter, &layout, "iter", out);
+        let before = self.changes.len();
+        let element = self.new_element(&layout);
+        self.declare(var.clone(), Binding::Element(element));
+        self.block(&mut body, Tail::Value);
+        self.scope.pop();
+
+        let index = Expr::Var(self.fresh("i"), span);
+        let len = Expr::Var(self.fresh("n"), span);
+        let mut columns = self.vectors[id].columns.clone();
+        let read_len = method_call(&columns[0], "len", Vec::new(), span);
+        out.push(bind(var_name(&len), Some(TypeExpr::U64), read_len, span));
+        // The loop gives the elements that were there at its start.
+        if self.changes[before..].contains(&(id, Change::Replaced))
+            || self.replaced_in_closures.contains(&id)
+        {
+            for (nth, column) in layout.columns.iter().enumerate() {
+                let element = &self.elements[element];
+                if element.whole || element.used.contains(&nth) {
+                    columns[nth] = self.copy_column(&columns[nth], column.repr, &len, out);
                 }
-                *receiver = "Vec".into();
-                *method = m.into();
-                return;
             }
         }
+        let read = Read {
+            element,
+            name: var,
+            columns,
+            index: index.clone(),
+            checked: false,
+            span,
+        };
+        let stmts = self.finish_read(read);
+        body.stmts.splice(0..0, stmts);
+        out.push(Stmt::ForRange {
+            var: var_name(&index).into(),
+            start: Expr::IntLit(0, span),
+            end: len,
+            body,
+            span,
+        });
     }
 
-    // Data-Oriented SoA Column Projection (including nested `ps[i].pos.x`!):
-    // Reads ONLY the single targeted column without touching any other column!
-    if let Some((FieldChainRoot::TableIndex(tname, key_expr), path)) = extract_field_chain(e) {
-        if let Some(layout) = soa_vars.get(tname) {
-            if let Some(col) = layout.columns.iter().find(|c| c.path == path) {
-                let s = e.span();
-                let mut key_owned = key_expr.clone();
-                lower_soa_expr(
-                    &mut key_owned,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
-                let get_call = Expr::MethodCall {
-                    receiver: col_var_name(tname, &col.col_suffix),
-                    method: "get".into(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr: key_owned,
-                        span: s,
-                    }],
-                    span: s,
-                };
-                *e = decode_field_from_col(&col.leaf_ty, get_call, s);
-                return;
-            }
+    fn copy_column(&mut self, column: &str, repr: Repr, len: &Expr, out: &mut Vec<Stmt>) -> String {
+        let span = len.span();
+        let copy = self.fresh("copy");
+        if !repr.is_packed() {
+            let range = vec![Expr::IntLit(0, span), len.clone()];
+            let value = method_call(column, "slice", range, span);
+            out.push(bind(&copy, Some(repr.vec_ty()), value, span));
+            return copy;
         }
+        out.push(Stmt::Let {
+            mutable: true,
+            name: copy.clone(),
+            ty: Some(repr.vec_ty()),
+            value: repr.constructor(Some(len.clone()), span),
+            span,
+        });
+        let index = Expr::Var(self.fresh("i"), span);
+        let value = method_call(column, "get_unchecked", vec![index.clone()], span);
+        let expr = method_call(&copy, "push", vec![value], span);
+        out.push(Stmt::ForRange {
+            var: var_name(&index).into(),
+            start: Expr::IntLit(0, span),
+            end: len.clone(),
+            body: Block {
+                stmts: vec![Stmt::ExprStmt { expr, span }],
+                tail: None,
+                span,
+            },
+            span,
+        });
+        copy
     }
 
-    match e {
-        Expr::TableIndex { table, key, span } => {
-            lower_soa_expr(
-                key,
-                all_structs,
-                layouts,
-                sigs,
-                soa_vars,
-                hoist,
-                counter,
-                lowered_count,
-            );
-            if let Some(layout) = soa_vars.get(table.as_str()) {
-                let vname = table.clone();
-                let idx_e = (**key).clone();
-                let s = *span;
-                *e = build_soa_struct_read(
-                    &vname,
-                    layout,
-                    all_structs,
-                    idx_e,
-                    false,
-                    s,
-                    counter,
-                    hoist,
-                );
-            }
+    // --- Expressions -------------------------------------------------------------------------
+
+    fn expr(&mut self, e: &mut Expr) {
+        if self.projection(e) {
+            return;
         }
-        Expr::Call { callee, args, .. } => {
-            for a in args.iter_mut() {
-                lower_soa_expr(
-                    &mut a.expr,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
-            }
-            // Expand any `Vec<S>` argument into its $K$ SoA column variables preserving `ParamMode` (`Read`/`Mut`/`Take`)!
-            if let Some(pl) = sigs.param_layouts.get(callee) {
-                let orig_args = std::mem::take(args);
-                let mut new_args = Vec::with_capacity(orig_args.len() + 4);
-                for (arg, slot) in orig_args.into_iter().zip(pl.iter()) {
-                    if let (Some((expected_mode, layout)), Expr::Var(vname, vspan)) =
-                        (slot, &arg.expr)
-                    {
-                        if soa_vars.contains_key(vname) {
-                            let mode = if arg.mode != ParamMode::Read {
-                                arg.mode
-                            } else {
-                                *expected_mode
-                            };
-                            for col in &layout.columns {
-                                new_args.push(CallArg {
-                                    mode,
-                                    expr: Expr::Var(col_var_name(vname, &col.col_suffix), *vspan),
-                                    span: arg.span,
-                                });
-                            }
-                            continue;
-                        }
+        let span = e.span();
+        match e {
+            Expr::Var(name, _) => match self.lookup(name) {
+                Some(Binding::Vector(id)) => {
+                    let layout = &self.vectors[*id].layout;
+                    *e = refusal("this use of a vector of", layout, span);
+                }
+                Some(Binding::Element(id)) => {
+                    let id = *id;
+                    self.elements[id].whole = true;
+                }
+                Some(Binding::Other(_)) => {}
+                None => {
+                    let sig = self.program.fns.get(name.as_str());
+                    if sig.is_some_and(Signature::has_columns) {
+                        let what =
+                            format!("`{name}` as a value, because it has a vector of structs");
+                        *e = refused(&what, span);
                     }
-                    new_args.push(arg);
                 }
-                *args = new_args;
+            },
+            Expr::TableIndex { table, key, .. } => match self.vector(table) {
+                Some(id) => {
+                    let index = std::mem::replace(&mut **key, Expr::UnitLit(span));
+                    *e = self.read_struct(id, index, true, span);
+                }
+                None => self.expr(key),
+            },
+            Expr::VecLit { .. } if self.layout_of(e).is_some() => self.refuse_vector(e),
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
+                self.call_for_value(e)
             }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.arms(scrutinee, arms, &mut Self::expr),
+            Expr::Closure { params, body, .. } => {
+                let outside = self.scope.len();
+                for param in params.iter() {
+                    self.declare(param.clone(), Binding::Other(None));
+                }
+                self.closures += 1;
+                self.expr(body);
+                self.closures -= 1;
+                self.scope.truncate(outside);
+            }
+            Expr::Handle { body, arms, .. } => {
+                // The body runs the arms, so what they change has to be known first.
+                self.closures += 1;
+                for arm in arms {
+                    let outside = self.scope.len();
+                    for param in &arm.params {
+                        self.declare(param.clone(), Binding::Other(None));
+                    }
+                    self.expr(&mut arm.body);
+                    self.scope.truncate(outside);
+                }
+                self.closures -= 1;
+                self.expr(body);
+            }
+            _ => expr_parts(e, &mut |part| self.part(part)),
         }
-        Expr::MethodCall {
+    }
+
+    fn refuse_vector(&mut self, e: &mut Expr) {
+        if let Some(layout) = self.layout_of(e) {
+            *e = refusal("this use of a vector of", &layout, e.span());
+        }
+    }
+
+    fn arms(
+        &mut self,
+        scrutinee: &mut Expr,
+        arms: &mut [MatchArm],
+        body: &mut dyn FnMut(&mut Self, &mut Expr),
+    ) {
+        let types = &self.program.types;
+        let vars: Vec<Vec<(String, Binding)>> = arms
+            .iter()
+            .map(|arm| {
+                let vars = types.pattern_vars(&arm.pattern, scrutinee, &|name| self.var_ty(name));
+                let binding = |(name, ty): (&str, _)| (name.to_string(), Binding::Other(ty));
+                vars.into_iter().map(binding).collect()
+            })
+            .collect();
+        self.expr(scrutinee);
+        for (arm, vars) in arms.iter_mut().zip(vars) {
+            let outside = self.scope.len();
+            self.scope.extend(vars);
+            if let Some(guard) = &mut arm.guard {
+                self.expr(guard);
+            }
+            body(self, &mut arm.body);
+            self.scope.truncate(outside);
+        }
+    }
+
+    fn signature(&self, call: &Expr) -> Option<&'p Signature> {
+        let (receiver, method) = match call {
+            Expr::Call { callee, .. } if hides_fn(&self.var_ty(callee)) => return None,
+            Expr::Call { callee, .. } => return self.program.fns.get(callee),
+            Expr::MethodCall {
+                receiver, method, ..
+            } => match self.var_ty(receiver) {
+                None => (TypeExpr::Named(receiver.clone()), method),
+                Some(ty) => (ty?, method),
+            },
+            Expr::MethodCallExpr {
+                receiver, method, ..
+            } => (self.ty_of(receiver)?, method),
+            _ => return None,
+        };
+        match self.program.types.resolve(&receiver) {
+            TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => {
+                self.program.methods.get(&(name.clone(), method.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A call in a place that takes no vector of structs.
+    fn call_for_value(&mut self, e: &mut Expr) {
+        let span = e.span();
+        if let Expr::MethodCall {
             receiver,
             method,
             args,
-            span,
-        } => {
-            for a in args.iter_mut() {
-                lower_soa_expr(
-                    &mut a.expr,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
-            }
-            if let Some(layout) = soa_vars.get(receiver.as_str()) {
-                let vname = receiver.clone();
-                let s = *span;
-                match method.as_str() {
-                    "len" => {
-                        *receiver = col_var_name(&vname, &layout.columns[0].col_suffix);
-                    }
-                    "get" | "get_unchecked" if !args.is_empty() => {
-                        let unchecked = method == "get_unchecked";
-                        let idx_e = args[0].expr.clone();
-                        *e = build_soa_struct_read(
-                            &vname,
-                            layout,
-                            all_structs,
-                            idx_e,
-                            unchecked,
-                            s,
-                            counter,
-                            hoist,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            lower_soa_expr(
-                lhs,
-                all_structs,
-                layouts,
-                sigs,
-                soa_vars,
-                hoist,
-                counter,
-                lowered_count,
-            );
-            lower_soa_expr(
-                rhs,
-                all_structs,
-                layouts,
-                sigs,
-                soa_vars,
-                hoist,
-                counter,
-                lowered_count,
-            );
-        }
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
-        | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. } => {
-            lower_soa_expr(
-                expr,
-                all_structs,
-                layouts,
-                sigs,
-                soa_vars,
-                hoist,
-                counter,
-                lowered_count,
-            );
-        }
-        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-            for (_, v) in fields {
-                lower_soa_expr(
-                    v,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
-            }
-        }
-        Expr::FormatStr { parts, .. } => {
-            for p in parts {
-                if let FormatPart::Expr(ex) = p {
-                    lower_soa_expr(
-                        ex,
-                        all_structs,
-                        layouts,
-                        sigs,
-                        soa_vars,
-                        hoist,
-                        counter,
-                        lowered_count,
-                    );
-                }
-            }
-        }
-        Expr::VecLit { elems, .. } => {
-            for el in elems {
-                lower_soa_expr(
-                    el,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
             ..
-        } => {
-            lower_soa_expr(
-                cond,
-                all_structs,
-                layouts,
-                sigs,
-                soa_vars,
-                hoist,
-                counter,
-                lowered_count,
-            );
-            let mut c1 = soa_vars.clone();
-            lower_soa_block(
-                then_blk,
-                all_structs,
-                layouts,
-                sigs,
-                None,
-                false,
-                &mut c1,
-                counter,
-                lowered_count,
-            );
-            let mut c2 = soa_vars.clone();
-            lower_soa_block(
-                else_blk,
-                all_structs,
-                layouts,
-                sigs,
-                None,
-                false,
-                &mut c2,
-                counter,
-                lowered_count,
-            );
-        }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            lower_soa_expr(
-                scrutinee,
-                all_structs,
-                layouts,
-                sigs,
-                soa_vars,
-                hoist,
-                counter,
-                lowered_count,
-            );
-            for a in arms {
-                if let Some(g) = &mut a.guard {
-                    lower_soa_expr(
-                        g,
-                        all_structs,
-                        layouts,
-                        sigs,
-                        soa_vars,
-                        hoist,
-                        counter,
-                        lowered_count,
-                    );
-                }
-                lower_soa_expr(
-                    &mut a.body,
-                    all_structs,
-                    layouts,
-                    sigs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
+        } = e
+        {
+            if let Some(id) = self.vector(receiver) {
+                let mut stmts = Vec::new();
+                let method = std::mem::take(method);
+                let args = std::mem::take(args);
+                let value = self.vector_method(id, &method, args, span, &mut stmts);
+                let layout = &self.vectors[id].layout;
+                *e = value.unwrap_or_else(|| refused_method(&method, layout, span));
+                in_block(e, stmts);
+                return;
             }
         }
-        _ => {}
+        if let Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } = e
+        {
+            if let Some(layout) = self.layout_of(receiver) {
+                let mut stmts = Vec::new();
+                let vector = std::mem::replace(&mut **receiver, Expr::UnitLit(span));
+                let id = self.bind_vector(vector, &layout, "recv", &mut stmts);
+                let args = std::mem::take(args);
+                let value = self.vector_method(id, method, args, span, &mut stmts);
+                *e = value.unwrap_or_else(|| refused_method(method, &layout, span));
+                in_block(e, stmts);
+                return;
+            }
+        }
+        if is_constructor(e) || self.signature(e).is_some_and(|sig| sig.returned.is_some()) {
+            if let Some(layout) = self.layout_of(e) {
+                *e = refusal("this use of a vector of", &layout, span);
+                return;
+            }
+        }
+        self.call(e);
     }
+
+    /// Gives each vector in the arguments as its columns.
+    fn call(&mut self, e: &mut Expr) {
+        let sig = self.signature(e);
+        let span = e.span();
+        let mut stmts = Vec::new();
+        match e {
+            Expr::Call { args, .. } => self.args(args, sig, &mut stmts),
+            Expr::MethodCall { receiver, args, .. } => {
+                if let Some(element) = self.element(receiver) {
+                    self.elements[element].whole = true;
+                }
+                self.args(args, sig, &mut stmts);
+            }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let ty = self.ty_of(receiver);
+                self.expr(receiver);
+                self.args(args, sig, &mut stmts);
+                if !stmts.is_empty() {
+                    let name = self.fresh("recv");
+                    let value = std::mem::replace(&mut **receiver, Expr::UnitLit(span));
+                    stmts.insert(0, bind(&name, ty, value, span));
+                    *e = Expr::MethodCall {
+                        receiver: name,
+                        method: std::mem::take(method),
+                        args: std::mem::take(args),
+                        span,
+                    };
+                }
+            }
+            _ => {}
+        }
+        in_block(e, stmts);
+    }
+
+    fn args(&mut self, args: &mut Vec<CallArg>, sig: Option<&Signature>, out: &mut Vec<Stmt>) {
+        let param = |nth: usize| sig.and_then(|sig| sig.params.get(nth));
+        let layout = |nth: usize| param(nth).and_then(|p| p.layout.clone());
+        // A new vector is made before the call. What is to the left of it still runs first.
+        let is_new = |(nth, arg): (usize, &CallArg)| {
+            let named = matches!(&arg.expr, Expr::Var(name, _) if self.vector(name).is_some());
+            layout(nth).is_some() && !named
+        };
+        let last_new = args.iter().enumerate().rposition(is_new);
+
+        for (nth, mut arg) in std::mem::take(args).into_iter().enumerate() {
+            if let Some(layout) = layout(nth) {
+                let id = self.bind_vector(arg.expr, &layout, "arg", out);
+                let mode = match arg.mode {
+                    ParamMode::Read => param(nth).map_or(ParamMode::Read, |p| p.mode),
+                    mode => mode,
+                };
+                if mode != ParamMode::Read {
+                    self.changed(id, Change::Replaced);
+                }
+                args.extend(self.vectors[id].columns.iter().map(|column| CallArg {
+                    mode,
+                    expr: Expr::Var(column.clone(), arg.span),
+                    span: arg.span,
+                }));
+                continue;
+            }
+            let runs_first = last_new.is_some_and(|last| nth < last) && arg.mode == ParamMode::Read;
+            let is_place = match &arg.expr {
+                Expr::Var(name, _) => !matches!(
+                    self.var_ty(name),
+                    Some(Some(
+                        TypeExpr::U64
+                            | TypeExpr::I64
+                            | TypeExpr::F64
+                            | TypeExpr::Bool
+                            | TypeExpr::Str
+                    ))
+                ),
+                e => matches!(e, Expr::Closure { .. }),
+            };
+            self.expr(&mut arg.expr);
+            if runs_first && !is_place && !is_literal(&arg.expr) {
+                let name = self.fresh("arg");
+                let value = std::mem::replace(&mut arg.expr, Expr::Var(name.clone(), arg.span));
+                out.push(bind(
+                    &name,
+                    param(nth).map(|p| p.ty.clone()),
+                    value,
+                    arg.span,
+                ));
+            }
+            args.push(arg);
+        }
+    }
+}
+
+fn field_name(element: ElementId, nth: usize) -> String {
+    format!("__ax_soa_e{element}_{nth}")
+}
+
+fn var_name(var: &Expr) -> &str {
+    match var {
+        Expr::Var(name, _) => name,
+        _ => unreachable!("not a variable"),
+    }
+}
+
+fn in_block(e: &mut Expr, stmts: Vec<Stmt>) {
+    if !stmts.is_empty() {
+        let unit = Expr::UnitLit(e.span());
+        *e = std::mem::replace(e, unit).in_block(stmts);
+    }
+}
+
+/// `a` and `["b", "c"]` for `a.b.c`.
+fn field_chain(e: &Expr) -> Option<(&Expr, Vec<String>)> {
+    let mut path = Vec::new();
+    let mut root = e;
+    while let Expr::FieldAccess { expr, field, .. } = root {
+        path.push(field.clone());
+        root = expr;
+    }
+    path.reverse();
+    (!path.is_empty()).then_some((root, path))
+}
+
+/// `Vec<S>.new()`, or `Vec.new()` where a `Vec<S>` belongs.
+fn is_constructor(e: &Expr) -> bool {
+    matches!(e, Expr::MethodCall { receiver, method, .. }
+        if (receiver == "Vec" || receiver.starts_with("Vec<"))
+            && matches!(method.as_str(), "new" | "with_capacity"))
+}
+
+fn is_literal(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..)
+    )
+}
+
+/// Neither faults nor changes a variable.
+fn is_quiet(e: &Expr) -> bool {
+    is_literal(e) || matches!(e, Expr::Var(..))
+}
+
+/// Changes no variable and reads no container. It can still fault.
+fn is_simple(e: &Expr) -> bool {
+    match e {
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => is_simple(expr),
+        Expr::Binary { lhs, rhs, .. } => is_simple(lhs) && is_simple(rhs),
+        e => is_quiet(e),
+    }
+}
+
+/// No compiled engine has another layout for a vector of structs, so what has no columns stops
+/// the build with this message.
+fn refused(what: &str, span: Span) -> Expr {
+    Expr::Call {
+        callee: format!(
+            "{REFUSED_CALL}line {}: only the interpreter runs {what} so far",
+            span.line
+        ),
+        args: Vec::new(),
+        span,
+    }
+}
+
+fn refusal(what: &str, layout: &Layout, span: Span) -> Expr {
+    refused(&format!("{what} `{}`", layout.struct_name), span)
+}
+
+fn refused_method(method: &str, layout: &Layout, span: Span) -> Expr {
+    refusal(&format!("`{method}` on a vector of"), layout, span)
 }

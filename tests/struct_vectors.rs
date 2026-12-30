@@ -1,0 +1,200 @@
+//! A vector of structs gives the same values and faults on every engine, and leaves no
+//! allocation. The compiled engines keep a vector for each field.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{runs, ENGINES};
+use support::cli;
+
+const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+
+/// What a program can do with elements. `A`, `B` and `C` are values of the type `T` of the field
+/// `a`, and `k` makes 1, 2 and 3 of them.
+const FORMS: &[(&str, u64)] = &[
+    // Reads.
+    ("let v = [P { a: A, n: 4 }, P { a: B, n: 5 }]; k(v[1].a) * 10 + v.get(0).n", 24),
+    ("let v = [P { a: A, n: 4 }, P { a: B, n: 5 }]; let p = v[1]; k(p.a) * 10 + p.n", 25),
+    ("let v = [P { a: C, n: 4 }]; let x: T = v[0].a; k(x)", 3),
+    ("let v = [Q { p: P { a: B, n: 4 }, m: 6 }]; let q = v[0]; k(v[0].p.a) * 100 + k(q.p.a) * 10 + q.m", 226),
+    // A write computes all new values before it stores the first one.
+    ("let mut v = [P { a: A, n: 4 }, P { a: B, n: 5 }]; v[0] = P { n: v[1].n, a: v[1].a }; v[1] = P { a: C, n: v[0].n + 1 }; at(v, 0) * 100 + at(v, 1)", 2536),
+    ("let mut v = [D { a: A, b: B }]; v[0] = D { a: v[0].b, b: v[0].a }; k(v[0].a) * 10 + k(v[0].b)", 21),
+    ("let mut v: Vec<P> = Vec.new(); v.push(P { a: A, n: 4 }); v.push(v[0]); let p = v[1]; v.set(0, P { a: B, n: 9 }); v.push(p); at(v, 0) * 100 + at(v, 2)", 2914),
+    ("let mut v = [P { a: A, n: 4 }]; let mut p = v[0]; p.a = C; p.n += 3; let was = at(v, 0); v[0] = p; was * 100 + at(v, 0)", 1437),
+    ("let mut v = Vec<P>.new(); for i in 0..5 { v.push(P { a: if i == 3 { B } else { A }, n: v.len() }); } at(v, 3) * 100 + at(v, 4)", 2314),
+    // A loop over the elements sees the vector as it was.
+    ("let v = mk(3); let mut s = 0; for p in v { s = s * 10 + k(p.a) + p.n; } s", 234),
+    ("let mut v = mk(3); let mut s = 0; for p in v { v[2] = P { a: C, n: 9 }; v.push(p); s = s * 10 + k(p.a) + p.n; } s * 100 + at(v, 2)", 23439),
+    ("let mut v = mk(3); let mut i = 0; for p in v { v[i] = P { a: C, n: p.n }; i += k(p.a); } at(v, 0) + at(v, 2)", 64),
+    ("let v = mk(4); let mut s = 0; for i in 0..v.len() { if i == 1 { continue; } if i == 3 { break; } s += at(v, i); } s", 24),
+    // Arguments and results.
+    ("sum(mk(3)) * 100 + sum([P { a: C, n: 4 }])", 303),
+    ("let mut v = mk(1); add(mut v, C); add(mut v, B); at(v, 1) * 100 + at(v, 2)", 3727),
+    ("let v = mk(2); let p = first(v); k(p.a) * 100 + v[0].plus(v)", 104),
+    ("let v = either(0, 3); let w = either(1, 3); let u = either(2, 3); v.len() * 100 + w.len() * 10 + u.len()", 313),
+    ("let c = mk(2).len(); let v = if c == 2 { mk(3) } else { [P { a: C, n: 1 }] }; let w = match c { 0 => mk(1), n => mk(n + 2) }; v.len() * 10 + w.len()", 34),
+    ("let v = mk(2); let f = |i| k(v[i].a) * 10 + v[i].n; f(0) * 100 + f(1)", 1112),
+    // Other variables with the same name.
+    ("let v = mk(2); let x = at(v, 1); if x > 0 { let v = [D { a: B, b: C }]; if k(v[0].b) == 0 { return 0; } } let v = [7, 8]; v[0] * 100 + x", 712),
+    ("let v = mk(2); let p = [D { a: C, b: B }]; let mut s = 0; for p in v { s += p.n; } s * 10 + k(p[0].a)", 33),
+    ("let v = mk(2); let mut s = 0; for p in v { s = s * 10 + match E.X { n: 6 } { E.X(p) => p.n, E.Y => k(p.a) }; } s", 66),
+];
+
+const ITEMS: &str = "
+struct P { a: T, n: u64 }
+struct D { a: T, b: T }
+struct Q { p: P, m: u64 }
+enum E { X { n: u64 }, Y }
+impl P { fn plus(self, v: Vec<P>) -> u64 { k(self.a) + k(v[1].a) + v[1].n } }
+fn k(x: T) -> u64 { if IS_A { 1 } else { if IS_B { 2 } else { 3 } } }
+fn mk(n: u64) -> Vec<P> { let mut v = Vec<P>.new(); for i in 0..n { v.push(P { a: A, n: i + 1 }); } v }
+fn at(v: Vec<P>, i: u64) -> u64 { k(v[i].a) * 10 + v[i].n }
+fn first(v: Vec<P>) -> P { v[0] }
+fn sum(v: Vec<P>) -> u64 { let mut s = 0; for p in v { s += k(p.a); } s }
+fn add(mut v: Vec<P>, x: T) { v.push(P { a: x, n: 7 }); }
+fn either(c: u64, n: u64) -> Vec<P> { let x = mk(n); if c == 0 { return x; } let y = mk(1); if c == 1 { y } else { x } }
+";
+
+/// `source` with other text for some of its words.
+fn with_words(source: &str, words: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    let mut rest = source;
+    while let Some(first) = rest.chars().next() {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let end = match rest.find(|c| !is_word(c)) {
+            Some(0) => first.len_utf8(),
+            Some(end) => end,
+            None => rest.len(),
+        };
+        let (word, after) = rest.split_at(end);
+        let new = words.iter().find(|(name, _)| *name == word);
+        out += new.map_or(word, |(_, text)| text);
+        rest = after;
+    }
+    out
+}
+
+/// The numbers that a program prints.
+fn printed(source: &str, args: &[&str]) -> Vec<u64> {
+    let (out, _) = cli(source, args, 0);
+    out.lines().filter_map(|line| line.parse().ok()).collect()
+}
+
+#[test]
+fn every_form_works_with_every_type_of_field() {
+    let mut functions = String::new();
+    let mut main = String::new();
+    for (nth, (body, _)) in FORMS.iter().enumerate() {
+        functions += &format!("fn case_{nth}() -> u64 {{ {body} }}\n");
+        main += &format!(
+            "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
+             let left_{nth} = Mem.live_allocs(); Console.print(got_{nth});
+             if left_{nth} != live_{nth} {{ Console.print({nth}999999); }}\n"
+        );
+    }
+    let source =
+        format!("module m\n{ITEMS}{functions}fn main() -> u64 uses {{ Console }} {{ {main} 0 }}");
+    let expected: Vec<u64> = FORMS.iter().map(|(_, value)| *value).collect();
+    for [ty, a, b, c, is_a, is_b] in [
+        ["u64", "7", "8", "18446744073709551615", "x == A", "x == B"],
+        ["i64", "-9", "-1", "4", "x < -5", "x < 0"],
+        ["f64", "-0.5", "0.25", "3.0", "x < 0.0", "x < 1.0"],
+        [
+            "str",
+            "\"\"",
+            "\"b\"",
+            "\"a longer text\"",
+            "x == A",
+            "x == B",
+        ],
+        ["bool", "true", "false", "false", "x", "false"],
+    ] {
+        let words = [("T", ty), ("IS_A", is_a), ("IS_B", is_b)];
+        let source = with_words(&source, &words);
+        let source = with_words(&source, &[("A", a), ("B", b), ("C", c)]);
+        let values = printed(&source, &["run"]);
+        // Only two values have the type `bool`.
+        if ty != "bool" {
+            assert_eq!(values, expected, "{ty}");
+        }
+        for args in ENGINES[1..].iter().chain([&LLVM]) {
+            assert_eq!(printed(&source, args), values, "{ty}: {args:?}");
+        }
+    }
+}
+
+#[test]
+fn columns_belong_to_one_vector_and_one_field() {
+    let programs = [
+        ("struct Ball { v_x: u64, id: u64 }
+          struct Wall { x: u64, id: u64 }
+          fn main() -> u64 { let p = [Ball { v_x: 1, id: 0 }]; let p_v = [Wall { x: 2, id: 0 }]; p[0].v_x * 10 + p_v[0].x }", "12"),
+        ("struct I { c: u64 }
+          struct S { b__c: u64, b: I }
+          fn main() -> u64 { let s = [S { b__c: 1, b: I { c: 3 } }]; s[0].b__c * 10 + s[0].b.c }", "13"),
+        ("struct P { a: u64, b: u64 }
+          fn next(mut c: u64) -> u64 { c = c + 1; c }
+          fn main() -> u64 { let mut c = 0; let mut v = Vec<P>.new(); v.push(P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
+    ];
+    for (source, value) in programs {
+        let source = format!("module m\n{source}");
+        runs(&source, ENGINES, value);
+        runs(&source, &[LLVM], value);
+    }
+}
+
+#[test]
+fn an_unused_field_or_element_still_faults() {
+    let programs = [
+        ("let v = [P { a: 1, b: 10 / z }]; v[0].a", "div"),
+        (
+            "let mut v = Vec<P>.new(); v.push(P { a: 1, b: z - 1 }); v[0].a",
+            "underflow",
+        ),
+        (
+            "let v = [P { a: 1, b: 2 }]; let p = v[z + 1]; if z + 1 < v.len() { p.a } else { 0 }",
+            "out of bounds",
+        ),
+        (
+            "let v = [P { a: 1, b: 2 }]; let p = v[z + 1]; 7",
+            "out of bounds",
+        ),
+        (
+            "let mut v = [P { a: 1, b: 2 }]; v[z + 1] = P { a: 3, b: 4 }; 7",
+            "out of bounds",
+        ),
+    ];
+    for (body, fault) in programs {
+        let source = format!(
+            "module m
+             struct P {{ a: u64, b: u64 }}
+             fn f(z: u64) -> u64 {{ {body} }}
+             fn main() -> u64 {{ f(0) }}"
+        );
+        for args in ENGINES.iter().chain([&LLVM]) {
+            let exit = match (args[1..].first(), fault) {
+                (None, _) => 2,
+                (_, "out of bounds") => 102,
+                (Some(&"--jit"), _) => 1,
+                _ => 101,
+            };
+            let (out, err) = cli(&source, args, exit);
+            assert!((out + &err).contains(fault), "{args:?}: {body}");
+        }
+    }
+}
+
+#[test]
+fn a_use_that_columns_cannot_do_names_its_line() {
+    let source = "module m
+struct P { a: u64, b: u64 }
+fn main() -> u64 {
+    let mut v = [P { a: 1, b: 2 }];
+    let w = v;
+    v = [P { a: 3, b: 4 }];
+    v[0].a * 10 + w[0].a
+}";
+    runs(source, &ENGINES[..1], "31");
+    let (_, err) = cli(source, LLVM, 1);
+    assert!(err.contains("line 6: only the interpreter runs"), "{err}");
+}

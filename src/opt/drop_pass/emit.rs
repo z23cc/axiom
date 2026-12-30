@@ -178,10 +178,8 @@ pub(super) fn process_block(
                     &flags,
                     moves_tracked,
                 );
-                if let Expr::Call { callee, .. } = value {
-                    if ip.soa_ret_fns.contains(callee) {
-                        soa_ret_vars.insert(bname.clone());
-                    }
+                if matches!(ty, Some(TypeExpr::Named(n)) if n.starts_with("__SoaVec_")) {
+                    soa_ret_vars.insert(bname.clone());
                 }
                 let inferred_ty = ty
                     .clone()
