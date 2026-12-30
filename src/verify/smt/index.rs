@@ -216,8 +216,8 @@ impl<'a> ObligationIndex<'a> {
         if !f.requires.is_empty() || !f.ensures.is_empty() || f.decreases.is_some() {
             return true;
         }
-        let mut params = f.params.iter().filter(|p| p.mode != ParamMode::Read);
-        let mut found = self.is_refined(&f.ret_ty) || params.any(|p| self.is_refined(&p.ty));
+        let mut found =
+            self.is_refined(&f.ret_ty) || f.params.iter().any(|p| self.is_refined(&p.ty));
         walk_block(&f.body, &mut |node| {
             found |= match node {
                 Node::Stmt(stmt) => self.is_stmt_with_obligation(stmt),
@@ -244,6 +244,15 @@ impl<'a> ObligationIndex<'a> {
     }
 
     fn fills_refined_place(&self, expr: &Expr) -> bool {
+        if let Expr::Call { args, .. }
+        | Expr::MethodCall { args, .. }
+        | Expr::MethodCallExpr { args, .. } = expr
+        {
+            let mut lent = args.iter().filter(|a| a.mode == ParamMode::Mut);
+            if lent.any(|a| self.is_in_refined_field(&a.expr)) {
+                return true;
+            }
+        }
         match expr {
             Expr::StructLit { name, .. } => self.owners.contains(base_name(name)),
             Expr::VariantLit { typestate, .. } => self.owners.contains(base_name(typestate)),
@@ -254,21 +263,24 @@ impl<'a> ObligationIndex<'a> {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
+                let only_reads = matches!(method.as_str(), "len" | "sum");
                 self.callees.contains(method.as_str())
-                    || (method == "insert" && self.owners.contains(receiver.as_str()))
+                    || (!only_reads && self.owners.contains(receiver.as_str()))
             }
             Expr::MethodCallExpr {
                 receiver, method, ..
-            } => {
-                let mut place = receiver.as_ref();
-                let mut found = self.callees.contains(method.as_str());
-                while let Expr::FieldAccess { expr, field, .. } = place {
-                    found |= self.fields.contains(field.as_str());
-                    place = expr;
-                }
-                found
-            }
+            } => self.callees.contains(method.as_str()) || self.is_in_refined_field(receiver),
             _ => false,
         }
+    }
+
+    fn is_in_refined_field(&self, mut place: &Expr) -> bool {
+        while let Expr::FieldAccess { expr, field, .. } = place {
+            if self.fields.contains(field.as_str()) {
+                return true;
+            }
+            place = expr;
+        }
+        false
     }
 }

@@ -1,7 +1,9 @@
 use crate::ast::*;
 use crate::check::{check_module, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
-use crate::smt::{verify_pending, with_concrete_types, FnVerification, VerifyStatus};
+use crate::smt::{
+    functions_to_prove, verify_pending, with_concrete_types, FnVerification, VerifyStatus,
+};
 use crate::util::sha256::to_hex;
 use crate::verify::solver::cache_key;
 use std::collections::{BTreeMap, BTreeSet};
@@ -308,7 +310,13 @@ impl IncrementalDb {
                 .collect::<BTreeMap<String, String>>()
         };
         let spec_hashes = hex_by_name(|k| k.summary);
-        let full_hashes = hex_by_name(|k| k.key);
+        let mut full_hashes = hex_by_name(|k| k.key);
+        for name in functions_to_prove(m) {
+            full_hashes
+                .entry(name.into())
+                .or_default()
+                .push_str("+proof");
+        }
 
         // Detect which callees changed body while preserving their spec_hash!
         let mut body_only_changed = BTreeSet::new();
@@ -389,10 +397,8 @@ impl IncrementalDb {
 
         // Older versions stay cached for undo and branch switches, but not without bound.
         if self.proof_cache.len() > 2 * keys.len() + SPARE_PROOFS {
-            let current: BTreeSet<(&str, String)> =
-                keys.iter().map(|k| (k.name, to_hex(&k.key))).collect();
             self.proof_cache
-                .retain(|(name, hash), _| current.contains(&(name.as_str(), hash.clone())));
+                .retain(|(name, hash), _| full_hashes.get(name) == Some(hash));
         }
         self.last_spec_hashes.clone_from(&spec_hashes);
         self.last_full_hashes.clone_from(&full_hashes);

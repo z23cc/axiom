@@ -155,6 +155,17 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
         .collect()
 }
 
+/// The names of the functions that have something to prove. A type anywhere in the module can
+/// add one, also if the function does not use it.
+pub(super) fn functions_to_prove(m: &Module) -> Vec<&str> {
+    let index = ObligationIndex::new(m);
+    let functions = m.items.iter().filter_map(|it| match it {
+        Item::Fn(f) if index.needs_prover(f) => Some(f.name.as_str()),
+        _ => None,
+    });
+    functions.collect()
+}
+
 /// Only build the solver's definitions and reserve worker stacks for functions
 /// that need a proof. The caller supplies the source order, including cache hits.
 pub(super) fn verify_pending(
