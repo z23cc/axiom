@@ -1,20 +1,21 @@
-//! `axiom mcp` and `axiom daemon` as processes, as a client sees them.
+//! `axiom mcp`, `axiom daemon` and `axiom studio` as processes, as a client sees them.
 #![cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 use std::time::Duration;
 
-/// How long a client waits for a line.
+/// How long a client waits for a reply.
 const WAIT: Duration = Duration::from_secs(30);
 
 /// A server with a folder of its own. Both end with this value.
@@ -112,7 +113,7 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
-        let mut server = Server::start(&["daemon", "--socket", "d"]);
+        let mut server = Server::start(&["daemon", "--socket", "d", "--cache-dir", "cache"]);
         let mut log = BufReader::new(server.child.stderr.take().unwrap());
         let mut listening = String::new();
         log.read_line(&mut listening).unwrap();
@@ -124,7 +125,7 @@ impl Daemon {
         }
     }
 
-    fn ask(&self, request: &Value) -> std::io::Result<Value> {
+    fn send(&self, request: &Value) -> std::io::Result<Value> {
         let mut stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(WAIT))?;
         writeln!(stream, "{request}")?;
@@ -133,13 +134,105 @@ impl Daemon {
         Ok(serde_json::from_str(&line)?)
     }
 
-    fn run(&self, source: &str) -> Value {
-        let reply = self.ask(&json!({"cmd":"run", "source":source}));
+    fn ask(&self, cmd: &str, source: &str) -> Value {
+        let reply = self.send(&json!({"cmd":cmd, "source":source}));
         reply.unwrap_or_else(|e| Value::String(format!("no line: {e}")))
     }
 }
 
+struct Studio {
+    port: u16,
+    token: String,
+    _log: BufReader<ChildStdout>,
+    server: Server,
+}
+
+impl Studio {
+    fn start() -> Studio {
+        let mut server = Server::start(&["studio", "--port", "0"]);
+        let mut log = BufReader::new(server.child.stdout.take().unwrap());
+        let mut live = String::new();
+        log.read_line(&mut live).unwrap();
+        let address = live.trim_end().rsplit_once("http://127.0.0.1:");
+        let (port, token) = address.unwrap().1.split_once("/#").unwrap();
+        Studio {
+            port: port.parse().unwrap(),
+            token: token.to_owned(),
+            _log: log,
+            server,
+        }
+    }
+
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn connect(&self) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", self.port)).unwrap()
+    }
+
+    /// Sends `parts` as packets of their own. Returns the reply, as much as arrives in `wait`.
+    fn send(&self, parts: &[&str], wait: Duration) -> Reply {
+        let mut stream = self.connect();
+        stream.set_nodelay(true).unwrap();
+        stream.set_read_timeout(Some(wait)).unwrap();
+        for (nth, part) in parts.iter().enumerate() {
+            if nth > 0 {
+                thread::sleep(Duration::from_millis(200));
+            }
+            let _ = stream.write_all(part.as_bytes());
+        }
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        let reply = String::from_utf8_lossy(&reply);
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+        Reply {
+            status: head.lines().next().unwrap_or_default().to_owned(),
+            body: body.to_owned(),
+        }
+    }
+
+    fn page(&self, wait: Duration) -> Reply {
+        let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", self.host());
+        self.send(&[&request], wait)
+    }
+
+    /// What the page gets for `source`.
+    fn ask(&self, path: &str, source: &str) -> Value {
+        let length = source.len().to_string();
+        let headers = [("X-Axiom-Token", &*self.token), ("Content-Length", &length)];
+        let head = post(path, &self.host(), &headers);
+        let reply = self.send(&[&(head + source)], WAIT);
+        serde_json::from_str(&reply.body).unwrap_or(Value::String(reply.status))
+    }
+
+    /// The names of the folders for the files of a request.
+    fn folders(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(&self.server.folder).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.filter(|n| n.starts_with("axiom_studio_")).collect()
+    }
+}
+
+struct Reply {
+    status: String,
+    body: String,
+}
+
+fn post(path: &str, host: &str, headers: &[(&str, &str)]) -> String {
+    let headers = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"));
+    let headers: String = headers.collect();
+    format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n")
+}
+
+const OK: &str = "HTTP/1.1 200 OK";
 const ORDINARY: &str = "module m\nfn main() -> u64 { 42 }";
+const PRINTS: &str = "module m\nfn main() -> u64 uses { Console } { Console.print(\"it ran\"); 0 }";
+const ENDLESS_LOOP: &str =
+    "module m\nfn main() -> u64 { let mut i: u64 = 1; while i > 0 { i = i | 1; } i }";
+const STOPPED: &str = "the program was stopped after 3 s";
 
 #[test]
 fn a_program_cannot_write_on_the_stream_of_mcp() {
@@ -174,8 +267,6 @@ fn a_program_cannot_write_on_the_stream_of_mcp() {
 
 #[test]
 fn a_server_outlives_the_programs_that_it_runs() {
-    let endless_loop =
-        "module m\nfn main() -> u64 { let mut i: u64 = 1; while i > 0 { i = i | 1; } i }";
     let recursion = "module m
 fn r(n: u64) -> u64 { if n == 0 { 0 } else { r(n +% 1) +% 1 } }
 fn main() -> u64 { r(5) }";
@@ -185,11 +276,11 @@ fn main() -> u64 { r(5) }";
     };
     let daemon = |program: &str| {
         let server = Daemon::start();
-        [program, ORDINARY].map(|source| server.run(source))
+        [program, ORDINARY].map(|source| server.ask("run", source))
     };
     let servers = [("mcp", mcp as fn(&str) -> [Value; 2]), ("daemon", daemon)];
     let programs = [
-        (endless_loop, "the program was stopped after 3 s"),
+        (ENDLESS_LOOP, STOPPED),
         (recursion, "the program ended its process"),
     ];
     let wrong: Vec<_> = thread::scope(|scope| {
@@ -208,4 +299,154 @@ fn main() -> u64 { r(5) }";
         ends.flatten().collect()
     });
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_daemon_keeps_its_proofs_when_a_program_is_stopped() {
+    let proven = "module m
+fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";
+    let daemon = Daemon::start();
+    let first = daemon.ask("check", proven);
+    let stopped = daemon.ask("run", ENDLESS_LOOP);
+    let again = daemon.ask("check", proven);
+    assert_eq!(
+        (&first["z3_cache_hits"], &stopped["error"]),
+        (&json!(0), &json!(STOPPED))
+    );
+    assert!(again["z3_cache_hits"].as_u64() > Some(0), "{again}");
+}
+
+#[test]
+fn studio_serves_its_page_and_repairs_a_draft() {
+    let studio = Studio::start();
+    let page = studio.page(WAIT);
+    assert_eq!(page.status, OK);
+    assert!(page.body.contains("Axiom Studio"), "{}", page.body);
+    let draft = include_str!("../examples/verification/autofix_messy_draft.ax");
+    let fixed = studio.ask("/api/fix", draft);
+    assert_eq!(fixed["fully_proven"], true, "{fixed}");
+}
+
+#[test]
+fn studio_runs_a_program_only_for_its_own_page() {
+    let studio = Studio::start();
+    let length = PRINTS.len().to_string();
+    let own = studio.host();
+    let foreign = format!("evil.example:{}", studio.port);
+    let token = Some(studio.token.as_str());
+    let found = [
+        (&own, &own, token),
+        (&own, &foreign, token),
+        (&foreign, &foreign, token),
+        (&own, &own, None),
+        (&own, &own, Some("00000000000000000000000000000000")),
+    ]
+    .map(|(host, origin, token)| {
+        let origin = format!("http://{origin}");
+        let mut headers = vec![("Origin", origin.as_str()), ("Content-Length", &length)];
+        headers.extend(token.map(|token| ("X-Axiom-Token", token)));
+        let head = post("/api/run_native", host, &headers);
+        let reply = studio.send(&[&(head + PRINTS)], WAIT);
+        (reply.status, reply.body.contains("it ran"))
+    });
+    let refused = || ("HTTP/1.1 403 Forbidden".to_owned(), false);
+    let ran = (OK.to_owned(), true);
+    assert_eq!(found, [ran, refused(), refused(), refused(), refused()]);
+}
+
+#[test]
+fn studio_refuses_a_request_without_the_token_before_its_body() {
+    let studio = Studio::start();
+    let headers = [("Content-Length", "16000000")];
+    let head = post("/api/check", &studio.host(), &headers);
+    let reply = studio.send(&[&head], Duration::from_secs(5));
+    assert_eq!(reply.status, "HTTP/1.1 403 Forbidden");
+}
+
+#[test]
+fn studio_checks_the_whole_source_or_refuses_the_request() {
+    let studio = Studio::start();
+    let check = |source: &str, separate: bool, with_length: bool| {
+        let length = source.len().to_string();
+        let mut headers = vec![("X-Axiom-Token", studio.token.as_str())];
+        headers.extend(with_length.then_some(("Content-Length", length.as_str())));
+        let head = post("/api/check", &studio.host(), &headers);
+        let whole = head.clone() + source;
+        let parts = if separate {
+            vec![head.as_str(), source]
+        } else {
+            vec![whole.as_str()]
+        };
+        let reply = studio.send(&parts, WAIT);
+        let body: Value = serde_json::from_str(&reply.body).unwrap_or_default();
+        let status = body["data"]["status"].as_str();
+        status.map_or(reply.status, str::to_owned)
+    };
+    let wrong = "module m\nfn main() -> u64 { nope() }\n";
+    let after_blank_line =
+        "module m\r\nfn main() -> u64 { 1 }\r\n\r\nfn broken() -> u64 { nope() }\r\n";
+    let long = format!(
+        "module m\n// {}\nfn main() -> u64 {{ nope() }}\n",
+        "x".repeat(200_000)
+    );
+    let found = [
+        ("in a second packet", check(wrong, true, true)),
+        ("after a blank line", check(after_blank_line, false, true)),
+        ("after 64 KiB", check(&long, false, true)),
+        ("without a length", check(wrong, false, false)),
+    ];
+    let found = found.each_ref().map(|(what, status)| (*what, &**status));
+    assert_eq!(
+        found,
+        [
+            ("in a second packet", "TIER0_ERROR"),
+            ("after a blank line", "TIER0_ERROR"),
+            ("after 64 KiB", "TIER0_ERROR"),
+            ("without a length", "HTTP/1.1 411 Length Required"),
+        ]
+    );
+}
+
+#[test]
+fn studio_answers_beside_silent_connections_up_to_a_limit() {
+    let studio = Studio::start();
+    let soon = Duration::from_secs(5);
+    let mut silent = vec![studio.connect()];
+    let beside_one = studio.page(soon).status;
+    silent.resize_with(64, || studio.connect());
+    let beside_all = studio.page(soon).status;
+    drop(silent);
+    let free = (0..50).any(|_| {
+        thread::sleep(Duration::from_millis(100));
+        studio.page(soon).status == OK
+    });
+    assert_eq!(
+        (&*beside_one, &*beside_all, free),
+        (OK, "HTTP/1.1 503 Service Unavailable", true)
+    );
+}
+
+#[test]
+fn studio_goes_on_during_and_after_an_endless_program() {
+    let studio = Studio::start();
+    let mut had_folder = false;
+    let mut page_answers = true;
+    let stopped = thread::scope(|scope| {
+        let run = scope.spawn(|| studio.ask("/api/run_native", ENDLESS_LOOP));
+        while !run.is_finished() {
+            had_folder |= !studio.folders().is_empty();
+            page_answers &= studio.page(Duration::from_secs(2)).status == OK;
+            thread::sleep(Duration::from_millis(100));
+        }
+        run.join().unwrap()
+    });
+    let next = studio.ask("/api/run_native", PRINTS);
+    let next_ran = next["output"]
+        .as_str()
+        .is_some_and(|o| o.contains("it ran"));
+    assert_eq!(
+        (had_folder, page_answers, &stopped["error"], next_ran),
+        (true, true, &json!(STOPPED), true)
+    );
+    assert_eq!(studio.folders(), Vec::<String>::new());
 }

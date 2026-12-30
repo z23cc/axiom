@@ -32,7 +32,6 @@ use axiom::sha256::sha256_hex;
 use axiom::ship::{analyze_workspace_impact, ship_project};
 use axiom::sim::simulate_module;
 use axiom::smt::VerifyStatus;
-use axiom::studio::start_studio_background;
 use axiom::synth::{diff_verify_modules, synth_from_spec, DiffStatus};
 #[cfg(feature = "sqlite")]
 use axiom::tier_split::{split_fullstack, write_split_bundle};

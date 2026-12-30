@@ -173,3 +173,26 @@ pub fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) ->
     stream.write_all(body)?;
     stream.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+
+    #[test]
+    fn only_port_80_can_be_left_out_of_an_address() {
+        let found = [
+            (80, "localhost", "http://localhost"),
+            (80, "localhost:80", "http://localhost:80"),
+            (80, "evil.example", "http://evil.example"),
+            (80, "localhost", "http://localhost:8080"),
+            (8080, "localhost:8080", "http://localhost:8080"),
+            (8080, "localhost", "http://localhost"),
+            (8080, "localhost:8080", "http://localhost"),
+        ]
+        .map(|(port, host, origin)| {
+            let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}");
+            Request::parse(&head).unwrap().from_this_site(port).is_ok()
+        });
+        assert_eq!(found, [true, true, false, false, true, false, false]);
+    }
+}
