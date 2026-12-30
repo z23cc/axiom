@@ -98,6 +98,12 @@ Run `cargo test --test backend_matrix` with Clang and Node.js installed. Each sh
 
 For a release-to-release comparison, see [compiler and runtime benchmarks](bench/performance/README.md). The script checks program outputs and records cold and warm JIT times, incremental workspace checks, native build times and peak resident memory in separate columns.
 
+### Incremental compilation in the daemon
+
+The daemon keeps the last successfully checked inline source and its report in memory. An identical request can reuse that report and, when available, the linked native code. Each run still executes the program and each test request runs the tests. The daemon drops the syntax tree after the request. When a test or a fresh compilation needs the tree again, the daemon parses the source on demand.
+
+A source edit uses the per-function caches. A request with a path reloads the workspace and its imports. Inconclusive proofs are retried. The response field `compile_us` measures JIT compilation only. Measure a full request over the socket to include JSON decoding, checking and transport.
+
 ### SSA and allocation optimizations
 
 The SSA optimizer reuses dominating values and recognizes small associative trees of wrapping and bitwise operations. It preserves checked arithmetic order, floating-point order and potentially faulting calls. The checked unsigned SIMD reduction accumulates four independent pairs of 32-bit limbs before widening the result. Tests check carry and fault equivalence with Z3 and compare the runtime kernel to scalar results across alignment offsets and tails.
@@ -106,9 +112,17 @@ Inside explicit arenas, eligible loops with local numeric vectors can reclaim sc
 
 SSA bounds and capacity checks share a definition index for each optimization round. SIMD detection delays indexing stack slots until the loop shape matches. Native ARM64 and x86-64 reuse the SIMD candidates detected during function selection. The checked vector map handles eight u64 additions or subtractions per batch. It replays a failing batch in scalar order and preserves writes through the last successful element. Successful CLI execution can hand the checked module directly to the JIT. Full semantic graphs remain available for check reports, rejected programs and certificates.
 
-For custom single- and dual-column `@gpu` maps, `AXIOM_GPU_TRACE=1` writes one dispatch record to stderr with the device, reason, row count, pipeline cache status and threadgroup size. On macOS the trace separates pipeline lookup and creation (`pipeline_ns`) from the host wait from command submission through completion (`dispatch_ns`). `init_ns` is the time this call spent creating or waiting for the Metal device, mostly on the first call in a process. None of these fields measures CPU fallback execution. By default kernels use Metal from 65,536 rows. `AXIOM_GPU_DEVICE=measured` raises that to 262,144 for loop-free kernels with at most two arithmetic operators, close to where a warm M5 Max breaks even. The trace reports the limit as `threshold`. `AXIOM_GPU_DEVICE=cpu` forces the CPU path and `AXIOM_GPU_DEVICE=metal` requests Metal even below that limit.
+### Custom GPU maps
 
-The device does not change the result of a custom map. The compiler decides from types whether MSL can reproduce the CPU function. Integer and `bool` kernels can run on Metal, including checked and wrapping arithmetic, division, shifts, branches and loops. If an operation can overflow or divide by zero, Metal first finds the lowest faulting row without writing, then writes only the rows before it. The search evaluates each row a second time, which matters mostly for loops. The CPU continues from that row and raises the usual fault. The trace then shows `reason=replay`, with `device=mixed`, or `device=cpu` if the first row faults. `cpu_from` is the first row left to the CPU. Kernels that MSL cannot match always run on the CPU, even with `AXIOM_GPU_DEVICE=metal`, and the trace names the cause: `f64`, `call`, `parallel`, `arena`, `for_in`, `fail`, `type`, `variable`, `assignment` or `expression`. Over an integer column a `bool` kernel parameter reads the lowest bit and an `f64` parameter converts the number. An `f64` result stored in an integer column truncates toward zero and saturates. `AXIOM_GPU_THREADS` accepts 64, 128 or 256 (default), capped by device limits. After a failed in-place Metal command the runtime stops to prevent duplicate writes.
+For `Table.gpu_apply` and `Table.gpu_apply2`, the compiler selects one of three paths.
+
+- **Direct** runs a single Metal pass for eligible operations such as wrapping arithmetic and bitwise selection.
+- **Checked** finds the first faulting row on Metal before writing. A second pass computes and stores the rows preceding that row, or the whole column if every row passed. The CPU resumes at the faulting row to raise the usual error. This extra evaluation can increase the cost of a long loop.
+- **CPU only** runs the compiled row function when Metal cannot preserve its semantics, including `f64` computations. For integer columns, a `bool` parameter reads the low bit and an `f64` parameter receives a numeric conversion. Floating-point results written to integer columns truncate toward zero and saturate at the integer limits.
+
+Metal is attempted from 65,536 rows. Set `AXIOM_GPU_DEVICE=measured` to raise the threshold to 262,144 for loop-free kernels with at most two arithmetic operators. Use `cpu` to force CPU execution or `metal` to request Metal even for small tables. Unsupported kernels still use the CPU. `AXIOM_GPU_THREADS` accepts 64, 128 or 256 (default), capped by device limits. If a submitted in-place Metal command fails, execution stops to avoid applying a map twice.
+
+Set `AXIOM_GPU_TRACE=1` to see the actual device, reason, threshold, row count, pipeline cache status and threadgroup size on stderr. On replay, `cpu_from` gives the first row left for the CPU. The device is `mixed` if Metal committed a prefix or `cpu` when row zero faulted. On macOS, `init_ns` records Metal initialization and waiting, `pipeline_ns` covers pipeline lookup or creation, and `dispatch_ns` covers submission through completion. These timings exclude CPU fallback execution. See the [device comparison](bench/performance/README.md) for whole-call measurements.
 
 ## Ownership and native execution
 
@@ -268,7 +282,7 @@ LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. S
 - **Apple Silicon Metal 3 Hardware Tensor-Core Transformer & Dual-Column `@gpu fn` (`Gpu.flash_attention_f16` / `transformer_block_f16` / `softmax` / `matmul_f16_relu` / `rmsnorm` / `mlp_f16`)**:
   - **Hardware `simdgroup_half8x8` FlashAttention-2 (`Gpu.flash_attention_f16`, $D=64, B_r=32, B_c=32$, $O(N)$ DRAM, ZERO $O(N^2)$ matrix!)**: 4-simdgroup hardware MMA + warp-shuffle online softmax — **`N=2048` in `0.523 ms` (`2.05 TFLOPS`)**, **`N=4096` in `0.878–1.150 ms` (`3.74–4.89 TFLOPS`)**!
   - **Single-CommandBuffer Full Transformer Block (`Gpu.transformer_block_f16`)**: Fuses `RMSNorm → Simdgroup FlashAttention-2 → Residual → RMSNorm → GeLU FFN → Residual` in ONE GPU submission — **`N=2048` in `0.193 ms` (`5.55 TFLOPS`)**, **`N=4096` in `0.738 ms` (`5.82 TFLOPS`)**!
-  - **Dual-Column `@gpu fn` (`Table.gpu_apply2`)**: Write memory-safe multi-column GPU shaders compiled directly to Metal MSL — **`10M` rows (240 MB R/W) in `2.76 ms` (`87.0 GB/s`)**!
+  - **Dual-column maps** use `Table.gpu_apply2` to update a column from two inputs. See [custom GPU maps](#custom-gpu-maps) for execution and fault handling.
   - **Single-CommandBuffer 2-Stage `Gpu.softmax`**: **`4.19M` floats in `0.430 ms` (`78.0 GB/s`)**!
   - **Single-Pass Fused `Gpu.matmul_f16_relu`**: **`2048×2048` in `1.282 ms` (`13.40 TFLOPS` end-to-end)**, **`4096×4096` in `11.14 ms` (`12.34 TFLOPS` sustained end-to-end)**; pure `Gpu.matmul_f16` hits **`9.02 ms` (`15.23 TFLOPS`)**!
   - **Fused `Gpu.matmul_f16_gelu` (`4096×4096`: `17.31 ms` / `7.94 TFLOPS`)**, **2-Stage Single-CommandBuffer `Gpu.rmsnorm` (`4.19M` floats in `0.192 ms` = `175 GB/s`!)**, and **Single-CommandBuffer 2-Layer Transformer `Gpu.mlp_f16` (`2048×2048`: `4.643 ms` = `7.40 TFLOPS`)**!
@@ -377,7 +391,7 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **Zero-LLVM `MAP_JIT` Full App (`v16_singularity.ax`: Refinements + `Vec` + 3 Closures + `Json`/`Str` + Metal 3 GPU)** | **`0.236 ms` (`236 µs`) compile** (340 insns, ZERO LLVM/clang/ld/disk I/O!) \| Pure scalar `v14_zero_latency_jit.ax`: **`1.58 µs`** run! |
 | **Apple M5 Max Metal 3 `simdgroup_half8x8` FlashAttention-2 ($D=64, O(N)$ DRAM)** | `N=2048`: **`0.523 ms`** (**2.05 TFLOPS**) \| `N=4096`: **`0.878–1.150 ms`** (**3.74–4.89 TFLOPS**, 3.5× faster than v1.5!) |
 | **Apple M5 Max Single-CB Full Transformer Block (`Gpu.transformer_block_f16`)** | `N=2048`: **`0.193 ms`** (**5.55 TFLOPS**) \| `N=4096`: **`0.738 ms`** (**5.82 TFLOPS**, sub-ms full 4K Transformer layer!) |
-| **Dual-Column `@gpu fn` (`Table.gpu_apply2`, 10M rows = 240 MB R/W)** | **`2.76 ms`** (**87.0 GB/s** zero-copy Metal 3 Unified Memory!) |
+| **Dual-column maps** (`Table.gpu_apply2`) | The historical 2.76 ms result for 10M rows predates first-fault checking. Use [the crossover benchmark](bench/performance/README.md) to measure the current implementation. |
 | **Zero-Data-Race GCD `par_for` vs Sequential `for` (10M rows)** | `135.27 ms` → **`23.83 ms`** (**5.68× speedup**, bit-exact identical, ZERO `Arc<Mutex<T>>`, 0 ms Tier 0 race proof!) |
 | **Zero-GC Arena `Vec` (1M + NEON `sum`) + `Map` (100K set/get)** | **`11.19 ms`** end-to-end native execution (zero GC pauses, zero lifetime annotations) |
 | **Apple M5 Max Metal 3 Single-CB `Gpu.softmax` (4.19M fp32)** | **`0.430 ms`** (**78.0 GB/s**) |
