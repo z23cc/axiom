@@ -452,14 +452,7 @@ impl JsonObj {
         };
         let n: u64 = Str.len(json);
         let mut p: u64 = __json_skip_ws(json, 0, n);
-        if p >= n {
-            return obj;
-        }
-        if Str.byte_at(json, p) != 0x7B {
-            let end_v: u64 = __json_skip_value(json, p, n, 0);
-            if end_v <= n && __json_skip_ws(json, end_v, n) == n {
-                obj.key_spans.set(0, 1);
-            }
+        if p >= n || Str.byte_at(json, p) != 0x7B {
             return obj;
         }
         p = __json_skip_ws(json, p + 1, n);
@@ -516,7 +509,7 @@ impl JsonObj {
                             obj.set_null(key);
                             p = p + 4;
                         } else {
-                            let ve: u64 = __json_skip_value(json, p, n, 0);
+                            let ve: u64 = __json_skip_value(json, p, n, 1);
                             if ve > n {
                                 return obj;
                             }
@@ -779,7 +772,8 @@ impl Json {
         let n: u64 = Str.len(json);
         let start: u64 = __json_find_val_idx(json, key);
         let end: u64 = __json_skip_number(json, start, n);
-        if end > n {
+        let after: u64 = __json_skip_ws(json, end, n);
+        if after >= n || (Str.byte_at(json, after) != 0x2C && Str.byte_at(json, after) != 0x7D) {
             return 0;
         }
         let number: str = Str.slice(json, start, end);
