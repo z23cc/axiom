@@ -22,10 +22,14 @@ fn joined(ty: &TypeExpr, enums: &BTreeSet<String>) -> TypeExpr {
             add_parts(ty, enums, &mut parts);
             if parts.iter().any(|part| *part != parts[0]) {
                 for part in &mut parts {
-                    if let TypeExpr::Typestate(name, _) = part {
-                        if enums.contains(name.as_str()) {
-                            *part = TypeExpr::Named(std::mem::take(name));
-                        }
+                    let name = match part {
+                        TypeExpr::Typestate(name, _) => name.as_str(),
+                        // A type in brackets is kept as its text.
+                        TypeExpr::Named(text) => text.split_once('<').map_or("", |(name, _)| name),
+                        _ => continue,
+                    };
+                    if let Some(name) = enums.get(name) {
+                        *part = TypeExpr::Named(name.clone());
                     }
                 }
             }
