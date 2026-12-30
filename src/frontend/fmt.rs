@@ -2,6 +2,7 @@ use crate::ast::*;
 
 mod text;
 
+pub(crate) use text::same_meaning;
 pub use text::{comments, format_source, same_program};
 
 pub fn format_module(m: &Module) -> String {
@@ -683,6 +684,15 @@ fn receiver_at(e: &Expr, level: usize) -> String {
 
 pub fn format_expr(e: &Expr) -> String {
     expr_at(e, 0)
+}
+
+/// An expression that nothing binds to its neighbours, without brackets around all of it.
+pub(crate) fn clause_source(e: &Expr) -> String {
+    let text = format_expr(e);
+    match e {
+        Expr::Binary { .. } => text[1..text.len() - 1].to_string(),
+        _ => text,
+    }
 }
 
 fn expr_at(e: &Expr, level: usize) -> String {

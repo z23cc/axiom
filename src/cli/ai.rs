@@ -15,10 +15,28 @@ use crate::oracle::{
     trace_module_counterexamples,
 };
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::rewrite::{write_output, write_sources, SourceChange};
 use crate::workspace::load_workspace;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+
+/// Give the file at `path` the text that a tool made from `old`.
+fn write_source(path: &Path, old: &str, new: &str) {
+    if let Err(e) = write_sources(None, &[SourceChange { path, old, new }]) {
+        eprintln!("{e}");
+        process::exit(1);
+    }
+}
+
+/// What is known about a clause that is not proven.
+fn basis(clause: &crate::infer_specs::InferredClause) -> &'static str {
+    if clause.z3_proven {
+        ""
+    } else {
+        " (assumed: every caller in these files meets it)"
+    }
+}
 
 pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
@@ -75,8 +93,8 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 .unwrap_or(50_000);
             match crate::ai::cert::run_verify_loop(&src, iters) {
                 Ok(rep) => {
-                    if write_disk && rep.final_source != src {
-                        let _ = fs::write(path, &rep.final_source);
+                    if write_disk {
+                        write_source(path, &src, &rep.final_source);
                     }
                     if json_flag {
                         println!("{}", crate::ai::cert::render_verify_loop_json(&rep));
@@ -134,8 +152,8 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let rep =
                 crate::ai::bindgen::bindgen_c_header_with_opts(&hdr, &mod_name, pkg.as_deref());
             if let Some(out_path) = flag_val(args, "-o") {
-                if let Err(e) = fs::write(&out_path, &rep.axiom_source) {
-                    eprintln!("failed writing '{}': {}", out_path, e);
+                if let Err(e) = write_output(Path::new(&out_path), &rep.axiom_source) {
+                    eprintln!("{e}");
                     process::exit(1);
                 }
             }
@@ -273,8 +291,8 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let write_disk = args.iter().any(|a| a == "--write");
             match crate::ai::ship::ship_project(&src, &out_bin, iters, fast) {
                 Ok(rep) => {
-                    if write_disk && rep.final_source != src {
-                        let _ = fs::write(path, &rep.final_source);
+                    if write_disk {
+                        write_source(path, &src, &rep.final_source);
                     }
                     if json_flag {
                         println!("{}", crate::ai::ship::render_ship_json(&rep));
@@ -323,7 +341,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             match crate::ai::synth::synth_from_spec(&src) {
                 Ok(rep) => {
                     if write_disk {
-                        let _ = fs::write(path, &rep.synthesized_source);
+                        write_source(path, &src, &rep.synthesized_source);
                     }
                     if json_flag {
                         println!("{}", crate::ai::synth::render_synth_json(&rep));
@@ -358,11 +376,8 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let write_disk = args.iter().any(|a| a == "--write");
             match auto_fix_source(&src) {
                 Ok(rep) => {
-                    if write_disk && !rep.applied_fixes.is_empty() {
-                        if let Err(e) = fs::write(path, &rep.fixed_source) {
-                            eprintln!("failed writing fixed file: {}", e);
-                            process::exit(1);
-                        }
+                    if write_disk {
+                        write_source(path, &src, &rep.fixed_source);
                     }
                     if json_flag {
                         println!("{}", render_autofix_json(&rep));
@@ -374,6 +389,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                         );
                         for fix in &rep.applied_fixes {
                             println!("  ✨ {}", fix);
+                        }
+                        for why in &rep.refused {
+                            println!("  ✗ not applied: {}", why);
                         }
                         println!();
                         print!("{}", acp::render_check_human(&rep.final_check));
@@ -437,7 +455,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                             );
                         } else {
                             println!(
-                                "=== Axiom Workspace Infer-Specs ({} files): {} Z3-proven clause(s) | proven {}/{} -> {}/{} ===",
+                                "=== Axiom Workspace Infer-Specs ({} files): {} clause(s) | proven {}/{} -> {}/{} ===",
                                 wrep.files.len(),
                                 wrep.report.inferred.len(),
                                 wrep.report.proven_before,
@@ -461,8 +479,12 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                                     .map(|f| format!(" ({})", f))
                                     .unwrap_or_default();
                                 println!(
-                                    "  ✓ [fn {}{}] {} {{ {} }}",
-                                    c.fn_name, loc, c.kind, c.clause
+                                    "  ✓ [fn {}{}] {} {{ {} }}{}",
+                                    c.fn_name,
+                                    loc,
+                                    c.kind,
+                                    c.clause,
+                                    basis(c)
                                 );
                             }
                             if !written.is_empty() {
@@ -487,17 +509,14 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 });
                 match crate::infer_specs::infer_source_with_strength(&src, check_strength) {
                     Ok(rep) => {
-                        if write_disk && !rep.inferred.is_empty() {
-                            if let Err(e) = fs::write(path, &rep.annotated_source) {
-                                eprintln!("failed writing annotated file: {}", e);
-                                process::exit(1);
-                            }
+                        if write_disk {
+                            write_source(path, &src, &rep.annotated_source);
                         }
                         if json_flag {
                             println!("{}", crate::infer_specs::render_infer_specs_json(&rep));
                         } else {
                             println!(
-                                "=== Axiom Infer-Specs: {} Z3-proven clause(s) inferred | proven {}/{} -> {}/{} ===",
+                                "=== Axiom Infer-Specs: {} clause(s) inferred | proven {}/{} -> {}/{} ===",
                                 rep.inferred.len(),
                                 rep.proven_before,
                                 rep.total_fns,
@@ -508,7 +527,13 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                                 print!("{}", crate::synth::strength::human(rows));
                             }
                             for c in &rep.inferred {
-                                println!("  ✓ [fn {}] {} {{ {} }}", c.fn_name, c.kind, c.clause);
+                                println!(
+                                    "  ✓ [fn {}] {} {{ {} }}{}",
+                                    c.fn_name,
+                                    c.kind,
+                                    c.clause,
+                                    basis(c)
+                                );
                             }
                             if !write_disk && !rep.inferred.is_empty() {
                                 println!("\n{}", rep.annotated_source);
@@ -572,10 +597,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             match apply_transactional_patch(&src, &op) {
                 Ok(outcome) => {
                     if outcome.committed && write_disk {
-                        if let Err(e) = fs::write(path, &outcome.patched_source) {
-                            eprintln!("failed writing patched file: {}", e);
-                            process::exit(1);
-                        }
+                        write_source(path, &src, &outcome.patched_source);
                     }
                     if json_flag {
                         println!("{}", render_patch_json(&outcome));

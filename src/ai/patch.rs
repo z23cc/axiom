@@ -4,6 +4,7 @@ use crate::csg::semantic_hash;
 use crate::fmt;
 use crate::json;
 use crate::parser::{parse_block_str, parse_expr_str, parse_module};
+use crate::rewrite::{accept, rewrite, Edits};
 use crate::smt::VerifyStatus;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,7 @@ pub struct PatchOutcome {
     pub fn_name: String,
     pub op_kind: String,
     pub patched_source: String,
+    pub report: FullCheckReport,
     pub check_json: String,
     pub summary: String,
 }
@@ -45,13 +47,7 @@ pub struct PatchOutcome {
 /// Apply an atomic AST-level semantic patch (or batch of patches) with Axiom Lock & transactional verification.
 /// If Tier 0 fails or Tier 1 Z3 proof fails, `committed` is false (caller must not overwrite disk).
 pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome, String> {
-    let orig_mod = parse_module(src).map_err(|e| {
-        format!(
-            "source parse error at {}:{}: {}",
-            e.span.line, e.span.col, e.message
-        )
-    })?;
-    let mut patched_mod = orig_mod.clone();
+    let orig_mod = parse_source(src)?;
 
     // Axiom Lock snapshot: ALL existing function signatures + contracts MUST remain immutable!
     let specs_before: Vec<(String, String)> = orig_mod
@@ -66,7 +62,8 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
         })
         .collect();
 
-    let (fn_name, op_kind) = apply_patch_op_mut(&mut patched_mod, op)?;
+    let (patched_source, fn_name, op_kind) = apply_patch_op(src, op)?;
+    let patched_mod = parse_source(&patched_source)?;
 
     let axioms_preserved = specs_before.iter().all(|(name, before_h)| {
         patched_mod
@@ -81,7 +78,6 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
             .unwrap_or(false)
     });
 
-    let patched_source = fmt::format_module(&patched_mod);
     let report: FullCheckReport = acp::analyze_source(&patched_source)?;
     let check_json = acp::render_check_json(&report);
 
@@ -128,166 +124,152 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
         } else {
             src.to_string()
         },
+        report,
         check_json,
         summary,
     })
 }
 
-fn apply_patch_op_mut(patched_mod: &mut Module, op: &PatchOp) -> Result<(String, String), String> {
-    match op {
-        PatchOp::Batch(ops) => {
-            let mut last_name = patched_mod.name.clone();
-            for sub in ops {
-                let (n, _) = apply_patch_op_mut(patched_mod, sub)?;
-                last_name = n;
-            }
-            Ok((last_name, format!("batch({})", ops.len())))
+/// `src` with `op` in it, and the name and the kind of what has changed.
+fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String, String), String> {
+    if let PatchOp::Batch(ops) = op {
+        let mut text = src.to_string();
+        let mut last_name = parse_source(src)?.name;
+        for sub in ops {
+            (text, last_name, _) = apply_patch_op(&text, sub)?;
         }
+        return Ok((text, last_name, format!("batch({})", ops.len())));
+    }
+    let mut wanted = parse_source(src)?;
+    let mut edits = Edits::of(src)?;
+    let (name, kind) = match op {
+        PatchOp::Batch(_) => unreachable!(),
         PatchOp::AddFn { fn_src } => {
-            let wrapped = format!("module __patch_tmp\n{}\n", fn_src);
-            let tmp_mod = parse_module(&wrapped).map_err(|e| {
-                format!(
-                    "AddFn parse error at {}:{}: {}",
-                    e.span.line, e.span.col, e.message
-                )
-            })?;
-            let new_fn = tmp_mod
-                .items
-                .into_iter()
-                .find_map(|it| match it {
-                    Item::Fn(f) => Some(f),
-                    _ => None,
-                })
-                .ok_or_else(|| "AddFn expected a `fn ...` declaration".to_string())?;
+            let Item::Fn(new_fn) = parse_item(fn_src, "AddFn", "a `fn ...` declaration")? else {
+                return Err("AddFn expected a `fn ...` declaration".into());
+            };
             let name = new_fn.name.clone();
-            if patched_mod
-                .items
-                .iter()
-                .any(|it| matches!(it, Item::Fn(f) if f.name == name))
-            {
+            if functions(&mut wanted).any(|f| f.name == name) {
                 return Err(format!(
-                    "function `{}` already exists (use ReplaceBody)",
-                    name
+                    "function `{name}` already exists (use ReplaceBody)"
                 ));
             }
-            patched_mod.items.push(Item::Fn(new_fn));
-            Ok((name, "add_fn".to_string()))
+            wanted = with_item(src, fn_src)?;
+            edits.append(fn_src);
+            (name, "add_fn")
         }
         PatchOp::AddTest { test_src } => {
-            let wrapped = format!("module __patch_tmp\n{}\n", test_src);
-            let tmp_mod = parse_module(&wrapped).map_err(|e| {
-                format!(
-                    "AddTest parse error at {}:{}: {}",
-                    e.span.line, e.span.col, e.message
-                )
-            })?;
-            let new_test = tmp_mod
-                .items
-                .into_iter()
-                .find_map(|it| match it {
-                    Item::Test(t) => Some(t),
-                    _ => None,
-                })
-                .ok_or_else(|| "AddTest expected a `test \"...\" { ... }` block".to_string())?;
-            let name = new_test.name.clone();
-            patched_mod.items.push(Item::Test(new_test));
-            Ok((name, "add_test".to_string()))
+            let block = "a `test \"...\" { ... }` block";
+            let Item::Test(new_test) = parse_item(test_src, "AddTest", block)? else {
+                return Err(format!("AddTest expected {block}"));
+            };
+            wanted = with_item(src, test_src)?;
+            edits.append(test_src);
+            (new_test.name, "add_test")
         }
         PatchOp::FillHole {
             fn_name,
             hole_id,
             expr_src,
         } => {
-            let target_fn = patched_mod
-                .items
-                .iter_mut()
-                .find_map(|it| match it {
-                    Item::Fn(f) if &f.name == fn_name => Some(f),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "function '{}' not found in module '{}'",
-                        fn_name, patched_mod.name
-                    )
-                })?;
             let replacement = parse_expr_str(expr_src).map_err(|e| {
                 format!(
                     "patch expression parse error at {}:{}: {}",
                     e.span.line, e.span.col, e.message
                 )
             })?;
-            let mut counter = 0usize;
-            if !replace_hole_in_block(&mut target_fn.body, hole_id, &replacement, &mut counter) {
-                return Err(format!(
-                    "typed hole `?{}` not found in function '{}'",
-                    hole_id, fn_name
-                ));
+            let mut search = HoleSearch::default();
+            let body = &mut target(&mut wanted, fn_name)?.body;
+            replace_hole_in_block(body, hole_id, &replacement, &mut search);
+            let hole = search.replaced.ok_or_else(|| {
+                format!("typed hole `?{hole_id}` not found in function '{fn_name}'")
+            })?;
+            let range = edits.hole_range(&hole)?;
+            let bare = Edits::of(src)?.replacing(range.clone(), expr_src.trim())?;
+            if let Ok(text) = accept(src, bare, &wanted) {
+                return Ok((text, fn_name.clone(), "fill_hole".into()));
             }
-            Ok((fn_name.clone(), "fill_hole".to_string()))
+            edits.replace(range, format!("({})", expr_src.trim()));
+            (fn_name.clone(), "fill_hole")
         }
         PatchOp::ReplaceBody { fn_name, body_src } => {
-            let target_fn = patched_mod
-                .items
-                .iter_mut()
-                .find_map(|it| match it {
-                    Item::Fn(f) if &f.name == fn_name => Some(f),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "function '{}' not found in module '{}'",
-                        fn_name, patched_mod.name
-                    )
-                })?;
             let new_body = parse_block_str(body_src).map_err(|e| {
                 format!(
                     "patch body parse error at {}:{}: {}",
                     e.span.line, e.span.col, e.message
                 )
             })?;
-            target_fn.body = new_body;
-            Ok((fn_name.clone(), "replace_body".to_string()))
+            let body = &mut target(&mut wanted, fn_name)?.body;
+            edits.replace(edits.block_range(body)?, body_src.trim());
+            *body = new_body;
+            (fn_name.clone(), "replace_body")
         }
         PatchOp::AddGuard {
             fn_name,
             cond_src,
             return_expr_src,
         } => {
-            let target_fn = patched_mod
-                .items
-                .iter_mut()
-                .find_map(|it| match it {
-                    Item::Fn(f) if &f.name == fn_name => Some(f),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "function '{}' not found in module '{}'",
-                        fn_name, patched_mod.name
-                    )
-                })?;
-            let cond = parse_expr_str(cond_src)
+            parse_expr_str(cond_src)
                 .map_err(|e| format!("guard condition parse error: {}", e.message))?;
-            let ret_expr = parse_expr_str(return_expr_src)
+            parse_expr_str(return_expr_src)
                 .map_err(|e| format!("guard return expr parse error: {}", e.message))?;
-            let guard_stmt = Stmt::If {
-                cond,
-                then_blk: Block {
-                    stmts: vec![Stmt::Return {
-                        value: Some(ret_expr),
-                        span: Span::default(),
-                    }],
-                    tail: None,
-                    span: Span::default(),
-                },
-                else_blk: None,
-                span: Span::default(),
-            };
-            target_fn.body.stmts.insert(0, guard_stmt);
-            Ok((fn_name.clone(), "add_guard".to_string()))
+            let guard = parse_block_str(&format!(
+                "{{ if ({cond_src}) {{ return ({return_expr_src}); }} return; }}"
+            ))
+            .map_err(|e| format!("guard parse error: {}", e.message))?;
+            let guard = guard.stmts.into_iter().next();
+            let guard = guard.ok_or("the guard is not a statement")?;
+            target(&mut wanted, fn_name)?.body.stmts.insert(0, guard);
+            return Ok((rewrite(src, &wanted)?, fn_name.clone(), "add_guard".into()));
         }
+    };
+    Ok((accept(src, edits.apply()?, &wanted)?, name, kind.into()))
+}
+
+fn parse_source(src: &str) -> Result<Module, String> {
+    parse_module(src).map_err(|e| {
+        format!(
+            "source parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )
+    })
+}
+
+/// The one item in `src`.
+fn parse_item(src: &str, op: &str, expected: &str) -> Result<Item, String> {
+    let module = parse_module(&format!("module __patch_tmp\n{src}\n")).map_err(|e| {
+        format!(
+            "{op} parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )
+    })?;
+    match <[Item; 1]>::try_from(module.items) {
+        Ok([item]) if module.imports.is_empty() => Ok(item),
+        _ => Err(format!("{op} expected {expected} and nothing else")),
     }
+}
+
+/// The program `src` with `item` at its end.
+fn with_item(src: &str, item: &str) -> Result<Module, String> {
+    let mut wanted = parse_source(src)?;
+    let added = parse_module(&format!("module {}\n{item}\n", wanted.name));
+    let added = added.map_err(|e| e.message)?;
+    wanted.items.extend(added.items);
+    wanted.public_symbols.extend(added.public_symbols);
+    wanted.private_symbols.extend(added.private_symbols);
+    Ok(wanted)
+}
+
+fn functions(module: &mut Module) -> impl Iterator<Item = &mut FnDef> {
+    module.items.iter_mut().filter_map(|item| match item {
+        Item::Fn(f) => Some(f),
+        _ => None,
+    })
+}
+
+fn target<'a>(module: &'a mut Module, fn_name: &str) -> Result<&'a mut FnDef, String> {
+    let missing = format!("function '{fn_name}' not found in module '{}'", module.name);
+    functions(module).find(|f| f.name == fn_name).ok_or(missing)
 }
 
 pub fn render_patch_json(out: &PatchOutcome) -> String {
@@ -302,58 +284,81 @@ pub fn render_patch_json(out: &PatchOutcome) -> String {
     )
 }
 
-fn replace_hole_in_block(blk: &mut Block, hole_id: &str, rep: &Expr, counter: &mut usize) -> bool {
+#[derive(Default)]
+struct HoleSearch {
+    seen: usize,
+    replaced: Option<Expr>,
+}
+
+fn replace_hole_in_block(
+    blk: &mut Block,
+    hole_id: &str,
+    rep: &Expr,
+    search: &mut HoleSearch,
+) -> bool {
     for stmt in &mut blk.stmts {
-        if replace_hole_in_stmt(stmt, hole_id, rep, counter) {
+        if replace_hole_in_stmt(stmt, hole_id, rep, search) {
             return true;
         }
     }
     if let Some(ref mut tail) = blk.tail {
-        return replace_hole_in_expr(tail, hole_id, rep, counter);
+        return replace_hole_in_expr(tail, hole_id, rep, search);
     }
     false
 }
 
-fn replace_hole_in_stmt(stmt: &mut Stmt, hole_id: &str, rep: &Expr, counter: &mut usize) -> bool {
+fn replace_hole_in_stmt(
+    stmt: &mut Stmt,
+    hole_id: &str,
+    rep: &Expr,
+    search: &mut HoleSearch,
+) -> bool {
     match stmt {
-        Stmt::Let { value, .. } => replace_hole_in_expr(value, hole_id, rep, counter),
-        Stmt::Assign { value, .. } => replace_hole_in_expr(value, hole_id, rep, counter),
-        Stmt::Return { value: Some(v), .. } => replace_hole_in_expr(v, hole_id, rep, counter),
+        Stmt::Let { value, .. } => replace_hole_in_expr(value, hole_id, rep, search),
+        Stmt::Assign { value, .. } => replace_hole_in_expr(value, hole_id, rep, search),
+        Stmt::Return { value: Some(v), .. } => replace_hole_in_expr(v, hole_id, rep, search),
         Stmt::If {
             cond,
             then_blk,
             else_blk,
             ..
         } => {
-            replace_hole_in_expr(cond, hole_id, rep, counter)
-                || replace_hole_in_block(then_blk, hole_id, rep, counter)
+            replace_hole_in_expr(cond, hole_id, rep, search)
+                || replace_hole_in_block(then_blk, hole_id, rep, search)
                 || else_blk
                     .as_mut()
-                    .map(|eb| replace_hole_in_block(eb, hole_id, rep, counter))
+                    .map(|eb| replace_hole_in_block(eb, hole_id, rep, search))
                     .unwrap_or(false)
         }
         Stmt::While { cond, body, .. } => {
-            replace_hole_in_expr(cond, hole_id, rep, counter)
-                || replace_hole_in_block(body, hole_id, rep, counter)
+            replace_hole_in_expr(cond, hole_id, rep, search)
+                || replace_hole_in_block(body, hole_id, rep, search)
         }
         Stmt::ForRange {
             start, end, body, ..
         } => {
-            replace_hole_in_expr(start, hole_id, rep, counter)
-                || replace_hole_in_expr(end, hole_id, rep, counter)
-                || replace_hole_in_block(body, hole_id, rep, counter)
+            replace_hole_in_expr(start, hole_id, rep, search)
+                || replace_hole_in_expr(end, hole_id, rep, search)
+                || replace_hole_in_block(body, hole_id, rep, search)
         }
-        Stmt::ExprStmt { expr, .. } => replace_hole_in_expr(expr, hole_id, rep, counter),
+        Stmt::ExprStmt { expr, .. } => replace_hole_in_expr(expr, hole_id, rep, search),
         _ => false,
     }
 }
 
-fn replace_hole_in_expr(expr: &mut Expr, hole_id: &str, rep: &Expr, counter: &mut usize) -> bool {
+fn replace_hole_in_expr(
+    expr: &mut Expr,
+    hole_id: &str,
+    rep: &Expr,
+    search: &mut HoleSearch,
+) -> bool {
     if let Expr::Hole { name, .. } = expr {
-        *counter += 1;
-        let cur_id = name.clone().unwrap_or_else(|| format!("hole_{}", *counter));
+        search.seen += 1;
+        let cur_id = name
+            .clone()
+            .unwrap_or_else(|| format!("hole_{}", search.seen));
         if hole_id == "*" || hole_id == cur_id {
-            *expr = rep.clone();
+            search.replaced = Some(std::mem::replace(expr, rep.clone()));
             return true;
         }
         return false;
@@ -363,26 +368,26 @@ fn replace_hole_in_expr(expr: &mut Expr, hole_id: &str, rep: &Expr, counter: &mu
         | Expr::FieldAccess { expr: inner, .. }
         | Expr::Declassify { expr: inner, .. }
         | Expr::Sanitize { expr: inner, .. }
-        | Expr::Old(inner, _) => replace_hole_in_expr(inner, hole_id, rep, counter),
+        | Expr::Old(inner, _) => replace_hole_in_expr(inner, hole_id, rep, search),
         Expr::Binary { lhs, rhs, .. } => {
-            replace_hole_in_expr(lhs, hole_id, rep, counter)
-                || replace_hole_in_expr(rhs, hole_id, rep, counter)
+            replace_hole_in_expr(lhs, hole_id, rep, search)
+                || replace_hole_in_expr(rhs, hole_id, rep, search)
         }
-        Expr::TableIndex { key, .. } => replace_hole_in_expr(key, hole_id, rep, counter),
+        Expr::TableIndex { key, .. } => replace_hole_in_expr(key, hole_id, rep, search),
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
             .iter_mut()
-            .any(|(_, v)| replace_hole_in_expr(v, hole_id, rep, counter)),
+            .any(|(_, v)| replace_hole_in_expr(v, hole_id, rep, search)),
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args
             .iter_mut()
-            .any(|a| replace_hole_in_expr(&mut a.expr, hole_id, rep, counter)),
-        Expr::TierRpc { body, .. } => replace_hole_in_block(body, hole_id, rep, counter),
+            .any(|a| replace_hole_in_expr(&mut a.expr, hole_id, rep, search)),
+        Expr::TierRpc { body, .. } => replace_hole_in_block(body, hole_id, rep, search),
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            replace_hole_in_expr(scrutinee, hole_id, rep, counter)
+            replace_hole_in_expr(scrutinee, hole_id, rep, search)
                 || arms
                     .iter_mut()
-                    .any(|a| replace_hole_in_expr(&mut a.body, hole_id, rep, counter))
+                    .any(|a| replace_hole_in_expr(&mut a.body, hole_id, rep, search))
         }
         Expr::IfExpr {
             cond,
@@ -390,9 +395,9 @@ fn replace_hole_in_expr(expr: &mut Expr, hole_id: &str, rep: &Expr, counter: &mu
             else_blk,
             ..
         } => {
-            replace_hole_in_expr(cond, hole_id, rep, counter)
-                || replace_hole_in_block(then_blk, hole_id, rep, counter)
-                || replace_hole_in_block(else_blk, hole_id, rep, counter)
+            replace_hole_in_expr(cond, hole_id, rep, search)
+                || replace_hole_in_block(then_blk, hole_id, rep, search)
+                || replace_hole_in_block(else_blk, hole_id, rep, search)
         }
         _ => false,
     }

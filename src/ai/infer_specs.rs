@@ -14,20 +14,23 @@
 //! Check candidate clauses with Tier 1. Discard scalar postconditions that
 //! can be proved for an independent result under the same input constraints.
 
+use crate::ai::evidence;
 use crate::ast::*;
-use crate::fmt;
+use crate::fmt::{self, same_meaning};
 use crate::json;
 use crate::parser::{parse_expr_str, parse_module};
+use crate::rewrite::{is_inside, rewrite, write_sources, SourceChange};
 use crate::smt::{verify_module, verify_single_fn, with_concrete_types, VerifyStatus};
 use crate::synth::strength;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct InferredClause {
     pub fn_name: String,
     pub kind: String, // "requires" | "ensures" | "decreases" | "invariant"
     pub clause: String,
+    /// False for `requires`, which the function assumes and its callers are proven to meet.
     pub z3_proven: bool,
 }
 
@@ -43,6 +46,9 @@ pub struct InferSpecsReport {
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceInferSpecsReport {
+    pub root: PathBuf,
+    /// The texts of the files when they were read.
+    pub sources: BTreeMap<String, String>,
     pub files: Vec<String>,
     pub topo_order: Vec<String>,
     pub clause_files: BTreeMap<String, String>,
@@ -377,8 +383,7 @@ fn collect_safety_requires_in_expr(
                 },
                 BinOp::Mul => match (lhs.as_ref(), rhs.as_ref()) {
                     (Expr::Var(ln, _), Expr::Var(rn, _)) if is_u64(ln) && is_u64(rn) => {
-                        out.push(format!("{ln} <= 1000000000"));
-                        out.push(format!("{rn} <= 1000000000"));
+                        out.push(format!("{rn} == 0 || {ln} <= u64.MAX / {rn}"));
                     }
                     (Expr::Var(ln, _), Expr::IntLit(k, _)) if is_u64(ln) && *k > 1 => {
                         out.push(format!("{ln} <= u64.MAX / {k}"));
@@ -770,7 +775,9 @@ pub fn infer_source_with_strength(
             e.span.line, e.span.col, e.message
         )
     })?;
-    Ok(infer_module(&mut m, check_strength).0)
+    let (mut report, _) = infer_module(&mut m, check_strength, None);
+    report.annotated_source = rewrite(src, &m)?;
+    Ok(report)
 }
 
 /// Infer and Z3-prove missing contracts across a multi-file workspace (single file or directory)
@@ -801,9 +808,17 @@ pub fn infer_workspace_with_strength(
             }
         }
     }
-    let (report, topo_order) = infer_module(&mut ws.merged, check_strength);
-    let updated_files = project_inferred_specs_to_files(&ws.files, &ws.merged, &report.inferred);
+    let before = ws.merged.clone();
+    let own = own_modules(&ws.root_dir, &ws.files);
+    let (report, topo_order) = infer_module(&mut ws.merged, check_strength, Some(&own));
+    let updated_files = project_inferred_specs_to_files(&ws.files, &before, &ws.merged)?;
     Ok(WorkspaceInferSpecsReport {
+        root: ws.root_dir,
+        sources: ws
+            .files
+            .into_values()
+            .map(|(path, src, _)| (path.display().to_string(), src))
+            .collect(),
         files,
         topo_order,
         clause_files,
@@ -812,151 +827,153 @@ pub fn infer_workspace_with_strength(
     })
 }
 
-/// Project newly inferred Z3-proven clauses from a merged workspace module back onto each
-/// constituent `.ax` file's AST and format valid updated file sources.
-pub(crate) fn project_inferred_specs_to_files(
-    files: &BTreeMap<String, (std::path::PathBuf, String, Module)>,
-    merged: &Module,
-    inferred: &[InferredClause],
-) -> BTreeMap<String, String> {
-    let mut updated_files = BTreeMap::new();
-    if inferred.is_empty() {
-        return updated_files;
-    }
-    let changed_fns: BTreeSet<&str> = inferred.iter().map(|c| c.fn_name.as_str()).collect();
-    let inv_fns: BTreeSet<&str> = inferred
+pub(crate) type SourceFiles = BTreeMap<String, (PathBuf, String, Module)>;
+
+/// The modules with a file in the folder `root`. A tool must not change any other file.
+pub(crate) fn own_modules(root: &Path, files: &SourceFiles) -> BTreeSet<String> {
+    let own = files
         .iter()
-        .filter(|c| c.kind == "invariant")
-        .map(|c| c.fn_name.as_str())
+        .filter(|(_, (path, _, _))| is_inside(root, path));
+    own.map(|(name, _)| name.clone()).collect()
+}
+
+/// The new text of each file with a function that has more clauses in `after` than in `before`.
+/// Both are the merged module of `files`.
+pub(crate) fn project_inferred_specs_to_files(
+    files: &SourceFiles,
+    before: &Module,
+    after: &Module,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut updated_files = BTreeMap::new();
+    let pairs: Vec<(&FnDef, &FnDef)> = before
+        .items
+        .iter()
+        .zip(&after.items)
+        .filter_map(|pair| match pair {
+            (Item::Fn(old), Item::Fn(new)) if !same_meaning(old, new) => Some((old, new)),
+            _ => None,
+        })
         .collect();
-
-    let mut merged_fns: BTreeMap<(&str, &str), &FnDef> = BTreeMap::new();
-    for it in &merged.items {
-        if let Item::Fn(mf) = it {
-            if let Some(om) = mf.origin_module.as_deref() {
-                merged_fns.insert((om, mf.name.as_str()), mf);
+    for (mname, (path, src, module)) in files {
+        let prefix = format!("{mname}__");
+        let mut wanted = module.clone();
+        for item in &mut wanted.items {
+            let Item::Fn(f) = item else { continue };
+            let merged = pairs.iter().find(|(old, _)| {
+                old.origin_module.as_deref() == Some(mname)
+                    && old.name.strip_prefix(&prefix).unwrap_or(&old.name) == f.name
+            });
+            let Some((old, new)) = merged else { continue };
+            let added = |old: &[Expr], new: &[Expr]| -> Vec<Expr> {
+                let added = new.iter().skip(old.len()).cloned();
+                added.map(|e| in_own_module(e, &prefix)).collect()
+            };
+            f.requires.extend(added(&old.requires, &new.requires));
+            f.ensures.extend(added(&old.ensures, &new.ensures));
+            f.ensures_bind.clone_from(&new.ensures_bind);
+            if old.decreases.is_none() {
+                let measure = new.decreases.clone();
+                f.decreases = measure.map(|e| in_own_module(e, &prefix));
             }
+            for (at, stmt) in f.body.stmts.iter_mut().enumerate() {
+                if let (
+                    Stmt::While { invariants, .. },
+                    Some(Stmt::While {
+                        invariants: old, ..
+                    }),
+                    Some(Stmt::While {
+                        invariants: new, ..
+                    }),
+                ) = (stmt, old.body.stmts.get(at), new.body.stmts.get(at))
+                {
+                    invariants.extend(added(old, new));
+                }
+            }
+        }
+        let new_src = rewrite(src, &wanted)?;
+        if new_src != *src {
+            updated_files.insert(path.display().to_string(), new_src);
         }
     }
-
-    for (mname, (fpath, orig_src, orig_mod)) in files {
-        if mname.starts_with("<stdlib>/") || !fpath.is_file() {
-            continue;
-        }
-        let mut file_mod = orig_mod.clone();
-        let mut file_changed = false;
-        let mangled_prefix = format!("{mname}__");
-        for it in &mut file_mod.items {
-            let Item::Fn(ff) = it else { continue };
-            let mangled_name = format!("{mangled_prefix}{}", ff.name);
-            let mf_opt = merged_fns
-                .get(&(mname.as_str(), ff.name.as_str()))
-                .or_else(|| merged_fns.get(&(mname.as_str(), mangled_name.as_str())))
-                .copied();
-            let Some(mf) = mf_opt else { continue };
-            if !changed_fns.contains(mf.name.as_str()) {
-                continue;
-            }
-            for req in &mf.requires {
-                let rs = fmt::format_expr(req);
-                if !ff.requires.iter().any(|e| fmt::format_expr(e) == rs) {
-                    ff.requires.push(req.clone());
-                    file_changed = true;
-                }
-            }
-            if !mf.ensures.is_empty() {
-                if ff.ensures_bind.is_none() {
-                    ff.ensures_bind = mf.ensures_bind.clone();
-                }
-                for ens in &mf.ensures {
-                    let es = fmt::format_expr(ens);
-                    if !ff.ensures.iter().any(|e| fmt::format_expr(e) == es) {
-                        ff.ensures.push(ens.clone());
-                        file_changed = true;
-                    }
-                }
-            }
-            if ff.decreases.is_none() && mf.decreases.is_some() {
-                ff.decreases = mf.decreases.clone();
-                file_changed = true;
-            }
-            if inv_fns.contains(mf.name.as_str()) {
-                sync_while_invariants(&mut ff.body, &mf.body);
-                file_changed = true;
-            }
-        }
-        if file_changed {
-            let new_src = fmt::format_module(&file_mod);
-            if new_src != *orig_src && parse_module(&new_src).is_ok() {
-                updated_files.insert(fpath.display().to_string(), new_src);
-            }
-        }
-    }
-    updated_files
+    Ok(updated_files)
 }
 
-fn sync_while_invariants(dst: &mut Block, src: &Block) {
-    for (ds, ss) in dst.stmts.iter_mut().zip(src.stmts.iter()) {
-        match (ds, ss) {
-            (
-                Stmt::While {
-                    invariants: di,
-                    body: db,
-                    ..
-                },
-                Stmt::While {
-                    invariants: si,
-                    body: sb,
-                    ..
-                },
-            ) => {
-                for inv in si {
-                    let is = fmt::format_expr(inv);
-                    if !di.iter().any(|e| fmt::format_expr(e) == is) {
-                        di.push(inv.clone());
-                    }
-                }
-                sync_while_invariants(db, sb);
+/// `e` with the names that its module has given to its own functions.
+fn in_own_module(mut e: Expr, prefix: &str) -> Expr {
+    match &mut e {
+        Expr::Call { callee, args, .. } => {
+            if let Some(name) = callee.strip_prefix(prefix) {
+                *callee = name.to_string();
             }
-            (
-                Stmt::If {
-                    then_blk: dt,
-                    else_blk: de,
-                    ..
-                },
-                Stmt::If {
-                    then_blk: st,
-                    else_blk: se,
-                    ..
-                },
-            ) => {
-                sync_while_invariants(dt, st);
-                if let (Some(deb), Some(seb)) = (de, se) {
-                    sync_while_invariants(deb, seb);
-                }
+            for arg in args {
+                arg.expr = in_own_module(arg.expr.clone(), prefix);
             }
-            _ => {}
         }
+        Expr::MethodCall { args, .. } => {
+            for arg in args {
+                arg.expr = in_own_module(arg.expr.clone(), prefix);
+            }
+        }
+        Expr::Unary { expr, .. } => **expr = in_own_module((**expr).clone(), prefix),
+        Expr::Binary { lhs, rhs, .. } => {
+            **lhs = in_own_module((**lhs).clone(), prefix);
+            **rhs = in_own_module((**rhs).clone(), prefix);
+        }
+        _ => {}
+    }
+    e
+}
+
+/// Whether the file of `f` can write `clause`: it consists of values, operators, methods and calls
+/// of functions of the same module.
+fn is_writable(clause: &Expr, f: &FnDef, m: &Module) -> bool {
+    let args = |args: &[CallArg]| args.iter().all(|a| is_writable(&a.expr, f, m));
+    match clause {
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::Var(..) => true,
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => is_writable(expr, f, m),
+        Expr::Binary { lhs, rhs, .. } => is_writable(lhs, f, m) && is_writable(rhs, f, m),
+        Expr::MethodCall { args: list, .. } => args(list),
+        Expr::Call {
+            callee, args: list, ..
+        } => {
+            let own = |it: &Item| matches!(it, Item::Fn(g) if g.name == *callee && g.origin_module == f.origin_module);
+            m.items.iter().any(own) && args(list)
+        }
+        _ => false,
     }
 }
 
-/// Write every updated `.ax` file from `WorkspaceInferSpecsReport` cleanly to disk.
+/// Write every updated `.ax` file from `WorkspaceInferSpecsReport` to disk, or none of them.
 pub fn write_workspace_infer_specs(rep: &WorkspaceInferSpecsReport) -> Result<Vec<String>, String> {
-    let mut written = Vec::new();
-    for (path, content) in &rep.updated_files {
-        std::fs::write(path, content).map_err(|e| format!("failed writing '{}': {}", path, e))?;
-        written.push(path.clone());
-    }
-    Ok(written)
+    let changes: Vec<SourceChange> = rep
+        .updated_files
+        .iter()
+        .map(|(path, new)| SourceChange {
+            path: Path::new(path),
+            old: &rep.sources[path],
+            new,
+        })
+        .collect();
+    let written = write_sources(Some(&rep.root), &changes)?;
+    Ok(written.iter().map(|p| p.display().to_string()).collect())
 }
 
 /// Core bottom-up topological Z3 specification inference engine operating on a parsed/merged `Module`.
 /// Returns `(InferSpecsReport, topo_order_fn_names)`.
 pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
-    infer_module(m, false)
+    infer_module(m, false, None)
 }
 
-fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<String>) {
+/// With `own`, only functions of these modules get clauses.
+pub(crate) fn infer_module(
+    m: &mut Module,
+    check_strength: bool,
+    own: Option<&BTreeSet<String>>,
+) -> (InferSpecsReport, Vec<String>) {
     let before_verifs = verify_module(m);
     let proven_before = before_verifs
         .iter()
@@ -968,6 +985,52 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
         .filter(|it| matches!(it, Item::Fn(f) if f.type_params.is_empty()))
         .count();
 
+    let original = m.clone();
+    // Functions that must keep their preconditions, since a caller does not meet a stronger one.
+    let mut settled = BTreeSet::new();
+    let (inferred, topo_order) = loop {
+        let found = infer_clauses(m, own, &settled);
+        let stronger = evidence::strengthened(&original, m);
+        let unmet = evidence::unmet_preconditions(&original, m, &stronger);
+        if unmet.is_empty() {
+            break found;
+        }
+        settled.extend(unmet);
+        m.clone_from(&original);
+    };
+
+    let after_verifs = verify_module(m);
+    let proven_after = after_verifs
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .count();
+    (
+        InferSpecsReport {
+            contract_strength: check_strength.then(|| strength::assess(m, &after_verifs)),
+            annotated_source: fmt::format_module(m),
+            inferred,
+            proven_before,
+            proven_after,
+            total_fns,
+        },
+        topo_order,
+    )
+}
+
+/// `text` as a clause of the function at `idx`, if its file can write it.
+fn clause(m: &Module, idx: usize, text: &str) -> Option<Expr> {
+    let e = parse_expr_str(text).ok()?;
+    match &m.items[idx] {
+        Item::Fn(f) if is_writable(&e, f, m) => Some(e),
+        _ => None,
+    }
+}
+
+fn infer_clauses(
+    m: &mut Module,
+    own: Option<&BTreeSet<String>>,
+    settled: &BTreeSet<String>,
+) -> (Vec<InferredClause>, Vec<String>) {
     let mut inferred: Vec<InferredClause> = Vec::new();
     let topo_indices = topo_sort_fn_indices(m);
     let mut topo_order: Vec<String> = Vec::new();
@@ -979,6 +1042,9 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
                 f.type_params.is_empty()
                     && f.name != "main"
                     && f.uses.is_empty()
+                    && own.is_none_or(|own| {
+                        f.origin_module.as_ref().is_some_and(|o| own.contains(o))
+                    })
                     && !f
                         .origin_module
                         .as_deref()
@@ -1009,8 +1075,10 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
             }
         }
 
-        // 1. Safety preconditions (`requires`) — only when function is not already Proven!
-        let cur_status = fn_status(m, &fn_name);
+        // 1. Safety preconditions (`requires`), only for an operation that the prover has refuted.
+        let may_require = !settled.contains(&fn_name);
+        let refuted =
+            may_require && evidence::check_function(m, &fn_name) == VerifyStatus::ProofFailed;
         let param_tys: Vec<(String, TypeExpr)> = match &m.items[idx] {
             Item::Fn(f) => f
                 .params
@@ -1020,7 +1088,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
             _ => Vec::new(),
         };
 
-        if cur_status != VerifyStatus::Proven {
+        if refuted {
             let mut req_cands = Vec::new();
             if let Item::Fn(f) = &m.items[idx] {
                 collect_safety_requires_in_block(
@@ -1044,7 +1112,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
             let mut probe = m.clone();
             let mut proven = false;
             for r_str in &req_cands {
-                let Ok(r_expr) = parse_expr_str(r_str) else {
+                let Some(r_expr) = clause(m, idx, r_str) else {
                     continue;
                 };
                 let already = match &probe.items[idx] {
@@ -1079,9 +1147,6 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
                         kept.push((i, added_exprs[i].clone()));
                     }
                 }
-                if kept.is_empty() {
-                    kept.push((0, added_exprs[0].clone()));
-                }
                 if let Item::Fn(f) = &mut m.items[idx] {
                     for (_, (r_str, r_expr)) in kept {
                         f.requires.push(r_expr);
@@ -1089,7 +1154,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
                             fn_name: fn_name.clone(),
                             kind: "requires".into(),
                             clause: r_str,
-                            z3_proven: true,
+                            z3_proven: false,
                         });
                     }
                 }
@@ -1099,7 +1164,8 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
         // 2. Clamp ordering `lo <= hi` if function has `lo` & `hi` params and no `ensures` yet
         let has_clamp_params = match &m.items[idx] {
             Item::Fn(f) => {
-                f.ensures.is_empty()
+                may_require
+                    && f.ensures.is_empty()
                     && f.params.iter().any(|p| p.name == "lo")
                     && f.params.iter().any(|p| p.name == "hi")
                     && !f.requires.iter().any(|r| fmt::format_expr(r) == "lo <= hi")
@@ -1127,7 +1193,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
                         fn_name: fn_name.clone(),
                         kind: "requires".into(),
                         clause: "lo <= hi".into(),
-                        z3_proven: true,
+                        z3_proven: false,
                     });
                 }
             }
@@ -1145,7 +1211,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
             _ => Vec::new(),
         };
         for d_str in dec_cands {
-            let Ok(d_expr) = parse_expr_str(&d_str) else {
+            let Some(d_expr) = clause(m, idx, &d_str) else {
                 continue;
             };
             let mut probe = m.clone();
@@ -1183,6 +1249,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
         let ens_cands: Vec<String> = match &m.items[idx] {
             Item::Fn(f)
                 if f.ensures.is_empty()
+                    && f.params.iter().all(|p| p.name != "res")
                     && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool) =>
             {
                 generate_ensures_candidates(f, &fn_ens_contracts)
@@ -1194,7 +1261,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
             if has_exact_eq && e_str.starts_with("res >=") {
                 continue;
             }
-            let Ok(e_expr) = parse_expr_str(&e_str) else {
+            let Some(e_expr) = clause(m, idx, &e_str) else {
                 continue;
             };
             let mut probe = m.clone();
@@ -1229,24 +1296,7 @@ fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<
         }
     }
 
-    let after_verifs = verify_module(m);
-    let proven_after = after_verifs
-        .iter()
-        .filter(|v| v.status == VerifyStatus::Proven)
-        .count();
-    let annotated_source = fmt::format_module(m);
-
-    (
-        InferSpecsReport {
-            contract_strength: check_strength.then(|| strength::assess(m, &after_verifs)),
-            annotated_source,
-            inferred,
-            proven_before,
-            proven_after,
-            total_fns,
-        },
-        topo_order,
-    )
+    (inferred, topo_order)
 }
 
 pub fn render_workspace_infer_specs_json(rep: &WorkspaceInferSpecsReport) -> String {

@@ -12,19 +12,22 @@
 //!      regressions, and 0 memory-hint regressions before optionally writing healed files to disk.
 
 use crate::acp;
+use crate::ai::evidence;
 use crate::ast::{Item, Module};
-use crate::autofix::auto_fix_source;
-use crate::fmt;
+use crate::autofix::{auto_fix_source, AutoFixReport};
 use crate::frontend::namespaces::merge_namespaced_modules;
-use crate::infer_specs::{infer_specs_module, project_inferred_specs_to_files};
+use crate::infer_specs::{
+    infer_module, infer_specs_source, own_modules, project_inferred_specs_to_files, InferredClause,
+};
 use crate::json::{self, esc};
-use crate::mem_profile::profile_memory_module;
+use crate::mem_profile::{profile_memory_module, MemProfileReport};
 use crate::parser::parse_module;
-use crate::smt::VerifyStatus;
+use crate::rewrite::{write_sources, SourceChange};
+use crate::smt::{FnVerification, VerifyStatus};
 use crate::workspace::load_workspace;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct HealAction {
@@ -42,6 +45,8 @@ pub struct HealReport {
     pub tier0_errors_after: usize,
     pub proven_before: usize,
     pub proven_after: usize,
+    /// The functions with a failed or missing proof.
+    pub unproven_after: Vec<String>,
     pub total_fns: usize,
     pub autofixes_applied: usize,
     pub clauses_inferred: usize,
@@ -49,16 +54,80 @@ pub struct HealReport {
     pub mem_hints_after: usize,
     pub auto_soa_dead_cols: usize,
     pub auto_arena_fns: usize,
+    /// Nothing that held before is lost. Only then are files written.
+    pub no_regression: bool,
+    /// The healed program passes `check`, and nothing is lost.
     pub audit_gate_passed: bool,
     pub healed_source: Option<String>,
     pub actions: Vec<HealAction>,
 }
 
-fn count_proven(tier1: &[crate::smt::FnVerification]) -> usize {
-    tier1
-        .iter()
-        .filter(|v| v.status == VerifyStatus::Proven)
-        .count()
+/// What a check of the program says before or after healing.
+struct Health {
+    errors: usize,
+    proven: BTreeSet<String>,
+    blocked: BTreeSet<String>,
+    /// Whether the program has no error, no hole and no failed proof.
+    sound: bool,
+    memory: Option<MemProfileReport>,
+}
+
+impl Health {
+    fn of(m: &Module) -> Self {
+        let report = acp::analyze_module(m);
+        let named = |test: fn(&FnVerification) -> bool| {
+            let reports = report.tier1.iter().filter(|v| test(v));
+            reports.map(|v| v.fn_name.clone()).collect()
+        };
+        Health {
+            errors: report.tier0.diagnostics.len(),
+            proven: named(|v| v.status == VerifyStatus::Proven),
+            blocked: named(|v| v.status.blocks_codegen()),
+            sound: report.allows_codegen() && report.tier0.holes.is_empty(),
+            memory: profile_memory_module(m, false).ok(),
+        }
+    }
+
+    fn hints(&self) -> &[String] {
+        self.memory.as_ref().map_or(&[], |m| &m.hints)
+    }
+
+    /// Whether the program `new` keeps what the program `old` had.
+    fn keeps(&self, old: &Module, before: &Health, new: &Module, check_mem: bool) -> bool {
+        // An error stops the proofs, so nobody knows what they would have said before.
+        let blocked = before.errors > 0 || self.blocked.is_subset(&before.blocked);
+        self.errors <= before.errors
+            && before.proven.is_subset(&self.proven)
+            && blocked
+            && evidence::unmet_preconditions(old, new, &evidence::strengthened(old, new)).is_empty()
+            && (!check_mem || self.hints().len() <= before.hints().len())
+    }
+}
+
+fn autofix_actions(fixed: &AutoFixReport, target: &str) -> Vec<HealAction> {
+    let applied = fixed.applied_fixes.iter().cloned();
+    let refused = fixed.refused.iter().map(|why| format!("refused: {why}"));
+    let actions = applied.chain(refused).map(|detail| HealAction {
+        stage: "autofix".into(),
+        target: target.to_string(),
+        detail,
+    });
+    actions.collect()
+}
+
+fn spec_actions(inferred: &[InferredClause]) -> impl Iterator<Item = HealAction> + '_ {
+    inferred.iter().map(|c| {
+        let basis = if c.z3_proven {
+            "Z3 proven"
+        } else {
+            "assumed, every caller meets it"
+        };
+        HealAction {
+            stage: "infer-specs".into(),
+            target: c.fn_name.clone(),
+            detail: format!("{} {{ {} }} ({basis})", c.kind, c.clause),
+        }
+    })
 }
 
 fn count_user_fns(m: &Module) -> usize {
@@ -86,117 +155,83 @@ pub fn heal_source(src: &str, check_mem: bool) -> Result<HealReport, String> {
             e.span.line, e.span.col, e.message
         )
     })?;
-    let base_rep = acp::analyze_module(&base_mod);
-    let tier0_errors_before = base_rep.tier0.diagnostics.len();
-    let proven_before = count_proven(&base_rep.tier1);
-    let total_fns = count_user_fns(&base_mod);
-    let base_mem = profile_memory_module(&base_mod, false).ok();
-    let mem_hints_before = base_mem.as_ref().map(|m| m.hints.len()).unwrap_or(0);
-
+    let before = Health::of(&base_mod);
     let mut cur_src = src.to_string();
     let mut actions = Vec::new();
     let mut autofixes_applied = 0usize;
 
     // Stage 1: Auto-Fix (when Tier 0 errors, Z3 failures, or `?` holes exist)
-    let needs_autofix = tier0_errors_before > 0
-        || base_rep
-            .tier1
-            .iter()
-            .any(|v| v.status == VerifyStatus::ProofFailed)
-        || src.contains('?');
-    if needs_autofix {
-        if let Ok(af) = auto_fix_source(&cur_src) {
-            if !af.applied_fixes.is_empty()
-                && af.fixed_source != cur_src
-                && parse_module(&af.fixed_source).is_ok()
-            {
-                autofixes_applied = af.applied_fixes.len();
-                for fix in &af.applied_fixes {
-                    actions.push(HealAction {
-                        stage: "autofix".into(),
-                        target: base_mod.name.clone(),
-                        detail: fix.clone(),
-                    });
-                }
-                cur_src = af.fixed_source;
-            }
-        }
+    if !before.sound {
+        let fixed = auto_fix_source(&cur_src)?;
+        actions.extend(autofix_actions(&fixed, &base_mod.name));
+        autofixes_applied = fixed.applied_fixes.len();
+        cur_src = fixed.fixed_source;
     }
 
     // Stage 2: Bottom-up Z3 specification inference
-    let mut cur_mod = parse_module(&cur_src).map_err(|e| e.message)?;
-    let (irep, _) = infer_specs_module(&mut cur_mod);
-    let clauses_inferred = irep.inferred.len();
-    if clauses_inferred > 0 {
-        for c in &irep.inferred {
-            actions.push(HealAction {
-                stage: "infer-specs".into(),
-                target: c.fn_name.clone(),
-                detail: format!("{} {{ {} }} (Z3 proven)", c.kind, c.clause),
-            });
-        }
-        cur_src = irep.annotated_source;
-    }
+    let inferred = infer_specs_source(&cur_src)?;
+    actions.extend(spec_actions(&inferred.inferred));
+    let cur_src = inferred.annotated_source;
 
     // Stage 3: Final verification + static memory profile gate
     let final_mod = parse_module(&cur_src).map_err(|e| e.message)?;
-    let final_rep = acp::analyze_module(&final_mod);
-    let tier0_errors_after = final_rep.tier0.diagnostics.len();
-    let proven_after = count_proven(&final_rep.tier1);
-    let final_mem = profile_memory_module(&final_mod, false).ok();
-    let mem_hints_after = final_mem.as_ref().map(|m| m.hints.len()).unwrap_or(0);
-    let auto_soa_dead_cols = final_mem
-        .as_ref()
-        .map(|m| m.soa_dead_cols_eliminated)
-        .unwrap_or(0);
-    let auto_arena_fns = final_mem
-        .as_ref()
-        .map(|m| m.auto_arenas_promoted)
-        .unwrap_or(0);
-
-    let mem_ok = !check_mem || mem_hints_after <= mem_hints_before;
-    let audit_gate_passed =
-        tier0_errors_after <= tier0_errors_before && proven_after >= proven_before && mem_ok;
-
-    if let Some(ref fm) = final_mem {
-        for h in &fm.hints {
-            actions.push(HealAction {
-                stage: "mem-audit".into(),
-                target: final_mod.name.clone(),
-                detail: h.clone(),
-            });
-        }
-    }
-
+    let after = Health::of(&final_mod);
+    let no_regression = after.keeps(&base_mod, &before, &final_mod, check_mem);
     let mut updated_files = BTreeMap::new();
     if cur_src != src {
         updated_files.insert("<memory>".into(), cur_src.clone());
     }
+    let mut report = HealReport::new(&before, &after, no_regression, actions, &final_mod);
+    report.files_scanned = vec!["<memory>".into()];
+    report.updated_files = updated_files;
+    report.total_fns = count_user_fns(&base_mod);
+    report.autofixes_applied = autofixes_applied;
+    report.clauses_inferred = inferred.inferred.len();
+    report.healed_source = Some(cur_src);
+    Ok(report)
+}
 
-    Ok(HealReport {
-        files_scanned: vec!["<memory>".into()],
-        updated_files,
-        written_files: Vec::new(),
-        tier0_errors_before,
-        tier0_errors_after,
-        proven_before,
-        proven_after,
-        total_fns,
-        autofixes_applied,
-        clauses_inferred,
-        mem_hints_before,
-        mem_hints_after,
-        auto_soa_dead_cols,
-        auto_arena_fns,
-        audit_gate_passed,
-        healed_source: Some(cur_src),
-        actions,
-    })
+impl HealReport {
+    fn new(
+        before: &Health,
+        after: &Health,
+        no_regression: bool,
+        mut actions: Vec<HealAction>,
+        healed: &Module,
+    ) -> Self {
+        actions.extend(after.hints().iter().map(|hint| HealAction {
+            stage: "mem-audit".into(),
+            target: healed.name.clone(),
+            detail: hint.clone(),
+        }));
+        let memory = after.memory.as_ref();
+        HealReport {
+            files_scanned: Vec::new(),
+            updated_files: BTreeMap::new(),
+            written_files: Vec::new(),
+            tier0_errors_before: before.errors,
+            tier0_errors_after: after.errors,
+            proven_before: before.proven.len(),
+            proven_after: after.proven.len(),
+            unproven_after: after.blocked.iter().cloned().collect(),
+            total_fns: 0,
+            autofixes_applied: 0,
+            clauses_inferred: 0,
+            mem_hints_before: before.hints().len(),
+            mem_hints_after: after.hints().len(),
+            auto_soa_dead_cols: memory.map_or(0, |m| m.soa_dead_cols_eliminated),
+            auto_arena_fns: memory.map_or(0, |m| m.auto_arenas_promoted),
+            no_regression,
+            audit_gate_passed: no_regression && after.sound,
+            healed_source: None,
+            actions,
+        }
+    }
 }
 
 /// Heal an Axiom file or multi-file workspace directory end-to-end:
-/// Auto-Fix + bottom-up cross-file Z3 contract inference + static memory non-regression gate,
-/// with optional atomic disk writeback (`write_disk`).
+/// Auto-Fix + bottom-up cross-file Z3 contract inference + static memory non-regression gate.
+/// With `write_disk`, a result without a regression replaces all changed files or none of them.
 pub fn heal_workspace(
     path: &Path,
     write_disk: bool,
@@ -209,168 +244,88 @@ pub fn heal_workspace(
         let pstr = path.display().to_string();
         rep.files_scanned = vec![pstr.clone()];
         rep.updated_files.clear();
-        if let Some(ref hs) = rep.healed_source {
-            if hs != &orig {
-                rep.updated_files.insert(pstr.clone(), hs.clone());
-                if write_disk && rep.audit_gate_passed {
-                    fs::write(path, hs)
-                        .map_err(|e| format!("failed writing '{}': {}", path.display(), e))?;
-                    rep.written_files.push(pstr);
-                }
+        let healed = rep.healed_source.as_deref().filter(|new| *new != orig);
+        if let Some(new) = healed {
+            if write_disk && rep.no_regression {
+                let old = &orig;
+                write_sources(None, &[SourceChange { path, old, new }])?;
+                rep.written_files.push(pstr.clone());
             }
+            rep.updated_files.insert(pstr, new.to_string());
         }
         return Ok(rep);
     }
 
     let ws = load_workspace(path)?;
-    let files_scanned: Vec<String> = ws
-        .files
-        .iter()
-        .filter(|(m, (p, _, _))| !m.starts_with("<stdlib>/") && p.is_file())
-        .map(|(_, (p, _, _))| p.display().to_string())
-        .collect();
-
-    let base_rep = acp::analyze_module(&ws.merged);
-    let tier0_errors_before = base_rep.tier0.diagnostics.len();
-    let proven_before = count_proven(&base_rep.tier1);
-    let total_fns = count_user_fns(&ws.merged);
-    let base_mem = profile_memory_module(&ws.merged, false).ok();
-    let mem_hints_before = base_mem.as_ref().map(|m| m.hints.len()).unwrap_or(0);
-
-    let mut working_files: BTreeMap<String, (PathBuf, String, Module)> = ws.files.clone();
-    let mut updated_files: BTreeMap<String, String> = BTreeMap::new();
+    let own = own_modules(&ws.root_dir, &ws.files);
+    let before = Health::of(&ws.merged);
+    let mut working_files = ws.files.clone();
     let mut actions: Vec<HealAction> = Vec::new();
     let mut autofixes_applied = 0usize;
 
     // Stage 1: Per-file Auto-Fix on standalone/leaf files that need repair
-    if tier0_errors_before > 0
-        || base_rep
-            .tier1
-            .iter()
-            .any(|v| v.status == VerifyStatus::ProofFailed)
-    {
-        let mut candidate_updates: Vec<(String, String, Module, Vec<String>)> = Vec::new();
-        for (mname, (fpath, orig_src, orig_mod)) in &working_files {
-            if mname.starts_with("<stdlib>/") || !fpath.is_file() || !orig_mod.imports.is_empty() {
+    if !before.sound {
+        for (mname, (path, src, module)) in &mut working_files {
+            if !own.contains(mname) || !module.imports.is_empty() {
                 continue;
             }
-            if let Ok(af) = auto_fix_source(orig_src) {
-                if !af.applied_fixes.is_empty() && af.fixed_source != *orig_src {
-                    if let Ok(fixed_mod) = parse_module(&af.fixed_source) {
-                        candidate_updates.push((
-                            mname.clone(),
-                            af.fixed_source,
-                            fixed_mod,
-                            af.applied_fixes,
-                        ));
-                    }
-                }
-            }
-        }
-        for (mname, fixed_src, fixed_mod, fixes) in candidate_updates {
-            if let Some((fpath, cur_src, cur_mod)) = working_files.get_mut(&mname) {
-                let fpath_str = fpath.display().to_string();
-                *cur_src = fixed_src.clone();
-                *cur_mod = fixed_mod;
-                updated_files.insert(fpath_str.clone(), fixed_src);
-                autofixes_applied += fixes.len();
-                for fix in fixes {
-                    actions.push(HealAction {
-                        stage: "autofix".into(),
-                        target: fpath_str.clone(),
-                        detail: fix,
-                    });
-                }
-            }
+            let fixed = auto_fix_source(src)?;
+            actions.extend(autofix_actions(&fixed, &path.display().to_string()));
+            autofixes_applied += fixed.applied_fixes.len();
+            *module = parse_module(&fixed.fixed_source).map_err(|e| e.message)?;
+            *src = fixed.fixed_source;
         }
     }
 
     // Stage 2: Bottom-up cross-file Z3 contract inference on the merged workspace
-    let mut merged = merge_namespaced_modules(&ws.entry_module, &working_files);
-    let (irep, _) = infer_specs_module(&mut merged);
-    let clauses_inferred = irep.inferred.len();
-    if clauses_inferred > 0 {
-        for c in &irep.inferred {
-            actions.push(HealAction {
-                stage: "infer-specs".into(),
-                target: c.fn_name.clone(),
-                detail: format!("{} {{ {} }} (Z3 proven)", c.kind, c.clause),
-            });
-        }
-        let spec_updates = project_inferred_specs_to_files(&working_files, &merged, &irep.inferred);
-        for (fpath_str, new_src) in spec_updates {
-            if let Ok(new_mod) = parse_module(&new_src) {
-                for (p, cur_src, cur_mod) in working_files.values_mut() {
-                    if p.display().to_string() == fpath_str {
-                        *cur_src = new_src.clone();
-                        *cur_mod = new_mod.clone();
-                    }
-                }
-                updated_files.insert(fpath_str, new_src);
-            }
+    let unspecified = merge_namespaced_modules(&ws.entry_module, &working_files);
+    let mut merged = unspecified.clone();
+    let (irep, _) = infer_module(&mut merged, false, Some(&own));
+    actions.extend(spec_actions(&irep.inferred));
+    let new_texts = project_inferred_specs_to_files(&working_files, &unspecified, &merged)?;
+    for (path, src, module) in working_files.values_mut() {
+        if let Some(new) = new_texts.get(&path.display().to_string()) {
+            *module = parse_module(new).map_err(|e| e.message)?;
+            src.clone_from(new);
         }
     }
 
     // Stage 3: Final verification + static memory profile gate
     let final_merged = merge_namespaced_modules(&ws.entry_module, &working_files);
-    let final_rep = acp::analyze_module(&final_merged);
-    let tier0_errors_after = final_rep.tier0.diagnostics.len();
-    let proven_after = count_proven(&final_rep.tier1);
-    let final_mem = profile_memory_module(&final_merged, false).ok();
-    let mem_hints_after = final_mem.as_ref().map(|m| m.hints.len()).unwrap_or(0);
-    let auto_soa_dead_cols = final_mem
-        .as_ref()
-        .map(|m| m.soa_dead_cols_eliminated)
-        .unwrap_or(0);
-    let auto_arena_fns = final_mem
-        .as_ref()
-        .map(|m| m.auto_arenas_promoted)
-        .unwrap_or(0);
-
-    let mem_ok = !check_mem || mem_hints_after <= mem_hints_before;
-    let audit_gate_passed =
-        tier0_errors_after <= tier0_errors_before && proven_after >= proven_before && mem_ok;
-
-    if let Some(ref fm) = final_mem {
-        for h in &fm.hints {
-            actions.push(HealAction {
-                stage: "mem-audit".into(),
-                target: final_merged.name.clone(),
-                detail: h.clone(),
-            });
-        }
-    }
+    let after = Health::of(&final_merged);
+    let no_regression = after.keeps(&ws.merged, &before, &final_merged, check_mem);
 
     // Stage 4: Optional disk writeback
-    let mut written_files = Vec::new();
-    if write_disk && audit_gate_passed {
-        for (fpath_str, content) in &updated_files {
-            fs::write(fpath_str, content)
-                .map_err(|e| format!("failed writing '{}': {}", fpath_str, e))?;
-            written_files.push(fpath_str.clone());
-        }
+    let changes: Vec<SourceChange> = working_files
+        .iter()
+        .map(|(mname, (path, new, _))| SourceChange {
+            path,
+            old: &ws.files[mname].1,
+            new,
+        })
+        .filter(|change| change.old != change.new)
+        .collect();
+    let mut written = Vec::new();
+    if write_disk && no_regression {
+        written = write_sources(Some(&ws.root_dir), &changes)?;
     }
 
-    let _ = fmt::format_module(&final_merged);
-    Ok(HealReport {
-        files_scanned,
-        updated_files,
-        written_files,
-        tier0_errors_before,
-        tier0_errors_after,
-        proven_before,
-        proven_after,
-        total_fns,
-        autofixes_applied,
-        clauses_inferred,
-        mem_hints_before,
-        mem_hints_after,
-        auto_soa_dead_cols,
-        auto_arena_fns,
-        audit_gate_passed,
-        healed_source: None,
-        actions,
-    })
+    let mut report = HealReport::new(&before, &after, no_regression, actions, &final_merged);
+    report.files_scanned = ws
+        .files
+        .iter()
+        .filter(|(m, (p, _, _))| !m.starts_with("<stdlib>/") && p.is_file())
+        .map(|(_, (p, _, _))| p.display().to_string())
+        .collect();
+    report.updated_files = changes
+        .iter()
+        .map(|c| (c.path.display().to_string(), c.new.to_string()))
+        .collect();
+    report.written_files = written.iter().map(|p| p.display().to_string()).collect();
+    report.total_fns = count_user_fns(&ws.merged);
+    report.autofixes_applied = autofixes_applied;
+    report.clauses_inferred = irep.inferred.len();
+    Ok(report)
 }
 
 pub fn render_heal_json(rep: &HealReport) -> String {
@@ -393,7 +348,7 @@ pub fn render_heal_json(rep: &HealReport) -> String {
         .map(esc)
         .unwrap_or_else(|| "null".into());
     format!(
-        "{{\"files_scanned\":{},\"files_healed\":{},\"written_files\":{},\"tier0_errors_before\":{},\"tier0_errors_after\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"autofixes_applied\":{},\"clauses_inferred\":{},\"mem_hints_before\":{},\"mem_hints_after\":{},\"auto_soa_dead_cols\":{},\"auto_arena_fns\":{},\"audit_gate_passed\":{},\"healed_source\":{},\"actions\":[{}]}}",
+        "{{\"files_scanned\":{},\"files_healed\":{},\"written_files\":{},\"tier0_errors_before\":{},\"tier0_errors_after\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"autofixes_applied\":{},\"clauses_inferred\":{},\"mem_hints_before\":{},\"mem_hints_after\":{},\"auto_soa_dead_cols\":{},\"auto_arena_fns\":{},\"unproven_after\":{},\"no_regression\":{},\"audit_gate_passed\":{},\"healed_source\":{},\"actions\":[{}]}}",
         json::str_array(&rep.files_scanned),
         json::str_array(&updated_paths),
         json::str_array(&rep.written_files),
@@ -408,6 +363,8 @@ pub fn render_heal_json(rep: &HealReport) -> String {
         rep.mem_hints_after,
         rep.auto_soa_dead_cols,
         rep.auto_arena_fns,
+        json::str_array(&rep.unproven_after),
+        rep.no_regression,
         rep.audit_gate_passed,
         hs,
         acts.join(",")
@@ -443,10 +400,18 @@ pub fn render_heal_human(rep: &HealReport) -> String {
         "  Audit Gate: {}\n",
         if rep.audit_gate_passed {
             "✓ PASSED"
+        } else if rep.no_regression {
+            "✗ FAILED: nothing is lost, but the program does not pass `check`"
         } else {
-            "✗ BLOCKED"
+            "✗ BLOCKED: the changes would lose something, so no file is written"
         }
     ));
+    if !rep.unproven_after.is_empty() {
+        out.push_str(&format!(
+            "  Not proven: {}\n",
+            rep.unproven_after.join(", ")
+        ));
+    }
     for a in &rep.actions {
         out.push_str(&format!("  [{}] {}: {}\n", a.stage, a.target, a.detail));
     }

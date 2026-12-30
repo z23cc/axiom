@@ -306,8 +306,8 @@ fn classify(x: u64) -> u64 {
 "#;
     let fixed = auto_fix_source(messy_ai_draft).expect("auto-fix cross-language AI draft");
     assert!(
-        fixed.fully_proven,
-        "expected cross-language AI draft to auto-repair to fully_proven, fixes={:?}, diags={:?}",
+        fixed.fully_clean && !fixed.fully_proven,
+        "expected cross-language AI draft to auto-repair to clean code without a proof, fixes={:?}, diags={:?}",
         fixed.applied_fixes, fixed.final_check.tier0.diagnostics
     );
     assert!(

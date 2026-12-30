@@ -1,9 +1,13 @@
 use crate::acp::{self, FullCheckReport};
+use crate::ai::evidence;
 use crate::ast::*;
+use crate::check::Diagnostic;
 use crate::fmt;
 use crate::json;
+use crate::lexer::{tokenize, TokenKind};
 use crate::parser::{parse_expr_str, parse_module};
-use crate::patch::{apply_transactional_patch, PatchOp};
+use crate::patch::{apply_transactional_patch, PatchOp, PatchOutcome};
+use crate::rewrite::{rewrite, Edits};
 use crate::runtime::{Interpreter, Value};
 use crate::smt::VerifyStatus;
 use std::collections::BTreeSet;
@@ -12,6 +16,8 @@ use std::collections::BTreeSet;
 pub struct AutoFixReport {
     pub fixed_source: String,
     pub applied_fixes: Vec<String>,
+    /// Repairs that no edit of the source text can express.
+    pub refused: Vec<String>,
     pub fully_clean: bool,
     pub fully_proven: bool,
     pub final_check: FullCheckReport,
@@ -20,484 +26,410 @@ pub struct AutoFixReport {
 /// Zero-Friction Auto-Repair, Anti-Hallucination Syntax Normalizer & Contract Hole Synthesizer (`axiom fix`).
 ///
 /// Iteratively repairs:
-///   0. Cross-language AI syntax hallucinations (`module x;`, `Enum::Var`, `effect { op ... }`, `-> ()`, `:=`, `elif`)
+///   0. Cross-language AI syntax hallucinations (`Enum::Var`, `effect { op ... }`, `:=`, `elif`), if the source does not parse
 ///   1. Missing `uses { ... }` effects & missing `fails { ... }` error declarations (Tier 0)
 ///   2. Missing `mut` / `take` call-site modifiers (Tier 0)
 ///   3. Incomplete typed holes `?hole` via Z3-verified SyGuS-lite candidate synthesis (Tier 1)
 ///   4. `u64_overflow` / `u64_underflow` failures via automatic guard / precondition synthesis (Tier 1)
 ///   5. Missing inductive `while` loop invariants via postcondition generalization + Z3 proof (Tier 1)
 pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
-    let (mut cur_src, mut applied_fixes) = normalize_ai_syntax(src);
-
-    for _round in 0..8 {
-        let mut m = parse_module(&cur_src).map_err(|e| {
+    let (src, slips) = match parse_module(src) {
+        Ok(_) => (src.to_string(), Vec::new()),
+        Err(e) => normalize_ai_syntax(src).ok_or_else(|| {
             format!(
                 "parse error at {}:{}: {}",
                 e.span.line, e.span.col, e.message
             )
-        })?;
-        let report = acp::analyze_module(&m);
-        let mut changed = false;
-
-        // Pass A: Tier 0 Auto-Repair (missing effects, missing failures, missing mut/take)
-        if report.tier0.has_errors() {
-            for diag in &report.tier0.diagnostics {
-                match diag.code.as_str() {
-                    "UNDECLARED_EFFECT" => {
-                        if let Some(eff) = extract_quoted_effect(&diag.message) {
-                            if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
-                                if !f.uses.contains(&eff) {
-                                    f.uses.push(eff.clone());
-                                    applied_fixes.push(format!(
-                                        "[Tier 0] Added missing capability `{}` to `fn {}`'s `uses {{ ... }}`",
-                                        eff, f.name
-                                    ));
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    "UNDECLARED_FAILURE" => {
-                        if let Some(err) = extract_quoted_failure(&diag.message) {
-                            if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
-                                if !f.fails.contains(&err) {
-                                    f.fails.push(err.clone());
-                                    applied_fixes.push(format!(
-                                        "[Tier 0] Added missing error `{}` to `fn {}`'s `fails {{ ... }}`",
-                                        err, f.name
-                                    ));
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    "IMMUTABLE_MUTATION" | "MVS_IMMUTABLE_WRITE" => {
-                        if let Some(var_name) = extract_immutable_var_name(&diag.message) {
-                            if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
-                                if promote_let_to_mut_in_block(&mut f.body, &var_name) {
-                                    applied_fixes.push(format!(
-                                        "[Tier 0] Upgraded `let {}` to `let mut {}` in `fn {}`",
-                                        var_name, var_name, f.name
-                                    ));
-                                    changed = true;
-                                } else if let Some(p) = f
-                                    .params
-                                    .iter_mut()
-                                    .find(|p| p.name == var_name && p.mode == ParamMode::Read)
-                                {
-                                    p.mode = ParamMode::Mut;
-                                    applied_fixes.push(format!(
-                                        "[Tier 0] Upgraded parameter `{}` to `mut {}` in `fn {}`",
-                                        var_name, var_name, f.name
-                                    ));
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    "TYPE_MISMATCH" => {
-                        if diag.message.contains("f64") && diag.message.contains("u64") {
-                            if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
-                                if fix_int_lit_to_f64_in_block(&mut f.body, &f.ret_ty) {
-                                    applied_fixes.push(format!(
-                                        "[Tier 0 AutoFix 3.0] Promoted integer literal to `f64` float literal in `fn {}`",
-                                        f.name
-                                    ));
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    "UNSUPPORTED_MAP_KEY" => {
-                        if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
-                            if fix_unsupported_map_ctor_in_block(&mut f.body, &f.ret_ty) {
-                                applied_fixes.push(format!(
-                                    "[Tier 0] Upgraded untyped `Map` constructor to explicit `Map<str, ...>` in `fn {}`",
-                                    f.name
-                                ));
-                                changed = true;
-                            }
-                        }
-                    }
-                    "MVS_MISSING_MUT" | "AFFINE_MISSING_TAKE" => {
-                        let target_mode = if diag.code == "MVS_MISSING_MUT" {
-                            ParamMode::Mut
-                        } else {
-                            ParamMode::Take
-                        };
-                        let fns_copy: Vec<FnDef> = m
-                            .items
-                            .iter()
-                            .filter_map(|it| match it {
-                                Item::Fn(f) => Some(f.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
-                            if fix_call_modes_in_block(&mut f.body, &fns_copy, target_mode) {
-                                applied_fixes.push(format!(
-                                    "[Tier 0] Inserted explicit `{}` at call site in `fn {}`",
-                                    target_mode.prefix().trim(),
-                                    f.name
-                                ));
-                                changed = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if changed {
-                cur_src = fmt::format_module(&m);
-                continue;
-            }
-            // Unrepairable Tier 0 error (e.g. secret leak or double-spend — intentionally requires human/AI redesign!)
-            break;
+        })?,
+    };
+    let original = parse_module(&src).map_err(|e| e.message)?;
+    // Functions that must keep their preconditions, since a caller does not meet a stronger one.
+    let mut settled = BTreeSet::new();
+    let (best, refused) = loop {
+        let (best, refused) = repair_rounds(&src, &settled)?;
+        let fixed = parse_module(&best.src).map_err(|e| e.message)?;
+        let stronger = evidence::strengthened(&original, &fixed);
+        let unmet = evidence::unmet_preconditions(&original, &fixed, &stronger);
+        if unmet.is_empty() {
+            break (best, refused);
         }
-
-        // Pass B: SyGuS + Z3 CEGIS (Counterexample-Guided Inductive Synthesis) Hole Synthesis!
-        if !report.tier0.holes.is_empty() {
-            let hole = report.tier0.holes[0].clone();
-            let target_fn = m.items.iter().find_map(|it| match it {
-                Item::Fn(f) if f.name == hole.fn_name => Some(f),
-                _ => None,
-            });
-            let (contract_consts, contract_preds) =
-                target_fn.map(extract_contract_hints).unwrap_or_default();
-
-            // Stage B1: Fast single-expression candidates (verified by Z3 + all module `test` blocks!)
-            let candidates = build_hole_candidates(&hole.in_scope, &contract_consts);
-            for cand in candidates {
-                if let Ok(outcome) = apply_transactional_patch(
-                    &cur_src,
-                    &PatchOp::FillHole {
-                        fn_name: hole.fn_name.clone(),
-                        hole_id: hole.id.clone(),
-                        expr_src: cand.clone(),
-                    },
-                ) {
-                    if outcome.committed
-                        && outcome.check_json.contains("\"PROVEN\"")
-                        && module_tests_pass(&outcome.patched_source)
-                    {
-                        applied_fixes.push(format!(
-                            "[Tier 1 SyGuS] Synthesized & Z3-proved `?{}` = `{}` in `fn {}`",
-                            hole.id, cand, hole.fn_name
-                        ));
-                        cur_src = outcome.patched_source;
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-
-            // Stage B2: Z3 CEGIS Branched Synthesis (`if g { e1 } else { e2 }` and 2-level nested `if`)!
-            if !changed {
-                if let Some(f) = target_fn {
-                    if let Some((synthesized_src, cand_expr, ce_rounds)) =
-                        synthesize_cegis_branched_hole(
-                            &cur_src,
-                            &m,
-                            f,
-                            &hole.id,
-                            &hole.in_scope,
-                            &contract_consts,
-                            &contract_preds,
-                        )
-                    {
-                        applied_fixes.push(format!(
-                            "[Tier 1 CEGIS] Synthesized & Z3-proved branched `?{}` = `{}` in `fn {}` ({} CEGIS round(s))",
-                            hole.id, cand_expr, hole.fn_name, ce_rounds
-                        ));
-                        cur_src = synthesized_src;
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                continue;
-            }
-        }
-
-        // Pass C: Tier 1 Z3 Overflow / Underflow / Div0 / Vec-OOB Guard & Precondition Auto-Synthesis!
-        let failed_verif = report
-            .tier1
-            .iter()
-            .find(|v| v.status == VerifyStatus::ProofFailed)
-            .cloned();
-        if let Some(fv) = failed_verif {
-            if let Some(ref ce) = fv.counterexample {
-                if let Some(fix_desc) = synthesize_overflow_guard(
-                    &mut m,
-                    &fv.fn_name,
-                    &ce.fault,
-                    &ce.suggested_constraints,
-                ) {
-                    applied_fixes.push(fix_desc);
-                    cur_src = fmt::format_module(&m);
-                    changed = true;
-                }
-            }
-        }
-
-        // Pass D: Automatic Inductive Loop Invariant & Termination (`decreases`) Synthesis!
-        if !changed {
-            let fallback_fn = report
-                .tier1
-                .iter()
-                .find(|v| {
-                    v.status == VerifyStatus::FallbackSim
-                        && v.note
-                            .as_deref()
-                            .map(|n| n.contains("loop without"))
-                            .unwrap_or(false)
-                })
-                .map(|v| v.fn_name.clone());
-            if let Some(fname) = fallback_fn {
-                if let Some((new_src, desc)) = synthesize_loop_invariants(&m, &fname) {
-                    applied_fixes.push(desc);
-                    cur_src = new_src;
-                    changed = true;
-                }
-            }
-        }
-        // Pass D2: Synthesize missing `decreases { ... }` termination measure on verified `while` loops!
-        if !changed {
-            if let Some((new_src, desc)) = synthesize_missing_loop_decreases(&m) {
-                applied_fixes.push(desc);
-                cur_src = new_src;
-                changed = true;
-            }
-        }
-
-        if !changed {
-            break;
-        }
-    }
-
-    let final_check = acp::analyze_source(&cur_src)?;
+        settled.extend(unmet);
+    };
+    let final_check = best.report;
     let fully_clean = !final_check.tier0.has_errors() && final_check.tier0.holes.is_empty();
-    let fully_proven = fully_clean
-        && !final_check
-            .tier1
-            .iter()
-            .any(|v| v.status == VerifyStatus::ProofFailed);
-
     Ok(AutoFixReport {
-        fixed_source: cur_src,
-        applied_fixes,
+        fixed_source: best.src,
+        applied_fixes: slips.into_iter().chain(best.fixes).collect(),
+        refused,
         fully_clean,
-        fully_proven,
+        fully_proven: evidence::module_verified(&final_check),
         final_check,
     })
 }
 
+/// A text that `fix` has reached, and what it did to get there.
+struct Repaired {
+    src: String,
+    fixes: Vec<String>,
+    report: FullCheckReport,
+}
+
+impl Repaired {
+    /// What is still wrong, the worst first.
+    fn defects(&self) -> [usize; 3] {
+        let errors = self.report.tier0.diagnostics.iter();
+        let errors = errors.filter(|d| d.severity == "ERROR").count();
+        let blocked = self.report.tier1.iter();
+        let blocked = blocked.filter(|v| v.status.blocks_codegen()).count();
+        [errors, self.report.tier0.holes.len(), blocked]
+    }
+}
+
+/// The best text of up to eight rounds, and the changes that could not be written.
+fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec<String>), String> {
+    let mut best = Repaired {
+        src: src.to_string(),
+        fixes: Vec::new(),
+        report: acp::analyze_source(src)?,
+    };
+    let mut cur_src = src.to_string();
+    let mut fixes: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for _round in 0..8 {
+        let Some(next) = repair_round(&cur_src, &mut fixes, &mut refused, settled)? else {
+            break;
+        };
+        cur_src = next.src;
+        let reached = Repaired {
+            report: acp::analyze_source(&cur_src)?,
+            src: cur_src.clone(),
+            fixes: fixes.clone(),
+        };
+        let (now, before) = (reached.defects(), best.defects());
+        if now < before || (now == before && next.proven) {
+            best = reached;
+        }
+    }
+    Ok((best, refused))
+}
+
+struct Round {
+    src: String,
+    /// The change is itself something that a proof has shown.
+    proven: bool,
+}
+
+/// One round of repairs, or `None` if there is nothing that `fix` can repair.
+fn repair_round(
+    cur_src: &str,
+    applied_fixes: &mut Vec<String>,
+    refused: &mut Vec<String>,
+    settled: &BTreeSet<String>,
+) -> Result<Option<Round>, String> {
+    let mut m = parse_module(cur_src).map_err(|e| e.message)?;
+    let report = acp::analyze_module(&m);
+    let mut refuse = |why: String| {
+        if !refused.contains(&why) {
+            refused.push(why);
+        }
+    };
+
+    // Pass A: Tier 0 Auto-Repair (missing effects, missing failures, missing mut/take)
+    if report.tier0.has_errors() {
+        let mut next = None;
+        for diag in &report.tier0.diagnostics {
+            let mut trial = m.clone();
+            let Some(fix) = repair_diagnostic(&mut trial, diag) else {
+                continue;
+            };
+            match rewrite(cur_src, &trial) {
+                Ok(text) => {
+                    m = trial;
+                    next = Some(text);
+                    applied_fixes.push(fix);
+                }
+                Err(why) => refuse(format!("{fix}: {why}")),
+            }
+        }
+        // Without a repair, the error (e.g. secret leak or double-spend) needs another design.
+        return Ok(next.map(|src| Round { src, proven: false }));
+    }
+
+    // Pass B: SyGuS + Z3 CEGIS (Counterexample-Guided Inductive Synthesis) Hole Synthesis!
+    // A test stops at the next hole, so the holes are filled in order.
+    let first_hole = report.tier0.holes.first().and_then(|hole| {
+        let target_fn = m.items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.name == hole.fn_name => Some(f),
+            _ => None,
+        });
+        // Without a postcondition every value would be as good as any other.
+        Some((hole, target_fn.filter(|f| !f.ensures.is_empty())?))
+    });
+    if let Some((hole, f)) = first_hole {
+        let (contract_consts, contract_preds) = extract_contract_hints(f);
+
+        // Stage B1: Fast single-expression candidates (verified by Z3 + all module `test` blocks!)
+        for cand in build_hole_candidates(&hole.in_scope, &contract_consts) {
+            let Some(outcome) = fill_hole(cur_src, &hole.fn_name, &hole.id, &cand) else {
+                continue;
+            };
+            if fills_hole(&outcome) {
+                applied_fixes.push(format!(
+                    "[Tier 1 SyGuS] Synthesized & Z3-proved `?{}` = `{}` in `fn {}`",
+                    hole.id, cand, hole.fn_name
+                ));
+                return Ok(Some(Round {
+                    src: outcome.patched_source,
+                    proven: true,
+                }));
+            }
+        }
+
+        // Stage B2: Z3 CEGIS Branched Synthesis (`if g { e1 } else { e2 }` and 2-level nested `if`)!
+        if let Some((src, cand_expr, ce_rounds)) = synthesize_cegis_branched_hole(
+            cur_src,
+            &m,
+            f,
+            &hole.id,
+            &hole.in_scope,
+            &contract_consts,
+            &contract_preds,
+        ) {
+            applied_fixes.push(format!(
+                "[Tier 1 CEGIS] Synthesized & Z3-proved branched `?{}` = `{}` in `fn {}` ({} CEGIS round(s))",
+                hole.id, cand_expr, hole.fn_name, ce_rounds
+            ));
+            return Ok(Some(Round { src, proven: true }));
+        }
+    }
+
+    // Pass C: Tier 1 Z3 Overflow / Underflow / Div0 / Vec-OOB Guard & Precondition Auto-Synthesis!
+    for failed in &report.tier1 {
+        let Some(ce) = &failed.counterexample else {
+            continue;
+        };
+        if failed.status != VerifyStatus::ProofFailed || settled.contains(&failed.fn_name) {
+            continue;
+        }
+        let mut trial = m.clone();
+        let Some(fix) = synthesize_overflow_guard(
+            &mut trial,
+            &failed.fn_name,
+            &ce.fault,
+            &ce.suggested_constraints,
+        ) else {
+            continue;
+        };
+        match rewrite(cur_src, &trial) {
+            Ok(src) => {
+                applied_fixes.push(fix);
+                return Ok(Some(Round { src, proven: false }));
+            }
+            Err(why) => refuse(format!("{fix}: {why}")),
+        }
+    }
+
+    // Pass D: Automatic Inductive Loop Invariant & Termination (`decreases`) Synthesis!
+    let fallback_fn = report.tier1.iter().find(|v| {
+        let note = v.note.as_deref();
+        v.status == VerifyStatus::FallbackSim && note.is_some_and(|n| n.contains("loop without"))
+    });
+    let invariants = fallback_fn.and_then(|v| synthesize_loop_invariants(cur_src, &m, &v.fn_name));
+    // Pass D2: Synthesize missing `decreases { ... }` termination measure on verified `while` loops!
+    let loops = invariants.or_else(|| synthesize_missing_loop_decreases(cur_src, &m));
+    Ok(loops.map(|(src, fix)| {
+        applied_fixes.push(fix);
+        Round { src, proven: true }
+    }))
+}
+
+fn fill_hole(src: &str, fn_name: &str, hole_id: &str, expr_src: &str) -> Option<PatchOutcome> {
+    let op = PatchOp::FillHole {
+        fn_name: fn_name.to_string(),
+        hole_id: hole_id.to_string(),
+        expr_src: expr_src.to_string(),
+    };
+    apply_transactional_patch(src, &op).ok()
+}
+
+/// Whether the function itself is proven with the new expression, and the tests pass.
+fn fills_hole(outcome: &PatchOutcome) -> bool {
+    outcome.committed
+        && evidence::proves(&outcome.report, &outcome.fn_name)
+        && module_tests_pass(&outcome.patched_source)
+}
+
+/// Change the function that `diag` is about, and tell what was changed.
+fn repair_diagnostic(m: &mut Module, diag: &Diagnostic) -> Option<String> {
+    let functions: Vec<FnDef> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+    let f = function_at(m, diag)?;
+    match diag.code.as_str() {
+        "UNDECLARED_EFFECT" => {
+            let eff = extract_quoted_effect(&diag.message)?;
+            if f.uses.contains(&eff) {
+                return None;
+            }
+            f.uses.push(eff.clone());
+            Some(format!(
+                "[Tier 0] Added missing capability `{}` to `fn {}`'s `uses {{ ... }}`",
+                eff, f.name
+            ))
+        }
+        "UNDECLARED_FAILURE" => {
+            let err = extract_quoted_failure(&diag.message)?;
+            if f.fails.contains(&err) {
+                return None;
+            }
+            f.fails.push(err.clone());
+            Some(format!(
+                "[Tier 0] Added missing error `{}` to `fn {}`'s `fails {{ ... }}`",
+                err, f.name
+            ))
+        }
+        "IMMUTABLE_MUTATION" | "MVS_IMMUTABLE_WRITE" => {
+            let var_name = extract_immutable_var_name(&diag.message)?;
+            if promote_let_to_mut_in_block(&mut f.body, &var_name) {
+                return Some(format!(
+                    "[Tier 0] Upgraded `let {}` to `let mut {}` in `fn {}`",
+                    var_name, var_name, f.name
+                ));
+            }
+            let mut params = f.params.iter_mut();
+            let p = params.find(|p| p.name == var_name && p.mode == ParamMode::Read)?;
+            p.mode = ParamMode::Mut;
+            Some(format!(
+                "[Tier 0] Upgraded parameter `{}` to `mut {}` in `fn {}`",
+                var_name, var_name, f.name
+            ))
+        }
+        "TYPE_MISMATCH" if diag.message.contains("f64") && diag.message.contains("u64") => {
+            fix_int_lit_to_f64_in_block(&mut f.body, &f.ret_ty).then(|| {
+                format!(
+                    "[Tier 0 AutoFix 3.0] Promoted integer literal to `f64` float literal in `fn {}`",
+                    f.name
+                )
+            })
+        }
+        "UNSUPPORTED_MAP_KEY" => {
+            fix_unsupported_map_ctor_in_block(&mut f.body, &f.ret_ty).then(|| {
+                format!(
+                    "[Tier 0] Upgraded untyped `Map` constructor to explicit `Map<str, ...>` in `fn {}`",
+                    f.name
+                )
+            })
+        }
+        "MVS_MISSING_MUT" | "AFFINE_MISSING_TAKE" => {
+            let mode = if diag.code == "MVS_MISSING_MUT" {
+                ParamMode::Mut
+            } else {
+                ParamMode::Take
+            };
+            fix_call_modes_in_block(&mut f.body, &functions, mode).then(|| {
+                format!(
+                    "[Tier 0] Inserted explicit `{}` at call site in `fn {}`",
+                    mode.prefix().trim(),
+                    f.name
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The function or method around the place of `diag`, if it is the one that `diag` names.
+pub(crate) fn function_at<'a>(m: &'a mut Module, diag: &Diagnostic) -> Option<&'a mut FnDef> {
+    let functions = m.items.iter_mut().flat_map(|it| match it {
+        Item::Fn(f) => std::slice::from_mut(f),
+        Item::Impl(im) => im.methods.as_mut_slice(),
+        _ => &mut [],
+    });
+    let place = |f: &FnDef| (f.span.line, f.span.col);
+    functions
+        .filter(|f| place(f) <= (diag.line, diag.col))
+        .max_by_key(|f| place(f))
+        .filter(|f| diag.symbol == f.name || diag.symbol.ends_with(&format!(".{}", f.name)))
+}
+
 pub fn render_autofix_json(rep: &AutoFixReport) -> String {
     format!(
-        "{{\n  \"fully_clean\": {},\n  \"fully_proven\": {},\n  \"applied_fixes\": {},\n  \"fixed_source\": {},\n  \"final_check\": {}\n}}",
+        "{{\n  \"fully_clean\": {},\n  \"fully_proven\": {},\n  \"applied_fixes\": {},\n  \"refused\": {},\n  \"fixed_source\": {},\n  \"final_check\": {}\n}}",
         rep.fully_clean,
         rep.fully_proven,
         json::str_array(&rep.applied_fixes),
+        json::str_array(&rep.refused),
         json::esc(&rep.fixed_source),
         acp::render_check_json(&rep.final_check)
     )
 }
 
-/// Anti-Hallucination Pre-Parse Syntax Normalizer for AI Agents.
-/// Safely rewrites common Rust/Blood/Python/Go cross-language syntax slips outside strings & comments:
-///   - `module name;` -> `module name`
+/// `src` with the slips of other languages repaired, if this makes it a program:
 ///   - `Type::Variant` -> `Type.Variant`
 ///   - `op name(...)` inside `effect { ... }` -> `fn name(...)`
-///   - `-> ()` -> omitted unit return
 ///   - `:=` -> `=`
-///   - `elif ` -> `else if `
-pub fn normalize_ai_syntax(src: &str) -> (String, Vec<String>) {
-    let mut fixes: Vec<String> = Vec::new();
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 32);
-    let mut i = 0usize;
-    let mut in_effect_depth: i32 = 0;
-    let mut saw_effect_kw = false;
-
-    let mut fixed_mod_semi = false;
-    let mut fixed_colons = 0usize;
-    let mut fixed_op_kw = 0usize;
-    let mut fixed_unit_ret = 0usize;
-    let mut fixed_walrus = 0usize;
-    let mut fixed_elif = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-        // Preserve line comments verbatim
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            let start = i;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // Preserve string literals verbatim
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            while i < len && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else {
-                    i += 1;
+///   - `elif` -> `else if`
+fn normalize_ai_syntax(src: &str) -> Option<(String, Vec<String>)> {
+    let tokens = tokenize(src).ok()?;
+    let mut edits = Edits::of(src).ok()?;
+    let [mut colons, mut ops, mut walrus, mut elifs] = [0usize; 4];
+    // The number of open braces since an `effect`.
+    let mut effect: Option<usize> = None;
+    for (at, token) in tokens.iter().enumerate() {
+        let next = tokens.get(at + 1);
+        let range = token.span.start..token.span.end;
+        match &token.kind {
+            TokenKind::Effect => effect = Some(0),
+            TokenKind::LBrace => effect = effect.map(|depth| depth + 1),
+            TokenKind::RBrace => effect = effect.filter(|d| *d > 1).map(|depth| depth - 1),
+            TokenKind::Ident(word) if word == "op" && effect == Some(1) => {
+                if next.is_some_and(|n| matches!(n.kind, TokenKind::Ident(_))) {
+                    edits.replace(range, "fn");
+                    ops += 1;
                 }
             }
-            if i < len {
-                i += 1;
+            TokenKind::Ident(word) if word == "elif" => {
+                edits.replace(range, "else if");
+                elifs += 1;
             }
-            out.push_str(&src[start..i]);
-            continue;
+            // `module::name` is a path of the language, and types start with a capital letter.
+            TokenKind::ColonColon
+                if at > 0
+                    && matches!(&tokens[at - 1].kind, TokenKind::Ident(word)
+                        if word.starts_with(char::is_uppercase)) =>
+            {
+                edits.replace(range, ".");
+                colons += 1;
+            }
+            TokenKind::Colon
+                if next
+                    .is_some_and(|n| n.kind == TokenKind::Eq && n.span.start == token.span.end) =>
+            {
+                edits.replace(range, "");
+                walrus += 1;
+            }
+            _ => {}
         }
-
-        // Track `effect Name { ... }` brace scope for `op` -> `fn`
-        if b == b'{' {
-            if saw_effect_kw && in_effect_depth == 0 {
-                in_effect_depth = 1;
-                saw_effect_kw = false;
-            } else if in_effect_depth > 0 {
-                in_effect_depth += 1;
-            }
-            out.push('{');
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            if in_effect_depth > 0 {
-                in_effect_depth -= 1;
-            }
-            out.push('}');
-            i += 1;
-            continue;
-        }
-
-        // `Type::Variant` -> `Type.Variant`
-        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
-            out.push('.');
-            i += 2;
-            fixed_colons += 1;
-            continue;
-        }
-
-        // `:=` -> `=`
-        if b == b':' && i + 1 < len && bytes[i + 1] == b'=' {
-            out.push('=');
-            i += 2;
-            fixed_walrus += 1;
-            continue;
-        }
-
-        // `-> ()` -> ``
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
-            let mut j = i + 2;
-            while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j + 1 < len && bytes[j] == b'(' && bytes[j + 1] == b')' {
-                i = j + 2;
-                fixed_unit_ret += 1;
-                continue;
-            }
-        }
-
-        // Word-level checks
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &src[start..i];
-            if word == "effect" {
-                saw_effect_kw = true;
-                out.push_str(word);
-                continue;
-            }
-            if word == "op" && in_effect_depth == 1 {
-                out.push_str("fn");
-                fixed_op_kw += 1;
-                continue;
-            }
-            if word == "elif" {
-                out.push_str("else if");
-                fixed_elif += 1;
-                continue;
-            }
-            if word == "module" {
-                out.push_str(word);
-                // Strip trailing `;` on `module foo;` header!
-                let mut j = i;
-                while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                    j += 1;
-                }
-                let name_st = j;
-                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    j += 1;
-                }
-                if j > name_st {
-                    let mut k = j;
-                    while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                        k += 1;
-                    }
-                    if k < len && bytes[k] == b';' {
-                        out.push_str(&src[i..j]);
-                        i = k + 1;
-                        fixed_mod_semi = true;
-                        continue;
-                    }
-                }
-                continue;
-            }
-            out.push_str(word);
-            continue;
-        }
-
-        // Copy raw UTF-8 character safely
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-
-    if fixed_mod_semi {
-        fixes.push("[Syntax Normalizer] Removed trailing `;` after `module` declaration".into());
-    }
-    if fixed_colons > 0 {
-        fixes.push(format!(
-            "[Syntax Normalizer] Converted {} Rust-style `::` path separator(s) to Axiom `.`",
-            fixed_colons
-        ));
-    }
-    if fixed_op_kw > 0 {
-        fixes.push(format!(
-            "[Syntax Normalizer] Converted {} Blood-style `op` declaration(s) inside `effect` to `fn`",
-            fixed_op_kw
-        ));
-    }
-    if fixed_unit_ret > 0 {
-        fixes.push(format!(
-            "[Syntax Normalizer] Removed {} Rust-style `-> ()` unit return annotation(s)",
-            fixed_unit_ret
-        ));
-    }
-    if fixed_walrus > 0 {
-        fixes.push(format!(
-            "[Syntax Normalizer] Normalized {} `:=` assignment(s) to `=`",
-            fixed_walrus
-        ));
-    }
-    if fixed_elif > 0 {
-        fixes.push(format!(
-            "[Syntax Normalizer] Normalized {} `elif` branch(es) to `else if`",
-            fixed_elif
-        ));
-    }
-
-    (out, fixes)
+    let text = edits.apply().ok()?;
+    parse_module(&text).ok()?;
+    let fixes = [
+        (colons, "Rust-style `::` path separator(s) to Axiom `.`"),
+        (
+            ops,
+            "Blood-style `op` declaration(s) inside `effect` to `fn`",
+        ),
+        (walrus, "`:=` assignment(s) to `=`"),
+        (elifs, "`elif` branch(es) to `else if`"),
+    ];
+    let fixes = fixes.into_iter().filter(|(n, _)| *n > 0);
+    let fixes = fixes.map(|(n, what)| format!("[Syntax Normalizer] Converted {n} {what}"));
+    Some((text, fixes.collect()))
 }
 
 fn find_fn_mut<'a>(m: &'a mut Module, name: &str) -> Option<&'a mut FnDef> {
@@ -946,29 +878,17 @@ fn synthesize_cegis_branched_hole(
                 if cegis_rounds > max_z3_probes {
                     break;
                 }
-                if let Ok(outcome) = apply_transactional_patch(
-                    cur_src,
-                    &PatchOp::FillHole {
-                        fn_name: f.name.clone(),
-                        hole_id: hole_id.to_string(),
-                        expr_src: cand.clone(),
-                    },
-                ) {
-                    if outcome.committed
-                        && outcome.check_json.contains("\"PROVEN\"")
-                        && module_tests_pass(&outcome.patched_source)
-                    {
+                if let Some(outcome) = fill_hole(cur_src, &f.name, hole_id, &cand) {
+                    if fills_hole(&outcome) {
                         return Some((outcome.patched_source, cand, cegis_rounds));
                     }
                     // Extract fresh Z3 counterexample to prune future candidates!
-                    if let Ok(m_cand) = parse_module(&outcome.patched_source) {
-                        let rep = acp::analyze_module(&m_cand);
-                        if let Some(fv) = rep.tier1.iter().find(|v| v.fn_name == f.name) {
-                            if let Some(ref ce) = fv.counterexample {
-                                if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
-                                    if !ce_points.contains(&pts) {
-                                        ce_points.push(pts);
-                                    }
+                    let failed = outcome.report.tier1.iter().find(|v| v.fn_name == f.name);
+                    if let Some(fv) = failed {
+                        if let Some(ref ce) = fv.counterexample {
+                            if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
+                                if !ce_points.contains(&pts) {
+                                    ce_points.push(pts);
                                 }
                             }
                         }
@@ -1012,29 +932,17 @@ fn synthesize_cegis_branched_hole(
                             if cegis_rounds > max_z3_probes + 10 {
                                 return None;
                             }
-                            if let Ok(outcome) = apply_transactional_patch(
-                                cur_src,
-                                &PatchOp::FillHole {
-                                    fn_name: f.name.clone(),
-                                    hole_id: hole_id.to_string(),
-                                    expr_src: cand.clone(),
-                                },
-                            ) {
-                                if outcome.committed
-                                    && outcome.check_json.contains("\"PROVEN\"")
-                                    && module_tests_pass(&outcome.patched_source)
-                                {
+                            if let Some(outcome) = fill_hole(cur_src, &f.name, hole_id, &cand) {
+                                if fills_hole(&outcome) {
                                     return Some((outcome.patched_source, cand, cegis_rounds));
                                 }
-                                if let Ok(m_cand) = parse_module(&outcome.patched_source) {
-                                    let rep = acp::analyze_module(&m_cand);
-                                    if let Some(fv) = rep.tier1.iter().find(|v| v.fn_name == f.name)
-                                    {
-                                        if let Some(ref ce) = fv.counterexample {
-                                            if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
-                                                if !ce_points.contains(&pts) {
-                                                    ce_points.push(pts);
-                                                }
+                                let failed =
+                                    outcome.report.tier1.iter().find(|v| v.fn_name == f.name);
+                                if let Some(fv) = failed {
+                                    if let Some(ref ce) = fv.counterexample {
+                                        if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
+                                            if !ce_points.contains(&pts) {
+                                                ce_points.push(pts);
                                             }
                                         }
                                     }
@@ -1166,6 +1074,14 @@ fn synthesize_overflow_guard(
     fault: &str,
     suggestions: &[String],
 ) -> Option<String> {
+    let tables: BTreeSet<String> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Table(t) => Some(t.name.clone()),
+            _ => None,
+        })
+        .collect();
     // AutoFix 3.0 Cross-Function Contract Propagation:
     // If `caller` failed a callee's `requires { ... }`, instantiate the callee's preconditions
     // at the call site and propagate them into `caller.requires`!
@@ -1184,6 +1100,9 @@ fn synthesize_overflow_guard(
                 let mut inst = req.clone();
                 for (p, a) in callee_fn.params.iter().zip(call_args.iter()) {
                     subst_var_with_expr(&mut inst, &p.name, &a.expr);
+                }
+                if !speaks_of_params(&inst, &caller.params, &tables) {
+                    continue;
                 }
                 let s_inst = fmt::format_expr(&inst);
                 let dup = caller
@@ -1207,80 +1126,64 @@ fn synthesize_overflow_guard(
     }
 
     let f = find_fn_mut(m, fn_name)?;
-    if let Some(expr_part) = fault.strip_prefix("div_by_zero on ") {
-        let stripped = expr_part
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')');
-        let rhs_str = stripped
-            .rsplit_once('/')
-            .or_else(|| stripped.rsplit_once('%'))
-            .map(|(_, r)| r.trim())?;
-        if !rhs_str.is_empty() {
-            let req_src = format!("{} != 0", rhs_str);
-            let req = parse_expr_str(&req_src).ok()?;
+    let (kind, code) = fault.split_once(" on ").unwrap_or((fault, ""));
+    let operation = operation(code);
+    // A condition at the start of the function can only speak about its parameters.
+    let known = |src: String| -> Option<(Expr, String)> {
+        let e = parse_expr_str(&src).ok()?;
+        speaks_of_params(&e, &f.params, &tables).then_some((e, src))
+    };
+    match (kind, operation) {
+        ("div_by_zero", Some((BinOp::Div | BinOp::Mod, _, rhs))) => {
+            let (req, text) = known(format!("{rhs} != 0"))?;
             f.requires.push(req);
-            return Some(format!(
-                "[Tier 1 Z3 Auto-Spec] Added non-zero divisor precondition `{}` to `fn {}`",
-                req_src, fn_name
-            ));
+            Some(format!(
+                "[Tier 1 Z3 Auto-Spec] Added non-zero divisor precondition `{text}` to `fn {fn_name}`"
+            ))
         }
-    }
-
-    if fault == "vec_index_out_of_bounds" {
-        // Parse suggestion `"ensure 0 <= <idx> < <vec>.len() before indexing"`
-        for suggestion in suggestions {
-            if let Some(rest) = suggestion.strip_prefix("ensure 0 <= ") {
-                if let Some((idx_part, tail)) = rest.split_once(" < ") {
-                    if let Some((vec_len_part, _)) = tail.split_once(" before indexing") {
-                        let idx_s = idx_part.trim();
-                        let vl_s = vec_len_part.trim();
-                        let req_src = format!("{} < {}", idx_s, vl_s);
-                        let req = parse_expr_str(&req_src).ok()?;
-                        f.requires.push(req);
-                        return Some(format!(
-                            "[Tier 1 Z3 Auto-Spec] Added bounds precondition `{}` to `fn {}`",
-                            req_src, fn_name
-                        ));
-                    }
-                }
-            }
+        ("vec_index_out_of_bounds", _) => {
+            // Parse suggestion `"ensure 0 <= <idx> < <vec>.len() before indexing"`
+            let (req, text) = suggestions.iter().find_map(|suggestion| {
+                let rest = suggestion.strip_prefix("ensure 0 <= ")?;
+                known(rest.split_once(" before indexing")?.0.to_string())
+            })?;
+            f.requires.push(req);
+            Some(format!(
+                "[Tier 1 Z3 Auto-Spec] Added bounds precondition `{text}` to `fn {fn_name}`"
+            ))
         }
-    }
-
-    if let Some(expr_part) = fault.strip_prefix("u64_overflow on ") {
-        let (lhs_str, rhs_str) = if let Some((l, r)) = expr_part.split_once("+=") {
-            (l.trim(), r.trim())
-        } else if let Some((l, r)) = expr_part
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .split_once('+')
-        {
-            (l.trim(), r.trim())
-        } else {
-            return None;
-        };
-
-        // Check if function returns a typestate union with a `Rejected` variant
-        let rejected_ts = match &f.ret_ty {
-            TypeExpr::Union(alts) => alts.iter().find_map(|t| match t {
-                TypeExpr::Typestate(ts, v) if v == "Rejected" => Some(ts.clone()),
+        ("u64_overflow", Some((BinOp::Add, lhs, rhs))) => {
+            // Check if function returns a typestate union with a `Rejected` variant
+            let rejected_ts = match &f.ret_ty {
+                TypeExpr::Union(alts) => alts.iter().find_map(|t| match t {
+                    TypeExpr::Typestate(ts, v) if v == "Rejected" => Some(ts.clone()),
+                    _ => None,
+                }),
                 _ => None,
-            }),
-            _ => None,
-        };
-
-        if let Some(ts_name) = rejected_ts {
-            let cond_src = format!("{} > 18446744073709551615 - {}", lhs_str, rhs_str);
-            let ret_src = format!("{}.Rejected {{ reason: \"auto_overflow_guard\" }}", ts_name);
-            let cond = parse_expr_str(&cond_src).ok()?;
-            let ret_expr = parse_expr_str(&ret_src).ok()?;
+            };
+            let refusal = match rejected_ts {
+                Some(ts) => {
+                    let src = format!("{ts}.Rejected {{ reason: \"auto_overflow_guard\" }}");
+                    Some((parse_expr_str(&src).ok()?, format!("{ts}.Rejected ...")))
+                }
+                None if f.ret_ty == TypeExpr::Bool => {
+                    Some((Expr::BoolLit(false, Span::default()), "false".into()))
+                }
+                None => None,
+            };
+            let Some((value, shown)) = refusal else {
+                let (req, text) = known(format!("{lhs} <= u64.MAX - {rhs}"))?;
+                f.requires.push(req);
+                return Some(format!(
+                    "[Tier 1 Z3 Auto-Spec] Added overflow-free precondition `{text}` to `fn {fn_name}`"
+                ));
+            };
+            let (cond, text) = known(format!("{lhs} > u64.MAX - {rhs}"))?;
             let guard = Stmt::If {
                 cond,
                 then_blk: Block {
                     stmts: vec![Stmt::Return {
-                        value: Some(ret_expr),
+                        value: Some(value),
                         span: Span::default(),
                     }],
                     tail: None,
@@ -1290,71 +1193,66 @@ fn synthesize_overflow_guard(
                 span: Span::default(),
             };
             f.body.stmts.insert(0, guard);
-            return Some(format!(
-                "[Tier 1 Z3 Auto-Guard] Inserted overflow guard `if {} > u64.MAX - {} {{ return {}.Rejected ...; }}` in `fn {}`",
-                lhs_str, rhs_str, ts_name, fn_name
-            ));
-        } else if f.ret_ty == TypeExpr::Bool {
-            let cond_src = format!("{} > 18446744073709551615 - {}", lhs_str, rhs_str);
-            let cond = parse_expr_str(&cond_src).ok()?;
-            let guard = Stmt::If {
-                cond,
-                then_blk: Block {
-                    stmts: vec![Stmt::Return {
-                        value: Some(Expr::BoolLit(false, Span::default())),
-                        span: Span::default(),
-                    }],
-                    tail: None,
-                    span: Span::default(),
-                },
-                else_blk: None,
-                span: Span::default(),
-            };
-            f.body.stmts.insert(0, guard);
-            return Some(format!(
-                "[Tier 1 Z3 Auto-Guard] Inserted overflow guard returning `false` in `fn {}`",
-                fn_name
-            ));
-        } else {
-            let req_src = format!("{} <= 18446744073709551615 - {}", lhs_str, rhs_str);
-            let req = parse_expr_str(&req_src).ok()?;
-            f.requires.push(req);
-            return Some(format!(
-                "[Tier 1 Z3 Auto-Spec] Added overflow-free precondition `{} <= u64.MAX - {}` to `fn {}`",
-                lhs_str, rhs_str, fn_name
-            ));
+            Some(format!(
+                "[Tier 1 Z3 Auto-Guard] Inserted overflow guard `if {text} {{ return {shown}; }}` in `fn {fn_name}`"
+            ))
         }
+        ("u64_underflow", Some((BinOp::Sub, lhs, rhs))) => {
+            let (req, text) = known(format!("{lhs} >= {rhs}"))?;
+            f.requires.push(req);
+            Some(format!(
+                "[Tier 1 Z3 Auto-Spec] Added underflow-free precondition `{text}` to `fn {fn_name}`"
+            ))
+        }
+        _ => None,
     }
+}
 
-    if let Some(expr_part) = fault.strip_prefix("u64_underflow on ") {
-        let (lhs_str, rhs_str) = if let Some((l, r)) = expr_part.split_once("-=") {
-            (l.trim(), r.trim())
-        } else if let Some((l, r)) = expr_part
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .split_once('-')
-        {
-            (l.trim(), r.trim())
-        } else {
-            return None;
-        };
-        let req_src = format!("{} >= {}", lhs_str, rhs_str);
-        let req = parse_expr_str(&req_src).ok()?;
-        f.requires.push(req);
-        return Some(format!(
-            "[Tier 1 Z3 Auto-Spec] Added underflow-free precondition `{} >= {}` to `fn {}`",
-            lhs_str, rhs_str, fn_name
-        ));
+/// The operator and the operands of the operation `code` in the text of a fault.
+fn operation(code: &str) -> Option<(BinOp, String, String)> {
+    let assigned = |op, sign| {
+        let (target, value) = code.split_once(sign)?;
+        let value = parse_expr_str(value).ok()?;
+        Some((op, target.trim().to_string(), fmt::format_expr(&value)))
+    };
+    let assigned = assigned(BinOp::Add, " += ").or_else(|| assigned(BinOp::Sub, " -= "));
+    assigned.or_else(|| match parse_expr_str(code).ok()? {
+        Expr::Binary { op, lhs, rhs, .. } => {
+            Some((op, fmt::format_expr(&lhs), fmt::format_expr(&rhs)))
+        }
+        _ => None,
+    })
+}
+
+fn speaks_of_params(e: &Expr, params: &[Param], tables: &BTreeSet<String>) -> bool {
+    let is_param = |name: &str| params.iter().any(|p| p.name == name);
+    match e {
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) => true,
+        Expr::Var(name, _) => is_param(name),
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            matches!(&**expr, Expr::Var(ty, _) if matches!(ty.as_str(), "u64" | "i64"))
+                || speaks_of_params(expr, params, tables)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            speaks_of_params(lhs, params, tables) && speaks_of_params(rhs, params, tables)
+        }
+        Expr::TableIndex { table, key, .. } => {
+            tables.contains(table) && speaks_of_params(key, params, tables)
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => is_param(receiver) && method == "len" && args.is_empty(),
+        _ => false,
     }
-
-    None
 }
 
 /// Automatic Inductive Loop Invariant Inference via Dijkstra/Gries Postcondition Generalization!
 /// Inspects `while i < n` + function `ensures |res| { P(res, n) }` + tail accumulator `acc`,
 /// generates candidate inductive invariants `[i <= n, P(acc, i)]`, and verifies them with Z3!
-fn synthesize_loop_invariants(m: &Module, fn_name: &str) -> Option<(String, String)> {
+fn synthesize_loop_invariants(src: &str, m: &Module, fn_name: &str) -> Option<(String, String)> {
     let f = m.items.iter().find_map(|it| match it {
         Item::Fn(f) if f.name == fn_name => Some(f),
         _ => None,
@@ -1421,7 +1319,7 @@ fn synthesize_loop_invariants(m: &Module, fn_name: &str) -> Option<(String, Stri
         }
     }
 
-    let trial_src = fmt::format_module(&trial_mod);
+    let trial_src = rewrite(src, &trial_mod).ok()?;
     let check = acp::analyze_source(&trial_src).ok()?;
     let proved = check
         .tier1
@@ -1618,7 +1516,7 @@ fn fix_int_lit_to_f64_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool {
 
 /// AutoFix 3.0: Synthesize missing `decreases { ... }` termination measures for `while` loops
 /// that already carry invariants and verify with Z3 that termination holds!
-fn synthesize_missing_loop_decreases(m: &Module) -> Option<(String, String)> {
+fn synthesize_missing_loop_decreases(src: &str, m: &Module) -> Option<(String, String)> {
     for item in &m.items {
         let Item::Fn(f) = item else { continue };
         for (idx, st) in f.body.stmts.iter().enumerate() {
@@ -1672,7 +1570,9 @@ fn synthesize_missing_loop_decreases(m: &Module) -> Option<(String, String)> {
                     *decreases = Some(dec_expr.clone());
                 }
             }
-            let trial_src = fmt::format_module(&trial);
+            let Ok(trial_src) = rewrite(src, &trial) else {
+                continue;
+            };
             let Ok(check) = acp::analyze_source(&trial_src) else {
                 continue;
             };

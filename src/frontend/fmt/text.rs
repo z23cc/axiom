@@ -26,6 +26,11 @@ fn normal_comment(text: &str) -> String {
 /// Whether two modules are the same program. Positions do not count, and neither do the numbers in
 /// the names that the parser makes up from a position (`__tup_57`).
 pub fn same_program(a: &Module, b: &Module) -> bool {
+    same_meaning(a, b)
+}
+
+/// `same_program` for a part of a program.
+pub(crate) fn same_meaning<T: Hash>(a: &T, b: &T) -> bool {
     Fingerprint::of(a) == Fingerprint::of(b)
 }
 
