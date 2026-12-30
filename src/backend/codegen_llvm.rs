@@ -669,25 +669,28 @@ done:\n\
 }\n\n\
 define internal i64 @__ax_str_find_byte_inline(ptr %s, i64 %byte, i64 %from) readonly nounwind willreturn {\n\
 entry:\n\
-  %isnull = icmp eq ptr %s, null\n\
-  br i1 %isnull, label %notfound, label %pre\n\
+  %len = call i64 @axiom_str_len(ptr %s)\n\
+  %valid = icmp ult i64 %from, %len\n\
+  br i1 %valid, label %pre, label %notfound\n\
 pre:\n\
   %ch = trunc i64 %byte to i8\n\
-  %limit = add i64 %from, 16\n\
+  %remaining = sub nuw i64 %len, %from\n\
+  %long = icmp ugt i64 %remaining, 16\n\
+  %span = select i1 %long, i64 16, i64 %remaining\n\
+  %limit = add nuw i64 %from, %span\n\
   br label %loop\n\
 loop:\n\
   %i = phi i64 [ %from, %pre ], [ %inext, %step ]\n\
   %p = getelementptr inbounds i8, ptr %s, i64 %i\n\
   %c = load i8, ptr %p, align 1, !tbaa !10\n\
   %eq = icmp eq i8 %c, %ch\n\
-  br i1 %eq, label %found, label %chk_nul\n\
-chk_nul:\n\
-  %is0 = icmp eq i8 %c, 0\n\
-  br i1 %is0, label %notfound, label %step\n\
+  br i1 %eq, label %found, label %step\n\
 step:\n\
   %inext = add nuw i64 %i, 1\n\
   %cont = icmp ult i64 %inext, %limit\n\
-  br i1 %cont, label %loop, label %simd\n\
+  br i1 %cont, label %loop, label %tail\n\
+tail:\n\
+  br i1 %long, label %simd, label %notfound\n\
 found:\n\
   ret i64 %i\n\
 notfound:\n\
