@@ -855,8 +855,21 @@ fn link_llvm_file(
     }
     cmd.arg("-o").arg(out_bin);
 
-    let output = cmd.output();
-    let output = output.map_err(|e| format!("failed invoking clang ({}): {}", clang_bin, e))?;
+    // LLVM 22 and later replace a CRC loop with a table lookup per byte, and the loop's other
+    // counters then end with the number of bytes. Older versions refuse the option.
+    const NO_CRC_PASS: &str = "-disable-loop-idiom-hashrecognize";
+    let mut without_crc_pass = Command::new(clang_bin);
+    without_crc_pass
+        .args(cmd.get_args())
+        .args(["-mllvm", NO_CRC_PASS]);
+    let run = |cmd: &mut Command| {
+        cmd.output()
+            .map_err(|e| format!("failed invoking clang ({}): {}", clang_bin, e))
+    };
+    let mut output = run(&mut without_crc_pass)?;
+    if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(NO_CRC_PASS) {
+        output = run(&mut cmd)?;
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
