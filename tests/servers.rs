@@ -657,7 +657,7 @@ fn a_daemon_takes_only_a_socket_that_nobody_serves() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
     assert_eq!(std::fs::read_link(&link).unwrap(), file);
-    assert_eq!(live.run(ORDINARY)["value"], "42");
+    assert_eq!(live.ask("run", ORDINARY)["value"], "42");
 
     live._server.child.kill().unwrap();
     live._server.child.wait().unwrap();
@@ -665,7 +665,7 @@ fn a_daemon_takes_only_a_socket_that_nobody_serves() {
     let mode = std::fs::metadata(&live.socket).unwrap().permissions();
     let mode = std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777;
     assert_eq!(
-        (mode, &next.run(ORDINARY)["value"]),
+        (mode, &next.ask("run", ORDINARY)["value"]),
         (0o600, &json!("42")),
         "{said}"
     );
@@ -698,10 +698,10 @@ fn a_daemon_removes_only_its_own_socket() {
     std::fs::rename(&place, &first.socket).unwrap();
     let (mut second, _) = daemon_at(&place);
     let shutdown = json!({"cmd":"shutdown"});
-    first.ask(&shutdown).unwrap();
+    first.send(&shutdown).unwrap();
     first._server.child.wait().unwrap();
-    assert_eq!(second.run(ORDINARY)["value"], "42");
-    second.ask(&shutdown).unwrap();
+    assert_eq!(second.ask("run", ORDINARY)["value"], "42");
+    second.send(&shutdown).unwrap();
     second._server.child.wait().unwrap();
     assert!(!place.exists());
 }
