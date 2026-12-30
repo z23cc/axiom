@@ -2951,7 +2951,9 @@ typedef struct {
     _Alignas(128) _Atomic uint64_t enq_pos;
     _Alignas(128) _Atomic uint64_t deq_pos;
     _Atomic uint64_t cached_enq;
+    // Receivers asleep without a wakeup on its way, and wakeups not yet taken. Both change under `mu`.
     _Alignas(128) _Atomic int32_t waiters;
+    int32_t wakeups;
     int64_t refcount;
     pthread_mutex_t seg_mu;
     pthread_mutex_t mu;
@@ -2970,6 +2972,30 @@ static inline void ax_cpu_relax(void) {
 #else
     sched_yield();
 #endif
+}
+
+// Going to sleep and waking up again costs several microseconds. A wait that may be shorter than
+// that spins first. The limit is a time because a pause takes from 1 to 40 ns, depending on the CPU.
+#define AX_SPIN_NS 5000u
+
+typedef struct {
+    uint64_t until;
+    uint32_t polls;
+} AxSpin;
+
+static inline uint64_t ax_now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+// Pauses, and returns 0 once the time to spin is over.
+static inline int ax_spin(AxSpin* s) {
+    ax_cpu_relax();
+    if ((++s->polls & 31u) != 0) return 1;
+    uint64_t now = ax_now_ns();
+    if (s->until == 0) s->until = now + AX_SPIN_NS;
+    return now < s->until;
 }
 
 static AxChanSeg* ax_chan_get_seg_slow(AxChannel* ch, uint64_t sid) {
@@ -2991,8 +3017,11 @@ static AxChanSeg* ax_chan_get_seg_slow(AxChannel* ch, uint64_t sid) {
     }
     AxChanSeg* seg = atomic_load_explicit(&l2->segs[i2], memory_order_relaxed);
     if (!seg) {
-        seg = (AxChanSeg*)calloc(1, sizeof(AxChanSeg));
+        // `vals` can stay as it is: nobody reads a value before its `ready` flag is set.
+        seg = (AxChanSeg*)malloc(sizeof(AxChanSeg));
         if (seg) {
+            atomic_init(&seg->consumed, 0);
+            memset(seg->ready, 0, sizeof(seg->ready));
             atomic_store_explicit(&l2->segs[i2], seg, memory_order_release);
         }
     }
@@ -3088,10 +3117,12 @@ static void ax_destroy_channel(void* cp) {
     pthread_cond_destroy(&ch->cv);
     AxChanL1* l1 = atomic_load_explicit(&ch->l1, memory_order_relaxed);
     if (l1) {
-        for (uint64_t i1 = 0; i1 < AX_CHAN_L1_MAX; i1++) {
+        // Only a position that was handed out has a segment.
+        uint64_t segs = (atomic_load_explicit(&ch->enq_pos, memory_order_relaxed) + AX_CHAN_SEG_MASK) >> AX_CHAN_SEG_SHIFT;
+        for (uint64_t i1 = 0; i1 < AX_CHAN_L1_MAX && (i1 << AX_CHAN_L2_SHIFT) < segs; i1++) {
             AxChanL2* l2 = atomic_load_explicit(&l1->l2[i1], memory_order_relaxed);
             if (l2) {
-                for (uint64_t i2 = 0; i2 < AX_CHAN_L2_SIZE; i2++) {
+                for (uint64_t i2 = 0; i2 < AX_CHAN_L2_SIZE && ((i1 << AX_CHAN_L2_SHIFT) | i2) < segs; i2++) {
                     AxChanSeg* seg = atomic_load_explicit(&l2->segs[i2], memory_order_relaxed);
                     if (seg) free(seg);
                 }
@@ -3103,6 +3134,16 @@ static void ax_destroy_channel(void* cp) {
     ax_jit_untrack(ch, &ch->jit_slot);
     free(ch);
     ax_mem_track_free();
+}
+
+// One message needs one receiver. The sender takes it off `waiters`, so that the next message wakes
+// another one, or nobody when all of them are on their way. The caller holds `mu`.
+static void ax_chan_wake_one(AxChannel* ch) {
+    int32_t waiters = atomic_load_explicit(&ch->waiters, memory_order_relaxed);
+    if (waiters <= 0) return;
+    atomic_store_explicit(&ch->waiters, waiters - 1, memory_order_relaxed);
+    ch->wakeups++;
+    pthread_cond_signal(&ch->cv);
 }
 
 void axiom_chan_send(void* cp, uint64_t val) {
@@ -3120,7 +3161,10 @@ void axiom_chan_send(void* cp, uint64_t val) {
     }
     if (__builtin_expect(atomic_load_explicit(&ch->waiters, memory_order_seq_cst) > 0, 0)) {
         pthread_mutex_lock(&ch->mu);
-        pthread_cond_broadcast(&ch->cv);
+        // Senders can finish out of order. A later sender may have woken
+        // a receiver for our position while its own is still unclaimed.
+        uint64_t claimed = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+        if (claimed < atomic_load_explicit(&ch->enq_pos, memory_order_seq_cst)) ax_chan_wake_one(ch);
         pthread_mutex_unlock(&ch->mu);
     }
 }
@@ -3130,8 +3174,11 @@ static inline int ax_chan_try_claim_deq(AxChannel* ch, uint64_t* out_pos) {
     uint64_t ce = atomic_load_explicit(&ch->cached_enq, memory_order_relaxed);
     for (;;) {
         if (__builtin_expect(pos >= ce, 0)) {
-            ce = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
-            atomic_store_explicit(&ch->cached_enq, ce, memory_order_relaxed);
+            // Pairs with the sender: it sees the new waiter, or the waiter sees its message.
+            uint64_t enq = atomic_load_explicit(&ch->enq_pos, memory_order_seq_cst);
+            // Do not write to the shared line while the channel is empty.
+            if (enq != ce) atomic_store_explicit(&ch->cached_enq, enq, memory_order_relaxed);
+            ce = enq;
             if (pos >= ce) return 0;
         }
         if (atomic_compare_exchange_weak_explicit(
@@ -3168,16 +3215,22 @@ uint64_t axiom_chan_recv(void* cp) {
     for (;;) {
         if (ax_chan_try_claim_deq(ch, &pos)) break;
         int claimed = 0;
-        for (int s = 0; s < 64; s++) {
+        AxSpin spin = {0};
+        while (ax_spin(&spin)) {
             if (ax_chan_try_claim_deq(ch, &pos)) { claimed = 1; break; }
-            ax_cpu_relax();
         }
         if (claimed) break;
+        AxJitFault* cancel = ax_current_fault();
         pthread_mutex_lock(&ch->mu);
         atomic_fetch_add_explicit(&ch->waiters, 1, memory_order_seq_cst);
         if (!ax_chan_try_claim_deq(ch, &pos)) {
-            ax_wait_or_cancel(&ch->cv, &ch->mu, ax_current_fault());
-            atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
+            ax_wait_or_cancel(&ch->cv, &ch->mu, cancel);
+            // After a timeout this can be the wakeup of another receiver, which then finds none and
+            // takes itself off `waiters` instead. The sum of both counts stays right.
+            if (ch->wakeups > 0) ch->wakeups--;
+            else atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
+            // This receiver may leave without the message that it was woken for.
+            if (cancel && atomic_load_explicit(&cancel->code, memory_order_acquire)) ax_chan_wake_one(ch);
             pthread_mutex_unlock(&ch->mu);
             ax_jit_propagate_fault();
             continue;
@@ -3310,7 +3363,9 @@ typedef struct {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     _Atomic uint64_t pending;
+    // Workers asleep without a wakeup on its way, and wakeups not yet taken. Both change under `wake_mu`.
     _Atomic int32_t sleepers;
+    int32_t wakeups;
     _Atomic uint64_t executed;
     _Atomic uint64_t steals;
     _Atomic uint64_t rr_cursor;
@@ -3599,10 +3654,11 @@ static void* ax_ws_worker_main(void* raw) {
         }
         pthread_mutex_lock(&g_ws_pool.wake_mu);
         atomic_fetch_add_explicit(&g_ws_pool.sleepers, 1, memory_order_seq_cst);
-        while (atomic_load_explicit(&g_ws_pool.pending, memory_order_seq_cst) == 0) {
+        if (atomic_load_explicit(&g_ws_pool.pending, memory_order_seq_cst) == 0) {
             pthread_cond_wait(&g_ws_pool.wake_cv, &g_ws_pool.wake_mu);
         }
-        atomic_fetch_sub_explicit(&g_ws_pool.sleepers, 1, memory_order_relaxed);
+        if (g_ws_pool.wakeups > 0) g_ws_pool.wakeups--;
+        else atomic_fetch_sub_explicit(&g_ws_pool.sleepers, 1, memory_order_relaxed);
         pthread_mutex_unlock(&g_ws_pool.wake_mu);
     }
     return NULL;
@@ -3652,17 +3708,20 @@ static void ax_ws_submit_task(AxWsTask t, int target_wid) {
     atomic_fetch_add_explicit(&g_ws_pool.pending, 1, memory_order_seq_cst);
 }
 
-static inline void ax_ws_wake_one(void) {
+// Wakes one sleeping worker for each of `tasks` new tasks, as far as there are any. A worker that is
+// on its way already counts for the task that it was woken for.
+static inline void ax_ws_wake(uint64_t tasks) {
     if (atomic_load_explicit(&g_ws_pool.sleepers, memory_order_seq_cst) == 0) return;
     pthread_mutex_lock(&g_ws_pool.wake_mu);
-    pthread_cond_signal(&g_ws_pool.wake_cv);
-    pthread_mutex_unlock(&g_ws_pool.wake_mu);
-}
-
-static inline void ax_ws_wake_all(void) {
-    if (atomic_load_explicit(&g_ws_pool.sleepers, memory_order_seq_cst) == 0) return;
-    pthread_mutex_lock(&g_ws_pool.wake_mu);
-    pthread_cond_broadcast(&g_ws_pool.wake_cv);
+    int32_t asleep = atomic_load_explicit(&g_ws_pool.sleepers, memory_order_relaxed);
+    int32_t n = tasks < (uint64_t)asleep ? (int32_t)tasks : asleep;
+    atomic_store_explicit(&g_ws_pool.sleepers, asleep - n, memory_order_relaxed);
+    g_ws_pool.wakeups += n;
+    if (n == asleep) {
+        pthread_cond_broadcast(&g_ws_pool.wake_cv);
+    } else {
+        for (int32_t i = 0; i < n; i++) pthread_cond_signal(&g_ws_pool.wake_cv);
+    }
     pthread_mutex_unlock(&g_ws_pool.wake_mu);
 }
 
@@ -3821,7 +3880,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         };
         ax_ws_submit_task(t, (int)(c % (uint64_t)w));
     }
-    ax_ws_wake_all();
+    ax_ws_wake(actual - 1);
 
     // Caller immediately executes chunk 0 (0 wakeup latency!) then helps steal remaining chunks.
     uint64_t hi0 = start + chunk_sz;
@@ -3862,7 +3921,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
         };
         ax_ws_submit_task(t, (int)(i % (uint64_t)w));
     }
-    ax_ws_wake_all();
+    ax_ws_wake(count - 1);
 
     ax_run_task(ax_current_fault(), fns[0], NULL, 0, 0, ctxs ? ctxs[0] : NULL);
     atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
@@ -3951,7 +4010,7 @@ void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     AxWsTask t = { .task_fn = fn, .ctx = ctx, .scope = scope, .fault = ax_current_fault() };
     int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
     ax_ws_submit_task(t, target);
-    ax_ws_wake_one();
+    ax_ws_wake(1);
 }
 
 void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
@@ -3992,7 +4051,7 @@ void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uin
     };
     int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
     ax_ws_submit_task(t, target);
-    ax_ws_wake_one();
+    ax_ws_wake(1);
 }
 
 void axiom_spawn_wait_all(void) {
@@ -4009,12 +4068,12 @@ static void ax_wait_for_spawns(AxMemScope* scope, AxJitFault* cancel) {
         if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
         if (cancel && atomic_load_explicit(&cancel->code, memory_order_acquire)) break;
         int done = 0;
-        for (int s = 0; s < 128; s++) {
+        AxSpin spin = {0};
+        while (ax_spin(&spin)) {
             if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) {
                 done = 1;
                 break;
             }
-            ax_cpu_relax();
         }
         if (done) break;
         pthread_mutex_lock(&scope->spawn_mu);

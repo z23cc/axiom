@@ -87,6 +87,74 @@ fn a_task_waits_for_a_message_that_comes_later() {
     );
 }
 
+/// Without a checked entry a receiver sleeps with no time limit, so that a lost wakeup is a hang.
+/// Compiled programs look for a fault every 10 ms, which would hide it.
+#[test]
+fn every_message_wakes_a_receiver() {
+    use axiom::jit_rt::{axiom_chan_drop, axiom_chan_new, axiom_chan_recv, axiom_chan_send};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const RECEIVERS: u64 = 8;
+    const ROUNDS: u64 = 400;
+    let channel = unsafe { axiom_chan_new() } as usize;
+    let (done, received) = mpsc::channel();
+    for _ in 0..RECEIVERS {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                let value = unsafe { axiom_chan_recv(channel as *mut _) };
+                done.send(value).unwrap();
+            }
+        });
+    }
+    // Concurrent senders can finish publishing in a different order than they reserved slots.
+    let (start, rounds) = mpsc::sync_channel::<u64>(0);
+    let producer = std::thread::spawn(move || {
+        for round in rounds {
+            for i in (0..RECEIVERS).step_by(2) {
+                unsafe { axiom_chan_send(channel as *mut _, round * RECEIVERS + i) };
+            }
+        }
+    });
+    let mut sum = 0;
+    for round in 0..ROUNDS {
+        // Some of the rounds start before the receivers are asleep.
+        std::thread::sleep(Duration::from_micros(round % 4 * 50));
+        start.send(round).unwrap();
+        for i in (1..RECEIVERS).step_by(2) {
+            unsafe { axiom_chan_send(channel as *mut _, round * RECEIVERS + i) };
+        }
+        for _ in 0..RECEIVERS {
+            sum += received
+                .recv_timeout(Duration::from_secs(20))
+                .expect("a receiver sleeps although there is a message");
+        }
+    }
+    drop(start);
+    producer.join().unwrap();
+    let messages = ROUNDS * RECEIVERS;
+    assert_eq!(sum, messages * (messages - 1) / 2);
+    unsafe { axiom_chan_drop(channel as *mut _) };
+}
+
+/// More tasks wait than there are cores, and the last ones have to start all the same.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn waiting_tasks_do_not_keep_a_new_task_from_starting() {
+    runs(
+        "module m
+         fn main() -> u64 {
+             let a = Channel<u64>.new(); let b = Channel<u64>.new();
+             for _i in 0..40 { spawn { b.send(a.recv() + 1); } }
+             for i in 0..40 { spawn { a.send(i); } }
+             Task.join_all();
+             let mut s: u64 = 0; for _i in 0..40 { s = s + b.recv(); } s
+         }",
+        ENGINES,
+        "820",
+    );
+}
+
 #[test]
 fn a_message_that_never_comes_is_a_fault() {
     for body in [
