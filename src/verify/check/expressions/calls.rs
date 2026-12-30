@@ -581,7 +581,12 @@ impl Checker<'_> {
         let type_params = &target_fn.type_params;
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut closures = Vec::new();
-        for (arg, param) in args.iter().zip(params_slice.iter()) {
+        let mut pairs: Vec<_> = args.iter().zip(params_slice).collect();
+        if !type_params.is_empty() {
+            // The values decide what a closure gets, also the ones after it.
+            pairs.sort_by_key(|(_, param)| matches!(param.ty, TypeExpr::Fn { .. }));
+        }
+        for (arg, param) in pairs {
             if param.ty == TypeExpr::Named("HttpHandler".into()) {
                 self.check_http_handler_arg(arg, f, env);
                 continue;
@@ -619,21 +624,34 @@ impl Checker<'_> {
                         self.note_value(&closure, &arg.expr, f, env);
                         closures.push((closure.binding_id, *cspan));
                         let mut cenv = self.captured_env(env);
+                        let mut guessed = false;
                         for (pn, pty) in params.iter().zip(fparams.iter()) {
-                            let vi = self.new_var(pty.clone(), false, false, false);
+                            let (pty, is_open) = fill_open(pty, type_params, &generic_subst);
+                            let mut vi = self.new_var(pty, false, false, false);
+                            vi.guessed = is_open;
+                            guessed |= is_open;
                             self.lent.insert(vi.binding_id);
                             self.bind(&mut cenv, pn, vi, f, *cspan);
                         }
+                        let (expected, is_open) = fill_open(fret, type_params, &generic_subst);
                         let (bty, facts) = self.check_closure_body(
                             body,
                             f,
                             active_tier,
                             cenv,
-                            Some(fret),
+                            (!is_open).then_some(&expected),
                             in_contract,
                         );
                         self.check_callback(("this closure", &facts), place, f, *cspan);
-                        if !self.type_assignable(&bty, fret) {
+                        let fits = if guessed {
+                            // What comes from a guess decides nothing.
+                            is_open
+                                || matches!(bty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Named(_))
+                                || self.type_assignable(&bty, &expected)
+                        } else {
+                            self.takes(fret, &bty, type_params, &mut generic_subst)
+                        };
+                        if !fits {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
@@ -641,7 +659,7 @@ impl Checker<'_> {
                                 format!(
                                     "closure passed to '{}' must return {}, found {}",
                                     call_name,
-                                    fret.display(),
+                                    expected.display(),
                                     bty.display()
                                 ),
                                 vec![],
@@ -675,7 +693,9 @@ impl Checker<'_> {
                                 };
                                 let callback = format!("function '{vn}'");
                                 self.check_callback((&callback, &facts), place, f, *vspan);
-                                if vp.len() != fparams.len() || !self.type_assignable(vr, fret) {
+                                if vp.len() != fparams.len()
+                                    || !self.takes(fret, vr, type_params, &mut generic_subst)
+                                {
                                     self.error(
                                         "TYPE_MISMATCH",
                                         &f.name,
@@ -708,8 +728,9 @@ impl Checker<'_> {
                             }
                         } else if let Some(fn_arg) = self.fns.get(vn).copied() {
                             self.check_fn_callback(fn_arg, place, f, *vspan);
+                            let ret = &fn_arg.ret_ty;
                             if fn_arg.params.len() != fparams.len()
-                                || !self.type_assignable(&fn_arg.ret_ty, fret)
+                                || !self.takes(fret, ret, type_params, &mut generic_subst)
                             {
                                 self.error(
                                     "TYPE_MISMATCH",
@@ -790,14 +811,13 @@ impl Checker<'_> {
             if param.mode == ParamMode::Take {
                 self.keep(&arg.expr);
             }
-            let expected = subst_type_expr(&param.ty, &generic_subst);
-            let is_known = !is_open(&param.ty, type_params, &generic_subst);
+            let (expected, is_open) = fill_open(&param.ty, type_params, &generic_subst);
             let aty = self.check_expr(
                 &arg.expr,
                 f,
                 active_tier,
                 env,
-                is_known.then_some(&expected),
+                (!is_open).then_some(&expected),
                 in_contract,
             );
             unify_type_params(&param.ty, &aty, type_params, &mut generic_subst);
@@ -955,4 +975,33 @@ impl Checker<'_> {
             _ => {}
         }
     }
+
+    /// Whether a parameter of type `param` takes a value of type `found`, which can decide what
+    /// the `type_params` in it are.
+    fn takes(
+        &self,
+        param: &TypeExpr,
+        found: &TypeExpr,
+        type_params: &[String],
+        known: &mut BTreeMap<String, TypeExpr>,
+    ) -> bool {
+        unify_type_params(param, found, type_params, known);
+        self.type_assignable(found, &subst_type_expr(param, known))
+    }
+}
+
+/// Puts the `known` types into `ty`, and the guess `u64` for each of the other `type_params`. Then
+/// says whether `ty` has one of those.
+fn fill_open(
+    ty: &TypeExpr,
+    type_params: &[String],
+    known: &BTreeMap<String, TypeExpr>,
+) -> (TypeExpr, bool) {
+    let mut filled = known.clone();
+    for param in type_params {
+        filled.entry(param.clone()).or_insert(TypeExpr::U64);
+    }
+    let filled = subst_type_expr(ty, &filled);
+    let is_open = filled != subst_type_expr(ty, known);
+    (filled, is_open)
 }

@@ -48,9 +48,13 @@ functions that it calls. `UNDECLARED_EFFECT` reports a missing one, and
 | The name of a table | Reading or changing that table |
 | The name of an `effect` | Its operations, unless a `handle` provides them |
 
-Dropping a value runs its `Drop` implementation, so a function that drops one
-declares the effects of `drop`. A return via `?` can drop a value too. Tensor
-arithmetic has no effect. Its methods that change the tensor need a `mut`
+Dropping a value runs its `Drop` implementation. A function that owns such a
+value declares the effects of `drop`: one that takes it as a `take` parameter or
+puts it in a variable, even if it passes the value on, and one that uses a new
+value without keeping it, as in `open().size()`. Returning a new value directly
+needs nothing.
+
+Tensor arithmetic has no effect. Its methods that change the tensor need a `mut`
 binding.
 
 Contracts can only observe. `requires`, `ensures` and `invariant` cannot use an

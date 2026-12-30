@@ -754,15 +754,17 @@ fn bench() -> u64 {{
     }}
     let doc = sb.as_str();
     let mut total = Str.count_byte(doc, 10);
+    let end = Str.len(doc);
     for p in 0..{json_passes} {{
-        let mut pos: i64 = 0;
-        while pos >= 0 {{
+        let mut pos: u64 = 0;
+        while pos < end {{
             let c1 = Str.find_byte(doc, 44, pos);
             if c1 < 0 {{ break; }}
-            total +%= Str.parse_u64_at(doc, c1 + 5);
-            let nl = Str.find_byte(doc, 10, c1 + 5);
+            let value = U64.from_bits(c1) + 5;
+            total +%= Str.parse_u64_at(doc, value);
+            let nl = Str.find_byte(doc, 10, value);
             if nl < 0 {{ break; }}
-            pos = nl + 1;
+            pos = U64.from_bits(nl) + 1;
         }}
     }}
     total

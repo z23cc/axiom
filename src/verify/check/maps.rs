@@ -1,5 +1,6 @@
 use super::*;
 use crate::opt::generic_types::unlabelled;
+use crate::verify::expr_ty::container_elem_ty;
 
 /// What an operation does with a key.
 #[derive(Clone, Copy, PartialEq)]
@@ -69,7 +70,12 @@ impl Checker<'_> {
                 self.check_map_key(key, &key_ty, f, active_tier, env, in_contract);
             }
             None => {
-                self.check_expr(index, f, active_tier, env, None, in_contract);
+                let found = self.check_expr(index, f, active_tier, env, None, in_contract);
+                // `v[i]` takes the same index as `v.get(i)`.
+                let vector = container.filter(|ty| container_elem_ty(ty).is_some());
+                if let Some(op) = vector.and_then(|_| builtins::lookup("Vec", "get", false)) {
+                    self.check_op_arg(op, 0, index, &found, f, env);
+                }
             }
         }
     }
@@ -120,17 +126,8 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) {
-        if method == "reserve" {
-            for a in args {
-                self.check_expr(
-                    &a.expr,
-                    f,
-                    active_tier,
-                    env,
-                    Some(&TypeExpr::U64),
-                    in_contract,
-                );
-            }
+        if let Some(op) = builtins::lookup("Map", method, false).filter(|op| op.name == "reserve") {
+            self.check_op_args(op, args, f, active_tier, env, in_contract);
             return;
         }
         let key_use = match method {

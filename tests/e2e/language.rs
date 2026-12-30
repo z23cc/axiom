@@ -3026,15 +3026,16 @@ fn test_strbuf_and_simd() -> u64 {
     let doc = sb.as_str();
     let lines = Str.count_byte(doc, 10);
     let mut acc = 0;
-    let mut pos: i64 = 0;
-    while pos >= 0 {
+    let mut pos: u64 = 0;
+    while pos < Str.len(doc) {
         let c = Str.find_byte(doc, 44, pos);
         if c < 0 {
-            pos = -1;
+            pos = Str.len(doc);
         } else {
-            acc = acc + Str.parse_u64_at(doc, c + 5);
-            let nl = Str.find_byte(doc, 10, c + 5);
-            pos = if nl < 0 { -1 } else { nl + 1 };
+            let value = U64.from_bits(c) + 5;
+            acc = acc + Str.parse_u64_at(doc, value);
+            let nl = Str.find_byte(doc, 10, value);
+            pos = if nl < 0 { Str.len(doc) } else { U64.from_bits(nl) + 1 };
         }
     }
     let has_v = if Str.contains(doc, "\"v\":") && !Str.contains(doc, "\"nope\":") {
@@ -3332,15 +3333,16 @@ fn test_strbuf_inline() -> u64 {
     }
     let doc = sb.as_str();
     let lines = Str.count_byte(doc, 10);
-    let mut pos: i64 = 0;
+    let mut pos: u64 = 0;
     let mut sum = 0;
-    while pos >= 0 {
+    while pos < Str.len(doc) {
         let colon = Str.find_byte(doc, 58, pos);
         if colon < 0 { break; }
-        sum +%= Str.parse_u64_at(doc, colon + 1);
-        let nl = Str.find_byte(doc, 10, colon + 1);
+        let value = U64.from_bits(colon) + 1;
+        sum +%= Str.parse_u64_at(doc, value);
+        let nl = Str.find_byte(doc, 10, value);
         if nl < 0 { break; }
-        pos = nl + 1;
+        pos = U64.from_bits(nl) + 1;
     }
     // values: 7, 17, 27, 37, 47, 57 -> sum = 192; lines = 6 -> 198
     sum + lines
@@ -3633,14 +3635,15 @@ fn main() -> u64 {
     let doc = sb.as_str();
     let lines = Str.count_byte(doc, 10);
     let mut sum: u64 = 0;
-    let mut pos: i64 = 0;
-    while pos >= 0 {
+    let mut pos: u64 = 0;
+    while pos < Str.len(doc) {
         let c1 = Str.find_byte(doc, 44, pos);
         if c1 < 0 { break; }
-        sum = sum + Str.parse_u64_at(doc, c1 + 5);
-        let nl = Str.find_byte(doc, 10, c1 + 5);
+        let value = U64.from_bits(c1) + 5;
+        sum = sum + Str.parse_u64_at(doc, value);
+        let nl = Str.find_byte(doc, 10, value);
         if nl < 0 { break; }
-        pos = nl + 1;
+        pos = U64.from_bits(nl) + 1;
     }
     let m1 = Map { "alpha": 100, "beta": 200 };
     let m2 = Map { 1: 7, 2: 8 };
@@ -4819,19 +4822,20 @@ fn strbuf_pipeline_kernel() -> u64 {
         sb.push_str("}\n");
     }
     let s = sb.as_str();
-    let mut pos: i64 = 0;
+    let mut pos: u64 = 0;
     let mut total: u64 = 0;
-    while pos >= 0 {
+    while pos < Str.len(s) {
         let c = Str.find_byte(s, 58, pos);
         if c < 0 {
             break;
         }
-        total = total +% Str.parse_u64_at(s, c + 1);
-        let nl = Str.find_byte(s, 10, c + 1);
+        let value = U64.from_bits(c) + 1;
+        total = total +% Str.parse_u64_at(s, value);
+        let nl = Str.find_byte(s, 10, value);
         if nl < 0 {
             break;
         }
-        pos = nl + 1;
+        pos = U64.from_bits(nl) + 1;
     }
     return total;
 }

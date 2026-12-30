@@ -5,6 +5,9 @@ use crate::verify::expr_ty::{
     view_projection_ty, view_receiver, wrong_elem,
 };
 
+const SANITIZE: &str = "use `sanitize(...)` on the value first";
+const DECLASSIFY: &str = "use `audit declassify(...)` on the value first";
+
 impl Checker<'_> {
     /// Checks the arguments of `method` on `vector`, which has the type `vec_ty`.
     #[allow(clippy::too_many_arguments)]
@@ -19,20 +22,24 @@ impl Checker<'_> {
         in_contract: bool,
     ) {
         let elem = vec_elem_ty(vec_ty);
+        let op = builtins::lookup(vec_ty, method, false);
         for (nth, a) in args.iter().enumerate() {
             let elem = elem.as_ref().filter(|_| vec_elem_arg(method) == Some(nth));
             let index = (vec_ty == "Vec").then_some(&TypeExpr::U64);
             let expected = elem.or(index);
             let found = self.check_expr(&a.expr, f, active_tier, env, expected, in_contract);
-            let Some(elem) = elem else { continue };
+            let Some(elem) = elem else {
+                if let Some(op) = op {
+                    self.check_op_arg(op, nth, &a.expr, &found, f, env);
+                }
+                continue;
+            };
             if elements::keeps_value(method) {
                 self.keep_value(&a.expr, elem, f, env, in_contract);
             }
             // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
             // interpreter refuse the wrong values among these.
-            let found_guess = matches!(found, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Named(_))
-                && Self::is_guess(&a.expr, env);
-            if found_guess || Self::is_guess(vector, env) {
+            if Self::is_guessed_ty(&a.expr, &found, env) || Self::is_guess(vector, env) {
                 continue;
             }
             if !self.vec_takes(&found, elem, method == "contains") {
@@ -67,8 +74,8 @@ impl Checker<'_> {
         span: Span,
     ) {
         let advice = match self.resolve_alias(found) {
-            TypeExpr::Tainted(_) => "use `sanitize(...)` on the value first".into(),
-            TypeExpr::Secret(..) => "use `audit declassify(...)` on the value first".into(),
+            TypeExpr::Tainted(_) => SANITIZE.into(),
+            TypeExpr::Secret(..) => DECLASSIFY.into(),
             TypeExpr::Unit => "put a value in the vector".into(),
             ty if vec_ty == "Vec" && !converts_to_elem(ty, &TypeExpr::U64) => {
                 let elem = match ty {
@@ -119,6 +126,76 @@ impl Checker<'_> {
         {
             self.require_effect(op.effect, f, span);
         }
+    }
+
+    /// Checks the arguments of `op`, and gives the type of each.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::verify::check) fn check_op_args(
+        &mut self,
+        op: &builtins::Op,
+        args: &[CallArg],
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) -> Vec<TypeExpr> {
+        let mut check = |(nth, arg): (usize, &CallArg)| {
+            let expected = op.param_ty(nth);
+            let expected = expected.as_ref();
+            let found = self.check_expr(&arg.expr, f, active_tier, env, expected, in_contract);
+            self.check_op_arg(op, nth, &arg.expr, &found, f, env);
+            found
+        };
+        args.iter().enumerate().map(&mut check).collect()
+    }
+
+    /// Checks that `op` takes `arg`, which has the type `found`, as its argument `nth`.
+    pub(in crate::verify::check) fn check_op_arg(
+        &mut self,
+        op: &builtins::Op,
+        nth: usize,
+        arg: &Expr,
+        found: &TypeExpr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let Some(expected) = op.param_ty(nth) else {
+            return;
+        };
+        let mut value = self.resolve_alias(found).clone();
+        if let (true, TypeExpr::Tainted(text)) = (op.owner == "Str", &value) {
+            // What the operations on text read stays with the program.
+            value = self.resolve_alias(text).clone();
+        }
+        if self.type_assignable(&value, &expected) || Self::is_guessed_ty(arg, &value, env) {
+            return;
+        }
+        let advice = match (&value, &expected) {
+            (TypeExpr::Tainted(_), _) => SANITIZE.to_string(),
+            (TypeExpr::Secret(..), _) => DECLASSIFY.to_string(),
+            (TypeExpr::U64 | TypeExpr::I64, TypeExpr::F64) => match arg {
+                Expr::IntLit(n, _) => format!("write `{n}.0`"),
+                _ => "use a value of type f64".into(),
+            },
+            (TypeExpr::I64, TypeExpr::U64) => {
+                "use a `u64`, or `U64.from_bits(...)` after a check that the value is not negative"
+                    .into()
+            }
+            _ => format!("use a value of type {}", expected.display()),
+        };
+        self.error(
+            "TYPE_MISMATCH",
+            &f.name,
+            arg.span(),
+            format!(
+                "`{}` of {} takes {} here, found {}",
+                op.name,
+                op.owner,
+                expected.display(),
+                found.display()
+            ),
+            vec![advice],
+        );
     }
 
     fn check_instance_op(
@@ -179,6 +256,11 @@ impl Checker<'_> {
             return TypeExpr::Unit;
         }
         let builtin_ty = op.map_or(TypeExpr::Unit, |op| op.result(receiver));
+        let has_own_check = method == "from_bits" || receiver == "Range";
+        let found = match op.filter(|_| !has_own_check) {
+            Some(op) => self.check_op_args(op, args, f, active_tier, env, in_contract),
+            None => Vec::new(),
+        };
         match receiver.as_str() {
             "U64" | "I64" if method == "from_bits" => {
                 let input = if builtin_ty == TypeExpr::U64 {
@@ -217,8 +299,7 @@ impl Checker<'_> {
                 builtin_ty
             }
             "Net" => {
-                for a in args {
-                    let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(
                             "INFO_FLOW_SECRET_LEAK",
@@ -236,8 +317,7 @@ impl Checker<'_> {
                 builtin_ty
             }
             "Fs" => {
-                for a in args {
-                    let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(
                             "INFO_FLOW_SECRET_LEAK",
@@ -255,8 +335,7 @@ impl Checker<'_> {
                 builtin_ty
             }
             "Out" => {
-                for a in args {
-                    let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(
                             "INFO_FLOW_SECRET_LEAK",
@@ -270,8 +349,7 @@ impl Checker<'_> {
                 builtin_ty
             }
             "Console" | "AuditLog" => {
-                for a in args {
-                    let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(
                                     "INFO_FLOW_SECRET_LEAK",
@@ -309,24 +387,7 @@ impl Checker<'_> {
                 let [start, end] = [&args[0].expr, &args[1].expr];
                 pipeline_ty(&self.check_range(start, end, f, active_tier, env, in_contract))
             }
-            "StrBuf" => {
-                for a in args {
-                    self.check_expr(
-                        &a.expr,
-                        f,
-                        active_tier,
-                        env,
-                        Some(&TypeExpr::U64),
-                        in_contract,
-                    );
-                }
-
-                builtin_ty
-            }
             _ if op.is_some() => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
                 if let TypeExpr::Named(name) = &builtin_ty {
                     if parse_map_kv_tys(name).is_some() {
                         return self.new_map_ty(name, method, expected, f, *span);
@@ -437,17 +498,8 @@ impl Checker<'_> {
                                     env,
                                     in_contract,
                                 );
-                            } else {
-                                for a in args {
-                                    self.check_expr(
-                                        &a.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        None,
-                                        in_contract,
-                                    );
-                                }
+                            } else if let Some(op) = builtins::lookup(n, method, false) {
+                                self.check_op_args(op, args, f, active_tier, env, in_contract);
                             }
                             return self.container_method_ty(n, method, &f.name, *span);
                         }
@@ -940,10 +992,8 @@ impl Checker<'_> {
                 {
                     let channel = expr_path(receiver);
                     self.check_sent(a, &elem_ty, &channel, f, active_tier, env, in_contract);
-                } else {
-                    for a in args {
-                        self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                    }
+                } else if let Some(op) = builtins::lookup(n, method, false) {
+                    self.check_op_args(op, args, f, active_tier, env, in_contract);
                 }
                 return self.container_method_ty(n, method, &f.name, *span);
             }

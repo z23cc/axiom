@@ -1102,6 +1102,17 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `found` can be a wrong type for `e`, because a closure has no types for its
+    /// parameters. Only `u64` is a guess, and what is made of it: `-x`, `[x]`.
+    pub(super) fn is_guessed_ty(
+        e: &Expr,
+        found: &TypeExpr,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> bool {
+        matches!(found, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Named(_))
+            && Self::is_guess(e, env)
+    }
+
     /// Refuses to run a closure when a value that it borrows is gone. `closure` is its binding id.
     pub(super) fn refuse_moved_closure(&mut self, closure: usize, f: &FnDef, span: Span) {
         if let Some(Move { line, .. }) = self.moves.moved.get(&closure) {

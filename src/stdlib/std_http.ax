@@ -8,10 +8,10 @@ fn __http_ascii_lower(b: u64) -> u64 {
     }
 }
 
-fn __http_find_byte(s: str, target: u64, from: i64) -> i64 {
+fn __http_find_byte(s: str, target: u64, from: u64) -> u64 {
     let found: i64 = Str.find_byte(s, target, from);
     if found >= 0 {
-        return found;
+        return U64.from_bits(found);
     }
     Str.len(s)
 }
@@ -29,7 +29,7 @@ fn __http_first_line_end(s: str) -> u64 {
     n
 }
 
-fn __http_seg_eq(a: str, a_start: i64, a_len: i64, b: str, b_start: u64, b_len: u64) -> bool {
+fn __http_seg_eq(a: str, a_start: u64, a_len: u64, b: str, b_start: u64, b_len: u64) -> bool {
     if a_len != b_len {
         return false;
     }
@@ -65,11 +65,11 @@ pub struct Http {
 
 impl Http {
     pub fn valid_request_line(raw_req: str) -> bool {
-        let sp: i64 = __http_find_byte(raw_req, 32, 0);
+        let sp: u64 = __http_find_byte(raw_req, 32, 0);
         if sp == 0 || sp == Str.len(raw_req) {
             return false;
         }
-        let mut i: i64 = 0;
+        let mut i: u64 = 0;
         while i < sp {
             let b: u64 = Str.byte_at(raw_req, i);
             if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122)
@@ -78,8 +78,8 @@ impl Http {
             }
             i = i + 1;
         }
-        let start: i64 = sp + 1;
-        let end: i64 = __http_find_byte(raw_req, 32, start);
+        let start: u64 = sp + 1;
+        let end: u64 = __http_find_byte(raw_req, 32, start);
         if end == start || Str.len(raw_req) - end < 11 {
             return false;
         }
@@ -97,7 +97,7 @@ impl Http {
 
     pub fn parse_method(raw_req: str) -> str {
         let line_end: u64 = __http_first_line_end(raw_req);
-        let sp: i64 = __http_find_byte(raw_req, 32, 0);
+        let sp: u64 = __http_find_byte(raw_req, 32, 0);
         if sp < line_end {
             Str.slice(raw_req, 0, sp)
         } else {
@@ -107,12 +107,12 @@ impl Http {
 
     pub fn parse_target(raw_req: str) -> str {
         let line_end: u64 = __http_first_line_end(raw_req);
-        let sp1: i64 = __http_find_byte(raw_req, 32, 0);
+        let sp1: u64 = __http_find_byte(raw_req, 32, 0);
         if sp1 >= line_end {
             return "";
         }
-        let start: i64 = sp1 + 1;
-        let mut sp2: i64 = start;
+        let start: u64 = sp1 + 1;
+        let mut sp2: u64 = start;
         while sp2 < line_end && Str.byte_at(raw_req, sp2) != 32 {
             sp2 = sp2 + 1;
         }
@@ -121,7 +121,7 @@ impl Http {
 
     pub fn parse_path(raw_req: str) -> str {
         let target: str = Http.parse_target(raw_req);
-        let q: i64 = __http_find_byte(target, 63, 0);
+        let q: u64 = __http_find_byte(target, 63, 0);
         Str.slice(target, 0, q)
     }
 
@@ -131,21 +131,21 @@ impl Http {
             return "";
         }
         let line_end: u64 = __http_first_line_end(raw_or_target);
-        let sp: i64 = __http_find_byte(raw_or_target, 32, 0);
+        let sp: u64 = __http_find_byte(raw_or_target, 32, 0);
         let src: str = if sp < line_end {
             Http.parse_target(raw_or_target)
         } else {
             raw_or_target
         };
         let n: u64 = Str.len(src);
-        let q: i64 = __http_find_byte(src, 63, 0);
+        let q: u64 = __http_find_byte(src, 63, 0);
         if q >= n {
             return "";
         }
-        let mut pos: i64 = q + 1;
+        let mut pos: u64 = q + 1;
         while pos < n {
-            let amp: i64 = __http_find_byte(src, 38, pos);
-            let mut eq: i64 = pos;
+            let amp: u64 = __http_find_byte(src, 38, pos);
+            let mut eq: u64 = pos;
             while eq < amp && Str.byte_at(src, eq) != 61 {
                 eq = eq + 1;
             }
@@ -194,7 +194,7 @@ impl Http {
 
     pub fn parse_body(raw_req: str) -> str {
         let n: u64 = Str.len(raw_req);
-        let mut lf: i64 = __http_find_byte(raw_req, 10, 0);
+        let mut lf: u64 = __http_find_byte(raw_req, 10, 0);
         while lf + 1 < n {
             if Str.byte_at(raw_req, lf + 1) == 10 {
                 return Str.slice(raw_req, lf + 2, n);
@@ -210,7 +210,7 @@ impl Http {
 
     pub fn match_route(pattern: str, path: str) -> bool {
         let pn: u64 = Str.len(pattern);
-        let plen: i64 = __http_find_byte(path, 63, 0);
+        let plen: u64 = __http_find_byte(path, 63, 0);
         let mut pi: u64 = 0;
         let mut si: u64 = 0;
         while true {
@@ -251,7 +251,7 @@ impl Http {
 
     pub fn route_param(pattern: str, path: str, name: str) -> str {
         let pn: u64 = Str.len(pattern);
-        let plen: i64 = __http_find_byte(path, 63, 0);
+        let plen: u64 = __http_find_byte(path, 63, 0);
         let nlen: u64 = Str.len(name);
         let mut pi: u64 = 0;
         let mut si: u64 = 0;

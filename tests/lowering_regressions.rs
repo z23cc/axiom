@@ -851,7 +851,7 @@ fn main() -> u64 {
     v.push(5);
     let mut acc: i64 = 0;
     let s: i64 = -1;
-    for i in s..1 { acc = acc - v.get(i); }
+    for i in s..1 { acc = acc - v.get(U64.from_bits(i)); }
     0
 }
 "#;
@@ -1375,7 +1375,7 @@ fn main() -> u64 uses { Console } {
 }
 
 #[test]
-fn r2_containers_stdlib_zero_leak_arena_generics_and_f64_idx() {
+fn r2_containers_stdlib_zero_leak_arena_and_generics() {
     assert_all_backends_trace(
         "r2_mem",
         r#"
@@ -1426,18 +1426,6 @@ fn arena_cond_case(c: bool) -> u64 uses { Console } {
         }
     }
     0
-}
-
-fn test_f64_vec_idx() -> u64 {
-    let mut v = Vec.new();
-    v.push(50);
-    v.push(60);
-    v.push(1);
-    let _q = v.get(2);
-    let a = v.get(0.0);
-    v.set(0.0, 9);
-    let b = v.get(0) * 100 + v.get(1);
-    a + b
 }
 
 fn test_leaf_mixed_f64() -> u64 {
@@ -1492,17 +1480,16 @@ fn main() -> u64 uses { Console, Mem, Task } {
     let gb = GenBox<Guard> { v: mk(9) };
     let g_id = gb.v.id;
 
-    // Review C P1-a & #9: f64 index coercion in Vec.get/set + mixed u64/f64 leaf bail-out
-    let fidx = test_f64_vec_idx();
+    // Review C #9: mixed u64/f64 leaf bail-out
     let mix = test_leaf_mixed_f64();
 
-    c1 + c2 + c3 + d4_sum + d8_sum + m_len + g_id + fidx + mix
+    c1 + c2 + c3 + d4_sum + d8_sum + m_len + g_id + mix
 }
 "#,
         &[
             "live 0", "sink 4", "drop 4", "drop 4", "drop 6", "mk 9", "drop 9",
         ],
-        "5994",
+        "4984",
     );
 }
 

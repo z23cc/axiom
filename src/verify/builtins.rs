@@ -42,6 +42,13 @@ impl Op {
         }
     }
 
+    /// The type of the argument `nth`, if it is the same for each receiver.
+    pub(crate) fn param_ty(&self, nth: usize) -> Option<TypeExpr> {
+        let name = self.params.get(nth)?.trim_end_matches('?');
+        let depends = matches!(name, "K" | "V" | "T" | "Fn" | "Column" | "GpuFn");
+        (!depends && !name.ends_with("...")).then(|| TypeExpr::parse(name))
+    }
+
     pub(crate) fn accepts(&self, count: usize, columns: usize) -> bool {
         match self.params.last() {
             Some(&"...") => count >= self.params.len() - 1,
