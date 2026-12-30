@@ -60,14 +60,17 @@ typedef struct {
     uint64_t arena_freed;  // Bytes.
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
-    int64_t live_tasks;     // Live tasks in this run (main included when tracking).
-    int64_t blocked_tasks;  // Tasks currently asleep in recv, join, or parallel wait.
-    int32_t active_servers; // Listening HTTP servers that may spawn handler work.
-    int8_t track_deadlock;  // 1 for native main and JIT invocations; 0 for raw C tests.
-    int8_t main_done;       // 1 once main returned and is draining remaining tasks.
-    int8_t deadlocked;      // 1 once every task blocked with no sender left.
-    int8_t ending_sleepers; // 1 once main ended and only sleeping receivers remain.
-    int8_t faulted;         // 1 once a JIT fault/exit was recorded on this scope.
+    // `main`, every task, and every chunk or branch that a loop or block leaves to other threads. The
+    // handlers of a server are not among them: they work for a client, and `main` can end before them.
+    int64_t live_tasks;
+    int64_t blocked_tasks;    // Those that wait for a message or for the end of others of them.
+    int64_t unstarted_tasks;  // Those that no thread has taken yet. Atomic.
+    int32_t active_servers;   // A client of theirs can start a handler that sends a message.
+    int8_t track_deadlock;    // Not for C code that calls the runtime without a program.
+    int8_t main_done;
+    int8_t ending_sleepers;   // `main` has ended, and nothing sends a message to those that wait.
+    int8_t faulted;           // The JIT invocation has a fault or called `Io.exit`.
+    struct AxJitFault* run;   // NULL in a native program.
     AxWaiter* sleep_head;
     AxWaiter* sleep_tail;
     AxTaskGroup* root_group;
@@ -121,8 +124,11 @@ int ax_jit_io_ended(void);
 int ax_jit_has_fault(void);
 // Unwinds the current JIT thread if its invocation already recorded a fault or `Io.exit`.
 void ax_jit_propagate_fault(void);
-// Calls `fn` as a part of `run` (NULL in a native program) and joins the tasks that it leaves behind.
-void ax_jit_call(void* run, axiom_par_task_fn fn, void* ctx);
+// Calls the handler `fn` of a server of the program and joins the tasks that it leaves behind.
+void ax_call_handler(AxMemScope* scope, axiom_par_task_fn fn, void* ctx);
+// Around a wait for something outside of the program. Another thread runs the other tasks.
+void ax_ws_enter_blocking(void);
+void ax_ws_leave_blocking(void);
 // Track listening HTTP servers so deadlock detection does not fire while external requests can arrive.
 void ax_net_server_started(AxMemScope* scope);
 void ax_net_server_stopped(AxMemScope* scope);

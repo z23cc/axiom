@@ -63,12 +63,14 @@ static ssize_t ax_send_some(int fd, const char* bytes, size_t n) {
 // Returns 0 if there is nothing to wait for any more.
 static int ax_socket_wait(int fd, short events) {
     struct pollfd p = { .fd = fd, .events = events };
-    for (;;) {
-        if (ax_jit_io_ended()) return 0;
-        int n = poll(&p, 1, ax_jit_run() ? 50 : -1);
-        if (n > 0) return 1;
-        if (n < 0 && errno != EINTR) return 0;
+    int n = 0;
+    ax_ws_enter_blocking();
+    while (n <= 0 && !ax_jit_io_ended()) {
+        n = poll(&p, 1, ax_jit_run() ? 50 : -1);
+        if (n < 0 && errno != EINTR) break;
     }
+    ax_ws_leave_blocking();
+    return n > 0;
 }
 
 static int ax_send_all(int fd, const char* bytes, size_t n) {
@@ -748,14 +750,13 @@ uint64_t axiom_tcp_wait(void* sp) {
         s->flushed_stdout = 1;
         fflush(stdout);
     }
-    for (;;) {
-        AxTcpConn* c = ax_tcp_next(s);
-        if (c) {
-            s->current = c;
-            return c->in_len;
-        }
-        if (s->stop || !ax_tcp_step(s)) return 0;
-    }
+    AxTcpConn* c;
+    ax_ws_enter_blocking();
+    while (!(c = ax_tcp_next(s)) && !s->stop && ax_tcp_step(s)) {}
+    ax_ws_leave_blocking();
+    if (!c) return 0;
+    s->current = c;
+    return c->in_len;
 }
 
 // The unread bytes of the current connection, until the next call with this server.
@@ -1021,7 +1022,7 @@ static void* ax_http_worker(void* raw) {
         h->first = job->next;
         h->queued--;
         pthread_mutex_unlock(&h->lock);
-        ax_jit_call(h->run, ax_http_handle, job);
+        ax_call_handler(h->scope, ax_http_handle, job);
         pthread_mutex_lock(&h->lock);
         job->next = h->done;
         h->done = job;
@@ -1083,7 +1084,7 @@ static void ax_http_route(AxHttpServer* h, AxTcpConn* c) {
         if (h->concurrent && ax_http_enqueue(h, job)) {
             ax_tcp_settle(h->tcp, c);
         } else {
-            ax_jit_call(h->run, ax_http_handle, job);
+            ax_call_handler(h->scope, ax_http_handle, job);
             ax_http_finish(h, job);
         }
     } else {

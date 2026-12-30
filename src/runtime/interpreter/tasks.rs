@@ -50,18 +50,18 @@ fn stack_address() -> usize {
 
 /// The arena and the memory scope that the runtime keeps for a thread.
 #[derive(Clone, Copy)]
-struct ThreadWork([usize; 3]);
+struct ThreadWork([usize; 2]);
 
 impl ThreadWork {
     fn of_this_thread() -> Self {
-        let mut work = [std::ptr::null_mut(); 3];
+        let mut work = [std::ptr::null_mut(); 2];
         unsafe { crate::backend::jit_rt::axiom_thread_work_get(work.as_mut_ptr()) };
         ThreadWork(work.map(|p| p as usize))
     }
 
     /// For a task: its memory counts for the program, but it is not in the arena of its parent.
     fn without_arena(self) -> Self {
-        ThreadWork([0, 0, self.0[2]])
+        ThreadWork([0, self.0[1]])
     }
 
     fn give_to_this_thread(self) {
