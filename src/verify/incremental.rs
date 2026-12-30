@@ -3,6 +3,7 @@ use crate::check::{check_module, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
 use crate::smt::{verify_pending, with_concrete_types, FnVerification, VerifyStatus};
 use crate::util::sha256::to_hex;
+use crate::verify::solver::cache_key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
@@ -63,6 +64,13 @@ const SPARE_PROOFS: usize = 1024;
 /// First line of the cache file. A proof is only as good as the checker that made it, so a
 /// file from another compiler build is ignored and replaced.
 const PROOF_CACHE_HEADER: &str = concat!("axiom-proof-cache\t", env!("AXIOM_BUILD_ID"));
+
+/// Second line of the cache file. A file that this user's compiler did not write, or wrote with
+/// another solver, is ignored and replaced, too.
+fn proof_cache_seal(entries: &str) -> Option<String> {
+    let sealed = cache_key::seal(format!("{PROOF_CACHE_HEADER}\n{entries}").as_bytes());
+    sealed.map(|seal| to_hex(&seal))
+}
 
 /// Salsa-style Incremental Query Engine with Spec/Body Early Cutoff.
 ///
@@ -160,11 +168,16 @@ impl IncrementalDb {
         let mut db = Self::new();
         let cache_file = root_dir.join(".axiom").join(PROOF_CACHE_FILE);
         if let Ok(text) = fs::read_to_string(cache_file) {
-            let mut lines = text.lines();
-            if lines.next() != Some(PROOF_CACHE_HEADER) {
+            let mut parts = text.splitn(3, '\n');
+            let (header, seal) = (parts.next(), parts.next());
+            let entries = parts.next().unwrap_or_default();
+            if header != Some(PROOF_CACHE_HEADER)
+                || seal.is_none()
+                || seal != proof_cache_seal(entries).as_deref()
+            {
                 return db;
             }
-            for line in lines {
+            for line in entries.lines() {
                 let mut fields = line.split('\t');
                 let mut parts = [""; 6];
                 let mut count = 0;
@@ -204,10 +217,10 @@ impl IncrementalDb {
     pub fn save_to_dir(&self, root_dir: &Path) -> Result<(), String> {
         let dir = root_dir.join(".axiom");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut out = format!("{PROOF_CACHE_HEADER}\n");
+        let mut entries = String::new();
         for ((name, _), entry) in &self.proof_cache {
             writeln!(
-                out,
+                entries,
                 "{}\t{}\t{}\t{}\t{}\t{}",
                 name,
                 entry.full_hash,
@@ -218,6 +231,8 @@ impl IncrementalDb {
             )
             .expect("writing to a string is infallible");
         }
+        let seal = proof_cache_seal(&entries).ok_or("no directory for the key of the cache")?;
+        let out = format!("{PROOF_CACHE_HEADER}\n{seal}\n{entries}");
         // Atomic temp-file write + rename prevents torn reads under concurrent `axiom check`/`build`.
         let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(

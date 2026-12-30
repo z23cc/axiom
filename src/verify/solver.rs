@@ -1,6 +1,8 @@
 //! Single-query routing. Batched unknowns are retried individually by Tier 1.
 //! The public Z3 pool and its on-disk UNSAT cache only see Z3's answers.
 
+pub(super) mod cache_key;
+
 use super::z3_pool::{query_z3, Z3Reply};
 use std::io::Write;
 use std::process::{Command, Stdio};

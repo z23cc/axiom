@@ -5,6 +5,7 @@
 //! - Idle pool of up to `min(num_cpus, 8)` warm `z3 -in -smt2` worker daemons executes multiple
 //!   SMT proofs simultaneously across CPU cores (popping a session, running unlocked, and returning it).
 
+use super::solver::cache_key;
 use crate::sha256::sha256_bytes;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -105,14 +106,18 @@ fn close_on_exec(descriptors: impl Iterator<Item = i32>) {
     }
 }
 
+pub(super) fn z3_program() -> &'static str {
+    const HOMEBREW: &str = "/opt/homebrew/bin/z3";
+    if std::path::Path::new(HOMEBREW).exists() {
+        HOMEBREW
+    } else {
+        "z3"
+    }
+}
+
 impl Z3Session {
     fn spawn() -> Result<Self, String> {
-        let z3_bin = if std::path::Path::new("/opt/homebrew/bin/z3").exists() {
-            "/opt/homebrew/bin/z3"
-        } else {
-            "z3"
-        };
-        let mut command = Command::new(z3_bin);
+        let mut command = Command::new(z3_program());
         command
             .args(["-in", "-smt2"])
             .stdin(Stdio::piped())
@@ -227,16 +232,26 @@ struct MultiCoreZ3Pool {
     workers_spawned: AtomicUsize,
 }
 
-fn z3_unsat_disk_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("axiom_v15_z3_unsat_cache.bin")
+const Z3_UNSAT_MAGIC: &[u8; 8] = b"AXZ316\0\0";
+
+/// The key of `query`. Others can write the file with the keys of `unsat` queries, but they
+/// cannot make a key that this returns.
+fn query_key(query: &[u8]) -> [u8; 32] {
+    cache_key::seal(query).unwrap_or_else(|| sha256_bytes(query))
+}
+
+/// `None` if the keys are not secret.
+fn z3_unsat_disk_path() -> Option<std::path::PathBuf> {
+    cache_key::seal(&[])?;
+    Some(std::env::temp_dir().join("axiom_v16_z3_unsat_cache.bin"))
 }
 
 fn load_z3_unsat_disk_cache() -> HashMap<[u8; 32], Z3Reply> {
     let mut map = HashMap::new();
-    let Ok(bytes) = std::fs::read(z3_unsat_disk_path()) else {
+    let Some(bytes) = z3_unsat_disk_path().and_then(|path| std::fs::read(path).ok()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXZ315\0\0" {
+    if !bytes.starts_with(Z3_UNSAT_MAGIC) {
         return map;
     }
     let mut pos = 8usize;
@@ -256,13 +271,15 @@ fn load_z3_unsat_disk_cache() -> HashMap<[u8; 32], Z3Reply> {
 }
 
 fn append_z3_unsat_disk_cache(key: &[u8; 32]) {
-    let path = z3_unsat_disk_path();
+    let Some(path) = z3_unsat_disk_path() else {
+        return;
+    };
     let needs_header = std::fs::metadata(&path)
         .map(|m| m.len() < 8)
         .unwrap_or(true);
     let mut rec = Vec::with_capacity(40);
     if needs_header {
-        rec.extend_from_slice(b"AXZ315\0\0");
+        rec.extend_from_slice(Z3_UNSAT_MAGIC);
     }
     rec.extend_from_slice(key);
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -300,7 +317,7 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
         key_buf.push(0);
         key_buf.extend_from_slice(gv.as_bytes());
     }
-    let key = sha256_bytes(&key_buf);
+    let key = query_key(&key_buf);
     let p = pool();
 
     // Fast parallel read-only cache check (zero writer contention!)
@@ -383,7 +400,7 @@ pub fn query_z3_batch_statuses(
     let mut key_buf = Vec::with_capacity(script.len() + 8);
     key_buf.extend_from_slice(b"BATCH\0");
     key_buf.extend_from_slice(script.as_bytes());
-    let key = sha256_bytes(&key_buf);
+    let key = query_key(&key_buf);
     let p = pool();
 
     if let Ok(cache_r) = p.cache.read() {
