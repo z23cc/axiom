@@ -231,17 +231,18 @@ fn malformed_replay_is_an_error_instead_of_a_different_simulation() {
         let (_, err) = support::cli(IDENTITY, &["sim", "--seed", seed, "--json"], 1);
         assert!(err.contains("sim error"), "{err}");
     }
-    let (_, err) = support::cli(
-        CAUSAL,
-        &[
-            "cluster-sim",
-            "--seed",
-            "sim://cluster:0x1234/2/0",
-            "--json",
-        ],
-        1,
-    );
-    assert!(err.contains("cluster-sim error"), "{err}");
+    for (settings, part) in [
+        ("2/0", "duplicate percentage"),
+        ("0/0/0", "node count"),
+        ("3/101/0", "drop percentage"),
+        ("3/0/200", "duplicate percentage"),
+    ] {
+        let seed = format!("sim://cluster:0x1/{settings}");
+        let args = ["cluster-sim", "--seed", &seed, "--json"];
+        let (_, err) = support::cli(CAUSAL, &args, 1);
+        let error = format!("cluster-sim error: invalid replay {part}");
+        assert!(err.contains(&error), "{settings}: {err}");
+    }
 }
 
 #[cfg(any(
@@ -524,6 +525,48 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
              }"#,
             None,
         ),
+        (
+            r#"fn f(x: u64) -> u64 uses { Fs } ensures |r| { r == 0 } {
+                 let text = Fs.read_text("count.txt");
+                 Fs.write_text("count.txt", f"{text}x");
+                 text.len()
+             }"#,
+            None,
+        ),
+        (
+            r#"fn f(x: u64) -> bool uses { Io, Out } ensures |r| { r } {
+                 let fresh = Io.read_file("out.txt") == "";
+                 Out.reset(); Out.str("ab");
+                 fresh && Out.write_file("out.txt") && Io.read_file("out.txt") == "ab"
+             }"#,
+            None,
+        ),
+        (
+            r#"fn f(x: u64) -> bool uses { Fs, Io } ensures |r| { r } {
+                 let fresh = Io.read_file("w.gguf") == "";
+                 let saved = Tensor.fill(2, 3, 1.5).save_gguf("w.gguf");
+                 let t = Tensor.load_gguf("w.gguf");
+                 fresh && saved && t.rows() == 2 && t.cols() == 3 && t.get(1, 2) == 1.5
+             }"#,
+            None,
+        ),
+        // The time comes from the seed, and the environment is empty.
+        (
+            "fn f(x: u64) -> u64 uses { Time } ensures |r| { r / 100000 == 17000 } {
+                 Time.now_ns() / 1000000000
+             }",
+            None,
+        ),
+        (
+            "fn f(x: u64) -> u64 uses { Time } ensures |r| { r / 100000 == 17000 } {
+                 Time.now_ms() / 1000
+             }",
+            None,
+        ),
+        (
+            r#"fn f(x: u64) -> str uses { Io } ensures |r| { r == "" } { Io.env("TMPDIR") }"#,
+            None,
+        ),
     ] {
         let source = format!("module verdicts\n{functions}");
         let exit = if fault.is_some() { 2 } else { 0 };
@@ -538,6 +581,84 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         assert_eq!(f["finding"]["fault"].as_str(), fault, "fuzz: {source}");
         assert!(f["executed"].as_u64() > Some(0), "fuzz: {f}");
     }
+}
+
+#[test]
+fn a_simulation_does_not_write_the_files_of_the_user() {
+    let root = std::env::temp_dir().join(format!("axiom-sim-files-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let settings = root.join("settings.txt");
+    std::fs::write(&settings, "mine").unwrap();
+    let files = || {
+        let files = std::fs::read_dir(&root).unwrap();
+        let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+        names.sort();
+        (names, std::fs::read_to_string(&settings).unwrap())
+    };
+    let source = r#"module files
+        fn save(x: u64) -> bool uses { Fs, Out } ensures |r| { r } {
+            Out.reset(); Out.str("new");
+            Fs.write_text("ROOT/settings.txt", "new") && Out.write_file("ROOT/out.txt")
+                && Tensor.fill(1, 1, 1.0).save_gguf("ROOT/w.gguf")
+        }
+        test "save" { assert(save(1)); }
+        fn on_init(node: u64, n: u64) uses { Fs, Net, Out } { if save(node) { Net.send(0, 1, 1); } }
+        fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) {}
+        fn node_metric(node: u64) -> u64 { 0 }
+        fn expected_cluster_sum(n: u64) -> u64 { 0 }
+        fn main() -> u64 uses { Fs, Out } { if save(1) { 1 } else { 0 } }"#;
+    let source = source.replace("ROOT", root.to_str().unwrap());
+    // `axiom test` runs nothing while a contract has no proof.
+    let without_contract = source.replace("ensures |r| { r }", "");
+    for (source, args) in [
+        (&source, &["sim", "--seeds", "20"][..]),
+        (&source, &["sim", "--seeds", "20", "--jit"]),
+        (&source, &["fuzz", "--iters", "20"]),
+        (&without_contract, &["test"]),
+        (
+            &source,
+            &["cluster-sim", "--seed", "sim://cluster:0x1/2/0/0"],
+        ),
+    ] {
+        support::cli(source, args, 0);
+        let found = files();
+        assert_eq!(
+            found,
+            (vec!["settings.txt".into()], "mine".into()),
+            "{args:?}"
+        );
+    }
+    support::cli(&source, &["run"], 0);
+    let names = ["out.txt", "settings.txt", "w.gguf"].map(Into::into);
+    assert_eq!(files(), (names.to_vec(), "new".into()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_simulation_has_the_same_time_in_every_run() {
+    let source = "module odd
+        fn f(x: u64) -> u64 uses { Time } ensures |r| { r == 0 } { Time.now_ns() / 1000 % 2 }";
+    let first = sims(source, &["--seeds", "3"], 2);
+    for _ in 0..4 {
+        assert_eq!(sims(source, &["--seeds", "3"], 2), first);
+    }
+}
+
+/// Another program has the port, so only the network of the simulation can answer.
+#[test]
+fn a_simulation_has_a_network_of_its_own() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = r#"module net
+        fn f(x: u64) -> bool uses { Net } ensures |r| { r } {
+            Net.http_serve(PORT, "hello") == PORT
+                && sanitize(Net.http_get("127.0.0.1", PORT, "/")) == "hello"
+                && sanitize(Net.http_post("127.0.0.1", PORT, "/", "x")) == "hello"
+        }"#;
+    let port = taken.local_addr().unwrap().port().to_string();
+    let source = source.replace("PORT", &port);
+    assert_eq!(sims(&source, &[], 0)[0]["status"], "SIM_VERIFIED");
+    let fuzz = report(&source, &["fuzz", "--iters", "20", "--json"], 0);
+    assert_eq!(fuzz["all_passed"], true);
 }
 
 #[test]
