@@ -893,7 +893,7 @@ mod sqlite {
     // The version that made f64 columns as TEXT stored 2.5 as '0'.
     #[test]
     fn legacy_text_columns_of_f64_are_refused_because_their_values_were_lost() {
-        for ty in ["f64", "Rate"] {
+        for ty in ["f64", "Rate", "f32"] {
             let db = Database::new();
             db.open()
                 .exec("CREATE TABLE T (__key INTEGER PRIMARY KEY, id TEXT NOT NULL, rate TEXT NOT NULL); INSERT INTO T VALUES (0, '42', '0');")
@@ -950,6 +950,16 @@ mod sqlite {
         assert!(err.contains("__axiom_schema"), "{err}");
         let err = db.refused(&m_i64);
         assert!(err.contains("__axiom_schema"), "{err}");
+
+        db.open()
+            .exec("ALTER TABLE T RENAME COLUMN n TO N")
+            .unwrap();
+        let renamed = module("@server durable table T { N: i64 }");
+        let err = db.open().ensure_schema(&renamed).unwrap_err();
+        assert!(err.contains("`n` was stored as u64"), "{err}");
+        db.open()
+            .exec("ALTER TABLE T RENAME COLUMN N TO n")
+            .unwrap();
 
         db.open()
             .exec("ALTER TABLE T ADD COLUMN k INTEGER NOT NULL DEFAULT 0")
@@ -1157,5 +1167,164 @@ mod sqlite {
             "(SELECT group_concat(port || ':' || name) FROM
                 (SELECT port, name FROM Log ORDER BY __key)) = '1:a,1023:b'",
         );
+    }
+
+    #[test]
+    fn refinement_conditions_can_read_durable_tables() {
+        let mut db = Database::new();
+        let m = module(
+            "
+            @server durable table A { active: bool, hits: u64 }
+            type Live = Key<A> where A[self].active;
+            type Idx = u64 where self < A.len();
+            @server fn hits(k: Live) -> u64 uses { A } { A[k].hits }
+            @server fn copy(k: Live) -> u64 uses { A } { A.insert(true, A[k].hits); A.len() }
+            @server fn index(i: Idx) -> u64 { i }
+            @server fn note(i: Idx) -> u64 uses { A } { A.insert(true, i); A.len() }
+        ",
+        );
+        db.open().ensure_schema(&m).unwrap();
+        // The positions of these rows are 0, 1 and 2.
+        db.open()
+            .exec("INSERT INTO A VALUES (3, 1, 30), (7, 0, 70), (12, 1, 120)")
+            .unwrap();
+        let port = db.start(&m);
+        let refused = |name: &str, arg: u64| {
+            let body = json!({ "args": [arg] }).to_string();
+            reply(post(port, name, &body), 400).to_string()
+        };
+
+        assert_eq!(rpc(port, "hits", json!([3]))["result"], 30);
+        assert_eq!(rpc(port, "hits", json!([12]))["result"], 120);
+        for name in ["hits", "copy"] {
+            let error = refused(name, 7);
+            assert!(error.contains("not a `Live`"), "{error}");
+            for missing in [0, 1, 2, 13] {
+                let error = refused(name, missing);
+                assert!(error.contains("of `Live`"), "{error}");
+            }
+        }
+
+        assert_eq!(rpc(port, "index", json!([2]))["result"], 2);
+        for name in ["index", "note"] {
+            let error = refused(name, 3);
+            assert!(error.contains("not a `Idx`"), "{error}");
+        }
+        assert_eq!(rpc(port, "copy", json!([12]))["result"], 4);
+        // The conditions see the row that the last request inserted.
+        assert_eq!(rpc(port, "hits", json!([13]))["result"], 120);
+        assert_eq!(rpc(port, "note", json!([3]))["result"], 5);
+        db.check(
+            "(SELECT group_concat(__key || ':' || hits) FROM (SELECT * FROM A ORDER BY __key))
+                = '3:30,7:70,12:120,13:120,14:3'",
+        );
+    }
+
+    // Tier 0 accepts a condition that calls a function with effects.
+    #[test]
+    fn refinement_conditions_cannot_change_durable_tables() {
+        let mut db = Database::new();
+        let port = db.start(&module(
+            "
+            @server durable table A { n: u64 }
+            @server fn bump() -> bool uses { A } { A.insert(1); true }
+            type Bump = u64 where bump();
+            @server fn read(x: Bump) -> u64 { x }
+            @server fn write(x: Bump) -> u64 uses { A } { A.insert(x); A.len() }
+        ",
+        ));
+        for name in ["read", "write"] {
+            let error = reply(post(port, name, r#"{"args":[5]}"#), 400).to_string();
+            assert!(error.contains("changed a durable table"), "{error}");
+        }
+        db.check("NOT EXISTS (SELECT 1 FROM A)");
+    }
+
+    // `u8` and the like are aliases in the standard library, which `module` does not link.
+    #[test]
+    fn compact_numbers_are_accepted_and_checked_as_arguments() {
+        let mut db = Database::new();
+        let port = db.start(&module(
+            "
+            type Small = u8 where self > 0;
+            @server fn byte(n: u8) -> u64 { n }
+            @server fn half(n: u16) -> u64 { n }
+            @server fn word(n: u32) -> u64 { n }
+            @server fn signed(n: i32) -> i64 { n }
+            @server fn small(n: Small) -> u64 { n }
+            @server fn float(x: f32) -> bool { x > 1.25 }
+        ",
+        ));
+        for (name, good, bad) in [
+            ("byte", vec![0i64, 255], vec![-1i64, 256]),
+            ("half", vec![0, 65_535], vec![-1, 65_536]),
+            ("word", vec![0, 4_294_967_295], vec![-1, 4_294_967_296]),
+            (
+                "signed",
+                vec![-2_147_483_648, 2_147_483_647],
+                vec![-2_147_483_649, 2_147_483_648],
+            ),
+            ("small", vec![1, 255], vec![0, 256]),
+        ] {
+            for n in good {
+                assert_eq!(rpc(port, name, json!([n]))["result"], n, "{name}");
+            }
+            for n in bad {
+                let body = json!({ "args": [n] }).to_string();
+                reply(post(port, name, &body), 400);
+            }
+        }
+        assert_eq!(rpc(port, "float", json!([1.5]))["result"], true);
+        assert_eq!(rpc(port, "float", json!([-0.5]))["result"], false);
+        reply(post(port, "float", r#"{"args":["1.5"]}"#), 400);
+    }
+
+    #[test]
+    fn compact_number_columns_work_in_new_and_legacy_databases() {
+        let m = module(
+            "
+            @server durable table T { a: u8, b: u16, c: u32, d: i32 }
+            @server fn add(c: u32, d: i32) -> u64 uses { T } { T.insert(255, 65535, c, d); T.len() }
+            @server fn read_c(k: Key<T>) -> u64 uses { T } { T[k].c }
+            @server fn read_d(k: Key<T>) -> i64 uses { T } { T[k].d }
+        ",
+        );
+        for legacy in [false, true] {
+            let mut db = Database::new();
+            if legacy {
+                db.open()
+                    .exec(
+                        "CREATE TABLE T (__key INTEGER PRIMARY KEY, a TEXT NOT NULL,
+                            b TEXT NOT NULL, c TEXT NOT NULL, d TEXT NOT NULL);
+                         INSERT INTO T VALUES (0, '255', '65535', '4294967295', '-7');",
+                    )
+                    .unwrap();
+            }
+            let port = db.start(&m);
+            if !legacy {
+                rpc(port, "add", json!([4_294_967_295u64, -7]));
+            }
+            assert_eq!(rpc(port, "add", json!([5, 6]))["result"], 2);
+            assert_eq!(rpc(port, "read_c", json!([0]))["result"], 4_294_967_295u64);
+            assert_eq!(rpc(port, "read_d", json!([0]))["result"], -7);
+            db.check(
+                "(SELECT count(*) FROM T WHERE typeof(a) = 'integer' AND typeof(b) = 'integer'
+                    AND typeof(c) = 'integer' AND typeof(d) = 'integer') = 2",
+            );
+            db.check(
+                "(SELECT columns FROM __axiom_schema WHERE name = 'T')
+                    = 'a: u64, b: u64, c: u64, d: i64'",
+            );
+        }
+
+        let mut db = Database::new();
+        let port = db.start(&module(
+            "
+            @server durable table F { x: f32 }
+            @server fn add(x: f32) -> u64 uses { F } { F.insert(x); F.len() }
+        ",
+        ));
+        rpc(port, "add", json!([1.5]));
+        db.check("(SELECT typeof(x) = 'real' AND x = 1.5 FROM F)");
     }
 }

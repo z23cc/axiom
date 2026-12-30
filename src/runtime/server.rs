@@ -4,7 +4,7 @@ use crate::durable_sqlite::{
 };
 use crate::fmt;
 use crate::json;
-use crate::runtime::{Interpreter, RuntimeFault, Value};
+use crate::runtime::{Interpreter, Value};
 use crate::tier_split::{split_fullstack, SplitBundle};
 use crate::verify::expr_ty::DeclaredTypes;
 use std::io::{ErrorKind, Read, Write};
@@ -121,7 +121,8 @@ fn fill_database(store: &SqliteStore, m: &Module, bootstrap: bool) -> Result<(),
 /// What the server thread needs to answer requests.
 struct Service {
     bundle: SplitBundle,
-    /// The server module of `bundle` and a function for each `where` of a type.
+    /// The server module of `bundle`, what it uses of the standard library, and a function for each
+    /// `where` of a type.
     module: Module,
     db_path: PathBuf,
 }
@@ -135,10 +136,12 @@ fn refinement_fn(alias: &str) -> String {
     format!("__axiom_where_{alias}")
 }
 
-/// `m` with a function `fn(self: Base) -> bool` for the condition of each refinement type. The
-/// proofs take these conditions as true for every parameter, so a request has to satisfy them.
+/// `m`, linked with the standard library, which has the conditions of `u32` and the like, and with
+/// a function `fn(self: Base) -> bool` for the condition of each refinement type. The proofs take
+/// these conditions as true for every parameter, so a request has to satisfy them.
 fn with_refinement_checks(m: &Module) -> Module {
-    let mut out = m.clone();
+    let m = crate::stdlib::with_referenced_stdlib(m);
+    let mut out = m.clone().into_owned();
     for item in &m.items {
         let Item::TypeAlias(alias) = item else {
             continue;
@@ -181,33 +184,35 @@ fn with_refinement_checks(m: &Module) -> Module {
 }
 
 /// Checks `arg` against the condition of each refinement type that `ty` goes through. The base is
-/// first, because a condition can rely on the one before it.
+/// first, because a condition can rely on the one before it. Returns whether there was a condition.
 fn check_refinements(
     interp: &mut Interpreter,
     m: &Module,
     ty: &TypeExpr,
     arg: &Value,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let name = match ty {
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
             return check_refinements(interp, m, inner, arg)
         }
         TypeExpr::Named(name) => name,
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     let alias = m.items.iter().find_map(|it| match it {
         Item::TypeAlias(alias) if alias.name == *name => Some(alias),
         _ => None,
     });
-    let Some(alias) = alias else { return Ok(()) };
+    let Some(alias) = alias else {
+        return Ok(false);
+    };
     // This ends, because Tier 0 refuses a cycle of aliases.
-    check_refinements(interp, m, &alias.base_ty, arg)?;
+    let checked = check_refinements(interp, m, &alias.base_ty, arg)?;
     if is_plain(alias) {
-        return Ok(());
+        return Ok(checked);
     }
     let condition = fmt::format_expr(&alias.predicate);
     match interp.call_fn(&refinement_fn(name), &mut [arg.clone()]) {
-        Ok(Value::Bool(true)) => Ok(()),
+        Ok(Value::Bool(true)) => Ok(true),
         Ok(_) => Err(format!("not a `{name}`, which needs `{condition}`")),
         Err(fault) => Err(format!(
             "cannot check `{condition}` of `{name}`: {}",
@@ -498,7 +503,7 @@ fn respond(request: &Request, service: &Service) -> Result<Response, String> {
                     &format!("unknown RPC endpoint '{}'", fn_name),
                 ));
             };
-            match decode_args(&request.body, fdef, &bundle.server_module) {
+            match decode_args(&request.body, fdef, &service.module) {
                 Ok(args) => call_rpc(fdef, args, service)?,
                 Err(e) => Response::rpc_error(fn_name, &e),
             }
@@ -574,30 +579,43 @@ fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
 fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Response, String> {
     let m = &service.module;
     let mut interp = live_interpreter(m)?;
-    for (p, arg) in f.params.iter().zip(&args) {
-        if let Err(e) = check_refinements(&mut interp, m, &p.ty, arg) {
-            let e = format!("argument `{}` of '{}': {e}", p.name, f.name);
-            return Ok(Response::rpc_error(&f.name, &e));
-        }
-    }
-    // The checks do not count towards the step limit of the handler.
-    interp.world.steps = 0;
-
     let store = SqliteStore::open(&service.db_path)?;
+    // The inner error is the client's.
     let mut run = |interp: &mut Interpreter, loaded: &mut Snapshot| {
         for arg in &mut args {
             loaded.key_to_world(arg);
         }
-        interp.call_fn(&f.name, &mut args)
+        // Only now, because a condition can read the tables.
+        let mut checked = false;
+        for (p, arg) in f.params.iter().zip(&args) {
+            match check_refinements(interp, m, &p.ty, arg) {
+                Ok(any) => checked |= any,
+                Err(e) => {
+                    let e = format!("argument `{}` of '{}': {e}", p.name, f.name);
+                    return Ok(Err(e));
+                }
+            }
+        }
+        // Tier 0 accepts a condition that calls a function with effects.
+        if checked && loaded.is_changed(m, &interp.world)? {
+            return Ok(Err(format!(
+                "a condition of the parameters of '{}' changed a durable table. Nothing was stored",
+                f.name
+            )));
+        }
+        // The conditions do not count towards the step limit of the handler.
+        interp.world.steps = 0;
+        let result = interp.call_fn(&f.name, &mut args);
+        Ok::<_, String>(result.map_err(|fault| fault.display()))
     };
 
-    let outcome: Result<(Value, usize), RuntimeFault> = if may_write(f, m) {
+    let outcome: Result<(Value, usize), String> = if may_write(f, m) {
         // One transaction for all of it, so that no other program can commit in between.
         store.transaction(Access::Write, || {
             let mut loaded = store.load(m, &mut interp.world)?;
-            let mut result = match run(&mut interp, &mut loaded) {
+            let mut result = match run(&mut interp, &mut loaded)? {
                 Ok(result) => result,
-                Err(fault) => return Ok(Err(fault)),
+                Err(e) => return Ok(Err(e)),
             };
             let written = store.write_changes(m, &interp.world, &loaded)?;
             loaded.keys_from_world(&mut result)?;
@@ -605,7 +623,7 @@ fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Respon
         })?
     } else {
         let mut loaded = store.transaction(Access::Read, || store.load(m, &mut interp.world))?;
-        match run(&mut interp, &mut loaded) {
+        match run(&mut interp, &mut loaded)? {
             Ok(mut result) => {
                 if loaded.is_changed(m, &interp.world)? {
                     return Err(format!(
@@ -616,7 +634,7 @@ fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Respon
                 loaded.keys_from_world(&mut result)?;
                 Ok((result, 0))
             }
-            Err(fault) => Err(fault),
+            Err(e) => Err(e),
         }
     };
 
@@ -637,7 +655,7 @@ fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Respon
             );
             Response::json("200 OK", ok_json)
         }
-        Err(fault) => Response::rpc_error(&f.name, &fault.display()),
+        Err(e) => Response::rpc_error(&f.name, &e),
     })
 }
 

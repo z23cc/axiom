@@ -79,7 +79,9 @@ struct DurableTable<'m> {
 
 /// The durable tables of `m`, if SQLite can keep all of them apart and store every column.
 fn durable_tables(m: &Module) -> Result<Vec<DurableTable<'_>>, String> {
-    let types = DeclaredTypes::of(m);
+    // `u32` and the like are aliases in the standard library.
+    let linked = crate::stdlib::with_referenced_stdlib(m);
+    let types = DeclaredTypes::of(&linked);
     let mut tables = Vec::new();
     // SQLite ignores the case of names.
     let mut seen = BTreeMap::from([(SCHEMA_TABLE.to_string(), SCHEMA_TABLE)]);
@@ -933,7 +935,9 @@ mod store {
                 .flat_map(|r| r.split(", "))
                 .filter_map(|c| c.split_once(": "))
             {
-                let now = t.columns.iter().find(|c| c.name == column);
+                // A column can be renamed to another case of its name.
+                let mut columns = t.columns.iter();
+                let now = columns.find(|c| c.name.eq_ignore_ascii_case(column));
                 if let Some(now) = now.map(|c| c.codec.name()).filter(|now| now != was) {
                     return Err(format!(
                         "column `{column}` was stored as {was}, but the module has {now}. After its values are converted, remove the old types with `DELETE FROM {SCHEMA_TABLE} WHERE name = '{}'`",
