@@ -1179,6 +1179,40 @@ fn a_gpu_map_converts_between_the_column_and_the_kernel() {
 }
 
 #[test]
+fn a_gpu_map_reads_and_writes_the_bits_of_a_column() {
+    for (row, map, holds) in [
+        ("1, 2, 2.5", "gpu_apply(c, keep)", "D[0].c == 2.5"),
+        ("1, 2, 2.5", "gpu_apply(c, signed)", "D[0].c == 2.5"),
+        // The bits of a small integer are a tiny number.
+        (
+            "1, 2, 2.5",
+            "gpu_apply(c, three)",
+            "D[0].c > 0.0 && D[0].c < 1.0",
+        ),
+        // The value for all rows is converted.
+        ("1, 2, 2.5", "gpu_apply(a, add, 5.75)", "D[0].a == 6"),
+        // A column without a value has 0.
+        ("5", "gpu_apply(b, keep)", "D[0].b == 0 && D[0].a == 5"),
+        ("5", "gpu_apply2(a, b, add)", "D[0].a == 5"),
+        ("5", "gpu_apply(c, next)", "D[0].c == 1.0"),
+    ] {
+        let source = format!(
+            "module g
+             table D {{ a: u64, b: u64, c: f64 }}
+             @gpu fn keep(x: u64) -> u64 {{ x }}
+             @gpu fn signed(x: i64) -> i64 {{ x }}
+             @gpu fn three(x: f64) -> u64 {{ 3 }}
+             @gpu fn add(x: u64, y: u64) -> u64 {{ x + y }}
+             @gpu fn next(x: f64) -> f64 {{ x + 1.0 }}
+             fn main() -> u64 uses {{ D, Gpu }} {{
+                 D.insert({row}); D.{map}; if {holds} {{ 42 }} else {{ 7 }}
+             }}"
+        );
+        runs(&source, &[ALL[0], ALL[ALL.len() - 1]], "42");
+    }
+}
+
+#[test]
 fn a_random_number_is_in_its_range() {
     runs(
         "module m
