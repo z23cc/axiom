@@ -358,7 +358,9 @@ impl Folder {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         for (file, text) in files {
-            std::fs::write(root.join(file), text).unwrap();
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
         }
         Folder(root)
     }
@@ -393,6 +395,17 @@ impl Editor {
             json!({"jsonrpc":"2.0", "method":"textDocument/didOpen", "params":{
                 "textDocument":{"uri":uri, "languageId":"axiom", "version":1, "text":text}}})
         };
+        self.published(message)
+    }
+
+    fn close(&mut self, uri: &str) -> BTreeMap<String, Vec<String>> {
+        self.published(
+            json!({"jsonrpc":"2.0", "method":"textDocument/didClose", "params":{
+            "textDocument":{"uri":uri}}}),
+        )
+    }
+
+    fn published(&mut self, message: Json) -> BTreeMap<String, Vec<String>> {
         let published = self.send(message).into_iter().map(|m| {
             let params = &m["params"];
             let all = params["diagnostics"].as_array().unwrap().iter();
@@ -435,6 +448,45 @@ impl Editor {
         });
         Ok(texts.collect())
     }
+}
+
+/// Renames the name after the first `@` in the first of `files`, with `open` as the folders of the
+/// workspace. Returns the files after it and `files` with `new` at each `@`, or the refusal.
+fn rename_marked(
+    folder: &str,
+    open: &[&str],
+    files: &[(&str, &str)],
+    new: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let before: Vec<_> = files
+        .iter()
+        .map(|(f, t)| (*f, t.replace('@', "")))
+        .collect();
+    let before: Vec<_> = before.iter().map(|(f, t)| (*f, t.as_str())).collect();
+    let folder = Folder::new(folder, &before);
+    let root = folder.0.canonicalize().unwrap();
+    let uris = files.iter().map(|(f, _)| path_to_file_uri(&root.join(f)));
+    let uris: Vec<String> = uris.collect();
+    let shown: Vec<_> = uris
+        .iter()
+        .zip(&before)
+        .map(|(u, f)| (&u[..], f.1))
+        .collect();
+    let open = open
+        .iter()
+        .map(|f| json!({"uri": path_to_file_uri(&root.join(f))}));
+    let params = json!({"workspaceFolders": open.collect::<Vec<_>>()});
+    let mut editor = Editor::default();
+    editor.send(json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":params}));
+    editor.show(shown[0].0, shown[0].1);
+    let at = files[0].1.find('@').unwrap();
+    let old = names::name_at(shown[0].1, at).unwrap();
+    let after = editor
+        .rename(&shown, &shown[0].1[at..], new)
+        .map_err(|e| e.replace(&format!("{}/", root.display()), ""))?;
+    let marked = format!("@{old}");
+    let expected = files.iter().map(|(_, text)| text.replace(&marked, new));
+    Ok((after, expected.collect()))
 }
 
 #[test]
@@ -573,6 +625,229 @@ fn rename_refuses_a_name_that_it_cannot_change_alone() {
 }
 
 #[test]
+fn rename_refuses_a_name_that_another_module_uses() {
+    let foo = "module b\npub fn @foo(x: u64) -> u64 { x + 100 }\npub fn other(x: u64) -> u64 { x }";
+    let mut wrong = Vec::new();
+    for (files, new, message) in [
+        (
+            &[
+                ("main.ax", "module main\nimport a;\nfn main() -> u64 { let @foo = 1; foo + foo(5) }"),
+                ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x + 100 }\npub fn count(x: u64) -> u64 { x * 999 }"),
+            ][..],
+            "count",
+            "it is not clear what each 'foo' means here",
+        ),
+        (
+            &[
+                ("main.ax", "module main\nimport a;\nfn main() -> u64 { let @n = 1; n + foo(5) }"),
+                ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x }\npub fn count(x: u64) -> u64 { x * 999 }"),
+            ],
+            "count",
+            "a module here defines 'count'",
+        ),
+        (
+            &[(
+                "main.ax",
+                "module main
+fn double(x: u64) -> u64 { x * 2 }
+fn inc(x: u64) -> u64 { x + 1 }
+fn both(f: fn(u64) -> u64, @g: fn(u64) -> u64, x: u64) -> u64 { f(x) * 100 + g(x) }
+fn main() -> u64 { both(inc, double, 5) }",
+            )],
+            "inc",
+            "a module here defines 'inc'",
+        ),
+        (
+            &[
+                ("b.ax", "module b\npub fn @bar(x: u64) -> u64 { x * 2 }"),
+                ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x + 1 }"),
+                ("main.ax", "module main\nimport a;\nimport b;\nfn main() -> u64 { foo(5) }"),
+            ],
+            "foo",
+            "'foo' is already used in 'a.ax'",
+        ),
+        (
+            &[
+                ("b.ax", foo),
+                ("d.ax", "module d\npub fn bar(x: u64) -> u64 { x + 1 }"),
+                ("main.ax", "module main\nimport b;\nimport d;\nfn main() -> u64 { bar(other(1)) }"),
+            ],
+            "bar",
+            "'bar' is already used in 'd.ax'",
+        ),
+        (
+            &[
+                ("b.ax", foo),
+                ("d.ax", "module d\nextern fn labs(x: i64) -> i64 uses { Ffi };\npub fn mag(x: u64) -> u64 { x }"),
+                ("main.ax", "module main\nimport b;\nimport d;\nfn main() -> u64 { mag(8) }"),
+            ],
+            "labs",
+            "'labs' is already used in 'd.ax'",
+        ),
+        (
+            &[
+                ("util.ax", "module util\npub fn @size(x: u64) -> u64 { x + 100 }"),
+                (
+                    "main.ax",
+                    "module main
+import util;
+fn main() -> u64 { let size = size(1); size(size) }
+fn draft() -> u64 { todo_later() }",
+                ),
+            ],
+            "extent",
+            "it is not clear what each 'size' means in 'main.ax'",
+        ),
+        (
+            &[(
+                "main.ax",
+                "module main
+fn @foo(x: u64) -> u64 { x }
+fn main() -> u64 { foo(1) }
+fn draft() -> u64 { todo_later() }",
+            )],
+            "assert_eq",
+            "the program would be wrong after it: function 'assert_eq' has the name of a built-in function",
+        ),
+    ] {
+        let found = rename_marked("refused", &[""], files, new);
+        if found != Err(message.to_owned()) {
+            wrong.push((message, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn rename_changes_the_symbol_in_every_file_and_no_other_of_its_name() {
+    let conn = "module conn\npub enum Door { Open { v: u64 }, Closed { v: u64 } }";
+    let mut wrong = Vec::new();
+    for (open, files, new) in [
+        (
+            &[""][..],
+            &[
+                ("lib.ax", "module lib\nimport conn;\npub fn id<@Open>(d: Door<Open>, tag: @Open) -> Door<Open> { d }"),
+                ("conn.ax", conn),
+            ][..],
+            "Closed",
+        ),
+        (
+            &[""],
+            &[
+                ("types.ax", "module types\npub struct @Open { id: u64 }"),
+                ("conn.ax", conn),
+                (
+                    "main.ax",
+                    "module main
+import conn;
+import types;
+fn f(d: Door<Open>) -> u64 { let o = @Open { id: 41 }; o.id }
+fn main() -> u64 { 1 }",
+                ),
+            ],
+            "Opened",
+        ),
+        (
+            &[""],
+            &[
+                (
+                    "api.ax",
+                    "module api
+import pay;
+pub struct @Settled { x: u64 }
+pub fn same(p: Payment<Settled>) -> Payment<Settled> { p }
+pub fn mk() -> u64 { let s = @Settled { x: 1 }; s.x }",
+                ),
+                (
+                    "pay.ax",
+                    "module pay
+pub enum Payment { Pending { id: u64 }, Settled { id: u64 } }
+pub fn paid(n: u64) -> Payment<Settled> { Payment.Settled { id: n } }",
+                ),
+                (
+                    "main.ax",
+                    "module main
+import pay;
+import api;
+fn main() -> u64 { let p = same(paid(3)); mk() }",
+                ),
+            ],
+            "Done",
+        ),
+        (
+            &[""],
+            &[
+                ("main.ax", "module main\nimport a;\nfn wrap<@T>(x: @T) -> u64 { T() }\nfn main() -> u64 { wrap(1) }"),
+                ("a.ax", "module a\npub fn T() -> u64 { 42 }"),
+            ],
+            "Elem",
+        ),
+        (
+            &[""],
+            &[
+                ("app.ax", "module app\nfn @calc(x: u64) -> u64 { x + 1 }\nfn main() -> u64 { @calc(1) }"),
+                ("wip.ax", "// TODO calculate later\nfn broken("),
+            ],
+            "compute",
+        ),
+        (
+            &["app"],
+            &[
+                ("app/main.ax", "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }"),
+                ("app/axiom.toml", "[dependencies]\nmylib = \"../lib\""),
+                ("lib/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                ("lib/other.ax", "module other\nimport math;\nfn main() -> u64 { @foo(5) }"),
+            ],
+            "bar",
+        ),
+        (
+            &["lib", "app"],
+            &[
+                ("lib/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                ("app/main.ax", "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }"),
+                ("app/axiom.toml", "[dependencies]\nmylib = \"../lib\""),
+                ("lib/other.ax", "module other\nimport math;\nfn main() -> u64 { @foo(5) }"),
+            ],
+            "bar",
+        ),
+    ] {
+        match rename_marked("renamed", open, files, new) {
+            Ok((after, expected)) if after == expected => {}
+            found => wrong.push((files[0].0, new, found)),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn self_is_the_parameter_of_its_own_method() {
+    let text = "module m
+struct Point { x: u64 }
+impl Point {
+    fn get(self) -> u64 { self.x }
+    fn two(self) -> u64 { self.x * 2 }
+}";
+    let uri = "file:///self.ax";
+    let mut editor = Editor::default();
+    editor.show(uri, text);
+    let mut starts = |method, needle| {
+        let result = editor.ask(method, uri, u16_place(text, needle), "")["result"].take();
+        let all = result.as_array().cloned().unwrap_or(vec![result]);
+        let starts = all.iter().map(|l| l["range"]["start"].clone());
+        starts.collect::<Vec<_>>()
+    };
+    let bound = u16_place(text, "self) -> u64 { self.x * 2");
+    let used = u16_place(text, "self.x * 2");
+    assert_eq!(
+        (
+            starts("definition", "self.x * 2"),
+            starts("references", "self.x * 2")
+        ),
+        (vec![bound.clone()], vec![bound, used])
+    );
+}
+
+#[test]
 fn diagnostics_are_those_of_the_program_with_its_imports() {
     let lib = "module lib
 pub fn helper(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";
@@ -630,4 +905,28 @@ fn a_change_of_an_open_document_updates_the_documents_that_import_it() {
         opened.is_empty() && broken.contains(undefined) && repaired.is_empty(),
         "opened: {opened}\nbroken: {broken}\nrepaired: {repaired}"
     );
+}
+
+#[test]
+fn an_unsaved_document_that_an_import_finds_first_updates_the_importer() {
+    let main = "module main\nimport util;\nfn main() -> u64 { f() }";
+    let files = [
+        ("axiom.toml", "[package]\nname = \"demo\""),
+        ("util.ax", "module util\npub fn f() -> u64 { 1 }"),
+        ("src/main.ax", main),
+    ];
+    let folder = Folder::new("shadow", &files);
+    let (main_uri, util_uri) = (folder.uri("src/main.ax"), folder.uri("src/util.ax"));
+    let mut editor = Editor::default();
+    let opened = editor.show(&main_uri, main).remove(&main_uri);
+    let shadowed = editor.show(&util_uri, "module util\npub fn g() -> u64 { 2 }");
+    let shadowed = shadowed.get(&main_uri).cloned().unwrap_or_default();
+    let closed = editor.close(&util_uri).remove(&main_uri);
+    assert!(
+        shadowed
+            .iter()
+            .any(|e| e.contains("undefined function 'f'")),
+        "{shadowed:?}"
+    );
+    assert_eq!((opened, closed), (Some(vec![]), Some(vec![])));
 }

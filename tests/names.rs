@@ -228,6 +228,21 @@ fn the_manifest_and_the_imports_name_one_file_or_give_an_error() {
             "loads [\"main\", \"x\"]",
         ),
         (
+            "[dependencies]\npkg = \"vendor\"",
+            &[
+                (
+                    "main.ax",
+                    "module main\nimport pkg::sub;\nfn main() -> u64 { f() }",
+                ),
+                ("vendor/sub.ax", "module outside\npub fn f() -> u64 { 1 }"),
+                (
+                    "vendor/src/sub.ax",
+                    "module inside\npub fn f() -> u64 { 2 }",
+                ),
+            ],
+            "loads [\"inside\", \"main\"]",
+        ),
+        (
             "",
             &[("main.ax", by_alias), x, y],
             "module 'main' imports both 'x' and 'y' as 'q'",
@@ -253,9 +268,15 @@ fn a_file_cannot_be_a_module_of_the_standard_library() {
         import std_math;
         fn main() -> i64 { std_math::max(1, 2) }";
     let dep = "module std_math\npub fn max(a: i64, b: i64) -> i64 { 0 }";
-    let found = package("std", "", &[("main.ax", main), ("dep.ax", dep)]);
+    let alone = "module main\nfn main() -> i64 { std_math::max(1, 2) }";
     let message = "declares module 'std_math', which is a module of the standard library";
-    assert!(found.contains(message), "{found}");
+    for files in [
+        [("main.ax", main), ("dep.ax", dep)],
+        [("a.ax", dep), ("b.ax", alone)],
+    ] {
+        let found = package("std", "", &files);
+        assert!(found.contains(message), "{found}");
+    }
 }
 
 #[test]
@@ -283,6 +304,58 @@ fn an_error_in_an_imported_file_names_the_file() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn an_error_names_the_file_that_has_its_line() {
+    let shapes = "module lib
+struct Circle { r: u64 }
+impl Circle {
+    fn new(r: u64) -> Circle { Circle { r: r } }
+    fn area(self) -> u64 { self.r * self.r * 3 }
+}";
+    let square = "module main
+import lib;
+struct Square { w: u64 }
+impl Square {
+    fn new(w: u64) -> Square { Square { w: w } }
+    fn area(self) -> u64 { self.w * self.q }
+}
+fn main() -> u64 { 0 }";
+    let mut wrong = Vec::new();
+    for (main, lib, expected) in [
+        (
+            "module main\nimport lib;\nfn main() -> u64 {\n    hidden()\n}",
+            "module lib\npriv fn hidden() -> u64 {\n    1\n}",
+            "[PRIVATE_SYMBOL_ACCESS] 4:5: hidden ",
+        ),
+        (
+            "module main
+import lib;
+struct Bar { y: u64 }
+impl Bar {
+    fn new() -> Bar {
+        let bad: u64 = \"oops\";
+        Bar { y: bad }
+    }
+}
+fn main() -> u64 { 0 }",
+            "module lib\nstruct Foo { x: u64 }\nimpl Foo {\n    fn new() -> Foo { Foo { x: 1 } }\n}",
+            "[TYPE_MISMATCH] 6:9: new ",
+        ),
+        (
+            "module main\nimport lib;\nfn main() -> u64 {\n    ok()\n}",
+            "module lib\npub fn ok() -> u64 { 1 }\ntest \"bad\" {\n    let x: u64 = \"wrong\";\n}",
+            "[TYPE_MISMATCH] lib.ax:4:5: test::bad ",
+        ),
+        (square, shapes, "[UNKNOWN_FIELD] 6:42: area "),
+    ] {
+        let (out, _) = workspace(main, &[("lib.ax", lib)], &["check"], 2);
+        if !out.contains(expected) {
+            wrong.push((expected, out));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
