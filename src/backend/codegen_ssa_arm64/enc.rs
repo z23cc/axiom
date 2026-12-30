@@ -138,6 +138,28 @@ pub(super) fn enc_b_cond(from: usize, to: usize, cond: u32) -> u32 {
     let off = (to as isize - from as isize) as i32;
     0x5400_0000 | (((off as u32) & 0x7ffff) << 5) | (cond & 0xf)
 }
+/// For targets outside the local instruction sequence, check the signed imm19
+/// at the actual branch site before encoding it.
+pub(super) fn try_enc_b_cond(from: usize, to: usize, cond: u32) -> Option<u32> {
+    let delta = to as isize - from as isize;
+    (-(1 << 18)..(1 << 18))
+        .contains(&delta)
+        .then(|| enc_b_cond(from, to, cond))
+}
+
+#[test]
+fn conditional_branch_checks_both_ends_of_a_distant_kernel() {
+    let entry = 16;
+    let start = entry + (1 << 18) - 1;
+    assert!(try_enc_b_cond(entry, start, COND_CS).is_some());
+    assert!(try_enc_b_cond(entry, start + 1, COND_CS).is_none());
+    // The entry can reach the kernel even if the tail cannot reach the scalar loop.
+    let scalar = entry + 1;
+    assert!(try_enc_b_cond(start + 2, scalar, COND_LS).is_some());
+    assert!(try_enc_b_cond(start + 3, scalar, COND_LS).is_none());
+    assert!(try_enc_b_cond(start + 26, scalar, COND_LS).is_none());
+}
+
 #[inline]
 pub(super) fn enc_cbz(rt: u32, from: usize, to: usize) -> u32 {
     let off = (to as isize - from as isize) as i32;

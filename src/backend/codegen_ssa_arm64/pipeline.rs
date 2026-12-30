@@ -487,12 +487,13 @@ pub(super) fn begin_rounds(words: &mut Vec<u32>, regs: &ReductionRegs) {
 
 /// Moves `iv` to the first element after the whole rounds, which the register `rounds` counts, and
 /// returns to the scalar loop for four elements or for one.
-pub(super) fn end_rounds(words: &mut Vec<u32>, cold: &ColdKernel, rounds: u32) {
+pub(super) fn end_rounds(words: &mut Vec<u32>, cold: &ColdKernel, rounds: u32) -> Option<()> {
     let iv = cold.regs.iv;
     words.push(enc_add_reg_lsl(iv, iv, rounds, ROUND.trailing_zeros()));
     words.push(enc_cmp_reg(iv, 17));
-    words.push(enc_b_cond(words.len(), cold.scalar_rounds, COND_LS));
+    words.push(try_enc_b_cond(words.len(), cold.scalar_rounds, COND_LS)?);
     words.push(enc_b(words.len(), cold.scalar_hdr));
+    Some(())
 }
 
 /// Sets `rd` to the sum of the lanes in the four registers from `first`.

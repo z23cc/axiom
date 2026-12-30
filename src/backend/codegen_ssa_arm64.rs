@@ -1771,10 +1771,7 @@ fn emit_ssa_fn_arm64_inner(
 
     for cold in &cold_kernels {
         let start = words.len();
-        if start - cold.entry >= 1 << 18 {
-            return None;
-        }
-        words[cold.entry] = enc_b_cond(cold.entry, start, COND_CS);
+        words[cold.entry] = try_enc_b_cond(cold.entry, start, COND_CS)?;
         let (vals, regs) = (&cold.vals, &cold.regs);
         begin_rounds(&mut words, regs);
         let rounds = match &cold.kernel {
@@ -1810,7 +1807,7 @@ fn emit_ssa_fn_arm64_inner(
                 rounds
             }
         };
-        end_rounds(&mut words, cold, rounds);
+        end_rounds(&mut words, cold, rounds)?;
         loops_vectorized += 1;
     }
 
@@ -1824,11 +1821,7 @@ fn emit_ssa_fn_arm64_inner(
     }
     for (site, target, cc) in bcond_patches {
         let to = *bb_offsets.get(&target)?;
-        let delta = (to as isize) - (site as isize);
-        if !(-(1 << 18)..(1 << 18)).contains(&delta) {
-            return None;
-        }
-        words[site] = enc_b_cond(site, to, cc);
+        words[site] = try_enc_b_cond(site, to, cc)?;
     }
     for (site, target, rt) in cbz_patches {
         let to = *bb_offsets.get(&target)?;
@@ -1842,11 +1835,7 @@ fn emit_ssa_fn_arm64_inner(
     // Emit out-of-line cold Vec OOB trap stubs at the tail of the function (zero I-cache pollution!)
     for (bhs_site, oob_sym, rv, ri, opt_rval) in cold_oobs {
         let stub_pos = words.len();
-        let delta = (stub_pos as isize) - (bhs_site as isize);
-        if !(-(1 << 18)..(1 << 18)).contains(&delta) {
-            return None;
-        }
-        words[bhs_site] = enc_b_cond(bhs_site, stub_pos, COND_CS); // B.HS stub_pos
+        words[bhs_site] = try_enc_b_cond(bhs_site, stub_pos, COND_CS)?; // B.HS stub_pos
         if !has_calls && spill_frame == 0 {
             words.push(enc_sub_imm(31, 31, 16));
         }
