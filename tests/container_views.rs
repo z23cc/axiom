@@ -133,6 +133,8 @@ fn guarded_sums_follow_push_and_saturating_pop() {
             ensures |r| { r >= 1, r <= 3826 } { v.push(257); v.sum() }
         fn remove(mut v: Vec) -> u64 requires { v.len() <= 1 }
             ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
+        fn back_in_range(mut v: Vec<u8>) -> u64 requires { v.len() <= 17 }
+            ensures |r| { r <= 4080 } { let x = v.pop(); v.sum() }
         fn may_remain(mut v: Vec) -> u64 requires { v.len() <= 2 }
             ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
         fn over(mut v: Vec<u8>) -> u64 requires { v.len() <= 16 }
@@ -141,6 +143,7 @@ fn guarded_sums_follow_push_and_saturating_pop() {
         &[
             ("append", Proven),
             ("remove", Proven),
+            ("back_in_range", Proven),
             ("may_remain", ProofFailed),
             ("over", FallbackSim),
         ],
