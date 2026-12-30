@@ -252,9 +252,18 @@ fn a_proven_function_keeps_its_runtime_checks() {
                 "module proofs
                  struct Cell {{ n: u64 }}
                  impl Cell {{
-                     fn next(self) -> u64 {{ self.n + 1 }}
-                     fn share(self) -> u64 {{ 42 / self.n }}
-                     fn pick(self, v: Vec<u64>) -> u64 {{ v.get(self.n) }}
+                     fn next(self) -> u64 {{
+                         let mut i: u64 = 0; while i < self.n && i < 1 {{ i += 1; }}
+                         self.n + 1
+                     }}
+                     fn share(self) -> u64 {{
+                         let mut i: u64 = 0; while i < self.n && i < 1 {{ i += 1; }}
+                         42 / self.n
+                     }}
+                     fn pick(self, v: Vec<u64>) -> u64 {{
+                         let mut i: u64 = 0; while i < self.n && i < 1 {{ i += 1; }}
+                         v.get(self.n)
+                     }}
                  }}
                  fn one(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
                  {}",

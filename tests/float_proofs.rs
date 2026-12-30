@@ -103,10 +103,41 @@ fn addition_rounds_a_halfway_result_to_even() {
 fn unsupported_float_semantics_fall_back() {
     for function in [
         "fn f(x: f64) -> f64 ensures |r| { r == x } { x % 2.0 }",
-        "fn f(x: f64) -> f64 ensures |r| { r == x } { x * x + 1.0 }",
         "@fast_math\nfn f(x: f64) -> f64 ensures |r| { r == x } { x + 0.0 }",
     ] {
         check(function, VerifyStatus::FallbackSim);
+    }
+    check(
+        "fn f(x: f64) -> f64 ensures |r| { r == x } { x * x + 1.0 }",
+        VerifyStatus::ProofFailed,
+    );
+}
+
+#[test]
+fn multiply_and_add_proves_ieee_rounding_unless_fast_math() {
+    let source = "module m
+        fn f(a: f64, b: f64, c: f64) -> f64
+            requires { a == 1.0000000074505806, b == a, c == -1.0000000149011612 }
+            ensures |r| { r == 0.0 }
+        { a * b + c }
+        fn n(a: f64, b: f64, c: f64) -> f64
+            requires { a == 1.0000000074505806, b == a, c == -1.0000000149011612 }
+            ensures |r| { r != 0.0 }
+        { a * b + c }
+        @fast_math
+        fn k(a: f64, b: f64, c: f64) -> f64
+            requires { a == 1.0000000074505806, b == a, c == -1.0000000149011612 }
+            ensures |r| { r == 0.0 }
+        { a * b + c }";
+    let report = analyze_source(source).unwrap();
+    assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+    for (name, expected) in [
+        ("f", VerifyStatus::Proven),
+        ("n", VerifyStatus::ProofFailed),
+        ("k", VerifyStatus::FallbackSim),
+    ] {
+        let v = report.tier1.iter().find(|v| v.fn_name == name).unwrap();
+        assert_eq!(v.status, expected, "{name}: {v:?}");
     }
 }
 

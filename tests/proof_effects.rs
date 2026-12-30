@@ -591,7 +591,7 @@ fn method_results_and_writes_depend_on_the_receiver_and_impl() {
         trait Q { fn put(mut self: R) -> u64; }
         impl P for S { fn put(self: S) -> u64 { 1 } }
         impl Q for R { fn put(mut self: R) -> u64 { self.b = 2; 1 } }";
-    for (ty, field, status) in [("S", "a", Proven), ("R", "b", FallbackSim)] {
+    for (ty, field, status) in [("S", "a", Proven), ("R", "b", ProofFailed)] {
         let source = format!(
             "{methods}
              fn f() -> u64 CLAIM {{
@@ -1045,12 +1045,21 @@ fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
 
 #[test]
 fn user_and_effect_len_or_eq_are_not_treated_as_string_methods() {
-    assert_statuses(
-        r#"struct Custom { x: u64 }
+    let m = axiom::parser::parse_module(
+        r#"module m
+           struct Custom { x: u64 }
            impl Custom { fn len(s: str) -> u64 { 999 } }
            fn victim() -> u64 ensures |r| { r == 5 } { Custom.len("hello") }"#,
-        &[("victim", FallbackSim)],
-    );
+    )
+    .unwrap();
+    assert!(!axiom::check::check_module(&m).has_errors());
+    let v = verify_module(&m)
+        .into_iter()
+        .find(|r| r.fn_name == "victim")
+        .unwrap();
+    assert_eq!(v.status, ProofFailed, "{v:?}");
+    assert_eq!(v.counterexample.unwrap().fault, "postcondition_violated");
+
     assert_statuses(
         r#"effect Oracle { fn eq(a: str, b: str) -> bool; }
            fn victim() -> bool uses { Oracle } ensures |r| { r } { Oracle.eq("a", "a") }"#,
@@ -1099,5 +1108,154 @@ fn container_aliased_through_tier_block_method_or_effect_falls_back() {
         ),
     ] {
         assert_statuses(source, &[(name, FallbackSim)]);
+    }
+}
+
+#[test]
+fn callers_follow_method_bodies_and_check_method_safety() {
+    assert_statuses(
+        "struct C { n: u64 }
+         impl C {
+             fn inc(mut self) { self.n = self.n + 1; }
+             fn get(self) -> u64 { self.n }
+             fn new(n: u64) -> C { C { n: n } }
+             fn div(self, d: u64) -> u64 { self.n / d }
+             fn pick(self, k: u64) -> u64 {
+                 if k == 0 { 1 }
+                 else { if k == 1 { 2 } else { if k == 2 { 3 } else { if k == 3 { 4 } else { 5 } } } }
+             }
+         }
+         fn f() -> u64 ensures |r| { r == 8 } { let mut c = C.new(7); c.inc(); c.get() }
+         fn g(c: C, d: u64) -> u64 ensures |r| { r <= c.n } { c.div(d) }
+         fn h(c: C, d: u64) -> u64 requires { d > 0 } ensures |r| { r <= c.n } { c.div(d) }
+         fn k(c: C, d: u64) -> u64 ensures |r| { r < 6 } { c.pick(d) }",
+        &[
+            ("f", Proven),
+            ("g", ProofFailed),
+            ("h", Proven),
+            ("k", Proven),
+        ],
+    );
+}
+
+#[test]
+fn methods_follow_borrowed_and_mut_containers_but_fall_back_on_alias() {
+    assert_statuses(
+        "struct B { n: u64 }
+         impl B {
+             fn feed(self, v: Vec<u64>) -> u64 { let mut w = v; w.push(1); 0 }
+             fn look(self, v: Vec<u64>) -> u64 { v.len() }
+             fn add(self, mut v: Vec<u64>) { v.push(self.n); }
+         }
+         fn f(b: B) -> u64 ensures |r| { r == 0 } {
+             let mut v: Vec<u64> = Vec.new(); b.feed(v); v.len()
+         }
+         fn g(b: B) -> u64 ensures |r| { r == 0 } {
+             let mut v: Vec<u64> = Vec.new(); b.look(v); v.len()
+         }
+         fn h(b: B) -> u64 ensures |r| { r == b.n } {
+             let mut v: Vec<u64> = Vec.new(); b.add(mut v); v[0]
+         }",
+        &[("f", FallbackSim), ("g", Proven), ("h", Proven)],
+    );
+}
+
+#[test]
+fn nested_mut_field_calls_and_methods_in_loops_prove_and_run() {
+    let source = "struct T { n: u64 }
+        struct Node { t: T, u: T }
+        impl T { fn bump(mut self) { self.n = self.n + 1; } }
+        fn set(mut x: u64) { x = 5; }
+        fn f() -> u64 ensures |r| { r == 312 } {
+            let mut k = Node { t: T { n: 1 }, u: T { n: 2 } };
+            k.t.bump();
+            k.t.bump();
+            let mut n = k.t.n * 100;
+            k.u.bump();
+            set(mut k.t.n);
+            n = n + k.u.n + k.t.n + 4;
+            n
+        }
+        fn loopy() -> u64 ensures |r| { r == 3 } {
+            let mut c = T { n: 0 };
+            let mut i: u64 = 0;
+            while i < 3 invariant { c.n == i, i <= 3 } { c.bump(); i = i + 1; }
+            c.n
+        }
+        fn main() -> u64 { f() + loopy() }";
+    assert_statuses(source, &[("f", Proven), ("loopy", Proven)]);
+    let m = axiom::parser::parse_module(&format!("module m\n{source}")).unwrap();
+    let mut interp = axiom::runtime::interpreter::Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).unwrap().as_i128(),
+        Some(315)
+    );
+}
+
+#[test]
+fn decreases_checks_recursion_through_a_method() {
+    assert_statuses(
+        "struct R { n: u64 }
+         impl R {
+             fn down(self, k: u64) -> u64 { if k == 0 { 0 } else { self.down(k - 1) } }
+             fn call(self, k: u64) -> u64 { spin(k) }
+         }
+         fn spin(k: u64) -> u64 decreases { k } { let r = R { n: 1 }; r.call(k) }",
+        &[("spin", ProofFailed)],
+    );
+}
+
+#[test]
+fn trait_generic_table_and_value_methods_prove_in_callers() {
+    for (source, expected) in [
+        (
+            "struct A { n: u64 }
+             struct B { n: u64 }
+             trait Z { fn z(self) -> u64; }
+             impl Z for A { fn z(self) -> u64 { 1 } }
+             impl Z for B { fn z(self) -> u64 { 2 } }
+             fn f(a: A, b: B) -> u64 ensures |r| { r == 12 } { a.z() * 10 + b.z() }",
+            &[("f", Proven)][..],
+        ),
+        (
+            "struct Box<T> { v: T }
+             impl<T> Box<T> {
+                 fn get(self) -> T { self.v }
+                 fn put(mut self, v: T) { self.v = v; }
+             }
+             fn f() -> u64 ensures |r| { r == 7 } {
+                 let mut b: Box<u64> = Box<u64> { v: 3 }; b.put(7); b.get()
+             }",
+            &[("f", Proven)],
+        ),
+        (
+            "table T { a: u64 }
+             struct A { n: u64 }
+             impl A {
+                 fn wipe(self) uses { T } { T[0].a = self.n; }
+                 fn drop2(take self) -> u64 { self.n }
+             }
+             fn f(x: A) -> u64 uses { T } ensures |r| { r == old(T[0].a) } { x.wipe(); T[0].a }
+             fn g(x: A) -> u64 uses { T } ensures |r| { r == x.n } { x.wipe(); T[0].a }",
+            &[("f", ProofFailed), ("g", Proven)],
+        ),
+        (
+            "struct A { n: u64 }
+             impl A {
+                 fn n2(self) -> u64 { let n = self.n; let r = n + 1; r }
+                 fn inc(mut self) -> u64 { self.n = self.n + 1; self.n }
+             }
+             fn f() -> u64 ensures |r| { r == 126 } {
+                 let n: u64 = 5; let mut a = A { n: 1 };
+                 let r = a.inc() * 10 + a.n * 50 + n + 1; r
+             }
+             fn g() -> u64 ensures |r| { r == 6 } {
+                 let mut a = A { n: 1 }; let mut b = A { n: 0 };
+                 a.n2() + a.inc() + b.n2() + a.n - b.inc()
+             }",
+            &[("f", Proven), ("g", Proven)],
+        ),
+    ] {
+        assert_statuses(source, expected);
     }
 }

@@ -585,7 +585,7 @@ fn refined_variable_keeps_predicate_only_across_proven_updates() {
             "struct P { x: u64 }
              impl P { fn bad(self: P, mut k: Small) -> u64 { k = 50; 1 } }
              fn f(p: P) -> u64 { let mut a: Small = 1; let z = p.bad(mut a); use_small(a) }",
-            VerifyStatus::FallbackSim,
+            VerifyStatus::ProofFailed,
         ),
     ] {
         verify_f(items, expected);
@@ -742,7 +742,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
              let ignored = ins.check(v);
              v.len()
          }",
-        &[("caller", VerifyStatus::FallbackSim)],
+        &[("caller", VerifyStatus::Proven)],
     );
 
     check_statuses(
@@ -791,7 +791,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
 fn uncontracted_mut_field_borrow_and_gpu_table_apply_on_refined_types_fall_back() {
     use axiom::smt::{verify_module, VerifyStatus};
 
-    for (source, name) in [
+    for (source, name, expected, fault) in [
         (
             "module m
              type Positive = u64 where self > 0;
@@ -799,6 +799,8 @@ fn uncontracted_mut_field_borrow_and_gpu_table_apply_on_refined_types_fall_back(
              fn bump(mut x: u64) { x = 0; }
              fn reset(mut p: P) { bump(mut p.a); }",
             "reset",
+            VerifyStatus::ProofFailed,
+            Some("refinement_violated(Positive)"),
         ),
         (
             "module m
@@ -807,6 +809,8 @@ fn uncontracted_mut_field_borrow_and_gpu_table_apply_on_refined_types_fall_back(
              @gpu fn zero(x: u64) -> u64 { 0 }
              fn wipe() uses { T } { T.gpu_apply(a, zero); }",
             "wipe",
+            VerifyStatus::FallbackSim,
+            None,
         ),
     ] {
         let m = parse_module(source).unwrap();
@@ -816,6 +820,73 @@ fn uncontracted_mut_field_borrow_and_gpu_table_apply_on_refined_types_fall_back(
             .into_iter()
             .find(|r| r.fn_name == name)
             .unwrap();
-        assert_eq!(v.status, VerifyStatus::FallbackSim, "{name}: {v:?}");
+        assert_eq!(v.status, expected, "{name}: {v:?}");
+        if let Some(fault) = fault {
+            assert_eq!(v.counterexample.unwrap().fault, fault);
+        }
+    }
+}
+
+#[test]
+fn methods_are_verified_for_refined_struct_fields() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let m = parse_module(
+        "module m
+         type Positive = u64 where self > 0;
+         struct P { a: Positive, b: u64 }
+         impl P {
+             fn zero(mut self) { self.a = 0; }
+             fn ok(mut self) { self.a = 3; }
+             fn read(self) -> u64 { 10 / self.b }
+         }",
+    )
+    .unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let results = verify_module(&m);
+    for (name, expected) in [
+        ("P.zero", VerifyStatus::ProofFailed),
+        ("P.ok", VerifyStatus::Proven),
+        ("P.read", VerifyStatus::Unchecked),
+    ] {
+        let v = results.iter().find(|r| r.fn_name == name).unwrap();
+        assert_eq!(v.status, expected, "{name}: {v:?}");
+    }
+}
+
+#[test]
+fn method_calls_on_refined_struct_fields_preserve_or_reject_predicates() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let m = parse_module(
+        "module m
+         struct P { a: u64, b: u64 }
+         type Pair = P where self.a <= self.b;
+         struct W { g: Pair, k: u64 }
+         impl P {
+             fn zero(mut self) { self.b = 0; }
+             fn grow(mut self) { self.b = 9; }
+             fn slow(mut self) {
+                 let mut i: u64 = 0;
+                 while i < self.a { i = i + 1; }
+                 self.b = i;
+             }
+         }
+         fn bad(mut w: W) { w.g.zero(); }
+         fn good(mut w: W) requires { w.g.a < 5 } { w.g.grow(); }
+         fn hard(mut w: W) { w.g.slow(); }",
+    )
+    .unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let results = verify_module(&m);
+    for (name, expected) in [
+        ("bad", VerifyStatus::ProofFailed),
+        ("good", VerifyStatus::Proven),
+        ("hard", VerifyStatus::FallbackSim),
+    ] {
+        let v = results.iter().find(|r| r.fn_name == name).unwrap();
+        assert_eq!(v.status, expected, "{name}: {v:?}");
     }
 }

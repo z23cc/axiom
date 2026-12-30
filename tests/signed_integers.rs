@@ -672,23 +672,18 @@ fn smt_preserves_signedness_across_bindings_calls_and_joins() {
 
 #[test]
 fn smt_does_not_assume_signed_reads_are_nonnegative() {
-    for (items, result, body) in [
-        (
-            "struct P { a: i64 }
-          trait D { fn delta(self: P) -> i64; }
-          impl D for P { fn delta(self: P) -> i64 { self.a } }",
-            "i64",
-            "let p = P { a: -5 }; p.delta()",
-        ),
-        (
-            "effect E { fn read() -> i64; }",
-            "i64 uses { E }",
-            "E.read()",
-        ),
-    ] {
-        assert_claim(items, result, body, "r >= 0", VerifyStatus::FallbackSim);
-    }
+    assert_claim(
+        "effect E { fn read() -> i64; }",
+        "i64 uses { E }",
+        "E.read()",
+        "r >= 0",
+        VerifyStatus::FallbackSim,
+    );
     for source in [
+        "struct P { a: i64 }
+         trait D { fn delta(self: P) -> i64; }
+         impl D for P { fn delta(self: P) -> i64 { self.a } }
+         fn f() -> i64 ensures |r| { r >= 0 } { let p = P { a: -5 }; p.delta() }",
         "fn f(x: i64) -> i64 ensures |r| { r >= 0 } { x }",
         "table T { v: i64 }
          fn f(k: Key<T>) -> i64 uses { T } ensures |r| { r >= 0 } { T[k].v }",
