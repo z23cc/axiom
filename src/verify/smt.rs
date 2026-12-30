@@ -473,7 +473,7 @@ fn verify_fn(
         cur_fn_ret_ty: f.ret_ty.clone(),
         cur_fn_decreases: f.decreases.clone(),
         entry_decreases_smt: None,
-        in_measure: false,
+        mode: Mode::Runs,
     };
 
     let mut init_state = SymState::default();
@@ -493,30 +493,25 @@ fn verify_fn(
         let mut assump = Vec::new();
         let mut insp = Vec::new();
         let v = builder.make_param_val(&p.name, &p.name, &p.ty, &mut assump, &mut insp);
-        init_state.vars.insert(p.name.clone(), v.clone());
         init_state.assumptions.extend(assump);
         init_state.inspect_exprs.extend(insp);
-        // Automatically assume refinement predicate for refined parameter types!
-        if let TypeExpr::Named(aname) = &p.ty {
-            if let Some(td) = refinements.get(aname) {
-                check_entry = true;
-                let mut rstate = init_state.clone();
-                rstate.vars.insert("self".into(), v);
-                let rsnap = rstate.clone();
-                if let Some(s) = builder.eval_scalar(&td.predicate, &mut rstate, &rsnap, false) {
-                    init_state.assumptions.push(s);
-                }
-            }
-        }
+        let given = init_state.assumptions.len();
+        let _ = builder.in_mode(Mode::HasRun, |builder| {
+            builder.refine(&f.name, &p.name, &v, &p.ty, &mut init_state)
+        });
+        check_entry |= init_state.assumptions.len() > given;
+        init_state.vars.insert(p.name.clone(), v);
     }
 
     // Encode `requires` as assumptions
     let req_snap = init_state.clone();
-    for req in &f.requires {
-        if let Some(s) = builder.eval_scalar(req, &mut init_state, &req_snap, false) {
-            init_state.assumptions.push(s);
+    builder.in_mode(Mode::HasRun, |builder| {
+        for req in &f.requires {
+            if let Some(holds) = builder.eval_scalar(req, &mut init_state, &req_snap) {
+                init_state.assume(holds);
+            }
         }
-    }
+    });
 
     let stopped = |status, reason| FnVerification {
         fn_name: f.name.clone(),
@@ -600,48 +595,22 @@ fn verify_fn(
             post_state.vars.insert(bind.clone(), rv.clone());
         }
         for (idx, ens) in f.ensures.iter().enumerate() {
-            if let Some(esmt) = builder.eval_scalar(ens, &mut post_state, &initial_snapshot, false)
-            {
-                builder.obligations.push(Obligation {
-                        clause_label: format!("ensures[{}]: {}", idx, fmt::format_expr(ens)),
-                        fault_kind: "postcondition_violated".into(),
-                        path_conds: post_state.path_conds.clone(),
-                        assertion: esmt,
-                        extra_assumptions: post_state.assumptions.clone(),
-                        suggestions: vec![
-                            "update function implementation so the ensures postcondition holds on all paths".into(),
-                            "or strengthen `requires { ... }` preconditions if edge inputs are disallowed".into(),
-                        ],
-                        inspect_exprs: post_state.inspect_exprs.clone(),
-                    });
+            if let Some(holds) = builder.eval_scalar(ens, &mut post_state, &initial_snapshot) {
+                builder.prove(
+                    format!("ensures[{idx}]: {}", fmt::format_expr(ens)),
+                    "postcondition_violated".into(),
+                    holds,
+                    vec![
+                        "update function implementation so the ensures postcondition holds on all paths".into(),
+                        "or strengthen `requires { ... }` preconditions if edge inputs are disallowed".into(),
+                    ],
+                    &post_state,
+                );
             }
         }
-        // Automatically verify return refinement type predicate on every normal return path!
-        if let (TypeExpr::Named(aname), Some(ref rv)) = (&f.ret_ty, &return_val) {
-            if let Some(td) = refinements.get(aname) {
-                let mut rstate = post_state.clone();
-                rstate.vars.insert("self".into(), rv.clone());
-                if let Some(esmt) =
-                    builder.eval_scalar(&td.predicate, &mut rstate, &initial_snapshot, false)
-                {
-                    builder.obligations.push(Obligation {
-                        clause_label: format!(
-                            "return refinement `{}`: {}",
-                            aname,
-                            fmt::format_expr(&td.predicate)
-                        ),
-                        fault_kind: format!("refinement_violated({})", aname),
-                        path_conds: post_state.path_conds.clone(),
-                        assertion: esmt,
-                        extra_assumptions: post_state.assumptions.clone(),
-                        suggestions: vec![format!(
-                            "ensure returned value always satisfies `{}`",
-                            fmt::format_expr(&td.predicate)
-                        )],
-                        inspect_exprs: post_state.inspect_exprs.clone(),
-                    });
-                }
-            }
+        // On `None` the reason is in `unsupported_reason`.
+        if let Some(result) = &return_val {
+            let _ = builder.refine(&f.name, "result", result, &f.ret_ty, &mut post_state);
         }
     }
 

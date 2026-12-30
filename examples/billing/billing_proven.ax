@@ -24,8 +24,8 @@ fn settle(
         Accounts[p.from].owner == actor_id,
     }
     ensures |result| {
-        Accounts[p.from].balance + Accounts[p.to].balance
-            == old(Accounts[p.from].balance + Accounts[p.to].balance),
+        Accounts[p.from].balance +% Accounts[p.to].balance
+            == old(Accounts[p.from].balance +% Accounts[p.to].balance),
         match result {
             Payment<Settled> => Accounts[p.from].balance == old(Accounts[p.from].balance) - p.amount,
             Payment<Rejected> => Accounts[p.from].balance == old(Accounts[p.from].balance),

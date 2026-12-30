@@ -167,8 +167,8 @@ fn settle(
     }
     ensures |result| {
         // 数学守恒证明：无论成功或拒绝，两账户总余额绝对不变！
-        Accounts[p.from].balance + Accounts[p.to].balance
-            == old(Accounts[p.from].balance + Accounts[p.to].balance),
+        Accounts[p.from].balance +% Accounts[p.to].balance
+            == old(Accounts[p.from].balance +% Accounts[p.to].balance),
         // 成功时精确扣款并入账
         match result {
             Payment<Settled> => Accounts[p.from].balance == old(Accounts[p.from].balance) - p.amount,

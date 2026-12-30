@@ -144,7 +144,7 @@ fn bool_match_scalar_prove_accepts_both_orders_and_rejects_false_claims() {
     );
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["status"], "PROVEN");
-    assert_eq!(report["obligations"], 4);
+    assert_eq!(report["obligations"], 5);
 
     let src = "module m fn f(b: bool) -> bool ensures |r| { r == b } {
         match b { false => false, true => true }
@@ -219,7 +219,7 @@ fn bool_match_remaining_alethe_round_trip() {
     );
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["alethe"], "VALID");
-    assert_eq!(report["obligations"], 4);
+    assert_eq!(report["obligations"], 5);
     let replay = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .arg("replay-proof")
         .arg(&dir)

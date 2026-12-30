@@ -203,8 +203,9 @@ mod tests {
             );
             let (result, wrapped) = export(&wide, "f");
             assert_eq!(result.status, VerifyStatus::ProofFailed);
-            assert!(wrapped[0].problem.contains("(mod "));
-            check_query(&wrapped[0], "sat");
+            let claim = wrapped.last().unwrap();
+            assert!(claim.problem.contains("(mod "));
+            check_query(claim, "sat");
         }
     }
 
@@ -212,7 +213,8 @@ mod tests {
     fn bool_match_exports_remaining_coverage_safety_and_both_postconditions() {
         let (result, queries) = export(PURE_CORE, "remaining");
         assert_eq!(result.status, VerifyStatus::Proven, "{result:?}");
-        assert_eq!(queries.len(), 4);
+        // The subtraction runs in the body and in `ensures[1]`.
+        assert_eq!(queries.len(), 5);
         for prefix in [
             "match covers every value",
             "arithmetic safety",
@@ -238,7 +240,7 @@ mod tests {
         let available = witness.values["available"].parse::<u64>().unwrap();
         let requested = witness.values["requested"].parse::<u64>().unwrap();
         assert!(requested > available && available > 0);
-        assert_eq!(queries.len(), 4);
+        assert_eq!(queries.len(), 5);
         assert!(queries.iter().any(|q| q.clause == witness.violated_clause));
         for query in &queries {
             let expected = if query.clause == witness.violated_clause {

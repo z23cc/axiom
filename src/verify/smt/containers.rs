@@ -169,19 +169,24 @@ impl SmtBuilder<'_> {
         v.into_u64().smt_expr()
     }
 
-    fn vec_bounds(&mut self, label: &str, len: &str, index: &Expr, word: &str, state: &SymState) {
+    fn vec_bounds(
+        &mut self,
+        label: &str,
+        len: &str,
+        index: &Expr,
+        word: &str,
+        state: &mut SymState,
+    ) {
         let index = fmt::format_expr(index);
-        self.obligations.push(Obligation {
-            clause_label: format!("vec bounds safety: {label}[{index}]"),
-            fault_kind: "vec_index_out_of_bounds".into(),
-            path_conds: state.path_conds.clone(),
-            assertion: format!("(and (>= {word} 0) (< {word} {len}))"),
-            extra_assumptions: state.assumptions.clone(),
-            suggestions: vec![format!(
+        self.require(
+            format!("vec bounds safety: {label}[{index}]"),
+            "vec_index_out_of_bounds".into(),
+            format!("(and (>= {word} 0) (< {word} {len}))"),
+            vec![format!(
                 "ensure 0 <= {index} < {label}.len() before indexing"
             )],
-            inspect_exprs: state.inspect_exprs.clone(),
-        });
+            state,
+        );
     }
 
     /// `container[index]`.
@@ -192,16 +197,13 @@ impl SmtBuilder<'_> {
         index: &Expr,
         at: SymVal,
         state: &mut SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
         match container {
             SymVal::Vec {
                 arr, len, elem_ty, ..
             } => {
                 let at = Self::word(at)?;
-                if check_safety {
-                    self.vec_bounds(label, len, index, &at, state);
-                }
+                self.vec_bounds(label, len, index, &at, state);
                 if !arr.is_empty() {
                     let elem = self.select(arr, &at, state);
                     return Some(SymVal::Int(elem, elem_ty.clone()));
@@ -244,7 +246,6 @@ impl SmtBuilder<'_> {
         at: SymVal,
         value: SymVal,
         state: &mut SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
         match container {
             SymVal::Vec {
@@ -254,9 +255,7 @@ impl SmtBuilder<'_> {
                 elem_ty,
             } => {
                 let at = Self::word(at)?;
-                if check_safety {
-                    self.vec_bounds(label, &len, index, &at, state);
-                }
+                self.vec_bounds(label, &len, index, &at, state);
                 if !arr.is_empty() {
                     let word = self.stored_word(value, &ty_name, &elem_ty)?;
                     arr = self
@@ -316,27 +315,17 @@ impl SmtBuilder<'_> {
         args: &[CallArg],
         state: &mut SymState,
         values: Vec<SymVal>,
-        check_safety: bool,
     ) -> Option<(SymVal, Option<SymVal>)> {
         let mut values = values.into_iter();
         match (method, args) {
             ("get" | "get_unchecked", [index]) => {
                 let at = values.next()?;
-                let elem =
-                    self.read_elem(&container, label, &index.expr, at, state, check_safety)?;
+                let elem = self.read_elem(&container, label, &index.expr, at, state)?;
                 return Some((elem, None));
             }
             ("set" | "set_unchecked", [index, _]) => {
                 let (at, value) = (values.next()?, values.next()?);
-                let changed = self.write_elem(
-                    container,
-                    label,
-                    &index.expr,
-                    at,
-                    value,
-                    state,
-                    check_safety,
-                )?;
+                let changed = self.write_elem(container, label, &index.expr, at, value, state)?;
                 return Some((SymVal::Unit, Some(changed)));
             }
             ("reserve", [_]) => return Some((SymVal::Unit, None)),

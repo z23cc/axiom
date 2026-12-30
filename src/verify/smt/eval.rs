@@ -34,7 +34,18 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) cur_fn_ret_ty: TypeExpr,
     pub(super) cur_fn_decreases: Option<Expr>,
     pub(super) entry_decreases_smt: Option<String>,
-    pub(super) in_measure: bool,
+    pub(super) mode: Mode,
+}
+
+/// What a proof knows about a run of the expression that it evaluates.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    /// It runs next, so each fault that it can have is an obligation.
+    Runs,
+    /// It has run without a fault, as the condition of a call that has returned.
+    HasRun,
+    /// It never runs, as a measure. It counts in unbounded integers.
+    Ghost,
 }
 
 impl<'a> SmtBuilder<'a> {
@@ -192,50 +203,121 @@ impl<'a> SmtBuilder<'a> {
             .collect()
     }
 
-    /// The interpreter traps on signed addition, subtraction or multiplication
-    /// outside the i64 range. Keep the exact mathematical result on success.
-    pub(super) fn checked_i64(&mut self, term: String, label: String, state: &SymState) -> SymVal {
-        self.obligations.push(Obligation {
-            clause_label: format!("arithmetic safety: {label}"),
-            fault_kind: format!("i64_overflow on {label}"),
-            path_conds: state.path_conds.clone(),
-            assertion: format!(
-                "(let ((r! {term})) (and (>= r! {I64_MIN_STR}) (<= r! {I64_MAX_STR})))"
-            ),
-            extra_assumptions: state.assumptions.clone(),
-            suggestions: vec!["bound the operands so the result fits in i64".into()],
-            inspect_exprs: state.inspect_exprs.clone(),
-        });
-        SymVal::Int(term, TypeExpr::I64)
+    /// Evaluates something in `mode`.
+    pub(super) fn in_mode<T>(&mut self, mode: Mode, eval: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.mode, mode);
+        let result = eval(self);
+        self.mode = outer;
+        result
     }
 
-    /// Normalize a signed result at most one word out of range, including
-    /// i64::MIN / -1 and negation of i64::MIN. Measures use unbounded integers.
-    pub(super) fn checked(&self, ty: TypeExpr, s: String) -> SymVal {
-        if ty != TypeExpr::I64 || self.in_measure {
+    /// Adds the obligation that `assertion` holds in `state`.
+    pub(super) fn prove(
+        &mut self,
+        clause_label: String,
+        fault_kind: String,
+        assertion: String,
+        suggestions: Vec<String>,
+        state: &SymState,
+    ) {
+        self.obligations.push(Obligation {
+            clause_label,
+            fault_kind,
+            path_conds: state.path_conds.clone(),
+            assertion,
+            extra_assumptions: state.assumptions.clone(),
+            suggestions,
+            inspect_exprs: state.inspect_exprs.clone(),
+        });
+    }
+
+    /// A run gets past `state` only if `assertion` holds there.
+    pub(super) fn require(
+        &mut self,
+        clause_label: String,
+        fault_kind: String,
+        assertion: String,
+        suggestions: Vec<String>,
+        state: &mut SymState,
+    ) {
+        match self.mode {
+            Mode::Runs => self.prove(clause_label, fault_kind, assertion, suggestions, state),
+            Mode::HasRun => state.assume(assertion),
+            Mode::Ghost => {}
+        }
+    }
+
+    /// `l op r` for `+`, `-` or `*`, which faults if the result does not fit its type. `sides`
+    /// and `label` show the operands and the whole in the source.
+    pub(super) fn arithmetic(
+        &mut self,
+        op: BinOp,
+        (l, r): (SymVal, SymVal),
+        sides: (&str, &str),
+        label: &str,
+        state: &mut SymState,
+    ) -> Option<SymVal> {
+        let (l, r) = SymVal::same_int_ty(l, r);
+        let term = format!("({} {} {})", op.as_str(), l.smt_expr()?, r.smt_expr()?);
+        let signed = l.ty() == TypeExpr::I64;
+        let (fault, assertion, suggestion) = match op {
+            _ if signed => (
+                "i64_overflow",
+                format!("(let ((r! {term})) {})", i64_domain("r!")),
+                "bound the operands so the result fits in i64".into(),
+            ),
+            BinOp::Sub => (
+                "u64_underflow",
+                format!("(>= {term} 0)"),
+                format!("ensure {} >= {} before subtracting", sides.0, sides.1),
+            ),
+            BinOp::Add => (
+                "u64_overflow",
+                format!("(<= {term} {U64_MAX_STR})"),
+                format!(
+                    "add guard or precondition: {} <= {U64_MAX_STR} - {}",
+                    sides.0, sides.1
+                ),
+            ),
+            _ => (
+                "u64_overflow",
+                format!("(<= {term} {U64_MAX_STR})"),
+                "bound multiplicands to prevent u64 overflow".into(),
+            ),
+        };
+        self.require(
+            format!("arithmetic safety: {label}"),
+            format!("{fault} on {label}"),
+            assertion,
+            vec![suggestion],
+            state,
+        );
+        let ty = if signed { TypeExpr::I64 } else { TypeExpr::U64 };
+        Some(SymVal::Int(term, ty))
+    }
+
+    /// The result of `/` or of a negation, which only `i64::MIN` can put outside of `i64`. It
+    /// wraps. A measure counts in unbounded integers.
+    fn wrapped_once(&self, ty: TypeExpr, s: String) -> SymVal {
+        if ty != TypeExpr::I64 || self.mode == Mode::Ghost {
             return SymVal::Int(s, ty);
         }
         SymVal::Int(
-            format!(
-                "(let ((r! {s})) (ite (>= r! {TWO_63}) (- r! {TWO_64}) \
-                 (ite (< r! (- {TWO_63})) (+ r! {TWO_64}) r!)))"
-            ),
+            format!("(let ((r! {s})) (ite (> r! {I64_MAX_STR}) (- r! {TWO_64}) r!))"),
             ty,
         )
     }
 
-    /// A `decreases` measure. It never runs, so it counts in unbounded integers: `x + 1`
-    /// stays a valid measure for an `i64` `x`.
+    /// A `decreases` measure: `x + 1` stays a valid one for an `i64` `x`.
     pub(super) fn eval_measure(
         &mut self,
         measure: &Expr,
         state: &mut SymState,
         initial: &SymState,
     ) -> Option<String> {
-        self.in_measure = true;
-        let term = self.eval_scalar(measure, state, initial, false);
-        self.in_measure = false;
-        term
+        self.in_mode(Mode::Ghost, |this| {
+            this.eval_scalar(measure, state, initial)
+        })
     }
 
     /// `v` stored under the declared type `ty`, so an integer literal does not stay unsigned and
@@ -497,6 +579,20 @@ impl<'a> SmtBuilder<'a> {
         Some((then_val, other_val))
     }
 
+    /// A value that no arm of a `match` takes is a fault, so the last arm must take what is left.
+    fn require_match(&mut self, last: &MatchArm, taken: String, state: &mut SymState) {
+        self.require(
+            format!(
+                "match covers every value: last arm `{}`",
+                fmt::format_pattern(&last.pattern)
+            ),
+            "non_exhaustive_match".into(),
+            taken,
+            vec!["add a final `_ => ...` arm".into()],
+            state,
+        );
+    }
+
     /// The value of a `match` whose earlier arms did not match.
     pub(super) fn eval_arms(
         &mut self,
@@ -504,10 +600,9 @@ impl<'a> SmtBuilder<'a> {
         arms: &[MatchArm],
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
         if let SymVal::Variants(_, cases) = scrutinee {
-            return self.match_variants(cases, arms, state, initial, check_safety);
+            return self.match_variants(cases, arms, state, initial);
         }
         let (arm, rest) = arms.split_first()?;
         fn smt_int_lit(n: i128) -> String {
@@ -607,7 +702,7 @@ impl<'a> SmtBuilder<'a> {
                 SymVal::Variant(ts, held, _),
             ) if typestate == ts => {
                 if variant != held {
-                    return self.eval_arms(scrutinee, rest, state, initial, check_safety);
+                    return self.eval_arms(scrutinee, rest, state, initial);
                 }
                 (None, bind.as_ref())
             }
@@ -659,7 +754,7 @@ impl<'a> SmtBuilder<'a> {
                     for (name, val) in &binds {
                         state.bind(name, val.clone());
                     }
-                    let v = this.eval_expr(e, state, initial, check_safety);
+                    let v = this.eval_expr(e, state, initial);
                     state.leave_scope(depth);
                     v
                 };
@@ -678,25 +773,14 @@ impl<'a> SmtBuilder<'a> {
                     }
                 };
                 if rest.is_empty() {
-                    self.obligations.push(Obligation {
-                        clause_label: format!(
-                            "match covers every value: last arm `{}`",
-                            fmt::format_pattern(&arm.pattern)
-                        ),
-                        fault_kind: "non_exhaustive_match".into(),
-                        path_conds: state.path_conds.clone(),
-                        assertion: cond.clone(),
-                        extra_assumptions: state.assumptions.clone(),
-                        suggestions: vec!["add a final `_ => ...` arm".into()],
-                        inspect_exprs: state.inspect_exprs.clone(),
-                    });
+                    self.require_match(arm, cond, state);
                     return with_binds(self, &arm.body, state);
                 }
                 let (matched, rest_val) = self.fork(
                     &cond,
                     state,
                     |this, state| with_binds(this, &arm.body, state),
-                    |this, state| this.eval_arms(scrutinee, rest, state, initial, check_safety),
+                    |this, state| this.eval_arms(scrutinee, rest, state, initial),
                 )?;
                 return self.either(&cond, matched, rest_val);
             }
@@ -707,7 +791,7 @@ impl<'a> SmtBuilder<'a> {
             if let Some(name) = bound {
                 state.bind(name, scrutinee.clone());
             }
-            let v = this.eval_expr(e, state, initial, check_safety);
+            let v = this.eval_expr(e, state, initial);
             state.leave_scope(depth);
             v
         };
@@ -726,26 +810,14 @@ impl<'a> SmtBuilder<'a> {
             }
         };
         if rest.is_empty() {
-            // A value that no arm matches is a fault at run time.
-            self.obligations.push(Obligation {
-                clause_label: format!(
-                    "match covers every value: last arm `{}`",
-                    fmt::format_pattern(&arm.pattern)
-                ),
-                fault_kind: "non_exhaustive_match".into(),
-                path_conds: state.path_conds.clone(),
-                assertion: cond.clone(),
-                extra_assumptions: state.assumptions.clone(),
-                suggestions: vec!["add a final `_ => ...` arm".into()],
-                inspect_exprs: state.inspect_exprs.clone(),
-            });
+            self.require_match(arm, cond, state);
             return with_bound(self, &arm.body, state);
         }
         let (then, other) = self.fork(
             &cond,
             state,
             |this, state| with_bound(this, &arm.body, state),
-            |this, state| this.eval_arms(scrutinee, rest, state, initial, check_safety),
+            |this, state| this.eval_arms(scrutinee, rest, state, initial),
         )?;
         self.either(&cond, then, other)
     }
@@ -786,34 +858,47 @@ impl<'a> SmtBuilder<'a> {
             return None;
         }
         self.conditions_of.push(callee.into());
-        let term = self.eval_scalar(condition, state, initial, false);
+        let term = self.eval_scalar(condition, state, initial);
         self.conditions_of.pop();
         term
     }
 
-    fn assume_ret_refinement(
+    /// Requires the predicate of `ty`, and of each alias that `ty` is made from, for `v` in
+    /// `place`. The predicates belong to the declaration of `owner`.
+    pub(super) fn refine(
         &mut self,
-        callee: &str,
-        ret_ty: &TypeExpr,
-        ret_val: &SymVal,
-        post_state: &mut SymState,
-        pre_snap: &SymState,
-        needs: &[String],
+        owner: &str,
+        place: &str,
+        v: &SymVal,
+        ty: &TypeExpr,
+        state: &mut SymState,
     ) -> Option<()> {
-        let TypeExpr::Named(aname) = ret_ty else {
+        let alias = match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+                return self.refine(owner, place, v, inner, state);
+            }
+            TypeExpr::Named(name) => self.refinements.get(name),
+            _ => None,
+        };
+        let Some(alias) = alias else {
             return Some(());
         };
-        let Some(td) = self.refinements.get(aname).cloned() else {
+        self.refine(owner, place, v, &alias.base_ty, state)?;
+        if matches!(alias.predicate, Expr::BoolLit(true, _)) {
             return Some(());
-        };
-        let mut rstate = post_state.clone();
-        rstate.vars.insert("self".into(), ret_val.clone());
-        let rsmt = self.eval_condition(callee, &td.predicate, &mut rstate, pre_snap)?;
-        post_state.assumptions.push(if needs.is_empty() {
-            rsmt
-        } else {
-            format!("(=> (and {}) {rsmt})", needs.join(" "))
-        });
+        }
+        let mut inside = state.enter(BTreeMap::from([("self".into(), v.clone())]));
+        let entry = inside.clone();
+        let holds = self.eval_condition(owner, &alias.predicate, &mut inside, &entry)?;
+        let predicate = fmt::format_expr(&alias.predicate);
+        self.require(
+            format!("refinement `{}` on `{place}`: {predicate}", alias.name),
+            format!("refinement_violated({})", alias.name),
+            holds,
+            vec![format!("ensure `{place}` satisfies `{predicate}`")],
+            &mut inside,
+        );
+        state.assumptions = inside.assumptions;
         Some(())
     }
 
@@ -834,61 +919,34 @@ impl<'a> SmtBuilder<'a> {
         args: &[CallArg],
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
         if (callee == "secret" || callee == "taint") && args.len() == 1 {
-            return self.eval_expr(&args[0].expr, state, initial, check_safety);
+            return self.eval_expr(&args[0].expr, state, initial);
         }
         let callee_fn = self.called_fn(callee, state)?;
         let mut eval_args = Vec::with_capacity(args.len());
         for (p, a) in callee_fn.params.iter().zip(args) {
-            let v = self.eval_expr(&a.expr, state, initial, check_safety)?;
+            let v = self.eval_expr(&a.expr, state, initial)?;
             eval_args.push(self.conform(v, &p.ty));
         }
 
-        // What the callee needs from this call, if that is not an obligation. A call in a contract
-        // never runs, so nothing says that its arguments are allowed.
-        let mut needs = Vec::new();
+        // A contract says what is true after a run, and a measure never runs.
+        if self.mode == Mode::Ghost
+            && !(callee_fn.requires.is_empty() && callee_fn.ensures.is_empty())
+        {
+            let assumptions = &mut state.assumptions;
+            return Some(self.untracked(|this| {
+                this.fresh_val_for_type(callee, &callee_fn.ret_ty, assumptions)
+            }));
+        }
 
-        // Verify every refined parameter type at EVERY call site (both contracted and pure inlined)!
-        for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
-            if let TypeExpr::Named(aname) = &p.ty {
-                if let Some(td) = self.refinements.get(aname) {
-                    let mut rstate = state.clone();
-                    rstate.vars.insert("self".into(), v.clone());
-                    let rsnap = rstate.clone();
-                    let rsmt = self.eval_condition(callee, &td.predicate, &mut rstate, &rsnap)?;
-                    if !check_safety {
-                        needs.push(rsmt);
-                        continue;
-                    }
-                    self.obligations.push(Obligation {
-                        clause_label: format!(
-                            "refinement `{}` on `{}({})`: {}",
-                            aname,
-                            callee,
-                            p.name,
-                            fmt::format_expr(&td.predicate)
-                        ),
-                        fault_kind: format!("refinement_violated({})", aname),
-                        path_conds: state.path_conds.clone(),
-                        assertion: rsmt,
-                        extra_assumptions: state.assumptions.clone(),
-                        suggestions: vec![format!(
-                            "ensure `{}` satisfies `{}` before calling `{}`",
-                            p.name,
-                            fmt::format_expr(&td.predicate),
-                            callee
-                        )],
-                        inspect_exprs: state.inspect_exprs.clone(),
-                    });
-                }
-            }
+        for (p, v) in callee_fn.params.iter().zip(&eval_args) {
+            self.refine(callee, &format!("{callee}({})", p.name), v, &p.ty, state)?;
         }
 
         // Verify termination measure (`decreases`) on recursive self-calls!
         let mut recursion_ends = false;
-        if check_safety && callee == self.cur_fn_name {
+        if self.mode == Mode::Runs && callee == self.cur_fn_name {
             if let (Some(dec_expr), Some(entry_dec)) = (
                 self.cur_fn_decreases.clone(),
                 self.entry_decreases_smt.clone(),
@@ -899,26 +957,16 @@ impl<'a> SmtBuilder<'a> {
                 }
                 let rec_snap = rec_state.clone();
                 if let Some(dsmt) = self.eval_measure(&dec_expr, &mut rec_state, &rec_snap) {
-                    self.obligations.push(Obligation {
-                            clause_label: format!(
-                                "termination `decreases {}` at recursive call `{}`",
-                                fmt::format_expr(&dec_expr),
-                                callee
-                            ),
-                            fault_kind: format!("termination_not_decreasing({})", callee),
-                            path_conds: state.path_conds.clone(),
-                            assertion: format!(
-                                "(and (>= {} 0) (< {} {}))",
-                                dsmt, dsmt, entry_dec
-                            ),
-                            extra_assumptions: state.assumptions.clone(),
-                            suggestions: vec![format!(
-                                "ensure recursive call to `{}` strictly decreases `{}` while keeping it >= 0",
-                                callee,
-                                fmt::format_expr(&dec_expr)
-                            )],
-                            inspect_exprs: state.inspect_exprs.clone(),
-                        });
+                    let measure = fmt::format_expr(&dec_expr);
+                    self.prove(
+                        format!("termination `decreases {measure}` at recursive call `{callee}`"),
+                        format!("termination_not_decreasing({callee})"),
+                        format!("(and (>= {dsmt} 0) (< {dsmt} {entry_dec}))"),
+                        vec![format!(
+                            "ensure recursive call to `{callee}` strictly decreases `{measure}` while keeping it >= 0"
+                        )],
+                        state,
+                    );
                 }
                 recursion_ends = true;
             }
@@ -928,7 +976,7 @@ impl<'a> SmtBuilder<'a> {
 
         // Case 1: Contract-bearing callee -> Modular Hoare-logic verification!
         if !callee_fn.requires.is_empty() || !callee_fn.ensures.is_empty() || recursion_ends {
-            if check_safety
+            if self.mode == Mode::Runs
                 && self.cur_fn_decreases.is_some()
                 && callee != self.cur_fn_name
                 && self.call_graph.fn_can_reach(callee, &self.cur_fn_name)
@@ -946,28 +994,14 @@ impl<'a> SmtBuilder<'a> {
             let pre_snap = pre_state.clone();
             for (ridx, req) in callee_fn.requires.iter().enumerate() {
                 let rsmt = self.eval_condition(callee, req, &mut pre_state, &pre_snap)?;
-                if !check_safety {
-                    needs.push(rsmt);
-                    continue;
-                }
-                self.obligations.push(Obligation {
-                    clause_label: format!(
-                        "call precondition `{}::requires[{}]`: {}",
-                        callee,
-                        ridx,
-                        fmt::format_expr(req)
-                    ),
-                    fault_kind: format!("callee_precondition_violated({})", callee),
-                    path_conds: pre_state.path_conds.clone(),
-                    assertion: rsmt,
-                    extra_assumptions: pre_state.assumptions.clone(),
-                    suggestions: vec![format!(
-                        "ensure `{}` holds before calling `{}`",
-                        fmt::format_expr(req),
-                        callee
-                    )],
-                    inspect_exprs: pre_state.inspect_exprs.clone(),
-                });
+                let clause = fmt::format_expr(req);
+                self.require(
+                    format!("call precondition `{callee}::requires[{ridx}]`: {clause}"),
+                    format!("callee_precondition_violated({callee})"),
+                    rsmt,
+                    vec![format!("ensure `{clause}` holds before calling `{callee}`")],
+                    &mut pre_state,
+                );
             }
 
             // 1b. Construct post-call symbolic state constrained by callee's `ensures`
@@ -985,31 +1019,21 @@ impl<'a> SmtBuilder<'a> {
                 post_state.vars.insert(bind.clone(), ret_val.clone());
             }
 
-            for ens in &callee_fn.ensures {
-                let esmt = self.eval_condition(callee, ens, &mut post_state, &pre_snap)?;
-                post_state.assumptions.push(if needs.is_empty() {
-                    esmt
-                } else {
-                    format!("(=> (and {}) {esmt})", needs.join(" "))
-                });
-            }
-            self.assume_ret_refinement(
-                callee,
-                &callee_fn.ret_ty,
-                &ret_val,
-                &mut post_state,
-                &pre_snap,
-                &needs,
-            )?;
-
-            for a in post_state.assumptions {
-                if !state.assumptions.contains(&a) {
-                    state.assumptions.push(a);
+            self.in_mode(Mode::HasRun, |this| {
+                for ens in &callee_fn.ensures {
+                    let holds = this.eval_condition(callee, ens, &mut post_state, &pre_snap)?;
+                    post_state.assume(holds);
                 }
-            }
-            for (k, v) in post_state.tables {
-                state.tables.insert(k, v);
-            }
+                this.refine(
+                    callee,
+                    "result",
+                    &ret_val,
+                    &callee_fn.ret_ty,
+                    &mut post_state,
+                )
+            })?;
+            state.assumptions = post_state.assumptions;
+            state.tables = post_state.tables;
             return Some(ret_val);
         }
 
@@ -1120,8 +1144,8 @@ impl<'a> SmtBuilder<'a> {
             &callee_fn.ret_ty,
             TypeExpr::Named(aname) if self.refinements.contains_key(aname)
         );
-        if has_ret_refinement && callee_fn.fails.is_empty() {
-            if check_safety
+        if has_ret_refinement && callee_fn.fails.is_empty() && self.mode != Mode::Ghost {
+            if self.mode == Mode::Runs
                 && self.cur_fn_decreases.is_some()
                 && callee != self.cur_fn_name
                 && self.call_graph.fn_can_reach(callee, &self.cur_fn_name)
@@ -1134,7 +1158,6 @@ impl<'a> SmtBuilder<'a> {
             }
             let effects = self.effects.of_signature(&callee_fn);
             let mut post_state = state.enter(entry_vars);
-            let pre_snap = post_state.clone();
             self.havoc(&effects, &format!("post_{callee}"), &mut post_state);
             self.write_back(&callee_fn.params, args, &post_state, state)?;
             let ret_val = self.fresh_val_for_type(
@@ -1142,22 +1165,17 @@ impl<'a> SmtBuilder<'a> {
                 &callee_fn.ret_ty,
                 &mut post_state.assumptions,
             );
-            self.assume_ret_refinement(
-                callee,
-                &callee_fn.ret_ty,
-                &ret_val,
-                &mut post_state,
-                &pre_snap,
-                &needs,
-            )?;
-            for a in post_state.assumptions {
-                if !state.assumptions.contains(&a) {
-                    state.assumptions.push(a);
-                }
-            }
-            for (k, v) in post_state.tables {
-                state.tables.insert(k, v);
-            }
+            self.in_mode(Mode::HasRun, |this| {
+                this.refine(
+                    callee,
+                    "result",
+                    &ret_val,
+                    &callee_fn.ret_ty,
+                    &mut post_state,
+                )
+            })?;
+            state.assumptions = post_state.assumptions;
+            state.tables = post_state.tables;
             return Some(ret_val);
         }
 
@@ -1204,11 +1222,8 @@ impl<'a> SmtBuilder<'a> {
         expr: &Expr,
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<String> {
-        let term = self
-            .eval_expr(expr, state, initial, check_safety)?
-            .smt_expr();
+        let term = self.eval_expr(expr, state, initial)?.smt_expr();
         if term.is_none() {
             self.unsupported_reason = Some(format!(
                 "expected an SMT scalar for `{}`",
@@ -1223,9 +1238,8 @@ impl<'a> SmtBuilder<'a> {
         expr: &Expr,
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
-        let value = self.try_eval_expr(expr, state, initial, check_safety);
+        let value = self.try_eval_expr(expr, state, initial);
         let Some(value) = value else {
             if self.unsupported_reason.is_none() {
                 self.unsupported_reason = Some(format!(
@@ -1261,7 +1275,6 @@ impl<'a> SmtBuilder<'a> {
         expr: &Expr,
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
         match expr {
             Expr::IntLit(v, _) => {
@@ -1298,40 +1311,32 @@ impl<'a> SmtBuilder<'a> {
             }
             Expr::Var(name, _) => state.vars.get(name).cloned(),
             Expr::Old(inner, _) => {
-                let mut old_snap = initial.clone();
-                let val = self.eval_expr(inner, &mut old_snap, initial, false)?;
-                for a in old_snap.assumptions {
-                    if !state.assumptions.contains(&a) {
-                        state.assumptions.push(a);
-                    }
-                }
-                for ins in old_snap.inspect_exprs {
-                    if !state.inspect_exprs.contains(&ins) {
-                        state.inspect_exprs.push(ins);
-                    }
-                }
-                Some(val)
+                // The path that leads here is known, also about the values at the entry.
+                let now = (state.vars.clone(), state.tables.clone());
+                state.vars = initial.vars.clone();
+                state.tables = initial.tables.clone();
+                let val = self.eval_expr(inner, state, initial);
+                (state.vars, state.tables) = now;
+                val
             }
             Expr::Unary {
                 op, expr: inner, ..
             } => {
-                let v = self.eval_expr(inner, state, initial, check_safety)?;
+                let v = self.eval_expr(inner, state, initial)?;
                 if let SymVal::Float(term) = &v {
                     return (*op == UnaryOp::Neg)
                         .then(|| SymVal::Float(format!("(fp.neg {term})")));
                 }
                 match op {
                     UnaryOp::Not => Some(SymVal::Bool(format!("(not {})", v.smt_expr()?))),
-                    UnaryOp::Neg if check_safety && v.is_float_or_str() => {
-                        self.fresh_val_of("opaque", expr, state)
-                    }
+                    UnaryOp::Neg if v.is_float_or_str() => self.fresh_val_of("opaque", expr, state),
                     UnaryOp::Neg => {
                         let s = v.into_i64().smt_expr()?;
                         let negated = format!("(- {s})");
                         Some(if s.parse::<i64>().is_ok() {
                             SymVal::Int(negated, TypeExpr::I64)
                         } else {
-                            self.checked(TypeExpr::I64, negated)
+                            self.wrapped_once(TypeExpr::I64, negated)
                         })
                     }
                 }
@@ -1342,9 +1347,7 @@ impl<'a> SmtBuilder<'a> {
                 rhs,
                 ..
             } => {
-                let l = self
-                    .eval_expr(lhs, state, initial, check_safety)?
-                    .smt_expr()?;
+                let l = self.eval_expr(lhs, state, initial)?.smt_expr()?;
                 // The right side runs only if the left one leaves the result open.
                 let (name, open) = if *op == BinOp::And {
                     ("and", l.clone())
@@ -1354,20 +1357,24 @@ impl<'a> SmtBuilder<'a> {
                 let (r, ()) = self.fork(
                     &open,
                     state,
-                    |this, state| this.eval_expr(rhs, state, initial, check_safety),
+                    |this, state| this.eval_expr(rhs, state, initial),
                     |_, _| Some(()),
                 )?;
                 Some(SymVal::Bool(format!("({name} {l} {})", r.smt_expr()?)))
             }
             Expr::Binary { op, lhs, rhs, .. } => {
-                let lv = self.eval_expr(lhs, state, initial, check_safety)?;
-                let rv = self.eval_expr(rhs, state, initial, check_safety)?;
+                let lv = self.eval_expr(lhs, state, initial)?;
+                let rv = self.eval_expr(rhs, state, initial)?;
                 if let (SymVal::Float(a), SymVal::Float(b)) = (&lv, &rv) {
                     return fp::binary(*op, a, b);
                 }
-                // Code can go on with any result. A contract about it is not provable.
-                if check_safety && (lv.is_float_or_str() || rv.is_float_or_str()) {
+                if lv.is_float_or_str() || rv.is_float_or_str() {
                     return self.fresh_val_of("opaque", expr, state);
+                }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                    let sides = (&*fmt::format_expr(lhs), &*fmt::format_expr(rhs));
+                    let label = fmt::format_expr(expr);
+                    return self.arithmetic(*op, (lv, rv), sides, &label, state);
                 }
                 let (lv, rv) = SymVal::same_int_ty(lv, rv);
                 let ls = lv.smt_expr()?;
@@ -1378,88 +1385,6 @@ impl<'a> SmtBuilder<'a> {
                     TypeExpr::U64
                 };
                 match op {
-                    BinOp::Add => {
-                        let res = format!("(+ {} {})", ls, rs);
-                        if check_safety && num_ty == TypeExpr::I64 {
-                            return Some(self.checked_i64(res, fmt::format_expr(expr), state));
-                        }
-                        if check_safety && num_ty == TypeExpr::U64 {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "arithmetic safety: {}",
-                                    fmt::format_expr(expr)
-                                ),
-                                fault_kind: format!("u64_overflow on {}", fmt::format_expr(expr)),
-                                path_conds: state.path_conds.clone(),
-                                assertion: format!("(<= {} {})", res, U64_MAX_STR),
-                                extra_assumptions: state.assumptions.clone(),
-                                suggestions: vec![
-                                    format!(
-                                        "add guard or precondition: {} <= {} - {}",
-                                        fmt::format_expr(lhs),
-                                        U64_MAX_STR,
-                                        fmt::format_expr(rhs)
-                                    ),
-                                    "or widen type to checked/arbitrary precision arithmetic"
-                                        .into(),
-                                ],
-                                inspect_exprs: state.inspect_exprs.clone(),
-                            });
-                        }
-                        Some(self.checked(num_ty, res))
-                    }
-                    BinOp::Sub => {
-                        let res = format!("(- {} {})", ls, rs);
-                        if check_safety && num_ty == TypeExpr::I64 {
-                            return Some(self.checked_i64(res, fmt::format_expr(expr), state));
-                        }
-                        if check_safety && num_ty == TypeExpr::U64 {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "arithmetic safety: {}",
-                                    fmt::format_expr(expr)
-                                ),
-                                fault_kind: format!("u64_underflow on {}", fmt::format_expr(expr)),
-                                path_conds: state.path_conds.clone(),
-                                assertion: format!("(>= {} 0)", res),
-                                extra_assumptions: state.assumptions.clone(),
-                                suggestions: vec![format!(
-                                    "ensure {} >= {} before subtracting",
-                                    fmt::format_expr(lhs),
-                                    fmt::format_expr(rhs)
-                                )],
-                                inspect_exprs: state.inspect_exprs.clone(),
-                            });
-                        }
-                        Some(self.checked(num_ty, res))
-                    }
-                    BinOp::Mul => {
-                        let res = format!("(* {} {})", ls, rs);
-                        if check_safety && num_ty == TypeExpr::I64 {
-                            return Some(self.checked_i64(res, fmt::format_expr(expr), state));
-                        }
-                        if check_safety && num_ty == TypeExpr::U64 {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "arithmetic safety: {}",
-                                    fmt::format_expr(expr)
-                                ),
-                                fault_kind: format!("u64_overflow on {}", fmt::format_expr(expr)),
-                                path_conds: state.path_conds.clone(),
-                                assertion: format!("(<= {} {})", res, U64_MAX_STR),
-                                extra_assumptions: state.assumptions.clone(),
-                                suggestions: vec![
-                                    "bound multiplicands to prevent u64 overflow".into()
-                                ],
-                                inspect_exprs: state.inspect_exprs.clone(),
-                            });
-                        }
-                        Some(if num_ty == TypeExpr::I64 && !self.in_measure {
-                            SymVal::wrapped(num_ty, &res)
-                        } else {
-                            SymVal::Int(res, num_ty)
-                        })
-                    }
                     // SMT integers in specifications can exceed the machine range.
                     // Elide a modulo operation only with an explicit range assumption.
                     BinOp::WrapAdd | BinOp::WrapSub
@@ -1472,43 +1397,24 @@ impl<'a> SmtBuilder<'a> {
                     BinOp::WrapAdd => Some(SymVal::wrapped(num_ty, &format!("(+ {ls} {rs})"))),
                     BinOp::WrapSub => Some(SymVal::wrapped(num_ty, &format!("(- {ls} {rs})"))),
                     BinOp::WrapMul => Some(SymVal::wrapped(num_ty, &format!("(* {ls} {rs})"))),
-                    BinOp::Div => {
-                        if check_safety {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "division safety: {}",
-                                    fmt::format_expr(expr)
-                                ),
-                                fault_kind: format!("div_by_zero on {}", fmt::format_expr(expr)),
-                                path_conds: state.path_conds.clone(),
-                                assertion: format!("(not (= {} 0))", rs),
-                                extra_assumptions: state.assumptions.clone(),
-                                suggestions: vec![format!(
-                                    "add precondition: {} != 0",
-                                    fmt::format_expr(rhs)
-                                )],
-                                inspect_exprs: state.inspect_exprs.clone(),
-                            });
-                        }
-                        let res = truncating("div", &num_ty, &ls, &rs);
-                        Some(self.checked(num_ty, res))
-                    }
-                    BinOp::Mod => {
-                        if check_safety {
-                            self.obligations.push(Obligation {
-                                clause_label: format!("modulo safety: {}", fmt::format_expr(expr)),
-                                fault_kind: format!("mod_by_zero on {}", fmt::format_expr(expr)),
-                                path_conds: state.path_conds.clone(),
-                                assertion: format!("(not (= {} 0))", rs),
-                                extra_assumptions: state.assumptions.clone(),
-                                suggestions: vec![format!(
-                                    "add precondition: {} != 0",
-                                    fmt::format_expr(rhs)
-                                )],
-                                inspect_exprs: state.inspect_exprs.clone(),
-                            });
-                        }
-                        Some(SymVal::Int(truncating("mod", &num_ty, &ls, &rs), num_ty))
+                    BinOp::Div | BinOp::Mod => {
+                        let (name, fault) = match op {
+                            BinOp::Div => ("division", "div_by_zero"),
+                            _ => ("modulo", "mod_by_zero"),
+                        };
+                        let label = fmt::format_expr(expr);
+                        self.require(
+                            format!("{name} safety: {label}"),
+                            format!("{fault} on {label}"),
+                            format!("(not (= {rs} 0))"),
+                            vec![format!("add precondition: {} != 0", fmt::format_expr(rhs))],
+                            state,
+                        );
+                        Some(if *op == BinOp::Div {
+                            self.wrapped_once(num_ty.clone(), truncating("div", &num_ty, &ls, &rs))
+                        } else {
+                            SymVal::Int(truncating("mod", &num_ty, &ls, &rs), num_ty)
+                        })
                     }
                     BinOp::Shl | BinOp::Shr => {
                         // Native and Wasm shifts consume the low six bits.
@@ -1568,7 +1474,9 @@ impl<'a> SmtBuilder<'a> {
                     BinOp::Le => Some(SymVal::Bool(format!("(<= {} {})", ls, rs))),
                     BinOp::Gt => Some(SymVal::Bool(format!("(> {} {})", ls, rs))),
                     BinOp::Ge => Some(SymVal::Bool(format!("(>= {} {})", ls, rs))),
-                    BinOp::And | BinOp::Or => unreachable!("handled by the arm above"),
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or => {
+                        unreachable!("handled above")
+                    }
                 }
             }
             Expr::FieldAccess {
@@ -1577,13 +1485,13 @@ impl<'a> SmtBuilder<'a> {
                 // Handle TableIndex.field directly via SMT Array theory!
                 if let Expr::TableIndex { table, key, .. } = inner.as_ref() {
                     if self.tables.contains_key(table) {
-                        let kval = self.eval_expr(key, state, initial, check_safety)?;
+                        let kval = self.eval_expr(key, state, initial)?;
                         let ksmt = kval.smt_expr()?;
                         let human_key = fmt::format_expr(key);
                         return self.select_cell(table, field, &ksmt, &human_key, state);
                     }
                 }
-                let base = self.eval_expr(inner, state, initial, check_safety)?;
+                let base = self.eval_expr(inner, state, initial)?;
                 match base {
                     SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
                         fields.get(field).cloned()
@@ -1594,7 +1502,7 @@ impl<'a> SmtBuilder<'a> {
             Expr::StructLit { name, fields, .. } => {
                 let mut map = BTreeMap::new();
                 for (k, v) in fields {
-                    map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
+                    map.insert(k.clone(), self.eval_expr(v, state, initial)?);
                 }
                 self.conform_fields(&mut map, self.structs.get(name).map(|s| &s.fields));
                 Some(SymVal::Struct(name.clone(), map))
@@ -1607,7 +1515,7 @@ impl<'a> SmtBuilder<'a> {
             } => {
                 let mut map = BTreeMap::new();
                 for (k, v) in fields {
-                    map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
+                    map.insert(k.clone(), self.eval_expr(v, state, initial)?);
                 }
                 let declared = self
                     .typestates
@@ -1617,12 +1525,7 @@ impl<'a> SmtBuilder<'a> {
                 Some(SymVal::Variant(typestate.clone(), variant.clone(), map))
             }
             Expr::Call { callee, args, .. } => {
-                // The callee works on machine integers, also when a measure calls it.
-                let in_measure = std::mem::take(&mut self.in_measure);
-                let result =
-                    self.eval_call_interprocedural(callee, args, state, initial, check_safety);
-                self.in_measure = in_measure;
-                result
+                self.eval_call_interprocedural(callee, args, state, initial)
             }
             Expr::MethodCall {
                 receiver,
@@ -1636,26 +1539,20 @@ impl<'a> SmtBuilder<'a> {
                     let ty = self.types.expr_ty(expr, &state.var_tys());
                     if let Some(TypeExpr::Named(ty)) = ty {
                         if let Some(empty) = self.empty_container(&ty) {
-                            self.eval_method_args(args, state, initial, check_safety)?;
+                            self.eval_method_args(args, state, initial)?;
                             return Some(empty);
                         }
                     }
                 }
                 // Arguments may mutate this very receiver (e.g. v.push(v.pop())).
                 // Read its current contents only after evaluating them, exactly once.
-                let values = self.eval_method_args(args, state, initial, check_safety)?;
+                let values = self.eval_method_args(args, state, initial)?;
                 if let Some(recv_val @ (SymVal::Vec { .. } | SymVal::Map { .. })) =
                     state.vars.get(receiver).cloned()
                 {
-                    if let Some((ret_val, updated)) = self.container_method(
-                        recv_val,
-                        receiver,
-                        method,
-                        args,
-                        state,
-                        values,
-                        check_safety,
-                    ) {
+                    if let Some((ret_val, updated)) =
+                        self.container_method(recv_val, receiver, method, args, state, values)
+                    {
                         if let Some(next_recv) = updated {
                             state.vars.insert(receiver.clone(), next_recv);
                         }
@@ -1666,7 +1563,7 @@ impl<'a> SmtBuilder<'a> {
                 let effects =
                     self.effects
                         .of_method_call(receiver, receiver_ty.as_ref(), method, args);
-                if check_safety
+                if self.mode == Mode::Runs
                     && self.cur_fn_decreases.is_some()
                     && (effects.runs_handler
                         || self.call_graph.method_can_reach(method, &self.cur_fn_name))
@@ -1687,11 +1584,9 @@ impl<'a> SmtBuilder<'a> {
                 ..
             } => {
                 // A specification view projects the current symbolic array.
-                // Unlike ordinary contract evaluation, vector reads must prove
-                // their bound (including on short-circuited paths).
                 if let Some(name) = view_receiver(receiver, method, args) {
                     if let Some(SymVal::Vec { .. } | SymVal::Map { .. }) = state.vars.get(name) {
-                        let values = self.eval_method_args(args, state, initial, true)?;
+                        let values = self.eval_method_args(args, state, initial)?;
                         let (value, _) = self.container_method(
                             state.vars.get(name)?.clone(),
                             name,
@@ -1699,13 +1594,12 @@ impl<'a> SmtBuilder<'a> {
                             args,
                             state,
                             values,
-                            true,
                         )?;
                         return Some(value);
                     }
                 }
-                let recv_val = self.eval_expr(receiver, state, initial, check_safety)?;
-                let values = self.eval_method_args(args, state, initial, check_safety)?;
+                let recv_val = self.eval_expr(receiver, state, initial)?;
+                let values = self.eval_method_args(args, state, initial)?;
                 if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
                     let label = fmt::format_expr(receiver);
                     if let Some((ret_val, updated)) = self.container_method(
@@ -1715,7 +1609,6 @@ impl<'a> SmtBuilder<'a> {
                         args,
                         state,
                         values,
-                        check_safety,
                     ) {
                         if let Some(next_recv) = updated {
                             update_place_val(state, receiver, next_recv);
@@ -1735,7 +1628,7 @@ impl<'a> SmtBuilder<'a> {
                 let effects = self
                     .effects
                     .of_method_call(root, Some(&receiver_ty), method, args);
-                if check_safety
+                if self.mode == Mode::Runs
                     && self.cur_fn_decreases.is_some()
                     && (effects.runs_handler
                         || self.call_graph.method_can_reach(method, &self.cur_fn_name))
@@ -1758,20 +1651,20 @@ impl<'a> SmtBuilder<'a> {
                 };
                 let mut values = Vec::with_capacity(elems.len());
                 for e in elems {
-                    values.push(self.eval_expr(e, state, initial, check_safety)?);
+                    values.push(self.eval_expr(e, state, initial)?);
                 }
                 self.vec_of(&ty, values)
             }
             Expr::TableIndex { table, key, .. } if !self.tables.contains_key(table) => {
-                let kv = self.eval_expr(key, state, initial, check_safety)?;
+                let kv = self.eval_expr(key, state, initial)?;
                 let container = state.vars.get(table)?.clone();
-                self.read_elem(&container, table, key, kv, state, check_safety)
+                self.read_elem(&container, table, key, kv, state)
             }
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
-                self.eval_expr(inner, state, initial, check_safety)
+                self.eval_expr(inner, state, initial)
             }
             Expr::Try { expr: inner, .. } => {
-                let v = self.eval_expr(inner, state, initial, check_safety)?;
+                let v = self.eval_expr(inner, state, initial)?;
                 // Only a statement boundary can propagate a conditional early return.
                 if matches!(v, SymVal::Variants(..)) {
                     return None;
@@ -1795,8 +1688,8 @@ impl<'a> SmtBuilder<'a> {
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                let held = self.eval_expr(scrutinee, state, initial, check_safety)?;
-                let v = self.eval_arms(&held, arms, state, initial, check_safety)?;
+                let held = self.eval_expr(scrutinee, state, initial)?;
+                let v = self.eval_arms(&held, arms, state, initial)?;
                 if v.ty() != TypeExpr::U64 {
                     return Some(v);
                 }
@@ -1814,15 +1707,13 @@ impl<'a> SmtBuilder<'a> {
                 if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
                     return None;
                 }
-                let c = self
-                    .eval_expr(cond, state, initial, check_safety)?
-                    .smt_expr()?;
+                let c = self.eval_expr(cond, state, initial)?.smt_expr()?;
                 let (then_tail, else_tail) = (then_blk.tail.as_ref()?, else_blk.tail.as_ref()?);
                 let (then, other) = self.fork(
                     &c,
                     state,
-                    |this, state| this.eval_expr(then_tail, state, initial, check_safety),
-                    |this, state| this.eval_expr(else_tail, state, initial, check_safety),
+                    |this, state| this.eval_expr(then_tail, state, initial),
+                    |this, state| this.eval_expr(else_tail, state, initial),
                 )?;
                 self.either(&c, then, other)
             }
@@ -1877,38 +1768,12 @@ impl<'a> SmtBuilder<'a> {
                     {
                         let mut eval_args = Vec::with_capacity(args.len());
                         for (p, a) in callee_fn.params.iter().zip(args) {
-                            let v = self.eval_expr(&a.expr, cur, initial, true)?;
+                            let v = self.eval_expr(&a.expr, cur, initial)?;
                             eval_args.push(self.conform(v, &p.ty));
                         }
-                        for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
-                            if let TypeExpr::Named(aname) = &p.ty {
-                                if let Some(td) = self.refinements.get(aname) {
-                                    let mut rstate = cur.clone();
-                                    rstate.vars.insert("self".into(), v.clone());
-                                    let rsnap = rstate.clone();
-                                    let rsmt = self.eval_scalar(
-                                        &td.predicate,
-                                        &mut rstate,
-                                        &rsnap,
-                                        false,
-                                    )?;
-                                    self.obligations.push(Obligation {
-                                        clause_label: format!(
-                                            "refinement `{}` on `{}({})`: {}",
-                                            aname,
-                                            callee,
-                                            p.name,
-                                            fmt::format_expr(&td.predicate)
-                                        ),
-                                        fault_kind: format!("refinement_violated({})", aname),
-                                        path_conds: cur.path_conds.clone(),
-                                        assertion: rsmt,
-                                        extra_assumptions: cur.assumptions.clone(),
-                                        suggestions: vec![],
-                                        inspect_exprs: cur.inspect_exprs.clone(),
-                                    });
-                                }
-                            }
+                        for (p, v) in callee_fn.params.iter().zip(&eval_args) {
+                            let place = format!("{callee}({})", p.name);
+                            self.refine(callee, &place, v, &p.ty, cur)?;
                         }
                         let params = callee_fn.params.iter().map(|p| p.name.clone());
                         let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
@@ -1955,7 +1820,7 @@ impl<'a> SmtBuilder<'a> {
                 }
             }
         }
-        let v = self.eval_expr(inner, cur, initial, true)?;
+        let v = self.eval_expr(inner, cur, initial)?;
         Some(vec![(cur.clone(), v)])
     }
 
@@ -2015,10 +1880,9 @@ impl<'a> SmtBuilder<'a> {
         args: &[CallArg],
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<Vec<SymVal>> {
         args.iter()
-            .map(|arg| self.eval_expr(&arg.expr, state, initial, check_safety))
+            .map(|arg| self.eval_expr(&arg.expr, state, initial))
             .collect()
     }
 }

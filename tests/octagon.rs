@@ -53,7 +53,8 @@ fn local_proofs_skip_solver_and_mixed_queries_keep_their_original_order() {
     }
     let v = &results[2];
     assert_eq!(v.status, VerifyStatus::ProofFailed);
-    assert_eq!((v.obligations_proven, v.obligations_checked), (3, 5));
+    // Five clauses, and two multiplications that must fit.
+    assert_eq!((v.obligations_proven, v.obligations_checked), (5, 7));
     let c = v.counterexample.as_ref().unwrap();
     assert!(c.violated_clause.starts_with("ensures[3]"));
     assert_eq!(c.values["x"], "3");

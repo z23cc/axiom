@@ -87,19 +87,18 @@ impl SmtBuilder<'_> {
         arms: &[MatchArm],
         state: &mut SymState,
         initial: &SymState,
-        check_safety: bool,
     ) -> Option<SymVal> {
         let ((guard, value), rest) = cases.split_first()?;
         // The remaining constructor is forced by exclusion. Reuse the ordinary
         // matcher so pattern bindings, guards and faults keep their normal order.
         if rest.is_empty() {
-            return self.eval_arms(value, arms, state, initial, check_safety);
+            return self.eval_arms(value, arms, state, initial);
         }
         let (yes, no) = self.fork(
             guard,
             state,
-            |this, state| this.eval_arms(value, arms, state, initial, check_safety),
-            |this, state| this.match_variants(rest, arms, state, initial, check_safety),
+            |this, state| this.eval_arms(value, arms, state, initial),
+            |this, state| this.match_variants(rest, arms, state, initial),
         )?;
         self.either(guard, yes, no)
     }
