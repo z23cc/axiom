@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::check::TypedHoleInfo;
+use crate::opt::unique_names::{nth_renamed, source_name};
 use serde::Serialize;
 
 const MAX_STEPS: usize = 10_000;
@@ -55,6 +56,14 @@ pub(super) struct Probe<'a> {
     path: VecDeque<Decision>,
     path_truncated: bool,
     hit: Option<Hit>,
+}
+
+/// The value that the program calls `name`: the one of the last variable with this name. A block
+/// takes its variables with it when it ends.
+fn visible<'v>(env: &'v BTreeMap<String, Value>, name: &str) -> Option<&'v Value> {
+    let same = env.iter().filter(|(key, _)| source_name(key) == name);
+    same.max_by_key(|(key, _)| nth_renamed(key))
+        .map(|(_, value)| value)
 }
 
 pub(super) fn unsupported(op: &str) -> RuntimeFault {
@@ -140,7 +149,7 @@ impl Probe<'_> {
             .in_scope
             .iter()
             .filter_map(|(k, _, ty)| {
-                let v = env.get(k)?;
+                let v = visible(env, k)?;
                 let text = if !observable(module, ty, v) {
                     "<redacted>".to_owned()
                 } else {

@@ -85,9 +85,16 @@ struct Items {
 
 /// The name in the source of a variable that has the name `unique` now.
 pub(crate) fn source_name(unique: &str) -> &str {
-    let renamed = unique.strip_prefix("$local_");
-    let renamed = renamed.and_then(|name| name.rsplit_once('_'));
-    renamed.map_or(unique, |(name, _)| name)
+    renamed(unique).map_or(unique, |(name, _)| name)
+}
+
+/// The place of the variable `unique` among those of its function that got a new name, or 0.
+pub(crate) fn nth_renamed(unique: &str) -> usize {
+    renamed(unique).map_or(0, |(_, nth)| nth.parse().unwrap_or(0))
+}
+
+fn renamed(unique: &str) -> Option<(&str, &str)> {
+    unique.strip_prefix("$local_")?.rsplit_once('_')
 }
 
 /// What a variable without a known type gets if it cannot have a closure.
