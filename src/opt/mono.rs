@@ -173,6 +173,7 @@ fn is_scalar_module(m: &Module) -> bool {
 
 // ============================================================================
 
+mod captures;
 mod closures;
 mod comptime;
 mod ergonomics;

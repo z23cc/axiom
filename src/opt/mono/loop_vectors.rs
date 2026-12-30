@@ -2,7 +2,7 @@
 //! stand for one vector. So the body must leave alone each value that can be `v` or have `v` in it:
 //! only the methods in `keeps_elements` do, and everything else counts as a change.
 
-use super::closures::free_vars;
+use super::captures::free_vars;
 use super::*;
 use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
 use crate::opt::generic_fns::{lookup, Env};

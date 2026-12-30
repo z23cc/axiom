@@ -2,9 +2,9 @@
 //! range that adds to an `i64`. So each value runs through all steps before the next one starts,
 //! and no step keeps its values.
 
-use super::closures::needs_function;
+use super::captures::{keep_values, needs_function, LastChanges};
 use super::*;
-use crate::opt::operands::{is_constant, is_place};
+use crate::opt::operands::is_constant;
 use crate::verify::expr_ty::{is_pipeline_method, pipeline_elem_ty, DeclaredTypes, VarTy};
 
 type Vars<'v> = &'v dyn Fn(&str) -> VarTy;
@@ -32,31 +32,52 @@ struct Step {
     mapped: Option<TypeExpr>,
 }
 
-/// The parameters and the body of the closure `step`. One whose body cannot run in the loop gets
-/// a variable in `out`, and the body is a call.
-fn step_body<const N: usize>(
-    step: &Expr,
-    counter: &mut usize,
-    out: &mut Vec<Stmt>,
-) -> Option<([String; N], Expr)> {
-    let Expr::Closure { params, body, span } = step else {
-        return step.as_closure();
-    };
-    if !needs_function(params, body) {
-        return step.as_closure();
+/// Makes a pipeline, and what runs before its loop.
+struct Builder<'b> {
+    types: &'b DeclaredTypes,
+    vars: Vars<'b>,
+    counter: &'b mut usize,
+}
+
+impl Builder<'_> {
+    fn next(&mut self) -> usize {
+        *self.counter += 1;
+        *self.counter
     }
-    *counter += 1;
-    let name = format!("__pipeline_step_{counter}");
-    let span = *span;
-    let call = Expr::Var(name.clone(), span).as_closure();
-    out.push(Stmt::Let {
-        mutable: false,
-        name,
-        ty: None,
-        value: step.clone(),
-        span,
-    });
-    call
+
+    /// The parameters and the body of the closure `step`, which stands before `later`. One whose
+    /// body cannot run in the loop gets a variable in `out`, and the body is a call.
+    fn step<const N: usize>(
+        &mut self,
+        step: &Expr,
+        later: &LastChanges,
+        out: &mut Vec<Stmt>,
+    ) -> Option<([String; N], Expr)> {
+        let mut step = step.clone();
+        let Expr::Closure { params, body, span } = &mut step else {
+            return step.as_closure();
+        };
+        let span = *span;
+        out.extend(keep_values(
+            (&*params, &mut **body, span),
+            (0, later),
+            self.types,
+            self.vars,
+        ));
+        if !needs_function(params, body, self.types, self.vars) {
+            return step.as_closure();
+        }
+        let name = format!("$pipeline_step_{}", self.next());
+        let call = Expr::Var(name.clone(), span).as_closure();
+        out.push(Stmt::Let {
+            mutable: false,
+            name,
+            ty: None,
+            value: step,
+            span,
+        });
+        call
+    }
 }
 
 fn method_call(e: &Expr) -> Option<(Expr, &str, &[CallArg])> {
@@ -94,18 +115,18 @@ fn block(stmts: Vec<Stmt>, span: Span) -> Block {
 }
 
 impl Pipeline {
-    /// The pipeline `e`. `first` gets what runs before the loop.
+    /// The pipeline `e`, which stands before `later`. `made` gets the variables of its steps.
     fn of(
         e: &Expr,
-        types: &DeclaredTypes,
-        vars: Vars,
-        counter: &mut usize,
-        first: &mut Vec<Stmt>,
+        later: &LastChanges,
+        builder: &mut Builder<'_>,
+        made: &mut Vec<Stmt>,
     ) -> Option<Self> {
+        let Builder { types, vars, .. } = *builder;
         let elem = || pipeline_elem_ty(types.resolve(&types.expr_ty(e, vars)?));
         if let Some((receiver, method @ ("map" | "filter"), [step])) = method_call(e) {
-            let mut pipeline = Self::of(&receiver, types, vars, counter, first)?;
-            let ([param], mut body) = step_body(&step.expr, counter, first)?;
+            let mut pipeline = Self::of(&receiver, later, builder, made)?;
+            let ([param], mut body) = builder.step(&step.expr, later, made)?;
             let mapped = match method {
                 "map" => Some(elem()?),
                 _ => None,
@@ -143,39 +164,73 @@ impl Pipeline {
             source,
             first: elem()?,
             steps: Vec::new(),
-            id: 0,
+            id: builder.next(),
             span: e.span(),
         })
     }
 
-    /// The loop for `for ... in iter`, if `iter` is a range or has steps.
+    /// The pipeline `e` before the start value `init` of a `fold`. `first` gets what runs before
+    /// `later`: the source, and then the variables of the steps.
+    fn before(
+        e: &Expr,
+        init: Option<&Expr>,
+        later: &LastChanges,
+        builder: &mut Builder<'_>,
+        first: &mut Vec<Stmt>,
+    ) -> Option<Self> {
+        let mut made = Vec::new();
+        let mut pipeline = Self::of(e, later, builder, &mut made)?;
+        let init = init.filter(|init| !is_constant(init));
+        let changes = LastChanges::later(init);
+        let code_follows = init.is_some() || !made.is_empty();
+        pipeline.bind_source(code_follows, first, |name| {
+            changes.after_all(name, builder.types, builder.vars)
+        });
+        first.append(&mut made);
+        Some(pipeline)
+    }
+
+    /// The loop for `for ... in iter { body }`, if `iter` is a range or has steps.
     pub(super) fn of_loop(
         iter: &Expr,
+        body: &Block,
         types: &DeclaredTypes,
         vars: Vars,
         counter: &mut usize,
         first: &mut Vec<Stmt>,
     ) -> Option<Self> {
-        let mut pipeline = Self::of(iter, types, vars, counter, first)?;
-        if pipeline.is_vector() {
-            return None;
-        }
-        *counter += 1;
-        pipeline.id = *counter;
-        Some(pipeline)
+        let mut builder = Builder {
+            types,
+            vars,
+            counter,
+        };
+        let later = LastChanges::in_loop(body);
+        let pipeline = Self::before(iter, None, &later, &mut builder, first)?;
+        (!pipeline.is_vector()).then_some(pipeline)
     }
 
-    /// Runs the source before the start value `init` of a `fold`. A variable is read by the loop.
-    fn source_before(&mut self, init: &Expr, first: &mut Vec<Stmt>) {
-        if is_constant(init) {
-            return;
-        }
+    /// Gives the parts of the source variables, if other code runs between them and the loop. The
+    /// loop reads a variable that this code does not change.
+    fn bind_source(
+        &mut self,
+        code_follows: bool,
+        first: &mut Vec<Stmt>,
+        is_changed: impl Fn(&str) -> bool,
+    ) {
         let id = self.id;
         let mut bind = |name: &str, ty: Option<&TypeExpr>, e: &mut Expr| {
-            if is_constant(e) || is_place(e) {
+            let mut root = &*e;
+            while let Expr::FieldAccess { expr, .. } = root {
+                root = expr;
+            }
+            let runs = match root {
+                Expr::Var(name, _) => is_changed(name),
+                _ => code_follows && !is_constant(e),
+            };
+            if !runs {
                 return;
             }
-            let name = format!("__pipeline_{id}_{name}");
+            let name = format!("$pipeline_{id}_{name}");
             let span = e.span();
             first.push(Stmt::Let {
                 mutable: false,
@@ -225,7 +280,7 @@ impl Pipeline {
     /// Runs the block that `body` makes for a value and its type.
     pub(super) fn into_loop(self, body: impl FnOnce(Expr, &TypeExpr) -> Block) -> Stmt {
         let (id, span) = (self.id, self.span);
-        let name = |nth: usize| format!("__pipeline_{id}_{nth}");
+        let name = |nth: usize| format!("$pipeline_{id}_{nth}");
         let value = |nth: usize| Expr::Var(name(nth), span);
         let mapped = self.steps.iter().filter_map(|step| step.mapped.clone());
         let tys: Vec<TypeExpr> = [self.first].into_iter().chain(mapped).collect();
@@ -281,7 +336,17 @@ pub(super) fn typed_pipeline(
     let kept = method == "map" || method == "filter";
     let mut run = Vec::new();
     let source = if kept { e } else { &receiver };
-    let mut pipeline = Pipeline::of(source, types, vars, counter, &mut run)?;
+    let init = match (method, args) {
+        ("fold", [init, _]) => Some(&init.expr),
+        _ => None,
+    };
+    let mut builder = Builder {
+        types,
+        vars,
+        counter,
+    };
+    let later = LastChanges::later(init);
+    let pipeline = Pipeline::before(source, init, &later, &mut builder, &mut run)?;
     if pipeline.is_vector() {
         match method {
             "sum" => return None,
@@ -296,10 +361,8 @@ pub(super) fn typed_pipeline(
             _ => {}
         }
     }
-    *counter += 1;
-    pipeline.id = *counter;
     let span = e.span();
-    let name = format!("__pipeline_{counter}");
+    let name = format!("$pipeline_{}", pipeline.id);
     let result = Expr::Var(name.clone(), span);
     let assign = |op, value| Stmt::Assign {
         target: LValue::Var(name.clone(), span),
@@ -346,7 +409,7 @@ pub(super) fn typed_pipeline(
             pipeline.into_loop(add)
         }
         ("any" | "all" | "find", [step]) => {
-            let ([x], body) = step_body(&step.expr, counter, &mut run)?;
+            let ([x], body) = builder.step(&step.expr, &LastChanges::default(), &mut run)?;
             let found = format!("{name}_found");
             let start = match method {
                 "find" => Expr::i64_const(-1, span),
@@ -383,9 +446,8 @@ pub(super) fn typed_pipeline(
             pipeline.into_loop(search)
         }
         ("fold", [init, step]) => {
-            pipeline.source_before(&init.expr, &mut run);
             run.push(let_var(&name, &ty, init.expr.clone()));
-            let ([acc, x], body) = step_body(&step.expr, counter, &mut run)?;
+            let ([acc, x], body) = builder.step(&step.expr, &LastChanges::default(), &mut run)?;
             let step = |value, elem: &TypeExpr| {
                 let params = vec![let_var(&acc, &ty, result.clone()), let_var(&x, elem, value)];
                 block(vec![assign(AssignOp::Assign, body.in_block(params))], span)

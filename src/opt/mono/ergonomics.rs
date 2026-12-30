@@ -8,6 +8,7 @@ use crate::opt::operands::{
 };
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind};
+use std::collections::VecDeque;
 
 // PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
 // ============================================================================
@@ -96,7 +97,7 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> RangeLowering {
 /// Replaces a range over `i64` by a loop that every engine counts right.
 fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
     *counter += 1;
-    let local = |name: &str| format!("__range_{name}_{counter}");
+    let local = |name: &str| format!("$range_{name}_{counter}");
     let bind = |mutable, name: &str, ty, value: Expr| Stmt::Let {
         mutable,
         name: name.to_string(),
@@ -195,7 +196,7 @@ fn type_literals(e: &mut Expr, ty: &TypeExpr, counter: &mut usize) {
     match e {
         Expr::VecLit { span, .. } => {
             *counter += 1;
-            let name = format!("__literal_{counter}");
+            let name = format!("$literal_{counter}");
             let local = Expr::Var(name.clone(), *span);
             let literal = Stmt::Let {
                 mutable: true,
@@ -252,7 +253,8 @@ fn lower_try_block(
 ) {
     let mut hidden = Hidden::new();
     let mut stmts = Vec::with_capacity(blk.stmts.len());
-    for mut stmt in std::mem::take(&mut blk.stmts) {
+    let mut rest: VecDeque<_> = std::mem::take(&mut blk.stmts).into();
+    while let Some(mut stmt) = rest.pop_front() {
         let mut signed_range = false;
         if let Stmt::ForIn {
             var, iter, body, ..
@@ -260,9 +262,10 @@ fn lower_try_block(
         {
             let mut first = Vec::new();
             let vars = lookup(locals);
-            let pipeline = Pipeline::of_loop(iter, types, &vars, &mut pass.counter, &mut first);
+            let pipeline =
+                Pipeline::of_loop(iter, body, types, &vars, &mut pass.counter, &mut first);
             if let Some(iter) = pipeline {
-                stmt = iter.into_loop(|value, ty| {
+                first.push(iter.into_loop(|value, ty| {
                     let mut stmts = vec![Stmt::Let {
                         mutable: false,
                         name: std::mem::take(var),
@@ -276,9 +279,12 @@ fn lower_try_block(
                         tail: body.tail.take(),
                         span: body.span,
                     }
-                });
+                }));
                 pass.pipelines += 1;
-                stmts.append(&mut first);
+                for stmt in first.into_iter().rev() {
+                    rest.push_front(stmt);
+                }
+                continue;
             }
         }
         match &mut stmt {
@@ -446,7 +452,7 @@ fn lower_try_expr(
                     },
                 ) => {
                     pass.counter += 1;
-                    let bind_v = format!("__try_v_{}", pass.counter);
+                    let bind_v = format!("$try_v_{}", pass.counter);
                     let ret_stmt = Stmt::Return {
                         value: Some(Expr::VariantLit {
                             typestate: ret_enum.clone(),
@@ -514,8 +520,8 @@ fn lower_try_expr(
                     },
                 ) => {
                     pass.counter += 1;
-                    let bind_v = format!("__try_v_{}", pass.counter);
-                    let bind_e = format!("__try_e_{}", pass.counter);
+                    let bind_v = format!("$try_v_{}", pass.counter);
+                    let bind_e = format!("$try_e_{}", pass.counter);
                     let ret_stmt = Stmt::Return {
                         value: Some(Expr::VariantLit {
                             typestate: ret_enum.clone(),
@@ -876,7 +882,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
             Some(target) if p.name == "self" => target.clone(),
             _ => p.ty.clone(),
         };
-        let mut locals = Locals::new(&types, &dropped);
+        let mut locals = Locals::new(&types, &dropped, "operand");
         (locals.vars).extend(params.iter().map(|p| (p.name.clone(), Some(ty(p)))));
         locals
     };
@@ -932,15 +938,22 @@ pub(super) struct Locals<'t> {
     types: &'t DeclaredTypes,
     /// The types with a `Drop` impl.
     dropped: &'t BTreeSet<String>,
+    /// The start of the names of the variables for operands. Each pass has its own.
+    operand: &'static str,
     pub(super) vars: Env,
 }
 
 impl<'t> Locals<'t> {
-    pub(super) fn new(types: &'t DeclaredTypes, dropped: &'t BTreeSet<String>) -> Self {
+    pub(super) fn new(
+        types: &'t DeclaredTypes,
+        dropped: &'t BTreeSet<String>,
+        operand: &'static str,
+    ) -> Self {
         let vars = Env::new();
         Self {
             types,
             dropped,
+            operand,
             vars,
         }
     }
@@ -1012,7 +1025,7 @@ impl<'t> Locals<'t> {
             _ if is_constant(e) => {}
             _ => {
                 *counter += 1;
-                let name = format!("$operand_{counter}");
+                let name = format!("${}_{counter}", self.operand);
                 self.vars.insert(name.clone(), ty.clone());
                 move_out(e, name, ty, out);
             }
@@ -1138,7 +1151,7 @@ fn lower_ergo_expr(
             );
             let (ctor, vty) = veclit_ctor([ty.as_ref()]);
             *counter += 1;
-            let tmp = format!("__veclit_{}", *counter);
+            let tmp = format!("$veclit_{}", *counter);
             let vty = Some(TypeExpr::Named(vty.to_string()));
             locals.vars.insert(tmp.clone(), vty.clone());
             hoist.push(Stmt::Let {
@@ -1696,8 +1709,8 @@ fn lower_ergo_block(
                     stats,
                 );
                 *counter += 1;
-                let idx_name = format!("__forin_i_{}", *counter);
-                let len_name = format!("__forin_n_{}", *counter);
+                let idx_name = format!("$forin_i_{}", *counter);
+                let len_name = format!("$forin_n_{}", *counter);
                 let ty = locals.ty_of(iter);
                 locals.vars.insert(var.clone(), elem.clone());
                 lower_ergo_block(body, table_names, locals, bounds, counter, stats);
@@ -1708,7 +1721,7 @@ fn lower_ergo_block(
                 let mut recv_name = if let Some(name) = own_name {
                     name.clone()
                 } else {
-                    let vn = format!("__forin_v_{}", *counter);
+                    let vn = format!("$forin_v_{}", *counter);
                     hoist.push(Stmt::Let {
                         mutable: false,
                         name: vn.clone(),
@@ -1728,7 +1741,7 @@ fn lower_ergo_block(
                     calls_change: bounds.calls_change,
                 };
                 if in_loop.changes_vector(body) {
-                    let copy = format!("__forin_c_{}", *counter);
+                    let copy = format!("$forin_c_{}", *counter);
                     copy_vector(&recv_name, &copy, ty.as_ref(), s, &mut hoist);
                     recv_name = copy;
                 }

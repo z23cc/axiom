@@ -11,12 +11,10 @@
 //! The pass runs on the full syntax, before the other lowerings. They only see functions, whose
 //! parameters all have a type.
 
+use super::captures::{self, free_vars, needs_function, ClosureParts, LastChanges};
 use super::ergonomics::Locals;
 use super::*;
-use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::egraph::{
-    collect_expr_mutated_vars, collect_loop_mutated_vars, collect_stmt_mutated_vars, MutatedVars,
-};
+use crate::opt::egraph::collect_expr_mutated_vars;
 use crate::opt::operands::is_place;
 use crate::opt::walk::{each_expr, expr_parts, Part};
 use crate::verify::expr_ty::{is_pipeline_method, pipeline_elem_ty, DeclaredTypes};
@@ -24,7 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// The start of the name of a function that was a closure.
-pub(crate) const CLOSURE_HELPER: &str = "__ax_closure_";
+pub(crate) const CLOSURE_HELPER: &str = "$closure_";
 
 /// The start of the name of a call that no engine can run. The reason follows.
 pub(crate) const REFUSED_CALL: &str = "__refused: ";
@@ -35,76 +33,6 @@ fn refused(callee: &str, reason: &str, span: Span) -> Expr {
         callee: format!("{REFUSED_CALL}cannot call `{callee}` here: {reason}"),
         args: Vec::new(),
         span,
-    }
-}
-
-/// The variables that the closure with these `params` and this `body` uses.
-pub(super) fn free_vars(params: &[String], body: &Expr) -> BTreeSet<String> {
-    let bound = params.iter().cloned().collect();
-    let mut used = BTreeSet::new();
-    collect_free_vars_expr(body, &bound, &mut used);
-    used
-}
-
-/// The last statement of a block that changes each variable, for a block that makes closures. The
-/// tail of the block comes after the statements.
-#[derive(Default)]
-struct LastChanges {
-    at: usize,
-    rebound: BTreeMap<String, usize>,
-    in_place: BTreeMap<String, usize>,
-}
-
-impl LastChanges {
-    fn of(blk: &Block) -> Self {
-        let mut changes = LastChanges::default();
-        let makes_closure = |stmt: &Stmt| {
-            matches!(
-                stmt,
-                Stmt::Let {
-                    value: Expr::Closure { .. },
-                    ..
-                }
-            )
-        };
-        if blk.stmts.iter().any(makes_closure) {
-            for stmt in &blk.stmts {
-                collect_stmt_mutated_vars(stmt, &mut changes);
-                changes.at += 1;
-            }
-            if let Some(tail) = &blk.tail {
-                collect_expr_mutated_vars(tail, &mut changes);
-            }
-        }
-        changes
-    }
-
-    /// The changes that `code` makes after a closure.
-    fn later<'e>(code: impl IntoIterator<Item = &'e Expr>) -> Self {
-        let mut changes = LastChanges {
-            at: 1,
-            ..LastChanges::default()
-        };
-        for e in code {
-            collect_expr_mutated_vars(e, &mut changes);
-        }
-        changes
-    }
-
-    /// Whether a statement after `at` changes `name`, with or without a change `in_place`.
-    fn after(&self, at: usize, name: &str, in_place: bool) -> bool {
-        let is_after = |last: &BTreeMap<String, usize>| last.get(name).is_some_and(|&n| n > at);
-        is_after(&self.rebound) || (in_place && is_after(&self.in_place))
-    }
-}
-
-impl MutatedVars for LastChanges {
-    fn rebound(&mut self, name: &str) {
-        self.rebound.insert(name.to_string(), self.at);
-    }
-
-    fn changed_in_place(&mut self, name: &str) {
-        self.in_place.insert(name.to_string(), self.at);
     }
 }
 
@@ -129,6 +57,13 @@ enum CallbackId {
 }
 
 impl Callback {
+    /// `closure`, where it is made.
+    fn closure(closure: Rc<Closure>) -> Self {
+        let kept = closure.captures.iter().map(|(name, _)| name.clone());
+        let kept = kept.collect();
+        Callback::Closure { closure, kept }
+    }
+
     fn id(&self) -> CallbackId {
         match self {
             Callback::Fn(name) => CallbackId::Fn(name.clone()),
@@ -333,7 +268,7 @@ impl<'t> Closures<'t> {
     fn scope(&self, source: String, callbacks: Callbacks) -> Scope<'t> {
         let mut scope = Scope {
             source,
-            locals: Locals::new(self.types, self.dropped),
+            locals: Locals::new(self.types, self.dropped, "argument"),
             callbacks: Callbacks::new(),
         };
         for (name, callback) in callbacks {
@@ -392,15 +327,13 @@ impl<'t> Closures<'t> {
             Callback::Fn(_) => false,
             Callback::Closure { closure, .. } => closure.changes,
         });
-        let mut changed = LastChanges::default();
-        collect_expr_mutated_vars(body, &mut changed);
         let closure = Rc::new(Closure {
             id: self.made.len(),
             source,
             params: params.to_vec(),
             body: body.clone(),
             captures,
-            changes: callee_changes || !changed.in_place.is_empty(),
+            changes: callee_changes || LastChanges::has_change_in_place(body),
             callees,
             helpers: RefCell::default(),
         });
@@ -574,37 +507,26 @@ impl<'t> Closures<'t> {
         })
     }
 
-    /// Variables that hold the values of `captures` while `changes` come after `at`. A closure
-    /// reads them where it is made, but a function gets them where the closure is called. So a
-    /// variable that changes until then has its value in another one. The drop pass frees nothing
-    /// that has two names, so the other variables stay as they are.
-    fn keep_captures(
+    /// Gives a closure variables of its own for what `changes` can change after statement `at`. A
+    /// closure reads its variables where it is made, but a function gets them where it is called.
+    fn keep_values(
         &mut self,
-        closure: &Closure,
+        closure: ClosureParts<'_>,
         (at, changes): (usize, &LastChanges),
-        span: Span,
         scope: &mut Scope<'_>,
         out: &mut Vec<Stmt>,
-    ) -> Vec<String> {
-        let mut kept = Vec::new();
-        for (captured, ty) in &closure.captures {
-            let in_place = !(ty.as_ref()).is_some_and(|ty| self.types.is_container(ty));
-            if !changes.after(at, captured, in_place) {
-                kept.push(captured.clone());
-                continue;
+    ) {
+        let is_variable = |name: &str| {
+            let hidden = scope.callbacks.contains_key(name);
+            (!hidden).then(|| scope.locals.vars.get(name).cloned())?
+        };
+        let kept = captures::keep_values(closure, (at, changes), self.types, &is_variable);
+        for stmt in &kept {
+            if let Stmt::Let { name, ty, .. } = stmt {
+                scope.locals.vars.insert(name.clone(), ty.clone());
             }
-            let name = format!("$captured_{}", self.next());
-            scope.locals.vars.insert(name.clone(), ty.clone());
-            out.push(Stmt::Let {
-                mutable: false,
-                name: name.clone(),
-                ty: ty.clone(),
-                value: Expr::Var(captured.clone(), span),
-                span,
-            });
-            kept.push(name);
         }
-        kept
+        out.extend(kept);
     }
 
     // Calls.
@@ -703,7 +625,7 @@ impl<'t> Closures<'t> {
                 }
                 continue;
             };
-            let callback = match &arg.expr {
+            let callback = match &mut arg.expr {
                 Expr::Var(name, _) => self.named(name, scope).map(|named| named.callback),
                 Expr::Closure {
                     params,
@@ -711,10 +633,10 @@ impl<'t> Closures<'t> {
                     span: at,
                 } => {
                     let source = (scope.source.clone(), at.start, at.end);
-                    let closure = self.closure(params, body, source, scope);
                     let later = LastChanges::later(later.iter().map(|a| &a.expr));
-                    let kept = self.keep_captures(&closure, (0, &later), span, scope, first);
-                    Some(Callback::Closure { closure, kept })
+                    self.keep_values((params, body, *at), (0, &later), scope, first);
+                    let closure = self.closure(params, body, source, scope);
+                    Some(Callback::closure(closure))
                 }
                 _ => None,
             };
@@ -763,7 +685,7 @@ impl<'t> Closures<'t> {
                 .zip(kept)
                 .enumerate()
             {
-                let param = format!("$callback_{name}_{nth}").replace('.', "_");
+                let param = format!("$callback_{name}_{nth}").replace('.', "$");
                 args.push(CallArg {
                     mode: p.mode,
                     ..CallArg::read(Expr::Var(std::mem::replace(kept, param.clone()), span))
@@ -828,16 +750,16 @@ impl<'t> Closures<'t> {
         for (at, mut stmt) in std::mem::take(&mut b.stmts).into_iter().enumerate() {
             if let Stmt::Let {
                 name, ty, value, ..
-            } = &stmt
+            } = &mut stmt
             {
                 let callback = match value {
                     Expr::Closure { params, body, span } => {
                         let source = (scope.source.clone(), span.start, span.end);
+                        let parts = (params.as_slice(), &mut **body, *span);
+                        self.keep_values(parts, (at, &changes), scope, &mut stmts);
                         let closure = self.closure(params, body, source, scope);
-                        let changes = (at, &changes);
-                        let kept = self.keep_captures(&closure, changes, *span, scope, &mut stmts);
                         Some(Named {
-                            callback: Callback::Closure { closure, kept },
+                            callback: Callback::closure(closure),
                             ty: scope.locals.ty_of(value),
                             sig: None,
                         })
@@ -1061,13 +983,15 @@ impl<'t> Closures<'t> {
         let span = step.span();
         let named = match step {
             Expr::Var(name, _) => self.named(name, scope),
-            Expr::Closure { params, body, .. } if needs_function(params, body) => {
+            Expr::Closure { params, body, .. }
+                if needs_function(params, body, self.types, &|name| {
+                    scope.locals.vars.get(name).cloned()
+                }) =>
+            {
                 let source = (scope.source.clone(), span.start, span.end);
                 let closure = self.closure(params, body, source, scope);
-                let kept = closure.captures.iter().map(|(name, _)| name.clone());
-                let kept = kept.collect();
                 Some(Named {
-                    callback: Callback::Closure { closure, kept },
+                    callback: Callback::closure(closure),
                     ty: None,
                     sig: None,
                 })
@@ -1131,16 +1055,17 @@ impl<'t> Closures<'t> {
         let changes = LastChanges::later([&**body]);
         let mut first = Vec::new();
         let mut handlers = Vec::new();
-        for arm in arms.iter() {
+        for arm in arms.iter_mut() {
             let source = format!("{}{HANDLER}", scope.source);
             let source = (source, arm.span.start, arm.span.end);
+            let parts = (arm.params.as_slice(), &mut arm.body, arm.span);
+            self.keep_values(parts, (0, &changes), scope, &mut first);
             let closure = self.closure(&arm.params, &arm.body, source, scope);
-            let kept = self.keep_captures(&closure, (0, &changes), span, scope, &mut first);
             let op = op_name(effect, &arm.op_name);
             let ops = self.effects.get(effect).into_iter().flatten();
             let sig = ops.clone().find(|(name, _)| *name == op);
             let named = Named {
-                callback: Callback::Closure { closure, kept },
+                callback: Callback::closure(closure),
                 ty: None,
                 sig: sig.map(|(_, sig)| sig.clone()),
             };
@@ -1187,48 +1112,4 @@ fn early_args(args: &[CallArg]) -> usize {
         !changed.is_disjoint(&free_vars(params, body))
     };
     (0..args.len()).rfind(is_early).map_or(0, |nth| nth + 1)
-}
-
-/// Whether the closure with these `params` and this `body` cannot run in the place of a call: it
-/// has a `return` of its own, or gives another value to a variable that it captured.
-pub(super) fn needs_function(params: &[String], body: &Expr) -> bool {
-    let mut block = Block {
-        stmts: Vec::new(),
-        tail: Some(Box::new(body.clone())),
-        span: body.span(),
-    };
-    let mut changes = LastChanges::default();
-    collect_loop_mutated_vars(&block, &mut changes);
-    let captured = free_vars(params, body);
-    if captured
-        .iter()
-        .any(|name| changes.rebound.contains_key(name))
-    {
-        return true;
-    }
-    has_return(&mut block)
-}
-
-fn has_return(b: &mut Block) -> bool {
-    let mut found = false;
-    for stmt in &mut b.stmts {
-        found |= matches!(stmt, Stmt::Return { .. });
-        crate::opt::walk::stmt_parts(stmt, &mut |part| found |= returns(part));
-    }
-    if let Some(tail) = &mut b.tail {
-        found |= returns(Part::Expr(tail));
-    }
-    found
-}
-
-fn returns(part: Part<'_>) -> bool {
-    match part {
-        Part::Block(b) => has_return(b),
-        Part::Expr(Expr::Closure { .. }) => false,
-        Part::Expr(e) => {
-            let mut found = false;
-            expr_parts(e, &mut |part| found |= returns(part));
-            found
-        }
-    }
 }
