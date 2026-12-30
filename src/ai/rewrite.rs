@@ -7,7 +7,8 @@ use crate::ast::*;
 use crate::fmt;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_module;
-use crate::workspace::{load_workspace, walk_ax_files};
+use crate::workspace::load_workspace;
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::io::Write;
 use std::ops::Range;
@@ -767,7 +768,7 @@ fn unchecked_callers(
     let root = root.and_then(|root| root.canonicalize().ok());
     let mut files = Vec::new();
     for all in root.as_deref().into_iter().chain(project) {
-        files.extend(walk_ax_files(all)?);
+        files.extend(files_that_can_call(all)?);
     }
     // Without a manifest, an import starts in the folder of the file that has it.
     for entries in folder.ancestors().filter_map(|p| std::fs::read_dir(p).ok()) {
@@ -799,6 +800,58 @@ fn unchecked_callers(
         }
     }
     Ok(())
+}
+
+/// The `.ax` files at or below `root`, also behind symbolic links: every file from which code can
+/// use the code in `root`. Each file comes once, under its own path if it has one below `root`.
+pub(crate) fn files_that_can_call(root: &Path) -> Result<Vec<PathBuf>, String> {
+    const MAX_ENTRIES: usize = 200_000;
+    std::fs::metadata(root).map_err(|e| format!("cannot read '{}': {e}", root.display()))?;
+    let mut paths = vec![root.to_path_buf()];
+    let mut links = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut entries = 0;
+    while let Some(path) = paths.pop().or_else(|| links.pop_first()) {
+        // A link can lead to nothing.
+        let Ok(target) = path.canonicalize() else {
+            continue;
+        };
+        let is_file = target.is_file();
+        if !visited.insert(target) {
+            continue;
+        }
+        if is_file {
+            files.push(path);
+            continue;
+        }
+        for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            entries += 1;
+            if entries > MAX_ENTRIES {
+                let root = root.display();
+                return Err(format!("'{root}' has more than {MAX_ENTRIES} files"));
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let skipped = name == "target" || name == "node_modules";
+            let hidden = name.as_encoded_bytes().starts_with(b".");
+            let wanted = if path.is_dir() {
+                !skipped && !hidden
+            } else {
+                path.extension().is_some_and(|e| e == "ax")
+            };
+            if !wanted {
+                continue;
+            }
+            if path.is_symlink() {
+                links.insert(path);
+            } else {
+                paths.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Whether `path` is in the folder `root` after all symbolic links.

@@ -24,10 +24,10 @@ use crate::fmt;
 use crate::fuzzer::{fuzz_module, FuzzStatus};
 use crate::json;
 use crate::parser::parse_module;
+use crate::rewrite::files_that_can_call;
 use crate::runtime::Interpreter;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
-use crate::workspace::walk_ax_files;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -698,7 +698,7 @@ fn collect_callees_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
 }
 
 pub fn analyze_workspace_impact(root: &Path, symbol: &str) -> Result<ImpactReport, String> {
-    let files = walk_ax_files(root)?;
+    let files = files_that_can_call(root)?;
     if files.is_empty() {
         return Err(format!("no `.ax` files found under `{}`", root.display()));
     }
