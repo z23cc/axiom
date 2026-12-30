@@ -38,7 +38,6 @@ struct FullLowerCtx<'m, 'c> {
     cur_bb: BlockId,
     next_val: ValueId,
     val_types: HashMap<ValueId, TypeExpr>,
-    strictly_lt_max: BTreeSet<String>,
     arena_depth: usize,
     /// `(continue_bb, break_bb, arena_depth_at_entry)` stack for `break`/`continue` lowering.
     /// A range loop allocates its step block on the first lowered continue.
@@ -167,7 +166,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             cur_bb: 0,
             next_val: 0,
             val_types: HashMap::new(),
-            strictly_lt_max: BTreeSet::new(),
             arena_depth: 0,
             loop_stack: Vec::new(),
             current_ret_ty: unwrap_ty(&ret_ty),
@@ -272,7 +270,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     ) -> Result<(ValueId, TypeExpr), String> {
         match expr {
             Expr::Var(vname, _) => {
-                self.strictly_lt_max.remove(vname);
                 let slot = env
                     .get(vname)
                     .ok_or_else(|| format!("ssa lower: unknown mut var '{vname}'"))?;
@@ -392,146 +389,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             | TypeExpr::Str
             | TypeExpr::Key(_) => true,
             TypeExpr::Named(n) => !self.module.is_aggregate(&n) || self.is_single_ptr_struct(&n),
-            _ => false,
-        }
-    }
-
-    fn invalidate_mutated_in_expr(&mut self, e: &Expr) {
-        match e {
-            Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-                for a in args {
-                    if a.mode == ParamMode::Mut {
-                        let mut cur = &a.expr;
-                        while let Expr::FieldAccess { expr, .. } = cur {
-                            cur = expr;
-                        }
-                        if let Expr::Var(v, _) = cur {
-                            self.strictly_lt_max.remove(v);
-                        }
-                    }
-                    self.invalidate_mutated_in_expr(&a.expr);
-                }
-            }
-            Expr::MethodCallExpr { receiver, args, .. } => {
-                self.invalidate_mutated_in_expr(receiver);
-                for a in args {
-                    if a.mode == ParamMode::Mut {
-                        let mut cur = &a.expr;
-                        while let Expr::FieldAccess { expr, .. } = cur {
-                            cur = expr;
-                        }
-                        if let Expr::Var(v, _) = cur {
-                            self.strictly_lt_max.remove(v);
-                        }
-                    }
-                    self.invalidate_mutated_in_expr(&a.expr);
-                }
-            }
-            Expr::Unary { expr, .. }
-            | Expr::FieldAccess { expr, .. }
-            | Expr::Declassify { expr, .. }
-            | Expr::Sanitize { expr, .. }
-            | Expr::Comptime { expr, .. }
-            | Expr::Try { expr, .. } => self.invalidate_mutated_in_expr(expr),
-            Expr::Binary { lhs, rhs, .. } => {
-                self.invalidate_mutated_in_expr(lhs);
-                self.invalidate_mutated_in_expr(rhs);
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                self.invalidate_mutated_in_expr(cond);
-                self.invalidate_mutated_in_block(then_blk);
-                self.invalidate_mutated_in_block(else_blk);
-            }
-            Expr::Match {
-                scrutinee, arms, ..
-            } => {
-                self.invalidate_mutated_in_expr(scrutinee);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        self.invalidate_mutated_in_expr(g);
-                    }
-                    self.invalidate_mutated_in_expr(&arm.body);
-                }
-            }
-            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-                for (_, fe) in fields {
-                    self.invalidate_mutated_in_expr(fe);
-                }
-            }
-            Expr::FormatStr { parts, .. } => {
-                for p in parts {
-                    if let FormatPart::Expr(pe) = p {
-                        self.invalidate_mutated_in_expr(pe);
-                    }
-                }
-            }
-            Expr::VecLit { elems, .. } => {
-                for el in elems {
-                    self.invalidate_mutated_in_expr(el);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn invalidate_mutated_in_block(&mut self, blk: &Block) {
-        for s in &blk.stmts {
-            match s {
-                Stmt::Let { value, .. } => self.invalidate_mutated_in_expr(value),
-                Stmt::Assign { target, value, .. } => {
-                    if let LValue::Var(v, _) = target {
-                        self.strictly_lt_max.remove(v);
-                    }
-                    self.invalidate_mutated_in_expr(value);
-                }
-                Stmt::ExprStmt { expr, .. } => self.invalidate_mutated_in_expr(expr),
-                Stmt::Return { value: Some(v), .. } => self.invalidate_mutated_in_expr(v),
-                Stmt::If {
-                    cond,
-                    then_blk,
-                    else_blk,
-                    ..
-                } => {
-                    self.invalidate_mutated_in_expr(cond);
-                    self.invalidate_mutated_in_block(then_blk);
-                    if let Some(eb) = else_blk {
-                        self.invalidate_mutated_in_block(eb);
-                    }
-                }
-                Stmt::While { cond, body, .. } => {
-                    self.invalidate_mutated_in_expr(cond);
-                    self.invalidate_mutated_in_block(body);
-                }
-                Stmt::ForRange {
-                    start, end, body, ..
-                }
-                | Stmt::ParFor {
-                    start, end, body, ..
-                } => {
-                    self.invalidate_mutated_in_expr(start);
-                    self.invalidate_mutated_in_expr(end);
-                    self.invalidate_mutated_in_block(body);
-                }
-                Stmt::Parallel { body, .. }
-                | Stmt::Spawn { body, .. }
-                | Stmt::Arena { body, .. } => self.invalidate_mutated_in_block(body),
-                _ => {}
-            }
-        }
-        if let Some(t) = &blk.tail {
-            self.invalidate_mutated_in_expr(t);
-        }
-    }
-
-    fn expr_is_strictly_lt_u64_max(&self, e: &Expr) -> bool {
-        match e {
-            Expr::IntLit(v, _) => *v >= 0 && (*v as u128) < (u64::MAX as u128),
-            Expr::Var(n, _) => self.strictly_lt_max.contains(n),
             _ => false,
         }
     }

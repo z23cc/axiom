@@ -429,16 +429,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 } else {
                     (l, r)
                 };
-                let op = if matches!(op, BinOp::Add)
-                    && self.expr_is_strictly_lt_u64_max(lhs)
-                    && matches!(rhs.as_ref(), Expr::IntLit(1, _))
-                {
-                    BinOp::WrapAdd
-                } else {
-                    *op
-                };
-                let sum = SsaOp::BinOp { op, lhs: l, rhs: r };
-                Ok(self.emit_ty(out_ty, sum, *span))
+                Ok(self.emit_ty(
+                    out_ty,
+                    SsaOp::BinOp {
+                        op: *op,
+                        lhs: l,
+                        rhs: r,
+                    },
+                    *span,
+                ))
             }
             Expr::FieldAccess {
                 expr: inner,
@@ -707,20 +706,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     },
                 );
 
-                let before_lt = self.strictly_lt_max.clone();
                 self.cur_bb = then_bb;
                 let mut t_env = env.clone();
                 let (t_term, tv) = self.lower_block(then_blk, &mut t_env)?;
                 let then_end_bb = self.cur_bb;
 
                 self.cur_bb = else_bb;
-                self.strictly_lt_max = before_lt.clone();
                 let mut e_env = env.clone();
                 let (e_term, ev) = self.lower_block(else_blk, &mut e_env)?;
                 let else_end_bb = self.cur_bb;
-                self.strictly_lt_max = before_lt;
-                self.invalidate_mutated_in_block(then_blk);
-                self.invalidate_mutated_in_block(else_blk);
 
                 let then_div = t_term || block_always_terminates(then_blk);
                 let else_div = e_term || block_always_terminates(else_blk);
@@ -811,10 +805,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let end_bb = self.new_block("match_end");
                 let mut arm_results: Vec<(BlockId, ValueId)> = Vec::new();
                 let mut res_ty: Option<TypeExpr> = None;
-                let before_lt = self.strictly_lt_max.clone();
 
                 for arm in arms {
-                    self.strictly_lt_max = before_lt.clone();
                     let body_bb = self.new_block("match_arm");
                     let next_bb = self.new_block("match_next");
                     let mut arm_env = env.clone();
@@ -1011,13 +1003,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         self.emit_store(res_slot, ac, *span);
                         self.set_term(self.cur_bb, Terminator::Jump(end_bb));
                     }
-                }
-                self.strictly_lt_max = before_lt;
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        self.invalidate_mutated_in_expr(g);
-                    }
-                    self.invalidate_mutated_in_expr(&arm.body);
                 }
                 self.cur_bb = end_bb;
                 Ok(self.emit_load(res_slot, &final_ty, *span))

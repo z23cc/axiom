@@ -44,11 +44,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 };
                 let slot = self.emit_alloca(&final_ty, *span);
                 self.emit_store(slot, v, *span);
-                if final_ty == TypeExpr::U64 && self.expr_is_strictly_lt_u64_max(value) {
-                    self.strictly_lt_max.insert(name.clone());
-                } else {
-                    self.strictly_lt_max.remove(name);
-                }
                 env.insert(
                     name.clone(),
                     VarSlot {
@@ -92,14 +87,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             )
                         };
                         self.emit_store(slot.ptr, new_val, *span);
-                        if *op == AssignOp::Assign
-                            && slot.ty == TypeExpr::U64
-                            && self.expr_is_strictly_lt_u64_max(value)
-                        {
-                            self.strictly_lt_max.insert(vname.clone());
-                        } else {
-                            self.strictly_lt_max.remove(vname);
-                        }
                     }
                     LValue::Field { base, field, .. } => {
                         let slot = env
@@ -248,7 +235,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 ..
             } => {
                 let c = self.lower_expr(cond, env)?;
-                let before_lt = self.strictly_lt_max.clone();
                 let then_bb = self.new_block("if_then");
                 let else_bb = self.new_block("if_else");
                 let end_bb = self.new_block("if_end");
@@ -267,10 +253,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 if !t_term && !self.is_terminated(self.cur_bb) {
                     self.set_term(self.cur_bb, Terminator::Jump(end_bb));
                 }
-                let after_then_lt = self.strictly_lt_max.clone();
 
                 self.cur_bb = else_bb;
-                self.strictly_lt_max = before_lt.clone();
                 let e_term = if let Some(eb) = else_blk {
                     let mut e_env = env.clone();
                     let (et, _) = self.lower_block(eb, &mut e_env)?;
@@ -281,54 +265,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 if !e_term && !self.is_terminated(self.cur_bb) {
                     self.set_term(self.cur_bb, Terminator::Jump(end_bb));
                 }
-                let after_else_lt = self.strictly_lt_max.clone();
-
-                self.strictly_lt_max = match (t_term, e_term) {
-                    (false, false) => after_then_lt
-                        .intersection(&after_else_lt)
-                        .filter(|k| env.contains_key(*k))
-                        .cloned()
-                        .collect(),
-                    (false, true) => after_then_lt
-                        .into_iter()
-                        .filter(|k| env.contains_key(k))
-                        .collect(),
-                    (true, false) => after_else_lt
-                        .into_iter()
-                        .filter(|k| env.contains_key(k))
-                        .collect(),
-                    (true, true) => BTreeSet::new(),
-                };
-                for s in &then_blk.stmts {
-                    if let Stmt::Let { name, .. } = s {
-                        if !before_lt.contains(name) {
-                            self.strictly_lt_max.remove(name);
-                        }
-                    }
-                }
-                if let Some(eb) = else_blk {
-                    for s in &eb.stmts {
-                        if let Stmt::Let { name, .. } = s {
-                            if !before_lt.contains(name) {
-                                self.strictly_lt_max.remove(name);
-                            }
-                        }
-                    }
-                }
-
-                if t_term && e_term {
-                    self.cur_bb = end_bb;
-                    Ok(true)
-                } else {
-                    self.cur_bb = end_bb;
-                    Ok(false)
-                }
+                self.cur_bb = end_bb;
+                Ok(t_term && e_term)
             }
             Stmt::While { cond, body, .. } => {
-                self.invalidate_mutated_in_expr(cond);
-                self.invalidate_mutated_in_block(body);
-                let before_lt = self.strictly_lt_max.clone();
-
                 let cond_bb = self.new_block("while_cond");
                 let body_bb = self.new_block("while_body");
                 let end_bb = self.new_block("while_end");
@@ -355,7 +295,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
                 }
 
-                self.strictly_lt_max = before_lt;
                 self.cur_bb = end_bb;
                 Ok(false)
             }
@@ -379,9 +318,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let ev = self.coerce(ev0, &idx_ty, *span);
                 let iv_slot = self.emit_alloca(&idx_ty, *span);
                 self.emit_store(iv_slot, sv, *span);
-
-                self.invalidate_mutated_in_block(body);
-                let before_lt = self.strictly_lt_max.clone();
 
                 let cond_bb = self.new_block("for_cond");
                 let body_bb = self.new_block("for_body");
@@ -417,15 +353,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         ty: idx_ty.clone(),
                     },
                 );
-                if idx_ty == TypeExpr::U64 {
-                    self.strictly_lt_max.insert(var.clone());
-                } else {
-                    self.strictly_lt_max.remove(var);
-                }
                 self.loop_stack.push((None, end_bb, self.arena_depth));
                 let (b_term, _) = self.lower_block(body, &mut b_env)?;
                 let (step_bb, _, _) = self.loop_stack.pop().unwrap();
-                self.strictly_lt_max = before_lt;
                 let falls_through = !b_term && !self.is_terminated(self.cur_bb);
                 if let Some(step) = step_bb {
                     if falls_through {
@@ -640,11 +570,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     *span,
                 );
                 self.arena_depth += 1;
-                let before_lt = self.strictly_lt_max.clone();
                 let mut aenv = env.clone();
                 let (term, _) = self.lower_block(body, &mut aenv)?;
-                self.strictly_lt_max = before_lt;
-                self.invalidate_mutated_in_block(body);
                 self.arena_depth -= 1;
                 if !term && !self.is_terminated(self.cur_bb) {
                     self.emit_ty(
@@ -956,7 +883,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             cur_bb: 0,
             next_val: 0,
             val_types: HashMap::new(),
-            strictly_lt_max: BTreeSet::new(),
             arena_depth: 0,
             loop_stack: Vec::new(),
             current_ret_ty: ret_ty,
