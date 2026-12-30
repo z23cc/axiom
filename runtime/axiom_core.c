@@ -147,8 +147,8 @@ static __thread AxArenaSlab* tl_arena_slab_cache = NULL;
 static __thread AxArenaFrame* tl_arena_frame_cache = NULL;
 static uint64_t g_arena_freed_bytes = 0;
 
-/* The length of the string that this thread measured last, so that a scan with `Str.byte_at` stays
-   linear. Whoever releases or rewrites a string forgets it here, or the next string at the address
+/* Keep several recent lengths so interleaved scans don't repeatedly measure both strings.
+   Whoever releases or rewrites a string forgets it here, or the next string at the address
    gets its length. What other threads release is forgotten where this one hands them work or learns
    of it: when it starts a task, at the start of a task, after a join and with a message. */
 typedef struct {
@@ -156,12 +156,13 @@ typedef struct {
     size_t len;
 } AxStrLen;
 
-static __thread AxStrLen tl_str_len;
+enum { AX_STR_LEN_SLOTS = 4 };
+static __thread AxStrLen tl_str_len[AX_STR_LEN_SLOTS];
 
 #if defined(__APPLE__) && defined(__aarch64__)
 // `__thread` is a function call on macOS, and makes a scan half as slow again. So the main thread
 // has a static one, and knows itself by its thread register.
-static AxStrLen g_main_str_len;
+static AxStrLen g_main_str_len[AX_STR_LEN_SLOTS];
 static uintptr_t g_main_thread;
 
 static inline uintptr_t ax_thread_register(void) {
@@ -175,24 +176,38 @@ __attribute__((constructor)) static void ax_main_thread_init(void) {
 }
 
 static inline AxStrLen* ax_str_len_cheap(void) {
-    return ax_thread_register() == g_main_thread ? &g_main_str_len : NULL;
+    return ax_thread_register() == g_main_thread ? g_main_str_len : NULL;
 }
 #else
-static inline AxStrLen* ax_str_len_cheap(void) { return &tl_str_len; }
+static inline AxStrLen* ax_str_len_cheap(void) { return tl_str_len; }
 #endif
 
 static inline AxStrLen* ax_str_len(void) {
     AxStrLen* known = ax_str_len_cheap();
-    return known ? known : &tl_str_len;
+    return known ? known : tl_str_len;
+}
+
+static inline AxStrLen* ax_str_len_lookup(AxStrLen* recent, const char* s) {
+    if (!recent || !s) return NULL;
+    for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i)
+        if (recent[i].ptr == s) return &recent[i];
+    return NULL;
+}
+
+static inline void ax_str_len_insert(AxStrLen* recent, const char* s, size_t len) {
+    memmove(recent + 1, recent, (AX_STR_LEN_SLOTS - 1) * sizeof(*recent));
+    recent[0] = (AxStrLen){ s, len };
 }
 
 void ax_str_len_forget(const void* from, size_t bytes) {
-    AxStrLen* known = ax_str_len();
-    if ((uintptr_t)known->ptr - (uintptr_t)from < bytes) known->ptr = NULL;
+    AxStrLen* recent = ax_str_len();
+    for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i) {
+        if ((uintptr_t)recent[i].ptr - (uintptr_t)from < bytes) recent[i].ptr = NULL;
+    }
 }
 
 static inline void ax_str_len_forget_all(void) {
-    ax_str_len()->ptr = NULL;
+    memset(ax_str_len(), 0, AX_STR_LEN_SLOTS * sizeof(AxStrLen));
 }
 
 static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
@@ -367,8 +382,8 @@ int64_t axiom_str_find_byte(const char* s, uint64_t byte, uint64_t from) {
 #if defined(__aarch64__)
     // Keep the common case a leaf. Cache misses, tails and longer scans
     // share the bounded library search, including on worker threads.
-    const AxStrLen* known = ax_str_len_cheap();
-    if (s && known && known->ptr == s && from < known->len && known->len - from >= 16) {
+    const AxStrLen* known = ax_str_len_lookup(ax_str_len_cheap(), s);
+    if (known && from < known->len && known->len - from >= 16) {
         const uint8_t* p = (const uint8_t*)s + from;
         // Independent loads allow the next scan to start speculatively on
         // predictable delimiter positions, without a SIMD lane reduction.
@@ -611,8 +626,8 @@ void axiom_strbuf_clear(void* sbp) {
 
 // Compiled code appends without a call to the runtime. The text before the known end is the same.
 static __attribute__((noinline)) const char* ax_str_len_extend(const AxStrBuf* sb) {
-    AxStrLen* known = ax_str_len();
-    if (known->ptr == sb->data) {
+    AxStrLen* known = ax_str_len_lookup(ax_str_len(), sb->data);
+    if (known) {
         if (known->len <= sb->len) known->len += strlen(sb->data + known->len);
         else known->ptr = NULL;
     }
@@ -622,8 +637,11 @@ static __attribute__((noinline)) const char* ax_str_len_extend(const AxStrBuf* s
 const char* axiom_strbuf_as_str(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb || !sb->data) return "";
-    const AxStrLen* known = ax_str_len_cheap();
-    if (known && (known->ptr != sb->data || known->len == sb->len)) return sb->data;
+    AxStrLen* recent = ax_str_len_cheap();
+    if (recent) {
+        const AxStrLen* known = ax_str_len_lookup(recent, sb->data);
+        if (!known || known->len == sb->len) return sb->data;
+    }
     return ax_str_len_extend(sb);
 }
 
@@ -1901,9 +1919,12 @@ void axiom_io_exit(uint64_t code) {
 // O(1) cached strlen for immutable Axiom source/snapshot strings (eliminates O(N^2) byte scanning!)
 static inline size_t ax_strlen_fast(const char* s) {
     if (!s) return 0;
-    AxStrLen* known = ax_str_len();
-    if (s != known->ptr) *known = (AxStrLen){ s, strlen(s) };
-    return known->len;
+    AxStrLen* recent = ax_str_len();
+    const AxStrLen* known = ax_str_len_lookup(recent, s);
+    if (known) return known->len;
+    size_t len = strlen(s);
+    ax_str_len_insert(recent, s, len);
+    return len;
 }
 
 const char* axiom_io_read_file(const char* path) {
@@ -1919,7 +1940,7 @@ const char* axiom_io_read_file(const char* path) {
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
     fclose(f);
-    *ax_str_len() = (AxStrLen){ buf, n };
+    ax_str_len_insert(ax_str_len(), buf, n);
     return buf;
 }
 
@@ -1935,15 +1956,15 @@ static __attribute__((noinline)) uint64_t ax_str_byte_at_slow(const char* s, uin
 
 uint64_t axiom_str_len(const char* s) {
     if (!s) return 0;
-    const AxStrLen* known = ax_str_len_cheap();
-    if (known && known->ptr == s) return (uint64_t)known->len;
+    const AxStrLen* known = ax_str_len_lookup(ax_str_len_cheap(), s);
+    if (known) return (uint64_t)known->len;
     return ax_str_len_slow(s);
 }
 
 uint64_t axiom_str_byte_at(const char* s, uint64_t idx) {
     if (!s) return 0;
-    const AxStrLen* known = ax_str_len_cheap();
-    if (known && known->ptr == s) return idx < known->len ? (uint64_t)(unsigned char)s[idx] : 0;
+    const AxStrLen* known = ax_str_len_lookup(ax_str_len_cheap(), s);
+    if (known) return idx < known->len ? (uint64_t)(unsigned char)s[idx] : 0;
     return ax_str_byte_at_slow(s, idx);
 }
 
@@ -2042,7 +2063,7 @@ const char* axiom_out_snapshot(void) {
         memcpy(copy, g_out_buf, g_out_len);
     }
     copy[g_out_len] = '\0';
-    *ax_str_len() = (AxStrLen){ copy, g_out_len };
+    ax_str_len_insert(ax_str_len(), copy, g_out_len);
     return copy;
 }
 

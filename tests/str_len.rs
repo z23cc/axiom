@@ -249,6 +249,37 @@ fn a_scan_measures_a_large_text_once() {
     gives_compiled(source, "392000000");
 }
 
+/// Recomputing the length on every switch would scan over 6 TB before the CLI timeout.
+#[test]
+fn find_byte_alternates_between_two_growing_buffers() {
+    let source = r#"module m
+        fn main() -> u64 {
+          let mut a = StrBuf.with_capacity(6000000);
+          let mut b = StrBuf.with_capacity(4800001);
+          for i in 0..600000 {
+            a.push_str("012345678,");
+            b.push_str("abcdefg,");
+          }
+          let x = a.as_str();
+          let y = b.as_str();
+          let mut found = 0;
+          for i in 0..600000 {
+            if Str.find_byte(x, 44, i * 10) == i * 10 + 9 { found += 1; }
+            if Str.find_byte(y, 44, i * 8) == i * 8 + 7 { found += 1; }
+          }
+          b.push_byte(44);
+          if Str.find_byte(b.as_str(), 44, 4800000) == 4800000 { found += 1; }
+          a.clear();
+          a.push_str("x,");
+          let short = a.as_str();
+          if Str.find_byte(short, 44, 0) == 1 { found += 1; }
+          if Str.find_byte(short, 44, 2) < 0 { found += 1; }
+          if Str.find_byte(short, 44, 9) < 0 { found += 1; }
+          found
+        }"#;
+    gives_compiled(source, "1200004");
+}
+
 #[test]
 fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
     // Large memory that one thread frees goes to the next one that asks. `main` measured the buffer,
