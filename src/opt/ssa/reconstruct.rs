@@ -238,6 +238,17 @@ impl<'a> ReconstructCtx<'a> {
                         });
                     }
                 }
+                SsaOp::Assert { cond } => {
+                    let expr = Expr::Call {
+                        callee: "assert".into(),
+                        args: vec![CallArg::read(self.val_expr(*cond)?)],
+                        span: inst.span,
+                    };
+                    out.push(Stmt::ExprStmt {
+                        expr,
+                        span: inst.span,
+                    });
+                }
                 SsaOp::MethodCall {
                     receiver_val,
                     receiver_name,

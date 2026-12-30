@@ -127,6 +127,7 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 | SsaOp::BinOp { .. }
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
+                | SsaOp::Assert { .. }
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
@@ -556,6 +557,16 @@ fn emit_ssa_fn_arm64_inner(
         let rm = mat_gpr(words, *rhs, 16)?;
         words.push(enc_cmp_reg(rn, rm));
         Some(cc)
+    };
+
+    // Set the flags for a `bool` and return the condition code that means `true`.
+    let emit_test = |words: &mut Vec<u32>, cond: ValueId| -> Option<u32> {
+        if fused_cmps.contains(&cond) {
+            return emit_fused_cmp(words, cond);
+        }
+        let rc = mat_gpr(words, cond, 17)?;
+        words.push(enc_cmp_imm(rc, 0));
+        Some(COND_NE)
     };
 
     // Emit a single SSA instruction (GPR or FPR, register or spilled!)
@@ -1006,13 +1017,7 @@ fn emit_ssa_fn_arm64_inner(
                 if let Some(dst) = dst_opt {
                     // Emit comparison FIRST: `emit_fused_cmp` uses scratch regs `X15`/`X16`/`D5`/`D6`,
                     // while `mat_gpr`/`mat_fpr` never modify NZCV flags!
-                    let cc = if fused_cmps.contains(cond) {
-                        emit_fused_cmp(words, *cond)?
-                    } else {
-                        let rc = mat_gpr(words, *cond, 17)?;
-                        words.push(enc_cmp_imm(rc, 0));
-                        COND_NE
-                    };
+                    let cc = emit_test(words, *cond)?;
                     if inst.ty == SsaType::F64 {
                         f64_ops += 1;
                         let dt = mat_fpr(words, *then_val, 5, 15)?;
@@ -1042,6 +1047,12 @@ fn emit_ssa_fn_arm64_inner(
                         store_gpr(words, dst, rd);
                     }
                 }
+            }
+            SsaOp::Assert { cond } => {
+                let holds = emit_test(words, *cond)?;
+                words.push(enc_b_cond(0, 2, holds));
+                call_patches.push((words.len(), Fault::Assertion.label().into()));
+                words.push(0x9400_0000);
             }
             SsaOp::Crc32Byte { val } => {
                 if let Some(dst) = dst_opt {

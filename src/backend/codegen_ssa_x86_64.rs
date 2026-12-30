@@ -122,6 +122,7 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 | SsaOp::BinOp { .. }
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
+                | SsaOp::Assert { .. }
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
@@ -456,6 +457,38 @@ fn emit_ssa_fn_x86_64_inner(
             code.extend_from_slice(&[0xff, 0xd0]);
             Some(ret_fp)
         }
+    };
+
+    let emit_fused_cmp = |code: &mut Vec<u8>, cond: ValueId| -> Option<u8> {
+        let Some(SsaInst {
+            op: SsaOp::BinOp { op, lhs, rhs },
+            ..
+        }) = inst_by_id.get(&cond)
+        else {
+            return None;
+        };
+        if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                return None; // NaN-safe Eq/Ne checks both ZF and PF
+            }
+            let xn = mat_fpr(code, *lhs, 0, RAX)?;
+            let xm = mat_fpr(code, *rhs, 1, RCX)?;
+            return emit_fcmp_x86(code, *op, xn, xm);
+        }
+        let is_signed =
+            val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
+        let cc = cc_for_cmp(*op, is_signed)?;
+        if let Some(&c) = const_ints.get(rhs) {
+            if (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
+                let rn = mat_gpr(code, *lhs, RAX)?;
+                emit_cmp_ri32(code, rn, c as i32);
+                return Some(cc);
+            }
+        }
+        let rn = mat_gpr(code, *lhs, RAX)?;
+        let rm = mat_gpr(code, *rhs, RCX)?;
+        emit_cmp_rr(code, rn, rm);
+        Some(cc)
     };
 
     let mut emit_inst = |code: &mut Vec<u8>,
@@ -852,6 +885,18 @@ fn emit_ssa_fn_x86_64_inner(
                     }
                 }
             }
+            SsaOp::Assert { cond } => {
+                let holds = if fused_cmps.contains(cond) {
+                    emit_fused_cmp(code, *cond)?
+                } else {
+                    let rc = mat_gpr(code, *cond, RAX)?;
+                    emit_test_rr(code, rc, rc);
+                    CC_NE
+                };
+                code.extend_from_slice(&[0x0f, 0x80 | (holds ^ 1)]);
+                call_patches.push((code.len(), Fault::Assertion.label().into()));
+                code.extend_from_slice(&[0; 4]);
+            }
             SsaOp::Crc32Byte { val } => {
                 if let Some(dst) = dst_opt {
                     let rn = mat_gpr(code, *val, RAX)?;
@@ -1097,38 +1142,6 @@ fn emit_ssa_fn_x86_64_inner(
             _ => return None,
         }
         Some(())
-    };
-
-    let emit_fused_cmp = |code: &mut Vec<u8>, cond: ValueId| -> Option<u8> {
-        let Some(SsaInst {
-            op: SsaOp::BinOp { op, lhs, rhs },
-            ..
-        }) = inst_by_id.get(&cond)
-        else {
-            return None;
-        };
-        if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
-            if matches!(op, BinOp::Eq | BinOp::Ne) {
-                return None; // NaN-safe Eq/Ne checks both ZF and PF
-            }
-            let xn = mat_fpr(code, *lhs, 0, RAX)?;
-            let xm = mat_fpr(code, *rhs, 1, RCX)?;
-            return emit_fcmp_x86(code, *op, xn, xm);
-        }
-        let is_signed =
-            val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
-        let cc = cc_for_cmp(*op, is_signed)?;
-        if let Some(&c) = const_ints.get(rhs) {
-            if (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
-                let rn = mat_gpr(code, *lhs, RAX)?;
-                emit_cmp_ri32(code, rn, c as i32);
-                return Some(cc);
-            }
-        }
-        let rn = mat_gpr(code, *lhs, RAX)?;
-        let rm = mat_gpr(code, *rhs, RCX)?;
-        emit_cmp_rr(code, rn, rm);
-        Some(cc)
     };
 
     let mut bb_offsets: HashMap<BlockId, usize> = HashMap::new();

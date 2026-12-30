@@ -26,6 +26,8 @@ use linear_mem::{
 const VAL_I32: u8 = 0x7F;
 const VAL_I64: u8 = 0x7E;
 const VAL_F64: u8 = 0x7C;
+/// Traps if the `i32` on the stack is zero: `i32.eqz`, `if`, `unreachable`, `end`.
+const TRAP_UNLESS: [u8; 5] = [0x45, 0x04, 0x40, 0x00, 0x0B];
 const WASM_DATA_BASE: u32 = 1024;
 const WASM_PAGE: u32 = 65536;
 const WASM_MEMORY_EXPORT: &str = "memory";
@@ -556,6 +558,7 @@ fn emit_wasm_body_from_ssa(
                 | SsaOp::Copy(_)
                 | SsaOp::Coerce { .. }
                 | SsaOp::Select { .. }
+                | SsaOp::Assert { .. }
                 | SsaOp::GlobalClockNow
                 | SsaOp::UnaryOp { .. } => {}
                 SsaOp::BinOp { op, .. } => {
@@ -594,7 +597,11 @@ fn emit_wasm_body_from_ssa(
                 *use_counts.entry(rv).or_insert(0) += 1;
             }
             let pure_inlineable = bb.insts.iter().all(|inst| {
-                !matches!(inst.op, SsaOp::Call { .. } | SsaOp::GlobalClockNow)
+                let has_effect = matches!(
+                    inst.op,
+                    SsaOp::Call { .. } | SsaOp::Assert { .. } | SsaOp::GlobalClockNow
+                );
+                !has_effect
                     // Unused expressions may still fault. Keep the original evaluation
                     // order when there are instructions outside the return tree.
                     && (matches!(inst.op, SsaOp::Param(..))
@@ -1159,6 +1166,12 @@ fn emit_wasm_ssa_inst(
             get(else_val, out)?;
             get(cond, out)?;
             out.push(0x1B); // select
+        }
+        SsaOp::Assert { cond } => {
+            get(cond, out)?;
+            out.extend_from_slice(&TRAP_UNLESS);
+            out.push(0x42);
+            write_i64_sleb(out, 0);
         }
         SsaOp::GlobalClockNow => {
             out.push(0x10);

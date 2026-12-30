@@ -100,9 +100,18 @@ pub(super) fn allocate_x86_regs<'a>(
 
     let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
     for &bid in rpo {
-        if let Terminator::Branch { cond, .. } = ssa.blocks[bid].term {
+        let bb = &ssa.blocks[bid];
+        let asserted = bb.insts.iter().filter_map(|i| match i.op {
+            SsaOp::Assert { cond } => Some(cond),
+            _ => None,
+        });
+        let branch = match bb.term {
+            Terminator::Branch { cond, .. } => Some(cond),
+            _ => None,
+        };
+        for cond in asserted.chain(branch) {
             if use_count.get(&cond).copied().unwrap_or(0) == 1 {
-                if let Some(inst) = ssa.blocks[bid].insts.iter().find(|i| i.id == cond) {
+                if let Some(inst) = bb.insts.iter().find(|i| i.id == cond) {
                     if let SsaOp::BinOp { op, .. } = inst.op {
                         if matches!(
                             op,

@@ -9,8 +9,8 @@ use super::desugar::{rpc_id, RPC_ARGS};
 use super::print::{emit_print, prints_f64, F64_TEXT};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
-    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, IMPORT_RPC_CALL, VAL_F64,
-    VAL_I32, VAL_I64,
+    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, IMPORT_RPC_CALL, TRAP_UNLESS,
+    VAL_F64, VAL_I32, VAL_I64,
 };
 use crate::ast::*;
 use crate::backend::layout::{FieldLayout, NativeTypeLayout};
@@ -937,11 +937,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         write_i64_sleb(&mut code, 0);
                         code.push(0x52);
                     }
-                    code.push(0x45); // i32.eqz
-                    code.push(0x04);
-                    code.push(0x40);
-                    code.push(0x00); // trap
-                    code.push(0x0B);
+                    code.extend_from_slice(&TRAP_UNLESS);
                 }
                 SsaOp::Trap => {
                     has_result = false;

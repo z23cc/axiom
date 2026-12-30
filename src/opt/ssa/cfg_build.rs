@@ -816,6 +816,12 @@ impl<'a> CfgBuilder<'a> {
                     ty,
                 )
             }
+            Expr::Call { callee, args, span } if callee == "assert" && args.len() == 1 => {
+                let (cond, ty) = self.lower_expr(&args[0].expr);
+                self.ok &= ty == SsaType::Bool;
+                let id = self.emit(SsaType::Unit, SsaOp::Assert { cond }, *span);
+                (id, SsaType::Unit)
+            }
             Expr::Call { callee, args, span } => {
                 let lowered_args: Vec<(ParamMode, ValueId)> = args
                     .iter()

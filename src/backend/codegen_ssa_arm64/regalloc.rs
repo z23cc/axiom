@@ -102,7 +102,7 @@ pub(super) fn allocate_arm64_regs<'a>(
     };
 
     // Identify fused comparisons (`cond = Cmp(a, b)` used ONLY by its own block's `Branch`
-    // or a same-block `Select`!), plus single-use `BitAnd(x, 1)` feeding `Eq/Ne(_, 0)` so
+    // or a same-block `Select` or `Assert`!), plus single-use `BitAnd(x, 1)` feeding `Eq/Ne(_, 0)` so
     // ARM64 emits a single `TST Xn, #1` + `CSEL`/`B.EQ` instead of `AND + CMP + CSET + CMP`!
     let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
     let mark_fused_bitand1 = |cmp_inst: &SsaInst,
@@ -157,7 +157,7 @@ pub(super) fn allocate_arm64_regs<'a>(
             }
         }
         for inst in bb_insts {
-            if let SsaOp::Select { cond, .. } = inst.op {
+            if let SsaOp::Select { cond, .. } | SsaOp::Assert { cond } = inst.op {
                 if use_count.get(&cond).copied().unwrap_or(0) == 1 {
                     if let Some(cinst) = bb_insts.iter().find(|i| i.id == cond) {
                         if let SsaOp::BinOp { op, .. } = cinst.op {
