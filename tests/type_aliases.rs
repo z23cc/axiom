@@ -465,3 +465,154 @@ fn tainted_refinement_and_plain_alias_summaries_match_their_predicates() {
         .unwrap();
     assert_eq!(caller.status, VerifyStatus::FallbackSim, "{caller:?}");
 }
+
+#[test]
+fn refined_type_predicate_is_checked_in_every_place() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let defs = "type Small = u64 where self < 10;\nfn use_small(k: Small) -> u64 { k + 1 }";
+    let verify_f = |items: &str, expected: VerifyStatus| {
+        let source = program(&format!("{defs}\n{items}"));
+        let m = parse_module(&source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+        let f = verify_module(&m)
+            .into_iter()
+            .find(|v| v.fn_name == "f")
+            .unwrap();
+        assert_eq!(f.status, expected, "{source}\n{f:?}");
+    };
+    for (wrong, right) in [
+        (
+            "fn f() -> u64 { let k: Small = 50; k }",
+            "fn f() -> u64 { let k: Small = 5; k }",
+        ),
+        (
+            "fn f(i: u64) -> u64 { let mut k: Small = 1; k = i; k }",
+            "fn f(i: u64) -> u64 requires { i < 10 } { let mut k: Small = 1; k = i; k }",
+        ),
+        (
+            "struct H { s: Small }
+             fn f() -> u64 { let h = H { s: 50 }; h.s }",
+            "struct H { s: Small }
+             fn f() -> u64 { let h = H { s: 5 }; h.s }",
+        ),
+        (
+            "struct H { s: Small }
+             fn f() -> u64 { let mut h = H { s: 1 }; h.s = 50; h.s }",
+            "struct H { s: Small }
+             fn f() -> u64 { let mut h = H { s: 1 }; h.s = 5; h.s }",
+        ),
+        (
+            "table T { c: Small }
+             fn f(id: Key<T>) -> u64 uses { T } { T[id].c = 50; T[id].c }",
+            "table T { c: Small }
+             fn f(id: Key<T>) -> u64 uses { T } { T[id].c = 5; T[id].c }",
+        ),
+        (
+            "struct P { x: u64 }
+             impl P { fn m(self: P, k: Small) -> u64 { k } }
+             fn f(p: P) -> u64 { p.m(50) }",
+            "struct P { x: u64 }
+             impl P { fn m(self: P, k: Small) -> u64 { k } }
+             fn f(p: P) -> u64 { p.m(5) }",
+        ),
+        (
+            "fn f() -> u64 { let v = [use_small(50)]; v.len() }",
+            "fn f() -> u64 { let v = [use_small(5)]; v.len() }",
+        ),
+        (
+            "fn f(c: bool) -> u64 { if c { use_small(50) } else { 1 } }",
+            "fn f(c: bool) -> u64 { if c { use_small(5) } else { 1 } }",
+        ),
+        (
+            "fn f(x: u64) -> u64 { match x { 0 => use_small(50), _ => 1 } }",
+            "fn f(x: u64) -> u64 { match x { 0 => use_small(5), _ => 1 } }",
+        ),
+    ] {
+        verify_f(wrong, VerifyStatus::ProofFailed);
+        verify_f(right, VerifyStatus::Proven);
+    }
+}
+
+#[test]
+fn refined_variable_keeps_predicate_only_across_proven_updates() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let defs = "type Small = u64 where self < 10;\nfn use_small(k: Small) -> u64 { k + 1 }";
+    let verify_f = |items: &str, expected: VerifyStatus| {
+        let source = program(&format!("{defs}\n{items}"));
+        let m = parse_module(&source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+        let f = verify_module(&m)
+            .into_iter()
+            .find(|v| v.fn_name == "f")
+            .unwrap();
+        assert_eq!(f.status, expected, "{source}\n{f:?}");
+    };
+    for (items, expected) in [
+        (
+            "fn step(mut k: Small) -> u64 ensures |r| { r == 1 } { if k < 9 { k += 1; } 1 }
+             fn f() -> u64 { let mut a: Small = 1; let z = step(mut a); use_small(a) }",
+            VerifyStatus::Proven,
+        ),
+        (
+            "fn f(n: u64) -> u64 requires { n <= 20 } {
+                 let mut a: Small = 1;
+                 let mut i: u64 = 0;
+                 while i < n invariant { i <= n } {
+                     if a < 9 { a += 1; }
+                     i += 1;
+                 }
+                 use_small(a)
+             }",
+            VerifyStatus::Proven,
+        ),
+        (
+            "fn f(n: u64) -> u64 requires { n <= 20 } {
+                 let mut a: Small = 1;
+                 let mut i: u64 = 0;
+                 while i < n invariant { i <= n } {
+                     a = i;
+                     i += 1;
+                 }
+                 use_small(a)
+             }",
+            VerifyStatus::ProofFailed,
+        ),
+        (
+            "struct P { x: u64 }
+             impl P { fn bad(self: P, mut k: Small) -> u64 { k = 50; 1 } }
+             fn f(p: P) -> u64 { let mut a: Small = 1; let z = p.bad(mut a); use_small(a) }",
+            VerifyStatus::FallbackSim,
+        ),
+    ] {
+        verify_f(items, expected);
+    }
+}
+
+#[test]
+fn functions_without_refined_types_stay_unchecked() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let source = program(
+        "type Small = u64 where self < 10;
+         fn use_small(k: Small) -> u64 { k + 1 }
+         struct Plain { a: u64 }
+         fn bytes() -> u64 { let mut v: Vec<u8> = [1, 2]; v.push(3); v[0] }
+         fn plain() -> u64 { let mut p = Plain { a: 1 }; p.a = 2; p.a }",
+    );
+    let m = parse_module(&source).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let results = verify_module(&m);
+    for (name, expected) in [
+        ("use_small", VerifyStatus::Proven),
+        ("bytes", VerifyStatus::Unchecked),
+        ("plain", VerifyStatus::Unchecked),
+    ] {
+        let f = results.iter().find(|v| v.fn_name == name).unwrap();
+        assert_eq!(f.status, expected, "{f:?}");
+    }
+}

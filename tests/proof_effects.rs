@@ -923,3 +923,89 @@ fn untracked_container_indexing_and_compound_assignment_require_safety() {
         assert_statuses(right, &[("f", Proven)]);
     }
 }
+
+#[test]
+fn index_assignment_and_call_argument_evaluation_order() {
+    for (wrong, right) in [
+        (
+            "fn reset(mut i: u64) -> u64 { i = 0; 7 }
+             fn f(mut v: Vec<u64>, a: u64) -> u64 requires { v.len() == 2 } ensures |r| { r == 7 } {
+                 let mut i = a; v[i] = reset(mut i); v[0]
+             }",
+            "fn reset(mut i: u64) -> u64 { i = 0; 7 }
+             fn f(mut v: Vec<u64>, a: u64) -> u64
+                 requires { v.len() == 2, a == 0 } ensures |r| { r == 7 } {
+                 let mut i = a; v[i] = reset(mut i); v[0]
+             }",
+        ),
+        (
+            "fn bump(mut n: u64) -> u64 { n = n + 1; n }
+             fn f(a: u64) -> u64 requires { a == 0 } ensures |r| { r == 1 } {
+                 let mut x = a; let mut v = [10, 20, 30]; v[x] = bump(mut x);
+                 if v[0] == 10 && v[1] == 1 { 1 } else { 2 }
+             }",
+            "fn bump(mut n: u64) -> u64 { n = n + 1; n }
+             fn f(a: u64) -> u64 requires { a == 0 } ensures |r| { r == 2 } {
+                 let mut x = a; let mut v = [10, 20, 30]; v[x] = bump(mut x);
+                 if v[0] == 10 && v[1] == 1 { 1 } else { 2 }
+             }",
+        ),
+        (
+            "fn shrink(mut v: Vec<u64>) -> u64 { let x = v.pop(); 7 }
+             fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 2 } ensures |r| { r == 7 } {
+                 v[1] = shrink(mut v); v[0]
+             }",
+            "fn shrink(mut v: Vec<u64>) -> u64 { let x = v.pop(); 7 }
+             fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 2 } ensures |r| { r == 7 } {
+                 v[0] = shrink(mut v); v[0]
+             }",
+        ),
+        (
+            "fn two(mut v: Vec<u64>) -> u64 { v[0] = 50; 2 }
+             fn f() -> u64 ensures |r| { r == 3 } { let mut v = [1]; v[0] += two(mut v); v[0] }",
+            "fn two(mut v: Vec<u64>) -> u64 { v[0] = 50; 2 }
+             fn f() -> u64 ensures |r| { r == 52 } { let mut v = [1]; v[0] += two(mut v); v[0] }",
+        ),
+    ] {
+        assert_statuses(wrong, &[("f", ProofFailed)]);
+        assert_statuses(right, &[("f", Proven)]);
+    }
+
+    for source in [
+        "fn add(mut v: Vec<u64>, x: u64) { v.push(x); }
+         fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 2 } {
+             add(mut v, v.pop()); v.len()
+         }",
+        "fn poke(mut v: Vec<u64>, i: u64, x: u64) requires { i < v.len() } { v.set(i, x); }
+         fn reset(mut v: Vec<u64>) -> u64 { v = [1]; 7 }
+         fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 5000 } ensures |r| { r == 3 } {
+             poke(mut v, 4999, reset(mut v)); 3
+         }",
+        "fn add(mut n: u64, x: u64) { n = n +% x; }
+         fn inc(mut n: u64) -> u64 { n = n +% 1; n }
+         fn f() -> u64 ensures |r| { r == 1 } { let mut n: u64 = 0; add(mut n, inc(mut n)); n }",
+        "fn pick(v: Vec<u64>, x: u64) -> u64 { v.len() }
+         fn shrink(mut v: Vec<u64>) -> u64 { let x = v.pop(); 0 }
+         fn f(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 1 } {
+             pick(v, shrink(mut v))
+         }",
+    ] {
+        assert_statuses(source, &[("f", FallbackSim)]);
+    }
+}
+
+#[test]
+fn copying_a_struct_that_holds_a_vector_falls_back() {
+    for source in [
+        "struct P { v: Vec<u64> }
+         fn f() -> u64 ensures |r| { r == 1 } {
+             let p = P { v: [1] }; let mut w = [p]; w[0].v.push(2); p.v.len()
+         }",
+        "struct P { v: Vec<u64> }
+         fn f() -> u64 ensures |r| { r == 1 } {
+             let p = P { v: [1] }; let mut w = Vec<P>.new(); w.push(p); w[0].v.push(2); p.v.len()
+         }",
+    ] {
+        assert_statuses(source, &[("f", FallbackSim)]);
+    }
+}
