@@ -47,6 +47,10 @@ pub(super) fn enc_sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
     0xd100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 #[inline]
+pub(super) fn enc_subs_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xf100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+#[inline]
 pub(super) fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9b00_7c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
@@ -230,6 +234,60 @@ pub(super) fn enc_fneg(dd: u32, dn: u32) -> u32 {
 #[inline]
 pub(super) fn enc_fcmp(dn: u32, dm: u32) -> u32 {
     0x1e60_2000 | ((dm & 31) << 16) | ((dn & 31) << 5)
+}
+
+// NEON instructions on two 64-bit lanes
+#[inline]
+fn enc_neon_3same(base: u32, vd: u32, vn: u32, vm: u32) -> u32 {
+    base | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+#[inline]
+pub(super) fn enc_add_2d(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x4ee0_8400, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_and_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x4e20_1c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_bic_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    // Vd = Vn & !Vm
+    enc_neon_3same(0x4e60_1c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_cmtst_2d(vd: u32, vn: u32, vm: u32) -> u32 {
+    // Vd = (Vn & Vm) != 0 ? -1 : 0
+    enc_neon_3same(0x4ee0_8c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_cmeq_2d(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x6ee0_8c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_cmhi_2d(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x6ee0_3400, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_cmhs_2d(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x6ee0_3c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_dup_2d(vd: u32, xn: u32) -> u32 {
+    0x4e08_0c00 | ((xn & 31) << 5) | (vd & 31)
+}
+#[inline]
+pub(super) fn enc_movi_2d_zero(vd: u32) -> u32 {
+    0x6f00_e400 | (vd & 31)
+}
+#[inline]
+pub(super) fn enc_addp_d(dd: u32, vn: u32) -> u32 {
+    // ADDP Dd, Vn.2D
+    0x5ef1_b800 | ((vn & 31) << 5) | (dd & 31)
+}
+#[inline]
+pub(super) fn enc_ldp_q_post32(qt1: u32, qt2: u32, xn: u32) -> u32 {
+    // LDP Qt1, Qt2, [Xn], #32
+    0xacc1_0000 | ((qt2 & 31) << 10) | ((xn & 31) << 5) | (qt1 & 31)
 }
 
 pub(super) fn emit_imm64_reg(words: &mut Vec<u32>, rd: u32, val: u64) {

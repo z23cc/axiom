@@ -31,10 +31,12 @@ pub struct SsaArm64Code {
 }
 
 mod enc;
+mod pipeline;
 mod regalloc;
 mod unroll;
 
 use enc::*;
+use pipeline::{emit_affine_reduction, match_affine_reduction, ReductionRegs, ReductionValues};
 use regalloc::{allocate_arm64_regs, Arm64RegAlloc};
 use unroll::*;
 
@@ -1478,6 +1480,7 @@ fn emit_ssa_fn_arm64_inner(
                         })();
 
                         let mut j_skip1 = None;
+                        let mut j_skip3 = None;
                         if let Some(c) = const_lim {
                             emit_imm64_reg(&mut words, 17, (c - 4) as u64);
                         } else {
@@ -1502,6 +1505,28 @@ fn emit_ssa_fn_arm64_inner(
                             is_xor,
                         )) = split_red
                         {
+                            // An affine pipeline does its whole NEON rounds first.
+                            let affine = if is_xor {
+                                None
+                            } else {
+                                let vals = ReductionValues {
+                                    elem: vget_id,
+                                    delta: delta_val,
+                                    acc_next,
+                                    iv_next,
+                                };
+                                let body = &ssa.blocks[plan.body_chain[0]].insts;
+                                match_affine_reduction(ssa, body, &vals, &const_ints, &val_types)
+                            };
+                            if let Some(red) = affine {
+                                let regs = ReductionRegs {
+                                    vec: vec_reg,
+                                    iv: iv_reg,
+                                    acc: acc_reg,
+                                };
+                                j_skip3 = Some(emit_affine_reduction(&mut words, &red, &regs));
+                            }
+
                             // Hoist `X3 = vec->data + (iv << 3)` + zero split accumulators `X0, X1, X2`
                             words.push(enc_ldr_x_uoff(3, vec_reg, 0));
                             words.push(enc_add_reg_lsl(3, 3, iv_reg, 3));
@@ -1598,6 +1623,9 @@ fn emit_ssa_fn_arm64_inner(
                             words[s1] = enc_b_cond(s1, scalar_hdr, COND_CC);
                         }
                         words[j_skip2] = enc_b_cond(j_skip2, scalar_hdr, COND_HI);
+                        if let Some(s3) = j_skip3 {
+                            words[s3] = enc_b_cond(s3, scalar_hdr, COND_HI);
+                        }
                         loops_unrolled += 1;
                     }
                 }

@@ -1735,7 +1735,7 @@ impl SsaFn {
     // PASS 5: COPY PROPAGATION & REVERSE MARK-SWEEP SSA DCE
     // ========================================================================
 
-    fn run_copy_prop_and_dce(&mut self) {
+    pub(super) fn run_copy_prop_and_dce(&mut self) {
         // 1. Copy propagation + StructInit/FieldGet scalar forwarding
         let val_tys = self.value_types_map();
         let mut struct_inits = HashMap::new();

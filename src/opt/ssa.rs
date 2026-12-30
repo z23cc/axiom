@@ -953,8 +953,13 @@ impl<'a> SsaLowering<'a> {
             ssa_fn.eliminate_self_tail_calls();
         }
         ssa_fn.run_pipeline();
+        let branches = ssa_fn.stats.branches_pruned;
         ssa_fn.if_convert_diamonds();
         ssa_fn.recognize_crc32_idioms();
+        if ssa_fn.stats.branches_pruned != branches {
+            // A split reduction leaves its old update dead. The unrollers refuse a body with it.
+            ssa_fn.run_copy_prop_and_dce();
+        }
         ssa_fn.merge_linear_blocks();
         ssa_fn.verify_ssa().is_ok().then_some(ssa_fn)
     }
