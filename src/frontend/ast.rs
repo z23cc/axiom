@@ -140,7 +140,29 @@ pub struct ExternFnDef {
     pub trusted_stdlib: bool,
     pub is_priv: bool,
     pub origin_module: Option<String>,
+    /// Known once the types of the module are linked.
+    pub c_signature: Option<CSignature>,
     pub span: Span,
+}
+
+/// The types that C gives to the parameters and to the result of an `extern fn`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CSignature {
+    pub params: Vec<CType>,
+    pub ret: CType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CType {
+    U8,
+    U16,
+    U32,
+    I32,
+    F32,
+    Bool,
+    /// One word, as inside Axiom: a 64-bit number or a pointer.
+    Word,
+    Aggregate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

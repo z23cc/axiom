@@ -350,6 +350,7 @@ pub enum SsaOp {
         callee: String,
         args: Vec<ValueId>,
         ret_ty: TypeExpr,
+        c_signature: CSignature,
     },
     IntToBool(ValueId),
     ByteToBool(ValueId),

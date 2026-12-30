@@ -256,9 +256,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             let carry = self.emit_load(sum.parts[1], &TypeExpr::U64, span);
             let zero = self.int(0, span);
             let spills = self.binary(&TypeExpr::Bool, BinOp::Ne, carry, zero, span);
-            let spills = self.coerce(spills, &TypeExpr::U64, span);
-            let most = self.int(u64::MAX as i128, span);
-            self.word(BinOp::Add, most, spills, span);
+            self.overflow_if(spills, span);
         }
         let total = self.emit_load(sum.parts[0], &sum.ty, span);
         self.emit_store(slot.ptr, total, span);
@@ -284,24 +282,5 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let zero = self.default_val(&TypeExpr::I64, span);
         let negative = self.binary(&TypeExpr::Bool, BinOp::Lt, val, zero, span);
         self.coerce(negative, &TypeExpr::U64, span)
-    }
-
-    fn int(&mut self, value: i128, span: Span) -> ValueId {
-        self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(value), span)
-    }
-
-    fn word(&mut self, op: BinOp, lhs: ValueId, rhs: ValueId, span: Span) -> ValueId {
-        self.binary(&TypeExpr::U64, op, lhs, rhs, span)
-    }
-
-    fn binary(
-        &mut self,
-        ty: &TypeExpr,
-        op: BinOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        span: Span,
-    ) -> ValueId {
-        self.emit_ty(ty.clone(), SsaOp::BinOp { op, lhs, rhs }, span)
     }
 }

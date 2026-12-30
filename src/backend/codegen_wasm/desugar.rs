@@ -155,6 +155,7 @@ impl Desugar<'_> {
                 trusted_stdlib: false,
                 is_priv: false,
                 origin_module: None,
+                c_signature: None,
                 span,
             },
         );

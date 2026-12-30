@@ -986,25 +986,23 @@ impl LlvmCodegen<'_> {
                 callee,
                 args,
                 ret_ty,
+                c_signature,
             } => {
-                let ef = self.extern_fns[callee.as_str()];
                 let mut operands = Vec::with_capacity(args.len());
-                for (a, p) in args.iter().zip(ef.params.iter()) {
+                for (a, &c) in args.iter().zip(&c_signature.params) {
                     let v = get(a)?;
-                    let reg = self.emit_llvm_coerce(&v, &p.ty, ir);
-                    operands.push(format!("{} {reg}", self.llvm_ty(&p.ty)));
+                    let reg = self.value_to_c(&v, c, ir);
+                    operands.push(format!("{} {reg}", self.c_param(c, &v.ty)));
                 }
+                let operands = operands.join(", ");
+                let result = self.c_result(c_signature.ret, ret_ty);
                 if *ret_ty == TypeExpr::Unit {
-                    ir.push_str(&format!("  call void @{callee}({})\n", operands.join(", ")));
+                    ir.push_str(&format!("  call {result} @{callee}({operands})\n"));
                     Ok("0".into())
                 } else {
-                    let rlty = self.llvm_ty(ret_ty);
                     let out = self.tmp();
-                    ir.push_str(&format!(
-                        "  {out} = call {rlty} @{callee}({})\n",
-                        operands.join(", ")
-                    ));
-                    Ok(out)
+                    ir.push_str(&format!("  {out} = call {result} @{callee}({operands})\n"));
+                    Ok(self.value_from_c(out, c_signature.ret, ir))
                 }
             }
             SsaOp::Call { callee, args, .. } => {

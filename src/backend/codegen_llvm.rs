@@ -1,3 +1,4 @@
+mod c_abi;
 mod operations;
 mod ssa;
 
@@ -445,20 +446,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i8 @axiom_out_write_exec_file(ptr)\n");
     for (symbol, ef) in &cg.extern_fns {
         // The runtime prelude already declares these two libc functions.
-        if matches!(*symbol, "malloc" | "free") {
-            continue;
+        if !matches!(*symbol, "malloc" | "free") {
+            header.push_str(&cg.c_declaration(ef));
         }
-        let p_tys: Vec<String> = ef.params.iter().map(|p| cg.llvm_ty(&p.ty)).collect();
-        header.push_str(&format!(
-            "declare {} @{}({})\n",
-            if ef.ret_ty == TypeExpr::Unit {
-                "void".into()
-            } else {
-                cg.llvm_ty(&ef.ret_ty)
-            },
-            symbol,
-            p_tys.join(", ")
-        ));
     }
     header.push_str("declare i32 @printf(ptr, ...)\n");
     header.push_str("declare void @axiom_fault(i32) cold noreturn\n");

@@ -799,10 +799,20 @@ impl X86Emitter {
                 callee,
                 args,
                 ret_ty,
+                c_signature,
             } => {
+                c_signature.refuse_f32(callee)?;
                 let expect_f64 = *ret_ty == TypeExpr::F64;
                 let is_bool_ret = *ret_ty == TypeExpr::Bool;
                 self.emit_x86_c_runtime_call(callee, args, layout, is_bool_ret, Some(expect_f64))?;
+                // C leaves the rest of the register undefined.
+                match c_signature.ret {
+                    CType::U8 => self.emit(&[0x0f, 0xb6, 0xc0]), // MOVZX EAX, AL
+                    CType::U16 => self.emit(&[0x0f, 0xb7, 0xc0]), // MOVZX EAX, AX
+                    CType::U32 => self.emit(&[0x89, 0xc0]),      // MOV EAX, EAX
+                    CType::I32 => self.emit(&[0x48, 0x98]),      // CDQE
+                    CType::F32 | CType::Bool | CType::Word | CType::Aggregate => {}
+                }
                 if layout.val_words.get(&inst.id).copied().unwrap_or(0) > 0 {
                     self.emit_store_val_word_rax(layout, inst.id, 0);
                 }

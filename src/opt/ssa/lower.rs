@@ -4,6 +4,7 @@
 //! so LLVM, ARM64 JIT, and x86_64 JIT consume ONE unified SSA IR with ZERO AST fallback.
 
 mod expr;
+mod extern_call;
 mod methods;
 mod parallel;
 mod promote;
@@ -352,6 +353,33 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             _ => Err("ssa lower: mut arg must be a variable or struct field".into()),
         }
+    }
+
+    fn int(&mut self, value: i128, span: Span) -> ValueId {
+        self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(value), span)
+    }
+
+    fn word(&mut self, op: BinOp, lhs: ValueId, rhs: ValueId, span: Span) -> ValueId {
+        self.binary(&TypeExpr::U64, op, lhs, rhs, span)
+    }
+
+    fn binary(
+        &mut self,
+        ty: &TypeExpr,
+        op: BinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        span: Span,
+    ) -> ValueId {
+        self.emit_ty(ty.clone(), SsaOp::BinOp { op, lhs, rhs }, span)
+    }
+
+    /// The fault of an integer that does not fit, if `cond`. A checked add faults even if nothing
+    /// reads its result.
+    fn overflow_if(&mut self, cond: ValueId, span: Span) {
+        let one = self.coerce(cond, &TypeExpr::U64, span);
+        let most = self.int(u64::MAX as i128, span);
+        self.word(BinOp::Add, most, one, span);
     }
 
     fn coerce(&mut self, val: ValueId, target: &TypeExpr, span: Span) -> ValueId {

@@ -733,7 +733,9 @@ impl Arm64Emitter {
                 callee,
                 args,
                 ret_ty,
+                c_signature,
             } => {
+                c_signature.refuse_f32(callee)?;
                 let expect_f64 = *ret_ty == TypeExpr::F64;
                 let is_bool_ret = *ret_ty == TypeExpr::Bool;
                 self.emit_arm64_c_runtime_call(
@@ -743,6 +745,17 @@ impl Arm64Emitter {
                     is_bool_ret,
                     Some(expect_f64),
                 )?;
+                // C leaves the rest of the register undefined.
+                let extend = match c_signature.ret {
+                    CType::U8 => Some(enc_and_lowmask_x(0, 0, 8)),
+                    CType::U16 => Some(enc_and_lowmask_x(0, 0, 16)),
+                    CType::U32 => Some(enc_and_lowmask_x(0, 0, 32)),
+                    CType::I32 => Some(0x9340_7c00), // SXTW X0, W0
+                    CType::F32 | CType::Bool | CType::Word | CType::Aggregate => None,
+                };
+                if let Some(extend) = extend {
+                    self.emit(extend);
+                }
                 if layout.val_words.get(&inst.id).copied().unwrap_or(0) > 0 {
                     self.emit_store_val_word(layout, inst.id, 0, 0);
                 }

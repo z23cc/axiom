@@ -608,22 +608,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     return Ok(self.emit_unit(*span));
                 }
                 if let Some(&ef) = self.module.extern_fns.get(callee.as_str()) {
-                    let mut cargs = Vec::with_capacity(args.len());
-                    for (arg, param) in args.iter().zip(ef.params.iter()) {
-                        let v = self.lower_expr(&arg.expr, env)?;
-                        let cv = self.coerce(v, &param.ty, *span);
-                        cargs.push(cv);
-                    }
-                    let rty = unwrap_ty(&ef.ret_ty);
-                    return Ok(self.emit_ty(
-                        rty.clone(),
-                        SsaOp::ExternCall {
-                            callee: ef.link_name.clone(),
-                            args: cargs,
-                            ret_ty: rty,
-                        },
-                        *span,
-                    ));
+                    return self.lower_extern_call(ef, args, env, *span);
                 }
                 let unknown = || match callee.strip_prefix(REFUSED_CALL) {
                     Some(reason) => format!("ssa lower: {reason}"),

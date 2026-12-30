@@ -234,6 +234,7 @@ fn format_extern_fn(ef: &ExternFnDef) -> String {
         trusted_stdlib: _,
         is_priv: _,
         origin_module: _,
+        c_signature: _,
         span: _,
     } = ef;
     let uses = uses
