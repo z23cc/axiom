@@ -702,11 +702,12 @@ fn emit_wasm_body_from_ssa(
                         return None;
                     }
                 }
-                SsaOp::Call { callee, args, .. } => {
-                    if !fn_indices.contains_key(callee) {
-                        return None;
-                    }
-                    if args.iter().any(|(m, _)| *m == ParamMode::Mut) {
+                SsaOp::Call { callee, .. } => {
+                    // This form passes a struct field by field, but a helper takes its address.
+                    if !fn_defs
+                        .get(callee)
+                        .is_some_and(|f| is_wasm_compilable_fn(f))
+                    {
                         return None;
                     }
                 }
