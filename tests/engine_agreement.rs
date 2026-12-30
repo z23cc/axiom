@@ -3208,11 +3208,10 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
              s"
         ),
         format!("{numbers} for x in v {{ let mut w = v; w[3] = 100; s += x; }} s"),
-        format!(
-            "{numbers} let mut m = Map<u64, Vec<u64>>.new(); m.set(0, v);
-             for x in v {{ let mut w = m.get(0); w[3] = 100; s += x; }}
+        "let mut s = 0; let mut m = Map<u64, Vec<u64>>.new(); m.set(0, [1, 2, 3, 4]);
+             let v = m.get(0); for x in v { let mut w = m.get(0); w[3] = 100; s += x; }
              s"
-        ),
+        .to_string(),
         format!("{numbers} for x in v {{ s += x + set(v); }} s"),
         format!("{numbers} each(v, |x| if true {{ v[3] = 100; x }} else {{ 0 }})"),
         "let mut v = bytes(); let mut s = 0; for x in v { v[3] = 100; s += x; } s".to_string(),
@@ -3253,8 +3252,8 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
 /// The change can come through another name, a map, a method or a closure.
 #[test]
 fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
-    let map = "let v = [10, 20, 30]; let mut s = 0;
-         let mut m: Map<u64, Vec<u64>> = Map.new(); m.set(0, v);";
+    let map = "let mut m: Map<u64, Vec<u64>> = Map.new(); m.set(0, [10, 20, 30]);
+         let v = m[0]; let mut s = 0;";
     let holder = "let mut h = Holder { v: [10, 20, 30] }; let mut s = 0;";
     for body in [
         "let v: Vec<i64> = [-10, -4]; let mut w: Vec<i64> = v; let mut s: i64 = 0;

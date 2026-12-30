@@ -345,7 +345,7 @@ impl Checker<'_> {
                 let peeled_body = Self::peel_transparent_expr(&arm.body);
                 if let Expr::Var(vn, vspan) = peeled_body {
                     if let Some(vinfo) = arm_env.get(vn).cloned() {
-                        if !vinfo.owned {
+                        if !self.is_owned(&vinfo) {
                             self.error(
                                 "MVS_BORROW_ESCAPE_RETURN",
                                 &f.name,
@@ -368,7 +368,7 @@ impl Checker<'_> {
                         match Self::peel_transparent_expr(scrutinee) {
                             Expr::Var(sv, sspan) => {
                                 if let Some(sinfo) = base_env.get(sv).cloned() {
-                                    if !sinfo.owned {
+                                    if !self.is_owned(&sinfo) {
                                         self.error(
                                             "MVS_MOVE_FROM_BORROW",
                                             &f.name,
@@ -420,6 +420,7 @@ impl Checker<'_> {
                     }
                 }
             }
+            self.note_tail(&arm.body, &arm_env);
             if !expr_always_leaves(&arm.body) {
                 paths.push(std::mem::take(&mut self.moves));
             }
@@ -658,6 +659,18 @@ impl Checker<'_> {
                     Expr::Var(vn, vspan) => {
                         if let Some(vinfo) = env.get(vn).cloned() {
                             closures.push((vinfo.binding_id, *vspan));
+                            if self.is_owned_heap_handle_ty(&fret) && self.closure_lends(&vinfo) {
+                                self.error(
+                                    "MVS_BORROW_ESCAPE_RETURN",
+                                    &f.name,
+                                    *vspan,
+                                    format!(
+                                        "the closure '{vn}' returns a value that it only borrows ({}), but '{call_name}' keeps what it gets",
+                                        fret.display()
+                                    ),
+                                    vec!["return a new value from the closure".into()],
+                                );
+                            }
                             if let Some((vp, vr)) = vinfo.ty.parse_fn_type() {
                                 if target_fn.origin_module.as_deref() == Some("<stdlib>/std_result")
                                 {
@@ -904,7 +917,7 @@ impl Checker<'_> {
             Expr::Var(name, var_span) => {
                 let borrowed = env
                     .get(name)
-                    .filter(|info| !info.owned && self.is_owned_heap_handle_ty(&info.ty))
+                    .filter(|info| !self.is_owned(info) && self.is_owned_heap_handle_ty(&info.ty))
                     .map(|info| info.ty.display());
                 if let Some(ty) = borrowed {
                     self.error(

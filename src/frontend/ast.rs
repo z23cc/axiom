@@ -6,6 +6,13 @@ pub struct Span {
     pub end: usize,
 }
 
+impl Span {
+    /// The place as a key.
+    pub(crate) fn place(self) -> (usize, usize, usize, usize) {
+        (self.line, self.col, self.start, self.end)
+    }
+}
+
 /// Position is not meaning: moving or reformatting code must not change its hash
 /// (`frontend::fn_key` builds cache keys from it).
 impl std::hash::Hash for Span {

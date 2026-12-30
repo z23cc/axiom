@@ -494,7 +494,9 @@ impl Checker<'_> {
                         if let Some(root) = expr_root_var(&a.expr) {
                             if outer_vars.contains(&root) && !inner_vars.contains(&root) {
                                 if let Some(vi) = env.get(&root) {
-                                    if !vi.owned && self.is_non_channel_owned_handle_ty(&vi.ty) {
+                                    if !self.is_owned(vi)
+                                        && self.is_non_channel_owned_handle_ty(&vi.ty)
+                                    {
                                         self.error(
                                             "MVS_MOVE_FROM_BORROW",
                                             fn_name,
@@ -590,7 +592,9 @@ impl Checker<'_> {
                         if let Some(root) = expr_root_var(&a.expr) {
                             if outer_vars.contains(&root) && !inner_vars.contains(&root) {
                                 if let Some(vi) = env.get(&root) {
-                                    if !vi.owned && self.is_non_channel_owned_handle_ty(&vi.ty) {
+                                    if !self.is_owned(vi)
+                                        && self.is_non_channel_owned_handle_ty(&vi.ty)
+                                    {
                                         self.error(
                                             "MVS_MOVE_FROM_BORROW",
                                             fn_name,

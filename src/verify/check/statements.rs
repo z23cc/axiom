@@ -83,10 +83,11 @@ impl Checker<'_> {
                     );
                 }
                 let linear = self.is_linear_type(&final_ty);
-                let owned = !(self.is_owned_heap_handle_ty(&final_ty)
+                let guessed = ty.is_none() && Self::is_guess(value, env);
+                let owned = !((guessed || self.is_owned_heap_handle_ty(&final_ty))
                     && self.expr_may_borrow_handle(value, env));
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
-                vi.guessed = ty.is_none() && Self::is_guess(value, env);
+                vi.guessed = guessed;
                 self.note_value(&vi, value, env);
                 self.check_contract_alias(&vi, value, f, env);
                 self.bind(env, name, vi, f, *span);
@@ -110,7 +111,8 @@ impl Checker<'_> {
                                 );
                             }
                             let moved = self.moves.moved.get(&info.binding_id);
-                            if info.moved && moved.is_none_or(|m| m.direct) {
+                            let gets_new_value = self.is_container_ty(&info.ty) && !info.linear;
+                            if info.moved && moved.is_none_or(|m| m.direct) && !gets_new_value {
                                 self.error(
                                     "AFFINE_USE_AFTER_MOVE",
                                     &f.name,
@@ -333,12 +335,11 @@ impl Checker<'_> {
                 }
                 if let LValue::Var(name, _) = target {
                     if let Some(info) = env.get(name).cloned() {
-                        if self.is_owned_heap_handle_ty(&info.ty)
-                            && self.expr_may_borrow_handle(value, env)
-                        {
-                            self.borrowers.insert(info.binding_id);
-                        }
+                        let borrows = self.expr_may_borrow_handle(value, env);
                         self.note_value(&info, value, env);
+                        if borrows && self.is_owned_heap_handle_ty(&info.ty) {
+                            self.moves.borrowed.insert(info.binding_id);
+                        }
                         self.check_contract_alias(&info, value, f, env);
                         if !self.moves.moved.contains_key(&info.binding_id) {
                             let info = VarInfo {
@@ -360,7 +361,7 @@ impl Checker<'_> {
                     let peeled_ret = Self::peel_transparent_expr(v);
                     if let Expr::Var(vn, vspan) = peeled_ret {
                         if let Some(vinfo) = env.get(vn) {
-                            if !vinfo.owned && self.is_owned_heap_handle_ty(&vinfo.ty) {
+                            if !self.is_owned(vinfo) && self.is_owned_heap_handle_ty(&vinfo.ty) {
                                 self.error(
                                     "MVS_BORROW_ESCAPE_RETURN",
                                     &f.name,

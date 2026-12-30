@@ -126,9 +126,11 @@ fn swapped_containers_do_not_share() {
 }
 
 #[test]
-fn a_new_value_replaces_one_that_was_moved_through_another_name() {
+fn a_new_value_replaces_one_that_was_moved() {
     gives(&[
         ("let mut a = mk(1); let t = a; eat(take t); a = mk(9); END a[0] * 100 + j[0]", "977"),
+        ("let mut a = mk(1); eat(take a); a = mk(9); END a[0] * 100 + j[0]", "977"),
+        ("let mut a = mk(1); let mut n = 0; for i in 0..4 { if i % 2 == 0 { n += eat(take a); a = mk(i); } } END n * 1000 + a[0] * 100 + j[0]", "4277"),
         (
             "let mut buf = mk(0); let c = Channel<Vec<u64>>.new(4); for i in 0..3 { buf.push(i); let full = buf; c.send(take full); buf = Vec.new(); } END let r = c.recv(); r.len() * 1000 + buf.len() * 100 + j[0]",
             "3077",
@@ -147,7 +149,6 @@ fn a_new_value_replaces_one_that_was_moved_through_another_name() {
             "18",
         ),
     ]);
-    moved(&["let mut a = mk(1); eat(take a); a = mk(9); a[0]"]);
 }
 
 #[test]

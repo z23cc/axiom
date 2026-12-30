@@ -409,7 +409,7 @@ impl Checker<'_> {
                                 match Self::peel_transparent_expr(fexpr) {
                                     Expr::Var(vn, vspan) => {
                                         if let Some(info) = env.get(vn).cloned() {
-                                            if !info.owned {
+                                            if !self.is_owned(&info) {
                                                 self.error(
                                                     "MVS_MOVE_FROM_BORROW",
                                                     &f.name,
@@ -535,7 +535,7 @@ impl Checker<'_> {
                                     match peeled {
                                         Expr::Var(vn, vspan) => {
                                             if let Some(info) = env.get(vn).cloned() {
-                                                if !info.owned {
+                                                if !self.is_owned(&info) {
                                                     self.error(
                                                         "MVS_MOVE_FROM_BORROW",
                                                         &f.name,
@@ -993,7 +993,7 @@ impl Checker<'_> {
                         match Self::peel_transparent_expr(tail) {
                             Expr::Var(vn, vspan) => {
                                 if let Some(vinfo) = then_env.get(vn).cloned() {
-                                    if !vinfo.owned {
+                                    if !self.is_owned(&vinfo) {
                                         self.error(
                                             "MVS_BORROW_ESCAPE_RETURN",
                                             &f.name,
@@ -1036,7 +1036,7 @@ impl Checker<'_> {
                         match Self::peel_transparent_expr(tail) {
                             Expr::Var(vn, vspan) => {
                                 if let Some(vinfo) = else_env.get(vn).cloned() {
-                                    if !vinfo.owned {
+                                    if !self.is_owned(&vinfo) {
                                         self.error(
                                             "MVS_BORROW_ESCAPE_RETURN",
                                             &f.name,
@@ -1135,7 +1135,8 @@ impl Checker<'_> {
                         if let Some(op) = eff_def.ops.iter().find(|o| o.name == arm.op_name) {
                             let mut arm_env = env.clone();
                             for (pname, op_param) in arm.params.iter().zip(op.params.iter()) {
-                                let vi = self.new_var(op_param.ty.clone(), false, false, true);
+                                let owned = !self.is_owned_heap_handle_ty(&op_param.ty);
+                                let vi = self.new_var(op_param.ty.clone(), false, false, owned);
                                 self.bind(&mut arm_env, pname, vi, f, arm.span);
                             }
                             let aty = self.check_expr(
@@ -1146,6 +1147,22 @@ impl Checker<'_> {
                                 Some(&op.ret_ty),
                                 in_contract,
                             );
+                            if self.is_owned_heap_handle_ty(&op.ret_ty)
+                                && self.expr_may_borrow_handle(&arm.body, &arm_env)
+                            {
+                                self.error(
+                                    "MVS_BORROW_ESCAPE_RETURN",
+                                    &f.name,
+                                    arm.body.span(),
+                                    format!(
+                                        "handler arm '{}.{}' cannot return a value that it only borrows ({})",
+                                        effect,
+                                        arm.op_name,
+                                        op.ret_ty.display()
+                                    ),
+                                    vec!["make a new value for the result".into()],
+                                );
+                            }
                             if !self.type_assignable(&aty, &op.ret_ty) {
                                 self.error(
                                     "TYPE_MISMATCH",
@@ -1191,9 +1208,8 @@ impl Checker<'_> {
             Expr::Closure { params, body, span } => {
                 let mut cenv = self.captured_env(env);
                 for p in params {
-                    let mut vi = self.new_var(TypeExpr::U64, false, false, true);
-                    vi.guessed = true;
-                    self.bind(&mut cenv, p, vi, f, *span);
+                    let id = self.new_var(TypeExpr::U64, false, false, false).binding_id;
+                    self.bind(&mut cenv, p, Self::closure_param(id), f, *span);
                 }
                 let ret_ty = self.check_closure_body(body, f, active_tier, cenv, None, in_contract);
                 TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret_ty.display()))
@@ -1275,7 +1291,7 @@ impl Checker<'_> {
                             match Self::peel_transparent_expr(inner) {
                                 Expr::Var(vn, vspan) => {
                                     if let Some(info) = env.get(vn).cloned() {
-                                        if !info.owned {
+                                        if !self.is_owned(&info) {
                                             self.error(
                                                 "MVS_MOVE_FROM_BORROW",
                                                 &f.name,
@@ -1369,7 +1385,7 @@ impl Checker<'_> {
                             match Self::peel_transparent_expr(inner) {
                                 Expr::Var(vn, vspan) => {
                                     if let Some(info) = env.get(vn).cloned() {
-                                        if !info.owned {
+                                        if !self.is_owned(&info) {
                                             self.error(
                                                 "MVS_MOVE_FROM_BORROW",
                                                 &f.name,

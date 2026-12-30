@@ -829,7 +829,9 @@ impl Checker<'_> {
                                             );
                                 }
                                 if self_param.mode == ParamMode::Take {
-                                    if !vinfo.owned && self.is_owned_heap_handle_ty(&vinfo.ty) {
+                                    if !self.is_owned(&vinfo)
+                                        && self.is_owned_heap_handle_ty(&vinfo.ty)
+                                    {
                                         self.error(
                                                     "MVS_MOVE_FROM_BORROW",
                                                     &f.name,
@@ -1447,7 +1449,7 @@ impl Checker<'_> {
             );
             return;
         }
-        let not_owned = env.get(&vn).filter(|info| !info.owned);
+        let not_owned = env.get(&vn).filter(|info| !self.is_owned(info));
         if let Some(ty_disp) = not_owned.map(|info| info.ty.display()) {
             self.error(
                 "MVS_MOVE_FROM_BORROW",

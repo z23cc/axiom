@@ -330,10 +330,10 @@ fn growing_calls_can_run_without_native_specialization() {
           fn main() -> u64 { f(1, "a", true, 1.5, Vec<str>.new(), 3) }"#, 0),
         ("module m
           fn half<T>(v: T) -> T { v / 2 }
-          fn rec<T>(x: T, y: i64, n: u64) -> i64 {
-              if n == 0 { half(y) } else { if n % 2 == 0 { rec(taint(x), y, n - 1) } else { rec([x], y, n - 1) } }
+          fn rec<T>(take x: T, y: i64, n: u64) -> i64 {
+              if n == 0 { half(y) } else { if n % 2 == 0 { rec(take taint(x), y, n - 1) } else { rec(take [x], y, n - 1) } }
           }
-          fn main() -> i64 { rec(7, -9, 45) + half(-7) }", -7),
+          fn main() -> i64 { rec(take 7, -9, 45) + half(-7) }", -7),
     ] {
         let (out, _) = cli(source, &["run"], 0);
         assert!(out.trim_end().ends_with(&format!("=> {value}")), "{source}\n{out}");

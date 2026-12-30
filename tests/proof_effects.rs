@@ -1307,15 +1307,15 @@ fn index_assignment_and_call_argument_evaluation_order() {
 }
 
 #[test]
-fn copying_a_struct_that_holds_a_vector_falls_back() {
+fn a_change_in_a_struct_that_a_vector_holds_falls_back() {
     for source in [
         "struct P { v: Vec<u64> }
          fn f() -> u64 ensures |r| { r == 1 } {
-             let p = P { v: [1] }; let mut w = [p]; w[0].v.push(2); p.v.len()
+             let p = P { v: [1] }; let mut w = [p]; w[0].v.push(2); w[0].v.len()
          }",
         "struct P { v: Vec<u64> }
          fn f() -> u64 ensures |r| { r == 1 } {
-             let p = P { v: [1] }; let mut w = Vec<P>.new(); w.push(p); w[0].v.push(2); p.v.len()
+             let p = P { v: [1] }; let mut w = Vec<P>.new(); w.push(p); w[0].v.push(2); w[0].v.len()
          }",
     ] {
         assert_statuses(source, &[("f", FallbackSim)]);
@@ -1387,18 +1387,18 @@ fn container_aliased_through_tier_block_method_or_effect_falls_back() {
             "victim",
         ),
         (
-            "fn id(v: Vec) -> Vec { @server { v } }
+            "fn grow(v: Vec) -> u64 { let mut w = @server { v }; w.push(3); 0 }
              fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
-                 let mut w = id(v); w.push(3); v.len()
+                 grow(v); v.len()
              }",
             "victim",
         ),
         (
             "struct H { v: Vec }
-             fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
-                 let mut w = H { v: @server { v } }; w.v.push(3); v.len()
+             fn f() -> u64 ensures |r| { r == 0 } {
+                 let h = H { v: Vec.new() }; let mut w = @server { h.v }; w.push(3); h.v.len()
              }",
-            "victim",
+            "f",
         ),
         (
             "struct B { n: u64 }

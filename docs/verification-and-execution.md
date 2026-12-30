@@ -195,4 +195,28 @@ fn main() -> u64 uses { Console, Ffi } {
 
 Declare an `extern fn` with the number types of its C prototype: `i32` for `int`, `u8` for `unsigned char`. Every engine passes and reads exactly these types. An argument that does not fit stops the program with an overflow, and a proof has to show that it fits. A result has only the bits of its declared type, so `abs(-300)` declared as `-> u8` is 44. A C function leaves the other bits of the register undefined. If an `int` is declared as `i64`, those bits become part of the number. A proof knows that a result is in the range of its C type, and nothing else about it. It does not assume the condition of an alias such as `type Port = u16 where self > 0`.
 
+### What a container keeps
+
+A vector owns its elements, and a map owns its values. When the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
+
+A value that is only borrowed cannot go into a container, because it already has an owner. The error is `MVS_MOVE_FROM_BORROW`. Borrowed values are a parameter without `take`, a field of a struct, an element (`v[i]`, `v.get(i)`), the variable of a `for` over a vector, and the parameters and captures of a closure. A variable that gets one of these with `y = x` borrows it too. Take the value over, or keep a copy:
+
+```axiom
+fn add_row(mut grid: Vec<Vec<u64>>, take row: Vec<u64>) { grid.push(row); }
+fn add_copy(mut grid: Vec<Vec<u64>>, row: Vec<u64>) { grid.push(row.slice(0, row.len())); }
+fn main() -> u64 {
+    let mut grid = Vec<Vec<u64>>.new();
+    let first = [1, 2];
+    add_copy(mut grid, first);
+    add_row(mut grid, take first);
+    grid.len()
+}
+```
+
+`let w = v` moves nothing. It gives the same vector a second name.
+
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them, and only the interpreter runs a vector whose elements have a `drop`. A container does not free its elements yet.
+
+### Native code
+
 LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Time`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.

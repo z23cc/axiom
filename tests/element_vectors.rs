@@ -144,6 +144,19 @@ fn a_container_keeps_only_what_nothing_else_owns() {
         ),
         ("let f = |i| [x].len() + i; f(1);", owned_by_another),
         ("put(mut g, x);", owned_by_another),
+        ("let same = |i| i; g.push(same(x));", owned_by_another),
+        (
+            "let same = |i| i; let y = same(x); g.push(y);",
+            owned_by_another,
+        ),
+        (
+            "g.push(handle x with Ask { ask(i) => i });",
+            owned_by_another,
+        ),
+        (
+            "let mut m = Map<u64,T>.new(); g.push(m.get_or(1, x));",
+            owned_by_another,
+        ),
         ("let y = new(); g.push(y); g.push(y);", moved),
         ("let y = new(); g[0] = y; read(y);", moved),
         ("let y = new(); let n: Vec<T> = [y, y];", moved),
@@ -173,6 +186,7 @@ struct Bag {{ on: bool, row: Vec<u64> }}
 enum Three {{ One, Owner {{ row: Vec<u64> }} }}
 struct Res {{ id: u64 }}
 impl Drop for Res {{ fn drop(self) uses {{ Log }} {{ Log.insert(self.id); }} }}
+effect Ask {{ fn ask(i: u64) -> u64; }}
 struct Holder {{ v: Vec<{ty}> }}
 struct Box {{ x: {ty} }}
 fn new() -> {ty} {{ {new} }}
@@ -186,6 +200,65 @@ fn main() -> u64 {{ 1 }}",
             let (out, err) = cli(&source, &["check"], 2);
             assert!((out + &err).contains(reason), "{ty}: {body}\n{err}");
         }
+    }
+}
+
+const ROWS: &str = "
+effect Ask { fn ask(x: Vec<u64>) -> Vec<u64>; }
+struct Bag { row: Vec<u64> }
+fn row(n: u64) -> Vec<u64> { let mut v = Vec.new(); for i in 0..n { v.push(n); } v }
+fn eat(take x: Vec<u64>) -> u64 { x.len() }
+fn call(f: fn(Vec<u64>) -> Vec<u64>, x: Vec<u64>) -> Vec<u64> { f(x) }
+fn all(g: Vec<Vec<u64>>) -> u64 { let mut s = 0; for x in g { s = s * 10 + x.len(); } s }
+fn reuse() -> u64 { let mut s = 0; for i in 0..40 { let r = row(i % 8); s += r.len(); } s }
+";
+
+/// `y` gets a borrowed value and keeps it on one path.
+#[test]
+fn a_borrowed_value_stays_borrowed_under_another_name() {
+    for body in [
+        "let mut y = row(1); y = x; y",
+        "let mut y = row(1); y = x; return y;",
+        "let mut y = row(1); if x.len() > 1 { y = x; } y",
+        "let mut y = row(1); y = x; eat(take y); row(1)",
+        "let mut y = row(1); y = x; let b = Bag { row: y }; row(1)",
+        "if x.len() > 1 { let mut y = row(1); y = x; y } else { row(1) }",
+        "match x.len() { 1 => row(1), n => if n > 2 { let mut y = row(1); y = x; y } else { row(1) } }",
+        "let mut y = row(1); for i in 0..3 { eat(take y); y = x; } row(1)",
+        "let mut y = row(1); let mut z = row(2); for i in 0..3 { eat(take y); y = z; z = x; } row(1)",
+        "let mut y = row(1); while eat(take y) < 3 { y = x; } row(1)",
+        "handle x with Ask { ask(i) => i }",
+        "handle row(1) with Ask { ask(i) => i }",
+        "let same = |i| i; call(same, x)",
+    ] {
+        let source = format!("{ROWS}fn f(x: Vec<u64>) -> Vec<u64> {{ {body} }}\nfn main() -> u64 {{ 1 }}");
+        let (out, err) = cli(&source, &["check"], 2);
+        assert!((out + &err).contains("borrow"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn a_variable_gets_a_new_value_after_a_container_kept_the_old_one() {
+    for (body, value) in [
+        ("let mut y = row(2); g.push(y); y = row(3); g.push(y); y = row(4); reuse(); all(g) * 10 + y.len()", "234"),
+        ("let mut y = row(0); for i in 0..5 { y.push(i); if y.len() == 2 { g.push(y); y = row(1); } } g.push(y); reuse(); all(g)", "22221"),
+        ("let mut y = row(2); y = g0[0]; let n = y.len(); y = row(n); g.push(y); reuse(); all(g) * 10 + all(g0)", "55"),
+        ("let mut y = row(1); if g0.len() > 0 { g.push(y); y = row(2); } else { y = row(3); } reuse(); all(g) * 10 + y.len()", "12"),
+    ] {
+        let source = format!("{ROWS}fn main() -> u64 {{ let mut g = Vec<Vec<u64>>.new(); let g0: Vec<Vec<u64>> = [row(5)]; {body} }}");
+        runs(&source, ALL, value);
+    }
+}
+
+#[test]
+fn the_error_says_how_a_container_can_keep_the_value() {
+    let source = "fn add(mut g: Vec<Vec<u64>>, x: Vec<u64>) { g.push(x); }\nfn main() -> u64 { 1 }";
+    let (out, _) = cli(source, &["check"], 2);
+    for advice in [
+        "change parameter 'x' to `take x: Vec`",
+        "keep a copy: `x.slice(0, x.len())`",
+    ] {
+        assert!(out.contains(advice), "{out}");
     }
 }
 

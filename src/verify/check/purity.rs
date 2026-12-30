@@ -165,7 +165,7 @@ impl Checker<'_> {
                 Some(p) if p.mode == ParamMode::Mut => {
                     name == "self" && belongs(self.module, &caller.origin_module)
                 }
-                _ => var.owned,
+                _ => self.is_owned(var),
             };
             if !var.mutable || !owner || self.moves.shared.others(var.binding_id).next().is_some() {
                 return false;

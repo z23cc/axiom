@@ -371,7 +371,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         loop_depth: 0,
         next_binding_id: 1,
         moves: Moves::default(),
-        borrowers: BTreeSet::new(),
+        borrowing_tails: BTreeMap::new(),
         changes: Vec::new(),
         loop_exits: LoopExits::default(),
         closure_code: BTreeMap::new(),
@@ -738,8 +738,8 @@ struct Checker<'m> {
     loop_depth: usize,
     next_binding_id: usize,
     moves: Moves,
-    /// The variables that an assignment gave a borrowed value.
-    borrowers: BTreeSet<usize>,
+    /// By the place of the value of a block or an arm: whether it is only borrowed.
+    borrowing_tails: BTreeMap<(usize, usize, usize, usize), bool>,
     /// The variables that the code so far changed or moved, in this order.
     changes: Vec<usize>,
     loop_exits: LoopExits,
@@ -767,6 +767,8 @@ struct Moves {
     /// Two variables that have the same value on one of the paths to this point, or of which one
     /// borrows from the other.
     shared: Pairs,
+    /// The variables that an assignment gave a value which another one owns.
+    borrowed: BTreeSet<usize>,
 }
 
 /// Pairs of variables. `b` is a bit at `(a, b / 64)` and `a` is one at `(b, a / 64)`, because the
@@ -834,6 +836,7 @@ impl Moves {
             self.shared.insert(var, other);
         }
         self.moved.remove(&var);
+        self.borrowed.remove(&var);
     }
 
     /// Moves the value of `var` away from all variables that share it.
@@ -860,6 +863,7 @@ impl Moves {
             here.direct |= there.direct;
         }
         self.shared.join(&other.shared);
+        self.borrowed.extend(&other.borrowed);
     }
 
     /// What the next turn of a loop starts with after this one, for the variables `outer` from
@@ -870,6 +874,7 @@ impl Moves {
         Moves {
             moved: moved.map(|(var, m)| (*var, m.clone())).collect(),
             shared: self.shared.among(outer),
+            borrowed: self.borrowed.intersection(outer).copied().collect(),
         }
     }
 }
@@ -1070,54 +1075,16 @@ impl Checker<'_> {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
-                method == "get"
+                matches!(method.as_str(), "get" | "get_or")
                     && env
                         .get(receiver)
-                        .is_some_and(|v| self.is_container_ty(&v.ty))
+                        .is_some_and(|v| v.guessed || self.is_container_ty(&v.ty))
             }
-            Expr::MethodCallExpr { method, .. } => method == "get",
+            Expr::MethodCallExpr { method, .. } => {
+                matches!(method.as_str(), "get" | "get_or")
+            }
             _ => false,
         }
-    }
-
-    pub(super) fn block_tail_may_borrow_handle(
-        &self,
-        blk: &Block,
-        env: &BTreeMap<String, VarInfo>,
-    ) -> bool {
-        if block_always_terminates(blk) {
-            return false;
-        }
-        let Some(ref tail) = blk.tail else {
-            return false;
-        };
-        let mut local_env = env.clone();
-        for s in &blk.stmts {
-            if let Stmt::Let {
-                name,
-                ty,
-                value,
-                mutable,
-                ..
-            } = s
-            {
-                let borrowed = self.expr_may_borrow_handle(value, &local_env);
-                let inferred_ty = ty.clone().unwrap_or(TypeExpr::Unit);
-                let vi = VarInfo {
-                    ty: inferred_ty,
-                    guessed: false,
-                    match_bounds: None,
-                    mutable: *mutable,
-                    linear: false,
-                    moved: false,
-                    moved_line: None,
-                    owned: !borrowed,
-                    binding_id: 0,
-                };
-                local_env.insert(name.clone(), vi);
-            }
-        }
-        self.expr_may_borrow_handle(tail, &local_env)
     }
 
     /// Whether the value of `arm` is a field of the variant that its pattern binds.
@@ -1131,11 +1098,32 @@ impl Checker<'_> {
         matches!(Self::peel_transparent_expr(expr), Expr::Var(v, _) if v == b)
     }
 
+    /// Whether the variable owns its value here. What it got last decides, not only its `let`.
+    pub(super) fn is_owned(&self, var: &VarInfo) -> bool {
+        var.owned && !self.moves.borrowed.contains(&var.binding_id)
+    }
+
+    /// Notes whether the value of a block or of an arm is only borrowed. Its variables are gone
+    /// when the expression around it asks.
+    pub(super) fn note_tail(&mut self, tail: &Expr, env: &BTreeMap<String, VarInfo>) {
+        let borrows = self.expr_may_borrow_handle(tail, env);
+        self.borrowing_tails.insert(tail.span().place(), borrows);
+    }
+
+    fn tail_may_borrow(&self, tail: &Expr) -> bool {
+        let noted = self.borrowing_tails.get(&tail.span().place());
+        !Self::expr_always_terminates(tail) && noted.is_none_or(|borrows| *borrows)
+    }
+
+    fn block_may_borrow(&self, block: &Block) -> bool {
+        let tail = block.tail.as_deref();
+        !block_always_terminates(block) && tail.is_some_and(|tail| self.tail_may_borrow(tail))
+    }
+
+    /// Whether another value can own what `e` gives. `check_expr` has seen `e`.
     pub(super) fn expr_may_borrow_handle(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
         match Self::peel_transparent_expr(e) {
-            Expr::Var(vn, _) => env
-                .get(vn)
-                .is_some_and(|v| !v.owned || self.borrowers.contains(&v.binding_id)),
+            Expr::Var(vn, _) => env.get(vn).is_some_and(|v| !self.is_owned(v)),
             Expr::FieldAccess { .. } => true,
             // The parser gives `v[i]` and a row of a table the same form.
             Expr::TableIndex { table, .. } => env.contains_key(table),
@@ -1144,15 +1132,60 @@ impl Checker<'_> {
             }
             Expr::IfExpr {
                 then_blk, else_blk, ..
-            } => {
-                self.block_tail_may_borrow_handle(then_blk, env)
-                    || self.block_tail_may_borrow_handle(else_blk, env)
-            }
-            Expr::Match { arms, .. } => arms.iter().any(|arm| {
-                !Self::expr_always_terminates(&arm.body)
-                    && self.expr_may_borrow_handle(&arm.body, env)
-            }),
-            _ => false,
+            } => self.block_may_borrow(then_blk) || self.block_may_borrow(else_blk),
+            Expr::TierRpc { body, .. } => self.block_may_borrow(body),
+            Expr::Match { arms, .. } => arms.iter().any(|arm| self.tail_may_borrow(&arm.body)),
+            Expr::Handle { body, .. } => self.expr_may_borrow_handle(body, env),
+            // A function gives only what it owns.
+            Expr::Call { callee, .. } => env.get(callee).is_some_and(|v| self.closure_lends(v)),
+            // `?` has moved the value out of its owner.
+            Expr::Try { .. }
+            | Expr::StructLit { .. }
+            | Expr::VariantLit { .. }
+            | Expr::VecLit { .. }
+            | Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::FormatStr { .. }
+            | Expr::Closure { .. }
+            | Expr::Hole { .. } => false,
+            Expr::Old(..)
+            | Expr::Declassify { .. }
+            | Expr::Sanitize { .. }
+            | Expr::Comptime { .. } => true,
+        }
+    }
+
+    /// Whether the closure in `var` can give back an argument or a value that it captured.
+    pub(super) fn closure_lends(&self, var: &VarInfo) -> bool {
+        let Some(code) = self.closure_code.get(&var.binding_id) else {
+            // A parameter: the call that passes a closure for it refuses one that lends.
+            return false;
+        };
+        let mut env = code.env.clone();
+        for param in &code.params {
+            env.insert(param.clone(), Self::closure_param(0));
+        }
+        self.expr_may_borrow_handle(&code.body, &env)
+    }
+
+    /// The parameter of a closure in a variable. Its type is a guess, and the closure only borrows
+    /// the value.
+    pub(super) fn closure_param(binding_id: usize) -> VarInfo {
+        VarInfo {
+            binding_id,
+            ty: TypeExpr::U64,
+            guessed: true,
+            match_bounds: None,
+            mutable: false,
+            linear: false,
+            owned: false,
+            moved: false,
+            moved_line: None,
         }
     }
 
@@ -1374,7 +1407,7 @@ impl Checker<'_> {
                 .push(tr.clone());
         }
         self.moves = Moves::default();
-        self.borrowers.clear();
+        self.borrowing_tails.clear();
         self.closure_code.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
@@ -1441,7 +1474,7 @@ impl Checker<'_> {
             let peeled_tail = Self::peel_transparent_expr(tail);
             if let Expr::Var(vn, vspan) = peeled_tail {
                 if let Some(vinfo) = env.get(vn) {
-                    if !vinfo.owned && self.is_owned_heap_handle_ty(&vinfo.ty) {
+                    if !self.is_owned(vinfo) && self.is_owned_heap_handle_ty(&vinfo.ty) {
                         self.error(
                             "MVS_BORROW_ESCAPE_RETURN",
                             &f.name,
@@ -1561,6 +1594,10 @@ impl Checker<'_> {
     ) {
         // With what the condition of a `while` moved.
         let no_turn = self.moves.clone();
+        let taken_by_cond = |var: &usize| {
+            let moved = |moves: &Moves| moves.moved.get(var).is_some_and(|m| m.direct);
+            moved(&no_turn) && !moved(before)
+        };
         let outer_exits = std::mem::take(&mut self.loop_exits);
         let reported = (self.diagnostics.len(), self.holes.len(), self.hole_counter);
         self.loop_depth += 1;
@@ -1589,6 +1626,15 @@ impl Checker<'_> {
         self.loop_exits = outer_exits;
         self.moves = before.clone();
         if let Some(moves) = next_turn {
+            if moves.borrowed.iter().any(taken_by_cond) {
+                self.error(
+                    "MVS_MOVE_FROM_BORROW",
+                    &f.name,
+                    body.span,
+                    "the condition of this loop takes a value that the body only borrows".into(),
+                    vec!["make a new value for the next turn".into()],
+                );
+            }
             self.check_loop_moves(cond, body, f, outer, &moves);
             self.moves.join(&moves);
         }
@@ -1644,7 +1690,9 @@ impl Checker<'_> {
             self.check_stmt(stmt, f, active_tier, env);
         }
         if let Some(ref tail) = blk.tail {
-            self.check_expr(tail, f, active_tier, env, expected_tail, false)
+            let ty = self.check_expr(tail, f, active_tier, env, expected_tail, false);
+            self.note_tail(tail, env);
+            ty
         } else {
             TypeExpr::Unit
         }

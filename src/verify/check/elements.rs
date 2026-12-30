@@ -3,7 +3,7 @@ use super::*;
 
 /// Whether `method` of a vector or a map keeps the value that it gets.
 pub(super) fn keeps_value(method: &str) -> bool {
-    matches!(method, "push" | "set" | "set_unchecked")
+    matches!(method, "push" | "set")
 }
 
 impl Checker<'_> {
@@ -26,22 +26,31 @@ impl Checker<'_> {
             _ => None,
         };
         if self.expr_may_borrow_handle(e, env) {
-            let (what, advice) = match var {
-                Some(name) => (
-                    format!("'{name}' ({ty}), which is only borrowed here"),
-                    format!("if '{name}' is a parameter, change it to `take {name}: {ty}`"),
-                ),
-                None => (
-                    format!("a {ty} that another value owns"),
-                    "make a new value for the container".into(),
-                ),
+            let what = match var {
+                Some(name) => format!("'{name}' ({ty}), which is only borrowed here"),
+                None => format!("a {ty} that another value owns"),
             };
+            let is_param = |name: &&String| f.params.iter().any(|p| p.name == **name);
+            let take = var.filter(is_param).map(|name| {
+                format!("take it over: change parameter '{name}' to `take {name}: {ty}`")
+            });
+            // Only these vectors have a `slice`, and it needs a value with a name.
+            let has_slice = matches!(ty.as_str(), "Vec" | "Vec<f64>" | "Vec<str>")
+                && matches!(e, Expr::Var(..) | Expr::FieldAccess { .. });
+            let slice = has_slice.then(|| {
+                let value = fmt::format_expr(e);
+                format!("keep a copy: `{value}.slice(0, {value}.len())`")
+            });
+            let mut advice: Vec<String> = take.into_iter().chain(slice).collect();
+            if advice.is_empty() {
+                advice.push("make a new value for the container".into());
+            }
             self.error(
                 "MVS_MOVE_FROM_BORROW",
                 &f.name,
                 e.span(),
                 format!("a container owns its elements, so it cannot keep {what}"),
-                vec![advice],
+                advice,
             );
         } else if let Some(name) = var {
             self.mark_var_moved(env, name, e.span().line);
