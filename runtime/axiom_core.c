@@ -265,6 +265,10 @@ static inline void ax_str_len_insert(AxStrLen* recent, const char* s, size_t len
     recent[0] = (AxStrLen){ s, len };
 }
 
+void ax_str_len_remember(const char* s, size_t len) {
+    ax_str_len_insert(ax_str_len(), s, len);
+}
+
 void ax_str_len_forget(const void* from, size_t bytes) {
     AxStrLen* recent = ax_str_len();
     for (unsigned i = 0; i < AX_STR_LEN_SLOTS; ++i) {

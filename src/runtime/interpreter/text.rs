@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 unsafe extern "C" {
+    fn ax_str_len_remember(s: *const c_char, len: usize);
     fn ax_str_len_forget(from: *const c_void, bytes: usize);
     fn axiom_str_eq_slice(s: *const c_char, start: u64, len: u64, other: *const c_char) -> i8;
     fn axiom_str_slice_eq(s: *const c_char, s1: u64, l1: u64, s2: u64, l2: u64) -> i8;
@@ -158,6 +159,21 @@ impl VirtualWorld {
         args: &[Value],
     ) -> Result<Option<Value>, RuntimeFault> {
         let texts: [Text; 4] = std::array::from_fn(|nth| arg_text(args, nth));
+        // SAFETY: the memory of the texts is free only after the runtime forgot them.
+        unsafe { ax_str_len_remember(texts[0].as_ptr(), texts[0].bytes().len()) };
+        let value = self.call_str_with(method, args, &texts);
+        for text in &texts {
+            unsafe { ax_str_len_forget(text.as_ptr().cast(), text.0.len()) };
+        }
+        value
+    }
+
+    fn call_str_with(
+        &mut self,
+        method: &str,
+        args: &[Value],
+        texts: &[Text; 4],
+    ) -> Result<Option<Value>, RuntimeFault> {
         let [a, b, c, d] = texts.each_ref().map(Text::as_ptr);
         let n = |nth| arg_u64(args, nth);
         let mut text = |f: &dyn Fn() -> *const c_char| {
@@ -167,12 +183,8 @@ impl VirtualWorld {
         // SAFETY: every pointer is a string of `texts` or of the list that `join` gets.
         let value = unsafe {
             match method {
-                "len" => Value::U64(texts[0].bytes().len() as u64),
-                "byte_at" => {
-                    let byte = usize::try_from(n(1)).ok();
-                    let byte = byte.and_then(|at| texts[0].bytes().get(at));
-                    Value::U64(byte.copied().unwrap_or(0).into())
-                }
+                "len" => Value::U64(axiom_str_len(a)),
+                "byte_at" => Value::U64(axiom_str_byte_at(a, n(1))),
                 "eq" => Value::Bool(axiom_str_eq(a, b) != 0),
                 "contains" => Value::Bool(axiom_str_contains(a, b) != 0),
                 "starts_with" => Value::Bool(axiom_str_starts_with(a, b) != 0),
@@ -214,10 +226,6 @@ impl VirtualWorld {
                 _ => return Ok(None),
             }
         };
-        // The runtime remembers the length of a string by its address, which is free after this.
-        for text in &texts {
-            unsafe { ax_str_len_forget(text.as_ptr().cast(), text.0.len()) };
-        }
         Ok(Some(value))
     }
 }

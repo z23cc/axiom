@@ -1225,7 +1225,10 @@ fn a_huge_allocation_does_not_stop_the_next_test() {
             format!("T.reserve({max}); T.len()"),
             "table capacity exceeded",
         ),
-        (format!("T.fill_seq({many}, 1); T.len()"), "INCONCLUSIVE"),
+        (
+            format!("T.fill_seq({many}, 1); T.len()"),
+            "table capacity exceeded",
+        ),
     ] {
         let source = format!(
             "module tests
