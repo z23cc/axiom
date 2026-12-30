@@ -2,10 +2,8 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{agree, runs, traps, wasm_gives, ALL};
+use engines::{agree, traps, ALL};
 use support::outcome;
-
-const EXACT: &[&[&str]] = ALL.split_at(1).1;
 
 const DECLS: &str = "struct P { x: u64, d: i64 }
 fn eat(take v: Vec) -> u64 { v.len() }";
@@ -79,13 +77,18 @@ fn a_signed_sum_is_right_if_the_total_fits() {
             "par_for j in 0..2 reduce(+: t) { t += if i < 550 { MAX } else { -MAX }; }",
             "0",
         ),
+        ("5", 4096, "t += if i % 2 == 0 { MAX } else { -MAX };", "5"),
+        // An inner loop alone does not fit.
+        (
+            "0",
+            3,
+            "par_for j in 0..2 reduce(+: t) { t += MAX; }
+             par_for j in 0..2 reduce(+: t) { t += -MAX; }",
+            "0",
+        ),
     ] {
-        let source = is(
-            &sum("i64", start, turns, "+", &body.replace("MAX", MAX)),
-            total,
-        );
-        runs(&source, EXACT, "42");
-        wasm_gives(&source, 42);
+        let sum = sum("i64", start, turns, "+", &body.replace("MAX", MAX));
+        agree(&is(&sum, total), 42);
     }
 }
 
@@ -119,7 +122,13 @@ fn a_sum_that_does_not_fit_is_an_overflow() {
         ),
     ] {
         agree(&is(&sum(ty, fits, turns, "+", body), total), 42);
-        overflows(&sum(ty, start, turns, "+", body), ALL);
+        overflows(&sum(ty, start, turns, "+", body));
+    }
+    for (ty, body) in [
+        ("i64", "t += 9223372036854775807;"),
+        ("u64", "t += 18446744073709551600;"),
+    ] {
+        overflows(&sum(ty, "5", 2, "+", body));
     }
     for (ty, body) in [
         // Each part of the sum fits, and the wrapped total is 0.
@@ -133,15 +142,15 @@ fn a_sum_that_does_not_fit_is_an_overflow() {
         ),
         ("i64", "t += 9223372036854775807;"),
     ] {
-        overflows(&sum(ty, "0", 4096, "+", body), ALL);
+        overflows(&sum(ty, "0", 4096, "+", body));
     }
 }
 
-fn overflows(sum: &str, engines: &[&[&str]]) {
+fn overflows(sum: &str) {
     let source = format!(
         "{sum}\nfn main() -> u64 {{ let total = sum(); if total == 0 {{ 1 }} else {{ 2 }} }}"
     );
-    for args in engines {
+    for args in ALL {
         let (status, out, err) = outcome(&source, &[], args);
         let fault = ["arithmetic overflow", "64_overflow on "]
             .iter()
@@ -171,13 +180,11 @@ fn a_u64_term_of_an_i64_sum_counts_with_its_value() {
             "9223372036854775807",
         ),
     ] {
-        let source = is(&sum("i64", start, turns, "+", body), total);
-        runs(&source, EXACT, "42");
-        wasm_gives(&source, 42);
+        agree(&is(&sum("i64", start, turns, "+", body), total), 42);
     }
     for turns in [1, 3000] {
         let body = "let big: u64 = 18446744073709551615; t = t + big;";
-        overflows(&sum("i64", "0", turns, "+", body), EXACT);
+        overflows(&sum("i64", "0", turns, "+", body));
     }
 }
 
