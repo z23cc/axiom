@@ -16,6 +16,7 @@
 
 use crate::ai::evidence;
 use crate::ast::*;
+use crate::check::check_module;
 use crate::fmt::{self, same_meaning};
 use crate::json;
 use crate::parser::{parse_expr_str, parse_module};
@@ -775,7 +776,7 @@ pub fn infer_source_with_strength(
             e.span.line, e.span.col, e.message
         )
     })?;
-    let (mut report, _) = infer_module(&mut m, check_strength, None);
+    let (mut report, _) = infer_module(&mut m, check_strength, None)?;
     report.annotated_source = rewrite(src, &m)?;
     Ok(report)
 }
@@ -810,7 +811,7 @@ pub fn infer_workspace_with_strength(
     }
     let before = ws.merged.clone();
     let own = own_modules(&ws.root_dir, &ws.files);
-    let (report, topo_order) = infer_module(&mut ws.merged, check_strength, Some(&own));
+    let (report, topo_order) = infer_module(&mut ws.merged, check_strength, Some(&own))?;
     let updated_files = project_inferred_specs_to_files(&ws.files, &before, &ws.merged)?;
     Ok(WorkspaceInferSpecsReport {
         root: ws.root_dir,
@@ -974,16 +975,23 @@ pub fn write_workspace_infer_specs(rep: &WorkspaceInferSpecsReport) -> Result<Ve
 
 /// Core bottom-up topological Z3 specification inference engine operating on a parsed/merged `Module`.
 /// Returns `(InferSpecsReport, topo_order_fn_names)`.
-pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
+pub fn infer_specs_module(m: &mut Module) -> Result<(InferSpecsReport, Vec<String>), String> {
     infer_module(m, false, None)
 }
 
-/// With `own`, only functions of these modules get clauses.
+/// With `own`, only functions of these modules get clauses. A program with an error has no proofs.
 pub(crate) fn infer_module(
     m: &mut Module,
     check_strength: bool,
     own: Option<&BTreeSet<String>>,
-) -> (InferSpecsReport, Vec<String>) {
+) -> Result<(InferSpecsReport, Vec<String>), String> {
+    let checked = check_module(m);
+    if let Some(d) = checked.diagnostics.iter().find(|d| d.severity == "ERROR") {
+        return Err(format!(
+            "`axiom check` finds an error at {}:{}: [{}] {}",
+            d.line, d.col, d.code, d.message
+        ));
+    }
     let before_verifs = verify_module(m);
     let proven_before = before_verifs
         .iter()
@@ -1018,7 +1026,7 @@ pub(crate) fn infer_module(
         .iter()
         .filter(|v| v.status == VerifyStatus::Proven)
         .count();
-    (
+    Ok((
         InferSpecsReport {
             contract_strength: check_strength.then(|| strength::assess(m, &after_verifs)),
             annotated_source: fmt::format_module(m),
@@ -1028,7 +1036,7 @@ pub(crate) fn infer_module(
             total_fns,
         },
         topo_order,
-    )
+    ))
 }
 
 /// `text` as a clause of the function at `idx`, if its file can write it.

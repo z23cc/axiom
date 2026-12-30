@@ -63,7 +63,10 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
     let fully_clean = !final_check.tier0.has_errors() && final_check.tier0.holes.is_empty();
     Ok(AutoFixReport {
         fixed_source: best.src,
-        applied_fixes: slips.into_iter().chain(best.fixes).collect(),
+        applied_fixes: slips
+            .into_iter()
+            .chain(best.fixes.into_iter().map(|(_, fix)| fix))
+            .collect(),
         refused,
         fully_clean,
         fully_proven: evidence::module_verified(&final_check),
@@ -74,7 +77,8 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
 /// A text that `fix` has reached, and what it did to get there.
 struct Repaired {
     src: String,
-    fixes: Vec<String>,
+    /// Each with the number of its round, from 1.
+    fixes: Vec<(usize, String)>,
     report: FullCheckReport,
 }
 
@@ -94,18 +98,23 @@ impl Repaired {
         (complete.count(), obligations)
     }
 
-    /// Undo the change of every function that is as good without it. A round only sees that the
-    /// program got better, not which function did it.
-    fn drop_idle_changes(&mut self, src: &str) -> Result<(), String> {
-        let original = parse_module(src).map_err(|e| e.message)?;
-        let mut at = 0;
-        while let Some(old) = original.items.get(at) {
+    /// Go back to the first version of every function that is as good as the last one. A round only
+    /// sees that the program got better, not which function did it. `versions` is the program
+    /// `src` and what it was after each round.
+    fn drop_idle_changes(&mut self, src: &str, versions: &[Module]) -> Result<(), String> {
+        let mut places = (0..versions[0].items.len())
+            .flat_map(|at| (0..versions.len()).map(move |round| (at, round)))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let all = places.clone();
+        while let Some((at, round)) = places.next() {
             let mut trial = parse_module(&self.src).map_err(|e| e.message)?;
-            at += 1;
-            if fmt::same_meaning(&trial.items[at - 1], old) {
+            let old = &versions[round].items[at];
+            let same = |module: &Module| fmt::same_meaning(&trial.items[at], &module.items[at]);
+            if versions[..=round].iter().any(same) {
                 continue;
             }
-            trial.items[at - 1] = old.clone();
+            trial.items[at] = old.clone();
             let Ok(text) = rewrite(src, &trial) else {
                 continue;
             };
@@ -128,10 +137,10 @@ impl Repaired {
             without.fixes = std::mem::take(&mut self.fixes);
             without
                 .fixes
-                .retain(|fix| !names.iter().any(|name| fix.contains(name)));
+                .retain(|(n, fix)| *n <= round || !names.iter().any(|name| fix.contains(name)));
             *self = without;
             // Another change can have been necessary only because of this one.
-            at = 0;
+            places = all.clone();
         }
         Ok(())
     }
@@ -145,13 +154,17 @@ fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec
         report: acp::analyze_source(src)?,
     };
     let mut cur_src = src.to_string();
-    let mut fixes: Vec<String> = Vec::new();
+    let mut versions = vec![parse_module(src).map_err(|e| e.message)?];
+    let mut fixes: Vec<(usize, String)> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
-    for _round in 0..8 {
-        let Some(next) = repair_round(&cur_src, &mut fixes, &mut refused, settled)? else {
+    for round in 1..=8 {
+        let mut applied = Vec::new();
+        let Some(next) = repair_round(&cur_src, &mut applied, &mut refused, settled)? else {
             break;
         };
+        fixes.extend(applied.into_iter().map(|fix| (round, fix)));
         cur_src = next.src;
+        versions.push(parse_module(&cur_src).map_err(|e| e.message)?);
         let reached = Repaired {
             report: acp::analyze_source(&cur_src)?,
             src: cur_src.clone(),
@@ -162,7 +175,7 @@ fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec
             best = reached;
         }
     }
-    best.drop_idle_changes(src)?;
+    best.drop_idle_changes(src, &versions)?;
     Ok((best, refused))
 }
 

@@ -1,6 +1,7 @@
 use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence;
 use crate::ast::*;
+use crate::check::{check_module, TypedHoleInfo};
 use crate::csg::semantic_hash;
 use crate::fmt;
 use crate::json;
@@ -83,7 +84,14 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
     let check_json = acp::render_check_json(&report);
 
     let tier0_ok = !report.tier0.has_errors();
-    let new_hole = report.tier0.holes.len() > crate::check::check_module(&orig_mod).holes.len();
+    let mut old_holes = check_module(&orig_mod).holes;
+    let new_hole = report.tier0.holes.iter().any(|hole| {
+        let same = |old: &TypedHoleInfo| old.fn_name == hole.fn_name && old.id == hole.id;
+        let old = old_holes.iter().position(same);
+        old.map(|at| old_holes.swap_remove(at)).is_none()
+    });
+    let unfilled = matches!(op, PatchOp::FillHole { .. }) && old_holes.is_empty();
+    let new_hole = new_hole || unfilled;
     let refuted = |v: &FnVerification| v.status == VerifyStatus::ProofFailed;
     let tier1_ok = !report.tier1.iter().any(refuted)
         && newly_blocked(&orig_mod, &patched_mod, &report).is_none();

@@ -473,8 +473,8 @@ fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool) ->
     }
     if let Some(measure) = decreases {
         out.push_str(&format!(
-            "{clause}decreases {}",
-            before_block(measure, level)
+            "{clause}decreases {{ {} }}",
+            expr_at(measure, level + 1)
         ));
     }
     if include_body {
@@ -589,7 +589,7 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             };
             let dec = decreases
                 .as_ref()
-                .map(|d| format!(" decreases {}", before_block(d, level)))
+                .map(|d| format!(" decreases {{ {} }}", expr_at(d, level)))
                 .unwrap_or_default();
             format!(
                 "while {}{}{} {}",

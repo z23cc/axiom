@@ -15,6 +15,7 @@ use crate::acp;
 use crate::ai::evidence;
 use crate::ast::{Item, Module};
 use crate::autofix::{auto_fix_source, AutoFixReport};
+use crate::check::check_module;
 use crate::frontend::namespaces::merge_namespaced_modules;
 use crate::infer_specs::{
     infer_module, infer_specs_source, own_modules, project_inferred_specs_to_files, InferredClause,
@@ -172,12 +173,16 @@ pub fn heal_source(src: &str, check_mem: bool) -> Result<HealReport, String> {
     }
 
     // Stage 2: Bottom-up Z3 specification inference
-    let inferred = infer_specs_source(&cur_src)?;
-    actions.extend(spec_actions(&inferred.inferred));
-    let cur_src = inferred.annotated_source;
+    let mut final_mod = parse_module(&cur_src).map_err(|e| e.message)?;
+    let mut inferred = Vec::new();
+    if !check_module(&final_mod).has_errors() {
+        let specs = infer_specs_source(&cur_src)?;
+        (inferred, cur_src) = (specs.inferred, specs.annotated_source);
+        final_mod = parse_module(&cur_src).map_err(|e| e.message)?;
+    }
+    actions.extend(spec_actions(&inferred));
 
     // Stage 3: Final verification + static memory profile gate
-    let final_mod = parse_module(&cur_src).map_err(|e| e.message)?;
     let after = Health::of(&final_mod);
     let no_regression = after.keeps(&base_mod, &before, &final_mod, check_mem);
     let mut updated_files = BTreeMap::new();
@@ -189,7 +194,7 @@ pub fn heal_source(src: &str, check_mem: bool) -> Result<HealReport, String> {
     report.updated_files = updated_files;
     report.total_fns = count_user_fns(&base_mod);
     report.autofixes_applied = autofixes_applied;
-    report.clauses_inferred = inferred.inferred.len();
+    report.clauses_inferred = inferred.len();
     report.healed_source = Some(cur_src);
     Ok(report)
 }
@@ -283,8 +288,11 @@ pub fn heal_workspace(
     // Stage 2: Bottom-up cross-file Z3 contract inference on the merged workspace
     let unspecified = merge_namespaced_modules(&ws.entry_module, &working_files);
     let mut merged = unspecified.clone();
-    let (irep, _) = infer_module(&mut merged, false, Some(&own));
-    actions.extend(spec_actions(&irep.inferred));
+    let mut inferred = Vec::new();
+    if !check_module(&merged).has_errors() {
+        inferred = infer_module(&mut merged, false, Some(&own))?.0.inferred;
+    }
+    actions.extend(spec_actions(&inferred));
     let new_texts = project_inferred_specs_to_files(&working_files, &unspecified, &merged)?;
     for (path, src, module) in working_files.values_mut() {
         if let Some(new) = new_texts.get(&path.display().to_string()) {
@@ -328,7 +336,7 @@ pub fn heal_workspace(
     report.written_files = written.iter().map(|p| p.display().to_string()).collect();
     report.total_fns = count_user_fns(&ws.merged);
     report.autofixes_applied = autofixes_applied;
-    report.clauses_inferred = irep.inferred.len();
+    report.clauses_inferred = inferred.len();
     Ok(report)
 }
 

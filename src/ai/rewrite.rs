@@ -8,6 +8,7 @@ use crate::ast::*;
 use crate::fmt;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_module;
+use crate::workspace::load_workspace;
 use std::hash::Hash;
 use std::io::Write;
 use std::ops::Range;
@@ -759,52 +760,39 @@ fn unchecked_callers(
     new: &str,
     known: &[PathBuf],
 ) -> Result<(), String> {
-    let module = parse(new)?;
-    let stronger = evidence::strengthened(&parse(old)?, &module);
+    let stronger = evidence::strengthened(&parse(old)?, &parse(new)?);
     let Some(folder) = path.parent().filter(|_| !stronger.is_empty()) else {
         return Ok(());
     };
     let project = folder.ancestors().find(|p| p.join("axiom.toml").is_file());
     let root = root.and_then(|root| root.canonicalize().ok());
     let mut files = Vec::new();
-    match root
-        .as_deref()
-        .into_iter()
-        .chain(project)
-        .min_by_key(|p| p.components().count())
-    {
-        Some(all) => collect_ax_files(all, &mut files),
-        None => {
-            let entries = std::fs::read_dir(folder).map_err(|e| e.to_string())?;
-            files.extend(entries.flatten().map(|entry| entry.path()));
-            files.retain(|file| file.extension().is_some_and(|e| e == "ax"));
-        }
+    for all in root.as_deref().into_iter().chain(project) {
+        collect_ax_files(all, &mut files);
     }
-    // An import names the file, or the folder of a `mod.ax`.
-    let names = [path.file_stem(), folder.file_name()];
-    let names = names.into_iter().flatten().filter_map(|n| n.to_str());
-    let names: Vec<&str> = names.chain([module.name.as_str()]).collect();
+    // Without a manifest, an import starts in the folder of the file that has it.
+    for entries in folder.ancestors().filter_map(|p| std::fs::read_dir(p).ok()) {
+        files.extend(entries.flatten().map(|entry| entry.path()));
+    }
+    files.retain(|file| file.extension().is_some_and(|e| e == "ax"));
     for file in files {
         if file.canonicalize().is_ok_and(|file| known.contains(&file)) {
             continue;
         }
-        let Ok(Ok(tokens)) = std::fs::read_to_string(&file).map(|text| tokenize(&text)) else {
+        let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        let mut import = false;
-        let imports = tokens.iter().any(|token| {
-            match &token.kind {
-                TokenKind::Import => import = true,
-                TokenKind::Ident(name) if import => return names.contains(&name.as_str()),
-                TokenKind::ColonColon => {}
-                _ => import = false,
-            }
-            false
+        // In comments too, since this text need not be a program.
+        let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+        let Some(name) = words.find(|word| stronger.contains(*word)) else {
+            continue;
+        };
+        // An import can come through another file. Nobody knows what a file with an error imports.
+        let imports = load_workspace(&file).map_or(true, |loaded| {
+            let mut files = loaded.files.values();
+            files.any(|(file, _, _)| file == path)
         });
-        let used = tokens
-            .iter()
-            .find_map(|token| evidence::names_in(&token.kind, &stronger).pop());
-        if let Some(name) = used.filter(|_| imports) {
+        if imports {
             return Err(format!(
                 "`{name}` would get a precondition, and nobody has checked the calls in '{}'",
                 file.display()

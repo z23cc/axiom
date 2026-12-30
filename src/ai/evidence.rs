@@ -4,7 +4,8 @@
 use crate::acp::FullCheckReport;
 use crate::ast::*;
 use crate::fmt;
-use crate::lexer::{tokenize, TokenKind};
+use crate::lexer::{tokenize, Token, TokenKind};
+use crate::parser::parse_expr_str;
 use crate::runtime::Interpreter;
 use crate::smt::{verify_single_fn, with_concrete_types, FnVerification, VerifyStatus};
 use crate::verify::effects::collect_block_calls;
@@ -61,19 +62,22 @@ pub(crate) fn unmet_preconditions(
         return unmet;
     }
     for item in &module.items {
-        let bodies: Vec<&Block> = match item {
-            Item::Fn(f) => vec![&f.body],
-            Item::Impl(im) => im.methods.iter().map(|f| &f.body).collect(),
-            Item::Test(test) => vec![&test.body],
+        let bodies: Vec<(&Block, &[Param])> = match item {
+            Item::Fn(f) => vec![(&f.body, &f.params)],
+            Item::Impl(im) => {
+                let methods = im.methods.iter();
+                methods.map(|f| (&f.body, f.params.as_slice())).collect()
+            }
+            Item::Test(test) => vec![(&test.body, &[])],
             _ => Vec::new(),
         };
         unmet.extend(in_specification(item, strengthened));
-        for body in bodies {
+        for (body, params) in bodies {
             let mut calls = BTreeSet::new();
             collect_block_calls(body, &mut calls);
             let mut called = strengthened.clone();
             called.retain(|name| calls.contains(&format!("fn:{name}")));
-            unmet.extend(function_values(body, strengthened));
+            unmet.extend(function_values(body, strengthened, params));
             let met = called.is_empty()
                 || match item {
                     Item::Fn(f) => check_function(module, &f.name) == VerifyStatus::Proven,
@@ -91,80 +95,118 @@ pub(crate) fn unmet_preconditions(
 /// The functions of `names` that a contract, a loop invariant, a measure, a refinement type or the
 /// message of a `fail` calls. These calls run too, and no proof shows that they are allowed.
 fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
-    let (specification, bodies): (String, Vec<&Block>) = match item {
-        Item::Fn(f) => (fmt::format_fn_signature(f), vec![&f.body]),
+    match item {
+        Item::Fn(f) => in_specification_of(f, names),
         Item::Impl(im) => {
-            let signatures = im.methods.iter().map(fmt::format_fn_signature);
-            (
-                signatures.collect(),
-                im.methods.iter().map(|f| &f.body).collect(),
-            )
+            let methods = im.methods.iter();
+            methods
+                .flat_map(|f| in_specification_of(f, names))
+                .collect()
         }
-        Item::Test(test) => (String::new(), vec![&test.body]),
-        Item::TypeAlias(_) => (fmt::format_item(item), Vec::new()),
-        _ => return BTreeSet::new(),
-    };
-    let mut found = BTreeSet::new();
-    let tokens = tokenize(&specification).unwrap_or_default();
-    for (at, token) in tokens.iter().enumerate() {
-        if at == 0 || !matches!(tokens[at - 1].kind, TokenKind::Fn | TokenKind::Dot) {
-            found.extend(names_in(&token.kind, names));
+        Item::Test(test) => in_clauses(&test.body, names, &[]),
+        Item::TypeAlias(_) => {
+            let tokens = code_tokens(&fmt::format_item(item));
+            (0..tokens.len())
+                .flat_map(|at| functions_at(&tokens, at, names, &[]))
+                .collect()
         }
+        _ => BTreeSet::new(),
     }
-    for body in bodies {
-        let tokens = tokenize(&fmt::format_block(body, 0)).unwrap_or_default();
-        // The number of open braces in the clause of a loop, from its keyword to its last brace.
-        let mut clause: Option<usize> = None;
-        let mut measure = false;
-        let mut message = false;
-        for token in &tokens {
-            match token.kind {
-                TokenKind::Fail => message = true,
-                TokenKind::Semi => message = false,
-                _ if message => found.extend(names_in(&token.kind, names)),
-                _ => {}
-            }
-            match (&token.kind, &mut clause) {
-                (TokenKind::Invariant, None) => (clause, measure) = (Some(0), false),
-                (TokenKind::Ident(word), None) if word == "decreases" => {
-                    (clause, measure) = (Some(0), true);
-                }
-                // The body of the loop starts after a measure.
-                (TokenKind::LBrace, Some(0)) if measure => clause = None,
-                (TokenKind::LBrace, Some(depth)) => *depth += 1,
-                (TokenKind::RBrace, Some(depth)) if *depth <= 1 => clause = None,
-                (TokenKind::RBrace, Some(depth)) => *depth -= 1,
-                (kind, Some(_)) => found.extend(names_in(kind, names)),
-                _ => {}
-            }
+}
+
+fn in_specification_of(f: &FnDef, names: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut found = in_clauses(&f.body, names, &f.params);
+    let tokens = code_tokens(&fmt::format_fn_signature(f));
+    for at in 0..tokens.len() {
+        if at == 0 || tokens[at - 1].kind != TokenKind::Fn {
+            found.extend(functions_at(&tokens, at, names, &f.params));
         }
     }
     found
 }
 
-/// The functions of `names` in a token. The text of a format string has expressions.
-pub(crate) fn names_in(token: &TokenKind, names: &BTreeSet<String>) -> Vec<String> {
-    let (TokenKind::Ident(text) | TokenKind::Str(text)) = token else {
-        return Vec::new();
-    };
-    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
-    let found = words.filter(|word| names.contains(*word));
-    found.map(String::from).collect()
+/// The functions of `names` in the invariants, the measures and the `fail` messages of `body`.
+fn in_clauses(body: &Block, names: &BTreeSet<String>, params: &[Param]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let tokens = code_tokens(&fmt::format_block(body, 0));
+    // The number of open braces in the clause of a loop, from its keyword to its last brace.
+    let mut clause: Option<usize> = None;
+    let mut message = false;
+    for (at, token) in tokens.iter().enumerate() {
+        if message || clause.is_some() {
+            found.extend(functions_at(&tokens, at, names, params));
+        }
+        clause = match (&token.kind, clause) {
+            (TokenKind::Invariant, None) => Some(0),
+            (TokenKind::Ident(word), None) if word == "decreases" => Some(0),
+            (TokenKind::LBrace, Some(depth)) => Some(depth + 1),
+            (TokenKind::RBrace, Some(depth)) => Some(depth - 1).filter(|depth| *depth > 0),
+            (_, clause) => clause,
+        };
+        match token.kind {
+            TokenKind::Fail => message = true,
+            TokenKind::Semi => message = false,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The functions of `names` in the token at `at`. A parameter hides the function with its name,
+/// but not a call of it.
+fn functions_at(
+    tokens: &[Token],
+    at: usize,
+    names: &BTreeSet<String>,
+    params: &[Param],
+) -> Option<String> {
+    let member = at > 0 && tokens[at - 1].kind == TokenKind::Dot;
+    let call = tokens.get(at + 1).map(|t| &t.kind) == Some(&TokenKind::LParen);
+    let hidden = |name: &String| !call && params.iter().any(|p| p.name == *name);
+    match &tokens[at].kind {
+        TokenKind::Ident(name) if names.contains(name) && !member && !hidden(name) => {
+            Some(name.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The tokens of `text`, where the expressions of a format string take its place.
+pub(crate) fn code_tokens(text: &str) -> Vec<Token> {
+    let mut code = Vec::new();
+    let mut tokens = tokenize(text).unwrap_or_default().into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        let string = |next: &Token| {
+            matches!(next.kind, TokenKind::Str(_)) && next.span.start == token.span.end
+        };
+        let prefix = matches!(&token.kind, TokenKind::Ident(name) if name == "f");
+        let format = tokens.next_if(|next| prefix && string(next));
+        let format = format.map(|s| parse_expr_str(&text[token.span.start..s.span.end]));
+        let Some(Ok(Expr::FormatStr { parts, .. })) = format else {
+            code.push(token);
+            continue;
+        };
+        for part in parts {
+            if let FormatPart::Expr(e) = part {
+                code.extend(code_tokens(&fmt::format_expr(&e)));
+                code.push(Token {
+                    kind: TokenKind::Comma,
+                    span: token.span,
+                });
+            }
+        }
+    }
+    code
 }
 
 /// The functions of `names` that `body` uses as a value. Nobody can tell what calls them.
-fn function_values(body: &Block, names: &BTreeSet<String>) -> BTreeSet<String> {
-    let text = fmt::format_block(body, 0);
-    let tokens = tokenize(&text).unwrap_or_default();
+fn function_values(body: &Block, names: &BTreeSet<String>, params: &[Param]) -> BTreeSet<String> {
+    let tokens = code_tokens(&fmt::format_block(body, 0));
     let mut values = BTreeSet::new();
-    for (at, token) in tokens.iter().enumerate() {
-        let TokenKind::Ident(name) = &token.kind else {
-            continue;
-        };
-        let member = at > 0 && tokens[at - 1].kind == TokenKind::Dot;
+    for at in 0..tokens.len() {
         let call = tokens.get(at + 1).map(|t| &t.kind) == Some(&TokenKind::LParen);
-        if names.contains(name) && !member && !call {
-            values.insert(name.clone());
+        if !call {
+            values.extend(functions_at(&tokens, at, names, params));
         }
     }
     values
