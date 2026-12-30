@@ -1284,39 +1284,31 @@ impl LlvmCodegen<'_> {
                         ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_sp)\n");
                     }
                     let v = get(a)?;
-                    let lty = self.llvm_ty(&v.ty);
-                    if lty == "ptr" {
-                        ir.push_str(&format!(
-                            "  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {})\n",
-                            v.reg
-                        ));
-                    } else if lty == "double" {
-                        ir.push_str(&format!(
-                            "  call void @axiom_console_f64_stdio(double {})\n",
-                            v.reg
-                        ));
-                    } else if lty == "i1" {
-                        let ext = self.tmp();
-                        let bs = self.tmp();
-                        ir.push_str(&format!(
-                            "  {ext} = zext i1 {} to i64\n  {bs} = call ptr @axiom_bool_to_str(i64 {ext})\n  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {bs})\n",
-                            v.reg
-                        ));
-                    } else if lty.starts_with("%ts.") {
-                        let tag = self.tmp();
-                        ir.push_str(&format!(
-                            "  {tag} = extractvalue {lty} {}, 0\n  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {tag})\n",
-                            v.reg
-                        ));
-                    } else if lty == "i64" {
-                        let fmt = if self.is_i64(&v.ty) { "i64" } else { "u64" };
-                        ir.push_str(&format!(
-                            "  call i32 (ptr, ...) @printf(ptr @.fmt_{fmt}, i64 {})\n",
-                            v.reg
-                        ));
-                    } else {
-                        ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 0)\n");
-                    }
+                    let (fmt, arg) = match v.ty {
+                        TypeExpr::Str => ("str", format!("ptr {}", v.reg)),
+                        TypeExpr::F64 => {
+                            ir.push_str(&format!(
+                                "  call void @axiom_console_f64_stdio(double {})\n",
+                                v.reg
+                            ));
+                            continue;
+                        }
+                        TypeExpr::I64 => ("i64", format!("i64 {}", v.reg)),
+                        TypeExpr::U64 => ("u64", format!("i64 {}", v.reg)),
+                        TypeExpr::Bool => {
+                            let ext = self.tmp();
+                            let text = self.tmp();
+                            ir.push_str(&format!(
+                                "  {ext} = zext i1 {} to i64\n  {text} = call ptr @axiom_bool_to_str(i64 {ext})\n",
+                                v.reg
+                            ));
+                            ("str", format!("ptr {text}"))
+                        }
+                        _ => return Err(format!("llvm ssa: `{}` has no text", v.ty.display())),
+                    };
+                    ir.push_str(&format!(
+                        "  call i32 (ptr, ...) @printf(ptr @.fmt_{fmt}, {arg})\n"
+                    ));
                 }
                 ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_nl)\n");
                 Ok("0".into())

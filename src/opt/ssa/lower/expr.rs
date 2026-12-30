@@ -1010,46 +1010,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 self.cur_bb = end_bb;
                 Ok(self.emit_load(res_slot, &final_ty, *span))
             }
-            Expr::FormatStr { parts, span } => {
-                let mut acc: Option<ValueId> = None;
-                for p in parts {
-                    let chunk = match p {
-                        FormatPart::Lit(s) => {
-                            self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(s.clone()), *span)
-                        }
-                        FormatPart::Expr(pe) => {
-                            let v = self.lower_expr(pe, env)?;
-                            let vty = self.val_ty(v);
-                            match vty {
-                                TypeExpr::Str => v,
-                                TypeExpr::F64 => {
-                                    self.emit_rt("axiom_f64_to_str", &[v], TypeExpr::Str, *span)
-                                }
-                                TypeExpr::Bool => {
-                                    let ext = self.coerce(v, &TypeExpr::U64, *span);
-                                    self.emit_rt("axiom_bool_to_str", &[ext], TypeExpr::Str, *span)
-                                }
-                                TypeExpr::I64 => {
-                                    self.emit_rt("axiom_i64_to_str", &[v], TypeExpr::Str, *span)
-                                }
-                                _ => {
-                                    let u = self.coerce(v, &TypeExpr::U64, *span);
-                                    self.emit_rt("axiom_u64_to_str", &[u], TypeExpr::Str, *span)
-                                }
-                            }
-                        }
-                    };
-                    acc = Some(match acc {
-                        None => chunk,
-                        Some(prev) => {
-                            self.emit_rt("axiom_str_concat", &[prev, chunk], TypeExpr::Str, *span)
-                        }
-                    });
-                }
-                Ok(acc.unwrap_or_else(|| {
-                    self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(String::new()), *span)
-                }))
-            }
+            Expr::FormatStr { parts, span } => self.lower_format_str(parts, env, *span),
             Expr::VecLit { elems, span, .. } => {
                 let v = self.emit_rt("axiom_vec_new", &[], TypeExpr::Named("Vec".into()), *span);
                 for el in elems {

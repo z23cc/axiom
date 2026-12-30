@@ -7,6 +7,7 @@ mod expr;
 mod methods;
 mod promote;
 mod stmt;
+mod text;
 
 use self::promote::optimize_full_ssa;
 use super::*;
