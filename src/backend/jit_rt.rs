@@ -305,6 +305,8 @@ extern "C" {
     pub fn axiom_str_slice(s: *const i8, start: u64, end: u64) -> *const i8;
     pub fn axiom_str_byte_at(s: *const i8, idx: u64) -> u64;
     pub fn axiom_str_find_byte(s: *const i8, byte: u64, from: u64) -> i64;
+    fn axiom_str_eq_slice(s: *const i8, start: u64, len: u64, other: *const i8) -> i8;
+    fn axiom_str_slice_eq(s: *const i8, s1: u64, l1: u64, s2: u64, l2: u64) -> i8;
     pub fn axiom_str_count_byte(s: *const i8, byte: u64) -> u64;
     pub fn axiom_str_parse_u64_at(s: *const i8, pos: u64) -> u64;
     pub fn axiom_strbuf_new() -> *mut c_void;
@@ -344,6 +346,19 @@ extern "C" {
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
     fn axiom_console_f64(value: f64);
     fn axiom_format_f64(value: f64, out: *mut c_char, cap: usize) -> usize;
+    fn axiom_out_reset();
+    fn axiom_out_str(s: *const i8);
+    fn axiom_out_u64(v: u64);
+    fn axiom_out_byte(b: u64);
+    fn axiom_out_slice(s: *const i8, start: u64, len: u64);
+    fn axiom_out_len() -> u64;
+    fn axiom_out_snapshot() -> *const i8;
+    fn axiom_out_write_file(path: *const i8) -> i8;
+    fn axiom_out_write_exec_file(path: *const i8) -> i8;
+    fn axiom_out_sign_macho(code_limit: u64);
+    fn axiom_out_append_cert(target: *const i8, z3_proven: u64);
+    fn axiom_io_read_sibling(base: *const i8, src: *const i8, start: u64, len: u64) -> *const i8;
+    fn axiom_io_check_z3_buf() -> u64;
     pub fn axiom_io_argc() -> u64;
     pub fn axiom_io_arg(idx: u64) -> *const i8;
     pub fn axiom_io_read_file(path: *const i8) -> *const i8;
@@ -652,6 +667,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_bool_to_str" => (axiom_bool_to_str as *const () as usize as u64, false),
         "axiom_str_len" => (axiom_str_len as *const () as usize as u64, false),
         "axiom_str_eq" => (axiom_str_eq as *const () as usize as u64, false),
+        "axiom_str_eq_slice" => (axiom_str_eq_slice as *const () as usize as u64, false),
+        "axiom_str_slice_eq" => (axiom_str_slice_eq as *const () as usize as u64, false),
         "axiom_str_contains" => (axiom_str_contains as *const () as usize as u64, false),
         "axiom_str_concat" => (axiom_str_concat as *const () as usize as u64, false),
         "axiom_str_to_u64" => (axiom_str_to_u64 as *const () as usize as u64, false),
@@ -691,6 +708,22 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
         "axiom_console_f64" => (axiom_console_f64 as *const () as usize as u64, false),
+        "axiom_out_reset" => (axiom_out_reset as *const () as usize as u64, false),
+        "axiom_out_str" => (axiom_out_str as *const () as usize as u64, false),
+        "axiom_out_u64" => (axiom_out_u64 as *const () as usize as u64, false),
+        "axiom_out_byte" => (axiom_out_byte as *const () as usize as u64, false),
+        "axiom_out_slice" => (axiom_out_slice as *const () as usize as u64, false),
+        "axiom_out_len" => (axiom_out_len as *const () as usize as u64, false),
+        "axiom_out_snapshot" => (axiom_out_snapshot as *const () as usize as u64, false),
+        "axiom_out_write_file" => (axiom_out_write_file as *const () as usize as u64, false),
+        "axiom_out_write_exec_file" => (
+            axiom_out_write_exec_file as *const () as usize as u64,
+            false,
+        ),
+        "axiom_out_sign_macho" => (axiom_out_sign_macho as *const () as usize as u64, false),
+        "axiom_out_append_cert" => (axiom_out_append_cert as *const () as usize as u64, false),
+        "axiom_io_read_sibling" => (axiom_io_read_sibling as *const () as usize as u64, false),
+        "axiom_io_check_z3_buf" => (axiom_io_check_z3_buf as *const () as usize as u64, false),
         "axiom_io_argc" => (axiom_io_argc as *const () as usize as u64, false),
         "axiom_io_arg" => (axiom_io_arg as *const () as usize as u64, false),
         "axiom_io_read_file" => (axiom_io_read_file as *const () as usize as u64, false),
