@@ -1205,7 +1205,11 @@ impl LlvmCodegen<'_> {
             } else {
                 format!("%c{}", i)
             };
-            let store_ty = if lty == "ptr" { "ptr" } else { "i64" };
+            let store_ty = match lty.as_str() {
+                "ptr" => "ptr",
+                "double" => "double",
+                _ => "i64",
+            };
             out.push_str(&format!(
                 "  %arr_{i} = load ptr, ptr @tbl_{t}_col_{c}\n\
                    %gep_{i} = getelementptr inbounds {st}, ptr %arr_{i}, i64 %len\n\

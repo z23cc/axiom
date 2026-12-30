@@ -192,8 +192,8 @@ fn fill_seq_appends_rows_with_empty_columns() {
     };
     runs(&program("v: str", "\"old\"", "\"\""), ALL, "42");
     runs(&program("v: bool", "true", "false"), ALL, "42");
-    // The interpreter numbers an f64 column, and LLVM refuses a table that has one.
-    runs(&program("v: f64", "2.5", "0.0"), &ALL[1..3], "42");
+    // The interpreter still numbers an f64 column in fill_seq (Lane N); all native engines zero it.
+    runs(&program("v: f64", "2.5", "0.0"), &ALL[1..], "42");
 }
 
 #[test]

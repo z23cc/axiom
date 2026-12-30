@@ -1518,7 +1518,11 @@ impl LlvmCodegen<'_> {
             } => {
                 let kv = get(key)?;
                 let lty = self.llvm_ty(ty);
-                let load_ty = if lty == "ptr" { "ptr" } else { "i64" };
+                let load_ty = match lty.as_str() {
+                    "ptr" => "ptr",
+                    "double" => "double",
+                    _ => "i64",
+                };
                 let arr = self.tmp();
                 let gep = self.tmp();
                 let raw = self.tmp();
@@ -1546,7 +1550,11 @@ impl LlvmCodegen<'_> {
                 let kv = get(key)?;
                 let vv = get(val)?;
                 let lty = self.llvm_ty(ty);
-                let store_ty = if lty == "ptr" { "ptr" } else { "i64" };
+                let store_ty = match lty.as_str() {
+                    "ptr" => "ptr",
+                    "double" => "double",
+                    _ => "i64",
+                };
                 let vreg = if lty == "i1" {
                     let ext = self.tmp();
                     ir.push_str(&format!("  {ext} = zext i1 {} to i64\n", vv.reg));
