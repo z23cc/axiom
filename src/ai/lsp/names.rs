@@ -9,6 +9,7 @@ use super::position::LineIndex;
 use super::LspState;
 use crate::ast::*;
 use crate::check::{check_module, CheckResult};
+use crate::frontend::namespaces::Names;
 use crate::frontend::workspace::{canonical, item_span, walk_ax_files, LoadedWorkspace};
 use crate::json::esc;
 use crate::lexer::{tokenize, TokenKind};
@@ -840,7 +841,10 @@ pub(super) fn rename(
             }
         }
         Some(Meaning::Symbol(_)) => {
-            let owner = owner_of(&ws, old)?;
+            let Some(module) = owner(&ws.names(), &ws.entry_module, old, &here.meaning) else {
+                return Err(format!("no module here defines '{old}', or more than one"));
+            };
+            let owner = owner_file(&ws, module, old)?;
             let (mut others, broken) = other_programs(state, uri, &owner)?;
             for (text, error) in broken {
                 if has_word(&text, old) || has_word(&text, new) {
@@ -925,18 +929,26 @@ fn item_around(m: &Module, offset: usize) -> (usize, usize) {
     (from.unwrap_or(0), to.unwrap_or(usize::MAX))
 }
 
-/// The file that defines `name` for the entry of `ws`, if a rename may change it.
-fn owner_of(ws: &LoadedWorkspace, name: &str) -> Result<PathBuf, String> {
-    let mut owners = ws.files.values().filter_map(|(path, _, m)| {
-        let item = defines(m, name)?;
-        Some((path, item))
-    });
-    let Some((path, item)) = owners.next() else {
+/// The module with the item that a use of `name` in `module` means.
+pub(super) fn owner<'a>(
+    names: &Names<'a>,
+    module: &str,
+    name: &str,
+    meaning: &Option<Meaning>,
+) -> Option<&'a str> {
+    match meaning {
+        Some(Meaning::Symbol(None)) => names.owner(module, name),
+        Some(Meaning::Symbol(Some(prefix))) => names.owner(module, &format!("{prefix}::{name}")),
+        _ => None,
+    }
+}
+
+/// The file of `module`, which defines `name`, if a rename may change that.
+fn owner_file(ws: &LoadedWorkspace, module: &str, name: &str) -> Result<PathBuf, String> {
+    let (path, _, m) = &ws.files[module];
+    let Some(item) = defines(m, name) else {
         return Err(format!("no module here defines '{name}'"));
     };
-    if owners.next().is_some() {
-        return Err(format!("more than one module here defines '{name}'"));
-    }
     if !path.is_absolute() {
         return Err(format!("'{name}' belongs to the standard library"));
     }
@@ -1016,18 +1028,16 @@ fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>
     Ok(files)
 }
 
-/// Add each use of `old`, which `owner` defines, in the files of `ws`.
+/// Add each use of `old`, which `file` defines, in the files of `ws`.
 fn rename_symbol(
     ws: &LoadedWorkspace,
-    owner: &Path,
+    file: &Path,
     old: &str,
     new: &str,
     edits: &mut Edits,
 ) -> Result<(), String> {
-    if owner_of(ws, old)? != *owner {
-        return Err(format!("more than one module here defines '{old}'"));
-    }
-    for (path, src, _) in ws.files.values() {
+    let names = ws.names();
+    for (module, (path, src, _)) in &ws.files {
         let place = path.display();
         if !occurrences(src, new)?.is_empty() {
             return Err(format!("'{new}' is already used in '{place}'"));
@@ -1043,7 +1053,10 @@ fn rename_symbol(
         }
         let found: Vec<Use> = found
             .into_iter()
-            .filter(|u| matches!(u.meaning, Some(Meaning::Symbol(_))))
+            .filter(|u| {
+                let owner = owner(&names, module, old, &u.meaning);
+                owner.is_some_and(|owner| ws.files[owner].0 == *file)
+            })
             .collect();
         if !found.is_empty() && !path.is_absolute() {
             return Err(format!("the standard library uses '{old}'"));

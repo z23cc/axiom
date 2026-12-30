@@ -1,6 +1,6 @@
 //! LSP file URIs, document symbols, go-to-definition, and find-references.
 
-use super::names::{name_at, occurrences, uses, Meaning, Use};
+use super::names::{name_at, occurrences, owner, uses, Meaning, Use};
 use super::position::LineIndex;
 use super::LspState;
 use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
@@ -334,18 +334,40 @@ pub(crate) fn build_definition(
     // 1. Local variable / parameter inside the enclosing function
     let program = program(state, uri, src);
     let modules: Vec<&Module> = program.iter().collect();
-    if let Some((_, Meaning::Local(at))) = use_at(src, ident, offset, &modules) {
+    let meaning = use_at(src, ident, offset, &modules).map(|(_, meaning)| meaning);
+    if let Some(Meaning::Local(at)) = meaning {
         let range = LineIndex::new(src).range(at, at + ident.len());
         return Some(location(uri, &range));
     }
 
-    // 2. Current module declarations (qualified and unqualified)
+    // 2. The item that the name, or the name before the `.`, refers to
+    if let Some(Ok(ws)) = state.load(uri) {
+        let names = ws.names();
+        let module = &ws.entry_module;
+        let found = match (&meaning, qualifier) {
+            (Some(Meaning::Symbol(_)), _) => Some((owner(&names, module, ident, &meaning), None)),
+            (_, Some(name)) => {
+                let at = name.as_ptr() as usize - src.as_ptr() as usize;
+                let meaning = use_at(src, name, at, &modules).map(|(_, meaning)| meaning);
+                let owner = owner(&names, module, name, &meaning);
+                owner.map(|owner| (Some(owner), qualifier))
+            }
+            _ => None,
+        };
+        if let Some((owner, qualifier)) = found {
+            let (path, text, m) = &ws.files[owner?];
+            let uri = path.is_absolute().then(|| state.uri_of(path))?;
+            return find_top_level_def_in_module(&uri, text, m, ident, qualifier);
+        }
+    }
+
+    // 3. Current module declarations (qualified and unqualified)
     let m = parse_module(src).ok()?;
     if let Some(loc) = find_top_level_def_in_module(uri, src, &m, ident, qualifier) {
         return Some(loc);
     }
 
-    // 3. Cross-file workspace / imported sibling modules
+    // 4. Cross-file workspace / imported sibling modules
     let others = collect_workspace_docs(state, uri);
     others.iter().find_map(|(uri, src)| {
         let m = parse_module(src).ok()?;
@@ -353,16 +375,31 @@ pub(crate) fn build_definition(
     })
 }
 
-/// Every place of `ident` in a document that does not certainly mean something else.
-fn symbol_places(src: &str, ident: &str, modules: &[&Module]) -> Vec<(usize, usize)> {
-    match uses(src, ident, modules) {
-        Ok(all) => all
-            .iter()
-            .filter(|u| matches!(u.meaning, None | Some(Meaning::Symbol(_))))
-            .map(|u| (u.start, u.end))
-            .collect(),
-        Err(_) => name_places(src, ident),
-    }
+/// Every place of `ident` in the document `uri` that does not certainly mean something else than
+/// the symbol that `file` defines.
+fn symbol_places(
+    state: &LspState,
+    uri: &str,
+    src: &str,
+    ident: &str,
+    modules: &[&Module],
+    file: Option<&Path>,
+) -> Vec<(usize, usize)> {
+    let Ok(all) = uses(src, ident, modules) else {
+        return name_places(src, ident);
+    };
+    let ws = state.sources().load(&state.path_of(uri)).ok();
+    let names = ws.as_ref().map(|ws| (ws, ws.names()));
+    let same = |meaning: &Option<Meaning>| match (meaning, &names) {
+        (None, _) | (Some(Meaning::Symbol(_)), None) => true,
+        (Some(Meaning::Symbol(_)), Some((ws, names))) => {
+            let owner = owner(names, &ws.entry_module, ident, meaning);
+            owner.map(|owner| ws.files[owner].0.as_path()) == file
+        }
+        _ => false,
+    };
+    let same = all.iter().filter(|u| same(&u.meaning));
+    same.map(|u| (u.start, u.end)).collect()
 }
 
 fn name_places(src: &str, ident: &str) -> Vec<(usize, usize)> {
@@ -403,17 +440,23 @@ pub(crate) fn build_references(
         let places: Vec<_> = shown.map(|u| (u.start, u.end)).collect();
         return locations(uri, src, &places);
     }
-    let places = |src: &str| match meaning {
-        Meaning::Symbol(_) => symbol_places(src, ident, &modules),
+    let meaning = Some(meaning);
+    let ws = state.load(uri).and_then(Result::ok);
+    let file = ws.as_ref().and_then(|ws| {
+        let owner = owner(&ws.names(), &ws.entry_module, ident, &meaning)?;
+        Some(ws.files[owner].0.as_path())
+    });
+    let places = |uri: &str, src: &str| match meaning {
+        Some(Meaning::Symbol(_)) => symbol_places(state, uri, src, ident, &modules, file),
         _ => name_places(src, ident),
     };
     let declaration = (!include_decl)
         .then(|| build_definition(state, uri, src, offset))
         .flatten()
         .filter(|_| qualifier.is_none());
-    let mut out = locations(uri, src, &places(src));
+    let mut out = locations(uri, src, &places(uri, src));
     for (uri, src) in collect_workspace_docs(state, uri) {
-        out.extend(locations(&uri, &src, &places(&src)));
+        out.extend(locations(&uri, &src, &places(&uri, &src)));
     }
     out.retain(|location| Some(location) != declaration.as_ref());
     out

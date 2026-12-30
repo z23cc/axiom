@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
+use crate::frontend::namespaces::{merge_namespaced_modules_with_aliases, Names};
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
 use std::collections::BTreeMap;
@@ -485,6 +485,11 @@ impl LoadedWorkspace {
     /// The path, the text and the module of the entry file, before the merge.
     pub fn entry(&self) -> &(PathBuf, String, Module) {
         &self.files[&self.entry_module]
+    }
+
+    /// What the names in its modules refer to.
+    pub fn names(&self) -> Names<'_> {
+        Names::new(&self.entry_module, &self.files, &self.aliases)
     }
 
     /// Each module before the merge.

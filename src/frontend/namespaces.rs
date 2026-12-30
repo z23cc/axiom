@@ -68,7 +68,38 @@ pub fn merge_namespaced_modules_with_aliases(
     }
 }
 
-fn item_name(item: &Item) -> Option<&str> {
+/// What the names in the modules of a workspace refer to.
+pub struct Names<'a> {
+    program: Program<'a>,
+    aliases: &'a BTreeMap<(String, String), String>,
+}
+
+impl<'a> Names<'a> {
+    pub fn new(
+        entry: &'a str,
+        files: &'a Files,
+        aliases: &'a BTreeMap<(String, String), String>,
+    ) -> Self {
+        Self {
+            program: Program::new(entry, files),
+            aliases,
+        }
+    }
+
+    /// The module with the item that `text`, such as `f` or `lib::f`, refers to in `module`. A
+    /// variable or a type parameter of the same name is up to the caller.
+    pub fn owner(&self, module: &str, text: &str) -> Option<&'a str> {
+        let (module, _) = self.program.files.get_key_value(module)?;
+        let mut resolver = Resolver::new(&self.program, module, self.aliases);
+        let (owner, _) = resolver.find(text)?;
+        let mut problems = resolver.violations.iter().map(|v| &v.problem);
+        let clear = problems.all(|p| *p == NameProblem::Private);
+        let (owner, _) = clear.then(|| self.program.files.get_key_value(owner))??;
+        Some(owner)
+    }
+}
+
+pub(crate) fn item_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(s) => Some(&s.name),
         Item::Table(t) => Some(&t.name),
