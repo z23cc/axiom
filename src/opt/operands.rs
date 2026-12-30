@@ -35,7 +35,6 @@ pub(crate) fn operands(e: &mut Expr) -> Vec<(&mut Expr, Role)> {
         | Expr::TableIndex { key: expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
         | Expr::Try { expr, .. }
         | Expr::Match {
             scrutinee: expr, ..
@@ -72,7 +71,7 @@ pub(crate) fn operands(e: &mut Expr) -> Vec<(&mut Expr, Role)> {
             FormatPart::Lit(_) => None,
         })),
         Expr::Handle { body, .. } => vec![(body, Role::InPlace)],
-        Expr::Old(expr, _) => vec![(expr, Role::InPlace)],
+        Expr::Old(expr, _) | Expr::Comptime { expr, .. } => vec![(expr, Role::InPlace)],
         Expr::IntLit(..)
         | Expr::FloatLit(..)
         | Expr::BoolLit(..)

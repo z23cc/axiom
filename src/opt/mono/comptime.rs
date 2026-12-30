@@ -24,7 +24,8 @@ pub(super) fn eval_comptime_exprs(m: &mut Module, stats: &mut MonoStats) {
             f.memo |= f.uses.is_empty()
                 && f.fails.is_empty()
                 && f.type_params.is_empty()
-                && matches!(f.params.as_slice(), [p] if matches!(p.ty, TypeExpr::U64 | TypeExpr::I64));
+                && matches!(f.params.as_slice(), [p] if p.mode == ParamMode::Read
+                    && matches!(p.ty, TypeExpr::U64 | TypeExpr::I64));
         }
     }
     each_body(m, |body| {

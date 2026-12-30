@@ -41,7 +41,7 @@ pub(crate) fn give_unique_names(m: &mut Module) {
             _ => {}
         }
     }
-    let rename = |body: &mut Block, params: &[Param]| {
+    let rename = |body: &mut Block, params: &[Param], target: Option<&String>| {
         let mut names = Names {
             types: &types,
             items: &items,
@@ -56,17 +56,21 @@ pub(crate) fn give_unique_names(m: &mut Module) {
         };
         for p in params {
             names.used.insert(p.name.clone());
-            names.vars.insert(p.name.clone(), Some(p.ty.clone()));
+            let ty = match target {
+                Some(target) if p.name == "self" => TypeExpr::Named(target.clone()),
+                _ => p.ty.clone(),
+            };
+            names.vars.insert(p.name.clone(), Some(ty));
         }
         names.block(body);
     };
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => rename(&mut f.body, &f.params),
-            Item::Test(t) => rename(&mut t.body, &[]),
+            Item::Fn(f) => rename(&mut f.body, &f.params, None),
+            Item::Test(t) => rename(&mut t.body, &[], None),
             Item::Impl(im) => {
                 for f in &mut im.methods {
-                    rename(&mut f.body, &f.params);
+                    rename(&mut f.body, &f.params, Some(&im.target_ty));
                 }
             }
             _ => {}

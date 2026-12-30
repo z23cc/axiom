@@ -1,5 +1,5 @@
 use super::closures::free_vars;
-use super::loop_vectors::{gives_new_value, Names};
+use super::loop_vectors::{gives_new_value, LoopBody, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
@@ -724,8 +724,10 @@ fn lower_try_expr(
         } => {
             lower_try_expr(scrutinee, ret_kind, types, locals, pass);
             for arm in arms {
-                let bound = types.bound_ty(&arm.pattern, scrutinee, &lookup(locals));
-                let hidden = bind(locals, bound.map(|(name, ty)| (name.to_string(), ty)));
+                let bound = types.pattern_vars(&arm.pattern, scrutinee, &lookup(locals));
+                let named = bound.into_iter().map(|(name, ty)| (name.to_string(), ty));
+                let named: Vec<_> = named.collect();
+                let hidden = bind(locals, named);
                 if let Some(g) = &mut arm.guard {
                     lower_try_expr(g, ret_kind, types, locals, pass);
                 }
@@ -774,12 +776,12 @@ struct Bounds<'a> {
     limits: BTreeSet<&'a str>,
     presize: bool,
     names: Names,
-    /// Whether a closure of the module changes anything in place.
-    closures_change: bool,
+    /// See `LoopBody`.
+    calls_change: bool,
 }
 
 impl<'a> Bounds<'a> {
-    fn new(params: &'a [Param], names: Names, (presize, closures_change): (bool, bool)) -> Self {
+    fn new(params: &'a [Param], names: Names, (presize, calls_change): (bool, bool)) -> Self {
         Self {
             limits: (if presize { params } else { &[] })
                 .iter()
@@ -788,7 +790,7 @@ impl<'a> Bounds<'a> {
                 .collect(),
             presize,
             names,
-            closures_change,
+            calls_change,
         }
     }
 }
@@ -819,10 +821,11 @@ fn copy_vector(vector: &str, copy: &str, ty: Option<&TypeExpr>, span: Span, out:
         Some(ctor) => method_call("Vec", ctor, [], span),
         None => method_call(vector, "slice", [Expr::IntLit(0, span), len.clone()], span),
     };
+    let plain = TypeExpr::Named("Vec".into());
     out.push(Stmt::Let {
         mutable: packed.is_some(),
         name: copy.to_string(),
-        ty: None,
+        ty: ty.filter(|ty| **ty != plain).cloned(),
         value,
         span,
     });
@@ -876,6 +879,11 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
             _ => None,
         })
         .collect();
+    let is_container = |ty: &TypeExpr| types.is_container(ty);
+    let mut calls_change = m.items.iter().any(|item| match item {
+        Item::Table(t) => (t.fields.iter()).any(|c| types.has_part(&c.ty, &is_container)),
+        _ => false,
+    });
     let mut bodies: Vec<(&[Param], Option<&str>, &mut Block)> = Vec::new();
     for item in &mut m.items {
         match item {
@@ -894,11 +902,11 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
     let names: Vec<_> = (bodies.iter_mut())
         .map(|(.., body)| Names::of(body))
         .collect();
-    let closures_change = names.iter().any(|names| names.closures_change);
+    calls_change |= names.iter().any(|names| names.closures_act);
     let mut counter = 0usize;
     for ((params, target, body), names) in bodies.into_iter().zip(names) {
         let mut locals = locals_of(params, target);
-        let bounds = Bounds::new(params, names, (presize, closures_change));
+        let bounds = Bounds::new(params, names, (presize, calls_change));
         lower_ergo_block(
             body,
             &table_names,
@@ -1079,6 +1087,13 @@ fn lower_ergo_expr(
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
+    let callbacks: Vec<_> = match e {
+        Expr::Call { callee, args, .. } => (0..args.len())
+            .map(|nth| locals.types.closure_params(callee, nth))
+            .collect(),
+        Expr::MethodCall { args, .. } => vec![None; args.len()],
+        _ => Vec::new(),
+    };
     match e {
         Expr::VecLit { elems, ty, span } => {
             let s = *span;
@@ -1118,7 +1133,11 @@ fn lower_ergo_expr(
         // The literals in the arguments of a call are made in the arguments: a variable made before
         // the statement would keep a literal that the call takes.
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            for a in args {
+            for (a, tys) in args.iter_mut().zip(callbacks) {
+                if let (Expr::Closure { params, .. }, Some(tys)) = (&a.expr, tys) {
+                    let typed = params.iter().cloned().zip(tys.into_iter().map(Some));
+                    locals.vars.extend(typed);
+                }
                 lower_ergo_in_place(&mut a.expr, table_names, locals, bounds, counter, stats);
             }
             make_closures_first(e, locals, hoist, counter);
@@ -1173,7 +1192,9 @@ fn lower_ergo_expr(
             }
         }
         Expr::Closure { params, body, .. } => {
-            locals.vars.extend(params.iter().map(|p| (p.clone(), None)));
+            for p in params {
+                locals.vars.entry(p.clone()).or_default();
+            }
             lower_ergo_in_place(body, table_names, locals, bounds, counter, stats);
         }
         Expr::Handle {
@@ -1571,11 +1592,11 @@ fn lower_ergo_block(
                     );
                     let (ctor, vty) = veclit_ctor([ty.as_ref(), known.as_ref()]);
                     let pushes = veclit_pushes(name, elems, s);
-                    let vty = Some(TypeExpr::Named(vty.to_string()));
+                    let made = ty.clone().or_else(|| known.clone());
                     if ty.is_none() {
-                        *ty = vty.clone();
+                        *ty = Some(TypeExpr::Named(vty.to_string()));
                     }
-                    locals.vars.insert(name.clone(), vty);
+                    (locals.vars).insert(name.clone(), made.or_else(|| ty.clone()));
                     *value = method_call("Vec", ctor, [], s);
                     out.extend(hoist);
                     out.push(stmt);
@@ -1681,7 +1702,7 @@ fn lower_ergo_block(
                 let idx_name = format!("__forin_i_{}", *counter);
                 let len_name = format!("__forin_n_{}", *counter);
                 let ty = locals.ty_of(iter);
-                locals.vars.insert(var.clone(), elem);
+                locals.vars.insert(var.clone(), elem.clone());
                 lower_ergo_block(body, table_names, locals, bounds, counter, stats);
                 let own_name = match iter {
                     Expr::Var(name, _) if !gives_new_value(body, name) => Some(name),
@@ -1701,17 +1722,15 @@ fn lower_ergo_block(
                     vn
                 };
                 // The loop gives the elements that were there at its start.
-                let Bounds {
-                    names,
-                    closures_change,
-                    ..
-                } = bounds;
-                if names.can_replace(
-                    (body, *closures_change),
-                    (iter, ty.as_ref()),
-                    &locals.vars,
-                    locals.types,
-                ) {
+                let in_loop = LoopBody {
+                    names: &bounds.names,
+                    types: locals.types,
+                    vars: &locals.vars,
+                    vector: iter,
+                    ty: ty.as_ref(),
+                    calls_change: bounds.calls_change,
+                };
+                if in_loop.changes_vector(body) {
                     let copy = format!("__forin_c_{}", *counter);
                     copy_vector(&recv_name, &copy, ty.as_ref(), s, &mut hoist);
                     recv_name = copy;
@@ -1720,7 +1739,8 @@ fn lower_ergo_block(
                 loop_stmts.push(Stmt::Let {
                     mutable: false,
                     name: var.clone(),
-                    ty: None,
+                    // A closure can have a parameter with another type than this, the default.
+                    ty: elem.clone().filter(|ty| *ty != TypeExpr::U64),
                     value: method_call(&recv_name, "get", [Expr::Var(idx_name.clone(), s)], s),
                     span: s,
                 });

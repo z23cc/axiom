@@ -1,12 +1,13 @@
 //! Whether the body of `for x in v` can change an element of `v`. After `let w = v` both names
-//! stand for one vector, so a change through any name that can stand for `v` counts.
+//! stand for one vector. So the body must leave alone each value that can be `v` or have `v` in it:
+//! only the methods in `keeps_elements` do, and everything else counts as a change.
 
 use super::closures::free_vars;
 use super::*;
-use crate::opt::egraph::{collect_expr_mutated_vars, collect_loop_mutated_vars, MutatedVars};
-use crate::opt::generic_fns::Env;
+use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
+use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::walk::{expr_parts, stmt_parts, Part};
-use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes};
+use crate::verify::expr_ty::{container_method_ty, vec_elem_ty, DeclaredTypes};
 
 /// What a function does with its variables.
 #[derive(Default)]
@@ -14,9 +15,8 @@ pub(super) struct Names {
     made: BTreeSet<String>,
     /// The ones that are used as a value, which can give it another name.
     used: BTreeSet<String>,
-    /// What the closures use that change anything in place.
-    in_closures: BTreeSet<String>,
-    pub(super) closures_change: bool,
+    /// Whether a closure or a handler does more than read variables.
+    pub(super) closures_act: bool,
 }
 
 impl Names {
@@ -69,13 +69,14 @@ impl Names {
             Expr::Var(name, _) => {
                 self.used.insert(name.clone());
             }
-            Expr::Closure { params, body, .. } => {
-                let mut changes = Changes::default();
-                collect_expr_mutated_vars(body, &mut changes);
-                if changes.in_place {
-                    self.closures_change = true;
-                    self.in_closures.extend(free_vars(params, body));
-                }
+            Expr::MethodCall {
+                receiver, method, ..
+            } if !is_vector_method(method) => {
+                self.used.insert(receiver.clone());
+            }
+            Expr::Closure { body, .. } => self.closures_act |= acts(body),
+            Expr::Handle { arms, .. } => {
+                self.closures_act |= arms.iter_mut().any(|arm| acts(&mut arm.body));
             }
             _ => {}
         }
@@ -86,32 +87,57 @@ impl Names {
     fn is_only_name(&self, name: &str) -> bool {
         self.made.contains(name) && !self.used.contains(name)
     }
+}
 
-    /// Whether `body` can change or remove an element of `vector`, which has the type `ty`. `vars`
-    /// has the variables of the function.
-    pub(super) fn can_replace(
-        &self,
-        (body, closures_change): (&Block, bool),
-        (vector, ty): (&Expr, Option<&TypeExpr>),
-        vars: &Env,
-        types: &DeclaredTypes,
-    ) -> bool {
-        let mut changes = Changes::default();
-        collect_loop_mutated_vars(body, &mut changes);
-        changes.elements.extend(self.in_closures.iter().cloned());
-        if !changes.elements.is_disjoint(&free_vars(&[], vector)) {
-            return true;
+/// Whether `e` has a call.
+fn acts(e: &mut Expr) -> bool {
+    let mut found = matches!(
+        e,
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. }
+    );
+    fn in_part(part: Part<'_>) -> bool {
+        let mut found = false;
+        match part {
+            Part::Expr(e) => return acts(e),
+            Part::Block(b) => {
+                for stmt in &mut b.stmts {
+                    stmt_parts(stmt, &mut |part| found |= in_part(part));
+                }
+                if let Some(tail) = &mut b.tail {
+                    found |= acts(tail);
+                }
+            }
         }
-        if matches!(vector, Expr::Var(name, _) if self.is_only_name(name)) {
-            return false;
-        }
-        // A function that gets the vector can give it another name and change it.
-        let mut others = changes.elements.iter().chain(&changes.used);
-        others.any(|name| {
-            !self.is_only_name(name)
-                && (vars.get(name)).is_some_and(|held| can_hold(held.as_ref(), ty, types))
-        }) || closures_change && changes.called.iter().any(|name| vars.contains_key(name))
+        found
     }
+    expr_parts(e, &mut |part| found |= in_part(part));
+    found
+}
+
+fn is_vector_method(method: &str) -> bool {
+    let mut vectors = ["Vec", "Vec<str>"].into_iter();
+    vectors.any(|vector| container_method_ty(vector, method).is_some())
+}
+
+/// Whether `method` of a container keeps the elements that it has.
+fn keeps_elements(method: &str) -> bool {
+    matches!(
+        method,
+        "get"
+            | "get_unchecked"
+            | "get_or"
+            | "len"
+            | "contains"
+            | "has"
+            | "slice"
+            | "keys"
+            | "values"
+            | "sum"
+            | "bytes"
+            | "push"
+            | "send"
+            | "recv"
+    )
 }
 
 fn makes_vector(e: &Expr) -> bool {
@@ -127,53 +153,139 @@ fn makes_vector(e: &Expr) -> bool {
     }
 }
 
-/// Whether a value of the type `ty` can be a `vector`, or can have one in it.
-fn can_hold(ty: Option<&TypeExpr>, vector: Option<&TypeExpr>, types: &DeclaredTypes) -> bool {
-    let (Some(ty), Some(TypeExpr::Named(vector))) = (ty, vector.map(|ty| types.resolve(ty))) else {
-        return true;
-    };
-    let is_scalar = |ty: &TypeExpr| {
+/// The body of a loop over `vector`.
+pub(super) struct LoopBody<'a> {
+    pub(super) names: &'a Names,
+    pub(super) types: &'a DeclaredTypes,
+    /// The variables of the function.
+    pub(super) vars: &'a Env,
+    pub(super) vector: &'a Expr,
+    pub(super) ty: Option<&'a TypeExpr>,
+    /// Whether a call can change a vector that the program does not give to it: one in a table, or
+    /// one that a closure captured.
+    pub(super) calls_change: bool,
+}
+
+impl LoopBody<'_> {
+    /// Whether `body` can change or remove an element of the vector.
+    pub(super) fn changes_vector(&self, body: &mut Block) -> bool {
+        self.in_part(Part::Block(body))
+    }
+
+    fn in_part(&self, part: Part<'_>) -> bool {
+        let mut found = false;
+        match part {
+            Part::Expr(e) => {
+                found = self.changed_by(e);
+                expr_parts(e, &mut |part| found = found || self.in_part(part));
+            }
+            Part::Block(b) => {
+                for stmt in &mut b.stmts {
+                    stmt_parts(stmt, &mut |part| found = found || self.in_part(part));
+                }
+                if let Some(tail) = &mut b.tail {
+                    found = found || self.in_part(Part::Expr(tail));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the call `e` can change an element. Its operands are not in the answer.
+    fn changed_by(&self, e: &Expr) -> bool {
+        let gets_vector = |args: &[CallArg]| args.iter().any(|a| self.can_be(&a.expr));
+        match e {
+            Expr::Call { callee, args, .. } => {
+                self.calls_change || self.vars.contains_key(callee) || gets_vector(args)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } => match self.vars.get(receiver) {
+                Some(ty) => {
+                    let receiver = Expr::Var(receiver.clone(), *span);
+                    self.changed_by_method((&receiver, ty.as_ref()), method, args)
+                }
+                None => self.calls_change || gets_vector(args),
+            },
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let ty = self.types.expr_ty(receiver, &lookup(self.vars));
+                self.changed_by_method((receiver, ty.as_ref()), method, args)
+            }
+            _ => false,
+        }
+    }
+
+    fn changed_by_method(
+        &self,
+        (receiver, ty): (&Expr, Option<&TypeExpr>),
+        method: &str,
+        args: &[CallArg],
+    ) -> bool {
+        // A container keeps its arguments, and changes nothing in them.
+        if ty.is_some_and(|ty| self.types.is_container(ty)) {
+            return !keeps_elements(method) && self.can_be(receiver);
+        }
+        let is_scalar = ty.is_some_and(|ty| self.is_scalar(ty));
+        !is_scalar && (self.calls_change || self.can_be(receiver))
+            || args.iter().any(|a| self.can_be(&a.expr))
+    }
+
+    /// Whether the value of `e` can be the vector, or can have it in itself.
+    fn can_be(&self, e: &Expr) -> bool {
+        if let Expr::Var(name, _) = self.vector {
+            if self.names.is_only_name(name) {
+                return free_vars(&[], e).contains(name);
+            }
+        }
+        let ty = self.types.expr_ty(e, &lookup(self.vars));
+        let (Some(ty), Some(vector)) = (ty, self.ty) else {
+            return true;
+        };
+        let TypeExpr::Named(vector) = self.types.resolve(vector) else {
+            return true;
+        };
+        let elem = vec_elem_ty(vector);
+        self.types.has_part(&ty, &|part| match part {
+            TypeExpr::Named(name) => match vec_elem_ty(name) {
+                Some(held) => {
+                    let is_same = |elem: &TypeExpr| self.word(elem) == self.word(&held);
+                    elem.as_ref().is_none_or(is_same) || !self.is_scalar(&held)
+                }
+                None => {
+                    part.parse_fn_type().is_some()
+                        || name.contains('<') && self.types.is_container(part)
+                }
+            },
+            _ => false,
+        })
+    }
+
+    fn is_scalar(&self, ty: &TypeExpr) -> bool {
         matches!(
-            types.resolve(ty),
-            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str
+            self.types.resolve(ty),
+            TypeExpr::U64
+                | TypeExpr::I64
+                | TypeExpr::F64
+                | TypeExpr::Bool
+                | TypeExpr::Str
+                | TypeExpr::Unit
         )
-    };
-    types.has_part(ty, &|part| match part {
-        TypeExpr::Named(name) => match vec_elem_ty(name) {
-            Some(elem) => vec_elem_ty(vector).is_none_or(|e| e == elem) || !is_scalar(&elem),
-            None => name.contains('<') && types.is_container(part),
-        },
-        _ => false,
-    })
-}
-
-#[derive(Default)]
-struct Changes {
-    in_place: bool,
-    /// The variables that can lose an element or get another value for one.
-    elements: BTreeSet<String>,
-    used: BTreeSet<String>,
-    called: BTreeSet<String>,
-}
-
-impl MutatedVars for Changes {
-    fn rebound(&mut self, _name: &str) {}
-
-    fn changed_in_place(&mut self, name: &str) {
-        self.in_place = true;
-        self.elements.insert(name.to_string());
     }
 
-    fn pushed(&mut self, _name: &str) {
-        self.in_place = true;
-    }
-
-    fn called(&mut self, callee: &str, _args: &[CallArg]) {
-        self.called.insert(callee.to_string());
-    }
-
-    fn used(&mut self, name: &str) {
-        self.used.insert(name.to_string());
+    /// `ty`, with one type for both kinds of integers: a bare `Vec` can hold either.
+    fn word<'t>(&'t self, ty: &'t TypeExpr) -> &'t TypeExpr {
+        match self.types.resolve(ty) {
+            TypeExpr::I64 => &TypeExpr::U64,
+            ty => ty,
+        }
     }
 }
 
