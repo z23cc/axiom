@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{runs, ENGINES};
+use engines::{runs, ALL, ENGINES};
 use support::cli;
 
 const REC: &str = "module m
@@ -84,6 +84,135 @@ fn a_task_waits_for_a_message_that_comes_later() {
          }",
         ENGINES,
         "285",
+    );
+}
+
+#[test]
+fn a_spawn_can_be_in_the_tail_of_a_function() {
+    runs(
+        "module m
+         fn go(k: u64, c: Channel<u64>) -> u64 { if k == 2 { spawn { c.send(5); } 1 } else { 0 } }
+         fn main() -> u64 { let c = Channel<u64>.new(); go(2, c) + c.recv() }",
+        ALL,
+        "6",
+    );
+}
+
+#[test]
+fn a_spawn_can_be_in_the_block_of_any_expression() {
+    for (body, value) in [
+        (
+            "let r = if k == 3 { spawn { c.send(k * 2); } 1 } else { 0 }; r + c.recv()",
+            "7",
+        ),
+        (
+            "id(if k == 3 { spawn { c.send(k * 2); } 1 } else { 0 }, c.recv())",
+            "16",
+        ),
+        (
+            "return if k == 3 { spawn { c.send(k); } c.recv() } else { 0 };",
+            "3",
+        ),
+        (
+            "let mut v = [0, 0]; v[if k == 3 { spawn { c.send(k); } 1 } else { 0 }] = 7;
+             v[1] + c.recv()",
+            "10",
+        ),
+        (
+            "let mut n: u64 = 0;
+             while if n < 3 { spawn { c.send(n); } true } else { false } { n += 1; }
+             c.recv() + c.recv() + c.recv()",
+            "3",
+        ),
+    ] {
+        runs(
+            &format!(
+                "module m
+                 fn id(x: u64, y: u64) -> u64 {{ x * 10 + y }}
+                 fn main() -> u64 {{ let c = Channel<u64>.new(); let k = 3; {body} }}"
+            ),
+            ALL,
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_task_gets_what_a_match_arm_binds_with_its_type() {
+    for (key, arms, value) in [
+        ("i64", "0 => 0, x =>", "-8"),
+        ("(i64, u64)", "(0, _) => 0, (x, _) =>", "(-8, 1)"),
+    ] {
+        runs(
+            &format!(
+                "module m
+                 fn go(k: {key}, c: Channel<i64>) -> u64 {{
+                     match k {{ {arms} if x < 0 {{ spawn {{ c.send(x / 2); }} 1 }} else {{ 0 }} }}
+                 }}
+                 fn main() -> u64 {{
+                     let c = Channel<i64>.new(); let r = go({value}, c);
+                     if c.recv() == -4 {{ r }} else {{ 99 }}
+                 }}"
+            ),
+            ALL,
+            "1",
+        );
+    }
+}
+
+#[test]
+fn a_task_gets_the_fields_that_a_struct_has_at_the_spawn() {
+    runs(
+        "module m
+         struct S { a: u64, b: f64, c: bool, d: i64, e: u64, f: u64 }
+         fn main() -> u64 {
+             let c = Channel<u64>.new();
+             let mut s = S { a: 1, b: 2.5, c: true, d: -3, e: 4, f: 5 };
+             let r = if s.c {
+                 spawn { if s.b > 1.0 && s.d / 3 == -1 { c.send(s.a + s.e + s.f); } else { c.send(0); } }
+                 1
+             } else { 0 };
+             s.a = 50; s.d = 9;
+             r * 100 + c.recv()
+         }",
+        ALL,
+        "110",
+    );
+}
+
+#[test]
+fn a_task_can_spawn_in_an_expression() {
+    runs(
+        "module m
+         fn go(c: Channel<u64>, k: u64) -> u64 {
+             if k > 0 {
+                 spawn { let r = if k == 2 { spawn { c.send(k + 1); } 4 } else { 0 }; c.send(r); }
+                 1
+             } else { 0 }
+         }
+         fn main() -> u64 { let c = Channel<u64>.new(); go(c, 2) * 100 + c.recv() + c.recv() }",
+        ALL,
+        "107",
+    );
+}
+
+#[test]
+fn a_task_keeps_its_channel_alive_after_the_function_returns() {
+    // One allocation is live when `go` has returned, and none when the task has ended.
+    runs(
+        "module m
+         fn go(k: u64, gate: Channel<u64>, out: Channel<u64>) -> u64 {
+             let c = Channel<u64>.new();
+             if k == 2 { spawn { gate.recv(); c.send(k + 6); out.send(c.recv()); } 1 } else { 0 }
+         }
+         fn main() -> u64 {
+             let gate = Channel<u64>.new(); let out = Channel<u64>.new();
+             let l0 = Mem.live_allocs(); let r = go(2, gate, out); let held = Mem.live_allocs() - l0;
+             gate.send(0); Task.join_all();
+             r * 1000 + held * 100 + (Mem.live_allocs() - l0) * 10 + out.recv()
+         }",
+        ALL,
+        "1108",
     );
 }
 
