@@ -1,4 +1,4 @@
-module std_collections
+pure module std_collections
 
 pub struct U64Set {
     priv keys: Map<u64, u64>,

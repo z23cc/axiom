@@ -1120,6 +1120,8 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
     let named = |name: &str| TypeExpr::Named(name.into());
     let tainted_str = || TypeExpr::Tainted(Box::new(TypeExpr::Str));
     Some(match (module, method) {
+        ("U64", "from_bits") => TypeExpr::U64,
+        ("I64", "from_bits") => TypeExpr::I64,
         ("Clock" | "Rand" | "Time" | "AuditLog" | "Arena" | "Mem", _) => TypeExpr::U64,
         ("Console" | "Task", _) => TypeExpr::Unit,
         ("Net", "send") => TypeExpr::Unit,

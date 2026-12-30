@@ -165,6 +165,149 @@ fn mutable_locals_can_alias_borrowed_vectors_by_binding_or_assignment() {
     assert_violation(&pure, "assigned");
 }
 
+const BUFFERS: &str = "pure module buffers
+    pub struct Buffer { values: Vec, count: u64 }
+    impl Buffer {
+        pub fn push(mut self, x: u64) {
+            self.values.push(x);
+            self.count = self.count + 1;
+        }
+        pub fn record(mut self, offset: u64, source: Vec) {
+            self.push(offset + source.len());
+        }
+    }";
+
+#[test]
+fn pure_mut_self_accepts_an_owned_local_and_reborrows_self() {
+    let source = "module demo
+        import buffers;
+        fn main() -> u64 {
+            let mut buf = Buffer { values: Vec.new(), count: 0 };
+            let other = Vec.new();
+            buf.record(7, other);
+            buf.count
+        }";
+    for prefix in ["", "pure "] {
+        support::workspace(
+            &format!("{prefix}{source}"),
+            &[("buffers.ax", BUFFERS)],
+            &["check"],
+            0,
+        );
+    }
+}
+
+#[test]
+fn pure_mut_self_requires_exclusive_access_even_in_ordinary_callers() {
+    let cases = [
+        "fn write(mut buf: Buffer) { buf.push(1); }",
+        "fn write(mut outer: Outer) { outer.buf.push(1); }",
+        "fn write(input: Buffer) { let mut buf = input; buf.push(1); }",
+        "fn write(input: Outer) { let mut buf = input.buf; buf.push(1); }",
+        "fn write() {
+            let mut buf = Buffer { values: Vec.new(), count: 0 };
+            buf.record(7, buf.values);
+        }",
+    ];
+    for prefix in ["", "pure "] {
+        for case in cases {
+            let source = format!(
+                "{prefix}module demo
+                 import buffers;
+                 struct Outer {{ buf: Buffer }}
+                 {case}
+                 fn main() -> u64 {{ 0 }}"
+            );
+            let (out, err) = support::workspace(&source, &[("buffers.ax", BUFFERS)], &["check"], 2);
+            let report = format!("{out}{err}");
+            assert!(
+                report.contains("[PURE_EFFECT_VIOLATION]")
+                    || report.contains("[MVS_ALIASING_VIOLATION]"),
+                "{source}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_mut_self_does_not_authorize_writes_to_other_parameters() {
+    let result = check(
+        "pure module demo
+         struct Counter { count: u64 }
+         impl Counter {
+             fn update(mut self, delta: u64, mut other: Counter) {
+                 self.count = self.count + delta;
+                 other.count = self.count;
+             }
+             fn append(mut self, input: Vec) {
+                 let mut alias = input;
+                 alias.push(self.count);
+             }
+             fn nested(mut self, foreign: Vec<Vec<u64>>) {
+                 foreign.get(0).push(7);
+             }
+         }",
+    );
+    assert_violation(&result, "Counter.update");
+    assert_violation(&result, "Counter.append");
+    assert_violation(&result, "Counter.nested");
+}
+
+#[test]
+fn pure_callers_reject_ordinary_helpers_with_mut_parameters() {
+    let helpers = "module helpers
+        pub fn bump(mut x: u64) { x = x + 1; }";
+    let files = [("helpers.ax", helpers)];
+    let source = "module demo
+        import helpers;
+        fn main() -> u64 {
+            let mut n: u64 = 0;
+            helpers::bump(mut n);
+            n
+        }";
+    support::workspace(source, &files, &["check"], 0);
+    let (out, err) = support::workspace(&format!("pure {source}"), &files, &["check"], 2);
+    assert!(
+        format!("{out}{err}").contains("[PURE_EFFECT_VIOLATION]"),
+        "{out}{err}"
+    );
+}
+
+#[test]
+fn pure_mut_self_propagates_helper_and_drop_effects_to_callers() {
+    let result = check(
+        "pure module demo
+         struct Guard { id: u64 }
+         impl Drop for Guard {
+             fn drop(self) uses {} { let stamp = Time.now_ns(); }
+         }
+         fn sample() -> u64 { Time.now_ns() }
+         struct Counter { count: u64 }
+         impl Counter {
+             fn refresh(mut self) { self.count = sample(); }
+             fn release(mut self) { let g = Guard { id: self.count }; }
+         }
+         fn read() { let mut c = Counter { count: 0 }; c.refresh(); }
+         fn clear() { let mut c = Counter { count: 0 }; c.release(); }",
+    );
+    for (caller, method, effect) in [
+        ("read", "Counter.refresh", "sample"),
+        ("clear", "Counter.release", "Guard.drop"),
+    ] {
+        assert_violation(&result, method);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code == "PURE_EFFECT_VIOLATION"
+                    && d.symbol == caller
+                    && [method, effect, "Time"]
+                        .iter()
+                        .all(|s| d.message.contains(s))
+            }),
+            "{result:?}"
+        );
+    }
+}
+
 #[test]
 fn checked_and_unchecked_vector_writes_require_a_mutable_receiver_in_all_modules() {
     for prefix in ["", "pure "] {

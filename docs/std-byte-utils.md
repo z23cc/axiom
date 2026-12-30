@@ -26,3 +26,28 @@ fn main() -> u64 {
 
 All three methods take linear time and constant extra space. SHA-256 generates
 padding while reading each block and reuses a 64-word schedule.
+
+## Converting bytes to text
+
+Both methods return `Result<str, BytesError>`. Use `into_utf8()` when you own
+the buffer and have finished writing it. It consumes the buffer on success
+or error. The native and Wasm backends reuse its payload on success.
+Use `to_utf8()` for borrowed bytes or when you need to keep writing. It
+returns an independent snapshot, copying the payload once on those backends.
+
+```axiom
+pure module utf8_example
+fn main() -> u64 {
+    let b = Bytes.from_hex("e4bda0e5a5bd");
+    match b.into_utf8() {
+        Result<str, BytesError>.Ok(v) => Str.len(v.value),
+        Result<str, BytesError>.Err(_) => 0,
+    }
+}
+```
+
+This returns 6, the byte length of `你好`. Validation takes linear time.
+The zero-based error offset points to the start of the first invalid
+sequence, including a truncated one. An embedded NUL is valid UTF-8 but
+cannot be represented by the native string ABI. Both conversions reject
+it at its byte offset on every backend.

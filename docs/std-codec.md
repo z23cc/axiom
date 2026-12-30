@@ -25,6 +25,10 @@ and slash as `%2F`. Encode one component at a time.
 
 `Codec.url_decode(input: Bytes)` returns decoded Bytes. Both hex cases work.
 A plus stays a plus. Every percent sign requires two hex digits.
+For text, bind the decoded bytes from the success arm and call
+[`to_utf8()`](std-byte-utils.md#converting-bytes-to-text) on that borrow.
+The decoder can succeed on arbitrary binary data, so handle the UTF-8
+result separately.
 
 ## CSV
 
@@ -53,5 +57,11 @@ canonical varint. It rejects overflow, redundant groups and trailing bytes.
 
 For sint64, apply `Codec.zigzag_encode(value: i64) -> u64` before encoding
 and `Codec.zigzag_decode(value: u64) -> i64` after decoding. The signed
-values 0, -1, 1 and -2 map to 0, 1, 2 and 3. These functions handle
+values 0, -1, 1 and -2 map to 0, 1, 2 and 3. The endpoints
+`i64.MIN` and `i64.MAX` map to `u64.MAX` and `u64.MAX - 1`, respectively.
+
+Both functions use allocation-free word reinterpretation. `U64.from_bits(i64)`
+and `I64.from_bits(u64)` preserve all 64 bits. Right shifts and comparisons
+use the result type, so encoding shifts the signed input arithmetically and
+decoding shifts the unsigned input logically. These functions handle
 integer payloads only. Callers supply any tags or message framing.

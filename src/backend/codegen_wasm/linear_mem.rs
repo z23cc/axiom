@@ -246,6 +246,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_vec_len"
                     | "axiom_vec_u8_len"
                     | "axiom_vec_u8_bytes"
+                    | "axiom_vec_u8_freeze_utf8"
+                    | "axiom_vec_u8_copy_utf8"
                     | "axiom_vec_u8_drop"
                     | "axiom_vec_drop"
                     | "axiom_map_len"

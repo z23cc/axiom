@@ -1337,8 +1337,33 @@ void* axiom_vec_u8_new(void) {
 void axiom_vec_u8_reserve(void* vp, uint64_t cap) {
     AxVecU8* v = (AxVecU8*)vp;
     if (!v || cap <= v->cap) return;
-    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->arena);
+    // Keep a private terminator slot so even a full buffer can become a string in place.
+    if (cap >= PTRDIFF_MAX) ax_vec_alloc_failed();
+    v->data = ax_vec_grow(v->data, v->len, v->cap + 1, cap + 1, sizeof(*v->data), v->arena);
     v->cap = cap;
+}
+
+const char* axiom_vec_u8_freeze_utf8(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v->len) return "";
+    char* text = (char*)v->data;
+    text[v->len] = 0;
+    ax_str_len_insert(ax_str_len(), text, v->len);
+    // Drop glue still owns the vector header. Only its payload becomes immutable.
+    v->data = NULL;
+    v->len = v->cap = 0;
+    return text;
+}
+
+const char* axiom_vec_u8_copy_utf8(void* vp) {
+    const AxVecU8* v = (const AxVecU8*)vp;
+    if (!v->len) return "";
+    char* text = ax_alloc_str_buf(v->len);
+    if (!text) ax_vec_alloc_failed();
+    memcpy(text, v->data, v->len);
+    text[v->len] = 0;
+    ax_str_len_insert(ax_str_len(), text, v->len);
+    return text;
 }
 
 void* axiom_vec_u8_with_capacity(uint64_t cap) {

@@ -2,9 +2,10 @@
 
 Use `import std_collections;` to load the module. Construct each mutable
 collection locally with `let mut`. Its methods update that instance. No
-constructor accepts a shared backing map or vector. The library is an ordinary
-module because its mutating methods take `mut self`. A pure caller can
-use these methods on its own local collections.
+constructor accepts a shared backing map or vector. `std_collections` is a pure
+module. Both ordinary and pure callers must own the collection exclusively
+when calling a `mut self` method. Do not forward a borrowed collection or
+pass the receiver again as an argument. See [pure modules](pure-modules.md).
 
 ```axiom
 pure module demo

@@ -384,6 +384,8 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_vec_u8_pop(ptr)\n");
     header.push_str("declare i64 @axiom_vec_u8_sum(ptr)\n");
     header.push_str("declare i64 @axiom_vec_u8_bytes(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_u8_freeze_utf8(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_u8_copy_utf8(ptr)\n");
     header.push_str("declare noalias ptr @axiom_vec_f32_new()\n");
     header.push_str("declare noalias ptr @axiom_vec_f32_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_f32_reserve(ptr, i64)\n");

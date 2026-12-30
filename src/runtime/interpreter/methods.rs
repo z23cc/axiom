@@ -53,6 +53,22 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
+        if let ("U64" | "I64", "from_bits", [arg]) = (receiver, method, args) {
+            let word = match self.eval_expr(&arg.expr, env, old_env, old_tables)? {
+                Value::I64(n) => n as u64,
+                Value::U64(n) => n,
+                _ => {
+                    return Err(RuntimeFault::RuntimeError(format!(
+                        "{receiver}.from_bits requires an integer"
+                    )))
+                }
+            };
+            return Ok(if receiver == "U64" {
+                Value::U64(word)
+            } else {
+                Value::I64(word as i64)
+            });
+        }
         // This dispatch also serves host I/O and native builtins. Live holes
         // only evaluate the pure prefix up to the first such operation.
         if self.probe.is_some() {
@@ -1527,6 +1543,16 @@ impl<'a> Interpreter<'a> {
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         "pop" => Ok(Value::U64(vec.pop().unwrap_or(0) as u64)),
+                        "__freeze_utf8" | "__copy_utf8" => {
+                            let bytes = if method == "__freeze_utf8" {
+                                std::mem::take(vec)
+                            } else {
+                                vec.clone()
+                            };
+                            String::from_utf8(bytes)
+                                .map(Value::Str)
+                                .map_err(|_| RuntimeFault::RuntimeError("invalid UTF-8".into()))
+                        }
                         "sum" => Ok(Value::U64(vec.iter().map(|&b| b as u64).sum())),
                         "bytes" => Ok(Value::U64(vec.len() as u64)),
                         "reserve" => {

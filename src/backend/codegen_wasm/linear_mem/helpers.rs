@@ -224,6 +224,17 @@ pub(super) fn emit_wasm_memcpy_bytes(
     out.push(0x0B); // end block
 }
 
+// Keep Vec indexing relative to the first byte, with space for the Wasm
+// str length prefix and terminator when a uniquely owned buffer is frozen.
+pub(super) fn packed_storage_size(code: &mut Vec<u8>, scratch: u32) {
+    code.push(0x22); // local.tee capacity
+    write_u32_leb(code, scratch);
+    code.extend([0x41, 0x00, 0x48, 0x04, 0x40, 0x00, 0x0b]); // trap on negative i32
+    code.push(0x20);
+    write_u32_leb(code, scratch);
+    code.extend([0x41, 5, 0x6a]); // capacity + sizeof(i32) + 1
+}
+
 /// Emit inline linear-memory `Vec.push(h, val)` (header `[data: i32, len: i32, cap: i32, pad: i32]`).
 pub(super) fn emit_wasm_vec_push(
     h_vid: ValueId,
@@ -282,13 +293,20 @@ pub(super) fn emit_wasm_vec_push(
     code.push(0x0B); // end if
     code.push(0x22); // local.tee sc.idx (new_cap)
     write_u32_leb(code, sc.idx);
-    // sc.sz = new_cap * stride
-    code.push(0x41);
-    write_i64_sleb(code, shift);
-    code.push(0x74); // i32.shl
+    if packed {
+        packed_storage_size(code, sc.sz);
+    } else {
+        code.extend([0x41, 3, 0x74]); // new_cap * 8
+    }
     code.push(0x21);
     write_u32_leb(code, sc.sz);
     emit_wasm_bump_alloc_dyn(sc.sz, sc.ptr, sc.end, code);
+    if packed {
+        code.push(0x20);
+        write_u32_leb(code, sc.ptr);
+        code.extend([0x41, 4, 0x6a, 0x21]); // data = allocation + 4
+        write_u32_leb(code, sc.ptr);
+    }
     // Copy old_len * stride bytes from old_data (sc.src) to new_data (sc.ptr)
     code.push(0x20);
     write_u32_leb(code, sc.aux);

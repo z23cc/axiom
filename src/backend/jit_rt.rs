@@ -59,6 +59,8 @@ extern "C" {
     pub fn axiom_vec_u8_pop(v: *mut c_void) -> u64;
     pub fn axiom_vec_u8_sum(v: *mut c_void) -> u64;
     pub fn axiom_vec_u8_bytes(v: *mut c_void) -> u64;
+    pub fn axiom_vec_u8_freeze_utf8(v: *mut c_void) -> *const u8;
+    pub fn axiom_vec_u8_copy_utf8(v: *mut c_void) -> *const u8;
     pub fn axiom_vec_f32_new() -> *mut c_void;
     pub fn axiom_vec_f32_with_capacity(cap: u64) -> *mut c_void;
     pub fn axiom_vec_f32_reserve(v: *mut c_void, cap: u64);
@@ -352,6 +354,10 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_u8_len" => (axiom_vec_u8_len as *const () as usize as u64, false),
         "axiom_vec_u8_pop" => (axiom_vec_u8_pop as *const () as usize as u64, false),
         "axiom_vec_u8_sum" => (axiom_vec_u8_sum as *const () as usize as u64, false),
+        "axiom_vec_u8_freeze_utf8" => {
+            (axiom_vec_u8_freeze_utf8 as *const () as usize as u64, false)
+        }
+        "axiom_vec_u8_copy_utf8" => (axiom_vec_u8_copy_utf8 as *const () as usize as u64, false),
         "axiom_vec_u8_bytes" => (axiom_vec_u8_bytes as *const () as usize as u64, false),
         "axiom_vec_f32_new" => (axiom_vec_f32_new as *const () as usize as u64, false),
         "axiom_vec_f32_with_capacity" => (

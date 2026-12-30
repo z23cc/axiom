@@ -70,6 +70,75 @@ fn wrapping_and_signed_boundaries() {
 }
 
 #[test]
+fn from_bits_preserves_extrema_and_changes_signedness() {
+    check(
+        r#"
+        fn pair(s: i64, u: u64) -> bool {
+            U64.from_bits(s) == u && I64.from_bits(u) == s
+                && I64.from_bits(U64.from_bits(s)) == s
+                && U64.from_bits(I64.from_bits(u)) == u
+        }
+        fn high_bit(s: i64, u: u64) -> bool {
+            let unsigned = U64.from_bits(s);
+            let signed = I64.from_bits(u);
+            unsigned > 0 && signed < 0 && (unsigned >> 63) == 1 && (signed >> 63) == -1
+        }
+        fn main() -> u64 {
+            if !pair(0, 0) { return 1; }
+            if !pair(9223372036854775807, 9223372036854775807) { return 2; }
+            if !pair(-9223372036854775808, 9223372036854775808) { return 3; }
+            if !pair(-1, 18446744073709551615) { return 4; }
+            if !high_bit(-1, 9223372036854775808) { return 5; }
+            if U64.from_bits(42) != 42 { return 6; }
+            if I64.from_bits(18446744073709551615) != -1 { return 7; }
+            U64.from_bits(-9223372036854775808)
+        }"#,
+        Ok("9223372036854775808"),
+    );
+}
+
+#[test]
+fn from_bits_requires_one_argument_of_the_opposite_integer_type() {
+    for (target, result, valid, invalid) in [
+        (
+            "U64",
+            "u64",
+            "s",
+            ["u", "true", "1.5", "9223372036854775808", "", "s, s"],
+        ),
+        ("I64", "i64", "u", ["s", "true", "1.5", "-1", "", "u, u"]),
+    ] {
+        for arg in std::iter::once(valid).chain(invalid) {
+            let source = format!(
+                "module bits fn convert(s: i64, u: u64) -> {result} {{ {target}.from_bits({arg}) }}"
+            );
+            let module = axiom::parser::parse_module(&source).unwrap();
+            let report = axiom::check::check_module(&module);
+            assert_eq!(report.has_errors(), arg != valid, "{source}: {report:?}");
+        }
+    }
+}
+
+#[test]
+fn from_bits_llvm_uses_scalar_shifts_without_heap_or_runtime_calls() {
+    let module = axiom::parser::parse_module(
+        "module bits
+         fn logical(x: i64) -> u64 { U64.from_bits(x) >> 1 }
+         fn arithmetic(x: u64) -> i64 { I64.from_bits(x) >> 1 }",
+    )
+    .unwrap();
+    let (ir, ..) = axiom::codegen_llvm::emit_llvm_ir(&module, &Default::default()).unwrap();
+    for (name, shift) in [("logical", "lshr i64"), ("arithmetic", "ashr i64")] {
+        let (_, rest) = ir
+            .split_once(&format!("define i64 @axiom_fn_{name}("))
+            .unwrap();
+        let (body, _) = rest.split_once("\n}").unwrap();
+        assert!(body.contains(shift), "{name}: {body}");
+        assert!(!body.contains("call "), "{name}: {body}");
+    }
+}
+
+#[test]
 fn vec_add_preserves_overflow_and_wrap() {
     let body = r#"
 fn plus(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {

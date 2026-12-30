@@ -90,6 +90,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         span: Span,
         env: &mut BTreeMap<String, VarSlot>,
     ) -> Result<ValueId, String> {
+        if let ("U64" | "I64", "from_bits", [arg]) = (receiver, method, args) {
+            let word = self.lower_expr(&arg.expr, env)?;
+            let target = if receiver == "U64" {
+                TypeExpr::U64
+            } else {
+                TypeExpr::I64
+            };
+            // Coerce keeps the word intact and gives consumers the new signedness.
+            return Ok(self.coerce(word, &target, span));
+        }
         // 1. Table operations
         if let Some(&tdef) = self.module.tables.get(receiver) {
             return match method {
@@ -1137,6 +1147,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "len" => Ok(self.emit_rt("axiom_vec_u8_len", &[h], TypeExpr::U64, span)),
                         "pop" => Ok(self.emit_rt("axiom_vec_u8_pop", &[h], TypeExpr::U64, span)),
                         "sum" => Ok(self.emit_rt("axiom_vec_u8_sum", &[h], TypeExpr::U64, span)),
+                        "__freeze_utf8" => {
+                            Ok(self.emit_rt("axiom_vec_u8_freeze_utf8", &[h], TypeExpr::Str, span))
+                        }
+                        "__copy_utf8" => {
+                            Ok(self.emit_rt("axiom_vec_u8_copy_utf8", &[h], TypeExpr::Str, span))
+                        }
                         "bytes" => {
                             Ok(self.emit_rt("axiom_vec_u8_bytes", &[h], TypeExpr::U64, span))
                         }

@@ -60,10 +60,10 @@ pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_extern
     }
 }
 
-fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
+fn parsed_stdlib(mod_name: &str) -> Option<&'static Module> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
-    static CACHE: OnceLock<HashMap<&'static str, Vec<Item>>> = OnceLock::new();
+    static CACHE: OnceLock<HashMap<&'static str, Module>> = OnceLock::new();
     let map = CACHE.get_or_init(|| {
         let mut m = HashMap::new();
         for name in [
@@ -83,33 +83,37 @@ fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
                     panic!("invalid embedded stdlib module {name}: {}", e.message)
                 });
                 stamp_stdlib_origin(&mut std_mod, name, true);
-                m.insert(name, std_mod.items);
+                m.insert(name, std_mod);
             }
         }
         m
     });
-    map.get(mod_name).map(Vec::as_slice)
+    map.get(mod_name)
 }
 
 /// Scan `m` for references to standard-library resource types (`Json`/`JsonDoc`, `HttpRouter`,
 /// `Gguf`, `KvCache`, `Tokenizer`) and inject only the referenced stdlib `.ax` modules.
 /// Idempotent and skips any type already defined in `m`.
 pub fn link_referenced_stdlib(m: &mut Module) {
-    m.items.extend(referenced_items(m));
+    let (items, pure) = referenced_items(m);
+    m.items.extend(items);
+    m.pure_modules.extend(pure);
 }
 
 /// Checking an already linked module should not copy every function body.
 pub(crate) fn with_referenced_stdlib(m: &Module) -> std::borrow::Cow<'_, Module> {
-    let extra = referenced_items(m);
+    let (extra, pure) = referenced_items(m);
     if extra.is_empty() {
         return std::borrow::Cow::Borrowed(m);
     }
     let mut linked = m.clone();
     linked.items.extend(extra);
+    linked.pure_modules.extend(pure);
     std::borrow::Cow::Owned(linked)
 }
 
-fn referenced_items(m: &Module) -> Vec<Item> {
+fn referenced_items(m: &Module) -> (Vec<Item>, BTreeSet<String>) {
+    let mut pure = BTreeSet::new();
     let mut extra = Vec::new();
     let mut refs = BTreeSet::new();
     collect_module_refs(m, &mut refs);
@@ -149,8 +153,8 @@ fn referenced_items(m: &Module) -> Vec<Item> {
         .iter()
         .any(|k| refs.contains(*k) && !defined_aliases.contains(*k))
     {
-        if let Some(items) = parsed_stdlib_items("std_compact") {
-            for item in items {
+        if let Some(module) = parsed_stdlib("std_compact") {
+            for item in &module.items {
                 if let Item::TypeAlias(ta) = item {
                     if refs.contains(&ta.name) && defined_aliases.insert(ta.name.clone()) {
                         extra.push(item.clone());
@@ -165,8 +169,8 @@ fn referenced_items(m: &Module) -> Vec<Item> {
     let want_option = refs.contains("Option") && !defined_typestates.contains("Option");
     let want_result = refs.contains("Result") && !defined_typestates.contains("Result");
     if want_option || want_result {
-        if let Some(items) = parsed_stdlib_items("std_result") {
-            for item in items {
+        if let Some(module) = parsed_stdlib("std_result") {
+            for item in &module.items {
                 let keep = match item {
                     Item::Fn(f) => f
                         .name
@@ -198,8 +202,8 @@ fn referenced_items(m: &Module) -> Vec<Item> {
     let want_t3 = refs.contains("Tuple3") && !defined_structs.contains("Tuple3");
     let want_t4 = refs.contains("Tuple4") && !defined_structs.contains("Tuple4");
     if want_t2 || want_t3 || want_t4 {
-        if let Some(items) = parsed_stdlib_items("std_tuple") {
-            for item in items {
+        if let Some(module) = parsed_stdlib("std_tuple") {
+            for item in &module.items {
                 if let Item::Struct(s) = item {
                     let keep = (s.name == "Tuple2" && want_t2)
                         || (s.name == "Tuple3" && want_t3)
@@ -237,10 +241,11 @@ fn referenced_items(m: &Module) -> Vec<Item> {
         if !needed || defined_structs.contains(sentinel) {
             continue;
         }
-        let Some(items) = parsed_stdlib_items(mod_name) else {
+        let Some(module) = parsed_stdlib(mod_name) else {
             continue;
         };
-        for item in items {
+        pure.extend(module.pure_modules.iter().cloned());
+        for item in &module.items {
             match item {
                 Item::Struct(s) if !defined_structs.insert(s.name.clone()) => continue,
                 Item::ExternFn(ef) if !defined_externs.insert(ef.name.clone()) => continue,
@@ -249,7 +254,7 @@ fn referenced_items(m: &Module) -> Vec<Item> {
             extra.push(item.clone());
         }
     }
-    extra
+    (extra, pure)
 }
 
 /// Prune uncalled `<stdlib>/*` helper functions not reachable from `main` (post-monomorphization).

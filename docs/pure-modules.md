@@ -14,11 +14,19 @@ axiom check examples/pure_core.ax --strength --json
 axiom run examples/pure_core.ax
 ```
 
-Return new state to the caller. A function can build and modify a local
-vector or string buffer, and can consume an owned input with `take`. A
-`mut` parameter would allow the caller to observe a write, so a pure
-declaration cannot have one. Turning a borrowed container into a mutable
-alias is also rejected. Standard mutation and ownership checks still apply.
+A function can build and modify a local vector or string buffer, and can
+consume an owned input with `take`. General `mut` parameters are forbidden.
+A method may take `mut self` to update its fields, mutate its own containers
+or reborrow the receiver for another method. Its helpers and implicit drops
+must pass the same effect check.
+
+At every call to such a method, including calls from ordinary modules,
+use an exclusively owned mutable binding or a field rooted in one. A pure
+method can also reborrow its own `mut self`. Borrowed aliases and external
+`mut` parameters cannot supply the receiver. Keep other arguments independent
+of the receiver. For example, bind a computed size to a local before passing
+it to a mutating method on the same collection. These checks run at compile
+time. See [collections](std-collections.md) for an example.
 
 `PURE_EFFECT_VIOLATION` identifies a forbidden operation or a call path to
 one. Keep these operations in the outer module.

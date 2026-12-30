@@ -39,14 +39,11 @@ impl Codec {
     }
 
     pub fn zigzag_encode(value: i64) -> u64 {
-        // Axiom has no signed-to-unsigned cast. A Vec word preserves all 64 bits.
-        let mut word = Vec.with_capacity(1);
-        word.push((value << 1) ^ (value >> 63));
-        word.get(0)
+        U64.from_bits((value << 1) ^ (value >> 63))
     }
 
     pub fn zigzag_decode(value: u64) -> i64 {
-        (value >> 1) ^ (0 -% (value & 1))
+        I64.from_bits((value >> 1) ^ (0 -% (value & 1)))
     }
 
     pub fn url_encode(input: Bytes) -> Bytes {

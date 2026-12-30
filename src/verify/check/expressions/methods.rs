@@ -129,6 +129,54 @@ impl Checker<'_> {
         // Built-in system effects & table operations!
         let builtin_ty = builtin_method_ty(receiver, method).unwrap_or(TypeExpr::Unit);
         match receiver.as_str() {
+            "U64" | "I64" if method == "from_bits" => {
+                let input = if builtin_ty == TypeExpr::U64 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                };
+                if args.len() != 1 {
+                    self.error(
+                        "ARG_COUNT_MISMATCH",
+                        &f.name,
+                        *span,
+                        format!(
+                            "{receiver}.from_bits expects one argument, got {}",
+                            args.len()
+                        ),
+                        vec![],
+                    );
+                }
+                for arg in args {
+                    let ty =
+                        self.check_expr(&arg.expr, f, active_tier, env, Some(&input), in_contract);
+                    let fits = match &arg.expr {
+                        Expr::IntLit(n, _) if input == TypeExpr::I64 => i64::try_from(*n).is_ok(),
+                        Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
+                        Expr::Unary {
+                            op: UnaryOp::Neg,
+                            expr,
+                            ..
+                        } => {
+                            !matches!(expr.as_ref(), Expr::IntLit(n, _) if !(-i128::from(i64::MAX)..=-i128::from(i64::MIN)).contains(n))
+                        }
+                        _ => true,
+                    };
+                    if arg.mode != ParamMode::Read || self.resolve_alias(&ty) != &input || !fits {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            arg.span,
+                            format!(
+                                "{receiver}.from_bits requires a read argument that fits in {}",
+                                input.display()
+                            ),
+                            vec![],
+                        );
+                    }
+                }
+                builtin_ty
+            }
             "Clock" => {
                 self.require_effect("Clock", f, *span);
                 for a in args {
@@ -724,6 +772,9 @@ impl Checker<'_> {
                                             vec![format!("call `{}.{}(...)` instead", tname, method)],
                                         );
                             } else if let Some(self_param) = mf.params.first() {
+                                if self_param.mode == ParamMode::Mut {
+                                    self.check_mut_receiver(Some(other), &mf, args, f, env, *span);
+                                }
                                 if self_param.mode == ParamMode::Mut && !vinfo.mutable {
                                     self.error(
                                                 "IMMUTABLE_MUTATION",
@@ -1069,10 +1120,41 @@ impl Checker<'_> {
         let recv_label = root_var.as_deref().unwrap_or("<expr>");
 
         if let TypeExpr::Named(ref n) = resolved_rty {
+            // The embedded Bytes methods validate the complete input first.
+            if n == "Vec<u8>"
+                && args.is_empty()
+                && f.origin_module.as_deref() == Some("<stdlib>/std_bytes")
+                && f.params.first().is_some_and(|p| {
+                    p.name == "self"
+                        && matches!(
+                            (method.as_str(), &p.mode),
+                            ("__freeze_utf8", ParamMode::Take) | ("__copy_utf8", ParamMode::Read)
+                        )
+                })
+            {
+                return TypeExpr::Str;
+            }
+            let writes = if n == "StrBuf" {
+                matches!(
+                    method.as_str(),
+                    "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear"
+                )
+            } else if n == "Vec" || n.starts_with("Vec<") {
+                mutates_vector(method)
+            } else {
+                matches!(method.as_str(), "set" | "remove" | "reserve" | "clear")
+                    && parse_map_kv_tys(n).is_some()
+            };
+            // A container read such as v.get(i) borrows storage without a named root.
+            if writes && root_var.is_none() && self.expr_may_borrow_handle(receiver, env) {
+                if let Some(graph) = &mut self.purity {
+                    graph.effect("write through borrowed container", *span);
+                }
+            }
             if n == "Vec" {
                 let vec = (receiver, "Vec");
                 self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                if mutates_vector(method) && !root_mut {
+                if writes && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,
@@ -1089,7 +1171,7 @@ impl Checker<'_> {
             if n == "Vec<f64>" || n == "Vec<str>" || (n.starts_with("Vec<") && n.ends_with('>')) {
                 let vec = (receiver, n.as_str());
                 self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                if mutates_vector(method) && !root_mut {
+                if writes && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,
@@ -1105,7 +1187,7 @@ impl Checker<'_> {
             }
             if let Some((kty, vty)) = parse_map_kv_tys(n) {
                 self.check_map_args(method, args, (&kty, &vty), f, active_tier, env, in_contract);
-                if matches!(method.as_str(), "set" | "remove" | "reserve" | "clear") && !root_mut {
+                if writes && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,
@@ -1128,13 +1210,7 @@ impl Checker<'_> {
                 if n == "Tensor" && method == "save_gguf" {
                     self.require_effect("Fs", f, *span);
                 }
-                if n == "StrBuf"
-                    && matches!(
-                        method.as_str(),
-                        "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear"
-                    )
-                    && !root_mut
-                {
+                if writes && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,
@@ -1182,6 +1258,9 @@ impl Checker<'_> {
                         vec![format!("call `{}.{}(...)` instead", tname, method)],
                     );
                 } else if let Some(self_param) = mf.params.first() {
+                    if self_param.mode == ParamMode::Mut {
+                        self.check_mut_receiver(root_var.as_deref(), &mf, args, f, env, *span);
+                    }
                     if self_param.mode == ParamMode::Mut && !root_mut {
                         self.error(
                             "IMMUTABLE_MUTATION",

@@ -77,6 +77,30 @@ fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
 }
 
 #[test]
+fn from_bits_wasm_shifts_and_compares_with_the_destination_signedness() {
+    let module = parse_module(
+        "module bits
+         fn logical(x: i64) -> u64 { U64.from_bits(x) >> 1 }
+         fn arithmetic(x: u64) -> i64 { I64.from_bits(x) >> 1 }
+         fn above(x: i64) -> u64 { if U64.from_bits(x) > 7 { 1 } else { 0 } }
+         fn below(x: u64) -> u64 { if I64.from_bits(x) < 0 { 1 } else { 0 } }",
+    )
+    .unwrap();
+    let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        for (const x of [0n, 7n, 8n, max, -min, umax - 1n, umax]) {
+            assert.equal(f.logical(bits(x)), x >> 1n);
+            assert.equal(f.arithmetic(x), bits(x) >> 1n);
+            assert.equal(f.above(bits(x)), x > 7n ? 1n : 0n);
+            assert.equal(f.below(x), bits(x) < 0n ? 1n : 0n);
+        }
+        "#,
+    );
+}
+
+#[test]
 fn checked_faults_survive_ssa_control_flow_and_full_ssa() {
     let module = parse_module(
         r#"module arithmetic

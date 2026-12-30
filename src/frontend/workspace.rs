@@ -165,7 +165,7 @@ fn load_file_recursive(
     }
     let src = fs::read_to_string(&canon)
         .map_err(|e| format!("error reading '{}': {}", fpath.display(), e))?;
-    let m = parse_module(&src).map_err(|e| {
+    let mut m = parse_module(&src).map_err(|e| {
         format!(
             "parse error in '{}' at {}:{}: {}",
             fpath.display(),
@@ -174,6 +174,11 @@ fn load_file_recursive(
             e.message
         )
     })?;
+    // Checking the standard library file directly must use the same intrinsic
+    // boundary as an import. The declared name alone grants no privileges.
+    if m.name == "std_bytes" && crate::stdlib::module_source("std_bytes") == Some(src.as_str()) {
+        crate::stdlib::stamp_stdlib_origin(&mut m, "std_bytes", false);
+    }
     let mname = m.name.clone();
     visited.insert(canon.clone(), mname.clone());
 

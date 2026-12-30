@@ -22,11 +22,19 @@ fn violation(name: &str, span: Span, path: &str) -> Diagnostic {
     }
 }
 
+fn general_mut(f: &FnDef, method: bool) -> Option<&Param> {
+    let skip = method && f.params.first().is_some_and(|p| p.name == "self");
+    f.params
+        .iter()
+        .skip(usize::from(skip))
+        .find(|p| p.mode == ParamMode::Mut)
+}
+
 // Check signatures before instantiation, including unused generic methods.
 pub(super) fn check_declarations(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
-    let check = |f: &FnDef, name: &str, diagnostics: &mut Vec<Diagnostic>| {
+    let check = |f: &FnDef, name: &str, method: bool, diagnostics: &mut Vec<Diagnostic>| {
         if belongs(m, &f.origin_module) {
-            if let Some(arg) = f.params.iter().find(|p| p.mode == ParamMode::Mut) {
+            if let Some(arg) = general_mut(f, method) {
                 diagnostics.push(violation(
                     name,
                     arg.span,
@@ -44,10 +52,15 @@ pub(super) fn check_declarations(m: &Module, diagnostics: &mut Vec<Diagnostic>) 
     };
     for item in &m.items {
         match item {
-            Item::Fn(f) => check(f, &f.name, diagnostics),
+            Item::Fn(f) => check(f, &f.name, false, diagnostics),
             Item::Impl(im) => {
                 for f in &im.methods {
-                    check(f, &format!("{}.{}", im.target_ty, f.name), diagnostics);
+                    check(
+                        f,
+                        &format!("{}.{}", im.target_ty, f.name),
+                        true,
+                        diagnostics,
+                    );
                 }
             }
             Item::ExternFn(f) if belongs(m, &f.origin_module) => {
@@ -67,10 +80,15 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    pub(super) fn enter(&mut self, m: &Module, f: &FnDef, name: String) {
+    pub(super) fn enter(&mut self, m: &Module, f: &FnDef, name: String, method: bool) {
         self.current = name;
         if f.uses.is_empty() && belongs(m, &f.origin_module) {
             self.roots.insert(self.current.clone());
+        }
+        if !belongs(m, &f.origin_module) {
+            if let Some(p) = general_mut(f, method) {
+                self.effect("mutable parameter", p.span);
+            }
         }
         if let Some(effect) = f.uses.first() {
             self.effect(effect, f.span);
@@ -119,6 +137,52 @@ impl Graph {
             }
             path.push(&self.causes[node].1);
             diagnostics.push(violation(root, *span, &path.join(" -> ")));
+        }
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn check_mut_receiver(
+        &mut self,
+        root: Option<&str>,
+        method: &FnDef,
+        args: &[CallArg],
+        caller: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+        span: Span,
+    ) {
+        if self.module.pure_modules.is_empty() {
+            return;
+        }
+        let unique = root.is_some_and(|name| {
+            let Some(var) = env.get(name) else {
+                return false;
+            };
+            let owner = match caller.params.iter().find(|p| p.name == name) {
+                Some(p) if p.mode == ParamMode::Mut => {
+                    name == "self" && belongs(self.module, &caller.origin_module)
+                }
+                _ => var.owned,
+            };
+            if !var.mutable || !owner || self.moves.shared.others(var.binding_id).next().is_some() {
+                return false;
+            }
+            // The implicit receiver isn't in the explicit argument alias check.
+            let mut names = BTreeSet::new();
+            for arg in args {
+                collect_free_vars_expr(&arg.expr, &BTreeSet::new(), &mut names);
+            }
+            !names.contains(name)
+        });
+        if unique {
+            return;
+        }
+        let cause = format!("non-exclusive mutable receiver for '{}'", method.name);
+        if belongs(self.module, &method.origin_module) {
+            // The method's contract applies even to ordinary importers and tests.
+            self.diagnostics.push(violation(&caller.name, span, &cause));
+        } else if let Some(graph) = &mut self.purity {
+            graph.effect(&cause, span);
         }
     }
 }

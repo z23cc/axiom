@@ -357,6 +357,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
 
     let mut seen_trait_impls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut checker = Checker {
+        module: m,
         purity: (!m.pure_modules.is_empty()).then(Box::<purity::Graph>::default),
         structs,
         tables,
@@ -432,7 +433,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                     }
                 }
                 if let Some(g) = &mut checker.purity {
-                    g.enter(m, f, f.name.clone());
+                    g.enter(m, f, f.name.clone(), false);
                 }
                 checker.check_fn(f);
             }
@@ -665,7 +666,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                         continue;
                     }
                     if let Some(g) = &mut checker.purity {
-                        g.enter(m, mf, format!("{}.{}", im.target_ty, mf.name));
+                        g.enter(m, mf, format!("{}.{}", im.target_ty, mf.name), true);
                     }
                     checker.check_fn(mf);
                 }
@@ -733,6 +734,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
 }
 
 struct Checker<'m> {
+    module: &'m Module,
     purity: Option<Box<purity::Graph>>,
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
