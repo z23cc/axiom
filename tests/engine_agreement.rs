@@ -983,15 +983,15 @@ fn a_call_in_a_loop_stays_after_what_comes_before_it() {
     };
     let printed = program("uses { Console }", "Console.print(\"step\", i);");
     let ended = program("uses { Io }", "Io.exit(7);");
-    // The value of an assignment comes before the key of its row.
+    // The key of a row comes before the value that it gets.
     let assigned = "module order
          @server table T { a: u64 }
          fn share(n: u64) -> u64 { 100 / n }
-         fn value(i: u64) -> u64 uses { Console } { Console.print(\"step\", i); i - 1 }
+         fn row(i: u64) -> u64 uses { Console } { Console.print(\"step\", i); i - 1 }
          fn main() -> u64 uses { T, Console } {
              T.insert(1);
              let n = 0;
-             for i in 0..3 { T[share(n)].a = value(i); }
+             for i in 0..3 { T[row(i)].a = share(n); }
              0
          }";
     // The interpreter prints nothing on a fault and reports an exit as a fault.
