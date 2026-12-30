@@ -1695,12 +1695,11 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
                 let recv_val = state.vars.get(receiver).cloned();
-                let texts: Vec<_> = match &recv_val {
-                    None if receiver == "Str" => values.iter().collect(),
-                    text => text.iter().chain(&values).collect(),
-                };
-                if let Some(v) = text_method(method, &texts, state) {
-                    return Some(v);
+                if recv_val.is_some() || receiver == "Str" {
+                    let texts: Vec<_> = recv_val.iter().chain(&values).collect();
+                    if let Some(v) = text_method(method, &texts, state) {
+                        return Some(v);
+                    }
                 }
                 let effects = self.call_method(receiver, recv_val, method, args, values, state)?;
                 self.untracked(|this| this.havoc(&effects, method, state))?;
@@ -2037,6 +2036,8 @@ fn same_text(a: &SymVal, b: &SymVal, state: &mut SymState) -> Option<String> {
     };
     let same = format!("(= {a} {b})");
     state.assume(format!("(=> {same} (= {m} {n}))"));
+    // There is one empty text.
+    state.assume(format!("(=> (= {m} {n} 0) {same})"));
     Some(same)
 }
 
