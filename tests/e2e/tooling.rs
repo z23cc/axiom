@@ -1121,11 +1121,22 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
 
 #[test]
 fn fuzz_ends_when_a_function_does_not() {
-    let source = "module hang
-        fn number(x: u64) -> u64 ensures |r| { r == x } { if x == 42 { while true {} } x }
-        fn flag(b: bool) -> bool ensures |r| { r } { if b { while true {} } true }";
-    let report = fuzz(source, 3);
-    for f in report["functions"].as_array().unwrap() {
+    // Each case that does not end costs a whole step budget, so each function has its own command.
+    for (function, iterations) in [
+        (
+            "number(x: u64) -> u64 ensures |r| { r == x } { if x == 42 { while true {} } x }",
+            "20",
+        ),
+        (
+            "flag(b: bool) -> bool ensures |r| { r } { if b { while true {} } true }",
+            "2000",
+        ),
+    ] {
+        let source = format!("module hang\nfn {function}\n");
+        let args = ["fuzz", "--iters", iterations, "--json"];
+        let (out, _) = support::cli(&source, &args, 3);
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let f = &report["functions"][0];
         assert_eq!(f["status"], "INCONCLUSIVE", "{f}");
         let reason = "the step budget of the interpreter ran out";
         assert_eq!(f["reason"], reason, "{f}");
