@@ -187,6 +187,46 @@ fn guarded_sum_does_not_hide_an_earlier_bounds_fault() {
 }
 
 #[test]
+fn push_of_pop_does_not_force_an_even_sum() {
+    verify(
+        r#"module parity
+        fn even(mut v: Vec) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r % 2 == 0 } { v.push(v.pop()); v.sum() }"#,
+        &[("even", ProofFailed)],
+    );
+}
+
+#[test]
+fn push_of_pop_restores_a_single_element() {
+    let source = r#"module restore
+        fn main() -> u64 ensures |r| { r == 5 } {
+            let mut v = Vec.new(); v.push(5); v.push(v.pop()); v.sum()
+        }"#;
+    let module = parse_module(source).unwrap();
+    let mut interp = Interpreter::new(&module, 1);
+    assert_eq!(interp.call_fn("main", &mut []).unwrap().as_i128(), Some(5));
+    verify(source, &[("main", Proven)]);
+}
+
+#[test]
+fn get_checks_bounds_after_popping_its_index() {
+    let module = parse_module(
+        r#"module popped_index
+        fn read(mut v: Vec) -> u64 requires { v.len() == 1, v.get(0) == 0 }
+            ensures |r| { r == 0 } { v.get(v.pop()) }"#,
+    )
+    .unwrap();
+    let check = check_module(&module);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let proof = verify_single_fn(&module, "read").unwrap();
+    assert_eq!(proof.status, ProofFailed, "{proof:?}");
+    assert_eq!(
+        proof.counterexample.unwrap().fault,
+        "vec_index_out_of_bounds"
+    );
+}
+
+#[test]
 fn sum_matches_wrapping_runtime_arithmetic() {
     let source = r#"module wrapping
         fn main() -> u64 ensures |r| { r == 0 } {
