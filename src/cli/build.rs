@@ -710,7 +710,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let replay = flag_val(args, "--seed");
             let jit_flag = args.iter().any(|a| a == "--jit");
             let ws = build_input(path);
-            let reps = simulate_with_replay(&ws.merged, seeds, replay.as_deref(), jit_flag)
+            let reps = acp::accept(&ws.merged)
+                .and_then(|()| simulate_with_replay(&ws.merged, seeds, replay.as_deref(), jit_flag))
                 .unwrap_or_else(|e| {
                     eprintln!("sim error: {e}");
                     process::exit(1)
@@ -749,8 +750,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 dup_pct,
                 fixed_seed: None,
             };
-            match cfg
-                .with_replay(replay.as_deref())
+            match acp::accept(&ws.merged)
+                .and_then(|()| cfg.with_replay(replay.as_deref()))
                 .and_then(|cfg| simulate_cluster(&ws.merged, cfg))
             {
                 Ok(rep) => {

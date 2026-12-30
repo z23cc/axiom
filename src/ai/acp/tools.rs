@@ -54,23 +54,10 @@ impl Args<'_> {
     }
 }
 
-/// A program that Tier 0 accepts. The interpreter relies on it.
 fn checked(source: &str) -> Result<Module, String> {
     let module = linked(source)?;
-    let report = check_module(&module);
-    let errors = report.diagnostics.iter().filter(|d| d.severity == "ERROR");
-    let errors: Vec<String> = errors
-        .map(|d| {
-            format!(
-                "[{}] {}:{}: {}: {}",
-                d.code, d.line, d.col, d.symbol, d.message
-            )
-        })
-        .collect();
-    match report.has_errors() {
-        true => Err(format!("Tier 0 check failed:\n{}", errors.join("\n"))),
-        false => Ok(module),
-    }
+    accept(&module)?;
+    Ok(module)
 }
 
 fn checked_jit_run(module: &Module) -> Result<crate::codegen_arm64::Arm64JitResult, String> {
@@ -297,7 +284,9 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
         "axiom_ship" => {
             let out = match a.text("out_path") {
                 Some(path) => path.into(),
-                None => std::env::temp_dir().join("axiom_mcp_shipped_bin"),
+                None => {
+                    std::env::temp_dir().join(format!("axiom_mcp_shipped_{}", std::process::id()))
+                }
             };
             ship::render_ship_json(&ship::ship_project(
                 a.source()?,

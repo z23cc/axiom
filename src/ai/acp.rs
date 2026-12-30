@@ -1298,6 +1298,24 @@ pub struct McpState {
     pub proof_db: crate::incremental::IncrementalDb,
 }
 
+/// Accepts a program without errors in Tier 0. The interpreter relies on it.
+pub(crate) fn accept(module: &Module) -> Result<(), String> {
+    let report = check_module(module);
+    let errors = report.diagnostics.iter().filter(|d| d.severity == "ERROR");
+    let errors: Vec<String> = errors
+        .map(|d| {
+            format!(
+                "[{}] {}:{}: {}: {}",
+                d.code, d.line, d.col, d.symbol, d.message
+            )
+        })
+        .collect();
+    match report.has_errors() {
+        true => Err(format!("Tier 0 check failed:\n{}", errors.join("\n"))),
+        false => Ok(()),
+    }
+}
+
 /// The program of a request that gives only its text.
 fn linked(source: &str) -> Result<Module, LoadError> {
     Sources::link_text(source).map(|ws| ws.merged)

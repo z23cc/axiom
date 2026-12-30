@@ -120,7 +120,12 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let iters = flag_val(args, "--iters")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(100_000);
-            match crate::ai::fuzzer::fuzz_source(&src, target_fn.as_deref(), iters) {
+            let accepted = load_workspace(path)
+                .map_err(|e| e.to_string())
+                .and_then(|ws| acp::accept(&ws.merged));
+            match accepted
+                .and_then(|()| crate::ai::fuzzer::fuzz_source(&src, target_fn.as_deref(), iters))
+            {
                 Ok(rep) => {
                     if json_flag {
                         println!("{}", crate::ai::fuzzer::render_fuzz_json(&rep));
