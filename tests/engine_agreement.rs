@@ -3,7 +3,7 @@
 mod engines;
 mod support;
 
-use engines::{agree, refused, runs, traps, ALL, ENGINES};
+use engines::{agree, refused, runs, traps, wasm, ALL, ENGINES};
 
 /// The program ends with `fault` on every engine that compiles it.
 fn stops(source: &str, fault: &str, native_exit: i32) {
@@ -222,21 +222,30 @@ fn a_proven_function_keeps_its_runtime_checks() {
         }
         fn apply(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
         fn main() -> u64 { apply(proven, BAD) }";
-    // The caller breaks the precondition that proves this index.
+    // The caller breaks the precondition that proves this index, so the call stops before it.
     let broken_precondition = "
         fn proven(v: Vec<u64>, i: u64) -> u64
             requires { i < v.len() } ensures |r| { r == r } { v.get(i) }
         fn apply(f: fn(Vec<u64>, u64) -> u64, i: u64) -> u64 { f(one(1), i) }
         fn main() -> u64 { apply(proven, BAD) }";
+    // The refined parameter proves the precondition of `small`.
+    let refined_caller = "
+        type Digit = u64 where self < 10
+        fn small(n: u64) -> u64 requires { n < 10 } { n * 2 }
+        fn proven(n: Digit) -> u64 ensures |r| { r == r } { small(n) }
+        fn apply(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
+        fn main() -> u64 { apply(proven, BAD) }";
     let next = ("next()", "18446744073709551615", "arithmetic overflow", 101);
     let share = ("share()", "0", "division by zero", 101);
     let pick = ("pick(one(1))", "5000000", "out of bounds", 102);
+    let entry = ("", "5000000", "assertion failed", 102);
 
     for (program, faults) in [
         (from_vector, &[next, share, pick][..]),
         (from_method, &[next, share, pick]),
         (from_value, &[next, share]),
-        (broken_precondition, &[pick]),
+        (broken_precondition, &[entry]),
+        (refined_caller, &[entry]),
     ] {
         for (call, bad, fault, exit) in faults {
             let source = format!(
@@ -1525,4 +1534,312 @@ fn main() -> u64 { let mut t = 0; for i in 0..9000 { let mut k = S { x: i, u: ()
     ] {
         assert_eq!(engines::wasm_main(source), expected, "{source}");
     }
+}
+
+/// Each program returns `value` for the `good` argument K. For the `bad` one it stops on every
+/// engine at the entry of the function, and the interpreter names the `clause`.
+fn checks_at_entry(rows: &[(&str, &str, u64, &str, &str)]) {
+    for (program, good, value, bad, clause) in rows {
+        // The checker refuses a direct call that it can prove wrong. It does not follow a function
+        // value or a method.
+        let source = |k: &str| {
+            format!(
+                "module entry
+                 struct Host {{ n: u64 }}
+                 fn apply(f: fn(u64) -> u64, n: u64) -> u64 {{ f(n) }}
+                 {}",
+                program.replace("K", k)
+            )
+        };
+        agree(&source(good), *value);
+        let broken = source(bad);
+        let (_, err) = support::cli(&broken, &["run"], 1);
+        let fault = format!("requires violated: {clause}");
+        assert!(err.contains(&fault), "{broken}\n{err}");
+        stops(&broken, "assertion failed", 102);
+    }
+}
+
+#[test]
+fn a_broken_precondition_stops_whoever_calls() {
+    checks_at_entry(&[
+        (
+            "fn thru<T>(tag: T, f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
+             fn small(n: u64) -> u64 requires { n < 10 } { n * 2 }
+             fn main() -> u64 { thru(true, small, K) }",
+            "4",
+            8,
+            "20",
+            "(n < 10)",
+        ),
+        (
+            "fn count(n: u64, max: u64) -> u64 requires { n <= max } decreases { n } {
+                 if n == 0 { 0 } else { 1 +% count(n - 1, max) }
+             }
+             fn to_three(f: fn(u64, u64) -> u64, n: u64) -> u64 { f(n, 3) }
+             fn main() -> u64 { to_three(count, K) }",
+            "3",
+            3,
+            "5",
+            "(n <= max)",
+        ),
+        (
+            "@memo fn fib(n: u64) -> u64 requires { n < 50 } {
+                 if n < 2 { n } else { fib(n - 1) +% fib(n - 2) }
+             }
+             fn main() -> u64 { apply(fib, K) }",
+            "10",
+            55,
+            "60",
+            "(n < 50)",
+        ),
+        (
+            "enum Op { Add { n: u64 }, Nop }
+             fn weight(op: Op) -> u64 { match op { Op.Add(a) => a.n, Op.Nop => 0 } }
+             fn step(op: Op, x: u64) -> u64 requires { weight(op) < 5 } { weight(op) +% x }
+             fn both(f: fn(Op, u64) -> u64, n: u64) -> u64 {
+                 f(Op.Add { n: n }, 1) * 100 + f(Op.Nop, 2)
+             }
+             fn main() -> u64 { both(step, K) }",
+            "4",
+            502,
+            "9",
+            "(weight(op) < 5)",
+        ),
+        (
+            "type Two = u64 where self < 2
+             fn draw(mut host: Host, n: Two) { host.n = host.n -% n; }
+             impl Host { fn go(self, n: u64) -> u64 {
+                 let mut host = Host { n: 10 };
+                 draw(mut host, n);
+                 host.n
+             } }
+             fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
+            "1",
+            9,
+            "8",
+            "(n < 2)",
+        ),
+        (
+            "type Two = u64 where self < 2
+             fn eat(take v: Vec<u64>, n: Two) -> u64 { n +% v.len() }
+             impl Host { fn go(self, n: u64) -> u64 { let v = [5, 6, 7]; eat(take v, n) } }
+             fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
+            "1",
+            4,
+            "2",
+            "(n < 2)",
+        ),
+    ]);
+}
+
+#[test]
+fn a_refined_parameter_type_is_a_precondition() {
+    checks_at_entry(&[
+        (
+            "type Two = u64 where self < 2
+             fn pick<T>(a: T, i: Two) -> T { a }
+             impl Host { fn go(self, n: u64) -> u64 { pick(5, n) } }
+             fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
+            "1",
+            5,
+            "2",
+            "(i < 2)",
+        ),
+        (
+            "type Two = u64 where self < 2
+             struct Pair<T> { a: T }
+             impl<T> Pair<T> { fn pick(self, i: Two) -> T { self.a } }
+             fn main() -> u64 { let pair = Pair<u64> { a: 3 }; pair.pick(K) }",
+            "1",
+            3,
+            "2",
+            "(i < 2)",
+        ),
+        // The first condition guards the division in the second one.
+        (
+            "type Port = u64 where self > 0
+             type Low = Port where 100 / self > 5
+             fn open(p: Low) -> u64 { p +% 1 }
+             fn main() -> u64 { apply(open, K) }",
+            "4",
+            5,
+            "0",
+            "(p > 0)",
+        ),
+        (
+            "type Port = u64 where self > 0
+             type Low = Port where 100 / self > 5
+             fn open(p: Low) -> u64 { p +% 1 }
+             fn main() -> u64 { apply(open, K) }",
+            "4",
+            5,
+            "50",
+            "((100 / p) > 5)",
+        ),
+        (
+            "type Port = u64 where self > 0
+             fn open(p: Port) -> u64 requires { 10 / p > 1 } { p }
+             fn main() -> u64 { apply(open, K) }",
+            "1",
+            1,
+            "0",
+            "(p > 0)",
+        ),
+        // The condition binds the name of the parameter.
+        (
+            "type Few = u64 where match self % 4 { 0 => true, n => self < 50 }
+             fn hold(n: Few) -> u64 { n +% 1 }
+             fn main() -> u64 { apply(hold, K) }",
+            "49",
+            50,
+            "90",
+            "match (n % 4)",
+        ),
+    ]);
+    // This `T` is the type parameter and not the alias.
+    for program in [
+        "struct Pair<T> { a: T }
+         impl<T> Pair<T> { fn same(self, x: T) -> T { x } }
+         fn main() -> u64 { let pair = Pair<u64> { a: 3 }; pair.same(20) }",
+        "struct Host { n: u64 }
+         fn same<T>(x: T) -> T { x }
+         impl Host { fn go(self) -> u64 { same(self.n) } }
+         fn main() -> u64 { let host = Host { n: 20 }; host.go() }",
+    ] {
+        agree(
+            &format!("module entry\ntype T = u64 where self < 3\n{program}"),
+            20,
+        );
+    }
+}
+
+#[test]
+fn a_wasm_export_checks_the_values_from_javascript() {
+    for (function, good, value, bad) in [
+        (
+            "fn price(tier: u64) -> u64 requires { tier < 10 } ensures |r| { r <= 45 } { tier * 5 }",
+            9,
+            45,
+            20,
+        ),
+        (
+            "type Port = u64 where self > 0
+             fn price(port: Port) -> u64 { port +% 1 }",
+            4,
+            5,
+            0,
+        ),
+    ] {
+        let source = format!("module exported\n{function}\nfn main() -> u64 {{ 0 }}");
+        let script = format!(
+            "require('node:assert/strict').throws(() => exports.price({bad}n), WebAssembly.RuntimeError);
+             process.stdout.write(exports.price({good}n).toString());"
+        );
+        assert_eq!(wasm(&source, &script), value.to_string(), "{source}");
+    }
+}
+
+#[test]
+fn an_assertion_stops_at_its_place_in_the_program() {
+    let failed = ("assertion failed", 102);
+    for (function, good, value, bad, (fault, exit)) in [
+        // The third turn fails before the index that is out of bounds.
+        (
+            "fn f(v: Vec<u64>, n: u64) -> u64 {
+                 let mut out = Vec.new();
+                 let mut i = 0;
+                 while i < n { assert(out.len() < 2); out.push(v.get(i)); i = i + 1; }
+                 out.len()
+             }",
+            "[1, 2], 2",
+            2,
+            "[1, 2], 3",
+            failed,
+        ),
+        // `ordered` is from before the swap.
+        (
+            "fn f(n: u64) -> u64 {
+                 let mut a = 1;
+                 let mut b = 2;
+                 let mut i = 0;
+                 while i < n {
+                     let ordered = a < b;
+                     let first = a;
+                     a = b;
+                     b = first;
+                     i = i + 1;
+                     assert(ordered);
+                 }
+                 a
+             }",
+            "1",
+            2,
+            "2",
+            failed,
+        ),
+        (
+            "fn f(v: Vec<f64>) -> u64 { let x = v.get(0) / v.get(1); assert(x == x); 7 }",
+            "[0.0, 2.0]",
+            7,
+            "[0.0, 0.0]",
+            failed,
+        ),
+        (
+            "fn f(x: i64, max: i64) -> u64 { assert(x < max); 7 }",
+            "-5, 1",
+            7,
+            "5, 1",
+            failed,
+        ),
+        (
+            "fn f(n: u64, sum: u64) -> u64 {
+                 assert(sum < 5000);
+                 if n == 0 { sum } else { f(n - 1, sum + n) }
+             }",
+            "99, 0",
+            4950,
+            "100, 0",
+            failed,
+        ),
+        (
+            "fn f(a: u64, b: u64) -> u64 { let mixed = a ^ b; assert(a < b); mixed +% a }",
+            "5, 9",
+            17,
+            "9, 9",
+            failed,
+        ),
+        (
+            "fn f(a: u64, b: u64) -> u64 { assert(a < 10); assert(100 / b > 1); a }",
+            "5, 2",
+            5,
+            "50, 0",
+            failed,
+        ),
+        // The condition is always true, but its operand can fault.
+        (
+            "fn f(a: u64, b: u64) -> u64 { assert(a / b >= 0); a }",
+            "6, 1",
+            6,
+            "6, 0",
+            ("division by zero", 101),
+        ),
+        (
+            "fn f(a: u64, b: u64) -> u64 { assert(a - b >= 0); a }",
+            "6, 1",
+            6,
+            "6, 7",
+            ("arithmetic underflow", 101),
+        ),
+    ] {
+        let source = |args| format!("module place\n{function}\nfn main() -> u64 {{ f({args}) }}");
+        agree(&source(good), value);
+        stops(&source(bad), fault, exit);
+    }
+    agree(
+        "module place
+         fn add(mut v: Vec<u64>) -> u64 { v.push(1); 1 }
+         fn main() -> u64 { let mut v = Vec.new(); assert(add(mut v) >= 0); v.len() }",
+        1,
+    );
 }

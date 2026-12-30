@@ -102,3 +102,28 @@ fn a_fault_that_only_jit_code_has_fails_the_test() {
         "{out}"
     );
 }
+
+#[test]
+fn a_broken_precondition_fails_the_test_and_names_the_clause() {
+    let source = r#"module entry
+        type Port = u64 where self > 0
+        fn small(x: u64) -> u64 requires { x < 10 } { x * 2 }
+        fn open(p: Port) -> u64 { p +% 1 }
+        fn apply(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }
+        test "good" { assert_eq(apply(small, 4) + apply(open, 4), 13); }
+        test "direct" { small(20); }
+        test "callee" { apply(small, 20); }
+        test "type" { apply(open, 0); }"#;
+    for args in [&["test"][..], &["test", "--jit"]] {
+        let (names, out) = verdicts(source, args, 1);
+        assert_eq!(
+            names,
+            [&["good"][..], &["direct", "callee", "type"]],
+            "{args:?}: {out}"
+        );
+        for (clause, count) in [("(x < 10)", 2), ("(p > 0)", 1)] {
+            let fault = format!("requires violated: {clause}");
+            assert_eq!(out.matches(&fault).count(), count, "{args:?}: {out}");
+        }
+    }
+}

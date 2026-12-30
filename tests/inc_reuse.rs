@@ -63,6 +63,31 @@ fn cached_calls_follow_body_edits_and_function_reordering() {
     }
 }
 
+#[test]
+fn a_cached_call_is_checked_against_the_edited_limit() {
+    for callee in [
+        "fn small(x: u64) -> u64 requires { x < LIMIT } { x * 2 }",
+        "type Small = u64 where self < LIMIT
+         fn small(x: Small) -> u64 { x * 2 }",
+    ] {
+        let mut daemon = AxiomDaemonEngine::new();
+        for (limit, value) in [("30", Some(40)), ("10", None), ("30", Some(40))] {
+            let source = format!(
+                "module edits
+                 {}
+                 fn apply(f: fn(u64) -> u64, x: u64) -> u64 {{ f(x) }}
+                 fn main() -> u64 {{ apply(small, 20) }}",
+                callee.replace("LIMIT", limit)
+            );
+            match (daemon.run_source(&source), value) {
+                (Ok(run), Some(value)) => assert_eq!(run.value, JitValue::U64(value), "{source}"),
+                (Err(fault), None) => assert!(fault.contains("assertion failed"), "{fault}"),
+                (run, _) => panic!("{source}\n{:?}", run.map(|run| run.value)),
+            }
+        }
+    }
+}
+
 fn request(daemon: &mut AxiomDaemonEngine, source: &str) -> Value {
     dispatch(daemon, &json!({"cmd": "run", "source": source}))
 }

@@ -56,8 +56,9 @@ pub fn wasm_main(source: &str) -> String {
     wasm(source, "process.stdout.write(main().toString());")
 }
 
-/// What the JavaScript `code`, which can call `main`, prints.
-fn wasm(source: &str, code: &str) -> String {
+/// What the JavaScript `code` prints, which can call `main` and each function in `exports`.
+#[allow(dead_code)]
+pub fn wasm(source: &str, code: &str) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -67,7 +68,8 @@ fn wasm(source: &str, code: &str) -> String {
     let script = format!(
         "const env = {{ rpc_call: () => 0n, clock_now: () => 0n, console_str: () => {{}} }};
          const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
-         const {{ main }} = new WebAssembly.Instance(wasm, {{ env }}).exports;
+         const {{ exports }} = new WebAssembly.Instance(wasm, {{ env }});
+         const {{ main }} = exports;
          {code}"
     );
     let mut child = Command::new("node")
