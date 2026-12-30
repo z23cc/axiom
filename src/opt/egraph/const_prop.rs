@@ -1,12 +1,16 @@
 //! AST copy/constant propagation, pure dead-let elimination, and recursion counters.
 
 use super::*;
+use std::borrow::Cow;
 
 // ============================================================================
 // AST COPY / CONSTANT PROPAGATION + PURE DEAD-LET ELIMINATION
 // ============================================================================
 
 pub(super) fn propagate_copies_and_constants(f: &mut FnDef, stats: &mut OptStats) {
+    if f.body.stmts.is_empty() {
+        return;
+    }
     let mut mutated: BTreeSet<String> = BTreeSet::new();
     let mut decl_counts: HashMap<String, usize> = HashMap::new();
     let mut scalar_vars: BTreeSet<String> = BTreeSet::new();
@@ -25,13 +29,12 @@ pub(super) fn propagate_copies_and_constants(f: &mut FnDef, stats: &mut OptStats
     }
     collect_mutated_and_decls(&f.body, &mut mutated, &mut decl_counts, &mut scalar_vars);
 
-    let mut env: HashMap<String, Expr> = HashMap::new();
     propagate_block(
         &mut f.body,
         &mutated,
         &decl_counts,
         &scalar_vars,
-        &mut env,
+        &HashMap::new(),
         stats,
     );
 }
@@ -251,10 +254,11 @@ fn propagate_block(
     mutated: &BTreeSet<String>,
     decl_counts: &HashMap<String, usize>,
     scalar_vars: &BTreeSet<String>,
-    env: &mut HashMap<String, Expr>,
+    env: &HashMap<String, Expr>,
     stats: &mut OptStats,
 ) {
-    let mut local_env = env.clone();
+    let mut local_env = Cow::Borrowed(env);
+    let mut has_immutable_let = false;
     for stmt in &mut blk.stmts {
         match stmt {
             Stmt::Let {
@@ -264,13 +268,14 @@ fn propagate_block(
                 value,
                 ..
             } => {
+                has_immutable_let |= !*mutable;
                 substitute_propagated_expr(value, &local_env, stats);
                 if !*mutable
                     && !mutated.contains(name)
                     && decl_counts.get(name).copied().unwrap_or(0) == 1
                     && is_propagatable_rhs(ty.as_ref(), value, mutated, decl_counts, scalar_vars)
                 {
-                    local_env.insert(name.clone(), value.clone());
+                    local_env.to_mut().insert(name.clone(), value.clone());
                 }
             }
             Stmt::Assign { target, value, .. } => {
@@ -306,23 +311,16 @@ fn propagate_block(
                     mutated,
                     decl_counts,
                     scalar_vars,
-                    &mut local_env,
+                    &local_env,
                     stats,
                 );
                 if let Some(eb) = else_blk {
-                    propagate_block(eb, mutated, decl_counts, scalar_vars, &mut local_env, stats);
+                    propagate_block(eb, mutated, decl_counts, scalar_vars, &local_env, stats);
                 }
             }
             Stmt::While { cond, body, .. } => {
                 substitute_propagated_expr(cond, &local_env, stats);
-                propagate_block(
-                    body,
-                    mutated,
-                    decl_counts,
-                    scalar_vars,
-                    &mut local_env,
-                    stats,
-                );
+                propagate_block(body, mutated, decl_counts, scalar_vars, &local_env, stats);
             }
             Stmt::ForRange {
                 start, end, body, ..
@@ -332,41 +330,24 @@ fn propagate_block(
             } => {
                 substitute_propagated_expr(start, &local_env, stats);
                 substitute_propagated_expr(end, &local_env, stats);
-                propagate_block(
-                    body,
-                    mutated,
-                    decl_counts,
-                    scalar_vars,
-                    &mut local_env,
-                    stats,
-                );
+                propagate_block(body, mutated, decl_counts, scalar_vars, &local_env, stats);
             }
             Stmt::ForIn { iter, body, .. } => {
                 substitute_propagated_expr(iter, &local_env, stats);
-                propagate_block(
-                    body,
-                    mutated,
-                    decl_counts,
-                    scalar_vars,
-                    &mut local_env,
-                    stats,
-                );
+                propagate_block(body, mutated, decl_counts, scalar_vars, &local_env, stats);
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                propagate_block(
-                    body,
-                    mutated,
-                    decl_counts,
-                    scalar_vars,
-                    &mut local_env,
-                    stats,
-                );
+                propagate_block(body, mutated, decl_counts, scalar_vars, &local_env, stats);
             }
             _ => {}
         }
     }
     if let Some(ref mut t) = blk.tail {
         substitute_propagated_expr(t, &local_env, stats);
+    }
+
+    if !has_immutable_let {
+        return;
     }
 
     // Pure dead-let elimination pass inside this block (backward liveness sweep).
@@ -410,6 +391,9 @@ fn propagate_block(
 }
 
 fn substitute_propagated_expr(e: &mut Expr, env: &HashMap<String, Expr>, stats: &mut OptStats) {
+    if env.is_empty() {
+        return;
+    }
     match e {
         Expr::Var(n, _) => {
             if let Some(rep) = env.get(n) {
