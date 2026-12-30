@@ -524,7 +524,10 @@ fn collect_module_refs(m: &Module, out: &mut BTreeSet<String>) {
                     collect_ty_refs(&ms.ret_ty, out);
                 }
             }
-            Item::TypeAlias(ta) => collect_ty_refs(&ta.base_ty, out),
+            Item::TypeAlias(ta) => {
+                collect_ty_refs(&ta.base_ty, out);
+                collect_expr_refs(&ta.predicate, out);
+            }
             Item::Effect(ef) => {
                 for op in &ef.ops {
                     for p in &op.params {

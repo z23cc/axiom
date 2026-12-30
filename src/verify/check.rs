@@ -110,11 +110,11 @@ struct ClosureCode {
 pub fn check_module(m: &Module) -> CheckResult {
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     let mut res = check_module_linked(&linked);
-    // A shorthand of the wrong type goes on as a value of that type, so these say it again.
-    let is_repeated = |d: &Diagnostic| {
-        let mut wrong = shorthand.iter();
-        d.code.ends_with("TYPE_MISMATCH") && wrong.any(|s| s.line == d.line && s.symbol == d.symbol)
-    };
+    // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.
+    let place = |d: &Diagnostic| (d.line, d.col, d.symbol.clone());
+    let wrong: BTreeSet<_> = shorthand.iter().map(place).collect();
+    let is_repeated =
+        |d: &Diagnostic| d.code.ends_with("TYPE_MISMATCH") && wrong.contains(&place(d));
     res.diagnostics.retain(|d| !is_repeated(d));
     res.diagnostics.splice(0..0, shorthand);
     // Not in `linked`: a program can have its own `Option`. First, because more errors follow from

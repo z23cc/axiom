@@ -967,10 +967,7 @@ impl Parser {
                     || self.check(&TokenKind::RParen)
                     || self.check(&TokenKind::Pipe)
                 {
-                    return Ok(match ts.as_str() {
-                        "None" => shorthand::pattern(ts, None),
-                        _ => Pattern::Bind(ts),
-                    });
+                    return Ok(Pattern::Bind(ts));
                 }
                 let variant = if self.eat(&TokenKind::Lt) {
                     let mut targs = Vec::new();

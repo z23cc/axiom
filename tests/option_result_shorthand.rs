@@ -3,6 +3,7 @@ mod engines;
 mod support;
 
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn check_and_run(source: &str) {
     support::cli(source, &["check"], 0);
@@ -31,13 +32,19 @@ fn main() -> u64 {
     score(true)
 }
 "#;
-    check_and_run(source);
+    check_and_run_with_wasm(source);
 
     let args = ["build", "--target", "native", "-o", "./program", "--run"];
     let (out, _) = support::cli(source, &args, 0);
     assert!(out.trim_end().ends_with("[Axiom Native] 42"), "{out}");
+}
 
-    let target = std::env::temp_dir().join(format!("axiom-shorthand-{}.wasm", std::process::id()));
+fn check_and_run_with_wasm(source: &str) {
+    check_and_run(source);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let target =
+        std::env::temp_dir().join(format!("axiom-shorthand-{}-{id}.wasm", std::process::id()));
     let args = ["build", "--target", "wasm", "-o", target.to_str().unwrap()];
     support::cli(source, &args, 0);
     let result = Command::new("node")
@@ -58,8 +65,8 @@ fn main() -> u64 {
         .output();
     std::fs::remove_file(target).unwrap();
     let output = result.expect("Node.js is required to execute Wasm");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"42");
+    assert!(output.status.success(), "{source}\n{output:?}");
+    assert_eq!(output.stdout, b"42", "{source}");
 }
 
 #[test]
@@ -419,4 +426,225 @@ fn shorthand_and_full_syntax_prove_the_same_contract() {
     let short = verdict("let y = Some(x); match y { Some(v) => v, None => 0, }");
     assert!(full.contains("Proven"), "{full}");
     assert_eq!(short, full);
+}
+
+#[test]
+fn refinement_predicates_check_shorthand_values_and_patterns() {
+    let valid = r#"module refined
+type Valid = Option<u64> where match self { Some(v) => v > 0, None => false };
+fn id(x: Valid) -> u64 { 1 }
+fn main() -> u64 { id(None) }
+"#;
+    let positive = r#"module positive
+type V = u64 where match Some(self) { Some(v) => v > 0, None => false };
+fn id(x: V) -> u64 { 42 }
+fn main() -> u64 { id(3) }
+"#;
+    check_and_run_with_wasm(positive);
+    let zero = positive.replace("id(3)", "id(0)");
+    for (source, ty) in [(valid, "Valid"), (zero.as_str(), "V")] {
+        let (out, _) = support::cli(source, &["check"], 2);
+        assert!(
+            out.contains(&format!("refinement_violated({ty})")),
+            "{source}\n{out}"
+        );
+    }
+    refused(
+        "type V = u64 where match self { Some(v) => v > 0, _ => false };",
+        "TYPE_MISMATCH",
+        "type Option, found u64",
+    );
+}
+
+#[test]
+fn only_callable_payloads_shadow_functions_in_calls_and_guards() {
+    for global in ["", "fn g() -> u64 { 1 }"] {
+        for arms in [
+            "Some(g) => g(), None => 0",
+            "Some(g) if g() == 42 => 42, _ => 0",
+        ] {
+            let source = format!(
+                "module callable\n{global}\nfn main() -> u64 {{ match Some(|| 42) {{ {arms} }} }}"
+            );
+            engines::runs(&source, &[&["run"]], "42");
+        }
+    }
+    check_and_run_with_wasm(
+        r#"module non_callable
+fn g() -> u64 { 42 }
+fn main() -> u64 { match Some(1) { Some(g) => g(), None => 0 } }
+"#,
+    );
+}
+
+#[test]
+fn union_members_are_selected_by_payload_type_in_either_order() {
+    for ty in ["Option<u64> | Option<str>", "Option<str> | Option<u64>"] {
+        check_and_run(&format!(
+            r#"module number
+fn f(x: {ty}) -> u64 {{ match x {{ Option<u64>.Some(n) => n.value, _ => 0 }} }}
+fn main() -> u64 {{ f(Some(42)) }}
+"#
+        ));
+        check_and_run(&format!(
+            r#"module text
+fn f(x: {ty}) -> u64 {{
+    match x {{ Option<str>.Some(s) => if Str.eq(s.value, "yes") {{ 42 }} else {{ 1 }}, _ => 0 }}
+}}
+fn main() -> u64 {{ f(Some("yes")) }}
+"#
+        ));
+    }
+    check_and_run(
+        r#"module typed_number
+fn f(x: Option<u64> | Option<i64>) -> u64 {
+    match x { Option<u64>.Some(n) => n.value, _ => 0 }
+}
+fn main() -> u64 { let n: u64 = 42; f(Some(n)) }
+"#,
+    );
+    check_and_run(
+        r#"module empty_vec
+fn f(x: Option<Vec<str>> | Option<u64>) -> u64 { 42 }
+fn main() -> u64 { f(Some([])) }
+"#,
+    );
+}
+
+#[test]
+fn unions_reject_ambiguous_values_patterns_and_unrelated_payloads() {
+    for (other, arg, code, message) in [
+        ("str", "None", "CANNOT_INFER_TYPE", "`None` is ambiguous"),
+        ("i64", "Some(1)", "CANNOT_INFER_TYPE", "`Some` is ambiguous"),
+        ("str", "Some(true)", "TYPE_MISMATCH", "found `Some` of bool"),
+    ] {
+        refused(
+            &format!("fn f(x: Option<u64> | Option<{other}>) -> u64 {{ 42 }}\nfn main() -> u64 {{ f({arg}) }}"),
+            code,
+            message,
+        );
+    }
+    for pattern in ["Some(v)", "Some"] {
+        refused(
+            &format!("fn f(x: Option<u64> | Option<str>) -> u64 {{ match x {{ {pattern} => 1, _ => 0 }} }}"),
+            "CANNOT_INFER_TYPE",
+            "`Some` is ambiguous",
+        );
+    }
+}
+
+#[test]
+fn bare_variants_match_the_only_option_in_a_union() {
+    check_and_run_with_wasm(
+        r#"module bare_union
+fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
+fn main() -> u64 { f(None) }
+"#,
+    );
+}
+
+#[test]
+fn vector_elements_supply_the_type_of_none_in_either_order() {
+    for body in [
+        "let v = [Some(42), None]; match v[1] { Some => 1, _ => 42 }",
+        "let v = [None, Some(42)]; match v[1] { Some(x) => x, _ => 1 }",
+    ] {
+        let source = format!("module elements\nfn main() -> u64 {{ {body} }}");
+        engines::runs(&source, &[&["run"]], "42");
+    }
+}
+
+#[test]
+fn shorthand_errors_preserve_other_errors_on_the_same_line_without_duplicates() {
+    let source = "module errors\nfn main() -> u64 { let x = None; let b: bool = 42; 0 }";
+    let out = engines::refused(source, "CANNOT_INFER_TYPE");
+    assert!(
+        out.lines()
+            .any(|line| line.contains("[TYPE_MISMATCH]") && line.contains("'b'")),
+        "{out}"
+    );
+
+    let source = "module single\nfn f(x: u64) -> u64 { x }\nfn main() -> u64 { f(None) }";
+    let out = engines::refused(source, "TYPE_MISMATCH");
+    assert_eq!(out.matches("TYPE_MISMATCH]").count(), 1, "{out}");
+}
+
+#[test]
+fn none_binds_a_number_but_matches_a_variant_on_an_option() {
+    for expr in [
+        "match 42 { None => None }",
+        "match Some(1) { None => 1, _ => 42 }",
+    ] {
+        check_and_run_with_wasm(&format!("module binding\nfn main() -> u64 {{ {expr} }}"));
+    }
+}
+
+#[test]
+fn a_free_function_parameter_named_self_supplies_the_argument_type() {
+    check_and_run_with_wasm(
+        r#"module parameter
+fn f(self: Option<u64>) -> u64 { self.unwrap_or(42) }
+fn main() -> u64 { f(None) }
+"#,
+    );
+}
+
+#[test]
+fn closure_results_can_constrain_none_without_guessing_arithmetic_types() {
+    for call in [
+        "None.map(|n| n)",
+        "None.map(|n| if n == n { n } else { n })",
+        "None.and_then(|n| Some(n))",
+    ] {
+        check_and_run_with_wasm(&format!(
+            "module closures\nfn main() -> u64 {{ let y: Option<u64> = {call}; y.unwrap_or(42) }}"
+        ));
+    }
+    refused(
+        "fn main() -> u64 { let y: Option<f64> = None.map(|n| n * 2); 0 }",
+        "CANNOT_INFER_TYPE",
+        "type of `None`",
+    );
+}
+
+#[test]
+fn full_patterns_decide_the_type_of_none_when_they_agree() {
+    for arms in [
+        "Option<u64>.Some(s) => s.value, None => 42",
+        "None => 42, Option<u64>.Some(s) => s.value",
+    ] {
+        check_and_run_with_wasm(&format!(
+            "module arms\nfn main() -> u64 {{ match None {{ {arms} }} }}"
+        ));
+    }
+    check_and_run(
+        r#"module tuple
+fn main() -> u64 {
+    match (None, 1) { (None, _) => 42, (Option<u64>.Some(s), _) => 1 }
+}
+"#,
+    );
+    refused(
+        "fn main() -> u64 { match None { Option<u64>.Some(s) => s.value, Option<str>.None => 42 } }",
+        "CANNOT_INFER_TYPE",
+        "type of `None`",
+    );
+}
+
+#[test]
+fn fmt_preserves_shorthand_patterns() {
+    let source = r#"module formatting
+fn f(x: Option<u64>) -> u64 { match x { Some(v) if v > 0 => v, Some(_) => 0, None => 1 } }
+fn g(x: Result<u64, u64>) -> u64 { match x { Ok(_) => 0, Err(e) => e } }
+"#;
+    let (out, _) = support::cli(source, &["fmt"], 0);
+    for pattern in [
+        " Some(v) if",
+        " Some(_) =>",
+        " None =>",
+        " Ok(_) =>",
+        " Err(e) =>",
+    ] {
+        assert!(out.contains(pattern), "{pattern}\n{out}");
+    }
 }

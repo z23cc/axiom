@@ -13,12 +13,14 @@ use crate::ast::*;
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr};
 use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys, Diagnostic};
 use crate::verify::expr_ty::{
-    closure_sig, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind, VarTy,
+    closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind,
+    VarTy,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONSTRUCTORS: [&str; 4] = ["Some", "None", "Ok", "Err"];
-const PATTERN: &str = "__Shorthand";
+/// Not the start of a name that a program can write.
+const PATTERN: &str = "$Shorthand";
 
 /// The enum that the shorthand `name` makes a value of.
 pub(crate) fn enum_of(name: &str) -> Option<&'static str> {
@@ -82,7 +84,24 @@ pub(crate) fn desugar(m: &mut Module) -> Vec<Diagnostic> {
                 pass.write_types(&mut t.body);
                 diagnostics.append(&mut pass.diagnostics);
             }
-            _ => {}
+            Item::TypeAlias(t) => {
+                if !has_shorthand(&mut t.predicate) {
+                    continue;
+                }
+                let mut pass = Desugar::new(&decls, t.name.clone(), None);
+                pass.bind("self", Some(t.base_ty.clone()));
+                pass.expr(&mut t.predicate, Some(&TypeExpr::Bool));
+                pass.settle(0);
+                pass.write_types_in(&mut t.predicate);
+                diagnostics.append(&mut pass.diagnostics);
+            }
+            // These have no expressions.
+            Item::Struct(_)
+            | Item::Table(_)
+            | Item::Typestate(_)
+            | Item::Effect(_)
+            | Item::ExternFn(_)
+            | Item::Trait(_) => {}
         }
     }
     diagnostics
@@ -147,13 +166,19 @@ struct Signature {
 
 impl Signature {
     fn of(f: &FnDef) -> Self {
-        let has_self = f.params.first().is_some_and(|p| p.name == "self");
-        let params = f.params.iter().skip(usize::from(has_self));
         Signature {
             type_params: f.type_params.clone(),
-            params: params.map(|p| p.ty.clone()).collect(),
+            params: f.params.iter().map(|p| p.ty.clone()).collect(),
             ret: f.ret_ty.clone(),
         }
+    }
+
+    fn of_method(f: &FnDef) -> Self {
+        let mut sig = Self::of(f);
+        if f.params.first().is_some_and(|p| p.name == "self") {
+            sig.params.remove(0);
+        }
+        sig
     }
 }
 
@@ -207,7 +232,7 @@ impl Decls {
                         decls.methods.entry(key).or_default().push(Method {
                             target: TypeExpr::Named(im.target_ty.clone()),
                             type_params: im.type_params.clone(),
-                            sig: Signature::of(f),
+                            sig: Signature::of_method(f),
                         });
                     }
                 }
@@ -471,15 +496,89 @@ impl<'a> Desugar<'a> {
         self.decls.types.classify_try_ty(&ty)
     }
 
+    /// Every type that the shorthand `name` can have in a place of type `place`. Only a union has
+    /// more than one, and then the first of them is no better than the others.
+    fn candidates(&self, name: &str, place: &TypeExpr) -> Vec<TryKind> {
+        fn add(pass: &Desugar, wanted: Option<&str>, ty: &TypeExpr, found: &mut Vec<TryKind>) {
+            let (ty, _) = pass.follow(ty);
+            if let TypeExpr::Union(types) = pass.decls.types.resolve(&ty) {
+                types.iter().for_each(|ty| add(pass, wanted, ty, found));
+            } else if let Some(kind) = pass.classify(&ty) {
+                if wanted == Some(kind_enum(&kind)) && !found.contains(&kind) {
+                    found.push(kind);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        add(self, enum_of(name), place, &mut found);
+        found
+    }
+
+    /// Whether a place of type `want` takes a value of type `found`: `Some(false)` if the value is
+    /// converted, and `Some(true)` if it is of that type or can still become it.
+    fn fits(&self, found: &TypeExpr, want: &TypeExpr) -> Option<bool> {
+        let (found, last) = self.follow(found);
+        let (want, _) = self.follow(want);
+        if as_var(&found).is_some() || as_var(&want).is_some() {
+            return Some(true);
+        }
+        match (&found, &want) {
+            (TypeExpr::Secret(_, a), TypeExpr::Secret(_, b))
+            | (TypeExpr::Tainted(a), TypeExpr::Tainted(b)) => return self.fits(a, b),
+            (TypeExpr::Secret(..) | TypeExpr::Tainted(_), _) | (_, TypeExpr::Secret(..)) => {
+                return None
+            }
+            (_, TypeExpr::Tainted(want)) => return self.fits(&found, want).map(|_| false),
+            _ => {}
+        }
+        let types = &self.decls.types;
+        let found = self.decls.place_ty(types.resolve(&found));
+        let want = self.decls.place_ty(types.resolve(&want));
+        if found == want {
+            return Some(true);
+        }
+        let is_same = |a: &TypeExpr, b: &TypeExpr| self.fits(a, b) == Some(true);
+        match (&found, &want) {
+            (_, TypeExpr::Union(types)) => {
+                return types.iter().filter_map(|ty| self.fits(&found, ty)).max();
+            }
+            (TypeExpr::U64, TypeExpr::I64) => {
+                return Some(last.is_some_and(|id| self.vars[id].literal));
+            }
+            _ => {}
+        }
+        if let (Some(a), Some(b)) = (self.elem_ty(&found), self.elem_ty(&want)) {
+            return is_same(&a, &b).then_some(true);
+        }
+        if let (Some((a, _)), Some((b, _))) = (closure_sig(&found), closure_sig(&want)) {
+            return (a.len() == b.len()).then_some(true);
+        }
+        let parts = |ty: &TypeExpr| parse_generic_inst_str(&ty.display());
+        let ((base_a, args_a), (base_b, args_b)) = (parts(&found)?, parts(&want)?);
+        let same = base_a == base_b
+            && args_a.len() == args_b.len()
+            && args_a.iter().zip(&args_b).all(|(a, b)| is_same(a, b));
+        same.then_some(true)
+    }
+
     /// The type of `e`, whose operands have the types `operands`.
     fn type_of(&self, e: &Expr, operands: &[Option<TypeExpr>]) -> Option<TypeExpr> {
+        // `expr_ty` takes a name that it does not know for a type of its own, not for an open one.
+        let decided = |ty: Option<TypeExpr>| ty.filter(|ty| as_var(ty).is_none());
         self.decls.types.expr_ty(e, &|name| match name
             .strip_prefix("?operand")
             .and_then(|n| n.parse::<usize>().ok())
         {
-            Some(nth) => Some(operands[nth].as_ref().map(|ty| self.known(ty))),
-            None => self.in_scope(name),
+            Some(nth) => Some(decided(operands[nth].as_ref().map(|ty| self.known(ty)))),
+            None => self.in_scope(name).map(decided),
         })
+    }
+
+    /// `ty` in a message, with `_` for what is not known.
+    fn shown(&self, ty: &TypeExpr) -> String {
+        let ty = self.known(ty);
+        let blank = |id| (format!("?{id}"), TypeExpr::Named("_".into()));
+        subst_type_expr(&ty, &open_vars(&ty).into_iter().map(blank).collect()).display()
     }
 
     /// Ends the statement that began when there were `start` open shorthands.
@@ -490,11 +589,10 @@ impl<'a> Desugar<'a> {
             if vars.is_empty() {
                 continue;
             }
-            for &id in &vars {
+            let shown = self.shown(&ty);
+            for id in vars {
                 self.vars[id].ty = Some(TypeExpr::U64);
             }
-            let blank = |id| (format!("?{id}"), TypeExpr::Named("_".into()));
-            let shown = subst_type_expr(&ty, &vars.into_iter().map(blank).collect()).display();
             let name = &open.name;
             let (message, suggestion) = if open.is_pattern {
                 (
@@ -662,6 +760,15 @@ impl<'a> Desugar<'a> {
         }
     }
 
+    /// Whether `ty` is an enum, or a vector of them.
+    fn holds_enum(&self, ty: &TypeExpr) -> bool {
+        match self.decls.place_ty(self.decls.types.resolve(ty)) {
+            TypeExpr::Typestate(name, _) => self.decls.enums.contains_key(base_name(&name)),
+            TypeExpr::Named(name) if self.decls.enums.contains_key(base_name(&name)) => true,
+            ty => self.elem_ty(&ty).is_some_and(|ty| self.holds_enum(&ty)),
+        }
+    }
+
     // Expressions.
 
     /// Replaces the shorthands in `e`, which is in a place of type `expected`. The result is the
@@ -826,6 +933,12 @@ impl<'a> Desugar<'a> {
                     .iter_mut()
                     .map(|e| self.expr(e, Some(&elem)))
                     .collect();
+                let (elem, _) = self.follow(&elem);
+                if self.holds_enum(&elem) {
+                    // `expr_ty` only has the elements that an engine can compile, and a plain
+                    // `Vec` for others.
+                    return Some(TypeExpr::Named(format!("Vec<{}>", elem.display())));
+                }
                 let shape = Expr::VecLit {
                     elems: (0..of.len()).map(operand).collect(),
                     ty: None,
@@ -869,9 +982,7 @@ impl<'a> Desugar<'a> {
                 let outer = self.env.len();
                 for (nth, name) in params.iter().enumerate() {
                     let ty = sig.as_ref().and_then(|(takes, _)| takes.get(nth));
-                    // An open type can be one that only the call of the closure decides.
-                    let ty = ty.filter(|ty| as_var(ty).is_none()).cloned();
-                    self.bind(name, ty);
+                    self.bind(name, ty.cloned());
                 }
                 let body_ty = self.expr(body, sig.as_ref().map(|(_, ret)| ret));
                 self.env.truncate(outer);
@@ -899,12 +1010,15 @@ impl<'a> Desugar<'a> {
                         of.push(ty);
                     }
                 }
-                self.join(&of)
+                self.join(&of, place)
             }
             Expr::Match {
                 scrutinee, arms, ..
             } => {
                 let matched = self.expr(scrutinee, None);
+                if let Some(matched) = &matched {
+                    self.match_owners(arms, matched);
+                }
                 let place = expected.cloned().unwrap_or_else(|| self.fresh());
                 let mut of = Vec::new();
                 for arm in arms {
@@ -913,7 +1027,7 @@ impl<'a> Desugar<'a> {
                         of.push(ty);
                     }
                 }
-                self.join(&of)
+                self.join(&of, place)
             }
             Expr::Handle {
                 body, effect, arms, ..
@@ -934,8 +1048,15 @@ impl<'a> Desugar<'a> {
         }
     }
 
-    /// The type of an `if` or `match` with branches of these types.
-    fn join(&self, branches: &[Option<TypeExpr>]) -> Option<TypeExpr> {
+    /// The type of an `if` or `match` in `place` with branches of these types.
+    fn join(&self, branches: &[Option<TypeExpr>], place: TypeExpr) -> Option<TypeExpr> {
+        let is_open = |ty: &Option<TypeExpr>| {
+            let ty = ty.as_ref().map(|ty| self.follow(ty).0);
+            ty.is_some_and(|ty| as_var(&ty).is_some())
+        };
+        if !branches.is_empty() && branches.iter().all(is_open) {
+            return Some(place);
+        }
         let (last, rest) = branches.split_last()?;
         let mut joined = last.clone();
         for branch in rest.iter().rev() {
@@ -991,8 +1112,26 @@ impl<'a> Desugar<'a> {
             };
             self.error("ARG_COUNT_MISMATCH", span, message, suggestion);
         }
+        let mut args = args;
         let expected = expected.map(|ty| self.follow(ty).0);
-        let Some((ty, kind)) = self.shorthand_ty(&name, expected.as_ref(), false, span) else {
+        let alternatives = expected.as_ref().map(|ty| self.candidates(&name, ty));
+        // One place decides the type of the value in it. Of several, the value decides which.
+        let mut found = None;
+        if alternatives.is_some_and(|kinds| kinds.len() > 1) {
+            if let Some(value) = args.as_mut().and_then(|args| args.first_mut()) {
+                let ty = self.fresh();
+                if matches!(&value.expr, Expr::VecLit { elems, .. } if elems.is_empty()) {
+                    // `[]` is a vector of anything.
+                    let vec = format!("Vec<{}>", self.fresh().display());
+                    self.unify(&ty, &TypeExpr::Named(vec));
+                } else {
+                    self.expr(&mut value.expr, Some(&ty));
+                }
+                found = Some(ty);
+            }
+        }
+        let place = expected.as_ref();
+        let Some((ty, kind)) = self.shorthand_ty(&name, place, found.as_ref(), false, span) else {
             *e = match args {
                 Some(args) => Expr::Call {
                     callee: name,
@@ -1013,15 +1152,19 @@ impl<'a> Desugar<'a> {
         let mut fields = Vec::new();
         if let Some((field, payload)) = payload(&kind, &name) {
             let mut value = args.next().map_or(Expr::UnitLit(span), |arg| arg.expr);
-            self.expr(&mut value, Some(payload));
+            match &found {
+                Some(found) => self.unify(found, payload),
+                None => {
+                    self.expr(&mut value, Some(payload));
+                }
+            }
             fields.push((field.to_string(), value));
         }
         for mut extra in args {
             self.expr(&mut extra.expr, None);
         }
-        let (TryKind::Option { enum_name, .. } | TryKind::Result { enum_name, .. }) = kind;
         *e = Expr::VariantLit {
-            typestate: enum_name,
+            typestate: enum_name(&kind).into(),
             variant: name,
             fields,
             span,
@@ -1029,46 +1172,65 @@ impl<'a> Desugar<'a> {
         Some(ty)
     }
 
-    /// The `Option` or `Result` that the shorthand `name` has in a place of type `place`. Reports
-    /// a place of another type, and then the shorthand has a type of its own. `None` is for a
-    /// program with an `Option` or `Result` that does not have these variants.
+    /// The `Option` or `Result` that the shorthand `name` has in a place of type `place`, which can
+    /// be a union. `value` is the type of the value in the shorthand, if it can decide between the
+    /// types of a union. Reports a place that does not have exactly one type for the shorthand, and
+    /// then the shorthand has a type of its own. `None` is for a program with an `Option` or
+    /// `Result` that does not have these variants.
     fn shorthand_ty(
         &mut self,
         name: &str,
         place: Option<&TypeExpr>,
+        value: Option<&TypeExpr>,
         is_pattern: bool,
         span: Span,
     ) -> Option<(TypeExpr, TryKind)> {
         let wanted = enum_of(name)?;
-        let fits = |kind: &TryKind| matches!(kind, TryKind::Option { .. }) == (wanted == "Option");
         let place = place.filter(|ty| as_var(ty).is_none());
         if let Some(place) = place {
-            let alternatives = match self.decls.types.resolve(place) {
-                TypeExpr::Union(types) => types.clone(),
-                ty => vec![ty.clone()],
-            };
-            let kinds = alternatives.iter().filter_map(|ty| self.classify(ty));
-            if let Some(kind) = kinds.into_iter().find(fits) {
-                let (TryKind::Option { enum_name, .. } | TryKind::Result { enum_name, .. }) = &kind;
-                return Some((TypeExpr::Named(enum_name.clone()), kind));
+            let mut kinds = self.candidates(name, place);
+            if let Some(value) = value {
+                let fit = |kind: &TryKind| self.fits(value, payload(kind, name)?.1);
+                let best = kinds.iter().filter_map(fit).max();
+                kinds.retain(|kind| best.is_some() && fit(kind) == best);
             }
-            let found = self.known(place).display();
-            let (message, suggestion) = if is_pattern {
+            if let [kind] = &kinds[..] {
+                return Some((TypeExpr::Named(enum_name(kind).into()), kind.clone()));
+            }
+            let found = self.shown(place);
+            let (code, message, suggestion) = if !kinds.is_empty() {
+                let types: Vec<_> = (kinds.iter())
+                    .map(|kind| self.shown(&TypeExpr::Named(enum_name(kind).into())))
+                    .collect();
                 (
+                    "CANNOT_INFER_TYPE",
+                    format!(
+                        "`{name}` is ambiguous in {found}: it can be of type {}",
+                        types.join(" or ")
+                    ),
+                    format!("write the type out, as in `{}.{name}`", types[0]),
+                )
+            } else if is_pattern {
+                (
+                    "TYPE_MISMATCH",
                     format!("pattern `{name}` matches a value of type {wanted}, found {found}"),
                     format!("match on a value of type {wanted}"),
                 )
             } else {
+                let of = value.map_or(String::new(), |ty| format!(" of {}", self.shown(ty)));
                 (
+                    "TYPE_MISMATCH",
                     format!(
-                        "expected {found}, found `{name}`, which makes a value of type {wanted}"
+                        "expected {found}, found `{name}`{of}, which makes a value of type {wanted}"
                     ),
                     format!("give a value of type {found} here"),
                 )
             };
-            self.error("TYPE_MISMATCH", span, message, suggestion);
+            self.error(code, span, message, suggestion);
         }
-        let Some((ty, kind)) = self.fresh_enum(wanted).filter(|(_, kind)| fits(kind)) else {
+        let Some((ty, kind)) =
+            (self.fresh_enum(wanted)).filter(|(_, kind)| kind_enum(kind) == wanted)
+        else {
             self.error(
                 "TYPE_MISMATCH",
                 span,
@@ -1079,7 +1241,10 @@ impl<'a> Desugar<'a> {
         };
         if place.is_some() {
             // One error is enough for this shorthand.
-            for id in open_vars(&ty) {
+            if let (Some(value), Some((_, payload))) = (value, payload(&kind, name)) {
+                self.unify(payload, value);
+            }
+            for id in open_vars(&self.known(&ty)) {
                 self.vars[id] = TypeVar {
                     ty: Some(TypeExpr::U64),
                     literal: true,
@@ -1169,7 +1334,7 @@ impl<'a> Desugar<'a> {
                     // The checker only guesses the parameters of a closure in a variable.
                     ty.parse_fn_type().map_or(Vec::new(), |(params, _)| params)
                 }
-                (Some(None), ..) => Vec::new(),
+                (Some(ty), ..) if ty.as_ref().is_none_or(|ty| as_var(ty).is_some()) => Vec::new(),
                 (_, Some(sig), _) => return Some(self.call_of(sig, &Subst::new(), args)),
                 (_, None, Some(f)) => f.params.iter().map(|p| p.ty.clone()).collect(),
                 _ => Vec::new(),
@@ -1354,6 +1519,59 @@ impl<'a> Desugar<'a> {
 
     // Patterns.
 
+    fn tuple_elems(&self, tuple: &TypeExpr) -> Vec<TypeExpr> {
+        let (tuple, _) = self.follow(tuple);
+        let elems = match self.decls.types.resolve(&tuple) {
+            TypeExpr::Named(name) => parse_generic_inst_str(name),
+            _ => None,
+        };
+        elems.map_or(Vec::new(), |(_, elems)| elems)
+    }
+
+    /// Lets patterns such as `Option<u64>.None` decide what is open in the type `matched` of the
+    /// value that they match. Patterns that do not agree decide nothing.
+    fn match_owners(&mut self, arms: &[MatchArm], matched: &TypeExpr) {
+        let mut owners = BTreeMap::new();
+        for arm in arms {
+            self.owners(&arm.pattern, matched, &mut owners);
+        }
+        for (matched, owners) in owners {
+            if let [owner] = &owners.into_iter().collect::<Vec<_>>()[..] {
+                self.unify(&TypeExpr::parse(&matched), &TypeExpr::Named(owner.clone()));
+            }
+        }
+    }
+
+    /// Adds the enums that `pattern` names, by the type of the value that each of them matches.
+    fn owners(
+        &self,
+        pattern: &Pattern,
+        matched: &TypeExpr,
+        out: &mut BTreeMap<String, BTreeSet<String>>,
+    ) {
+        match pattern {
+            Pattern::Variant { typestate, .. } if pattern_enum(typestate).is_none() => {
+                let owner = TypeExpr::parse(typestate);
+                let owner = self.decls.place_ty(self.decls.types.resolve(&owner));
+                let name = owner.display();
+                let def = self.decls.enums.get(base_name(&name));
+                let args = parse_generic_inst_str(&name).map_or(0, |(_, args)| args.len());
+                if def.is_some_and(|def| !def.is_linear && def.type_params.len() == args) {
+                    out.entry(matched.display()).or_default().insert(name);
+                }
+            }
+            Pattern::Tuple(patterns) => {
+                for (pattern, matched) in patterns.iter().zip(self.tuple_elems(matched)) {
+                    self.owners(pattern, &matched, out);
+                }
+            }
+            Pattern::Or(patterns) => {
+                patterns.iter().for_each(|p| self.owners(p, matched, out));
+            }
+            _ => {}
+        }
+    }
+
     /// Replaces the shorthands in `arm` of a `match` on a value of type `matched`.
     fn arm(
         &mut self,
@@ -1369,7 +1587,9 @@ impl<'a> Desugar<'a> {
         }
         let ty = self.expr(&mut arm.body, Some(place));
         self.env.truncate(outer);
-        for payload in &payloads {
+        for payload in &mut payloads {
+            let ty = self.follow(&payload.ty).0;
+            payload.hides_fn = hides_fn(&Some(Some(ty).filter(|ty| as_var(ty).is_none())));
             if let Some(guard) = &mut arm.guard {
                 payload.expr(guard);
             }
@@ -1391,14 +1611,8 @@ impl<'a> Desugar<'a> {
                 variant,
                 bind,
             } if pattern_enum(typestate).is_some() => {
-                if variant == "None" && !self.is_shorthand("None") {
-                    // The program gives `None` another meaning, so this is a plain name.
-                    self.bind("None", matched.cloned());
-                    *pattern = Pattern::Bind("None".into());
-                    return;
-                }
                 let place = matched.map(|ty| self.follow(ty).0);
-                let found = self.shorthand_ty(variant, place.as_ref(), true, span);
+                let found = self.shorthand_ty(variant, place.as_ref(), None, true, span);
                 let Some((ty, kind)) = found else {
                     *pattern = Pattern::Wildcard;
                     return;
@@ -1417,10 +1631,11 @@ impl<'a> Desugar<'a> {
                     payloads.push(Payload {
                         name: name.clone(),
                         field: field.into(),
+                        ty: payload.clone(),
+                        hides_fn: false,
                     });
                 }
-                let (TryKind::Option { enum_name, .. } | TryKind::Result { enum_name, .. }) = kind;
-                *typestate = enum_name;
+                *typestate = enum_name(&kind).into();
             }
             Pattern::Variant {
                 typestate,
@@ -1431,15 +1646,15 @@ impl<'a> Desugar<'a> {
                 self.bind(name, Some(ty));
             }
             Pattern::Bind(name) => {
-                let kind = matched.and_then(|ty| self.classify(ty));
-                let is_variant = match kind {
-                    Some(TryKind::Option { .. }) => enum_of(name) == Some("Option"),
-                    Some(TryKind::Result { .. }) => enum_of(name) == Some("Result"),
-                    None => false,
-                };
-                if is_variant && self.is_shorthand(name) {
+                let place = matched.map(|ty| self.follow(ty).0);
+                let is_variant = self.is_shorthand(name)
+                    && place.is_none_or(|ty| {
+                        as_var(&ty).is_some() || !self.candidates(name, &ty).is_empty()
+                    });
+                if is_variant {
                     // `Some =>` is `Some(_) =>`, like `Option<u64>.Some =>`. For a value of
-                    // another type, it is a name like any other.
+                    // another type, it is a name like any other. For one of unknown type, a name
+                    // could silently match every value.
                     *pattern = self::pattern(std::mem::take(name), None);
                     self.pattern(pattern, matched, span, payloads);
                 } else {
@@ -1447,12 +1662,7 @@ impl<'a> Desugar<'a> {
                 }
             }
             Pattern::Tuple(patterns) => {
-                let matched = matched.map(|ty| self.follow(ty).0);
-                let elems = match matched.as_ref().map(|ty| self.decls.types.resolve(ty)) {
-                    Some(TypeExpr::Named(name)) => parse_generic_inst_str(name),
-                    _ => None,
-                };
-                let elems = elems.map_or(Vec::new(), |(_, elems)| elems);
+                let elems = matched.map_or(Vec::new(), |ty| self.tuple_elems(ty));
                 for (nth, pattern) in patterns.iter_mut().enumerate() {
                     self.pattern(pattern, elems.get(nth), span, payloads);
                 }
@@ -1527,6 +1737,19 @@ impl<'a> Desugar<'a> {
     }
 }
 
+fn enum_name(kind: &TryKind) -> &str {
+    let (TryKind::Option { enum_name, .. } | TryKind::Result { enum_name, .. }) = kind;
+    enum_name
+}
+
+/// The `enum_of` of the variants of `kind`.
+fn kind_enum(kind: &TryKind) -> &'static str {
+    match kind {
+        TryKind::Option { .. } => "Option",
+        TryKind::Result { .. } => "Result",
+    }
+}
+
 /// The field of the variant `name`, and its type. `None` has no field.
 fn payload<'k>(kind: &'k TryKind, name: &str) -> Option<(&'k str, &'k TypeExpr)> {
     match (kind, name) {
@@ -1558,6 +1781,9 @@ fn payload<'k>(kind: &'k TryKind, name: &str) -> Option<(&'k str, &'k TypeExpr)>
 struct Payload {
     name: String,
     field: String,
+    ty: TypeExpr,
+    /// Whether `name()` calls the value, and not a function of that name.
+    hides_fn: bool,
 }
 
 impl Payload {
@@ -1604,6 +1830,26 @@ impl Payload {
                 if let Expr::MethodCallExpr { args, .. } = e {
                     args.iter_mut().for_each(|arg| self.expr(&mut arg.expr));
                 }
+                return;
+            }
+            // Only a name can be before `(`, so this is `match name.field { $name => $name(args) }`.
+            // `name` again would not do: a function `name` wins over a closure that hides a
+            // variable which is not one.
+            Expr::Call { callee, args, .. } if self.hides_fn && *callee == self.name => {
+                args.iter_mut().for_each(|arg| self.expr(&mut arg.expr));
+                callee.insert(0, '$');
+                let pattern = Pattern::Bind(callee.clone());
+                let call = std::mem::replace(e, Expr::UnitLit(span));
+                *e = Expr::Match {
+                    scrutinee: self.read(span),
+                    arms: vec![MatchArm {
+                        pattern,
+                        guard: None,
+                        body: call,
+                        span,
+                    }],
+                    span,
+                };
                 return;
             }
             // Only a variable can be before `[`.
