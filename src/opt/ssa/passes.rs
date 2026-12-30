@@ -2233,105 +2233,52 @@ impl SsaFn {
             }
         }
 
-        // Greatest-fixpoint proof that a value is strictly <= 0xFFFF_FFFF (upper 32 bits == 0)
-        fn is_u32_bounded(
-            v: ValueId,
-            inst_map: &HashMap<ValueId, SsaOp>,
-            phi_map: &HashMap<ValueId, Vec<ValueId>>,
-            const_ints: &HashMap<ValueId, i128>,
-            crc_loop_phi: ValueId,
-            visiting: &mut BTreeSet<ValueId>,
-        ) -> bool {
-            if v == crc_loop_phi {
-                return true;
+        // The `u64` values that are at most 0xFFFF_FFFF: all those that no definition rules out.
+        let mut fits_u32 = vec![false; self.next_val];
+        for &bid in &rpo {
+            let bb = &self.blocks[bid];
+            let phis = bb.phis.iter().map(|p| (p.id, &p.ty));
+            for (id, ty) in phis.chain(bb.insts.iter().map(|i| (i.id, &i.ty))) {
+                fits_u32[id] = *ty == SsaType::U64;
             }
-            if !visiting.insert(v) {
-                return true; // cycle fixed-point assumption
+        }
+        let mut changed = true;
+        while std::mem::take(&mut changed) {
+            for (&id, incoming) in &phi_map {
+                if fits_u32[id] && !incoming.iter().all(|&v| fits_u32[v]) {
+                    fits_u32[id] = false;
+                    changed = true;
+                }
             }
-            let res = if let Some(&c) = const_ints.get(&v) {
-                (0..=0xFFFF_FFFFi128).contains(&c)
-            } else if let Some(incomings) = phi_map.get(&v) {
-                !incomings.is_empty()
-                    && incomings.iter().all(|&iv| {
-                        is_u32_bounded(iv, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
-                    })
-            } else if let Some(op) = inst_map.get(&v) {
-                match op {
-                    SsaOp::Copy(s) => {
-                        is_u32_bounded(*s, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
-                    }
+            for (&id, op) in inst_map
+                .iter()
+                .filter(|(&id, _)| fits_u32[id])
+                .collect::<Vec<_>>()
+            {
+                let fits = |v: &ValueId| fits_u32[*v];
+                let ok = match op {
+                    SsaOp::ConstInt(c) => u32::try_from(*c).is_ok(),
+                    SsaOp::Copy(v) => fits(v),
                     SsaOp::Crc32Byte { .. } => true,
-                    SsaOp::BinOp {
-                        op: BinOp::BitAnd,
-                        lhs,
-                        rhs,
-                    } => {
-                        is_u32_bounded(*lhs, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
-                            || is_u32_bounded(
-                                *rhs,
-                                inst_map,
-                                phi_map,
-                                const_ints,
-                                crc_loop_phi,
-                                visiting,
-                            )
-                    }
-                    SsaOp::BinOp {
-                        op: BinOp::BitXor | BinOp::BitOr,
-                        lhs,
-                        rhs,
-                    } => {
-                        is_u32_bounded(*lhs, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
-                            && is_u32_bounded(
-                                *rhs,
-                                inst_map,
-                                phi_map,
-                                const_ints,
-                                crc_loop_phi,
-                                visiting,
-                            )
-                    }
-                    SsaOp::BinOp {
-                        op: BinOp::Shr,
-                        lhs,
-                        rhs,
-                    } => {
-                        const_ints.get(rhs).is_some_and(|&k| k >= 32)
-                            || is_u32_bounded(
-                                *lhs,
-                                inst_map,
-                                phi_map,
-                                const_ints,
-                                crc_loop_phi,
-                                visiting,
-                            )
-                    }
+                    SsaOp::BinOp { op, lhs, rhs } => match op {
+                        BinOp::BitAnd => fits(lhs) || fits(rhs),
+                        BinOp::BitXor | BinOp::BitOr => fits(lhs) && fits(rhs),
+                        // The operands of a `u64` result are `u64`, so the shift brings in zeros.
+                        BinOp::Shr => {
+                            fits(lhs) || const_ints.get(rhs).is_some_and(|&k| k & 63 >= 32)
+                        }
+                        _ => false,
+                    },
                     SsaOp::Select {
                         then_val, else_val, ..
-                    } => {
-                        is_u32_bounded(
-                            *then_val,
-                            inst_map,
-                            phi_map,
-                            const_ints,
-                            crc_loop_phi,
-                            visiting,
-                        ) && is_u32_bounded(
-                            *else_val,
-                            inst_map,
-                            phi_map,
-                            const_ints,
-                            crc_loop_phi,
-                            visiting,
-                        )
-                    }
+                    } => fits(then_val) && fits(else_val),
                     _ => false,
+                };
+                if !ok {
+                    fits_u32[id] = false;
+                    changed = true;
                 }
-            } else {
-                false
-            };
-            visiting.remove(&v);
-            res
+            }
         }
 
         let mut rewrites: Vec<(BlockId, BlockId, BlockId, ValueId, ValueId)> = Vec::new();
@@ -2535,16 +2482,8 @@ impl SsaFn {
             if !crc_step_ok {
                 continue;
             }
-            // Soundness: `crc_init` must fit in 32 bits so hardware `CRC32B` is bit-identical!
-            let mut visiting = BTreeSet::new();
-            if !is_u32_bounded(
-                crc_init,
-                &inst_map,
-                &phi_map,
-                &const_ints,
-                crc_phi.id,
-                &mut visiting,
-            ) {
+            // Soundness: the value must fit in 32 bits so hardware `CRC32B` is bit-identical!
+            if !fits_u32[crc_phi.id] {
                 continue;
             }
             rewrites.push((hdr, body, exit, crc_phi.id, crc_init));
