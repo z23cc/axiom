@@ -1113,6 +1113,75 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
 }
 
 #[test]
+fn fuzz_ends_when_a_function_does_not() {
+    let source = "module hang
+        fn number(x: u64) -> u64 ensures |r| { r == x } { if x == 42 { while true {} } x }
+        fn flag(b: bool) -> bool ensures |r| { r } { if b { while true {} } true }";
+    let report = fuzz(source, 3);
+    for f in report["functions"].as_array().unwrap() {
+        assert_eq!(f["status"], "INCONCLUSIVE", "{f}");
+        let reason = "the step budget of the interpreter ran out";
+        assert_eq!(f["reason"], reason, "{f}");
+    }
+}
+
+#[test]
+fn fuzz_simplifies_an_index_and_the_length_that_it_exceeds() {
+    let source = "module index
+        fn f(v: Vec<u64>, n: u64) -> u64 requires { v.len() > 0 && n > 50 } ensures |r| { r == 0 } {
+            v.get(n)
+        }";
+    let finding = &fuzz(source, 2)["functions"][0]["finding"];
+    let simplest = serde_json::json!({ "v": "[0]", "n": "51" });
+    assert_eq!(finding["shrunk_inputs"], simplest);
+    let fault = finding["fault"].as_str().unwrap();
+    assert!(fault.contains("index 51 out of bounds (len=1)"), "{fault}");
+}
+
+#[test]
+fn a_regression_test_of_fuzz_makes_the_rows_that_fail() {
+    let source = "module rows
+        table Rows { a: u64, b: bool }
+        fn f(x: u64) -> u64 uses { Rows } ensures |r| { r < 1 } { Rows.len() }";
+    let report = fuzz(source, 2);
+    let finding = &report["functions"][0]["finding"];
+    let test = finding["regression_test"].as_str().unwrap();
+    assert!(test.contains("Rows.insert("), "{test}");
+    let program = format!("{source}\n{test}");
+    let checked = acp::analyze_source(&program).unwrap();
+    assert!(!checked.tier0.has_errors(), "{test}");
+
+    let module = parse_module(&program).unwrap();
+    let mut tests = module.items.iter().filter_map(|item| match item {
+        axiom::ast::Item::Test(test) => Some(test),
+        _ => None,
+    });
+    let run = Interpreter::new(&module, 1).run_test(tests.next().unwrap());
+    let fault = run.unwrap_err().display();
+    assert!(fault.contains("ensures violated: (r < 1)"), "{fault}");
+}
+
+#[test]
+fn a_function_ships_only_with_a_proof_or_a_run() {
+    let rare = "requires { x % 1000000007 == 777777777, x > 9000000000000 }";
+    for (params, requires) in [("g: fn(u64) -> u64", ""), ("x: u64", rare)] {
+        // A function that always fails leaves nothing to prove.
+        for (fails, body, exit) in [("", "1", 0), ("fails { No }", r#"fail No("no"); 1"#, 2)] {
+            let source = format!(
+                "module evidence
+                 fn f({params}) -> u64 {fails} {requires} ensures |r| {{ r == 1 }} {{ {body} }}
+                 fn main() -> u64 {{ 0 }}"
+            );
+            assert_eq!(fuzz(&source, 3)["functions"][0]["executed"], 0);
+            support::cli(&source, &["verify-loop"], exit);
+            let (out, err) = support::cli(&source, &["ship", "-o", "./prog"], exit);
+            let refused = "neither the prover nor the fuzzer could check: f";
+            assert_eq!((out + &err).contains(refused), exit != 0, "{source}");
+        }
+    }
+}
+
+#[test]
 fn a_failed_test_shows_what_it_printed() {
     let source = "module tests
         test bad { Console.print(\"value\", 41); assert_eq(41, 42); }

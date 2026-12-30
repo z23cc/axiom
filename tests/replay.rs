@@ -463,6 +463,108 @@ fn native_code_tries_the_same_inputs_as_the_interpreter() {
     assert_eq!(sweep(&["--jit"]), interpreted);
 }
 
+/// Each row is about its last function. Without a fault, that function keeps its contract.
+#[test]
+fn sim_and_fuzz_give_a_contract_the_same_verdict() {
+    for (functions, fault) in [
+        // Only a call of another function breaks a rule, and only for one input in a hundred.
+        (
+            "fn low(x: u64) -> u64 ensures |r| { r < 5 } { x }
+             fn f(x: u64) -> bool ensures |r| { r } {
+                 if x > 5000 && x % 100 == 77 { low(9); }
+                 true
+             }",
+            Some("ensures violated: (r < 5)"),
+        ),
+        (
+            "fn down(n: u64) -> u64 ensures |r| { n != 7 || r == 1 } decreases { n } {
+                 if n == 0 { 0 } else { down(n - 1) }
+             }
+             fn f(x: u64) -> bool ensures |r| { r } {
+                 if x > 5000 && x % 100 == 77 { down(9); }
+                 true
+             }",
+            Some("ensures violated: ((n != 7) || (r == 1))"),
+        ),
+        (
+            "fn inner(x: u64) -> bool requires { x > 0 } { true }
+             fn f(x: u64) -> u64 requires { inner(x) } ensures |r| { r == x } { x }",
+            Some("requires violated: (x > 0)"),
+        ),
+        // Another fault in `requires` rejects the input.
+        (
+            "fn f(x: u64) -> u64 requires { x < 100000 && x * x == 96059601 } ensures |r| { r == 9801 } { x }",
+            None,
+        ),
+        (
+            "fn f(x: u64) -> u64 requires { 10 / x > 1 } ensures |r| { r > 1 } { 10 / x }",
+            None,
+        ),
+        (
+            "fn f(ret: u64) -> u64 requires { ret == 5 } ensures { ret == 5 } { 0 }",
+            None,
+        ),
+        // Every case has its own world, and `requires` leaves no trace in it.
+        (
+            r#"fn f(x: u64) -> bool uses { Fs } ensures |r| { r } {
+                 let fresh = Fs.read_text("/slot") == "";
+                 let _ok = Fs.write_text("/slot", "seen");
+                 fresh
+             }"#,
+            None,
+        ),
+        (
+            "fn main() -> u64 uses { Rand } { if f(1) { 1 } else { 0 } }
+             fn f(x: u64) -> bool uses { Rand } requires { Rand.next_u64() % 2 == 0 } ensures |r| { r } { true }",
+            None,
+        ),
+    ] {
+        let source = format!("module verdicts\n{functions}");
+        let exit = if fault.is_some() { 2 } else { 0 };
+        for mode in [&["--seeds", "1000"][..], &["--seeds", "1000", "--jit"]] {
+            let reports = sims(&source, mode, exit);
+            let f = reports.last().unwrap();
+            assert_eq!(f["failure"]["fault"].as_str(), fault, "{mode:?}: {source}");
+            assert!(f["valid_cases_run"].as_u64() > Some(0), "{mode:?}: {f}");
+        }
+        let fuzz = report(&source, &["fuzz", "--iters", "2000", "--json"], exit);
+        let f = fuzz["functions"].as_array().unwrap().last().unwrap();
+        assert_eq!(f["finding"]["fault"].as_str(), fault, "fuzz: {source}");
+        assert!(f["executed"].as_u64() > Some(0), "fuzz: {f}");
+    }
+}
+
+#[test]
+fn native_code_gets_the_random_numbers_of_the_seed() {
+    let source = "module lucky
+        fn f(x: u64) -> u64 uses { Rand } ensures |r| { r != 1337 } { Rand.next_u64() % 2000 }";
+    let interpreted = sims(source, &[], 2);
+    assert_eq!(interpreted[0]["seeds_tested"], 125);
+    assert_eq!(sims(source, &["--jit"], 2), interpreted);
+}
+
+#[test]
+fn a_large_seed_or_number_does_not_overflow_the_inputs() {
+    let sum = |count: usize| {
+        let params: Vec<_> = (0..count).map(|i| format!("p{i}: u64")).collect();
+        let params = params.join(", ");
+        format!("module large\nfn f({params}) -> u64 ensures |r| {{ r == p0 }} {{ p0 }}")
+    };
+    let number = format!(
+        "module large\nfn f(x: u64) -> u64 ensures |r| {{ r == x }} {{ let big = {}; x }}",
+        i128::MAX
+    );
+    // The seed of the last case.
+    let last = "0x61c8905680b583ec";
+    for (source, seed) in [(&sum(8), last), (&sum(19), "0x0"), (&number, "0x0")] {
+        for mode in [&["--seed", seed][..], &["--seed", seed, "--jit"]] {
+            assert_eq!(sims(source, mode, 0)[0]["status"], "SIM_VERIFIED");
+        }
+    }
+    let fuzz = report(&number, &["fuzz", "--iters", "2000", "--json"], 0);
+    assert_eq!(fuzz["all_passed"], true);
+}
+
 /// One input in 50021 faults. The interpreter tries only the first 2000 of `fuzz`.
 #[test]
 #[cfg(any(

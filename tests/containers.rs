@@ -424,8 +424,6 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
             format!("{map} let mut c = 0; m[log(mut c, 1)] = log(mut c, 2); c"),
             "12",
         ),
-        (format!("{vec} v[0] += wipe(mut v); v[0]"), "6"),
-        (format!("{map} m[0] += wipe_map(mut m); m[0]"), "6"),
         ("let mut s = S { n: 1 }; s.add(s.bump())".to_string(), "1"),
     ] {
         runs(
@@ -436,12 +434,39 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
                      fn add(self, k: u64) -> u64 {{ self.n + k }}
                  }}
                  fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
-                 fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
-                 fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
                  fn main() -> u64 {{ {body} }}"
             ),
             value,
         );
+    }
+}
+
+/// Native code reads the old element before the value, and takes the key of a table after it.
+#[test]
+fn the_interpreter_takes_a_key_then_the_value_then_the_old_element() {
+    for (body, value) in [
+        ("let mut v = [5]; v[0] += wipe(mut v); v[0]", "101"),
+        (
+            "let mut m = Map<u64, u64>.new(); m[0] = 5; m[0] += wipe_map(mut m); m[0]",
+            "101",
+        ),
+        ("T[log(mut c, 1)].n = log(mut c, 2); c * 10 + T[1].n", "122"),
+        (
+            "T[log(mut c, 1)].n += log(mut c, 2); c * 10 + T[1].n",
+            "128",
+        ),
+    ] {
+        let source = format!(
+            "module m
+             table T {{ n: u64 }}
+             fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
+             fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
+             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
+             fn main() -> u64 uses {{ T }} {{
+                 T.insert(5); T.insert(6); let mut c = 0; {body}
+             }}"
+        );
+        engines::runs(&source, &[&["run"]], value);
     }
 }
 
