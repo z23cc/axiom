@@ -1535,7 +1535,7 @@ fn main() -> u64 { let a = A { n: 100 }; a.go() + a.t() }
 }
 
 #[test]
-fn par_for_allows_outer_returns_and_refuses_try_in_turn() {
+fn a_try_in_a_par_for_ends_the_turn_and_a_return_in_its_range_the_function() {
     agree(
         r#"module m
 fn f(n: u64) -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v.set(i, 7); } v.get(0) + v.get(1) }
@@ -1550,16 +1550,26 @@ fn main() -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..
         11,
     );
 
-    let try_in_par_for = r#"module m
+    agree(
+        r#"module m
 fn g(i: u64) -> Option<u64> { if i == 1 { None } else { Some(i) } }
 fn f(n: u64) -> Option<u64> { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = g(i)?; v.set(i, k + 1); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
 fn main() -> u64 { match f(3) { Some(x) => x, None => 999 } }
-"#;
-    let module = axiom::parser::parse_module(try_in_par_for).unwrap();
-    let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
-    assert!(
-        err.contains("`?` inside `par_for` is not supported"),
-        "unexpected wasm error: {err}"
+"#,
+        301,
+    );
+}
+
+#[test]
+fn a_try_in_a_parallel_block_leaves_the_function() {
+    agree(
+        r#"module m
+fn g(i: u64) -> Result<u64, str> { if i == 1 { Err("bad") } else { Ok(i) } }
+fn f(n: u64) -> Result<u64, str> { let mut a = 0; let mut b = 0; parallel { a = g(n)? + 1; b = g(5)? * 2; } Ok(a * 100 + b) }
+fn value(r: Result<u64, str>) -> u64 { match r { Ok(x) => x, Err(e) => e.len() } }
+fn main() -> u64 { value(f(3)) * 10 + value(f(1)) }
+"#,
+        4103,
     );
 }
 
@@ -1567,8 +1577,8 @@ fn main() -> u64 { match f(3) { Some(x) => x, None => 999 } }
 fn uncalled_wasm_only_errors_do_not_block_build() {
     for (bad_fn, reason) in [
         (
-            "fn bad(p: P) -> u64 { par_for i in 0..4 { return 5; } p.a }",
-            "`return` inside `par_for` is not supported",
+            "fn bad(p: P) -> u64 { Mem.live_allocs() + p.a }",
+            "is not available on Wasm",
         ),
         (
             "@client fn bad(p: P) -> u64 { let n = @server { 5 }; n + p.a }",

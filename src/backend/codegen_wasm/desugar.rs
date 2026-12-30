@@ -1,9 +1,5 @@
-//! Rewrites that run before SSA lowering, so that one emitter can compile every body.
-//!
-//! - WebAssembly has one thread, so the statements of `parallel` and the turns of `par_for` run in
-//!   order, as they do in the interpreter.
-//! - A `@server` block becomes a call of a host function. SSA lowering would otherwise compile the
-//!   body of the block into the client.
+//! A `@server` block becomes a call of a host function. SSA lowering would otherwise compile the
+//! body of the block into the client.
 
 use super::RpcSiteBinding;
 use crate::ast::*;
@@ -65,7 +61,6 @@ fn desugar_fn(
         bindings,
         endpoints,
         sites: 0,
-        in_par_for: false,
     };
     pass.block(&mut f.body);
     pass.sites
@@ -86,9 +81,6 @@ struct Desugar<'a> {
     bindings: &'a BTreeMap<(String, usize), RpcSiteBinding>,
     endpoints: &'a mut BTreeMap<i32, ExternFnDef>,
     sites: usize,
-    /// Whether the code belongs to a turn of `par_for`. Leaving the function there ends the turn,
-    /// but in the loop that replaces `par_for` it would end the function.
-    in_par_for: bool,
 }
 
 impl Desugar<'_> {
@@ -99,59 +91,9 @@ impl Desugar<'_> {
         }
     }
 
-    fn within(&mut self, in_par_for: bool, part: Part<'_>) {
-        let outer = std::mem::replace(&mut self.in_par_for, in_par_for);
-        self.part(part);
-        self.in_par_for = outer;
-    }
-
     fn block(&mut self, b: &mut Block) {
-        for mut stmt in std::mem::take(&mut b.stmts) {
-            if let Stmt::ParFor {
-                start, end, body, ..
-            } = &mut stmt
-            {
-                self.expr(start);
-                self.expr(end);
-                self.within(true, Part::Block(body));
-            } else {
-                each_stmt_part(&mut stmt, &mut |part| self.part(part));
-            }
-            b.stmts.push(match stmt {
-                // The names and the values of the block end with it.
-                Stmt::Parallel { mut body, span } => {
-                    body.stmts
-                        .extend(body.tail.take().map(|tail| Stmt::ExprStmt {
-                            span: tail.span(),
-                            expr: *tail,
-                        }));
-                    Stmt::If {
-                        cond: Expr::BoolLit(true, span),
-                        then_blk: body,
-                        else_blk: None,
-                        span,
-                    }
-                }
-                Stmt::ParFor {
-                    var,
-                    start,
-                    end,
-                    body,
-                    span,
-                    reduce: _,
-                } => Stmt::ForRange {
-                    var,
-                    start,
-                    end,
-                    body,
-                    span,
-                },
-                Stmt::Return { span, .. } if self.in_par_for => Stmt::ExprStmt {
-                    expr: refused("`return` inside `par_for` is not supported", span),
-                    span,
-                },
-                stmt => stmt,
-            });
+        for stmt in &mut b.stmts {
+            each_stmt_part(stmt, &mut |part| self.part(part));
         }
         if let Some(tail) = &mut b.tail {
             self.expr(tail);
@@ -165,13 +107,7 @@ impl Desugar<'_> {
                 let call = self.rpc_call(span);
                 *e = call.unwrap_or_else(|reason| refused(&reason, span));
             }
-            Expr::Closure { body, .. } => self.within(false, Part::Expr(body)),
-            _ => {
-                each_part(e, &mut |part| self.part(part));
-                if let (true, Expr::Try { span, .. }) = (self.in_par_for, &*e) {
-                    *e = refused("`?` inside `par_for` is not supported", *span);
-                }
-            }
+            _ => each_part(e, &mut |part| self.part(part)),
         }
     }
 

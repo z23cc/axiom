@@ -336,16 +336,8 @@ fn lower_try_block(
                 end,
                 body,
                 ..
-            } => {
-                lower_try_expr(start, ret_kind, types, locals, pass);
-                lower_try_expr(end, ret_kind, types, locals, pass);
-                let var_ty = types.range_ty(start, end, &lookup(locals));
-                signed_range = var_ty == TypeExpr::I64;
-                let hidden = bind(locals, [(var.clone(), Some(var_ty))]);
-                lower_try_block(body, ret_kind, types, locals, pass);
-                unbind(locals, hidden);
             }
-            Stmt::ParFor {
+            | Stmt::ParFor {
                 var,
                 start,
                 end,
@@ -357,7 +349,7 @@ fn lower_try_block(
                 let var_ty = types.range_ty(start, end, &lookup(locals));
                 signed_range = var_ty == TypeExpr::I64;
                 let hidden = bind(locals, [(var.clone(), Some(var_ty))]);
-                lower_try_block(body, None, types, locals, pass);
+                lower_try_block(body, ret_kind, types, locals, pass);
                 unbind(locals, hidden);
             }
             Stmt::ForIn {
@@ -372,11 +364,11 @@ fn lower_try_block(
                 lower_try_block(body, ret_kind, types, locals, pass);
                 unbind(locals, hidden);
             }
-            Stmt::Arena { body, .. } => {
+            Stmt::Arena { body, .. } | Stmt::Parallel { body, .. } => {
                 lower_try_block(body, ret_kind, types, locals, pass);
             }
             // A `?` in a task has no function to return from.
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+            Stmt::Spawn { body, .. } => {
                 lower_try_block(body, None, types, locals, pass);
             }
             Stmt::Return { value: None, .. }

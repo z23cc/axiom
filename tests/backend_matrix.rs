@@ -291,8 +291,8 @@ fn main() -> u64 { 0 }
 }
 
 #[test]
-fn wasi_parallel_and_parfor_print_same_as_interpreter_and_refuse_return() {
-    use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};
+fn wasi_parallel_and_parfor_print_same_as_interpreter() {
+    use axiom::codegen_wasm::emit_wasi_module;
 
     for source in [
         "module r1\nfn main() -> u64 uses {Console} { parallel { Console.print(1); Console.print(2); } 0 }",
@@ -307,25 +307,15 @@ fn wasi_parallel_and_parfor_print_same_as_interpreter_and_refuse_return() {
         assert_eq!(wasi_stdout(&wasi.bytes), expected, "{source}");
     }
 
-    let early_return = r#"module m
-fn stop_early(n: u64) -> u64 {
-    par_for i in 0..n {
-        if i == 3 { return i; }
-    }
-    0
-}
-fn main() -> u64 { stop_early(10) }
-"#;
-    let module = axiom::parser::parse_module(early_return).unwrap();
-    let wasm_err = emit_wasm_module(&module, &Default::default()).unwrap_err();
-    assert!(
-        wasm_err.contains("stop_early") && wasm_err.contains("par_for"),
-        "unexpected wasm error: {wasm_err}"
-    );
-    let wasi_err = emit_wasi_module(&module).unwrap_err();
-    assert!(
-        wasi_err.contains("stop_early") && wasi_err.contains("par_for"),
-        "unexpected wasi error: {wasi_err}"
+    // A `return` ends the turn, not the function.
+    engines::agree(
+        "module m
+         fn turns(n: u64) -> u64 {
+             par_for i in 0..n { if i == 3 { return i; } }
+             8
+         }
+         fn main() -> u64 { turns(10) }",
+        8,
     );
 }
 
@@ -497,7 +487,6 @@ fn parallel_keeps_its_scope() {
         10,
     );
 
-    // Other engines do not drop locals made inside `parallel`.
     let dropscope = r#"module m
 struct G { v: u64 }
 impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }

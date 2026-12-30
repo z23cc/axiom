@@ -352,11 +352,8 @@ pub(super) fn collect_escaped_in_block(
                 collect_escaped_in_expr(iter, ip, var_types, true, cond_moved, escaped);
                 collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);
             }
-            Stmt::Parallel { body, .. } => {
-                collect_all_vars_in_block(body, escaped);
-            }
             Stmt::Spawn { .. } => {}
-            Stmt::Arena { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
                 collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}

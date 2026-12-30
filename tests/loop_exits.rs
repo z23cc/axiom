@@ -303,6 +303,24 @@ fn a_return_in_a_par_for_keeps_what_is_in_the_blocks_around_it() {
 }
 
 #[test]
+fn a_parallel_block_drops_what_it_has_made_and_keeps_the_rest() {
+    all_free(&[
+        ("let base = mk(1); let mut out = mk(3); let mut a = 0; let mut b = 0;
+          parallel { let v = mk(7); a = base.len(); out.push(9); if base.len() < 9 { let w = mk(4); b = w.len(); } }
+          s = a * 100 + b * 10 + out.len();", 223),
+        ("for i in 0..2 { let v = mk(1); let w = mk(2); let mut a = 5; let mut b = 0;
+          parallel { if i == 1 { a = eat(take v); } b = w.len(); } s += a * 10 + b; }", 74),
+        ("for i in 0..3 { let x = mk(1); parallel { let y = mk(2); if i == 1 { break; } let z = 1; } s += x.len(); }", 2),
+    ]);
+    prints(
+        "let outer = G { id: 1 }; let mut n = 0;
+         parallel { let g = G { id: 2 }; n = outer.id; }
+         Console.print(3);",
+        &["2", "3", "1"],
+    );
+}
+
+#[test]
 fn a_return_in_a_par_for_frees_what_the_turn_has_made() {
     all_free(&[
         ("let v = [1, 2, 3]; par_for i in 0..64 { let w = [i, i]; for x in v { if x == 2 { return 9; } } } s += v.len();", 3),

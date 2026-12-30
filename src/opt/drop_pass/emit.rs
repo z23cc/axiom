@@ -89,6 +89,7 @@ pub(super) fn process_block(
             Stmt::ParFor { .. } => PARALLEL_TURN,
             _ => LOOP_BODY,
         };
+        let arena_frees_body = in_arena || matches!(stmt, Stmt::Arena { .. });
         match &mut stmt {
             Stmt::Let {
                 name,
@@ -974,7 +975,7 @@ pub(super) fn process_block(
                 );
                 out.push(stmt);
             }
-            Stmt::Arena { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
                 let mut combined = outer_live.to_vec();
                 combined.extend(local_owned.iter().cloned());
                 let mut vkb = var_kinds.clone();
@@ -983,7 +984,7 @@ pub(super) fn process_block(
                 let mut srb = soa_ret_vars.clone();
                 process_block(
                     body,
-                    true,
+                    arena_frees_body,
                     false,
                     ip,
                     &mut vkb,
@@ -1020,7 +1021,6 @@ pub(super) fn process_block(
                 local_owned.clear();
                 out.push(stmt);
             }
-            _ => out.push(stmt),
         }
     }
 

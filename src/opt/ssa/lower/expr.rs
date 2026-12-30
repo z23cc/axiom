@@ -674,8 +674,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             Expr::Declassify { expr: inner, .. }
             | Expr::Sanitize { expr: inner, .. }
-            | Expr::Comptime { expr: inner, .. }
-            | Expr::Try { expr: inner, .. } => self.lower_expr(inner, env),
+            | Expr::Comptime { expr: inner, .. } => self.lower_expr(inner, env),
+            Expr::Try { span, .. } => Err(format!(
+                "ssa lower: line {}: a compiled program cannot use `?` here",
+                span.line
+            )),
             Expr::TierRpc { body, span, .. } => {
                 let (_, tail) = self.lower_block(body, env)?;
                 Ok(tail.unwrap_or_else(|| self.emit_unit(*span)))
