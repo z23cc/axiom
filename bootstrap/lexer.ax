@@ -2,6 +2,17 @@ module lexer
 
 // Self-Hosted Axiom Lexer (Stage-1 Bootstrap)
 // Stores the entire token stream in a zero-lifetime SoA columnar table!
+//
+// The five files `axiomc`, `lexer`, `parser`, `verify` and `codegen` are the small compiler: one
+// module of functions over u64 and bool. The subset is what this file and `parser` read. Every
+// other text ends the compiler with one line and an exit code:
+//   1 usage or input, 2 not in the subset, 3 names, types and mutability, 4 output
+// `axiomc_self.ax` is the compiler that compiles itself.
+table Source {
+    text: str,
+    depth: u64,
+}
+
 table Tokens {
     kind: u64,
     start: u64,
@@ -10,14 +21,14 @@ table Tokens {
 }
 
 // Token Kind constants:
-//   1=module, 2=fn, 3=let, 4=mut, 5=if, 6=else, 7=while, 8=return, 9=true, 10=false, 11=import
+//   1=module, 2=fn, 3=let, 4=mut, 5=if, 6=else, 7=while, 8=return, 9=true, 10=false
 //   20=IDENT, 21=INT
 //   30=(, 31=), 32={, 33=}, 34=,, 35=:, 36=;, 37=->
 //   40=+, 41=-, 42=*, 43=/, 44=%
 //   50==, 51=+=, 52=-=
 //   60===, 61=!=, 62=<, 63=<=, 64=>, 65=>=
 //   70=&&, 71=||
-//   99=EOF
+//   98=not in the subset, 99=EOF
 
 // Z3-PROVEN ASCII character classifiers!
 fn is_digit(b: u64) -> bool
@@ -64,7 +75,93 @@ fn is_space(b: u64) -> bool
     b == 32 || b == 9 || b == 10 || b == 13
 }
 
-fn classify_keyword(src: str, start: u64, len: u64) -> u64 {
+// Prints one line with the place in the source, and ends the compiler.
+fn refuse_at(code: u64, pos: u64, reason: str)
+    uses { Source, Io, Console, Out }
+{
+    let text = Source[0].text;
+    let mut line: u64 = 1;
+    let mut col: u64 = 1;
+    let mut p: u64 = 0;
+    while p < pos {
+        if Str.byte_at(text, p) == 10 {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        p += 1;
+    }
+    Out.reset();
+    Out.u64(line);
+    Out.str(":");
+    Out.u64(col);
+    Out.str(": ");
+    Out.str(reason);
+    Console.print("[axiomc stage-1] error:", Out.snapshot());
+    Io.exit(code);
+}
+
+fn refuse(code: u64, tok: u64, reason: str)
+    uses { Source, Tokens, Io, Console, Out }
+{
+    refuse_at(code, Tokens[tok].start, reason);
+}
+
+fn refuse_name(code: u64, tok: u64, before: str, after: str)
+    uses { Source, Tokens, Io, Console, Out }
+{
+    Out.reset();
+    Out.str(before);
+    Out.str("`");
+    Out.slice(Source[0].text, Tokens[tok].start, Tokens[tok].len);
+    Out.str("`");
+    Out.str(after);
+    refuse(code, tok, Out.snapshot());
+}
+
+// The parser and the checker count levels, so no later walk of the tree runs out of stack.
+fn enter(tok: u64)
+    uses { Source, Tokens, Io, Console, Out }
+{
+    Source[0].depth += 1;
+    if Source[0].depth > 1000 {
+        refuse(2, tok, "the program nests deeper than 1000 levels");
+    }
+}
+
+fn leave()
+    uses { Source }
+{
+    Source[0].depth -= 1;
+}
+
+fn same_tok(t1: u64, t2: u64) -> bool
+    uses { Source, Tokens }
+{
+    Str.slice_eq(Source[0].text, Tokens[t1].start, Tokens[t1].len, Tokens[t2].start, Tokens[t2].len)
+}
+
+fn tok_is(tok: u64, word: str) -> bool
+    uses { Source, Tokens }
+{
+    Str.eq_slice(Source[0].text, Tokens[tok].start, Tokens[tok].len, word)
+}
+
+// A word of Axiom that has no meaning in the subset, so it is no name either.
+fn is_reserved(src: str, start: u64, len: u64) -> bool {
+    let w1 = Str.eq_slice(src, start, len, "struct") || Str.eq_slice(src, start, len, "table") || Str.eq_slice(src, start, len, "durable") || Str.eq_slice(src, start, len, "typestate");
+    let w2 = Str.eq_slice(src, start, len, "enum") || Str.eq_slice(src, start, len, "effect") || Str.eq_slice(src, start, len, "handle") || Str.eq_slice(src, start, len, "with");
+    let w3 = Str.eq_slice(src, start, len, "test") || Str.eq_slice(src, start, len, "extern") || Str.eq_slice(src, start, len, "reactive") || Str.eq_slice(src, start, len, "take");
+    let w4 = Str.eq_slice(src, start, len, "uses") || Str.eq_slice(src, start, len, "fails") || Str.eq_slice(src, start, len, "requires") || Str.eq_slice(src, start, len, "ensures");
+    let w5 = Str.eq_slice(src, start, len, "invariant") || Str.eq_slice(src, start, len, "old") || Str.eq_slice(src, start, len, "for") || Str.eq_slice(src, start, len, "in");
+    let w6 = Str.eq_slice(src, start, len, "break") || Str.eq_slice(src, start, len, "continue") || Str.eq_slice(src, start, len, "match") || Str.eq_slice(src, start, len, "fail");
+    let w7 = Str.eq_slice(src, start, len, "audit") || Str.eq_slice(src, start, len, "declassify") || Str.eq_slice(src, start, len, "sanitize") || Str.eq_slice(src, start, len, "_");
+    let w8 = Str.eq_slice(src, start, len, "import") || Str.eq_slice(src, start, len, "trait") || Str.eq_slice(src, start, len, "impl") || Str.eq_slice(src, start, len, "arena");
+    w1 || w2 || w3 || w4 || w5 || w6 || w7 || w8
+}
+
+fn classify_word(src: str, start: u64, len: u64) -> u64 {
     if Str.eq_slice(src, start, len, "module") {
         return 1;
     }
@@ -95,125 +192,168 @@ fn classify_keyword(src: str, start: u64, len: u64) -> u64 {
     if Str.eq_slice(src, start, len, "false") {
         return 10;
     }
-    if Str.eq_slice(src, start, len, "import") {
-        return 11;
+    if is_reserved(src, start, len) {
+        return 98;
     }
     20
 }
 
-fn lex_source(src: str) -> u64
-    uses { Tokens }
+fn two_byte_symbol(b: u64, next_b: u64) -> u64 {
+    if b == 45 && next_b == 62 {
+        return 37;
+    }
+    if b == 61 && next_b == 61 {
+        return 60;
+    }
+    if b == 33 && next_b == 61 {
+        return 61;
+    }
+    if b == 60 && next_b == 61 {
+        return 63;
+    }
+    if b == 62 && next_b == 61 {
+        return 65;
+    }
+    if b == 43 && next_b == 61 {
+        return 51;
+    }
+    if b == 45 && next_b == 61 {
+        return 52;
+    }
+    if b == 38 && next_b == 38 {
+        return 70;
+    }
+    if b == 124 && next_b == 124 {
+        return 71;
+    }
+    0
+}
+
+fn one_byte_symbol(b: u64) -> u64 {
+    if b == 40 {
+        return 30;
+    }
+    if b == 41 {
+        return 31;
+    }
+    if b == 123 {
+        return 32;
+    }
+    if b == 125 {
+        return 33;
+    }
+    if b == 44 {
+        return 34;
+    }
+    if b == 58 {
+        return 35;
+    }
+    if b == 59 {
+        return 36;
+    }
+    if b == 43 {
+        return 40;
+    }
+    if b == 45 {
+        return 41;
+    }
+    if b == 42 {
+        return 42;
+    }
+    if b == 47 {
+        return 43;
+    }
+    if b == 37 {
+        return 44;
+    }
+    if b == 61 {
+        return 50;
+    }
+    if b == 60 {
+        return 62;
+    }
+    if b == 62 {
+        return 64;
+    }
+    98
+}
+
+// Reads the integer at `st` and returns the place after it.
+fn lex_integer(src: str, st: u64) -> u64
+    uses { Source, Tokens, Io, Console, Out }
 {
+    let total = Str.len(src);
+    let mut i = st;
+    let mut val: u64 = 0;
+    while i < total && (is_digit(Str.byte_at(src, i)) || Str.byte_at(src, i) == 95) {
+        if Str.byte_at(src, i) != 95 {
+            let d = Str.byte_at(src, i) - 48;
+            if val > (18446744073709551615 - d) / 10 {
+                refuse_at(2, st, "the integer does not fit in u64");
+            }
+            val = val * 10 + d;
+        }
+        i += 1;
+    }
+    if i < total && is_ident_start(Str.byte_at(src, i)) {
+        refuse_at(2, st, "only decimal integers are in the subset of this compiler");
+    }
+    let _t = Tokens.insert(21, st, i - st, val);
+    i
+}
+
+fn lex_source(src: str) -> u64
+    uses { Source, Tokens, Io, Console, Out }
+{
+    Source.clear();
+    let _s = Source.insert(src, 0);
     Tokens.clear();
     let total = Str.len(src);
     let mut i: u64 = 0;
-
     while i < total {
         let b = Str.byte_at(src, i);
-
-        // Skip whitespace
+        let mut next_b: u64 = 0;
+        if i + 1 < total {
+            next_b = Str.byte_at(src, i + 1);
+        }
+        let mut kind: u64 = 0;
+        let mut len: u64 = 0;
         if is_space(b) {
             i += 1;
-        } else if b == 47 && i + 1 < total && Str.byte_at(src, i + 1) == 47 {
-            // Skip `//` line comment
-            i += 2;
+        } else if b == 47 && next_b == 47 {
             while i < total && Str.byte_at(src, i) != 10 {
                 i += 1;
             }
         } else if is_digit(b) {
-            let st = i;
-            let mut val: u64 = 0;
-            while i < total && (is_digit(Str.byte_at(src, i)) || Str.byte_at(src, i) == 95) {
-                let d = Str.byte_at(src, i);
-                if d != 95 {
-                    val = val * 10 + (d - 48);
-                }
-                i += 1;
-            }
-            let _t = Tokens.insert(21, st, i - st, val);
+            i = lex_integer(src, i);
         } else if is_ident_start(b) {
-            let st = i;
-            while i < total && is_ident_cont(Str.byte_at(src, i)) {
-                i += 1;
+            while i + len < total && is_ident_cont(Str.byte_at(src, i + len)) {
+                len += 1;
             }
-            let ln = i - st;
-            let k = classify_keyword(src, st, ln);
-            let _t = Tokens.insert(k, st, ln, 0);
+            kind = classify_word(src, i, len);
         } else {
-            let mut next_b: u64 = 0;
-            if i + 1 < total {
-                next_b = Str.byte_at(src, i + 1);
-            }
-            // Two-char tokens
-            if b == 45 && next_b == 62 {
-                let _t = Tokens.insert(37, i, 2, 0);
-                i += 2;
-            } else if b == 61 && next_b == 61 {
-                let _t = Tokens.insert(60, i, 2, 0);
-                i += 2;
-            } else if b == 33 && next_b == 61 {
-                let _t = Tokens.insert(61, i, 2, 0);
-                i += 2;
-            } else if b == 60 && next_b == 61 {
-                let _t = Tokens.insert(63, i, 2, 0);
-                i += 2;
-            } else if b == 62 && next_b == 61 {
-                let _t = Tokens.insert(65, i, 2, 0);
-                i += 2;
-            } else if b == 43 && next_b == 61 {
-                let _t = Tokens.insert(51, i, 2, 0);
-                i += 2;
-            } else if b == 45 && next_b == 61 {
-                let _t = Tokens.insert(52, i, 2, 0);
-                i += 2;
-            } else if b == 38 && next_b == 38 {
-                let _t = Tokens.insert(70, i, 2, 0);
-                i += 2;
-            } else if b == 124 && next_b == 124 {
-                let _t = Tokens.insert(71, i, 2, 0);
-                i += 2;
-            } else {
-                // Single-char tokens
-                let mut sk: u64 = 0;
-                if b == 40 {
-                    sk = 30;
-                } else if b == 41 {
-                    sk = 31;
-                } else if b == 123 {
-                    sk = 32;
-                } else if b == 125 {
-                    sk = 33;
-                } else if b == 44 {
-                    sk = 34;
-                } else if b == 58 {
-                    sk = 35;
-                } else if b == 59 {
-                    sk = 36;
-                } else if b == 43 {
-                    sk = 40;
-                } else if b == 45 {
-                    sk = 41;
-                } else if b == 42 {
-                    sk = 42;
-                } else if b == 47 {
-                    sk = 43;
-                } else if b == 37 {
-                    sk = 44;
-                } else if b == 61 {
-                    sk = 50;
-                } else if b == 60 {
-                    sk = 62;
-                } else if b == 62 {
-                    sk = 64;
-                }
-                if sk != 0 {
-                    let _t = Tokens.insert(sk, i, 1, 0);
-                }
-                i += 1;
+            kind = two_byte_symbol(b, next_b);
+            len = 2;
+            if kind == 0 {
+                kind = one_byte_symbol(b);
+                len = 1;
             }
         }
+        if kind == 98 {
+            if b < 33 || b > 126 {
+                refuse_at(2, i, "unknown character");
+            }
+            Out.reset();
+            Out.str("`");
+            Out.slice(src, i, len);
+            Out.str("` is not in the subset of this compiler");
+            refuse_at(2, i, Out.snapshot());
+        }
+        if kind != 0 {
+            let _t = Tokens.insert(kind, i, len, 0);
+            i += len;
+        }
     }
-
     let _eof = Tokens.insert(99, total, 0, 0);
     Tokens.len()
 }

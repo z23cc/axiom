@@ -5,50 +5,74 @@ import parser;
 
 // Self-Hosted Axiom Static Safety & MVS Checker (Stage-1 Bootstrap)
 // Checks:
-//   1. Undefined variable references
+//   1. Undefined and duplicate names, and `fn main() -> u64`
 //   2. MVS Immutability enforcement (cannot mutate non-`mut` bindings!)
-//   3. Callee existence & exact argument arity
+//   3. The types and number of arguments, and the type of every value (2 u64, 3 bool)
+//   4. That each path of a function ends with a result, and that no code follows a result
+// It gives each variable its stack slot, so `codegen` looks up no names of variables.
 table SymTab {
-    fn_id: u64,
     name_tok: u64,
     is_mut: u64,
-    slot_id: u64,
+    ty: u64,
+    slot: u64,
+    active: u64,
 }
 
 table VerifyState {
-    errors: u64,
-    next_slot: u64,
+    fn_id: u64,
 }
 
-fn sym_lookup(src: str, fn_id: u64, tok_idx: u64) -> u64
-    uses { Tokens, SymTab }
+// The newest variable in scope with the name, or 0.
+fn sym_lookup(tok: u64) -> u64
+    uses { Source, Tokens, SymTab }
 {
-    let s1 = Tokens[tok_idx].start;
-    let l1 = Tokens[tok_idx].len;
-    let n = SymTab.len();
-    let mut i: u64 = 1;
-    while i < n {
-        if SymTab[i].fn_id == fn_id {
-            let nt = SymTab[i].name_tok;
-            if Str.slice_eq(src, s1, l1, Tokens[nt].start, Tokens[nt].len) {
-                return i;
-            }
+    let mut i = SymTab.len() - 1;
+    while i > 0 {
+        if SymTab[i].active == 1 && same_tok(tok, SymTab[i].name_tok) {
+            return i;
         }
-        i += 1;
+        i -= 1;
     }
     0
 }
 
-fn fn_lookup(src: str, tok_idx: u64) -> u64
-    uses { Tokens, Fns }
+fn sym_find(tok: u64) -> u64
+    uses { Source, Tokens, SymTab, Io, Console, Out }
 {
-    let s1 = Tokens[tok_idx].start;
-    let l1 = Tokens[tok_idx].len;
-    let n = Fns.len();
+    let sy = sym_lookup(tok);
+    if sy == 0 {
+        refuse_name(3, tok, "undefined variable ", "");
+    }
+    sy
+}
+
+fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
+    uses { VerifyState, Fns, SymTab }
+{
+    let fi = VerifyState[0].fn_id;
+    let slot = Fns[fi].slots;
+    Fns[fi].slots = slot + 1;
+    let _sy = SymTab.insert(tok, is_mut, ty, slot, 1);
+    slot
+}
+
+fn end_scope(first: u64)
+    uses { SymTab }
+{
+    let mut i = first;
+    while i < SymTab.len() {
+        SymTab[i].active = 0;
+        i += 1;
+    }
+}
+
+// The number of the function plus 1, or 0.
+fn fn_lookup(tok: u64) -> u64
+    uses { Source, Tokens, Fns }
+{
     let mut i: u64 = 0;
-    while i < n {
-        let nt = Fns[i].name_tok;
-        if Str.slice_eq(src, s1, l1, Tokens[nt].start, Tokens[nt].len) {
+    while i < Fns.len() {
+        if same_tok(tok, Fns[i].name_tok) {
             return i + 1;
         }
         i += 1;
@@ -56,109 +80,212 @@ fn fn_lookup(src: str, tok_idx: u64) -> u64
     0
 }
 
-fn verify_expr(src: str, fn_id: u64, node_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, VerifyState, Console }
+fn verify_type(node_id: u64, ty: u64)
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, Io, Console, Out }
 {
-    if node_id == 0 {
-        return;
-    }
-    let k = AstNodes[node_id].kind;
-    if k == 2 {
-        let tok = AstNodes[node_id].a;
-        if sym_lookup(src, fn_id, tok) == 0 {
-            VerifyState[0].errors += 1;
-            Console.print("Stage-1 Verify Error: undefined variable at byte", Tokens[tok].start);
+    if verify_expr(node_id) != ty {
+        if ty == 2 {
+            refuse(3, AstNodes[node_id].tok, "expected u64, found bool");
         }
-    } else if k == 3 {
-        verify_expr(src, fn_id, AstNodes[node_id].b);
-        verify_expr(src, fn_id, AstNodes[node_id].c);
-    } else if k == 4 {
-        let callee_tok = AstNodes[node_id].a;
-        let f_plus_1 = fn_lookup(src, callee_tok);
-        if f_plus_1 == 0 {
-            VerifyState[0].errors += 1;
-            Console.print("Stage-1 Verify Error: undefined function at byte", Tokens[callee_tok].start);
-        } else {
-            let target_fn = f_plus_1 - 1;
-            if Fns[target_fn].param_count != AstNodes[node_id].c {
-                VerifyState[0].errors += 1;
-                Console.print("Stage-1 Verify Error: arity mismatch at byte", Tokens[callee_tok].start);
-            }
-        }
-        let mut cur = AstNodes[node_id].b;
-        while cur != 0 {
-            verify_expr(src, fn_id, ListItems[cur].node_id);
-            cur = ListItems[cur].next;
-        }
+        refuse(3, AstNodes[node_id].tok, "expected bool, found u64");
     }
 }
 
-fn verify_block(src: str, fn_id: u64, blk_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, VerifyState, Console }
+fn verify_call(node_id: u64) -> u64
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, Io, Console, Out }
 {
-    if blk_id == 0 {
-        return;
+    let tok = AstNodes[node_id].tok;
+    let f_plus_1 = fn_lookup(tok);
+    if f_plus_1 == 0 {
+        refuse_name(3, tok, "undefined function ", "");
     }
+    let fi = f_plus_1 - 1;
+    if Fns[fi].param_count != AstNodes[node_id].c {
+        refuse_name(3, tok, "", " is called with another number of arguments than it has parameters");
+    }
+    let mut arg = AstNodes[node_id].b;
+    let mut param = Fns[fi].param_head;
+    while arg != 0 {
+        verify_type(ListItems[arg].node_id, Params[param].ty);
+        arg = ListItems[arg].next;
+        param = Params[param].next;
+    }
+    Fns[fi].ret
+}
+
+fn verify_operator(node_id: u64) -> u64
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, Io, Console, Out }
+{
+    let op = AstNodes[node_id].a;
+    let mut ty: u64 = 2;
+    if op >= 70 {
+        ty = 3;
+    }
+    if op == 60 || op == 61 {
+        ty = verify_expr(AstNodes[node_id].b);
+    } else {
+        verify_type(AstNodes[node_id].b, ty);
+    }
+    verify_type(AstNodes[node_id].c, ty);
+    if op <= 44 {
+        return 2;
+    }
+    3
+}
+
+fn verify_expr(node_id: u64) -> u64
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, Io, Console, Out }
+{
+    let k = AstNodes[node_id].kind;
+    enter(AstNodes[node_id].tok);
+    let mut ty: u64 = 2;
+    if k == 9 {
+        ty = 3;
+    } else if k == 2 {
+        let sy = sym_find(AstNodes[node_id].tok);
+        AstNodes[node_id].slot = SymTab[sy].slot;
+        ty = SymTab[sy].ty;
+    } else if k == 3 {
+        ty = verify_operator(node_id);
+    } else if k == 4 {
+        ty = verify_call(node_id);
+    } else if k != 1 {
+        refuse(3, AstNodes[node_id].tok, "this syntax has no type");
+    }
+    leave();
+    ty
+}
+
+// Returns true if no path leaves the statement at its end.
+fn verify_stmt(sid: u64) -> bool
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Io, Console, Out }
+{
+    let sk = AstNodes[sid].kind;
+    let tok = AstNodes[sid].tok;
+    if sk == 10 {
+        let mut ty = AstNodes[sid].b;
+        if ty == 0 {
+            ty = verify_expr(AstNodes[sid].c);
+        } else {
+            verify_type(AstNodes[sid].c, ty);
+        }
+        AstNodes[sid].slot = declare(tok, AstNodes[sid].a, ty);
+        return false;
+    }
+    if sk == 11 {
+        // Enforce MVS immutability!
+        let sy = sym_find(tok);
+        if SymTab[sy].is_mut == 0 {
+            refuse_name(3, tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
+        }
+        if AstNodes[sid].a != 50 && SymTab[sy].ty != 2 {
+            refuse(3, tok, "expected u64, found bool");
+        }
+        verify_type(AstNodes[sid].c, SymTab[sy].ty);
+        AstNodes[sid].slot = SymTab[sy].slot;
+        return false;
+    }
+    if sk == 12 {
+        verify_type(AstNodes[sid].a, Fns[VerifyState[0].fn_id].ret);
+        return true;
+    }
+    if sk == 13 {
+        verify_type(AstNodes[sid].a, 3);
+        let then_ends = verify_nested(AstNodes[sid].b);
+        if AstNodes[sid].c == 0 {
+            return false;
+        }
+        let else_ends = verify_nested(AstNodes[sid].c);
+        return then_ends && else_ends;
+    }
+    if sk == 14 {
+        verify_type(AstNodes[sid].a, 3);
+        let _e = verify_nested(AstNodes[sid].b);
+        return false;
+    }
+    if sk != 15 {
+        refuse(3, tok, "this syntax is not a statement");
+    }
+    let _ty = verify_expr(AstNodes[sid].a);
+    false
+}
+
+fn verify_stmts(blk_id: u64) -> bool
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Io, Console, Out }
+{
+    let mut ends = false;
     let mut cur = AstNodes[blk_id].a;
     while cur != 0 {
         let sid = ListItems[cur].node_id;
-        let sk = AstNodes[sid].kind;
-        if sk == 10 {
-            // STMT_LET
-            verify_expr(src, fn_id, AstNodes[sid].c);
-            let slot = VerifyState[0].next_slot;
-            VerifyState[0].next_slot = slot + 1;
-            let _sy = SymTab.insert(fn_id, AstNodes[sid].b, AstNodes[sid].a, slot);
-        } else if sk == 11 {
-            // STMT_ASSIGN: enforce MVS immutability!
-            let name_tok = AstNodes[sid].b;
-            let sym_idx = sym_lookup(src, fn_id, name_tok);
-            if sym_idx == 0 {
-                VerifyState[0].errors += 1;
-                Console.print("Stage-1 Verify Error: assign to undefined var at byte", Tokens[name_tok].start);
-            } else if SymTab[sym_idx].is_mut == 0 {
-                VerifyState[0].errors += 1;
-                Console.print("Stage-1 MVS Error: cannot mutate immutable binding at byte", Tokens[name_tok].start);
-            }
-            verify_expr(src, fn_id, AstNodes[sid].c);
-        } else if sk == 12 {
-            verify_expr(src, fn_id, AstNodes[sid].a);
-        } else if sk == 13 {
-            verify_expr(src, fn_id, AstNodes[sid].a);
-            verify_block(src, fn_id, AstNodes[sid].b);
-            verify_block(src, fn_id, AstNodes[sid].c);
-        } else if sk == 14 {
-            verify_expr(src, fn_id, AstNodes[sid].a);
-            verify_block(src, fn_id, AstNodes[sid].b);
-        } else if sk == 15 {
-            verify_expr(src, fn_id, AstNodes[sid].a);
+        if ends {
+            refuse(3, AstNodes[sid].tok, "no path reaches this statement");
         }
+        ends = verify_stmt(sid);
         cur = ListItems[cur].next;
     }
-    verify_expr(src, fn_id, AstNodes[blk_id].b);
+    ends
 }
 
-fn verify_all(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Console }
+fn verify_nested(blk_id: u64) -> bool
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Io, Console, Out }
 {
-    SymTab.clear();
-    VerifyState.clear();
-    let _s0 = SymTab.insert(999999, 0, 0, 0);
-    let _vs = VerifyState.insert(0, 0);
+    let scope = SymTab.len();
+    let ends = verify_stmts(blk_id);
+    let result = AstNodes[blk_id].b;
+    if result != 0 {
+        refuse(3, AstNodes[result].tok, "only the block of a function has a value in the subset of this compiler");
+    }
+    end_scope(scope);
+    ends
+}
 
-    let fn_count = Fns.len();
-    let mut fi: u64 = 0;
-    while fi < fn_count {
-        VerifyState[0].next_slot = 0;
-        let mut pcur = Fns[fi].param_head;
-        while pcur != 0 {
-            let slot = VerifyState[0].next_slot;
-            VerifyState[0].next_slot = slot + 1;
-            let _sy = SymTab.insert(fi, Params[pcur].name_tok, 0, slot);
-            pcur = Params[pcur].next;
+fn verify_fn(fi: u64)
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Io, Console, Out }
+{
+    let name = Fns[fi].name_tok;
+    if fn_lookup(name) != fi + 1 {
+        refuse_name(3, name, "", " is defined twice");
+    }
+    if tok_is(name, "main") && (Fns[fi].param_count != 0 || Fns[fi].ret != 2) {
+        refuse(3, name, "the subset of this compiler has only `fn main() -> u64`");
+    }
+    SymTab.clear();
+    let _s0 = SymTab.insert(0, 0, 0, 0, 0);
+    VerifyState[0].fn_id = fi;
+    let mut param = Fns[fi].param_head;
+    while param != 0 {
+        let _slot = declare(Params[param].name_tok, 0, Params[param].ty);
+        param = Params[param].next;
+    }
+    let body = Fns[fi].body_node;
+    let ends = verify_stmts(body);
+    let result = AstNodes[body].b;
+    if result == 0 && !ends {
+        refuse_name(3, name, "", " can end without a result");
+    }
+    if result != 0 {
+        if ends {
+            refuse(3, AstNodes[result].tok, "no path reaches this expression");
         }
-        verify_block(src, fi, Fns[fi].body_node);
+        verify_type(result, Fns[fi].ret);
+    }
+}
+
+fn verify_all()
+    uses { Source, Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Io, Console, Out }
+{
+    VerifyState.clear();
+    let _vs = VerifyState.insert(0);
+    let mut has_main = false;
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        verify_fn(fi);
+        if tok_is(Fns[fi].name_tok, "main") {
+            has_main = true;
+        }
         fi += 1;
     }
-    VerifyState[0].errors
+    if !has_main {
+        refuse(3, 0, "the program has no `fn main() -> u64`");
+    }
 }

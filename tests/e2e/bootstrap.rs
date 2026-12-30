@@ -93,10 +93,12 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
         .expect("run stage-1 on bad MVS");
     let bad_out = String::from_utf8_lossy(&bad_run.stdout);
     assert!(
-        bad_out.contains("Stage-1 MVS Error") && bad_out.contains("[Axiom Native] 3"),
-        "expected Stage-1 MVS rejection (code 3), got: {}",
+        bad_out.contains("Stage-1 MVS Error") && bad_run.status.code() == Some(3),
+        "expected Stage-1 MVS rejection (code 3), got {}: {}",
+        bad_run.status,
         bad_out
     );
+    assert!(!bad_ll.exists());
 
     let _ = std::fs::remove_file(&built.bin_path);
     let _ = std::fs::remove_file(&stage1_ll);
@@ -241,10 +243,12 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
         .expect("Stage-2 reject bad MVS");
     let b_out = String::from_utf8_lossy(&b_run.stdout);
     assert!(
-        b_out.contains("Stage-1 MVS Error") && b_out.contains("[Axiom Stage-1 Native] 3"),
-        "expected Stage-2 MVS rejection, got: {}",
+        b_out.contains("Stage-1 MVS Error") && b_run.status.code() == Some(3),
+        "expected Stage-2 MVS rejection (code 3), got {}: {}",
+        b_run.status,
         b_out
     );
+    assert!(!bad_ll.exists());
 
     for p in [
         &stage1_bin,
@@ -314,8 +318,9 @@ fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
         .expect("run stage2 --verify-only on broken contract");
     let bad_txt = String::from_utf8_lossy(&bad_run.stdout);
     assert!(
-        bad_txt.contains("Stage-2 Z3 Proof FAILED") && bad_txt.contains("[Axiom Stage-1 Native] 5"),
-        "expected Stage-2 Z3 rejection, got:\n{}",
+        bad_txt.contains("Stage-2 Z3 Proof FAILED") && bad_run.status.code() == Some(5),
+        "expected Stage-2 Z3 rejection (code 5), got {}:\n{}",
+        bad_run.status,
         bad_txt
     );
 
@@ -586,12 +591,12 @@ fn main() -> u64 {
     let ct: u64 = comptime(100 * 6 + 42);
     let base: u64 = 15;
     let tr = base.boost(7);
-    let v = Vec.new();
+    let mut v = Vec.new();
     v.push(10);
     v.push(20);
     v.push(30);
     let vs = v.sum() + v.len();
-    let mp = Map.new();
+    let mut mp = Map.new();
     mp.set(7, 500);
     let mv = mp.get(7) + mp.len();
     ct + tr + vs + mv
