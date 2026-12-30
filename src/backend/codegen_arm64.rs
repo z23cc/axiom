@@ -1371,6 +1371,13 @@ impl Arm64Emitter {
         let main_site = self.emit(0);
         self.call_patches.push((main_site, "main".into()));
         if !is_unit {
+            self.emit(0xf81f_0fe0); // STR X0, [SP, #-16]!
+        }
+        let end_site = self.emit(0x9400_0000);
+        self.obj_ext_calls
+            .push((end_site, "_axiom_program_end".into()));
+        if !is_unit {
+            self.emit(0xf841_07e0); // LDR X0, [SP], #16
             let helper = match main_kind {
                 ValKind::Signed => "_axiom_print_ret_i64",
                 ValKind::Float => {

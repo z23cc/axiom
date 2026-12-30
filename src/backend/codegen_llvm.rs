@@ -174,6 +174,7 @@ pub fn emit_llvm_ir_with_debug(
         body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
         body_ir.push_str("  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n");
         body_ir.push_str(&format!("  %res = call {ret_ty} @axiom_fn_main()\n"));
+        body_ir.push_str("  call void @axiom_program_end()\n");
         body_ir.push_str(match shown {
             TypeExpr::I64 => "  call i32 (ptr, ...) @printf(ptr @.fmt_ret_i64, i64 %res)\n",
             TypeExpr::F64 => "  call void @axiom_print_ret_f64(double %res)\n",
@@ -423,6 +424,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_map_clear(ptr)\n");
     header.push_str("declare void @axiom_smap_clear(ptr)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
+    header.push_str("declare void @axiom_program_end()\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
     header.push_str("declare ptr @axiom_io_env(ptr)\n");

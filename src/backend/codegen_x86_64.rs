@@ -402,6 +402,16 @@ impl X86Emitter {
         self.emit_i32(0);
         self.call_patches.push((p, "main".to_string()));
         if !is_unit {
+            // Preserve RAX while keeping 16-byte System V stack alignment.
+            self.emit(&[0x50, 0x48, 0x83, 0xec, 0x08]); // PUSH RAX; SUB RSP, 8
+        }
+        self.emit(&[0xe8]); // CALL axiom_program_end
+        let end_rel = self.code.len();
+        self.emit_i32(0);
+        self.obj_ext_calls
+            .push((end_rel, "axiom_program_end".into()));
+        if !is_unit {
+            self.emit(&[0x48, 0x83, 0xc4, 0x08, 0x58]); // ADD RSP, 8; POP RAX
             let sym = match main_kind {
                 ValKind::Float => {
                     self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX

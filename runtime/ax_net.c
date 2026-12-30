@@ -869,9 +869,11 @@ typedef struct AxHttpJob {
 typedef struct {
     AxJitServer jit;
     void* run;
+    AxMemScope* scope;
     AxTcpServer* tcp;
     AxHttpRouter* router;
     char* fixed;  // Without a router, the reply to every request.
+    uint8_t server_counted;
     int concurrent;
     pthread_t loop;
     size_t busy;  // Requests that a handler has. Only the loop uses it.
@@ -1112,6 +1114,10 @@ static void ax_http_request(AxHttpServer* h, AxTcpConn* c) {
 }
 
 static void ax_http_free(AxHttpServer* h) {
+    if (h->server_counted) {
+        h->server_counted = 0;
+        ax_net_server_stopped(h->scope);
+    }
     if (h->tcp) axiom_tcp_close(h->tcp);
     axiom_http_router_drop(h->router);
     free(h->fixed);
@@ -1176,6 +1182,7 @@ static uint64_t ax_http_start(AxHttpRouter* router, const char* fixed, uint64_t 
     pthread_cond_init(&h->work, NULL);
     h->jit.stop = ax_http_stop;
     h->run = ax_jit_run();
+    h->scope = ax_cur_mem_scope();
     h->concurrent = concurrent;
     if (router) h->router = ax_router_retain(router);
     else h->fixed = ax_strdup(fixed);
@@ -1185,6 +1192,8 @@ static uint64_t ax_http_start(AxHttpRouter* router, const char* fixed, uint64_t 
         h->tcp->http = 1;
         port = h->tcp->port;
         void* run = h->run;
+        h->server_counted = 1;
+        ax_net_server_started(h->scope);
         if (pthread_create(&loop, NULL, ax_http_loop, h) == 0) {
             // Without an invocation nobody joins the thread, and it can free the server at any time.
             if (!run) {
