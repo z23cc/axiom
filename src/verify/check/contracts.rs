@@ -4,7 +4,7 @@ use super::*;
 
 /// The operations of a table that leave it as it is.
 fn reads_table(method: &str) -> bool {
-    matches!(method, "len" | "sum" | "exists" | "map_reduce_sum_gpu")
+    matches!(method, "len" | "sum" | "map_reduce_sum_gpu")
 }
 
 impl Checker<'_> {

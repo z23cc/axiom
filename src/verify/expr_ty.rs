@@ -1304,7 +1304,6 @@ pub(crate) fn table_method_ty(table: &str, method: &str) -> TypeExpr {
     match method {
         "insert" => TypeExpr::Key(table.into()),
         "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
-        "exists" => TypeExpr::Bool,
         _ => TypeExpr::Unit,
     }
 }
