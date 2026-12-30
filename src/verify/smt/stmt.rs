@@ -244,114 +244,33 @@ impl<'a> SmtBuilder<'a> {
                         }
                     }
                     LValue::Index { base, index, .. } => {
-                        let iv = self.eval_expr(index, &mut cur, initial, true)?;
-                        match cur.vars.get(base).cloned() {
-                            Some(SymVal::Vec {
-                                arr,
-                                len,
-                                ty_name,
-                                elem_ty,
-                            }) => {
-                                let ismt = iv.smt_expr()?;
+                        let at = self.eval_expr(index, &mut cur, initial, true)?;
+                        let container = cur.vars.get(base)?.clone();
+                        let new_val = match op {
+                            AssignOp::Assign => rhs_val,
+                            AssignOp::AddAssign | AssignOp::SubAssign => {
                                 let label = format!("{base}[{}]", fmt::format_expr(index));
-                                self.emit_vec_bounds_obligation(base, &len, index, &ismt, &cur);
-                                if elem_ty == TypeExpr::U64 {
-                                    let old = {
-                                        let el = format!("(select {arr} {ismt})");
-                                        if ty_name == "Vec<u8>" {
-                                            let domain = format!("(and (>= {el} 0) (<= {el} 255))");
-                                            if !cur.assumptions.contains(&domain) {
-                                                cur.assumptions.push(domain);
-                                            }
-                                        } else {
-                                            self.assume_int_domain(&el, &TypeExpr::U64, &mut cur);
-                                        }
-                                        SymVal::Int(el, TypeExpr::U64)
-                                    };
-                                    let new_val = match op {
-                                        AssignOp::Assign => self.conform(rhs_val, &TypeExpr::U64),
-                                        AssignOp::AddAssign | AssignOp::SubAssign => self
-                                            .apply_compound_assign(
-                                                &label,
-                                                Some(&old),
-                                                *op,
-                                                &rhs_val,
-                                                value,
-                                                &cur,
-                                            )?,
-                                    };
-                                    if let Some(nsmt) = new_val.smt_expr() {
-                                        let stored = if ty_name == "Vec<u8>" {
-                                            format!("(mod {nsmt} 256)")
-                                        } else {
-                                            nsmt
-                                        };
-                                        let new_arr = self.symbols.short(
-                                            "(Array Int Int)",
-                                            format!("(store {arr} {ismt} {stored})"),
-                                        );
-                                        cur.vars.insert(
-                                            base.clone(),
-                                            SymVal::Vec {
-                                                arr: new_arr,
-                                                len,
-                                                ty_name,
-                                                elem_ty,
-                                            },
-                                        );
-                                    }
-                                }
+                                let old = self.read_elem(
+                                    &container,
+                                    base,
+                                    index,
+                                    at.clone(),
+                                    &mut cur,
+                                    true,
+                                )?;
+                                self.apply_compound_assign(
+                                    &label,
+                                    Some(&old),
+                                    *op,
+                                    &rhs_val,
+                                    value,
+                                    &cur,
+                                )?
                             }
-                            Some(SymVal::Map {
-                                vals,
-                                has,
-                                len,
-                                ty_name,
-                                val_ty,
-                            }) => {
-                                let ksmt = iv.smt_expr()?;
-                                let label = format!("{base}[{}]", fmt::format_expr(index));
-                                let old = self.eval_map_get(&vals, &has, &ksmt, &val_ty, &mut cur);
-                                let new_val = match op {
-                                    AssignOp::Assign => self.conform(rhs_val, &val_ty),
-                                    AssignOp::AddAssign | AssignOp::SubAssign => self
-                                        .apply_compound_assign(
-                                            &label,
-                                            Some(&old),
-                                            *op,
-                                            &rhs_val,
-                                            value,
-                                            &cur,
-                                        )?,
-                                };
-                                if let Some(nsmt) = new_val.smt_expr() {
-                                    let was_present = format!("(select {has} {ksmt})");
-                                    let new_vals = self.symbols.short(
-                                        "(Array Int Int)",
-                                        format!("(store {vals} {ksmt} {nsmt})"),
-                                    );
-                                    let new_has = self.symbols.short(
-                                        "(Array Int Bool)",
-                                        format!("(store {has} {ksmt} true)"),
-                                    );
-                                    let new_len = self.symbols.short(
-                                        "Int",
-                                        format!("(ite {was_present} {len} (+ {len} 1))"),
-                                    );
-                                    cur.vars.insert(
-                                        base.clone(),
-                                        SymVal::Map {
-                                            vals: new_vals,
-                                            has: new_has,
-                                            len: new_len,
-                                            ty_name,
-                                            val_ty,
-                                        },
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
+                        };
+                        let changed =
+                            self.write_elem(container, base, index, at, new_val, &mut cur, true)?;
+                        cur.vars.insert(base.clone(), changed);
                     }
                 }
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
@@ -725,9 +644,6 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
         out_paths: &mut Vec<SymState>,
     ) -> Option<Vec<SymState>> {
-        // Quick guard: initial condition must already evaluate concretely.
-        eval_const_bool(cond, cur, &self.symbols)?;
-
         let saved_obs = self.obligations.len();
         let saved_unsup = self.unsupported_reason.clone();
         let mut active = vec![cur.clone()];
@@ -745,23 +661,18 @@ impl<'a> SmtBuilder<'a> {
             let mut next_active = Vec::new();
             let mut aborted = false;
             for mut st in active {
-                match eval_const_bool(cond, &st, &self.symbols) {
-                    Some(false) => {
-                        if self.eval_scalar(cond, &mut st, initial, true).is_none()
-                            || self.unsupported_reason.is_some()
-                        {
-                            aborted = true;
-                            break;
-                        }
+                let term = self.eval_scalar(cond, &mut st, initial, true);
+                let taken = term
+                    .as_ref()
+                    .and_then(|term| fold(term, &self.symbols, MAX_FOLD));
+                // The condition stays on the path, so a wrong constant could only lose a path.
+                match (term, taken) {
+                    (Some(term), Some(ConstVal::Bool(false))) => {
+                        st.path_conds.push(format!("(not {term})"));
                         exited.push(st);
                     }
-                    Some(true) => {
-                        if self.eval_scalar(cond, &mut st, initial, true).is_none()
-                            || self.unsupported_reason.is_some()
-                        {
-                            aborted = true;
-                            break;
-                        }
+                    (Some(term), Some(ConstVal::Bool(true))) => {
+                        st.path_conds.push(term);
                         let Some(afters) = self.exec_block(body, st, initial) else {
                             aborted = true;
                             break;
@@ -782,7 +693,7 @@ impl<'a> SmtBuilder<'a> {
                             break;
                         }
                     }
-                    None => {
+                    _ => {
                         aborted = true;
                         break;
                     }
@@ -826,7 +737,8 @@ impl<'a> SmtBuilder<'a> {
             };
             let label = format!("{lhs_label} {} {}", op.as_str(), fmt::format_expr(rhs_expr));
             let value = self.checked_i64(format!("({operator} {ls} {rs})"), label, state);
-            return Some(self.short(value.stored_over(old_val)));
+            let value = self.conform(value, &ty);
+            return Some(self.short(value));
         }
         match op {
             AssignOp::AddAssign => {
@@ -940,36 +852,72 @@ pub(super) fn split_smt_args(inner: &str) -> Vec<&str> {
     args
 }
 
-fn parse_const_i128(s: &str, symbols: &Symbols) -> Option<i128> {
-    fn eval_smt(s: &str, symbols: &Symbols, depth: usize) -> Option<i128> {
-        if depth > 32 {
-            return None;
-        }
-        let tr = s.trim();
-        if let Ok(n) = tr.parse::<i128>() {
-            return Some(n);
-        }
-        if let Some(&idx) = symbols.by_name.get(tr) {
-            let term = symbols.list[idx].term.as_deref()?;
-            return eval_smt(term, symbols, depth + 1);
-        }
-        let inner = tr.strip_prefix('(')?.strip_suffix(')')?.trim();
-        let parts = split_smt_args(inner);
-        match parts.as_slice() {
-            ["-", a] => eval_smt(a, symbols, depth + 1)?.checked_neg(),
-            ["+", a, b] => {
-                eval_smt(a, symbols, depth + 1)?.checked_add(eval_smt(b, symbols, depth + 1)?)
-            }
-            ["-", a, b] => {
-                eval_smt(a, symbols, depth + 1)?.checked_sub(eval_smt(b, symbols, depth + 1)?)
-            }
-            ["*", a, b] => {
-                eval_smt(a, symbols, depth + 1)?.checked_mul(eval_smt(b, symbols, depth + 1)?)
-            }
-            _ => None,
-        }
+const MAX_FOLD: usize = 32;
+
+/// The value of a term without unknown constants.
+fn fold(term: &str, symbols: &Symbols, depth: usize) -> Option<ConstVal> {
+    use ConstVal::{Bool, Int};
+    let depth = depth.checked_sub(1)?;
+    match term {
+        "true" => return Some(Bool(true)),
+        "false" => return Some(Bool(false)),
+        _ => {}
     }
-    eval_smt(s, symbols, 0)
+    if let Ok(n) = term.parse::<i128>() {
+        return Some(Int(n));
+    }
+    if let Some(&idx) = symbols.by_name.get(term) {
+        return fold(symbols.list[idx].term.as_deref()?, symbols, depth);
+    }
+    let args = split_smt_args(term.strip_prefix('(')?.strip_suffix(')')?);
+    let (op, args) = args.split_first()?;
+    let truth = |arg: &str| match fold(arg, symbols, depth)? {
+        Bool(b) => Some(b),
+        Int(_) => None,
+    };
+    if let ("ite", [cond, a, b]) = (*op, args) {
+        return fold(if truth(cond)? { a } else { b }, symbols, depth);
+    }
+    if let "and" | "or" = *op {
+        // One operand can decide.
+        let decides = *op == "or";
+        let mut all_known = true;
+        for arg in args {
+            match truth(arg) {
+                Some(b) if b == decides => return Some(Bool(decides)),
+                Some(_) => {}
+                None => all_known = false,
+            }
+        }
+        return all_known.then_some(Bool(!decides));
+    }
+    let args: Option<Vec<ConstVal>> = args.iter().map(|a| fold(a, symbols, depth)).collect();
+    Some(match (*op, args?.as_slice()) {
+        ("not", [Bool(a)]) => Bool(!a),
+        ("=", [Bool(a), Bool(b)]) => Bool(a == b),
+        ("-", [Int(a)]) => Int(a.checked_neg()?),
+        (_, [Int(a), Int(b)]) => match *op {
+            "=" => Bool(a == b),
+            "<" => Bool(a < b),
+            "<=" => Bool(a <= b),
+            ">" => Bool(a > b),
+            ">=" => Bool(a >= b),
+            "+" => Int(a.checked_add(*b)?),
+            "-" => Int(a.checked_sub(*b)?),
+            "*" => Int(a.checked_mul(*b)?),
+            "div" if *b > 0 => Int(a.div_euclid(*b)),
+            "mod" if *b > 0 => Int(a.rem_euclid(*b)),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn parse_const_i128(term: &str, symbols: &Symbols) -> Option<i128> {
+    match fold(term, symbols, MAX_FOLD)? {
+        ConstVal::Int(n) => Some(n),
+        ConstVal::Bool(_) => None,
+    }
 }
 
 pub(super) struct VecLen {
@@ -1060,88 +1008,6 @@ pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> O
         });
     }
     resolve(len, state, symbols, 32)
-}
-
-fn eval_const_expr(expr: &Expr, state: &SymState, symbols: &Symbols) -> Option<ConstVal> {
-    match expr {
-        Expr::IntLit(n, _) => Some(ConstVal::Int(*n)),
-        Expr::BoolLit(b, _) => Some(ConstVal::Bool(*b)),
-        Expr::Var(name, _) => match state.vars.get(name)? {
-            SymVal::Int(s, _) => parse_const_i128(s, symbols).map(ConstVal::Int),
-            SymVal::Bool(s) if s == "true" => Some(ConstVal::Bool(true)),
-            SymVal::Bool(s) if s == "false" => Some(ConstVal::Bool(false)),
-            _ => None,
-        },
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-            ..
-        } if method == "len" && args.is_empty() => match state.vars.get(receiver)? {
-            SymVal::Vec { len, .. } | SymVal::Map { len, .. } => {
-                parse_const_i128(len, symbols).map(ConstVal::Int)
-            }
-            _ => None,
-        },
-        Expr::Unary { op, expr, .. } => match (op, eval_const_expr(expr, state, symbols)?) {
-            (UnaryOp::Not, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
-            (UnaryOp::Neg, ConstVal::Int(n)) => n.checked_neg().map(ConstVal::Int),
-            _ => None,
-        },
-        Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinOp::And => {
-                let ConstVal::Bool(l) = eval_const_expr(lhs, state, symbols)? else {
-                    return None;
-                };
-                if !l {
-                    return Some(ConstVal::Bool(false));
-                }
-                eval_const_expr(rhs, state, symbols)
-            }
-            BinOp::Or => {
-                let ConstVal::Bool(l) = eval_const_expr(lhs, state, symbols)? else {
-                    return None;
-                };
-                if l {
-                    return Some(ConstVal::Bool(true));
-                }
-                eval_const_expr(rhs, state, symbols)
-            }
-            _ => match (
-                eval_const_expr(lhs, state, symbols)?,
-                eval_const_expr(rhs, state, symbols)?,
-            ) {
-                (ConstVal::Int(a), ConstVal::Int(b)) => match op {
-                    BinOp::Add => a.checked_add(b).map(ConstVal::Int),
-                    BinOp::Sub => a.checked_sub(b).map(ConstVal::Int),
-                    BinOp::Mul => a.checked_mul(b).map(ConstVal::Int),
-                    BinOp::Div if b != 0 => a.checked_div(b).map(ConstVal::Int),
-                    BinOp::Mod if b != 0 => a.checked_rem(b).map(ConstVal::Int),
-                    BinOp::Eq => Some(ConstVal::Bool(a == b)),
-                    BinOp::Ne => Some(ConstVal::Bool(a != b)),
-                    BinOp::Lt => Some(ConstVal::Bool(a < b)),
-                    BinOp::Le => Some(ConstVal::Bool(a <= b)),
-                    BinOp::Gt => Some(ConstVal::Bool(a > b)),
-                    BinOp::Ge => Some(ConstVal::Bool(a >= b)),
-                    _ => None,
-                },
-                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
-                    BinOp::Eq => Some(ConstVal::Bool(a == b)),
-                    BinOp::Ne => Some(ConstVal::Bool(a != b)),
-                    _ => None,
-                },
-                _ => None,
-            },
-        },
-        _ => None,
-    }
-}
-
-fn eval_const_bool(expr: &Expr, state: &SymState, symbols: &Symbols) -> Option<bool> {
-    match eval_const_expr(expr, state, symbols)? {
-        ConstVal::Bool(b) => Some(b),
-        _ => None,
-    }
 }
 
 fn expr_mentions_any(e: &Expr, vars: &BTreeSet<String>) -> bool {

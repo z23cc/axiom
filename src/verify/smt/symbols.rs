@@ -15,8 +15,7 @@ pub(super) enum SymVal {
     Variant(String, String, BTreeMap<String, SymVal>),
     /// One concrete Variant per constructor, with disjoint, exhaustive guards.
     Variants(String, Vec<(String, SymVal)>),
-    /// Tracked `Vec` (`Vec`, `Vec<f64>`, `Vec<str>`) modeled in SMT Array theory (`arr` for `u64`
-    /// elements + exact symbolic `len` for bounds-safety proofs on all `Vec` element types).
+    /// A `Vec` of any type. `arr` holds the elements if they are integers and is empty if not.
     Vec {
         arr: String,
         len: String,
@@ -87,14 +86,13 @@ impl SymVal {
         }
     }
 
-    /// `self` written over `old`, whose type the variable keeps.
-    pub(super) fn stored_over(self, old: Option<&Self>) -> Self {
-        match (old.map(Self::ty), self) {
-            (Some(TypeExpr::I64), v) => v.into_i64(),
-            (Some(TypeExpr::U64), SymVal::Int(s, TypeExpr::I64)) => {
+    pub(super) fn into_u64(self) -> Self {
+        match self {
+            SymVal::Int(s, TypeExpr::I64) if s.parse::<u64>().is_err() => {
                 Self::wrapped(TypeExpr::U64, &s)
             }
-            (_, v) => v,
+            SymVal::Int(s, _) => SymVal::Int(s, TypeExpr::U64),
+            v => v,
         }
     }
 
@@ -114,6 +112,23 @@ pub(super) struct Symbol {
     /// Whether the program computes its value in a way that the proof does not follow. A
     /// counterexample that picks such a value need not be real.
     pub(super) untracked: bool,
+    /// The range of the elements of an array of integers.
+    pub(super) elems: Option<Range>,
+}
+
+/// The least and the greatest value.
+pub(super) type Range = (&'static str, &'static str);
+
+pub(super) fn int_range(ty: &TypeExpr) -> Option<Range> {
+    match ty {
+        TypeExpr::U64 | TypeExpr::Key(_) => Some(("0", U64_MAX_STR)),
+        TypeExpr::I64 => Some((I64_MIN_STR, I64_MAX_STR)),
+        _ => None,
+    }
+}
+
+pub(super) fn in_range(term: &str, (lo, hi): Range) -> String {
+    format!("(and (>= {term} {lo}) (<= {term} {hi}))")
 }
 
 #[derive(Default)]
@@ -122,6 +137,8 @@ pub(super) struct Symbols {
     pub(super) list: Vec<Symbol>,
     pub(super) by_name: HashMap<String, usize>,
     pub(super) by_term: HashMap<String, usize>,
+    /// The results of `array_sources`.
+    pub(super) sources: HashMap<String, BTreeSet<usize>>,
 }
 
 impl Symbols {
@@ -136,6 +153,7 @@ impl Symbols {
             sort,
             term,
             untracked: false,
+            elems: None,
         });
     }
 
@@ -146,6 +164,39 @@ impl Symbols {
         let name = format!("{label}!{}", self.list.len());
         self.add(name.clone(), sort, None);
         name
+    }
+
+    /// A new array of integers that are all in `elems`.
+    pub(super) fn fresh_array(&mut self, label: &str, elems: Range) -> String {
+        let name = self.fresh(label, INT_ARRAY);
+        self.list.last_mut().expect("just added").elems = Some(elems);
+        name
+    }
+
+    /// The array constants that an element of the array `term` can come from.
+    pub(super) fn array_sources(&mut self, term: &str) -> BTreeSet<usize> {
+        if let Some(known) = self.sources.get(term) {
+            return known.clone();
+        }
+        let found = if let Some(&i) = self.by_name.get(term) {
+            match self.list[i].term.clone() {
+                Some(term) => self.array_sources(&term),
+                None => BTreeSet::from([i]),
+            }
+        } else {
+            let inner = term.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+            match stmt::split_smt_args(inner.unwrap_or("")).as_slice() {
+                ["store", array, _, _] => self.array_sources(array),
+                ["ite", _, a, b] => {
+                    let mut both = self.array_sources(a);
+                    both.extend(self.array_sources(b));
+                    both
+                }
+                _ => BTreeSet::new(),
+            }
+        };
+        self.sources.insert(term.to_string(), found.clone());
+        found
     }
 
     /// `term`, or its name if it is long. The name means the same on every path.
@@ -207,6 +258,10 @@ impl Symbols {
     }
 }
 
+pub(super) const INT_ARRAY: &str = "(Array Int Int)";
+/// An array of zeros, for a container without elements.
+pub(super) const ZEROS: &str = "((as const (Array Int Int)) 0)";
+
 /// `op` is `div` or `mod`. Signed division rounds toward zero, while SMT-LIB rounds so that
 /// the remainder is never negative.
 pub(super) fn truncating(op: &str, ty: &TypeExpr, lhs: &str, rhs: &str) -> String {
@@ -219,7 +274,7 @@ pub(super) fn truncating(op: &str, ty: &TypeExpr, lhs: &str, rhs: &str) -> Strin
 pub(super) fn column_sort(ty: &TypeExpr) -> &'static str {
     match ty {
         TypeExpr::Bool => "(Array Int Bool)",
-        _ => "(Array Int Int)",
+        _ => INT_ARRAY,
     }
 }
 
@@ -276,6 +331,12 @@ impl SymState {
         let mut then = self;
         then.path_conds.push(cond.to_string());
         (then, other)
+    }
+
+    pub(super) fn assume(&mut self, fact: String) {
+        if !self.assumptions.contains(&fact) {
+            self.assumptions.push(fact);
+        }
     }
 
     pub(super) fn var_tys(&self) -> impl Fn(&str) -> VarTy + '_ {

@@ -1,0 +1,467 @@
+//! Vectors and maps. The length of every vector is exact, so each access has an obligation.
+//! Elements are followed if they are integers, and any other element that is read is a new value.
+
+use super::*;
+use crate::verify::expr_ty::{container_elem_ty, tracked_map_val_ty, vec_elem_ty};
+
+/// Above this a vector that changes its type loses its elements, but not its length.
+const MAX_CONVERTED: usize = 64;
+
+/// The range of the elements of a vector of type `ty_name`, if they are integers.
+fn elem_range(ty_name: &str, elem_ty: &TypeExpr) -> Option<Range> {
+    if ty_name == "Vec<u8>" {
+        return Some(("0", "255"));
+    }
+    int_range(elem_ty)
+}
+
+impl SmtBuilder<'_> {
+    fn vec_with(
+        &mut self,
+        ty_name: &str,
+        len: String,
+        elems: impl FnOnce(&mut Self, Range) -> String,
+    ) -> Option<SymVal> {
+        let elem_ty = self.types.resolve(&vec_elem_ty(ty_name)?).clone();
+        Some(SymVal::Vec {
+            arr: match elem_range(ty_name, &elem_ty) {
+                Some(range) => elems(self, range),
+                None => String::new(),
+            },
+            len,
+            ty_name: ty_name.into(),
+            elem_ty,
+        })
+    }
+
+    /// A vector of type `ty_name` with unknown elements. `None` if the type is not a vector.
+    pub(super) fn any_vec(&mut self, label: &str, ty_name: &str, len: String) -> Option<SymVal> {
+        self.vec_with(ty_name, len, |this, range| {
+            this.symbols.fresh_array(label, range)
+        })
+    }
+
+    /// The value of `Vec.new()` and `Map.new()`, if a proof follows this container.
+    pub(super) fn empty_container(&mut self, ty_name: &str) -> Option<SymVal> {
+        if let Some(val_ty) = tracked_map_val_ty(ty_name) {
+            return Some(SymVal::Map {
+                vals: ZEROS.into(),
+                has: "((as const (Array Int Bool)) false)".into(),
+                len: "0".into(),
+                ty_name: ty_name.into(),
+                val_ty,
+            });
+        }
+        self.vec_with(ty_name, "0".into(), |_, _| ZEROS.into())
+    }
+
+    /// A map of type `ty_name` with unknown content.
+    pub(super) fn any_map(&mut self, label: &str, ty_name: &str, len: String) -> Option<SymVal> {
+        let val_ty = tracked_map_val_ty(ty_name)?;
+        Some(SymVal::Map {
+            vals: self.symbols.fresh_array(label, int_range(&val_ty)?),
+            has: self
+                .symbols
+                .fresh(&format!("{label}.has"), "(Array Int Bool)"),
+            len,
+            ty_name: ty_name.into(),
+            val_ty,
+        })
+    }
+
+    /// `elems` in a vector of type `ty_name`.
+    pub(super) fn vec_of(&mut self, ty_name: &str, elems: Vec<SymVal>) -> Option<SymVal> {
+        let len = elems.len().to_string();
+        let SymVal::Vec {
+            mut arr, elem_ty, ..
+        } = self.empty_container(ty_name)?
+        else {
+            return None;
+        };
+        if !arr.is_empty() {
+            for (i, elem) in elems.into_iter().enumerate() {
+                let Some(word) = self.stored_word(elem, ty_name, &elem_ty) else {
+                    return self.any_vec("elems", ty_name, len);
+                };
+                arr = self
+                    .symbols
+                    .short(INT_ARRAY, format!("(store {arr} {i} {word})"));
+            }
+        }
+        Some(SymVal::Vec {
+            arr,
+            len,
+            ty_name: ty_name.into(),
+            elem_ty,
+        })
+    }
+
+    /// The word that a vector of type `ty_name` keeps for `v`.
+    fn stored_word(&mut self, v: SymVal, ty_name: &str, elem_ty: &TypeExpr) -> Option<String> {
+        let word = match v {
+            SymVal::Bool(b) => format!("(ite {b} 1 0)"),
+            v => self.conform(v, elem_ty).smt_expr()?,
+        };
+        let fits = word.parse::<u8>().is_ok();
+        Some(if ty_name == "Vec<u8>" && !fits {
+            format!("(mod {word} 256)")
+        } else {
+            word
+        })
+    }
+
+    /// The container `v` in a place of type `ty_name`. A literal and an empty container get their
+    /// type from the place.
+    pub(super) fn conform_container(&mut self, v: SymVal, ty_name: &str) -> SymVal {
+        let converted = match v {
+            SymVal::Vec {
+                ty_name: ref ty, ..
+            }
+            | SymVal::Map {
+                ty_name: ref ty, ..
+            } if ty == ty_name => {
+                return v;
+            }
+            SymVal::Vec {
+                arr, len, elem_ty, ..
+            } => match len.parse::<usize>() {
+                Ok(n) if n <= MAX_CONVERTED && (n == 0 || !arr.is_empty()) => {
+                    let elem = |i| SymVal::Int(format!("(select {arr} {i})"), elem_ty.clone());
+                    self.vec_of(ty_name, (0..n).map(elem).collect())
+                }
+                _ => self.untracked(|this| this.any_vec("elems", ty_name, len)),
+            },
+            SymVal::Map {
+                vals,
+                has,
+                len,
+                val_ty,
+                ..
+            } => match tracked_map_val_ty(ty_name) {
+                Some(ty) if ty == val_ty || len == "0" => Some(SymVal::Map {
+                    vals,
+                    has,
+                    len,
+                    ty_name: ty_name.into(),
+                    val_ty: ty,
+                }),
+                _ => self.untracked(|this| this.any_map("elems", ty_name, len)),
+            },
+            _ => None,
+        };
+        converted.unwrap_or_else(|| SymVal::Struct(ty_name.into(), BTreeMap::new()))
+    }
+
+    /// `(select array index)`. Only the constants of a proof have a range that can be assumed. An
+    /// element that the program stored has the range of what it stored.
+    pub(super) fn select(&mut self, array: &str, index: &str, state: &mut SymState) -> String {
+        for source in self.symbols.array_sources(array) {
+            let Symbol { name, elems, .. } = &self.symbols.list[source];
+            if let Some(range) = elems {
+                state.assume(in_range(&format!("(select {name} {index})"), *range));
+            }
+        }
+        format!("(select {array} {index})")
+    }
+
+    /// The key or the index as a word, as every engine passes it on.
+    fn word(v: SymVal) -> Option<String> {
+        v.into_u64().smt_expr()
+    }
+
+    fn vec_bounds(&mut self, label: &str, len: &str, index: &Expr, word: &str, state: &SymState) {
+        let index = fmt::format_expr(index);
+        self.obligations.push(Obligation {
+            clause_label: format!("vec bounds safety: {label}[{index}]"),
+            fault_kind: "vec_index_out_of_bounds".into(),
+            path_conds: state.path_conds.clone(),
+            assertion: format!("(and (>= {word} 0) (< {word} {len}))"),
+            extra_assumptions: state.assumptions.clone(),
+            suggestions: vec![format!(
+                "ensure 0 <= {index} < {label}.len() before indexing"
+            )],
+            inspect_exprs: state.inspect_exprs.clone(),
+        });
+    }
+
+    /// `container[index]`.
+    pub(super) fn read_elem(
+        &mut self,
+        container: &SymVal,
+        label: &str,
+        index: &Expr,
+        at: SymVal,
+        state: &mut SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        match container {
+            SymVal::Vec {
+                arr, len, elem_ty, ..
+            } => {
+                let at = Self::word(at)?;
+                if check_safety {
+                    self.vec_bounds(label, len, index, &at, state);
+                }
+                if !arr.is_empty() {
+                    let elem = self.select(arr, &at, state);
+                    return Some(SymVal::Int(elem, elem_ty.clone()));
+                }
+                Some(self.any_elem(elem_ty, state))
+            }
+            SymVal::Map {
+                vals,
+                has,
+                len,
+                val_ty,
+                ..
+            } => {
+                let at = Self::word(at)?;
+                let present = self.has_key(has, len, &at, state);
+                let raw = self.select(vals, &at, state);
+                Some(SymVal::Int(
+                    format!("(ite {present} {raw} 0)"),
+                    val_ty.clone(),
+                ))
+            }
+            other => {
+                let elem_ty = container_elem_ty(&other.ty())?;
+                Some(self.any_elem(&elem_ty, state))
+            }
+        }
+    }
+
+    fn any_elem(&mut self, elem_ty: &TypeExpr, state: &mut SymState) -> SymVal {
+        self.untracked(|this| this.fresh_val_for_type("element", elem_ty, &mut state.assumptions))
+    }
+
+    /// `container` after `container[index] = value`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_elem(
+        &mut self,
+        container: SymVal,
+        label: &str,
+        index: &Expr,
+        at: SymVal,
+        value: SymVal,
+        state: &mut SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        match container {
+            SymVal::Vec {
+                mut arr,
+                len,
+                ty_name,
+                elem_ty,
+            } => {
+                let at = Self::word(at)?;
+                if check_safety {
+                    self.vec_bounds(label, &len, index, &at, state);
+                }
+                if !arr.is_empty() {
+                    let word = self.stored_word(value, &ty_name, &elem_ty)?;
+                    arr = self
+                        .symbols
+                        .short(INT_ARRAY, format!("(store {arr} {at} {word})"));
+                }
+                Some(SymVal::Vec {
+                    arr,
+                    len,
+                    ty_name,
+                    elem_ty,
+                })
+            }
+            SymVal::Map {
+                vals,
+                has,
+                len,
+                ty_name,
+                val_ty,
+            } => {
+                let at = Self::word(at)?;
+                let word = self.conform(value, &val_ty).smt_expr()?;
+                let present = self.has_key(&has, &len, &at, state);
+                Some(SymVal::Map {
+                    vals: self
+                        .symbols
+                        .short(INT_ARRAY, format!("(store {vals} {at} {word})")),
+                    has: self
+                        .symbols
+                        .short("(Array Int Bool)", format!("(store {has} {at} true)")),
+                    len: self
+                        .symbols
+                        .short("Int", format!("(ite {present} {len} (+ {len} 1))")),
+                    ty_name,
+                    val_ty,
+                })
+            }
+            other => container_elem_ty(&other.ty()).map(|_| other),
+        }
+    }
+
+    /// Whether the map with these keys has `key`. Then it is not empty.
+    fn has_key(&mut self, has: &str, len: &str, key: &str, state: &mut SymState) -> String {
+        let present = format!("(select {has} {key})");
+        state.assume(format!("(=> {present} (>= {len} 1))"));
+        present
+    }
+
+    /// The result of a method of a container, and the container after it if it changes. `None` if
+    /// the method has no translation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn container_method(
+        &mut self,
+        container: SymVal,
+        label: &str,
+        method: &str,
+        args: &[CallArg],
+        state: &mut SymState,
+        values: Vec<SymVal>,
+        check_safety: bool,
+    ) -> Option<(SymVal, Option<SymVal>)> {
+        let mut values = values.into_iter();
+        match (method, args) {
+            ("get" | "get_unchecked", [index]) => {
+                let at = values.next()?;
+                let elem =
+                    self.read_elem(&container, label, &index.expr, at, state, check_safety)?;
+                return Some((elem, None));
+            }
+            ("set" | "set_unchecked", [index, _]) => {
+                let (at, value) = (values.next()?, values.next()?);
+                let changed = self.write_elem(
+                    container,
+                    label,
+                    &index.expr,
+                    at,
+                    value,
+                    state,
+                    check_safety,
+                )?;
+                return Some((SymVal::Unit, Some(changed)));
+            }
+            ("reserve", [_]) => return Some((SymVal::Unit, None)),
+            _ => {}
+        }
+        match container {
+            SymVal::Vec { ref len, .. } | SymVal::Map { ref len, .. }
+                if method == "len" && args.is_empty() =>
+            {
+                Some((SymVal::Int(len.clone(), TypeExpr::U64), None))
+            }
+            SymVal::Vec {
+                arr,
+                len,
+                ty_name,
+                elem_ty,
+            } => {
+                let with = |arr: String, len: String| {
+                    Some(SymVal::Vec {
+                        arr,
+                        len,
+                        ty_name: ty_name.clone(),
+                        elem_ty: elem_ty.clone(),
+                    })
+                };
+                match (method, args) {
+                    ("clear", []) => Some((SymVal::Unit, with(arr, "0".into()))),
+                    ("bytes", []) => {
+                        let size = match ty_name.as_str() {
+                            "Vec<u8>" => len,
+                            "Vec<f32>" => format!("(* {len} 4)"),
+                            _ => format!("(* {len} 8)"),
+                        };
+                        Some((SymVal::Int(size, TypeExpr::U64), None))
+                    }
+                    ("push", [_]) => {
+                        let mut pushed = String::new();
+                        if !arr.is_empty() {
+                            let word = self.stored_word(values.next()?, &ty_name, &elem_ty)?;
+                            let store = format!("(store {arr} {len} {word})");
+                            pushed = self.symbols.short(INT_ARRAY, store);
+                        }
+                        let len = self.symbols.short("Int", format!("(+ {len} 1)"));
+                        Some((SymVal::Unit, with(pushed, len)))
+                    }
+                    ("pop", []) => {
+                        let popped = if arr.is_empty() {
+                            self.any_elem(&elem_ty, state)
+                        } else {
+                            let last = self.select(&arr, &format!("(- {len} 1)"), state);
+                            let last = format!("(ite (= {len} 0) 0 {last})");
+                            SymVal::Int(self.symbols.short("Int", last), elem_ty.clone())
+                        };
+                        let rest = format!("(ite (= {len} 0) 0 (- {len} 1))");
+                        let rest = self.symbols.short("Int", rest);
+                        Some((popped, with(arr, rest)))
+                    }
+                    ("sum", []) if elem_ty == TypeExpr::U64 => {
+                        Some((self.vec_sum(&arr, &len, state), None))
+                    }
+                    ("sort" | "reverse", []) => {
+                        let moved = self.untracked(|this| this.any_vec(label, &ty_name, len));
+                        Some((SymVal::Unit, moved))
+                    }
+                    _ => None,
+                }
+            }
+            SymVal::Map {
+                vals,
+                has,
+                len,
+                ty_name,
+                val_ty,
+            } => match (method, args) {
+                ("has", [_]) => {
+                    let key = Self::word(values.next()?)?;
+                    let present = self.has_key(&has, &len, &key, state);
+                    Some((SymVal::Bool(present), None))
+                }
+                ("remove", [_]) => {
+                    let key = Self::word(values.next()?)?;
+                    let present = self.has_key(&has, &len, &key, state);
+                    let without = SymVal::Map {
+                        vals: self
+                            .symbols
+                            .short(INT_ARRAY, format!("(store {vals} {key} 0)")),
+                        has: self
+                            .symbols
+                            .short("(Array Int Bool)", format!("(store {has} {key} false)")),
+                        len: self
+                            .symbols
+                            .short("Int", format!("(ite {present} (- {len} 1) {len})")),
+                        ty_name,
+                        val_ty,
+                    };
+                    Some((SymVal::Bool(present), Some(without)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn vec_sum(&mut self, arr: &str, len: &str, state: &mut SymState) -> SymVal {
+        const MAX_TERMS: usize = 16;
+        let bound = stmt::known_vec_len(len, state, &self.symbols);
+        let Some(bound) = bound.filter(|b| b.max <= MAX_TERMS) else {
+            return self.untracked(|this| {
+                this.fresh_val_for_type("sum", &TypeExpr::U64, &mut state.assumptions)
+            });
+        };
+        let mut terms = Vec::with_capacity(bound.max);
+        for i in 0..bound.max {
+            let elem = self.select(arr, &i.to_string(), state);
+            // A slot after the end counts as zero, whatever the array holds there.
+            terms.push(if bound.exact {
+                elem
+            } else {
+                format!("(ite (< {i} {len}) {elem} 0)")
+            });
+        }
+        match terms.len() {
+            0 => SymVal::Int("0".into(), TypeExpr::U64),
+            1 => SymVal::Int(terms.remove(0), TypeExpr::U64),
+            _ => SymVal::wrapped(TypeExpr::U64, &format!("(+ {})", terms.join(" "))),
+        }
+    }
+}

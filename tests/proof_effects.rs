@@ -91,14 +91,14 @@ fn vector_field_reads_preserve_signedness_and_observe_writes() {
     for read in ["v[0]", "v.get(0)"] {
         let source = format!(
             "struct P {{ a: i64 }}
-             fn f(v: Vec<P>) -> bool CLAIM {{ {read}.a >= 0 }}"
+             fn f(v: Vec<P>) -> bool requires {{ v.len() > 0 }} CLAIM {{ {read}.a >= 0 }}"
         );
         assert_claim(&source, "r", FallbackSim);
     }
     check_pairs_with(
         &[(
             "struct P { a: i64 }
-         fn f(mut v: Vec<P>) -> u64 CLAIM {
+         fn f(mut v: Vec<P>) -> u64 requires { v.len() > 0 } CLAIM {
              if v[0].a == 1 {
                  v.set(0, P { a: 2 });
                  if v[0].a == 1 { 1 } else { 0 }
