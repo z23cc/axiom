@@ -314,8 +314,17 @@ fn lower_try_block(
                     lower_try_block(eb, ret_kind, types, locals, pass);
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
                 lower_try_expr(cond, ret_kind, types, locals, pass);
+                for clause in invariants.iter_mut().chain(decreases) {
+                    lower_try_expr(clause, None, types, locals, pass);
+                }
                 lower_try_block(body, ret_kind, types, locals, pass);
             }
             Stmt::ForRange {

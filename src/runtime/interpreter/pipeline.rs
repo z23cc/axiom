@@ -7,7 +7,7 @@ use crate::opt::mono::merged_stage;
 /// What a stage calls for each item.
 enum Callable {
     Fn(String),
-    Closure(Vec<String>, Box<Expr>, BTreeMap<String, Value>),
+    Closure(Vec<String>, Box<Expr>, Scope),
 }
 
 /// A value that a stage gives to the next one. `lower_tries_and_ranges` makes a loop of every
@@ -51,9 +51,8 @@ impl Interpreter<'_> {
         ) {
             return Ok(None);
         }
-        let items = self.world.vecs[id].clone();
         if method == "count" {
-            return Ok(Some(Value::U64(items.len() as u64)));
+            return Ok(Some(Value::U64(self.world.vecs[id].len() as u64)));
         }
         let mut acc = Value::U64(0);
         if let ("fold", Some(init)) = (method, args.first()) {
@@ -64,6 +63,12 @@ impl Interpreter<'_> {
             "fold" => Some(self.callable(args.get(1), env)?),
             _ => Some(self.callable(args.first(), env)?),
         };
+        // `init` can give the variable another vector.
+        let id = match env.get(receiver) {
+            Some(Value::VecHandle(id)) => *id,
+            _ => id,
+        };
+        let items = self.world.vecs[id].clone();
         let mut out = Vec::new();
         for nth in 0.. {
             let Some(item) = items.at(nth) else { break };
@@ -116,7 +121,8 @@ impl Interpreter<'_> {
     ) -> Result<Callable, RuntimeFault> {
         let arg = arg.map(|arg| &arg.expr);
         if let Some(Expr::Closure { params, body, .. }) = arg {
-            return Ok(Callable::Closure(params.clone(), body.clone(), env.clone()));
+            let captured = self.scope(env);
+            return Ok(Callable::Closure(params.clone(), body.clone(), captured));
         }
         let value = arg.map(|arg| self.eval_expr(arg, env)).transpose()?;
         match value {
@@ -140,9 +146,7 @@ impl Interpreter<'_> {
         match call {
             Callable::Fn(name) => self.call_fn(name, &mut args),
             Callable::Closure(params, body, captured) => {
-                let mut env = captured.clone();
-                env.extend(params.iter().cloned().zip(args));
-                self.eval_own_body(body, &mut env)
+                self.eval_in(body, captured.clone(), params.iter().cloned().zip(args))
             }
         }
     }

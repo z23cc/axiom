@@ -1,14 +1,14 @@
 use crate::ast::*;
 
-/// The expressions in the `old(..)` of `f`.
-pub(super) fn of_fn(f: &FnDef) -> Vec<Expr> {
-    let mut olds = Olds(Vec::new());
+/// Whether `f` has an `old(..)`.
+pub(super) fn in_fn(f: &FnDef) -> bool {
+    let mut olds = Olds(false);
     olds.exprs(f.requires.iter().chain(&f.ensures).chain(&f.decreases));
     olds.block(&f.body);
     olds.0
 }
 
-struct Olds(Vec<Expr>);
+struct Olds(bool);
 
 impl Olds {
     fn exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) {
@@ -77,7 +77,7 @@ impl Olds {
 
     fn expr(&mut self, e: &Expr) {
         match e {
-            Expr::Old(inner, _) => self.0.push((**inner).clone()),
+            Expr::Old(..) => self.0 = true,
             Expr::IntLit(..)
             | Expr::FloatLit(..)
             | Expr::BoolLit(..)

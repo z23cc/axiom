@@ -54,6 +54,8 @@ impl Counters {
 pub(super) struct Owners {
     /// The number of owners of each container. The runtime counts the containers in here as live.
     count: BTreeMap<Container, usize>,
+    /// Whether a new container gets an owner.
+    counting: bool,
     /// The counters when the program started. Other programs ran in this thread before.
     start: Counters,
 }
@@ -62,6 +64,7 @@ impl Default for Owners {
     fn default() -> Self {
         Owners {
             count: BTreeMap::new(),
+            counting: true,
             start: Counters::now(),
         }
     }
@@ -92,6 +95,15 @@ impl VirtualWorld {
             freed_allocs: now.freed_allocs.saturating_sub(start.freed_allocs),
             freed_bytes: now.freed_bytes.saturating_sub(start.freed_bytes),
         }
+    }
+
+    /// From here on nobody owns the new containers. Returns whether they had an owner before.
+    pub(super) fn stop_counting(&mut self) -> bool {
+        std::mem::replace(&mut self.owners.counting, false)
+    }
+
+    pub(super) fn count_again(&mut self, counting: bool) {
+        self.owners.counting = counting;
     }
 
     pub(super) fn new_vec(&mut self, vec: Vector) -> Value {
@@ -125,9 +137,17 @@ impl VirtualWorld {
     pub(super) fn copy_of(&mut self, v: &Value) -> Value {
         match v {
             Value::VecHandle(id) => {
-                let vec = self.vecs[*id].clone();
-                let items: Vec<_> = vec.items().iter().map(|item| self.copy_of(item)).collect();
-                self.new_stage(vec.with_items(items))
+                let mut vec = self.vecs[*id].clone();
+                vec.for_each_mut(|item| *item = self.copy_of(item));
+                let copy = self.new_stage(vec);
+                self.reassign(Some(v), copy)
+            }
+            Value::ChanHandle(id) => {
+                let sent = self.chans[*id].clone();
+                let copy = sent.iter().map(|item| self.copy_of(item)).collect();
+                self.chans.push(copy);
+                let copy = Value::ChanHandle(self.chans.len() - 1);
+                self.reassign(Some(v), copy)
             }
             Value::MapHandle(id) => {
                 let map = self.maps[*id].clone();
@@ -160,7 +180,8 @@ impl VirtualWorld {
     /// Counts the new container `v`, which has one owner. An arena frees its vectors and maps itself.
     fn own(&mut self, v: Value) -> Value {
         let in_arena = !matches!(v, Value::ChanHandle(_)) && tasks::in_arena();
-        if let Some(container) = v.container().filter(|_| !in_arena) {
+        let counts = self.owners.counting && !in_arena;
+        if let Some(container) = v.container().filter(|_| counts) {
             self.owners.count.insert(container, 1);
             unsafe { ax_mem_track_alloc() };
         }

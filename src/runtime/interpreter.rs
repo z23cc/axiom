@@ -3,7 +3,7 @@ use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ pub enum Value {
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
     /// The variables are shared: each closure keeps the closures that were made before it.
-    ClosureVal(Vec<String>, Box<Expr>, Arc<BTreeMap<String, Value>>),
+    ClosureVal(Vec<String>, Box<Expr>, Arc<Scope>),
 }
 
 impl Value {
@@ -313,12 +313,26 @@ enum ControlFlow {
     Continue,
 }
 
-/// The arms of a `handle`, with the variables of the place where the program has them.
+/// What `old(..)` reads in a call: copies of the arguments, and the tables that the function uses.
+#[derive(Debug, PartialEq)]
+pub struct OnEntry {
+    args: BTreeMap<String, Value>,
+    tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+}
+
+/// The variables of the place where the program has a closure or the arm of a handler.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scope {
+    vars: BTreeMap<String, Value>,
+    on_entry: Option<Arc<OnEntry>>,
+}
+
+/// The arms of a `handle`.
 #[derive(Clone)]
 struct Handler {
     effect: String,
     arms: Vec<HandlerArm>,
-    env: BTreeMap<String, Value>,
+    scope: Scope,
 }
 
 pub struct Interpreter<'a> {
@@ -327,10 +341,10 @@ pub struct Interpreter<'a> {
     fns: Arc<BTreeMap<String, Arc<FnDef>>>,
     types: Arc<DeclaredTypes>,
     tests: Arc<BTreeMap<String, Block>>,
-    /// The expressions in the `old(..)` of each function that has some.
-    olds: Arc<BTreeMap<String, Vec<Expr>>>,
-    /// The ones of the current call, with the value or the fault that they had on entry.
-    on_entry: Vec<(Expr, Result<Value, RuntimeFault>)>,
+    /// The functions that have an `old(..)`.
+    with_old: Arc<BTreeSet<String>>,
+    /// The state for the `old(..)` of the current call, if its function has one.
+    on_entry: Option<Arc<OnEntry>>,
     handlers: Vec<Handler>,
     memo_cache: BTreeMap<(String, i128), Value>,
     resources: crate::stdlib::Resources,
@@ -350,16 +364,14 @@ impl<'a> Interpreter<'a> {
     pub fn new(m: &'a Module, seed: u64) -> Self {
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
-        if crate::opt::generic_types::has_generic_adts(&lowered) {
-            monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
-            crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
-        }
+        monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
+        crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
         crate::opt::generic_types::erase_labels(&mut lowered);
         crate::opt::mono::lower_tries_and_ranges(&mut lowered);
         crate::opt::mono::mark_merged_stages(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();
-        let mut olds = BTreeMap::new();
+        let mut with_old = BTreeSet::new();
         let types = DeclaredTypes::of(&lowered);
         let mut tests = BTreeMap::new();
         let mut tables_def = BTreeMap::new();
@@ -369,9 +381,8 @@ impl<'a> Interpreter<'a> {
                     tables_def.insert(t.name.clone(), Arc::new(t));
                 }
                 Item::Fn(f) => {
-                    let of_fn = olds::of_fn(&f);
-                    if !of_fn.is_empty() {
-                        olds.insert(f.name.clone(), of_fn);
+                    if olds::in_fn(&f) {
+                        with_old.insert(f.name.clone());
                     }
                     fns.insert(f.name.clone(), Arc::new(f));
                 }
@@ -380,13 +391,13 @@ impl<'a> Interpreter<'a> {
                 }
                 Item::Impl(im) => {
                     for mf in im.methods {
-                        let of_fn = olds::of_fn(&mf);
+                        let has_old = olds::in_fn(&mf);
                         let base = im.target_ty.split_once('<').map(|(base, _)| base);
                         let mf = Arc::new(mf);
                         for target in std::iter::once(im.target_ty.as_str()).chain(base) {
                             let name = format!("{target}__{}", mf.name);
-                            if !of_fn.is_empty() {
-                                olds.insert(name.clone(), of_fn.clone());
+                            if has_old {
+                                with_old.insert(name.clone());
                             }
                             fns.insert(name, mf.clone());
                         }
@@ -406,8 +417,8 @@ impl<'a> Interpreter<'a> {
             tests: Arc::new(tests),
             fns: Arc::new(fns),
             types: Arc::new(types),
-            olds: Arc::new(olds),
-            on_entry: Vec::new(),
+            with_old: Arc::new(with_old),
+            on_entry: None,
             handlers: Vec::new(),
             memo_cache: BTreeMap::new(),
             resources: crate::stdlib::Resources::default(),
@@ -485,11 +496,12 @@ impl<'a> Interpreter<'a> {
                 .record_trace(f.span.line, "call", format!("enter fn {}", name), &env);
         }
 
-        self.check_requires(&f, &mut env)?;
-
-        let on_entry = self.state_on_entry(name, &mut env);
+        let on_entry = (self.with_old.contains(name)).then(|| self.state_on_entry(&f, &env));
         let of_caller = std::mem::replace(&mut self.on_entry, on_entry);
-        let result = self.run_body(&f, name, &mut env);
+        let result = match self.check_requires(&f, &env) {
+            Ok(()) => self.run_body(&f, name, &mut env),
+            Err(fault) => Err(fault),
+        };
         self.on_entry = of_caller;
         let ret_val = result?;
 
@@ -510,23 +522,41 @@ impl<'a> Interpreter<'a> {
         Ok(ret_val)
     }
 
-    /// The values that the `old(..)` of `name` stand for. One that faults is a fault of the clause
-    /// that reads it, which can have a condition before it.
-    fn state_on_entry(
-        &mut self,
-        name: &str,
-        env: &mut BTreeMap<String, Value>,
-    ) -> Vec<(Expr, Result<Value, RuntimeFault>)> {
-        let olds = self.olds.clone();
-        // The expression of an `old(..)` in here is one of the caller's.
-        let of_caller = std::mem::take(&mut self.on_entry);
-        let olds = olds.get(name).into_iter().flatten().map(|old| {
-            let value = self.eval_own_body(old, env);
-            (old.clone(), value.map(|value| self.world.copy_of(&value)))
+    fn state_on_entry(&mut self, f: &FnDef, env: &BTreeMap<String, Value>) -> Arc<OnEntry> {
+        let world = &mut self.world;
+        let args = env.iter();
+        let args = args.map(|(name, value)| (name.clone(), world.copy_of(value)));
+        let args = args.collect();
+        // The other tables are the same at the end of the call.
+        let tables = f.uses.iter();
+        let tables = tables.filter(|name| self.tables_def.contains_key(*name));
+        let tables = tables.map(|table| {
+            let rows = world.tables.get(table).cloned();
+            (table.clone(), rows.unwrap_or_default())
         });
-        let olds = olds.collect();
-        self.on_entry = of_caller;
-        olds
+        let tables = tables.collect();
+        Arc::new(OnEntry { args, tables })
+    }
+
+    /// `inner` in the state that the current call started with.
+    fn eval_old(
+        &mut self,
+        inner: &Expr,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<Value, RuntimeFault> {
+        let Some(on_entry) = self.on_entry.clone() else {
+            return self.eval_expr(inner, env);
+        };
+        let mut env = env.clone();
+        env.extend(on_entry.args.clone());
+        let mut now = BTreeMap::new();
+        for (table, rows) in &on_entry.tables {
+            let rows = self.world.tables.insert(table.clone(), rows.clone());
+            now.insert(table.clone(), rows.unwrap_or_default());
+        }
+        let value = self.eval_own_body(inner, &mut env);
+        self.world.tables.extend(now);
+        value
     }
 
     fn run_body(
@@ -552,7 +582,7 @@ impl<'a> Interpreter<'a> {
                 ens_env.insert(bind.clone(), ret_val.clone());
             }
             for ens in &f.ensures {
-                let ev = self.eval_own_body(ens, &mut ens_env)?;
+                let ev = self.eval_contract(ens, &ens_env)?;
                 if ev.as_bool() != Some(true) {
                     let es = fmt::format_expr(ens);
                     self.world.record_trace(
@@ -579,10 +609,10 @@ impl<'a> Interpreter<'a> {
     fn check_requires(
         &mut self,
         f: &FnDef,
-        env: &mut BTreeMap<String, Value>,
+        env: &BTreeMap<String, Value>,
     ) -> Result<(), RuntimeFault> {
         for req in &f.requires {
-            let holds = self.eval_own_body(req, env);
+            let holds = self.eval_contract(req, env);
             // A broken rule of a function that `req` calls is a fault, not a refusal.
             let broken_inside = matches!(
                 holds,

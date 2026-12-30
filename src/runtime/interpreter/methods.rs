@@ -11,6 +11,24 @@ fn check_map_capacity(args: &[Value]) -> Result<(), RuntimeFault> {
 }
 
 impl<'a> Interpreter<'a> {
+    /// The function of the program that is `method` for `receiver`, and how it takes `self`.
+    fn method_of(&self, receiver: &Value, method: &str) -> Option<(String, ParamMode)> {
+        let (Value::Struct(ty, _) | Value::Variant(ty, _, _)) = receiver else {
+            return None;
+        };
+        let base = ty.split('<').next();
+        let names = std::iter::once(ty.as_str()).chain(base);
+        let mut names = names.map(|ty| format!("{ty}__{method}"));
+        let name = names.find(|name| self.fns.contains_key(name))?;
+        let first = self.fns[&name].params.first()?;
+        (first.name == "self").then_some((name, first.mode))
+    }
+
+    fn is_place(&self, receiver: &Value, method: &str) -> bool {
+        let method = || self.method_of(receiver, method);
+        receiver.container().is_some() || method().is_some_and(|(_, mode)| mode == ParamMode::Mut)
+    }
+
     #[inline(never)]
     pub(super) fn eval_method_call(
         &mut self,
@@ -191,17 +209,23 @@ impl<'a> Interpreter<'a> {
                 _ => unreachable!(),
             }
         }
-        // The receiver is the first operand, so the arguments cannot change it.
-        let place = env.get(receiver).cloned();
+        // The receiver is the first operand, so the arguments cannot change its value. A container
+        // and the receiver of a `mut self` method are places: the method finds what is there then.
+        let mut place = env.get(receiver).cloned();
         let mut eval_args = Vec::new();
         for a in args {
             eval_args.push(self.eval_expr(&a.expr, env)?);
+        }
+        if place.as_ref().is_some_and(|v| self.is_place(v, method)) {
+            place = env.get(receiver).cloned();
         }
         if receiver == "Gpu" {
             let n = arg_u64(&eval_args, 0) as usize;
             self.spend(match method {
                 "rmsnorm" | "softmax" => n,
                 "gemv_q4_f16" => n.saturating_mul(arg_u64(&eval_args, 1) as usize),
+                "mlp_f16" => n.saturating_pow(3).saturating_mul(2),
+                method if method.starts_with("matmul_") => n.saturating_pow(3),
                 _ => n.saturating_mul(n),
             })?;
         }
@@ -309,9 +333,9 @@ impl<'a> Interpreter<'a> {
             ("Str", "join") => {
                 let out = match (eval_args.first(), eval_args.get(1)) {
                     (Some(Value::VecHandle(id)), Some(Value::Str(sep))) => {
-                        let parts = self.world.vecs[*id].items().iter();
+                        let parts = self.world.vecs[*id].iter();
                         let parts = parts.filter_map(|part| match part {
-                            Value::Str(s) => Some(s.as_str()),
+                            Value::Str(s) => Some(s),
                             _ => None,
                         });
                         parts.collect::<Vec<_>>().join(sep)
@@ -1239,50 +1263,26 @@ impl<'a> Interpreter<'a> {
                     };
                 }
                 if let Some(recv_val) = place {
-                    let tname = match &recv_val {
-                        Value::Struct(n, _) | Value::Variant(n, _, _) => Some(n.clone()),
-                        _ => None,
-                    };
-                    if let Some(tn) = tname {
-                        let mangled = format!("{}__{}", tn, method);
-                        let fallback_mangled = tn
-                            .split('<')
-                            .next()
-                            .filter(|b| *b != tn.as_str())
-                            .map(|b| format!("{}__{}", b, method));
-                        let target_fn_name = if self.fns.contains_key(&mangled) {
-                            Some(mangled)
-                        } else {
-                            fallback_mangled.filter(|k| self.fns.contains_key(k))
-                        };
-                        if let Some(fn_key) = target_fn_name {
-                            let has_self = self.fns.get(&fn_key).is_some_and(|fd| {
-                                fd.params.first().is_some_and(|p| p.name == "self")
-                            });
-                            if has_self {
-                                let mut cargs = Vec::with_capacity(1 + eval_args.len());
-                                cargs.push(recv_val);
-                                cargs.extend(eval_args);
-                                let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
-                                for (idx, a) in args.iter().enumerate() {
-                                    if a.mode == ParamMode::Mut {
-                                        if let Some((root, fields)) = extract_mut_target(&a.expr) {
-                                            mut_targets.push((idx + 1, root, fields));
-                                        }
-                                    }
+                    if let Some((fn_key, mode)) = self.method_of(&recv_val, method) {
+                        let mut cargs = Vec::with_capacity(1 + eval_args.len());
+                        cargs.push(recv_val);
+                        cargs.extend(eval_args);
+                        let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
+                        for (idx, a) in args.iter().enumerate() {
+                            if a.mode == ParamMode::Mut {
+                                if let Some((root, fields)) = extract_mut_target(&a.expr) {
+                                    mut_targets.push((idx + 1, root, fields));
                                 }
-                                let res = self.call_fn(&fn_key, &mut cargs)?;
-                                if self.fns.get(&fn_key).is_some_and(|fd| {
-                                    fd.params.first().is_some_and(|p| p.mode == ParamMode::Mut)
-                                }) {
-                                    env.insert(receiver.to_string(), cargs[0].clone());
-                                }
-                                for (idx, root, fields) in mut_targets {
-                                    write_back_mut_target(env, &root, &fields, cargs[idx].clone());
-                                }
-                                return Ok(res);
                             }
                         }
+                        let res = self.call_fn(&fn_key, &mut cargs)?;
+                        if mode == ParamMode::Mut {
+                            env.insert(receiver.to_string(), cargs[0].clone());
+                        }
+                        for (idx, root, fields) in mut_targets {
+                            write_back_mut_target(env, &root, &fields, cargs[idx].clone());
+                        }
+                        return Ok(res);
                     }
                 }
                 let static_key = format!("{}__{}", receiver, method);
@@ -1311,9 +1311,9 @@ impl<'a> Interpreter<'a> {
                     .filter(|(_, handler)| handler.effect == receiver)
                     .find_map(|(nth, handler)| {
                         let arm = handler.arms.iter().find(|a| a.op_name == method)?;
-                        Some((nth, arm.clone(), handler.env.clone()))
+                        Some((nth, arm.clone(), handler.scope.clone()))
                     });
-                if let Some((nth, arm, mut arm_env)) = matched_arm {
+                if let Some((nth, arm, scope)) = matched_arm {
                     let (param_tys, ret_ty) = match self.types.effect_op(receiver, method) {
                         Some(op) => (
                             op.params.iter().map(|p| p.ty.clone()).collect(),
@@ -1321,14 +1321,13 @@ impl<'a> Interpreter<'a> {
                         ),
                         None => (Vec::new(), None),
                     };
+                    let mut params = Vec::new();
                     for (i, (pname, val)) in arm.params.iter().zip(eval_args).enumerate() {
-                        let val = self.conform_opt(val, param_tys.get(i));
-                        arm_env.insert(pname.clone(), val);
+                        params.push((pname.clone(), self.conform_opt(val, param_tys.get(i))));
                     }
                     // The arm is outside of its own `handle`.
                     let inner = self.handlers.split_off(nth);
-                    let v = self.eval_own_body(&arm.body, &mut arm_env);
-                    self.handlers.truncate(nth);
+                    let v = self.eval_in(&arm.body, scope, params);
                     self.handlers.extend(inner);
                     return Ok(self.conform_opt(v?, ret_ty.as_ref()));
                 }

@@ -7,6 +7,8 @@ use crate::verify::expr_ty::vec_elem_ty;
 impl Interpreter<'_> {
     /// Forgets everything that earlier calls have done.
     pub(crate) fn restart(&mut self, seed: u64) {
+        // The new world counts from what the runtime has counted without the old one.
+        drop(std::mem::take(&mut self.world.owners));
         self.world = VirtualWorld::new(seed);
         self.memo_cache.clear();
         self.resources = crate::stdlib::Resources::default();

@@ -33,13 +33,7 @@ impl<'a> Interpreter<'a> {
                 .cloned()
                 .or_else(|| self.fns.contains_key(n).then(|| Value::FnRef(n.clone())))
                 .ok_or_else(|| RuntimeFault::RuntimeError(format!("unknown var '{}'", n))),
-            Expr::Old(inner, _) => {
-                let on_entry = self.on_entry.iter().find(|(old, _)| *old == **inner);
-                match on_entry {
-                    Some((_, value)) => value.clone(),
-                    None => self.eval_expr(inner, env),
-                }
-            }
+            Expr::Old(inner, _) => self.eval_old(inner, env),
             Expr::Unary {
                 op, expr: inner, ..
             } => {
@@ -163,7 +157,7 @@ impl<'a> Interpreter<'a> {
                 self.handlers.push(Handler {
                     effect: effect.clone(),
                     arms: arms.clone(),
-                    env: env.clone(),
+                    scope: self.scope(env),
                 });
                 let res = self.eval_expr(body, env);
                 self.handlers.pop();
@@ -173,7 +167,7 @@ impl<'a> Interpreter<'a> {
                 Err(live::unsupported("closures or string interpolation"))
             }
             Expr::Closure { params, body, .. } => {
-                let captured = Arc::new(env.clone());
+                let captured = Arc::new(self.scope(env));
                 Ok(Value::ClosureVal(params.clone(), body.clone(), captured))
             }
             Expr::Comptime { expr: inner, .. } => self.eval_own_body(inner, env),
@@ -554,11 +548,8 @@ impl<'a> Interpreter<'a> {
                 for a in args {
                     eval_args.push(self.eval_expr(&a.expr, env)?);
                 }
-                let mut cenv = Arc::unwrap_or_clone(captured);
-                for (p, v) in cparams.into_iter().zip(eval_args) {
-                    cenv.insert(p, v);
-                }
-                return self.eval_own_body(&cbody, &mut cenv);
+                let captured = Arc::unwrap_or_clone(captured);
+                return self.eval_in(&cbody, captured, cparams.into_iter().zip(eval_args));
             }
             _ => None,
         };

@@ -261,7 +261,8 @@ fn make(n: u64) -> Bytes {
     };
     let data = &interp.world.vecs[*index];
     assert_eq!(data.elem(), axiom::runtime::interpreter::Elem::U8);
-    assert_eq!(data.items(), [0, 255, 128].map(Value::U64));
+    let bytes: Vec<_> = data.iter().collect();
+    assert_eq!(bytes, [0, 255, 128].map(Value::U64));
 }
 
 case!(

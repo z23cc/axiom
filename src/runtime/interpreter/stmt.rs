@@ -1,5 +1,13 @@
 use super::*;
 
+/// Whether the number `a` is less than `b`.
+fn below(a: &Value, b: &Value) -> bool {
+    match (a.as_i128(), b.as_i128()) {
+        (Some(a), Some(b)) => a < b,
+        _ => a.as_f64() < b.as_f64(),
+    }
+}
+
 impl<'a> Interpreter<'a> {
     pub(super) fn exec_block(
         &mut self,
@@ -26,6 +34,40 @@ impl<'a> Interpreter<'a> {
             Err(RuntimeFault::BreakFromExpr | RuntimeFault::ContinueFromExpr) => Ok(Value::Unit),
             res => res,
         }
+    }
+
+    pub(super) fn scope(&self, vars: &BTreeMap<String, Value>) -> Scope {
+        Scope {
+            vars: vars.clone(),
+            on_entry: self.on_entry.clone(),
+        }
+    }
+
+    /// Evaluates `body` with `params` in the place that `scope` belongs to.
+    pub(super) fn eval_in(
+        &mut self,
+        body: &Expr,
+        mut scope: Scope,
+        params: impl IntoIterator<Item = (String, Value)>,
+    ) -> Result<Value, RuntimeFault> {
+        scope.vars.extend(params);
+        let of_caller = std::mem::replace(&mut self.on_entry, scope.on_entry);
+        let value = self.eval_own_body(body, &mut scope.vars);
+        self.on_entry = of_caller;
+        value
+    }
+
+    /// The value of a clause of a contract. No native program runs it, so it changes neither the
+    /// variables nor what the program can count.
+    pub(super) fn eval_contract(
+        &mut self,
+        clause: &Expr,
+        env: &BTreeMap<String, Value>,
+    ) -> Result<Value, RuntimeFault> {
+        let counting = self.world.stop_counting();
+        let value = self.eval_own_body(clause, &mut env.clone());
+        self.world.count_again(counting);
+        value
     }
 
     pub(super) fn exec_stmts(
@@ -148,7 +190,7 @@ impl<'a> Interpreter<'a> {
                     let mut measure = None;
                     loop {
                         for invariant in invariants {
-                            if self.eval_own_body(invariant, env)?.as_bool() != Some(true) {
+                            if self.eval_contract(invariant, env)?.as_bool() != Some(true) {
                                 let clause = fmt::format_expr(invariant);
                                 return Err(RuntimeFault::InvariantViolated(clause));
                             }
@@ -159,8 +201,11 @@ impl<'a> Interpreter<'a> {
                             break;
                         }
                         if let Some(decreases) = decreases {
-                            let now = self.eval_own_body(decreases, env)?.as_i128().unwrap_or(0);
-                            if now < 0 || measure.is_some_and(|before| now >= before) {
+                            let now = self.eval_contract(decreases, env)?;
+                            let least = Value::U64(0);
+                            if below(&now, &least)
+                                || measure.is_some_and(|before| !below(&now, &before))
+                            {
                                 let clause = fmt::format_expr(decreases);
                                 return Err(RuntimeFault::DecreasesViolated(clause));
                             }
@@ -392,14 +437,14 @@ impl<'a> Interpreter<'a> {
                 }
             }
             LValue::Index { base, index, .. } => {
+                let iv = self.eval_expr(index, env)?;
+                let rhs = self.eval_expr(value, env)?;
                 let bval = env.get(base).cloned().ok_or_else(|| {
                     RuntimeFault::RuntimeError(format!("undefined collection '{}'", base))
                 })?;
-                let iv = self.eval_expr(index, env)?;
                 match bval {
                     Value::VecHandle(id) => {
                         let index = arg_u64(&[iv], 0);
-                        let rhs = self.eval_expr(value, env)?;
                         let new = if op == AssignOp::Assign {
                             rhs
                         } else {
@@ -411,7 +456,6 @@ impl<'a> Interpreter<'a> {
                     }
                     Value::MapHandle(id) => {
                         let key = MapKey::new(iv)?;
-                        let rhs = self.eval_expr(value, env)?;
                         let new = if op == AssignOp::Assign {
                             rhs
                         } else {

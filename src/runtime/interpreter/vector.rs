@@ -134,9 +134,11 @@ impl Vector {
         })
     }
 
-    /// The vector of a literal that is in no place with a declared type.
+    /// The vector of a literal that is in no place with a declared type. A program can only count
+    /// the elements of one that mixes types, as in `[1, [2, 3]]`.
     pub(super) fn literal(items: &[Value]) -> Result<Self, RuntimeFault> {
         Vector::holding(Elem::of_literal(items), items)
+            .or_else(|_| Vector::holding(Elem::Other, items))
     }
 
     pub(super) fn range(lo: u64, hi: u64) -> Self {
@@ -151,20 +153,25 @@ impl Vector {
         Vector { stage, ..self }
     }
 
-    pub(super) fn with_items(self, items: Vec<Value>) -> Self {
-        let items = Items::List(items);
-        Vector { items, ..self }
+    /// Calls `f` for each element that is stored. The numbers of a `Range` are not.
+    pub(super) fn for_each_mut(&mut self, f: impl FnMut(&mut Value)) {
+        if let Items::List(items) = &mut self.items {
+            items.iter_mut().for_each(f);
+        }
     }
 
     pub fn elem(&self) -> Elem {
         self.elem
     }
 
-    /// The elements, unless it is a `Range`.
-    pub fn items(&self) -> &[Value] {
+    pub fn iter(&self) -> impl Iterator<Item = Value> + '_ {
+        (0..self.len()).filter_map(|index| self.at(index))
+    }
+
+    fn contains(&self, value: &Value) -> bool {
         match &self.items {
-            Items::List(items) => items,
-            Items::Range(..) => &[],
+            Items::List(items) => items.contains(value),
+            Items::Range(lo, hi) => word(value).is_some_and(|n| (*lo..*hi).contains(&n)),
         }
     }
 
@@ -289,12 +296,12 @@ impl Vector {
 
     fn sum(&self) -> Result<Value, RuntimeFault> {
         if matches!(self.elem, Elem::F64 | Elem::F32) {
-            let floats = self.items().iter().filter_map(Value::as_f64);
+            let floats = self.iter().filter_map(|item| item.as_f64());
             return Ok(Value::F64(floats.fold(0.0, |sum, n| sum + n)));
         }
         let mut sum = 0u64;
-        for item in self.items() {
-            let (next, wrapped) = sum.overflowing_add(word(item).unwrap_or(0));
+        for item in self.iter() {
+            let (next, wrapped) = sum.overflowing_add(word(&item).unwrap_or(0));
             // A pipeline adds with `+`.
             if wrapped && self.stage {
                 return Err(RuntimeFault::Overflow("u64_overflow on sum".into()));
@@ -346,12 +353,15 @@ impl Interpreter<'_> {
             "clear" => vec.list()?.clear(),
             "contains" => {
                 let needle = vec.elem.hold(arg(0))?;
-                return Ok(Value::Bool(vec.items().contains(&needle)));
+                return Ok(Value::Bool(vec.contains(&needle)));
             }
             "slice" => {
                 let end = vec.len().min(arg_u64(args, 1) as usize);
                 let start = end.min(arg_u64(args, 0) as usize);
-                let slice = Vector::holding(vec.elem, &vec.items()[start..end])?;
+                self.spend(end - start)?;
+                let vec = &self.world.vecs[id];
+                let items: Vec<_> = (start..end).filter_map(|index| vec.at(index)).collect();
+                let slice = Vector::holding(vec.elem, &items)?;
                 let slice = self.world.new_vec(slice);
                 return Ok(self.world.reassign(Some(&Value::VecHandle(id)), slice));
             }

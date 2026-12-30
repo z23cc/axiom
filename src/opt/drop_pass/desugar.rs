@@ -70,8 +70,16 @@ pub(super) fn alpha_rename_block(
                     alpha_rename_block(eb, used, &rename, ip, counter);
                 }
             }
-            Stmt::While { cond, body, .. } => {
-                alpha_rename_expr(cond, used, &rename, ip, counter);
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                for e in std::iter::once(cond).chain(invariants).chain(decreases) {
+                    alpha_rename_expr(e, used, &rename, ip, counter);
+                }
                 alpha_rename_block(body, used, &rename, ip, counter);
             }
             Stmt::ForIn {
