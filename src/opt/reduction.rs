@@ -23,20 +23,34 @@ pub(crate) fn name_terms(m: &mut Module) {
 
 #[derive(Default)]
 struct Terms {
-    /// The reductions around a statement.
-    active: Vec<(String, BinOp)>,
+    /// The reductions around a statement, and `None` for a variable that hides one.
+    active: Vec<(String, Option<BinOp>)>,
     named: usize,
 }
 
 impl Terms {
     fn block(&mut self, block: &mut Block) {
+        let outside = self.active.len();
         for mut stmt in std::mem::take(&mut block.stmts) {
-            let outside = self.active.len();
-            if let Stmt::ParFor { reduce, .. } = &stmt {
-                self.active.extend(reduce.clone());
+            if let Stmt::ParFor {
+                start,
+                end,
+                reduce: Some((total, op)),
+                body,
+                ..
+            } = &mut stmt
+            {
+                self.part(Part::Expr(start));
+                self.part(Part::Expr(end));
+                self.active.push((total.clone(), Some(*op)));
+                self.block(body);
+                self.active.pop();
+            } else {
+                each_stmt_part(&mut stmt, &mut |part| self.part(part));
             }
-            each_stmt_part(&mut stmt, &mut |part| self.part(part));
-            self.active.truncate(outside);
+            if let Stmt::Let { name, .. } = &stmt {
+                self.active.push((name.clone(), None));
+            }
             match self.named_terms(&stmt) {
                 Some(stmts) => block.stmts.extend(stmts),
                 None => block.stmts.push(stmt),
@@ -45,6 +59,7 @@ impl Terms {
         if let Some(tail) = &mut block.tail {
             self.part(Part::Expr(tail));
         }
+        self.active.truncate(outside);
     }
 
     fn part(&mut self, part: Part<'_>) {
@@ -64,7 +79,7 @@ impl Terms {
         else {
             return None;
         };
-        let (_, op) = *self.active.iter().rev().find(|(name, _)| name == total)?;
+        let op = self.active.iter().rfind(|(name, _)| name == total)?.1?;
         let mut terms = Vec::new();
         match (assign, op) {
             (AssignOp::AddAssign, BinOp::Add) => terms.push(value),

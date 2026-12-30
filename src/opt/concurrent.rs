@@ -469,6 +469,15 @@ pub(crate) fn collect_free_vars_stmt(
             body,
             ..
         } => {
+            if let Stmt::ParFor {
+                reduce: Some((total, _)),
+                ..
+            } = s
+            {
+                if !bound.contains(total) {
+                    free.insert(total.clone());
+                }
+            }
             collect_free_vars_expr(start, bound, free);
             collect_free_vars_expr(end, bound, free);
             let mut lb = bound.clone();

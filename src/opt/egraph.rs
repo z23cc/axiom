@@ -1038,16 +1038,15 @@ pub(crate) trait MutatedVars {
             self.element_set(receiver);
         } else if method == "push" {
             self.pushed(receiver);
-        } else if !is_module && !is_readonly_method(method) {
+        } else if !is_module && !is_readonly_method(method) && !self.is_channel(receiver) {
             self.changed_in_place(receiver);
         }
     }
 
-    /// The receiver is a place inside the variable `root`.
-    fn place_method_called(&mut self, root: &str, method: &str) {
-        if !is_readonly_method(method) {
-            self.changed_in_place(root);
-        }
+    /// Whether a method call leaves `name` as it is, because every holder of a channel may send and
+    /// receive at any time.
+    fn is_channel(&self, _name: &str) -> bool {
+        false
     }
 
     /// The arguments follow, as uses.
@@ -1134,6 +1133,13 @@ pub(crate) fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut impl MutatedVars
             ..
         } => {
             mutated.rebound(var);
+            if let Stmt::ParFor {
+                reduce: Some((total, _)),
+                ..
+            } = s
+            {
+                mutated.rebound(total);
+            }
             collect_expr_mutated_vars(start, mutated);
             collect_expr_mutated_vars(end, mutated);
             collect_loop_mutated_vars(body, mutated);
@@ -1202,8 +1208,8 @@ pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars
             args,
             ..
         } => {
-            if let Some(name) = root_var(receiver) {
-                mutated.place_method_called(name, method);
+            if let (false, Some(name)) = (is_readonly_method(method), root_var(receiver)) {
+                mutated.changed_in_place(name);
             }
             collect_expr_mutated_vars(receiver, mutated);
             collect_args_mutated_vars(args, mutated);

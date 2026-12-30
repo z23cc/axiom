@@ -120,12 +120,13 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             return Err(self.unknown_var(total, span));
         };
         let term = self.lower_expr(rhs, env)?;
-        let term = self.coerce(term, &sum.ty, span);
         self.add_term(&sum, term, span);
         Ok(())
     }
 
     fn add_term(&mut self, sum: &Reduction, term: ValueId, span: Span) {
+        let is_unsigned = self.val_ty(term) == TypeExpr::U64;
+        let term = self.coerce(term, &sum.ty, span);
         let before = self.emit_load(sum.parts[0], &sum.ty, span);
         let op = if sum.kind == Kind::Signed {
             BinOp::WrapAdd
@@ -138,8 +139,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             // One too many if a sum of positive numbers wraps, one too few for negative numbers.
             let less = self.binary(&TypeExpr::Bool, BinOp::Lt, after, before, span);
             let less = self.coerce(less, &TypeExpr::U64, span);
-            let negative = self.is_negative(term, span);
-            let step = self.word(BinOp::WrapSub, less, negative, span);
+            let step = if is_unsigned {
+                less
+            } else {
+                let negative = self.is_negative(term, span);
+                self.word(BinOp::WrapSub, less, negative, span)
+            };
             self.add_carry(sum, step, span);
         }
     }

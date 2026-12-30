@@ -55,9 +55,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             Stmt::Assign {
                 target: LValue::Var(name, _),
+                op: AssignOp::Assign,
                 value,
                 span,
-                ..
             } if !env.contains_key(name) => {
                 self.lower_term(name, value, env, *span)?;
                 Ok(false)

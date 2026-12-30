@@ -4,6 +4,7 @@
 use super::*;
 use crate::opt::concurrent::{collect_free_vars_expr, collect_free_vars_stmt};
 use crate::opt::egraph::{collect_stmt_mutated_vars, MutatedVars};
+use crate::verify::check::parse_channel_elem_ty;
 
 type Env = BTreeMap<String, VarSlot>;
 
@@ -22,24 +23,26 @@ struct Worker {
     leaves: bool,
 }
 
-/// The variables that a statement gives another value. What a handle leads to can change without that.
-#[derive(Default)]
-struct Rebound(BTreeSet<String>);
+/// The variables that a statement changes.
+struct Changed<'e> {
+    names: BTreeSet<String>,
+    env: &'e Env,
+}
 
-impl MutatedVars for Rebound {
+impl MutatedVars for Changed<'_> {
     fn rebound(&mut self, name: &str) {
-        self.0.insert(name.to_string());
+        self.names.insert(name.to_string());
     }
 
     fn changed_in_place(&mut self, name: &str) {
         self.rebound(name);
     }
 
-    fn element_set(&mut self, _name: &str) {}
-
-    fn method_called(&mut self, _receiver: &str, _method: &str) {}
-
-    fn place_method_called(&mut self, _root: &str, _method: &str) {}
+    fn is_channel(&self, name: &str) -> bool {
+        self.env.get(name).is_some_and(
+            |slot| matches!(&slot.ty, TypeExpr::Named(ty) if parse_channel_elem_ty(ty).is_some()),
+        )
+    }
 }
 
 /// Statements of a `parallel` block that have to run one after another.
@@ -51,12 +54,15 @@ struct Branch {
 }
 
 impl Branch {
-    fn of(position: usize, stmt: Stmt) -> Self {
+    fn of(position: usize, stmt: Stmt, env: &Env) -> Self {
         let (mut bound, mut uses) = (BTreeSet::new(), BTreeSet::new());
         collect_free_vars_stmt(&stmt, &mut bound, &mut uses);
-        let mut sets = Rebound::default();
-        collect_stmt_mutated_vars(&stmt, &mut sets);
-        let mut sets: BTreeSet<String> = sets.0.intersection(&uses).cloned().collect();
+        let mut changed = Changed {
+            names: BTreeSet::new(),
+            env,
+        };
+        collect_stmt_mutated_vars(&stmt, &mut changed);
+        let mut sets: BTreeSet<String> = changed.names.intersection(&uses).cloned().collect();
         sets.extend(bound.iter().cloned());
         uses.extend(bound);
         let stmts = vec![(position, stmt)];
@@ -75,14 +81,14 @@ impl Branch {
     }
 
     /// The value at the end of the block is one more statement.
-    fn all(block: &Block) -> Vec<Self> {
+    fn all(block: &Block, env: &Env) -> Vec<Self> {
         let tail = block.tail.as_ref().map(|value| Stmt::ExprStmt {
             expr: value.as_ref().clone(),
             span: value.span(),
         });
         let mut branches: Vec<Self> = Vec::new();
         for (position, stmt) in block.stmts.iter().cloned().chain(tail).enumerate() {
-            let mut branch = Self::of(position, stmt);
+            let mut branch = Self::of(position, stmt, env);
             let (related, rest) = branches
                 .into_iter()
                 .partition::<Vec<_>, _>(|other| branch.depends_on(other));
@@ -114,7 +120,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         env: &mut Env,
     ) -> Result<bool, String> {
         if !self.module.one_thread {
-            let branches = Branch::all(body);
+            let branches = Branch::all(body, env);
             if branches.len() >= 2 && self.lower_branches(&branches, span, env)? {
                 return Ok(false);
             }
