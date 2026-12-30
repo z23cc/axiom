@@ -4,7 +4,7 @@
 mod engines;
 mod support;
 use axiom::{parser::parse_module, runtime::Interpreter};
-use engines::{runs, ENGINES};
+use engines::{runs, ALL, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -40,25 +40,35 @@ fn no_leaks(cases: &[(&str, u64)]) -> String {
 
 fn all_free(cases: &[(&str, u64)]) {
     let source = no_leaks(cases);
-    let count = cases.len().to_string();
-    runs(&source, ENGINES, &count);
-    runs(&source, &[LLVM], &count);
+    runs(&source, ALL, &cases.len().to_string());
 }
 
 /// The lines that `main` prints, before the report of the engine.
 fn prints(body: &str, lines: &[&str]) {
+    prints_and_gives(
+        &format!("fn main() -> u64 uses {{ Console }} {{ {body} 7 }}"),
+        lines,
+        "7",
+    );
+}
+
+fn prints_and_gives(items: &str, lines: &[&str], value: &str) {
     let source = format!(
         "module m
          struct G {{ id: u64 }}
          impl Drop for G {{ fn drop(self) uses {{ Console }} {{ Console.print(self.id); }} }}
-         fn main() -> u64 uses {{ Console }} {{ {body} 7 }}"
+         {items}"
     );
-    for args in ENGINES.iter().chain([&LLVM]) {
+    for args in ALL {
         let (out, _) = cli(&source, args, 0);
         let printed: Vec<&str> = (out.lines())
             .filter(|line| line.parse::<u64>().is_ok())
             .collect();
-        assert_eq!(printed, lines, "{args:?}: {body}\n{out}");
+        assert_eq!(printed, lines, "{args:?}: {items}\n{out}");
+        assert!(
+            out.trim_end().ends_with(&format!(" {value}")),
+            "{args:?}: {items}\n{out}"
+        );
     }
 }
 
@@ -266,4 +276,76 @@ fn an_exit_does_not_drop_what_its_branch_moved() {
         let native = axiom::codegen_x86_64::jit_run_native(&module).unwrap();
         assert_eq!(native.value.display(), cases.len().to_string());
     }
+}
+
+#[test]
+fn a_return_in_a_par_for_keeps_what_is_outside_of_the_loop() {
+    all_free(&[
+        ("let v = [1, 2]; par_for i in 0..4 { if i < 2 { return 9; } } s += v.len();", 2),
+        ("let mut v = Vec<u64>.new(); v.push(1); let mut m = Map<u64, u64>.new(); m.set(1, 2);
+          let mut b = StrBuf.new(); b.push_str(\"abc\"); let c = Channel<u64>.new(); c.send(7);
+          par_for i in 0..64 { if i % 2 == 0 { return 9; } }
+          s += v.len() + m.len() * 10 + b.len() * 100 + c.recv() * 1000;", 7311),
+        ("let v = mk(1); par_for i in 0..(if v.len() == 2 { return 5; } else { 8 }) { if i == 1 { return 9; } } s += 1;", 5),
+        ("let v = mk(1); par_for i in 0..4 { if i == 1 { return 9; } } if v.len() == 2 { return 6; } s += v.len();", 6),
+    ]);
+}
+
+#[test]
+fn a_return_in_a_par_for_keeps_what_is_in_the_blocks_around_it() {
+    all_free(&[
+        ("let v = mk(1); for k in 0..5 { let u = mk(k); par_for i in 0..8 { if i % 2 == 0 { return 9; } } if k == 1 { continue; } if k == 3 { break; } s += u.len(); } s += v.len();", 6),
+        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); par_for j in 0..4 { let q = mk(j); if j < 2 { return 9; } } if w.len() != 2 || i == 3 { return 8; } } s += v.len();", 2),
+        ("let v = mk(1); arena { let u = mk(4); par_for i in 0..8 { if i % 2 == 0 { return 9; } } s += u.len(); } s += v.len();", 4),
+        ("let v = mk(1); s += match v.len() { 2 => if v[0] == 1 { par_for i in 0..8 { if i % 2 == 0 { return 9; } } v.len() } else { 0 }, _ => 0 };", 2),
+        ("let c = Channel<u64>.new(); spawn { let v = mk(1); par_for i in 0..8 { if i % 2 == 0 { return 9; } } c.send(v.len()); } s += c.recv(); Task.join_all(); s += c.len();", 2),
+    ]);
+}
+
+#[test]
+fn a_return_in_a_par_for_frees_what_the_turn_has_made() {
+    all_free(&[
+        ("let v = [1, 2, 3]; par_for i in 0..64 { let w = [i, i]; for x in v { if x == 2 { return 9; } } } s += v.len();", 3),
+        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); if i % 2 == 0 { return eat(take w); } let q = mk(i); if i == 3 { return len(q); } } s += v.len();", 2),
+        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); let mut k = 0; while k < 5 { let q = mk(k); k += 1; if k == 2 { continue; } if i == 1 { break; } if k == 4 { return 9; } } } s += v.len();", 2),
+        ("let v = mk(1); par_for i in 0..8 { let u = mk(i); arena { let w = mk(i); if i % 2 == 0 { return 9; } } } s += v.len();", 2),
+    ]);
+}
+
+#[test]
+fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
+    prints_and_gives(
+        "fn main() -> u64 uses { Console } {
+             let g = G { id: 3 };
+             par_for i in 0..4 { for j in 0..3 { if j == 1 { return 9; } } }
+             par_for i in 0..4 { return 9; }
+             Console.print(100);
+             g.id
+         }",
+        &["100", "3"],
+        "3",
+    );
+    // One turn, so that the order of the lines is known.
+    prints(
+        "let g = G { id: 3 }; par_for i in 0..1 { let h = G { id: 50 }; if i == 0 { return 9; } }
+         for k in 0..2 { let q = G { id: 60 + k }; par_for i in 0..4 { return 9; } }",
+        &["50", "60", "61", "3"],
+    );
+}
+
+#[test]
+fn a_return_in_a_normal_loop_drops_what_the_function_has_made() {
+    prints_and_gives(
+        "fn f(k: u64) -> u64 uses { Console } {
+             let a = G { id: 1 };
+             for i in 0..4 {
+                 let b = G { id: 10 + i };
+                 if i == k { return i; } if i == 0 { continue; } if i == 2 { break; }
+             }
+             a.id + 50
+         }
+         fn main() -> u64 uses { Console } { f(1) * 100 + f(9) }",
+        &["10", "11", "1", "10", "11", "12", "1"],
+        "151",
+    );
 }
