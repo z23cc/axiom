@@ -1140,7 +1140,8 @@ impl Arm64Emitter {
         }
 
         // Lower 100% of Axiom constructs into unified Middle-End SSA IR
-        let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
+        let (full_ssa, extra_workers) =
+            lowering.lower_full_native(f, is_proven, &mut self.par_counter)?;
 
         let use_fn_cache = !is_proven
             && !self.obj_mode
@@ -1747,7 +1748,7 @@ pub(crate) fn compile_single_fn_arm64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut par_counter)?;
+    let (full_ssa, extra_workers) = lowering.lower_full_native(f, false, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }

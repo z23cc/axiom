@@ -39,6 +39,7 @@ fn main() {
     println!("cargo:rerun-if-changed=runtime/ax_tensor.c");
     println!("cargo:rerun-if-changed=runtime/ax_net.c");
     println!("cargo:rerun-if-changed=runtime/ax_hal.c");
+    println!("cargo:rerun-if-changed=runtime/ax_bytes_hw.c");
     println!("cargo:rerun-if-changed=runtime/axiom_core.h");
     println!("cargo:rerun-if-changed=runtime/axiom_events.h");
     println!("cargo:rerun-if-changed=runtime/axiom_silicon.m");
@@ -64,6 +65,7 @@ fn main() {
         ("runtime/ax_tensor.c", out_dir.join("ax_tensor.o")),
         ("runtime/ax_net.c", out_dir.join("ax_net.o")),
         ("runtime/ax_hal.c", out_dir.join("ax_hal.o")),
+        ("runtime/ax_bytes_hw.c", out_dir.join("ax_bytes_hw.o")),
         (platform, out_dir.join("axiom_rt.o")),
     ];
     for (source, object) in &sources {

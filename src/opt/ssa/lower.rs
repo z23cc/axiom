@@ -54,6 +54,27 @@ pub(super) fn lower_fn_to_full_ssa(
     proven_fn: bool,
     par_counter: &mut usize,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
+    lower_full(f, module, proven_fn, par_counter, false)
+}
+
+impl SsaLowering<'_> {
+    pub(crate) fn lower_full_native(
+        &self,
+        f: &FnDef,
+        proven_fn: bool,
+        par_counter: &mut usize,
+    ) -> Result<(SsaFn, Vec<SsaFn>), String> {
+        lower_full(f, self, proven_fn, par_counter, true)
+    }
+}
+
+fn lower_full(
+    f: &FnDef,
+    module: &SsaLowering,
+    proven_fn: bool,
+    par_counter: &mut usize,
+    native: bool,
+) -> Result<(SsaFn, Vec<SsaFn>), String> {
     let mut ctx = FullLowerCtx::new(module, proven_fn, par_counter, f.ret_ty.clone());
     let entry = ctx.new_block("entry");
     ctx.cur_bb = entry;
@@ -83,7 +104,14 @@ pub(super) fn lower_fn_to_full_ssa(
         }
     }
 
-    let (terminated, tail_val) = ctx.lower_block(&f.body, &mut env)?;
+    let accelerated = match (native, f.origin_module.as_deref()) {
+        (true, Some("<stdlib>/std_bytes")) => ctx.lower_bytes_body(f, &ssa_params),
+        _ => None,
+    };
+    let (terminated, tail_val) = match accelerated {
+        Some(result) => (false, Some(result)),
+        None => ctx.lower_block(&f.body, &mut env)?,
+    };
     if !terminated && !ctx.is_terminated(ctx.cur_bb) {
         let ret_ty = unwrap_ty(&f.ret_ty);
         let rv = if let Some(tv) = tail_val {
@@ -317,6 +345,52 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             return value;
         }
         self.emit_ty(to.clone(), SsaOp::Coerce { val, to_ty: to }, span)
+    }
+
+    // Replace only the native definition. Callers still pass and drop a by-value
+    // Bytes aggregate, while the C routines operate on the packed vector handle.
+    fn lower_bytes_body(
+        &mut self,
+        f: &FnDef,
+        params: &[(String, SsaType, ValueId)],
+    ) -> Option<ValueId> {
+        let span = f.body.span;
+        match (f.name.as_str(), params) {
+            ("__bytes_utf8_prefix", [(_, _, data), (_, SsaType::Bool, reject)]) => {
+                let reject = self.coerce(*reject, &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_vec_u8_utf8_prefix",
+                    &[*data, reject],
+                    TypeExpr::U64,
+                    span,
+                ))
+            }
+            ("Bytes__crc32" | "Bytes__sha256", [(_, SsaType::Agg(_), receiver)]) => {
+                let vec_ty = TypeExpr::Named("Vec<u8>".into());
+                let data = self.emit_ty(
+                    vec_ty.clone(),
+                    SsaOp::FieldGet {
+                        base: *receiver,
+                        struct_name: "Bytes".into(),
+                        field_idx: 0,
+                    },
+                    span,
+                );
+                if f.name == "Bytes__crc32" {
+                    return Some(self.emit_rt("axiom_vec_u8_crc32", &[data], TypeExpr::U64, span));
+                }
+                let digest = self.emit_rt("axiom_vec_u8_sha256", &[data], vec_ty, span);
+                Some(self.emit_ty(
+                    f.ret_ty.clone(),
+                    SsaOp::StructInit {
+                        name: "Bytes".into(),
+                        fields: vec![digest],
+                    },
+                    span,
+                ))
+            }
+            _ => None,
+        }
     }
 
     fn is_single_ptr_struct(&self, name: &str) -> bool {

@@ -386,6 +386,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_vec_u8_bytes(ptr)\n");
     header.push_str("declare ptr @axiom_vec_u8_freeze_utf8(ptr)\n");
     header.push_str("declare ptr @axiom_vec_u8_copy_utf8(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_u8_crc32(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_u8_sha256(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_u8_utf8_prefix(ptr, i64)\n");
     header.push_str("declare noalias ptr @axiom_vec_f32_new()\n");
     header.push_str("declare noalias ptr @axiom_vec_f32_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_f32_reserve(ptr, i64)\n");
@@ -1321,7 +1324,7 @@ impl LlvmCodegen<'_> {
                     self.guarded_checks,
                 ) = saved;
                 let (mut full_ssa, mut workers) =
-                    lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+                    lowering.lower_full_native(f, self.current_fn_proven, &mut self.par_counter)?;
                 full_ssa.hoist_affine_maps();
                 workers
                     .iter_mut()
@@ -1337,7 +1340,7 @@ impl LlvmCodegen<'_> {
             }
         } else {
             let (mut full_ssa, mut workers) =
-                lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+                lowering.lower_full_native(f, self.current_fn_proven, &mut self.par_counter)?;
             full_ssa.hoist_affine_maps();
             workers
                 .iter_mut()

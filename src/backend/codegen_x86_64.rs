@@ -811,7 +811,8 @@ impl X86Emitter {
             }
         }
 
-        let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
+        let (full_ssa, extra_workers) =
+            lowering.lower_full_native(f, is_proven, &mut self.par_counter)?;
         let mut simd_loops = detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode);
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
@@ -1333,7 +1334,7 @@ pub(crate) fn compile_single_fn_x86_64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut par_counter)?;
+    let (full_ssa, extra_workers) = lowering.lower_full_native(f, false, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }
