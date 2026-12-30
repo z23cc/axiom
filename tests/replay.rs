@@ -717,6 +717,35 @@ fn a_router_in_a_simulation_is_inconclusive_and_never_a_failure() {
 }
 
 #[test]
+fn only_a_run_has_the_clock_of_the_computer() {
+    let seconds = || {
+        let now = std::time::SystemTime::now();
+        let since_1970 = now.duration_since(std::time::UNIX_EPOCH);
+        since_1970.unwrap().as_secs()
+    };
+    let before = seconds();
+    let source = "module clock\nfn main() -> u64 uses { Clock } { Clock.now() }";
+    let (out, _) = support::cli(source, &["run"], 0);
+    let clock: u64 = out.trim_end().rsplit(' ').next().unwrap().parse().unwrap();
+    assert!((before - 2..=seconds() + 2).contains(&clock), "{out}");
+
+    // It advances by more than a step each time that the program looks.
+    let source = "module timer
+        fn main() -> bool uses { Clock } {
+            let start = Clock.elapsed_us();
+            for _i in 0..100000 { }
+            Clock.elapsed_us() - start > 100
+        }";
+    let (out, _) = support::cli(source, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> true"), "{out}");
+
+    let source = "module virtual_clock
+        test \"now\" { assert(Clock.now() / 100000 == 17000); }
+        test \"elapsed\" { assert(Clock.elapsed_us() / 100000000000 == 17000); }";
+    support::cli(source, &["test"], 0);
+}
+
+#[test]
 fn native_code_gets_the_random_numbers_of_the_seed() {
     let source = "module lucky
         fn f(x: u64) -> u64 uses { Rand } ensures |r| { r != 1337 } { Rand.next_u64() % 2000 }";
