@@ -654,4 +654,147 @@ mod tests {
             );
         }
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kernel {
+        Scalar,
+        ConstantAffine,
+        Plain,
+        Masked,
+        SpilledMask,
+    }
+
+    fn check_lane_sum(source: &str, expected: Kernel) {
+        use Kernel::*;
+        let mut module = crate::parser::parse_module(source).unwrap();
+        crate::mono::specialize_module(&mut module);
+        let Item::Fn(f) = &module.items[0] else {
+            panic!("expected function")
+        };
+        let lowering = SsaLowering::new(&module);
+        for (path, ssa) in [
+            ("direct", lowering.for_codegen_with_proof(f, false).unwrap()),
+            ("full", lowering.lower_full(f, false, &mut 0).unwrap().0),
+        ] {
+            let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
+            assert_eq!(
+                code.loops_vectorized,
+                usize::from(expected != Scalar),
+                "{path}: {source}"
+            );
+
+            // Only the lane sum loads Q0/Q1 and Q2/Q3 back to back from [X3], #32.
+            let top = code
+                .words
+                .windows(2)
+                .position(|w| w == [0xacc1_0460, 0xacc1_0c62]);
+            assert_eq!(
+                top.is_some(),
+                matches!(expected, Plain | Masked | SpilledMask),
+                "{path}: {source}"
+            );
+            if let Some(top) = top {
+                // Count ADD .2D and AND .16B in the round, excluding the horizontal reduction.
+                let mut adds = 0;
+                let mut ands = 0;
+                for word in &code.words[top + 2..] {
+                    match word & 0xffe0_fc00 {
+                        0x4ee0_8400 => adds += 1,
+                        0x4e20_1c00 => ands += 1,
+                        _ => break,
+                    }
+                }
+                assert_eq!(adds, 4, "{path}: {source}");
+                assert_eq!(
+                    ands,
+                    if expected == Plain { 0 } else { 4 },
+                    "{path}: {source}"
+                );
+                if expected == SpilledMask {
+                    assert!(code.spills_used > 0, "{path}: {source}");
+                    // LDR X0, [X29, #slot*8] followed by DUP V5.2D, X0.
+                    assert!(
+                        code.words[..top]
+                            .windows(2)
+                            .any(|w| w[0] & 0xffc0_03ff == 0xf940_03a0 && w[1] == 0x4e08_0c05),
+                        "{path}: {source}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_sum_requires_one_affine_lane_and_a_wrapping_sum() {
+        use Kernel::*;
+        let prefix = "module m
+            fn sum(len: u64, k: u64, b: u64) -> u64 {
+                let mut v = Vec.with_capacity(len);
+                for i in 0..len { v.push(i); }";
+        for (delta, expected) in [
+            ("x +% b", Plain),
+            ("x *% k +% b", Plain),
+            ("x & 255", Masked),
+            ("x & k", Masked),
+            ("(x & 1023) *% k +% b", Masked),
+            ("x << k", Plain),
+            ("x % 1024", Masked),
+            ("(x & 1023) * 3 + 1", Masked),
+            ("x *% 3 +% 1", ConstantAffine),
+            ("x * k + b", Scalar),
+            ("(x & 7) *% k +% x", Scalar),
+            ("(x & k) +% (x & b)", Scalar),
+            ("x *% x", Scalar),
+            ("x +% i", Scalar),
+            ("x % 1000", Scalar),
+            ("x ^ k", Scalar),
+            ("x >> 7", Scalar),
+        ] {
+            check_lane_sum(
+                &format!(
+                    "{prefix}
+                let n = v.len();
+                let mut acc = 0;
+                for i in 0..n {{
+                    let x = v.get(i);
+                    acc = acc +% ({delta});
+                }}
+                acc
+            }}"
+                ),
+                expected,
+            );
+        }
+        for (chain, expected) in [
+            ("map(|x| x *% k +% b).fold(0, |a, y| a +% y)", Plain),
+            ("map(|x| x & 255).fold(0, |a, y| a + y)", Scalar),
+            ("map(|x| x & 255).fold(0, |a, y| a ^ y)", Scalar),
+            ("filter(|x| x > k).fold(0, |a, y| a +% y)", Scalar),
+            ("filter(|x| x > 8).fold(0, |a, y| a +% y)", ConstantAffine),
+        ] {
+            check_lane_sum(&format!("{prefix} v.{chain} }}"), expected);
+        }
+    }
+
+    #[test]
+    fn lane_sum_reloads_a_spilled_mask() {
+        check_lane_sum(
+            "module m
+             fn sum(len: u64, k: u64, b: u64, mask: u64, p: u64, q: u64, r: u64, s: u64) -> u64 {
+                 let a = p ^ q;
+                 let c = q ^ r;
+                 let d = r ^ s;
+                 let mut acc = a +% c +% d +% p +% q +% r +% s;
+                 let mut v = Vec.with_capacity(len);
+                 for i in 0..len { v.push(i *% 9223372036854775809); }
+                 let n = v.len();
+                 for i in 0..n {
+                     let x = v.get(i);
+                     acc = acc +% ((x & mask) *% k +% b);
+                 }
+                 acc +% n +% k +% b +% mask
+             }",
+            Kernel::SpilledMask,
+        );
+    }
 }

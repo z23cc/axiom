@@ -399,3 +399,122 @@ fn a_pipeline_checks_only_the_kept_elements() {
         "287",
     )]);
 }
+
+#[test]
+fn lane_sum_wraps_with_invariants_across_rounds_and_tails() {
+    let sum = "fn sum(len: u64, k: u64, b: u64, mask: u64) -> u64 {
+        let mut v = Vec.with_capacity(len);
+        for i in 0..len { v.push(i *% 9223372036854775809); }
+        let n = v.len();
+        let mut acc = 18446744073709551611;
+        for i in 0..n {
+            let x = v.get(i);
+            acc = acc +% ((x & mask) *% k +% b);
+        }
+        acc +% n +% k
+    }";
+    let high = 1u64 << 63;
+    let mut cases = Vec::new();
+    let mut case = |n, k, b, mask: u64| {
+        let acc = (0u64..n).fold(u64::MAX - 4, |a, i| {
+            let x = i.wrapping_mul(high + 1);
+            a.wrapping_add((x & mask).wrapping_mul(k).wrapping_add(b))
+        });
+        let value = acc.wrapping_add(n).wrapping_add(k);
+        cases.push((format!("sum({n}, {k}, {b}, {mask})"), value.to_string()));
+    };
+    for n in [
+        0, 1, 3, 4, 7, 8, 15, 16, 17, 19, 20, 23, 24, 25, 31, 32, 33, 257,
+    ] {
+        case(n, u64::MAX - 2, 17, high | 21);
+    }
+    for v in [0, 1, high, u64::MAX] {
+        case(19, v, 7, u64::MAX);
+        case(19, 3, v, high | 21);
+        case(19, 3, 7, v);
+    }
+    let checks: Vec<_> = cases
+        .iter()
+        .map(|(body, value)| ("u64", body.as_str(), value.as_str()))
+        .collect();
+    all_give_with(sum, &checks);
+}
+
+#[test]
+fn lane_sum_preserves_spilled_invariants() {
+    let sum = "fn sum(len: u64, k: u64, b: u64, mask: u64, p: u64, q: u64, r: u64, s: u64) -> u64 {
+        let a = p ^ q;
+        let c = q ^ r;
+        let d = r ^ s;
+        let mut acc = a +% c +% d +% p +% q +% r +% s;
+        let mut v = Vec.with_capacity(len);
+        for i in 0..len { v.push(i *% 9223372036854775809); }
+        let n = v.len();
+        for i in 0..n {
+            let x = v.get(i);
+            acc = acc +% ((x & mask) *% k +% b);
+        }
+        acc +% n +% k +% b +% mask
+    }";
+    let (n, k, b, mask) = (25u64, u64::MAX - 2, 11, 13);
+    let (p, q, r, s) = (3u64, 5, 7, 9);
+    let start = (p ^ q) + (q ^ r) + (r ^ s) + p + q + r + s;
+    let acc = (0..n).fold(start, |a, i| {
+        let x = i.wrapping_mul(9223372036854775809);
+        a.wrapping_add((x & mask).wrapping_mul(k).wrapping_add(b))
+    });
+    let value = acc
+        .wrapping_add(n)
+        .wrapping_add(k)
+        .wrapping_add(b)
+        .wrapping_add(mask);
+    all_give_with(
+        sum,
+        &[(
+            "u64",
+            &format!("sum({n}, {k}, {b}, {mask}, {p}, {q}, {r}, {s})"),
+            &value.to_string(),
+        )],
+    );
+}
+
+#[test]
+fn lane_sum_accepts_signed_coefficients() {
+    let sum = "fn sum(k: i64, b: i64) -> i64 {
+        let mut v = Vec.with_capacity(19);
+        for i in 0..19 { v.push(i); }
+        v.map(|x| x *% k +% b).fold(-7, |a, y| a +% y)
+    }";
+    let value = (0i64..19).fold(-7i64, |a, x| {
+        a.wrapping_add(x.wrapping_mul(-3).wrapping_add(1))
+    });
+    all_give_with(sum, &[("i64", "sum(-3, 1)", &value.to_string())]);
+}
+
+#[test]
+fn lane_sum_checks_each_unproven_map_for_overflow() {
+    // The only overflowing element is in the first round or in the scalar tail.
+    for (bad, k) in [(5, 2), (18, 1)] {
+        let source = format!(
+            "module m
+            fn sum(k: u64, b: u64) -> u64 {{
+                let mut v = Vec.with_capacity(19);
+                for i in 0..19 {{
+                    v.push(if i == {bad} {{ 18446744073709551615 }} else {{ i }});
+                }}
+                v.map(|x| x * k + b).fold(0, |a, y| a +% y)
+            }}
+            fn main() -> u64 {{ sum({k}, 1) }}"
+        );
+        let engines = ENGINES
+            .iter()
+            .map(|args| (*args, if args.len() == 1 { 2 } else { 1 }));
+        for (args, exit) in engines.chain([(LLVM, 101)]) {
+            let (out, err) = cli(&source, args, exit);
+            assert!(
+                format!("{out}{err}").contains("overflow"),
+                "{args:?} {source}: {out} {err}"
+            );
+        }
+    }
+}
