@@ -4068,12 +4068,12 @@ static void ax_wait_for_spawns(AxMemScope* scope, AxJitFault* cancel) {
         if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
         if (cancel && atomic_load_explicit(&cancel->code, memory_order_acquire)) break;
         int done = 0;
-        AxSpin spin = {0};
-        while (ax_spin(&spin)) {
+        for (int s = 0; s < 128; s++) {
             if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) {
                 done = 1;
                 break;
             }
+            ax_cpu_relax();
         }
         if (done) break;
         pthread_mutex_lock(&scope->spawn_mu);
