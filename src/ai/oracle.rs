@@ -15,7 +15,7 @@ use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::{Interpreter, TraceEvent, Value};
 use crate::smt::VerifyStatus;
 use crate::superopt::read_module;
-use crate::workspace::walk_ax_files;
+use crate::workspace::{parse_import_spec, walk_ax_files};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::Hash;
 use std::path::Path;
@@ -550,6 +550,20 @@ fn words(part: &impl Hash) -> BTreeSet<String> {
     words
 }
 
+/// `c` of `a::b::c`.
+fn last_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// The last name of the module that a file with these `imports` calls `module`.
+fn imported<'a>(imports: &'a [String], module: &'a str) -> &'a str {
+    let mut imports = imports.iter().map(|spec| parse_import_spec(spec));
+    let found = imports.find(|(path, alias)| {
+        module == *path || module == alias.unwrap_or_else(|| last_name(path))
+    });
+    last_name(found.map_or(module, |(path, _)| path))
+}
+
 /// Something that an item declares.
 struct Declared {
     /// The method `m` of the type `T<A>` is `T__m`.
@@ -570,7 +584,7 @@ fn declared(item: &Item) -> Vec<Declared> {
         return one.into_iter().collect();
     };
     let head = words(&(&im.trait_name, &im.target_ty));
-    let ty = im.target_ty.split('<').next().unwrap_or_default();
+    let ty = last_name(im.target_ty.split('<').next().unwrap_or_default());
     let methods = im.methods.iter();
     methods
         .map(|f| {
@@ -652,17 +666,18 @@ pub fn build_workspace_context_pack(
     let mut incoming: BTreeMap<(usize, String), BTreeSet<(usize, String)>> = BTreeMap::new();
     for (src_node, refs) in &raw_refs {
         for rname in refs {
+            let imports = &parsed[src_node.0].1.imports;
             let (module, name) = match rname.rsplit_once("::") {
-                Some((module, name)) => (Some(module), name),
+                Some((module, name)) => (Some(imported(imports, module)), name),
                 None => (None, rname.as_str()),
             };
             let named = name_to_nodes.get(name).map_or(&[][..], Vec::as_slice);
-            // `lib::f` is the one in `lib`, and `f` the one in the same file. An alias of a module
-            // says nothing here, so every `f` counts then. No file calls the `main` of another.
+            // `lib::f` is the one in `lib`, and `f` the one in the same file. Without that one,
+            // every `f` counts. No file calls the `main` of another.
             let near: Vec<&(usize, String)> = named
                 .iter()
                 .filter(|(file, _)| match module {
-                    Some(module) => parsed[*file].1.name == module,
+                    Some(module) => last_name(&parsed[*file].1.name) == module,
                     None => *file == src_node.0,
                 })
                 .collect();
