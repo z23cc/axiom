@@ -135,7 +135,7 @@ fn simulate_fn(
                 }
             }
             Verdict::Failed(fault) => {
-                let shrunk = subject.shrink(&case, seed, &fault);
+                let (shrunk, _) = subject.shrink(&case, seed, fault.clone());
                 let replay_seed = format!("sim://0x{seed:016x}");
                 let failure = failure(f, replay_seed, fault, &case, &shrunk);
                 return failed(f, idx + 1, valid_runs + 1, failure);
@@ -224,7 +224,7 @@ fn jit_report(
         NativeRun::Failed(failure) => failure,
         NativeRun::Declined => return None,
     };
-    let shrunk = subject.shrink(&case, seed_after(base, index), &fault);
+    let (shrunk, _) = subject.shrink(&case, seed_after(base, index), fault.clone());
     let count = index as usize + 1;
     let replay_seed = format!("sim://0x{base:016x}/jit/{count}/{}", f.name);
     let failure = failure(f, replay_seed, fault, &case, &shrunk);

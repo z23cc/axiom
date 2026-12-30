@@ -14,6 +14,7 @@ use crate::json;
 use crate::parser::parse_module;
 use crate::runtime::inputs::{Case, Input, NoInput};
 use crate::runtime::sweep::{seed_after, seed_of, NativeRun, Subject, Verdict};
+use crate::smt::{FnVerification, VerifyStatus};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -77,6 +78,17 @@ impl FuzzReport {
         self.with_status(FuzzStatus::Failed).next().is_some()
     }
 
+    /// The functions without a proof for which the fuzzer has no evidence either.
+    pub(crate) fn unchecked(&self, proofs: &[FnVerification]) -> Vec<String> {
+        let proven = |name: &str| {
+            let mut proven = proofs.iter().filter(|v| v.status == VerifyStatus::Proven);
+            proven.any(|v| v.fn_name == name)
+        };
+        let unchecked = self.with_status(FuzzStatus::Inconclusive);
+        let unchecked = unchecked.filter(|f| !proven(&f.fn_name));
+        unchecked.map(|f| f.fn_name.clone()).collect()
+    }
+
     pub fn with_status(&self, status: FuzzStatus) -> impl Iterator<Item = &FnFuzzReport> {
         self.functions.iter().filter(move |f| f.status == status)
     }
@@ -84,6 +96,8 @@ impl FuzzReport {
 
 /// The interpreter runs at most this many random cases for a function.
 const INTERPRETED: u64 = 2_000;
+/// The random cases that the interpreter runs before the native loop does.
+const BEFORE_NATIVE: u64 = 16;
 /// The literal inputs of a function with one number, and of each of the first two numbers.
 const LITERALS: usize = 512;
 const LITERALS_OF_TWO: usize = 24;
@@ -208,7 +222,7 @@ impl Progress {
     }
 
     fn finding(&self, subject: &mut Subject, case: &Case, seed: u64, fault: String) -> FuzzFinding {
-        let shrunk = subject.shrink(case, seed, &fault);
+        let (shrunk, fault) = subject.shrink(case, seed, fault);
         let f = subject.f;
         let inputs = shrunk.describe(&f.params);
         let in_order = f
@@ -243,27 +257,30 @@ fn fuzz_fn(m: &Module, f: &FnDef, iterations: u64) -> FnFuzzReport {
         }
     }
 
-    let first = seed_of(0);
-    match subject.run_native(first, iterations) {
-        NativeRun::Holds(ran) => {
-            progress.engine = "jit_native";
-            progress.tried += iterations;
-            progress.executed += ran;
-            return progress.report(f, None, None);
-        }
-        NativeRun::Failed(failure) => {
-            progress.engine = "jit_native";
-            progress.tried += failure.index + 1;
-            progress.executed += failure.ran_before + 1;
-            let seed = seed_after(first, failure.index);
-            let finding = progress.finding(&mut subject, &failure.case, seed, failure.fault);
-            return progress.report(f, Some(finding), None);
-        }
-        NativeRun::Declined => progress.engine = "interpreter",
-    }
-
     for nth in 0..iterations.min(INTERPRETED) {
         let seed = seed_of(nth);
+        // Native code has no step budget, so a function that ran out of steps stays here.
+        if nth == BEFORE_NATIVE && progress.out_of_steps == 0 {
+            match subject.run_native(seed, iterations - nth) {
+                NativeRun::Holds(ran) => {
+                    progress.engine = "jit_native";
+                    progress.tried += iterations - nth;
+                    progress.executed += ran;
+                    return progress.report(f, None, None);
+                }
+                NativeRun::Failed(failure) => {
+                    progress.engine = "jit_native";
+                    progress.tried += failure.index + 1;
+                    progress.executed += failure.ran_before + 1;
+                    let seed = seed_after(seed, failure.index);
+                    let finding =
+                        progress.finding(&mut subject, &failure.case, seed, failure.fault);
+                    return progress.report(f, Some(finding), None);
+                }
+                NativeRun::Declined => {}
+            }
+        }
+        progress.engine = "interpreter";
         let case = match subject.case(seed) {
             Ok(case) => case,
             Err(NoInput::Refused) => {
@@ -290,7 +307,7 @@ fn literal_cases(subject: &mut Subject) -> Vec<Case> {
     let mut numbers = Vec::new();
     // The numbers of the program come before the ones that every function gets.
     let own = subject.inputs.numbers.iter();
-    let own = own.flat_map(|n| [*n, n - 1, n + 1]);
+    let own = own.flat_map(|n| [*n, n.saturating_sub(1), n.saturating_add(1)]);
     for n in own.chain([0, 1, 2, 3, 7, 15, 31, 63, 100, 255, 1024, 65535]) {
         if !numbers.contains(&n) {
             numbers.push(n);

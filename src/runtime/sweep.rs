@@ -12,7 +12,8 @@ use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
 use crate::runtime::inputs::{Case, Inputs, Lanes, NoInput, Row, LANES};
 use crate::runtime::{Interpreter, Outcome, RuntimeFault};
-use std::borrow::Cow;
+use crate::verify::effects::{collect_block_calls, collect_expr_calls};
+use std::collections::BTreeSet;
 
 const FIRST_SEED: u64 = 0xA10_0000_0001;
 const SEED_STEP: u64 = 0x9E3779B97F4A7C15;
@@ -105,25 +106,34 @@ impl<'m> Subject<'m> {
         }
     }
 
-    fn fails_with(&mut self, case: &Case, seed: u64, fault: &str) -> bool {
-        matches!(self.run(case, seed), Verdict::Failed(found) if found == fault)
+    /// The fault of `case`, if it is `fault`. The index and the length in its text can differ.
+    fn fails_with(&mut self, case: &Case, seed: u64, fault: &str) -> Option<String> {
+        let words = |text: &str| text.replace(|c: char| c.is_ascii_digit(), "");
+        match self.run(case, seed) {
+            Verdict::Failed(found) if words(&found) == words(fault) => Some(found),
+            _ => None,
+        }
     }
 
-    /// The simplest case that was found with the same fault.
-    pub(crate) fn shrink(&mut self, case: &Case, seed: u64, fault: &str) -> Case {
-        let mut best = case.clone();
+    /// The simplest case that was found with the same fault, and what the fault says there.
+    pub(crate) fn shrink(&mut self, case: &Case, seed: u64, fault: String) -> (Case, String) {
+        let mut best = (case.clone(), fault);
         let mut runs = 0;
-        // Native code can fail in the state that earlier cases left behind.
-        if !self.fails_with(&best, seed, fault) {
+        // A fault that only native code has cannot be tried on other cases.
+        if self.fails_with(case, seed, &best.1).is_none() {
             return best;
         }
         loop {
-            let simpler = best.smaller().find(|case| {
+            let simpler = best.0.smaller().find_map(|case| {
                 runs += 1;
-                runs <= SHRINK_RUNS && self.accepts(case) && self.fails_with(case, seed, fault)
+                if runs > SHRINK_RUNS || !self.accepts(&case) {
+                    return None;
+                }
+                let fault = self.fails_with(&case, seed, &best.1)?;
+                Some((case, fault))
             });
             match simpler {
-                Some(case) => best = case,
+                Some(simpler) => best = simpler,
                 None => return best,
             }
         }
@@ -139,7 +149,8 @@ impl<'m> Subject<'m> {
             && f.tier != Tier::Gpu
             && scalar(&f.ret_ty)
             && (f.params.iter()).all(|p| p.mode == ParamMode::Read && scalar(&p.ty))
-            && (f.uses.iter()).all(|u| matches!(u.as_str(), "Clock" | "Rand" | "Fs"))
+            // The cases of a native loop share one world, the ones of the interpreter do not.
+            && f.uses.is_empty()
             && !(self.m.items.iter()).any(|it| matches!(it, Item::Table(_) | Item::ExternFn(_)))
             && !f.ensures.iter().any(has_old)
     }
@@ -177,7 +188,9 @@ impl<'m> Subject<'m> {
         // The interpreter says more about the same fault than native code does.
         let fault = match self.run(&case, seed) {
             Verdict::Failed(fault) => fault,
-            _ => fault,
+            // The fault is in `requires`, so the function does not take these arguments.
+            Verdict::Rejected => return NativeRun::Declined,
+            Verdict::Holds | Verdict::OutOfSteps => fault,
         };
         NativeRun::Failed(NativeFailure {
             index,
@@ -254,11 +267,19 @@ const BROKEN: u64 = 1 << 63;
 
 /// `m` with a `main` that makes the same cases as `Inputs::case` and checks the contract of `f`.
 fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -> Option<Module> {
-    let mut module = crate::acp::guarded_module(&[], Cow::Borrowed(m)).into_owned();
+    let mut module = crate::stdlib::with_referenced_stdlib(m).into_owned();
     module
         .items
         .retain(|it| !matches!(it, Item::Fn(f) if f.name == "main"));
-    let taken = |name: &str| (m.items.iter()).any(|it| matches!(it, Item::Fn(f) if f.name == name));
+    let names: BTreeSet<String> = (module.items.iter())
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        })
+        .flat_map(|f| std::iter::once(&f.name).chain(f.params.iter().map(|p| &p.name)))
+        .cloned()
+        .collect();
+    let taken = |name: &str| names.contains(name);
     let own_name = |name: &str| {
         let mut name = format!("sweep_{name}");
         while taken(&name) {
@@ -268,7 +289,7 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
     };
     let (accepts, clause) = (own_name("accepts"), own_name("clause"));
 
-    // The contract gets functions of its own. Its names cannot meet the ones of the loop there.
+    // The contract gets functions of its own, so its names cannot meet the ones of the loop.
     let function = |name: &str, params, ret_ty, body| FnDef {
         tier: Tier::Shared,
         reactive: false,
@@ -295,21 +316,18 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
         tail: Some(Box::new(tail)),
         span: f.span,
     };
+    let statements = |stmts| Block {
+        stmts,
+        tail: None,
+        span: f.span,
+    };
     let return_unless = |cond: &Expr, value| Stmt::If {
-        cond: Expr::Unary {
-            op: UnaryOp::Not,
-            expr: Box::new(cond.clone()),
+        cond: cond.clone(),
+        then_blk: statements(Vec::new()),
+        else_blk: Some(statements(vec![Stmt::Return {
+            value: Some(value),
             span: f.span,
-        },
-        then_blk: Block {
-            stmts: vec![Stmt::Return {
-                value: Some(value),
-                span: f.span,
-            }],
-            tail: None,
-            span: f.span,
-        },
-        else_blk: None,
+        }])),
         span: f.span,
     };
     let no = Expr::BoolLit(false, f.span);
@@ -317,7 +335,8 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
     let body = block(requires.collect(), Expr::BoolLit(true, f.span));
     let accepts_fn = function(&accepts, f.params.clone(), TypeExpr::Bool, body);
 
-    let result = f.ensures_bind.clone().unwrap_or("ret".into());
+    let result = f.ensures_bind.clone();
+    let result = result.unwrap_or_else(|| own_name("result"));
     let mut params = f.params.clone();
     for param in &mut params {
         if param.name == result {
@@ -336,7 +355,27 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
     let body = block(ensures.collect(), number(0));
     let clause_fn = function(&clause, params, TypeExpr::U64, body);
 
-    let source = loop_source(f, inputs, first, count, &accepts, &clause);
+    // `accepts` and `clause` check the contract of the call that the loop makes, and the functions
+    // check the ones of all other calls.
+    let called = calls_from(&module, &f.name);
+    let mut body_of_f = f.name.clone();
+    let mut checked = Vec::new();
+    for item in &mut module.items {
+        match item {
+            Item::Fn(g) if called.contains(&g.name) && has_contract(g) => {
+                let body = own_name(&format!("body_{}", g.name));
+                if g.name == f.name {
+                    body_of_f = body.clone();
+                }
+                checked.push(Item::Fn(split_contract(g, body, own_name("result"))?));
+            }
+            Item::Impl(methods) if methods.methods.iter().any(has_contract) => return None,
+            _ => {}
+        }
+    }
+    module.items.extend(checked);
+
+    let source = loop_source(f, &body_of_f, inputs, first, count, &accepts, &clause);
     let loop_items = parse_module(&source).ok()?.items;
     module.items.extend(loop_items);
     module.items.push(Item::Fn(accepts_fn));
@@ -344,8 +383,103 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
     Some(module)
 }
 
+fn has_contract(f: &FnDef) -> bool {
+    !f.requires.is_empty() || !f.ensures.is_empty()
+}
+
+/// `name` and the functions that it calls, directly or through others.
+fn calls_from(m: &Module, name: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::from([name.to_string()]);
+    let mut open = vec![name.to_string()];
+    while let Some(name) = open.pop() {
+        let mut calls = BTreeSet::new();
+        for item in &m.items {
+            match item {
+                Item::Fn(f) if f.name == name => {
+                    collect_block_calls(&f.body, &mut calls);
+                    for clause in f.requires.iter().chain(&f.ensures) {
+                        collect_expr_calls(clause, &mut calls);
+                    }
+                }
+                // Which method a call means is not known here.
+                Item::Impl(methods) => {
+                    for method in &methods.methods {
+                        collect_block_calls(&method.body, &mut calls);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for call in calls {
+            let Some(name) = call.strip_prefix("fn:") else {
+                continue;
+            };
+            if found.insert(name.into()) {
+                open.push(name.into());
+            }
+        }
+    }
+    found
+}
+
+/// Moves the body of `f` into the function `body`, which this returns. What stays asserts the
+/// contract around a call of it. `None` if a program cannot write that.
+fn split_contract(f: &mut FnDef, body: String, result: String) -> Option<FnDef> {
+    let takes = f.params.iter().any(|p| p.mode == ParamMode::Take);
+    if !f.type_params.is_empty()
+        || !f.fails.is_empty()
+        || f.ensures.iter().any(has_old)
+        || (takes && !f.ensures.is_empty())
+    {
+        return None;
+    }
+    let span = f.span;
+    let call = |callee: &str, args| Expr::Call {
+        callee: callee.into(),
+        args,
+        span,
+    };
+    let assert = |clause: Expr| Stmt::ExprStmt {
+        expr: call("assert", vec![CallArg::read(clause)]),
+        span,
+    };
+    let args = f.params.iter().map(|p| CallArg {
+        mode: p.mode,
+        expr: Expr::Var(p.name.clone(), span),
+        span,
+    });
+    let value = call(&body, args.collect());
+    let mut stmts: Vec<Stmt> = f.requires.drain(..).map(assert).collect();
+    let tail = if f.ensures.is_empty() {
+        value
+    } else {
+        let name = f.ensures_bind.take().unwrap_or(result);
+        if f.params.iter().any(|p| p.name == name) {
+            return None;
+        }
+        stmts.push(Stmt::Let {
+            mutable: false,
+            name: name.clone(),
+            ty: Some(f.ret_ty.clone()),
+            value,
+            span,
+        });
+        stmts.extend(f.ensures.drain(..).map(assert));
+        Expr::Var(name, span)
+    };
+    let mut inner = f.clone();
+    inner.name = body;
+    f.body = Block {
+        stmts,
+        tail: Some(Box::new(tail)),
+        span,
+    };
+    Some(inner)
+}
+
 fn loop_source(
     f: &FnDef,
+    body: &str,
     inputs: &Inputs,
     first: u64,
     count: u64,
@@ -425,7 +559,7 @@ fn loop_source(
         format!("{args}, result")
     };
     let clauses = f.ensures.len().max(1);
-    let (name, ret) = (&f.name, f.ret_ty.display());
+    let ret = f.ret_ty.display();
     format!(
         "module sweep
 fn main() -> u64{uses} {{
@@ -437,7 +571,7 @@ fn main() -> u64{uses} {{
         let mut state: u64 = seed;
         if seed == 0 {{ state = {SEED_STEP}; }}
 {draws}        if {accepts}({args}) {{
-            let result: {ret} = {name}({args});
+            let result: {ret} = {body}({args});
             let broken: u64 = {clause}({result_args});
             if broken != 0 {{
                 return {BROKEN} | ((index * {count} + ran) * {clauses} + broken - 1);

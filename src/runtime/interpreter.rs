@@ -485,9 +485,7 @@ impl<'a> Interpreter<'a> {
                 .record_trace(f.span.line, "call", format!("enter fn {}", name), &env);
         }
 
-        let accepted = self.check_requires(&f, &mut env);
-        self.rejected |= self.depth == 1 && accepted.is_err();
-        accepted?;
+        self.check_requires(&f, &mut env)?;
 
         let on_entry = self.state_on_entry(name, &mut env);
         let of_caller = std::mem::replace(&mut self.on_entry, on_entry);
@@ -584,9 +582,22 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<(), RuntimeFault> {
         for req in &f.requires {
-            let holds = self.eval_own_body(req, env)?.as_bool() == Some(true);
+            let holds = self.eval_own_body(req, env);
+            // A broken rule of a function that `req` calls is a fault, not a refusal.
+            let broken_inside = matches!(
+                holds,
+                Err(RuntimeFault::RequiresViolated(_)
+                    | RuntimeFault::EnsuresViolated(_)
+                    | RuntimeFault::InvariantViolated(_)
+                    | RuntimeFault::DecreasesViolated(_)
+                    | RuntimeFault::AssertionFailed(_))
+            );
+            let entry = self.depth == 1;
+            self.rejected |= entry && holds.is_err() && !broken_inside;
+            let holds = holds?.as_bool() == Some(true);
             self.observe_condition(req, holds);
             if !holds {
+                self.rejected |= entry;
                 let rs = fmt::format_expr(req);
                 let detail = format!("requires violated: {}", rs);
                 self.world

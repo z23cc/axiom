@@ -269,6 +269,13 @@ impl Case {
     /// A test that makes this call, or `None` if a program cannot write the arguments.
     pub(crate) fn regression_test(&self, f: &FnDef) -> Option<String> {
         let mut lets = Vec::new();
+        for (table, rows) in &self.tables {
+            for row in rows {
+                let columns = row.iter().map(|(_, value)| value.to_source(&mut lets));
+                let columns: Option<Vec<_>> = columns.collect();
+                lets.push(format!("{table}.insert({});", columns?.join(", ")));
+            }
+        }
         let mut args = Vec::new();
         for (param, arg) in f.params.iter().zip(&self.args) {
             let source = arg.to_source(&mut lets)?;
@@ -344,10 +351,10 @@ fn rows_near(numbers: &[i128], min: i128, max: i128) -> Vec<Row> {
         }
     };
     for &n in numbers {
-        row(n - 1, n + 1);
+        row(n.saturating_sub(1), n.saturating_add(1));
     }
     for pair in numbers.windows(2) {
-        row(pair[0] + 1, pair[1] - 1);
+        row(pair[0].saturating_add(1), pair[1].saturating_sub(1));
     }
     row(0, 24);
     rows
@@ -363,7 +370,8 @@ struct Draws {
 impl Draws {
     fn number(&mut self, lanes: &Lanes) -> u64 {
         // The first number takes the lane of the case. The other ones take each mix of lanes.
-        let lane = (self.case + self.numbers * (self.case / LANES)) % LANES;
+        let step = self.numbers.wrapping_mul(self.case / LANES);
+        let lane = self.case.wrapping_add(step) % LANES;
         self.numbers += 1;
         draw(&lanes[lane as usize], self.world.next_u64())
     }
