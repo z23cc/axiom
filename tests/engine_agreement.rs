@@ -3,7 +3,7 @@
 mod engines;
 mod support;
 
-use engines::{agree, ALL};
+use engines::{agree, refused, runs, ALL};
 
 /// The program ends with `fault` on every engine that compiles it.
 fn stops(source: &str, fault: &str, native_exit: i32) {
@@ -224,4 +224,208 @@ fn a_failed_assertion_in_a_task_ends_the_program() {
         102,
     );
     assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+}
+
+#[test]
+fn equality_is_by_value_and_ignores_names() {
+    for (source, value) in [
+        // Source code can use the names that the compiler once gave its functions.
+        (
+            r#"struct P { x: u64, y: u64 }
+
+fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = P { x: 3, y: 5 }; let __ax_eq_P = |x,y| true;  if a == b { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"struct P { x: u64 }
+fn __ax_eq_P(a: P,b: P) -> bool { false }
+fn main() -> u64 { let a = P { x: 4 }; if a == a && __ax_eq_P(a,a) { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"struct P { x: u64 }
+fn __ax_eq_P() -> u64 { 33 }
+fn main() -> u64 { let a = P { x: 4 }; if a == a { __ax_eq_P() } else { 22 } }"#,
+            33,
+        ),
+        (
+            r#"struct P { x: f64 }
+fn main() -> u64 { let a = P { x: 1.0 }; let b = P { x: 1.0000000001 }; if a == b { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"struct P { x: f64 }
+fn main() -> u64 { let a = P { x: -0.0 }; let b = P { x: 0.0 }; if a == b { 11 } else { 22 } }"#,
+            11,
+        ),
+        (
+            r#"struct P { x: f64 }
+fn main() -> u64 { let a = P { x: 0.0 / 0.0 }; if a == a { 11 } else { 22 } }"#,
+            22,
+        ),
+        // Containers compare by identity.
+        (
+            r#"struct H { v: Vec }
+fn main() -> u64 { let a = H { v: [1] }; let b = H { v: [1] }; if a == b { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"struct H { v: Vec }
+fn main() -> u64 { let a = H { v: [1] }; if a == a { 11 } else { 22 } }"#,
+            11,
+        ),
+        (
+            r#"struct P { x: u64, y: u64 }
+fn inc(mut a: P) -> P { a.y = a.y + 1; P { x: 3, y: a.y } }
+fn main() -> u64 { let mut a = P { x: 3, y: 4 }; if a == inc(mut a) { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"enum E { A { x: u64 }, B }
+fn main() -> u64 { let a = E.A { x: 3 }; let b = E.A { x: 4 }; if a == b { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"struct P { x: u64, y: u64 }
+fn compare(f: fn(P, P) -> bool, a: P, b: P) -> bool { f(a,b) }
+fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = P { x: 3, y: 5 };  if compare(|x, y| x == y, a, b) { 11 } else { 22 } }"#,
+            22,
+        ),
+        (
+            r#"struct P { x: u64, y: u64 }
+fn main() -> u64 {
+    let eq = comptime(P { x: 3, y: 4 } == P { x: 3, y: 5 });
+    if eq { 11 } else { 22 }
+}"#,
+            22,
+        ),
+        // A parameter can have the name of another function.
+        (
+            r#"fn inc(x: u64) -> u64 { x + 1 }
+fn dec(x: u64) -> u64 { x - 1 }
+fn app(inc: fn(u64) -> u64, x: u64) -> u64 { inc(x) }
+fn main() -> u64 { app(dec, 10) * 100 + app(inc, 10) }"#,
+            911,
+        ),
+        (
+            "fn main() -> u64 {
+                let a: i32 = 7; let b: i64 = 7; let c: u8 = 7; let d: u64 = 7;
+                if a == b && c == d && a == d { 42 } else { 0 }
+            }",
+            42,
+        ),
+        (
+            "enum E { A { x: u64 }, B }
+            fn same(a: E, b: E) -> bool { a == b }
+            fn main() -> u64 { if same(E.A { x: 3 }, E.B) { 11 } else { 22 } }",
+            22,
+        ),
+        // A number on the left side keeps the value from before the call.
+        (
+            "fn bump(mut a: u64) -> u64 { a = a + 1; 4 }
+            fn main() -> u64 { let mut a = 4; if a == bump(mut a) { a } else { 99 } }",
+            5,
+        ),
+    ] {
+        agree(&format!("module equality\n{source}"), value);
+    }
+    // Wasm has no tables.
+    runs(
+        r#"module m
+table Log { v: u64 }
+struct P { x: u64, y: u64 }
+struct G { tag: u64 }
+impl Drop for G {
+    fn drop(self) uses { Log } {
+        Log.insert(self.tag);
+    }
+}
+fn make_g<Tag>(t: Tag, n: u64) -> G { G { tag: n } }
+fn main() -> u64 uses { Log } {
+    let p1 = P { x: 1, y: 2 };
+    let p2 = P { x: 1, y: 3 };
+    let eq = make_g(p1 == p2, 1) == make_g(p1 == p2, 2);
+    let n = Log.len();
+    if !eq { n * 100 } else { 999 }
+}"#,
+        ALL,
+        "200",
+    );
+}
+
+#[test]
+fn assert_eq_compares_like_an_assertion() {
+    let source = "module equality
+        struct Pair { x: u64, y: u64 }
+        fn main() -> u64 { assert_eq(Pair { x: 1, y: 2 }, Pair { x: 1, y: 3 }); 42 }";
+    stops(source, "assertion failed", 102);
+    let (_, err) = support::cli(source, &["run"], 2);
+    assert!(err.contains("assert_eq failed"), "{err}");
+}
+
+#[test]
+fn comparisons_without_one_meaning_are_refused() {
+    for (source, code) in [
+        (
+            r#"struct P { x: u64, y: u64 }
+struct Q { x: u64, y: u64 }
+fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = Q { x: 3, y: 4 }; if a == b { 11 } else { 22 } }"#,
+            "TYPE_MISMATCH",
+        ),
+        (
+            "fn main() -> u64 { assert_eq(1, true); 42 }",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "fn main() -> u64 { assert_eq(\"1\", 1); 42 }",
+            "TYPE_MISMATCH",
+        ),
+        (
+            r#"struct G { tag: u64 }
+impl Drop for G {
+    fn drop(self) {}
+}
+struct P { g: G, y: u64 }
+fn inc(mut a: P) -> P {
+    a.y = a.y + 1;
+    P { g: G { tag: 1 }, y: a.y }
+}
+fn main() -> u64 {
+    let mut a = P { g: G { tag: 1 }, y: 4 };
+    if a == inc(mut a) { 11 } else { 22 }
+}"#,
+            "MVS_ALIASING_VIOLATION",
+        ),
+        (
+            r#"struct P { v: Vec, y: u64 }
+fn inc(mut a: P) -> P {
+    a.y = a.y + 1;
+    let mut v = Vec.new();
+    v.push(1);
+    P { v: v, y: a.y }
+}
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(1);
+    let mut a = P { v: v, y: 4 };
+    if a == inc(mut a) { 11 } else { 22 }
+}"#,
+            "MVS_ALIASING_VIOLATION",
+        ),
+    ] {
+        refused(&format!("module equality\n{source}"), code);
+    }
+}
+
+#[test]
+fn an_exit_ends_the_program_with_its_status() {
+    let source = "module exits
+        fn main() -> u64 uses { Io, Console } {
+            Console.print(\"before\"); Io.exit(7); Console.print(\"after\"); 0
+        }";
+    // The interpreter reports a fault instead.
+    for args in &ALL[1..] {
+        let (out, err) = support::cli(source, args, 7);
+        assert!(out.trim_end().ends_with("before"), "{args:?}: {out}{err}");
+    }
 }

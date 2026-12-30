@@ -742,6 +742,16 @@ mod hal_tests {
     use super::*;
 
     #[test]
+    fn a_checked_call_returns_a_value_or_the_fault() {
+        for _ in 0..2 {
+            let big = checked_call(|| unsafe { axiom_tensor_zeros(u64::MAX, 4) });
+            assert_eq!(big, Err(JitError::Fault("arithmetic overflow".into())));
+            let rows = checked_call(|| unsafe { axiom_tensor_rows(axiom_tensor_zeros(2, 3)) });
+            assert_eq!(rows, Ok(2));
+        }
+    }
+
+    #[test]
     fn virtual_hal_deterministic_clock_time_and_rng_and_restores_real_on_drop() {
         // Concurrent simulation tests may enter their own virtual HAL
         // between samples. Inspect global state under the same lock.

@@ -473,32 +473,60 @@ pub fn recommended_parallelism() -> usize {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_worker_does_not_keep_a_pipe_of_another_thread_open() {
         use std::io::Read;
-        use std::os::fd::FromRawFd;
+        use std::os::fd::{AsRawFd, FromRawFd};
         use std::time::{Duration, Instant};
+        #[repr(C)]
+        struct Limit {
+            soft: u64,
+            hard: u64,
+        }
         extern "C" {
             fn pipe(ends: *mut i32) -> i32;
+            fn dup2(from: i32, to: i32) -> i32;
             fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            fn getrlimit(resource: i32, limit: *mut Limit) -> i32;
+            fn setrlimit(resource: i32, limit: *const Limit) -> i32;
         }
         const F_SETFL: i32 = 4;
-        const O_NONBLOCK: i32 = 4;
-        let mut ends = [0i32; 2];
-        // A new pipe is inheritable, as between `pipe` and `fcntl` in the standard library.
-        assert_eq!(unsafe { pipe(ends.as_mut_ptr()) }, 0);
-        let [mut reader, writer] = ends.map(|fd| unsafe { std::fs::File::from_raw_fd(fd) });
-        let worker = Z3Session::spawn().unwrap();
-        drop(writer);
-        unsafe { fcntl(ends[0], F_SETFL, O_NONBLOCK) };
-        // Programs that other tests start now can hold the pipe too, but they end soon.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while reader.read(&mut [0]).is_err() {
-            assert!(Instant::now() < deadline, "the worker holds the write end");
-            std::thread::sleep(Duration::from_millis(20));
+        const O_NONBLOCK: i32 = if cfg!(target_os = "macos") { 4 } else { 0o4000 };
+        const RLIMIT_NOFILE: i32 = if cfg!(target_os = "macos") { 8 } else { 7 };
+        const HIGH: i32 = 1500;
+        for high in [false, true] {
+            let mut ends = [0i32; 2];
+            // A new pipe is inheritable, as between `pipe` and `fcntl` in the standard library.
+            assert_eq!(unsafe { pipe(ends.as_mut_ptr()) }, 0);
+            let [mut reader, mut writer] = ends.map(|fd| unsafe { std::fs::File::from_raw_fd(fd) });
+            if high {
+                // The descriptor stays open when the limit falls below its number again.
+                let mut limit = Limit { soft: 0, hard: 0 };
+                assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+                let raised = Limit {
+                    soft: limit.soft.max(2048),
+                    ..limit
+                };
+                assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &raised) }, 0);
+                assert_eq!(unsafe { dup2(writer.as_raw_fd(), HIGH) }, HIGH);
+                writer = unsafe { std::fs::File::from_raw_fd(HIGH) };
+                assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+            }
+            let worker = Z3Session::spawn().unwrap();
+            drop(writer);
+            unsafe { fcntl(ends[0], F_SETFL, O_NONBLOCK) };
+            // Programs that other tests start now can hold the pipe too, but they end soon.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while reader.read(&mut [0]).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the worker holds the write end, high: {high}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(worker);
         }
-        drop(worker);
     }
 
     #[test]

@@ -270,3 +270,61 @@ fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
         );
     }
 }
+
+#[test]
+fn a_run_that_ends_early_leaves_nothing_for_the_next_one() {
+    use axiom::backend::inc_jit::IncrementalJitEngine;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let (done, completion) = channel();
+    let worker = std::thread::spawn(move || {
+        let mut engine = IncrementalJitEngine::new();
+        let mut run = |body: &str| {
+            let source = format!("module early\nfn main() -> u64 {{ {body} }}");
+            let run = engine.run_incremental(&parse_module(&source).unwrap());
+            run.map(|r| r.value)
+        };
+        for body in [
+            r#"let doc = Json.parse("{\"a\": 1}"); assert(false); 0"#,
+            "let t = Tensor.fill(2, 2, 1.5); assert(false); 0",
+            "let k = KvCache.new(4, 2); assert(false); 0",
+            r#"let g = Gguf.new(); g.add_tensor("w", Tensor.fill(2, 2, 1.0)); assert(false); 0"#,
+        ] {
+            let fault = JitError::Fault("assertion failed".into());
+            assert_eq!(run(body), Err(fault), "{body}");
+            let memory = run("Mem.live_allocs() * 100 + Mem.freed_allocs()");
+            assert_eq!(memory, Ok(JitValue::U64(0)), "after {body}");
+        }
+        assert_eq!(run("Io.exit(7); 0"), Err(JitError::Exit(7)));
+        assert_eq!(
+            run("let c = Channel<u64>.new(); spawn { Io.exit(5); } c.recv()"),
+            Err(JitError::Exit(5))
+        );
+        let arena = "arena { let v = [10, 20, 30, 40]; } Arena.freed_bytes()";
+        let first = run(arena);
+        assert!(matches!(first, Ok(JitValue::U64(1..))), "{first:?}");
+        assert_eq!(run(arena), first);
+        done.send(()).unwrap();
+    });
+    if let Err(RecvTimeoutError::Timeout) =
+        completion.recv_timeout(std::time::Duration::from_secs(20))
+    {
+        panic!("a run did not end");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_module_that_the_jit_does_not_support_is_not_a_fault() {
+    let module = parse_module(
+        "module wide
+         enum Reply { Empty, Found { n: u64, score: u64 } }
+         fn found(n: u64) -> Reply { Reply.Found { n: n, score: 1 } }
+         fn main() -> u64 { if found(1) == found(2) { 1 } else { 0 } }",
+    )
+    .unwrap();
+    let error = axiom::backend::inc_jit::IncrementalJitEngine::new()
+        .run_incremental(&module)
+        .unwrap_err();
+    assert!(matches!(error, JitError::Unsupported(_)), "{error:?}");
+}
