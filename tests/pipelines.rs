@@ -441,6 +441,60 @@ fn lane_sum_wraps_with_invariants_across_rounds_and_tails() {
 }
 
 #[test]
+fn lane_sum_shifts_masks_and_flips_across_rounds_and_tails() {
+    let sum = "fn sum(len: u64, mask: u64, flip: u64, k: u64, b: u64) -> u64 {
+        let mut v = Vec.with_capacity(len);
+        for i in 0..len { v.push(i *% 11400714819323198485); }
+        let n = v.len();
+        let mut acc = 7;
+        for i in 0..n {
+            let x = v.get(i);
+            acc = acc +% ((((x >> 7) & mask) ^ flip) *% k +% b);
+        }
+        acc
+    }";
+    let high = 1u64 << 63;
+    let (mask, flip, k, b) = (0x8155_5555_5555_5555u64, high | 21, u64::MAX - 2, high | 17);
+    let mut cases = Vec::new();
+    for n in [
+        0, 1, 3, 4, 5, 7, 8, 12, 13, 15, 16, 17, 19, 20, 23, 24, 25, 31, 32, 33, 257,
+    ] {
+        let value = (0u64..n).fold(7u64, |a, i| {
+            let x = i.wrapping_mul(11400714819323198485);
+            let lane = ((x >> 7) & mask) ^ flip;
+            a.wrapping_add(lane.wrapping_mul(k).wrapping_add(b))
+        });
+        cases.push((
+            format!("sum({n}, {mask}, {flip}, {k}, {b})"),
+            value.to_string(),
+        ));
+    }
+    let checks: Vec<_> = cases
+        .iter()
+        .map(|(body, value)| ("u64", body.as_str(), value.as_str()))
+        .collect();
+    all_give_with(sum, &checks);
+}
+
+#[test]
+fn lane_sum_shifts_a_signed_lane() {
+    let sum = "fn sum(k: i64, b: i64) -> i64 {
+        let mut v = Vec.with_capacity(19);
+        for i in 0..19 { v.push(i -% 7); }
+        let n = v.len();
+        let mut acc = -3;
+        for i in 0..n {
+            let x = v.get(i);
+            acc = acc +% (((x ^ k) >> 3) *% b);
+        }
+        acc
+    }";
+    // Seven lanes are below zero. With eight, the error of an unsigned shift by 3 would wrap to zero.
+    let value = (-7i64..12).fold(-3i64, |a, x| a.wrapping_add(((x ^ 5) >> 3).wrapping_mul(3)));
+    all_give_with(sum, &[("i64", "sum(5, 3)", &value.to_string())]);
+}
+
+#[test]
 fn lane_sum_preserves_spilled_invariants() {
     let sum = "fn sum(len: u64, k: u64, b: u64, mask: u64, p: u64, q: u64, r: u64, s: u64) -> u64 {
         let a = p ^ q;
@@ -452,7 +506,7 @@ fn lane_sum_preserves_spilled_invariants() {
         let n = v.len();
         for i in 0..n {
             let x = v.get(i);
-            acc = acc +% ((x & mask) *% k +% b);
+            acc = acc +% (((x & mask) ^ b) *% k +% 11);
         }
         acc +% n +% k +% b +% mask
     }";
@@ -461,7 +515,7 @@ fn lane_sum_preserves_spilled_invariants() {
     let start = (p ^ q) + (q ^ r) + (r ^ s) + p + q + r + s;
     let acc = (0..n).fold(start, |a, i| {
         let x = i.wrapping_mul(9223372036854775809);
-        a.wrapping_add((x & mask).wrapping_mul(k).wrapping_add(b))
+        a.wrapping_add(((x & mask) ^ b).wrapping_mul(k).wrapping_add(11))
     });
     let value = acc
         .wrapping_add(n)
@@ -494,7 +548,12 @@ fn lane_sum_accepts_signed_coefficients() {
 #[test]
 fn lane_sum_checks_each_unproven_map_for_overflow() {
     // The only overflowing element is in the first round or in the scalar tail.
-    for (bad, k) in [(5, 2), (18, 1)] {
+    for (bad, map, k, b) in [
+        (5, "x * k + b", 2, 1),
+        (18, "x * k + b", 1, 1),
+        (5, "(x ^ k) * b", 1, 2),
+        (18, "(x ^ k) * b", 1, 2),
+    ] {
         let source = format!(
             "module m
             fn sum(k: u64, b: u64) -> u64 {{
@@ -502,9 +561,9 @@ fn lane_sum_checks_each_unproven_map_for_overflow() {
                 for i in 0..19 {{
                     v.push(if i == {bad} {{ 18446744073709551615 }} else {{ i }});
                 }}
-                v.map(|x| x * k + b).fold(0, |a, y| a +% y)
+                v.map(|x| {map}).fold(0, |a, y| a +% y)
             }}
-            fn main() -> u64 {{ sum({k}, 1) }}"
+            fn main() -> u64 {{ sum({k}, {b}) }}"
         );
         let engines = ENGINES
             .iter()

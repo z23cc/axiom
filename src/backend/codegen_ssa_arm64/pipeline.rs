@@ -763,10 +763,17 @@ mod tests {
     enum Kernel {
         Scalar,
         ConstantAffine,
-        Plain,
-        Masked,
-        SpilledMask,
+        Lane(&'static [u32]),
+        SignedShift,
+        SpilledOperands,
     }
+
+    const ADD: u32 = 0x4ee0_8400;
+    const AND: u32 = 0x4e20_1c00;
+    const ORR: u32 = 0x4ea0_1c00;
+    const EOR: u32 = 0x6e20_1c00;
+    const USHR_7: u32 = 0x6f79_0400;
+    const SSHR_3: u32 = 0x4f7d_0400;
 
     fn check_lane_sum(source: &str, expected: Kernel) {
         use Kernel::*;
@@ -776,10 +783,13 @@ mod tests {
             panic!("expected function")
         };
         let lowering = SsaLowering::new(&module);
-        for (path, ssa) in [
-            ("direct", lowering.for_codegen_with_proof(f, false).unwrap()),
-            ("full", lowering.lower_full(f, false, &mut 0).unwrap().0),
-        ] {
+        // Only full SSA lowers the mixed u64 element and i64 operand in the signed shift.
+        let mut paths = Vec::new();
+        if expected != SignedShift {
+            paths.push(("direct", lowering.for_codegen_with_proof(f, false).unwrap()));
+        }
+        paths.push(("full", lowering.lower_full(f, false, &mut 0).unwrap().0));
+        for (path, ssa) in paths {
             let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
             assert_eq!(
                 code.loops_vectorized,
@@ -792,38 +802,45 @@ mod tests {
                 .words
                 .windows(2)
                 .position(|w| w == [0xacc1_0460, 0xacc1_0c62]);
-            assert_eq!(
-                top.is_some(),
-                matches!(expected, Plain | Masked | SpilledMask),
-                "{path}: {source}"
+            let ops: &[u32] = match expected {
+                Scalar | ConstantAffine => {
+                    assert!(top.is_none(), "{path}: {source}");
+                    continue;
+                }
+                Lane(ops) => ops,
+                SignedShift => &[EOR, SSHR_3],
+                SpilledOperands => &[AND, EOR],
+            };
+            let top = top.unwrap_or_else(|| panic!("{path}: {source}"));
+            assert!(
+                code.words[..top].contains(&0xd65f_03c0),
+                "no RET before kernel: {path}: {source}"
             );
-            if let Some(top) = top {
-                // Count ADD .2D and AND .16B in the round, excluding the horizontal reduction.
-                let mut adds = 0;
-                let mut ands = 0;
-                for word in &code.words[top + 2..] {
-                    match word & 0xffe0_fc00 {
-                        0x4ee0_8400 => adds += 1,
-                        0x4e20_1c00 => ands += 1,
-                        _ => break,
-                    }
-                }
-                assert_eq!(adds, 4, "{path}: {source}");
-                assert_eq!(
-                    ands,
-                    if expected == Plain { 0 } else { 4 },
-                    "{path}: {source}"
-                );
-                if expected == SpilledMask {
-                    assert!(code.spills_used > 0, "{path}: {source}");
-                    // LDR X0, [X29, #slot*8] followed by DUP V5.2D, X0.
-                    assert!(
-                        code.words[..top]
-                            .windows(2)
-                            .any(|w| w[0] & 0xffc0_03ff == 0xf940_03a0 && w[1] == 0x4e08_0c05),
-                        "{path}: {source}"
-                    );
-                }
+
+            // Ignore register fields but keep the shift amount. Each vector ends with ADD .2D.
+            let round: Vec<_> = code.words[top + 2..]
+                .iter()
+                .map_while(|word| match word & 0xffe0_fc00 {
+                    op @ (ADD | AND | ORR | EOR) => Some(op),
+                    _ => match word & 0xffff_fc00 {
+                        op @ (USHR_7 | SSHR_3) => Some(op),
+                        _ => None,
+                    },
+                })
+                .collect();
+            let mut steps = ops.to_vec();
+            steps.push(ADD);
+            assert_eq!(round, steps.repeat(4), "{path}: {source}");
+            if expected == SpilledOperands {
+                assert!(code.spills_used >= 2, "{path}: {source}");
+                // LDR X0, [X29, #slot*8] followed by DUP V5.2D or V4.2D, X0.
+                let reload = |dup| {
+                    code.words[..top]
+                        .windows(2)
+                        .find(|w| w[0] & 0xffc0_03ff == 0xf940_03a0 && w[1] == dup)
+                        .unwrap_or_else(|| panic!("missing DUP {dup:x}: {path}: {source}"))[0]
+                };
+                assert_ne!(reload(0x4e08_0c05), reload(0x4e08_0c04), "{path}: {source}");
             }
         }
     }
@@ -836,14 +853,22 @@ mod tests {
                 let mut v = Vec.with_capacity(len);
                 for i in 0..len { v.push(i); }";
         for (delta, expected) in [
-            ("x +% b", Plain),
-            ("x *% k +% b", Plain),
-            ("x & 255", Masked),
-            ("x & k", Masked),
-            ("(x & 1023) *% k +% b", Masked),
-            ("x << k", Plain),
-            ("x % 1024", Masked),
-            ("(x & 1023) * 3 + 1", Masked),
+            ("x +% b", Lane(&[])),
+            ("x *% k +% b", Lane(&[])),
+            ("x & 255", Lane(&[AND])),
+            ("x & k", Lane(&[AND])),
+            ("x ^ k", Lane(&[EOR])),
+            ("x | k", Lane(&[ORR])),
+            ("x >> 7", Lane(&[USHR_7])),
+            ("(x >> 7) & 255", Lane(&[USHR_7, AND])),
+            ("((x >> 7) & k) *% b +% 1", Lane(&[USHR_7, AND])),
+            ("(x & k) ^ b", Lane(&[AND, EOR])),
+            ("(((x & k) ^ b) | 5) & 127", Lane(&[AND, EOR, ORR, AND])),
+            ("((((x & k) ^ b) | 5) & 127) ^ 17", Scalar),
+            ("(x & 1023) *% k +% b", Lane(&[AND])),
+            ("x << k", Lane(&[])),
+            ("x % 1024", Lane(&[AND])),
+            ("(x & 1023) * 3 + 1", Lane(&[AND])),
             ("x *% 3 +% 1", ConstantAffine),
             ("x * k + b", Scalar),
             ("(x & 7) *% k +% x", Scalar),
@@ -872,7 +897,7 @@ mod tests {
             );
         }
         for (chain, expected) in [
-            ("map(|x| x *% k +% b).fold(0, |a, y| a +% y)", Plain),
+            ("map(|x| x *% k +% b).fold(0, |a, y| a +% y)", Lane(&[])),
             ("map(|x| x & 255).fold(0, |a, y| a + y)", Scalar),
             ("map(|x| x & 255).fold(0, |a, y| a ^ y)", Scalar),
             ("filter(|x| x > k).fold(0, |a, y| a +% y)", Scalar),
@@ -883,7 +908,45 @@ mod tests {
     }
 
     #[test]
-    fn lane_sum_reloads_a_spilled_mask() {
+    fn lane_sum_needs_two_rounds_at_a_constant_limit() {
+        for (limit, expected) in [(15, Kernel::Scalar), (16, Kernel::Lane(&[EOR]))] {
+            check_lane_sum(
+                &format!(
+                    "module m
+                    fn sum(k: u64) -> u64 {{
+                        let mut v = Vec.with_capacity({limit});
+                        for i in 0..{limit} {{ v.push(i); }}
+                        let mut acc = 0;
+                        for i in 0..{limit} {{ acc = acc +% (v.get_unchecked(i) ^ k); }}
+                        acc
+                    }}"
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn lane_sum_shifts_a_signed_lane() {
+        check_lane_sum(
+            "module m
+             fn sum(k: i64, b: i64) -> i64 {
+                 let mut v = Vec.with_capacity(19);
+                 for i in 0..19 { v.push(i -% 7); }
+                 let n = v.len();
+                 let mut acc = -3;
+                 for i in 0..n {
+                     let x = v.get(i);
+                     acc = acc +% (((x ^ k) >> 3) *% b);
+                 }
+                 acc
+             }",
+            Kernel::SignedShift,
+        );
+    }
+
+    #[test]
+    fn lane_sum_reloads_spilled_operands() {
         check_lane_sum(
             "module m
              fn sum(len: u64, k: u64, b: u64, mask: u64, p: u64, q: u64, r: u64, s: u64) -> u64 {
@@ -896,11 +959,11 @@ mod tests {
                  let n = v.len();
                  for i in 0..n {
                      let x = v.get(i);
-                     acc = acc +% ((x & mask) *% k +% b);
+                     acc = acc +% (((x & mask) ^ b) *% k +% 11);
                  }
                  acc +% n +% k +% b +% mask
              }",
-            Kernel::SpilledMask,
+            Kernel::SpilledOperands,
         );
     }
 }
