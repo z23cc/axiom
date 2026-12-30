@@ -247,7 +247,7 @@ impl<'a> Cluster<'a> {
         count: usize,
         seed: u64,
         expected_sum: Option<u64>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Stop> {
         let mut nodes = Vec::with_capacity(count);
         let mut in_flight = Vec::new();
         for id in 0..count as u64 {
@@ -255,7 +255,7 @@ impl<'a> Cluster<'a> {
             node.world.node_id = id;
             let mut args = [Value::U64(id), Value::U64(count as u64)];
             node.call_fn("on_init", &mut args)
-                .map_err(|e| format!("on_init failed on node {id}: {}", e.display()))?;
+                .map_err(|fault| Stop::of(format!("on_init failed on node {id}"), fault))?;
             in_flight.append(&mut node.world.outbox);
             nodes.push(node);
         }
@@ -378,15 +378,25 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
             let mut args = [Value::U64(cfg.num_nodes as u64)];
             match probe.call_fn(name, &mut args) {
                 Ok(Value::U64(v)) => Ok(v),
-                Ok(_) => Err(format!("{name} must return u64")),
-                Err(e) => Err(format!("{name} failed: {}", e.display())),
+                Ok(_) => Err(Stop::Fault(format!("{name} must return u64"))),
+                Err(fault) => Err(Stop::of(format!("{name} failed"), fault)),
             }
         };
         let expected_sum = has_expected
             .then(|| target("expected_cluster_sum"))
-            .transpose()?;
-
-        let mut cluster = Cluster::new(m, cfg.num_nodes, seed, expected_sum)?;
+            .transpose();
+        let cluster = expected_sum.and_then(|sum| Cluster::new(m, cfg.num_nodes, seed, sum));
+        let mut cluster = match cluster {
+            Ok(cluster) => cluster,
+            Err(Stop::Fault(fault)) => return Err(fault),
+            Err(Stop::OutOfSteps) => {
+                report.seeds_tested += 1;
+                report.unchecked_seeds += 1;
+                report.out_of_steps_seeds += 1;
+                continue;
+            }
+        };
+        let expected_sum = cluster.expected_sum;
         let mut trace = Vec::new();
         let mut stop = None;
         for _tick in 0..80 {
@@ -415,10 +425,15 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
         let mut expected_final_sum = None;
         let mut final_checks = 0;
         if stop.is_none() && cluster.in_flight.is_empty() && final_hook.is_some() {
-            let expected = target("expected_final_sum")?;
-            expected_final_sum = Some(expected);
-            stop = cluster.check_final(expected).err();
-            final_checks = usize::from(cluster.last_sum.is_some());
+            match target("expected_final_sum") {
+                Ok(expected) => {
+                    expected_final_sum = Some(expected);
+                    stop = cluster.check_final(expected).err();
+                    final_checks = usize::from(cluster.last_sum.is_some());
+                }
+                Err(Stop::Fault(fault)) => return Err(fault),
+                Err(Stop::OutOfSteps) => stop = Some(Stop::OutOfSteps),
+            }
         }
         let out_of_steps = stop == Some(Stop::OutOfSteps);
         if let Some(Stop::Fault(fault)) = stop {
