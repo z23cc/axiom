@@ -290,32 +290,29 @@ fn an_offset_past_the_end_reads_nothing() {
         }"#;
     runs(parse, ALL, "0");
 
-    // The JIT has none of these functions.
-    for args in ALL.iter().filter(|args| !args.contains(&"--jit")) {
-        for (body, value) in [
-            // `start + len` wraps to a small number.
-            ("yes(Str.slice_eq(s, big, 3, big, 3))", "0"),
-            ("yes(Str.slice_eq(s, 0, 3, big, 3))", "0"),
-            ("yes(Str.slice_eq(s, 0, 3, 3, 3))", "1"),
-            ("yes(Str.eq_slice(s, big, 3, \"abc\"))", "0"),
-            ("yes(Str.eq_slice(s, 4, 3, \"bc\"))", "0"),
-            ("yes(Str.eq_slice(s, 3, 3, \"abc\"))", "1"),
-            ("Out.slice(s, 2, big); Out.len()", "4"),
-            ("Out.slice(s, big, 2); Out.len()", "0"),
-            ("Out.slice(s, 6, 1); Out.len()", "0"),
-        ] {
-            let source = format!(
-                "module offsets
-                 fn yes(b: bool) -> u64 {{ if b {{ 1 }} else {{ 0 }} }}
-                 fn main() -> u64 uses {{ Out }} {{
-                     let s = \"abcabc\";
-                     let big = 18446744073709551615;
-                     Out.reset();
-                     {body}
-                 }}"
-            );
-            runs(&source, &[args], value);
-        }
+    for (body, value) in [
+        // `start + len` wraps to a small number.
+        ("yes(Str.slice_eq(s, big, 3, big, 3))", "0"),
+        ("yes(Str.slice_eq(s, 0, 3, big, 3))", "0"),
+        ("yes(Str.slice_eq(s, 0, 3, 3, 3))", "1"),
+        ("yes(Str.eq_slice(s, big, 3, \"abc\"))", "0"),
+        ("yes(Str.eq_slice(s, 4, 3, \"bc\"))", "0"),
+        ("yes(Str.eq_slice(s, 3, 3, \"abc\"))", "1"),
+        ("Out.slice(s, 2, big); Out.len()", "4"),
+        ("Out.slice(s, big, 2); Out.len()", "0"),
+        ("Out.slice(s, 6, 1); Out.len()", "0"),
+    ] {
+        let source = format!(
+            "module offsets
+             fn yes(b: bool) -> u64 {{ if b {{ 1 }} else {{ 0 }} }}
+             fn main() -> u64 uses {{ Out }} {{
+                 let s = \"abcabc\";
+                 let big = 18446744073709551615;
+                 Out.reset();
+                 {body}
+             }}"
+        );
+        runs(&source, ALL, value);
     }
 }
 
@@ -551,6 +548,64 @@ fn a_zero_byte_is_a_byte_of_a_text() {
 }
 
 #[test]
+fn no_text_function_stops_at_a_zero_byte() {
+    // The value is the number of the first check that fails.
+    let source = on_bytes(
+        "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(66);
+         let s = b.as_str();
+         let zero = Str.slice(s, 1, 2);
+         let mut t = StrBuf.new(); t.push_str(s);
+         if s.len() * 10 + t.len() != 33 { return 1; }
+         for i in 0..8 { if of(48 + i, 49).len() != 2 { return 2; } }
+         if s.len() != 3 { return 3; }
+         if bytes(Str.trim(Str.concat(\" \", Str.concat(s, \" \")))) != 65000066 { return 4; }
+         let parts = Str.split(s, zero);
+         if parts.len() != 2 || bytes(parts[0]) != 65 || bytes(parts[1]) != 66 { return 5; }
+         let halves = Str.split(s, \"B\");
+         if halves[0].len() != 2 { return 6; }
+         if bytes(Str.replace(s, zero, \"x\")) != 65120066 { return 7; }
+         if bytes(Str.replace(s, \"B\", \"C\")) != 65000067 { return 8; }
+         let words: Vec<str> = [\"a\", \"b\"];
+         if bytes(Str.join(words, zero)) != 97000098 { return 9; }
+         let both: Vec<str> = [s, s];
+         if Str.join(both, \"-\").len() != 7 { return 10; }
+         if Str.to_u64(Str.concat(\"7\", zero)) != 0 { return 11; }
+         // `check` refuses `<` for texts, so the order comes from `sort`.
+         let mut sorted: Vec<str> = [Str.concat(Str.slice(s, 0, 2), \"C\"), s];
+         sorted.sort();
+         if bytes(sorted[0]) != 65000066 { return 12; }
+         42",
+    );
+    runs(&source, ALL, "42");
+}
+
+#[test]
+fn a_new_text_in_released_memory_has_its_own_length() {
+    // Both calls make their texts at the same addresses.
+    let source = "module released
+        fn length(second: u64, more: u64) -> u64 {
+            let mut n = 0;
+            arena {
+                let mut b = StrBuf.new();
+                b.push_byte(65);
+                b.push_byte(second);
+                for _i in 0..more { b.push_byte(66); }
+                let text = Str.concat(b.as_str(), \"\");
+                n = text.len();
+            }
+            n
+        }
+        fn main() -> u64 {
+            for _round in 0..20 {
+                if length(0, 5) != 7 { return 1; }
+                if length(67, 2) != 4 { return 2; }
+            }
+            42
+        }";
+    runs(source, ALL, "42");
+}
+
+#[test]
 fn a_text_with_a_zero_byte_has_the_same_length_from_comptime() {
     engines::agree(
         "module folded
@@ -616,6 +671,29 @@ fn trim_removes_the_same_characters_on_every_engine() {
             "{byte}: {results:?}"
         );
     }
+}
+
+#[test]
+fn trim_removes_each_byte_that_to_u64_skips() {
+    // One bit for each byte 0..=32: 9 to 13, and 32.
+    let source = on_bytes(
+        "let spaces = 4294983168;
+         let mut read = 0;
+         let mut before = 0;
+         let mut after = 0;
+         let mut bit = 1;
+         for b in 0..33 {
+             if Str.to_u64(of(b, 55)) == 7 { read = read + bit; }
+             if Str.trim(of(b, 55)) == \"7\" { before = before + bit; }
+             if Str.trim(of(55, b)) == \"7\" { after = after + bit; }
+             bit = bit * 2;
+         }
+         if read != spaces { return read; }
+         if before != spaces { return before; }
+         if after != spaces { return after; }
+         42",
+    );
+    runs(&source, ALL, "42");
 }
 
 #[test]
