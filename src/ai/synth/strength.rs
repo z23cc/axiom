@@ -109,13 +109,8 @@ pub(crate) fn vacuous(f: &FnDef, clauses: &[Expr]) -> Option<bool> {
     let v = prove(probe);
     match v.status {
         VerifyStatus::Proven => Some(true),
-        VerifyStatus::ProofFailed
-            if v.counterexample
-                .as_ref()
-                .is_some_and(|c| c.fault == "postcondition_violated") =>
-        {
-            Some(false)
-        }
+        // A result with which the contract itself faults is not accepted either.
+        VerifyStatus::ProofFailed if v.counterexample.is_some() => Some(false),
         _ => None,
     }
 }
