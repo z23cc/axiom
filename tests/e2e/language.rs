@@ -3695,7 +3695,7 @@ fn main() -> u64 {
         let ejr = axiom::codegen_arm64::jit_run_arm64_with_proofs(&em, &BTreeSet::new())
             .expect("jit ergo");
         assert_eq!(ejr.value, axiom::codegen_arm64::JitValue::U64(471));
-        // Build twice with `--fast` linked mode to exercise content-addressed linked-binary cache!
+        // Both outputs must run independently.
         let f1 = tmp.join("ergo_fast_1");
         let f2 = tmp.join("ergo_fast_2");
         let b1 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &BTreeSet::new(), &f1)

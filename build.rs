@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Identifies the compiler by its sources. Caches on disk carry it, so results from an older
@@ -74,6 +74,9 @@ fn main() {
                 cmd.arg("-fobjc-arc");
             }
         }
+        if target_os == "linux" {
+            cmd.arg("-fPIC");
+        }
         let status = cmd
             .args(["-O3", "-c", source, "-o"])
             .arg(object)
@@ -81,6 +84,8 @@ fn main() {
             .expect("failed to invoke runtime compiler");
         assert!(status.success(), "compiling {source} failed with {status}");
     }
+
+    bundle_fast_runtime(&out_dir, &target_os, compiler, &sources);
 
     let ar_status = if target_os == "macos" {
         let mut cmd = Command::new("libtool");
@@ -114,4 +119,82 @@ fn main() {
         println!("cargo:rustc-link-lib=m");
         println!("cargo:rustc-link-lib=pthread");
     }
+}
+
+// Resolve the platform ABI once, alongside the compiler's C runtime. User
+// programs only need relocations against these images, never an SDK or ld.
+fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf)]) {
+    for path in ["fast_macos.s", "fast_linux.S", "fast_linux.ld"] {
+        println!("cargo:rerun-if-changed=runtime/{path}");
+    }
+    println!("cargo:rerun-if-env-changed=AXIOM_BUNDLE_LINUX_X86_64");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let mac = os == "macos" && arch == "aarch64";
+    let linux = os == "linux" && arch == "x86_64";
+    let link = |cmd: &mut Command, name: &str| {
+        let status = cmd
+            .arg("-o")
+            .arg(out.join(name))
+            .status()
+            .expect("link runtime");
+        assert!(status.success(), "building {name} failed: {status}");
+    };
+    for (name, metal) in [("fast-macos", false), ("fast-metal", true)] {
+        if !mac {
+            fs::write(out.join(name), []).unwrap();
+            continue;
+        }
+        let mut cmd = Command::new(cc);
+        cmd.args([
+            "-mmacosx-version-min=11.0",
+            "-Wl,-segprot,__AXIOM,rx,rx",
+            "-Wl,-adhoc_codesign",
+            "runtime/fast_macos.s",
+        ]);
+        for (source, obj) in sources {
+            if metal || !matches!(*source, "runtime/axiom_silicon.m" | "runtime/ax_tensor.c") {
+                cmd.arg(obj);
+            }
+        }
+        if metal {
+            cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        }
+        link(&mut cmd, name);
+    }
+    let mut cmd = if linux {
+        let mut cmd = Command::new(cc);
+        cmd.arg("-pie").args(sources.iter().map(|(_, obj)| obj));
+        cmd
+    } else if env::var("AXIOM_BUNDLE_LINUX_X86_64").as_deref() == Ok("1") {
+        // Opt-in cross packaging. Zig supplies the Linux headers, CRT and musl.
+        let mut cmd = Command::new("zig");
+        cmd.args([
+            "cc",
+            "-target",
+            "x86_64-linux-musl",
+            "-static",
+            "-O3",
+            "-g0",
+        ]);
+        for (source, _) in sources {
+            cmd.arg(if *source == "runtime/axiom_silicon.m" {
+                "runtime/axiom_portable.c"
+            } else {
+                source
+            });
+        }
+        cmd
+    } else {
+        fs::write(out.join("fast-linux"), []).unwrap();
+        return;
+    };
+    cmd.args([
+        "runtime/fast_linux.S",
+        "-Wl,-T,runtime/fast_linux.ld",
+        "-Wl,--no-gc-sections",
+        "-Wl,--build-id=none",
+        "-lm",
+        "-lpthread",
+    ]);
+    link(&mut cmd, "fast-linux");
 }

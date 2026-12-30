@@ -376,13 +376,14 @@ fn main() -> u64 {
     let src_path = dir.join("dbg.ax");
     fs::write(&src_path, src).unwrap();
 
-    // 1. Real-PC AXDBG01 on ARM64 Mach-O (--fast --debug) and x86_64 ELF64 (--target x86_64-fast --debug)
+    // Pin both formats explicitly. --fast selects the host target.
     let a64_bin = dir.join("prog_a64");
     let build_a64 = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .args([
             "build",
             src_path.to_str().unwrap(),
-            "--fast",
+            "--target",
+            "arm64-fast",
             "--debug",
             "-o",
             a64_bin.to_str().unwrap(),

@@ -1,0 +1,109 @@
+//! Resolve an Axiom object against the target's embedded runtime. The runtime
+//! already owns platform startup, TLS and imports. Its last RX segment is
+//! reserved for the program, so no loader fixups or runtime code need moving.
+mod elf;
+mod macho;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+type Result<T> = std::result::Result<T, String>;
+type Symbols<'a> = HashMap<&'a str, u64>;
+
+fn bytes(data: &[u8], start: usize, len: usize) -> Result<&[u8]> {
+    data.get(start..)
+        .and_then(|s| s.get(..len))
+        .ok_or_else(|| format!("truncated native image at {start:#x} (need {len} bytes)"))
+}
+
+fn u16_at(data: &[u8], at: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(bytes(data, at, 2)?.try_into().unwrap()))
+}
+
+fn u32_at(data: &[u8], at: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(bytes(data, at, 4)?.try_into().unwrap()))
+}
+
+fn u64_at(data: &[u8], at: usize) -> Result<u64> {
+    Ok(u64::from_le_bytes(bytes(data, at, 8)?.try_into().unwrap()))
+}
+
+fn offset(data: &[u8], at: usize) -> Result<usize> {
+    usize::try_from(u64_at(data, at)?).map_err(|_| "native image offset too large".into())
+}
+
+fn string(data: &[u8], index: u32) -> Result<&str> {
+    let tail = data.get(index as usize..).ok_or("invalid string index")?;
+    let end = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or("unterminated symbol")?;
+    std::str::from_utf8(&tail[..end]).map_err(|_| "non-UTF-8 symbol".into())
+}
+
+fn write32(data: &mut [u8], at: usize, value: u32) {
+    data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write64(data: &mut [u8], at: usize, value: u64) {
+    data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn resolve(symbols: &Symbols<'_>, name: &str) -> Result<u64> {
+    symbols.get(name).copied().ok_or_else(|| {
+        format!("undefined symbol `{name}` in bundled runtime (use the LLVM target for external libraries)")
+    })
+}
+
+pub fn link_native_object_with_runtime(obj: &[u8], out: &Path) -> Result<()> {
+    link_native_object_with_runtime_opts(obj, out, true)
+}
+
+pub fn link_native_object_with_runtime_opts(obj: &[u8], out: &Path, metal: bool) -> Result<()> {
+    link(obj, out, metal).map(|_| ())
+}
+
+/// Return the actual linked size and the unslid address of the program entry.
+pub(crate) fn link(obj: &[u8], out: &Path, metal: bool) -> Result<(usize, u64)> {
+    let (image, address) = match u32_at(obj, 0)? {
+        0xfeed_facf => macho::link(obj, metal)?,
+        0x464c_457f => elf::link(obj)?,
+        _ => return Err("expected an Axiom ARM64 Mach-O or x86-64 ELF object".into()),
+    };
+    publish(out, &image)?;
+    Ok((image.len(), address))
+}
+
+/// Publish a complete file on a fresh inode. Overwriting a previously executed
+/// file in place can leave macOS with a stale signature for that inode.
+pub(crate) fn publish(out: &Path, image: &[u8]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let save = || -> std::io::Result<()> {
+        fs::create_dir_all(parent)?;
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".axiom-{}-{seq}.tmp", std::process::id()));
+        let mut file = fs::File::create_new(&temp)?;
+        let result = (|| {
+            file.write_all(image)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            }
+            drop(file);
+            fs::rename(&temp, out)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    };
+    save().map_err(|err| format!("failed writing executable '{}': {err}", out.display()))
+}

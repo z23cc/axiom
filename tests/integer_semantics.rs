@@ -9,8 +9,6 @@ fn check(body: &str, expected: Result<&str, &str>) {
     for (args, failure) in [
         (&["run"][..], 2),
         (&["run", "--jit"], 1),
-        // --fast is the ARM64 Mach-O shorthand, even on a Linux host.
-        #[cfg(target_os = "macos")]
         (&["build", "--fast", "-o", "./app", "--run"], 101),
         #[cfg(target_os = "linux")]
         (

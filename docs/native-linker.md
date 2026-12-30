@@ -1,0 +1,74 @@
+# Native builds with the built-in linker
+
+An installed Axiom compiler on Apple Silicon macOS or x86-64 Linux can
+produce a native program without looking up a C compiler, linker or signing
+tool. This example exercises both a vector and a map, so it needs the
+Axiom runtime.
+
+```sh
+cat > lookup.ax <<'AX'
+module lookup
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(40);
+    let mut m = Map.new();
+    m.set(7, v.get(0));
+    m.get(7) + 2
+}
+AX
+PATH=/nonexistent ./target/release/axiom build lookup.ax --fast -o lookup --run
+```
+
+The final line reads `[Axiom Native] 42`. Leave off `--run` to build only.
+On macOS you can independently check the ordinary output with
+`codesign --verify --strict ./lookup`. The compiler writes the ad-hoc
+SHA-256 signature itself. This signature supplies no developer identity.
+
+## Targets
+
+| CLI option | Output | Runtime availability |
+| --- | --- | --- |
+| `--fast` | Mach-O on Apple Silicon macOS, ELF64 on x86-64 Linux | Included on these hosts |
+| `--target arm64-fast` | macOS ARM64 Mach-O | Apple Silicon macOS build |
+| `--target x86_64-fast` | Linux x86-64 ELF64 | x86-64 Linux build or optional cross bundle |
+
+Programs supported by the freestanding emitters can still be built for
+either target without a runtime bundle. For programs needing the runtime,
+a missing bundle or an unresolved call stops the build before replacing the
+output. Use the LLVM target for external libraries outside the bundled ABI.
+
+## Building the compiler
+
+The Cargo build still uses the platform C toolchain and SDK. It links the
+runtime once, including startup, TLS and system imports. The Rust compiler
+embeds those images in Axiom. A normal Linux build uses the host's system
+libraries and produces PIE executables. macOS programs use the platform
+dynamic loader and system frameworks.
+
+To package a macOS compiler that also emits Linux programs using the
+runtime, make Zig available during the Cargo build and run the following.
+
+```sh
+AXIOM_BUNDLE_LINUX_X86_64=1 cargo build --locked --release
+PATH=/nonexistent ./target/release/axiom build lookup.ax --target x86_64-fast -o lookup-linux
+```
+
+This cross bundle uses static musl. The packaged compiler no longer needs
+Zig. Verification requirements such as Z3 for contracts are independent
+of linking. The example above has no contracts. The default LLVM pipeline
+keeps its existing toolchain requirements.
+
+## What gets linked
+
+The linker reads the single code section, symbols and call relocations
+emitted by Axiom. It resolves ARM64 `BRANCH26` and x86-64 `PLT32` calls
+in memory, checking offsets and branch range before publication. Its input
+format is limited to these Axiom objects.
+
+- Mach-O reserves a separate executable segment for the program. Growing
+  that segment moves the link-edit tables. The linker updates their offsets
+  and signs the finished image in 4 KiB hash pages.
+- ELF64 maps the program in a final read-execute segment, keeping the
+  runtime's existing virtual addresses and segment alignment.
+- The linker publishes a new executable by renaming a complete sibling
+  file. It writes no intermediate object files or persistent linker cache.

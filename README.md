@@ -84,6 +84,10 @@ of runs that reached the step limit.
 
 ## Pick a workflow
 
+On Apple Silicon macOS and x86-64 Linux, `axiom build program.ax --fast`
+uses the [built-in native linker](docs/native-linker.md). The installed
+compiler can link a program that uses `Vec` and `Map` with an empty `PATH`.
+
 | Goal | Start here |
 | --- | --- |
 | Build & Run | `axiom run examples/pure_core.ax --jit` on Apple Silicon macOS or x86-64 Linux. See [native and Wasm execution](docs/verification-and-execution.md#entry-points-and-backend-tests). |

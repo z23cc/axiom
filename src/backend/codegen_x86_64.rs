@@ -21,7 +21,6 @@ use crate::opt::ssa::{
 };
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -397,9 +396,12 @@ impl X86Emitter {
     }
 
     fn emit_obj_entry_stub(&mut self, main_kind: ValKind, is_unit: bool) {
-        // C-ABI `main` entry for ELF64 `.o` linked against `libaxiom_rt.a`:
-        // calls Axiom `main`, prints `[Axiom Native] <val>`, and returns 0.
+        // Forward the C entry point's argc/argv before the first call clobbers RDI/RSI.
         self.emit(&[0x55, 0x48, 0x89, 0xe5]); // PUSH RBP; MOV RBP, RSP
+        self.emit(&[0xe8]);
+        self.obj_ext_calls
+            .push((self.code.len(), "axiom_io_set_args".into()));
+        self.emit_i32(0);
         self.emit(&[0xe8]); // CALL axiom_main
         let p = self.code.len();
         self.emit_i32(0);
@@ -1100,15 +1102,8 @@ pub fn compile_to_x86_64_fast(
 
     let code_end_bytes = emitter.code.len();
     let elf = emitter.package_elf64()?;
-    let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, code_end_bytes);
-    fs::write(out_bin, &elf)
-        .map_err(|e| format!("failed writing ELF64 `{}`: {}", out_bin.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(out_bin, fs::Permissions::from_mode(0o755));
-    }
-
+    let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, code_end_bytes, 0x40_0078);
+    crate::backend::native_obj::publish(out_bin, &elf)?;
     Ok(X86FastBuildResult {
         bin_path: out_bin.to_path_buf(),
         code_bytes: emitter.code.len(),
@@ -1135,6 +1130,20 @@ pub fn compile_to_x86_64_obj_bytes(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<X86ObjOutput, String> {
+    let (obj, emitter, opt_stats) = emit_object(module, proven_fns)?;
+    Ok((
+        obj,
+        emitter.obj_ext_calls,
+        opt_stats,
+        emitter.code.len(),
+        emitter.simd_loops_vectorized,
+    ))
+}
+
+fn emit_object(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<(Vec<u8>, X86Emitter, OptStats), String> {
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
@@ -1168,56 +1177,44 @@ pub fn compile_to_x86_64_obj_bytes(
         "main",
         &emitter.obj_ext_calls,
     );
-    Ok((
-        obj,
-        emitter.obj_ext_calls,
-        opt_stats,
-        emitter.code.len(),
-        emitter.simd_loops_vectorized,
-    ))
+    Ok((obj, emitter, opt_stats))
 }
 
 /// Compile ANY full-runtime Axiom module directly to a relocatable x86_64 ELF64 `.o` (ZERO LLVM!)
-/// and link against the cached `libaxiom_rt.a`.
+/// and link against the embedded runtime.
 pub fn compile_to_x86_64_fast_linked(
     module: &Module,
     proven_fns: &BTreeSet<String>,
     out_bin: &Path,
 ) -> Result<X86FastBuildResult, String> {
     let t0 = Instant::now();
-    let (obj, ext_calls, opt_stats, code_bytes, simd_loops) =
-        compile_to_x86_64_obj_bytes(module, proven_fns)?;
-    let needs_metal = ext_calls
-        .iter()
-        .any(|(_, s)| s.starts_with("axiom_gpu_") || s.starts_with("axiom_tensor_"));
-    crate::backend::native_obj::link_native_object_with_runtime_opts(&obj, out_bin, needs_metal)?;
-    let bin_len = fs::metadata(out_bin)
-        .map(|md| md.len() as usize)
-        .unwrap_or(obj.len());
+    let (obj, emitter, opt_stats) = emit_object(module, proven_fns)?;
+    let (elf_bytes, base) = crate::backend::native_obj::link(&obj, out_bin, false)?;
+    let code_bytes = emitter.code.len();
+    let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, code_bytes, base);
     Ok(X86FastBuildResult {
         bin_path: out_bin.to_path_buf(),
         code_bytes,
-        elf_bytes: bin_len,
+        elf_bytes,
         compile_us: t0.elapsed().as_micros(),
         opt_stats,
-        fn_cache_hits: 0,
-        simd_loops_vectorized: simd_loops,
-        regalloc_reused_regs: 0,
-        stack_spills_avoided: 0,
-        ssa_direct_fns: 0,
-        ssa_loops_unrolled: 0,
-        ssa_spills_used: 0,
-        ssa_f64_ops: 0,
-        fn_pc_ranges: Vec::new(),
+        fn_cache_hits: emitter.fn_cache_hits,
+        simd_loops_vectorized: emitter.simd_loops_vectorized,
+        regalloc_reused_regs: emitter.regalloc_reused_regs,
+        stack_spills_avoided: emitter.stack_spills_avoided,
+        ssa_direct_fns: emitter.ssa_direct_fns,
+        ssa_loops_unrolled: emitter.ssa_loops_unrolled,
+        ssa_spills_used: emitter.ssa_spills_used,
+        ssa_f64_ops: emitter.ssa_f64_ops,
+        fn_pc_ranges,
     })
 }
 
 fn compute_x86_elf64_pc_ranges(
     fn_offsets: &HashMap<String, usize>,
     code_end_bytes: usize,
+    text_base: u64,
 ) -> Vec<(String, u64, u64)> {
-    // Matches `package_elf64`: base_vaddr = 0x40_0000, code_off = 64 + 56 = 0x78.
-    const TEXT_BASE: u64 = 0x40_0078;
     let mut ordered: Vec<(&String, usize)> = fn_offsets.iter().map(|(k, &v)| (k, v)).collect();
     ordered.sort_by_key(|(_, off)| *off);
     let mut out = Vec::with_capacity(ordered.len());
@@ -1230,8 +1227,8 @@ fn compute_x86_elf64_pc_ranges(
         if !name.starts_with("__axiom_print_") {
             out.push((
                 (*name).clone(),
-                TEXT_BASE + (*start_b as u64),
-                TEXT_BASE + (end_b as u64),
+                text_base + (*start_b as u64),
+                text_base + (end_b as u64),
             ));
         }
     }

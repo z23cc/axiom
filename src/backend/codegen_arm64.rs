@@ -20,11 +20,9 @@ use crate::egraph::{optimize_module_for_codegen, OptStats};
 use crate::frontend::fn_key::{codegen_keys, Digest};
 use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
-use crate::sha256::sha256_bytes;
 use fn_cache::{CachedFnCode, Mode};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -1485,16 +1483,6 @@ fn put_u64le(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-#[inline]
-fn put_u32be(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_be_bytes());
-}
-
-#[inline]
-fn put_u64be(buf: &mut Vec<u8>, v: u64) {
-    buf.extend_from_slice(&v.to_be_bytes());
-}
-
 fn put_padded(buf: &mut Vec<u8>, s: &[u8], len: usize) {
     let take = s.len().min(len);
     buf.extend_from_slice(&s[..take]);
@@ -1535,22 +1523,9 @@ pub fn compile_to_arm64_fast(
 
     let code_end_words = emitter.words.len();
     let macho = emitter.package_macho()?;
-    let fn_pc_ranges = compute_arm64_macho_pc_ranges(&emitter.fn_offsets, code_end_words);
-    // Unlink any existing Mach-O before writing so macOS AMFI never serves a stale vnode csblob.
-    let _ = fs::remove_file(out_bin);
-    fs::write(out_bin, &macho).map_err(|e| {
-        format!(
-            "failed writing ARM64 executable `{}`: {}",
-            out_bin.display(),
-            e
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(out_bin, fs::Permissions::from_mode(0o755));
-    }
+    let fn_pc_ranges =
+        compute_arm64_macho_pc_ranges(&emitter.fn_offsets, code_end_words, 0x1_0000_0400);
+    crate::backend::native_obj::publish(out_bin, &macho)?;
 
     let compile_us = t0.elapsed().as_micros();
     Ok(Arm64FastBuildResult {
@@ -1574,7 +1549,7 @@ pub fn compile_to_arm64_fast(
 }
 
 /// Compile ANY full-runtime Axiom module (`Vec`, `Map`, `SoA`, `spawn`, `Time`, `Http`, `Json`)
-/// directly to a relocatable ARM64 Mach-O `.o` (ZERO LLVM!) and link against cached `libaxiom_rt.a`.
+/// directly to a relocatable ARM64 Mach-O `.o` (ZERO LLVM!) and link against the embedded runtime.
 pub fn compile_to_arm64_fast_linked(
     module: &Module,
     proven_fns: &BTreeSet<String>,
@@ -1622,11 +1597,9 @@ pub fn compile_to_arm64_fast_linked(
         "_main",
         &emitter.obj_ext_calls,
     );
-    crate::backend::native_obj::link_native_object_with_runtime_opts(&obj, out_bin, needs_metal)?;
-    let bin_len = fs::metadata(out_bin)
-        .map(|md| md.len() as usize)
-        .unwrap_or(obj.len());
-    let fn_pc_ranges = compute_arm64_macho_pc_ranges(&emitter.fn_offsets, emitter.words.len());
+    let (bin_len, base) = crate::backend::native_obj::link(&obj, out_bin, needs_metal)?;
+    let fn_pc_ranges =
+        compute_arm64_macho_pc_ranges(&emitter.fn_offsets, emitter.words.len(), base);
 
     Ok(Arm64FastBuildResult {
         bin_path: out_bin.to_path_buf(),
@@ -1651,9 +1624,8 @@ pub fn compile_to_arm64_fast_linked(
 fn compute_arm64_macho_pc_ranges(
     fn_offsets: &HashMap<String, usize>,
     code_end_words: usize,
+    text_base: u64,
 ) -> Vec<(String, u64, u64)> {
-    // Matches `macho.rs`: text_vmaddr = 0x1_0000_0000, code_off = 1024 (0x400).
-    const TEXT_BASE: u64 = 0x1_0000_0400;
     let mut ordered: Vec<(&String, usize)> = fn_offsets.iter().map(|(k, &v)| (k, v)).collect();
     ordered.sort_by_key(|(_, off)| *off);
     let mut out = Vec::with_capacity(ordered.len());
@@ -1666,8 +1638,8 @@ fn compute_arm64_macho_pc_ranges(
         if !name.starts_with("__axiom_print_") {
             out.push((
                 (*name).clone(),
-                TEXT_BASE + (*start_w as u64) * 4,
-                TEXT_BASE + (end_w as u64) * 4,
+                text_base + (*start_w as u64) * 4,
+                text_base + (end_w as u64) * 4,
             ));
         }
     }

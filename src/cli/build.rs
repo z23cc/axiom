@@ -83,6 +83,19 @@ fn verify_jit_call(module: &Module, entry: &FnDef) -> Result<(), String> {
     ))
 }
 
+fn run_built_binary(path: &Path) {
+    // A bare output name must run the file we wrote, even with an empty PATH.
+    let binary = Path::new(".").join(path);
+    match Command::new(&binary).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => process::exit(status.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("failed to run `{}`: {e}", binary.display());
+            process::exit(1);
+        }
+    }
+}
+
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
         "check" => {
@@ -225,7 +238,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
 
             let fast_flag = args.iter().any(|a| a == "--fast");
             let cert_flag = args.iter().any(|a| a == "--cert");
-            let target = if fast_flag {
+            let target = if fast_flag && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                "x86_64-fast".into()
+            } else if fast_flag {
                 "arm64-fast".into()
             } else {
                 flag_val(args, "--target").unwrap_or_else(|| "native".into())
@@ -299,7 +314,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         }
                         if used_obj_link {
                             println!(
-                                "⚡ Built Direct Linux x86_64 ELF64 `.o` + libaxiom_rt `{}` in {:.3} ms (ZERO LLVM!)",
+                                "⚡ Built Direct Linux x86_64 ELF64 (built-in linker) `{}` in {:.3} ms (ZERO LLVM!)",
                                 res.bin_path.display(),
                                 res.compile_us as f64 / 1000.0
                             );
@@ -320,12 +335,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         );
                         certify(&res.bin_path);
                         if run_after {
-                            let status = Command::new(&res.bin_path).status();
-                            if let Ok(st) = status {
-                                if !st.success() {
-                                    process::exit(st.code().unwrap_or(1));
-                                }
-                            }
+                            run_built_binary(&res.bin_path);
                         }
                     }
                     Err(e) => {
@@ -366,7 +376,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         }
                         if used_obj_link {
                             println!(
-                                "⚡ Built Direct ARM64 Mach-O `.o` + libaxiom_rt `{}` in {:.3} ms (ZERO LLVM!)",
+                                "⚡ Built Direct ARM64 Mach-O (built-in linker) `{}` in {:.3} ms (ZERO LLVM!)",
                                 res.bin_path.display(),
                                 res.compile_us as f64 / 1000.0
                             );
@@ -391,12 +401,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         certify(&res.bin_path);
                         if run_after {
                             println!("--- Running direct ARM64 binary ---");
-                            let status = Command::new(&res.bin_path).status();
-                            if let Ok(st) = status {
-                                if !st.success() {
-                                    process::exit(st.code().unwrap_or(1));
-                                }
-                            }
+                            run_built_binary(&res.bin_path);
                         }
                     }
                     Err(e) => {
@@ -499,12 +504,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     certify(&res.bin_path);
                     if run_after {
                         println!("--- Running native binary ---");
-                        let status = Command::new(&res.bin_path).status();
-                        if let Ok(st) = status {
-                            if !st.success() {
-                                process::exit(st.code().unwrap_or(1));
-                            }
-                        }
+                        run_built_binary(&res.bin_path);
                     }
                 }
                 Err(e) => {

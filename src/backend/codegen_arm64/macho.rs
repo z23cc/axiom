@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::native_obj::sign;
 
 impl Arm64Emitter {
     pub(super) fn package_macho(&mut self) -> Result<Vec<u8>, String> {
@@ -21,12 +22,7 @@ impl Arm64Emitter {
             self.words[word_idx] = enc_adrp(9, delta_4k);
         }
 
-        let n_slots = code_limit.div_ceil(4096);
-        let ident = b"axiom_a64\0";
-        let ident_off: u32 = 88;
-        let hash_off: u32 = ident_off + ident.len() as u32;
-        let cd_len: u32 = hash_off + (n_slots as u32) * 32;
-        let super_len: u32 = 12 + 8 + cd_len;
+        let super_len = sign::size(code_limit as usize)?;
 
         let ncmds: u32 = if has_data { 9 } else { 8 };
         let sizeofcmds: u32 = if has_data { 448 + 152 } else { 448 };
@@ -163,44 +159,7 @@ impl Arm64Emitter {
         }
         buf.resize(code_limit as usize, 0);
 
-        let mut hashes = Vec::with_capacity((n_slots as usize) * 32);
-        for s in 0..n_slots {
-            let off = (s as usize) * 4096;
-            let end = (off + 4096).min(code_limit as usize);
-            hashes.extend_from_slice(&sha256_bytes(&buf[off..end]));
-        }
-
-        // SuperBlob + CodeDirectory v0x20400 (CS_ADHOC | CS_LINKER_SIGNED)
-        put_u32be(&mut buf, 0xfade_0cc0);
-        put_u32be(&mut buf, super_len);
-        put_u32be(&mut buf, 1);
-        put_u32be(&mut buf, 0);
-        put_u32be(&mut buf, 20);
-
-        put_u32be(&mut buf, 0xfade_0c02);
-        put_u32be(&mut buf, cd_len);
-        put_u32be(&mut buf, 0x0002_0400);
-        put_u32be(&mut buf, 0x0002_0002);
-        put_u32be(&mut buf, hash_off);
-        put_u32be(&mut buf, ident_off);
-        put_u32be(&mut buf, 0);
-        put_u32be(&mut buf, n_slots as u32);
-        put_u32be(&mut buf, code_limit as u32);
-        buf.push(32);
-        buf.push(2);
-        buf.push(0);
-        buf.push(12);
-        put_u32be(&mut buf, 0);
-        put_u32be(&mut buf, 0);
-        put_u32be(&mut buf, 0);
-        put_u32be(&mut buf, 0);
-        put_u64be(&mut buf, 0);
-        put_u64be(&mut buf, 0);
-        put_u64be(&mut buf, code_limit);
-        put_u64be(&mut buf, 1);
-        buf.extend_from_slice(ident);
-        buf.extend_from_slice(&hashes);
-
+        sign::append(&mut buf, code_limit)?;
         Ok(buf)
     }
 }
