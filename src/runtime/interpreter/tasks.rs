@@ -105,7 +105,7 @@ enum Until {
     Turn,
     /// A message in this channel.
     Message(usize),
-    /// The end of all tasks.
+    /// The end of the tasks that it has started, itself or through other tasks.
     TasksEnd,
     /// Every other task has to wait.
     Idle,
@@ -131,15 +131,34 @@ struct Turn {
 pub(super) struct Tasks {
     paused: Vec<Paused>,
     threads: Vec<JoinHandle<()>>,
-    running: usize,
+    /// The task that started each task, from task 1 on.
+    parents: Vec<usize>,
+    /// The number of running tasks that a task has started, itself or through other tasks.
+    running: BTreeMap<usize, usize>,
 }
 
 impl Tasks {
+    fn running_below(&self, task: usize) -> usize {
+        self.running.get(&task).copied().unwrap_or(0)
+    }
+
+    /// Notes for all tasks above `task` that it starts or ends.
+    fn count(&mut self, mut task: usize, starts: bool) {
+        while task != 0 {
+            task = self.parents[task - 1];
+            let running = self.running.entry(task).or_insert(0);
+            match starts {
+                true => *running += 1,
+                false => *running -= 1,
+            }
+        }
+    }
+
     /// The paused task that runs next, unless all of them wait for each other.
     fn next(&self, chans: &[VecDeque<Value>]) -> Option<usize> {
         let can_run = |p: &Paused| match p.until {
             Until::Message(chan) => !chans[chan].is_empty(),
-            Until::TasksEnd => self.running == 0,
+            Until::TasksEnd => self.running_below(p.task) == 0,
             Until::Turn | Until::Idle => false,
         };
         let paused = || self.paused.iter();
@@ -250,12 +269,13 @@ impl<'a> Interpreter<'a> {
             let result = task.take_turn(turn);
             let result = result.and_then(|()| task.exec_block(&body, &mut env));
             if !matches!(result, Err(RuntimeFault::ProgramEnded)) {
-                task.tasks.running -= 1;
+                task.tasks.count(task.task, false);
                 task.pass_turn(result.err());
             }
         });
         self.tasks.threads.push(thread.map_err(no_thread)?);
-        self.tasks.running += 1;
+        self.tasks.parents.push(self.task);
+        self.tasks.count(self.tasks.threads.len(), true);
         self.pause(Until::Turn, Some(wake))
     }
 
@@ -284,9 +304,9 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Waits until all tasks have ended.
+    /// Waits for the tasks that this one has started, itself or through other tasks.
     pub(super) fn join_all(&mut self) -> Result<(), RuntimeFault> {
-        match self.tasks.running {
+        match self.tasks.running_below(self.task) {
             0 => Ok(()),
             _ => self.pause(Until::TasksEnd, None),
         }
@@ -331,7 +351,7 @@ impl<'a> Interpreter<'a> {
     /// Lets the tasks go on after the end of the program. The ones that wait for a message then
     /// never get one, and end too.
     fn end_tasks<R>(&mut self, mut result: Result<R, RuntimeFault>) -> Result<R, RuntimeFault> {
-        if result.is_ok() && self.tasks.running > 0 {
+        if result.is_ok() && self.tasks.running_below(0) > 0 {
             if let Err(fault) = self.pause(Until::Idle, None) {
                 result = Err(fault);
             }
