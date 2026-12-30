@@ -708,3 +708,63 @@ fn a_handle_drops_each_value_of_its_body_once() {
         prints(&f, lines, value);
     }
 }
+
+#[test]
+fn a_value_that_a_nested_block_moves_on_some_paths_is_dropped_once() {
+    for (code, jump, rest, value) in [
+        (
+            "while eat(take t, look(mk(2), 0)) == 3 { break; } 6",
+            "1002 3002 4001 1 2",
+            "1002 3002 4001 1 2",
+            606,
+        ),
+        (
+            "let k = t.id; while eat(take t, [2, k].len()) != 4 { break; } 6",
+            "4001 1",
+            "4001 1",
+            606,
+        ),
+        (
+            "while eat(take t, 1) == 2 && (if c { return 9; } else { true }) { break; } 6",
+            "4001 1",
+            "4001 1",
+            906,
+        ),
+        (
+            "let k = if c { 1 } else { 2 };
+             while k < 3 { let x = eat(take t, 0); if x == k { break; } return 2; } 6",
+            "4001 1",
+            "4001 1",
+            602,
+        ),
+        (
+            "if t.id == 1 { for i in (if c { return 3; } else { 0 })..eat(take t, 1) { p(i); } } 5",
+            "1",
+            "4001 1 5000 5001",
+            305,
+        ),
+        (
+            "if t.id == 1 { for i in (if c { return 3; } else { mk(2).id })..eat(take t, 2) { p(i); } } 5",
+            "1",
+            "1002 2 4001 1 5002",
+            305,
+        ),
+        (
+            "arena { if c { return 3; } let x = eat(take t, 1); } 6",
+            "1",
+            "4001 1",
+            306,
+        ),
+        (
+            "let mut a = [1, 2, 3];
+             if t.id == 1 { a[if c { return 3; } else { 0 }] = eat(take t, 1); } a[0] + 4",
+            "1",
+            "4001 1",
+            306,
+        ),
+    ] {
+        let f =
+            format!("fn f(c: bool) -> u64 uses {{ Console }} {{ let t = mk(1); {code} }}\n{TWICE}");
+        prints(&f, &format!("1001 {jump} 1001 {rest}"), value);
+    }
+}
