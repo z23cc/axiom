@@ -269,6 +269,85 @@ fn the_body_can_change_the_vector_in_place() {
     }
 }
 
+/// `main` returns 42, or the number and the value of the first case that is wrong.
+fn enumerates(cases: &[(&str, u64)]) -> String {
+    let bodies: String = (cases.iter().enumerate())
+        .map(|(nth, (body, _))| {
+            format!("fn case_{nth}() -> u64 {{ let mut v = mk(1); let mut s = 0; {body} s }}\n")
+        })
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(nth, (_, value))| {
+            format!("let got_{nth} = case_{nth}(); if got_{nth} != {value} {{ return {nth}000000000 + got_{nth}; }}\n")
+        })
+        .collect();
+    format!(
+        "module m
+         struct P {{ a: u64, b: str }}
+         struct H {{ v: Vec<u64> }}
+         fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
+         fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
+         {bodies}fn main() -> u64 {{ {checks} 42 }}"
+    )
+}
+
+/// `for (i, x) in v.enumerate()` is `for x in v` with a counter.
+#[test]
+fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
+    let all = [
+        ("for (i, x) in v.enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 11223),
+        ("for (i, x) in v.enumerate() { let e = v.pop(); s = s * 100 + i * 10 + x + e; }", 41424),
+        ("for (i, x) in v.enumerate() { v.push(x); s = s * 100 + i * 10 + x; } s = s * 10 + v.len();", 112236),
+        ("for (i, x) in v.enumerate() { v = [9]; s = s * 100 + i * 10 + x; } s = s * 10 + v.len();", 112231),
+        ("for (i, x) in v.enumerate() { v[2] = 9; s = s * 100 + i * 10 + x; }", 11223),
+        ("for (i, x) in v.enumerate() { empty(mut v); s = s * 100 + i * 10 + x; }", 11223),
+        // An exit does not skip the step of the counter.
+        ("for (i, x) in v.enumerate() { v.clear(); if i == 1 { continue; } s = s * 100 + i * 10 + x; }", 123),
+        ("for (i, x) in v.enumerate() { v = [9]; if i == 2 { break; } s = s * 100 + i * 10 + x; }", 112),
+        // The inner loop starts with the vector that the outer body has changed.
+        (
+            "for (i, a) in v.enumerate() {
+                 for (j, b) in v.enumerate() { v.clear(); s = s * 10 + j + b; }
+                 s = s * 10 + i + a;
+             }",
+            135135,
+        ),
+        (
+            "for (i, a) in v.enumerate() { for (j, b) in v.enumerate() { v[2] = i; s = s * 10 + j * b; } s = s + a; }",
+            27022025,
+        ),
+        ("for (i, _) in v.enumerate() { v.clear(); s = s * 10 + i + 1; }", 123),
+        ("for (_, x) in v.enumerate() { v.clear(); s = s * 10 + x; }", 123),
+        ("for (_, _) in v.enumerate() { v.clear(); s = s + 1; }", 3),
+        ("let mut h = H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v.clear(); s = s * 100 + i * 10 + x; }", 51627),
+        ("for (i, x) in mk(5).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 51627),
+        ("for (i, x) in [4, 5].enumerate() { s = s * 100 + i * 10 + x; }", 415),
+        ("for (i, x) in v.map(|x| x * 2).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 21426),
+        (
+            "let mut t = [P { a: 3, b: \"xy\" }, P { a: 4, b: \"z\" }];
+             for (i, p) in t.enumerate() { t.push(p); s = s * 100 + i * 10 + p.a + Str.len(p.b); }",
+            515,
+        ),
+        ("let mut t = [1.5, 2.5]; for (i, x) in t.enumerate() { t.clear(); if x > 2.0 { s = s + i + 7; } }", 8),
+    ];
+    engines::agree(&enumerates(&all), 42);
+    // Wasm has no `Vec<str>` and no `Mem.live_allocs`.
+    let native = [
+        (
+            "let mut t = [f\"a{1}\", \"bcd\"];
+             for (i, x) in t.enumerate() { t.clear(); t.push(\"zzzzz\"); s = s * 100 + i * 10 + Str.len(x); }",
+            213,
+        ),
+        (
+            "let before = Mem.live_allocs();
+             for n in 0..9 { let mut w = mk(n); for (i, x) in w.enumerate() { w.pop(); if x == 3 { break; } s += i; } }
+             s = s * 10 + Mem.live_allocs() - before;",
+            190,
+        ),
+    ];
+    engines::runs(&enumerates(&native), engines::ALL, "42");
+}
+
 #[test]
 fn a_signed_range_does_not_give_a_u64() {
     let range = |start: &str| {
