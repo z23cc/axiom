@@ -1,6 +1,7 @@
 //! Optional, per-function SMT evidence. Only a successful recheck of *every*
 //! obligation publishes a manifest. Ordinary builds need neither external tool.
 //! Replay uses the built-in checker unless asked for Carcara.
+use super::flag_val;
 use crate::alethe;
 use crate::sha256::sha256_hex;
 use crate::smt::{proof, VerifyStatus};
@@ -225,30 +226,14 @@ fn replay(dir: &Path, digest: &str, checker: Checker) -> Result<Value, String> {
 }
 
 pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, String> {
-    // A misspelled property must never silently run the ordinary proof.
-    let mut options = BTreeMap::new();
-    let mut rest = args[3..].iter().map(String::as_str);
-    while let Some(flag) = rest.next() {
-        let value = match (cmd, flag) {
-            (_, "--json") | ("prove", "--noninterference") => "",
-            ("prove", "--fn" | "--alethe" | "--checker")
-            | ("replay-proof", "--digest" | "--checker") => rest
-                .next()
-                .filter(|s| !s.is_empty() && !s.starts_with('-'))
-                .ok_or_else(|| format!("expected {flag} <value>"))?,
-            _ => return Err(format!("unexpected argument {flag}")),
-        };
-        if options.insert(flag, value).is_some() {
-            return Err(format!("duplicate {flag}"));
-        }
-    }
-    let checker = options.get("--checker").map(|c| Checker::parse(c));
+    let checker = flag_val(args, "--checker").map(|c| Checker::parse(&c));
     let checker = checker.transpose()?;
     if cmd == "replay-proof" {
-        let digest = options.get("--digest").ok_or("missing --digest")?;
-        return replay(path, digest, checker.unwrap_or(Checker::Builtin));
+        let digest = flag_val(args, "--digest").ok_or("missing --digest")?;
+        return replay(path, &digest, checker.unwrap_or(Checker::Builtin));
     }
-    if checker.is_some() && !options.contains_key("--alethe") {
+    let dir = flag_val(args, "--alethe");
+    if checker.is_some() && dir.is_none() {
         return Err("--checker needs --alethe".into());
     }
     // A new bundle gets an independent audit by default.
@@ -265,9 +250,8 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
         return serde_json::to_value(crate::check::capture_report(&ws.merged))
             .map_err(|e| e.to_string());
     }
-    let name = *options.get("--fn").ok_or("missing --fn")?;
-    let ni = options.contains_key("--noninterference");
-    let dir = options.get("--alethe");
+    let name = &*flag_val(args, "--fn").ok_or("missing --fn")?;
+    let ni = args.iter().any(|a| a == "--noninterference");
     let property = if ni {
         "public_return_independence"
     } else {
@@ -310,7 +294,7 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
             rules_sha256: Some(sha256_hex(LINEAR_RULES.as_bytes())),
             obligations: vec![],
         };
-        let digest = write_bundle(Path::new(dir), manifest, queries, checker)?;
+        let digest = write_bundle(Path::new(&dir), manifest, queries, checker)?;
         report["manifest_sha256"] = json!(digest);
         report["alethe"] = json!("VALID");
         report["checker"] = json!(checker.name());

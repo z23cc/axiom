@@ -162,8 +162,8 @@ pub fn run() {
         println!("{USAGE}");
         return;
     }
-    // The servers start the worker, and the proof commands read their own options.
-    if !matches!(cmd, "worker" | "captures" | "prove" | "replay-proof") {
+    // Only the servers start the worker.
+    if cmd != "worker" {
         let words = args.split_off(2);
         match options::arrange(cmd, &words) {
             Ok(Some(words)) => args.extend(words),
@@ -173,7 +173,7 @@ pub fn run() {
             }
             Err(e) => {
                 eprintln!("axiom {cmd}: {e}\nSee axiom --help");
-                process::exit(1);
+                process::exit(2);
             }
         }
     }
@@ -313,8 +313,8 @@ pub fn run() {
             return;
         }
         if args.len() > 2 {
-            eprintln!("compare error: --quick and --json need --arena");
-            process::exit(1);
+            eprintln!("axiom compare: --quick and --json need --arena");
+            process::exit(2);
         }
         let root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         match compare_bench::run_language_comparison(&root) {

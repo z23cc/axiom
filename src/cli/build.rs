@@ -227,7 +227,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let target = flag_val(args, "--target");
             if fast_flag && target.is_some() {
                 eprintln!("axiom build: --fast and --target exclude each other");
-                process::exit(1);
+                process::exit(2);
             }
             let ws = build_input(path);
             let no_cache = args.iter().any(|a| a == "--no-cache");

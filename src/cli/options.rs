@@ -21,6 +21,7 @@ use Kind::{Count, Hex, Number, OneOf, Percent, Port, Switch, Text};
 
 type Options = &'static [(&'static str, Kind)];
 
+const CHECKER: (&str, Kind) = ("--checker", OneOf(&["builtin", "carcara", "both"]));
 const JSON: Options = &[("--json", Switch)];
 const WRITE: Options = &[("--write", Switch), ("--json", Switch)];
 
@@ -84,6 +85,18 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--daemon", Text),
             ],
         ),
+        "captures" => (1..=1, JSON),
+        "prove" => (
+            1..=1,
+            &[
+                ("--fn", Text),
+                ("--noninterference", Switch),
+                ("--alethe", Text),
+                CHECKER,
+                ("--json", Switch),
+            ],
+        ),
+        "replay-proof" => (1..=1, &[("--digest", Text), CHECKER, ("--json", Switch)]),
         "verify-bin" => (
             1..=1,
             &[
@@ -256,7 +269,14 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             Some((name, value)) => (name, Some(value)),
             None => (word.as_str(), None),
         };
-        let kind = kind_of(name).ok_or_else(|| format!("unknown option '{name}'"))?;
+        let kind = kind_of(name).ok_or_else(|| {
+            let names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
+            let known = match names.is_empty() {
+                true => "none".into(),
+                false => names.join(", "),
+            };
+            format!("unknown option '{name}'. Valid options: {known}")
+        })?;
         if seen.contains(&name) {
             return Err(format!("{name} may only be given once"));
         }

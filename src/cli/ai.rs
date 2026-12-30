@@ -791,7 +791,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 (_, None) => path,
                 (first, Some(_)) => {
                     eprintln!("axiom pkg: two arguments need 'check' first, not '{first}'");
-                    process::exit(1);
+                    process::exit(2);
                 }
             };
             match verify_package_manifest(target_dir) {

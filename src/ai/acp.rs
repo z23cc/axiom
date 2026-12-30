@@ -141,6 +141,13 @@ pub fn analyze_module_with_disk_cache(
     )
 }
 
+/// The hash of the symbol with the code of `name`. `Type.method` stands in the impls of its type.
+fn proven_hash<'a>(csg: &'a SemanticGraph, name: &str) -> Option<&'a str> {
+    let owner = name.split_once('.').map(|(ty, _)| format!("impl::{ty}"));
+    let node = csg.nodes.get(owner.as_deref().unwrap_or(name))?;
+    Some(&node.hash)
+}
+
 pub fn render_check_json(report: &FullCheckReport) -> String {
     let diags = report.tier0.diagnostics.iter();
     let diags: Vec<String> = diags.map(|d| diag_to_json(d, &report.origins)).collect();
@@ -149,12 +156,7 @@ pub fn render_check_json(report: &FullCheckReport) -> String {
         .tier1
         .iter()
         .map(|v| {
-            let hash = report
-                .csg
-                .nodes
-                .get(&v.fn_name)
-                .map(|n| n.hash.as_str())
-                .unwrap_or("#00000000");
+            let hash = proven_hash(&report.csg, &v.fn_name).unwrap_or("#00000000");
             verif_to_json(&report.module_name, v, hash)
         })
         .collect();
@@ -256,12 +258,7 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
     if !report.tier1.is_empty() {
         out.push_str("\n[Tier 1 Z3 Formal Verification]\n");
         for v in &report.tier1 {
-            let hash = report
-                .csg
-                .nodes
-                .get(&v.fn_name)
-                .map(|n| n.hash.as_str())
-                .unwrap_or("");
+            let hash = proven_hash(&report.csg, &v.fn_name).unwrap_or("");
             out.push_str(&format!(
                 "  {}  {}{} ({}/{} obligations proven)\n",
                 v.status.badge(),
