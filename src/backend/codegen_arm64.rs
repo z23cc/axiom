@@ -62,7 +62,7 @@ impl JitValue {
         match self {
             JitValue::U64(v) => v.to_string(),
             JitValue::I64(v) => v.to_string(),
-            JitValue::F64(v) => format!("{:.6}", v),
+            JitValue::F64(v) => crate::backend::jit_rt::format_f64(*v),
             JitValue::Bool(b) => b.to_string(),
         }
     }
@@ -632,67 +632,6 @@ impl Arm64Emitter {
         self.emit(0xd65f_03c0);
     }
 
-    fn emit_print_f64_helper(&mut self) {
-        let off = self.words.len();
-        self.fn_offsets.insert("__axiom_print_f64".to_string(), off);
-        self.emit(0xa9bf_7bfd);
-        self.emit(0xa9bf_53f3);
-        self.emit(0xa9bf_5bf5);
-        self.emit(0xa9bf_63f7);
-        self.emit(0xa9bf_6bf9);
-        self.emit(enc_mov_reg(25, 0));
-        self.emit(enc_fmov_d_from_x(0, 0));
-        self.emit(0x1e60_c000); // FABS D0, D0
-        self.emit_imm64_reg(1, 100.0f64.to_bits());
-        self.emit(enc_fmov_d_from_x(1, 1));
-        self.emit(0x1e60_0820); // FMUL D0, D1, D0
-        self.emit_imm64_reg(1, 0.5f64.to_bits());
-        self.emit(enc_fmov_d_from_x(1, 1));
-        self.emit(0x1e60_2820); // FADD D0, D1, D0
-        self.emit(0x9e78_0013); // FCVTZS X19, D0
-
-        self.emit(0xd100_83ff);
-        self.emit(0x9100_83f7);
-        self.emit(enc_mov_reg(24, 23));
-        self.emit(0xd280_0154);
-
-        for _ in 0..2 {
-            self.emit(enc_udiv(21, 19, 20));
-            self.emit(enc_msub(22, 21, 20, 19));
-            self.emit(enc_add_imm(22, 22, 48));
-            self.emit(0x381f_fef6);
-            self.emit(enc_mov_reg(19, 21));
-        }
-        self.emit(0x5280_05d6);
-        self.emit(0x381f_fef6);
-
-        let digit_loop = self.words.len();
-        self.emit(enc_udiv(21, 19, 20));
-        self.emit(enc_msub(22, 21, 20, 19));
-        self.emit(enc_add_imm(22, 22, 48));
-        self.emit(0x381f_fef6);
-        self.emit(enc_mov_reg(19, 21));
-        let cbnz_idx = self.words.len();
-        self.emit(enc_cbnz(19, cbnz_idx, digit_loop));
-
-        self.emit(0xb6f8_0079);
-        self.emit(0x5280_05b6);
-        self.emit(0x381f_fef6);
-
-        self.emit(0xd280_0020);
-        self.emit(enc_mov_reg(1, 23));
-        self.emit(enc_sub_reg(2, 24, 23));
-        self.emit(0xd280_0090);
-        self.emit(0xd400_1001);
-        self.emit(0x9100_83ff);
-        self.emit(0xa8c1_6bf9);
-        self.emit(0xa8c1_63f7);
-        self.emit(0xa8c1_5bf5);
-        self.emit(0xa8c1_53f3);
-        self.emit(0xa8c1_7bfd);
-        self.emit(0xd65f_03c0);
-    }
-
     fn emit_start_stub(&mut self, main_kind: ValKind) {
         let start_call = self.emit(0);
         self.call_patches.push((start_call, "main".to_string()));
@@ -700,12 +639,7 @@ impl Arm64Emitter {
         self.emit_write_literal(b"[Axiom ARM64 Fast] ");
         self.emit(enc_mov_reg(0, 19));
         match main_kind {
-            ValKind::Float => {
-                self.needs_print_f64 = true;
-                let site = self.emit(0);
-                self.call_patches
-                    .push((site, "__axiom_print_f64".to_string()));
-            }
+            ValKind::Float => unreachable!("f64 main uses linked runtime"),
             ValKind::Signed => {
                 self.needs_print_i64 = true;
                 let site = self.emit(0);
@@ -1345,9 +1279,6 @@ impl Arm64Emitter {
         if self.needs_print_i64 {
             self.emit_print_int_helper("__axiom_print_i64", true);
         }
-        if self.needs_print_f64 {
-            self.emit_print_f64_helper();
-        }
 
         let base_off: usize = if self.jit_mode { 0 } else { 1024 };
         let mut pool_map: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -1522,6 +1453,9 @@ pub fn compile_to_arm64_fast(
         })
         .ok_or_else(|| "`--fast` backend requires a `fn main()` entry point".to_string())?;
     let main_kind = ValKind::from_type(&main_fn.ret_ty);
+    if main_kind == ValKind::Float {
+        return Err("printing an f64 result requires the linked ARM64 runtime".into());
+    }
 
     emitter.emit_start_stub(main_kind);
     emitter.emit_functions(&m)?;

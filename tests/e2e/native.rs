@@ -307,27 +307,33 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
     }
     assert_eq!(tcnt, 3);
 
-    let out_bin = std::env::temp_dir().join("axiom_v12_mach1000_fast");
-    let res1 = compile_to_arm64_fast(&m, &out_bin).expect("first v12 fast compile");
-    assert!(res1.opt_stats.closed_form_loops_synthesized >= 3);
-    assert!(res1.opt_stats.auto_memoized_fns + res1.opt_stats.matrix_fast_pow_synthesized >= 1);
-    assert!(res1.inlined_calls >= 2, "expected small leaf fns inlined");
+    let err = compile_to_arm64_fast(&m, &std::env::temp_dir().join("axiom_v12_standalone_err"))
+        .expect_err("standalone fast mode should defer f64 formatting to linked runtime");
+    assert!(err.contains("linked ARM64 runtime"), "{err}");
+
+    let jit1 = compile_to_arm64_jit_words(&m).expect("first v12 jit compile");
+    assert!(jit1.opt_stats.closed_form_loops_synthesized >= 3);
+    assert!(jit1.opt_stats.auto_memoized_fns + jit1.opt_stats.matrix_fast_pow_synthesized >= 1);
+    assert!(jit1.inlined_calls >= 2, "expected small leaf fns inlined");
 
     // Second compile MUST hit Function-Level CSG Machine-Code Cache for all functions!
-    let res2 = compile_to_arm64_fast(&m, &out_bin).expect("second v12 fast compile");
+    let jit2 = compile_to_arm64_jit_words(&m).expect("second v12 jit compile");
     assert!(
-        res2.fn_cache_hits >= 5,
+        jit2.fn_cache_hits >= 5,
         "expected function-level machine-code cache hits >=5, got {}",
-        res2.fn_cache_hits
+        jit2.fn_cache_hits
     );
-
-    // Validate 64-bit Mach-O + SHA-256 signature on all platforms (Linux + macOS)
-    let bytes = std::fs::read(&out_bin).expect("read v12_mach1000_fast");
-    assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]);
-    assert!(bytes.windows(4).any(|w| w == [0xFA, 0xDE, 0x0C, 0xC0]));
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
+        let out_bin = std::env::temp_dir().join("axiom_v12_mach1000_fast");
+        let _res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &out_bin)
+            .expect("v12 fast linked compile");
+
+        let bytes = std::fs::read(&out_bin).expect("read v12_mach1000_fast");
+        assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]);
+        assert!(bytes.windows(4).any(|w| w == [0xFA, 0xDE, 0x0C, 0xC0]));
+
         let ex = Command::new(&out_bin)
             .output()
             .expect("exec v12_mach1000_fast");
@@ -338,14 +344,13 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
                 && out.contains("sum_sq(1000): 332833500")
                 && out.contains("nested_tri(10000): 166616670000")
                 && out.contains("mix/max: 90 90 neg: -42")
-                && out.contains("f64: 12.50 -2.50")
-                && out.contains("[Axiom ARM64 Fast] 12.50"),
+                && out.contains("f64: 12.5 -2.5")
+                && out.contains("[Axiom Native] 12.5"),
             "unexpected v12_mach1000_fast output:\n{}",
             out
         );
+        let _ = std::fs::remove_file(&out_bin);
     }
-
-    let _ = std::fs::remove_file(&out_bin);
 }
 
 #[test]

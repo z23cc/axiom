@@ -123,6 +123,7 @@ uint64_t axiom_strbuf_len(void* sbp);
 void axiom_strbuf_clear(void* sbp);
 const char* axiom_strbuf_as_str(void* sbp);
 void axiom_strbuf_drop(void* sbp);
+size_t axiom_format_f64(double v, char* out, size_t cap);
 uint64_t axiom_ws_pool_workers(void);
 uint64_t axiom_ws_pool_executed(void);
 uint64_t axiom_ws_pool_steals(void);

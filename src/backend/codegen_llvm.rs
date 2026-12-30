@@ -175,7 +175,7 @@ pub fn emit_llvm_ir_with_debug(
             ));
         } else if ret_ty == "double" {
             body_ir.push_str("  %res = call double @axiom_fn_main()\n");
-            body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_f64, double %res)\n");
+            body_ir.push_str("  call void @axiom_print_ret_f64(double %res)\n");
         } else {
             body_ir.push_str(&format!("  %res = call {} @axiom_fn_main()\n", ret_ty));
         }
@@ -326,6 +326,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_u64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_f64_to_str(double)\n");
+    header.push_str("declare void @axiom_print_ret_f64(double)\n");
     header.push_str("declare ptr @axiom_bool_to_str(i64)\n");
     header.push_str("declare i64 @axiom_str_eq(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_str_contains(ptr, ptr) readonly nounwind willreturn\n");
@@ -466,13 +467,11 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("@__axiom_audit_seq = internal global i64 0\n");
     header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
     header.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
-    header.push_str("@.fmt_f64 = private unnamed_addr constant [5 x i8] c\"%.6g\\00\"\n");
     header.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
     header.push_str("@.fmt_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
     header.push_str("@.fmt_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n");
     let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
     let (ret_i64_esc, ret_i64_len) = llvm_escape_cstr("[Axiom Native] %lld\n");
-    let (ret_f64_esc, ret_f64_len) = llvm_escape_cstr("[Axiom Native] %.6g\n");
     header.push_str(&format!(
         "@.fmt_ret_u64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_len, ret_esc
@@ -480,10 +479,6 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str(&format!(
         "@.fmt_ret_i64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_i64_len, ret_i64_esc
-    ));
-    header.push_str(&format!(
-        "@.fmt_ret_f64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
-        ret_f64_len, ret_f64_esc
     ));
     for (idx, s) in cg.str_lits.iter().enumerate() {
         let (escaped, byte_len) = llvm_escape_cstr(s);

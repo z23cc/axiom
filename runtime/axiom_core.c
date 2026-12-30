@@ -2038,13 +2038,98 @@ void axiom_print_ret_i64(int64_t v) {
     printf("[Axiom Native] %lld\n", (long long)v);
 }
 
+static size_t ax_write_str_fit(char* out, size_t cap, const char* s) {
+    size_t n = strlen(s);
+    if (cap == 0) return 0;
+    size_t copy = n < cap - 1 ? n : cap - 1;
+    memcpy(out, s, copy);
+    out[copy] = '\0';
+    return copy;
+}
+
+size_t axiom_format_f64(double v, char* out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    if (isnan(v)) return ax_write_str_fit(out, cap, "NaN");
+    if (isinf(v)) return ax_write_str_fit(out, cap, signbit(v) ? "-inf" : "inf");
+    if (v == 0.0) return ax_write_str_fit(out, cap, signbit(v) ? "-0" : "0");
+
+    int neg = signbit(v) ? 1 : 0;
+    double av = fabs(v);
+    char exp_buf[32];
+    int found = 0;
+    for (int p = 1; p <= 17; p++) {
+        int n = snprintf(exp_buf, sizeof(exp_buf), "%.*e", p - 1, av);
+        if (n <= 0 || (size_t)n >= sizeof(exp_buf)) continue;
+        double parsed = strtod(exp_buf, NULL);
+        if (memcmp(&parsed, &av, sizeof(double)) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        snprintf(exp_buf, sizeof(exp_buf), "%.16e", av);
+    }
+
+    char digits[24];
+    size_t ndig = 0;
+    const char* ep = exp_buf;
+    while (*ep && *ep != 'e' && *ep != 'E') {
+        if (*ep >= '0' && *ep <= '9' && ndig < sizeof(digits)) {
+            digits[ndig++] = *ep;
+        }
+        ep++;
+    }
+    int exp10 = (*ep == 'e' || *ep == 'E') ? (int)strtol(ep + 1, NULL, 10) : 0;
+    while (ndig > 1 && digits[ndig - 1] == '0') ndig--;
+
+    char full[400];
+    size_t pos = 0;
+    if (neg) full[pos++] = '-';
+    int int_digits = exp10 + 1;
+    if (int_digits >= (int)ndig) {
+        memcpy(full + pos, digits, ndig);
+        pos += ndig;
+        for (int z = (int)ndig; z < int_digits && pos < sizeof(full) - 1; z++) {
+            full[pos++] = '0';
+        }
+    } else if (int_digits > 0) {
+        memcpy(full + pos, digits, (size_t)int_digits);
+        pos += (size_t)int_digits;
+        full[pos++] = '.';
+        size_t frac = ndig - (size_t)int_digits;
+        memcpy(full + pos, digits + int_digits, frac);
+        pos += frac;
+    } else {
+        full[pos++] = '0';
+        full[pos++] = '.';
+        for (int z = 0; z < -int_digits && pos < sizeof(full) - 1; z++) {
+            full[pos++] = '0';
+        }
+        size_t avail = (sizeof(full) - 1) - pos;
+        size_t copy = ndig < avail ? ndig : avail;
+        memcpy(full + pos, digits, copy);
+        pos += copy;
+    }
+    full[pos] = '\0';
+    return ax_write_str_fit(out, cap, full);
+}
+
 void axiom_print_ret_f64(double v) {
-    printf("[Axiom Native] %g\n", v);
+    char tmp[400];
+    axiom_format_f64(v, tmp, sizeof(tmp));
+    printf("[Axiom Native] %s\n", tmp);
 }
 
 // The fast backend writes adjacent arguments directly to stdout.
 void axiom_console_f64(double v) {
-    dprintf(STDOUT_FILENO, "%g", v);
+    char tmp[400];
+    size_t len = axiom_format_f64(v, tmp, sizeof(tmp));
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(STDOUT_FILENO, tmp + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
 }
 
 uint64_t axiom_io_argc(void) {
@@ -4449,9 +4534,12 @@ const char* axiom_i64_to_str(int64_t v) {
 }
 
 const char* axiom_f64_to_str(double v) {
-    char* buf = ax_alloc_str_buf(47);
-    if (!buf) return "";
-    snprintf(buf, 48, "%.6g", v);
+    char tmp[400];
+    size_t len = axiom_format_f64(v, tmp, sizeof(tmp));
+    char* buf = ax_alloc_str_buf(len);
+    if (!buf) ax_fault(102, "Str allocation failed");
+    memcpy(buf, tmp, len + 1);
+    ax_str_len_insert(ax_str_len(), buf, len);
     return buf;
 }
 

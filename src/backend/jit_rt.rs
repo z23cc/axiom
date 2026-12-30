@@ -337,6 +337,7 @@ extern "C" {
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
     fn axiom_console_f64(value: f64);
+    fn axiom_format_f64(value: f64, out: *mut c_char, cap: usize) -> usize;
     pub fn axiom_io_argc() -> u64;
     pub fn axiom_io_arg(idx: u64) -> *const i8;
     pub fn axiom_io_read_file(path: *const i8) -> *const i8;
@@ -352,6 +353,12 @@ extern "C" {
     pub fn axiom_json_doc_get_u64(doc: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_json_doc_get_str(doc: *mut c_void, key: *const i8) -> *const i8;
     pub fn axiom_json_doc_get_bool(doc: *mut c_void, key: *const i8) -> u64;
+}
+
+pub(crate) fn format_f64(value: f64) -> String {
+    let mut buf = [0u8; 400];
+    let len = unsafe { axiom_format_f64(value, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    String::from_utf8_lossy(&buf[..len.min(buf.len())]).into_owned()
 }
 
 /// Runs compiled code that starts at `code` and takes no arguments.

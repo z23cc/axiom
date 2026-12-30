@@ -1295,14 +1295,16 @@ impl LlvmCodegen<'_> {
                             v.reg
                         ));
                     } else if lty == "double" {
+                        let fs = self.tmp();
                         ir.push_str(&format!(
-                            "  call i32 (ptr, ...) @printf(ptr @.fmt_f64, double {})\n",
+                            "  {fs} = call ptr @axiom_f64_to_str(double {})\n  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {fs})\n",
                             v.reg
                         ));
                     } else if lty == "i1" {
                         let ext = self.tmp();
+                        let bs = self.tmp();
                         ir.push_str(&format!(
-                            "  {ext} = zext i1 {} to i64\n  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {ext})\n",
+                            "  {ext} = zext i1 {} to i64\n  {bs} = call ptr @axiom_bool_to_str(i64 {ext})\n  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {bs})\n",
                             v.reg
                         ));
                     } else if lty.starts_with("%ts.") {
