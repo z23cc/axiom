@@ -1419,8 +1419,6 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
     Some(match elem {
         "u8" => TypeExpr::U64,
         "f32" => TypeExpr::F64,
-        // The checker refuses these scalar types because of this.
-        "bool" | "unit" => TypeExpr::Named(elem.into()),
         _ => TypeExpr::parse(elem),
     })
 }

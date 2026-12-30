@@ -61,10 +61,9 @@ impl Checker<'_> {
 
     /// Whether a value of type `a` can equal one of type `b`. What a label says does not matter.
     fn comparable(&self, a: &TypeExpr, b: &TypeExpr) -> bool {
-        let plain = |ty| match self.resolve_alias(&unlabelled(self.resolve_alias(ty))) {
-            // `vec_elem_ty` has its own names for some scalar types.
-            TypeExpr::Named(name) => TypeExpr::parse(name),
-            ty => ty.clone(),
+        let plain = |ty| {
+            let ty = unlabelled(self.resolve_alias(ty));
+            self.resolve_alias(&ty).clone()
         };
         let (a, b) = (plain(a), plain(b));
         let is_open =

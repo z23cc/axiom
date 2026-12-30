@@ -29,8 +29,7 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) {
-        // `vec_elem_ty` has its own names for some scalar types.
-        let elem = vec_elem_ty(vec_ty).map(|elem| TypeExpr::parse(&elem.display()));
+        let elem = vec_elem_ty(vec_ty);
         for (nth, a) in args.iter().enumerate() {
             let elem = elem.as_ref().filter(|_| vec_elem_arg(method) == Some(nth));
             let index = (vec_ty == "Vec").then_some(&TypeExpr::U64);
