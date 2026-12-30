@@ -741,6 +741,27 @@ fn a_step_changes_a_captured_variable_only_for_its_own_value() {
             36060,
         )],
     );
+    // The body of the loop and the first value of the fold change the same variable.
+    each_gives(
+        "",
+        &[
+            (
+                "let mut c = 1; let mut s = 0;
+                 for y in (0..3).map(|x| if true { c = c + x; c } else { 0 }) {
+                     c = c + 50; s = s * 100 + y;
+                 }
+                 s * 1000 + c",
+                10203151,
+            ),
+            (
+                "let mut c = 1;
+                 let s = (0..3).map(|x| if true { c = c + x; c } else { 0 })
+                     .fold(if true { c = 10; 0 } else { 1 }, |s, x| s + x);
+                 s * 100 + c",
+                610,
+            ),
+        ],
+    );
     // The same with a field: 2 + 3 + 4, then 3 values with a field of 2, and 3 * 2.
     each_gives(
         "struct P { a: u64, b: u64 }",
