@@ -3,7 +3,7 @@
 mod engines;
 mod support;
 use axiom::parser::parse_module;
-use engines::agree;
+use engines::{agree, runs, ENGINES};
 
 /// `source` has an error at `§`. The message can name the place of `¶`.
 fn refused(source: &str, message: &str) {
@@ -95,4 +95,166 @@ fn a_character_that_starts_no_token_is_an_error() {
     ] {
         refused(source, &format!("unexpected character '{character}'"));
     }
+}
+
+#[test]
+fn the_names_of_one_list_differ() {
+    let body = |body: &str| {
+        format!(
+            "enum S {{ A {{ x: u64 }}, B {{ x: u64 }} }}
+             fn main() -> u64 {{ let s = S.A {{ x: 1 }}; {body} }}"
+        )
+    };
+    let pattern = |pattern: &str| body(&format!("match (s, s) {{ {pattern} => 1, (_, _) => 2 }}"));
+    let handle = |arms: &str| {
+        format!(
+            "effect L {{ fn n(x: u64, y: u64) -> u64; }}
+             fn w() -> u64 uses {{ L }} {{ L.n(1, 2) }}
+             fn main() -> u64 {{ handle w() with L {{ {arms} }} }}"
+        )
+    };
+    for (items, what) in [
+        (
+            "fn f(¶a: u64, §a: str) -> u64 { 1 }".into(),
+            "parameter 'a'",
+        ),
+        (
+            "fn f(¶a: u64, b: u64, mut §a: u64) -> u64 { 1 }".into(),
+            "parameter 'a'",
+        ),
+        (
+            "extern fn f(¶a: u64, §a: u64) -> u64;".into(),
+            "parameter 'a'",
+        ),
+        (
+            "effect L { fn n(¶a: u64, §a: u64) -> u64; }".into(),
+            "parameter 'a'",
+        ),
+        (
+            "trait T { fn f(self, ¶a: u64, §a: u64) -> u64; }".into(),
+            "parameter 'a'",
+        ),
+        (
+            "struct P { a: u64 }\nimpl P { fn f(¶self, mut §self) -> u64 { 1 } }".into(),
+            "parameter 'self'",
+        ),
+        (
+            "struct P { a: u64 }\nimpl P { fn f(self, ¶a: u64,\n §a: u64) -> u64 { 1 } }".into(),
+            "parameter 'a'",
+        ),
+        (
+            "trait T { fn ¶f(self) -> u64; fn §f(self, a: u64) -> u64; }".into(),
+            "method 'f'",
+        ),
+        (
+            "effect L { fn ¶n() -> u64; fn §n(a: u64) -> u64; }".into(),
+            "operation 'n'",
+        ),
+        ("struct P { ¶x: u64, priv §x: str }".into(), "field 'x'"),
+        ("table T { ¶x: u64, §x: u64 }".into(), "field 'x'"),
+        ("enum S { A { ¶x: u64, §x: str } }".into(), "field 'x'"),
+        ("enum S { ¶A, B, §A { x: u64 } }".into(), "variant 'A'"),
+        ("typestate S { ¶A, §A }".into(), "variant 'A'"),
+        ("fn f<¶T, §T>(a: T) -> T { a }".into(), "type parameter 'T'"),
+        (
+            "trait Q { fn q(self) -> u64; }\nfn f<¶T: Q, U, §T>(a: T) -> T { a }".into(),
+            "type parameter 'T'",
+        ),
+        ("struct P<¶T, §T> { a: T }".into(), "type parameter 'T'"),
+        ("enum S<¶T, §T> { A { x: T } }".into(), "type parameter 'T'"),
+        (
+            "struct P<T> { a: T }\nimpl<¶T, §T> P<T> { fn f(self) -> u64 { 1 } }".into(),
+            "type parameter 'T'",
+        ),
+        (
+            body("let (¶a, _, mut §a) = (1, 2, 3); a"),
+            "tuple binding 'a'",
+        ),
+        (
+            body("let m = Map.new(); for (¶k, §k) in m { } 1"),
+            "loop variable 'k'",
+        ),
+        (
+            body("for (¶k, §k) in [1].enumerate() { } 1"),
+            "loop variable 'k'",
+        ),
+        (body("let f = |¶x, y, §x| x; 1"), "closure parameter 'x'"),
+        (pattern("(¶a, §a)"), "pattern binding 'a'"),
+        (pattern("(¶a, §(b, a))"), "pattern binding 'a'"),
+        (pattern("(_, (¶a, §a))"), "pattern binding 'a'"),
+        (pattern("(¶S.A(p), §S.B(p))"), "pattern binding 'p'"),
+        (pattern("(¶Some(p), §Ok(p))"), "pattern binding 'p'"),
+        (pattern("(¶S.A(p) | S.B(p), §p)"), "pattern binding 'p'"),
+        (
+            handle("¶n(x, y) => 10, §n(x, y) => 20"),
+            "handler of the operation 'n'",
+        ),
+        (handle("n(¶x, §x) => 10"), "handler parameter 'x'"),
+    ] {
+        refused(
+            &format!("module m\n{items}"),
+            &format!("a second {what}: the first one is"),
+        );
+    }
+}
+
+#[test]
+fn an_equal_name_somewhere_else_is_legal() {
+    // Both alternatives bind the same name.
+    parse_module("module m\nfn f(s: S) -> u64 { match (s, 1) { (S.A(p) | S.B(p), q) => q } }")
+        .unwrap();
+    agree(
+        "module m
+         enum S { A { x: u64 }, B { x: u64 }, C }
+         struct P { a: u64 }
+         impl P { fn a(self, b: u64) -> u64 { self.a + b } fn b(self, b: u64) -> u64 { b } }
+         fn shadows(a: u64) -> u64 {
+             let a = a + 1; let a = a * 2;
+             let f = |a| a + 1;
+             for a in 0..1 { let a = 9; }
+             f(a) * 10 + a
+         }
+         fn wild() -> u64 {
+             let (_, _, c) = (1, 2, 3);
+             let mut s = 0;
+             for (_, _) in [4, 5].enumerate() { s = s + 1; }
+             match (c, s) { (_, 9) => 0, (_, _) => c * 10 + s }
+         }
+         fn either(s: S) -> u64 { match s { S.A | S.B => 1, S.C => 2 } }
+         fn main() -> u64 {
+             let p = P { a: 1 };
+             if shadows(1) != 54 { return 1; }
+             if wild() != 32 { return 2; }
+             if either(S.A { x: 1 }) * 100 + either(S.B { x: 1 }) * 10 + either(S.C) != 112 { return 3; }
+             if p.a(2) * 10 + p.b(4) != 34 { return 4; }
+             42
+         }",
+        42,
+    );
+}
+
+#[test]
+fn a_path_with_colons_is_no_pattern() {
+    for (arms, path, variant) in [
+        ("§S::B => 1, _ => 2", "S::B", "S.B"),
+        ("S.A => 1, §S::B if true => 1, _ => 2", "S::B", "S.B"),
+        ("S.A | §S::B => 1, _ => 2", "S::B", "S.B"),
+        ("§S::B(x) => 1, _ => 2", "S::B", "S.B"),
+        ("(§S::B, _) => 1, _ => 2", "S::B", "S.B"),
+        ("§m::S::B => 1, _ => 2", "m::S::B", "m::S.B"),
+    ] {
+        refused(
+            &format!(
+                "module m\nenum S {{ A, B, C }}\nfn f(s: S) -> u64 {{ match s {{ {arms} }} }}"
+            ),
+            &format!("'{path}' is not a pattern: write `{variant}` for a variant"),
+        );
+    }
+    runs(
+        "module m\nenum S { A, B, C }
+         fn f(s: S) -> u64 { match s { S.A => 1, m::S.B => 2, S.C => 3 } }
+         fn main() -> u64 { f(S.A) * 100 + f(S.B) * 10 + f(S.C) }",
+        ENGINES,
+        "123",
+    );
 }
