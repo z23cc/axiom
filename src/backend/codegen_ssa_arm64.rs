@@ -859,51 +859,15 @@ fn emit_ssa_fn_arm64_inner(
             SsaOp::RuntimeCall { callee, args }
                 if callee == "axiom_str_find_byte" && args.len() == 3 =>
             {
-                // Inline 16-byte scan before falling back to NEON C runtime (X0..X17 are all
-                // free caller-saved scratch here since `has_calls == true` -> pool is X19..X28).
-                let rs = mat_gpr(words, args[0].1, 15)?;
-                if rs != 15 {
-                    words.push(enc_mov_reg(15, rs));
+                // Runtime calls allocate live values in callee-saved registers.
+                for (i, (_, arg)) in args.iter().enumerate() {
+                    let dst = i as u32;
+                    let src = mat_gpr(words, *arg, dst)?;
+                    if src != dst {
+                        words.push(enc_mov_reg(dst, src));
+                    }
                 }
-                let rb = mat_gpr(words, args[1].1, 16)?;
-                if rb != 16 {
-                    words.push(enc_mov_reg(16, rb));
-                }
-                let rf = mat_gpr(words, args[2].1, 17)?;
-                if rf != 17 {
-                    words.push(enc_mov_reg(17, rf));
-                }
-                words.push(0x9280_0000); // MOVN X0, #0 (-1)
-                let j_null = words.len();
-                words.push(0); // CBZ X15, .done
-                words.push(0x1200_1e10); // AND W16, W16, #0xFF
-                words.push(enc_add_reg(14, 15, 17)); // X14 = p = s + from
-                words.push(enc_add_imm(13, 14, 16)); // X13 = limit = p + 16
-                let loop_top = words.len();
-                words.push(0x3940_01cc); // LDRB W12, [X14]
-                words.push(0x6b10_019f); // CMP W12, W16
-                let j_found = words.len();
-                words.push(0); // B.EQ .found
-                let j_nul = words.len();
-                words.push(0); // CBZ W12, .done (-1)
-                words.push(enc_add_imm(14, 14, 1));
-                words.push(enc_cmp_reg(14, 13));
-                let back = words.len();
-                words.push(enc_b_cond(back, loop_top, COND_CC));
-                // Slow path: axiom_str_find_byte(s, byte, from + 16)
-                words.push(enc_mov_reg(0, 15));
-                words.push(enc_mov_reg(1, 16));
-                words.push(enc_add_imm(2, 17, 16));
-                emit_rt_call(words, ext_call_patches, "axiom_str_find_byte")?;
-                let j_after_slow = words.len();
-                words.push(0);
-                let found_pos = words.len();
-                words.push(enc_sub_reg(0, 14, 15)); // X0 = p - s
-                let done = words.len();
-                words[j_null] = enc_cbz(15, j_null, done);
-                words[j_found] = enc_b_cond(j_found, found_pos, COND_EQ);
-                words[j_nul] = enc_cbz_w(12, j_nul, done);
-                words[j_after_slow] = enc_b(j_after_slow, done);
+                emit_rt_call(words, ext_call_patches, callee)?;
                 if let Some(dst) = dst_opt {
                     store_gpr(words, dst, 0);
                 }

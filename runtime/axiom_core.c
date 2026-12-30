@@ -353,69 +353,32 @@ static inline int64_t ax_simd_find_byte_bounded(const uint8_t* p, size_t len, ui
     return -1;
 }
 
+static inline size_t ax_strlen_fast(const char* s);
+
+static __attribute__((noinline)) int64_t ax_find_byte_slow(
+        const char* s, uint64_t byte, uint64_t from) {
+    size_t len = ax_strlen_fast(s);
+    if (from >= len) return -1;
+    const char* hit = memchr(s + from, (uint8_t)byte, len - from);
+    return hit ? (int64_t)(hit - s) : -1;
+}
+
 int64_t axiom_str_find_byte(const char* s, uint64_t byte, uint64_t from) {
-    if (!s) return -1;
-    uint8_t ch = (uint8_t)(byte & 0xFFu);
-    const uint8_t* p = (const uint8_t*)s;
-    // O(distance) page-safe NEON/SSE2 scan that simultaneously checks for `ch` and NUL terminator
-    // (NEVER calls `strlen(s)`, avoiding O(N^2) when scanning large multi-MB NDJSON buffers!).
-    const uint8_t* q = p + (size_t)from;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    uint8x16_t needle = vdupq_n_u8(ch);
-    uint8x16_t zero = vdupq_n_u8(0);
-    static const uint8_t k_bitmask[16] = {
-        1, 2, 4, 8, 16, 32, 64, 128,
-        1, 2, 4, 8, 16, 32, 64, 128
-    };
-    uint8x16_t weights = vld1q_u8(k_bitmask);
-    for (;;) {
-        if ((((uintptr_t)q) & 4095u) <= 4080u) {
-            uint8x16_t chunk = vld1q_u8(q);
-            uint8x16_t hit = vorrq_u8(vceqq_u8(chunk, needle), vceqq_u8(chunk, zero));
-            if (vmaxvq_u8(hit) != 0) {
-                uint8x16_t masked = vandq_u8(hit, weights);
-                uint8_t lo = vaddv_u8(vget_low_u8(masked));
-                uint8_t hi = vaddv_u8(vget_high_u8(masked));
-                uint32_t bits = (uint32_t)lo | ((uint32_t)hi << 8);
-                const uint8_t* m = q + (size_t)__builtin_ctz(bits);
-                return *m == ch ? (int64_t)(m - p) : -1;
-            }
-            q += 16;
-        } else {
-            uint8_t c = *q;
-            if (c == ch) return (int64_t)(q - p);
-            if (c == 0) return -1;
-            q++;
-        }
-    }
-#elif defined(__SSE2__)
-    __m128i needle = _mm_set1_epi8((char)ch);
-    __m128i zero = _mm_setzero_si128();
-    for (;;) {
-        if ((((uintptr_t)q) & 4095u) <= 4080u) {
-            __m128i chunk = _mm_loadu_si128((const __m128i*)q);
-            __m128i hit = _mm_or_si128(_mm_cmpeq_epi8(chunk, needle), _mm_cmpeq_epi8(chunk, zero));
-            int mask = _mm_movemask_epi8(hit);
-            if (mask != 0) {
-                const uint8_t* m = q + (size_t)__builtin_ctz((unsigned)mask);
-                return *m == ch ? (int64_t)(m - p) : -1;
-            }
-            q += 16;
-        } else {
-            uint8_t c = *q;
-            if (c == ch) return (int64_t)(q - p);
-            if (c == 0) return -1;
-            q++;
-        }
-    }
-#else
-    for (;;) {
-        uint8_t c = *q;
-        if (c == ch) return (int64_t)(q - p);
-        if (c == 0) return -1;
-        q++;
+#if defined(__aarch64__)
+    // Keep the common case a leaf. Cache misses, tails and longer scans
+    // share the bounded library search, including on worker threads.
+    const AxStrLen* known = ax_str_len_cheap();
+    if (s && known && known->ptr == s && from < known->len && known->len - from >= 16) {
+        const uint8_t* p = (const uint8_t*)s + from;
+        // Independent loads allow the next scan to start speculatively on
+        // predictable delimiter positions, without a SIMD lane reduction.
+#pragma unroll 16
+        for (unsigned i = 0; i < 16; ++i)
+            if (p[i] == (uint8_t)byte) return (int64_t)(from + i);
+        from += 16;
     }
 #endif
+    return ax_find_byte_slow(s, byte, from);
 }
 
 uint64_t axiom_str_count_byte(const char* s, uint64_t byte) {

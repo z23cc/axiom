@@ -282,3 +282,35 @@ fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
         }"#;
     gives_compiled(source, "40");
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn find_byte_stays_within_the_current_string() {
+    let source = r#"module scan
+        fn search(s: str, b: u64, start: u64) -> i64 {
+            Str.find_byte(s, b, start)
+        }
+        fn main() -> u64 {
+            if Str.find_byte("", 0, 0) != -1 { return 1; }
+            if search("abc", 0, 0) != -1 { return 2; }
+            if search("abc", 97, 3) != -1 { return 3; }
+            if search("abc", 97, 99999999) != -1 { return 4; }
+            let mut sb = StrBuf.with_capacity(128);
+            let mut index: i64 = 0;
+            for i in 0..65 {
+                sb.clear();
+                for _j in 0..i { sb.push_byte(120); }
+                sb.push_str(",12345,");
+                let s = sb.as_str();
+                if search(s, 44, 0) != index { return 10; }
+                if search(s, 300, 0) != index { return 5; }
+                if search(s, 44, i + 1) != index + 6 { return 6; }
+                if search(s, 44, i + 7) != -1 { return 7; }
+                if search(s, 97, 0) != -1 { return 8; }
+                if Str.parse_u64_at(s, i + 1) != 12345 { return 9; }
+                index = index + 1;
+            }
+            42
+        }"#;
+    runs(source, ENGINES, "42");
+}

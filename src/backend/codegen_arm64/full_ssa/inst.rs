@@ -759,60 +759,6 @@ impl Arm64Emitter {
                     self.emit_store_val_word(layout, inst.id, 0, 0);
                     return Ok(());
                 }
-                if callee == "axiom_str_find_byte"
-                    && args.len() == 3
-                    && (self.jit_mode || self.obj_mode)
-                {
-                    // Inline 16-byte scan before falling back to NEON C runtime (hits ~100% of
-                    // short CSV/NDJSON delimiters with ZERO FFI overhead!).
-                    self.emit_load_val_word(layout, args[0].1, 0, 9); // X9 = s
-                    self.emit_load_val_word(layout, args[1].1, 0, 10); // X10 = byte
-                    self.emit_load_val_word(layout, args[2].1, 0, 11); // X11 = from
-                    self.emit(0x9280_0000); // MOVN X0, #0 (-1)
-                    let j_null = self.emit(0);
-                    self.emit(0x1200_1d4a); // AND W10, W10, #0xFF
-                    self.emit(0x8b0b_012c); // ADD X12, X9, X11 (p = s + from)
-                    self.emit(0x9100_418d); // ADD X13, X12, #16 (limit)
-                    let loop_top = self.words.len();
-                    self.emit(0x3940_018e); // LDRB W14, [X12]
-                    self.emit(0x6b0a_01df); // CMP W14, W10
-                    let j_found = self.emit(0);
-                    let j_nul = self.emit(0); // CBZ W14, .done (-1)
-                    self.emit(0x9100_058c); // ADD X12, X12, #1
-                    self.emit(0xeb0d_019f); // CMP X12, X13
-                    let back = self.words.len();
-                    self.emit(enc_b_cond(back, loop_top, COND_LO));
-                    // Slow path: call axiom_str_find_byte(s, byte, from + 16)
-                    self.emit(enc_mov_reg(0, 9));
-                    self.emit(enc_mov_reg(1, 10));
-                    self.emit(0x9100_4162); // ADD X2, X11, #16
-                    if self.obj_mode {
-                        let site = self.words.len();
-                        self.obj_ext_calls
-                            .push((site, "_axiom_str_find_byte".into()));
-                        self.emit(0x9400_0000);
-                    } else {
-                        let site = self.words.len();
-                        self.jit_rt_patches
-                            .push((site, "axiom_str_find_byte".into()));
-                        self.emit(0xd280_0010);
-                        self.emit(0xf2a0_0010);
-                        self.emit(0xf2c0_0010);
-                        self.emit(0xf2e0_0010);
-                        self.emit(0xd63f_0200);
-                    }
-                    let j_after_slow = self.emit(0);
-                    let found_pos = self.words.len();
-                    self.emit(0xcb09_0180); // SUB X0, X12, X9
-                    let done = self.words.len();
-                    self.words[j_null] = enc_cbz(9, j_null, done);
-                    self.words[j_found] = enc_b_cond(j_found, found_pos, COND_EQ);
-                    let nul_off = ((done as isize - j_nul as isize) as i32 as u32) & 0x7ffff;
-                    self.words[j_nul] = 0x3400_0000 | (nul_off << 5) | 14; // CBZ W14, .done
-                    self.words[j_after_slow] = enc_b(j_after_slow, done);
-                    self.emit_store_val_word(layout, inst.id, 0, 0);
-                    return Ok(());
-                }
                 if callee == "axiom_strbuf_push_str"
                     && args.len() == 2
                     && (self.jit_mode || self.obj_mode)
