@@ -736,6 +736,23 @@ impl WasmAsm {
     }
 }
 
+/// Pushes the u64 local `pos` as an i32 position in a text of `len` bytes, or `len` when
+/// it lies past the end. A position must not be cut to 32 bits before this comparison.
+pub(super) fn emit_clamp_index(pos: u32, len: u32, out: &mut Vec<u8>) {
+    out.push(0x20);
+    write_u32_leb(out, pos);
+    out.push(0xA7); // i32.wrap_i64
+    out.push(0x20);
+    write_u32_leb(out, len);
+    out.push(0x20);
+    write_u32_leb(out, pos);
+    out.push(0x20);
+    write_u32_leb(out, len);
+    out.push(0xAD); // i64.extend_i32_u
+    out.push(0x54); // i64.lt_u
+    out.push(0x1B); // select
+}
+
 // Internal (i64, i64) -> i64 functions keep each call site small. Both
 // operands have already been evaluated exactly once in source order.
 fn emit_integer(helper: RtHelper) -> Vec<u8> {
@@ -2863,18 +2880,10 @@ fn emit_strbuf_push_slice(reserve_idx: u32) -> Vec<u8> {
     a.local_get(5);
     a.i32_load(0);
     a.local_set(6); // slen
-    a.local_get(2);
-    a.i32_wrap_i64();
+    emit_clamp_index(2, 6, &mut a.buf);
     a.local_set(7); // st
-    a.local_get(3);
-    a.i32_wrap_i64();
-    a.local_tee(8); // en
-    a.local_get(6);
-    a.i32_gt_u();
-    a.if_void();
-    a.local_get(6);
-    a.local_set(8);
-    a.end();
+    emit_clamp_index(3, 6, &mut a.buf);
+    a.local_set(8); // en
 
     a.local_get(8);
     a.local_get(7);

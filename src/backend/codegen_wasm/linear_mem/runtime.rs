@@ -660,8 +660,7 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x71); // i32.and
             code.push(0x21);
             write_u32_leb(code, sc.aux); // target byte
-            get(&args[2].1, code)?;
-            code.push(0xA7);
+            emit_clamp_index(*val_locals.get(&args[2].1)?, sc.len, code);
             code.push(0x21);
             write_u32_leb(code, sc.idx); // i = from
             code.push(0x42);
@@ -795,8 +794,7 @@ pub(super) fn emit_wasm_runtime_call(
             write_u32_leb(code, 0);
             code.push(0x21);
             write_u32_leb(code, sc.len);
-            get(&args[1].1, code)?;
-            code.push(0xA7);
+            emit_clamp_index(*val_locals.get(&args[1].1)?, sc.len, code);
             code.push(0x21);
             write_u32_leb(code, sc.idx);
             code.push(0x42);

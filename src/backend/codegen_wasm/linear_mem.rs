@@ -4,7 +4,7 @@
 //! dynamic `Vec` (`new`, `push`, `get`, `set`, `len`, `pop`, `sum`, `sum_f64`), `mut`
 //! references, and internal helper calls directly to standalone `.wasm` bytecode.
 
-use super::collections::{RtHelper, WasmRtHelpers};
+use super::collections::{emit_clamp_index, RtHelper, WasmRtHelpers};
 use super::desugar::{rpc_id, RPC_ARGS};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
