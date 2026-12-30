@@ -14,7 +14,7 @@ use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
 use crate::codegen_arm64::Arm64JitResult;
-use crate::egraph::{optimize_module_for_codegen, optimize_module_for_object, OptStats};
+use crate::egraph::{optimize_module_for_direct, optimize_module_for_object, OptStats};
 use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{
@@ -1081,7 +1081,7 @@ pub fn compile_to_x86_64_fast(
     let mut m = module.clone();
     let _mono = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_codegen(&mut m);
+    let mut opt_stats = optimize_module_for_direct(&mut m);
 
     let mut emitter = X86Emitter::new(&m)?;
     let main_fn = m
@@ -1379,7 +1379,7 @@ fn compile_x86_64_jit_entry(
     let mut m = module.into_owned();
     let _mono = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_codegen(&mut m);
+    let mut opt_stats = optimize_module_for_direct(&mut m);
 
     let mut emitter = X86Emitter::new(&m)?;
     emitter.jit_mode = true;

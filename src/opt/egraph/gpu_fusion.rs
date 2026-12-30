@@ -2,41 +2,42 @@
 
 use super::*;
 
+/// `gpu_tables` are the tables that may become GPU kernels, `None` for a backend without kernels.
 pub(super) fn optimize_block(
     blk: &mut Block,
-    table_names: &BTreeSet<String>,
+    gpu_tables: Option<&BTreeSet<String>>,
     scope: &mut U64Scope<'_>,
     stats: &mut OptStats,
 ) {
-    // 1. Optimize expressions in each statement
+    // Optimize expressions in each statement
     let mark = scope.enter();
     for stmt in &mut blk.stmts {
         match stmt {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                opt_expr_recursive(value, table_names, scope, stats);
+                opt_expr_recursive(value, gpu_tables, scope, stats);
                 scope.bind_let(name, ty.as_ref(), value);
             }
             Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
-                opt_expr_recursive(value, table_names, scope, stats)
+                opt_expr_recursive(value, gpu_tables, scope, stats)
             }
-            Stmt::Return { value: Some(v), .. } => opt_expr_recursive(v, table_names, scope, stats),
+            Stmt::Return { value: Some(v), .. } => opt_expr_recursive(v, gpu_tables, scope, stats),
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                opt_expr_recursive(cond, table_names, scope, stats);
-                optimize_block(then_blk, table_names, scope, stats);
+                opt_expr_recursive(cond, gpu_tables, scope, stats);
+                optimize_block(then_blk, gpu_tables, scope, stats);
                 if let Some(eb) = else_blk {
-                    optimize_block(eb, table_names, scope, stats);
+                    optimize_block(eb, gpu_tables, scope, stats);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                opt_expr_recursive(cond, table_names, scope, stats);
-                optimize_block(body, table_names, scope, stats);
+                opt_expr_recursive(cond, gpu_tables, scope, stats);
+                optimize_block(body, gpu_tables, scope, stats);
             }
             Stmt::ForRange {
                 var,
@@ -45,22 +46,42 @@ pub(super) fn optimize_block(
                 body,
                 ..
             } => {
-                opt_expr_recursive(start, table_names, scope, stats);
-                opt_expr_recursive(end, table_names, scope, stats);
+                opt_expr_recursive(start, gpu_tables, scope, stats);
+                opt_expr_recursive(end, gpu_tables, scope, stats);
                 let outer = scope.enter();
                 scope.bind_range_var(var);
-                optimize_block(body, table_names, scope, stats);
+                optimize_block(body, gpu_tables, scope, stats);
                 scope.leave(outer);
             }
             _ => {}
         }
     }
     if let Some(ref mut tail) = blk.tail {
-        opt_expr_recursive(tail, table_names, scope, stats);
+        opt_expr_recursive(tail, gpu_tables, scope, stats);
     }
     scope.leave(mark);
 
-    // 1b. Auto-offload plain table `for i in 0..T.len()` loops into GPU primitives before fusion!
+    if let Some(table_names) = gpu_tables {
+        fuse_table_kernels(blk, table_names, stats);
+    }
+
+    // Z3-Proven Closed-Form Loop Synthesis (linear, quadratic, ForRange, AND nested O(n^2)->O(1)!):
+    let mut stmts: Vec<Stmt> = Vec::with_capacity(blk.stmts.len());
+    for stmt in blk.stmts.drain(..) {
+        if let Some(synth_stmts) = try_synthesize_closed_form_loop(&stmt, &stmts) {
+            stmts.extend(synth_stmts);
+            stats.closed_form_loops_synthesized += 1;
+            stats.translation_validations_proven += 1;
+        } else {
+            stmts.push(stmt);
+        }
+    }
+    blk.stmts = stmts;
+}
+
+/// Turn the table loops and table calls of one block into GPU kernels.
+fn fuse_table_kernels(blk: &mut Block, table_names: &BTreeSet<String>, stats: &mut OptStats) {
+    // 1. Auto-offload plain table `for i in 0..T.len()` loops into GPU primitives before fusion!
     for stmt in &mut blk.stmts {
         if let Some(gpu_stmt) = try_auto_offload_table_for_loop(stmt, table_names) {
             *stmt = gpu_stmt;
@@ -158,13 +179,6 @@ pub(super) fn optimize_block(
             }
             fused_stmts.push(stmt);
         } else {
-            // Z3-Proven Closed-Form Loop Synthesis (linear, quadratic, ForRange, AND nested O(n^2)->O(1)!):
-            if let Some(synth_stmts) = try_synthesize_closed_form_loop(&stmt, &fused_stmts) {
-                fused_stmts.extend(synth_stmts);
-                stats.closed_form_loops_synthesized += 1;
-                stats.translation_validations_proven += 1;
-                continue;
-            }
             fused_stmts.push(stmt);
         }
     }
@@ -191,7 +205,7 @@ pub(super) fn optimize_block(
 
 fn opt_expr_recursive(
     expr: &mut Expr,
-    table_names: &BTreeSet<String>,
+    gpu_tables: Option<&BTreeSet<String>>,
     scope: &mut U64Scope<'_>,
     stats: &mut OptStats,
 ) {
@@ -205,16 +219,16 @@ fn opt_expr_recursive(
     }
     match expr {
         Expr::Binary { lhs, rhs, .. } => {
-            opt_expr_recursive(lhs, table_names, scope, stats);
-            opt_expr_recursive(rhs, table_names, scope, stats);
+            opt_expr_recursive(lhs, gpu_tables, scope, stats);
+            opt_expr_recursive(rhs, gpu_tables, scope, stats);
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
         | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. } => opt_expr_recursive(x, table_names, scope, stats),
+        | Expr::Sanitize { expr: x, .. } => opt_expr_recursive(x, gpu_tables, scope, stats),
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
             for a in args {
-                opt_expr_recursive(&mut a.expr, table_names, scope, stats);
+                opt_expr_recursive(&mut a.expr, gpu_tables, scope, stats);
             }
         }
         Expr::IfExpr {
@@ -223,9 +237,9 @@ fn opt_expr_recursive(
             else_blk,
             ..
         } => {
-            opt_expr_recursive(cond, table_names, scope, stats);
-            optimize_block(then_blk, table_names, scope, stats);
-            optimize_block(else_blk, table_names, scope, stats);
+            opt_expr_recursive(cond, gpu_tables, scope, stats);
+            optimize_block(then_blk, gpu_tables, scope, stats);
+            optimize_block(else_blk, gpu_tables, scope, stats);
         }
         _ => {}
     }

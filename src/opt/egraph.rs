@@ -729,25 +729,64 @@ fn run_z3_unsat(script: &str) -> bool {
 ///   4. Z3-Proven O(n) & O(n^2) -> O(1) Closed-Form Loop Synthesis (linear, quadratic, nested triangular/rectangular)
 ///   5. Automatic pure exponential-recursion memoization (`uses {}` + >=2 self-calls -> hardware L1 `@memo`)
 pub fn optimize_module(m: &mut Module) -> OptStats {
-    optimize_module_inner(m, true, true)
+    optimize_module_inner(
+        m,
+        Target {
+            ast_roundtrip: true,
+            auto_memo: true,
+            gpu_kernels: true,
+        },
+    )
 }
 
-/// Optimize a module prior to SSA-direct codegen (LLVM, ARM64, x86_64).
+/// Optimize a module prior to SSA-direct codegen with LLVM.
 /// Runs AST-level Phase 1 (matrix fast-pow, auto-`@memo`), cross-function pure inlining,
 /// and Phase 3 (E-Graph saturation, closed-form O(1) loops, GPU fusion), while skipping
 /// the redundant `AST -> SSA -> run_pipeline -> reconstruct_ast_from_ssa` round-trip
 /// because every codegen backend immediately lowers and optimizes `SsaFn` directly.
 pub fn optimize_module_for_codegen(m: &mut Module) -> OptStats {
-    optimize_module_inner(m, false, true)
+    optimize_module_inner(
+        m,
+        Target {
+            ast_roundtrip: false,
+            auto_memo: true,
+            gpu_kernels: true,
+        },
+    )
 }
 
-/// `optimize_module_for_codegen` for an object file, which cannot hold a memo table. Only a function
+/// `optimize_module_for_codegen` for the ARM64 and x86_64 emitters, which have no GPU kernels.
+pub fn optimize_module_for_direct(m: &mut Module) -> OptStats {
+    optimize_module_inner(
+        m,
+        Target {
+            ast_roundtrip: false,
+            auto_memo: true,
+            gpu_kernels: false,
+        },
+    )
+}
+
+/// `optimize_module_for_direct` for an object file, which cannot hold a memo table. Only a function
 /// with `@memo` in the source has `memo` set after it.
 pub fn optimize_module_for_object(m: &mut Module) -> OptStats {
-    optimize_module_inner(m, false, false)
+    optimize_module_inner(
+        m,
+        Target {
+            ast_roundtrip: false,
+            auto_memo: false,
+            gpu_kernels: false,
+        },
+    )
 }
 
-fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool, auto_memo: bool) -> OptStats {
+struct Target {
+    ast_roundtrip: bool,
+    auto_memo: bool,
+    gpu_kernels: bool,
+}
+
+fn optimize_module_inner(m: &mut Module, target: Target) -> OptStats {
     let mut stats = OptStats::default();
     let table_names: BTreeSet<String> = m
         .items
@@ -757,6 +796,7 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool, auto_memo:
             _ => None,
         })
         .collect();
+    let gpu_tables = target.gpu_kernels.then_some(&table_names);
 
     // Phase 1: Z3-verified O(log n) Matrix Fast-Pow synthesis & auto-@memo on pure tree recursion
     for item in &mut m.items {
@@ -765,7 +805,7 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool, auto_memo:
             {
                 stats.matrix_fast_pow_synthesized += 1;
                 stats.translation_validations_proven += 1;
-            } else if auto_memo
+            } else if target.auto_memo
                 && !f.memo
                 && f.type_params.is_empty()
                 && f.uses.is_empty()
@@ -789,7 +829,7 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool, auto_memo:
     stats.ssa_licm_hoisted += hoist_pure_loop_invariant_calls(m);
 
     // Phase 2: Cross-function pure inlining (+ optional SSA->AST round-trip for AST consumers)
-    if run_ssa_ast_roundtrip {
+    if target.ast_roundtrip {
         let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
         stats.ssa_fns_inlined = ssa_stats.fns_inlined;
         stats.ssa_functions_lowered = ssa_stats.functions_lowered;
@@ -812,7 +852,7 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool, auto_memo:
         if let Item::Fn(f) = item {
             propagate_copies_and_constants(f, &mut stats);
             let mut scope = U64Scope::new(f, &u64_fns);
-            optimize_block(&mut f.body, &table_names, &mut scope, &mut stats);
+            optimize_block(&mut f.body, gpu_tables, &mut scope, &mut stats);
         }
     }
     stats
