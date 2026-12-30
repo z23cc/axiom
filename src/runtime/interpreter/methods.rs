@@ -1,4 +1,4 @@
-use super::text::{arg_text, part_of, read_file};
+use super::text::{arg_text, part_of};
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use std::io::Write;
@@ -244,23 +244,19 @@ impl<'a> Interpreter<'a> {
             })?;
         }
         match (receiver, method) {
-            ("Time", "now_ms") => Ok(Value::U64(unsafe {
-                crate::backend::jit_rt::axiom_time_now_ms()
-            })),
-            ("Time", "now_ns") => Ok(Value::U64(unsafe {
-                crate::backend::jit_rt::axiom_time_now_ns()
-            })),
+            ("Time", "now_ms") => Ok(Value::U64(self.world.outside.now_ns() / 1_000_000)),
+            ("Time", "now_ns") => Ok(Value::U64(self.world.outside.now_ns())),
             // As `Str`, it ends at the first NUL. `Io.read_file` knows the length of the file.
             ("Fs", "read_text") => {
-                let file = read_file(arg_text(&eval_args, 0).path());
+                let file = self.world.outside.read(&arg_text(&eval_args, 0));
                 let end = file.bytes().iter().position(|b| *b == 0);
                 let end = end.unwrap_or(file.bytes().len());
                 Ok(Value::Str(Text::new(&file.bytes()[..end])))
             }
             ("Fs", "write_text") => {
                 let (path, text) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
-                let ok = std::fs::write(path.path(), text.c_str().to_bytes()).is_ok();
-                Ok(Value::Bool(ok))
+                let text = text.c_str().to_bytes();
+                Ok(Value::Bool(self.world.outside.write(&path, text)))
             }
             ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
             ("Io", "arg") => {
@@ -270,14 +266,16 @@ impl<'a> Interpreter<'a> {
             }
             ("Io", "env") => {
                 let name = arg_text(&eval_args, 0);
-                let value = std::env::var_os(name.path()).unwrap_or_default();
-                Ok(Value::Str(Text::new(value.as_encoded_bytes())))
+                Ok(Value::Str(self.world.outside.env(&name)))
             }
             ("Io", "exit") => {
                 let code = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0);
                 Err(RuntimeFault::Exit(code as u64))
             }
-            ("Io", "read_file") => Ok(Value::Str(read_file(arg_text(&eval_args, 0).path()))),
+            ("Io", "read_file") => {
+                let path = arg_text(&eval_args, 0);
+                Ok(Value::Str(self.world.outside.read(&path)))
+            }
             ("Io", "read_sibling") => {
                 let (base, source) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
                 let (start, len) = (arg_u64(&eval_args, 2), arg_u64(&eval_args, 3));
@@ -289,7 +287,7 @@ impl<'a> Interpreter<'a> {
                 let base = base.c_str().to_bytes();
                 let dir = base.iter().rposition(|b| *b == b'/').map_or(0, |at| at + 1);
                 let file = Text::new(&[&base[..dir], name, b".ax"].concat());
-                Ok(Value::Str(read_file(file.path())))
+                Ok(Value::Str(self.world.outside.read(&file)))
             }
             ("Io", "check_z3_buf") => Ok(Value::U64(2)),
             ("Out", "reset") => {
@@ -322,8 +320,10 @@ impl<'a> Interpreter<'a> {
             ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
             ("Out", "write_file") | ("Out", "write_exec_file") => {
                 let path = arg_text(&eval_args, 0);
-                let ok = std::fs::write(path.path(), &self.world.out_buf).is_ok();
-                Ok(Value::Bool(ok))
+                let VirtualWorld {
+                    outside, out_buf, ..
+                } = &mut self.world;
+                Ok(Value::Bool(outside.write(&path, out_buf)))
             }
             (tbl, "clear") if self.tables_def.contains_key(tbl) => {
                 if let Some(rows) = self.world.tables.get_mut(tbl) {
@@ -335,36 +335,15 @@ impl<'a> Interpreter<'a> {
             ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
             ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
             ("Net", "http_serve") => {
-                let port = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let body = arg_text(&eval_args, 1);
-                let bound =
-                    unsafe { crate::backend::jit_rt::axiom_net_http_serve_bg(port, body.as_ptr()) };
-                Ok(Value::U64(bound))
+                let (port, body) = (arg_u64(&eval_args, 0), arg_text(&eval_args, 1));
+                Ok(Value::U64(self.world.outside.serve(port, &body)))
             }
-            ("Net", "http_get") => {
+            ("Net", "http_get" | "http_post") => {
                 let (host, path) = (arg_text(&eval_args, 0), arg_text(&eval_args, 2));
                 let port = arg_u64(&eval_args, 1);
-                let response = unsafe {
-                    Text::copy_of(crate::backend::jit_rt::axiom_net_http_get(
-                        host.as_ptr(),
-                        port,
-                        path.as_ptr(),
-                    ))
-                };
-                Ok(Value::Str(response))
-            }
-            ("Net", "http_post") => {
-                let (host, path) = (arg_text(&eval_args, 0), arg_text(&eval_args, 2));
-                let (port, body) = (arg_u64(&eval_args, 1), arg_text(&eval_args, 3));
-                let response = unsafe {
-                    Text::copy_of(crate::backend::jit_rt::axiom_net_http_post(
-                        host.as_ptr(),
-                        port,
-                        path.as_ptr(),
-                        body.as_ptr(),
-                    ))
-                };
-                Ok(Value::Str(response))
+                let body = (method == "http_post").then(|| arg_text(&eval_args, 3));
+                let reply = self.world.outside.http(&host, port, &path, body.as_ref());
+                Ok(Value::Str(reply))
             }
             ("Net", "send") if eval_args.len() >= 3 => {
                 let dst = eval_args[0].as_i128().unwrap_or(0) as u64;

@@ -15,6 +15,7 @@ mod memory;
 mod methods;
 mod olds;
 mod ordered_map;
+mod outside;
 mod pipeline;
 mod stmt;
 mod tasks;
@@ -25,6 +26,7 @@ use int_ty::{eval_bitwise, keep_int_ty, same_int_ty};
 pub(crate) use memory::checked;
 use memory::{Container, Owners};
 pub use ordered_map::OrderedMap;
+use outside::Outside;
 use tasks::{Program, Stack, Tasks};
 pub use text::Text;
 use vector::arg_u64;
@@ -223,6 +225,7 @@ pub struct VirtualWorld {
     pub seed: u64,
     rng: u64,
     pub clock: u64,
+    pub(crate) outside: Outside,
     pub node_id: u64,
     pub outbox: Vec<NetMessage>,
     pub next_msg_id: u64,
@@ -254,6 +257,7 @@ impl VirtualWorld {
             seed,
             rng: init_rng,
             clock: 1_700_000_000 + (seed % 100_000),
+            outside: Outside::simulated(seed),
             node_id: 0,
             outbox: Vec::new(),
             next_msg_id: 1,
@@ -274,6 +278,11 @@ impl VirtualWorld {
             trace_enabled: false,
             trace_log: Vec::new(),
         }
+    }
+
+    /// Gives the program the files, the time, the network and the environment of this computer.
+    pub fn use_real_outside(&mut self) {
+        self.outside = Outside::Real;
     }
 
     pub fn record_trace(

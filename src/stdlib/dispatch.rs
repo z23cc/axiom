@@ -219,6 +219,12 @@ pub(crate) fn call_extern_runtime(
             Ok(Value::Unit)
         }
         "axiom_http_router_serve" | "axiom_http_router_serve_async" => {
+            if !world.outside.is_real() {
+                return Some(Err(RuntimeFault::RuntimeError(
+                    "a simulation has no HttpRouter, because it listens on a port of this computer"
+                        .into(),
+                )));
+            }
             let p = ptr_arg(0);
             let rp = p as usize;
             let port = u64_arg(1);
@@ -257,9 +263,9 @@ pub(crate) fn call_extern_runtime(
             .map(|p| owned(p, jit_rt::axiom_gguf_drop)),
         "axiom_gguf_open" => {
             let path = cstr_arg(0);
-            let path = path.as_ptr();
-            checked(|| unsafe { jit_rt::axiom_gguf_open(path) })
-                .map(|p| owned(p, jit_rt::axiom_gguf_drop))
+            let open = |path| checked(|| unsafe { jit_rt::axiom_gguf_open(path) });
+            let file = world.outside.with_path(&path, open);
+            file.map(|p| owned(p, jit_rt::axiom_gguf_drop))
         }
         "axiom_gguf_drop" => {
             if let Some(Value::Ptr(fp)) = args.first() {
@@ -296,8 +302,9 @@ pub(crate) fn call_extern_runtime(
         }
         "axiom_gguf_save" => {
             let path = cstr_arg(1);
-            let (file, path) = (ptr_arg(0), path.as_ptr());
-            checked(|| unsafe { jit_rt::axiom_gguf_save(file, path) }).map(Value::U64)
+            let file = ptr_arg(0);
+            let save = |path| checked(|| unsafe { jit_rt::axiom_gguf_save(file, path) });
+            world.outside.with_path(&path, save).map(Value::U64)
         }
         "axiom_gguf_count" => Ok(Value::U64(unsafe { jit_rt::axiom_gguf_count(ptr_arg(0)) })),
         "axiom_gguf_get_tensor" => {
@@ -391,6 +398,7 @@ fn serve_interpreter_dynamic_router(
                 if rm == "*" || rm == method {
                     if let Some(param) = match_http_route_pattern(pat, path) {
                         let mut interp = Interpreter::new(&module, seed);
+                        interp.world.use_real_outside();
                         let mut call_args =
                             [param, body.clone()].map(|text| Value::Str(text.into()));
                         match interp.call_fn(hname, &mut call_args) {

@@ -745,6 +745,7 @@ fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
     for it in &m.items {
         if let axiom::ast::Item::Test(t) = it {
             let mut interp = Interpreter::new(&m, 18);
+            interp.world.use_real_outside();
             interp
                 .run_test(t)
                 .unwrap_or_else(|e| panic!("v18 showcase test failed: {}", e.display()));
@@ -818,6 +819,7 @@ fn v19_pure_axiom_q4_llm_forward_pass_rope_silu_argmax_and_multi_tensor_gguf() {
 
     // 1. Interpreter execution
     let mut interp = Interpreter::new(&m, 0x1901);
+    interp.world.use_real_outside();
     let val = interp
         .call_fn("main", &mut [])
         .expect("interpret v19_apex_singularity");

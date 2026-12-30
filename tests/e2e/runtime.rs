@@ -321,6 +321,7 @@ fn main() -> u64 uses { Net } {
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
     let mi = parse_module(src_router).expect("parse v18_router_fmt");
     let mut interp = Interpreter::new(&mi, 1);
+    interp.world.use_real_outside();
     let iv = interp.call_fn("main", &mut []).expect("interp router");
     assert_eq!(iv.as_i128(), Some(241));
 
@@ -393,6 +394,7 @@ fn main() -> u64
 
     // 1. Interpreter
     let mut interp = Interpreter::new(&m, 0x1903);
+    interp.world.use_real_outside();
     assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(1000));
 
     // 2. LLVM Native
@@ -473,6 +475,7 @@ fn main() -> u64 uses { Net } {
 
     // 1. Interpreter live dynamic callback server
     let mut interp = Interpreter::new(&m, 1);
+    interp.world.use_real_outside();
     assert_eq!(
         interp.call_fn("main", &mut []).expect("interp").as_i128(),
         Some(600)
@@ -555,6 +558,7 @@ fn main() -> u64 uses { Net } {
 
     // 1. Interpreter
     let mut interp = Interpreter::new(&m, 31);
+    interp.world.use_real_outside();
     assert_eq!(
         interp.call_fn("main", &mut []).expect("interp").as_i128(),
         Some(320)

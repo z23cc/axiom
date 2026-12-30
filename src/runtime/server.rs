@@ -228,6 +228,7 @@ fn live_interpreter(m: &Module) -> Result<Interpreter<'_>, String> {
         .and_then(|mut f| f.read_exact(&mut seed))
         .map_err(|e| format!("cannot read random bytes from /dev/urandom: {e}"))?;
     let mut interp = Interpreter::new(m, u64::from_ne_bytes(seed));
+    interp.world.use_real_outside();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the system clock is before 1970".to_string())?;

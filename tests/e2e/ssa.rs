@@ -701,6 +701,7 @@ fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
 
     // 2. Exact parity across Interpreter, LLVM Native, and Zero-LLVM Native JIT!
     let mut interp = Interpreter::new(&m, 31);
+    interp.world.use_real_outside();
     let expected = interp
         .call_fn("main", &mut [])
         .expect("interp v31 main")

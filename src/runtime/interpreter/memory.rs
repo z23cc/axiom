@@ -199,11 +199,15 @@ impl VirtualWorld {
         &mut self,
         f: impl Fn() -> *mut c_void,
     ) -> Result<Value, RuntimeFault> {
-        let tensor = checked(f)? as usize;
+        checked(f).map(|tensor| self.own_tensor(tensor))
+    }
+
+    pub(super) fn own_tensor(&mut self, tensor: *mut c_void) -> Value {
+        let tensor = tensor as usize;
         if !tasks::in_arena() {
             *self.owners.tensors.entry(tensor).or_insert(0) += 1;
         }
-        Ok(Value::TensorPtr(tensor))
+        Value::TensorPtr(tensor)
     }
 
     /// `v` with its own copy of every container in it. Nobody owns the copies.
