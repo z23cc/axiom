@@ -7,11 +7,13 @@
 //!      synthesizes a Z3-proven, test-passing implementation automatically.
 
 use crate::acp;
+use crate::ai::evidence::proof_complete;
 use crate::ast::*;
 use crate::autofix::auto_fix_source;
 use crate::fmt;
 use crate::json;
 use crate::parser::parse_module;
+use crate::rewrite::rewrite;
 use crate::runtime::Interpreter;
 use crate::smt::{FnVerification, VerifyStatus};
 use crate::z3_pool;
@@ -30,6 +32,8 @@ pub enum DiffStatus {
     Divergent,
     ContractWeakened,
     Unchecked,
+    OnlyInOld,
+    OnlyInNew,
 }
 
 impl DiffStatus {
@@ -39,6 +43,8 @@ impl DiffStatus {
             DiffStatus::Divergent => "DIVERGENT",
             DiffStatus::ContractWeakened => "CONTRACT_WEAKENED",
             DiffStatus::Unchecked => "UNCHECKED",
+            DiffStatus::OnlyInOld => "ONLY_IN_OLD",
+            DiffStatus::OnlyInNew => "ONLY_IN_NEW",
         }
     }
 }
@@ -73,25 +79,12 @@ pub fn diff_verify_modules(old_src: &str, new_src: &str) -> Result<DiffVerifyRep
 /// Compare two already-parsed Axiom modules directly with Z3 (`∀x: old(x) == new(x)` + Axiom Lock).
 pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
     // Never normalize both inputs with the optimizer whose rewrites we are checking.
-    let old_raw_fns: BTreeMap<String, &FnDef> = old_raw
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some((f.name.clone(), f)),
-            _ => None,
-        })
-        .collect();
-    let new_raw_fns: BTreeMap<String, &FnDef> = new_raw
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some((f.name.clone(), f)),
-            _ => None,
-        })
-        .collect();
+    let old_raw_fns = functions_by_name(old_raw);
+    let new_raw_fns = functions_by_name(new_raw);
     let mut results = Vec::new();
     for (name, old_f_raw) in &old_raw_fns {
         let Some(new_f_raw) = new_raw_fns.get(name) else {
+            results.push(unmatched(name, DiffStatus::OnlyInOld));
             continue;
         };
 
@@ -127,19 +120,82 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
             continue;
         }
 
-        results.push(equivalence::compare(old_f_raw, new_f_raw));
+        results.push(FnDiffResult {
+            fn_name: name.clone(),
+            ..equivalence::compare(old_f_raw, new_f_raw)
+        });
+    }
+    for name in new_raw_fns.keys() {
+        if !old_raw_fns.contains_key(name) {
+            results.push(unmatched(name, DiffStatus::OnlyInNew));
+        }
+    }
+    for (from, other) in [(old_raw, new_raw), (new_raw, old_raw)] {
+        for item in declarations(from) {
+            if !declarations(other).any(|it| fmt::same_meaning(item, it)) {
+                let text = fmt::format_item(item);
+                let name = text.lines().next().unwrap_or_default();
+                let name = name.trim_end_matches(['{', ' ']);
+                if !results.iter().any(|r| r.fn_name == name) {
+                    results.push(FnDiffResult {
+                        detail: "this declaration is not the same in both versions".into(),
+                        ..unmatched(name, DiffStatus::Unchecked)
+                    });
+                }
+            }
+        }
     }
 
     let all_equivalent = !results.is_empty()
-        && results
-            .iter()
-            .all(|r| r.status == DiffStatus::Equivalent && r.contract_preserved);
+        && results.iter().all(|r| {
+            // A new function changes nothing that the old version had.
+            r.status == DiffStatus::OnlyInNew
+                || r.status == DiffStatus::Equivalent && r.contract_preserved
+        });
 
     DiffVerifyReport {
         old_module: old_raw.name.clone(),
         new_module: new_raw.name.clone(),
         functions: results,
         all_equivalent,
+    }
+}
+
+/// The functions of `m`, and its methods as `Type.method`.
+fn functions_by_name(m: &Module) -> BTreeMap<String, &FnDef> {
+    let mut functions = BTreeMap::new();
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => {
+                functions.insert(f.name.clone(), f);
+            }
+            Item::Impl(im) => functions.extend(
+                im.methods
+                    .iter()
+                    .map(|f| (format!("{}.{}", im.target_ty, f.name), f)),
+            ),
+            _ => {}
+        }
+    }
+    functions
+}
+
+/// The items that give the functions of `m` their meaning.
+fn declarations(m: &Module) -> impl Iterator<Item = &Item> {
+    let code = |it: &&Item| matches!(it, Item::Fn(_) | Item::Impl(_) | Item::Test(_));
+    m.items.iter().filter(move |it| !code(it))
+}
+
+fn unmatched(name: &str, status: DiffStatus) -> FnDiffResult {
+    FnDiffResult {
+        fn_name: name.to_string(),
+        detail: match status {
+            DiffStatus::OnlyInOld => "the new version does not have this function".into(),
+            _ => "the old version does not have this function".into(),
+        },
+        contract_preserved: status == DiffStatus::OnlyInNew,
+        status,
+        counterexample: BTreeMap::new(),
     }
 }
 
@@ -200,7 +256,8 @@ pub fn render_diff_verify_human(rep: &DiffVerifyReport) -> String {
         let icon = match f.status {
             DiffStatus::Equivalent => "✓",
             DiffStatus::Divergent | DiffStatus::ContractWeakened => "✗",
-            DiffStatus::Unchecked => "○",
+            DiffStatus::OnlyInOld => "✗",
+            DiffStatus::Unchecked | DiffStatus::OnlyInNew => "○",
         };
         out.push_str(&format!(
             "  {} {} [{}] — {}\n",
@@ -221,7 +278,7 @@ pub fn render_diff_verify_human(rep: &DiffVerifyReport) -> String {
     out.push_str(&format!(
         "Verdict: {}\n",
         if rep.all_equivalent {
-            "✓ ALL SHARED FUNCTIONS MATHEMATICALLY EQUIVALENT"
+            "✓ ALL FUNCTIONS OF THE OLD VERSION MATHEMATICALLY EQUIVALENT"
         } else {
             "✗ DIFFERENCES OR UNVERIFIED FUNCTIONS DETECTED"
         }
@@ -272,12 +329,6 @@ pub struct SynthReport {
     pub notes: Vec<String>,
 }
 
-fn proof_complete(report: &FnVerification) -> bool {
-    report.status == VerifyStatus::Proven
-        && report.obligations_checked > 0
-        && report.obligations_checked == report.obligations_proven
-}
-
 fn module_proven(module: &Module, reports: &[FnVerification]) -> bool {
     let mut names = module
         .items
@@ -300,43 +351,14 @@ fn module_proven(module: &Module, reports: &[FnVerification]) -> bool {
 /// Synthesize complete Z3-proven, test-passing function implementations from a spec-only
 /// Axiom file (`requires`/`ensures`/`test` + `?synth`/`?hole` bodies).
 pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
-    let mut notes = Vec::new();
     let mut synthesized_fns = Vec::new();
     let orig_mod = parse_module(spec_src).map_err(|e| format!("parse error: {}", e.message))?;
 
-    // An AutoFix transaction can also contain proofs of unrelated functions.
-    // Retain a completed hole only with a proof for its own function.
     let fix_rep = auto_fix_source(spec_src)?;
+    let mut current_src = fix_rep.fixed_source;
     let mut module =
-        parse_module(&fix_rep.fixed_source).map_err(|e| format!("parse error: {}", e.message))?;
-    for item in &orig_mod.items {
-        let Item::Fn(original) = item else { continue };
-        if !fn_has_hole(original) {
-            continue;
-        }
-        if let Some(Item::Fn(filled)) = module
-            .items
-            .iter_mut()
-            .find(|item| matches!(item, Item::Fn(f) if f.name == original.name))
-        {
-            if !fn_has_hole(filled)
-                && !fix_rep
-                    .final_check
-                    .tier1
-                    .iter()
-                    .any(|r| r.fn_name == original.name && proof_complete(r))
-            {
-                *filled = original.clone();
-                notes.push(format!(
-                    "Discarded AutoFix candidate for `{}` without a complete proof",
-                    original.name
-                ));
-            }
-        }
-    }
-    if notes.is_empty() {
-        notes = fix_rep.applied_fixes;
-    }
+        parse_module(&current_src).map_err(|e| format!("parse error: {}", e.message))?;
+    let mut notes = fix_rep.applied_fixes;
 
     // Stage 2: For any remaining `?hole`/`?synth` functions, run Expanded Beam Template Synthesis!
     let hole_fn_names: Vec<String> = module
@@ -356,7 +378,6 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
             continue;
         };
         let candidates = generate_spec_candidates(&f_clone);
-        let mut chosen: Option<Expr> = None;
 
         for cand_src in &candidates {
             let wrap = format!("module _c\nfn _f() -> u64 {{ {} }}\n", cand_src);
@@ -381,7 +402,9 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
 
             // Fast Tier 0 check (ignore holes in OTHER not-yet-synthesized fns). An error anywhere
             // in the module means that nothing was proven.
-            let trial_src = fmt::format_module(&trial);
+            let Ok(trial_src) = rewrite(&current_src, &trial) else {
+                continue;
+            };
             let Ok(rep) = acp::analyze_source(&trial_src) else {
                 continue;
             };
@@ -413,23 +436,14 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
                 .find(|v| v.fn_name == *fname)
                 .is_some_and(proof_complete);
             if z3_ok {
-                chosen = Some(cand_expr);
+                module = trial;
+                current_src = trial_src;
                 notes.push(format!(
                     "Synthesized & Z3-verified `{}` = `{}`",
                     fname, cand_src
                 ));
                 synthesized_fns.push(fname.clone());
                 break;
-            }
-        }
-
-        if let Some(best_expr) = chosen {
-            for it in &mut module.items {
-                if let Item::Fn(tf) = it {
-                    if &tf.name == fname {
-                        replace_first_hole_in_block(&mut tf.body, &best_expr);
-                    }
-                }
             }
         }
     }
@@ -452,8 +466,6 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
             }
         }
     }
-
-    let current_src = fmt::format_module(&module);
 
     // Final full verification & test execution
     let mut tests_total = 0usize;
