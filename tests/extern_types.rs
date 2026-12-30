@@ -3,7 +3,8 @@
 mod engines;
 mod support;
 
-use axiom::codegen_llvm::cached_runtime_archive_path;
+use axiom::codegen_llvm::{cached_runtime_archive_path, emit_llvm_ir};
+use axiom::parser::parse_module;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,15 +47,9 @@ fn clang(root: &Path, args: &[&str]) {
     assert!(status.success(), "{args:?}\n{err}");
 }
 
-/// Build `./prog` from an Axiom program and a C file.
-fn link(root: &Path, source: &str, c: &str) {
-    fs::write(root.join("main.ax"), source).unwrap();
+/// Build `./prog` from `prog.ll` and a C file.
+fn link(root: &Path, c: &str) {
     fs::write(root.join("c.c"), c).unwrap();
-    let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
-    build.args(["build", "main.ax", "-o", "prog", "--emit-llvm"]);
-    // Its own link does not know the C file, and fails.
-    let (_, out, err) = process::run(build, root);
-    assert!(root.join("prog.ll").exists(), "{source}\n{out}\n{err}");
     let runtime = cached_runtime_archive_path().unwrap();
     let mut args = vec!["prog.ll", "c.c", runtime.to_str().unwrap(), "-o", "prog"];
     if cfg!(target_os = "linux") {
@@ -156,7 +151,13 @@ void floats(float a, int32_t b, double c, uint8_t d, float e, float f, float g, 
     assert_eq!(expected.lines().count(), CALLS.len(), "{expected}");
 
     let source = format!("{DECLS}\nfn main() -> u64 uses {{ Ffi }} {{ {calls} 0 }}");
-    link(&root, &source, &c);
+    fs::write(root.join("main.ax"), &source).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    build.args(["build", "main.ax", "-o", "prog", "--emit-llvm"]);
+    // Its own link does not know the C file, and fails.
+    let (_, out, err) = process::run(build, &root);
+    assert!(root.join("prog.ll").exists(), "{source}\n{out}\n{err}");
+    link(&root, &c);
     let (status, out, err) = process::run(Command::new("./prog"), &root);
     fs::remove_dir_all(root).unwrap();
     let expected = expected.lines().chain(["[Axiom Native] 0"]);
@@ -168,7 +169,6 @@ void floats(float a, int32_t b, double c, uint8_t d, float e, float f, float g, 
 
 #[test]
 fn an_argument_that_does_not_fit_its_c_type_is_an_overflow() {
-    // A proof does not follow the body of a method, so the program has to check.
     const SOURCE: &str = "module m
 extern fn bits() -> u64;
 extern fn unsigned_value() -> u64;
@@ -178,17 +178,15 @@ extern fn take_u8(x: u8, y: u64) -> unit;
 extern fn take_u16(x: u16, y: u64) -> unit;
 extern fn take_u32(x: u32, y: u64) -> unit;
 extern fn take_i32(x: i32, y: u64) -> unit;
-struct Calls { bits: u64 }
-impl Calls {
-    fn run(self) -> u64 uses { Ffi } {
-        if self.bits == 8 { take_u8(sanitize(unsigned_value()), sanitize(last())); }
-        if self.bits == 16 { take_u16(sanitize(unsigned_value()), sanitize(last())); }
-        if self.bits == 32 { take_u32(sanitize(unsigned_value()), sanitize(last())); }
-        if self.bits == 31 { take_i32(sanitize(signed_value()), sanitize(last())); }
-        0
-    }
-}
-fn main() -> u64 uses { Ffi } { let calls = Calls { bits: sanitize(bits()) }; calls.run() }";
+fn main() -> u64 uses { Ffi } {
+    let bits = sanitize(bits());
+    if bits == 8 { take_u8(sanitize(unsigned_value()), sanitize(last())); }
+    if bits == 16 { take_u16(sanitize(unsigned_value()), sanitize(last())); }
+    if bits == 32 { take_u32(sanitize(unsigned_value()), sanitize(last())); }
+    if bits == 31 { take_i32(sanitize(signed_value()), sanitize(last())); }
+    if bits == 63 { take_i32(sanitize(unsigned_value()), sanitize(last())); }
+    0
+}";
     const C: &str = r#"
 uint64_t bits(void) { return strtoull(getenv("BITS"), 0, 10); }
 uint64_t unsigned_value(void) { return strtoull(getenv("VALUE"), 0, 10); }
@@ -200,7 +198,11 @@ void take_u32(uint32_t x, uint64_t y) { dprintf(1, "C got %u\n", x); }
 void take_i32(int32_t x, uint64_t y) { dprintf(1, "C got %d\n", x); }
 "#;
     let root = folder("fault");
-    link(&root, SOURCE, &format!("{C_HEADER}{C}"));
+    // `axiom build` refuses the program: a proof does not know what C returns.
+    let module = parse_module(SOURCE).unwrap();
+    let (ir, ..) = emit_llvm_ir(&module, &Default::default()).unwrap();
+    fs::write(root.join("prog.ll"), ir).unwrap();
+    link(&root, &format!("{C_HEADER}{C}"));
     let run = |bits: &str, value: &str| {
         let mut command = Command::new("./prog");
         command.env("BITS", bits).env("VALUE", value);
@@ -225,6 +227,12 @@ void take_i32(int32_t x, uint64_t y) { dprintf(1, "C got %d\n", x); }
             ["-1", "0"],
             ["-9223372036854775808", "9223372036854775807"],
         ),
+        // A `u64` for an `i32`.
+        (
+            "63",
+            ["0", "2147483647"],
+            ["2147483648", "18446744073709551615"],
+        ),
     ] {
         for value in fit {
             let (code, out, err) = run(bits, value);
@@ -247,32 +255,79 @@ void take_i32(int32_t x, uint64_t y) { dprintf(1, "C got %d\n", x); }
     fs::remove_dir_all(root).unwrap();
 }
 
+/// The fault of a program that `--fast` builds without `check`, which refuses most of them.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn fast_fault(source: &str) -> String {
+    #[cfg(target_arch = "aarch64")]
+    use axiom::codegen_arm64::compile_to_arm64_fast_linked as compile;
+    #[cfg(target_arch = "x86_64")]
+    use axiom::codegen_x86_64::compile_to_x86_64_fast_linked as compile;
+    let root = folder("fast");
+    compile(&parse_module(source).unwrap(), &root.join("prog")).unwrap();
+    let (status, out, err) = process::run(Command::new("./prog"), &root);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(status.code(), Some(101), "{source}\n{out}\n{err}");
+    err
+}
+
+#[test]
+fn an_extern_call_runs_the_function_of_c_and_not_a_builtin_of_clang() {
+    // Clang computes `abs` of a constant right, so the value comes through a parameter.
+    let abs = "module m
+extern fn abs(x: i32) -> i32;
+fn f(x: i32) -> i64 uses { Ffi } { sanitize(abs(x)) }
+fn main() -> i64 uses { Ffi } { f(-2147483648) }";
+    let byte = "module m
+extern fn abs(x: i32) -> u8;
+fn main() -> u64 uses { Ffi } { sanitize(abs(-300)) }";
+    let order = "module m
+extern fn strcasecmp(a: str, b: str) -> i32;
+fn main() -> i64 uses { Ffi } { sanitize(strcasecmp(\"a\", \"b\")) }";
+    let native = engines::ALL[engines::ALL.len() - 1];
+    for (source, value) in [(abs, "-2147483648"), (byte, "44"), (order, "-1")] {
+        engines::runs(source, &[native], value);
+    }
+}
+
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 #[test]
 fn the_direct_back_ends_use_the_c_types() {
+    use axiom::codegen_x86_64::jit_run_native;
+
     const WORD: i64 = 0x1122_3344_8586_8788;
-    let abs = |x: i64| {
+    let abs = |ty: &str, x: &str| {
         format!(
             "module m
 extern fn abs(x: i32) -> i32;
-struct N {{ x: i64 }}
-impl N {{ fn abs(self) -> i64 uses {{ Ffi }} {{ sanitize(abs(self.x)) }} }}
-fn main() -> i64 uses {{ Ffi }} {{ let n = N {{ x: {x} }}; n.abs() }}"
+fn main() -> i64 uses {{ Ffi }} {{ let x: {ty} = {x}; sanitize(abs(x)) }}"
         )
     };
     for (x, value) in [
-        (-5, "5"),
-        (2147483647, "2147483647"),
-        (-2147483647, "2147483647"),
+        ("-5", "5"),
+        ("2147483647", "2147483647"),
+        ("-2147483647", "2147483647"),
+        ("-2147483648", "-2147483648"),
     ] {
-        engines::runs(&abs(x), &[FAST], value);
+        engines::runs(&abs("i64", x), &[FAST], value);
     }
-    for x in [2147483648, -2147483649] {
-        let (_, err) = cli(&abs(x), FAST, 101);
-        assert!(err.contains("arithmetic overflow"), "{x}\n{err}");
+    let byte = "module m
+extern fn abs(x: i32) -> u8;
+fn main() -> u64 uses { Ffi } { sanitize(abs(-300)) }";
+    engines::runs(byte, &[FAST], "44");
+    for (ty, x) in [
+        ("i64", "2147483648"),
+        ("i64", "-2147483649"),
+        ("u64", "2147483648"),
+        ("u64", "18446744073709551615"),
+    ] {
+        let err = fast_fault(&abs(ty, x));
+        assert!(err.contains("arithmetic overflow"), "{ty} {x}\n{err}");
     }
     let strlen = "module m
 extern fn strlen(s: str) -> u32;
@@ -307,16 +362,14 @@ fn main() -> u64 uses {{ Ffi }} {{ sanitize(axiom_str_len(\"{}\")) }}",
         format!(
             "module m
 extern fn axiom_u64_to_str(x: u8) -> str;
-struct N {{ x: u64 }}
-impl N {{ fn text(self) -> str uses {{ Ffi }} {{ sanitize(axiom_u64_to_str(self.x)) }} }}
-fn main() -> u64 uses {{ Ffi }} {{ let n = N {{ x: {x} }}; n.text().len() }}"
+fn main() -> u64 uses {{ Ffi }} {{ let x: u64 = {x}; sanitize(axiom_u64_to_str(x)).len() }}"
         )
     };
     engines::runs(&text(255), &[JIT, FAST], "3");
-    for (args, exit) in [(JIT, 1), (FAST, 101)] {
-        let (_, err) = cli(&text(256), args, exit);
-        assert!(err.contains("arithmetic overflow"), "{args:?}\n{err}");
-    }
+    let err = fast_fault(&text(256));
+    assert!(err.contains("arithmetic overflow"), "{err}");
+    let err = jit_run_native(&parse_module(&text(256)).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("arithmetic overflow"), "{err}");
 }
 
 #[cfg(any(
