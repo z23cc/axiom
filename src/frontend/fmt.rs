@@ -618,6 +618,14 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             typestate,
             variant,
             bind,
+        } if crate::opt::shorthand::pattern_enum(typestate).is_some() => match bind {
+            _ if variant == "None" => variant.clone(),
+            bind => format!("{variant}({})", bind.as_deref().unwrap_or("_")),
+        },
+        Pattern::Variant {
+            typestate,
+            variant,
+            bind,
         } => match bind {
             Some(b) => format!("{}<{}>({})", typestate, variant, b),
             None => format!("{}<{}>", typestate, variant),
