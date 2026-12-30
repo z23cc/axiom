@@ -168,6 +168,7 @@ void floats(float a, int32_t b, double c, uint8_t d, float e, float f, float g, 
 
 #[test]
 fn an_argument_that_does_not_fit_its_c_type_is_an_overflow() {
+    // A proof does not follow the body of a method, so the program has to check.
     const SOURCE: &str = "module m
 extern fn bits() -> u64;
 extern fn unsigned_value() -> u64;
@@ -177,14 +178,17 @@ extern fn take_u8(x: u8, y: u64) -> unit;
 extern fn take_u16(x: u16, y: u64) -> unit;
 extern fn take_u32(x: u32, y: u64) -> unit;
 extern fn take_i32(x: i32, y: u64) -> unit;
-fn main() -> u64 uses { Ffi } {
-    let bits = sanitize(bits());
-    if bits == 8 { take_u8(sanitize(unsigned_value()), sanitize(last())); }
-    if bits == 16 { take_u16(sanitize(unsigned_value()), sanitize(last())); }
-    if bits == 32 { take_u32(sanitize(unsigned_value()), sanitize(last())); }
-    if bits == 31 { take_i32(sanitize(signed_value()), sanitize(last())); }
-    0
-}";
+struct Calls { bits: u64 }
+impl Calls {
+    fn run(self) -> u64 uses { Ffi } {
+        if self.bits == 8 { take_u8(sanitize(unsigned_value()), sanitize(last())); }
+        if self.bits == 16 { take_u16(sanitize(unsigned_value()), sanitize(last())); }
+        if self.bits == 32 { take_u32(sanitize(unsigned_value()), sanitize(last())); }
+        if self.bits == 31 { take_i32(sanitize(signed_value()), sanitize(last())); }
+        0
+    }
+}
+fn main() -> u64 uses { Ffi } { let calls = Calls { bits: sanitize(bits()) }; calls.run() }";
     const C: &str = r#"
 uint64_t bits(void) { return strtoull(getenv("BITS"), 0, 10); }
 uint64_t unsigned_value(void) { return strtoull(getenv("VALUE"), 0, 10); }
@@ -254,8 +258,9 @@ fn the_direct_back_ends_use_the_c_types() {
         format!(
             "module m
 extern fn abs(x: i32) -> i32;
-fn f(x: i64) -> i64 uses {{ Ffi }} {{ sanitize(abs(x)) }}
-fn main() -> i64 uses {{ Ffi }} {{ f({x}) }}"
+struct N {{ x: i64 }}
+impl N {{ fn abs(self) -> i64 uses {{ Ffi }} {{ sanitize(abs(self.x)) }} }}
+fn main() -> i64 uses {{ Ffi }} {{ let n = N {{ x: {x} }}; n.abs() }}"
         )
     };
     for (x, value) in [
@@ -302,8 +307,9 @@ fn main() -> u64 uses {{ Ffi }} {{ sanitize(axiom_str_len(\"{}\")) }}",
         format!(
             "module m
 extern fn axiom_u64_to_str(x: u8) -> str;
-fn f(x: u64) -> str uses {{ Ffi }} {{ sanitize(axiom_u64_to_str(x)) }}
-fn main() -> u64 uses {{ Ffi }} {{ f({x}).len() }}"
+struct N {{ x: u64 }}
+impl N {{ fn text(self) -> str uses {{ Ffi }} {{ sanitize(axiom_u64_to_str(self.x)) }} }}
+fn main() -> u64 uses {{ Ffi }} {{ let n = N {{ x: {x} }}; n.text().len() }}"
         )
     };
     engines::runs(&text(255), &[JIT, FAST], "3");
