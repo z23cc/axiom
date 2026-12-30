@@ -1146,7 +1146,7 @@ impl<'a> SmtBuilder<'a> {
                 ));
                 return None;
             }
-            let effects = self.effects.of_signature(&callee_fn);
+            let effects = self.effects.of_signature(callee_fn);
             let mut pre_state = state.enter_fn(&callee_fn.params, entry_vars);
 
             // 1a. Verify every `requires` precondition of callee at this call site!
@@ -1310,7 +1310,7 @@ impl<'a> SmtBuilder<'a> {
                 ));
                 return None;
             }
-            let effects = self.effects.of_signature(&callee_fn);
+            let effects = self.effects.of_signature(callee_fn);
             let mut post_state = state.enter_fn(&callee_fn.params, entry_vars);
             self.havoc_proven(&effects, &format!("post_{callee}"), &mut post_state)?;
             let ret_val = self.fresh_val_for_type(
