@@ -1,145 +1,57 @@
-//! True Multi-File Module Namespaces (`mod::sym` + Collision-Free Module Merging).
+//! Joins the modules of a workspace into one, in which every name has one meaning.
 //!
-//! When multiple `.ax` modules are loaded in a workspace:
-//! - Non-colliding symbols retain their canonical name (so unqualified calls AND `mod::sym`
-//!   qualified calls both resolve cleanly with 100% backward compatibility).
-//! - Colliding symbols defined in non-entry modules are hygienically mangled to `<mod>__<sym>`,
-//!   rewriting all intra-module references inside `<mod>` and all explicit `<mod>::<sym>`
-//!   references across the entire workspace.
+//! Each reference is resolved once, in the module that has it: to a local variable or a type
+//! parameter, to an item of the module, or to an item of a module that it imports. What remains is
+//! the name of something built in, or an error for the checker.
+//!
+//! The joined module identifies an item by its name alone. So every item of an imported module gets
+//! the name `<module>__<item>`, whatever the other modules define. Only the items of the entry
+//! module keep their names, and those of the library modules that the compiler itself refers to.
+//! An item of the entry module gets its long name, too, if another module means something else by
+//! the short one.
 
 use crate::ast::*;
+use crate::verify::check::BUILT_IN;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-pub fn merge_namespaced_modules(
-    entry: &str,
-    files: &BTreeMap<String, (PathBuf, String, Module)>,
-) -> Module {
+type Files = BTreeMap<String, (PathBuf, String, Module)>;
+
+pub fn merge_namespaced_modules(entry: &str, files: &Files) -> Module {
     merge_namespaced_modules_with_aliases(entry, files, &BTreeMap::new())
 }
 
 pub fn merge_namespaced_modules_with_aliases(
     entry: &str,
-    files: &BTreeMap<String, (PathBuf, String, Module)>,
+    files: &Files,
     import_aliases: &BTreeMap<(String, String), String>,
 ) -> Module {
-    // 1. Collect symbol definitions per module and detect cross-module collisions.
-    let mut mod_defs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut def_count: BTreeMap<String, usize> = BTreeMap::new();
-    for (mname, (_, _, m)) in files {
-        let mut syms = BTreeSet::new();
-        for it in &m.items {
-            if let Some(sname) = top_symbol_name(it) {
-                if syms.insert(sname.clone()) {
-                    *def_count.entry(sname).or_insert(0) += 1;
-                }
+    let mut program = Program::new(entry, files);
+    let modules: Vec<&String> = files
+        .keys()
+        .filter(|name| *name != entry)
+        .chain(files.keys().filter(|name| *name == entry))
+        .collect();
+    let join = |program: &Program| {
+        let mut items = Vec::new();
+        let mut reserved = BTreeSet::new();
+        let mut violations = Vec::new();
+        for name in &modules {
+            let mut resolver = Resolver::new(program, name, import_aliases);
+            for item in &files[*name].2.items {
+                items.push(resolver.resolved(item));
+            }
+            violations.append(&mut resolver.violations);
+            if *name != entry {
+                reserved.append(&mut resolver.reserved);
             }
         }
-        mod_defs.insert(mname.clone(), syms);
-    }
-
-    // 1b. Determine private symbols per module (`priv` OR non-`pub` when module opts into `pub` exports!)
-    let mut mod_private: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut sym_owner: BTreeMap<String, String> = BTreeMap::new();
-    for (mname, (_, _, m)) in files {
-        let mut privs = m.private_symbols.clone();
-        if !m.public_symbols.is_empty() {
-            if let Some(defs) = mod_defs.get(mname) {
-                for sym in defs {
-                    if !m.public_symbols.contains(sym) {
-                        privs.insert(sym.clone());
-                    }
-                }
-            }
-        }
-        mod_private.insert(mname.clone(), privs);
-        if let Some(defs) = mod_defs.get(mname) {
-            for sym in defs {
-                if def_count.get(sym).copied().unwrap_or(0) == 1 {
-                    sym_owner.insert(sym.clone(), mname.clone());
-                }
-            }
-        }
-    }
-
-    // 2. Build canonical resolution map: (module_name, sym) -> merged_name.
-    //    - If `def_count[sym] == 1`: keep `sym` unmangled; `mod::sym` -> `sym`.
-    //    - If `def_count[sym] > 1`:
-    //        - non-entry module `M`: rename `sym` -> `M__sym`.
-    //        - entry module `E`: keep `sym` unmangled (so `main` and local helpers stay clean).
-    let mut renames = BTreeMap::new();
-    for (mname, syms) in &mod_defs {
-        let mut local_map = BTreeMap::new();
-        if mname != entry {
-            for sym in syms {
-                if def_count[sym] > 1 {
-                    local_map.insert(sym.clone(), format!("{mname}__{sym}"));
-                }
-            }
-        }
-        renames.insert(mname.as_str(), local_map);
-    }
-    let mut aliases_by_caller = BTreeMap::new();
-    for ((caller, alias), target) in import_aliases {
-        aliases_by_caller
-            .entry(caller.as_str())
-            .or_insert_with(BTreeMap::new)
-            .insert(alias.as_str(), target.as_str());
-    }
-
-    // 3. Rewrite every module cleanly and merge in deterministic order (imports first, entry last).
-    let mut items = Vec::new();
-    let mut test_count: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, _, m) in files.values() {
-        let names: BTreeSet<&String> = m
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Test(t) => Some(&t.name),
-                _ => None,
-            })
-            .collect();
-        for name in names {
-            *test_count.entry(name.clone()).or_insert(0) += 1;
-        }
-    }
-
-    let mut ordered_mods: Vec<&String> = files.keys().filter(|k| k.as_str() != entry).collect();
-    if files.contains_key(entry) {
-        if let Some(ek) = files.keys().find(|k| k.as_str() == entry) {
-            ordered_mods.push(ek);
-        }
-    }
-
-    let mut visibility_violations = Vec::new();
-    for mname in ordered_mods {
-        let (_, _, orig_mod) = &files[mname];
-        let aliases = aliases_by_caller.remove(mname.as_str()).unwrap_or_default();
-        let qualified = QualifiedNames {
-            definitions: &mod_defs,
-            renames: &renames,
-            aliases: &aliases,
-        };
-        check_module_visibility(
-            mname,
-            &orig_mod.items,
-            &mod_defs[mname],
-            &mod_private,
-            &sym_owner,
-            &aliases,
-            &mut visibility_violations,
-        );
-        let mut cloned = orig_mod.items.clone();
-        rewrite_module_items(&mut cloned, &renames[mname.as_str()], &qualified);
-        for it in &mut cloned {
-            if let Item::Test(t) = it {
-                if mname != entry && test_count[&t.name] > 1 {
-                    t.name = format!("{mname}::{}", t.name);
-                }
-            }
-        }
-        // Two items of one module with the same name both stay, for the checker to report.
-        items.append(&mut cloned);
+        (items, reserved, violations)
+    };
+    let (mut items, reserved, mut visibility_violations) = join(&program);
+    program.reserved.extend(reserved);
+    if program.reserved.iter().any(|name| program.has(entry, name)) {
+        (items, _, visibility_violations) = join(&program);
     }
 
     Module {
@@ -156,712 +68,787 @@ pub fn merge_namespaced_modules_with_aliases(
     }
 }
 
-fn check_module_visibility(
-    caller_mod: &str,
-    items: &[Item],
-    local_defs: &BTreeSet<String>,
-    mod_private: &BTreeMap<String, BTreeSet<String>>,
-    sym_owner: &BTreeMap<String, String>,
-    alias_targets: &BTreeMap<&str, &str>,
-    out: &mut Vec<VisibilityViolation>,
-) {
-    let check_ref = |raw: &str, span: Span, out: &mut Vec<VisibilityViolation>| {
-        let base = raw.split('<').next().unwrap_or(raw);
-        if let Some((raw_tmod, sym)) = base.rsplit_once("::") {
-            let tmod = alias_targets.get(raw_tmod).copied().unwrap_or(raw_tmod);
-            if tmod != caller_mod && mod_private.get(tmod).is_some_and(|ps| ps.contains(sym)) {
-                out.push(VisibilityViolation {
-                    caller_module: caller_mod.to_string(),
-                    target_module: tmod.to_string(),
-                    symbol: sym.to_string(),
-                    span,
-                });
+fn item_name(item: &Item) -> Option<&str> {
+    match item {
+        Item::Struct(s) => Some(&s.name),
+        Item::Table(t) => Some(&t.name),
+        Item::Typestate(ts) => Some(&ts.name),
+        Item::Effect(ef) => Some(&ef.name),
+        Item::Fn(f) => Some(&f.name),
+        Item::ExternFn(ef) => Some(&ef.name),
+        Item::TypeAlias(td) => Some(&td.name),
+        Item::Trait(tr) => Some(&tr.name),
+        Item::Test(_) | Item::Impl(_) => None,
+    }
+}
+
+struct Program<'a> {
+    entry: &'a str,
+    files: &'a Files,
+    definitions: BTreeMap<&'a str, BTreeMap<&'a str, &'a Item>>,
+    /// The number of modules with a test of this name.
+    tests: BTreeMap<&'a str, usize>,
+    /// Library modules that the compiler links by the names of their items.
+    linked: BTreeSet<&'a str>,
+    /// The names in the joined module that an item of the entry module cannot have.
+    reserved: BTreeSet<String>,
+}
+
+impl<'a> Program<'a> {
+    fn new(entry: &'a str, files: &'a Files) -> Self {
+        let mut program = Self {
+            entry,
+            files,
+            definitions: BTreeMap::new(),
+            tests: BTreeMap::new(),
+            linked: BTreeSet::new(),
+            reserved: BTreeSet::new(),
+        };
+        for (name, (path, _, module)) in files {
+            if path.starts_with("<stdlib>") && crate::stdlib::is_linked_by_name(name) {
+                program.linked.insert(name);
             }
-        } else if !local_defs.contains(base) {
-            if let Some(owner) = sym_owner.get(base) {
-                if owner != caller_mod && mod_private.get(owner).is_some_and(|ps| ps.contains(base))
-                {
-                    out.push(VisibilityViolation {
-                        caller_module: caller_mod.to_string(),
-                        target_module: owner.clone(),
-                        symbol: base.to_string(),
-                        span,
-                    });
-                }
+            let named = |item: &'a Item| Some((item_name(item)?, item));
+            let definitions = module.items.iter().filter_map(named).collect();
+            program.definitions.insert(name, definitions);
+            let tests: BTreeSet<&str> = module
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Test(t) => Some(t.name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for test in tests {
+                *program.tests.entry(test).or_default() += 1;
             }
         }
-    };
+        let mut names = BTreeSet::new();
+        for (module, definitions) in &program.definitions {
+            if *module != entry {
+                names.extend(definitions.keys().map(|name| program.text(module, name)));
+            }
+        }
+        program.reserved = names;
+        program
+    }
 
-    fn walk_expr(
-        e: &Expr,
-        check_ref: &impl Fn(&str, Span, &mut Vec<VisibilityViolation>),
-        out: &mut Vec<VisibilityViolation>,
-    ) {
-        match e {
-            Expr::Call { callee, args, span } => {
-                check_ref(callee, *span, out);
-                for a in args {
-                    walk_expr(&a.expr, check_ref, out);
+    fn has(&self, module: &str, name: &str) -> bool {
+        self.definitions
+            .get(module)
+            .is_some_and(|definitions| definitions.contains_key(name))
+    }
+
+    fn is_private(&self, module: &str, name: &str) -> bool {
+        let module = &self.files[module].2;
+        module.private_symbols.contains(name)
+            || (!module.public_symbols.is_empty() && !module.public_symbols.contains(name))
+    }
+
+    /// The name of an item in the joined module.
+    fn text(&self, module: &str, name: &str) -> String {
+        let keeps = if module == self.entry {
+            name == "main" || !self.reserved.contains(name)
+        } else {
+            self.linked.contains(module)
+        };
+        // The checker refuses a function with the name of a built-in one.
+        if keeps || BUILT_IN.contains(&name) {
+            name.to_string()
+        } else {
+            format!("{module}__{name}")
+        }
+    }
+}
+
+/// The built-in types, modules and effects, and the built-in functions that are no keywords.
+const LANGUAGE: [&str; 26] = [
+    "abs", "labs", "Arena", "AuditLog", "Channel", "Clock", "Console", "Drop", "Ffi", "Fs", "Gpu",
+    "I64", "Io", "Map", "Mem", "Net", "Out", "Ptr", "Rand", "Range", "Str", "StrBuf", "Task",
+    "Tensor", "Time", "Vec",
+];
+
+/// Whether the compiler gives `name` a meaning of its own.
+fn is_built_in(name: &str) -> bool {
+    BUILT_IN.contains(&name)
+        || LANGUAGE.contains(&name)
+        || crate::opt::shorthand::enum_of(name).is_some()
+        || crate::stdlib::is_linked_item(name)
+}
+
+/// How many arguments of the table operation `method` are the names of columns. They come first.
+fn leading_columns(method: &str) -> usize {
+    match method {
+        "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" => 1,
+        "gpu_apply2" => 2,
+        _ => 0,
+    }
+}
+
+struct Resolver<'a> {
+    program: &'a Program<'a>,
+    module: &'a str,
+    /// What can stand before `::`, and the module that it means.
+    prefixes: BTreeMap<&'a str, &'a str>,
+    /// The modules that this one imports.
+    imports: BTreeSet<&'a str>,
+    /// The type parameters in scope.
+    types: Vec<String>,
+    /// The variables in scope, with their names in the joined module.
+    locals: Vec<(String, String)>,
+    /// The names that the current item calls.
+    called: BTreeSet<String>,
+    /// The names in the joined module with a meaning that is not an item.
+    reserved: BTreeSet<String>,
+    violations: Vec<VisibilityViolation>,
+    span: Span,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(
+        program: &'a Program<'a>,
+        module: &'a str,
+        aliases: &'a BTreeMap<(String, String), String>,
+    ) -> Self {
+        let mut prefixes = BTreeMap::from([(module, module)]);
+        let mut imports = BTreeSet::new();
+        for spec in &program.files[module].2.imports {
+            let (path, alias) = crate::workspace::parse_import_spec(spec);
+            let leaf = path.rsplit("::").next().unwrap_or(path);
+            let declared = aliases.get(&(module.to_string(), path.to_string()));
+            let Some((target, _)) = [declared.map_or(path, String::as_str), leaf]
+                .iter()
+                .find_map(|name| program.files.get_key_value(*name))
+            else {
+                continue;
+            };
+            if target != module {
+                imports.insert(target.as_str());
+            }
+            // The name of a module gives way to an alias.
+            prefixes.entry(target).or_insert(target);
+            prefixes.insert(path, target);
+            prefixes.insert(leaf, target);
+            if let Some(alias) = alias {
+                prefixes.insert(alias, target);
+            }
+        }
+        Self {
+            program,
+            module,
+            prefixes,
+            imports,
+            types: Vec::new(),
+            locals: Vec::new(),
+            called: BTreeSet::new(),
+            reserved: BTreeSet::new(),
+            violations: Vec::new(),
+            span: Span::default(),
+        }
+    }
+
+    fn resolved(&mut self, item: &Item) -> Item {
+        // The names of variables depend on what the item calls.
+        self.called.clear();
+        let reported = self.violations.len();
+        self.item(&mut item.clone());
+        self.violations.truncate(reported);
+        let mut item = item.clone();
+        self.item(&mut item);
+        item
+    }
+
+    fn report(&mut self, target: &str, symbol: &str, problem: NameProblem) {
+        self.violations.push(VisibilityViolation {
+            caller_module: self.module.to_string(),
+            target_module: target.to_string(),
+            symbol: symbol.to_string(),
+            problem,
+            span: self.span,
+        });
+    }
+
+    /// The modules with an item that `name`, without a prefix, can mean here.
+    fn candidates(&self, name: &str) -> Vec<&'a str> {
+        if self.program.has(self.module, name) {
+            return vec![self.module];
+        }
+        let imports = self.imports.iter().copied();
+        imports
+            .filter(|m| self.program.has(m, name) && !self.program.is_private(m, name))
+            .collect()
+    }
+
+    /// The module and the name of the item that `raw` refers to.
+    fn find(&mut self, raw: &str) -> Option<(&'a str, String)> {
+        let program = self.program;
+        if let Some((prefix, name)) = raw.rsplit_once("::") {
+            let Some(&module) = self.prefixes.get(prefix) else {
+                self.report(prefix, name, NameProblem::NotImported);
+                return None;
+            };
+            if !program.has(module, name) {
+                self.report(module, name, NameProblem::Missing);
+                return None;
+            }
+            if module != self.module && program.is_private(module, name) {
+                self.report(module, name, NameProblem::Private);
+            }
+            return Some((module, name.to_string()));
+        }
+        let module = match self.candidates(raw)[..] {
+            [module] => module,
+            [first, second, ..] => {
+                let other = second.to_string();
+                self.report(first, raw, NameProblem::Ambiguous { other });
+                first
+            }
+            [] => {
+                let imports = self.imports.iter().copied();
+                let private = imports.clone().find(|m| program.has(m, raw));
+                let private = private.filter(|_| !is_built_in(raw))?;
+                self.report(private, raw, NameProblem::Private);
+                private
+            }
+        };
+        Some((module, raw.to_string()))
+    }
+
+    /// The name in the joined module of the item that `raw` refers to.
+    fn reference(&mut self, raw: &str) -> String {
+        if let Some((module, name)) = self.find(raw) {
+            return self.program.text(module, &name);
+        }
+        if raw == "main" && self.module != self.program.entry {
+            return format!("{}__{raw}", self.module);
+        }
+        self.reserved.insert(raw.to_string());
+        raw.to_string()
+    }
+
+    /// The item that `raw` refers to, if it is one.
+    fn definition(&self, raw: &str) -> Option<&'a Item> {
+        let (module, name) = match raw.rsplit_once("::") {
+            Some((prefix, name)) => (*self.prefixes.get(prefix)?, name),
+            None => (*self.candidates(raw).first()?, raw),
+        };
+        self.program.definitions[module].get(name).copied()
+    }
+
+    fn local(&mut self, name: &str) -> Option<String> {
+        let (_, text) = self.locals.iter().rev().find(|(local, _)| local == name)?;
+        let text = text.clone();
+        // An engine may look for an item of this name first.
+        self.reserved.insert(text.clone());
+        Some(text)
+    }
+
+    /// A call by the name of a variable runs the variable if it is a closure, and otherwise the
+    /// function of the same name. Only the checker knows the type, so both get the same name.
+    fn bind(&mut self, name: &mut String) {
+        let mut text = name.clone();
+        if self.called.contains(name) {
+            if let [module] = self.candidates(name)[..] {
+                text = self.program.text(module, name);
+            }
+        }
+        if text == *name && self.program.reserved.contains(name) && name.contains("__") {
+            text.push_str("__local");
+        }
+        self.locals
+            .push((std::mem::replace(name, text.clone()), text));
+    }
+
+    /// A variable, or else an item.
+    fn place(&mut self, name: &mut String) {
+        *name = match self.local(name) {
+            Some(text) => text,
+            None => self.reference(name),
+        };
+    }
+
+    /// Runs `f` and forgets the variables that it binds.
+    fn scope(&mut self, f: impl FnOnce(&mut Self)) {
+        let outer = self.locals.len();
+        f(self);
+        self.locals.truncate(outer);
+    }
+
+    fn type_scope(&mut self, params: &[String], f: impl FnOnce(&mut Self)) {
+        let outer = self.types.len();
+        self.types.extend_from_slice(params);
+        f(self);
+        self.types.truncate(outer);
+    }
+
+    /// The text of a type, such as `Box<lib::Record>`.
+    fn type_text(&mut self, text: &mut String) {
+        if text.starts_with('$') || self.types.contains(text) {
+            return;
+        }
+        let args = text
+            .split_once('<')
+            .and_then(|(base, args)| Some((base, args.strip_suffix('>')?)));
+        let Some((base, args)) = args else {
+            *text = self.reference(text);
+            return;
+        };
+        let args: Vec<String> = split_top_level(args, ',')
+            .into_iter()
+            .map(|arg| {
+                if self.is_state(base, arg) {
+                    return arg.to_string();
+                }
+                let mut ty = TypeExpr::parse(arg);
+                self.ty(&mut ty);
+                ty.display()
+            })
+            .collect();
+        let base = self.reference(base);
+        *text = format!("{base}<{}>", args.join(","));
+    }
+
+    /// Whether `Base<arg>` is the enum `Base` in the state `arg`.
+    fn is_state(&self, base: &str, arg: &str) -> bool {
+        matches!(self.definition(base), Some(Item::Typestate(ts))
+            if ts.type_params.is_empty() && ts.variants.iter().any(|v| v.name == arg))
+    }
+
+    fn ty(&mut self, ty: &mut TypeExpr) {
+        if let Some((mut params, mut ret)) = ty.parse_fn_type() {
+            for param in &mut params {
+                self.ty(param);
+            }
+            self.ty(&mut ret);
+            *ty = TypeExpr::fn_type(&params, &ret);
+            return;
+        }
+        match ty {
+            TypeExpr::Named(text) | TypeExpr::Key(text) => self.type_text(text),
+            TypeExpr::Typestate(base, arg) => {
+                if !self.is_state(base, arg) {
+                    self.type_text(arg);
+                }
+                *base = self.reference(base);
+            }
+            TypeExpr::Union(alternatives) => {
+                for alternative in alternatives {
+                    self.ty(alternative);
                 }
             }
-            Expr::StructLit { name, fields, span } => {
-                check_ref(name, *span, out);
-                for (_, v) in fields {
-                    walk_expr(v, check_ref, out);
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.ty(inner),
+            TypeExpr::I64
+            | TypeExpr::U64
+            | TypeExpr::F64
+            | TypeExpr::Bool
+            | TypeExpr::Str
+            | TypeExpr::Unit => {}
+        }
+    }
+
+    /// The caller of a function has to declare its effects, also those that only its module can
+    /// perform. So a `uses` can name a private table or effect.
+    fn uses(&mut self, uses: &mut [String]) {
+        for effect in uses {
+            let reported = self.violations.len();
+            *effect = self.reference(effect);
+            let mut at = 0;
+            self.violations.retain(|v| {
+                at += 1;
+                at <= reported || v.problem != NameProblem::Private
+            });
+        }
+    }
+
+    fn fields(&mut self, fields: &mut [FieldDef]) {
+        for field in fields {
+            self.span = field.span;
+            self.ty(&mut field.ty);
+        }
+    }
+
+    /// Parameters that no body can use.
+    fn signature(&mut self, params: &mut [Param], ret: &mut TypeExpr) {
+        for param in params {
+            self.span = param.span;
+            self.ty(&mut param.ty);
+        }
+        self.ty(ret);
+    }
+
+    fn item(&mut self, item: &mut Item) {
+        let (program, module) = (self.program, self.module);
+        let full = |name: &mut String| *name = program.text(module, name);
+        match item {
+            Item::Struct(s) => {
+                full(&mut s.name);
+                let params = s.type_params.clone();
+                self.type_scope(&params, |r| r.fields(&mut s.fields));
+            }
+            Item::Table(t) => {
+                full(&mut t.name);
+                self.fields(&mut t.fields);
+            }
+            Item::Typestate(ts) => {
+                full(&mut ts.name);
+                let params = ts.type_params.clone();
+                self.type_scope(&params, |r| {
+                    for variant in &mut ts.variants {
+                        r.fields(&mut variant.fields);
+                    }
+                });
+            }
+            Item::Effect(ef) => {
+                full(&mut ef.name);
+                for op in &mut ef.ops {
+                    self.span = op.span;
+                    self.signature(&mut op.params, &mut op.ret_ty);
                 }
             }
-            Expr::VariantLit {
-                typestate,
-                fields,
+            Item::ExternFn(ef) => {
+                full(&mut ef.name);
+                self.span = ef.span;
+                self.signature(&mut ef.params, &mut ef.ret_ty);
+                self.uses(ef.uses.as_deref_mut().unwrap_or_default());
+            }
+            Item::TypeAlias(td) => {
+                full(&mut td.name);
+                self.span = td.span;
+                self.ty(&mut td.base_ty);
+                self.scope(|r| {
+                    r.bind(&mut "self".to_string());
+                    r.expr(&mut td.predicate);
+                });
+            }
+            Item::Trait(tr) => {
+                full(&mut tr.name);
+                for m in &mut tr.methods {
+                    self.span = m.span;
+                    self.signature(&mut m.params, &mut m.ret_ty);
+                }
+            }
+            Item::Impl(im) => {
+                self.span = im.span;
+                if !im.trait_name.is_empty() {
+                    im.trait_name = self.reference(&im.trait_name);
+                }
+                let params = im.type_params.clone();
+                self.type_scope(&params, |r| {
+                    r.type_text(&mut im.target_ty);
+                    for method in &mut im.methods {
+                        r.function(method);
+                    }
+                });
+            }
+            Item::Fn(f) => {
+                full(&mut f.name);
+                self.function(f);
+            }
+            Item::Test(t) => {
+                if module != program.entry && program.tests[t.name.as_str()] > 1 {
+                    t.name = format!("{module}::{}", t.name);
+                }
+                self.block(&mut t.body);
+            }
+        }
+    }
+
+    fn function(&mut self, f: &mut FnDef) {
+        self.span = f.span;
+        let params = f.type_params.clone();
+        self.type_scope(&params, |r| {
+            r.scope(|r| {
+                for (_, bound) in &mut f.type_bounds {
+                    *bound = r.reference(bound);
+                }
+                r.signature(&mut f.params, &mut f.ret_ty);
+                for param in &mut f.params {
+                    r.bind(&mut param.name);
+                }
+                r.uses(&mut f.uses);
+                r.exprs(&mut f.requires);
+                r.exprs(&mut f.decreases);
+                r.scope(|r| {
+                    if let Some(result) = &mut f.ensures_bind {
+                        r.bind(result);
+                    }
+                    r.exprs(&mut f.ensures);
+                });
+                r.block(&mut f.body);
+            });
+        });
+    }
+
+    fn block(&mut self, block: &mut Block) {
+        self.scope(|r| {
+            for stmt in &mut block.stmts {
+                r.stmt(stmt);
+            }
+            if let Some(tail) = &mut block.tail {
+                r.expr(tail);
+            }
+        });
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                value,
                 span,
                 ..
             } => {
-                check_ref(typestate, *span, out);
-                for (_, v) in fields {
-                    walk_expr(v, check_ref, out);
+                if let Some(ty) = ty {
+                    self.span = *span;
+                    self.ty(ty);
                 }
+                self.expr(value);
+                self.bind(name);
             }
-            Expr::MethodCall {
-                receiver,
-                args,
+            Stmt::Assign {
+                target,
+                value,
                 span,
                 ..
             } => {
-                if receiver.contains("::") {
-                    check_ref(receiver, *span, out);
+                self.span = *span;
+                match target {
+                    LValue::Var(base, _) | LValue::Field { base, .. } => self.place(base),
+                    LValue::TableField {
+                        table: base, key, ..
+                    }
+                    | LValue::Index {
+                        base, index: key, ..
+                    } => {
+                        self.place(base);
+                        self.expr(key);
+                    }
                 }
-                for a in args {
-                    walk_expr(&a.expr, check_ref, out);
+                self.expr(value);
+            }
+            Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => self.exprs(value),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.expr(cond);
+                self.block(then_blk);
+                if let Some(else_blk) = else_blk {
+                    self.block(else_blk);
                 }
             }
-            Expr::MethodCallExpr { receiver, args, .. } => {
-                walk_expr(receiver, check_ref, out);
-                for a in args {
-                    walk_expr(&a.expr, check_ref, out);
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                self.expr(cond);
+                self.exprs(invariants);
+                self.exprs(decreases);
+                self.block(body);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.expr(start);
+                self.expr(end);
+                self.scope(|r| {
+                    r.bind(var);
+                    r.block(body);
+                });
+            }
+            Stmt::ParFor {
+                var,
+                start,
+                end,
+                reduce,
+                body,
+                span,
+            } => {
+                self.expr(start);
+                self.expr(end);
+                if let Some((total, _)) = reduce {
+                    self.span = *span;
+                    self.place(total);
+                }
+                self.scope(|r| {
+                    r.bind(var);
+                    r.block(body);
+                });
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                self.expr(iter);
+                self.scope(|r| {
+                    r.bind(var);
+                    r.block(body);
+                });
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                self.block(body);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::ExprStmt { expr, .. } => self.expr(expr),
+        }
+    }
+
+    fn exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e mut Expr>) {
+        for expr in exprs {
+            self.expr(expr);
+        }
+    }
+
+    fn pattern(&mut self, pattern: &mut Pattern) {
+        match pattern {
+            Pattern::Variant {
+                typestate, bind, ..
+            } => {
+                self.type_text(typestate);
+                if let Some(name) = bind {
+                    self.bind(name);
                 }
             }
-            Expr::Var(n, span) if n.contains("::") => check_ref(n, *span, out),
-            Expr::Binary { lhs, rhs, .. } => {
-                walk_expr(lhs, check_ref, out);
-                walk_expr(rhs, check_ref, out);
+            Pattern::Bind(name) => self.bind(name),
+            Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
+                for pattern in patterns {
+                    self.pattern(pattern);
+                }
             }
+            Pattern::Wildcard
+            | Pattern::Int(_)
+            | Pattern::Range { .. }
+            | Pattern::Bool(_)
+            | Pattern::Str(_) => {}
+        }
+    }
+
+    fn expr(&mut self, expr: &mut Expr) {
+        self.span = expr.span();
+        match expr {
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Hole { .. } => {}
+            Expr::Var(name, _) => self.place(name),
             Expr::Unary { expr, .. }
             | Expr::FieldAccess { expr, .. }
             | Expr::Old(expr, _)
             | Expr::Declassify { expr, .. }
             | Expr::Sanitize { expr, .. }
             | Expr::Comptime { expr, .. }
-            | Expr::Try { expr, .. } => walk_expr(expr, check_ref, out),
+            | Expr::Try { expr, .. } => self.expr(expr),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            Expr::TableIndex { table, key, .. } => {
+                self.place(table);
+                self.expr(key);
+            }
+            Expr::StructLit { name, fields, .. }
+            | Expr::VariantLit {
+                typestate: name,
+                fields,
+                ..
+            } => {
+                self.type_text(name);
+                self.exprs(fields.iter_mut().map(|(_, value)| value));
+            }
+            Expr::Call { callee, args, .. } => {
+                self.called.insert(callee.clone());
+                self.place(callee);
+                self.exprs(args.iter_mut().map(|arg| &mut arg.expr));
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let mut columns = 0;
+                if let Some(text) = self.local(receiver) {
+                    *receiver = text;
+                } else {
+                    if matches!(self.definition(receiver), Some(Item::Table(_))) {
+                        columns = leading_columns(method);
+                    }
+                    self.type_text(receiver);
+                }
+                self.exprs(args.iter_mut().skip(columns).map(|arg| &mut arg.expr));
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.expr(receiver);
+                self.exprs(args.iter_mut().map(|arg| &mut arg.expr));
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.expr(scrutinee);
+                for arm in arms {
+                    self.span = arm.span;
+                    self.scope(|r| {
+                        r.pattern(&mut arm.pattern);
+                        r.exprs(&mut arm.guard);
+                        r.expr(&mut arm.body);
+                    });
+                }
+            }
             Expr::IfExpr {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                walk_expr(cond, check_ref, out);
-                walk_block(then_blk, check_ref, out);
-                walk_block(else_blk, check_ref, out);
+                self.expr(cond);
+                self.block(then_blk);
+                self.block(else_blk);
             }
-            Expr::Match {
-                scrutinee, arms, ..
+            Expr::TierRpc { body, .. } => self.block(body),
+            Expr::Handle {
+                body, effect, arms, ..
             } => {
-                walk_expr(scrutinee, check_ref, out);
-                for a in arms {
-                    if let Some(g) = &a.guard {
-                        walk_expr(g, check_ref, out);
-                    }
-                    walk_expr(&a.body, check_ref, out);
+                *effect = self.reference(effect);
+                self.expr(body);
+                for arm in arms {
+                    self.scope(|r| {
+                        for param in &mut arm.params {
+                            r.bind(param);
+                        }
+                        r.expr(&mut arm.body);
+                    });
                 }
             }
-            Expr::Handle { body, arms, .. } => {
-                walk_expr(body, check_ref, out);
-                for a in arms {
-                    walk_expr(&a.body, check_ref, out);
+            Expr::Closure { params, body, .. } => self.scope(|r| {
+                for param in params {
+                    r.bind(param);
                 }
-            }
-            Expr::Closure { body, .. } => walk_expr(body, check_ref, out),
-            Expr::VecLit { elems, .. } => {
-                for el in elems {
-                    walk_expr(el, check_ref, out);
-                }
-            }
+                r.expr(body);
+            }),
             Expr::FormatStr { parts, .. } => {
-                for p in parts {
-                    if let FormatPart::Expr(ex) = p {
-                        walk_expr(ex, check_ref, out);
+                for part in parts {
+                    if let FormatPart::Expr(expr) = part {
+                        self.expr(expr);
                     }
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn walk_block(
-        b: &Block,
-        check_ref: &impl Fn(&str, Span, &mut Vec<VisibilityViolation>),
-        out: &mut Vec<VisibilityViolation>,
-    ) {
-        for s in &b.stmts {
-            match s {
-                Stmt::Let { value, .. }
-                | Stmt::Assign { value, .. }
-                | Stmt::ExprStmt { expr: value, .. } => walk_expr(value, check_ref, out),
-                Stmt::Return { value: Some(v), .. } => walk_expr(v, check_ref, out),
-                Stmt::If {
-                    cond,
-                    then_blk,
-                    else_blk,
-                    ..
-                } => {
-                    walk_expr(cond, check_ref, out);
-                    walk_block(then_blk, check_ref, out);
-                    if let Some(eb) = else_blk {
-                        walk_block(eb, check_ref, out);
-                    }
+            Expr::VecLit { elems, ty, .. } => {
+                if let Some(ty) = ty {
+                    self.ty(ty);
                 }
-                Stmt::While { cond, body, .. } => {
-                    walk_expr(cond, check_ref, out);
-                    walk_block(body, check_ref, out);
-                }
-                Stmt::ForRange {
-                    start, end, body, ..
-                }
-                | Stmt::ParFor {
-                    start, end, body, ..
-                } => {
-                    walk_expr(start, check_ref, out);
-                    walk_expr(end, check_ref, out);
-                    walk_block(body, check_ref, out);
-                }
-                Stmt::ForIn { iter, body, .. } => {
-                    walk_expr(iter, check_ref, out);
-                    walk_block(body, check_ref, out);
-                }
-                Stmt::Parallel { body, .. }
-                | Stmt::Spawn { body, .. }
-                | Stmt::Arena { body, .. } => walk_block(body, check_ref, out),
-                _ => {}
+                self.exprs(elems);
             }
         }
-        if let Some(ref t) = b.tail {
-            walk_expr(t, check_ref, out);
-        }
-    }
-
-    for it in items {
-        match it {
-            Item::Fn(f) => walk_block(&f.body, &check_ref, out),
-            Item::Test(t) => walk_block(&t.body, &check_ref, out),
-            Item::Impl(im) => {
-                for m in &im.methods {
-                    walk_block(&m.body, &check_ref, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn top_symbol_name(it: &Item) -> Option<String> {
-    match it {
-        Item::Struct(s) => Some(s.name.clone()),
-        Item::Table(t) => Some(t.name.clone()),
-        Item::Typestate(ts) => Some(ts.name.clone()),
-        Item::Effect(ef) => Some(ef.name.clone()),
-        Item::Fn(f) => Some(f.name.clone()),
-        Item::ExternFn(ef) => Some(ef.name.clone()),
-        Item::TypeAlias(td) => Some(td.name.clone()),
-        Item::Trait(tr) => Some(tr.name.clone()),
-        Item::Test(_) | Item::Impl(_) => None,
-    }
-}
-
-/// Resolve aliases against shared symbol tables. Only aliases vary per caller.
-struct QualifiedNames<'a> {
-    definitions: &'a BTreeMap<String, BTreeSet<String>>,
-    renames: &'a BTreeMap<&'a str, BTreeMap<String, String>>,
-    aliases: &'a BTreeMap<&'a str, &'a str>,
-}
-
-impl QualifiedNames<'_> {
-    fn resolve(&self, module: &str, symbol: &str) -> Option<String> {
-        let lookup = |name: &str| {
-            if !self.definitions.get(name)?.contains(symbol) {
-                return None;
-            }
-            Some(
-                self.renames[name]
-                    .get(symbol)
-                    .cloned()
-                    .unwrap_or_else(|| symbol.to_owned()),
-            )
-        };
-        self.aliases
-            .get(module)
-            .and_then(|target| lookup(target))
-            .or_else(|| lookup(module))
-    }
-}
-
-fn resolve_name(
-    raw: &str,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-    shadowed: &BTreeSet<String>,
-) -> String {
-    // Handle generic wrappers like `billing::Pair<u64,f64>` or `Vec<billing::Record>`
-    if let Some(lt) = raw.find('<') {
-        if raw.ends_with('>') {
-            let base = &raw[..lt];
-            let inner = &raw[lt + 1..raw.len() - 1];
-            let new_base = resolve_plain_name(base, local_map, qual_map, shadowed);
-            let args: Vec<String> = split_top_level(inner, ',')
-                .into_iter()
-                .map(|a| {
-                    let mut ty = TypeExpr::parse(a);
-                    rewrite_type(&mut ty, local_map, qual_map);
-                    ty.display()
-                })
-                .collect();
-            return format!("{}<{}>", new_base, args.join(","));
-        }
-    }
-    resolve_plain_name(raw, local_map, qual_map, shadowed)
-}
-
-fn resolve_plain_name(
-    raw: &str,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-    shadowed: &BTreeSet<String>,
-) -> String {
-    if let Some((m, s)) = raw.rsplit_once("::") {
-        return qual_map.resolve(m, s).unwrap_or_else(|| raw.to_owned());
-    }
-    if shadowed.contains(raw) {
-        return raw.to_string();
-    }
-    local_map
-        .get(raw)
-        .cloned()
-        .unwrap_or_else(|| raw.to_string())
-}
-
-fn rewrite_type(
-    ty: &mut TypeExpr,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-) {
-    let empty = BTreeSet::new();
-    match ty {
-        TypeExpr::Named(n) => {
-            *n = resolve_name(n, local_map, qual_map, &empty);
-        }
-        TypeExpr::Key(t) => {
-            *t = resolve_plain_name(t, local_map, qual_map, &empty);
-        }
-        TypeExpr::Typestate(ts, v) => {
-            *ts = resolve_plain_name(ts, local_map, qual_map, &empty);
-            *v = resolve_name(v, local_map, qual_map, &empty);
-        }
-        TypeExpr::Union(items) => {
-            for it in items {
-                rewrite_type(it, local_map, qual_map);
-            }
-        }
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-            rewrite_type(inner, local_map, qual_map);
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_module_items(
-    items: &mut [Item],
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-) {
-    let empty = BTreeSet::new();
-    for it in items {
-        match it {
-            Item::Struct(s) => {
-                s.name = resolve_plain_name(&s.name, local_map, qual_map, &empty);
-                for f in &mut s.fields {
-                    rewrite_type(&mut f.ty, local_map, qual_map);
-                }
-            }
-            Item::Table(t) => {
-                t.name = resolve_plain_name(&t.name, local_map, qual_map, &empty);
-                for f in &mut t.fields {
-                    rewrite_type(&mut f.ty, local_map, qual_map);
-                }
-            }
-            Item::Typestate(ts) => {
-                ts.name = resolve_plain_name(&ts.name, local_map, qual_map, &empty);
-                for v in &mut ts.variants {
-                    for f in &mut v.fields {
-                        rewrite_type(&mut f.ty, local_map, qual_map);
-                    }
-                }
-            }
-            Item::Effect(ef) => {
-                ef.name = resolve_plain_name(&ef.name, local_map, qual_map, &empty);
-                for op in &mut ef.ops {
-                    for p in &mut op.params {
-                        rewrite_type(&mut p.ty, local_map, qual_map);
-                    }
-                    rewrite_type(&mut op.ret_ty, local_map, qual_map);
-                }
-            }
-            Item::ExternFn(ef) => {
-                ef.name = resolve_plain_name(&ef.name, local_map, qual_map, &empty);
-                for p in &mut ef.params {
-                    rewrite_type(&mut p.ty, local_map, qual_map);
-                }
-                rewrite_type(&mut ef.ret_ty, local_map, qual_map);
-            }
-            Item::TypeAlias(td) => {
-                td.name = resolve_plain_name(&td.name, local_map, qual_map, &empty);
-                rewrite_type(&mut td.base_ty, local_map, qual_map);
-                rewrite_expr(&mut td.predicate, local_map, qual_map, &empty);
-            }
-            Item::Trait(tr) => {
-                tr.name = resolve_plain_name(&tr.name, local_map, qual_map, &empty);
-                for m in &mut tr.methods {
-                    for p in &mut m.params {
-                        rewrite_type(&mut p.ty, local_map, qual_map);
-                    }
-                    rewrite_type(&mut m.ret_ty, local_map, qual_map);
-                }
-            }
-            Item::Impl(im) => {
-                if !im.trait_name.is_empty() {
-                    im.trait_name = resolve_plain_name(&im.trait_name, local_map, qual_map, &empty);
-                }
-                im.target_ty = resolve_plain_name(&im.target_ty, local_map, qual_map, &empty);
-                for mf in &mut im.methods {
-                    rewrite_fn(mf, local_map, qual_map, false);
-                }
-            }
-            Item::Fn(f) => {
-                rewrite_fn(f, local_map, qual_map, true);
-            }
-            Item::Test(t) => {
-                let mut sh = BTreeSet::new();
-                rewrite_block(&mut t.body, local_map, qual_map, &mut sh);
-            }
-        }
-    }
-}
-
-fn rewrite_fn(
-    f: &mut FnDef,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-    rename_fn_name: bool,
-) {
-    let empty = BTreeSet::new();
-    if rename_fn_name {
-        f.name = resolve_plain_name(&f.name, local_map, qual_map, &empty);
-    }
-    let mut shadowed = BTreeSet::new();
-    for p in &mut f.params {
-        rewrite_type(&mut p.ty, local_map, qual_map);
-        shadowed.insert(p.name.clone());
-    }
-    rewrite_type(&mut f.ret_ty, local_map, qual_map);
-    for u in &mut f.uses {
-        *u = resolve_plain_name(u, local_map, qual_map, &empty);
-    }
-    for req in &mut f.requires {
-        rewrite_expr(req, local_map, qual_map, &shadowed);
-    }
-    let mut ens_sh = shadowed.clone();
-    if let Some(ref b) = f.ensures_bind {
-        ens_sh.insert(b.clone());
-    }
-    for ens in &mut f.ensures {
-        rewrite_expr(ens, local_map, qual_map, &ens_sh);
-    }
-    if let Some(ref mut dec) = f.decreases {
-        rewrite_expr(dec, local_map, qual_map, &shadowed);
-    }
-    rewrite_block(&mut f.body, local_map, qual_map, &mut shadowed);
-}
-
-fn rewrite_block(
-    blk: &mut Block,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-    shadowed: &mut BTreeSet<String>,
-) {
-    let mut cur_sh = shadowed.clone();
-    for s in &mut blk.stmts {
-        rewrite_stmt(s, local_map, qual_map, &mut cur_sh);
-    }
-    if let Some(ref mut tail) = blk.tail {
-        rewrite_expr(tail, local_map, qual_map, &cur_sh);
-    }
-}
-
-fn rewrite_stmt(
-    stmt: &mut Stmt,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-    shadowed: &mut BTreeSet<String>,
-) {
-    match stmt {
-        Stmt::Let {
-            name, ty, value, ..
-        } => {
-            if let Some(t) = ty {
-                rewrite_type(t, local_map, qual_map);
-            }
-            rewrite_expr(value, local_map, qual_map, shadowed);
-            shadowed.insert(name.clone());
-        }
-        Stmt::Assign { target, value, .. } => {
-            match target {
-                LValue::TableField { table, key, .. } => {
-                    *table = resolve_plain_name(table, local_map, qual_map, shadowed);
-                    rewrite_expr(key, local_map, qual_map, shadowed);
-                }
-                LValue::Index { index, .. } => {
-                    rewrite_expr(index, local_map, qual_map, shadowed);
-                }
-                _ => {}
-            }
-            rewrite_expr(value, local_map, qual_map, shadowed);
-        }
-        Stmt::Return { value, .. } => {
-            if let Some(v) = value {
-                rewrite_expr(v, local_map, qual_map, shadowed);
-            }
-        }
-        Stmt::Fail { message, .. } => {
-            if let Some(m) = message {
-                rewrite_expr(m, local_map, qual_map, shadowed);
-            }
-        }
-        Stmt::If {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            rewrite_expr(cond, local_map, qual_map, shadowed);
-            rewrite_block(then_blk, local_map, qual_map, shadowed);
-            if let Some(eb) = else_blk {
-                rewrite_block(eb, local_map, qual_map, shadowed);
-            }
-        }
-        Stmt::While {
-            cond,
-            invariants,
-            decreases,
-            body,
-            ..
-        } => {
-            rewrite_expr(cond, local_map, qual_map, shadowed);
-            for inv in invariants {
-                rewrite_expr(inv, local_map, qual_map, shadowed);
-            }
-            if let Some(d) = decreases {
-                rewrite_expr(d, local_map, qual_map, shadowed);
-            }
-            rewrite_block(body, local_map, qual_map, shadowed);
-        }
-        Stmt::ForRange {
-            var,
-            start,
-            end,
-            body,
-            ..
-        }
-        | Stmt::ParFor {
-            var,
-            start,
-            end,
-            body,
-            ..
-        } => {
-            rewrite_expr(start, local_map, qual_map, shadowed);
-            rewrite_expr(end, local_map, qual_map, shadowed);
-            let mut inner = shadowed.clone();
-            inner.insert(var.clone());
-            rewrite_block(body, local_map, qual_map, &mut inner);
-        }
-        Stmt::ForIn {
-            var, iter, body, ..
-        } => {
-            rewrite_expr(iter, local_map, qual_map, shadowed);
-            let mut inner = shadowed.clone();
-            inner.insert(var.clone());
-            rewrite_block(body, local_map, qual_map, &mut inner);
-        }
-        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-            rewrite_block(body, local_map, qual_map, shadowed);
-        }
-        Stmt::Break(_) | Stmt::Continue(_) => {}
-        Stmt::ExprStmt { expr, .. } => {
-            rewrite_expr(expr, local_map, qual_map, shadowed);
-        }
-    }
-}
-
-fn rewrite_expr(
-    e: &mut Expr,
-    local_map: &BTreeMap<String, String>,
-    qual_map: &QualifiedNames<'_>,
-    shadowed: &BTreeSet<String>,
-) {
-    let empty = BTreeSet::new();
-    match e {
-        Expr::Var(n, _) => {
-            // Qualified function/value reference (e.g. passed to `router.route_fn`)
-            if n.contains("::") {
-                *n = resolve_name(n, local_map, qual_map, shadowed);
-            }
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            rewrite_expr(lhs, local_map, qual_map, shadowed);
-            rewrite_expr(rhs, local_map, qual_map, shadowed);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
-        | Expr::Old(expr, _)
-        | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. } => {
-            rewrite_expr(expr, local_map, qual_map, shadowed);
-        }
-        Expr::TableIndex { table, key, .. } => {
-            *table = resolve_plain_name(table, local_map, qual_map, shadowed);
-            rewrite_expr(key, local_map, qual_map, shadowed);
-        }
-        Expr::StructLit { name, fields, .. } => {
-            *name = resolve_name(name, local_map, qual_map, &empty);
-            for (_, v) in fields {
-                rewrite_expr(v, local_map, qual_map, shadowed);
-            }
-        }
-        Expr::VariantLit {
-            typestate, fields, ..
-        } => {
-            *typestate = resolve_name(typestate, local_map, qual_map, &empty);
-            for (_, v) in fields {
-                rewrite_expr(v, local_map, qual_map, shadowed);
-            }
-        }
-        Expr::Call { callee, args, .. } => {
-            *callee = resolve_plain_name(callee, local_map, qual_map, &empty);
-            for a in args {
-                rewrite_expr(&mut a.expr, local_map, qual_map, shadowed);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            if !shadowed.contains(receiver) {
-                *receiver = resolve_name(receiver, local_map, qual_map, shadowed);
-            }
-            for a in args {
-                rewrite_expr(&mut a.expr, local_map, qual_map, shadowed);
-            }
-        }
-        Expr::MethodCallExpr { receiver, args, .. } => {
-            rewrite_expr(receiver, local_map, qual_map, shadowed);
-            for a in args {
-                rewrite_expr(&mut a.expr, local_map, qual_map, shadowed);
-            }
-        }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            rewrite_expr(scrutinee, local_map, qual_map, shadowed);
-            for arm in arms {
-                let mut arm_sh = shadowed.clone();
-                fn rewrite_pat(
-                    pat: &mut Pattern,
-                    local_map: &BTreeMap<String, String>,
-                    qual_map: &QualifiedNames<'_>,
-                    empty: &BTreeSet<String>,
-                    arm_sh: &mut BTreeSet<String>,
-                ) {
-                    match pat {
-                        Pattern::Variant {
-                            typestate, bind, ..
-                        } => {
-                            *typestate = resolve_name(typestate, local_map, qual_map, empty);
-                            if let Some(b) = bind {
-                                arm_sh.insert(b.clone());
-                            }
-                        }
-                        Pattern::Bind(b) => {
-                            arm_sh.insert(b.clone());
-                        }
-                        Pattern::Tuple(ps) | Pattern::Or(ps) => {
-                            for p in ps {
-                                rewrite_pat(p, local_map, qual_map, empty, arm_sh);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                rewrite_pat(&mut arm.pattern, local_map, qual_map, &empty, &mut arm_sh);
-                if let Some(g) = &mut arm.guard {
-                    rewrite_expr(g, local_map, qual_map, &arm_sh);
-                }
-                rewrite_expr(&mut arm.body, local_map, qual_map, &arm_sh);
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            rewrite_expr(cond, local_map, qual_map, shadowed);
-            let mut sh1 = shadowed.clone();
-            rewrite_block(then_blk, local_map, qual_map, &mut sh1);
-            let mut sh2 = shadowed.clone();
-            rewrite_block(else_blk, local_map, qual_map, &mut sh2);
-        }
-        Expr::TierRpc { body, .. } => {
-            let mut sh = shadowed.clone();
-            rewrite_block(body, local_map, qual_map, &mut sh);
-        }
-        Expr::Handle {
-            body, effect, arms, ..
-        } => {
-            *effect = resolve_plain_name(effect, local_map, qual_map, &empty);
-            rewrite_expr(body, local_map, qual_map, shadowed);
-            for arm in arms {
-                let mut arm_sh = shadowed.clone();
-                for p in &arm.params {
-                    arm_sh.insert(p.clone());
-                }
-                rewrite_expr(&mut arm.body, local_map, qual_map, &arm_sh);
-            }
-        }
-        Expr::Closure { params, body, .. } => {
-            let mut sh = shadowed.clone();
-            for p in params {
-                sh.insert(p.clone());
-            }
-            rewrite_expr(body, local_map, qual_map, &sh);
-        }
-        Expr::FormatStr { parts, .. } => {
-            for p in parts {
-                if let FormatPart::Expr(ex) = p {
-                    rewrite_expr(ex, local_map, qual_map, shadowed);
-                }
-            }
-        }
-        Expr::VecLit { elems, .. } => {
-            for el in elems {
-                rewrite_expr(el, local_map, qual_map, shadowed);
-            }
-        }
-        _ => {}
     }
 }

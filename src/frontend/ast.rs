@@ -17,7 +17,20 @@ pub struct VisibilityViolation {
     pub caller_module: String,
     pub target_module: String,
     pub symbol: String,
+    pub problem: NameProblem,
     pub span: Span,
+}
+
+/// Why a module cannot use the name of an item.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NameProblem {
+    Private,
+    /// The module `other` has an item of this name, too, and both are imported.
+    Ambiguous {
+        other: String,
+    },
+    NotImported,
+    Missing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -112,6 +125,8 @@ pub struct HandlerArm {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExternFnDef {
     pub name: String,
+    /// The C symbol. Joining modules can change `name`.
+    pub link_name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub uses: Option<Vec<String>>,

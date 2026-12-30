@@ -8,6 +8,7 @@ mod impls;
 mod maps;
 mod match_coverage;
 mod names;
+pub(crate) use names::BUILT_IN;
 mod pipelines;
 mod purity;
 mod statements;
@@ -397,34 +398,9 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         hole_counter: 0,
     };
 
-    for vv in &m.visibility_violations {
-        checker.diagnostics.push(Diagnostic {
-            code: "PRIVATE_SYMBOL_ACCESS".into(),
-            severity: "ERROR".into(),
-            symbol: vv.symbol.clone(),
-            line: vv.span.line,
-            col: vv.span.col,
-            message: format!(
-                "cannot access private symbol '{}::{}' from module '{}'",
-                vv.target_module, vv.symbol, vv.caller_module
-            ),
-            suggestions: vec![format!(
-                "mark `{}` as `pub` in module `{}`",
-                vv.symbol, vv.target_module
-            )],
-            auto_patches: vec![AutoPatch {
-                op: "replace_in_fn_sig".into(),
-                fn_name: vv.symbol.clone(),
-                line: vv.span.line,
-                find: format!("fn {}", vv.symbol),
-                replace: format!("pub fn {}", vv.symbol),
-                description: format!(
-                    "export `{}` publicly as `pub fn {}` in module `{}`",
-                    vv.symbol, vv.symbol, vv.target_module
-                ),
-            }],
-        });
-    }
+    checker
+        .diagnostics
+        .extend(m.visibility_violations.iter().map(names::unusable_name));
 
     for item in &m.items {
         match item {
@@ -450,9 +426,9 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                 }
                 checker.check_fn(f);
             }
-            Item::ExternFn(ef) if matches!(ef.name.as_str(), "malloc" | "free") => {
+            Item::ExternFn(ef) if matches!(ef.link_name.as_str(), "malloc" | "free") => {
                 let ptr = TypeExpr::Named("Ptr".into());
-                let (arg, ret) = if ef.name == "malloc" {
+                let (arg, ret) = if ef.link_name == "malloc" {
                     (TypeExpr::U64, ptr)
                 } else {
                     (ptr, TypeExpr::Unit)
@@ -466,7 +442,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
                         ef.span,
                         format!(
                             "expected extern fn {}(arg: {}) -> {}",
-                            ef.name,
+                            ef.link_name,
                             arg.display(),
                             ret.display()
                         ),

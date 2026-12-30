@@ -835,6 +835,7 @@ mod store {
             ))?;
             let mut unrecorded = Vec::new();
             for t in tables {
+                self.check_old_name(t, tables)?;
                 let found = self.check_table(t).map_err(|e| {
                     format!(
                         "the database has another schema for durable table `{}`: {e}. Nothing was changed. Migrate the table or use another database",
@@ -857,6 +858,32 @@ mod store {
             for t in unrecorded {
                 record.bind(&[Cell::Text(t.name.into()), Cell::Text(declared(t))])?;
                 record.step()?;
+            }
+            Ok(())
+        }
+
+        /// Older versions stored the table `T` of a module `lib` as `T`, not as `lib__T`. A new empty
+        /// table would hide those rows.
+        fn check_old_name(&self, t: &DurableTable, tables: &[DurableTable]) -> Result<(), String> {
+            let exists = |name: &str| {
+                let mut found = self.prepare(
+                    "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE AND type = 'table'",
+                )?;
+                found.bind([&Cell::Text(name.into())])?;
+                found.step()
+            };
+            if exists(t.name)? {
+                return Ok(());
+            }
+            for (at, _) in t.name.match_indices("__") {
+                let old = &t.name[at + 2..];
+                let is_used = |other: &DurableTable| other.name.eq_ignore_ascii_case(old);
+                if !old.is_empty() && !tables.iter().any(is_used) && exists(old)? {
+                    return Err(format!(
+                        "the database has a table `{old}`, and durable table `{new}` may be the new name of it. Nothing was changed. To keep its rows, run `ALTER TABLE \"{old}\" RENAME TO \"{new}\"; UPDATE {SCHEMA_TABLE} SET name = '{new}' WHERE name = '{old}';`. If it is another table, use another database",
+                        new = t.name
+                    ));
+                }
             }
             Ok(())
         }

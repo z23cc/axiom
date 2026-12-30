@@ -684,7 +684,7 @@ impl Parser {
         let span = self.expect(&TokenKind::Handle, "'handle'")?.span;
         let body = self.parse_expr()?;
         self.expect(&TokenKind::With, "'with'")?;
-        let (effect, _) = self.expect_ident("effect name")?;
+        let effect = self.parse_path("effect name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut arms = Vec::new();
         let mut ops = DistinctNames::new("handler of the operation");

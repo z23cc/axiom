@@ -618,7 +618,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     return Ok(self.emit_ty(
                         rty.clone(),
                         SsaOp::ExternCall {
-                            callee: ef.name.clone(),
+                            callee: ef.link_name.clone(),
                             args: cargs,
                             ret_ty: rty,
                         },

@@ -544,8 +544,7 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut items = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let (name, _) = self.expect_ident("identifier")?;
-            items.push(name);
+            items.push(self.parse_path("identifier")?);
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -603,22 +602,13 @@ impl Parser {
             TypeExpr::Unit
         };
         let uses = if self.eat(&TokenKind::Uses) {
-            self.expect(&TokenKind::LBrace, "'{'")?;
-            let mut effs = Vec::new();
-            while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-                let (eff, _) = self.expect_ident("effect name")?;
-                effs.push(eff);
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RBrace, "'}'")?;
-            Some(effs)
+            Some(self.parse_ident_brace_list()?)
         } else {
             None
         };
         let _ = self.eat(&TokenKind::Semi);
         Ok(ExternFnDef {
+            link_name: name.clone(),
             name,
             params,
             ret_ty,
@@ -645,8 +635,7 @@ impl Parser {
                 names.add(&tp, name_span)?;
                 if self.eat(&TokenKind::Colon) {
                     loop {
-                        let (tr_name, _) = self.expect_ident("trait bound name")?;
-                        type_bounds.push((tp.clone(), tr_name));
+                        type_bounds.push((tp.clone(), self.parse_path("trait bound name")?));
                         if !self.eat(&TokenKind::Plus) {
                             break;
                         }

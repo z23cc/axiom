@@ -83,7 +83,7 @@ pub fn emit_llvm_ir_with_debug(
                 fns.insert(f.name.as_str(), f);
             }
             Item::ExternFn(ef) => {
-                extern_fns.insert(ef.name.as_str(), ef);
+                extern_fns.insert(ef.link_name.as_str(), ef);
             }
             Item::Effect(_)
             | Item::Test(_)
@@ -443,9 +443,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_out_len()\n");
     header.push_str("declare i8 @axiom_out_write_file(ptr)\n");
     header.push_str("declare i8 @axiom_out_write_exec_file(ptr)\n");
-    for ef in cg.extern_fns.values() {
+    for (symbol, ef) in &cg.extern_fns {
         // The runtime prelude already declares these two libc functions.
-        if matches!(ef.name.as_str(), "malloc" | "free") {
+        if matches!(*symbol, "malloc" | "free") {
             continue;
         }
         let p_tys: Vec<String> = ef.params.iter().map(|p| cg.llvm_ty(&p.ty)).collect();
@@ -456,7 +456,7 @@ pub fn emit_llvm_ir_with_debug(
             } else {
                 cg.llvm_ty(&ef.ret_ty)
             },
-            ef.name,
+            symbol,
             p_tys.join(", ")
         ));
     }

@@ -176,7 +176,7 @@ pub fn json_at(v: JsonValue, index: u64) -> JsonValue {
     __jv_child(v.raw, false, "", index)
 }
 
-enum JsonReadError { InvalidDocument, Missing, ExpectedU64, ExpectedBool, ExpectedStr }
+pub enum JsonReadError { InvalidDocument, Missing, ExpectedU64, ExpectedBool, ExpectedStr }
 
 pub fn json_parse_value(text: str) -> Result<JsonValue, JsonReadError> {
     let value = json_value(text);

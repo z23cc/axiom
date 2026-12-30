@@ -75,11 +75,7 @@ impl Parser {
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(first);
         }
-        let (mut name, _span) = self.expect_ident("type name")?;
-        while self.eat(&TokenKind::ColonColon) {
-            let (sub, _) = self.expect_ident("qualified type name")?;
-            name = format!("{}::{}", name, sub);
-        }
+        let name = self.parse_path("type name")?;
         match name.as_str() {
             "i64" => Ok(TypeExpr::I64),
             "u64" => Ok(TypeExpr::U64),
@@ -89,7 +85,7 @@ impl Parser {
             "unit" => Ok(TypeExpr::Unit),
             "Key" => {
                 self.expect(&TokenKind::Lt, "'<'")?;
-                let (tbl, _) = self.expect_ident("table name")?;
+                let tbl = self.parse_path("table name")?;
                 self.expect_gt()?;
                 Ok(TypeExpr::Key(tbl))
             }

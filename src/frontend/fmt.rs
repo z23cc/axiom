@@ -230,6 +230,7 @@ fn format_extern_fn(ef: &ExternFnDef) -> String {
         params,
         ret_ty,
         uses,
+        link_name: _,
         trusted_stdlib: _,
         is_priv: _,
         origin_module: _,

@@ -260,6 +260,16 @@ impl Parser {
         (self.check(&TokenKind::LBrace) || self.check(&TokenKind::Dot)).then(|| args.join(","))
     }
 
+    /// A name, or the name of an item in another module, such as `lib::Log`.
+    fn parse_path(&mut self, label: &str) -> Result<String, ParseError> {
+        let (mut name, _) = self.expect_ident(label)?;
+        while self.eat(&TokenKind::ColonColon) {
+            let (sub, _) = self.expect_ident(label)?;
+            name = format!("{name}::{sub}");
+        }
+        Ok(name)
+    }
+
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {
         let tok = self.peek().clone();
         match tok.kind {

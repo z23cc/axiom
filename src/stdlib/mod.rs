@@ -64,10 +64,14 @@ pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_extern
 }
 
 fn parsed_stdlib(mod_name: &str) -> Option<&'static Module> {
+    auto_modules().get(mod_name)
+}
+
+fn auto_modules() -> &'static std::collections::HashMap<&'static str, Module> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static CACHE: OnceLock<HashMap<&'static str, Module>> = OnceLock::new();
-    let map = CACHE.get_or_init(|| {
+    CACHE.get_or_init(|| {
         let mut m = HashMap::new();
         for name in [
             "std_ffi",
@@ -90,8 +94,19 @@ fn parsed_stdlib(mod_name: &str) -> Option<&'static Module> {
             }
         }
         m
-    });
-    map.get(mod_name)
+    })
+}
+
+/// Whether the items of the library module `name` keep their names in every program: `link` and
+/// the later passes refer to them by name.
+pub(crate) fn is_linked_by_name(name: &str) -> bool {
+    parsed_stdlib(name).is_some()
+}
+
+/// Whether `name` is a public item of a module that `is_linked_by_name`.
+pub(crate) fn is_linked_item(name: &str) -> bool {
+    let mut modules = auto_modules().values();
+    modules.any(|m| m.public_symbols.contains(name))
 }
 
 /// Scan `m` for references to standard-library resource types (`Json`/`JsonDoc`, `HttpRouter`,
@@ -319,9 +334,18 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
     fn collect_calls_block<'a>(blk: &'a Block, out: &mut Vec<&'a str>) {
         for st in &blk.stmts {
             match st {
-                Stmt::Let { value, .. }
-                | Stmt::Assign { value, .. }
-                | Stmt::ExprStmt { expr: value, .. } => collect_calls_expr(value, out),
+                Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    collect_calls_expr(value, out);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    match target {
+                        LValue::Var(..) | LValue::Field { .. } => {}
+                        LValue::TableField { key, .. } | LValue::Index { index: key, .. } => {
+                            collect_calls_expr(key, out);
+                        }
+                    }
+                    collect_calls_expr(value, out);
+                }
                 Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
                     if let Some(e) = value {
                         collect_calls_expr(e, out);
@@ -379,12 +403,19 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
                 }
             }
             Expr::Var(n, _) => out.push(n.as_str()),
-            Expr::MethodCall { args, .. } => {
+            Expr::MethodCall { method, args, .. } => {
+                out.push(method.as_str());
                 for a in args {
                     collect_calls_expr(&a.expr, out);
                 }
             }
-            Expr::MethodCallExpr { receiver, args, .. } => {
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                out.push(method.as_str());
                 collect_calls_expr(receiver, out);
                 for a in args {
                     collect_calls_expr(&a.expr, out);
@@ -441,7 +472,28 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
                 }
             }
             Expr::Closure { body, .. } => collect_calls_expr(body, out),
-            _ => {}
+            Expr::TierRpc { body, .. } => collect_calls_block(body, out),
+            Expr::Handle { body, arms, .. } => {
+                collect_calls_expr(body, out);
+                for a in arms {
+                    collect_calls_expr(&a.body, out);
+                }
+            }
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Hole { .. } => {}
+        }
+    }
+
+    // The lowering finds the type of a receiver later, so the name of a method means the method
+    // of every type.
+    let mut methods: HashMap<&str, Vec<&str>> = HashMap::new();
+    for name in fn_map.keys() {
+        for (at, _) in name.match_indices("__") {
+            methods.entry(&name[at + 2..]).or_default().push(name);
         }
     }
 
@@ -464,8 +516,11 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
             let mut refs = Vec::new();
             collect_calls_block(&f.body, &mut refs);
             for r in refs {
-                if fn_map.contains_key(r) && reachable.insert(r.to_string()) {
-                    wl.push_back(r.to_string());
+                let function = fn_map.get_key_value(r).map(|(name, _)| name);
+                for name in methods.get(r).into_iter().flatten().chain(function) {
+                    if reachable.insert(name.to_string()) {
+                        wl.push_back(name.to_string());
+                    }
                 }
             }
         }

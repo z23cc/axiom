@@ -3,7 +3,7 @@ use std::collections::btree_map::Entry;
 
 /// A call of one of these never reaches a function of the program. The other built-in functions
 /// are keywords, which cannot be the name of a function.
-const BUILT_IN: [&str; 5] = ["assert", "assert_eq", "comptime", "secret", "taint"];
+pub(crate) const BUILT_IN: [&str; 5] = ["assert", "assert_eq", "comptime", "secret", "taint"];
 
 /// What an item defines. An impl adds to a type and has no name of its own.
 fn definition(item: &Item) -> Option<(&'static str, &str, Span)> {
@@ -57,5 +57,92 @@ pub(super) fn duplicate_names(m: &Module) -> Vec<Diagnostic> {
             auto_patches: Vec::new(),
         });
     }
+    found.extend(conflicting_symbols(m));
     found
+}
+
+/// Two `extern fn` of one C symbol are the same function, so they must have the same types.
+fn conflicting_symbols(m: &Module) -> Vec<Diagnostic> {
+    let types = |ef: &ExternFnDef| {
+        let params = ef.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
+        (params, ef.ret_ty.clone())
+    };
+    let mut first: BTreeMap<&str, &ExternFnDef> = BTreeMap::new();
+    let mut found = Vec::new();
+    for item in &m.items {
+        let Item::ExternFn(ef) = item else { continue };
+        let other = *first.entry(&ef.link_name).or_insert(ef);
+        if types(other) != types(ef) {
+            found.push(Diagnostic {
+                code: "FFI_ABI_MISMATCH".into(),
+                severity: "ERROR".into(),
+                symbol: ef.name.clone(),
+                line: ef.span.line,
+                col: ef.span.col,
+                message: format!(
+                    "extern function '{}' has other types here than in the declaration on line {}",
+                    ef.link_name, other.span.line
+                ),
+                suggestions: vec!["give both declarations the types of the C function".into()],
+                auto_patches: Vec::new(),
+            });
+        }
+    }
+    found
+}
+
+/// The error for a name that a module cannot use.
+pub(super) fn unusable_name(v: &VisibilityViolation) -> Diagnostic {
+    let (module, name) = (&v.target_module, &v.symbol);
+    let mut auto_patches = Vec::new();
+    let (code, message, suggestion) = match &v.problem {
+        NameProblem::Private => {
+            auto_patches.push(AutoPatch {
+                op: "replace_in_fn_sig".into(),
+                fn_name: name.clone(),
+                line: v.span.line,
+                find: format!("fn {name}"),
+                replace: format!("pub fn {name}"),
+                description: format!(
+                    "export `{name}` publicly as `pub fn {name}` in module `{module}`"
+                ),
+            });
+            (
+                "PRIVATE_SYMBOL_ACCESS",
+                format!(
+                    "cannot access private symbol '{module}::{name}' from module '{}'",
+                    v.caller_module
+                ),
+                format!("mark `{name}` as `pub` in module `{module}`"),
+            )
+        }
+        NameProblem::Ambiguous { other } => (
+            "AMBIGUOUS_NAME",
+            format!("'{name}' can be '{module}::{name}' or '{other}::{name}'"),
+            format!("write `{module}::{name}` or `{other}::{name}`"),
+        ),
+        NameProblem::NotImported => (
+            "UNKNOWN_MODULE",
+            format!(
+                "module '{}' does not import a module '{module}', as '{module}::{name}' needs",
+                v.caller_module
+            ),
+            format!("add `import {module};`"),
+        ),
+        NameProblem::Missing => (
+            "UNKNOWN_SYMBOL",
+            format!("module '{module}' has no item '{name}'"),
+            format!("define `{name}` in module `{module}`, or correct the name"),
+        ),
+    };
+    Diagnostic {
+        code: code.into(),
+        severity: "ERROR".into(),
+        symbol: name.clone(),
+        line: v.span.line,
+        col: v.span.col,
+        message,
+        suggestions: vec![suggestion],
+        auto_patches,
+    }
 }

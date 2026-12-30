@@ -579,17 +579,17 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let extern_ret_ty = self
+        let extern_fn = self
             .types
             .extern_fn(callee)
             .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
-            .map(|ef| ef.ret_ty.clone());
-        if let Some(ret_ty) = extern_ret_ty {
+            .map(|ef| (ef.link_name.clone(), ef.ret_ty.clone()));
+        if let Some((symbol, ret_ty)) = extern_fn {
             if self.probe.is_some() {
                 return Err(live::unsupported("extern calls"));
             }
             if let Some(res) = crate::stdlib::call_extern_runtime(
-                callee,
+                &symbol,
                 &evaluated,
                 self.module.module(),
                 &mut self.world,
