@@ -377,3 +377,20 @@ fn an_outer_continue_preserves_pushes_across_inner_loop_entries() {
     let llvm = &["build", "--target", "native", "-o", "./prog", "--run"];
     engines::runs(source, &[llvm], "6");
 }
+
+#[test]
+fn continue_in_an_if_initializer_advances_the_for_loop() {
+    let source = "module loop_step
+        fn probe(x: u64) -> u64 {
+            let mut first = true;
+            let mut remaining = 6 - x;
+            for i in 0..4 {
+                let step = if first { first = false; continue; } else { remaining -= 1; };
+            }
+            remaining
+        }
+        fn main() -> u64 { probe(3) }";
+    engines::runs(source, engines::ENGINES, "0");
+    let llvm = &["build", "--target", "native", "-o", "./prog", "--run"];
+    engines::runs(source, &[llvm], "0");
+}
