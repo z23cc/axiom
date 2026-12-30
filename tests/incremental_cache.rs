@@ -1,5 +1,6 @@
 use axiom::ast::Module;
-use axiom::inc_jit::{AxiomDaemonEngine, IncrementalJitEngine};
+use axiom::daemon::AxiomDaemonEngine;
+use axiom::inc_jit::IncrementalJitEngine;
 use axiom::incremental::{IncrementalCheckReport, IncrementalDb};
 use axiom::parser::parse_module;
 use axiom::smt::VerifyStatus;
@@ -814,11 +815,11 @@ test "double_safe zero" {
             "{{\"cmd\":\"check\",\"path\":{}}}",
             axiom::util::json::esc(&file.to_string_lossy())
         );
-        let q1 = axiom::inc_jit::try_query_daemon(&sock, &req).expect("daemon check 1");
+        let q1 = axiom::daemon::try_query_daemon(&sock, &req).expect("daemon check 1");
         assert!(q1.contains("\"ok\":true"), "{q1}");
-        let q2 = axiom::inc_jit::try_query_daemon(&sock, &req).expect("daemon check 2");
+        let q2 = axiom::daemon::try_query_daemon(&sock, &req).expect("daemon check 2");
         assert!(q2.contains("\"z3_invocations\":0"), "{q2}");
-        let _ = axiom::inc_jit::try_query_daemon(&sock, r#"{"cmd":"shutdown"}"#);
+        let _ = axiom::daemon::try_query_daemon(&sock, r#"{"cmd":"shutdown"}"#);
         let _ = handle.join();
     }
 

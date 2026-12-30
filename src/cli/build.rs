@@ -110,7 +110,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     "{{\"cmd\":\"check\",\"path\":{}}}",
                     crate::util::json::esc(&abs.to_string_lossy())
                 );
-                if let Some(reply) = crate::inc_jit::try_query_daemon(Path::new(&sock), &req) {
+                if let Some(reply) = crate::daemon::try_query_daemon(Path::new(&sock), &req) {
                     print!("{reply}");
                     if reply.contains("\"ok\":false") {
                         process::exit(2);

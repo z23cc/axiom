@@ -4,7 +4,7 @@
 ))]
 
 use axiom::codegen_arm64::JitValue;
-use axiom::inc_jit::AxiomDaemonEngine;
+use axiom::daemon::AxiomDaemonEngine;
 use axiom::jit_rt::VirtualHalGuard;
 use axiom::parser::parse_module;
 use axiom::smt::VerifyStatus;

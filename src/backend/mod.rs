@@ -6,6 +6,7 @@ pub mod codegen_ssa_arm64;
 pub mod codegen_ssa_x86_64;
 pub mod codegen_wasm;
 pub mod codegen_x86_64;
+pub mod daemon;
 pub mod inc_jit;
 mod integer;
 pub mod jit_rt;

@@ -9,7 +9,8 @@ mod support;
 
 use axiom::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
 use axiom::codegen_x86_64::compile_to_x86_64_jit_bytes;
-use axiom::inc_jit::{AxiomDaemonEngine, IncrementalJitEngine};
+use axiom::daemon::AxiomDaemonEngine;
+use axiom::inc_jit::IncrementalJitEngine;
 use axiom::parser::parse_module;
 use engines::{runs, ALL};
 use std::fs;

@@ -18,7 +18,7 @@ pub use ai::{
 };
 pub use backend::{
     codegen_arm64, codegen_llvm, codegen_metal, codegen_ssa_arm64, codegen_ssa_x86_64,
-    codegen_wasm, codegen_x86_64, inc_jit, jit_rt, tier_split,
+    codegen_wasm, codegen_x86_64, daemon, inc_jit, jit_rt, tier_split,
 };
 pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};

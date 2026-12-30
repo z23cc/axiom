@@ -386,7 +386,7 @@ fn v30_csg_incremental_jit_200_fn_edit_one_parallel_compile_and_daemon() {
     );
 
     // 3. Resident `AxiomDaemonEngine` direct API + live Unix domain socket round-trip!
-    let mut daemon = axiom::inc_jit::AxiomDaemonEngine::new();
+    let mut daemon = axiom::daemon::AxiomDaemonEngine::new();
     let d1 = daemon.run_source(&src_v1).expect("daemon run v1");
     assert_eq!(d1.value, axiom::codegen_arm64::JitValue::U64(v1_exp));
     let d2 = daemon.run_source(&src_v2).expect("daemon run v2");
@@ -408,7 +408,7 @@ fn v30_csg_incremental_jit_200_fn_edit_one_parallel_compile_and_daemon() {
         let sock_path = dir.join("server.sock");
         let sp_clone = sock_path.clone();
         let handle = std::thread::spawn(move || {
-            let mut srv = axiom::inc_jit::AxiomDaemonEngine::new();
+            let mut srv = axiom::daemon::AxiomDaemonEngine::new();
             srv.serve_unix_socket(&sp_clone)
                 .expect("serve axiomd test socket");
         });

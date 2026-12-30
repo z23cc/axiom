@@ -213,7 +213,7 @@ pub fn run() {
         {
             let sock = flag_val(&args, "--socket").unwrap_or_else(|| "/tmp/axiomd.sock".into());
             let cache_dir = flag_val(&args, "--cache-dir").map(PathBuf::from);
-            let mut daemon = crate::inc_jit::AxiomDaemonEngine::new();
+            let mut daemon = crate::daemon::AxiomDaemonEngine::new();
             if let Some(ref dir) = cache_dir {
                 daemon.load_cache_from_dir(dir);
             }
