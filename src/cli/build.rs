@@ -223,6 +223,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
         }
         "build" => {
+            let fast_flag = args.iter().any(|a| a == "--fast");
+            let target = flag_val(args, "--target");
+            if fast_flag && target.is_some() {
+                eprintln!("axiom build: --fast and --target exclude each other");
+                process::exit(1);
+            }
             let ws = build_input(path);
             let no_cache = args.iter().any(|a| a == "--no-cache");
             let checks = if no_cache {
@@ -240,14 +246,13 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 process::exit(2);
             }
 
-            let fast_flag = args.iter().any(|a| a == "--fast");
             let cert_flag = args.iter().any(|a| a == "--cert");
             let target = if fast_flag && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
                 "x86_64-fast".into()
             } else if fast_flag {
                 "arm64-fast".into()
             } else {
-                flag_val(args, "--target").unwrap_or_else(|| "native".into())
+                target.unwrap_or_else(|| "native".into())
             };
             let signing_key = key_arg(args, "--sign-key")
                 .map(|bytes| ed25519_dalek::SigningKey::from_bytes(&bytes));

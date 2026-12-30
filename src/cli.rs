@@ -2,6 +2,7 @@
 
 mod ai;
 mod build;
+mod options;
 mod proof;
 mod runner;
 
@@ -9,6 +10,7 @@ use crate::acp;
 use crate::bench;
 use crate::compare_bench;
 use crate::lsp;
+use crate::runtime::sim::parse_sim_seed;
 use crate::studio;
 use std::env;
 use std::fs;
@@ -105,14 +107,10 @@ Bench & Sim
 );
 
 pub(super) fn parse_seed(s: &str) -> u64 {
-    let clean = s
-        .strip_prefix("sim://")
-        .unwrap_or(s)
-        .strip_prefix("0x")
-        .unwrap_or(s);
-    u64::from_str_radix(clean, 16)
-        .or_else(|_| clean.parse::<u64>())
-        .unwrap_or(42)
+    parse_sim_seed(s).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(1)
+    })
 }
 
 pub(super) fn flag_val(args: &[String], flag: &str) -> Option<String> {
@@ -146,16 +144,32 @@ pub(super) fn key_arg(args: &[String], flag: &str) -> Option<[u8; 32]> {
 }
 
 pub fn run() {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("{USAGE}");
         process::exit(1);
     }
 
-    let cmd = args[1].as_str();
+    let cmd = args[1].clone();
+    let cmd = cmd.as_str();
     if matches!(cmd, "--help" | "-h" | "help") {
         println!("{USAGE}");
         return;
+    }
+    // The servers start the worker, and the proof commands read their own options.
+    if !matches!(cmd, "worker" | "captures" | "prove" | "replay-proof") {
+        let words = args.split_off(2);
+        match options::arrange(cmd, &words) {
+            Ok(Some(words)) => args.extend(words),
+            Ok(None) => {
+                eprintln!("{USAGE}");
+                process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("axiom {cmd}: {e}\nSee axiom --help");
+                process::exit(1);
+            }
+        }
     }
     let json_flag = args.iter().any(|a| a == "--json");
 
@@ -291,6 +305,10 @@ pub fn run() {
                 }
             }
             return;
+        }
+        if args.len() > 2 {
+            eprintln!("compare error: --quick and --json need --arena");
+            process::exit(1);
         }
         let root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         match compare_bench::run_language_comparison(&root) {

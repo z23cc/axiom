@@ -1,0 +1,294 @@
+//! The arguments and options of each command. A command starts only with a line that fits.
+
+use crate::runtime::sim::parse_sim_seed;
+use std::ops::RangeInclusive;
+use std::str::FromStr;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// An option without a value.
+    Switch,
+    Text,
+    OneOf(&'static [&'static str]),
+    Number,
+    /// A number from 1 on.
+    Count,
+    Percent,
+    Port,
+    Hex,
+}
+use Kind::{Count, Hex, Number, OneOf, Percent, Port, Switch, Text};
+
+type Options = &'static [(&'static str, Kind)];
+
+const JSON: Options = &[("--json", Switch)];
+const WRITE: Options = &[("--write", Switch), ("--json", Switch)];
+
+/// How many arguments a command takes, and its options.
+fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
+    Some(match command {
+        "init" => (0..=1, &[("--name", Text)]),
+        "run" => (
+            1..=1,
+            &[
+                ("--jit", Switch),
+                ("--fn", Text),
+                ("--seed", Hex),
+                ("--db", Text),
+            ],
+        ),
+        "build" => (
+            1..=1,
+            &[
+                ("--fast", Switch),
+                (
+                    "--target",
+                    OneOf(&["native", "arm64-fast", "x86_64-fast", "wasm", "wasi"]),
+                ),
+                ("--cert", Switch),
+                ("--sign-key", Text),
+                ("-o", Text),
+                ("--emit-ssa", Switch),
+                ("--emit-llvm", Switch),
+                ("--run", Switch),
+                ("--debug", Switch),
+                ("--str-abi", Switch),
+                ("--no-cache", Switch),
+            ],
+        ),
+        "test" => (1..=1, &[("--jit", Switch), ("--incremental", Switch)]),
+        "fmt" => (1..=1, &[]),
+        "pkg" => (1..=2, JSON),
+        "bindgen" => (
+            1..=1,
+            &[
+                ("--module", Text),
+                ("--pkg-config", Text),
+                ("-o", Text),
+                ("--json", Switch),
+            ],
+        ),
+        "split" => (1..=1, &[("-o", Text)]),
+        "serve" => (1..=1, &[("--port", Port), ("--db", Text)]),
+        "studio" => (0..=0, &[("--port", Port)]),
+        "daemon" => (0..=0, &[("--socket", Text), ("--cache-dir", Text)]),
+        "bootstrap" => (0..=1, &[]),
+        "inspect-debug" => (1..=1, &[("--pc", Hex), ("--json", Switch)]),
+        "check" => (
+            1..=1,
+            &[
+                ("--strength", Switch),
+                ("--json", Switch),
+                ("--incremental", Switch),
+                ("--no-cache", Switch),
+                ("--daemon", Text),
+            ],
+        ),
+        "verify-bin" => (
+            1..=1,
+            &[
+                ("--trusted-key", Text),
+                ("--integrity-only", Switch),
+                ("--json", Switch),
+            ],
+        ),
+        "audit" | "trace" | "repo-map" | "explain" | "superopt" => (1..=1, JSON),
+        "audit-diff" => (
+            2..=2,
+            &[
+                ("--mem", Switch),
+                ("--perf", Switch),
+                ("--strength", Switch),
+                ("--json", Switch),
+            ],
+        ),
+        "diff-verify" | "impact" => (2..=2, JSON),
+        "fuzz" => (
+            1..=1,
+            &[("--fn", Text), ("--iters", Count), ("--json", Switch)],
+        ),
+        "context-pack" => (
+            1..=1,
+            &[("--focus", Text), ("--hops", Number), ("--json", Switch)],
+        ),
+        "slice" => (2..=2, &[("--budget", Number), ("--json", Switch)]),
+        "holes" => (
+            1..=1,
+            &[
+                ("--live", Switch),
+                ("--fn", Text),
+                ("--inputs", Text),
+                ("--json", Switch),
+            ],
+        ),
+        "patch" => (
+            1..=1,
+            &[
+                ("--fn", Text),
+                ("--hole", Text),
+                ("--expr", Text),
+                ("--body", Text),
+                ("--guard", Text),
+                ("--ret", Text),
+                ("--write", Switch),
+                ("--json", Switch),
+            ],
+        ),
+        "synth" | "fix" => (1..=1, WRITE),
+        "infer-specs" => (
+            1..=1,
+            &[
+                ("--write", Switch),
+                ("--strength", Switch),
+                ("--json", Switch),
+            ],
+        ),
+        "heal" => (
+            1..=1,
+            &[("--write", Switch), ("--mem", Switch), ("--json", Switch)],
+        ),
+        "verify-loop" => (
+            1..=1,
+            &[("--iters", Count), ("--write", Switch), ("--json", Switch)],
+        ),
+        "ship" => (
+            1..=1,
+            &[
+                ("-o", Text),
+                ("--iters", Count),
+                ("--fast", Switch),
+                ("--write", Switch),
+                ("--json", Switch),
+            ],
+        ),
+        "migrate" => (
+            1..=1,
+            &[
+                ("--from", OneOf(&["auto", "python", "go", "rust"])),
+                ("--json", Switch),
+            ],
+        ),
+        // Editors add this option to the command of every language server.
+        "lsp" => (0..=0, &[("--stdio", Switch)]),
+        "mcp" | "bench" => (0..=0, &[]),
+        "compare" => (
+            0..=0,
+            &[("--arena", Switch), ("--quick", Switch), ("--json", Switch)],
+        ),
+        "profile" => (
+            1..=1,
+            &[("--mem", Switch), ("--no-live", Switch), ("--json", Switch)],
+        ),
+        "sim" => (
+            1..=1,
+            &[
+                ("--seeds", Count),
+                ("--seed", Text),
+                ("--jit", Switch),
+                ("--json", Switch),
+            ],
+        ),
+        "cluster-sim" => (
+            1..=1,
+            &[
+                ("--nodes", Count),
+                ("--seeds", Count),
+                ("--drop-pct", Percent),
+                ("--dup-pct", Percent),
+                ("--seed", Text),
+                ("--json", Switch),
+            ],
+        ),
+        "diff-fuzz" => (
+            0..=0,
+            &[
+                ("--suite", Text),
+                ("--seeds", Count),
+                ("--seed", Hex),
+                ("--json", Switch),
+            ],
+        ),
+        _ => return None,
+    })
+}
+
+fn within<T: FromStr + PartialOrd>(text: &str, range: RangeInclusive<T>) -> bool {
+    text.parse().is_ok_and(|number| range.contains(&number))
+}
+
+fn check(kind: Kind, value: &str) -> Result<(), String> {
+    let (fits, wanted) = match kind {
+        OneOf(names) if names.contains(&value) => return Ok(()),
+        OneOf(names) => return Err(format!("one of {}", names.join(", "))),
+        Switch => (false, "no value"),
+        Text => (!value.is_empty(), "a value"),
+        Number => (within(value, 0..=usize::MAX), "a whole number"),
+        Count => (within(value, 1..=usize::MAX), "a whole number from 1 on"),
+        Percent => (within(value, 0..=100u64), "a whole number from 0 to 100"),
+        Port => (within(value, 0..=u16::MAX), "a port from 0 to 65535"),
+        Hex => (parse_sim_seed(value).is_ok(), "a hexadecimal number"),
+    };
+    fits.then_some(()).ok_or(wanted.into())
+}
+
+/// The words after `command` with the arguments first, and then the options with their values.
+/// `None` is a command that does not exist.
+pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<String>>, String> {
+    let Some((count, known)) = syntax(command) else {
+        return Ok(None);
+    };
+    let kind_of = |name: &str| {
+        known
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, kind)| *kind)
+    };
+    let mut arguments = Vec::new();
+    let mut options: Vec<String> = Vec::new();
+    let mut seen = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') {
+            arguments.push(word.clone());
+            continue;
+        }
+        let (name, inline) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let kind = kind_of(name).ok_or_else(|| format!("unknown option '{name}'"))?;
+        if seen.contains(&name) {
+            return Err(format!("{name} may only be given once"));
+        }
+        seen.push(name);
+        options.push(name.to_owned());
+        if kind == Switch && inline.is_none() {
+            continue;
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => words
+                .next()
+                .filter(|next| kind_of(next).is_none())
+                .map_or("", String::as_str),
+        };
+        check(kind, value).map_err(|wanted| match value {
+            "" => format!("{name} needs {wanted}"),
+            _ => format!("{name} needs {wanted}, not '{value}'"),
+        })?;
+        options.push(value.to_owned());
+    }
+    if !count.contains(&arguments.len()) {
+        let (least, most) = (count.start(), count.end());
+        let wanted = match least == most {
+            true => format!("{least}"),
+            false => format!("{least} to {most}"),
+        };
+        return Err(format!(
+            "needs {wanted} argument(s), but got {}",
+            arguments.len()
+        ));
+    }
+    arguments.append(&mut options);
+    Ok(Some(arguments))
+}
