@@ -265,8 +265,8 @@ fn settle_draft(take p: Payment<Pending>, actor_id: u64) -> Payment<Settled> | P
         Accounts[p.from].owner == actor_id,
     }
     ensures |result| {
-        Accounts[p.from].balance + Accounts[p.to].balance
-            == old(Accounts[p.from].balance + Accounts[p.to].balance),
+        Accounts[p.from].balance +% Accounts[p.to].balance
+            == old(Accounts[p.from].balance +% Accounts[p.to].balance),
     }
 {
     if Accounts[p.from].balance < p.amount {
