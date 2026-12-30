@@ -177,41 +177,43 @@ impl X86Emitter {
                 let j_done = self.code.len();
                 self.emit_i32(0);
 
+                self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
+                if sl.checked_arithmetic {
+                    // Reduce the valid prefix first. An overflow in it comes before the first index
+                    // that is out of bounds.
+                    self.emit_x86_load_vec_handle_rax(layout, *vec_val, *vec_slot);
+                    self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
+                    if *checked {
+                        self.emit(&[0x48, 0x3b, 0x70, 0x08]); // CMP RSI, [RAX + 8] (AxVec.len)
+                        self.emit(&[0x48, 0x0f, 0x47, 0x70, 0x08]); // CMOVA RSI, [RAX + 8]
+                    }
+                    self.emit(&[0x31, 0xff]); // XOR EDI, EDI
+                    self.emit(&[0x48, 0x29, 0xce]); // SUB RSI, RCX
+                    self.emit(&[0x48, 0x0f, 0x42, 0xf7]); // CMOVB RSI, RDI
+                    self.emit(&[0x48, 0x8b, 0x38]); // MOV RDI, [RAX]
+                    self.emit(&[0x48, 0x8d, 0x3c, 0xcf]); // LEA RDI, [RDI + RCX*8]
+                    self.emit_load_rbp_neg_argreg(layout.alloca_offs[&sl.acc_slot], 2);
+                    self.emit(&[0xb9, u8::from(sl.rop == 1), 0, 0, 0]);
+                    self.emit_x86_ext_rt_call("axiom_checked_reduce")?;
+                    self.emit_store_rbp_neg_rax(layout.alloca_offs[&sl.acc_slot]);
+                    self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                    if *checked {
+                        self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX
+                        self.emit_load_rbp_neg_rcx(iv_off);
+                        self.emit_x86_vec_range_check(layout, *vec_val, *vec_slot);
+                        self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8
+                    }
+                    self.emit_store_rbp_neg_rax(iv_off);
+                    let done = self.bind_label();
+                    self.patch_rel32(j_done, done);
+                    return Ok(());
+                }
+
                 // Pre-loop bounds check: BOTH `start < len` (unsigned — catches negative signed
                 // start!) AND `end <= len` (unsigned) before computing `data + start*8`!
                 if *checked {
-                    if let Some((oob_addr, _)) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
-                    {
-                        self.cur_fn_used_abs_addr = true;
-                        self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
-                        self.emit_x86_load_vec_handle_rax(layout, *vec_val, *vec_slot);
-                        self.emit(&[0x48, 0x3b, 0x48, 0x08]); // CMP RCX, [RAX + 8] (unsigned start < len)
-                        self.emit(&[0x0f, 0x82]); // JB .check_end
-                        let j_start_ok = self.code.len();
-                        self.emit_i32(0);
-                        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
-                        self.emit(&[0x48, 0x89, 0xce]); // MOV RSI, RCX (start)
-                        self.emit(&[0x48, 0xb8]);
-                        self.emit_u64(oob_addr);
-                        self.emit(&[0xff, 0xd0]); // CALL RAX
-                        let check_end = self.code.len();
-                        self.patch_rel32(j_start_ok, check_end);
-
-                        self.emit(&[0x4c, 0x3b, 0x40, 0x08]); // CMP R8, [RAX + 8] (unsigned end <= len)
-                        self.emit(&[0x0f, 0x86]); // JBE .in_bounds
-                        let j_inb = self.code.len();
-                        self.emit_i32(0);
-                        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
-                        self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
-                        self.emit(&[0x48, 0xff, 0xce]); // DEC RSI
-                        self.emit(&[0x48, 0xb8]);
-                        self.emit_u64(oob_addr);
-                        self.emit(&[0xff, 0xd0]); // CALL RAX
-                        let inb = self.code.len();
-                        self.patch_rel32(j_inb, inb);
-                        self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8 (restore end)
-                    }
+                    self.emit_x86_vec_range_check(layout, *vec_val, *vec_slot);
+                    self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8 (restore end)
                 }
 
                 // On the nonempty path the source loop exits with i == end.
@@ -228,17 +230,6 @@ impl X86Emitter {
                 self.emit(&[0x4c, 0x8b, 0x18]); // MOV R11, [RAX]
                 self.emit(&[0x4d, 0x8d, 0x1c, 0xcb]); // LEA R11, [R11 + RCX*8]
 
-                if sl.checked_arithmetic {
-                    self.emit_mov_rr(7, 11); // RDI = data at start
-                    self.emit(&[0x4b, 0x8d, 0x34, 0x91]); // RSI = R9 + R10*4
-                    self.emit_load_rbp_neg_argreg(layout.alloca_offs[&sl.acc_slot], 2);
-                    self.emit(&[0xb9, u8::from(sl.rop == 1), 0, 0, 0]);
-                    self.emit_x86_ext_rt_call("axiom_checked_reduce")?;
-                    self.emit_store_rbp_neg_rax(layout.alloca_offs[&sl.acc_slot]);
-                    let done = self.bind_label();
-                    self.patch_rel32(j_done, done);
-                    return Ok(());
-                }
                 self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
                 self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
                 self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
@@ -853,8 +844,7 @@ impl X86Emitter {
         let j_inb = self.code.len();
         self.emit_i32(0);
         self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
-        self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
-        self.emit(&[0x48, 0xff, 0xce]); // DEC RSI
+        self.emit(&[0x48, 0x8b, 0x70, 0x08]); // MOV RSI, [RAX + 8] (first index out of bounds)
         self.emit(&[0x48, 0xb8]);
         self.emit_u64(oob_addr);
         self.emit(&[0xff, 0xd0]); // CALL RAX

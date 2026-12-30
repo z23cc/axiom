@@ -385,6 +385,36 @@ impl Arm64Emitter {
                 // X12 = AxVec* handle
                 self.emit_load_vec_handle(layout, *vec_val, *vec_slot, 12);
 
+                if sl.checked_arithmetic {
+                    // Reduce the valid prefix first. An overflow in it comes before the first index
+                    // that is out of bounds.
+                    if *checked {
+                        self.emit(0xf940_058d); // LDR X13, [X12, #8] (AxVec.len)
+                        self.emit(enc_cmp_reg(13, 11));
+                        self.emit(enc_csel(13, 13, 11, COND_LO));
+                    } else {
+                        self.emit(enc_mov_reg(13, 11));
+                    }
+                    self.emit(0xf940_0180); // LDR X0, [X12]
+                    self.emit(0x8b0a_0c00); // ADD X0, X0, X10, LSL #3
+                    self.emit(0xeb0a_01a1); // SUBS X1, X13, X10
+                    self.emit(enc_csel(1, 1, 31, COND_HI)); // 0 if there is no valid prefix
+                    self.emit_load_fp_neg(2, layout.alloca_offs[&sl.acc_slot]);
+                    self.emit_imm64_reg(3, u64::from(sl.rop == 1));
+                    self.emit_ext_rt_call("axiom_checked_reduce")?;
+                    self.emit_store_fp_neg(0, layout.alloca_offs[&sl.acc_slot]);
+                    self.emit_load_val_word(layout, sl.end_val, 0, 11);
+                    if *checked {
+                        self.emit_load_fp_neg(10, iv_off);
+                        self.emit_load_vec_handle(layout, *vec_val, *vec_slot, 12);
+                        self.emit_arm64_vec_range_check(12);
+                    }
+                    self.emit_store_fp_neg(11, iv_off);
+                    let done = self.bind_label();
+                    self.words[j_done] = enc_b_cond(j_done, done, false_cond);
+                    return Ok(());
+                }
+
                 // Pre-loop bounds check: BOTH `start < len` (unsigned — catches negative signed
                 // start!) AND `end <= len` (unsigned) before touching `data + start*8`!
                 if *checked {
@@ -399,17 +429,6 @@ impl Arm64Emitter {
 
                 // X11 = count = end - start; 4-way unrolled 8-element NEON (`V4,V5,V6,V7`) saturates Apple Silicon 4-wide pipes!
                 self.emit(enc_sub_reg(11, 11, 10));
-                if sl.checked_arithmetic {
-                    self.emit(enc_mov_reg(0, 12)); // data at start
-                    self.emit(enc_mov_reg(1, 11)); // count
-                    self.emit_load_fp_neg(2, layout.alloca_offs[&sl.acc_slot]);
-                    self.emit_imm64_reg(3, u64::from(sl.rop == 1));
-                    self.emit_ext_rt_call("axiom_checked_reduce")?;
-                    self.emit_store_fp_neg(0, layout.alloca_offs[&sl.acc_slot]);
-                    let done = self.bind_label();
-                    self.words[j_done] = enc_b_cond(j_done, done, false_cond);
-                    return Ok(());
-                }
                 self.emit(0xd343_fd6a); // LSR X10, X11, #3 (count / 8)
                 self.emit(0x9240_096b); // AND X11, X11, #7 (count % 8)
 
@@ -1005,7 +1024,7 @@ impl Arm64Emitter {
         self.emit(enc_cmp_reg(11, 15)); // unsigned end <= len
         let j_inb = self.emit(0);
         self.emit(enc_mov_reg(0, handle_reg));
-        self.emit(enc_sub_imm(1, 11, 1));
+        self.emit(enc_mov_reg(1, 15)); // the first index that is out of bounds
         let _ = self.emit_ext_rt_call("axiom_vec_get");
         let inb = self.words.len();
         self.words[j_inb] = enc_b_cond(j_inb, inb, COND_LS);
