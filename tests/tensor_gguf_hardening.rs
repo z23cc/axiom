@@ -78,6 +78,53 @@ fn main() -> u64 uses {{ Console, Fs, Mem }} {{
     jit
 }
 
+/// Each round is one call with a large copy.
+#[test]
+fn the_interpreter_pays_for_the_copies_in_archives_caches_and_files() {
+    for (start, round) in [
+        ("", r#"g.add_tensor("a", t);"#),
+        (
+            "let q = Tensor.zeros(1000, 256).quantize_q4();",
+            r#"g.add_q4_tensor("a", q);"#,
+        ),
+        (
+            r#"g.add_tensor("a", t);"#,
+            r#"assert(g.get_tensor("a").rows() == 1000);"#,
+        ),
+        ("", "let c = KvCache.new(1000, 250); assert(c.len() == 0);"),
+        ("let c = KvCache.new(1000, 250);", "c.append(t, t);"),
+        (r#"g.add_tensor("a", t);"#, r#"assert(g.save("w.gguf"));"#),
+        (
+            r#"t.save_gguf("w.gguf");"#,
+            r#"assert(Gguf.open("w.gguf").count() == 1);"#,
+        ),
+        (
+            r#"t.save_gguf("w.gguf");"#,
+            r#"assert(Tensor.load_gguf("w.gguf").rows() == 1000);"#,
+        ),
+        (
+            r#"Out.reset(); for i in 0..100000 { Out.str("0123456789"); }"#,
+            r#"assert(Out.write_file("w.txt"));"#,
+        ),
+    ] {
+        let source = format!(
+            r#"module copies
+import std_gguf;
+import std_kv;
+fn main() uses {{ Fs, Io, Out }} {{
+    let g = Gguf.new(); let t = Tensor.zeros(1000, 250); {start}
+    for _i in 0..60 {{ {round} }}
+}}
+test "copies" {{ main(); }}"#
+        );
+        let (out, err) = support::cli(&source, &["run"], 3);
+        assert!(err.contains("step fuel exhausted"), "{round}: {out}{err}");
+        let (out, _) = support::cli(&source, &["test"], 1);
+        let undecided = r#"? test "copies" ... INCONCLUSIVE: deterministic step fuel exhausted"#;
+        assert!(out.contains(undecided), "{round}: {out}");
+    }
+}
+
 #[test]
 fn tensors_have_the_same_values_in_the_interpreter_and_the_jit() {
     let ab = "let a = Tensor.arange(2, 3); let b = Tensor.fill(3, 2, 0.5);";
