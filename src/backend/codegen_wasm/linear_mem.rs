@@ -237,11 +237,11 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     let mixed = is_mixed_union(&f.ret_ty)
         || types.any(is_mixed_union)
         || insts.any(|inst| match &inst.op {
-            // A number or a str in a union would be read as the address of an aggregate.
-            SsaOp::Coerce {
-                val,
-                to_ty: TypeExpr::Union(_),
-            } => !matches!(&val_tys[val], SsaType::Agg(te) if is_linear_mem_agg(te, layout)),
+            // Lowering fills the slot of a `match` result with the number 0. That is no value of
+            // the program if the union has only aggregates.
+            SsaOp::Coerce { val, to_ty } if has_scalar_member(to_ty, layout) => {
+                !matches!(&val_tys[val], SsaType::Agg(te) if is_linear_mem_agg(te, layout))
+            }
             _ => false,
         });
     if mixed {
@@ -428,6 +428,15 @@ pub(super) fn emit_wasm_body_from_full_ssa(
             }
             let mut has_result = true;
             match &inst.op {
+                // A `()` has no place in memory. Its address can be the end of an aggregate.
+                SsaOp::VariantField { .. } | SsaOp::FieldGet { .. } | SsaOp::Load { .. }
+                    if inst.ty == SsaType::Unit =>
+                {
+                    emit_wasm_zero(VAL_I64, &mut code);
+                }
+                SsaOp::Store { val, .. } if val_tys.get(val) == Some(&SsaType::Unit) => {
+                    has_result = false;
+                }
                 SsaOp::ConstStr(s) => {
                     let addr = mem_pool.intern_str(s);
                     code.push(0x42);
@@ -644,8 +653,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 }
                 SsaOp::Load { ptr, ty } => {
                     if is_linear_mem_agg(ty, layout) {
-                        let w = layout.type_expr_word_width(ty).max(1);
-                        let size = (w * 8) as u32;
+                        let w = layout.type_expr_word_width(ty);
+                        let size = (w.max(1) * 8) as u32;
                         emit_wasm_alloc_const(size, &sc, rt_helpers, mem_pool, &mut code);
                         get(ptr, &mut code)?;
                         code.push(0xA7);
@@ -699,7 +708,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         let SsaType::Agg(te) = vty else {
                             unreachable!()
                         };
-                        let w = layout.type_expr_word_width(te).max(1);
+                        let w = layout.type_expr_word_width(te);
                         get(ptr, &mut code)?;
                         code.push(0xA7);
                         code.push(0x21);

@@ -46,16 +46,28 @@ pub(super) fn is_linear_mem_agg(ty: &TypeExpr, layout: &NativeTypeLayout) -> boo
 /// True for a union with members of two or more named types. The tag in its value does not say
 /// which of the types it belongs to.
 pub(super) fn is_mixed_union(ty: &TypeExpr) -> bool {
+    let names = union_members(ty)
+        .into_iter()
+        .filter_map(|member| match member {
+            TypeExpr::Typestate(n, _) | TypeExpr::Named(n) => Some(n),
+            _ => None,
+        });
+    names.collect::<BTreeSet<_>>().len() > 1
+}
+
+/// True for a union that can hold a number, a str or a collection next to an enum or struct. Such
+/// a value would be read as the address of an aggregate.
+pub(super) fn has_scalar_member(ty: &TypeExpr, layout: &NativeTypeLayout) -> bool {
+    let members = union_members(ty);
+    members.len() > 1 && !members.iter().all(|m| is_linear_mem_agg(m, layout))
+}
+
+/// The types that a value of `ty` can have. An alias in a union is itself a union.
+fn union_members(ty: &TypeExpr) -> Vec<&TypeExpr> {
     match ty {
-        TypeExpr::Union(members) => {
-            let names = members.iter().filter_map(|member| match member {
-                TypeExpr::Typestate(n, _) | TypeExpr::Named(n) => Some(n),
-                _ => None,
-            });
-            names.collect::<BTreeSet<_>>().len() > 1
-        }
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_mixed_union(inner),
-        _ => false,
+        TypeExpr::Union(members) => members.iter().flat_map(union_members).collect(),
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => union_members(inner),
+        ty => vec![ty],
     }
 }
 
@@ -72,6 +84,10 @@ pub(super) fn emit_store_field(
     sc: &ScratchLocals,
     out: &mut Vec<u8>,
 ) -> Option<()> {
+    // A `()` has no place in memory, and its offset can be the end of the aggregate.
+    if *words == 0 {
+        return Some(());
+    }
     let byte_off = ((base + offset) * 8) as u32;
     if is_linear_mem_agg(field_ty, layout) {
         out.push(0x20);
