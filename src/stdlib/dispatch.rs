@@ -220,9 +220,8 @@ pub(crate) fn call_extern_runtime(
         }
         "axiom_http_router_serve" | "axiom_http_router_serve_async" => {
             if !world.outside.is_real() {
-                return Some(Err(RuntimeFault::RuntimeError(
-                    "a simulation has no HttpRouter, because it listens on a port of this computer"
-                        .into(),
+                return Some(Err(RuntimeFault::NotSimulated(
+                    "HttpRouter, because it listens on a port of this computer",
                 )));
             }
             let p = ptr_arg(0);

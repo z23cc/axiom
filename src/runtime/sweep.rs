@@ -39,7 +39,8 @@ pub(crate) enum Verdict {
     /// The function does not take these arguments.
     Rejected,
     Failed(String),
-    OutOfSteps,
+    /// It says nothing, for this reason.
+    Inconclusive(String),
 }
 
 /// A native loop over many cases.
@@ -102,7 +103,10 @@ impl<'m> Subject<'m> {
             | Outcome::Fault(RuntimeFault::DeclaredFail(..)) => Verdict::Holds,
             Outcome::Rejected(_) => Verdict::Rejected,
             Outcome::Fault(fault) => Verdict::Failed(fault.display()),
-            Outcome::OutOfSteps => Verdict::OutOfSteps,
+            Outcome::Inconclusive(RuntimeFault::StepLimitExceeded) => {
+                Verdict::Inconclusive("the step budget of the interpreter ran out".into())
+            }
+            Outcome::Inconclusive(fault) => Verdict::Inconclusive(fault.display()),
         }
     }
 
@@ -190,7 +194,7 @@ impl<'m> Subject<'m> {
             Verdict::Failed(fault) => fault,
             // The fault is in `requires`, so the function does not take these arguments.
             Verdict::Rejected => return NativeRun::Declined,
-            Verdict::Holds | Verdict::OutOfSteps => fault,
+            Verdict::Holds | Verdict::Inconclusive(_) => fault,
         };
         NativeRun::Failed(NativeFailure {
             index,
@@ -614,7 +618,7 @@ fn mix(a: u64, b: i64, c: bool, d: u64) -> bool
                     expected.push((index, ran, case.args));
                     ran = 0;
                 }
-                Verdict::OutOfSteps => panic!("the function has no loop"),
+                Verdict::Inconclusive(reason) => panic!("{reason}"),
             }
         }
         assert!(expected.len() > 20, "{}", expected.len());

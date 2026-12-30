@@ -6,7 +6,7 @@ use crate::backend::jit_rt::JitError;
 use crate::codegen_llvm::{compile_to_native_with_opt_level, link_llvm_ir_with_runtime_level};
 use crate::inc_jit::IncrementalJitEngine;
 use crate::incremental::IncrementalDb;
-use crate::runtime::{Interpreter, RuntimeFault};
+use crate::runtime::Interpreter;
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
 use crate::util::own_folder::Scratch;
@@ -262,7 +262,7 @@ pub(super) fn run_axiom_tests(
                     let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
                     let seen = interp.run_test(t);
                     console = std::mem::take(&mut interp.world.console_out);
-                    let undecided = matches!(seen, Err(RuntimeFault::StepLimitExceeded));
+                    let undecided = matches!(&seen, Err(fault) if fault.is_inconclusive());
                     match native {
                         Some(Err(e @ (JitError::Fault(_) | JitError::Exit(_))))
                             if seen.is_ok() || undecided =>

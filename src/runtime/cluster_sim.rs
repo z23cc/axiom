@@ -224,12 +224,15 @@ enum Stop {
     Fault(String),
     /// A node used up the steps of one call. This says nothing about the cluster.
     OutOfSteps,
+    /// A node does something that a simulation cannot do.
+    NotSimulated(String),
 }
 
 impl Stop {
     fn of(call: String, fault: RuntimeFault) -> Self {
         match fault {
             RuntimeFault::StepLimitExceeded => Stop::OutOfSteps,
+            RuntimeFault::NotSimulated(_) => Stop::NotSimulated(fault.display()),
             fault => Stop::Fault(format!("{call}: {}", fault.display())),
         }
     }
@@ -391,7 +394,7 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
         let cluster = expected_sum.and_then(|sum| Cluster::new(m, cfg.num_nodes, seed, sum));
         let mut cluster = match cluster {
             Ok(cluster) => cluster,
-            Err(Stop::Fault(fault)) => return Err(fault),
+            Err(Stop::Fault(fault) | Stop::NotSimulated(fault)) => return Err(fault),
             Err(Stop::OutOfSteps) => {
                 report.seeds_tested += 1;
                 report.unchecked_seeds += 1;
@@ -446,8 +449,11 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
                     final_checks = usize::from(cluster.last_sum.is_some());
                 }
                 Err(Stop::Fault(fault)) => return Err(fault),
-                Err(Stop::OutOfSteps) => stop = Some(Stop::OutOfSteps),
+                Err(undecided) => stop = Some(undecided),
             }
+        }
+        if let Some(Stop::NotSimulated(reason)) = stop {
+            return Err(reason);
         }
         let out_of_steps = stop == Some(Stop::OutOfSteps);
         if let Some(Stop::Fault(fault)) = stop {
@@ -494,7 +500,7 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
                 match measure_cluster_sum(&mut cluster.nodes) {
                     Ok(sum) => Some(sum),
                     Err(Stop::OutOfSteps) => None,
-                    Err(Stop::Fault(fault)) => return Err(fault),
+                    Err(Stop::Fault(fault) | Stop::NotSimulated(fault)) => return Err(fault),
                 }
             } else {
                 cluster.last_sum

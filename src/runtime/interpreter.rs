@@ -161,7 +161,10 @@ pub enum RuntimeFault {
     AssertionFailed(String),
     DeclaredFail(String, Option<String>),
     RuntimeError(String),
+    /// Not a failure: the steps were used up.
     StepLimitExceeded,
+    /// Not a failure: the program does something that a simulation cannot do.
+    NotSimulated(&'static str),
     /// Not a failure: the program ended itself with this exit code.
     Exit(u64),
     /// Not a failure: a `return` inside an expression, on its way to the enclosing block.
@@ -175,6 +178,14 @@ pub enum RuntimeFault {
 }
 
 impl RuntimeFault {
+    /// Whether the run says nothing about the program.
+    pub fn is_inconclusive(&self) -> bool {
+        matches!(
+            self,
+            RuntimeFault::StepLimitExceeded | RuntimeFault::NotSimulated(_)
+        )
+    }
+
     pub fn display(&self) -> String {
         match self {
             RuntimeFault::Overflow(s) => format!("overflow: {}", s),
@@ -191,6 +202,7 @@ impl RuntimeFault {
             },
             RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
             RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
+            RuntimeFault::NotSimulated(what) => format!("a simulation has no {what}"),
             RuntimeFault::Exit(code) => format!("the program ended itself with exit code {code}"),
             RuntimeFault::ReturnFromExpr(v) => format!("return {}", v.display()),
             RuntimeFault::BreakFromExpr => "break".into(),
@@ -207,8 +219,8 @@ pub enum Outcome {
     /// The arguments do not meet the `requires` of the called function, so its body did not run.
     Rejected(RuntimeFault),
     Fault(RuntimeFault),
-    /// The steps were used up. This says nothing about the program.
-    OutOfSteps,
+    /// This says nothing about the program.
+    Inconclusive(RuntimeFault),
     Exit(u64),
 }
 
@@ -469,7 +481,7 @@ impl<'a> Interpreter<'a> {
         self.rejected = false;
         match self.call_fn(name, args) {
             Ok(value) => Outcome::Value(value),
-            Err(RuntimeFault::StepLimitExceeded) => Outcome::OutOfSteps,
+            Err(fault) if fault.is_inconclusive() => Outcome::Inconclusive(fault),
             Err(RuntimeFault::Exit(code)) => Outcome::Exit(code),
             Err(fault) if self.rejected => Outcome::Rejected(fault),
             Err(fault) => Outcome::Fault(fault),

@@ -13,7 +13,7 @@ use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_w
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_input};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
-use crate::runtime::{Interpreter, Outcome, RuntimeFault};
+use crate::runtime::{Interpreter, Outcome};
 use crate::server;
 use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
@@ -694,10 +694,10 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     );
                     process::exit(1);
                 }
-                Outcome::OutOfSteps => {
+                Outcome::Inconclusive(fault) => {
                     eprintln!(
                         "[Inconclusive at sim://0x{seed:016x}] {} after {} steps; `--jit` has no limit",
-                        RuntimeFault::StepLimitExceeded.display(),
+                        fault.display(),
                         interp.world.max_steps
                     );
                     process::exit(3);

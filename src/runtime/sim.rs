@@ -29,7 +29,7 @@ pub fn simulate_module(m: &Module, seeds: usize, fixed_seed: Option<u64>) -> Vec
 /// The interpreter runs this many cases before the native loop starts.
 const JIT_PREFIX: usize = 16;
 /// After this many cases without a result, more of them are a waste of time.
-const MAX_OUT_OF_STEPS: usize = 4;
+const MAX_INCONCLUSIVE: usize = 4;
 
 pub(crate) fn parse_sim_seed(value: &str) -> Result<u64, String> {
     let raw = value.strip_prefix("sim://").unwrap_or(value);
@@ -108,10 +108,10 @@ fn simulate_fn(
     let mut subject = Subject::new(m, f);
     let count = if fixed_seed.is_some() { 1 } else { seeds };
     let mut valid_runs = 0;
-    let mut out_of_steps = 0;
+    let mut undecided = Vec::new();
     for idx in 0..count {
         let seed = fixed_seed.unwrap_or_else(|| seed_of(idx as u64));
-        if idx == JIT_PREFIX && use_jit && out_of_steps == 0 {
+        if idx == JIT_PREFIX && use_jit && undecided.is_empty() {
             if let Some(report) = jit_report(&mut subject, seed, count - idx, idx, valid_runs) {
                 return report;
             }
@@ -128,10 +128,10 @@ fn simulate_fn(
         match subject.run(&case, seed) {
             Verdict::Holds => valid_runs += 1,
             Verdict::Rejected => {}
-            Verdict::OutOfSteps => {
-                out_of_steps += 1;
-                if out_of_steps == MAX_OUT_OF_STEPS {
-                    return report(f, idx + 1, valid_runs, Some(OUT_OF_STEPS.into()));
+            Verdict::Inconclusive(reason) => {
+                undecided.push(reason);
+                if undecided.len() == MAX_INCONCLUSIVE {
+                    return report(f, idx + 1, valid_runs, undecided.pop());
                 }
             }
             Verdict::Failed(fault) => {
@@ -142,11 +142,8 @@ fn simulate_fn(
             }
         }
     }
-    let reason = (out_of_steps > 0).then(|| OUT_OF_STEPS.into());
-    report(f, count, valid_runs, reason)
+    report(f, count, valid_runs, undecided.pop())
 }
-
-const OUT_OF_STEPS: &str = "the step budget of the interpreter ran out";
 
 fn failure(
     f: &FnDef,

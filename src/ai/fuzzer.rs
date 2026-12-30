@@ -101,7 +101,7 @@ const BEFORE_NATIVE: u64 = 16;
 /// The literal inputs of a function with one number, and of each of the first two numbers.
 const LITERALS: usize = 512;
 const LITERALS_OF_TWO: usize = 24;
-const MAX_OUT_OF_STEPS: u64 = 4;
+const MAX_INCONCLUSIVE: usize = 4;
 
 pub fn fuzz_source(
     src: &str,
@@ -167,7 +167,8 @@ struct Progress {
     engine: &'static str,
     tried: u64,
     executed: u64,
-    out_of_steps: u64,
+    /// Why inputs said nothing.
+    undecided: Vec<String>,
 }
 
 impl Progress {
@@ -177,12 +178,9 @@ impl Progress {
         finding: Option<FuzzFinding>,
         reason: Option<String>,
     ) -> FnFuzzReport {
-        let reason = match (&finding, reason) {
+        let reason = match (&finding, reason.or_else(|| self.undecided.last().cloned())) {
             (Some(_), _) => None,
             (None, Some(reason)) => Some(reason),
-            (None, None) if self.out_of_steps > 0 => {
-                Some("the step budget of the interpreter ran out".into())
-            }
             (None, None) if self.executed == 0 => {
                 Some("no generated input satisfied `requires`".into())
             }
@@ -212,7 +210,7 @@ impl Progress {
         match subject.run(case, seed) {
             Verdict::Holds => self.executed += 1,
             Verdict::Rejected => {}
-            Verdict::OutOfSteps => self.out_of_steps += 1,
+            Verdict::Inconclusive(reason) => self.undecided.push(reason),
             Verdict::Failed(fault) => {
                 self.executed += 1;
                 return Some(self.finding(subject, case, seed, fault));
@@ -246,13 +244,13 @@ fn fuzz_fn(m: &Module, f: &FnDef, iterations: u64) -> FnFuzzReport {
         engine: "literals",
         tried: 0,
         executed: 0,
-        out_of_steps: 0,
+        undecided: Vec::new(),
     };
     for (nth, case) in literal_cases(&mut subject).into_iter().enumerate() {
         if let Some(finding) = progress.try_case(&mut subject, &case, seed_of(nth as u64)) {
             return progress.report(f, Some(finding), None);
         }
-        if progress.out_of_steps == MAX_OUT_OF_STEPS {
+        if progress.undecided.len() == MAX_INCONCLUSIVE {
             return progress.report(f, None, None);
         }
     }
@@ -260,7 +258,7 @@ fn fuzz_fn(m: &Module, f: &FnDef, iterations: u64) -> FnFuzzReport {
     for nth in 0..iterations.min(INTERPRETED) {
         let seed = seed_of(nth);
         // Native code has no step budget, so a function that ran out of steps stays here.
-        if nth == BEFORE_NATIVE && progress.out_of_steps == 0 {
+        if nth == BEFORE_NATIVE && progress.undecided.is_empty() {
             match subject.run_native(seed, iterations - nth) {
                 NativeRun::Holds(ran) => {
                     progress.engine = "jit_native";
@@ -295,7 +293,7 @@ fn fuzz_fn(m: &Module, f: &FnDef, iterations: u64) -> FnFuzzReport {
         if let Some(finding) = progress.try_case(&mut subject, &case, seed) {
             return progress.report(f, Some(finding), None);
         }
-        if progress.out_of_steps == MAX_OUT_OF_STEPS {
+        if progress.undecided.len() == MAX_INCONCLUSIVE {
             break;
         }
     }
