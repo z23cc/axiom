@@ -1784,3 +1784,319 @@ fn f(x: u64) -> str { f"{x}" }"#;
     let g_interp = SemanticGraph::build(&parse_module(interp_fstr).unwrap());
     assert_ne!(g_plain.nodes["f"].hash, g_interp.nodes["f"].hash);
 }
+
+const PYTHON: &str = r#"
+def total(n: int) -> int:
+    s = 0
+    for i in range(1, n):
+        s += i
+    return s
+
+def url() -> str:
+    return "http://x // y"
+
+def main():
+    print(total(6))
+    print(url())
+    print(1 << 4 + 1)
+    print(17 // 5)
+"#;
+
+const GO: &str = r#"
+package m
+
+import "fmt"
+
+func top(a uint64) uint64 {
+	return a << 63
+}
+
+func sum(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s = s + i
+	}
+	return s
+}
+
+func div(a int, b int) int {
+	return a / b
+}
+
+func main() {
+	fmt.Println(1 << 2 + 1)
+	fmt.Println(top(3))
+	fmt.Println(sum(5))
+	fmt.Println(div(-7, 2))
+	fmt.Println(div(-9223372036854775807 - 1, -1))
+}
+"#;
+
+const RUST: &str = r#"
+fn div(a: i64, b: i64) -> i64 { a / b }
+fn rem(a: i64, b: i64) -> i64 { a % b }
+fn pick(x: u64) -> u64 {
+    let y: u64 = if x > 3 { x * 2 } else { 1 };
+    y + 1
+}
+fn main() {
+    let limit: i64 = -5;
+    println!("{}", div(-7, 2));
+    println!("{}", rem(-7, 2));
+    println!("{}", div(7, -2));
+    println!("{}", rem(7, -2));
+    println!("{}", div(limit, -1));
+    println!("{}", rem(limit, -1));
+    println!("{}", pick(5));
+    println!("{}", pick(3));
+    println!("a{{b}} // c");
+    println!("{} and {limit}", "x{y");
+}
+"#;
+
+/// The program that `axiom migrate` prints for `source`.
+fn migrated(source: &str, language: &str) -> String {
+    let (out, _) = support::cli(source, &["migrate", "--from", language], 0);
+    out[out.find("\nmodule ").unwrap()..].to_string()
+}
+
+const RUN: &[&[&str]] = &[
+    &["run"],
+    &["build", "--target", "native", "-o", "./prog", "--run"],
+];
+
+#[test]
+fn migrate_keeps_the_values_of_the_source() {
+    for (language, source, wanted) in [
+        ("python", PYTHON, "15\nhttp://x // y\n32\n3\n"),
+        (
+            "go",
+            GO,
+            "5\n9223372036854775808\n10\n-3\n-9223372036854775808\n",
+        ),
+        (
+            "rust",
+            RUST,
+            "-3\n-1\n-3\n1\n5\n0\n11\n2\na{b} // c\nx{y and -5\n",
+        ),
+    ] {
+        let program = migrated(source, language);
+        for args in RUN {
+            let (out, _) = support::cli(&program, args, 0);
+            // The line after the output of the program starts with a bracket.
+            assert!(
+                format!("\n{out}").contains(&format!("\n{wanted}[")),
+                "{language} {args:?}: {out}\n{program}"
+            );
+        }
+    }
+}
+
+#[test]
+fn migrated_rust_stops_where_rust_stops() {
+    for op in ["/", "%"] {
+        let program = migrated(
+            &format!(
+                "fn f(a: i64, b: i64) -> i64 {{ a {op} b }}
+                 fn main() -> i64 {{ f(-9223372036854775807 - 1, -1) }}"
+            ),
+            "rust",
+        );
+        for (args, exit) in RUN.iter().zip([1, 101]) {
+            let (out, err) = support::cli(&program, args, exit);
+            assert!(
+                format!("{out}{err}").contains("overflow"),
+                "{op} {args:?}: {out}{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn migrate_refuses_what_has_no_exact_form() {
+    let step = "a range with a step has no exact form";
+    let end = "the end of the loop can change while it runs";
+    for (language, reason, source) in [
+        (
+            "python",
+            &format!("line 3: {step}")[..],
+            "def main() -> int:\n    s = 0\n    for i in range(0, 10, 3):\n        s += i\n    return s\n",
+        ),
+        (
+            "python",
+            &format!("line 3: {step}"),
+            "def main() -> int:\n    s = 0\n    for i in range(5, 0, -1):\n        s += i\n    return s\n",
+        ),
+        (
+            "python",
+            "line 2: ",
+            "def g(a: int, b: int) -> int:\n    return a / b\n",
+        ),
+        (
+            "python",
+            "line 2: ",
+            "def main() -> int:\n    return 1 << 64 >> 60\n",
+        ),
+        (
+            "go",
+            "line 3: ",
+            "package m\nfunc f(a uint64, n uint64) uint64 {\n\treturn a << n\n}\n",
+        ),
+        (
+            "go",
+            "line 2: ",
+            "package m\nfunc f(a uint8) uint8 {\n\treturn a << 4\n}\n",
+        ),
+        (
+            "go",
+            "line 2: ",
+            "package m\nfunc f(a uint32) uint32 {\n\treturn a * 2\n}\n",
+        ),
+        (
+            "go",
+            &format!("line 4: {end}"),
+            "package m\nfunc f() int {\n\ts := 0\n\tfor i := 0; i < 20-i; i++ {\n\t\ts = s + i\n\t}\n\treturn s\n}\n",
+        ),
+        (
+            "go",
+            end,
+            "package m\nfunc f() int {\n\tn := 5\n\tfor i := 0; i < n; i++ {\n\t\tn = 3\n\t}\n\treturn n\n}\n",
+        ),
+        ("rust", "line 1: ", "pub fn f(a: u32) -> u32 { a << 4 }\n"),
+        ("rust", "line 1: ", "pub fn f(a: i32) -> i32 { a * 3 }\n"),
+        (
+            "rust",
+            "line 1: only functions",
+            "const LIMIT: u64 = 5;\nfn f() -> u64 { LIMIT }\n",
+        ),
+        (
+            "rust",
+            "line 2: ",
+            "fn main() {\n    let x = 5;\n    println!(\"{}\", x);\n}\n",
+        ),
+    ] {
+        let (out, err) = support::cli(source, &["migrate", "--from", language], 1);
+        assert!(out.is_empty(), "{source}: {out}");
+        assert!(err.contains(reason), "{source}: {err}");
+    }
+}
+
+#[test]
+fn migrate_ends_on_a_program_that_stops_anywhere() {
+    let (done, ended) = std::sync::mpsc::channel();
+    let sources = [
+        ("rust", "fn f() { a,"),
+        ("python", PYTHON),
+        ("go", GO),
+        ("rust", RUST),
+    ];
+    for (language, source) in sources {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut refused = 0;
+            for end in 0..=source.len() {
+                for tail in ["", ",", "\"", "\");", "}", "/*"] {
+                    let text = format!("{}{tail}", &source[..end]);
+                    refused += usize::from(migrate_to_axiom(&text, language).is_err());
+                }
+            }
+            done.send((source, refused)).unwrap();
+        });
+    }
+    for _ in sources {
+        let limit = std::time::Duration::from_secs(60);
+        let (source, refused) = ended.recv_timeout(limit).expect("migrate ends");
+        assert!(refused > source.len(), "{refused}: {source}");
+    }
+}
+
+#[test]
+fn migrate_gives_a_program_or_a_reason_for_deep_input() {
+    let root = std::env::temp_dir().join(format!("axiom-deep-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut faults = Vec::new();
+    for levels in [200, 5000] {
+        let choices: String = (1..levels)
+            .map(|n| format!("else if x == {n} {{ {n} }} "))
+            .collect();
+        for (name, value, source) in [
+            (
+                "sum",
+                levels,
+                format!(
+                    "fn f(x: u64) -> u64 {{ x{} }}\nfn main() -> u64 {{ f(1) }}\n",
+                    " + x".repeat(levels - 1)
+                ),
+            ),
+            (
+                "brackets",
+                1,
+                format!(
+                    "fn f(x: u64) -> u64 {{ {}x{} }}\nfn main() -> u64 {{ f(1) }}\n",
+                    "(".repeat(levels),
+                    ")".repeat(levels)
+                ),
+            ),
+            (
+                "not",
+                1,
+                format!(
+                    "fn f(x: bool) -> bool {{ {}x }}\nfn main() -> u64 {{ if f(true) {{ 1 }} else {{ 0 }} }}\n",
+                    "!".repeat(levels)
+                ),
+            ),
+            (
+                "calls",
+                1,
+                format!(
+                    "fn f(x: u64) -> u64 {{ x }}\nfn main() -> u64 {{ {}1{} }}\n",
+                    "f(".repeat(levels),
+                    ")".repeat(levels)
+                ),
+            ),
+            (
+                "if",
+                1,
+                format!(
+                    "fn f(x: u64) -> u64 {{ let mut s: u64 = 0; {}s = 1;{} s }}\nfn main() -> u64 {{ f(1) }}\n",
+                    "if x > 0 { ".repeat(levels),
+                    " }".repeat(levels)
+                ),
+            ),
+            (
+                "else if",
+                levels - 1,
+                format!(
+                    "fn f(x: u64) -> u64 {{ if x == 0 {{ 0 }} {choices}else {{ 0 }} }}\nfn main() -> u64 {{ f({}) }}\n",
+                    levels - 1
+                ),
+            ),
+        ] {
+            std::fs::write(root.join("deep.rs"), source).unwrap();
+            let run = |args: &[&str]| {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
+                command.current_dir(&root).args(args).output().unwrap()
+            };
+            let translated = run(&["migrate", "deep.rs"]);
+            let out = String::from_utf8_lossy(&translated.stdout).into_owned();
+            let err = String::from_utf8_lossy(&translated.stderr).into_owned();
+            let right = match translated.status.code() {
+                Some(0) => {
+                    let program = &out[out.find("\nmodule ").unwrap()..];
+                    std::fs::write(root.join("deep.ax"), program).unwrap();
+                    let ran = run(&["run", "deep.ax"]);
+                    let shown = String::from_utf8_lossy(&ran.stdout).into_owned();
+                    ran.status.success() && shown.trim_end().ends_with(&format!(" {value}"))
+                }
+                Some(1) => out.is_empty() && err.contains("migrate error: line "),
+                _ => false,
+            };
+            if !right {
+                let err: String = err.chars().take(200).collect();
+                faults.push(format!("{levels} × {name}: {}{err}", translated.status));
+            }
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(faults.is_empty(), "{faults:#?}");
+}
