@@ -20,6 +20,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_growth::endless_growth;
+use crate::opt::walk::each_enum;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn has_generic_adts(m: &Module) -> bool {
@@ -404,6 +405,11 @@ fn resolve_tuple_literals(m: &mut Module) {
                                             })
                                     });
                                     bind_pat_tys(declared, sub, fty.as_ref(), out);
+                                }
+                            }
+                            Pattern::Or(pats) => {
+                                for pat in pats {
+                                    bind_pat_tys(declared, pat, pat_ty, out);
                                 }
                             }
                             _ => {}
@@ -918,22 +924,11 @@ impl GenericMonoCtx {
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                fn rewrite_pat(ctx: &mut GenericMonoCtx, pat: &mut Pattern) {
-                    match pat {
-                        Pattern::Variant { typestate, .. } => {
-                            *typestate = ctx.rewrite_generic_name_str(typestate);
-                        }
-                        Pattern::Tuple(ps) => {
-                            for sub in ps {
-                                rewrite_pat(ctx, sub);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
                 self.rewrite_expr(scrutinee);
                 for arm in arms {
-                    rewrite_pat(self, &mut arm.pattern);
+                    each_enum(&mut arm.pattern, &mut |name| {
+                        *name = self.rewrite_generic_name_str(name);
+                    });
                     if let Some(g) = &mut arm.guard {
                         self.rewrite_expr(g);
                     }
@@ -1571,9 +1566,7 @@ fn subst_expr_types(e: &mut Expr, subst: TypeMap<'_>) {
         } => {
             subst_expr_types(scrutinee, subst);
             for arm in arms {
-                if let Pattern::Variant { typestate, .. } = &mut arm.pattern {
-                    subst_name(typestate, subst);
-                }
+                each_enum(&mut arm.pattern, &mut |name| subst_name(name, subst));
                 if let Some(g) = &mut arm.guard {
                     subst_expr_types(g, subst);
                 }

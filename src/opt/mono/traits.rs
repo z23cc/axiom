@@ -609,6 +609,11 @@ fn rewrite_trait_calls_expr(
                                 bind_pat_tys(p, None, arm_tys);
                             }
                         }
+                        Pattern::Or(ps) => {
+                            for p in ps {
+                                bind_pat_tys(p, sty, arm_tys);
+                            }
+                        }
                         _ => {}
                     }
                 }

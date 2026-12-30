@@ -11,6 +11,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::{parse_generic_inst_str, subst_type_expr};
+use crate::opt::walk::each_enum;
 use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys, Diagnostic};
 use crate::verify::expr_ty::{
     closure_sig, hides_fn, pipeline_elem_ty, vec_elem_arg, vec_elem_ty, DeclaredTypes, TryKind,
@@ -1705,7 +1706,7 @@ impl<'a> Desugar<'a> {
             | Expr::StructLit { name, .. } => self.write_type(name),
             Expr::Match { arms, .. } => {
                 for arm in arms {
-                    self.write_pattern(&mut arm.pattern);
+                    each_enum(&mut arm.pattern, &mut |name| self.write_type(name));
                 }
             }
             _ => {}
@@ -1714,16 +1715,6 @@ impl<'a> Desugar<'a> {
             Part::Expr(e) => self.write_types_in(e),
             Part::Block(b) => self.write_types(b),
         });
-    }
-
-    fn write_pattern(&self, pattern: &mut Pattern) {
-        match pattern {
-            Pattern::Variant { typestate, .. } => self.write_type(typestate),
-            Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
-                patterns.iter_mut().for_each(|p| self.write_pattern(p));
-            }
-            _ => {}
-        }
     }
 
     fn write_type(&self, name: &mut String) {

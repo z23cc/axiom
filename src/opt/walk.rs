@@ -172,3 +172,21 @@ pub(crate) fn expr_parts(expr: &mut Expr, visit: &mut dyn FnMut(Part<'_>)) {
         }
     }
 }
+
+/// Visits the name of the enum of each variant in `pattern`.
+pub(crate) fn each_enum(pattern: &mut Pattern, visit: &mut impl FnMut(&mut String)) {
+    match pattern {
+        Pattern::Variant { typestate, .. } => visit(typestate),
+        Pattern::Tuple(parts) | Pattern::Or(parts) => {
+            for part in parts {
+                each_enum(part, visit);
+            }
+        }
+        Pattern::Bind(_)
+        | Pattern::Wildcard
+        | Pattern::Int(_)
+        | Pattern::Range { .. }
+        | Pattern::Bool(_)
+        | Pattern::Str(_) => {}
+    }
+}
