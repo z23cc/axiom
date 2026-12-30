@@ -32,6 +32,30 @@ pub(super) fn is_linear_mem_agg(ty: &TypeExpr, layout: &NativeTypeLayout) -> boo
         }
         TypeExpr::Typestate(n, _) => layout.enum_widths.contains_key(n),
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_linear_mem_agg(inner, layout),
+        TypeExpr::Union(states) => states.iter().any(|s| is_linear_mem_agg(s, layout)),
+        TypeExpr::U64
+        | TypeExpr::I64
+        | TypeExpr::F64
+        | TypeExpr::Bool
+        | TypeExpr::Str
+        | TypeExpr::Unit
+        | TypeExpr::Key(_) => false,
+    }
+}
+
+/// True for a union whose members are not all states of one enum. Its value does not say
+/// which member it holds.
+pub(super) fn is_mixed_union(ty: &TypeExpr) -> bool {
+    let enum_name = |ty: &TypeExpr| match ty {
+        TypeExpr::Typestate(n, _) => Some(n.clone()),
+        _ => None,
+    };
+    match ty {
+        TypeExpr::Union(states) => {
+            let first = states.first().and_then(enum_name);
+            first.is_none() || states.iter().any(|s| enum_name(s) != first)
+        }
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_mixed_union(inner),
         _ => false,
     }
 }

@@ -228,6 +228,16 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         }
     }
 
+    let mut types = val_tys.values().filter_map(|ty| match ty {
+        SsaType::Agg(te) => Some(te),
+        _ => None,
+    });
+    if is_mixed_union(&f.ret_ty) || types.any(is_mixed_union) {
+        return Some(Err(
+            "a union of different types is not available on Wasm".into()
+        ));
+    }
+
     let ret_wty = wasm_val_ty(&f.ret_ty);
     let mut val_locals: BTreeMap<ValueId, u32> = param_map.clone();
     let mut extra_local_types: Vec<u8> = Vec::new();
