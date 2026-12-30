@@ -1,3 +1,4 @@
+mod bv;
 mod eval;
 mod octagon;
 pub(crate) mod proof;
@@ -530,7 +531,7 @@ fn verify_fn(
     let local = export.is_none();
     if check_entry && !(local && octagon::entry_sat(&builder.symbols, &init_state.assumptions)) {
         if let Err((status, reason)) =
-            check_preconditions(&builder.symbols, &init_state.assumptions)
+            check_preconditions(&builder.symbols, &init_state.assumptions, local)
         {
             return stopped(status, reason);
         }
@@ -663,27 +664,31 @@ fn verify_fn(
     }
     let mut proven = 0usize;
     let mut first_fallback: Option<String> = None;
-    let mut discharged = vec![false; total];
+    let mut outcomes = Vec::with_capacity(total);
     let mut pending = Vec::new();
-    for (idx, ob) in builder.obligations.iter().enumerate() {
-        if local && octagon::proves(&builder.symbols, ob) {
-            discharged[idx] = true;
+    for ob in &builder.obligations {
+        let result = if !local {
+            None
+        } else if octagon::proves(&builder.symbols, ob) {
+            Some(Z3Outcome::Unsat)
         } else {
+            bv::check(&builder.symbols, ob)
+        };
+        if result.is_none() {
             pending.push(ob);
         }
+        outcomes.push(result);
     }
     if let Some(statuses) = z3::batch_precheck_obligations(&builder.symbols, &pending) {
-        for (slot, status) in discharged.iter_mut().filter(|done| !**done).zip(statuses) {
-            *slot = status == "unsat";
+        for (slot, status) in outcomes.iter_mut().filter(|r| r.is_none()).zip(statuses) {
+            if status == "unsat" {
+                *slot = Some(Z3Outcome::Unsat);
+            }
         }
     }
 
-    for (idx, ob) in builder.obligations.iter().enumerate() {
-        let outcome = if discharged[idx] {
-            Z3Outcome::Unsat
-        } else {
-            check_obligation_with_z3(&builder.symbols, ob)
-        };
+    for (ob, result) in builder.obligations.iter().zip(outcomes) {
+        let outcome = result.unwrap_or_else(|| check_obligation_with_z3(&builder.symbols, ob));
         match outcome {
             Z3Outcome::Unsat => {
                 proven += 1;

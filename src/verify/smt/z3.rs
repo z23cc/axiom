@@ -30,7 +30,13 @@ fn declare_terms<'a>(
 pub(super) fn check_preconditions(
     symbols: &Symbols,
     assumptions: &[String],
+    allow_bv: bool,
 ) -> Result<(), (VerifyStatus, String)> {
+    if allow_bv {
+        if let Some(reply) = bv::entry(symbols, assumptions) {
+            return classify_preconditions(Ok(reply));
+        }
+    }
     let mut script = String::from("(set-option :rlimit 5000000)\n");
     declare_terms(&mut script, symbols, assumptions);
     for a in assumptions {

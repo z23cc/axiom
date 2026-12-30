@@ -3,8 +3,12 @@
 use super::*;
 use crate::verify::expr_ty::{tracked_map_val_ty, view_receiver};
 
-fn u64_domain(term: &str) -> String {
+pub(super) fn u64_domain(term: &str) -> String {
     format!("(and (>= {term} 0) (<= {term} {U64_MAX_STR}))")
+}
+
+pub(super) fn i64_domain(term: &str) -> String {
+    format!("(and (>= {term} {I64_MIN_STR}) (<= {term} {I64_MAX_STR}))")
 }
 
 pub(super) struct SmtBuilder<'a> {
@@ -311,10 +315,7 @@ impl<'a> SmtBuilder<'a> {
             }
             TypeExpr::I64 => {
                 self.symbols.declare(prefix, "Int");
-                assumptions.push(format!(
-                    "(and (>= {} {}) (<= {} {}))",
-                    prefix, I64_MIN_STR, prefix, I64_MAX_STR
-                ));
+                assumptions.push(i64_domain(prefix));
                 inspect.push((human_prefix.to_string(), prefix.to_string()));
                 SymVal::Int(prefix.to_string(), TypeExpr::I64)
             }
@@ -1564,23 +1565,33 @@ impl<'a> SmtBuilder<'a> {
                             format!("({shift} ((_ int2bv 64) {ls}) ((_ int2bv 64) (mod {rs} 64)))");
                         Some(SymVal::wrapped(num_ty, &format!("(bv2int {bits})")))
                     }
-                    BinOp::BitAnd => {
-                        if let Expr::IntLit(mask, _) = rhs.as_ref() {
-                            if *mask > 0 && (*mask & (*mask + 1)) == 0 {
-                                let bits = format!("(mod {} {})", ls, *mask + 1);
-                                return Some(self.checked(num_ty, bits));
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                        if *op == BinOp::BitAnd && num_ty == TypeExpr::U64 {
+                            if let Expr::IntLit(mask, _) = rhs.as_ref() {
+                                if *mask > 0
+                                    && *mask <= u64::MAX as i128
+                                    && (*mask & (*mask + 1)) == 0
+                                {
+                                    return Some(SymVal::Int(
+                                        format!("(mod {ls} {})", *mask + 1),
+                                        num_ty,
+                                    ));
+                                }
                             }
                         }
-                        None
+                        let op = match op {
+                            BinOp::BitAnd => "bvand",
+                            BinOp::BitOr => "bvor",
+                            _ => "bvxor",
+                        };
+                        let bits =
+                            format!("(bv2int ({op} ((_ int2bv 64) {ls}) ((_ int2bv 64) {rs})))");
+                        Some(if num_ty == TypeExpr::I64 {
+                            SymVal::wrapped(num_ty, &bits)
+                        } else {
+                            SymVal::Int(bits, num_ty)
+                        })
                     }
-                    BinOp::BitOr | BinOp::BitXor if num_ty == TypeExpr::U64 => {
-                        let op = if *op == BinOp::BitOr { "bvor" } else { "bvxor" };
-                        Some(SymVal::Int(
-                            format!("(bv2int ({op} ((_ int2bv 64) {ls}) ((_ int2bv 64) {rs})))"),
-                            num_ty,
-                        ))
-                    }
-                    BinOp::BitOr | BinOp::BitXor => None,
                     BinOp::Eq => Some(SymVal::Bool(format!("(= {} {})", ls, rs))),
                     BinOp::Ne => Some(SymVal::Bool(format!("(not (= {} {}))", ls, rs))),
                     BinOp::Lt => Some(SymVal::Bool(format!("(< {} {})", ls, rs))),

@@ -1,0 +1,297 @@
+//! Exact QF_BV lowering for word operations in Tier 1 counterexample queries.
+//! Translate the existing symbolic path, including its assumptions and shared
+//! definitions. Unsupported terms leave the entire original query to Z3.
+
+use super::{
+    i64_domain, stmt::split_smt_args, u64_domain, z3, z3_pool, Obligation, Symbols, Z3Outcome,
+    TWO_64,
+};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+// Every integer expression denotes a signed mathematical value. Unsigned
+// inputs get a leading zero. Only explicit modular operations discard bits.
+#[derive(Clone)]
+struct Int {
+    term: String,
+    width: u32,
+}
+
+impl Int {
+    fn resize(&self, width: u32) -> String {
+        use std::cmp::Ordering::*;
+        match width.cmp(&self.width) {
+            Less => format!("((_ extract {} 0) {})", width - 1, self.term),
+            Equal => self.term.clone(),
+            Greater => format!("((_ sign_extend {}) {})", width - self.width, self.term),
+        }
+    }
+
+    fn unsigned(bits: &str, width: u32) -> Self {
+        Self {
+            term: format!("((_ zero_extend 1) {bits})"),
+            width: width + 1,
+        }
+    }
+}
+
+fn parts(term: &str) -> Option<Vec<&str>> {
+    Some(split_smt_args(term.strip_prefix('(')?.strip_suffix(')')?))
+}
+
+#[derive(Default)]
+struct Encoder<'a> {
+    ints: HashMap<&'a str, Int>,
+    bools: HashMap<&'a str, String>,
+}
+
+impl Encoder<'_> {
+    fn int(&self, term: &str) -> Option<Int> {
+        if let Some(x) = self.ints.get(term) {
+            return Some(x.clone());
+        }
+        if let Ok(n) = term.parse::<u128>() {
+            let width = (129 - n.leading_zeros()).max(65);
+            return Some(Int {
+                term: format!("(_ bv{n} {width})"),
+                width,
+            });
+        }
+        match parts(term)?.as_slice() {
+            ["bv2int", expr] => {
+                let args = parts(expr)?;
+                let [op @ ("bvand" | "bvor" | "bvxor" | "bvshl" | "bvlshr" | "bvashr"), a, b] =
+                    args.as_slice()
+                else {
+                    return None;
+                };
+                let operand = |s: &str| {
+                    let args = parts(s)?;
+                    let ["(_ int2bv 64)", x] = args.as_slice() else {
+                        return None;
+                    };
+                    Some(self.int(x)?.resize(64))
+                };
+                Some(Int::unsigned(
+                    &format!("({op} {} {})", operand(a)?, operand(b)?),
+                    64,
+                ))
+            }
+            [op @ ("mod" | "div"), x, k] => {
+                let k = k.parse::<u128>().ok()?;
+                if !k.is_power_of_two() {
+                    return None;
+                }
+                let x = self.int(x)?;
+                let n = k.trailing_zeros();
+                // SMT div by 2^n floors, even for negative dividends.
+                if *op == "div" {
+                    let width = x.width;
+                    Some(Int {
+                        term: format!("(bvashr {} (_ bv{n} {width}))", x.term),
+                        width,
+                    })
+                } else if n == 0 {
+                    self.int("0")
+                } else {
+                    Some(Int::unsigned(&x.resize(n), n))
+                }
+            }
+            ["-", a] => {
+                let a = self.int(a)?;
+                let width = a.width + 1;
+                Some(Int {
+                    term: format!("(bvneg {})", a.resize(width)),
+                    width,
+                })
+            }
+            [op @ ("+" | "-" | "*"), a, b] => {
+                let (a, b) = (self.int(a)?, self.int(b)?);
+                let (op, width) = match *op {
+                    "+" => ("bvadd", a.width.max(b.width) + 1),
+                    "-" => ("bvsub", a.width.max(b.width) + 1),
+                    _ => ("bvmul", a.width.checked_add(b.width)?),
+                };
+                if width > 256 {
+                    return None;
+                }
+                Some(Int {
+                    term: format!("({op} {} {})", a.resize(width), b.resize(width)),
+                    width,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn predicate(&self, term: &str) -> Option<String> {
+        if matches!(term, "true" | "false") {
+            return Some(term.into());
+        }
+        if let Some(name) = self.bools.get(term) {
+            return Some(name.clone());
+        }
+        match parts(term)?.as_slice() {
+            ["not", x] => Some(format!("(not {})", self.predicate(x)?)),
+            [op @ ("and" | "or" | "=>"), a, b] => Some(format!(
+                "({op} {} {})",
+                self.predicate(a)?,
+                self.predicate(b)?
+            )),
+            [op, a, b] => {
+                let cmp = match *op {
+                    "=" => "=",
+                    "<" => "bvslt",
+                    ">" => "bvsgt",
+                    "<=" => "bvsle",
+                    ">=" => "bvsge",
+                    _ => return None,
+                };
+                let (a, b) = (self.int(a)?, self.int(b)?);
+                let width = a.width.max(b.width);
+                Some(format!("({cmp} {} {})", a.resize(width), b.resize(width)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Signed,
+    Unsigned,
+    Bool,
+}
+
+impl Input {
+    fn display(self, raw: &str) -> Option<String> {
+        if matches!(self, Self::Bool) {
+            return matches!(raw, "true" | "false").then(|| raw.to_owned());
+        }
+        let word = u64::from_str_radix(raw.strip_prefix("#x")?, 16).ok()?;
+        Some(if matches!(self, Self::Signed) {
+            (word as i64).to_string()
+        } else {
+            word.to_string()
+        })
+    }
+}
+
+struct Query {
+    script: String,
+    inputs: HashMap<String, (String, Input)>,
+}
+
+impl Query {
+    fn encode(symbols: &Symbols, assumptions: &[String], ob: Option<&Obligation>) -> Option<Self> {
+        let path = ob.map_or(&[][..], |o| o.path_conds.as_slice());
+        let goal = ob.map(|o| &o.assertion);
+        let terms = assumptions.iter().chain(path).chain(goal);
+        let word_op = |s: &String| s.contains("(bv2int ") || s.contains(TWO_64);
+        let direct = terms.clone().any(word_op);
+        if !direct && symbols.by_term.is_empty() {
+            return None;
+        }
+        // Even an input unused by the formula can occur in get-value.
+        let inspect = ob
+            .into_iter()
+            .flat_map(|o| o.inspect_exprs.iter().map(|(_, term)| term));
+        let reached = symbols.reached_by(terms.chain(inspect));
+        if !direct
+            && !reached
+                .iter()
+                .filter_map(|&i| symbols.list[i].term.as_ref())
+                .any(word_op)
+        {
+            return None;
+        }
+        let mut script = String::from(
+            "(set-logic QF_BV)\n(set-option :produce-models true)\n(set-option :rlimit 5000000)\n",
+        );
+        let mut enc = Encoder::default();
+        let mut inputs = HashMap::new();
+        for i in reached {
+            let symbol = &symbols.list[i];
+            let name = &symbol.name;
+            let id = format!("v{i}");
+            match (symbol.sort, symbol.term.as_deref()) {
+                ("Int", None) => {
+                    // A bounded input needs a domain in the actual premises.
+                    // An Int declaration alone could be an unbounded measure.
+                    let (kind, value) = if assumptions.contains(&u64_domain(name)) {
+                        (Input::Unsigned, Int::unsigned(&id, 64))
+                    } else if assumptions.contains(&i64_domain(name)) {
+                        (
+                            Input::Signed,
+                            Int {
+                                term: id.clone(),
+                                width: 64,
+                            },
+                        )
+                    } else {
+                        return None;
+                    };
+                    writeln!(script, "(declare-const {id} (_ BitVec 64))").ok()?;
+                    enc.ints.insert(name, value);
+                    inputs.insert(name.clone(), (id, kind));
+                }
+                ("Int", Some(term)) => {
+                    let Int { term, width } = enc.int(term)?;
+                    writeln!(script, "(define-fun {id} () (_ BitVec {width}) {term})").ok()?;
+                    enc.ints.insert(name, Int { term: id, width });
+                }
+                ("Bool", term) => {
+                    if let Some(body) = term {
+                        writeln!(script, "(define-fun {id} () Bool {})", enc.predicate(body)?)
+                            .ok()?;
+                    } else {
+                        writeln!(script, "(declare-const {id} Bool)").ok()?;
+                        inputs.insert(name.clone(), (id.clone(), Input::Bool));
+                    }
+                    enc.bools.insert(name, id);
+                }
+                _ => return None,
+            }
+        }
+        for a in assumptions.iter().chain(path) {
+            writeln!(script, "(assert {})", enc.predicate(a)?).ok()?;
+        }
+        if let Some(goal) = goal {
+            writeln!(script, "(assert (not {}))", enc.predicate(goal)?).ok()?;
+        }
+        script.push_str("(check-sat)\n");
+        Some(Self { script, inputs })
+    }
+}
+
+pub(super) fn entry(symbols: &Symbols, assumptions: &[String]) -> Option<z3_pool::Z3Reply> {
+    let query = Query::encode(symbols, assumptions, None)?;
+    let reply = z3_pool::query_z3(&query.script, None).ok()?;
+    matches!(reply.status.as_str(), "sat" | "unsat").then_some(reply)
+}
+
+pub(super) fn check(symbols: &Symbols, ob: &Obligation) -> Option<Z3Outcome> {
+    let query = Query::encode(symbols, &ob.extra_assumptions, Some(ob))?;
+    let inspect: Vec<_> = ob
+        .inspect_exprs
+        .iter()
+        .map(|(label, term)| Some((label.clone(), query.inputs.get(term)?.0.clone())))
+        .collect::<Option<_>>()?;
+    let get = (!inspect.is_empty()).then(|| {
+        let names: Vec<_> = inspect.iter().map(|(_, id)| id.as_str()).collect();
+        format!("(get-value ({}))\n", names.join(" "))
+    });
+    let reply = z3_pool::query_z3(&query.script, get.as_deref()).ok()?;
+    match reply.status.as_str() {
+        "unsat" => Some(Z3Outcome::Unsat),
+        "sat" => {
+            let mut values = z3::parse_z3_get_value(&reply.model_raw, &inspect);
+            for (label, term) in &ob.inspect_exprs {
+                let value = values.get_mut(label)?;
+                *value = query.inputs.get(term)?.1.display(value)?;
+            }
+            Some(Z3Outcome::Sat(values))
+        }
+        _ => None,
+    }
+}
