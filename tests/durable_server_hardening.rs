@@ -1,9 +1,16 @@
+use axiom::acp::analyze_module;
 use axiom::ast::{Item, Module, Tier};
+use axiom::codegen_wasm::{emit_wasm_module, emit_wasm_module_with_str_abi};
 use axiom::durable_sqlite::generate_schema_sql;
+use axiom::fmt::format_module;
 use axiom::parser::parse_module;
 use axiom::server::{start_server_background, RunningServer};
+use axiom::smt::VerifyStatus;
+use axiom::tier_split::split_fullstack;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The module of `items`, with a client function for each `@server` function. Its `@server` block
@@ -20,11 +27,15 @@ fn module(items: &str) -> Module {
             .map(|p| format!("{}: {}", p.name, p.ty.display()))
             .collect();
         let args: Vec<_> = f.params.iter().map(|p| p.name.as_str()).collect();
+        let mut uses = f.uses.clone();
+        if !uses.iter().any(|name| name == "Net") {
+            uses.push("Net".into());
+        }
         source.push_str(&format!(
             "\n@client fn ui_{name}({}) -> {} uses {{ {} }} {{ @server {{ {name}({}) }} }}",
             params.join(", "),
             f.ret_ty.display(),
-            f.uses.join(", "),
+            uses.join(", "),
             args.join(", "),
             name = f.name,
         ));
@@ -99,13 +110,358 @@ fn serve_requires_sqlite_feature() {
     assert!(err.contains("--features sqlite"), "{err}");
 }
 
+#[test]
+fn split_keeps_server_blocks_out_of_client_bundle() {
+    let cases = [
+        (
+            "let",
+            "MARKER_LET_01",
+            r#"module m
+@client fn f(x: u64) -> u64 uses { Net } {
+    let v: u64 = @server { let s = "MARKER_LET_01"; s.len() + x };
+    v
+}"#,
+        ),
+        (
+            "arg",
+            "MARKER_ARG_02",
+            r#"module m
+fn id(v: u64) -> u64 { v }
+@client fn f(x: u64) -> u64 uses { Net } {
+    id(@server { let s = "MARKER_ARG_02"; s.len() + x })
+}"#,
+        ),
+        (
+            "if",
+            "MARKER_IF_03",
+            r#"module m
+@client fn f(x: u64) -> u64 uses { Net } {
+    if x > 0 { @server { let s = "MARKER_IF_03"; s.len() + x } } else { 0 }
+}"#,
+        ),
+        (
+            "while",
+            "MARKER_WHILE_04",
+            r#"module m
+@client fn f(x: u64) -> u64 uses { Net } {
+    let mut i: u64 = 0;
+    while @server { let s = "MARKER_WHILE_04"; i < x && s.len() > 0 } {
+        i += 1;
+    }
+    i
+}"#,
+        ),
+        (
+            "match",
+            "MARKER_MATCH_05",
+            r#"module m
+@client fn f(x: u64) -> u64 uses { Net } {
+    match x {
+        0 => @server { let s = "MARKER_MATCH_05"; s.len() },
+        _ => x,
+    }
+}"#,
+        ),
+        (
+            "struct",
+            "MARKER_STRUCT_06",
+            r#"module m
+struct Boxed { v: u64 }
+@client fn f(x: u64) -> u64 uses { Net } {
+    let b = Boxed { v: @server { let s = "MARKER_STRUCT_06"; s.len() + x } };
+    b.v
+}"#,
+        ),
+        (
+            "closure",
+            "MARKER_CLOSURE_07",
+            r#"module m
+@client fn f(x: u64) -> u64 uses { Net } {
+    let g = |a| @server { let s = "MARKER_CLOSURE_07"; s.len() };
+    g(x)
+}"#,
+        ),
+        (
+            "method",
+            "MARKER_METHOD_08",
+            r#"module m
+struct S { v: u64 }
+impl S {
+    fn grab(self) -> u64 uses { Net } {
+        let v: u64 = self.v;
+        @server { let s = "MARKER_METHOD_08"; s.len() + v }
+    }
+}
+@client fn f(x: u64) -> u64 uses { Net } {
+    let o = S { v: x };
+    o.grab()
+}"#,
+        ),
+        (
+            "callee",
+            "MARKER_CALLEE_09",
+            r#"module m
+fn helper(x: u64) -> u64 uses { Net } {
+    @server { let s = "MARKER_CALLEE_09"; s.len() + x }
+}
+@client fn f(x: u64) -> u64 uses { Net } { helper(x) }"#,
+        ),
+        (
+            "comptime",
+            "MARKER_COMPTIME_10",
+            r#"module m
+@client fn f(x: u64) -> u64 uses { Net } {
+    let c: u64 = comptime(@server { let s = "MARKER_COMPTIME_10"; s.len() });
+    c + x
+}"#,
+        ),
+    ];
+
+    for (place, marker, src) in cases {
+        let bundle =
+            split_fullstack(&parse_module(src).unwrap()).unwrap_or_else(|e| panic!("{place}: {e}"));
+        assert_eq!(bundle.rpc_endpoints.len(), 1, "{place}");
+        assert!(
+            !bundle
+                .client_wasm
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes()),
+            "{place}: marker leaked into client.wasm"
+        );
+        assert!(
+            !bundle.client_bridge_mjs.contains(marker),
+            "{place}: marker leaked into client_bridge.mjs"
+        );
+        assert!(
+            !bundle.rpc_manifest_json.contains(marker),
+            "{place}: marker leaked into rpc_manifest.json"
+        );
+        assert!(
+            format_module(&bundle.server_module).contains(marker),
+            "{place}: marker missing from server module"
+        );
+    }
+}
+
+#[test]
+fn split_and_wasm_keep_secrets_out_of_client() {
+    let client_reaches_secret = [
+        (
+            "direct call",
+            "2:",
+            "module m\n@client fn f() -> u64 { let _p = secret(42); 0 }",
+        ),
+        (
+            "alias",
+            "3:",
+            "module m\ntype Pin = Secret<owner, u64>;\n@client fn f(p: Pin) -> u64 { 0 }",
+        ),
+        (
+            "struct field",
+            "3:",
+            "module m\nstruct Boxed { p: Secret<owner, u64> }\n@client fn f(b: Boxed) -> u64 { 0 }",
+        ),
+        (
+            "parameter",
+            "2:",
+            "module m\n@client fn f(p: Secret<owner, u64>) -> u64 { 0 }",
+        ),
+        (
+            "shared function",
+            "2:",
+            "module m\nfn helper() -> u64 { let _p = secret(42); 0 }\n@client fn f() -> u64 { helper() }",
+        ),
+        (
+            "method",
+            "4:",
+            "module m\nstruct S { v: u64 }\nimpl S {\n    fn peek(self) -> u64 { let _p = secret(self.v); self.v }\n}\n@client fn f(x: u64) -> u64 { let o = S { v: x }; o.peek() }",
+        ),
+        (
+            "drop",
+            "4:",
+            "module m\nstruct S { v: u64 }\nimpl S {\n    fn drop(self) { let _p = secret(self.v); }\n}\n@client fn f(x: u64) -> u64 { let o = S { v: x }; o.v }",
+        ),
+        (
+            "type condition",
+            "2:",
+            "module m\nfn check_pin(x: u64) -> bool { let _p = secret(x); true }\ntype Checked = u64 where check_pin(self);\n@client fn f(x: Checked) -> u64 { x }",
+        ),
+    ];
+    for (kind, line, src) in client_reaches_secret {
+        let err = split_fullstack(&parse_module(src).unwrap()).unwrap_err();
+        assert!(
+            err.starts_with(line) && err.contains("Secret"),
+            "{kind}: {err}"
+        );
+    }
+
+    let wasm_mod = parse_module(
+        r#"module wasm_secret
+fn secret_ret() -> Secret<owner, u64> { secret(42) }
+fn secret_param(p: Secret<owner, u64>) -> u64 { 0 }
+fn secret_str_ret() -> Secret<owner, str> { secret("pw") }
+fn secret_str_param(p: Secret<owner, str>) -> u64 { 0 }
+fn public_fn(x: u64) -> u64 { x +% 1 }
+"#,
+    )
+    .unwrap();
+    let wasm = emit_wasm_module_with_str_abi(&wasm_mod, &BTreeMap::new()).unwrap();
+    assert!(wasm.exported_fns.iter().any(|n| n == "public_fn"));
+    for forbidden in [
+        "secret_ret",
+        "secret_param",
+        "secret_str_ret",
+        "secret_str_param",
+    ] {
+        assert!(
+            !wasm.exported_fns.iter().any(|n| n == forbidden),
+            "exported {forbidden}: {:?}",
+            wasm.exported_fns
+        );
+    }
+
+    let server_only = parse_module(
+        r#"module server_secret
+fn master_pin() -> Secret<owner, u64> { secret(987654321) }
+@server fn valid(p: u64) -> bool { audit declassify(master_pin()) == p }
+@client fn login(p: u64) -> u64 uses { Net } { @server { if valid(p) { 1 } else { 0 } } }
+"#,
+    )
+    .unwrap();
+    let bundle = split_fullstack(&server_only).unwrap();
+    assert_eq!(bundle.client_exports, vec!["login"]);
+    assert!(!bundle.rpc_manifest_json.contains("master_pin"));
+    assert!(!bundle.client_bridge_mjs.contains("master_pin"));
+}
+
+#[test]
+fn split_and_server_refuse_fallback_sim_modules() {
+    let src = r#"module unproven
+fn hard(s: str, n: u64) -> u64 requires { n < 5 } ensures |r| { r == Str.len(Str.replace(s, "a", "bb")) } { n }
+@client fn look(q: u64) -> u64 uses { Net } { @server { q + 1 } }
+"#;
+    let m = parse_module(src).unwrap();
+    let report = analyze_module(&m);
+    assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+    assert!(report
+        .tier1
+        .iter()
+        .all(|v| v.status != VerifyStatus::ProofFailed));
+    assert!(report
+        .tier1
+        .iter()
+        .any(|v| v.status == VerifyStatus::FallbackSim));
+    assert!(!report.allows_codegen());
+
+    let split_err = split_fullstack(&m).unwrap_err();
+    assert!(split_err.contains("verification"), "{split_err}");
+
+    let db = Database::new();
+    let serve_err = db.refused(&m);
+    assert!(
+        serve_err.contains("verification") && !serve_err.contains("--features sqlite"),
+        "{serve_err}"
+    );
+
+    let ax_path = db.dir.join("unproven.ax");
+    let out_dir = db.dir.join("dist");
+    fs::write(&ax_path, src).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .arg("split")
+        .arg(&ax_path)
+        .arg("-o")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "CLI split unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!out_dir.exists(), "CLI split created output directory");
+}
+
+#[test]
+fn wasm_without_split_refuses_tier_block() {
+    let m = parse_module(
+        "module raw_tier\n@client fn f(x: u64) -> u64 uses { Net } { @server { x +% 1 } }\n",
+    )
+    .unwrap();
+    let err = emit_wasm_module(&m, &BTreeMap::new()).unwrap_err();
+    assert!(err.contains("needs `axiom split`"), "{err}");
+}
+
+#[test]
+fn variable_shadowing_type_name_still_checks_constructed_types() {
+    let refused = [
+        (
+            "guard drop calls server fn",
+            "srv",
+            r#"module guard
+@server fn srv() -> u64 { 99 }
+struct Guard { x: u64 }
+impl Drop for Guard { fn drop(self) { let _v = srv(); } }
+fn ignore<T>(x: T) -> u64 { 1 }
+@client fn f(Guard: u64) -> u64 { ignore(Guard { x: Guard }) }
+"#,
+        ),
+        (
+            "enum variant with secret field",
+            "Secret",
+            r#"module auth
+typestate Auth { Locked { owner: u64, tok: Secret<owner, str> }, Open { id: u64 } }
+@client fn f(Auth: u64) -> u64 { Auth.Open { id: Auth }; 1 }
+"#,
+        ),
+    ];
+    for (kind, needle, src) in refused {
+        let err = split_fullstack(&parse_module(src).unwrap()).unwrap_err();
+        assert!(err.contains(needle), "{kind}: {err}");
+    }
+
+    let ok = parse_module(
+        r#"module token_shadow
+struct token { raw: Secret<owner, str> }
+@client fn check_len(token: str) -> u64 { token.len() }
+"#,
+    )
+    .unwrap();
+    let bundle = split_fullstack(&ok).unwrap();
+    assert_eq!(bundle.client_exports, vec!["check_len"]);
+}
+
+#[test]
+fn server_block_cannot_perform_effect_handled_by_client() {
+    let refused = parse_module(
+        r#"module eff_direct
+effect Ask { fn q(k: u64) -> u64; }
+fn inner(k: u64) -> u64 uses { Ask, Net } { @server { Ask.q(k) } }
+@client fn f(a: u64) -> u64 uses { Net } { handle inner(a) with Ask { q(j) => j +% 10, } }
+"#,
+    )
+    .unwrap();
+    let err = split_fullstack(&refused).map(|_| ()).unwrap_err();
+    assert!(err.contains("Ask"), "{err}");
+
+    let ok = parse_module(
+        r#"module eff_before
+effect Ask { fn q(k: u64) -> u64; }
+fn inner(k: u64) -> u64 uses { Ask, Net } { let z = Ask.q(k); @server { z } }
+@client fn f(a: u64) -> u64 uses { Net } { handle inner(a) with Ask { q(j) => j +% 10, } }
+"#,
+    )
+    .unwrap();
+    assert_eq!(split_fullstack(&ok).unwrap().rpc_endpoints.len(), 1);
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
     use axiom::durable_sqlite::SqliteStore;
     use axiom::runtime::{Interpreter, Value};
+    use axiom::tier_split::write_split_bundle;
     use serde_json::{json, Value as Json};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1223,15 +1579,10 @@ mod sqlite {
                 "the table `A` is on the server",
             ),
             (
-                "type Idx = u64 where self < A.len();
-                 @server fn index(i: Idx) -> u64 { i }",
-                "the table `A` is on the server",
-            ),
-            (
-                "@server fn bump() -> bool uses { A } { A.insert(true, 1); true }
-                 type Bump = u64 where bump();
-                 @server fn read(x: Bump) -> u64 { x }",
-                "client code cannot call the `@server` function `bump`",
+                "@server fn is_open(n: u64) -> bool { n < 9 }
+                 type Open = u64 where is_open(self);
+                 @server fn read(x: Open) -> u64 { x }",
+                "client code cannot call the `@server` function `is_open`",
             ),
         ] {
             let m = module(&format!(
@@ -1739,5 +2090,797 @@ mod sqlite {
         );
         let old = format!("{RECORD}{}", sum_table("T", 30));
         migrates(&[LIB, ("main.ax", &main)], &old, &[], 3_001_005);
+    }
+
+    fn post_path(port: u16, path: &str, body: &str) -> TcpStream {
+        let mut stream = connect(port);
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream
+    }
+
+    fn run_node_client(db: &mut Database, m: &Module, checks: &str) {
+        let bundle = split_fullstack(m).unwrap();
+        let dist_dir = db.dir.join("dist");
+        write_split_bundle(&bundle, &dist_dir).unwrap();
+        let port = db.start(m);
+        let bridge_url = serde_json::to_string(&format!(
+            "file://{}",
+            dist_dir.join("client_bridge.mjs").display()
+        ))
+        .unwrap();
+        let wasm_path =
+            serde_json::to_string(&dist_dir.join("client.wasm").display().to_string()).unwrap();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let script = format!(
+            "import assert from 'node:assert/strict';\n\
+             import {{ loadAxiomClient, writeStr, readStr }} from {bridge_url};\n\
+             const {{ exports }} = await loadAxiomClient({wasm_path}, {{ baseUrl: '{base_url}' }});\n\
+             {checks}\n"
+        );
+        let script_path = db.dir.join("run.mjs");
+        fs::write(&script_path, script).unwrap();
+        let output = Command::new("node").arg(&script_path).output().unwrap();
+        assert!(
+            output.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn split_rpc_client_abi_round_trips_types_and_arities() {
+        let m = parse_module(
+            r#"module abi_round_trip
+@server durable table Items { label: str, amount: u64 }
+fn main() -> u64 uses { Items } {
+    Items.insert("zero", 10);
+    Items.insert("one", 20);
+    0
+}
+@client fn echo_u64(x: u64) -> u64 uses { Net } { @server { x } }
+@client fn echo_i64(x: i64) -> i64 uses { Net } { @server { x } }
+@client fn echo_f64(x: f64) -> f64 uses { Net } { @server { x } }
+@client fn echo_bool(x: bool) -> bool uses { Net } { @server { x } }
+@client fn echo_str(x: str) -> str uses { Net } { @server { x } }
+@client fn echo_key(k: Key<Items>) -> Key<Items> uses { Items, Net } { @server { k } }
+@client fn push_item(tag: str, n: u64) uses { Items, Net } {
+    @server { Items.insert(tag, n); }
+}
+@client fn item_count() -> u64 uses { Items, Net } { @server { Items.len() } }
+@client fn arity0() -> u64 uses { Net } { @server { 42 } }
+@client fn arity1(a: u64) -> u64 uses { Net } { @server { a +% 7 } }
+@client fn arity4(a: u64, b: i64, c: bool, d: str) -> str uses { Net } {
+    @server { f"{a}|{b}|{c}|{d}" }
+}
+@client fn arity8(
+    a: u64, b: i64, c: f64, d: bool, e: str, f: Key<Items>, g: u64, h: i64
+) -> str uses { Items, Net } {
+    @server { f"{a}|{b}|{c}|{d}|{e}|{Items[f].label}|{g}|{h}" }
+}
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        run_node_client(
+            &mut db,
+            &m,
+            r#"
+for (const v of [0n, (1n << 53n) + 1n, 1n << 63n, (1n << 64n) - 1n]) {
+  assert.strictEqual(BigInt.asUintN(64, exports.echo_u64(v)), v, `u64 ${v}`);
+}
+for (const v of [-(1n << 63n), -1n, (1n << 63n) - 1n]) {
+  assert.strictEqual(BigInt.asIntN(64, exports.echo_i64(v)), v, `i64 ${v}`);
+}
+for (const v of [-0, 0.1, 5e-324, 1e21, NaN, Infinity, -Infinity]) {
+  const got = exports.echo_f64(v);
+  assert.ok(Object.is(got, v), `f64 ${v} -> ${got}`);
+}
+for (const v of [0, 1]) {
+  assert.strictEqual(exports.echo_bool(v), v, `bool ${v}`);
+}
+for (const s of ['', 'a"b\\c', 'a\u0000b', '😀🎉', '\uFEFFbom']) {
+  const got = readStr(exports, exports.echo_str(writeStr(exports, s)));
+  assert.strictEqual(got, s, `str ${JSON.stringify(s)}`);
+}
+for (const k of [0n, 1n]) {
+  assert.strictEqual(BigInt.asUintN(64, exports.echo_key(k)), k, `key ${k}`);
+}
+exports.push_item(writeStr(exports, 'two'), 30n);
+assert.strictEqual(BigInt.asUintN(64, exports.item_count()), 3n);
+assert.strictEqual(BigInt.asUintN(64, exports.arity0()), 42n);
+assert.strictEqual(BigInt.asUintN(64, exports.arity1(100n)), 107n);
+assert.strictEqual(
+  readStr(exports, exports.arity4(11n, -22n, 1, writeStr(exports, 'four'))),
+  '11|-22|true|four'
+);
+assert.strictEqual(
+  readStr(exports, exports.arity8(10n, -20n, 3.5, 0, writeStr(exports, 'mid'), 1n, 70n, -80n)),
+  '10|-20|3.5|false|mid|one|70|-80'
+);
+"#,
+        );
+    }
+
+    #[test]
+    fn rpc_server_rejects_non_endpoint_functions() {
+        let m = parse_module(
+            r#"module expose_check
+@server durable table Vault { pin: u64 }
+fn main() -> u64 uses { Vault } { Vault.insert(4242); 0 }
+@server fn read_pin(k: Key<Vault>) -> Secret<owner, u64> uses { Vault } { secret(Vault[k].pin) }
+@server fn add_row(n: u64) -> u64 uses { Vault } { Vault.insert(n); Vault.len() }
+fn shared_helper(x: u64) -> u64 { x +% 1 }
+@client fn count() -> u64 uses { Vault, Net } { @server { Vault.len() } }
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let port = db.start(&m);
+        for (path, body) in [
+            ("/rpc/read_pin", r#"{"args":[0]}"#),
+            ("/rpc/add_row", r#"{"args":[99]}"#),
+            ("/rpc/main", r#"{"args":[]}"#),
+            ("/rpc/shared_helper", r#"{"args":[1]}"#),
+        ] {
+            reply(post_path(port, path, body), 404);
+        }
+        db.check(
+            "(SELECT COUNT(*) FROM Vault) = 1 AND (SELECT pin FROM Vault WHERE __key = 0) = 4242",
+        );
+        assert_eq!(
+            reply(post_path(port, "/rpc/__rpc_count_0", r#"{"args":[]}"#), 200)["result"],
+            1
+        );
+    }
+
+    #[test]
+    fn rpc_enforces_requires_and_refuses_changed_vars() {
+        let m = parse_module(
+            r#"module req_check
+@client fn withdraw(amt: u64) -> u64 uses { Net } requires { amt <= 100 } { @server { 100 -% amt } }
+@client fn guarded(limit: u64, tag: u64) -> u64 uses { Net } requires { limit <= 100 } { @server { tag +% 1 } }
+"#,
+        )
+        .unwrap();
+        let bundle = split_fullstack(&m).unwrap();
+        let guarded = bundle
+            .rpc_endpoints
+            .iter()
+            .find(|ep| ep.name == "__rpc_guarded_0")
+            .unwrap();
+        let param_names: Vec<&str> = guarded.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(param_names, vec!["limit", "tag"]);
+
+        let mut db = Database::new();
+        let port = db.start(&m);
+        reply(
+            post_path(port, "/rpc/__rpc_withdraw_0", r#"{"args":[5000]}"#),
+            400,
+        );
+        assert_eq!(
+            reply(
+                post_path(port, "/rpc/__rpc_withdraw_0", r#"{"args":[40]}"#),
+                200
+            )["result"],
+            60
+        );
+        reply(
+            post_path(port, "/rpc/__rpc_guarded_0", r#"{"args":[5000,7]}"#),
+            400,
+        );
+        assert_eq!(
+            reply(
+                post_path(port, "/rpc/__rpc_guarded_0", r#"{"args":[10,7]}"#),
+                200
+            )["result"],
+            8
+        );
+
+        for (kind, src) in [
+            (
+                "reassigned",
+                "module m\n@client fn f(mut amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    amt = amt +% 1;\n    @server { amt }\n}",
+            ),
+            (
+                "shadowed",
+                "module m\n@client fn f(amt: u64) -> u64 uses { Net } requires { amt <= 100 } {\n    let amt: u64 = 5000;\n    @server { amt }\n}",
+            ),
+        ] {
+            let err = split_fullstack(&parse_module(src).unwrap()).unwrap_err();
+            assert!(err.contains("requires") && err.contains("amt"), "{kind}: {err}");
+        }
+    }
+
+    #[test]
+    fn split_captures_locals_and_refuses_invalid_blocks() {
+        let m = parse_module(
+            r#"module cap_check
+@client fn read_local(p: u64) -> u64 uses { Net } {
+    let loc: u64 = p +% 10;
+    @server { loc +% 1 }
+}
+@client fn read_loop(n: u64) -> u64 uses { Net } {
+    let mut sum: u64 = 0;
+    for i in 0..n {
+        let step: u64 = @server { i +% 100 };
+        sum = sum +% step;
+    }
+    sum
+}
+@client fn shadow_param(p: u64) -> u64 uses { Net } {
+    let p: u64 = p +% 50;
+    @server { p +% 2 }
+}
+@client fn match_copy(n: u64) -> u64 uses { Net } {
+    match Some(n) {
+        Some(v) => if true { let x = v; @server { x +% 3 } } else { 0 },
+        None => 0,
+    }
+}
+@client fn inner_shadow() -> u64 uses { Net } {
+    let own: u64 = 999;
+    let s: u64 = @server {
+        let own: u64 = 5;
+        own +% 4
+    };
+    own +% s
+}
+"#,
+        )
+        .unwrap();
+        let bundle = split_fullstack(&m).unwrap();
+        let inner = bundle
+            .rpc_endpoints
+            .iter()
+            .find(|ep| ep.name == "__rpc_inner_shadow_0")
+            .unwrap();
+        assert!(inner.params.is_empty(), "{:?}", inner.params);
+
+        let mut db = Database::new();
+        run_node_client(
+            &mut db,
+            &m,
+            r#"
+assert.strictEqual(BigInt.asUintN(64, exports.read_local(5n)), 16n);
+assert.strictEqual(BigInt.asUintN(64, exports.read_loop(3n)), 303n);
+assert.strictEqual(BigInt.asUintN(64, exports.shadow_param(5n)), 57n);
+assert.strictEqual(BigInt.asUintN(64, exports.match_copy(7n)), 10n);
+assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
+"#,
+        );
+
+        let refusals = [
+            (
+                "vec capture",
+                "5:",
+                "Vec",
+                "module m\n@client fn f() -> u64 uses { Net } {\n    let mut v: Vec<u64> = Vec.new();\n    v.push(1);\n    @server { v.len() }\n}",
+            ),
+            (
+                "struct capture",
+                "5:",
+                "Point",
+                "module m\nstruct Point { x: u64 }\n@client fn f(x: u64) -> u64 uses { Net } {\n    let p = Point { x: x };\n    @server { p.x }\n}",
+            ),
+            (
+                "closure param",
+                "3:",
+                "its type is not known here",
+                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    let g = |a| @server { a +% 1 };\n    g(x)\n}",
+            ),
+            (
+                "assign client var",
+                "4:",
+                "changes",
+                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    let mut y: u64 = x;\n    @server { y = y +% 1; 0 };\n    y\n}",
+            ),
+            (
+                "return in block",
+                "3:",
+                "returns",
+                "module m\n@client fn f(x: u64) -> u64 uses { Net } {\n    @server { return x; };\n    0\n}",
+            ),
+        ];
+        for (kind, line, needle, src) in refusals {
+            let err = split_fullstack(&parse_module(src).unwrap()).unwrap_err();
+            assert!(
+                err.starts_with(line) && err.contains(needle),
+                "{kind}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_refinement_conditions_hold_only_where_guaranteed() {
+        let m = parse_module(
+            r#"module captured_refinements
+type Small = u64 where self < 10;
+@server durable table Log { n: u64 }
+fn small_fn() -> Small { 3 }
+@client fn save_small() -> u64 uses { Log, Net } {
+    let y = small_fn();
+    @server { Log.insert(y); y }
+}
+@client fn branch_let(c: bool) -> u64 uses { Net } {
+    let y = if c { small_fn() } else { 1000 };
+    @server { y }
+}
+@client fn branch_match(c: bool) -> u64 uses { Net } {
+    match if c { small_fn() } else { 1000 } {
+        0 => 0,
+        n => @server { n },
+    }
+}
+@client fn reassigned_mut(s: Small) -> u64 uses { Net } {
+    let mut y = s;
+    y = 500;
+    @server { y }
+}
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let port = db.start(&m);
+
+        reply(
+            post_path(port, "/rpc/__rpc_save_small_0", r#"{"args":[1000]}"#),
+            400,
+        );
+        db.check("NOT EXISTS (SELECT 1 FROM Log)");
+        assert_eq!(
+            reply(
+                post_path(port, "/rpc/__rpc_save_small_0", r#"{"args":[3]}"#),
+                200
+            )["result"],
+            3
+        );
+        db.check("(SELECT COUNT(*) FROM Log) = 1 AND (SELECT n FROM Log WHERE __key = 0) = 3");
+
+        assert_eq!(
+            reply(
+                post_path(port, "/rpc/__rpc_branch_let_0", r#"{"args":[1000]}"#),
+                200
+            )["result"],
+            1000
+        );
+        assert_eq!(
+            reply(
+                post_path(port, "/rpc/__rpc_branch_match_0", r#"{"args":[1000]}"#),
+                200
+            )["result"],
+            1000
+        );
+        assert_eq!(
+            reply(
+                post_path(port, "/rpc/__rpc_reassigned_mut_0", r#"{"args":[500]}"#),
+                200
+            )["result"],
+            500
+        );
+
+        let elements = parse_module(
+            r#"module captured_element
+type Port = u64 where self >= 1024;
+@server durable table Config { port: u64 }
+@client fn save_ports(p: Port) -> u64 uses { Config, Net } {
+    let mut ports = Vec<Port>.new();
+    ports.push(p);
+    let first = ports.get(0);
+    @server { Config.insert(first); first }
+}
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let port = db.start(&elements);
+        let path = "/rpc/__rpc_save_ports_0";
+        let refused = reply(post_path(port, path, r#"{"args":[22]}"#), 400);
+        let msg = refused["error"].as_str().unwrap();
+        assert!(
+            msg.contains("argument `first`") && msg.contains("not a `Port`"),
+            "{msg}"
+        );
+        db.check("NOT EXISTS (SELECT 1 FROM Config)");
+        let saved = reply(post_path(port, path, r#"{"args":[2000]}"#), 200);
+        assert_eq!(saved["result"], 2000);
+        db.check("(SELECT COUNT(*) FROM Config) = 1");
+
+        let results = parse_module(
+            r#"module block_results
+type Small = u64 where self < 100;
+@server durable table T { port: u32 }
+fn mk(x: u64) -> Small { if x < 100 { x } else { 0 } }
+fn main() -> u64 uses { T } { T.insert(80); T.insert(443); 0 }
+@client fn column(at: u64) -> u64 uses { T, Net } { @server { T[at].port } }
+@client fn looped(x: u64) -> u64 uses { Net } {
+    @server { let mut t: u64 = 0; for i in 0..x { t = t +% i; } mk(t) }
+}
+@server fn need(s: Small) -> u64 { s }
+@client fn two(x: u64) -> u64 uses { Net } { let y = @server { mk(x) }; @server { need(y) } }
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let port = db.start(&results);
+        for (name, arg, expected) in [
+            ("__rpc_column_0", 1, 443),
+            ("__rpc_looped_0", 4, 6),
+            ("__rpc_two_0", 5, 5),
+            ("__rpc_two_1", 5, 5),
+        ] {
+            let body = json!({ "args": [arg] }).to_string();
+            let got = reply(post_path(port, &format!("/rpc/{name}"), &body), 200);
+            assert_eq!(got["result"], expected, "{name}");
+        }
+        let refused = reply(
+            post_path(port, "/rpc/__rpc_two_1", r#"{"args":[1000]}"#),
+            400,
+        );
+        let msg = refused["error"].as_str().unwrap();
+        assert!(
+            msg.contains("argument `y`") && msg.contains("not a `Small`"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn server_part_excludes_client_only_code_and_enforces_tier_boundaries() {
+        let client_only_shared = [
+            (
+                "direct client call",
+                "client_helper",
+                r#"module s_direct
+@client fn render(n: u64) -> u64 { n +% 1 }
+fn client_helper(n: u64) -> u64 { render(n) }
+@client fn ui(n: u64) -> u64 { client_helper(n) }
+"#,
+            ),
+            (
+                "trait impl method",
+                "show_pair",
+                r#"module s_trait
+struct View { n: u64 }
+trait Show { fn show(self: View) -> u64; }
+@client fn render_num(n: u64) -> u64 { n +% 1 }
+impl Show for View { fn show(self: View) -> u64 { render_num(self.n) } }
+fn show_pair(a: View, b: View) -> u64 { a.show() +% b.show() }
+@client fn ui() -> u64 { show_pair(View { n: 1 }, View { n: 2 }) }
+"#,
+            ),
+            (
+                "function value",
+                "render_all",
+                r#"module s_fnval
+@client fn render(n: u64) -> u64 { n +% 1 }
+fn render_all() -> u64 {
+    let v = [1, 2];
+    v.map(render).sum()
+}
+@client fn ui() -> u64 { render_all() }
+"#,
+            ),
+            (
+                "ensures contract",
+                "do_double",
+                r#"module s_ensures
+@client fn spec_double(n: u64) -> u64 { n +% n }
+fn do_double(n: u64) -> u64 ensures |r| { r == spec_double(n) } { n +% n }
+@client fn ui(n: u64) -> u64 { do_double(n) }
+"#,
+            ),
+        ];
+        for (kind, helper, src) in client_only_shared {
+            let bundle = split_fullstack(&parse_module(src).unwrap())
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let server_src = format_module(&bundle.server_module);
+            assert!(
+                !server_src.contains(helper),
+                "{kind}: `{helper}` leaked into server_module:\n{server_src}"
+            );
+        }
+
+        let accepted = [
+            (
+                "marker trait of a bound",
+                "impl Safe for G",
+                r#"module s_marker
+struct G { n: u64 }
+trait Safe { }
+impl Safe for G { }
+fn tag<T: Safe>(g: T) -> u64 { 7 }
+@client fn f(x: u64) -> u64 uses { Net } { @server { tag(G { n: x }) } }
+"#,
+            ),
+            (
+                "trait of a bound with an uncalled method",
+                "impl Allowed for Token",
+                r#"module s_uncalled
+struct Token { id: u64 }
+trait Allowed { fn tag(self: Token) -> u64; }
+impl Allowed for Token { fn tag(self: Token) -> u64 { self.id } }
+@server fn accept<T: Allowed>(x: T) -> u64 { 1 }
+@server fn entry() -> u64 { accept(Token { id: 7 }) }
+@client fn ui() -> u64 uses { Net } { @server { entry() } }
+"#,
+            ),
+            (
+                "inherent impl with a method for each side",
+                "fn size",
+                r#"module s_inherent
+struct V { n: u64 }
+@client fn paint(n: u64) -> u64 { n }
+impl V {
+    fn show(self: V) -> u64 { paint(self.n) }
+    fn size(self: V) -> u64 { self.n +% 1 }
+}
+@client fn g(x: u64) -> u64 uses { Net } { let v = V { n: x }; v.show() +% @server { V { n: x }.size() } }
+"#,
+            ),
+            (
+                "match in an alias that binds a parameter name",
+                "",
+                r#"module s_alias_match
+type Pos = u64 where match self { 0 => false, x => x > 0 };
+@client fn pay(x: Pos) -> u64 uses { Net } requires { x > 10 } { @server { x } }
+"#,
+            ),
+        ];
+        for (kind, kept, src) in accepted {
+            let bundle = split_fullstack(&parse_module(src).unwrap())
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let server_src = format_module(&bundle.server_module);
+            assert!(server_src.contains(kept), "{kind}:\n{server_src}");
+        }
+
+        for (item, secret) in [
+            (
+                "struct ServerSecret { s: Secret<owner, u64> }",
+                "ServerSecret",
+            ),
+            ("type Hidden = Secret<owner, u64>;", "Hidden"),
+            ("", "Secret<owner, u64>"),
+        ] {
+            let m = parse_module(&format!(
+                r#"module s_option_secret
+struct View {{ n: u64 }}
+{item}
+trait Show {{ fn show(self) -> u64; }}
+impl Show for View {{ fn show(self: View) -> u64 {{ self.n }} }}
+impl Show for Option<{secret}> {{ fn show(self: Option<{secret}>) -> u64 {{ 0 }} }}
+@client fn ui() -> u64 {{ let v = View {{ n: 42 }}; v.show() }}
+"#
+            ))
+            .unwrap();
+            let bundle = split_fullstack(&m).unwrap_or_else(|e| panic!("{secret}: {e}"));
+            assert_eq!(bundle.client_exports, vec!["ui"], "{secret}");
+        }
+
+        let bad_drop = parse_module(
+            r#"module drop_bad
+@server durable table Log { n: u64 }
+struct G { n: u64 }
+@client fn note(n: u64) -> u64 { n }
+impl Drop for G { fn drop(self) uses { Log } { Log.insert(note(self.n)); } }
+@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = G { n: x }; g.n } }
+"#,
+        )
+        .unwrap();
+        let err = split_fullstack(&bad_drop).unwrap_err();
+        assert!(err.contains("note"), "bad drop: {err}");
+
+        let ok_drop = parse_module(
+            r#"module drop_ok
+@server durable table Log { n: u64 }
+struct G { n: u64 }
+impl Drop for G { fn drop(self) uses { Log } { Log.insert(self.n); } }
+@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = G { n: x }; g.n } }
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let port = db.start(&ok_drop);
+        assert_eq!(
+            reply(post_path(port, "/rpc/__rpc_f_0", r#"{"args":[42]}"#), 200)["result"],
+            42
+        );
+        db.check("(SELECT COUNT(*) FROM Log) = 1 AND (SELECT n FROM Log WHERE __key = 0) = 42");
+
+        let client_cond = parse_module(
+            r#"module cond_client
+@client fn low(n: u64) -> bool { n < 100 }
+fn ok(n: u64) -> bool { low(n) }
+type Pos = u64 where ok(self);
+@client fn f(x: Pos) -> u64 uses { Net } { @server { x } }
+"#,
+        )
+        .unwrap();
+        let err = split_fullstack(&client_cond).unwrap_err();
+        assert!(err.contains("low"), "client cond: {err}");
+
+        let client_key = parse_module(
+            r#"module client_key
+@client table Local { x: u64 }
+@client fn sync(k: Key<Local>) -> Key<Local> uses { Net } { @server { k } }
+"#,
+        )
+        .unwrap();
+        let err = split_fullstack(&client_key).unwrap_err();
+        assert!(
+            err.contains("Local") && err.contains("only in the client"),
+            "client key: {err}"
+        );
+
+        let schema_mod = parse_module(
+            r#"module client_schema
+@client durable table Local { x: u64 }
+@server durable table Remote { y: u64 }
+@client fn ui() -> u64 uses { Remote, Net } { @server { Remote.len() } }
+"#,
+        )
+        .unwrap();
+        let bundle = split_fullstack(&schema_mod).unwrap();
+        assert!(
+            bundle.schema_sql.contains("Remote"),
+            "{}",
+            bundle.schema_sql
+        );
+        assert!(
+            !bundle.schema_sql.contains("Local"),
+            "{}",
+            bundle.schema_sql
+        );
+
+        let drop_targets = [
+            (
+                "alias in the target",
+                "type Id = u64;
+impl Drop for Guard<Id> { fn drop(self: Guard<Id>) uses { L } { log(self.v); } }",
+            ),
+            (
+                "type parameter with the name of a client struct",
+                "struct K { q: u64 }
+@client fn k(x: u64) -> u64 { let a = K { q: x }; a.q }
+impl<K> Drop for Guard<K> { fn drop(self: Guard<K>) uses { L } { log(1); } }",
+            ),
+            (
+                "type parameter with the name of an alias",
+                "struct Point { q: u64 }
+type K = Point;
+@client fn k(p: K) -> u64 { p.q }
+impl<K> Drop for Guard<K> { fn drop(self: Guard<K>) uses { L } { log(1); } }",
+            ),
+        ];
+        let drops = drop_targets.map(|(kind, items)| {
+            let m = parse_module(&format!(
+                r#"module drop_target
+struct Guard<T> {{ v: T }}
+fn guard<T>(v: T) -> Guard<T> {{ Guard<T> {{ v: v }} }}
+@server durable table L {{ n: u64 }}
+fn log(n: u64) uses {{ L }} {{ L.insert(n); }}
+trait Drop {{ fn drop(self: Self); }}
+{items}
+@client fn f(x: u64) -> u64 uses {{ L, Net }} {{ @server {{ let g = guard(x); g.v }} }}
+@client fn n() -> u64 uses {{ L, Net }} {{ @server {{ L.len() }} }}
+"#
+            ))
+            .unwrap();
+            let mut db = Database::new();
+            let port = db.start(&m);
+            for _ in 0..2 {
+                let got = reply(post_path(port, "/rpc/__rpc_f_0", r#"{"args":[3]}"#), 200);
+                assert_eq!(got["result"], 3, "{kind}");
+            }
+            let count = reply(post_path(port, "/rpc/__rpc_n_0", r#"{"args":[]}"#), 200);
+            (kind, count["result"].clone())
+        });
+        assert_eq!(drops, drop_targets.map(|(kind, _)| (kind, json!(2))));
+
+        let client_drop = parse_module(
+            r#"module client_drop
+type Id = u64;
+struct Guard<T> { v: T }
+fn guard<T>(v: T) -> Guard<T> { Guard<T> { v: v } }
+trait Drop { fn drop(self: Self); }
+impl Drop for Guard<Id> { fn drop(self: Guard<Id>) { let v = [1, 2]; let _x = v[self.v]; } }
+@client fn f(x: u64) -> u64 { let g = guard(x); 5 }
+"#,
+        )
+        .unwrap();
+        run_node_client(
+            &mut Database::new(),
+            &client_drop,
+            r#"
+assert.strictEqual(exports.f(1n), 5n);
+assert.throws(() => exports.f(9n), WebAssembly.RuntimeError);
+"#,
+        );
+    }
+
+    #[test]
+    fn rpc_error_replies_report_fault_kind_without_values() {
+        let m = parse_module(
+            r#"module fault_kinds
+@server durable table U { pin: Secret<owner, u64>, name: Secret<owner, str>, open: u64 }
+fn main() -> u64 uses { U } {
+    U.insert(secret(4242), secret("alice-secret"), 1);
+    0
+}
+fn check_div(x: u64) -> bool {
+    let server_magic: u64 = 7777;
+    server_magic / x > 0
+}
+type GoodDiv = u64 where check_div(self);
+@client fn bad_assert(g: u64) -> u64 uses { U, Net } {
+    @server { assert_eq(audit declassify(U[0].pin), g); 1 }
+}
+@client fn bad_fail(g: u64) -> u64 uses { U, Net } fails { Bad } {
+    @server { if g == 5 { fail Bad(audit declassify(U[0].name)); } 1 }
+}
+@client fn bad_key(g: u64) -> u64 uses { U, Net } {
+    @server { U[audit declassify(U[0].pin) +% g].open }
+}
+@client fn bad_where(x: GoodDiv) -> u64 uses { Net } {
+    @server { x }
+}
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        let port = db.start(&m);
+
+        let assert_err = reply(
+            post_path(port, "/rpc/__rpc_bad_assert_0", r#"{"args":[5]}"#),
+            400,
+        );
+        assert_eq!(assert_err["error"], "assertion failed");
+
+        let fail_err = reply(
+            post_path(port, "/rpc/__rpc_bad_fail_0", r#"{"args":[5]}"#),
+            400,
+        );
+        assert_eq!(fail_err["error"], "fail Bad");
+
+        let key_err = reply(
+            post_path(port, "/rpc/__rpc_bad_key_0", r#"{"args":[5]}"#),
+            400,
+        );
+        assert_eq!(key_err["error"], "runtime error");
+
+        let where_err = reply(
+            post_path(port, "/rpc/__rpc_bad_where_0", r#"{"args":[0]}"#),
+            400,
+        );
+        let msg = where_err["error"].as_str().unwrap();
+        assert!(msg.ends_with(": div_by_zero"), "{msg}");
+        assert!(
+            !msg.contains("7777") && !msg.contains("server_magic"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn client_requires_traps_in_client_wasm() {
+        let m = parse_module(
+            r#"module client_req
+fn need(x: u64) -> u64 requires { x > 10 } { x }
+@client fn f(a: u64) -> u64 { need(a) }
+"#,
+        )
+        .unwrap();
+        let mut db = Database::new();
+        run_node_client(
+            &mut db,
+            &m,
+            r#"
+assert.strictEqual(BigInt.asUintN(64, exports.f(11n)), 11n);
+assert.throws(() => exports.f(5n), WebAssembly.RuntimeError);
+"#,
+        );
     }
 }

@@ -164,7 +164,7 @@ macro_rules! case {
 fn wasm_short_circuit_skips_rpc_calls_in_ast_lowering() {
     let module = axiom::parser::parse_module(
         "module rpc
-         @client fn main() -> u64 {
+         @client fn main() -> u64 uses { Net } {
              let a = false && (@server { 1 } == 1);
              let b = true || (@server { 2 } == 2);
              if !a && b { 42 } else { 0 }
@@ -221,7 +221,7 @@ fn main() -> u64 { sum(100) }
     assert_eq!(wasm_result(&wasm.bytes), 4950);
 
     let rpc_if = r#"module repro
-@client fn enough(want: u64) -> u64 {
+@client fn enough(want: u64) -> u64 uses { Net } {
     let stock = @server { 5 };
     let ok = if want > 0 { stock >= want } else { false };
     if ok { 1 } else { 0 }
@@ -240,7 +240,7 @@ fn main() -> u64 { 0 }
 
     let rpc_tail = r#"module tail
 fn log(x: u64) -> u64 { x + 1 }
-@client fn show(z: u64) -> u64 {
+@client fn show(z: u64) -> u64 uses { Net } {
     let n = @server { 5 };
     if n > z { log(n) }
     n
@@ -717,3 +717,50 @@ fn main() -> u64 {
 }
 "#
 );
+
+#[test]
+fn wasm_never_exports_functions_with_secret_types() {
+    use axiom::codegen_wasm::{emit_wasm_module, emit_wasm_module_with_str_abi};
+
+    let src = r#"module secret_exports
+type Vault = Secret<owner, u64>;
+type Wrapped = Tainted<Vault>;
+type SecretStr = Secret<owner, str>;
+fn direct_param(x: Secret<owner, u64>) -> u64 { audit declassify(x) }
+fn direct_ret(x: u64) -> Secret<owner, u64> { secret(x) }
+fn alias_param(x: Vault) -> u64 { audit declassify(x) }
+fn alias_ret(x: u64) -> Vault { secret(x) }
+fn tainted_param(x: Tainted<Secret<owner, u64>>) -> u64 { audit declassify(sanitize(x)) }
+fn tainted_ret(x: u64) -> Tainted<Secret<owner, u64>> { taint(secret(x)) }
+fn wrapped_ret(x: u64) -> Wrapped { taint(secret(x)) }
+fn str_secret(x: SecretStr) -> u64 { 0 }
+fn public_fn(x: u64) -> u64 { x +% 1 }
+"#;
+    let m = axiom::parser::parse_module(src).unwrap();
+    let hidden = [
+        "direct_param",
+        "direct_ret",
+        "alias_param",
+        "alias_ret",
+        "tainted_param",
+        "tainted_ret",
+        "wrapped_ret",
+        "str_secret",
+    ];
+    for (mode, wasm) in [
+        ("scalar", emit_wasm_module(&m, &Default::default()).unwrap()),
+        (
+            "str_abi",
+            emit_wasm_module_with_str_abi(&m, &Default::default()).unwrap(),
+        ),
+    ] {
+        assert_eq!(wasm.exported_fns, vec!["public_fn"], "{mode}");
+        for name in hidden {
+            assert!(
+                !wasm.exported_fns.iter().any(|e| e == name),
+                "{mode} exported {name}: {:?}",
+                wasm.exported_fns
+            );
+        }
+    }
+}
