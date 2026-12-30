@@ -1064,8 +1064,10 @@ mod sqlite {
             "sum", "map", "zeros", "fill", "arange", "matmul", "vector", "insert",
         ] {
             for size in [288230376151711744, u64::MAX] {
-                let body = json!({"args": [size]}).to_string();
-                reply(post(port, name, &body), 400);
+                let stream = post(port, name, &json!({"args": [size]}).to_string());
+                // `map` uses up all steps, which takes seconds in a debug build.
+                stream.set_read_timeout(Some(TIMEOUT * 4)).unwrap();
+                reply(stream, 400);
                 assert_eq!(rpc(port, "small", json!([1]))["result"], 2, "{name} {size}");
             }
         }
