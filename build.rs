@@ -50,6 +50,10 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let lib_path = out_dir.join("libaxiom_rt.a");
     let mac = target_os == "macos";
+    if mac {
+        // `parser::STACK_SIZE`
+        println!("cargo:rustc-link-arg-bins=-Wl,-stack_size,0x4000000");
+    }
     let compiler = if mac || Command::new("clang").arg("--version").output().is_ok() {
         "clang"
     } else {

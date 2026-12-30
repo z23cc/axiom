@@ -1,172 +1,51 @@
 //! Precedence-climbing expression, pattern, `match`, `handle`, and format-string parsing.
 
-use super::{parse_expr_str, ParseError, Parser};
+use super::{DistinctNames, ParseError, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 use crate::opt::shorthand;
 
+/// How tightly a binary operator binds, and what it does. All of them group to the left.
+fn binary_op(token: &TokenKind) -> Option<(u8, BinOp)> {
+    Some(match token {
+        TokenKind::OrOr => (0, BinOp::Or),
+        TokenKind::AndAnd => (1, BinOp::And),
+        TokenKind::Pipe => (2, BinOp::BitOr),
+        TokenKind::Caret => (3, BinOp::BitXor),
+        TokenKind::Amp => (4, BinOp::BitAnd),
+        TokenKind::EqEq => (5, BinOp::Eq),
+        TokenKind::BangEq => (5, BinOp::Ne),
+        TokenKind::Lt => (5, BinOp::Lt),
+        TokenKind::Le => (5, BinOp::Le),
+        TokenKind::Gt => (5, BinOp::Gt),
+        TokenKind::Ge => (5, BinOp::Ge),
+        TokenKind::Shl => (6, BinOp::Shl),
+        TokenKind::Shr => (6, BinOp::Shr),
+        TokenKind::Plus => (7, BinOp::Add),
+        TokenKind::Minus => (7, BinOp::Sub),
+        TokenKind::PlusPct => (7, BinOp::WrapAdd),
+        TokenKind::MinusPct => (7, BinOp::WrapSub),
+        TokenKind::Star => (8, BinOp::Mul),
+        TokenKind::StarPct => (8, BinOp::WrapMul),
+        TokenKind::Slash => (8, BinOp::Div),
+        TokenKind::Percent => (8, BinOp::Mod),
+        _ => return None,
+    })
+}
+
 impl Parser {
-    // Expressions with precedence climbing
     pub(super) fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.parse_or()
+        self.nested(|p| p.parse_binary(0))
     }
 
-    pub(super) fn parse_or(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_and()?;
-        while self.eat(&TokenKind::OrOr) {
-            let rhs = self.parse_and()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op: BinOp::Or,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_and(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_bitor()?;
-        while self.eat(&TokenKind::AndAnd) {
-            let rhs = self.parse_bitor()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op: BinOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_bitor(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_bitxor()?;
-        while self.eat(&TokenKind::Pipe) {
-            let rhs = self.parse_bitxor()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op: BinOp::BitOr,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_bitxor(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_bitand()?;
-        while self.eat(&TokenKind::Caret) {
-            let rhs = self.parse_bitand()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op: BinOp::BitXor,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_bitand(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_cmp()?;
-        while self.eat(&TokenKind::Amp) {
-            let rhs = self.parse_cmp()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op: BinOp::BitAnd,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_cmp(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_shift()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::EqEq => BinOp::Eq,
-                TokenKind::BangEq => BinOp::Ne,
-                TokenKind::Lt => BinOp::Lt,
-                TokenKind::Le => BinOp::Le,
-                TokenKind::Gt => BinOp::Gt,
-                TokenKind::Ge => BinOp::Ge,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_shift()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_shift(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Shl => BinOp::Shl,
-                TokenKind::Shr => BinOp::Shr,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_add()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_add(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Plus => BinOp::Add,
-                TokenKind::Minus => BinOp::Sub,
-                TokenKind::PlusPct => BinOp::WrapAdd,
-                TokenKind::MinusPct => BinOp::WrapSub,
-                _ => break,
-            };
-            self.bump();
-            let rhs = self.parse_mul()?;
-            let span = lhs.span();
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-                span,
-            };
-        }
-        Ok(lhs)
-    }
-
-    pub(super) fn parse_mul(&mut self) -> Result<Expr, ParseError> {
+    /// Parses an expression of the operators that bind at least as tightly as `min`.
+    fn parse_binary(&mut self, min: u8) -> Result<Expr, ParseError> {
+        let outer = std::mem::take(&mut self.height);
         let mut lhs = self.parse_unary()?;
-        loop {
-            let op = match self.peek().kind {
-                TokenKind::Star => BinOp::Mul,
-                TokenKind::StarPct => BinOp::WrapMul,
-                TokenKind::Slash => BinOp::Div,
-                TokenKind::Percent => BinOp::Mod,
-                _ => break,
-            };
+        while let Some((level, op)) = binary_op(&self.peek().kind).filter(|(l, _)| *l >= min) {
             self.bump();
-            let rhs = self.parse_unary()?;
+            let rhs = self.parse_binary(level + 1)?;
+            self.grow()?;
             let span = lhs.span();
             lhs = Expr::Binary {
                 op,
@@ -175,6 +54,7 @@ impl Parser {
                 span,
             };
         }
+        self.height = self.height.max(outer);
         Ok(lhs)
     }
 
@@ -182,7 +62,7 @@ impl Parser {
         match self.peek().kind {
             TokenKind::Minus => {
                 let span = self.bump().span;
-                let expr = self.parse_unary()?;
+                let expr = self.nested(Self::parse_unary)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
                     expr: Box::new(expr),
@@ -191,7 +71,7 @@ impl Parser {
             }
             TokenKind::Bang => {
                 let span = self.bump().span;
-                let expr = self.parse_unary()?;
+                let expr = self.nested(Self::parse_unary)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(expr),
@@ -205,6 +85,12 @@ impl Parser {
     pub(super) fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
         loop {
+            if matches!(
+                self.peek().kind,
+                TokenKind::Dot | TokenKind::LBracket | TokenKind::Question
+            ) {
+                self.grow()?;
+            }
             if self.eat(&TokenKind::Dot) {
                 if let TokenKind::Int(idx) = self.peek().kind {
                     if idx >= 0 {
@@ -459,7 +345,7 @@ impl Parser {
                     Block {
                         span: self.peek().span,
                         stmts: Vec::new(),
-                        tail: Some(Box::new(self.parse_primary()?)),
+                        tail: Some(Box::new(self.nested(Self::parse_primary)?)),
                     }
                 } else {
                     self.parse_block()?
@@ -474,8 +360,10 @@ impl Parser {
             TokenKind::Pipe => {
                 self.bump();
                 let mut params = Vec::new();
+                let mut names = DistinctNames::new("closure parameter");
                 while !self.check(&TokenKind::Pipe) && !self.check(&TokenKind::Eof) {
-                    let (pname, _) = self.expect_ident("closure parameter")?;
+                    let (pname, span) = self.expect_ident("closure parameter")?;
+                    names.add(&pname, span)?;
                     params.push(pname);
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -613,7 +501,7 @@ impl Parser {
                         let s_span = self.peek().span;
                         if s_span.line == tok.span.line && s_span.col == tok.span.col + 1 {
                             self.bump();
-                            let parts = parse_format_string_parts(&raw, s_span)?;
+                            let parts = self.parse_format_string_parts(&raw, s_span)?;
                             return Ok(Expr::FormatStr {
                                 parts,
                                 span: tok.span,
@@ -792,13 +680,17 @@ impl Parser {
         let (effect, _) = self.expect_ident("effect name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut arms = Vec::new();
+        let mut ops = DistinctNames::new("handler of the operation");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let aspan = self.peek().span;
             let (op_name, _) = self.expect_ident("effect op name")?;
+            ops.add(&op_name, aspan)?;
             let mut params = Vec::new();
+            let mut names = DistinctNames::new("handler parameter");
             if self.eat(&TokenKind::LParen) {
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                    let (p, _) = self.expect_ident("handler param")?;
+                    let (p, span) = self.expect_ident("handler param")?;
+                    names.add(&p, span)?;
                     params.push(p);
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -925,8 +817,14 @@ impl Parser {
             TokenKind::LParen => {
                 self.bump();
                 let mut pats = Vec::new();
+                let mut names = DistinctNames::new("pattern binding");
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                    pats.push(self.parse_pattern()?);
+                    let span = self.peek().span;
+                    let pat = self.nested(Self::parse_pattern)?;
+                    for name in pattern_binds(&pat) {
+                        names.add(name, span)?;
+                    }
+                    pats.push(pat);
                     if !self.eat(&TokenKind::Comma) {
                         break;
                     }
@@ -958,6 +856,16 @@ impl Parser {
                     };
                     self.expect(&TokenKind::RParen, "')'")?;
                     return Ok(shorthand::pattern(ts, bind));
+                }
+                if ts.contains("::") && !matches!(self.peek().kind, TokenKind::Dot | TokenKind::Lt)
+                {
+                    let (path, last) = ts.rsplit_once("::").unwrap_or_default();
+                    return Err(ParseError {
+                        message: format!(
+                            "'{ts}' is not a pattern: write `{path}.{last}` for a variant"
+                        ),
+                        span: tok.span,
+                    });
                 }
                 if self.check(&TokenKind::If)
                     || self.check(&TokenKind::FatArrow)
@@ -1024,58 +932,81 @@ impl Parser {
             }),
         }
     }
-}
 
-fn parse_format_string_parts(raw: &str, span: Span) -> Result<Vec<FormatPart>, ParseError> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '{' {
-            if i + 1 < chars.len() && chars[i + 1] == '{' {
-                cur.push('{');
-                i += 2;
-                continue;
-            }
-            if !cur.is_empty() {
-                parts.push(FormatPart::Lit(std::mem::take(&mut cur)));
-            }
-            i += 1;
-            let mut expr_src = String::new();
-            let mut depth = 1usize;
-            while i < chars.len() && depth > 0 {
-                if chars[i] == '{' {
-                    depth += 1;
-                    expr_src.push(chars[i]);
-                } else if chars[i] == '}' {
-                    depth -= 1;
-                    if depth > 0 {
-                        expr_src.push(chars[i]);
-                    }
-                } else {
-                    expr_src.push(chars[i]);
+    fn parse_format_string_parts(
+        &mut self,
+        raw: &str,
+        span: Span,
+    ) -> Result<Vec<FormatPart>, ParseError> {
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '{' {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    cur.push('{');
+                    i += 2;
+                    continue;
+                }
+                if !cur.is_empty() {
+                    parts.push(FormatPart::Lit(std::mem::take(&mut cur)));
                 }
                 i += 1;
+                let mut expr_src = String::new();
+                let mut depth = 1usize;
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '{' {
+                        depth += 1;
+                        expr_src.push(chars[i]);
+                    } else if chars[i] == '}' {
+                        depth -= 1;
+                        if depth > 0 {
+                            expr_src.push(chars[i]);
+                        }
+                    } else {
+                        expr_src.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return Err(ParseError {
+                        message: "unterminated '{...}' inside format string".into(),
+                        span,
+                    });
+                }
+                let mut inner = Parser::new(&expr_src)?;
+                inner.depth = self.depth;
+                let e = inner.parse_expr()?;
+                inner.expect_end()?;
+                self.height = self.height.max(inner.height);
+                parts.push(FormatPart::Expr(e));
+            } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+                cur.push('}');
+                i += 2;
+            } else {
+                cur.push(chars[i]);
+                i += 1;
             }
-            if depth != 0 {
-                return Err(ParseError {
-                    message: "unterminated '{...}' inside format string".into(),
-                    span,
-                });
-            }
-            let e = parse_expr_str(&expr_src)?;
-            parts.push(FormatPart::Expr(e));
-        } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
-            cur.push('}');
-            i += 2;
-        } else {
-            cur.push(chars[i]);
-            i += 1;
         }
+        if !cur.is_empty() || parts.is_empty() {
+            parts.push(FormatPart::Lit(cur));
+        }
+        Ok(parts)
     }
-    if !cur.is_empty() || parts.is_empty() {
-        parts.push(FormatPart::Lit(cur));
+}
+
+/// The names that a pattern binds. Each alternative of an or-pattern binds the same ones.
+fn pattern_binds(pat: &Pattern) -> Vec<&str> {
+    match pat {
+        Pattern::Bind(name) => vec![name],
+        Pattern::Variant { bind, .. } => bind.iter().map(String::as_str).collect(),
+        Pattern::Tuple(pats) => pats.iter().flat_map(pattern_binds).collect(),
+        Pattern::Or(alts) => alts.first().map(pattern_binds).unwrap_or_default(),
+        Pattern::Wildcard
+        | Pattern::Int(_)
+        | Pattern::Range { .. }
+        | Pattern::Bool(_)
+        | Pattern::Str(_) => Vec::new(),
     }
-    Ok(parts)
 }

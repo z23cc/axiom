@@ -1,10 +1,84 @@
 //! Top-level module and item parsing (`struct`, `table`, `enum`/`typestate`, `trait`, `impl`, `fn`, `extern fn`, `effect`, `test`).
 
-use super::{ParseError, Parser};
+use super::{DistinctNames, ParseError, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
+/// What stands before an item: a slot that can be filled once, the text, and its place.
+#[derive(Default)]
+struct Modifiers(Vec<(&'static str, String, Span)>);
+
+impl Modifiers {
+    fn add(&mut self, slot: &'static str, name: String, span: Span) -> Result<(), ParseError> {
+        if let Some((_, first, _)) = self.0.iter().find(|(s, ..)| *s == slot) {
+            return Err(ParseError {
+                message: format!("{name} after {first}: an item has only one {slot}"),
+                span,
+            });
+        }
+        self.0.push((slot, name, span));
+        Ok(())
+    }
+
+    fn has(&self, slot: &str) -> bool {
+        self.0.iter().any(|(s, ..)| *s == slot)
+    }
+
+    /// Refuses what has no meaning for this kind of item.
+    fn only(&self, kind: &str, supported: &[&str]) -> Result<(), ParseError> {
+        match self.0.iter().find(|(s, ..)| !supported.contains(s)) {
+            Some((_, name, span)) => Err(ParseError {
+                message: format!("{kind} cannot be {name}"),
+                span: *span,
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Parser {
+    /// Parses the parameters of a function. Only a method can have a `self` without a type, which
+    /// is then `self_ty`.
+    fn parse_params(
+        &mut self,
+        modes: bool,
+        self_ty: Option<&TypeExpr>,
+    ) -> Result<Vec<Param>, ParseError> {
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        let mut names = DistinctNames::new("parameter");
+        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let span = self.peek().span;
+            let mode = if modes && self.eat(&TokenKind::Mut) {
+                ParamMode::Mut
+            } else if modes && self.eat(&TokenKind::Take) {
+                ParamMode::Take
+            } else {
+                ParamMode::Read
+            };
+            let (name, name_span) = self.expect_ident("parameter name")?;
+            names.add(&name, name_span)?;
+            let ty = match self_ty {
+                Some(ty) if name == "self" && !self.check(&TokenKind::Colon) => ty.clone(),
+                _ => {
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    self.parse_type()?
+                }
+            };
+            params.push(Param {
+                mode,
+                name,
+                ty,
+                span,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(params)
+    }
+
     pub(super) fn parse_module(&mut self) -> Result<Module, ParseError> {
         let pure = matches!(&self.peek().kind, TokenKind::Ident(word) if word == "pure");
         if pure {
@@ -84,98 +158,94 @@ impl Parser {
 
     /// Returns `(vis, item)` where `vis`: 0 = default, 1 = `pub`, 2 = `priv`.
     pub(super) fn parse_item_with_visibility(&mut self) -> Result<(u8, Item), ParseError> {
-        let mut vis = 0u8;
-        if let TokenKind::Ident(ref kw) = self.peek().kind {
-            if kw == "pub" {
-                self.bump();
-                vis = 1;
-            } else if kw == "priv" {
-                self.bump();
-                vis = 2;
-            }
+        let mut modifiers = Modifiers::default();
+        let vis = match &self.peek().kind {
+            TokenKind::Ident(kw) if kw == "pub" => 1,
+            TokenKind::Ident(kw) if kw == "priv" => 2,
+            _ => 0,
+        };
+        if vis != 0 {
+            let name = if vis == 1 { "`pub`" } else { "`priv`" };
+            modifiers.add("visibility", name.into(), self.bump().span)?;
         }
-        let item = self.parse_item()?;
+        let item = self.parse_item(modifiers)?;
         Ok((vis, item))
     }
 
-    pub(super) fn parse_item(&mut self) -> Result<Item, ParseError> {
+    fn parse_item(&mut self, mut modifiers: Modifiers) -> Result<Item, ParseError> {
         let mut tier = Tier::Shared;
-        let mut memo = false;
-        let mut fast_math = false;
-        while let TokenKind::AtIdent(name) = self.peek().kind.clone() {
-            let span = self.bump().span;
-            match name.as_str() {
-                "server" => tier = Tier::Server,
-                "client" => tier = Tier::Client,
-                "edge" => tier = Tier::Edge,
-                "gpu" => tier = Tier::Gpu,
-                "memo" => memo = true,
-                "fast_math" => fast_math = true,
-                _ => {
-                    return Err(ParseError {
-                        message: format!("unknown annotation '@{}'", name),
-                        span,
-                    });
+        loop {
+            let token = self.peek().clone();
+            let (slot, name) = match &token.kind {
+                TokenKind::AtIdent(name) => {
+                    let slot = match name.as_str() {
+                        "memo" => "memo",
+                        "fast_math" => "fast_math",
+                        _ => "tier",
+                    };
+                    (slot, format!("`@{name}`"))
                 }
+                TokenKind::Durable => ("durable", "`durable`".into()),
+                TokenKind::Reactive => ("reactive", "`reactive`".into()),
+                _ => break,
+            };
+            modifiers.add(slot, name, token.span)?;
+            if slot == "tier" {
+                tier = self.parse_tier_opt()?;
+            } else {
+                self.bump();
             }
         }
-        let durable = self.eat(&TokenKind::Durable);
-        let reactive = self.eat(&TokenKind::Reactive);
+
+        let keyword = match &self.peek().kind {
+            TokenKind::Ident(kw) => kw.clone(),
+            _ => String::new(),
+        };
+        let (kind, supported): (&str, &[&str]) = match self.peek().kind {
+            TokenKind::Struct => ("a struct", &["visibility"]),
+            TokenKind::Table => ("a table", &["visibility", "tier", "durable"]),
+            TokenKind::Typestate => ("a typestate", &["visibility"]),
+            TokenKind::Enum => ("an enum", &["visibility"]),
+            TokenKind::Effect => ("an effect", &["visibility"]),
+            TokenKind::Test => ("a test", &[]),
+            TokenKind::Extern => ("an extern fn", &["visibility"]),
+            TokenKind::Fn => (
+                "a function",
+                &["visibility", "tier", "memo", "fast_math", "reactive"],
+            ),
+            _ => match keyword.as_str() {
+                "type" => ("a type", &["visibility"]),
+                "trait" => ("a trait", &["visibility"]),
+                "impl" => ("an impl", &[]),
+                _ => ("", &[]),
+            },
+        };
+        if !kind.is_empty() {
+            modifiers.only(kind, supported)?;
+        }
 
         match self.peek().kind {
-            TokenKind::Struct => {
-                if durable || reactive || tier != Tier::Shared {
-                    return Err(ParseError {
-                        message: "struct cannot have tier/durable/reactive modifiers".into(),
-                        span: self.peek().span,
-                    });
-                }
-                Ok(Item::Struct(self.parse_struct()?))
-            }
+            TokenKind::Struct => Ok(Item::Struct(self.parse_struct()?)),
             TokenKind::Table => {
-                if reactive {
-                    return Err(ParseError {
-                        message: "table cannot be marked reactive".into(),
-                        span: self.peek().span,
-                    });
-                }
+                let durable = modifiers.has("durable");
                 Ok(Item::Table(self.parse_table(tier, durable)?))
             }
-            TokenKind::Typestate => {
-                if durable || reactive || tier != Tier::Shared {
-                    return Err(ParseError {
-                        message: "typestate cannot have tier/durable/reactive modifiers".into(),
-                        span: self.peek().span,
-                    });
-                }
-                Ok(Item::Typestate(self.parse_typestate(true)?))
-            }
-            TokenKind::Enum => {
-                if durable || reactive || tier != Tier::Shared {
-                    return Err(ParseError {
-                        message: "enum cannot have tier/durable/reactive modifiers".into(),
-                        span: self.peek().span,
-                    });
-                }
-                Ok(Item::Typestate(self.parse_typestate(false)?))
-            }
+            TokenKind::Typestate => Ok(Item::Typestate(self.parse_typestate(true)?)),
+            TokenKind::Enum => Ok(Item::Typestate(self.parse_typestate(false)?)),
             TokenKind::Effect => Ok(Item::Effect(self.parse_effect()?)),
             TokenKind::Test => Ok(Item::Test(self.parse_test()?)),
             TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn()?)),
-            TokenKind::Ident(ref kw) if kw == "type" => {
-                Ok(Item::TypeAlias(self.parse_type_alias()?))
-            }
-            TokenKind::Ident(ref kw) if kw == "trait" => Ok(Item::Trait(self.parse_trait()?)),
-            TokenKind::Ident(ref kw) if kw == "impl" => Ok(Item::Impl(self.parse_impl()?)),
             TokenKind::Fn => {
-                if durable {
-                    return Err(ParseError {
-                        message: "fn cannot be marked durable".into(),
-                        span: self.peek().span,
-                    });
-                }
-                Ok(Item::Fn(self.parse_fn(tier, reactive, memo, fast_math)?))
+                let mut f = self.parse_fn()?;
+                f.tier = tier;
+                f.reactive = modifiers.has("reactive");
+                f.memo = modifiers.has("memo");
+                f.fast_math = modifiers.has("fast_math");
+                Ok(Item::Fn(f))
             }
+            _ if keyword == "type" => Ok(Item::TypeAlias(self.parse_type_alias()?)),
+            _ if keyword == "trait" => Ok(Item::Trait(self.parse_trait()?)),
+            _ if keyword == "impl" => Ok(Item::Impl(self.parse_impl()?)),
             _ => Err(ParseError {
                 message: format!(
                     "expected top-level item (struct, table, typestate, fn), found {:?}",
@@ -189,6 +259,7 @@ impl Parser {
     pub(super) fn parse_fields(&mut self) -> Result<Vec<FieldDef>, ParseError> {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
+        let mut names = DistinctNames::new("field");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let mut is_priv = false;
             if let TokenKind::Ident(ref kw) = self.peek().kind {
@@ -200,6 +271,7 @@ impl Parser {
                 }
             }
             let (name, span) = self.expect_ident("field name")?;
+            names.add(&name, span)?;
             self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.parse_type()?;
             fields.push(FieldDef {
@@ -241,41 +313,16 @@ impl Parser {
         let (name, _) = self.expect_ident("trait name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
+        let mut names = DistinctNames::new("method");
+        let self_ty = TypeExpr::Named("Self".into());
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             if matches!(self.peek().kind, TokenKind::Ident(ref kw) if kw == "pub" || kw == "priv") {
                 self.bump();
             }
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
-            let (mname, _) = self.expect_ident("trait method name")?;
-            self.expect(&TokenKind::LParen, "'('")?;
-            let mut params = Vec::new();
-            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                let pspan = self.peek().span;
-                let mode = if self.eat(&TokenKind::Mut) {
-                    ParamMode::Mut
-                } else if self.eat(&TokenKind::Take) {
-                    ParamMode::Take
-                } else {
-                    ParamMode::Read
-                };
-                let (pname, _) = self.expect_ident("parameter name")?;
-                let pty = if pname == "self" && !self.check(&TokenKind::Colon) {
-                    TypeExpr::Named("Self".into())
-                } else {
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    self.parse_type()?
-                };
-                params.push(Param {
-                    mode,
-                    name: pname,
-                    ty: pty,
-                    span: pspan,
-                });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "')'")?;
+            let (mname, name_span) = self.expect_ident("trait method name")?;
+            names.add(&mname, name_span)?;
+            let params = self.parse_params(true, Some(&self_ty))?;
             let ret_ty = if self.eat(&TokenKind::Arrow) {
                 self.parse_type()?
             } else {
@@ -318,6 +365,7 @@ impl Parser {
         };
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
+        let self_ty = TypeExpr::Named(target_ty.clone());
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let mut is_priv = false;
             if let TokenKind::Ident(ref kw) = self.peek().kind {
@@ -330,35 +378,7 @@ impl Parser {
             }
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, _) = self.expect_ident("impl method name")?;
-            self.expect(&TokenKind::LParen, "'('")?;
-            let mut params = Vec::new();
-            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                let pspan = self.peek().span;
-                let mode = if self.eat(&TokenKind::Mut) {
-                    ParamMode::Mut
-                } else if self.eat(&TokenKind::Take) {
-                    ParamMode::Take
-                } else {
-                    ParamMode::Read
-                };
-                let (pname, _) = self.expect_ident("parameter name")?;
-                let pty = if pname == "self" && !self.check(&TokenKind::Colon) {
-                    TypeExpr::Named(target_ty.clone())
-                } else {
-                    self.expect(&TokenKind::Colon, "':'")?;
-                    self.parse_type()?
-                };
-                params.push(Param {
-                    mode,
-                    name: pname,
-                    ty: pty,
-                    span: pspan,
-                });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "')'")?;
+            let params = self.parse_params(true, Some(&self_ty))?;
             let ret_ty = if self.eat(&TokenKind::Arrow) {
                 self.parse_type()?
             } else {
@@ -447,8 +467,10 @@ impl Parser {
         let type_params = self.parse_type_params_opt()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
+        let mut names = DistinctNames::new("variant");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let (vname, vspan) = self.expect_ident("state variant name")?;
+            names.add(&vname, vspan)?;
             let fields = if self.check(&TokenKind::LBrace) {
                 self.parse_fields()?
             } else {
@@ -476,27 +498,12 @@ impl Parser {
         let (name, _) = self.expect_ident("effect name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut ops = Vec::new();
+        let mut names = DistinctNames::new("operation");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let ospan = self.expect(&TokenKind::Fn, "'fn'")?.span;
-            let (oname, _) = self.expect_ident("effect op name")?;
-            self.expect(&TokenKind::LParen, "'('")?;
-            let mut params = Vec::new();
-            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                let pspan = self.peek().span;
-                let (pname, _) = self.expect_ident("parameter name")?;
-                self.expect(&TokenKind::Colon, "':'")?;
-                let pty = self.parse_type()?;
-                params.push(Param {
-                    mode: ParamMode::Read,
-                    name: pname,
-                    ty: pty,
-                    span: pspan,
-                });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "')'")?;
+            let (oname, name_span) = self.expect_ident("effect op name")?;
+            names.add(&oname, name_span)?;
+            let params = self.parse_params(false, None)?;
             let ret_ty = if self.eat(&TokenKind::Arrow) {
                 self.parse_type()?
             } else {
@@ -592,24 +599,7 @@ impl Parser {
         let span = self.expect(&TokenKind::Extern, "'extern'")?.span;
         self.expect(&TokenKind::Fn, "'fn'")?;
         let (name, _) = self.expect_ident("extern function name")?;
-        self.expect(&TokenKind::LParen, "'('")?;
-        let mut params = Vec::new();
-        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-            let pspan = self.peek().span;
-            let (pname, _) = self.expect_ident("parameter name")?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let pty = self.parse_type()?;
-            params.push(Param {
-                mode: ParamMode::Read,
-                name: pname,
-                ty: pty,
-                span: pspan,
-            });
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RParen, "')'")?;
+        let params = self.parse_params(false, None)?;
         let ret_ty = if self.eat(&TokenKind::Arrow) {
             self.parse_type()?
         } else {
@@ -643,15 +633,10 @@ impl Parser {
         })
     }
 
-    pub(super) fn parse_fn(
-        &mut self,
-        tier: Tier,
-        reactive: bool,
-        memo: bool,
-        fast_math: bool,
-    ) -> Result<FnDef, ParseError> {
+    fn parse_fn(&mut self) -> Result<FnDef, ParseError> {
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_ident("function name")?;
+        let mut names = DistinctNames::new("type parameter");
         let mut type_params = Vec::new();
         let mut type_bounds = Vec::new();
         if self.eat(&TokenKind::Lt) {
@@ -659,7 +644,8 @@ impl Parser {
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, _) = self.expect_ident("type parameter")?;
+                let (tp, name_span) = self.expect_ident("type parameter")?;
+                names.add(&tp, name_span)?;
                 if self.eat(&TokenKind::Colon) {
                     loop {
                         let (tr_name, _) = self.expect_ident("trait bound name")?;
@@ -676,31 +662,7 @@ impl Parser {
             }
             self.expect_gt()?;
         }
-        self.expect(&TokenKind::LParen, "'('")?;
-        let mut params = Vec::new();
-        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-            let pspan = self.peek().span;
-            let mode = if self.eat(&TokenKind::Mut) {
-                ParamMode::Mut
-            } else if self.eat(&TokenKind::Take) {
-                ParamMode::Take
-            } else {
-                ParamMode::Read
-            };
-            let (pname, _) = self.expect_ident("parameter name")?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let pty = self.parse_type()?;
-            params.push(Param {
-                mode,
-                name: pname,
-                ty: pty,
-                span: pspan,
-            });
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RParen, "')'")?;
+        let params = self.parse_params(true, None)?;
 
         let ret_ty = if self.eat(&TokenKind::Arrow) {
             self.parse_type()?
@@ -756,10 +718,10 @@ impl Parser {
 
         let body = self.parse_block()?;
         Ok(FnDef {
-            tier,
-            reactive,
-            memo,
-            fast_math,
+            tier: Tier::Shared,
+            reactive: false,
+            memo: false,
+            fast_math: false,
             is_priv: false,
             origin_module: None,
             name,

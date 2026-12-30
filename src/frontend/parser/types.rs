@@ -6,6 +6,10 @@ use crate::lexer::TokenKind;
 
 impl Parser {
     pub(super) fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
+        self.nested(Self::parse_type_inner)
+    }
+
+    fn parse_type_inner(&mut self) -> Result<TypeExpr, ParseError> {
         let first = self.parse_single_type()?;
         if self.check(&TokenKind::Pipe) {
             let mut items = vec![first];

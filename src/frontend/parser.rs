@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::lexer::{tokenize, Token, TokenKind};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -8,65 +9,131 @@ pub struct ParseError {
 }
 
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    let tokens = tokenize(src).map_err(|e| ParseError {
-        message: e.message,
-        span: e.span,
-    })?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        no_struct_lit: false,
-    };
-    p.parse_module()
+    Parser::new(src)?.parse_module()
 }
 
 pub fn parse_expr_str(src: &str) -> Result<Expr, ParseError> {
-    let tokens = tokenize(src).map_err(|e| ParseError {
-        message: e.message,
-        span: e.span,
-    })?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        no_struct_lit: false,
-    };
+    let mut p = Parser::new(src)?;
     let expr = p.parse_expr()?;
-    if !p.check(&TokenKind::Eof) {
-        return Err(ParseError {
-            message: format!("unexpected trailing token {:?}", p.peek().kind),
-            span: p.peek().span,
-        });
-    }
+    p.expect_end()?;
     Ok(expr)
 }
 
 pub fn parse_block_str(src: &str) -> Result<Block, ParseError> {
-    let tokens = tokenize(src).map_err(|e| ParseError {
-        message: e.message,
-        span: e.span,
-    })?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        no_struct_lit: false,
-    };
+    let mut p = Parser::new(src)?;
     let blk = p.parse_block()?;
-    if !p.check(&TokenKind::Eof) {
-        return Err(ParseError {
-            message: format!("unexpected trailing token {:?}", p.peek().kind),
-            span: p.peek().span,
-        });
-    }
+    p.expect_end()?;
     Ok(blk)
 }
+
+/// The parser and every later pass recurse over the syntax tree. With a tree of `MAX_HEIGHT` they
+/// need up to 50 MB in a debug build and 8 MB in a release build. A thread that compiles a program
+/// of somebody else has to have this stack.
+pub const STACK_SIZE: usize = 64 << 20;
+const MAX_HEIGHT: usize = 500;
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     no_struct_lit: bool,
+    /// The number of open `nested` calls.
+    depth: usize,
+    /// The height of the tallest tree that the innermost open `nested` call has built.
+    height: usize,
+    /// Where `expect_gt` split a `>>`.
+    split_shr: Vec<usize>,
+}
+
+/// The names of one list, such as the parameters of a function. No two may be equal: every engine
+/// would use only one of them.
+struct DistinctNames {
+    what: &'static str,
+    seen: BTreeMap<String, Span>,
+}
+
+impl DistinctNames {
+    fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            seen: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, name: &str, span: Span) -> Result<(), ParseError> {
+        match self.seen.insert(name.to_string(), span) {
+            None => Ok(()),
+            Some(first) => Err(ParseError {
+                message: format!(
+                    "a second {} '{name}': the first one is at {}:{}",
+                    self.what, first.line, first.col
+                ),
+                span,
+            }),
+        }
+    }
 }
 
 impl Parser {
+    fn new(src: &str) -> Result<Self, ParseError> {
+        let tokens = tokenize(src).map_err(|e| ParseError {
+            message: e.message,
+            span: e.span,
+        })?;
+        Ok(Self {
+            tokens,
+            pos: 0,
+            no_struct_lit: false,
+            depth: 0,
+            height: 0,
+            split_shr: Vec::new(),
+        })
+    }
+
+    fn expect_end(&self) -> Result<(), ParseError> {
+        if self.check(&TokenKind::Eof) {
+            return Ok(());
+        }
+        Err(ParseError {
+            message: format!("unexpected trailing token {:?}", self.peek().kind),
+            span: self.peek().span,
+        })
+    }
+
+    fn too_deep(&self) -> ParseError {
+        ParseError {
+            message: format!(
+                "nested more than {MAX_HEIGHT} levels deep: use a `let` or a function for a part of it"
+            ),
+            span: self.peek().span,
+        }
+    }
+
+    /// Runs `f`, which parses one level below what is open.
+    fn nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.depth == MAX_HEIGHT {
+            return Err(self.too_deep());
+        }
+        self.depth += 1;
+        let outer = std::mem::take(&mut self.height);
+        let res = f(self);
+        self.depth -= 1;
+        let grown = res.and_then(|t| self.grow().map(|()| t));
+        self.height = self.height.max(outer);
+        grown
+    }
+
+    /// Notes that a new node is above the tree that was just built.
+    fn grow(&mut self) -> Result<(), ParseError> {
+        self.height += 1;
+        if self.height > MAX_HEIGHT {
+            return Err(self.too_deep());
+        }
+        Ok(())
+    }
+
     fn with_struct_lit<T>(&mut self, allow: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let prev = self.no_struct_lit;
         self.no_struct_lit = !allow;
@@ -125,6 +192,7 @@ impl Parser {
         if self.check(&TokenKind::Shr) {
             // Split `>>` into two `>` tokens for nested generics like `Box<Option<u64>>`
             self.tokens[self.pos].kind = TokenKind::Gt;
+            self.split_shr.push(self.pos);
             return Ok(());
         }
         Err(ParseError {
@@ -135,12 +203,14 @@ impl Parser {
 
     fn parse_type_params_opt(&mut self) -> Result<Vec<String>, ParseError> {
         let mut type_params = Vec::new();
+        let mut names = DistinctNames::new("type parameter");
         if self.eat(&TokenKind::Lt) {
             while !self.check(&TokenKind::Gt)
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, _) = self.expect_ident("type parameter")?;
+                let (tp, span) = self.expect_ident("type parameter")?;
+                names.add(&tp, span)?;
                 type_params.push(tp);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -157,43 +227,29 @@ impl Parser {
         if !self.check(&TokenKind::Lt) {
             return None;
         }
-        let saved_pos = self.pos;
-        let saved_tokens = self.tokens[saved_pos..].to_vec();
+        let (pos, height, splits) = (self.pos, self.height, self.split_shr.len());
+        let args = self.parse_expr_type_args();
+        if args.is_none() {
+            self.pos = pos;
+            self.height = height;
+            for at in self.split_shr.drain(splits..) {
+                self.tokens[at].kind = TokenKind::Shr;
+            }
+        }
+        args
+    }
+
+    fn parse_expr_type_args(&mut self) -> Option<String> {
         self.bump(); // consume `<`
         let mut args = Vec::new();
         loop {
-            match self.parse_type() {
-                Ok(t) => args.push(t),
-                Err(_) => {
-                    self.tokens.truncate(saved_pos);
-                    self.tokens.extend(saved_tokens);
-                    self.pos = saved_pos;
-                    return None;
-                }
-            }
+            args.push(self.parse_type().ok()?.display());
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
-        if self.expect_gt().is_err() {
-            self.tokens.truncate(saved_pos);
-            self.tokens.extend(saved_tokens);
-            self.pos = saved_pos;
-            return None;
-        }
-        if self.check(&TokenKind::LBrace) || self.check(&TokenKind::Dot) {
-            let joined = args
-                .iter()
-                .map(|t| t.display())
-                .collect::<Vec<_>>()
-                .join(",");
-            Some(joined)
-        } else {
-            self.tokens.truncate(saved_pos);
-            self.tokens.extend(saved_tokens);
-            self.pos = saved_pos;
-            None
-        }
+        self.expect_gt().ok()?;
+        (self.check(&TokenKind::LBrace) || self.check(&TokenKind::Dot)).then(|| args.join(","))
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {

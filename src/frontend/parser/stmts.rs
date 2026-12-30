@@ -1,12 +1,12 @@
 //! Block and statement parsing (`let`, assignments, `return`, `fail`, `if`, `while`, `for`, `par_for`, `parallel`, `spawn`, `arena`).
 
-use super::{ParseError, Parser};
+use super::{DistinctNames, ParseError, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 
 impl Parser {
     pub(super) fn parse_block(&mut self) -> Result<Block, ParseError> {
-        self.with_struct_lit(true, Self::parse_block_inner)
+        self.nested(|p| p.with_struct_lit(true, Self::parse_block_inner))
     }
 
     fn parse_block_inner(&mut self) -> Result<Block, ParseError> {
@@ -67,9 +67,25 @@ impl Parser {
                     let stmt = self.parse_if_stmt()?;
                     if self.check(&TokenKind::RBrace) {
                         tail = end_with_if(&mut stmts, stmt);
-                    } else {
-                        stmts.push(stmt);
+                        break;
                     }
+                    if has_value(&stmt)
+                        && !self.eat(&TokenKind::Semi)
+                        && matches!(
+                            self.peek().kind,
+                            TokenKind::Minus
+                                | TokenKind::LParen
+                                | TokenKind::LBracket
+                                | TokenKind::Pipe
+                                | TokenKind::OrOr
+                        )
+                    {
+                        return Err(ParseError {
+                            message: "this could go on with the value of the `if` before it, or start a new expression: put the `if` in parentheses, or a `;` after it".into(),
+                            span: self.peek().span,
+                        });
+                    }
+                    stmts.push(stmt);
                 }
                 _ => {
                     let expr = self.parse_expr()?;
@@ -182,6 +198,7 @@ impl Parser {
         // Tuple destructuring: `let (a, mut b, _) [: (T0, T1, T2)] = expr;`
         if self.eat(&TokenKind::LParen) {
             let mut bindings: Vec<(bool, Option<String>, Span)> = Vec::new();
+            let mut names = DistinctNames::new("tuple binding");
             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
                 let bspan = self.peek().span;
                 if self.eat(&TokenKind::Underscore) {
@@ -189,6 +206,7 @@ impl Parser {
                 } else {
                     let is_mut = self.eat(&TokenKind::Mut);
                     let (bname, nspan) = self.expect_ident("tuple binding name")?;
+                    names.add(&bname, nspan)?;
                     bindings.push((is_mut, Some(bname), nspan));
                 }
                 if !self.eat(&TokenKind::Comma) {
@@ -338,7 +356,7 @@ impl Parser {
         let else_blk = if self.eat(&TokenKind::Else) {
             if self.check(&TokenKind::If) {
                 let mut stmts = Vec::new();
-                let tail = end_with_if(&mut stmts, self.parse_if_stmt()?);
+                let tail = end_with_if(&mut stmts, self.nested(Self::parse_if_stmt)?);
                 Some(Block { stmts, tail, span })
             } else {
                 Some(self.parse_block()?)
@@ -394,6 +412,10 @@ impl Parser {
                 let (v, vs) = self.expect_ident("map value variable")?;
                 Some((v, vs))
             };
+            let mut names = DistinctNames::new("loop variable");
+            for (name, span) in k_bind.iter().chain(&v_bind) {
+                names.add(name, *span)?;
+            }
             let _ = self.eat(&TokenKind::Comma);
             self.expect(&TokenKind::RParen, "')'")?;
             self.expect(&TokenKind::In, "'in'")?;
@@ -684,6 +706,12 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(Stmt::Parallel { body, span })
     }
+}
+
+/// Whether a branch of an `if` gives a value.
+fn has_value(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::If { then_blk, else_blk, .. }
+        if then_blk.tail.is_some() || else_blk.as_ref().is_some_and(|b| b.tail.is_some()))
 }
 
 /// Ends a block with an `if`. It is the value of the block if a branch gives a value and every
