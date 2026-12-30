@@ -96,6 +96,137 @@ fn invalid_string_operations() {
     }
 }
 
+/// Pushes `part` to a buffer that has the text "ab". `main` returns 42 if the text is then `text`.
+fn pushes(part: &str, text: &str) -> String {
+    format!(
+        r#"module pushes
+fn text(sb: StrBuf) -> str {{ sb.as_str() }}
+fn grow(mut sb: StrBuf) -> u64 {{ sb.push_str("xy"); sb.len() }}
+fn main() -> u64 {{
+    let name = "ax";
+    let u = 7;
+    let i: i64 = -3;
+    let x = 1.5;
+    let b = true;
+    let mut sb = StrBuf.new();
+    sb.push_str("ab");
+    sb.push_str(f"{part}");
+    if Str.eq(sb.as_str(), "{text}") {{ 42 }} else {{ 100 + sb.len() }}
+}}"#
+    )
+}
+
+#[test]
+fn push_str_evaluates_every_part_before_it_appends() {
+    for (part, text) in [
+        ("<{sb.len()}>", "ab<2>"),
+        ("{sb.as_str()}-{sb.as_str()}", "abab-ab"),
+        ("<{text(sb)}>", "ab<ab>"),
+        ("<{grow(mut sb)}>", "abxy<4>"),
+    ] {
+        engines::agree(&pushes(part, text), 42);
+    }
+    // Wasm has no f64.
+    for (part, text) in [
+        ("{name}|{u}|{i}|{x}|{b}", "abax|7|-3|1.5|true"),
+        ("{u}|{i}|{x}|{b}|{name}", "ab7|-3|1.5|true|ax"),
+    ] {
+        engines::runs(&pushes(part, text), engines::ALL, "42");
+    }
+}
+
+/// Runs `main.ax` and returns the exit code, stdout and stderr.
+fn run(source: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("axiom-no-text-{}-{id}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("main.ax"), source).unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(&root)
+        .env("TMPDIR", &root)
+        .args([args[0], "main.ax"])
+        .args(&args[1..])
+        .stdout(fs::File::create(root.join("stdout")).unwrap())
+        .stderr(fs::File::create(root.join("stderr")).unwrap())
+        .status()
+        .unwrap();
+    let text = |name| String::from_utf8_lossy(&fs::read(root.join(name)).unwrap()).into_owned();
+    let result = (status.code(), text("stdout"), text("stderr"));
+    fs::remove_dir_all(root).unwrap();
+    result
+}
+
+#[test]
+fn only_numbers_bools_and_strings_have_a_text() {
+    let program = |value: &str, print: &str| {
+        format!(
+            r#"module no_text
+struct P {{ x: u64, y: u64 }}
+enum Color {{ Red, Green }}
+fn counts() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m.set(1, 2); m }}
+fn main() -> u64 uses {{ Console }} {{
+    Console.print("ran");
+    let v = {value};
+    {print}
+    42
+}}"#
+        )
+    };
+    for value in [
+        "P { x: 5, y: 6 }",
+        "(5, 6)",
+        "Color.Green",
+        "Option<u64>.Some { value: 7 }",
+        "[5, 6]",
+        "counts()",
+    ] {
+        // Without the text, the program is good.
+        engines::runs(&program(value, ""), engines::ALL, "42");
+        for print in [
+            "Console.print(v);",
+            r#"Console.print(f"{v}");"#,
+            r#"let mut sb = StrBuf.new(); sb.push_str(f"{v}"); Console.print(sb.as_str());"#,
+        ] {
+            let source = program(value, print);
+            for args in &engines::ALL[1..] {
+                let (exit, out, err) = run(&source, args);
+                let report = format!("{args:?}: {source}\n{exit:?}\nstdout: {out}\nstderr: {err}");
+                assert!(!out.lines().any(|line| line == "ran"), "{report}");
+                match exit {
+                    Some(1) => assert!(
+                        err.contains("line 8: ") && err.contains("has no text"),
+                        "{report}"
+                    ),
+                    // `check` refuses the program before the build.
+                    Some(2) => {}
+                    _ => panic!("{report}"),
+                }
+            }
+        }
+    }
+
+    let scalars = r#"module scalars
+type Count = u64;
+type Delta = i64;
+type Ratio = f64;
+type Flag = bool;
+type Name = str;
+fn main() -> u64 uses { Console } {
+    let c: Count = 7;
+    let d: Delta = -3;
+    let r: Ratio = 1.5;
+    let f: Flag = true;
+    let n: Name = "ax";
+    Console.print(c, d, r, f, n);
+    if Str.eq(f"{c} {d} {r} {f} {n}", "7 -3 1.5 true ax") { 42 } else { 0 }
+}"#;
+    engines::runs(scalars, engines::ALL, "42");
+}
+
 #[test]
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),

@@ -1,3 +1,7 @@
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
 use std::fs;
 use std::process::Command;
 
@@ -130,6 +134,82 @@ fn requires_only_callee_is_unchecked_and_caller_proves_both_obligations() {
             && line.contains("(2/2 obligations proven)")),
         "{report}"
     );
+}
+
+#[test]
+fn literal_fields_are_evaluated_in_the_order_they_are_written() {
+    let program = |body: &str| {
+        format!(
+            "module order
+struct Size {{ width: u64, height: u64 }}
+enum One {{ Some {{ a: u64 }}, None }}
+struct Holder {{ x: u64, one: One }}
+struct Outer {{ x: u64, pair: (u64, u64), size: Size }}
+fn next(mut c: u64) -> u64 {{ c = c + 1; c }}
+fn main() -> u64 {{
+    let mut c = 0;
+    {body}
+}}"
+        )
+    };
+    for (body, value) in [
+        (
+            "let s = Size { height: next(mut c), width: next(mut c) };
+    s.height * 10 + s.width",
+            12,
+        ),
+        (
+            "let h = Holder { one: One.Some { a: next(mut c) }, x: next(mut c) };
+    let a = match h.one { One.Some(p) => p.a, One.None => 0 };
+    a * 10 + h.x",
+            12,
+        ),
+        (
+            "let o = Outer {
+        size: Size { height: next(mut c), width: next(mut c) },
+        pair: (next(mut c), next(mut c)),
+        x: next(mut c)
+    };
+    let (p, q) = o.pair;
+    o.size.height * 10000 + o.size.width * 1000 + p * 100 + q * 10 + o.x",
+            12345,
+        ),
+    ] {
+        engines::agree(&program(body), value);
+    }
+
+    // The direct engines and Wasm refuse a variant with more than one field.
+    let variant = "module order
+enum Two { Both { a: u64, b: u64 }, None }
+fn next(mut c: u64) -> u64 { c = c + 1; c }
+fn main() -> u64 {
+    let mut c = 0;
+    let t = Two.Both { b: next(mut c), a: next(mut c) };
+    match t { Two.Both(p) => p.b * 10 + p.a, Two.None => 0 }
+}";
+    let llvm = engines::ALL[engines::ALL.len() - 1];
+    engines::runs(variant, &[&["run"], llvm], "12");
+}
+
+#[test]
+fn a_contract_proven_over_a_reordered_literal_is_true_on_every_engine() {
+    let source = "module proven
+struct P { a: u64, b: u64 }
+fn dec(mut k: u64) -> u64 ensures |r| { r == old(k), k == 0 } { let r = k; k = 0; r }
+fn g(k0: u64) -> u64 requires { k0 == 5 } ensures |r| { r == 5 } {
+    let mut k = k0;
+    let p = P { b: dec(mut k), a: dec(mut k) };
+    p.b
+}
+fn main() -> u64 { g(5) }";
+    let (report, _) = support::cli(source, &["check"], 0);
+    assert!(
+        report.lines().any(|line| line.contains(" g#")
+            && line.contains("Proven")
+            && line.contains("(1/1 obligations proven)")),
+        "{report}"
+    );
+    engines::agree(source, 5);
 }
 
 const DROP_BRANCHES: &str = r#"module branch_owners
