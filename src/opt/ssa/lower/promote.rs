@@ -94,6 +94,9 @@ pub(super) fn optimize_full_ssa(
 /// per-field scalar `Alloca`s so `promote_single_store_allocas` & `promote_multi_store_scalar_allocas`
 /// lift hot mutable local structs completely into registers / loop Phi nodes with zero stack traffic.
 fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> bool {
+    if structs.is_empty() {
+        return false;
+    }
     let scalar_ssa_ty = |ty: &TypeExpr| -> Option<(TypeExpr, SsaType)> {
         let u = unwrap_ty(ty);
         match u {
@@ -107,12 +110,8 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
 
     // 1. Collect candidate struct allocas.
     let mut cands: BTreeMap<ValueId, (String, Vec<(TypeExpr, SsaType)>)> = BTreeMap::new();
-    let mut struct_init_fields: HashMap<ValueId, (String, Vec<ValueId>)> = HashMap::new();
     for bb in &ssa.blocks {
         for inst in &bb.insts {
-            if let SsaOp::StructInit { name, fields } = &inst.op {
-                struct_init_fields.insert(inst.id, (name.clone(), fields.clone()));
-            }
             if let SsaOp::Alloca(aty) = &inst.op {
                 if let TypeExpr::Named(sname) = unwrap_ty(aty) {
                     if let Some(sdef) = structs.get(sname.as_str()) {
@@ -142,11 +141,15 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
 
     // 2. Escape & usage analysis across all blocks.
     let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
+    let mut struct_init_fields: HashMap<ValueId, (String, Vec<ValueId>)> = HashMap::new();
     let mut loads_of: HashMap<ValueId, ValueId> = HashMap::new();
     let mut field_addrs: HashMap<ValueId, (ValueId, usize)> = HashMap::new();
     for bb in &ssa.blocks {
         for inst in &bb.insts {
             match &inst.op {
+                SsaOp::StructInit { name, fields } => {
+                    struct_init_fields.insert(inst.id, (name.clone(), fields.clone()));
+                }
                 SsaOp::Load { ptr, .. } if cands.contains_key(ptr) => {
                     loads_of.insert(inst.id, *ptr);
                 }
@@ -236,7 +239,7 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
                     }
                 }
                 other => {
-                    for opnd in other.operands() {
+                    other.visit_operands(|opnd| {
                         if cands.contains_key(&opnd) {
                             escaped.insert(opnd);
                         }
@@ -246,7 +249,7 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
                         if let Some(&(aid, _)) = field_addrs.get(&opnd) {
                             escaped.insert(aid);
                         }
-                    }
+                    });
                 }
             }
         }
@@ -454,16 +457,8 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
 /// accumulators into real `Phi` nodes eligible for LICM/GVN/SCCP and register pinning.
 fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<ValueId>) {
     let mut alloca_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
-    let mut val_tys: HashMap<ValueId, SsaType> = HashMap::new();
-    for (_, pty, pid) in &ssa.params {
-        val_tys.insert(*pid, pty.clone());
-    }
     for bb in &ssa.blocks {
-        for phi in &bb.phis {
-            val_tys.insert(phi.id, phi.ty.clone());
-        }
         for inst in &bb.insts {
-            val_tys.insert(inst.id, inst.ty.clone());
             if let SsaOp::Alloca(aty) = &inst.op {
                 if !protected.contains(&inst.id) {
                     let scalar = match unwrap_ty(aty) {
@@ -489,6 +484,7 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
     ssa.compute_dominance_frontiers();
 
     let reachable: BTreeSet<BlockId> = ssa.compute_rpo().into_iter().collect();
+    let val_tys = ssa.value_types_map();
     let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
     let mut def_blocks: HashMap<ValueId, BTreeSet<BlockId>> = HashMap::new();
     let mut has_load: BTreeSet<ValueId> = BTreeSet::new();
@@ -508,7 +504,7 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
                         escaped.insert(*val);
                     }
                     if let Some(aty) = alloca_tys.get(ptr) {
-                        if val_tys.get(val) != Some(aty) {
+                        if val_tys[*val] != Some(aty) {
                             escaped.insert(*ptr);
                         } else if reachable.contains(&bb.id) {
                             def_blocks.entry(*ptr).or_default().insert(bb.id);
@@ -525,11 +521,11 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
                     }
                 }
                 other => {
-                    for opnd in other.operands() {
+                    other.visit_operands(|opnd| {
                         if alloca_tys.contains_key(&opnd) {
                             escaped.insert(opnd);
                         }
-                    }
+                    });
                 }
             }
         }
@@ -756,20 +752,16 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
                 *v = resolve(*v);
             }
         }
-        let mut kept = Vec::with_capacity(bb.insts.len());
-        for mut inst in bb.insts.drain(..) {
-            if promoted_allocas.contains(&inst.id) {
-                continue;
-            }
-            match &inst.op {
-                SsaOp::Load { ptr, .. } if promoted_allocas.contains(ptr) => continue,
-                SsaOp::Store { ptr, .. } if promoted_allocas.contains(ptr) => continue,
-                _ => {}
+        bb.insts.retain_mut(|inst| {
+            if promoted_allocas.contains(&inst.id)
+                || matches!(&inst.op, SsaOp::Load { ptr, .. } | SsaOp::Store { ptr, .. }
+                    if promoted_allocas.contains(ptr))
+            {
+                return false;
             }
             inst.op.remap_operands(&global_remap);
-            kept.push(inst);
-        }
-        bb.insts = kept;
+            true
+        });
         match &mut bb.term {
             Terminator::Branch { cond, .. } => *cond = resolve(*cond),
             Terminator::Return(Some(v)) => *v = resolve(*v),
@@ -783,16 +775,8 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
 /// traffic across LLVM, ARM64 Full-SSA, and x86_64 Full-SSA uniformly.
 fn promote_single_store_allocas(ssa: &mut SsaFn) {
     let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
-    let mut val_tys: HashMap<ValueId, SsaType> = HashMap::new();
-    for (_, pty, pid) in &ssa.params {
-        val_tys.insert(*pid, pty.clone());
-    }
     for bb in &ssa.blocks {
-        for phi in &bb.phis {
-            val_tys.insert(phi.id, phi.ty.clone());
-        }
         for inst in &bb.insts {
-            val_tys.insert(inst.id, inst.ty.clone());
             if matches!(inst.op, SsaOp::Alloca(_)) {
                 alloca_ids.insert(inst.id);
             }
@@ -802,9 +786,10 @@ fn promote_single_store_allocas(ssa: &mut SsaFn) {
         return;
     }
 
+    let val_tys = ssa.value_types_map();
     let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
     let mut stores: HashMap<ValueId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
-    let mut loads: HashMap<ValueId, Vec<(BlockId, usize, ValueId, SsaType)>> = HashMap::new();
+    let mut loads: HashMap<ValueId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
 
     for bb in &ssa.blocks {
         for phi in &bb.phis {
@@ -826,18 +811,15 @@ fn promote_single_store_allocas(ssa: &mut SsaFn) {
                 }
                 SsaOp::Load { ptr, .. } => {
                     if alloca_ids.contains(ptr) {
-                        loads
-                            .entry(*ptr)
-                            .or_default()
-                            .push((bb.id, idx, inst.id, inst.ty.clone()));
+                        loads.entry(*ptr).or_default().push((bb.id, idx, inst.id));
                     }
                 }
                 other => {
-                    for opnd in other.operands() {
+                    other.visit_operands(|opnd| {
                         if alloca_ids.contains(&opnd) {
                             escaped.insert(opnd);
                         }
-                    }
+                    });
                 }
             }
         }
@@ -870,13 +852,13 @@ fn promote_single_store_allocas(ssa: &mut SsaFn) {
         if sbb != ssa.entry && ssa.idom.get(sbb).copied().flatten().is_none() {
             continue;
         }
-        let Some(sty) = val_tys.get(&sval) else {
+        let Some(sty) = val_tys[sval] else {
             continue;
         };
         let empty = Vec::new();
         let ld_list = loads.get(&aid).unwrap_or(&empty);
-        let all_dominated_and_same_ty = ld_list.iter().all(|(lbb, lidx, _, lty)| {
-            if lty != sty {
+        let all_dominated_and_same_ty = ld_list.iter().all(|(lbb, lidx, lid)| {
+            if val_tys[*lid] != Some(sty) {
                 return false;
             }
             if *lbb != ssa.entry && ssa.idom.get(*lbb).copied().flatten().is_none() {
@@ -893,7 +875,7 @@ fn promote_single_store_allocas(ssa: &mut SsaFn) {
         }
         dead_insts.insert(aid);
         dead_stores.insert((sbb, sidx));
-        for &(_, _, lid, _) in ld_list {
+        for &(_, _, lid) in ld_list {
             remap.insert(lid, sval);
             dead_insts.insert(lid);
         }
@@ -919,15 +901,16 @@ fn promote_single_store_allocas(ssa: &mut SsaFn) {
                 *v = resolve(*v);
             }
         }
-        let mut kept = Vec::with_capacity(bb.insts.len());
-        for (idx, mut inst) in bb.insts.drain(..).enumerate() {
+        let mut original_idx = 0;
+        bb.insts.retain_mut(|inst| {
+            let idx = original_idx;
+            original_idx += 1;
             if dead_insts.contains(&inst.id) || dead_stores.contains(&(bb.id, idx)) {
-                continue;
+                return false;
             }
             inst.op.remap_operands(&remap);
-            kept.push(inst);
-        }
-        bb.insts = kept;
+            true
+        });
         match &mut bb.term {
             Terminator::Branch { cond, .. } => *cond = resolve(*cond),
             Terminator::Return(Some(v)) => *v = resolve(*v),

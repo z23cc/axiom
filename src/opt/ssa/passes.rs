@@ -152,7 +152,7 @@ impl SsaFn {
         }))
     }
 
-    fn value_types_map(&self) -> Vec<Option<&SsaType>> {
+    pub(super) fn value_types_map(&self) -> Vec<Option<&SsaType>> {
         let mut types = vec![None; self.next_val];
         for (id, ty) in self.value_types() {
             types[id] = Some(ty);
@@ -191,41 +191,6 @@ impl SsaFn {
                 Terminator::Return(_) | Terminator::Unreachable
             );
         let mut lat = vec![Lat::Top; self.next_val];
-        let mut exec_edges: BTreeSet<(BlockId, BlockId)> = BTreeSet::new();
-        let mut exec_blocks = vec![false; self.blocks.len()];
-        let mut cfg_wl: VecDeque<BlockId> = VecDeque::new();
-        let mut in_cfg_wl: Vec<bool> = vec![false; self.blocks.len()];
-        let mut ssa_wl = Vec::new();
-
-        // Build deduplicated def-use map (`ValueId -> unique BlockIds`)
-        let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
-        // SSA definitions precede their uses in a straight-line function.
-        // No backedge can revise them, so one forward evaluation suffices.
-        if !linear {
-            for bb in &self.blocks {
-                let mut add_use = |v: ValueId, bid: BlockId| {
-                    let entry = uses.entry(v).or_default();
-                    if entry.last().copied() != Some(bid) {
-                        entry.push(bid);
-                    }
-                };
-                for phi in &bb.phis {
-                    for &(_, v) in &phi.incoming {
-                        add_use(v, bb.id);
-                    }
-                }
-                for inst in &bb.insts {
-                    inst.op.visit_operands(|v| add_use(v, bb.id));
-                }
-                if let Terminator::Branch { cond, .. } = bb.term {
-                    add_use(cond, bb.id);
-                }
-            }
-        }
-        exec_blocks[self.entry] = true;
-        cfg_wl.push_back(self.entry);
-        in_cfg_wl[self.entry] = true;
-
         let eval_inst = |inst: &SsaInst, lat: &[Lat]| -> Lat {
             let get = |v: ValueId| lat[v].clone();
             match &inst.op {
@@ -306,19 +271,64 @@ impl SsaFn {
             }
         };
 
+        let mut exec_edges: BTreeSet<(BlockId, BlockId)> = BTreeSet::new();
+        let mut exec_blocks = Vec::new();
+        let mut cfg_wl: VecDeque<BlockId> = VecDeque::new();
+        let mut in_cfg_wl: Vec<bool> = Vec::new();
+        let mut ssa_wl = Vec::new();
+
+        // A flat chain per definition avoids one allocation per used value.
+        // Prepend blocks in reverse so worklist order stays deterministic.
+        let mut first_use = Vec::new();
+        let mut uses: Vec<(BlockId, usize)> = Vec::new();
+        if !linear {
+            first_use.resize(self.next_val, usize::MAX);
+            uses.reserve(self.next_val);
+            for bb in self.blocks.iter().rev() {
+                let mut add_use = |v: ValueId, bid: BlockId| {
+                    let head = first_use[v];
+                    if head == usize::MAX || uses[head].0 != bid {
+                        first_use[v] = uses.len();
+                        uses.push((bid, head));
+                    }
+                };
+                for phi in &bb.phis {
+                    for &(_, v) in &phi.incoming {
+                        add_use(v, bb.id);
+                    }
+                }
+                for inst in &bb.insts {
+                    inst.op.visit_operands(|v| add_use(v, bb.id));
+                }
+                if let Terminator::Branch { cond, .. } = bb.term {
+                    add_use(cond, bb.id);
+                }
+            }
+            exec_blocks.resize(self.blocks.len(), false);
+            in_cfg_wl.resize(self.blocks.len(), false);
+            exec_blocks[self.entry] = true;
+            cfg_wl.push_back(self.entry);
+            in_cfg_wl[self.entry] = true;
+        } else {
+            // Straight-line SSA is already in definition order.
+            for inst in &self.blocks[self.entry].insts {
+                lat[inst.id] = eval_inst(inst, &lat);
+            }
+        }
+
         let mut iter_guard = 0usize;
         loop {
             // Batch changed values so a long block is not rescanned once per
             // instruction. Each live user block enters the next batch once.
             if cfg_wl.is_empty() {
                 for v in ssa_wl.drain(..) {
-                    if let Some(ubbs) = uses.get(&v) {
-                        for &ub in ubbs {
-                            if exec_blocks[ub] && !in_cfg_wl[ub] {
-                                in_cfg_wl[ub] = true;
-                                cfg_wl.push_back(ub);
-                            }
+                    let mut next = first_use[v];
+                    while let Some(&(ub, tail)) = uses.get(next) {
+                        if exec_blocks[ub] && !in_cfg_wl[ub] {
+                            in_cfg_wl[ub] = true;
+                            cfg_wl.push_back(ub);
                         }
+                        next = tail;
                     }
                 }
             }
@@ -352,9 +362,7 @@ impl SsaFn {
                 let nv = eval_inst(inst, &lat);
                 if nv != lat[inst.id] {
                     lat[inst.id] = nv;
-                    if !linear {
-                        ssa_wl.push(inst.id);
-                    }
+                    ssa_wl.push(inst.id);
                 }
             }
 
@@ -389,7 +397,7 @@ impl SsaFn {
         // Materialize folded constants & prune constant branches!
         let mut cfg_changed = false;
         for bb in &mut self.blocks {
-            if !exec_blocks[bb.id] {
+            if !linear && !exec_blocks[bb.id] {
                 continue;
             }
             for inst in &mut bb.insts {
@@ -524,9 +532,29 @@ impl SsaFn {
     pub fn run_value_range_propagation(&mut self) {
         // The only outputs are strength reductions and proven checked
         // arithmetic. Most pure wrapping or bitwise kernels need neither.
+        let mut local_vecs = BTreeSet::new();
         let mut needs_range = false;
         let mut has_division = false;
         for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
+            match &inst.op {
+                SsaOp::MethodCall {
+                    receiver_val: None,
+                    receiver_name,
+                    method,
+                    ..
+                } if receiver_name == "Vec"
+                    && matches!(method.as_str(), "new" | "with_capacity") =>
+                {
+                    local_vecs.insert(inst.id);
+                }
+                SsaOp::RuntimeCall { callee, .. }
+                    if matches!(callee.as_str(), "axiom_vec_new" | "axiom_vec_with_capacity")
+                        && matches!(&inst.ty, SsaType::Ptr(name) if name == "Vec") =>
+                {
+                    local_vecs.insert(inst.id);
+                }
+                _ => {}
+            }
             if inst.ty == SsaType::U64 {
                 match inst.op {
                     SsaOp::BinOp {
@@ -551,36 +579,10 @@ impl SsaFn {
 
         // Phase 2: Identify locally created `Vec` handles whose elements are ONLY written inside
         // this function via `push`/`push_unchecked`/`VecSet` (never escaped to mutating calls).
-        let mut local_vecs: BTreeSet<ValueId> = BTreeSet::new();
-        for bb in &self.blocks {
-            for inst in &bb.insts {
-                match &inst.op {
-                    SsaOp::MethodCall {
-                        receiver_val: None,
-                        receiver_name,
-                        method,
-                        ..
-                    } if receiver_name == "Vec"
-                        && matches!(method.as_str(), "new" | "with_capacity") =>
-                    {
-                        local_vecs.insert(inst.id);
-                    }
-                    SsaOp::RuntimeCall { callee, .. }
-                        if matches!(
-                            callee.as_str(),
-                            "axiom_vec_new" | "axiom_vec_with_capacity"
-                        ) && inst.ty == SsaType::Ptr("Vec".into()) =>
-                    {
-                        local_vecs.insert(inst.id);
-                    }
-                    _ => {}
-                }
-            }
-        }
         let mut vec_writes: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
         let mut escaped_vecs: BTreeSet<ValueId> = BTreeSet::new();
-        for bb in &self.blocks {
-            for inst in &bb.insts {
+        if !local_vecs.is_empty() {
+            for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
                 match &inst.op {
                     SsaOp::MethodCall {
                         receiver_val: Some(rv),
@@ -618,14 +620,13 @@ impl SsaFn {
                                     | "axiom_vec_reserve"
                                     | "axiom_vec_drop"
                             ) => {}
-                    _ if !local_vecs.is_empty() => {
+                    _ => {
                         inst.op.visit_operands(|op| {
                             if local_vecs.contains(&op) {
                                 escaped_vecs.insert(op);
                             }
                         });
                     }
-                    _ => {}
                 }
             }
         }
@@ -640,7 +641,7 @@ impl SsaFn {
             self.rebuild_cfg_edges();
             self.compute_dominators();
         }
-        let mut ranges: HashMap<ValueId, (u64, u64)> = HashMap::new();
+        let mut ranges = vec![None; self.next_val];
         let mut vec_elem_ranges: HashMap<ValueId, (u64, u64)> = HashMap::new();
 
         let val_tys = self.value_types_map();
@@ -701,10 +702,10 @@ impl SsaFn {
         // Compute narrowed interval for `v` at block `bid` using all dominating branch guards.
         let effective_range = |v: ValueId,
                                bid: BlockId,
-                               ranges: &HashMap<ValueId, (u64, u64)>,
+                               ranges: &[Option<(u64, u64)>],
                                facts: &[(BlockId, ValueId, u64, u64)]|
          -> (u64, u64) {
-            let (mut lo, mut hi) = ranges.get(&v).copied().unwrap_or((0, u64::MAX));
+            let (mut lo, mut hi) = ranges[v].unwrap_or((0, u64::MAX));
             for &(guard_bb, fv, flo, fhi) in facts {
                 if fv == v && self.dominates(guard_bb, bid) {
                     let nlo = lo.max(flo);
@@ -725,8 +726,8 @@ impl SsaFn {
             // Rebuild dominating-branch narrowing facts from current ranges.
             branch_facts.clear();
             for &(guard_bb, op, lhs, rhs) in &guarded_edges {
-                let (l1, h1) = ranges.get(&lhs).copied().unwrap_or((0, u64::MAX));
-                let (l2, h2) = ranges.get(&rhs).copied().unwrap_or((0, u64::MAX));
+                let (l1, h1) = ranges[lhs].unwrap_or((0, u64::MAX));
+                let (l2, h2) = ranges[rhs].unwrap_or((0, u64::MAX));
                 match op {
                     BinOp::Lt => {
                         if h2 > 0 {
@@ -778,7 +779,7 @@ impl SsaFn {
                 let mut unknown = false;
                 if let Some(ws) = vec_writes.get(&vv) {
                     for &w in ws {
-                        if let Some(&r) = ranges.get(&w) {
+                        if let Some(r) = ranges[w] {
                             acc = join(acc, Some(r));
                         } else {
                             unknown = true;
@@ -808,7 +809,7 @@ impl SsaFn {
                         if inv == phi.id {
                             continue;
                         }
-                        if ranges.contains_key(&inv) {
+                        if ranges[inv].is_some() {
                             let r = effective_range(inv, pred, &ranges, &branch_facts);
                             acc = join(acc, Some(r));
                         } else if round >= 1 {
@@ -824,7 +825,7 @@ impl SsaFn {
                     };
                     // Sound widening for loop-carried Phis: if a Phi's interval strictly grows
                     // on a subsequent fixpoint round, immediately widen the growing endpoint(s).
-                    if let Some(&(old_lo, old_hi)) = ranges.get(&phi.id) {
+                    if let Some((old_lo, old_hi)) = ranges[phi.id] {
                         if next.0 < old_lo {
                             next.0 = 0;
                         }
@@ -832,8 +833,8 @@ impl SsaFn {
                             next.1 = u64::MAX;
                         }
                     }
-                    if ranges.get(&phi.id) != Some(&next) {
-                        ranges.insert(phi.id, next);
+                    if ranges[phi.id] != Some(next) {
+                        ranges[phi.id] = Some(next);
                         changed = true;
                     }
                 }
@@ -907,8 +908,8 @@ impl SsaFn {
                         }
                         _ => (0, u64::MAX),
                     };
-                    if ranges.get(&inst.id) != Some(&next) {
-                        ranges.insert(inst.id, next);
+                    if ranges[inst.id] != Some(next) {
+                        ranges[inst.id] = Some(next);
                         changed = true;
                     }
                 }
