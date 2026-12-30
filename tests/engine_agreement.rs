@@ -299,9 +299,75 @@ fn concurrent_writes_to_out_stay_whole() {
             }
             if low == 20000 && high == 20000 { 42 } else { 2 }
         }"#;
-    // The JIT has no `Out`, and this many turns exhaust the fuel of the interpreter.
-    for args in ALL.iter().filter(|args| args[0] == "build") {
-        runs(source, &[args], "42");
+    // This many turns exhaust the fuel of the interpreter, which is the first engine.
+    runs(source, &ALL[1..], "42");
+}
+
+/// The lines that the program prints, without what the command says around them.
+fn printed(source: &str, args: &[&str]) -> String {
+    let (out, _) = support::cli(source, args, 0);
+    let from = out.find("---\n").map_or(0, |at| at + 4);
+    let to = out.trim_end().rfind('\n').map_or(0, |at| at + 1);
+    out[from..to].to_string()
+}
+
+#[test]
+fn each_line_of_console_print_is_whole() {
+    let source = r#"module lines
+        fn main() -> u64 uses { Console, Task } {
+            for t in 0..8 {
+                spawn { for i in 0..400 { Console.print("task", t, "line", i, "end"); } }
+            }
+            Task.join_all();
+            42
+        }"#;
+    let mut expected: Vec<String> = (0..8)
+        .flat_map(|t| (0..400).map(move |i| format!("task {t} line {i} end")))
+        .collect();
+    expected.sort();
+    for args in ALL {
+        let out = printed(source, args);
+        let mut lines: Vec<&str> = out.lines().collect();
+        lines.sort();
+        let other = lines.iter().find(|l| !expected.iter().any(|e| e == *l));
+        assert!(
+            lines == expected,
+            "{args:?}: {} lines, {other:?}",
+            lines.len()
+        );
+    }
+}
+
+#[test]
+fn console_print_writes_the_same_bytes_on_every_engine() {
+    // The runtime has room for 256 bytes of a line with its newline. A longer line moves.
+    let source = r#"module bytes
+        fn main() -> u64 uses { Console } {
+            let negative: i64 = -9223372036854775807;
+            Console.print("s", 18446744073709551615, negative, true, 1.5);
+            let mut t = StrBuf.new();
+            for _i in 0..253 { t.push_byte(120); }
+            Console.print(t.as_str(), 1);
+            t.push_byte(120);
+            Console.print(t.as_str(), 1);
+            t.push_byte(120);
+            Console.print(t.as_str(), 1);
+            for _i in 0..5000 { t.push_byte(120); }
+            Console.print(false, t.as_str(), negative, 2.5);
+            Console.print("short", 7);
+            42
+        }"#;
+    let x = |n| "x".repeat(n);
+    let expected = format!(
+        "s 18446744073709551615 -9223372036854775807 true 1.5\n{} 1\n{} 1\n{} 1\n\
+         false {} -9223372036854775807 2.5\nshort 7\n",
+        x(253),
+        x(254),
+        x(255),
+        x(5255),
+    );
+    for args in ALL {
+        assert_eq!(printed(source, args), expected, "{args:?}");
     }
 }
 
