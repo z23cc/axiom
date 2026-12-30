@@ -901,6 +901,78 @@ fn the_value_at_the_end_of_a_parallel_block_runs() {
     );
 }
 
+const CHANNELS: &str = "module m
+struct P { x: u64, y: u64 }
+fn got(c: Channel<u64>) -> u64 { c.recv() + 1 }
+fn give(c: Channel<u64>, n: u64) -> u64 { c.send(n); n }
+fn sum(v: Vec<u64>) -> u64 { let mut s = 0; for x in v { s += x; } s }";
+
+/// The other engines run the branches in order, and there the first one waits without an end.
+#[test]
+fn each_let_of_a_parallel_block_is_a_branch_on_llvm() {
+    for (branches, value) in [
+        ("let a = d.send(got(c)); let b = give(c, i);", "1275"),
+        // Each branch waits for the next one.
+        (
+            "let p = P { x: give(d, got(c)), y: i };
+             let v: Vec<u64> = [got(e), give(c, i)];
+             let b = give(e, i);",
+            "1275",
+        ),
+    ] {
+        let source = format!(
+            "{CHANNELS}
+             fn main() -> u64 {{
+                 let c = Channel<u64>.new(); let d = Channel<u64>.new(); let e = Channel<u64>.new();
+                 let mut s = 0;
+                 for i in 0..50 {{ parallel {{ {branches} }} s += d.recv(); }}
+                 s
+             }}"
+        );
+        runs(&source, &ALL[ALL.len() - 1..], value);
+    }
+}
+
+#[test]
+fn a_let_in_a_parallel_block_keeps_its_effects_and_its_value() {
+    let sends = format!(
+        "{CHANNELS}
+         fn main() -> u64 {{
+             let c = Channel<u64>.new(); let d = Channel<u64>.new();
+             let e = Channel<u64>.new(); let f = Channel<u64>.new();
+             let mut s = 0;
+             for i in 0..50 {{
+                 parallel {{
+                     let a = give(c, i);
+                     let p = P {{ x: give(d, i * 2), y: i }};
+                     let v: Vec<u64> = [give(e, i * 3), i, give(e, 7)];
+                     let b = f.send(sum([i, i + 1, i + 2]));
+                 }}
+                 s += c.recv() * 1000000 + d.recv() * 10000 + e.recv() * e.recv() + f.recv();
+             }}
+             s + c.len() + d.len() + e.len() + f.len()
+         }}"
+    );
+    runs(&sends, ALL, "1249529550");
+    // The value at the end of the block reads them, and the outer names keep their values.
+    let values = "module m
+         struct P { x: u64, y: u64 }
+         fn made(k: u64) -> Vec<u64> { [k, k * 2, k * 3] }
+         fn put(mut p: P, n: u64) { p.x = n; }
+         fn main() -> u64 {
+             let k = 3; let p = P { x: 9, y: 8 }; let v: Vec<u64> = [1];
+             let mut out = P { x: 0, y: 4 }; let mut n = 0;
+             parallel {
+                 let p = P { x: k, y: k + 1 };
+                 let v = made(k);
+                 for i in 0..5 { n += i; }
+                 put(mut out, p.x * 100 + p.y * 10 + v.get(2))
+             }
+             out.x * 100000 + out.y * 10000 + n * 100 + p.x * 10 + v.len()
+         }";
+    engines::agree(values, 34941091);
+}
+
 #[test]
 fn a_parallel_block_can_end_the_function_or_the_loop_around_it() {
     for (body, main, value) in [
