@@ -34,10 +34,13 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     // Even scalar functions need the drop pass for alpha renaming and
     // short-circuit lowering. Only skip passes with no applicable constructs.
     let scalar = is_scalar_module(m);
+    if !scalar {
+        crate::opt::struct_eq::lower_assert_eq(m);
+    }
+    crate::opt::unique_names::give_unique_names(m);
     let mut stats = if scalar {
         MonoStats::default()
     } else {
-        crate::opt::struct_eq::lower_assert_eq(m);
         lower_high_level_constructs(m)
     };
     crate::opt::struct_eq::lower_struct_eq(m);
