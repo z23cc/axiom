@@ -376,6 +376,31 @@ fn simplified_inputs_meet_the_predicates_of_their_types() {
 }
 
 #[test]
+fn signed_elements_of_a_vector_argument_keep_their_sign() {
+    for (param, body) in [
+        (
+            "Vec<i64>",
+            "x.len() == 0 || x.get(0) <= 9223372036854775807",
+        ),
+        ("Vec<Cold>", "x.len() == 0 || x.get(0) < 0"),
+        ("Log", "x.v.len() == 0 || x.v.get(0) <= 9223372036854775807"),
+    ] {
+        let source = format!(
+            "module signed
+             type Cold = i64 where self < -5;
+             struct Log {{ v: Vec<i64> }}
+             fn holds(x: {param}) -> bool ensures |r| {{ r }} {{ {body} }}"
+        );
+        for mode in [&[][..], &["--jit"]] {
+            let report = &sims(&source, mode, 0)[0];
+            assert_eq!(report["status"], "SIM_VERIFIED", "{param}");
+        }
+        let fuzz = report(&source, &["fuzz", "--json"], 0);
+        assert_eq!(fuzz["all_passed"], true, "{param}");
+    }
+}
+
+#[test]
 fn sim_without_a_valid_input_is_inconclusive() {
     for (function, reason) in [
         (
@@ -497,6 +522,27 @@ fn each_call_of_a_cluster_has_its_own_steps() {
         assert_eq!(stopped["last_run"]["stop_reason"], "out_of_steps");
         assert_eq!(stopped["total_deliveries"], deliveries);
         assert_eq!(stopped["failure"], Value::Null);
+    }
+}
+
+#[test]
+fn steps_used_up_outside_of_a_message_are_inconclusive() {
+    let work = "let mut i: u64 = 0; while i < 9000000 { i += 1; }";
+    for functions in [
+        format!("fn on_init(node: u64, n: u64) {{ {work} }}"),
+        format!("fn on_init(node: u64, n: u64) {{}} fn expected_cluster_sum(n: u64) -> u64 {{ {work} n }}"),
+        format!("fn on_init(node: u64, n: u64) {{}} fn expected_final_sum(n: u64) -> u64 {{ {work} n }}"),
+    ] {
+        let source = format!(
+            "module setup
+             {functions}
+             fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) {{}}
+             fn node_metric(node: u64) -> u64 {{ 1 }}"
+        );
+        let args = ["cluster-sim", "--seed", "sim://cluster:0x1/2/0/0", "--json"];
+        let stopped = report(&source, &args, 3);
+        assert_eq!(stopped["status"], "CLUSTER_INCONCLUSIVE", "{functions}");
+        assert_eq!(stopped["out_of_steps_seeds"], 1, "{functions}");
     }
 }
 
