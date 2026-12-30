@@ -119,7 +119,7 @@ fn a_sum_that_does_not_fit_is_an_overflow() {
         ),
     ] {
         agree(&is(&sum(ty, fits, turns, "+", body), total), 42);
-        overflows(&sum(ty, start, turns, "+", body));
+        overflows(&sum(ty, start, turns, "+", body), ALL);
     }
     for (ty, body) in [
         // Each part of the sum fits, and the wrapped total is 0.
@@ -133,15 +133,15 @@ fn a_sum_that_does_not_fit_is_an_overflow() {
         ),
         ("i64", "t += 9223372036854775807;"),
     ] {
-        overflows(&sum(ty, "0", 4096, "+", body));
+        overflows(&sum(ty, "0", 4096, "+", body), ALL);
     }
 }
 
-fn overflows(sum: &str) {
+fn overflows(sum: &str, engines: &[&[&str]]) {
     let source = format!(
         "{sum}\nfn main() -> u64 {{ let total = sum(); if total == 0 {{ 1 }} else {{ 2 }} }}"
     );
-    for args in ALL {
+    for args in engines {
         let (status, out, err) = outcome(&source, &[], args);
         let fault = ["arithmetic overflow", "64_overflow on "]
             .iter()
@@ -152,6 +152,54 @@ fn overflows(sum: &str) {
         );
     }
     traps(&source);
+}
+
+#[test]
+fn a_u64_term_of_an_i64_sum_counts_with_its_value() {
+    for (start, turns, body, total) in [
+        (
+            "0",
+            3000,
+            "let big: u64 = 9223372036854775808; let low: i64 = -9223372036854775808;
+             if i == 0 { t = t + big; } if i == 2999 { t = t + low; }",
+            "0",
+        ),
+        (
+            "-9223372036854775808",
+            1,
+            "let big: u64 = 18446744073709551615; t += big;",
+            "9223372036854775807",
+        ),
+    ] {
+        let source = is(&sum("i64", start, turns, "+", body), total);
+        runs(&source, EXACT, "42");
+        wasm_gives(&source, 42);
+    }
+    for turns in [1, 3000] {
+        let body = "let big: u64 = 18446744073709551615; t = t + big;";
+        overflows(&sum("i64", "0", turns, "+", body), EXACT);
+    }
+}
+
+#[test]
+fn a_variable_that_hides_the_sum_and_a_bound_of_the_loop_are_not_terms() {
+    // `1 + t` would not fit.
+    const ORDER: &str = "t = 1 + (t + (-1));";
+    let hidden = format!(
+        "t += 2;
+         let mut t: i64 = 9223372036854775807; {ORDER}
+         if t != 9223372036854775807 {{ return 0; }}"
+    );
+    agree(&is(&sum("i64", "1", 1100, "+", &hidden), "2201"), 42);
+    let bound = format!(
+        "module m
+fn sum() -> i64 {{
+    let mut t: i64 = 9223372036854775807;
+    par_for i in 0..if true {{ {ORDER} 1100 }} else {{ 0 }} reduce(+: t) {{ t += 0; }}
+    t
+}}"
+    );
+    agree(&is(&bound, "9223372036854775807"), 42);
 }
 
 #[test]
@@ -238,11 +286,13 @@ fn a_native_build_refuses_every_other_use_of_the_sum() {
         ("+", "if t < 10 { t += 1; }"),
         ("+", "t = i;"),
         ("+", "t = t - 1;"),
+        ("+", "t -= t + 1;"),
         ("+", "t = t + t;"),
         ("+", "t += t;"),
         ("+", "t = t * 2;"),
         ("+", "t = t +% 1;"),
         ("+%", "t += 1;"),
+        ("+%", "t += t +% 5;"),
         ("^", "t += 1;"),
         ("+", "let a = t; t += a;"),
         ("+", "let g = |x| x + t; t += g(1);"),

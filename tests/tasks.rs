@@ -718,6 +718,13 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
              s",
             1125750,
         ),
+        // The loop adds nothing.
+        (
+            "let mut t = 5; let mut y = 1;
+             parallel { par_for i in 0..10 reduce(+: t) {} y = 2; }
+             t + y",
+            7,
+        ),
         // The function has a value that is not a number.
         (
             "let p = P { x: 1, y: 2 }; let mut a = 0; let mut b = 0;
@@ -738,6 +745,74 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
         each(|i| format!("+ v{i} * {} ", i + 1)),
     );
     engines::agree(&source, 5530);
+}
+
+#[test]
+fn branches_that_change_the_same_container_run_one_after_another() {
+    // Each program has 20 blocks with 3000 changes in each of two branches.
+    for (start, first, second, end, value) in [
+        (
+            "let mut b = Bag { v: [] };",
+            "b.v.push(i);",
+            "b.v.push(i);",
+            "b.v.len()",
+            120000,
+        ),
+        (
+            "let mut o = Outer { b: Bag { v: [] } };",
+            "o.b.v.push(i);",
+            "o.b.v.push(i);",
+            "o.b.v.len()",
+            120000,
+        ),
+        (
+            "let mut t: (Vec<u64>, u64) = ([], 1);",
+            "t.0.push(i);",
+            "t.0.push(i);",
+            "t.0.len()",
+            120000,
+        ),
+        (
+            "let mut s = StrBuf.new();",
+            "s.push_str(\"ab\");",
+            "s.push_str(\"c\");",
+            "s.len()",
+            180000,
+        ),
+        (
+            "let mut b = Bag { v: [] };",
+            "b.add(i);",
+            "b.add(i);",
+            "b.v.len()",
+            120000,
+        ),
+        // The second branch reads what the first one has added.
+        (
+            "let mut b = Bag { v: [] }; let mut n = 0;",
+            "b.v.push(i);",
+            "n += b.v.len();",
+            "n",
+            1890000000,
+        ),
+    ] {
+        let source = format!(
+            "module m
+             struct Bag {{ v: Vec<u64> }}
+             struct Outer {{ b: Bag }}
+             impl Bag {{ fn add(mut self, x: u64) {{ self.v.push(x); }} }}
+             fn main() -> u64 {{
+                 {start}
+                 for k in 0..20 {{
+                     parallel {{
+                         for i in 0..3000 {{ {first} }}
+                         for i in 0..3000 {{ {second} }}
+                     }}
+                 }}
+                 {end}
+             }}"
+        );
+        engines::agree(&source, value);
+    }
 }
 
 #[test]
