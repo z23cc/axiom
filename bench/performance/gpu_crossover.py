@@ -1,4 +1,4 @@
-"""Compare CPU, auto and Metal dispatch of @gpu maps, with cold and warm calls kept apart."""
+"""Compare CPU, auto, measured and Metal dispatch of @gpu maps, with cold and warm calls kept apart."""
 import argparse
 import json
 import os
@@ -7,8 +7,8 @@ from statistics import median
 import subprocess
 import tempfile
 
-KERNELS = ("light", "light2", "straight", "looped")
-MODES = ("cpu", "auto", "metal")
+KERNELS = ("light", "light2", "straight", "looped", "select")
+MODES = ("cpu", "auto", "measured", "metal")
 
 
 def run(binary, kernel, rows, calls, mode):

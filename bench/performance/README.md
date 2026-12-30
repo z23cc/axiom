@@ -62,15 +62,15 @@ done
 
 The expected sum is `3*n*(n+1)/2 + 12*n`. Each process runs a single-column kernel followed by two invocations of the same dual-column kernel. Group completed Metal records by actual thread count and cache hit or miss. On macOS, `pipeline_ns` includes cache lock time and any required compilation. `dispatch_ns` is elapsed host time from commit through completion. It excludes encoding and buffer creation. `init_ns` covers device initialization, which falls on the first Metal call in a process. CPU records describe fallback and do not time the CPU loop. Check the device field even when requesting Metal.
 
-To compare CPU, automatic and forced Metal dispatch:
+To compare CPU, automatic, opt-in `measured` and forced Metal dispatch:
 
 ```sh
 python3 bench/performance/gpu_crossover.py target/release/axiom > gpu.json
 ```
 
-The script alternates the modes across processes and runs short one-column and two-column kernels, a longer loop-free kernel and a loop. It times whole calls inside the program, so CPU and Metal are comparable. `first_us` is the first call in a process and `warm_us` is the median of later calls. `device` is what actually ran, so a machine without Metal reports `cpu` for every mode. The script fails if any checksum differs between modes. Kernels here never overflow. Overflow traps on the CPU and wraps on Metal.
+The script alternates the modes across processes and runs a bitwise select kernel, short one-column and two-column arithmetic kernels, a longer loop-free kernel and a loop. It times whole calls inside the program, so CPU and Metal are comparable. `first_us` is the first call in a process and `warm_us` is the median of later calls. `device` is what actually ran, so a machine without Metal reports `cpu` for every mode. The script fails if any checksum differs between modes. Kernels here never overflow. Overflow traps on the CPU and wraps on Metal.
 
-Automatic mode uses a fixed row limit for each kernel. The 262,144-row limit for short loop-free kernels was measured on an M5 Max. It assumes a warm device. A program that makes a single call also pays about 30 ms of Metal startup, so for short kernels compare `first_us` and set `AXIOM_GPU_DEVICE=cpu` where that is faster.
+Each kernel has a fixed row limit. By default only kernels that cannot behave differently on the two devices use 262,144 rows, and the rest use 65,536. `AXIOM_GPU_DEVICE=measured` extends the higher limit to all short loop-free kernels. The value was measured on an M5 Max. It assumes a warm device. A program that makes a single call also pays about 30 ms of Metal startup, so for short kernels compare `first_us` and set `AXIOM_GPU_DEVICE=cpu` where that is faster.
 
 ## Cross-language arena
 

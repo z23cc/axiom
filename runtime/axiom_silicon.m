@@ -1224,19 +1224,31 @@ static void custom_trace(const char* name, uint64_t len, const char* device,
             (unsigned long long)threshold, (unsigned long long)init_ns);
 }
 
-// Rows from which auto mode picks Metal. CPU code traps on overflow and Metal
-// wraps, so the choice must depend only on the kernel and row count, never on
-// timing, and must not drop below 65536. Short loop-free kernels only win on
-// Metal from about 262144 rows (bench/performance/gpu_crossover.py, M5 Max).
+// Rows from which Metal is picked when it is not forced. Short loop-free
+// kernels only win on Metal from about 262144 rows
+// (bench/performance/gpu_crossover.py, M5 Max). CPU code traps on overflow and
+// division by zero while Metal does not, and MSL floats are narrower, so by
+// default the limit is raised only for u64 kernels made of comparisons, selects
+// and bitwise operators. AXIOM_GPU_DEVICE=measured opts in the other short
+// kernels. The choice must never depend on timing.
 // The matched spellings are the ones codegen_metal.rs emits.
-static uint64_t custom_threshold(const char* source) {
+static uint64_t custom_threshold(const char* source, bool measured) {
+    static const char* const divergent[] = {
+        "<<", ">>", "(-", ".", "float", " long ", "(long ",
+    };
     if (!source || strstr(source, "for (") || strstr(source, "while (")) return 65536;
     unsigned ops = 0;
+    // Counts "a + b" and "a += b", not pointer types or includes.
     for (const char* p = source; (p = strchr(p, ' ')); p++) {
-        if (p[1] && strchr("+-*/%", p[1]) && p[2] == ' ') ops++;
+        if (p[1] && strchr("+-*/%", p[1])) ops++;
     }
-    // Longer kernels than the measured ones keep the lower threshold.
-    return ops <= 19 ? 262144 : 65536;
+    // Longer kernels than the measured ones keep the lower limit.
+    if (measured) return ops <= 19 ? 262144 : 65536;
+    if (ops) return 65536;
+    for (size_t i = 0; i < sizeof(divergent) / sizeof(divergent[0]); i++) {
+        if (strstr(source, divergent[i])) return 65536;
+    }
+    return 262144;
 }
 
 static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
@@ -1245,7 +1257,7 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
     const char* trace = getenv("AXIOM_GPU_TRACE");
     bool timing = trace && !strcmp(trace, "1");
     const char* reason = NULL;
-    uint64_t threshold = custom_threshold(source);
+    uint64_t threshold = custom_threshold(source, device && !strcmp(device, "measured"));
     uint64_t init_ns = 0;
     if (device && !strcmp(device, "cpu")) reason = "forced";
     else if (len < threshold && !(device && !strcmp(device, "metal"))) reason = "threshold";

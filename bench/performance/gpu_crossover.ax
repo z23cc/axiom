@@ -14,6 +14,7 @@ table Data { a: u64, b: u64 }
     for i in 0..32 { v = (v % 65521) * 31 + k; }
     v
 }
+@gpu fn select(x: u64, k: u64) -> u64 { if x > k { x ^ k } else { x | k } }
 fn main() -> u64 uses { Console, Data, Gpu, Io, Time } {
     let kernel = Str.parse_u64_at(Io.arg(1), 0);
     let rows = Str.parse_u64_at(Io.arg(2), 0);
@@ -25,6 +26,7 @@ fn main() -> u64 uses { Console, Data, Gpu, Io, Time } {
         if kernel == 1 { Data.gpu_apply2(a, b, light2, 3); }
         if kernel == 2 { Data.gpu_apply(a, straight, 3); }
         if kernel == 3 { Data.gpu_apply(a, looped, 3); }
+        if kernel == 4 { Data.gpu_apply(a, select, 3); }
         Console.print("CALL_NS", Time.now_ns() - start);
     }
     Data.sum(a)
