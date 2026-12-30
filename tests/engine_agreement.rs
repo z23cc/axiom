@@ -2620,6 +2620,37 @@ fn two_comptime_texts_that_look_alike_have_two_values() {
     );
 }
 
+/// Each call in `comptime` changes its `mut` argument, also a call with the same values.
+#[test]
+fn comptime_repeats_a_call_that_changes_its_argument() {
+    agree(
+        "module m
+         fn bump(mut x: u64) -> u64 { x += 10; x }
+         fn twice() -> u64 {
+             let mut a: u64 = 5; let r = bump(mut a);
+             let mut b: u64 = 5; let q = bump(mut b);
+             a * 100 + b
+         }
+         fn main() -> u64 { let c = comptime(twice()); c * 10000 + twice() }",
+        15151515,
+    );
+}
+
+/// The interpreter makes the vector each time, and Wasm has no `Mem`.
+#[test]
+fn a_vector_in_comptime_is_not_made_at_run_time() {
+    runs(
+        "module m
+         fn main() -> u64 {
+             let live = Mem.live_allocs(); let freed = Mem.freed_allocs(); let mut s: u64 = 0;
+             for i in 0..5 { s += comptime([10, 20, 30].sum()); }
+             (Mem.live_allocs() - live + Mem.freed_allocs() - freed) * 1000 + s
+         }",
+        &ALL[1..],
+        "300",
+    );
+}
+
 /// `i < v.len()` says nothing about `v[i]` when something else can make the vector shorter.
 #[test]
 fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
@@ -2715,6 +2746,114 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
     }
 }
 
+/// The change can come through another name, a map, a method or a closure.
+#[test]
+fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
+    let map = "let v = [10, 20, 30]; let mut s = 0;
+         let mut m: Map<u64, Vec<u64>> = Map.new(); m.set(0, v);";
+    let holder = "let mut h = Holder { v: [10, 20, 30] }; let mut s = 0;";
+    for body in [
+        "let v: Vec<i64> = [-10, -4]; let mut w: Vec<i64> = v; let mut s: i64 = 0;
+         for x in v { w[1] = -999; s += x; }
+         if s == -14 { 60 } else { 0 }"
+            .to_string(),
+        format!("{map} for x in m[0] {{ m[0].set(1, 999); s += x; }} s"),
+        format!("{map} for x in m[0] {{ m[0].clear(); s += x; }} s"),
+        format!("{map} for x in v {{ m[0].set(1, 999); s += x; }} s"),
+        format!(
+            "{map} let f = |k| if true {{ m[0].set(1, 999); k }} else {{ 0 }};
+             for x in v {{ s += f(x); }}
+             s"
+        ),
+        // These methods have the names of methods that only read a vector.
+        format!("{holder} for x in h.v {{ s += x + h.sum(); }} s"),
+        format!("{holder} for x in h.v {{ s += x + h.len(); }} s"),
+        format!("{holder} for x in h.v {{ s += x + h.get(1); }} s"),
+    ] {
+        let source = format!(
+            "module m
+             struct Holder {{ v: Vec<u64> }}
+             impl Holder {{
+                 fn sum(mut self) -> u64 {{ self.v.set(1, 999); 0 }}
+                 fn len(mut self) -> u64 {{ self.v.clear(); 0 }}
+                 fn get(mut self, i: u64) -> u64 {{ self.v.set(i, 999); 0 }}
+             }}
+             fn main() -> u64 {{ {body} }}"
+        );
+        agree(&source, 60);
+    }
+}
+
+/// The elements that a loop keeps for itself have the type of the vector's elements.
+#[test]
+fn a_loop_over_a_changed_vector_keeps_the_element_type() {
+    agree(
+        "module m
+         fn main() -> u64 {
+             let mut v: Vec<i64> = [-10, -4]; let mut s: i64 = 0;
+             for x in v { v[1] = -999; if x < 0 { s += x / 2; } }
+             if s == -7 { 1 } else { 0 }
+         }",
+        1,
+    );
+    agree(
+        "module m
+         fn apply(v: Vec<u8>, f: fn(Vec<u8>) -> u64) -> u64 { f(v) }
+         fn main() -> u64 {
+             let mut b: Vec<u8> = Vec.new_u8(); b.push(10); b.push(20);
+             apply(b, |v| if true {
+                 let mut s: u64 = 0; for x in v { b[1] = 99; s += x; } s
+             } else { 0 })
+         }",
+        30,
+    );
+}
+
+/// Wasm has no `Mem.live_allocs`.
+#[test]
+fn a_loop_over_a_changed_vector_frees_the_elements_it_keeps() {
+    for (items, work) in [
+        (
+            "fn len(v: Vec<i64>) -> i64 { v.len() }",
+            "let v: Vec<i64> = [-10, -4]; let mut w: Vec<i64> = [-1, -2]; let mut s: i64 = 0;
+             for x in v { w[0] = -99 + len(v); if x < 0 { s += x / 2; } }
+             if s == -7 { 11111 } else { 0 }",
+        ),
+        (
+            "struct Pair { a: u64, b: u64 }
+             fn second<T>(mut v: Vec<T>, new: T) -> T {
+                 let mut out = new; let mut i: u64 = 0;
+                 for x in v { v[1] = new; if i == 1 { out = x; } i += 1; }
+                 out
+             }",
+            "let mut a: Vec<u64> = [10, 250]; let a = second(mut a, 999);
+             let mut b: Vec<i64> = [-10, -250]; let b = second(mut b, -999);
+             let mut c: Vec<f64> = [1.5, 3.5]; let c = second(mut c, 9.0);
+             let mut d: Vec<str> = [\"hi\", \"world\"]; let d = second(mut d, \"x\");
+             let mut e: Vec<Pair> = [Pair { a: 1, b: 2 }, Pair { a: 7, b: 8 }];
+             let e = second(mut e, Pair { a: 9, b: 9 });
+             let mut r: u64 = 0;
+             if a == 250 { r += 1; }
+             if b < 0 && b / 2 == -125 { r += 10; }
+             if c == 3.5 { r += 100; }
+             if d.len() == 5 { r += 1000; }
+             if e.a == 7 && e.b == 8 { r += 10000; }
+             r",
+        ),
+    ] {
+        let source = format!(
+            "module m
+             {items}
+             fn work() -> u64 {{ {work} }}
+             fn main() -> u64 {{
+                 let before = Mem.live_allocs(); let r = work();
+                 (Mem.live_allocs() - before) * 100000 + r
+             }}"
+        );
+        runs(&source, ALL, "11111");
+    }
+}
+
 /// Each alternative of `|` can be a variant of a generic enum.
 #[test]
 fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
@@ -2738,4 +2877,21 @@ fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
          }",
         111111211112,
     );
+}
+
+/// A name in a tuple pattern has the type of its place in the tuple.
+#[test]
+fn a_str_in_a_tuple_pattern_is_a_str() {
+    for (body, value) in [
+        (
+            "match (\"hello\", 1) { (y, _) => if y == \"hello\" { y.len() } else { 0 }, }",
+            5,
+        ),
+        (
+            "match (1, \"hello\", \"ab\") { (n, y, z) => y.len() * 10 + z.len() + n }",
+            53,
+        ),
+    ] {
+        agree(&format!("module m\nfn main() -> u64 {{ {body} }}"), value);
+    }
 }
