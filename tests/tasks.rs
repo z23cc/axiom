@@ -994,6 +994,44 @@ fn join_all_waits_for_the_tasks_after_a_parallel_loop() {
     );
 }
 
+/// In native code, a join still waits for every task of the program.
+#[test]
+fn a_task_joins_only_the_tasks_that_it_has_started() {
+    for (source, value) in [
+        (
+            "module m
+             fn twice(k: u64) -> u64 {
+                 let c = Channel<u64>.new(); spawn { c.send(k * 2); } Task.join_all(); c.recv()
+             }
+             fn main() -> u64 {
+                 let d = Channel<u64>.new(); spawn { d.send(twice(3)); } d.recv()
+             }",
+            "6",
+        ),
+        // The join waits for a task of a task, and not for the one behind the gate.
+        (
+            "module m
+             fn main() -> u64 {
+                 let c = Channel<u64>.new(); let d = Channel<u64>.new();
+                 let gate = Channel<u64>.new(); let go = Channel<u64>.new();
+                 spawn { gate.recv(); c.send(9); }
+                 spawn {
+                     spawn { spawn { go.recv(); c.send(5); } }
+                     spawn { go.recv(); c.send(7); }
+                     go.send(1); go.send(1);
+                     Task.join_all();
+                     d.send(c.len() * 100 + c.recv() + c.recv());
+                 }
+                 let r = d.recv(); gate.send(1); Task.join_all();
+                 r * 10 + c.recv()
+             }",
+            "2129",
+        ),
+    ] {
+        runs(source, &ENGINES[..1], value);
+    }
+}
+
 const PARALLEL: &str = "module m
 struct P { x: u64, y: u64 }
 struct D { p: P, t: (u64, u64), v: Vec }
