@@ -120,11 +120,10 @@ pub fn explain_module_perf(m_in: &Module) -> PerfExplainReport {
         let is_synth_fast_pow =
             orig_loops == 0 && rem_loops == 1 && block_has_var_named(&f.body, "__fk");
         if rem_loops > 0 && !is_synth_fast_pow {
-            let touches_table = block_mentions_any_table(&f.body, &table_names);
-            if touches_table {
+            let used = words(&f.body);
+            if let Some(table) = table_names.iter().find(|name| used.contains(*name)) {
                 missed.push(format!(
-                    "{} remaining table loop(s) did not auto-offload to Metal GPU — rewrite body as affine `T[i].col = T[i].col * m + a` or `acc += T[i].col` for single-pass Metal 3 fusion",
-                    rem_loops
+                    "{rem_loops} remaining table loop(s) did not auto-offload to Metal GPU — a loop is offloaded when it is `for i in 0..{table}.len() {{ {table}[i].col = {table}[i].col *% 3 +% 7; }}` (any numbers) or `for i in 0..{table}.len() {{ acc = acc +% {table}[i].col; }}`, and wraps on overflow"
                 ));
             } else {
                 missed.push(format!(
@@ -1172,36 +1171,6 @@ fn expr_has_gpu_call(e: &Expr) -> bool {
         Expr::Unary { expr, .. } => expr_has_gpu_call(expr),
         _ => false,
     }
-}
-
-fn block_mentions_any_table(blk: &Block, tables: &BTreeSet<String>) -> bool {
-    if tables.is_empty() {
-        return false;
-    }
-    for s in &blk.stmts {
-        match s {
-            Stmt::Assign {
-                target: LValue::TableField { table, .. },
-                ..
-            } if tables.contains(table) => return true,
-            Stmt::While { body, .. } | Stmt::ForRange { body, .. }
-                if block_mentions_any_table(body, tables) =>
-            {
-                return true;
-            }
-            Stmt::If {
-                then_blk, else_blk, ..
-            } if block_mentions_any_table(then_blk, tables)
-                || else_blk
-                    .as_ref()
-                    .is_some_and(|eb| block_mentions_any_table(eb, tables)) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn count_fn_self_calls(blk: &Block, name: &str) -> usize {
