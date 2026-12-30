@@ -5,6 +5,7 @@
 
 use crate::ast::*;
 use crate::opt::drop_pass::rename_free;
+use crate::opt::generic_types::unlabelled;
 use std::collections::BTreeMap;
 
 /// Turns the preconditions of each function into assertions at the start of its body.
@@ -59,15 +60,17 @@ pub(crate) fn require_refinements(m: &mut Module) {
     each_fn(m, |f, type_params| {
         let mut conditions = Vec::new();
         for p in &f.params {
+            let mut ty = unlabelled(&p.ty);
+            // A type parameter hides the alias with its name here, but not where another alias uses it.
+            let is_type_param = |n| type_params.contains(n) || f.type_params.contains(n);
+            if matches!(&ty, TypeExpr::Named(name) if is_type_param(name)) {
+                continue;
+            }
             // The condition of `type B = A where ...` can rely on the one of `A`.
             let first = conditions.len();
-            let mut ty = &p.ty;
             // The checker refuses a cycle of names, but the interpreter also runs unchecked modules.
             for _ in 0..aliases.len() {
-                let TypeExpr::Named(name) = ty else { break };
-                if type_params.contains(name) || f.type_params.contains(name) {
-                    break;
-                }
+                let TypeExpr::Named(name) = &ty else { break };
                 let Some(alias) = aliases.get(name) else {
                     break;
                 };
@@ -76,7 +79,7 @@ pub(crate) fn require_refinements(m: &mut Module) {
                     rename_free(&mut condition, "self", &p.name);
                     conditions.insert(first, condition);
                 }
-                ty = &alias.base_ty;
+                ty = unlabelled(&alias.base_ty);
             }
         }
         f.requires.splice(0..0, conditions);
