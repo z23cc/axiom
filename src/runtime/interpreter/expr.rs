@@ -608,6 +608,8 @@ impl<'a> Interpreter<'a> {
                 &mut self.resources,
             ) {
                 let v = match res? {
+                    Value::I64(n) if signature.ret == CType::Bool => Value::Bool(n != 0),
+                    Value::U64(n) if signature.ret == CType::Bool => Value::Bool(n != 0),
                     Value::U64(n) => Value::U64(signature.ret.narrow(n)),
                     Value::I64(n) => Value::I64(signature.ret.narrow(n as u64) as i64),
                     v => v,
