@@ -1,4 +1,4 @@
-// Axiom Runtime: Concurrent POSIX HttpRouter, Net.http_post & kqueue/epoll Async Reactor
+// Axiom Runtime: Net.http_* client, TCP byte streams and HTTP servers on kqueue/epoll
 #include "axiom_core.h"
 #include "axiom_events.h"
 #include <arpa/inet.h>
@@ -13,11 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-// A long-lived solver may be started while a loopback request is in flight.
-static int ax_http_fd(int fd) {
+static int ax_cloexec(int fd) {
+    // A long-lived solver may be started while a loopback request is in flight.
     if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         close(fd);
         return -1;
@@ -25,127 +26,140 @@ static int ax_http_fd(int fd) {
     return fd;
 }
 
-static void ax_http_reply(int fd, const char* hdr, size_t hlen, const char* body, size_t blen) {
-    (void)send(fd, hdr, hlen, 0);
-    (void)send(fd, body, blen, 0);
-    // Signal EOF even if a concurrent fork still holds a copy of this descriptor.
-    shutdown(fd, SHUT_WR);
+static int ax_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-typedef struct {
-    int listen_fd;
-    char* body;
-    uint64_t max_reqs;
-} AxHttpSrvArg;
-
-static void* ax_http_srv_loop(void* raw) {
-    AxHttpSrvArg* a = (AxHttpSrvArg*)raw;
-    size_t blen = strlen(a->body);
-    char hdr[256];
-    int hlen = snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        blen
-    );
-    for (uint64_t handled = 0; handled < a->max_reqs; handled++) {
-        int cfd = ax_http_fd(accept(a->listen_fd, NULL, NULL));
-        if (cfd < 0) break;
-        char req_buf[1024];
-        ssize_t _rd = recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
-        (void)_rd;
-        ax_http_reply(cfd, hdr, (size_t)hlen, a->body, blen);
-        close(cfd);
-    }
-    close(a->listen_fd);
-    free(a->body);
-    free(a);
-    return NULL;
-}
-
-uint64_t ax_real_net_http_serve_bg(void* ctx, uint64_t port, const char* body) {
-    (void)ctx;
-    int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return 0;
+// Every socket goes through here, whether it was made or accepted. Returns -1 and closes it if it
+// cannot be used.
+static int ax_socket(int fd) {
+    if (ax_cloexec(fd) < 0) return -1;
+    int bad = ax_nonblocking(fd) != 0;
+#ifdef SO_NOSIGPIPE
+    // This fails if the peer has reset the connection already, and then a write would end the process.
     int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
+    bad |= setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0;
+#endif
+    if (bad) {
         close(fd);
-        return 0;
+        return -1;
     }
-    socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
-        close(fd);
-        return 0;
-    }
-    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
-    AxHttpSrvArg* a = (AxHttpSrvArg*)malloc(sizeof(AxHttpSrvArg));
-    a->listen_fd = fd;
-    a->body = ax_strdup(body ? body : "");
-    a->max_reqs = 64;
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&th, &attr, ax_http_srv_loop, a);
-    pthread_attr_destroy(&attr);
-    return bound_port;
+    return fd;
 }
 
-const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path) {
-    (void)ctx;
-    if (!host || !path || port == 0) return "";
-    int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return "";
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
+// The only place that calls send. A peer that has gone is an error, and never a signal.
+static ssize_t ax_send_some(int fd, const char* bytes, size_t n) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    ssize_t sent;
+    do sent = send(fd, bytes, n, flags);
+    while (sent < 0 && errno == EINTR);
+    return sent;
+}
+
+// Returns 0 if there is nothing to wait for any more.
+static int ax_socket_wait(int fd, short events) {
+    struct pollfd p = { .fd = fd, .events = events };
+    for (;;) {
+        if (ax_jit_io_ended()) return 0;
+        int n = poll(&p, 1, ax_jit_run() ? 50 : -1);
+        if (n > 0) return 1;
+        if (n < 0 && errno != EINTR) return 0;
+    }
+}
+
+static int ax_send_all(int fd, const char* bytes, size_t n) {
+    while (n) {
+        ssize_t sent = ax_send_some(fd, bytes, n);
+        if (sent < 0) {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && ax_socket_wait(fd, POLLOUT)) continue;
+            return 0;
+        }
+        bytes += sent;
+        n -= (size_t)sent;
+    }
+    return 1;
+}
+
+static int ax_connect(const char* host, uint64_t port) {
+    int fd = ax_socket(socket(AF_INET, SOCK_STREAM, 0));
+    if (fd < 0) return -1;
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     }
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return "";
-    }
-    char req[512];
-    int rlen = snprintf(
-        req, sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-        path, host
-    );
-    ssize_t _ws = send(fd, req, (size_t)rlen, 0);
-    (void)_ws;
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return fd;
+    int error = errno;
+    socklen_t size = sizeof(error);
+    if ((error == EINPROGRESS || error == EINTR) && ax_socket_wait(fd, POLLOUT)
+        && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0) return fd;
+    close(fd);
+    return -1;
+}
+
+static const char* ax_http_fetch(const char* method, const char* host, uint64_t port, const char* path,
+                                 const char* length, const char* body) {
+    static const char format[] = "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n";
+    if (!host || !path || port == 0 || port > 65535) return "";
+    int head = snprintf(NULL, 0, format, method, path, host, length);
+    if (head < 0) return "";
+    // One piece, because some small servers expect a request from a single read.
+    size_t size = (size_t)head + strlen(body);
+    char* req = malloc(size + 1);
+    if (!req) return "";
+    snprintf(req, (size_t)head + 1, format, method, path, host, length);
+    memcpy(req + head, body, size - (size_t)head);
+    int fd = ax_connect(host, port);
+    // A server can refuse a request before it has read all of it. The reply says why.
+    if (fd >= 0) ax_send_all(fd, req, size);
+    free(req);
+    if (fd < 0) return "";
     size_t cap = 4096, len = 0;
-    char* buf = (char*)malloc(cap);
-    if (!buf) { close(fd); return ""; }
-    for (;;) {
+    char* buf = malloc(cap);
+    while (buf) {
         if (len + 1024 >= cap) {
-            cap *= 2;
-            buf = (char*)realloc(buf, cap);
-            if (!buf) { close(fd); return ""; }
+            char* grown = realloc(buf, cap *= 2);
+            if (!grown) {
+                free(buf);
+                buf = NULL;
+                break;
+            }
+            buf = grown;
         }
         ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
-        if (n <= 0) break;
-        len += (size_t)n;
+        if (n > 0) len += (size_t)n;
+        else if (n == 0) break;
+        else if (errno == EINTR) continue;
+        else if ((errno != EAGAIN && errno != EWOULDBLOCK) || !ax_socket_wait(fd, POLLIN)) break;
     }
     close(fd);
+    if (!buf) return "";
     buf[len] = '\0';
     const char* sep = strstr(buf, "\r\n\r\n");
     if (sep) {
-        char* body = ax_strdup(sep + 4);
+        char* out = ax_strdup(sep + 4);
         free(buf);
-        return body ? body : "";
+        return out ? out : "";
     }
     return buf;
 }
 
+const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path) {
+    (void)ctx;
+    return ax_http_fetch("GET", host, port, path, "", "");
+}
 
-// === v1.9 Concurrent Parameterized POSIX Socket `HttpRouter` & `Net.http_post` ===
+const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body) {
+    (void)ctx;
+    char length[48];
+    snprintf(length, sizeof(length), "Content-Length: %zu\r\n", strlen(body ? body : ""));
+    return ax_http_fetch("POST", host, port, path, length, body ? body : "");
+}
+
+// === HttpRouter: the routes ===
 typedef const char* (*AxHttpHandlerFn)(const char* param, const char* body);
 
 typedef struct {
@@ -168,7 +182,7 @@ void* axiom_http_router_new(void) {
     return r;
 }
 
-// Detached listeners and their workers can outlive the Axiom caller.
+// A server keeps its routes, and serves them after the program has dropped the router.
 static AxHttpRouter* ax_router_retain(AxHttpRouter* r) {
     __atomic_add_fetch(&r->refs, 1, __ATOMIC_RELAXED);
     return r;
@@ -213,437 +227,57 @@ void axiom_http_router_route(void* rp, const char* path, const char* body) {
     axiom_http_router_route_method(rp, "", path, body);
 }
 
-static int ax_match_route_params(
-    const char* pattern,
-    const char* path,
-    char param_keys[4][32],
-    char param_vals[4][128],
-    int* out_count
-) {
-    *out_count = 0;
-    const char* p = pattern;
-    const char* s = path;
+typedef struct {
+    const char* text;
+    size_t len;
+} AxSpan;
+
+static int ax_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Whether the path has the shape of the pattern. If so, `value` is the first parameter, or with
+// `name` the one whose key `name` starts with. A key ends there where a name ends, and the longest wins.
+static int ax_route_match(const char* p, const char* s, const char* name, AxSpan* key, AxSpan* value) {
     while (*p && *s) {
-        if (*p == ':') {
-            p++;
-            int ki = 0;
-            char kbuf[32];
-            while (*p && *p != '/' && ki < 31) kbuf[ki++] = *p++;
-            kbuf[ki] = '\0';
-            int vi = 0;
-            char vbuf[128];
-            while (*s && *s != '/' && *s != '?' && vi < 127) vbuf[vi++] = *s++;
-            vbuf[vi] = '\0';
-            if (vi == 0) return 0;
-            if (*out_count < 4) {
-                memcpy(param_keys[*out_count], kbuf, (size_t)ki + 1);
-                memcpy(param_vals[*out_count], vbuf, (size_t)vi + 1);
-                (*out_count)++;
-            }
-        } else {
-            if (*p != *s) return 0;
-            p++;
-            s++;
+        if (*p != ':') {
+            if (*p++ != *s++) return 0;
+            continue;
         }
-    }
-    return (*p == '\0' && (*s == '\0' || *s == '?')) ? 1 : 0;
-}
-
-static void ax_render_route_body(
-    const char* tpl,
-    char param_keys[4][32],
-    char param_vals[4][128],
-    int pcount,
-    const char* req_body,
-    char* out_buf,
-    size_t out_cap
-) {
-    size_t oi = 0;
-    for (size_t i = 0; tpl[i] && oi + 1 < out_cap; ) {
-        if (tpl[i] == ':') {
-            int matched = 0;
-            if (strncmp(tpl + i + 1, "body", 4) == 0 &&
-                !(tpl[i + 5] >= 'a' && tpl[i + 5] <= 'z')) {
-                const char* rb = req_body ? req_body : "";
-                size_t rl = strlen(rb);
-                if (oi + rl >= out_cap) rl = out_cap - 1 - oi;
-                memcpy(out_buf + oi, rb, rl);
-                oi += rl;
-                i += 5;
-                matched = 1;
-            }
-            for (int k = 0; !matched && k < pcount; k++) {
-                size_t kl = strlen(param_keys[k]);
-                if (strncmp(tpl + i + 1, param_keys[k], kl) == 0) {
-                    size_t vl = strlen(param_vals[k]);
-                    if (oi + vl >= out_cap) vl = out_cap - 1 - oi;
-                    memcpy(out_buf + oi, param_vals[k], vl);
-                    oi += vl;
-                    i += 1 + kl;
-                    matched = 1;
-                }
-            }
-            if (!matched) out_buf[oi++] = tpl[i++];
-        } else {
-            out_buf[oi++] = tpl[i++];
+        AxSpan k = { p + 1, strcspn(p + 1, "/") };
+        AxSpan v = { s, strcspn(s, "/?") };
+        if (!v.len) return 0;
+        if (!name) {
+            if (value && !value->text) *value = v;
+        } else if (k.len > key->len && strncmp(name, k.text, k.len) == 0 && !ax_name_char(name[k.len])) {
+            *key = k;
+            *value = v;
         }
+        p = k.text + k.len;
+        s += v.len;
     }
-    out_buf[oi] = '\0';
+    return !*p && (!*s || *s == '?');
 }
 
-// Both strings are on the stack, where the next request on this thread has its own.
-static const char* ax_http_call(AxHttpHandlerFn handler, const char* param, const char* body) {
-    const char* reply = handler(param, body);
-    ax_str_len_forget(param, strlen(param) + 1);
-    ax_str_len_forget(body, strlen(body) + 1);
-    return reply ? reply : "";
-}
-
-typedef struct {
-    int cfd;
-    AxHttpRouter* router;
-} AxHttpConnArg;
-
-static void* ax_http_router_worker(void* raw) {
-    AxHttpConnArg* c = (AxHttpConnArg*)raw;
-    int cfd = c->cfd;
-    AxHttpRouter* router = c->router;
-    free(c);
-    char req_buf[2048];
-    ssize_t n = recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
-    char req_method[16] = "GET";
-    char req_path[256] = "/";
-    const char* req_body = "";
-    if (n > 0) {
-        req_buf[n] = '\0';
-        char* sp1 = strchr(req_buf, ' ');
-        if (sp1) {
-            size_t mlen = (size_t)(sp1 - req_buf);
-            if (mlen > 0 && mlen < sizeof(req_method)) {
-                memcpy(req_method, req_buf, mlen);
-                req_method[mlen] = '\0';
-            }
-            char* sp2 = strchr(sp1 + 1, ' ');
-            size_t plen = sp2 ? (size_t)(sp2 - (sp1 + 1)) : 0;
-            if (plen > 0 && plen < sizeof(req_path)) {
-                memcpy(req_path, sp1 + 1, plen);
-                req_path[plen] = '\0';
-            }
-        }
-        char* bsep = strstr(req_buf, "\r\n\r\n");
-        if (bsep) req_body = bsep + 4;
-    }
-    char rendered[1024];
-    const char* body = "Not Found";
-    const char* status = "404 Not Found";
-    char pkeys[4][32];
-    char pvals[4][128];
-    int pcnt = 0;
-    for (uint64_t i = 0; i < router->count; i++) {
-        if (router->methods[i][0] != '\0' && strcmp(router->methods[i], req_method) != 0) continue;
-        if (ax_match_route_params(router->paths[i], req_path, pkeys, pvals, &pcnt)) {
-            if (router->handlers[i] != NULL) {
-                body = ax_http_call(router->handlers[i], pcnt > 0 ? pvals[0] : "", req_body);
-            } else {
-                ax_render_route_body(router->bodies[i], pkeys, pvals, pcnt, req_body, rendered, sizeof(rendered));
-                body = rendered;
-            }
-            status = "200 OK";
-            break;
-        }
-    }
-    size_t blen = strlen(body);
-    char hdr[256];
-    int hlen = snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        status, blen
-    );
-    ax_http_reply(cfd, hdr, (size_t)hlen, body, blen);
-    close(cfd);
-    axiom_http_router_drop(router);
-    return NULL;
-}
-
-typedef struct {
-    int listen_fd;
-    AxHttpRouter* router;
-    uint64_t max_reqs;
-} AxHttpRouterSrvArg;
-
-static void* ax_http_router_loop(void* raw) {
-    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)raw;
-    for (uint64_t handled = 0; handled < a->max_reqs; handled++) {
-        int cfd = ax_http_fd(accept(a->listen_fd, NULL, NULL));
-        if (cfd < 0) break;
-        AxHttpConnArg* ca = (AxHttpConnArg*)malloc(sizeof(AxHttpConnArg));
-        if (!ca) { close(cfd); break; }
-        ca->cfd = cfd;
-        ca->router = ax_router_retain(a->router);
-        pthread_t wth;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&wth, &attr, ax_http_router_worker, ca) != 0) {
-            ax_http_router_worker(ca);
-        }
-        pthread_attr_destroy(&attr);
-    }
-    close(a->listen_fd);
-    axiom_http_router_drop(a->router);
-    free(a);
-    return NULL;
-}
-
-uint64_t axiom_http_router_serve(void* rp, uint64_t port) {
-    AxHttpRouter* r = (AxHttpRouter*)rp;
-    if (!r) return 0;
-    int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return 0;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
-        close(fd);
-        return 0;
-    }
-    socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
-        close(fd);
-        return 0;
-    }
-    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
-    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)malloc(sizeof(AxHttpRouterSrvArg));
-    if (!a) { close(fd); return 0; }
-    a->listen_fd = fd;
-    a->router = ax_router_retain(r);
-    a->max_reqs = 256;
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&th, &attr, ax_http_router_loop, a);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        axiom_http_router_drop(a->router);
-        close(fd);
-        free(a);
-        return 0;
-    }
-    return bound_port;
-}
-
-const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body) {
-    (void)ctx;
-    if (!host || !path || port == 0) return "";
-    int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return "";
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return "";
-    }
-    const char* b = body ? body : "";
-    size_t blen = strlen(b);
-    char req[2048];
-    int rlen = snprintf(
-        req, sizeof(req),
-        "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        path, host, blen, b
-    );
-    ssize_t _ws = send(fd, req, (size_t)rlen, 0);
-    (void)_ws;
-    size_t cap = 4096, len = 0;
-    char* buf = (char*)malloc(cap);
-    if (!buf) { close(fd); return ""; }
+static void ax_route_render(void* out, const char* tpl, const char* pattern, const char* path, const char* body) {
     for (;;) {
-        if (len + 1024 >= cap) {
-            cap *= 2;
-            buf = (char*)realloc(buf, cap);
-            if (!buf) { close(fd); return ""; }
-        }
-        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
-        if (n <= 0) break;
-        len += (size_t)n;
-    }
-    buf[len] = '\0';
-    close(fd);
-    const char* sep = strstr(buf, "\r\n\r\n");
-    if (sep) {
-        char* out = ax_strdup(sep + 4);
-        free(buf);
-        return out ? out : "";
-    }
-    return buf;
-}
-
-
-// === v3.1 Production epoll (Linux) / kqueue (macOS) Non-Blocking Async HTTP Event-Loop Reactor ===
-static void ax_http_dispatch_buffer(AxHttpRouter* router, int cfd, const char* req_buf, ssize_t n) {
-    char req_method[16] = "GET";
-    char req_path[256] = "/";
-    const char* req_body = "";
-    char copy_buf[2048];
-    if (n > 0) {
-        size_t clen = (size_t)n < sizeof(copy_buf) - 1 ? (size_t)n : sizeof(copy_buf) - 1;
-        memcpy(copy_buf, req_buf, clen);
-        copy_buf[clen] = '\0';
-        char* sp1 = strchr(copy_buf, ' ');
-        if (sp1) {
-            size_t mlen = (size_t)(sp1 - copy_buf);
-            if (mlen > 0 && mlen < sizeof(req_method)) {
-                memcpy(req_method, copy_buf, mlen);
-                req_method[mlen] = '\0';
-            }
-            char* sp2 = strchr(sp1 + 1, ' ');
-            size_t plen = sp2 ? (size_t)(sp2 - (sp1 + 1)) : 0;
-            if (plen > 0 && plen < sizeof(req_path)) {
-                memcpy(req_path, sp1 + 1, plen);
-                req_path[plen] = '\0';
-            }
-        }
-        char* bsep = strstr(copy_buf, "\r\n\r\n");
-        if (bsep) req_body = bsep + 4;
-    }
-    char rendered[1024];
-    const char* body = "Not Found";
-    const char* status = "404 Not Found";
-    char pkeys[4][32];
-    char pvals[4][128];
-    int pcnt = 0;
-    for (uint64_t i = 0; i < router->count; i++) {
-        if (router->methods[i][0] != '\0' && strcmp(router->methods[i], req_method) != 0) continue;
-        if (ax_match_route_params(router->paths[i], req_path, pkeys, pvals, &pcnt)) {
-            if (router->handlers[i] != NULL) {
-                body = ax_http_call(router->handlers[i], pcnt > 0 ? pvals[0] : "", req_body);
-            } else {
-                ax_render_route_body(router->bodies[i], pkeys, pvals, pcnt, req_body, rendered, sizeof(rendered));
-                body = rendered;
-            }
-            status = "200 OK";
-            break;
+        size_t plain = strcspn(tpl, ":");
+        axiom_strbuf_push_bytes(out, tpl, plain);
+        tpl += plain;
+        if (!*tpl) return;
+        AxSpan key = { 0 }, value = { 0 };
+        if (strncmp(tpl, ":body", 5) == 0 && !ax_name_char(tpl[5])) {
+            axiom_strbuf_push_str(out, body);
+            tpl += 5;
+        } else if (ax_route_match(pattern, path, tpl + 1, &key, &value) && key.len) {
+            axiom_strbuf_push_bytes(out, value.text, value.len);
+            tpl += 1 + key.len;
+        } else {
+            axiom_strbuf_push_byte(out, ':');
+            tpl++;
         }
     }
-    size_t blen = strlen(body);
-    char hdr[256];
-    int hlen = snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        status, blen
-    );
-    ax_http_reply(cfd, hdr, (size_t)hlen, body, blen);
 }
-
-static void* ax_http_async_reactor(void* raw) {
-    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)raw;
-    int lflags = fcntl(a->listen_fd, F_GETFL, 0);
-    if (lflags >= 0) fcntl(a->listen_fd, F_SETFL, lflags | O_NONBLOCK);
-    uint64_t handled = 0;
-
-#ifdef AX_EVENT_QUEUE
-    int queue = ax_queue_open();
-    if (queue >= 0 && ax_watch(queue, a->listen_fd, AX_LISTENER) == 0) {
-        AxEvent events[64];
-        while (handled < a->max_reqs) {
-            int nev = ax_wait(queue, events, 64);
-            if (nev <= 0) break;
-            for (int i = 0; i < nev && handled < a->max_reqs; i++) {
-                int fd = ax_event_fd(events[i]);
-                if (fd == a->listen_fd) {
-                    for (;;) {
-                        int cfd = ax_http_fd(accept(a->listen_fd, NULL, NULL));
-                        if (cfd < 0) break;
-                        int cfl = fcntl(cfd, F_GETFL, 0);
-                        if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
-                        if (ax_watch(queue, cfd, AX_CLIENT) != 0) close(cfd);
-                    }
-                } else {
-                    char buf[2048];
-                    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        if (ax_watch(queue, fd, AX_REARM) != 0) close(fd);
-                        continue;
-                    }
-                    ax_http_dispatch_buffer(a->router, fd, buf, n);
-                    close(fd);
-                    handled++;
-                }
-            }
-        }
-    }
-    if (queue >= 0) close(queue);
-#else
-    struct pollfd pfd;
-    pfd.fd = a->listen_fd;
-    pfd.events = POLLIN;
-    while (handled < a->max_reqs && poll(&pfd, 1, 5000) > 0) {
-        int cfd = ax_http_fd(accept(a->listen_fd, NULL, NULL));
-        if (cfd < 0) continue;
-        char buf[2048];
-        ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
-        ax_http_dispatch_buffer(a->router, cfd, buf, n);
-        close(cfd);
-        handled++;
-    }
-#endif
-    close(a->listen_fd);
-    axiom_http_router_drop(a->router);
-    free(a);
-    return NULL;
-}
-
-uint64_t axiom_http_router_serve_async(void* rp, uint64_t port) {
-    AxHttpRouter* r = (AxHttpRouter*)rp;
-    if (!r) return 0;
-    int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return 0;
-    int yes = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
-        close(fd);
-        return 0;
-    }
-    socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
-        close(fd);
-        return 0;
-    }
-    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
-    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)malloc(sizeof(AxHttpRouterSrvArg));
-    if (!a) { close(fd); return 0; }
-    a->listen_fd = fd;
-    a->router = ax_router_retain(r);
-    a->max_reqs = 512;
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int rc = pthread_create(&th, &attr, ax_http_async_reactor, a);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        axiom_http_router_drop(a->router);
-        close(fd);
-        free(a);
-        return 0;
-    }
-    return bound_port;
-}
-
 
 
 // === Keep-alive TCP byte streams, driven by the program ===
@@ -662,6 +296,10 @@ enum {
     AX_TCP_BACKLOG = 1024 * 1024,
     AX_TCP_EVENTS = 128,
     AX_TCP_FLUSH_MS = 1000,
+    // An HTTP client that moves no byte for so long is gone.
+    AX_HTTP_IDLE_MS = 30 * 1000,
+    // How long a refused client can go on sending before it is cut off.
+    AX_HTTP_LINGER_MS = 2000,
 };
 enum { AX_TCP_READ = 1, AX_TCP_WRITE = 2 };
 
@@ -678,6 +316,14 @@ typedef struct AxTcpConn {
     uint8_t eof;
     uint8_t closing;
     uint8_t dead;
+    // The rest is for HTTP. A handler thread reads the input of a busy connection, so nothing touches it.
+    uint8_t busy;
+    // 1: the request was refused before all of it was read. Closing now would reset the connection
+    // and lose the reply. 2: the reply is sent, and what still arrives is dropped.
+    uint8_t linger;
+    uint8_t continued;
+    uint64_t deadline_ms;
+    size_t scanned, head, size;  // Bytes searched for the end of the head, and the sizes once known.
     struct AxTcpConn *prev, *next, *next_ready;
 } AxTcpConn;
 
@@ -696,6 +342,8 @@ typedef struct {
     uint8_t accepting;
     uint8_t handles_signals;
     uint8_t flushed_stdout;
+    uint8_t http;
+    uint64_t sweep_ms;
     struct sigaction old_int, old_term;
     AxTcpConn *conns, *current;
     AxTcpConn *ready_first, *ready_last;
@@ -722,9 +370,10 @@ static int ax_tcp_watch(AxTcpServer* s, int fd, AxTcpConn* conn, unsigned was, u
     return n ? kevent(s->queue, changes, n, NULL, 0, NULL) : 0;
 }
 
-static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out) {
+static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out, int timeout_ms) {
     AxEvent events[AX_TCP_EVENTS];
-    int n = kevent(s->queue, NULL, 0, events, AX_TCP_EVENTS, NULL);
+    struct timespec timeout = { timeout_ms / 1000, timeout_ms % 1000 * 1000000L };
+    int n = kevent(s->queue, NULL, 0, events, AX_TCP_EVENTS, timeout_ms < 0 ? NULL : &timeout);
     for (int i = 0; i < n; i++) {
         unsigned ready = events[i].filter == EVFILT_WRITE ? AX_TCP_WRITE : AX_TCP_READ;
         out[i] = (AxTcpEvent){ events[i].udata, (int)events[i].ident, ready };
@@ -741,9 +390,9 @@ static int ax_tcp_watch(AxTcpServer* s, int fd, AxTcpConn* conn, unsigned was, u
     return epoll_ctl(s->queue, !was ? EPOLL_CTL_ADD : !want ? EPOLL_CTL_DEL : EPOLL_CTL_MOD, fd, &event);
 }
 
-static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out) {
+static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out, int timeout_ms) {
     AxEvent events[AX_TCP_EVENTS];
-    int n = epoll_wait(s->queue, events, AX_TCP_EVENTS, -1);
+    int n = epoll_wait(s->queue, events, AX_TCP_EVENTS, timeout_ms);
     for (int i = 0; i < n; i++) {
         uint64_t tag = events[i].data.u64;
         AxTcpConn* conn = tag > 2 ? events[i].data.ptr : NULL;
@@ -761,7 +410,7 @@ static int ax_tcp_watch(AxTcpServer* s, int fd, AxTcpConn* conn, unsigned was, u
     return 0;
 }
 
-static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out) {
+static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out, int timeout_ms) {
     size_t count = 2;
     for (AxTcpConn* c = s->conns; c; c = c->next) count++;
     struct pollfd* fds = malloc(count * sizeof(*fds));
@@ -777,7 +426,7 @@ static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out) {
             fds[i] = (struct pollfd){ .fd = events ? c->fd : -1, .events = events };
             conns[i] = c;
         }
-        found = poll(fds, (nfds_t)count, -1);
+        found = poll(fds, (nfds_t)count, timeout_ms);
         if (found > 0) {
             found = 0;
             for (i = 0; i < count && found < AX_TCP_EVENTS; i++) {
@@ -794,14 +443,13 @@ static int ax_tcp_events(AxTcpServer* s, AxTcpEvent* out) {
 }
 #endif
 
-static int ax_tcp_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
+static uint64_t ax_now_ms(void) { return ax_platform_timer_us() / 1000; }
 
 static size_t ax_tcp_unsent(const AxTcpConn* c) { return c->out_len - c->out_start; }
 
 static void ax_tcp_free(AxTcpServer* s, AxTcpConn* c) {
+    // Signal EOF even if a concurrent fork still holds a copy of this descriptor.
+    shutdown(c->fd, SHUT_WR);
     // Closing with unread bytes resets the connection, and the client can lose the last replies.
     char rest[4096];
     for (int i = 0; i < 64 && recv(c->fd, rest, sizeof(rest), 0) > 0; i++) {}
@@ -818,16 +466,9 @@ static void ax_tcp_free(AxTcpServer* s, AxTcpConn* c) {
 
 // Sends what the client takes now. Returns 0 if the connection is lost.
 static int ax_tcp_flush(AxTcpConn* c) {
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags = MSG_NOSIGNAL;
-#endif
     while (ax_tcp_unsent(c)) {
-        ssize_t n = send(c->fd, c->out + c->out_start, ax_tcp_unsent(c), flags);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return errno == EAGAIN || errno == EWOULDBLOCK;
-        }
+        ssize_t n = ax_send_some(c->fd, c->out + c->out_start, ax_tcp_unsent(c));
+        if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK;
         c->out_start += (size_t)n;
     }
     c->out_start = c->out_len = 0;
@@ -858,7 +499,13 @@ static int ax_tcp_queue(AxTcpConn* c, const char* bytes, size_t n) {
     return 1;
 }
 
-static void ax_tcp_receive(AxTcpConn* c) {
+static void ax_tcp_receive(AxTcpServer* s, AxTcpConn* c) {
+    if (c->linger == 2) {
+        char rest[4096];
+        ssize_t n = recv(c->fd, rest, sizeof(rest), 0);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) c->dead = 1;
+        return;
+    }
     // Keep room for the terminator.
     if (c->in_len + 1 >= c->in_cap) {
         size_t cap = c->in_cap ? c->in_cap * 2 : AX_TCP_CHUNK;
@@ -882,6 +529,8 @@ static void ax_tcp_receive(AxTcpConn* c) {
         c->more = 1;
     } else if (n == 0) {
         c->eof = 1;
+        // A request that ends too early gets an answer.
+        if (s->http && c->in_len) c->more = 1;
     } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
         c->dead = 1;
     }
@@ -890,16 +539,24 @@ static void ax_tcp_receive(AxTcpConn* c) {
 // Decides what the connection does next, after any change to it. It can be gone afterwards.
 static void ax_tcp_settle(AxTcpServer* s, AxTcpConn* c) {
     if (c->eof && !c->more) c->closing = 1;
-    if (c->dead || (c->closing && !ax_tcp_unsent(c))) {
+    int sent = c->closing && !ax_tcp_unsent(c);
+    if (!c->busy && (c->dead || (sent && (!c->linger || c->eof)))) {
         ax_tcp_free(s, c);
         return;
     }
+    if (sent && c->linger == 1) {
+        shutdown(c->fd, SHUT_WR);
+        c->linger = 2;
+        c->deadline_ms = ax_now_ms() + AX_HTTP_LINGER_MS;
+    }
     int full = ax_tcp_unsent(c) >= AX_TCP_BACKLOG;
     unsigned want = ax_tcp_unsent(c) ? AX_TCP_WRITE : 0;
-    if (!c->closing && !c->eof && !full) want |= AX_TCP_READ;
+    if (c->linger == 2 || (!c->closing && !c->eof && !full)) want |= AX_TCP_READ;
+    if (c->busy) want = 0;
     if (ax_tcp_watch(s, c->fd, c, c->interest, want) != 0) {
         // Nothing would wake the connection again.
-        ax_tcp_free(s, c);
+        if (c->busy) c->dead = 1;
+        else ax_tcp_free(s, c);
         return;
     }
     c->interest = want;
@@ -914,26 +571,28 @@ static void ax_tcp_settle(AxTcpServer* s, AxTcpConn* c) {
 
 static void ax_tcp_accept(AxTcpServer* s) {
     for (;;) {
-        int fd = ax_http_fd(accept(s->listen_fd, NULL, NULL));
+        int fd = accept(s->listen_fd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
-            // Without a free descriptor the listener stays readable. Wait until a client leaves.
-            if (s->conns && errno != EAGAIN && errno != EWOULDBLOCK
-                && ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0) == 0) s->accepting = 0;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            // Without a free descriptor the listener stays readable. Wait until a client leaves, or
+            // for a moment if none can.
+            if (!s->conns) poll(NULL, 0, 10);
+            else if (ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0) == 0) s->accepting = 0;
             return;
         }
+        fd = ax_socket(fd);
+        if (fd < 0) continue;
         int yes = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-#ifdef SO_NOSIGPIPE
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-#endif
         AxTcpConn* c = calloc(1, sizeof(*c));
-        if (!c || ax_tcp_nonblocking(fd) != 0 || ax_tcp_watch(s, fd, c, 0, AX_TCP_READ) != 0) {
+        if (!c || ax_tcp_watch(s, fd, c, 0, AX_TCP_READ) != 0) {
             free(c);
             close(fd);
             continue;
         }
         c->fd = fd;
+        c->deadline_ms = ax_now_ms() + AX_HTTP_IDLE_MS;
         c->interest = AX_TCP_READ;
         c->next = s->conns;
         if (s->conns) s->conns->prev = c;
@@ -944,12 +603,12 @@ static void ax_tcp_accept(AxTcpServer* s) {
 void axiom_tcp_close(void* sp);
 
 // Listens on the loopback address. Port 0 takes a free one. Returns NULL if that is not possible.
-void* axiom_tcp_listen(uint64_t port) {
+static AxTcpServer* ax_tcp_open(uint64_t port) {
     if (port > 65535) return NULL;
     AxTcpServer* s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->queue = s->wake[0] = s->wake[1] = -1;
-    s->listen_fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
+    s->listen_fd = ax_socket(socket(AF_INET, SOCK_STREAM, 0));
     int yes = 1;
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -957,20 +616,28 @@ void* axiom_tcp_listen(uint64_t port) {
     if (s->listen_fd < 0 || setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) != 0
         || bind(s->listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(s->listen_fd, 511) != 0
         || getsockname(s->listen_fd, (struct sockaddr*)&addr, &size) != 0
-        || ax_tcp_nonblocking(s->listen_fd) != 0 || pipe(s->wake) != 0) goto fail;
+        || pipe(s->wake) != 0) goto fail;
     s->port = ntohs(addr.sin_port);
     for (int i = 0; i < 2; i++) {
-        if (fcntl(s->wake[i], F_SETFD, FD_CLOEXEC) != 0 || ax_tcp_nonblocking(s->wake[i]) != 0) goto fail;
+        if (fcntl(s->wake[i], F_SETFD, FD_CLOEXEC) != 0 || ax_nonblocking(s->wake[i]) != 0) goto fail;
     }
 #ifdef AX_EVENT_QUEUE
-    s->queue = ax_http_fd(ax_queue_open());
+    s->queue = ax_cloexec(ax_queue_open());
     if (s->queue < 0) goto fail;
 #endif
     if (ax_tcp_watch(s, s->listen_fd, NULL, 0, AX_TCP_READ) != 0
         || ax_tcp_watch(s, s->wake[0], NULL, 0, AX_TCP_READ) != 0) goto fail;
     s->accepting = 1;
+    return s;
+fail:
+    axiom_tcp_close(s);
+    return NULL;
+}
+
+void* axiom_tcp_listen(uint64_t port) {
+    AxTcpServer* s = ax_tcp_open(port);
     // The first server of the process ends on Ctrl-C. A second signal has its usual effect.
-    if (ax_tcp_wake_fd < 0) {
+    if (s && ax_tcp_wake_fd < 0) {
         ax_tcp_wake_fd = s->wake[1];
         s->handles_signals = 1;
         struct sigaction action = { .sa_handler = ax_tcp_on_signal, .sa_flags = (int)SA_RESETHAND };
@@ -979,14 +646,62 @@ void* axiom_tcp_listen(uint64_t port) {
         sigaction(SIGTERM, &action, &s->old_term);
     }
     return s;
-fail:
-    axiom_tcp_close(s);
-    return NULL;
 }
 
 // The port, or 0 if the server does not listen.
 uint64_t axiom_tcp_port(void* sp) {
     return sp ? ((AxTcpServer*)sp)->port : 0;
+}
+
+static AxTcpConn* ax_tcp_next(AxTcpServer* s) {
+    AxTcpConn* c = s->ready_first;
+    if (!c) return NULL;
+    s->ready_first = c->next_ready;
+    if (!s->ready_first) s->ready_last = NULL;
+    c->ready = 0;
+    return c;
+}
+
+// Waits until something happens and handles it. Returns 0 if the server cannot go on.
+static int ax_tcp_step(AxTcpServer* s) {
+    // Each event names its connection, so none is freed before the last one is handled.
+    AxTcpEvent events[AX_TCP_EVENTS];
+    int n = ax_tcp_events(s, events, s->http && s->conns ? 1000 : -1);
+    if (n < 0 && errno != EINTR) return 0;
+    uint64_t now = s->http ? ax_now_ms() : 0;
+    for (int i = 0; i < n; i++) {
+        AxTcpConn* c = events[i].conn;
+        if (!c) {
+            char wakes[16];
+            ssize_t got;
+            if (events[i].fd == s->listen_fd) ax_tcp_accept(s);
+            // A zero ends the server. Any other byte only wakes it.
+            else while ((got = read(s->wake[0], wakes, sizeof(wakes))) > 0)
+                if (memchr(wakes, 0, (size_t)got)) s->stop = 1;
+            continue;
+        }
+        if (c->busy) continue;
+        if (!c->linger) c->deadline_ms = now + AX_HTTP_IDLE_MS;
+        if ((events[i].ready & AX_TCP_WRITE) && !ax_tcp_flush(c)) c->dead = 1;
+        if ((events[i].ready & AX_TCP_READ) && (c->interest & AX_TCP_READ) && !c->dead) ax_tcp_receive(s, c);
+    }
+    for (int i = 0; i < n; i++) {
+        AxTcpConn* c = events[i].conn;
+        for (int j = 0; c && j < i; j++) {
+            if (events[j].conn == c) c = NULL;
+        }
+        if (c) ax_tcp_settle(s, c);
+    }
+    if (s->http && now >= s->sweep_ms) {
+        s->sweep_ms = now + 1000;
+        for (AxTcpConn *c = s->conns, *next; c; c = next) {
+            next = c->next;
+            if (!c->busy && !c->ready && now >= c->deadline_ms) ax_tcp_free(s, c);
+        }
+        // Another part of the program may have closed a descriptor.
+        if (!s->accepting && !s->stop && ax_tcp_watch(s, s->listen_fd, NULL, 0, AX_TCP_READ) == 0) s->accepting = 1;
+    }
+    return 1;
 }
 
 // Waits for a connection with unread bytes and makes it the current one. Returns how many bytes
@@ -1000,36 +715,12 @@ uint64_t axiom_tcp_wait(void* sp) {
         fflush(stdout);
     }
     for (;;) {
-        AxTcpConn* c = s->ready_first;
+        AxTcpConn* c = ax_tcp_next(s);
         if (c) {
-            s->ready_first = c->next_ready;
-            if (!s->ready_first) s->ready_last = NULL;
-            c->ready = 0;
             s->current = c;
             return c->in_len;
         }
-        if (s->stop) return 0;
-        // Each event names its connection, so none is freed before the last one is handled.
-        AxTcpEvent events[AX_TCP_EVENTS];
-        int n = ax_tcp_events(s, events);
-        if (n < 0 && errno != EINTR) return 0;
-        for (int i = 0; i < n; i++) {
-            c = events[i].conn;
-            if (!c) {
-                if (events[i].fd == s->listen_fd) ax_tcp_accept(s);
-                else s->stop = 1;
-                continue;
-            }
-            if ((events[i].ready & AX_TCP_WRITE) && !ax_tcp_flush(c)) c->dead = 1;
-            if ((events[i].ready & AX_TCP_READ) && (c->interest & AX_TCP_READ) && !c->dead) ax_tcp_receive(c);
-        }
-        for (int i = 0; i < n; i++) {
-            c = events[i].conn;
-            for (int j = 0; c && j < i; j++) {
-                if (events[j].conn == c) c = NULL;
-            }
-            if (c) ax_tcp_settle(s, c);
-        }
+        if (s->stop || !ax_tcp_step(s)) return 0;
     }
 }
 
@@ -1079,7 +770,7 @@ static void ax_tcp_flush_all(AxTcpServer* s) {
     size_t count = 0;
     for (AxTcpConn* c = s->conns; c; c = c->next) count++;
     struct pollfd* fds = malloc((count ? count : 1) * sizeof(*fds));
-    uint64_t deadline = ax_platform_timer_us() / 1000 + AX_TCP_FLUSH_MS;
+    uint64_t deadline = ax_now_ms() + AX_TCP_FLUSH_MS;
     for (;;) {
         nfds_t left = 0;
         for (AxTcpConn *c = s->conns, *next; c; c = next) {
@@ -1087,7 +778,7 @@ static void ax_tcp_flush_all(AxTcpServer* s) {
             if (c->dead || !ax_tcp_flush(c) || !ax_tcp_unsent(c)) ax_tcp_free(s, c);
             else if (fds) fds[left++] = (struct pollfd){ .fd = c->fd, .events = POLLOUT };
         }
-        uint64_t now = ax_platform_timer_us() / 1000;
+        uint64_t now = ax_now_ms();
         if (!left || now >= deadline) break;
         if (poll(fds, left, (int)(deadline - now)) < 0 && errno != EINTR) break;
     }
@@ -1111,4 +802,374 @@ void axiom_tcp_close(void* sp) {
     if (s->wake[1] >= 0) close(s->wake[1]);
     if (s->listen_fd >= 0) close(s->listen_fd);
     free(s);
+}
+
+// === HTTP servers ===
+// One thread per server reads requests and writes replies, on the connections above. It hands a
+// request on when all of it is there, so a slow client costs a descriptor and no thread.
+// `serve_async` calls handlers on that thread, and `serve` on others.
+//
+// A server in a native program runs until the process ends. One that JIT code started ends with its
+// invocation: ax_http_stop joins all its threads, and then the code can be unmapped.
+
+enum {
+    AX_HTTP_LINE = 8 * 1024,
+    AX_HTTP_HEAD = 64 * 1024,
+    AX_HTTP_BODY = 16 * 1024 * 1024,
+    AX_HTTP_WORKERS = 256,
+};
+
+typedef struct AxHttpJob {
+    AxTcpConn* conn;
+    AxHttpHandlerFn handler;
+    char* param;
+    const char* body;
+    char* reply;  // NULL if the handler failed.
+    struct AxHttpJob* next;
+} AxHttpJob;
+
+typedef struct {
+    AxJitServer jit;
+    void* run;
+    AxTcpServer* tcp;
+    AxHttpRouter* router;
+    char* fixed;  // Without a router, the reply to every request.
+    int concurrent;
+    pthread_t loop;
+    size_t busy;  // Requests that a handler has. Only the loop uses it.
+
+    pthread_mutex_t lock;
+    pthread_cond_t work;
+    AxHttpJob *first, *last, *done;
+    size_t queued, idle, workers;
+    int ending;
+    pthread_t threads[AX_HTTP_WORKERS];
+} AxHttpServer;
+
+static int ax_http_token_char(char c) { return ax_name_char(c) || (c && strchr("!#$%&'*+-.^`|~", c)); }
+
+// Reads the head, which is complete and has no zero byte. Returns the status if it is refused.
+static const char* ax_http_parse_head(AxTcpConn* c) {
+    static const char bad[] = "400 Bad Request";
+    char* method_end = c->in + strcspn(c->in, " ");
+    char* target = method_end + 1;
+    char* target_end = target + strcspn(target, " \t\r");
+    if (*target != '/' && *target != '*' && strncasecmp(target, "http", 4) != 0) return bad;
+    if (strncmp(target_end, " HTTP/1.", 8) != 0 || target_end[8] < '0' || target_end[8] > '9'
+        || strncmp(target_end + 9, "\r\n", 2) != 0) return bad;
+
+    int has_length = 0, coded = 0, expects = 0;
+    size_t length = 0;
+    for (char *line = target_end + 11, *end; strncmp(line, "\r\n", 2) != 0; line = end + 2) {
+        end = strstr(line, "\r\n");
+        size_t name = 0;
+        while (ax_http_token_char(line[name])) name++;
+        if (!name || line[name] != ':') return bad;
+        char *value = line + name + 1, *value_end = end;
+        while (*value == ' ' || *value == '\t') value++;
+        while (value_end > value && (value_end[-1] == ' ' || value_end[-1] == '\t')) value_end--;
+        if (name == 14 && strncasecmp(line, "Content-Length", name) == 0) {
+            size_t n = 0;
+            if (value == value_end) return bad;
+            for (; value < value_end; value++) {
+                if (*value < '0' || *value > '9') return bad;
+                // Larger ones are all the same: too large.
+                if (n <= AX_HTTP_BODY) n = n * 10 + (size_t)(*value - '0');
+            }
+            if (has_length && n != length) return bad;
+            has_length = 1;
+            length = n;
+        } else if (name == 17 && strncasecmp(line, "Transfer-Encoding", name) == 0) {
+            coded = 1;
+        } else if (name == 6 && strncasecmp(line, "Expect", name) == 0) {
+            expects = value_end - value == 12 && strncasecmp(value, "100-continue", 12) == 0;
+        }
+    }
+    if (coded) return has_length ? bad : "501 Not Implemented";
+    if (length > AX_HTTP_BODY) return "413 Content Too Large";
+    *method_end = *target_end = '\0';
+    c->size = c->head + length;
+    c->continued = !expects;
+    return NULL;
+}
+
+// Looks at the unread bytes of a connection. Returns "200 OK" when a whole request is there, NULL
+// when more has to arrive, and otherwise the status that refuses it.
+static const char* ax_http_parse(AxTcpConn* c) {
+    static const char bad[] = "400 Bad Request";
+    char* in = c->in;
+    if (!c->head) {
+        // Something that is not HTTP may never send the end of a line.
+        size_t method = 0;
+        while (method < c->in_len && ax_http_token_char(in[method])) method++;
+        if (method > 32 || (method < c->in_len && (!method || in[method] != ' '))) return bad;
+        for (; c->scanned < c->in_len && !c->head; c->scanned++) {
+            size_t i = c->scanned;
+            if (!in[i]) return bad;
+            if (in[i] != '\n') continue;
+            if (in[i - 1] != '\r') return bad;
+            if (in[i - 2] == '\n') c->head = i + 1;
+        }
+        size_t line = c->in_len < AX_HTTP_LINE ? c->in_len : AX_HTTP_LINE;
+        if (line == AX_HTTP_LINE && !memchr(in, '\n', line)) return "414 URI Too Long";
+        if ((c->head ? c->head : c->in_len) > AX_HTTP_HEAD) return "431 Request Header Fields Too Large";
+        if (!c->head) return NULL;
+        const char* refused = ax_http_parse_head(c);
+        if (refused) return refused;
+    }
+    if (c->in_len < c->size) return NULL;
+    // A handler gets a C string, and would see only a part of this body.
+    if (memchr(in + c->head, 0, c->size - c->head)) return bad;
+    in[c->size] = '\0';
+    return "200 OK";
+}
+
+// Sends the reply and closes the connection, which can be gone afterwards.
+static void ax_http_answer(AxTcpServer* s, AxTcpConn* c, const char* status, const char* body, size_t size) {
+    char head[256];
+    int n = snprintf(
+        head, sizeof(head),
+        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        status, size
+    );
+    if (!ax_tcp_queue(c, head, (size_t)n) || !ax_tcp_queue(c, body, size) || !ax_tcp_flush(c)) c->dead = 1;
+    c->closing = 1;
+    c->deadline_ms = ax_now_ms() + AX_HTTP_IDLE_MS;
+    ax_tcp_settle(s, c);
+}
+
+static void ax_http_handle(void* raw) {
+    AxHttpJob* job = raw;
+    const char* reply = job->handler(job->param, job->body);
+    // It can be in memory that the next handler on this thread uses.
+    job->reply = ax_strdup(reply ? reply : "");
+}
+
+static void ax_http_finish(AxHttpServer* h, AxHttpJob* job) {
+    AxTcpConn* c = job->conn;
+    c->busy = 0;
+    h->busy--;
+    if (job->reply) ax_http_answer(h->tcp, c, "200 OK", job->reply, strlen(job->reply));
+    else ax_http_answer(h->tcp, c, "500 Internal Server Error", "", 0);
+    free(job->reply);
+    free(job->param);
+    free(job);
+}
+
+static void ax_http_collect(AxHttpServer* h) {
+    pthread_mutex_lock(&h->lock);
+    AxHttpJob* job = h->done;
+    h->done = NULL;
+    pthread_mutex_unlock(&h->lock);
+    for (AxHttpJob* next; job; job = next) {
+        next = job->next;
+        ax_http_finish(h, job);
+    }
+}
+
+static void* ax_http_worker(void* raw) {
+    AxHttpServer* h = raw;
+    pthread_mutex_lock(&h->lock);
+    for (;;) {
+        while (!h->first && !h->ending) {
+            h->idle++;
+            pthread_cond_wait(&h->work, &h->lock);
+            h->idle--;
+        }
+        AxHttpJob* job = h->first;
+        if (!job) break;
+        h->first = job->next;
+        h->queued--;
+        pthread_mutex_unlock(&h->lock);
+        ax_jit_call(h->run, ax_http_handle, job);
+        pthread_mutex_lock(&h->lock);
+        job->next = h->done;
+        h->done = job;
+        // One byte until the loop looks, so the pipe is never full.
+        if (!job->next) {
+            ssize_t n = write(h->tcp->wake[1], "\1", 1);
+            (void)n;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+    return NULL;
+}
+
+static int ax_http_enqueue(AxHttpServer* h, AxHttpJob* job) {
+    pthread_mutex_lock(&h->lock);
+    // Handlers can wait for each other, so a request does not wait for one of them to end.
+    if (h->queued >= h->idle && h->workers < AX_HTTP_WORKERS
+        && pthread_create(&h->threads[h->workers], NULL, ax_http_worker, h) == 0) h->workers++;
+    int taken = h->workers > 0;
+    if (taken) {
+        if (h->first) h->last->next = job;
+        else h->first = job;
+        h->last = job;
+        h->queued++;
+        pthread_cond_signal(&h->work);
+    }
+    pthread_mutex_unlock(&h->lock);
+    return taken;
+}
+
+static void ax_http_route(AxHttpServer* h, AxTcpConn* c) {
+    const char* method = c->in;
+    const char* path = method + strlen(method) + 1;
+    const char* body = c->in + c->head;
+    AxHttpRouter* r = h->router;
+    uint64_t i = 0;
+    while (r && i < r->count && ((r->methods[i][0] && strcmp(r->methods[i], method) != 0)
+                                 || !ax_route_match(r->paths[i], path, NULL, NULL, NULL))) i++;
+    if (!r) {
+        ax_http_answer(h->tcp, c, "200 OK", h->fixed, strlen(h->fixed));
+    } else if (i == r->count) {
+        ax_http_answer(h->tcp, c, "404 Not Found", "Not Found", 9);
+    } else if (r->handlers[i]) {
+        AxSpan param = { 0 };
+        ax_route_match(r->paths[i], path, NULL, NULL, &param);
+        AxHttpJob* job = calloc(1, sizeof(*job));
+        char* text = malloc(param.len + 1);
+        if (!job || !text) {
+            free(job);
+            free(text);
+            ax_http_answer(h->tcp, c, "500 Internal Server Error", "", 0);
+            return;
+        }
+        if (param.len) memcpy(text, param.text, param.len);
+        text[param.len] = '\0';
+        *job = (AxHttpJob){ .conn = c, .handler = r->handlers[i], .param = text, .body = body };
+        c->busy = 1;
+        h->busy++;
+        if (h->concurrent && ax_http_enqueue(h, job)) {
+            ax_tcp_settle(h->tcp, c);
+        } else {
+            ax_jit_call(h->run, ax_http_handle, job);
+            ax_http_finish(h, job);
+        }
+    } else {
+        void* page = axiom_strbuf_new();
+        ax_route_render(page, r->bodies[i], r->paths[i], path, body);
+        ax_http_answer(h->tcp, c, "200 OK", axiom_strbuf_as_str(page), axiom_strbuf_len(page));
+        axiom_strbuf_drop(page);
+    }
+}
+
+static void ax_http_request(AxHttpServer* h, AxTcpConn* c) {
+    c->more = 0;
+    const char* status = ax_http_parse(c);
+    if (!status && c->eof) status = "400 Bad Request";
+    if (!status) {
+        static const char go_on[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (c->head && !c->continued) {
+            c->continued = 1;
+            if (!ax_tcp_queue(c, go_on, sizeof(go_on) - 1) || !ax_tcp_flush(c)) c->dead = 1;
+        }
+        ax_tcp_settle(h->tcp, c);
+    } else if (strcmp(status, "200 OK") == 0) {
+        ax_http_route(h, c);
+    } else {
+        c->linger = 1;
+        ax_http_answer(h->tcp, c, status, status + 4, strlen(status + 4));
+    }
+}
+
+static void ax_http_free(AxHttpServer* h) {
+    if (h->tcp) axiom_tcp_close(h->tcp);
+    axiom_http_router_drop(h->router);
+    free(h->fixed);
+    pthread_cond_destroy(&h->work);
+    pthread_mutex_destroy(&h->lock);
+    free(h);
+}
+
+static void* ax_http_loop(void* raw) {
+    AxHttpServer* h = raw;
+    AxTcpServer* s = h->tcp;
+    while (!s->stop) {
+        AxTcpConn* c = ax_tcp_next(s);
+        if (c) {
+            ax_http_request(h, c);
+            continue;
+        }
+        if (!ax_tcp_step(s)) break;
+        ax_http_collect(h);
+    }
+
+    // Take no more requests, and drop the connections that no handler works for. One that waits for a
+    // reply of this server sees its connection close.
+    s->stop = 1;
+    if (s->accepting) ax_tcp_watch(s, s->listen_fd, NULL, AX_TCP_READ, 0);
+    s->accepting = 0;
+    close(s->listen_fd);
+    s->listen_fd = -1;
+    s->ready_first = s->ready_last = NULL;
+    for (AxTcpConn *c = s->conns, *next; c; c = next) {
+        next = c->next;
+        if (c->busy) continue;
+        c->closing = 1;
+        c->linger = 0;
+        ax_tcp_settle(s, c);
+    }
+    while (h->busy && ax_tcp_step(s)) ax_http_collect(h);
+    pthread_mutex_lock(&h->lock);
+    h->ending = 1;
+    pthread_cond_broadcast(&h->work);
+    pthread_mutex_unlock(&h->lock);
+    for (size_t i = 0; i < h->workers; i++) pthread_join(h->threads[i], NULL);
+    ax_http_collect(h);
+    if (!h->run) ax_http_free(h);
+    return NULL;
+}
+
+static void ax_http_stop(AxJitServer* jit) {
+    AxHttpServer* h = (AxHttpServer*)jit;
+    ssize_t n = write(h->tcp->wake[1], "", 1);
+    (void)n;
+    pthread_join(h->loop, NULL);
+    ax_http_free(h);
+}
+
+// Returns the port, or 0 if the server could not start.
+static uint64_t ax_http_start(AxHttpRouter* router, const char* fixed, uint64_t port, int concurrent) {
+    AxHttpServer* h = calloc(1, sizeof(*h));
+    if (!h) return 0;
+    pthread_mutex_init(&h->lock, NULL);
+    pthread_cond_init(&h->work, NULL);
+    h->jit.stop = ax_http_stop;
+    h->run = ax_jit_run();
+    h->concurrent = concurrent;
+    if (router) h->router = ax_router_retain(router);
+    else h->fixed = ax_strdup(fixed);
+    h->tcp = ax_tcp_open(port);
+    pthread_t loop;
+    if (h->tcp && (router || h->fixed)) {
+        h->tcp->http = 1;
+        port = h->tcp->port;
+        void* run = h->run;
+        if (pthread_create(&loop, NULL, ax_http_loop, h) == 0) {
+            // Without an invocation nobody joins the thread, and it can free the server at any time.
+            if (!run) {
+                pthread_detach(loop);
+            } else {
+                h->loop = loop;
+                ax_jit_own(&h->jit);
+            }
+            return port;
+        }
+    }
+    ax_http_free(h);
+    return 0;
+}
+
+uint64_t ax_real_net_http_serve_bg(void* ctx, uint64_t port, const char* body) {
+    (void)ctx;
+    return ax_http_start(NULL, body ? body : "", port, 0);
+}
+
+uint64_t axiom_http_router_serve(void* router, uint64_t port) {
+    return router ? ax_http_start(router, NULL, port, 1) : 0;
+}
+
+uint64_t axiom_http_router_serve_async(void* router, uint64_t port) {
+    return router ? ax_http_start(router, NULL, port, 0) : 0;
 }

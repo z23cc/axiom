@@ -76,6 +76,21 @@ void ax_mem_track_free(void);
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
 typedef void (*axiom_par_task_fn)(void* ctx);
 
+// A server that JIT code started. Its threads run that code, so `stop` ends and joins them before
+// the invocation returns and the code is unmapped.
+typedef struct AxJitServer {
+    struct AxJitServer* next;
+    void (*stop)(struct AxJitServer*);
+} AxJitServer;
+// The JIT invocation that this thread works for, or NULL in a native program.
+void* ax_jit_run(void);
+// Gives the server to that invocation, which must exist.
+void ax_jit_own(AxJitServer* server);
+// Whether that invocation failed, or ended a moment ago, and nothing should wait for a peer any more.
+int ax_jit_io_ended(void);
+// Calls `fn` as a part of `run` (NULL in a native program) and joins the tasks that it leaves behind.
+void ax_jit_call(void* run, axiom_par_task_fn fn, void* ctx);
+
 void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx);
 void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs);
 void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3);

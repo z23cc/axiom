@@ -39,6 +39,8 @@ typedef struct {
     uint32_t capacity;
     AxJitHandle* handles;
     struct AxTables* tables;
+    AxJitServer* servers;
+    _Atomic uint64_t io_ends_us;  // 0 while the entry runs.
 } AxJitFault;
 typedef struct {
     // Arithmetic faults are synchronous. Saving the signal mask would
@@ -673,6 +675,46 @@ AxMemScope* ax_cur_mem_scope(void) {
 }
 
 static void ax_wait_for_spawns(AxMemScope* scope, AxJitFault* cancel);
+static inline void ax_run_task(AxJitFault* fault, axiom_par_task_fn task,
+                               axiom_par_chunk_fn chunk, uint64_t lo, uint64_t hi, void* ctx);
+
+void* ax_jit_run(void) { return ax_current_fault(); }
+
+void ax_jit_own(AxJitServer* server) {
+    AxJitFault* run = ax_current_fault();
+    pthread_mutex_lock(&run->lock);
+    server->next = run->servers;
+    run->servers = server;
+    pthread_mutex_unlock(&run->lock);
+}
+
+int ax_jit_io_ended(void) {
+    AxJitFault* run = ax_current_fault();
+    if (!run) return 0;
+    if (atomic_load_explicit(&run->code, memory_order_acquire)) return 1;
+    uint64_t end = atomic_load_explicit(&run->io_ends_us, memory_order_acquire);
+    return end && ax_platform_timer_us() >= end;
+}
+
+void ax_jit_call(void* run, axiom_par_task_fn fn, void* ctx) {
+    ax_run_task(run, fn, NULL, 0, 0, ctx);
+    if (g_ax_mem_scope && __atomic_load_n(&g_ax_mem_scope->active_spawns, __ATOMIC_ACQUIRE) > 0)
+        ax_wait_for_spawns(g_ax_mem_scope, NULL);
+    ax_str_len_forget_all();
+}
+
+// A handler can start another server, so look again after each one.
+static void ax_jit_stop_servers(AxJitFault* run) {
+    atomic_store_explicit(&run->io_ends_us, ax_platform_timer_us() + 1000000, memory_order_release);
+    for (;;) {
+        pthread_mutex_lock(&run->lock);
+        AxJitServer* server = run->servers;
+        if (server) run->servers = server->next;
+        pthread_mutex_unlock(&run->lock);
+        if (!server) return;
+        server->stop(server);
+    }
+}
 
 static void ax_restore_arenas(AxArenaFrame* saved) {
     while (tl_arena && tl_arena != saved) axiom_arena_exit();
@@ -697,6 +739,8 @@ int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out) {
     ax_run_entry(entry, out, &fault);
     if (g_ax_mem_scope && __atomic_load_n(&g_ax_mem_scope->active_spawns, __ATOMIC_ACQUIRE) > 0)
         ax_wait_for_spawns(g_ax_mem_scope, NULL);
+    // Only now can no task start a server or wait for the reply of one.
+    if (fault.servers) ax_jit_stop_servers(&fault);
     // A child may already have finished before the join check. Discard
     // cached lengths before JIT handles or code addresses can be reused.
     ax_str_len_forget_all();
