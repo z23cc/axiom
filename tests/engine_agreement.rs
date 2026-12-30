@@ -914,3 +914,200 @@ fn an_unused_parameter_does_not_replace_a_used_one() {
         agree(source, value);
     }
 }
+
+#[test]
+fn a_call_in_a_loop_stays_after_what_comes_before_it() {
+    let program = |effects: &str, before: &str| {
+        format!(
+            "module order
+             fn share(n: u64) -> u64 {{ 100 / n }}
+             fn f(n: u64) -> u64 {effects} {{
+                 let mut t = 0;
+                 for i in 0..3 {{ {before} t = t +% share(n); }}
+                 t
+             }}
+             fn main() -> u64 {effects} {{ f(0) }}"
+        )
+    };
+    let printed = program("uses { Console }", "Console.print(\"step\", i);");
+    let ended = program("uses { Io }", "Io.exit(7);");
+    // The interpreter prints nothing on a fault and reports an exit as a fault.
+    for args in &ALL[1..] {
+        let fault = if args.contains(&"--jit") { 1 } else { 101 };
+        let (out, err) = support::cli(&printed, args, fault);
+        assert!(out.contains("step 0"), "{args:?}: {out}{err}");
+        support::cli(&ended, args, 7);
+    }
+    stops(&program("", "assert(n != 0);"), "assertion failed", 102);
+    stops(
+        "module order
+         fn next(b: u64) -> u64 { b + 1 }
+         fn f(a: u64, b: u64) -> u64 {
+             let mut t = 0;
+             for i in 0..3 { t = t +% (7 % a - next(b)); }
+             t
+         }
+         fn main() -> u64 { f(0, 18446744073709551615) }",
+        "division by zero",
+        101,
+    );
+}
+
+#[test]
+fn a_counter_keeps_its_value_after_a_crc_loop() {
+    for steps in [8, 32] {
+        agree(
+            &format!(
+                "module crc
+                 fn f(x: u64) -> u64 {{
+                     let mut c = x & 4294967295;
+                     let mut k = 0;
+                     while k < {steps} {{
+                         if (c & 1) == 1 {{ c = (c >> 1) ^ 3988292384; }} else {{ c = c >> 1; }}
+                         k = k + 1;
+                     }}
+                     c + k
+                 }}
+                 fn main() -> u64 {{ f(0) }}"
+            ),
+            steps,
+        );
+    }
+}
+
+#[test]
+fn a_loop_over_a_table_checks_its_arithmetic() {
+    let program = |a: &str, b: &str, body: &str| {
+        format!(
+            "module rows
+             @server table T {{ a: u64, b: i64 }}
+             fn main() -> u64 uses {{ T }} {{
+                 T.insert({a}, {b});
+                 T.insert(50, 2);
+                 let mut s = 0;
+                 for i in 0..T.len() {{ {body} }}
+                 for i in 0..T.len() {{ s = s +% T[i].a; }}
+                 s
+             }}"
+        )
+    };
+    let large = "18446744073709551610";
+    for (a, b, body) in [
+        (large, "1", "T[i].a += 10;"),
+        (large, "1", "T[i].a = T[i].a * 2 + 1;"),
+        (large, "1", "s += T[i].a;"),
+        ("1", "9223372036854775800", "T[i].b += 10;"),
+    ] {
+        stops_native(&program(a, b, body), "arithmetic overflow", 101);
+    }
+    let wraps = program(large, "1", "T[i].a = T[i].a *% 2 +% 1;");
+    runs(&wraps, &[ALL[0], ALL[ALL.len() - 1]], "90");
+}
+
+#[test]
+fn a_product_is_rounded_before_it_is_added() {
+    for source in [
+        "module rounded
+         fn gap(x: f64) -> f64
+             ensures |r| { r != r || r == 0.0 || r >= 0.0000000000000001 || r <= -0.0000000000000001 }
+         { x - 1.0 }
+         fn main() -> u64 {
+             let v = [1.000000000931322574615478515625, 0.999999999068677425384521484375];
+             if gap(v.get(0) * v.get(1)) == 0.0 { 1 } else { 0 }
+         }",
+        "module rounded
+         fn sum(xs: Vec<f64>, ys: Vec<f64>, s: f64) -> f64 {
+             let mut a = 0.0;
+             for i in 0..xs.len() { a = a + (ys.get(i) + xs.get(i) * s); }
+             a
+         }
+         fn main() -> u64 {
+             let x = [1.000000000931322574615478515625];
+             if sum(x, [-1.0], 0.999999999068677425384521484375) == 0.0 { 1 } else { 0 }
+         }",
+    ] {
+        agree(source, 1);
+    }
+}
+
+#[test]
+fn threads_can_share_a_memo_table() {
+    let mut source = String::from("module shared\n");
+    let mut loops = String::new();
+    // Each function has its own table, which the threads fill once.
+    for f in 0..16 {
+        source += &format!("@memo fn h{f}(n: u64) -> u64 {{ n | 1 }}\n");
+        loops += &format!(
+            "par_for i in 0..n reduce(+: bad) {{
+                 let k = (i *% 7) % 4096;
+                 bad += (if h{f}(k) != (k | 1) {{ 1 }} else {{ 0 }});
+             }}\n"
+        );
+    }
+    source +=
+        &format!("fn main() -> u64 {{ let n: u64 = 65536; let mut bad: u64 = 0;\n{loops} bad }}");
+    let compiled: Vec<_> = ALL[1..]
+        .iter()
+        .filter(|args| !args.contains(&"--fast"))
+        .copied()
+        .collect();
+    runs(&source, &compiled, "0");
+}
+
+#[test]
+fn a_memo_table_has_each_key_once() {
+    agree(
+        "module keys
+         @memo fn f(n: u64) -> u64 { n * 3 + 1 }
+         @memo fn g(n: i64) -> i64 { if n < 0 { 0 - n } else { n * 2 } }
+         fn main() -> u64 {
+             let mut t = 0;
+             let mut s: i64 = 0;
+             for round in 0..2 {
+                 for i in 0..4 { t = t + f(i) + f(4094 + i); }
+                 for j in -2..2 { s = s * 10 + g(j); }
+             }
+             if s == 21022102 { t } else { 0 }
+         }",
+        98344,
+    );
+}
+
+#[test]
+fn a_sum_reports_the_first_fault() {
+    let program = |op: &str, call: &str| {
+        format!(
+            "module sums
+             fn total(v: Vec<u64>, from: u64, to: u64, start: u64) -> u64 {{
+                 let mut t = start;
+                 for i in from..to {{ t = t {op} v.get(i); }}
+                 t
+             }}
+             fn main() -> u64 {{ total([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], {call}) }}"
+        )
+    };
+    stops(&program("-", "0, 12, 0"), "arithmetic underflow", 101);
+    let max = "2, 14, 18446744073709551615";
+    stops(&program("+", max), "arithmetic overflow", 101);
+    let index = program("+", "2, 14, 0");
+    stops(&index, "out of bounds", 102);
+    // The message of an LLVM program has no index.
+    for args in &ALL[1..ALL.len() - 1] {
+        let exit = if args.contains(&"--jit") { 1 } else { 102 };
+        let (out, err) = support::cli(&index, args, exit);
+        assert!(
+            err.contains("index 11 out of bounds"),
+            "{args:?}: {out}{err}"
+        );
+    }
+}
+
+#[test]
+fn a_function_can_call_itself_twice() {
+    agree(
+        "module tree
+         fn tree(n: u64) -> u64 { if n < 3 { return 1; } tree(n / 2) + tree(n / 3) }
+         fn main() -> u64 { let mut v = Vec.new(); v.push(tree(1000)); v.get(0) }",
+        151,
+    );
+}

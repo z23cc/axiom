@@ -3,9 +3,12 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
+mod support;
+
 use std::fmt::Write;
 use std::fs;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const HELPERS: usize = 96;
 
@@ -76,4 +79,22 @@ fn branchy_calls_reuse_persistent_jit_cache_across_one_edit() {
         }
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_long_function_does_not_slow_down_the_compiler() {
+    let mut source = String::from("module long\nfn f(x: u64) -> u64 {\n    let mut s = x;\n");
+    for i in 0..2000 {
+        writeln!(
+            source,
+            "    let v{i} = s ^ {i}; if v{i} % 3 == 0 {{ s = s +% v{i}; }} else {{ s = s *% 3; }}"
+        )
+        .unwrap();
+    }
+    source.push_str("    s\n}\nfn main() -> u64 { f(7) }\n");
+    let start = Instant::now();
+    let (out, _) = support::cli(&source, &["run", "--jit"], 0);
+    let time = start.elapsed();
+    assert!(out.trim_end().ends_with("=> 3475823158275119055"), "{out}");
+    assert!(time < Duration::from_secs(20), "{time:?}");
 }
