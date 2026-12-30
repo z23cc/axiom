@@ -765,14 +765,17 @@ fn expr_at(e: &Expr, level: usize) -> String {
             format!("({p}{gap}{text})")
         }
         Expr::Binary { op, lhs, rhs, .. } => {
+            let side = |e: &Expr| match e {
+                Expr::Closure { .. } => receiver_at(e, level),
+                _ => expr_at(e, level),
+            };
             let left = match &**lhs {
-                Expr::Closure { .. } => receiver_at(lhs, level),
                 Expr::Binary { op: first, .. } if first.level() == op.level() => {
                     without_brackets(expr_at(lhs, level))
                 }
-                _ => expr_at(lhs, level),
+                _ => side(lhs),
             };
-            format!("({} {} {})", left, op.as_str(), expr_at(rhs, level))
+            format!("({} {} {})", left, op.as_str(), side(rhs))
         }
         Expr::FieldAccess { expr, field, .. } => format!("{}.{}", receiver_at(expr, level), field),
         Expr::TableIndex { table, key, .. } => format!("{}[{}]", table, expr_at(key, level)),
