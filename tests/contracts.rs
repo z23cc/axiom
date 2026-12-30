@@ -1,3 +1,6 @@
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
 use axiom::{acp, durable_sqlite::SqliteStore, parser::parse_module, smt};
 use smt::VerifyStatus;
 use std::fs;
@@ -111,6 +114,30 @@ fn a_function_or_loop_has_one_decreases() {
         assert!(error.message.contains("a second `decreases`"), "{error:?}");
     }
     parse_module(&source("decreases n", "decreases { i }")).unwrap();
+}
+
+#[test]
+fn a_measure_ends_before_the_body() {
+    // `N {` is no struct literal, also when the body is empty.
+    engines::agree(
+        "module measures
+        fn empty(N: u64) -> unit
+            decreases N
+        {}
+        fn last(N: u64) -> u64 decreases N { if N == 0 { 7 } else { last(N - 1) } }
+        fn up(N: u64) -> u64 {
+            let mut i = 0;
+            while i < N decreases N - i { i = i + 1; }
+            i
+        }
+        fn down(n: u64) -> u64 {
+            let mut I = n;
+            while I > 0 decreases I { I = I - 1; }
+            I
+        }
+        fn main() -> u64 { empty(3); last(3) * 100 + up(4) * 10 + down(5) }",
+        740,
+    );
 }
 
 #[test]

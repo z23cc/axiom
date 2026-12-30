@@ -292,6 +292,53 @@ fn json_escape_gives_a_text_of_its_own() {
     );
 }
 
+#[test]
+fn json_decodes_only_a_whole_string_token() {
+    // The last two are tokens, one of them inside of a longer text.
+    let ranges = [
+        (r#""\\", 0, 1"#, ""),
+        (r#""\\é", 0, 3"#, ""),
+        (r#""\"abc\"", 3, 1"#, ""),
+        (r#""\"abc\"", 1, 4"#, ""),
+        (r#""\"\\uGGGG\"", 0, 8"#, ""),
+        (r#""", 0, 0"#, ""),
+        (r#""", 0, 1"#, ""),
+        (r#""\"a\"", 0, 2"#, ""),
+        (r#""\"a\"", 7, 4"#, ""),
+        (r#""\"a", 0, 3"#, ""),
+        (r#""\"a\"b", 0, 4"#, ""),
+        (r#""\"a\"", 0, U64.MAX"#, ""),
+        (r#""\"a\"", U64.MAX, U64.MAX"#, ""),
+        (r#""\"\"", 0, 2"#, r#"\"\""#),
+        (r#""x\"\\u00e9\\ud83d\\ude00\"y", 1, 21"#, r#"\"é😀\""#),
+    ];
+    let checks: String = (ranges.iter().enumerate())
+        .map(|(i, (range, text))| {
+            format!("if !Str.eq(__json_decode_str({range}), \"{text}\") {{ return {i}; }}\n")
+        })
+        .collect();
+    engines::agree(
+        &format!("module json_ranges\nfn main() -> u64 {{ let o = JsonObj.new(); {checks} 42 }}"),
+        42,
+    );
+}
+
+#[test]
+fn json_leaves_the_names_of_structs_to_the_program() {
+    engines::agree(
+        r#"module json_names
+        struct JsonUtf8 { len: u64 }
+        struct _Priv { n: u64 }
+        fn main() -> u64 {
+            let u = JsonUtf8 { len: 40 };
+            let p = _Priv { n: 2 };
+            let o = JsonObj.parse("{\"a\":1}");
+            if o.is_valid() { u.len + p.n } else { 99 }
+        }"#,
+        42,
+    );
+}
+
 const HAL: &str = r#"module hal_hardening
 fn main() -> u64 uses { Clock, Rand, Console } {
     let clock = Clock.now();
