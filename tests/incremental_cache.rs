@@ -508,6 +508,34 @@ fn fast_output_is_independent_of_a_warm_jit_cache() {
 }
 
 #[test]
+fn each_run_gives_the_same_code() {
+    let root = test_dir("same-code");
+    // The optimiser removes the capacity check of both pushes.
+    let source = "module gather
+        fn main() -> u64 {
+            let n: u64 = 64;
+            let mut v: Vec<u64> = Vec<u64>.with_capacity(n);
+            let mut x: Vec<u64> = Vec<u64>.with_capacity(n);
+            let mut i: u64 = 0;
+            while i < n { v.push(i *% 3); x.push(i *% 5); i = i + 1; }
+            v.get(7) + x.get(9)
+        }";
+    fs::write(root.join("main.ax"), source).unwrap();
+    // Each process has its own order of the hash maps.
+    let compile = || {
+        let ssa = cli_with_exit(&root, &root, &["build", "main.ax", "--emit-ssa"], 0);
+        let llvm = ["build", "main.ax", "--emit-llvm", "-o", "app"];
+        cli_with_exit(&root, &root, &llvm, 0);
+        (ssa, fs::read_to_string(root.join("app.ll")).unwrap())
+    };
+    let first = compile();
+    for _ in 1..8 {
+        assert_eq!(compile(), first);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn register_pressure_has_deterministic_codegen() {
     let (_, source) = axiom::diff_fuzz::generate_stress_program(0, 42);
     let m = module(&source);

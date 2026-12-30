@@ -1696,8 +1696,47 @@ fn a_refined_parameter_type_is_a_precondition() {
             "90",
             "match (n % 4)",
         ),
+        (
+            "type Port = u64 where self > 0
+             fn open(p: Tainted<Port>) -> u64 ensures |r| { r > 10 } {
+                 let clean = sanitize(p);
+                 if clean < 1000 { clean + 10 } else { 20 }
+             }
+             fn main() -> u64 { open(K) }",
+            "5",
+            15,
+            "0",
+            "(p > 0)",
+        ),
     ]);
-    // This `T` is the type parameter and not the alias.
+}
+
+#[test]
+fn a_type_parameter_hides_only_the_alias_with_its_name() {
+    // `A` hides the alias in the parameter list, but not in the definition of `B`.
+    checks_at_entry(&[
+        (
+            "type A = u64 where self > 0
+             type B = A where self < 10
+             fn pick<A>(x: B, _tag: A) -> u64 ensures |r| { r > 100 } { x + 100 }
+             fn main() -> u64 { match 0 { _ => pick(K, 999) } }",
+            "3",
+            103,
+            "0",
+            "(x > 0)",
+        ),
+        (
+            "type A = u64 where self > 0
+             type B = A where self < 10
+             struct S<A> { base: A }
+             impl<A> S<A> { fn pick(self, x: B, _tag: A) -> u64 { x +% 100 } }
+             fn main() -> u64 { let s = S<u64> { base: 0 }; s.pick(K, 0) }",
+            "3",
+            103,
+            "0",
+            "(x > 0)",
+        ),
+    ]);
     for program in [
         "struct Pair<T> { a: T }
          impl<T> Pair<T> { fn same(self, x: T) -> T { x } }
