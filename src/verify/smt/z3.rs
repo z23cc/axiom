@@ -46,7 +46,7 @@ pub(super) fn check_preconditions(
         script.push_str(&format!("(assert {a})\n"));
     }
     script.push_str("(check-sat)\n");
-    classify_preconditions(z3_pool::query_z3(&script, None))
+    classify_preconditions(crate::verify::solver::query(&script, None))
 }
 
 fn classify_preconditions(
@@ -154,7 +154,7 @@ pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3
         None
     };
 
-    match z3_pool::query_z3(&script, gv_cmd.as_deref()) {
+    match crate::verify::solver::query(&script, gv_cmd.as_deref()) {
         Ok(reply) => match reply.status.as_str() {
             "unsat" => Z3Outcome::Unsat,
             "sat" => {

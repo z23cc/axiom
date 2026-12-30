@@ -8,7 +8,7 @@
 use crate::ast::*;
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::effects::root_var;
-use crate::z3_pool;
+use crate::verify::solver;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod checked;
@@ -713,7 +713,7 @@ fn run_z3_unsat(script: &str) -> bool {
             return res;
         }
     }
-    let res = z3_pool::query_z3_unsat(script);
+    let res = solver::query(script, None).is_ok_and(|answer| answer.status == "unsat");
     if let Ok(mut guard) = cache.write() {
         if guard.len() < 4096 {
             guard.insert(script.to_string(), res);

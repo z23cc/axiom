@@ -4,7 +4,7 @@
 //! not register allocation or the entire instruction set.
 use super::*;
 use crate::backend::{codegen_ssa_arm64 as arm, codegen_ssa_x86_64 as x86};
-use crate::verify::z3_pool::query_z3;
+use crate::verify::solver::query;
 
 fn check(body: &str, expected: &str) {
     let script = format!(
@@ -15,11 +15,7 @@ fn check(body: &str, expected: &str) {
         {body}
         (check-sat)"
     );
-    assert_eq!(
-        query_z3(&script, None).unwrap().status,
-        expected,
-        "{script}"
-    );
+    assert_eq!(query(&script, None).unwrap().status, expected, "{script}");
 }
 
 #[test]

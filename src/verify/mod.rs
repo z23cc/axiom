@@ -5,4 +5,5 @@ pub(crate) mod effects;
 pub(crate) mod expr_ty;
 pub mod incremental;
 pub mod smt;
+pub(crate) mod solver;
 pub mod z3_pool;

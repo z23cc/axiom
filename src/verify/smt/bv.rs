@@ -269,7 +269,7 @@ impl Query {
 
 pub(super) fn entry(symbols: &Symbols, assumptions: &[String]) -> Option<z3_pool::Z3Reply> {
     let query = Query::encode(symbols, assumptions, None)?;
-    let reply = z3_pool::query_z3(&query.script, None).ok()?;
+    let reply = crate::verify::solver::query(&query.script, None).ok()?;
     matches!(reply.status.as_str(), "sat" | "unsat").then_some(reply)
 }
 
@@ -284,7 +284,7 @@ pub(super) fn check(symbols: &Symbols, ob: &Obligation) -> Option<Z3Outcome> {
         let names: Vec<_> = inspect.iter().map(|(_, id)| id.as_str()).collect();
         format!("(get-value ({}))\n", names.join(" "))
     });
-    let reply = z3_pool::query_z3(&query.script, get.as_deref()).ok()?;
+    let reply = crate::verify::solver::query(&query.script, get.as_deref()).ok()?;
     match reply.status.as_str() {
         "unsat" => Some(Z3Outcome::Unsat),
         "sat" => {

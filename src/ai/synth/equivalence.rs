@@ -439,7 +439,7 @@ impl Encoder {
 
     fn query(&self, condition: &str, model: Option<&str>) -> Result<z3_pool::Z3Reply, String> {
         let query = format!("{}(assert {condition})\n(check-sat)\n", self.smt);
-        let answer = z3_pool::query_z3(&query, model)?;
+        let answer = crate::verify::solver::query(&query, model)?;
         match answer.status.as_str() {
             "sat" | "unsat" => Ok(answer),
             status => Err(format!("inconclusive solver result ({status})")),
@@ -543,10 +543,10 @@ fn check(old: &FnDef, new: &FnDef, result: &mut FnDiffResult) -> Result<(), Stri
     let reply = encoder.query(&differs, Some(&model))?;
     if reply.status == "unsat" {
         result.status = DiffStatus::Equivalent;
-        result.detail = "Z3 proved equal results and faults for all inputs satisfying the original preconditions".into();
+        result.detail = "The solver proved equal results and faults for all inputs satisfying the original preconditions".into();
     } else {
         result.status = DiffStatus::Divergent;
-        result.detail = "Z3 found different return values or runtime faults".into();
+        result.detail = "The solver found different return values or runtime faults".into();
         let values = parse_z3_get_value(&reply.model_raw);
         for (name, v) in inputs {
             if let Some(bits) = values.get(&v.term) {
