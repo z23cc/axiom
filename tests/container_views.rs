@@ -359,3 +359,117 @@ fn views_never_escape_into_executable_code_or_mutation() {
         assert!(check_module(&m).has_errors(), "{item}");
     }
 }
+
+#[test]
+fn byte_vector_literals_narrow_elements_to_u8() {
+    for (wrong, right) in [
+        (
+            "module m
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } {
+                 let v: Vec<u8> = [n]; v.get(0)
+             }",
+            "module m
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
+                 let v: Vec<u8> = [n]; v.get(0)
+             }",
+        ),
+        (
+            "module m
+             fn f(mut t: Vec<u64>, n: u64) -> u64
+                 requires { t.len() == 2, n == 300 } ensures |r| { r == 0 } {
+                 let v: Vec<u8> = [n];
+                 if v.get(0) == 300 { 0 } else { t.set(5000, 7); 0 }
+             }",
+            "module m
+             fn f(mut t: Vec<u64>, n: u64) -> u64
+                 requires { t.len() == 2, n == 300 } ensures |r| { r == 0 } {
+                 let v: Vec<u8> = [n];
+                 if v.get(0) == 44 { 0 } else { t.set(5000, 7); 0 }
+             }",
+        ),
+        (
+            "module m
+             fn g(v: Vec<u8>) -> u64 { v.get(0) }
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { g([n]) }",
+            "module m
+             fn g(v: Vec<u8>) -> u64 { v.get(0) }
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { g([n]) }",
+        ),
+        (
+            "module m
+             struct B { b: Vec<u8> }
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } {
+                 let b = B { b: [n] }; b.b.get(0)
+             }",
+            "module m
+             struct B { b: Vec<u8> }
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
+                 let b = B { b: [n] }; b.b.get(0)
+             }",
+        ),
+        (
+            "module m
+             fn make(n: u64) -> Vec<u8> { [n] }
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } { make(n).get(0) }",
+            "module m
+             fn make(n: u64) -> Vec<u8> { [n] }
+             fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } { make(n).get(0) }",
+        ),
+    ] {
+        verify(wrong, &[("f", ProofFailed)]);
+        verify(right, &[("f", Proven)]);
+    }
+}
+
+#[test]
+fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
+    for (wrong, right) in [
+        (
+            "module m
+             fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { true } { v[i] }",
+            "module m
+             fn f(v: Vec<i64>, i: u64) -> i64 requires { i < v.len() } ensures |r| { true } { v[i] }",
+        ),
+        (
+            "module m
+             fn f(mut v: Vec<i64>, i: u64) -> u64 ensures |r| { r == 1 } { v.set(i, -7); 1 }",
+            "module m
+             fn f(mut v: Vec<i64>, i: u64) -> u64
+                 requires { i < v.len() } ensures |r| { r == 1 } { v.set(i, -7); 1 }",
+        ),
+        (
+            "module m
+             struct P { x: u64, y: u64 }
+             fn f(vs: Vec<P>, i: u64) -> u64 ensures |r| { r >= 0 } { vs[i].x }",
+            "module m
+             struct P { x: u64, y: u64 }
+             fn f(vs: Vec<P>, i: u64) -> u64
+                 requires { i < vs.len() } ensures |r| { r >= 0 } { vs[i].x }",
+        ),
+        (
+            "module m
+             struct P { x: u64, y: u64 }
+             fn f(mut vs: Vec<P>, i: u64) -> u64 ensures |r| { r == 5 } {
+                 vs[i] = P { x: 1, y: 2 }; 5
+             }",
+            "module m
+             struct P { x: u64, y: u64 }
+             fn f(mut vs: Vec<P>, i: u64) -> u64
+                 requires { i < vs.len() } ensures |r| { r == 5 } {
+                 vs[i] = P { x: 1, y: 2 }; 5
+             }",
+        ),
+        (
+            "module m
+             struct P { x: u64, y: u64 }
+             fn f(vs: Vec<P>, i: u64) -> u64 ensures |r| { r >= 0 } { let p = vs.get(i); p.x }",
+            "module m
+             struct P { x: u64, y: u64 }
+             fn f(vs: Vec<P>, i: u64) -> u64
+                 requires { i < vs.len() } ensures |r| { r >= 0 } { let p = vs.get(i); p.x }",
+        ),
+    ] {
+        verify(wrong, &[("f", ProofFailed)]);
+        verify(right, &[("f", Proven)]);
+    }
+}

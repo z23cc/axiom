@@ -562,3 +562,76 @@ fn auto_inv_buggy_post(n: u64) -> u64
         assert_eq!(v.status, expected, "fn `{name}`: {v:?}");
     }
 }
+
+fn verify_fn(source: &str, name: &str, expected: VerifyStatus) {
+    let m = parse_module(&format!("module m\n{source}")).unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{source}\n{:?}", chk.diagnostics);
+    let v = smt::verify_single_fn(&m, name).unwrap();
+    assert_eq!(v.status, expected, "{source}\n{v:?}");
+}
+
+#[test]
+fn contract_calls_check_argument_domains_before_using_postconditions() {
+    for (wrong, right) in [
+        (
+            "fn id(x: u64) -> u64 ensures |r| { r == x } { x }
+             fn f(mut v: Vec<u64>, i: u64) ensures { v.len() == old(v.len()) } {
+                 let n = v.len();
+                 let mut k: u64 = 0;
+                 while k < 3 invariant { k <= 3, v.len() == n, id(n - i - 1) >= 0 } { k += 1; }
+                 v.set(i, 7);
+             }",
+            "fn id(x: u64) -> u64 ensures |r| { r == x } { x }
+             fn f(mut v: Vec<u64>, i: u64)
+                 requires { i < v.len() } ensures { v.len() == old(v.len()) } {
+                 let n = v.len();
+                 let mut k: u64 = 0;
+                 while k < 3 invariant { k <= 3, v.len() == n, id(n - i - 1) >= 0 } { k += 1; }
+                 v.set(i, 7);
+             }",
+        ),
+        (
+            "fn g(a: u64) -> u64 ensures |r| { r == a } { a }
+             fn f(a: u64) -> u64 ensures |r| { r == 1 } {
+                 let mut i: u64 = 0;
+                 while i < 3 invariant { i <= 3, g(a - 1) >= 0 } { i += 1; }
+                 if a > 0 { 1 } else { 0 }
+             }",
+            "fn g(a: u64) -> u64 ensures |r| { r == a } { a }
+             fn f(a: u64) -> u64 requires { a > 0 } ensures |r| { r == 1 } {
+                 let mut i: u64 = 0;
+                 while i < 3 invariant { i <= 3, g(a - 1) >= 0 } { i += 1; }
+                 if a > 0 { 1 } else { 0 }
+             }",
+        ),
+    ] {
+        verify_fn(wrong, "f", VerifyStatus::ProofFailed);
+        verify_fn(right, "f", VerifyStatus::Proven);
+    }
+}
+
+#[test]
+fn contract_expressions_prove_checked_arithmetic_and_bounds() {
+    for (wrong, right) in [
+        (
+            "fn f(a: u64, b: u64) -> u64 requires { b <= 5 } ensures |r| { r <= a + b } { b }",
+            "fn f(a: u64, b: u64) -> u64 requires { b <= 5, a <= 100 } ensures |r| { r <= a + b } { b }",
+        ),
+        (
+            "fn f(a: u64, b: u64) -> u64 ensures |r| { a - b <= a || r == 0 } { 0 }",
+            "fn f(a: u64, b: u64) -> u64 requires { a >= b } ensures |r| { a - b <= a || r == 0 } { 0 }",
+        ),
+        (
+            "fn f(a: u64, b: u64) -> u64 ensures |r| { r == 0 || a / b == a / b } { 1 }",
+            "fn f(a: u64, b: u64) -> u64 requires { b > 0 } ensures |r| { r == 0 || a / b == a / b } { 1 }",
+        ),
+        (
+            "fn f(v: Vec<u64>) -> u64 ensures |r| { r == v.get(5) || r == 1 } { 1 }",
+            "fn f(v: Vec<u64>) -> u64 requires { v.len() > 5 } ensures |r| { r == v.get(5) || r == 1 } { 1 }",
+        ),
+    ] {
+        verify_fn(wrong, "f", VerifyStatus::ProofFailed);
+        verify_fn(right, "f", VerifyStatus::Proven);
+    }
+}

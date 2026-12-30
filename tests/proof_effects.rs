@@ -798,3 +798,130 @@ fn generic_copies_enforce_concurrent_and_arena_ownership() {
         res3.diagnostics
     );
 }
+
+#[test]
+fn smt_builtin_parameter_names_preserve_symbol_identity() {
+    for (wrong, right) in [
+        (
+            "fn f(and: u64, or: u64) -> u64 ensures |r| { r == 1, r * 7 == 7 } { and + or }",
+            "fn f(and: u64, or: u64) -> u64 requires { and <= 10, or <= 10 }
+                 ensures |r| { r == and + or, r <= 20 } { and + or }",
+        ),
+        (
+            "fn f(a: u64, xor: u64) -> u64 ensures |r| { r == a, xor * a == 0 } { a - xor }",
+            "fn f(a: u64, xor: u64) -> u64 requires { a >= xor }
+                 ensures |r| { r == a - xor, r <= a } { a - xor }",
+        ),
+        (
+            "fn f(distinct: u64) -> u64 ensures |r| { r == 1, r * 3 == 3 } { distinct }",
+            "fn f(distinct: u64) -> u64 requires { distinct <= 10 }
+                 ensures |r| { r == distinct, r <= 10 } { distinct }",
+        ),
+    ] {
+        assert_statuses(wrong, &[("f", ProofFailed)]);
+        assert_statuses(right, &[("f", Proven)]);
+    }
+
+    let prove_ni = |source: &str, name: &str| -> serde_json::Value {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "axiom_prove",
+                "arguments": {
+                    "source": format!("module m\n{source}"),
+                    "fn": name,
+                    "noninterference": true
+                }
+            }
+        });
+        let reply =
+            axiom::acp::handle_mcp_message(&mut axiom::acp::McpState::default(), &req.to_string())
+                .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let leak = prove_ni(
+        "fn f(or: bool, x: u64, s: Secret<owner, u64>) -> u64 {
+             let k = audit declassify(s); let z = x / 2 + k / 2; if or { k } else { 0 }
+         }",
+        "f",
+    );
+    assert!(
+        leak["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("PROOF_FAILED")),
+        "{leak}"
+    );
+    let safe = prove_ni(
+        "fn f(or: bool, x: u64, s: Secret<owner, u64>) -> u64 {
+             let k = audit declassify(s); let z = x / 2 + k / 2; if or { x } else { 0 }
+         }",
+        "f",
+    );
+    assert_eq!(safe["status"], "PROVEN", "{safe}");
+}
+
+#[test]
+fn function_parameter_shadowing_a_global_does_not_use_its_body() {
+    let inc = "fn inc(x: u64) -> u64 { if x < 100 { x + 1 } else { x } }";
+    for (wrong, right) in [
+        (
+            format!(
+                "{inc}
+                 fn f(inc: fn(u64) -> u64, x: u64) -> u64
+                     requires {{ x < 50 }} ensures |r| {{ r == x + 1 }} {{ inc(x) }}"
+            ),
+            format!(
+                "{inc}
+                 fn f(x: u64) -> u64
+                     requires {{ x < 50 }} ensures |r| {{ r == x + 1 }} {{ inc(x) }}"
+            ),
+        ),
+        (
+            format!(
+                "{inc}
+                 fn f(g: fn(u64) -> u64, x: u64) -> u64
+                     requires {{ x < 50 }} ensures |r| {{ r == x + 1 }} {{ let inc = g; inc(x) }}"
+            ),
+            format!(
+                "{inc}
+                 fn f(x: u64) -> u64
+                     requires {{ x < 50 }} ensures |r| {{ r == x + 1 }} {{ inc(x) }}"
+            ),
+        ),
+    ] {
+        assert_statuses(&wrong, &[("f", FallbackSim)]);
+        assert_statuses(&right, &[("f", Proven)]);
+    }
+}
+
+#[test]
+fn untracked_container_indexing_and_compound_assignment_require_safety() {
+    for (wrong, wrong_status, right) in [
+        (
+            "struct S { a: u64 }
+             fn f(v: Vec<S>, i: u64) -> u64 ensures |r| { r <= 18446744073709551615 } { v[i].a }",
+            ProofFailed,
+            "struct S { a: u64 }
+             fn f(v: Vec<S>, i: u64) -> u64
+                 requires { i < v.len() } ensures |r| { r <= 18446744073709551615 } { v[i].a }",
+        ),
+        (
+            "fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { r <= 9223372036854775807 } { v[i] }",
+            ProofFailed,
+            "fn f(v: Vec<i64>, i: u64) -> i64
+                 requires { i < v.len() } ensures |r| { r <= 9223372036854775807 } { v[i] }",
+        ),
+        (
+            r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] += 1; i }"#,
+            FallbackSim,
+            r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] = 1; i }"#,
+        ),
+    ] {
+        assert_statuses(wrong, &[("f", wrong_status)]);
+        assert_statuses(right, &[("f", Proven)]);
+    }
+}

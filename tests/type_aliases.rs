@@ -374,3 +374,41 @@ fn an_alias_named_like_a_state_does_not_change_an_enum_that_is_not_loaded() {
     let check = check_module(&parse_module(source).unwrap());
     assert!(check.diagnostics.is_empty(), "{check:?}");
 }
+
+#[test]
+fn refined_type_aliases_enforce_base_alias_predicates() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let defs = "type Small = u64 where self < 10;\ntype Mid = Small where self > 3;";
+    let verify_f = |items: &str, expected: VerifyStatus| {
+        let source = program(&format!("{defs}\n{items}"));
+        let m = parse_module(&source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+        let f = verify_module(&m)
+            .into_iter()
+            .find(|v| v.fn_name == "f")
+            .unwrap();
+        assert_eq!(f.status, expected, "{source}\n{f:?}");
+    };
+    for (wrong, right) in [
+        (
+            "fn use_mid(i: Mid) -> u64 { i }
+             fn f() -> u64 ensures |r| { true } { use_mid(50) }",
+            "fn use_mid(i: Mid) -> u64 { i }
+             fn f() -> u64 ensures |r| { true } { use_mid(5) }",
+        ),
+        (
+            "fn f() -> u64 ensures |r| { true } { let x: Mid = 50; x }",
+            "fn f() -> u64 ensures |r| { true } { let x: Mid = 5; x }",
+        ),
+        ("fn f() -> Mid { 50 }", "fn f() -> Mid { 5 }"),
+        (
+            "fn f(x: Mid) -> u64 ensures |r| { r < 5 } { x }",
+            "fn f(x: Mid) -> u64 ensures |r| { r > 3, r < 10 } { x }",
+        ),
+    ] {
+        verify_f(wrong, VerifyStatus::ProofFailed);
+        verify_f(right, VerifyStatus::Proven);
+    }
+}

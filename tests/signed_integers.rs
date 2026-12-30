@@ -754,3 +754,50 @@ fn spawn_captures_inferred_signed_i64_expression() {
     ";
     run(source, -3, &[Interpreter, Jit, Llvm], &[]);
 }
+
+#[test]
+fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
+    for (wrong, right) in [
+        (
+            "fn f(x: i64) -> u64 requires { x < 0 } ensures |r| { r == 77 } {
+                 let mut v = Vec.new(); v.push(x); v.get(0)
+             }",
+            "fn f(x: i64) -> u64 requires { x == -3 } ensures |r| { r == 18446744073709551613 } {
+                 let mut v = Vec.new(); v.push(x); v.get(0)
+             }",
+        ),
+        (
+            "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
+                 requires { x < 0, v.len() == 2 } {
+                 v.set(0, x); let y = v.get(0); a - b
+             }",
+            "fn f(mut v: Vec<u64>, x: i64, a: u64, b: u64) -> u64
+                 requires { x == -1, v.len() == 2, a >= b }
+                 ensures |r| { v.get(0) == 18446744073709551615, r == a - b } {
+                 v.set(0, x); let y = v.get(0); a - b
+             }",
+        ),
+        (
+            "fn f(x: i64, a: u64, b: u64) -> u64 requires { x < 0 } {
+                 let v = [1, x]; let y = v[1]; a - b
+             }",
+            "fn f(x: i64, a: u64, b: u64) -> u64
+                 requires { x == -1, a >= b } ensures |r| { r == 18446744073709551615 } {
+                 let v = [1, x]; let y = v[1]; let z = a - b; y
+             }",
+        ),
+    ] {
+        assert_contract(wrong, VerifyStatus::ProofFailed);
+        assert_contract(right, VerifyStatus::Proven);
+    }
+}
+
+#[test]
+fn smt_unrolls_mixed_sign_while_conditions_with_signed_comparison() {
+    let body = "let a: u64 = 18446744073709551615;
+        let mut i: i64 = 0; let mut n: u64 = 0;
+        while a < i { n += 1; i = i - 1; }
+        n";
+    assert_claim("", "u64", body, "r == 0", VerifyStatus::ProofFailed);
+    assert_claim("", "u64", body, "r == 1", VerifyStatus::Proven);
+}
