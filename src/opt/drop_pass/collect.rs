@@ -70,37 +70,33 @@ pub(super) fn arm_extracts_owned_variant_field(arm: &MatchArm, ip: &InterprocInf
     false
 }
 
+/// Collects the variables that a block in `blk` moves, or `blk` itself if it is `nested`. Whether the
+/// code after that block runs with or without the move is known at run time only: a jump can leave
+/// the block before the move.
 pub(super) fn collect_cond_moved_in_block(
     blk: &Block,
     ip: &InterprocInfo,
     var_types: &BTreeMap<String, TypeExpr>,
-    in_branch: bool,
+    nested: bool,
     is_value_branch: bool,
     out: &mut BTreeSet<String>,
 ) {
-    let record_here = in_branch && !block_always_terminates(blk);
     for s in &blk.stmts {
         match s {
-            Stmt::Let { value, .. } => {
-                if record_here {
-                    collect_moved_in_expr(value, ip, var_types, out);
-                }
-                collect_cond_moved_in_expr(value, ip, var_types, out);
-            }
-            Stmt::ExprStmt { expr: value, .. } => {
-                if record_here {
+            Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                if nested {
                     collect_moved_in_expr(value, ip, var_types, out);
                 }
                 collect_cond_moved_in_expr(value, ip, var_types, out);
             }
             Stmt::Assign { target, value, .. } => {
                 if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
-                    if record_here {
+                    if nested {
                         collect_moved_in_expr(key, ip, var_types, out);
                     }
                     collect_cond_moved_in_expr(key, ip, var_types, out);
                 }
-                if record_here {
+                if nested {
                     collect_moved_in_expr(value, ip, var_types, out);
                 }
                 collect_cond_moved_in_expr(value, ip, var_types, out);
@@ -116,7 +112,7 @@ pub(super) fn collect_cond_moved_in_block(
                 else_blk,
                 ..
             } => {
-                if record_here {
+                if nested {
                     collect_moved_in_expr(cond, ip, var_types, out);
                 }
                 collect_cond_moved_in_expr(cond, ip, var_types, out);
@@ -129,9 +125,7 @@ pub(super) fn collect_cond_moved_in_block(
             | Stmt::ForIn {
                 iter: cond, body, ..
             } => {
-                if record_here {
-                    collect_moved_in_expr(cond, ip, var_types, out);
-                }
+                collect_moved_in_expr(cond, ip, var_types, out);
                 collect_cond_moved_in_expr(cond, ip, var_types, out);
                 collect_cond_moved_in_block(body, ip, var_types, true, false, out);
             }
@@ -141,7 +135,7 @@ pub(super) fn collect_cond_moved_in_block(
             | Stmt::ParFor {
                 start, end, body, ..
             } => {
-                if record_here {
+                if nested {
                     collect_moved_in_expr(start, ip, var_types, out);
                     collect_moved_in_expr(end, ip, var_types, out);
                 }
@@ -153,18 +147,18 @@ pub(super) fn collect_cond_moved_in_block(
                 // Inside a branch, moving an owner into `spawn` makes the outer drop conditional.
                 // At top level, `spawn` unconditionally transfers ownership to the worker thread,
                 // which creates its own drop flag if the worker moves conditionally.
-                if record_here {
+                if nested {
                     collect_any_moved_in_block(body, ip, var_types, out);
                 }
             }
             Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
-                collect_cond_moved_in_block(body, ip, var_types, in_branch, false, out);
+                collect_cond_moved_in_block(body, ip, var_types, true, false, out);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &blk.tail {
-        if record_here {
+        if nested {
             collect_moved_in_expr(t, ip, var_types, out);
             if is_value_branch {
                 if let Expr::Var(vn, _) = peel_transparent(t) {
@@ -276,7 +270,7 @@ pub(super) fn collect_cond_moved_in_expr(
             }
         }
         Expr::TierRpc { body, .. } => {
-            collect_cond_moved_in_block(body, ip, var_types, false, false, out);
+            collect_cond_moved_in_block(body, ip, var_types, true, false, out);
         }
     }
 }
@@ -291,7 +285,6 @@ pub(super) fn collect_escaped_in_block(
     cond_moved: &BTreeSet<String>,
     escaped: &mut BTreeSet<String>,
 ) {
-    let top_level = top_level || block_always_terminates(blk);
     for s in &blk.stmts {
         match s {
             Stmt::Let { value, .. } => {
@@ -774,9 +767,7 @@ pub(super) fn collect_moved_in_expr(
         Expr::Handle { body, .. } => {
             collect_moved_in_expr(body, ip, var_types, moved);
         }
-        Expr::TierRpc { body, .. } => {
-            collect_uncond_moved_in_block(body, ip, var_types, moved);
-        }
+        Expr::TierRpc { .. } => {}
     }
 }
 
@@ -945,56 +936,6 @@ pub(super) fn collect_any_moved_in_block(
 ) {
     collect_moved_in_block(blk, ip, var_types, moved);
     collect_cond_moved_in_block(blk, ip, var_types, false, false, moved);
-}
-
-/// Collect only unconditional top-level moves in `blk` (does NOT descend into `If`/loops/branches).
-pub(super) fn collect_uncond_moved_in_block(
-    blk: &Block,
-    ip: &InterprocInfo,
-    var_types: &BTreeMap<String, TypeExpr>,
-    moved: &mut BTreeSet<String>,
-) {
-    for s in &blk.stmts {
-        match s {
-            Stmt::Let { value, .. } => {
-                collect_moved_in_expr(value, ip, var_types, moved);
-            }
-            Stmt::Assign { target, value, .. } => {
-                if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
-                    collect_moved_in_expr(key, ip, var_types, moved);
-                }
-                collect_moved_in_expr(value, ip, var_types, moved);
-            }
-            Stmt::ExprStmt { expr: value, .. } => {
-                collect_moved_in_expr(value, ip, var_types, moved);
-            }
-            Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
-                if let Some(v) = value {
-                    collect_moved_in_expr(v, ip, var_types, moved);
-                }
-            }
-            Stmt::If { cond, .. } => {
-                collect_moved_in_expr(cond, ip, var_types, moved);
-            }
-            Stmt::While { cond, .. } | Stmt::ForIn { iter: cond, .. } => {
-                collect_moved_in_expr(cond, ip, var_types, moved);
-            }
-            Stmt::ForRange { start, end, .. } | Stmt::ParFor { start, end, .. } => {
-                collect_moved_in_expr(start, ip, var_types, moved);
-                collect_moved_in_expr(end, ip, var_types, moved);
-            }
-            Stmt::Spawn { body, .. } => {
-                collect_any_moved_in_block(body, ip, var_types, moved);
-            }
-            Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
-                collect_uncond_moved_in_block(body, ip, var_types, moved);
-            }
-            Stmt::Break(_) | Stmt::Continue(_) => {}
-        }
-    }
-    if let Some(t) = &blk.tail {
-        collect_moved_in_expr(t, ip, var_types, moved);
-    }
 }
 
 pub(super) fn collect_moved_in_block(

@@ -411,7 +411,7 @@ impl Scope<'_, '_> {
                 cond, body, span, ..
             } => {
                 self.split_short_circuits(cond);
-                if self.needs_place(cond) {
+                if self.needs_place(cond) || self.changes_owners(cond) {
                     // The condition runs in each turn, and so does what it needs before it.
                     let whole = std::mem::replace(cond, Expr::UnitLit(*span));
                     *cond = whole.in_block(Vec::new());
@@ -453,7 +453,8 @@ impl Scope<'_, '_> {
             } => {
                 self.split_short_circuits(start);
                 self.split_short_circuits(end);
-                if self.needs_place(start) || self.needs_place(end) {
+                let needs_place = |e: &mut Expr| self.needs_place(e) || self.changes_owners(e);
+                if needs_place(start) || needs_place(end) {
                     for bound in [&mut *start, &mut *end] {
                         let bind = bind_loop_input(bound, &mut self.pass.counter);
                         self.stmt(bind);
@@ -468,14 +469,6 @@ impl Scope<'_, '_> {
                 let (vars, live) = (self.vars.clone(), self.live());
                 let pass = &mut *self.pass;
                 process_block(pass, body, arena_frees_body, false, vars, Vec::new(), live);
-                // An owner with a flag keeps its duty: the flag tells whether it was moved.
-                let mut moved = BTreeSet::new();
-                collect_uncond_moved_in_block(body, self.pass.ip, &self.vars.types, &mut moved);
-                moved.retain(|name| !self.vars.flags.contains_key(name));
-                let before = self.owned.len();
-                self.owned.retain(|(name, _)| !moved.contains(name));
-                self.pass.moves_tracked += before - self.owned.len();
-                self.outer.retain(|(name, _)| !moved.contains(name));
             }
             Stmt::Break(_) | Stmt::Continue(_) => {
                 let marks = [LOOP_BODY, PARALLEL_TURN];

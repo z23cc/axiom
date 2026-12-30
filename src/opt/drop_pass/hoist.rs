@@ -311,7 +311,7 @@ impl Scope<'_, '_> {
 
     /// Whether `e` makes an owner or ends one. A jump after `e` has other owners to drop than a
     /// jump before it.
-    fn changes_owners(&self, e: &Expr) -> bool {
+    pub(super) fn changes_owners(&self, e: &Expr) -> bool {
         let mut moved = BTreeSet::new();
         collect_moved_in_expr(e, self.pass.ip, &self.vars.types, &mut moved);
         !moved.is_empty() || self.ctor(e, None).is_some()
@@ -445,7 +445,10 @@ impl Scope<'_, '_> {
         self.split_short_circuits(then);
         let ends_owners = self.needs_place(first) || self.changes_owners(first);
         self.hoist_operands(first);
-        if self.needs_place(then) || (ends_owners && can_leave(then)) {
+        if self.needs_place(then)
+            || (ends_owners && can_leave(then))
+            || (can_leave(first) && self.changes_owners(then))
+        {
             let mut names = BTreeSet::new();
             collect_all_vars_in_expr(then, &mut names);
             self.bind(first, Use::Keeps, &names);
