@@ -150,14 +150,17 @@ impl ChaosConfig {
             self.num_nodes = fields
                 .next()
                 .and_then(|s| s.parse().ok())
+                .filter(|nodes| *nodes > 0)
                 .ok_or("invalid replay node count")?;
             self.drop_pct = fields
                 .next()
                 .and_then(|s| s.parse().ok())
+                .filter(|percent| *percent <= 100)
                 .ok_or("invalid replay drop percentage")?;
             self.dup_pct = fields
                 .next()
                 .and_then(|s| s.parse().ok())
+                .filter(|percent| *percent <= 100)
                 .ok_or("invalid replay duplicate percentage")?;
             if fields.next().is_some() {
                 return Err("unexpected cluster replay parameters".into());
