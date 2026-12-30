@@ -256,10 +256,7 @@ impl<'a> ObligationIndex<'a> {
         match expr {
             Expr::StructLit { name, .. } => self.owners.contains(base_name(name)),
             Expr::VariantLit { typestate, .. } => self.owners.contains(base_name(typestate)),
-            // As a value it can be called from anywhere.
-            Expr::Call { callee: name, .. } | Expr::Var(name, _) => {
-                self.callees.contains(name.as_str())
-            }
+            Expr::Call { callee, .. } => self.callees.contains(callee.as_str()),
             Expr::MethodCall {
                 receiver, method, ..
             } => {
