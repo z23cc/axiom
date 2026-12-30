@@ -844,6 +844,7 @@ impl Checker<'_> {
             if arg.mode == ParamMode::Mut {
                 if let Some(root) = expr_root_var(&arg.expr) {
                     if let Some(info) = env.get(&root) {
+                        self.changes.push(info.binding_id);
                         if !info.mutable {
                             self.error(
                                 "MVS_IMMUTABLE_BORROW_AS_MUT",

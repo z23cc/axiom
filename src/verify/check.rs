@@ -1,4 +1,5 @@
 mod arenas;
+mod comparisons;
 mod concurrency;
 mod conditions;
 mod contracts;
@@ -387,6 +388,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         loop_depth: 0,
         next_binding_id: 1,
         moves: Moves::default(),
+        changes: Vec::new(),
         loop_exits: LoopExits::default(),
         closure_code: BTreeMap::new(),
         spawned_closures: BTreeSet::new(),
@@ -768,6 +770,8 @@ struct Checker<'m> {
     loop_depth: usize,
     next_binding_id: usize,
     moves: Moves,
+    /// The variables that the code so far changed or moved, in this order.
+    changes: Vec<usize>,
     loop_exits: LoopExits,
     /// By the binding id of the variable that holds the closure.
     closure_code: BTreeMap<usize, Rc<ClosureCode>>,
@@ -969,6 +973,7 @@ impl Checker<'_> {
         line: usize,
     ) {
         if let Some(info) = env.get(name) {
+            self.changes.push(info.binding_id);
             self.moves.move_value(info.binding_id, line);
             self.sync_env_moved(env);
         }

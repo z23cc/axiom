@@ -171,6 +171,7 @@ impl Checker<'_> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let raw_lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
                 let lty = self.resolve_alias(&raw_lty).clone();
+                let changes = self.changes.len();
                 let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
                 let rty = self.resolve_alias(&raw_rty).clone();
                 let lhs_tp =
@@ -251,19 +252,7 @@ impl Checker<'_> {
                         TypeExpr::Bool
                     }
                     BinOp::Eq | BinOp::Ne => {
-                        if self.is_string(&lty) != self.is_string(&rty) {
-                            self.error(
-                                "TYPE_MISMATCH",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "string comparison requires two strings, found {} and {}",
-                                    lty.display(),
-                                    rty.display()
-                                ),
-                                vec![],
-                            );
-                        }
+                        self.check_equality((lhs, &lty), (rhs, &rty), changes, f, env, *span);
                         TypeExpr::Bool
                     }
                     BinOp::And | BinOp::Or => {
@@ -663,9 +652,11 @@ impl Checker<'_> {
                     return TypeExpr::Unit;
                 }
                 if callee == "assert_eq" && args.len() == 2 {
-                    let t0 = self.check_expr(&args[0].expr, f, active_tier, env, None, in_contract);
-                    let _ =
-                        self.check_expr(&args[1].expr, f, active_tier, env, Some(&t0), in_contract);
+                    let [lhs, rhs] = [&args[0].expr, &args[1].expr];
+                    let lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
+                    let changes = self.changes.len();
+                    let rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                    self.check_equality((lhs, &lty), (rhs, &rty), changes, f, env, *span);
                     return TypeExpr::Unit;
                 }
 

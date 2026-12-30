@@ -151,6 +151,9 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
         span: Span,
     ) {
+        if let Some(var) = root.and_then(|name| env.get(name)) {
+            self.changes.push(var.binding_id);
+        }
         if self.module.pure_modules.is_empty() {
             return;
         }

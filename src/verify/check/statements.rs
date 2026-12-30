@@ -131,6 +131,7 @@ impl Checker<'_> {
                                     vec![format!("declare parameter as `mut {}` or `let mut {}`", name, name)],
                                 );
                             }
+                            self.changes.push(info.binding_id);
                             info.ty
                         } else {
                             self.error(
@@ -190,6 +191,7 @@ impl Checker<'_> {
                                     vec![],
                                 );
                             }
+                            self.changes.push(info.binding_id);
                             fty
                         } else {
                             self.error(
@@ -263,6 +265,7 @@ impl Checker<'_> {
                                     vec![format!("declare `let mut {} = ...;`", base)],
                                 );
                             }
+                            self.changes.push(vinfo.binding_id);
                             container_elem_ty(&vinfo.ty).unwrap_or(TypeExpr::U64)
                         } else {
                             self.error(

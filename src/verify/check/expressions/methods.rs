@@ -105,7 +105,7 @@ impl Checker<'_> {
         self.error("TYPE_MISMATCH", &f.name, span, message, vec![advice]);
     }
 
-    pub(super) fn is_string(&self, ty: &TypeExpr) -> bool {
+    pub(in crate::verify::check) fn is_string(&self, ty: &TypeExpr) -> bool {
         let ty = self.resolve_alias(ty);
         match ty {
             TypeExpr::Tainted(_) | TypeExpr::Secret(..) => {
