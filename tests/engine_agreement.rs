@@ -1217,3 +1217,40 @@ fn a_function_can_call_itself_twice() {
         151,
     );
 }
+
+#[test]
+fn a_text_is_read_inside_its_length_and_a_buffer_grows() {
+    agree(
+        "module digits
+         fn at(s: str, p: u64) -> u64 { Str.parse_u64_at(s, p) }
+         fn add(t: u64, n: u64) -> u64 { t *% 7 +% n }
+         fn read(s: str, empty: str) -> u64 {
+             let mut t = add(at(s, 0), at(s, 1));
+             t = add(t, at(s, 3));
+             t = add(t, at(s, 6));
+             t = add(t, at(s, 7));
+             t = add(t, at(s, 8));
+             t = add(t, at(s, 100000));
+             t = add(t, at(s, 18446744073709551615));
+             t = add(t, at(empty, 0));
+             add(t, at(empty, 5))
+         }
+         fn main() -> u64 { read(\"917x12\", \"\") +% read(\"555555\", \"\") }",
+        22776470982041,
+    );
+    agree(
+        "module push
+         fn add(mut sb: StrBuf, s: str) { sb.push_str(s); }
+         fn fill(mut sb: StrBuf, empty: str, long: str, short: str) -> u64 {
+             add(mut sb, empty);
+             add(mut sb, long);
+             for i in 0..50 { add(mut sb, short); }
+             sb.len()
+         }
+         fn main() -> u64 {
+             let mut sb = StrBuf.new();
+             fill(mut sb, \"\", \"0123456789012345678901234567890123456789\", \"abc\")
+         }",
+        190,
+    );
+}
