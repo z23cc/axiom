@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ENGINES};
+use engines::{agree, refused, runs, ALL, ENGINES};
 use std::time::{Duration, Instant};
 use support::cli;
 
@@ -403,5 +403,190 @@ fn a_variable_that_holds_a_closure_gets_no_other_one() {
         "let mut g = |x| x + 1; let h = |x| x + 2; g = h; g(1)",
     ] {
         refused(&program(body), "CLOSURE_ASSIGNMENT");
+    }
+}
+
+/// Also in a recursive call, in a method, and in a closure around the callback.
+#[test]
+fn a_function_passes_its_callback_on() {
+    const TWICE: &str = "fn ap(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }
+        fn twice(f: fn(u64) -> u64, x: u64) -> u64 { ap(f, ap(f, x)) }";
+    for (items, body, value) in [
+        (TWICE, "twice(|x| x + 1, 3)", 5),
+        (
+            TWICE,
+            "twice(|x| if x > 3 { return 50; } else { x + 1 }, 3) + 1",
+            51,
+        ),
+        (
+            "fn rep(f: fn(u64) -> u64, n: u64, x: u64) -> u64 {
+                 if n == 0 { x } else { rep(f, n - 1, f(x)) }
+             }",
+            "rep(|x| x + 1, 3, 3)",
+            6,
+        ),
+        // Each call swaps the callbacks: ((1 + 1) * 10 + 1) * 10.
+        (
+            "fn swap(f: fn(u64) -> u64, g: fn(u64) -> u64, n: u64, x: u64) -> u64 {
+                 if n == 0 { x } else { swap(g, f, n - 1, f(x)) }
+             }",
+            "swap(|x| x + 1, |x| x * 10, 4, 1)",
+            210,
+        ),
+        // 4 + 3 * 10 + 2
+        (
+            "fn one(f: fn(u64) -> u64, n: u64) -> u64 {
+                 if n == 0 { 0 } else { f(n) + ten(f, n - 1) }
+             }
+             fn ten(f: fn(u64) -> u64, n: u64) -> u64 {
+                 if n == 0 { 0 } else { f(n) * 10 + one(f, n - 1) }
+             }",
+            "let k = 1; one(|x| x + k, 3)",
+            36,
+        ),
+        // 3 * 1 + 4 * 2 + 5 * 3, then 4 * 4 + 1 + 5 * 5 + 1, and 5 calls.
+        (
+            "fn each(v: Vec<u64>, i: u64, f: fn(u64) -> u64) -> u64 {
+                 if i >= v.len() { return 0; }
+                 f(v[i]) + each(v, i + 1, f)
+             }
+             fn both(v: Vec<u64>, f: fn(u64) -> u64) -> u64 {
+                 each(v, 0, f) * 10 + each(v, 1, |x| f(x) + 1)
+             }",
+            "let mut log: Vec<u64> = Vec.new();
+             let r = both([3, 4, 5], |x| if true { log.push(x); x * log.len() } else { 0 });
+             r * 100 + log.len()",
+            30305,
+        ),
+        // (6 + 8) * 2, (12 + 16) * 2 and (1 + 4) * 2
+        (
+            "struct Bag { v: Vec<u64>, k: u64 }
+             trait Mapper { fn total(self, f: fn(u64) -> u64) -> u64; }
+             impl Mapper for Bag {
+                 fn total(self, f: fn(u64) -> u64) -> u64 {
+                     let mut s = 0; for x in self.v { s = s + f(x) * self.k; } s
+                 }
+             }
+             impl Bag {
+                 fn both(self, f: fn(u64) -> u64, g: fn(u64) -> u64) -> u64 {
+                     self.total(f) * 1000 + self.total(|x| g(f(x)))
+                 }
+             }
+             fn bag(k: u64) -> Bag { Bag { v: [1, k], k: 2 } }",
+            "let q = 5; let b = bag(3);
+             b.both(|x| x + q, |x| x * 2) + bag(4).total(|x| x)",
+            28066,
+        ),
+    ] {
+        agree(
+            &format!("module m\n{items}\nfn main() -> u64 {{ {body} }}"),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_callback_gets_and_returns_text_fractions_bools_and_enums() {
+    agree(
+        r#"module m
+        enum Shape { Dot, Sq { n: u64 } }
+        fn text(f: fn(str) -> str, s: str) -> str { f(s) }
+        fn fraction(f: fn(f64) -> f64, x: f64) -> f64 { f(f(x)) }
+        fn signed(f: fn(i64) -> i64, x: i64) -> i64 { f(x) / 2 }
+        fn yes(f: fn(u64) -> bool, x: u64) -> u64 { if f(x) { 1 } else { 0 } }
+        fn shape(f: fn(u64) -> Shape, n: u64) -> u64 {
+            match f(n) { Shape.Dot => 1, Shape.Sq(s) => s.n }
+        }
+        fn main() -> u64 {
+            let p = "ab"; let s = text(|t| f"{p}-{t}", "xyz");
+            let k = 1.5; let a = fraction(|x| x * k, 2.0);
+            let n: i64 = -9; let b = signed(|x| x + n, 2);
+            let l = 3;
+            let square = |x| Shape.Sq { n: x };
+            let small = |x| if x > 2 { Shape.Dot } else { Shape.Sq { n: x * 5 } };
+            let mut r = s.len() * 10 + yes(|x| x > l, 4);
+            r = r * 10 + (if a == 4.5 { 1 } else { 0 });
+            r = r * 10 + (if b == -3 { 1 } else { 0 });
+            r * 1000 + shape(square, 4) * 100 + shape(small, 3) * 10 + shape(small, 2)
+        }"#,
+        6111420,
+    );
+}
+
+/// What a call of the closure changes is gone at the next call, but not what it puts into a vector.
+#[test]
+fn a_callback_keeps_the_values_from_where_it_is_made() {
+    for (items, body, value) in [
+        // `g(3)` is (1 + 3) * 10 + 1 + 4.
+        (
+            "",
+            "let mut n = 1; let mut v = [1, 2];
+             let f = |x| if true { n = n + x; v.push(n); n } else { 0 };
+             let g = |y| f(y) * 10 + f(y + 1);
+             n = 50;
+             let r = g(3); r * 1000 + n * 10 + v.len()",
+            45504,
+        ),
+        // `c` is 1 for the first closure and 12 for the second one: 1 + 2 * 10 + 2 + 16 * 100 + 3.
+        (
+            "fn log(mut c: u64, n: u64) -> u64 { c = c * 10 + n; n }
+             fn ap(a: u64, f: fn(u64) -> u64, b: u64, g: fn(u64) -> u64, d: u64) -> u64 {
+                 a + f(1) * 10 + b + g(2) * 100 + d
+             }",
+            "let mut c = 0;
+             let r = ap(log(mut c, 1), |x| x + c, log(mut c, 2), |x| x * 2 + c, log(mut c, 3));
+             r * 1000 + c",
+            1626123,
+        ),
+    ] {
+        agree(
+            &format!("module m\n{items}\nfn main() -> u64 {{ {body} }}"),
+            value,
+        );
+    }
+}
+
+/// Wasm has no channels.
+#[test]
+fn a_variable_with_a_callback_hides_a_function_also_in_a_task() {
+    // 6 * 7 two times, and 1 + 100.
+    let source = "module m
+        fn f(x: u64) -> u64 { x + 100 }
+        fn go(cb: fn(u64) -> u64, x: u64) -> u64 uses { Task } {
+            let c: Channel<u64> = Channel.new();
+            let f = cb; let a = f(x);
+            spawn { let f = cb; c.send(f(x)); }
+            Task.join_all();
+            a * 1000 + c.recv()
+        }
+        fn main() -> u64 uses { Task } { let k = 7; go(|y| y * k, 6) + f(1) }";
+    runs(source, ALL, "42143");
+}
+
+/// The interpreter has a value for a closure and runs these.
+#[test]
+fn native_code_says_why_it_cannot_follow_a_closure() {
+    for (source, reason) in [
+        (
+            "module m
+             fn deep(n: u64, f: fn(u64) -> u64) -> u64 {
+                 if n == 0 { f(0) } else { deep(n - 1, |x| f(x) + 1) }
+             }
+             fn main() -> u64 { deep(5, |x| x) }",
+            "there is no last one",
+        ),
+        (
+            "module m
+             fn pick(b: bool, f: fn(u64) -> u64, g: fn(u64) -> u64, x: u64) -> u64 {
+                 let h = if b { f } else { g }; h(x)
+             }
+             fn main() -> u64 { pick(true, |x| x + 1, |x| x * 2, 10) }",
+            "a closure is only a callee or an argument",
+        ),
+    ] {
+        for args in &ALL[1..] {
+            let (out, err) = cli(source, args, 1);
+            assert!(err.contains(reason), "{args:?}: {source}\n{out}{err}");
+        }
     }
 }

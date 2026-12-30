@@ -3,7 +3,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ENGINES};
+use engines::{agree, refused, runs, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -608,4 +608,179 @@ fn lane_sum_checks_each_unproven_map_for_overflow() {
             );
         }
     }
+}
+
+/// Checks that `main` with each body returns the value.
+fn each_gives(items: &str, cases: &[(&str, u64)]) {
+    for (body, value) in cases {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        agree(&source, *value);
+    }
+}
+
+#[test]
+fn a_pipeline_can_start_with_a_field_an_element_or_a_call() {
+    each_gives(
+        "struct H { v: Vec<u64> }
+         fn six() -> Vec<u64> { let mut v = Vec.new(); v.push(6); v }",
+        &[
+            (
+                "let h = H { v: [1, 2, 3] }; h.v.fold(0, |a, x| a + x * 2)",
+                12,
+            ),
+            (
+                "let mut m = Map<u64, Vec<u64>>.new(); m.set(0, [1, 2, 3]);
+                 m[0].map(|x| x * 2).sum()",
+                12,
+            ),
+            ("let w = six().map(|x| x * 2); w[0]", 12),
+        ],
+    );
+}
+
+#[test]
+fn each_value_runs_through_all_steps_before_the_next_one_starts() {
+    let steps = "map(|x| if true { log.push(x); x + 3 } else { 0 })";
+    let kept = format!("{steps}.filter(|x| if true {{ log.push(x); x != 5 }} else {{ false }})");
+    for (body, value) in [
+        // The log is 1 4, 2 5 and 3 6, and the filter keeps 4 + 6.
+        (
+            format!("let s = v.{kept}.sum(); digits(log) * 100 + s"),
+            14253610,
+        ),
+        // `fold` adds a 9 for each value that it gets.
+        (
+            format!(
+                "let s = (1..4).{kept}
+                     .fold(0, |a, x| if true {{ log.push(9); a + x }} else {{ 0 }});
+                 digits(log) * 100 + s"
+            ),
+            1492536910,
+        ),
+        (
+            format!(
+                "let w = v.{steps}.map(|x| if true {{ log.push(x); x * 2 }} else {{ 0 }});
+                 digits(log) * 100 + w[2]"
+            ),
+            14253612,
+        ),
+        // The search ends at 5.
+        (
+            format!(
+                "let b = v.{steps}.any(|x| if true {{ log.push(x); x == 5 }} else {{ false }});
+                 digits(log) * 10 + (if b {{ 1 }} else {{ 0 }})"
+            ),
+            14251,
+        ),
+        // The body of a loop comes after the steps for its value.
+        (
+            format!("for x in v.{steps} {{ log.push(x); }} digits(log)"),
+            142536,
+        ),
+        (
+            format!("for x in v.{steps} {{ if x == 5 {{ break; }} }} digits(log)"),
+            12,
+        ),
+    ] {
+        let source = format!(
+            "module m
+             fn digits(v: Vec<u64>) -> u64 {{ let mut n = 0; for d in v {{ n = n * 10 + d; }} n }}
+             fn main() -> u64 {{
+                 let mut log: Vec<u64> = Vec.new(); let v = [1, 2, 3]; {body}
+             }}"
+        );
+        agree(&source, value);
+    }
+}
+
+/// A pipeline gives the elements that the vector had before it.
+#[test]
+fn a_pipeline_does_not_see_what_its_steps_change() {
+    each_gives(
+        "struct H { v: Vec<u64> }",
+        &[
+            (
+                "let mut v = [10, 20, 30]; v.map(|x| if true { v[1] = 999; x } else { 0 }).sum()",
+                60,
+            ),
+            (
+                "let mut v = [10, 20, 30];
+                 v.filter(|x| if true { v[1] = 999; true } else { false }).sum()",
+                60,
+            ),
+            (
+                "let mut v = [10, 20, 30];
+                 v.fold(0, |a, x| if true { v[1] = 999; a + x } else { 0 })",
+                60,
+            ),
+            (
+                "let mut v = [10, 20, 30]; let mut w = v;
+                 v.map(|x| if true { w[1] = 999; x } else { 0 }).sum()",
+                60,
+            ),
+            (
+                "let mut h = H { v: [10, 20, 30] };
+                 h.v.map(|x| if true { h.v.set(1, 999); x } else { 0 }).sum()",
+                60,
+            ),
+        ],
+    );
+}
+
+/// Each value gets the variable as it was before the pipeline.
+#[test]
+fn a_step_changes_a_captured_variable_only_for_its_own_value() {
+    // 11 + 12 + 13, then 2 + 3, and `n` is still 10.
+    each_gives(
+        "",
+        &[(
+            "let mut n = 10; let v = [1, 2, 3];
+             let s = v.map(|x| if true { n = n + x; n } else { 0 }).sum();
+             let f = |k| v.filter(|x| x > k).map(|x| x * k).sum();
+             s * 1000 + f(1) * 10 + n",
+            36060,
+        )],
+    );
+}
+
+#[test]
+fn return_in_a_step_ends_only_the_step() {
+    // 1 + 2 + 100 + 100, then 7 and 1, and 1 + 3 + 4 without the 2.
+    each_gives(
+        "",
+        &[(
+            "let v = [1, 2, 3, 4];
+             let s = v.map(|x| if x > 2 { return 100; } else { x }).sum();
+             let f = |x| if x > 2 { return 7; } else { x };
+             let t = v.fold(0, |a, x| if x == 2 { return a; } else { a + x });
+             s * 10000 + f(5) * 100 + f(1) * 10 + t",
+            2030718,
+        )],
+    );
+}
+
+#[test]
+fn a_pipeline_makes_its_source_before_its_first_value() {
+    each_gives(
+        "fn log(mut c: u64, n: u64) -> u64 { c = c * 10 + n; n }
+         fn pair(mut c: u64, n: u64) -> Vec<u64> { c = c * 10 + n; [n, n + 1] }",
+        &[
+            // 2 + 1 + 2, then 4 + 3 + 4 + 5, and the calls in the order 1 2 3 6 4 5.
+            (
+                "let mut c = 0;
+                 let a = pair(mut c, 1).fold(log(mut c, 2), |s, x| s + x);
+                 let b = (log(mut c, 3)..log(mut c, 6)).fold(log(mut c, 4), |s, x| s + x);
+                 let d = pair(mut c, 5).map(|x| x + 1).any(|x| x == 7);
+                 (a * 100 + b) * 10000000 + c * 10 + (if d { 1 } else { 0 })",
+                5161236451,
+            ),
+            // `count` runs both ends of the range one time. A range that ends below its start has 0.
+            (
+                "let mut c = 0; let a = (log(mut c, 2)..log(mut c, 7)).count();
+                 let b = (7..2).count(); let n: i64 = -3; let d = (n..4).count();
+                 a * 1000000 + b * 100000 + d * 1000 + c",
+                5007027,
+            ),
+        ],
+    );
 }

@@ -518,13 +518,13 @@ fn every_engine_reads_an_element_after_the_key_and_the_value() {
     }
 }
 
-/// Native code folds the vector from before the call.
+/// The call that gives the first value can change the vector.
 #[test]
-fn the_interpreter_folds_a_vector_after_the_first_value() {
+fn a_fold_reads_the_vector_after_the_first_value() {
     let source = "module m
         fn renew(mut v: Vec<u64>) -> u64 { v = [99]; 0 }
         fn main() -> u64 { let mut v = [5]; v.fold(renew(mut v), |a, x| a + x) }";
-    engines::runs(source, &[&["run"]], "99");
+    engines::agree(source, 99);
 }
 
 #[test]

@@ -2895,3 +2895,191 @@ fn a_str_in_a_tuple_pattern_is_a_str() {
         agree(&format!("module m\nfn main() -> u64 {{ {body} }}"), value);
     }
 }
+
+const LOG: &str = "effect Log { fn note(x: u64) -> u64; }
+    fn note(n: u64) -> u64 uses { Log } { Log.note(n) }";
+
+/// Checks that `main` with each body returns the value, in a program with `Log` and the items.
+fn handled(cases: &[(&str, &str, u64)]) {
+    for (items, body, value) in cases {
+        agree(
+            &format!("module m\n{LOG}\n{items}\nfn main() -> u64 {{ {body} }}"),
+            *value,
+        );
+    }
+}
+
+/// `handled` for programs with channels, which Wasm does not have.
+fn handled_with_tasks(cases: &[(&str, &str, &str)]) {
+    for (items, body, value) in cases {
+        let source =
+            format!("module m\n{LOG}\n{items}\nfn main() -> u64 uses {{ Task }} {{ {body} }}");
+        runs(&source, ALL, value);
+    }
+}
+
+#[test]
+fn an_effect_is_used_in_arenas_loops_closures_texts_and_tasks() {
+    handled(&[
+        (
+            "fn f(n: u64) -> u64 uses { Log } { let mut s: u64 = 0; arena { s = Log.note(n); } s }",
+            "handle f(3) with Log { note(x) => x * 10 }",
+            30,
+        ),
+        (
+            "fn f() -> u64 uses { Log } { let v = [1, 2].map(|x| x + Log.note(x)); v[0] + v[1] }",
+            "handle f() with Log { note(x) => x * 10 }",
+            33,
+        ),
+        (
+            "fn f(v: Vec<u64>) -> u64 uses { Log } {
+                 let mut s: u64 = 0; for x in v { s += Log.note(x); } s
+             }",
+            "handle f([1, 2]) with Log { note(x) => x * 2 }",
+            6,
+        ),
+        (
+            "fn f() -> u64 uses { Log } {
+                 let mut s: u64 = 0; par_for i in 0..50 reduce(+: s) { s += Log.note(i); } s
+             }",
+            "handle f() with Log { note(x) => x * 2 }",
+            2450,
+        ),
+        (
+            "struct P { a: u64 }
+             impl P { fn go(self) -> u64 uses { Log } { Log.note(self.a) } }",
+            "let p = P { a: 4 }; handle p.go() with Log { note(x) => x * 3 }",
+            12,
+        ),
+    ]);
+    // Wasm does not make a text of a number.
+    let text = format!(
+        "module m\n{LOG}
+         fn f(n: u64) -> u64 uses {{ Log }} {{ let s = f\"{{Log.note(n)}}\"; s.len() }}
+         fn main() -> u64 {{ handle f(3) with Log {{ note(x) => x * 10 }} }}"
+    );
+    runs(&text, ALL, "2");
+    handled_with_tasks(&[
+        (
+            "fn f() -> u64 uses { Log, Task } {
+                 let c = Channel<u64>.new(); spawn { c.send(Log.note(1)); } c.recv()
+             }",
+            "handle f() with Log { note(x) => x * 2 }",
+            "2",
+        ),
+        (
+            "",
+            "let c = Channel<u64>.new();
+             spawn { let r = handle note(1) + 1 with Log { note(x) => x * 2 }; c.send(r); }
+             c.recv()",
+            "3",
+        ),
+    ]);
+}
+
+#[test]
+fn a_recursive_function_can_use_an_effect() {
+    handled(&[
+        (
+            "fn walk(n: u64) -> u64 uses { Log } {
+                 if n == 0 { 0 } else { Log.note(n) + walk(n - 1) }
+             }",
+            "handle walk(3) with Log { note(x) => x * 10 }",
+            60,
+        ),
+        // 4 + 3 * 2 + 2 + 1 * 2 + 1, then 4 * 2 + 3 + 2 * 2 + 1 with another handler.
+        (
+            "fn even(n: u64) -> u64 uses { Log } {
+                 if n == 0 { 1 } else { Log.note(n) + odd(n - 1) }
+             }
+             fn odd(n: u64) -> u64 uses { Log } {
+                 if n == 0 { 0 } else { Log.note(n) * 2 + even(n - 1) }
+             }",
+            "(handle even(4) with Log { note(x) => x }) * 1000
+                 + handle odd(3) with Log { note(x) => x + 1 }",
+            15016,
+        ),
+        // With a callback, too: 6 + 4 + 2, and 2 for each operation.
+        (
+            "fn walk(f: fn(u64) -> u64, n: u64) -> u64 uses { Log } {
+                 if n == 0 { 0 } else { Log.note(f(n)) + walk(f, n - 1) }
+             }",
+            "let k = 2; handle walk(|x| x * k, 3) with Log { note(x) => x + k }",
+            18,
+        ),
+    ]);
+}
+
+/// The arms read the variables from before the `handle`, and an operation in an arm goes to the
+/// next handler outside.
+#[test]
+fn a_handler_arm_uses_what_is_around_the_handle() {
+    handled(&[
+        (
+            "",
+            "let k = 5; handle note(3) + 1 with Log { note(x) => x * 10 + k }",
+            36,
+        ),
+        // `k` is 1, 2, 3 and 4 for the arm and 5 at the end.
+        (
+            "",
+            "let mut s = 0; let mut k = 1;
+             for i in 0..4 {
+                 let r = handle (if true { k = k + 1; note(i) } else { 0 })
+                     with Log { note(x) => x + k };
+                 s = s * 10 + r;
+             }
+             s * 10 + k",
+            13575,
+        ),
+        // Each operation adds an element, but changes only its own `n`: 2 + 1 and 3 + 1.
+        (
+            "",
+            "let mut v = [1]; let mut n = 0;
+             let r = handle Log.note(3) + Log.note(4) with Log {
+                 note(x) => if true { v.push(x); n = n + 1; v.len() + n } else { 0 }
+             };
+             r * 100 + v.len() * 10 + n",
+            730,
+        ),
+        // 5 + 1, 5 + 2, 6 + 3 and 6 + 4
+        (
+            "fn ap(g: fn(u64) -> u64, n: u64) -> u64 { g(n) + g(n + 1) }
+             fn run(n: u64) -> u64 uses { Log } { ap(|x| note(x) + Log.note(x), n) }",
+            "let mut t: Vec<u64> = Vec.new();
+             let r = handle run(5) with Log {
+                 note(x) => if true { t.push(x); x + t.len() } else { 0 }
+             };
+             r * 10 + t.len()",
+            324,
+        ),
+        // 3 * 10 + 1 and 7 * 10 + 1
+        (
+            "effect Ask { fn q() -> u64; }
+             fn f(n: u64) -> u64 uses { Log, Ask } { Log.note(n) + Ask.q() }
+             fn g(n: u64) -> u64 uses { Log } { handle f(n) with Ask { q() => Log.note(7) } }",
+            "handle handle g(3) with Log { note(x) => Log.note(x) + 1 }
+                 with Log { note(x) => x * 10 }",
+            102,
+        ),
+        // 100 + 12 * 100 * 2, then 4 + 4, and 1 + 4 + 9
+        (
+            "",
+            "let a = handle (note(1) + handle note(2) with Log { note(x) => note(x + 10) * 2 })
+                 with Log { note(y) => y * 100 };
+             let g = |z| handle note(z) with Log { note(x) => x + z };
+             let v = [1, 2, 3];
+             let p = handle v.map(|x| note(x)).sum() with Log { note(x) => x * x };
+             a * 1000 + g(4) * 100 + p",
+            2500814,
+        ),
+    ]);
+    // The arm sends 6 and 8.
+    handled_with_tasks(&[(
+        "fn two(n: u64) -> u64 uses { Log } { Log.note(n) + Log.note(n + 1) }",
+        "let c: Channel<u64> = Channel.new();
+         let r = handle two(3) with Log { note(k) => if true { c.send(k * 2); k } else { 0 } };
+         r * 1000 + c.recv() * 10 + c.recv()",
+        "7068",
+    )]);
+}
