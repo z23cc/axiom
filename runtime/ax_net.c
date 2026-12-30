@@ -895,6 +895,14 @@ static void ax_tcp_settle(AxTcpServer* s, AxTcpConn* c) {
         return;
     }
     int full = ax_tcp_unsent(c) >= AX_TCP_BACKLOG;
+    unsigned want = ax_tcp_unsent(c) ? AX_TCP_WRITE : 0;
+    if (!c->closing && !c->eof && !full) want |= AX_TCP_READ;
+    if (ax_tcp_watch(s, c->fd, c, c->interest, want) != 0) {
+        // Nothing would wake the connection again.
+        ax_tcp_free(s, c);
+        return;
+    }
+    c->interest = want;
     if (c->more && !c->closing && !full && !c->ready) {
         c->ready = 1;
         c->next_ready = NULL;
@@ -902,10 +910,6 @@ static void ax_tcp_settle(AxTcpServer* s, AxTcpConn* c) {
         else s->ready_first = c;
         s->ready_last = c;
     }
-    unsigned want = ax_tcp_unsent(c) ? AX_TCP_WRITE : 0;
-    if (!c->closing && !c->eof && !full) want |= AX_TCP_READ;
-    if (ax_tcp_watch(s, c->fd, c, c->interest, want) != 0) c->closing = 1;
-    c->interest = want;
 }
 
 static void ax_tcp_accept(AxTcpServer* s) {
@@ -1069,7 +1073,28 @@ void axiom_tcp_hangup(void* sp, const char* reply) {
     axiom_tcp_reply(s, 0, reply);
 }
 
-// Closes all connections, after giving the clients a moment to take their replies.
+// Gives all clients the same moment to take their replies. One that does not read delays the end,
+// and not what the others get.
+static void ax_tcp_flush_all(AxTcpServer* s) {
+    size_t count = 0;
+    for (AxTcpConn* c = s->conns; c; c = c->next) count++;
+    struct pollfd* fds = malloc((count ? count : 1) * sizeof(*fds));
+    uint64_t deadline = ax_platform_timer_us() / 1000 + AX_TCP_FLUSH_MS;
+    for (;;) {
+        nfds_t left = 0;
+        for (AxTcpConn *c = s->conns, *next; c; c = next) {
+            next = c->next;
+            if (c->dead || !ax_tcp_flush(c) || !ax_tcp_unsent(c)) ax_tcp_free(s, c);
+            else if (fds) fds[left++] = (struct pollfd){ .fd = c->fd, .events = POLLOUT };
+        }
+        uint64_t now = ax_platform_timer_us() / 1000;
+        if (!left || now >= deadline) break;
+        if (poll(fds, left, (int)(deadline - now)) < 0 && errno != EINTR) break;
+    }
+    free(fds);
+}
+
+// Closes all connections and frees the server.
 void axiom_tcp_close(void* sp) {
     AxTcpServer* s = sp;
     if (!s) return;
@@ -1079,16 +1104,8 @@ void axiom_tcp_close(void* sp) {
         sigaction(SIGTERM, &s->old_term, NULL);
         ax_tcp_wake_fd = -1;
     }
-    uint64_t deadline = ax_platform_timer_us() / 1000 + AX_TCP_FLUSH_MS;
-    while (s->conns) {
-        AxTcpConn* c = s->conns;
-        while (!c->dead && ax_tcp_unsent(c)) {
-            uint64_t now = ax_platform_timer_us() / 1000;
-            struct pollfd fd = { .fd = c->fd, .events = POLLOUT };
-            if (now >= deadline || poll(&fd, 1, (int)(deadline - now)) < 0 || !ax_tcp_flush(c)) break;
-        }
-        ax_tcp_free(s, c);
-    }
+    ax_tcp_flush_all(s);
+    while (s->conns) ax_tcp_free(s, s->conns);
     if (s->queue >= 0) close(s->queue);
     if (s->wake[0] >= 0) close(s->wake[0]);
     if (s->wake[1] >= 0) close(s->wake[1]);

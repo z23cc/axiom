@@ -286,6 +286,42 @@ fn protocol_errors_close_only_the_offending_client() {
     check("protocol", &body);
 }
 
+#[test]
+fn a_zero_byte_is_refused_on_every_engine() {
+    // Each case is the text before and after the byte, and the replies up to the error.
+    let mut body = String::from("let seed = kv.feed(\"SET n 7\\n\", 1);\n");
+    for (i, (before, after, replies, used)) in [
+        ("*3\r\n$3\r\nSET\r\n$3\r\na", "b\r\n$1\r\n1\r\n", "", 0),
+        ("*2\r\n$4\r\nECHO\r\n$3\r\nx", "y\r\n", "", 0),
+        ("*2\r\n$4\r\n", "GET\r\n$1\r\nn\r\n", "", 0),
+        ("", "GET n\n", "", 0),
+        ("GET n", "\n", "", 0),
+        ("PING\nGET n\n", "PING\n", "+PONG\r\n$1\r\n7\r\n", 11),
+    ]
+    .iter()
+    .enumerate()
+    {
+        body.push_str(&format!(
+            r#"
+        let mut b{i} = StrBuf.new();
+        b{i}.push_str({before:?});
+        b{i}.push_byte(0);
+        b{i}.push_str({after:?});
+        let bad{i} = kv.feed(b{i}.as_str(), 9);
+        if !bad{i}.close || bad{i}.used != {used} || kv.len() != 1 {{ return {}; }}
+        if !Str.eq(kv.reply(), {:?}) {{ return {}; }}
+        let good{i} = kv.feed("GET n\n", 9);
+        if good{i}.close || !Str.eq(kv.reply(), "$1\r\n7\r\n") {{ return {}; }}
+        "#,
+            3 * i + 1,
+            format!("{replies}-ERR Protocol error: zero byte\r\n"),
+            3 * i + 2,
+            3 * i + 3
+        ));
+    }
+    check("zero", &body);
+}
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Server(Child);
@@ -297,7 +333,8 @@ impl Drop for Server {
     }
 }
 
-fn serve(binary: &Path, limit: usize, expected: usize, run: impl FnOnce(u16, u32)) {
+/// Runs the server until it exits, and returns how many commands it says it ran.
+fn serve(binary: &Path, limit: usize, run: impl FnOnce(u16, u32)) -> usize {
     let mut server = Server(
         Command::new(binary)
             .arg("0")
@@ -327,13 +364,23 @@ fn serve(binary: &Path, limit: usize, expected: usize, run: impl FnOnce(u16, u32
     let result = rx
         .recv_timeout(TIMEOUT)
         .expect("waiting for the command count");
-    assert_eq!(result, format!("[Axiom Native] {expected}"));
     let deadline = Instant::now() + TIMEOUT;
     while server.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "server did not exit");
         std::thread::yield_now();
     }
     assert_eq!(server.0.wait().unwrap().code(), Some(0));
+    let count = result.strip_prefix("[Axiom Native] ").unwrap();
+    count.parse().unwrap()
+}
+
+fn signal(name: &str, pid: u32) {
+    let status = Command::new("kill")
+        .arg(name)
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 fn connect(port: u16) -> TcpStream {
@@ -354,6 +401,31 @@ fn closed(socket: &mut TcpStream) {
     assert_eq!(socket.read(&mut [0]).unwrap(), 0);
 }
 
+fn a_client_that_does_not_read_costs_the_others_nothing_at_shutdown(binary: &Path) {
+    let value = "v".repeat(1 << 20);
+    let reply = format!("${}\r\n{value}\r\n", value.len());
+    let replies = 16;
+    serve(binary, 0, |port, pid| {
+        let mut reader = connect(port);
+        // The server can have its clients in any order, so one is older and one is newer.
+        let mut stalled = connect(port);
+        exchange(&mut stalled, &format!("SET big {value}\n"), "+OK\r\n");
+        exchange(&mut reader, "PING\n", "+PONG\r\n");
+        let mut newest = connect(port);
+        // The first byte shows that the server took the requests. It then answers until a client
+        // has too many unread replies, before it looks at the signal.
+        for socket in [&mut stalled, &mut reader, &mut newest] {
+            exchange(socket, &"GET big\n".repeat(replies), "$");
+        }
+        signal("-TERM", pid);
+        let mut got = vec![b'$'];
+        reader.read_to_end(&mut got).unwrap();
+        assert!(got.len() >= reply.len());
+        assert_eq!(got.len() % reply.len(), 0, "a reply was cut off");
+        assert!(got.chunks(reply.len()).all(|r| r == reply.as_bytes()));
+    });
+}
+
 #[test]
 fn native_tcp_server() {
     let binary = target("server");
@@ -369,7 +441,7 @@ fn native_tcp_server() {
         ],
         0,
     );
-    serve(&binary, 8, 8, |port, _| {
+    let served = serve(&binary, 8, |port, _| {
         let mut a = connect(port);
         let mut b = connect(port);
         exchange(
@@ -394,18 +466,16 @@ fn native_tcp_server() {
         exchange(&mut b, "DEL n\r\nPING\r\nPING\r\n", ":1\r\n+PONG\r\n");
         closed(&mut b);
     });
-    for signal in ["-TERM", "-INT"] {
-        serve(&binary, 0, 1, |port, pid| {
+    assert_eq!(served, 8);
+    for name in ["-TERM", "-INT"] {
+        let served = serve(&binary, 0, |port, pid| {
             let mut socket = connect(port);
             exchange(&mut socket, "PING\r\n", "+PONG\r\n");
-            let status = Command::new("kill")
-                .arg(signal)
-                .arg(pid.to_string())
-                .status()
-                .unwrap();
-            assert!(status.success());
+            signal(name, pid);
             closed(&mut socket);
         });
+        assert_eq!(served, 1);
     }
+    a_client_that_does_not_read_costs_the_others_nothing_at_shutdown(&binary);
     fs::remove_file(binary).unwrap();
 }

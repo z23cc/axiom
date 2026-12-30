@@ -47,6 +47,10 @@ the protocol or a limit gets an error, and the server closes that connection.
 `input` and says how many bytes it used. Keep the rest and feed it again
 with the bytes that follow. `reply()` has the replies until the next `feed`.
 
+Check input for zero bytes before you make a `str` of it. `feed` refuses one
+that it sees, but the JIT and native code can lose the text from that byte on.
+The request then looks incomplete. The server compares lengths for this reason.
+
 ```axiom
 pure module demo
 import core;
