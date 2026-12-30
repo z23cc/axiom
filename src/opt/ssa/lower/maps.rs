@@ -53,9 +53,16 @@ impl FullLowerCtx<'_, '_> {
             }
             "get" => {
                 let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
-                // Only a word has a value for a key that is not there: 0, false or "".
-                if matches!(self.ssa_ty(&val_ty), SsaType::Ptr(_) | SsaType::Agg(_)) {
-                    let cond = self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span);
+                // A number, a key, a `bool` and a `str` have a value for a key that is not there.
+                let there = match unwrap_ty(&val_ty) {
+                    TypeExpr::Union(_) => Some(has(self, "has")),
+                    // The word is an address.
+                    TypeExpr::Named(_) | TypeExpr::Typestate(..) => {
+                        Some(self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span))
+                    }
+                    _ => None,
+                };
+                if let Some(cond) = there {
                     let fault = Fault::Index;
                     self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
                 }
