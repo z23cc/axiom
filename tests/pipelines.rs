@@ -741,6 +741,203 @@ fn a_step_changes_a_captured_variable_only_for_its_own_value() {
             36060,
         )],
     );
+    // The same with a field: 2 + 3 + 4, then 3 values with a field of 2, and 3 * 2.
+    each_gives(
+        "struct P { a: u64, b: u64 }",
+        &[
+            (
+                "let mut p = P { a: 1, b: 2 }; let v = [1, 2, 3];
+                 let r = v.map(|x| if x > 0 { p.a = p.a + x; p.a } else { 0 }).sum();
+                 r * 100 + p.a",
+                901,
+            ),
+            (
+                "let mut p = P { a: 1, b: 2 };
+                 let r = (0..3).filter(|x| if x < 5 { p.a = p.a + 1; p.a < 4 } else { false })
+                     .count();
+                 r * 10 + p.a",
+                31,
+            ),
+            (
+                "let mut p = P { a: 1, b: 2 };
+                 let r = (0..3).fold(0, |s, x| if x < 5 { p.a = p.a + 1; s + p.a } else { 0 });
+                 r * 10 + p.a",
+                61,
+            ),
+        ],
+    );
+}
+
+/// The body of the loop runs between the values, but what it changes does not reach the steps.
+#[test]
+fn a_step_takes_its_variables_from_before_the_loop() {
+    each_gives(
+        "struct P { a: u64, b: u64 }
+         impl P { fn add(mut self) -> u64 { self.a = self.a + 10; self.a } }",
+        &[
+            (
+                "let mut n = 0; let mut best = 0; let v = [3, 1, 4, 1, 5];
+                 for y in v.filter(|x| x > best) { best = y; n = n * 10 + y; }
+                 n",
+                31415,
+            ),
+            (
+                "let mut k = 0; let mut n = 0; let v = [1, 2, 3, 4];
+                 for y in v.map(|x| x + k) { k = k + 10; n = n * 100 + y; }
+                 n",
+                1020304,
+            ),
+            (
+                "let mut k = 0; let mut n = 0; let v = [1, 2, 3, 4];
+                 for y in v.map(|x| if x > 0 { return x + k; } else { 0 }) {
+                     k = k + 10; n = n * 100 + y;
+                 }
+                 n",
+                1020304,
+            ),
+            (
+                "let mut i = 10; let mut n = 0;
+                 for y in (0..3).map(|x| x + i) { i = i + 1; n = n * 100 + y; }
+                 n",
+                101112,
+            ),
+            // Two steps: 1 is not more than `j`, and `k` stays 0.
+            (
+                "let mut k = 0; let mut j = 1; let mut n = 0;
+                 for y in (1..4).map(|x| x + k).filter(|x| x > j) {
+                     k = 50; j = 90; n = n * 100 + y;
+                 }
+                 n",
+                203,
+            ),
+            (
+                "let mut p = P { a: 1, b: 2 }; let mut n = 0;
+                 for y in (0..3).map(|x| x + p.a) { p.a = p.a + 10; n = n * 100 + y; }
+                 n",
+                10203,
+            ),
+            (
+                "let mut p = P { a: 1, b: 2 }; let mut n = 0;
+                 for y in (0..3).map(|x| x + p.a) { p.add(); n = n * 100 + y; }
+                 n * 100 + p.a",
+                1020331,
+            ),
+            // The variable gets another vector and another text.
+            (
+                "let mut w = [10]; let mut t = \"ab\"; let mut n = 0;
+                 for y in (0..3).map(|x| x + w[0] + t.len()) {
+                     w = [70]; t = \"abcdef\"; n = n * 100 + y;
+                 }
+                 n * 1000 + w[0] * 10 + t.len()",
+                121314706,
+            ),
+            // -1, 0, 1 and 2
+            (
+                "let mut k: i64 = 0; let mut n: i64 = 0;
+                 for y in (-1..3).map(|x| x + k) { k = k + 10; n = n * 100 + y; }
+                 if n == -999898 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut k = 0.0; let mut n = 0.0;
+                 for y in (0..3).map(|x| 1.0 + k) { k = k + 10.0; n = n + y; }
+                 if n == 3.0 { 1 } else { 0 }",
+                1,
+            ),
+        ],
+    );
+}
+
+/// The source and the steps before `fold` have their values before the start value is made, and
+/// the closure of `fold` takes its variables after it.
+#[test]
+fn the_first_value_of_a_fold_does_not_change_what_comes_before_it() {
+    each_gives(
+        "struct P { a: u64, b: u64 }
+         fn add(mut c: u64) -> u64 { c = c + 10; 0 }",
+        &[
+            // 2 + 3 + 4
+            (
+                "let mut c = 1; let v = [1, 2, 3];
+                 v.map(|x| x + c).fold(add(mut c), |s, x| s + x)",
+                9,
+            ),
+            // 0 + 1 + 2
+            ("let mut c = 3; (0..c).fold(add(mut c), |s, x| s + x)", 3),
+            // 1 + 2 + 3 and 100 for each value
+            (
+                "let mut c = 0; let v = [1, 2, 3];
+                 v.map(|x| x + c).fold(if c == 0 { c = 100; 0 } else { 5 }, |s, x| s + x + c)",
+                306,
+            ),
+            (
+                "let mut lo = 1; let mut hi = 4;
+                 (lo..hi).fold(if lo == 1 { lo = 0; hi = 10; 0 } else { 5 }, |s, x| s * 10 + x)",
+                123,
+            ),
+            (
+                "let mut v = [1, 2, 3];
+                 let r = v.fold(if true { v = [7]; 0 } else { 1 }, |s, x| s + x);
+                 r * 100 + v.len()",
+                601,
+            ),
+            // 4 + 5
+            (
+                "let mut p = P { a: 3, b: 0 }; let v = [1, 2];
+                 v.map(|x| x + p.a).fold(if true { p.a = 50; 0 } else { 1 }, |s, x| s + x)",
+                9,
+            ),
+        ],
+    );
+}
+
+/// `?` leaves the function before the loop starts.
+#[test]
+fn the_source_of_a_pipeline_can_have_a_question_mark() {
+    each_gives(
+        "fn two(n: u64) -> Option<Vec<u64>> {
+             if n == 0 { return Option<Vec<u64>>.None; }
+             Some([n, n + 1])
+         }
+         fn some(n: u64) -> Option<u64> { if n == 0 { return Option<u64>.None; } Some(n) }
+         fn vector(n: u64) -> Option<u64> {
+             let mut k = 1; let mut s = 0;
+             for y in two(n)?.map(|x| x + k) { k = k + 10; s = s * 100 + y; }
+             Some(s)
+         }
+         fn range(n: u64) -> Option<u64> {
+             let mut k = 1; let mut s = 0;
+             for y in (0..some(n)?).map(|x| x + k) { k = 9; s = s * 10 + y; }
+             Some(s)
+         }
+         fn folded(n: u64) -> Option<u64> {
+             let mut k = 1;
+             Some(two(n)?.map(|x| x + k).fold(if true { k = 9; 0 } else { 1 }, |s, x| s * 10 + x))
+         }",
+        &[
+            ("vector(3).unwrap_or(7) * 10 + vector(0).unwrap_or(7)", 4057),
+            ("range(3).unwrap_or(7) * 10 + range(0).unwrap_or(7)", 1237),
+            ("folded(3).unwrap_or(7) * 10 + folded(0).unwrap_or(7)", 457),
+        ],
+    );
+}
+
+#[test]
+fn a_program_can_have_the_names_that_a_pipeline_had_before() {
+    // 12 * 5 + 7, 13 * 5 + 7 and 14 * 5 + 7 are 216, and 9 + 8 + 4 + 0 + 1 is 22.
+    each_gives(
+        "",
+        &[(
+            "let __pipeline_1_0 = 5; let __pipeline_1_1 = 7; let __pipeline_1_start = 9;
+             let __pipeline_1_end = 8; let __pipeline_1_source = 4; let mut t = 0;
+             for y in (0..3).map(|x| x + __pipeline_1_0 + __pipeline_1_1) {
+                 t = t + y * __pipeline_1_0 + __pipeline_1_1;
+             }
+             t + (0..t % 5 + 1).fold(
+                 __pipeline_1_start + __pipeline_1_end + __pipeline_1_source, |a, x| a + x)",
+            238,
+        )],
+    );
 }
 
 #[test]

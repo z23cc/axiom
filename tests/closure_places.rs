@@ -590,3 +590,54 @@ fn native_code_says_why_it_cannot_follow_a_closure() {
         }
     }
 }
+
+/// Each argument has the value from its place in the call, also next to a closure.
+#[test]
+fn a_call_with_a_closure_runs_its_arguments_from_left_to_right() {
+    const LOG: &str = "fn log(mut c: u64, n: u64) -> u64 { c = c * 10 + n; n }";
+    for (items, body, value) in [
+        // 1, then 2 * 100 + (2 + 2) * 10 + 3
+        (
+            "fn next(mut id: u64) -> u64 { id = id + 1; id }
+             fn call(id: u64, f: fn(u64) -> u64, last: u64) -> u64 {
+                 id * 100 + f(id) * 10 + last
+             }",
+            "let mut id = 0;
+             next(mut id) * 1000 + call(next(mut id), |x| x + id, next(mut id))",
+            1243,
+        ),
+        // `c` is 71 for the closure: 7 + 100 + 710 + 2.
+        (
+            "fn ap(a: u64, f: fn(u64) -> u64, b: u64) -> u64 { a * 100 + f(0) * 10 + b }",
+            "let mut c = 0; log(mut c, 7) + ap(log(mut c, 1), |x| x + c, log(mut c, 2))",
+            819,
+        ),
+        (
+            "struct S { n: u64 }
+             impl S {
+                 fn ap(self, a: u64, f: fn(u64) -> u64, b: u64) -> u64 {
+                     a * 100 + f(0) * 10 + b + self.n
+                 }
+             }",
+            "let s = S { n: 0 }; let mut c = 0;
+             log(mut c, 7) + s.ap(log(mut c, 1), |x| x + c, log(mut c, 2))",
+            819,
+        ),
+    ] {
+        agree(
+            &format!("module m\n{LOG}\n{items}\nfn main() -> u64 {{ {body} }}"),
+            value,
+        );
+    }
+}
+
+/// The compiler makes a function of each closure, which is not this one.
+#[test]
+fn a_function_can_have_the_name_that_a_closure_had_before() {
+    agree(
+        "module m
+         fn __ax_closure_1(x: u64) -> u64 { x * 100 }
+         fn main() -> u64 { let k = 1; let f = |x| x + k; f(1) + __ax_closure_1(2) }",
+        202,
+    );
+}

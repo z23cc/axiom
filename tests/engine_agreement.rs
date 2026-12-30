@@ -3083,3 +3083,51 @@ fn a_handler_arm_uses_what_is_around_the_handle() {
         "7068",
     )]);
 }
+
+/// `Log.note` is not a callback `Log_note`, and `A_b.c` is not `A.b_c`.
+#[test]
+fn an_effect_operation_has_a_name_of_its_own() {
+    // (5 + 1) * 100 + 5 + 2, two times
+    handled(&[
+        (
+            "fn go(Log_note: fn(u64) -> u64, n: u64) -> u64 uses { Log } {
+                 Log_note(n) * 100 + Log.note(n)
+             }",
+            "let a = 1; let b = 2; handle go(|x| x + a, 5) with Log { note(x) => x + b }",
+            607,
+        ),
+        (
+            "effect A_b { fn c(x: u64) -> u64; }
+             effect A { fn b_c(x: u64) -> u64; }
+             fn go(n: u64) -> u64 uses { A_b, A } { A_b.c(n) * 100 + A.b_c(n) }",
+            "let a = 1; let b = 2;
+             handle (handle go(5) with A { b_c(x) => x + b }) with A_b { c(x) => x + a }",
+            607,
+        ),
+    ]);
+}
+
+/// The arm reads the field from before the `handle`, and the struct drops with its last value.
+/// Wasm has no console.
+#[test]
+fn a_struct_drops_after_a_handler_arm_reads_its_field() {
+    let source = "module m
+        effect Ask { fn get(k: u64) -> u64; }
+        struct D { n: u64 }
+        impl Drop for D { fn drop(self) uses { Console } { Console.print(self.n); } }
+        fn go() -> u64 uses { Console } {
+            let mut d = D { n: 4 };
+            let r = handle (if true { d.n = 7; Ask.get(1) } else { 0 })
+                with Ask { get(x) => x + d.n };
+            r
+        }
+        fn main() -> u64 uses { Console } { let r = go(); Console.print(\"end\"); r }";
+    for args in ALL {
+        let (out, _) = support::cli(source, args, 0);
+        let printed: Vec<&str> = (out.lines())
+            .filter(|line| *line == "end" || line.parse::<u64>().is_ok())
+            .collect();
+        assert_eq!(printed, ["7", "end"], "{args:?}\n{out}");
+        assert!(out.trim_end().ends_with(" 5"), "{args:?}\n{out}");
+    }
+}
