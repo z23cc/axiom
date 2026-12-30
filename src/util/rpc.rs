@@ -41,10 +41,12 @@ pub fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<Option<V
 ///
 /// After an error nobody knows where the next message starts.
 pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    const HEAD: usize = 64 << 10;
     let mut length = None;
     let mut first = true;
+    let mut head = reader.take(HEAD as u64);
     loop {
-        let Some(line) = read_line(reader, 8 << 10)? else {
+        let Some(line) = read_line(&mut head, HEAD)? else {
             return match first {
                 true => Ok(None),
                 false => Err(io::ErrorKind::UnexpectedEof.into()),
@@ -52,7 +54,7 @@ pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         };
         first = false;
         let line = std::str::from_utf8(&line).map_err(|_| invalid("a header is not text"))?;
-        let line = line.trim_end();
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
         }
