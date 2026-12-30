@@ -884,6 +884,44 @@ fn main() -> u64 { let w = mk(); 1 }",
             "Thing",
         ),
         (
+            &[""],
+            &[
+                (
+                    "lib.ax",
+                    "module lib
+pub struct @Item { x: u64 }
+pub struct Boxed<T> { v: T }
+pub fn mk() -> Boxed<@Item> { Boxed<@Item> { v: @Item { x: 4 } } }",
+                ),
+                ("door.ax", "module door\npub enum Boxed { Item }"),
+                (
+                    "main.ax",
+                    "module main
+import lib;
+import door;
+fn unbox(b: lib::Boxed<lib::@Item>) -> u64 { b.v.x }
+fn main() -> u64 { let d = door::Boxed.Item; unbox(lib::mk()) }",
+                ),
+            ],
+            "Thing",
+        ),
+        (
+            &[""],
+            &[
+                ("foo.ax", "module foo\npub fn @foo() -> u64 { 1 }\npub fn two() -> u64 { foo::@foo() + @foo() }"),
+                ("main.ax", "module main\nimport foo;\nfn main() -> u64 { foo::@foo() + @foo() + foo::two() }"),
+            ],
+            "bar",
+        ),
+        (
+            &[""],
+            &[
+                ("main.ax", "module main\nimport foo;\nfn main() -> u64 { foo::@foo() }"),
+                ("foo.ax", "module foo\npub fn @foo() -> u64 { 1 }"),
+            ],
+            "bar",
+        ),
+        (
             &[],
             &[
                 ("src/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
@@ -988,8 +1026,9 @@ fn definition_and_references_go_to_the_module_that_a_name_means() {
     let lib = "module lib\npub fn f(x: u64) -> u64 { x }\npub fn g() -> u64 { f(1) }";
     let main = "module main
 import lib;
+import foo;
 fn f(x: u64) -> u64 { x + 1 }
-fn main() -> u64 { f(2) + lib::f(3) + lib::g() }";
+fn main() -> u64 { f(2) + lib::f(3) + lib::g() + foo::foo() }";
     let app = "module app
 import lib;
 import two;
@@ -1001,6 +1040,7 @@ fn local(f: u64) -> u64 { f + 6 }";
         ("main.ax", main),
         ("app.ax", app),
         ("two.ax", two),
+        ("foo.ax", "module foo\npub fn foo() -> u64 { 1 }"),
     ];
     let folder = Folder::new("definitions", &files);
     let root = folder.0.canonicalize().unwrap();
@@ -1033,8 +1073,12 @@ fn local(f: u64) -> u64 { f + 6 }";
         place("two.ax", "f(x: u64)", 0),
         place("two.ax", "f(x) }", 0),
     ];
+    let of_foo = [
+        place("foo.ax", "foo() ->", 0),
+        place("main.ax", "foo::foo()", 5),
+    ];
     let mut wrong = Vec::new();
-    for same in [&of_lib[..], &of_main, &of_two] {
+    for same in [&of_lib[..], &of_main, &of_two, &of_foo] {
         for (file, at) in same {
             let uri = path_to_file_uri(&root.join(file));
             let mut found = |method| {
