@@ -228,27 +228,31 @@ impl Parser<'_> {
         }
         let mut out = String::new();
         loop {
+            // Each delimiter is ASCII, so both slices end on UTF-8 boundaries.
+            let end = self
+                .0
+                .bytes()
+                .position(|b| matches!(b, b'"' | b'\\' | 0..=31))?;
+            out.push_str(&self.0[..end]);
+            let marker = self.0.as_bytes()[end];
+            self.0 = &self.0[end + 1..];
+            match marker {
+                b'"' => return Some(out),
+                b'\\' => {}
+                _ => return None,
+            }
             let mut chars = self.0.chars();
-            let c = chars.next()?;
+            let escape = chars.next()?;
             self.0 = chars.as_str();
-            out.push(match c {
-                '"' => return Some(out),
-                '\0'..='\x1f' => return None,
-                '\\' => {
-                    let escape = chars.next()?;
-                    self.0 = chars.as_str();
-                    match escape {
-                        '"' | '\\' | '/' => escape,
-                        'b' => '\x08',
-                        'f' => '\x0c',
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        'u' => self.unicode()?,
-                        _ => return None,
-                    }
-                }
-                _ => c,
+            out.push(match escape {
+                '"' | '\\' | '/' => escape,
+                'b' => '\x08',
+                'f' => '\x0c',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => self.unicode()?,
+                _ => return None,
             });
         }
     }

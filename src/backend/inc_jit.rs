@@ -657,24 +657,31 @@ impl AxiomDaemonEngine {
 
     fn check_request(
         db: &mut IncrementalDb,
-        line: &str,
+        request: &crate::json::Value,
     ) -> Result<(ModuleInput<'static>, Arc<IncrementalCheckReport>), String> {
-        if let Some(path) = crate::util::json::get_str(line, "path") {
-            let ws = crate::frontend::workspace::load_workspace(std::path::Path::new(&path))?;
+        if let Some(path) = request.get("path").and_then(crate::json::Value::as_str) {
+            let ws = crate::frontend::workspace::load_workspace(std::path::Path::new(path))?;
             let report = db.check_incremental(&ws.merged);
             Ok((ModuleInput::Loaded(ws.merged), Arc::new(report)))
         } else {
-            let src = crate::util::json::get_str(line, "source").unwrap_or_default();
-            db.check_source(&src)
+            let src = request
+                .get("source")
+                .and_then(crate::json::Value::as_str)
+                .unwrap_or_default();
+            db.check_source(src)
         }
     }
 
     /// Dispatch a single JSON-line daemon request (`run` | `check` | `test` | `repo_map` | `stats` | `shutdown`).
     /// Returns `(json_line_with_newline, should_shutdown)`.
     pub fn handle_request_line(&mut self, line: &str) -> (String, bool) {
-        let cmd = crate::util::json::get_str(line, "cmd").unwrap_or_default();
-        match cmd.as_str() {
-            "run" => match Self::check_request(&mut self.verify_db, line) {
+        let request = crate::json::parse(line).unwrap_or(crate::json::Value::Null);
+        let cmd = request
+            .get("cmd")
+            .and_then(crate::json::Value::as_str)
+            .unwrap_or_default();
+        match cmd {
+            "run" => match Self::check_request(&mut self.verify_db, &request) {
                 Ok((m, report)) => {
                     if report.tier0.has_errors() {
                         return (
@@ -737,7 +744,7 @@ impl AxiomDaemonEngine {
                     false,
                 ),
             },
-            "check" => match Self::check_request(&mut self.verify_db, line) {
+            "check" => match Self::check_request(&mut self.verify_db, &request) {
                 Ok((_, rep)) => {
                     let proven = rep
                         .verifications
@@ -774,7 +781,7 @@ impl AxiomDaemonEngine {
                     false,
                 ),
             },
-            "test" => match Self::check_request(&mut self.verify_db, line) {
+            "test" => match Self::check_request(&mut self.verify_db, &request) {
                 Ok((mut input, rep)) => {
                     let t0 = Instant::now();
                     let z3_failed = rep
@@ -835,8 +842,8 @@ impl AxiomDaemonEngine {
                 ),
             },
             "repo_map" => {
-                let path = crate::util::json::get_str(line, "path").unwrap_or_else(|| ".".into());
-                match crate::ai::superopt::build_repo_spec_index(std::path::Path::new(&path)) {
+                let path = request.get("path").and_then(crate::json::Value::as_str).unwrap_or(".");
+                match crate::ai::superopt::build_repo_spec_index(std::path::Path::new(path)) {
                     Ok(idx) => {
                         let body = crate::ai::superopt::render_repo_spec_json(&idx)
                             .replace('\n', " ");
