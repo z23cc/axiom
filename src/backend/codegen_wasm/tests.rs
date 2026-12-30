@@ -709,3 +709,25 @@ fn wasm_large_static_data_grows_initial_memory_and_runs() {
     let out = node.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
 }
+
+#[test]
+fn validate_module_refuses_data_segment_without_memory() {
+    let header = b"\0asm\x01\0\0\0";
+    let memory_1_page = [5, 3, 1, 0, 1];
+    let empty_data_at_0 = [11, 6, 1, 0, 0x41, 0x00, 0x0b, 0];
+
+    let mut without_memory = Vec::new();
+    without_memory.extend_from_slice(header);
+    without_memory.extend_from_slice(&empty_data_at_0);
+    let err = validate::validate_module(&without_memory).unwrap_err();
+    assert!(
+        err.contains("there is no memory"),
+        "unexpected error: {err}"
+    );
+
+    let mut with_memory = Vec::new();
+    with_memory.extend_from_slice(header);
+    with_memory.extend_from_slice(&memory_1_page);
+    with_memory.extend_from_slice(&empty_data_at_0);
+    validate::validate_module(&with_memory).unwrap();
+}

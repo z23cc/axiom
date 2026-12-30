@@ -1385,3 +1385,144 @@ fn main() -> u64 { f(7) }
         );
     }
 }
+
+#[test]
+fn par_for_and_parallel_work_in_methods() {
+    agree(
+        r#"module m
+struct A { n: u64 }
+impl A { fn go(self) -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { v.set(i, i + 5); } v.get(0) + v.get(1) * 10 + self.n } }
+trait T { fn t(self) -> u64; }
+impl T for A { fn t(self) -> u64 { parallel { let q = self.n; } self.n + 1 } }
+fn main() -> u64 { let a = A { n: 100 }; a.go() + a.t() }
+"#,
+        266,
+    );
+}
+
+#[test]
+fn par_for_allows_outer_returns_and_refuses_try_in_turn() {
+    agree(
+        r#"module m
+fn f(n: u64) -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v.set(i, 7); } v.get(0) + v.get(1) }
+fn main() -> u64 { f(0) * 100 + f(2) }
+"#,
+        4214,
+    );
+    agree(
+        r#"module m
+fn main() -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { let f = |x| if x == 0 { return 10; } else { x }; v.set(i, f(i)); } v.get(0) + v.get(1) }
+"#,
+        11,
+    );
+
+    let try_in_par_for = r#"module m
+fn g(i: u64) -> Option<u64> { if i == 1 { None } else { Some(i) } }
+fn f(n: u64) -> Option<u64> { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = g(i)?; v.set(i, k + 1); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
+fn main() -> u64 { match f(3) { Some(x) => x, None => 999 } }
+"#;
+    let module = axiom::parser::parse_module(try_in_par_for).unwrap();
+    let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+    assert!(
+        err.contains("`?` inside `par_for` is not supported"),
+        "unexpected wasm error: {err}"
+    );
+}
+
+#[test]
+fn uncalled_wasm_only_errors_do_not_block_build() {
+    for (bad_fn, reason) in [
+        (
+            "fn bad(p: P) -> u64 { par_for i in 0..4 { return 5; } p.a }",
+            "`return` inside `par_for` is not supported",
+        ),
+        (
+            "@client fn bad(p: P) -> u64 { let n = @server { 5 }; n + p.a }",
+            "missing RPC binding",
+        ),
+    ] {
+        let uncalled = format!(
+            "module m\nstruct P {{ a: u64 }}\nfn id(x: u64) -> u64 {{ x }}\n{bad_fn}\nfn main() -> u64 {{ id(3) }}\n"
+        );
+        agree(&uncalled, 3);
+
+        let called = format!(
+            "module m\nstruct P {{ a: u64 }}\n{bad_fn}\nfn main() -> u64 {{ bad(P {{ a: 3 }}) }}\n"
+        );
+        let module = axiom::parser::parse_module(&called).unwrap();
+        let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+        assert!(
+            err.contains(reason) && err.contains("bad"),
+            "unexpected wasm error for {called}: {err}"
+        );
+    }
+}
+
+#[test]
+fn match_returning_enum_state_union_agrees() {
+    agree(
+        r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn pick(n: u64) -> E<A> | E<B> { match n { 0 => mk(0), _ => mk(1) } }
+fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y + 100 } }
+fn main() -> u64 { g(pick(0)) * 1000 + g(pick(1)) }
+"#,
+        5106,
+    );
+}
+
+#[test]
+fn wasm_refuses_nested_mixed_enum_union() {
+    let source = r#"module m
+enum E1 { A { x: u64 }, B { y: u64 } }
+enum E2 { C { z: u64 }, D { w: u64 } }
+type U1 = E1<A> | E1<B>;
+fn f(x: U1 | E2<C>) -> u64 { match x { E1.A(a) => a.x, E1.B(b) => b.y, E2.C(c) => c.z + 100 } }
+fn main() -> u64 { f(E2.C { z: 7 }) }
+"#;
+    let module = axiom::parser::parse_module(source).unwrap();
+    let check = axiom::check::check_module(&module);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+    assert!(
+        err.contains("a union of different types is not available on Wasm"),
+        "unexpected wasm error: {err}"
+    );
+}
+
+#[test]
+fn wasm_unit_fields_do_not_overrun_page() {
+    // 9000 iterations cross a 64 KiB page and exceed the interpreter step limit.
+    for (source, expected) in [
+        (
+            r#"module m
+enum E { A { x: u64, u: () }, B }
+fn mk(n: u64) -> E { E.A { x: n, u: () } }
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { E.A(a) => a.x, E.B => 0 }); } s }"#,
+            "40495500",
+        ),
+        (
+            r#"module m
+struct S { x: u64, u: () }
+fn mk(n: u64) -> S { S { x: n, u: () } }
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { let k = mk(i); let q = k.u; s = s + k.x; } s }"#,
+            "40495500",
+        ),
+        (
+            r#"module m
+fn mk(n: u64) -> Option<()> { if n == 3 { None } else { Some(()) } }
+fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { Some(u) => 1, None => 0 }); } s }"#,
+            "8999",
+        ),
+        (
+            r#"module m
+struct S { x: u64, u: () }
+fn touch(mut s: S) -> u64 { s.u = (); s.x = s.x + 1; s.x }
+fn main() -> u64 { let mut t = 0; for i in 0..9000 { let mut k = S { x: i, u: () }; t = t + touch(mut k); k.u = (); let g = S { x: 5, u: k.u }; t = t + g.x; } t }"#,
+            "40549500",
+        ),
+    ] {
+        assert_eq!(engines::wasm_main(source), expected, "{source}");
+    }
+}

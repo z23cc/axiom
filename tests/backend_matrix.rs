@@ -1,6 +1,8 @@
 //! Each row runs one Axiom program with an independent integer oracle.
 //! Keep one test per backend so a failure doesn't hide the other results.
 
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
 use std::io::Write;
@@ -482,6 +484,60 @@ fn main() -> u64 { len_of("abcdefg") }
     assert_eq!(wasm_result(&wasm.bytes), 7);
     let wasi = emit_wasi_module(&module).unwrap();
     assert_eq!(wasi_stdout(&wasi.bytes), "7\n");
+}
+
+#[test]
+fn parallel_keeps_its_scope() {
+    use axiom::codegen_wasm::emit_wasi_module;
+
+    engines::agree(
+        "module m\nfn main() -> u64 { let x = 10; parallel { let x = 99; } x }",
+        10,
+    );
+
+    // Other engines do not drop locals made inside `parallel`.
+    let dropscope = r#"module m
+struct G { v: u64 }
+impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
+fn main() -> u64 uses {Console} { parallel { let g = G { v: 1 }; } Console.print(2); 0 }
+"#;
+    let module = axiom::parser::parse_module(dropscope).unwrap();
+    let wasi = emit_wasi_module(&module).unwrap();
+    assert_eq!(wasi_stdout(&wasi.bytes), "1\n2\n0\n");
+}
+
+#[test]
+fn wasi_main_unit_alias_and_secret_print_no_result() {
+    use axiom::codegen_wasm::emit_wasi_module;
+
+    for (source, expected) in [
+        (
+            "module m\ntype Nothing = ();\nfn main() -> Nothing uses {Console} { Console.print(\"hi\"); }",
+            "hi\n",
+        ),
+        (
+            "module m\nfn main() -> Secret<owner, ()> uses {Console} { Console.print(\"hi\"); secret(()) }",
+            "hi\n",
+        ),
+        (
+            "module m\ntype Num = u64;\nfn main() -> Num uses {Console} { Console.print(\"hi\"); 42 }",
+            "hi\n42\n",
+        ),
+    ] {
+        let module = axiom::parser::parse_module(source).unwrap();
+        let wasi = emit_wasi_module(&module).unwrap();
+        assert_eq!(wasi_stdout(&wasi.bytes), expected, "{source}");
+    }
+}
+
+#[test]
+fn wasi_trim_and_to_u64_skip_vt_and_ff() {
+    use axiom::codegen_wasm::emit_wasi_module;
+
+    let source = "module m\nfn main() -> u64 uses {Console} { Console.print(Str.to_u64(\"\x0b\x0c 42\x0b\")); Console.print(Str.len(Str.trim(\"\x0c\x0bab\x0b\"))); 0 }\n";
+    let module = axiom::parser::parse_module(source).unwrap();
+    let wasi = emit_wasi_module(&module).unwrap();
+    assert_eq!(wasi_stdout(&wasi.bytes), "42\n2\n0\n");
 }
 
 case!(
