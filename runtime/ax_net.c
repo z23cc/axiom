@@ -871,7 +871,10 @@ static void ax_tcp_receive(AxTcpConn* c) {
         c->in = grown;
         c->in_cap = cap;
     }
-    ssize_t n = recv(c->fd, c->in + c->in_len, c->in_cap - c->in_len - 1, 0);
+    // Read little at a time, however large the buffer is. What follows a large request then stays
+    // small, and the other clients do not wait for it.
+    size_t room = c->in_cap - c->in_len - 1;
+    ssize_t n = recv(c->fd, c->in + c->in_len, room < AX_TCP_CHUNK ? room : AX_TCP_CHUNK - 1, 0);
     if (n > 0) {
         ax_str_len_forget(c->in, c->in_cap);
         c->in_len += (size_t)n;
@@ -1044,7 +1047,6 @@ void axiom_tcp_reply(void* sp, uint64_t used, const char* reply) {
         ax_str_len_forget(c->in, c->in_cap);
         c->in_len -= used;
         memmove(c->in, c->in + used, c->in_len + 1);
-        // The room for a large request would let the next inputs be as large.
         if (c->in_cap > AX_TCP_CHUNK && c->in_len < AX_TCP_CHUNK) {
             char* smaller = realloc(c->in, AX_TCP_CHUNK);
             if (smaller) {
