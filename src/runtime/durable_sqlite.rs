@@ -938,42 +938,42 @@ mod store {
                 }
                 sql
             };
-            let create = |claims: &[(&str, &DurableTable)]| {
+            let create = |claims: &[&(&str, &DurableTable, Option<String>)]| {
                 let new: BTreeMap<&str, &DurableTable> =
-                    claims.iter().map(|(_, t)| (t.name, *t)).collect();
+                    claims.iter().map(|(_, t, _)| (t.name, *t)).collect();
                 let sql: String = new.values().map(|t| create_table_sql(t)).collect();
                 sql.split_whitespace().collect::<Vec<_>>().join(" ")
             };
             let owner = |old: &str| tables.iter().find(|t| t.name == old);
-            let mut fitting = Vec::new();
+            // With the reason why the columns do not fit.
+            let mut found_claims = Vec::new();
             for (old, t) in &claims {
-                let Err(e) = self.check_table(t, old, &claims) else {
-                    fitting.push((*old, *t));
-                    continue;
-                };
-                let is_only = claims.iter().filter(|(name, _)| name == old).count() == 1;
-                if is_only && owner(old).is_none() && t.declared != t.name {
-                    return Err(format!(
-                        "an older version stored durable table `{}` as `{old}`, which has another schema: {e}. Nothing was changed. If `{old}` is another table, run `{}`",
-                        t.name,
-                        create(&[(old, t)])
-                    ));
+                let problem = self.check_table(t, old, &claims).err();
+                let of_entry = owner(old).filter(|o| o.name == o.declared);
+                let is_of_entry =
+                    of_entry.is_some_and(|o| self.check_table(o, old, &claims).is_ok());
+                if problem.is_none() || !is_of_entry {
+                    found_claims.push((*old, *t, problem));
                 }
             }
-            for (old, t) in &fitting {
-                let related = fitting.iter().copied();
+            for (old, t, problem) in &found_claims {
+                let related = found_claims.iter();
                 let related: Vec<_> = related
-                    .filter(|(name, other)| name == old || other.name == t.name)
+                    .filter(|(name, other, _)| name == old || other.name == t.name)
                     .collect();
-                if owner(old).is_none() && related.len() == 1 {
+                if owner(old).is_none() && related.len() == 1 && problem.is_none() {
                     continue;
                 }
-                let choices = related.iter().map(|(old, t)| {
-                    format!(
+                let choices = related.iter().map(|(old, t, problem)| match problem {
+                    None => format!(
                         "If the rows of `{old}` belong to `{}`, run `BEGIN; {} COMMIT;`",
                         t.name,
                         rename(old, t.name)
-                    )
+                    ),
+                    Some(e) => format!(
+                        "If the rows of `{old}` belong to `{}`, change the columns first, because `{old}` has another schema: {e}",
+                        t.name
+                    ),
                 });
                 let choices: Vec<String> = choices.collect();
                 let other = owner(old).map_or("another table".into(), |t| {
@@ -989,11 +989,11 @@ mod store {
                     create(&related)
                 ));
             }
-            if fitting.is_empty() {
+            if found_claims.is_empty() {
                 return Ok(());
             }
             let (mut found, mut sql) = (Vec::new(), String::new());
-            for (old, new) in &fitting {
+            for (old, new, _) in &found_claims {
                 found.push(format!("`{}` as `{old}`", new.name));
                 sql.push_str(&rename(old, new.name));
                 sql.push(' ');
@@ -1001,7 +1001,7 @@ mod store {
             Err(format!(
                 "an older version stored durable table {}. Nothing was changed. To keep the rows, run `BEGIN; {sql}COMMIT;`. If they belong to another program, run `{}` to start without them",
                 found.join(", "),
-                create(&fitting)
+                create(&found_claims.iter().collect::<Vec<_>>())
             ))
         }
 
