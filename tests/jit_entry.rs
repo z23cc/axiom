@@ -3,9 +3,109 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
+use std::collections::BTreeSet;
+use std::{fs, path::Path};
 use support::cli;
+
+/// The names of runtime functions in the passes and backends that can emit a call for the JIT,
+/// and in the `extern` functions of the standard library.
+fn runtime_names() -> BTreeSet<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = vec![src.join("opt"), src.join("backend"), src.join("stdlib")];
+    let mut names = BTreeSet::new();
+    while let Some(path) = paths.pop() {
+        // These emit no code for the JIT, and `jit_rt.rs` has the list that is checked.
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        if [
+            "codegen_llvm",
+            "codegen_wasm",
+            "codegen_metal",
+            "native_obj",
+            "jit_rt",
+        ]
+        .contains(&stem)
+        {
+            continue;
+        }
+        if path.is_dir() {
+            paths.extend(fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let found: Vec<&str> = if path.extension().is_some_and(|e| e == "ax") {
+            let externs = text.split("extern fn ").skip(1);
+            externs.filter_map(|s| s.split('(').next()).collect()
+        } else {
+            // A name is a whole string literal. Object files have it with a `_` before it.
+            let parts = text.split('"');
+            parts.map(|s| s.strip_prefix('_').unwrap_or(s)).collect()
+        };
+        for name in found {
+            let is_name = name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            // A name that ends with `_` is a prefix.
+            if is_name && name.starts_with("axiom_") && !name.ends_with('_') {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn the_jit_knows_every_runtime_function_that_is_lowered() {
+    // No call for the JIT has these names.
+    let not_for_the_jit = [
+        "axiom_fault",         // Object files only. The JIT has fault stubs of its own.
+        "axiom_io_set_args",   // The start of an executable.
+        "axiom_print_ret_f64", // The end of an executable, which prints what `main` returns.
+        "axiom_print_ret_i64",
+        "axiom_print_ret_u64",
+        "axiom_strbuf_push_bytes", // `strbuf_borrow.rs` matches it. Only LLVM calls it.
+    ];
+    let names = runtime_names();
+    for name in [
+        "axiom_out_str",
+        "axiom_str_eq_slice",
+        "axiom_console_end",
+        "axiom_table_insert",
+        "axiom_json_parse",
+    ] {
+        assert!(names.contains(name), "the search missed {name}");
+    }
+    let unknown: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| axiom::jit_rt::lookup_jit_runtime_symbol(name).is_none())
+        .collect();
+    assert_eq!(unknown, not_for_the_jit);
+}
+
+#[test]
+fn out_and_slices_of_texts_run_on_the_jit() {
+    let source = r#"module out
+        fn main() -> u64 uses { Out, Io } {
+            Out.reset();
+            Out.str("ab");
+            Out.u64(42);
+            Out.byte(10);
+            Out.slice("xyzzy", 1, 3);
+            let s = Out.snapshot();
+            if Out.len() != 8 || s != "ab42\nyzz" { return 1; }
+            if !Str.eq_slice(s, 5, 3, "yzz") || Str.eq_slice(s, 0, 2, "ax") { return 2; }
+            if !Str.slice_eq(s, 6, 1, 7, 1) || Str.slice_eq(s, 0, 1, 1, 1) { return 3; }
+            if !Out.write_file("out.txt") || Io.read_file("out.txt") != s { return 4; }
+            if !Out.write_exec_file("out.bin") || Io.read_file("out.bin") != s { return 5; }
+            if Io.read_sibling("main.ax", "main", 0, 4).len() == 0 { return 6; }
+            42
+        }"#;
+    engines::runs(source, engines::ENGINES, "42");
+}
 
 fn assert_entry(source: &str, name: &str, expected: &str) {
     for args in [&["run", "--fn", name][..], &["run", "--jit", "--fn", name]] {
