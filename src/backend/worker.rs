@@ -4,6 +4,7 @@
 //! it prints is data for the answer. The answer has a channel of its own, and each request has a
 //! random name that the worker repeats, so a program that opens the channel cannot answer.
 
+use crate::json::esc;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -206,9 +207,22 @@ impl Group {
 }
 
 /// What became of a request, and what the program printed.
-pub struct Outcome<T> {
-    pub result: Result<T, String>,
+pub struct Outcome {
+    pub result: Result<String, String>,
     pub output: String,
+}
+
+impl Outcome {
+    /// The answer, which is a JSON object, with the output of the program in it.
+    pub fn into_json(self) -> String {
+        let error = |e: String| format!("{{\"ok\":false,\"error\":{}}}", esc(&e));
+        let mut reply = self.result.unwrap_or_else(error);
+        if !self.output.is_empty() {
+            let end = reply.rfind('}').unwrap_or(0);
+            reply.insert_str(end, &format!(",\"output\":{}", esc(&self.output)));
+        }
+        reply
+    }
 }
 
 struct End {
@@ -222,31 +236,6 @@ fn end_of(what: &'static str, limit: Duration) -> End {
         what,
         since: Instant::now(),
         limit,
-    }
-}
-
-/// Runs a built program to its end.
-pub fn run(command: Command) -> Outcome<ExitStatus> {
-    let mut group = match Group::start(command, Stdio::null()) {
-        Ok(group) => group,
-        Err(e) => {
-            return Outcome {
-                result: Err(e.to_string()),
-                output: String::new(),
-            }
-        }
-    };
-    let end = Some(end_of("program", PROGRAM));
-    let result = loop {
-        match group.turn(None, &end) {
-            Ok(Turn::Ended(status)) => break Ok(status),
-            Ok(_) => {}
-            Err(why) => break Err(why),
-        }
-    };
-    Outcome {
-        result,
-        output: group.output(),
     }
 }
 
@@ -284,7 +273,7 @@ impl Worker {
     }
 
     /// Answers `request`. Without a `limit` only a program that starts has one.
-    pub fn ask(&mut self, request: &str, limit: Option<Duration>) -> Outcome<String> {
+    pub fn ask(&mut self, request: &str, limit: Option<Duration>) -> Outcome {
         let (result, output) = match self.started() {
             Ok((group, channel)) => {
                 let result = exchange(group, channel, request, limit);
@@ -312,6 +301,7 @@ fn exchange(
     let mut incoming = Vec::new();
     let mut buffer = [0; 1 << 16];
     let mut open = true;
+    let mut started = false;
     loop {
         match group.turn(open.then_some(&*channel), &end)? {
             Turn::Quiet => {}
@@ -326,7 +316,9 @@ fn exchange(
                     if kind == ANSWER {
                         return String::from_utf8(text).map_err(|e| e.to_string());
                     }
-                    end = Some(end_of("program", PROGRAM));
+                    if !std::mem::replace(&mut started, true) {
+                        end = Some(end_of("program", PROGRAM));
+                    }
                 }
             }
         }
@@ -360,7 +352,7 @@ fn take_frame(incoming: &mut Vec<u8>, nonce: &Nonce) -> Result<Option<(u8, Vec<u
         return Ok(None);
     };
     let (_, kind, length) = head(bytes);
-    let end = HEAD + length;
+    let end = HEAD.saturating_add(length);
     if incoming.len() < end {
         return Ok(None);
     }
@@ -372,7 +364,8 @@ fn take_frame(incoming: &mut Vec<u8>, nonce: &Nonce) -> Result<Option<(u8, Vec<u
 /// The request that this process works on, when it is a worker.
 static CURRENT: Mutex<Option<(UnixStream, Nonce)>> = Mutex::new(None);
 
-/// Call this right before a program starts. From here on its own limit counts.
+/// Call this right before a program starts. From the first one on, the limit of a program counts for
+/// the rest of the request.
 pub fn program_starts() {
     if let Ok(Some((channel, nonce))) = CURRENT.lock().as_deref_mut() {
         let _ = send(channel, nonce, STARTED, &[]);
@@ -404,9 +397,10 @@ pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
         let mut request = vec![0; length];
         channel.read_exact(&mut request)?;
         let request = String::from_utf8(request).map_err(io::Error::other)?;
-        let current = Some((channel.try_clone()?, nonce));
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = current;
+        let work_on = |request| *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = request;
+        work_on(Some((channel.try_clone()?, nonce)));
         let text = answer(&request);
+        work_on(None);
         io::stdout().flush()?;
         // SAFETY: a null stream means every stream of the C library.
         unsafe { fflush(std::ptr::null_mut()) };

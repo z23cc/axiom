@@ -1,6 +1,6 @@
 use crate::acp;
 use crate::autofix::{auto_fix_source, render_autofix_json};
-use crate::backend::worker;
+use crate::backend::worker::{self, Worker};
 use crate::codegen_llvm::compile_to_native;
 use crate::json;
 use crate::parser::parse_module;
@@ -11,130 +11,119 @@ use std::collections::BTreeSet;
 use std::fs::DirBuilder;
 use std::io;
 use std::net::{TcpListener, TcpStream};
-use std::process::Command;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub struct RunningStudio {
-    pub port: u16,
-    pub url: String,
-    /// Each request to `/api/` sends this in `X-Axiom-Token`.
-    pub token: String,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
+/// How many connections may be open at the same time.
+const CONNECTIONS: usize = 64;
 
-impl RunningStudio {
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+pub fn serve_studio(port: u16) -> Result<(), String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| format!("failed binding studio port {port}: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let studio = Arc::new(Studio {
+        port,
+        token: secret().map_err(|e| e.to_string())?,
+        worker: Mutex::new(Worker::new(vec!["studio".into()])),
+    });
+    println!(
+        "✨ Axiom Studio live at http://127.0.0.1:{port}/#{}",
+        studio.token
+    );
+    println!("   Open exactly this address. The part after # lets the page run your programs.");
+    println!("   Interactive Z3 Verification, 1-Click Auto-Fix, 5% Audit, Native ARM64/Metal GPU & Wasm Split");
+    for stream in listener.incoming() {
+        let mine = studio.clone();
+        let started = stream.and_then(|mut stream| {
+            if Arc::strong_count(&mine) > CONNECTIONS + 1 {
+                return http::respond(&mut stream, "503 Service Unavailable", "text/plain", b"");
+            }
+            let connection = move || mine.connection(&mut stream);
+            thread::Builder::new().spawn(connection).map(drop)
+        });
+        if started.is_err() {
+            thread::sleep(Duration::from_millis(100));
         }
     }
+    Ok(())
 }
 
-pub fn start_studio_background(port: u16) -> Result<RunningStudio, String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|e| format!("failed binding studio port {}: {}", port, e))?;
-    let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_clone = stop.clone();
-
-    let token = secret()?;
-    let studio = Arc::new(Studio {
-        port: actual_port,
-        token: token.clone(),
-        work: Mutex::new(()),
-    });
-    let handle = thread::spawn(move || {
-        for stream_res in listener.incoming() {
-            if stop_clone.load(Ordering::SeqCst) {
-                break;
-            }
-            if let Ok(mut stream) = stream_res {
-                let studio = studio.clone();
-                thread::spawn(move || studio.connection(&mut stream));
-            }
-        }
-    });
-
-    Ok(RunningStudio {
-        port: actual_port,
-        url: format!("http://127.0.0.1:{}", actual_port),
-        token,
-        stop,
-        handle: Some(handle),
+/// The process that `serve_studio` starts. The first line of a request has the path and a folder
+/// for the files of the request.
+pub fn run_worker() -> io::Result<()> {
+    worker::serve(|request| {
+        let (head, source) = request.split_once('\n').unwrap_or((request, ""));
+        let (path, folder) = head.split_once(' ').unwrap_or((head, ""));
+        let result = match api(path) {
+            Some(api) => api(source, Path::new(folder)),
+            None => Err(format!("no '{path}' here")),
+        };
+        let output = String::new();
+        worker::Outcome { result, output }.into_json()
     })
 }
 
-pub fn serve_studio_blocking(port: u16) -> Result<(), String> {
-    let st = start_studio_background(port)?;
-    println!("✨ Axiom Studio live at {}/#{}", st.url, st.token);
-    println!("   Open exactly this address. The part after # lets the page run your programs.");
-    println!("   Interactive Z3 Verification, 1-Click Auto-Fix, 5% Audit, Native ARM64/Metal GPU & Wasm Split");
-    if let Some(h) = st.handle {
-        let _ = h.join();
-    }
-    Ok(())
+type Api = fn(&str, &Path) -> Result<String, String>;
+
+fn api(path: &str) -> Option<Api> {
+    Some(match path {
+        "/api/check" => check,
+        "/api/fix" => fix,
+        "/api/audit" => audit,
+        "/api/split" => split,
+        "/api/run_native" => run_native,
+        _ => return None,
+    })
 }
 
 /// What a connection needs to know about its server.
 struct Studio {
     port: u16,
     token: String,
-    /// One request at a time is worked on.
-    work: Mutex<()>,
+    /// Works on one request at a time.
+    worker: Mutex<Worker>,
 }
 
 impl Studio {
     fn connection(&self, stream: &mut TcpStream) -> io::Result<()> {
-        let request = match http::read_request(stream) {
+        let request = match http::read_request(stream, |request| self.admit(request)) {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
             Err(refusal) => return http::refuse(stream, refusal),
         };
-        if let Err(refusal) = self.admit(&request) {
-            return http::refuse(stream, refusal);
-        }
-        if (request.method.as_str(), request.path.as_str()) == ("GET", "/") {
+        if request.path == "/" {
             let page = STUDIO_HTML.as_bytes();
             return http::respond(stream, "200 OK", "text/html; charset=utf-8", page);
         }
-        let api = match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/api/check") => check,
-            ("POST", "/api/fix") => fix,
-            ("POST", "/api/audit") => audit,
-            ("POST", "/api/split") => split,
-            ("POST", "/api/run_native") => run_native,
-            _ => return http::refuse(stream, "404 Not Found"),
-        };
-        let payload = {
-            let _one = self.work.lock().unwrap_or_else(|e| e.into_inner());
-            api(&request.body)
-        };
-        let payload =
-            payload.unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)));
-        http::respond(stream, "200 OK", "application/json", payload.as_bytes())
+        let folder = std::env::temp_dir().join(format!("axiom_studio_{}", secret()?));
+        DirBuilder::new().mode(0o700).create(&folder)?;
+        let work = format!("{} {}\n{}", request.path, folder.display(), request.body);
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = worker.ask(&work, Some(worker::REQUEST));
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&folder);
+        let reply = outcome.into_json();
+        http::respond(stream, "200 OK", "application/json", reply.as_bytes())
     }
 
     /// The page itself is public on this machine. Everything else needs the token of the start URL.
     fn admit(&self, request: &Request) -> Result<(), http::Refusal> {
         request.from_this_site(self.port)?;
         let token = request.header("X-Axiom-Token")?;
-        if request.path == "/" || token == Some(self.token.as_str()) {
-            Ok(())
-        } else {
-            Err("403 Forbidden")
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/") => Ok(()),
+            _ if token != Some(self.token.as_str()) => Err("403 Forbidden"),
+            ("POST", path) if api(path).is_some() => Ok(()),
+            _ => Err("404 Not Found"),
         }
     }
 }
 
-fn check(source: &str) -> Result<String, String> {
+fn check(source: &str, _: &Path) -> Result<String, String> {
     let r = acp::analyze_source(source)?;
     Ok(format!(
         "{{\"ok\":true,\"human\":{},\"data\":{}}}",
@@ -143,16 +132,16 @@ fn check(source: &str) -> Result<String, String> {
     ))
 }
 
-fn fix(source: &str) -> Result<String, String> {
+fn fix(source: &str, _: &Path) -> Result<String, String> {
     Ok(render_autofix_json(&auto_fix_source(source)?))
 }
 
-fn audit(source: &str) -> Result<String, String> {
+fn audit(source: &str, _: &Path) -> Result<String, String> {
     let text = acp::render_audit_manifest(source, false)?;
     Ok(format!("{{\"ok\":true,\"manifest\":{}}}", json::esc(&text)))
 }
 
-fn split(source: &str) -> Result<String, String> {
+fn split(source: &str, _: &Path) -> Result<String, String> {
     let b = split_fullstack(&parse_module(source).map_err(|e| e.message)?)?;
     Ok(format!(
         "{{\"ok\":true,\"wasm_bytes\":{},\"exports\":{},\"schema_sql\":{},\"manifest\":{}}}",
@@ -163,7 +152,7 @@ fn split(source: &str) -> Result<String, String> {
     ))
 }
 
-fn run_native(source: &str) -> Result<String, String> {
+fn run_native(source: &str, folder: &Path) -> Result<String, String> {
     let rep = acp::analyze_source(source)?;
     if !rep.allows_codegen() {
         return Err(acp::render_check_human(&rep));
@@ -175,32 +164,23 @@ fn run_native(source: &str) -> Result<String, String> {
         .map(|v| v.fn_name.clone())
         .collect();
     let m = parse_module(source).map_err(|e| e.message)?;
-    let dir = std::env::temp_dir().join(format!("axiom_studio_{}", secret()?));
-    let mut private = DirBuilder::new();
-    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
-    private.create(&dir).map_err(|e| e.to_string())?;
-    let ran = compile_to_native(&m, &proven, &dir.join("program"), false).map(|built| {
-        let t0 = Instant::now();
-        let outcome = worker::run(Command::new(&built.bin_path));
-        (built, t0.elapsed(), outcome)
-    });
-    let _ = std::fs::remove_dir_all(&dir);
-    let (built, time, outcome) = ran?;
-    let status = outcome
-        .result
-        .map_err(|e| format!("{e}\n{}", outcome.output))?;
+    let built = compile_to_native(&m, &proven, &folder.join("program"), false)?;
+    worker::program_starts();
+    let start = Instant::now();
+    let mut program = Command::new(&built.bin_path);
+    let status = program.stdin(Stdio::null()).status();
+    let status = status.map_err(|e| e.to_string())?;
     Ok(format!(
-        "{{\"ok\":true,\"compile_ms\":{},\"exec_ms\":{:.2},\"elided_checks\":{},\"status\":{},\"stdout\":{}}}",
+        "{{\"ok\":true,\"compile_ms\":{},\"exec_ms\":{:.2},\"elided_checks\":{},\"status\":{}}}",
         built.compile_ms,
-        time.as_secs_f64() * 1000.0,
+        start.elapsed().as_secs_f64() * 1000.0,
         built.elided_overflow_checks,
-        json::esc(&status.to_string()),
-        json::esc(&outcome.output)
+        json::esc(&status.to_string())
     ))
 }
 
-fn secret() -> Result<String, String> {
-    let bytes: [u8; 16] = worker::random().map_err(|e| e.to_string())?;
+fn secret() -> io::Result<String> {
+    let bytes: [u8; 16] = worker::random()?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -357,8 +337,9 @@ async function runApi(url) {
   const out = document.getElementById('out');
   out.textContent = 'Running ' + url + '...';
   const data = await post(url);
-  out.textContent = data.error ? data.error : data.status ? (
-    `Compile: ${data.compile_ms}ms | Exec: ${data.exec_ms}ms | Elided Checks: ${data.elided_checks} | ${data.status}\n\n${data.stdout}`
+  const output = data.output ? '\n\n' + data.output : '';
+  out.textContent = data.error ? data.error + output : data.status ? (
+    `Compile: ${data.compile_ms}ms | Exec: ${data.exec_ms}ms | Elided Checks: ${data.elided_checks} | ${data.status}${output}`
   ) : data.human || data.manifest || JSON.stringify(data, null, 2);
 }
 

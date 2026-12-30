@@ -167,6 +167,7 @@ pub fn run() {
         let served = match args.get(2).map(String::as_str) {
             Some("mcp") => acp::run_mcp_worker(),
             Some("daemon") => crate::daemon::run_worker(args.get(3).map(Path::new)),
+            Some("studio") => studio::run_worker(),
             _ => Err(std::io::Error::other("only the servers start a worker")),
         };
         if let Err(e) = served {
@@ -313,7 +314,7 @@ pub fn run() {
         let port = flag_val(&args, "--port")
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(8080);
-        if let Err(e) = studio::serve_studio_blocking(port) {
+        if let Err(e) = studio::serve_studio(port) {
             eprintln!("studio error: {}", e);
             process::exit(1);
         }

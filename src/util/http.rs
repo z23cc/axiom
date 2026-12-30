@@ -45,9 +45,12 @@ impl Request {
     /// address of this machine.
     pub fn from_this_site(&self, port: u16) -> Result<(), Refusal> {
         const FOREIGN: Refusal = "403 Forbidden";
-        let hosts = ["127.0.0.1", "localhost", "[::1]"].map(|host| format!("{host}:{port}"));
         let host = self.header("Host")?.ok_or(BAD)?;
-        let same_host = hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
+        let same_host = ["127.0.0.1", "localhost", "[::1]"].iter().any(|name| {
+            // A browser leaves out the port 80.
+            port == 80 && host.eq_ignore_ascii_case(name)
+                || host.eq_ignore_ascii_case(&format!("{name}:{port}"))
+        });
         let same_origin = self
             .header("Origin")?
             .is_none_or(|origin| origin.eq_ignore_ascii_case(&format!("http://{host}")));
@@ -106,8 +109,12 @@ fn more(stream: &mut TcpStream, bytes: &mut Vec<u8>, end: Instant) -> Result<boo
     Ok(n > 0)
 }
 
-/// Reads one complete request. `None` is a connection that closed without one.
-pub fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Refusal> {
+/// Reads one complete request. `None` is a connection that closed without one. `admit` sees the
+/// request before its body is read.
+pub fn read_request(
+    stream: &mut TcpStream,
+    admit: impl FnOnce(&Request) -> Result<(), Refusal>,
+) -> Result<Option<Request>, Refusal> {
     let end = Instant::now() + TIME;
     let _ = stream.set_write_timeout(Some(TIME));
     let mut bytes = Vec::new();
@@ -127,6 +134,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Refusal> 
     };
     let text = std::str::from_utf8(&bytes[..head]).map_err(|_| BAD)?;
     let mut request = Request::parse(text).ok_or(BAD)?;
+    admit(&request)?;
     let length = request.length()?;
     let mut body = bytes.split_off(head + 4);
     if body.len() < length && request.header("Expect")?.is_some() {

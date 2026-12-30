@@ -75,7 +75,9 @@ An arithmetic fault, a failed assertion, a declared `fail` or an index out of bo
 
 ### Programs in a server
 
-`axiom mcp`, `axiom daemon` and `axiom studio` run a program in a process of its own. A program may run for 3 seconds, a whole MCP or daemon request may take 120 seconds, and both may use 4 GiB of memory. An MCP tool that writes files has no time limit. A program that breaks a limit or crashes gives an error, and the server goes on without its caches. The first 64 KiB of the output come back as data: as a second text block in MCP, and as `output` in the daemon. Use `axiom run` for a program that needs more.
+`axiom mcp`, `axiom daemon` and `axiom studio` do their work in a process of its own. A program may run for 3 seconds, a whole request may take 120 seconds, and both may use 4 GiB of memory. An MCP tool that writes files has no time limit. A program that breaks a limit or crashes gives an error, and the server goes on without its caches. The first 64 KiB of the output come back as data: as a second text block in MCP, and as `output` in the daemon and the studio. Use `axiom run` for a program that needs more.
+
+These limits stop mistakes, not attacks: a program can do what the user who started the server can do.
 
 `axiom studio` prints an address with a secret after `#`. The page works only with this complete address, and requests from other sites are refused.
 

@@ -212,13 +212,9 @@ pub fn run_daemon(socket_path: &Path, cache_dir: Option<PathBuf>) -> Result<(), 
     args.extend(cache_dir.map(|dir| dir.display().to_string()));
     let mut worker = Worker::new(args);
     serve(socket_path, |line| {
-        let outcome = worker.ask(line, Some(worker::REQUEST));
-        let mut reply = outcome
-            .result
-            .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}\n", esc(&e)));
-        if !outcome.output.is_empty() {
-            let end = reply.rfind('}').unwrap_or(0);
-            reply.insert_str(end, &format!(",\"output\":{}", esc(&outcome.output)));
+        let mut reply = worker.ask(line, Some(worker::REQUEST)).into_json();
+        if !reply.ends_with('\n') {
+            reply.push('\n');
         }
         let request = json::parse(line).unwrap_or(Value::Null);
         let shutdown = request.get("cmd").and_then(Value::as_str) == Some("shutdown");
@@ -233,10 +229,14 @@ pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {
     if let Some(dir) = cache_dir {
         engine.load_cache_from_dir(dir);
     }
+    // The next program can end this process, so new proofs are saved at once.
+    let mut saved = engine.verify_db.cache_len();
     worker::serve(|line| {
-        let (reply, shutdown) = engine.handle_request_line(line);
-        if let Some(dir) = cache_dir.filter(|_| shutdown) {
+        let (reply, _) = engine.handle_request_line(line);
+        let proofs = engine.verify_db.cache_len();
+        if let Some(dir) = cache_dir.filter(|_| proofs != saved) {
             let _ = engine.save_cache_to_dir(dir);
+            saved = proofs;
         }
         reply
     })
