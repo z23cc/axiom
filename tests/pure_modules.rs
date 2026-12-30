@@ -403,6 +403,31 @@ fn option_map_accepts_inline_and_named_pure_callbacks() {
 }
 
 #[test]
+fn the_predicate_of_a_type_is_not_a_part_of_the_function_before_it() {
+    let util = "module util
+        pub fn grow(mut v: Vec<u64>) -> u64 { v.push(1); v.len() }
+        pub fn count(x: u64) -> u64 { let mut v = [x]; grow(mut v) }";
+    let app = "pure module app
+        import util;
+        fn clean(x: u64) -> u64 { x }
+        type Q = u64 where util::count(self) > 0;
+        fn main() -> u64 { clean(1) }";
+    support::workspace(app, &[("util.ax", util)], &["check"], 0);
+    let (out, _) = support::workspace(app, &[("util.ax", util)], &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 1"), "{out}");
+
+    let result = check(
+        "pure module app
+        fn one(x: u64) -> u64 { 1 }
+        type Q = u64 where Str.len(Fs.read_text(\"/etc/hosts\")) > 0;
+        fn main() -> u64 { one(1) }",
+    );
+    let errors = result.diagnostics.iter().filter(|d| d.severity == "ERROR");
+    let errors: Vec<_> = errors.map(|d| (&*d.code, &*d.symbol)).collect();
+    assert_eq!(errors, [("CONTRACT_EFFECT", "Q")], "{result:?}");
+}
+
+#[test]
 fn option_map_rejects_effectful_and_unknown_callbacks() {
     for (params, callback) in [("", "|n| Time.now_ns()"), ("step: fn(u64) -> u64", "step")] {
         let source = format!(
