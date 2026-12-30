@@ -1,5 +1,6 @@
 //! The vectors of a program. All of them have one representation and one table of methods.
 
+use super::text::arg_text;
 use super::*;
 use crate::verify::expr_ty::{vec_elem_ty, wrong_elem_in_closure, DeclaredTypes};
 
@@ -34,12 +35,25 @@ pub struct Vector {
 
 /// `AxVec` of `runtime/axiom_core.c`.
 #[repr(C)]
-struct AxVec {
+pub(super) struct AxVec {
     data: *mut u64,
     len: u64,
     cap: u64,
     arena: *mut c_void,
     jit_slot: u32,
+}
+
+impl AxVec {
+    /// A vector whose elements are `words`.
+    pub(super) fn over(words: &mut Vec<u64>) -> Self {
+        AxVec {
+            data: words.as_mut_ptr(),
+            len: words.len() as u64,
+            cap: words.len() as u64,
+            arena: std::ptr::null_mut(),
+            jit_slot: 0,
+        }
+    }
 }
 
 /// `value` as an integer element.
@@ -253,18 +267,14 @@ impl Vector {
         if count > i64::MAX as u64 / self.elem.size() {
             return Err(RuntimeFault::RuntimeError("Vec capacity overflow".into()));
         }
-        Ok(())
+        memory::reserve(count, self.elem.size(), "Vec allocation failed")
     }
 
     fn sort(&mut self) -> Result<(), RuntimeFault> {
         let elem = self.elem;
         let items = self.list()?;
-        let text = |item: &Value| match item {
-            Value::Str(s) => s.clone(),
-            other => other.display(),
-        };
         if elem == Elem::Str {
-            items.sort_by_key(text);
+            items.sort_by_key(|item| arg_text(std::slice::from_ref(item), 0));
             return Ok(());
         }
         let bits = items.iter().map(|item| match item {
@@ -272,13 +282,7 @@ impl Vector {
             item => word(item).unwrap_or(0),
         });
         let mut words: Vec<u64> = bits.collect();
-        let mut view = AxVec {
-            data: words.as_mut_ptr(),
-            len: words.len() as u64,
-            cap: words.len() as u64,
-            arena: std::ptr::null_mut(),
-            jit_slot: 0,
-        };
+        let mut view = AxVec::over(&mut words);
         let view = std::ptr::from_mut(&mut view).cast();
         // SAFETY: a sort only moves the words that `view` points to.
         unsafe {
@@ -317,8 +321,7 @@ impl Vector {
     fn bytes(&mut self, take: bool) -> Result<Value, RuntimeFault> {
         let items = self.list()?;
         let bytes = items.iter().map(|item| word(item).unwrap_or(0) as u8);
-        let text = String::from_utf8(bytes.collect())
-            .map_err(|_| RuntimeFault::RuntimeError("invalid UTF-8".into()))?;
+        let text = Text::new(&bytes.collect::<Vec<_>>());
         if take {
             items.clear();
         }
@@ -346,6 +349,7 @@ impl Interpreter<'_> {
             "pop" => {
                 let zero = match vec.elem {
                     Elem::F64 | Elem::F32 => Value::F64(0.0),
+                    Elem::Str => Value::Str(Text::default()),
                     _ => Value::U64(0),
                 };
                 let last = vec.list()?.pop().unwrap_or(zero);

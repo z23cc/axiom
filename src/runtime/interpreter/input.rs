@@ -45,7 +45,7 @@ impl Interpreter<'_> {
             Input::I64(n) => Value::I64(*n),
             Input::F64(x) => Value::F64(*x),
             Input::Bool(b) => Value::Bool(*b),
-            Input::Str(s) => Value::Str(s.clone()),
+            Input::Str(s) => Value::Str(s.as_str().into()),
             Input::Unit => Value::Unit,
             Input::Key(table, id) => Value::Key(table.clone(), *id),
             Input::Struct(_, fields) => {

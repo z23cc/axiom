@@ -1,13 +1,12 @@
+use super::text::{arg_text, part_of, read_file};
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use std::io::Write;
 
-/// The limit of `axiom_map_with_capacity`, which stores 16 bytes for each entry.
+/// `axiom_map_with_capacity` stores 16 bytes for each entry.
 fn check_map_capacity(args: &[Value]) -> Result<(), RuntimeFault> {
-    if arg_u64(args, 0) > i64::MAX as u64 / 16 {
-        let text = "Map allocation failed or capacity exceeded";
-        return Err(RuntimeFault::RuntimeError(text.into()));
-    }
-    Ok(())
+    let refused = "Map allocation failed or capacity exceeded";
+    memory::reserve(arg_u64(args, 0), 16, refused)
 }
 
 impl<'a> Interpreter<'a> {
@@ -219,6 +218,11 @@ impl<'a> Interpreter<'a> {
         if place.as_ref().is_some_and(|v| self.is_place(v, method)) {
             place = env.get(receiver).cloned();
         }
+        if receiver == "Str" {
+            if let Some(value) = self.world.call_str(method, &eval_args)? {
+                return Ok(value);
+            }
+        }
         if receiver == "Gpu" {
             let n = arg_u64(&eval_args, 0) as usize;
             self.spend(match method {
@@ -230,298 +234,52 @@ impl<'a> Interpreter<'a> {
             })?;
         }
         match (receiver, method) {
-            ("Str", "len") => {
-                let s = match eval_args.first() {
-                    Some(Value::Str(s)) => s.len() as u64,
-                    _ => 0,
-                };
-                Ok(Value::U64(s))
-            }
-            ("Str", "eq") => {
-                let ok = matches!(
-                    (eval_args.first(), eval_args.get(1)),
-                    (Some(Value::Str(a)), Some(Value::Str(b))) if a == b
-                );
-                Ok(Value::Bool(ok))
-            }
-            ("Str", "contains") => {
-                let ok = matches!(
-                    (eval_args.first(), eval_args.get(1)),
-                    (Some(Value::Str(a)), Some(Value::Str(b))) if a.contains(b.as_str())
-                );
-                Ok(Value::Bool(ok))
-            }
-            ("Str", "concat") => {
-                let out = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::Str(a)), Some(Value::Str(b))) => format!("{}{}", a, b),
-                    _ => String::new(),
-                };
-                Ok(Value::Str(out))
-            }
-            ("Str", "to_u64") => {
-                let v = match eval_args.first() {
-                    Some(Value::Str(s)) => s.trim().parse::<u64>().unwrap_or(0),
-                    _ => 0,
-                };
-                Ok(Value::U64(v))
-            }
-            ("Str", "slice") => {
-                let s = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                let end = eval_args.get(2).and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                let bytes = s.as_bytes();
-                let out = if start >= bytes.len() || end <= start {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(&bytes[start..end.min(bytes.len())]).into_owned()
-                };
-                Ok(Value::Str(out))
-            }
-            ("Str", "trim") => {
-                let out = match eval_args.first() {
-                    Some(Value::Str(s)) => s.trim().to_string(),
-                    _ => String::new(),
-                };
-                Ok(Value::Str(out))
-            }
-            ("Str", "starts_with") => {
-                let ok = matches!(
-                    (eval_args.first(), eval_args.get(1)),
-                    (Some(Value::Str(s)), Some(Value::Str(p))) if s.starts_with(p.as_str())
-                );
-                Ok(Value::Bool(ok))
-            }
-            ("Str", "ends_with") => {
-                let ok = matches!(
-                    (eval_args.first(), eval_args.get(1)),
-                    (Some(Value::Str(s)), Some(Value::Str(p))) if s.ends_with(p.as_str())
-                );
-                Ok(Value::Bool(ok))
-            }
-            ("Str", "replace") => {
-                let out = match (eval_args.first(), eval_args.get(1), eval_args.get(2)) {
-                    (Some(Value::Str(s)), Some(Value::Str(from)), Some(Value::Str(to))) => {
-                        if from.is_empty() {
-                            s.clone()
-                        } else {
-                            s.replace(from.as_str(), to.as_str())
-                        }
-                    }
-                    _ => String::new(),
-                };
-                Ok(Value::Str(out))
-            }
-            ("Str", "split") => {
-                let parts: Vec<Value> = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::Str(s)), Some(Value::Str(delim))) => {
-                        if delim.is_empty() {
-                            let bytes = s.bytes().map(|b| (b as char).to_string());
-                            bytes.map(Value::Str).collect()
-                        } else {
-                            let parts = s.split(delim.as_str()).map(String::from);
-                            parts.map(Value::Str).collect()
-                        }
-                    }
-                    _ => Vec::new(),
-                };
-                let parts = Vector::holding(Elem::Str, &parts)?;
-                Ok(self.world.new_vec(parts))
-            }
-            ("Str", "join") => {
-                let out = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::VecHandle(id)), Some(Value::Str(sep))) => {
-                        let parts = self.world.vecs[*id].iter();
-                        let parts = parts.filter_map(|part| match part {
-                            Value::Str(s) => Some(s),
-                            _ => None,
-                        });
-                        parts.collect::<Vec<_>>().join(sep)
-                    }
-                    _ => String::new(),
-                };
-                Ok(Value::Str(out))
-            }
-            ("Str", "to_lower") => {
-                let out = match eval_args.first() {
-                    Some(Value::Str(s)) => s.to_ascii_lowercase(),
-                    _ => String::new(),
-                };
-                Ok(Value::Str(out))
-            }
-            ("Str", "to_upper") => {
-                let out = match eval_args.first() {
-                    Some(Value::Str(s)) => s.to_ascii_uppercase(),
-                    _ => String::new(),
-                };
-                Ok(Value::Str(out))
-            }
             ("Time", "now_ms") => Ok(Value::U64(unsafe {
                 crate::backend::jit_rt::axiom_time_now_ms()
             })),
             ("Time", "now_ns") => Ok(Value::U64(unsafe {
                 crate::backend::jit_rt::axiom_time_now_ns()
             })),
+            // As `Str`, it ends at the first NUL. `Io.read_file` knows the length of the file.
             ("Fs", "read_text") => {
-                let p = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
+                let file = read_file(arg_text(&eval_args, 0).path());
+                let end = file.bytes().iter().position(|b| *b == 0);
+                let end = end.unwrap_or(file.bytes().len());
+                Ok(Value::Str(Text::new(&file.bytes()[..end])))
             }
             ("Fs", "write_text") => {
-                let ok = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::Str(p)), Some(Value::Str(c))) => std::fs::write(p, c).is_ok(),
-                    _ => false,
-                };
-                Ok(Value::Bool(ok))
-            }
-            ("Str", "byte_at") => {
-                let b = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::Str(s)), Some(v)) => {
-                        let idx = v.as_i128().unwrap_or(0) as usize;
-                        s.as_bytes().get(idx).copied().unwrap_or(0) as u64
-                    }
-                    _ => 0,
-                };
-                Ok(Value::U64(b))
-            }
-            ("Str", "find_byte") => {
-                let idx = match (eval_args.first(), eval_args.get(1), eval_args.get(2)) {
-                    (Some(Value::Str(s)), Some(bv), Some(fv)) => {
-                        let ch = (bv.as_i128().unwrap_or(0) as u64 & 0xff) as u8;
-                        let from = fv.as_i128().unwrap_or(0).max(0) as usize;
-                        let bytes = s.as_bytes();
-                        if from >= bytes.len() {
-                            -1i64
-                        } else {
-                            bytes[from..]
-                                .iter()
-                                .position(|&b| b == ch)
-                                .map(|p| (from + p) as i64)
-                                .unwrap_or(-1)
-                        }
-                    }
-                    _ => -1,
-                };
-                Ok(Value::I64(idx))
-            }
-            ("Str", "count_byte") => {
-                let cnt = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::Str(s)), Some(bv)) => {
-                        let ch = (bv.as_i128().unwrap_or(0) as u64 & 0xff) as u8;
-                        s.as_bytes().iter().filter(|&&b| b == ch).count() as u64
-                    }
-                    _ => 0,
-                };
-                Ok(Value::U64(cnt))
-            }
-            ("Str", "parse_u64_at") => {
-                let val = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::Str(s)), Some(pv)) => {
-                        let pos = pv.as_i128().unwrap_or(0).max(0) as usize;
-                        let bytes = s.as_bytes();
-                        let mut acc = 0u64;
-                        let mut i = pos;
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            acc = acc.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u64);
-                            i += 1;
-                        }
-                        acc
-                    }
-                    _ => 0,
-                };
-                Ok(Value::U64(val))
-            }
-            ("Str", "eq_slice") => {
-                let ok = match (
-                    eval_args.first(),
-                    eval_args.get(1),
-                    eval_args.get(2),
-                    eval_args.get(3),
-                ) {
-                    (Some(Value::Str(src)), Some(st), Some(ln), Some(Value::Str(lit))) => {
-                        let s = st.as_i128().unwrap_or(0) as usize;
-                        let l = ln.as_i128().unwrap_or(0) as usize;
-                        src.as_bytes()
-                            .get(s..s.saturating_add(l))
-                            .map(|sl| sl == lit.as_bytes())
-                            .unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                Ok(Value::Bool(ok))
-            }
-            ("Str", "slice_eq") => {
-                let ok = match (
-                    eval_args.first(),
-                    eval_args.get(1),
-                    eval_args.get(2),
-                    eval_args.get(3),
-                    eval_args.get(4),
-                ) {
-                    (Some(Value::Str(src)), Some(s1), Some(l1), Some(s2), Some(l2)) => {
-                        let a = s1.as_i128().unwrap_or(0) as usize;
-                        let al = l1.as_i128().unwrap_or(0) as usize;
-                        let b = s2.as_i128().unwrap_or(0) as usize;
-                        let bl = l2.as_i128().unwrap_or(0) as usize;
-                        match (
-                            src.as_bytes().get(a..a.saturating_add(al)),
-                            src.as_bytes().get(b..b.saturating_add(bl)),
-                        ) {
-                            (Some(x), Some(y)) => x == y,
-                            _ => false,
-                        }
-                    }
-                    _ => false,
-                };
+                let (path, text) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
+                let ok = std::fs::write(path.path(), text.c_str().to_bytes()).is_ok();
                 Ok(Value::Bool(ok))
             }
             ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
             ("Io", "arg") => {
                 let idx = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                Ok(Value::Str(
-                    self.world.cli_args.get(idx).cloned().unwrap_or_default(),
-                ))
+                let arg = self.world.cli_args.get(idx).cloned();
+                Ok(Value::Str(arg.unwrap_or_default().into()))
             }
             ("Io", "env") => {
-                let k = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                Ok(Value::Str(std::env::var(k).unwrap_or_default()))
+                let name = arg_text(&eval_args, 0);
+                let value = std::env::var_os(name.path()).unwrap_or_default();
+                Ok(Value::Str(Text::new(value.as_encoded_bytes())))
             }
             ("Io", "exit") => {
                 let code = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0);
                 Err(RuntimeFault::Exit(code as u64))
             }
-            ("Io", "read_file") => {
-                let p = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
-            }
+            ("Io", "read_file") => Ok(Value::Str(read_file(arg_text(&eval_args, 0).path()))),
             ("Io", "read_sibling") => {
-                if let (Some(Value::Str(bp)), Some(Value::Str(src)), Some(st), Some(ln)) = (
-                    eval_args.first(),
-                    eval_args.get(1),
-                    eval_args.get(2),
-                    eval_args.get(3),
-                ) {
-                    let s = st.as_i128().unwrap_or(0) as usize;
-                    let l = ln.as_i128().unwrap_or(0) as usize;
-                    let name = src.get(s..s.saturating_add(l)).unwrap_or("");
-                    let dir = std::path::Path::new(bp)
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new(""));
-                    let p = dir.join(format!("{}.ax", name));
-                    Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
-                } else {
-                    Ok(Value::Str(String::new()))
-                }
+                let (base, source) = (arg_text(&eval_args, 0), arg_text(&eval_args, 1));
+                let (start, len) = (arg_u64(&eval_args, 2), arg_u64(&eval_args, 3));
+                let end = start.saturating_add(len);
+                let name = source.bytes().get(start as usize..end as usize);
+                let Some(name) = name.filter(|name| !name.is_empty()) else {
+                    return Ok(Value::Str(Text::default()));
+                };
+                let base = base.c_str().to_bytes();
+                let dir = base.iter().rposition(|b| *b == b'/').map_or(0, |at| at + 1);
+                let file = Text::new(&[&base[..dir], name, b".ax"].concat());
+                Ok(Value::Str(read_file(file.path())))
             }
             ("Io", "check_z3_buf") => Ok(Value::U64(2)),
             ("Out", "reset") => {
@@ -529,41 +287,32 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Unit)
             }
             ("Out", "str") => {
-                if let Some(Value::Str(s)) = eval_args.first() {
-                    self.world.out_buf.push_str(s);
-                }
+                let text = arg_text(&eval_args, 0);
+                self.world.out_buf.extend(text.c_str().to_bytes());
                 Ok(Value::Unit)
             }
             ("Out", "u64") => {
-                let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                self.world.out_buf.push_str(&v.to_string());
+                let text = arg_u64(&eval_args, 0).to_string();
+                self.world.out_buf.extend(text.as_bytes());
                 Ok(Value::Unit)
             }
             ("Out", "byte") => {
-                let b = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u8;
-                self.world.out_buf.push(b as char);
+                self.world.out_buf.push(arg_u64(&eval_args, 0) as u8);
                 Ok(Value::Unit)
             }
-            ("Out", "snapshot") => Ok(Value::Str(self.world.out_buf.clone())),
+            ("Out", "snapshot") => Ok(Value::Str(Text::new(&self.world.out_buf))),
             ("Out", "sign_macho") | ("Out", "append_cert") => Ok(Value::Unit),
             ("Out", "slice") => {
-                if let (Some(Value::Str(src)), Some(st), Some(ln)) =
-                    (eval_args.first(), eval_args.get(1), eval_args.get(2))
-                {
-                    let s = st.as_i128().unwrap_or(0) as usize;
-                    let l = ln.as_i128().unwrap_or(0) as usize;
-                    if let Some(sub) = src.get(s..s.saturating_add(l)) {
-                        self.world.out_buf.push_str(sub);
-                    }
-                }
+                let text = arg_text(&eval_args, 0);
+                let (start, len) = (arg_u64(&eval_args, 1), arg_u64(&eval_args, 2));
+                let part = part_of(text.bytes(), start, start.saturating_add(len));
+                self.world.out_buf.extend(part);
                 Ok(Value::Unit)
             }
             ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
             ("Out", "write_file") | ("Out", "write_exec_file") => {
-                let ok = match eval_args.first() {
-                    Some(Value::Str(p)) => std::fs::write(p, &self.world.out_buf).is_ok(),
-                    _ => false,
-                };
+                let path = arg_text(&eval_args, 0);
+                let ok = std::fs::write(path.path(), &self.world.out_buf).is_ok();
                 Ok(Value::Bool(ok))
             }
             (tbl, "clear") if self.tables_def.contains_key(tbl) => {
@@ -577,69 +326,35 @@ impl<'a> Interpreter<'a> {
             ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
             ("Net", "http_serve") => {
                 let port = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let body = match eval_args.get(1) {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "OK",
-                };
-                let cbody = CString::new(body).unwrap_or_default();
-                let bound = unsafe {
-                    crate::backend::jit_rt::axiom_net_http_serve_bg(port, cbody.as_ptr())
-                };
+                let body = arg_text(&eval_args, 1);
+                let bound =
+                    unsafe { crate::backend::jit_rt::axiom_net_http_serve_bg(port, body.as_ptr()) };
                 Ok(Value::U64(bound))
             }
             ("Net", "http_get") => {
-                let host = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "127.0.0.1",
+                let (host, path) = (arg_text(&eval_args, 0), arg_text(&eval_args, 2));
+                let port = arg_u64(&eval_args, 1);
+                let response = unsafe {
+                    Text::copy_of(crate::backend::jit_rt::axiom_net_http_get(
+                        host.as_ptr(),
+                        port,
+                        path.as_ptr(),
+                    ))
                 };
-                let port = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(80) as u64;
-                let path = match eval_args.get(2) {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "/",
-                };
-                let ch = CString::new(host).unwrap_or_default();
-                let cp = CString::new(path).unwrap_or_default();
-                let ptr = unsafe {
-                    crate::backend::jit_rt::axiom_net_http_get(ch.as_ptr(), port, cp.as_ptr())
-                };
-                let resp = if ptr.is_null() {
-                    String::new()
-                } else {
-                    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-                };
-                Ok(Value::Str(resp))
+                Ok(Value::Str(response))
             }
             ("Net", "http_post") => {
-                let host = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "127.0.0.1",
-                };
-                let port = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(80) as u64;
-                let path = match eval_args.get(2) {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "/",
-                };
-                let body = match eval_args.get(3) {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                let ch = CString::new(host).unwrap_or_default();
-                let cp = CString::new(path).unwrap_or_default();
-                let cb = CString::new(body).unwrap_or_default();
-                let ptr = unsafe {
-                    crate::backend::jit_rt::axiom_net_http_post(
-                        ch.as_ptr(),
+                let (host, path) = (arg_text(&eval_args, 0), arg_text(&eval_args, 2));
+                let (port, body) = (arg_u64(&eval_args, 1), arg_text(&eval_args, 3));
+                let response = unsafe {
+                    Text::copy_of(crate::backend::jit_rt::axiom_net_http_post(
+                        host.as_ptr(),
                         port,
-                        cp.as_ptr(),
-                        cb.as_ptr(),
-                    )
+                        path.as_ptr(),
+                        body.as_ptr(),
+                    ))
                 };
-                let resp = if ptr.is_null() {
-                    String::new()
-                } else {
-                    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-                };
-                Ok(Value::Str(resp))
+                Ok(Value::Str(response))
             }
             ("Net", "send") if eval_args.len() >= 3 => {
                 let dst = eval_args[0].as_i128().unwrap_or(0) as u64;
@@ -669,17 +384,14 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::U64(lo + (self.world.next_u64() % span)))
             }
             ("Console", "print") => {
-                let line = eval_args
-                    .iter()
-                    .map(|v| match v {
-                        Value::Str(s) => s.clone(),
-                        other => other.display(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let words: Vec<_> = eval_args.iter().map(Value::text).collect();
+                let words: Vec<_> = words.iter().map(|w| w.c_str().to_bytes()).collect();
+                let mut line = words.join(&b' ');
                 if self.world.live_console {
-                    println!("{line}");
+                    line.push(b'\n');
+                    let _ = std::io::stdout().write_all(&line);
                 } else {
+                    let line = String::from_utf8_lossy(&line).into_owned();
                     self.world.console_out.push(line);
                 }
                 Ok(Value::Unit)
@@ -729,25 +441,23 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::U64(n as u64))
             }
             (tbl, "reserve") if self.tables_def.contains_key(tbl) => {
-                if arg_u64(&eval_args, 0) > i64::MAX as u64 / 8 {
-                    return Err(RuntimeFault::RuntimeError("table capacity exceeded".into()));
-                }
-                Ok(Value::Unit)
+                let rows = arg_u64(&eval_args, 0);
+                memory::reserve(rows, 8, "table capacity exceeded").map(|()| Value::Unit)
             }
             (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
                 let n = arg_u64(&eval_args, 0);
                 let start = arg_u64(&eval_args, 1);
+                memory::reserve(n, 8, "table capacity exceeded")?;
                 self.spend(n as usize)?;
                 let tdef = self.tables_def[tbl].clone();
                 let mut filled = Vec::new();
                 for i in 0..n {
                     let mut row = BTreeMap::new();
                     for col in &tdef.fields {
-                        let v = match col.ty {
-                            TypeExpr::Str => Value::Str(String::new()),
-                            TypeExpr::Bool => Value::Bool(false),
-                            _ => self.conform(Value::U64(start.wrapping_add(i)), &col.ty),
-                        };
+                        let mut v = self.zero(&col.ty);
+                        if v.as_i128().is_some() {
+                            v = self.conform(Value::U64(start.wrapping_add(i)), &col.ty);
+                        }
                         row.insert(col.name.clone(), v);
                     }
                     filled.push(row);
@@ -952,14 +662,11 @@ impl<'a> Interpreter<'a> {
                 Ok(self.conform(chan, &TypeExpr::Named(ty.to_string())))
             }
             ("Task", "join_all") => self.join_all().map(|()| Value::Unit),
-            ("StrBuf", "new") => Ok(self.world.new_strbuf(0)),
+            ("StrBuf", "new") => Ok(self.world.new_strbuf()),
             ("StrBuf", "with_capacity") => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|v| v.as_i128())
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                Ok(self.world.new_strbuf(cap))
+                let need = arg_u64(&eval_args, 0).saturating_add(1);
+                memory::reserve(need, 1, "StrBuf capacity overflow")?;
+                Ok(self.world.new_strbuf())
             }
             ("Tensor", "zeros") => {
                 let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
@@ -981,12 +688,8 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::TensorPtr(p as usize))
             }
             ("Tensor", "load_gguf") => {
-                let path = match eval_args.first() {
-                    Some(Value::Str(s)) => s.as_str(),
-                    _ => "",
-                };
-                let cp = CString::new(path).unwrap_or_default();
-                let p = unsafe { crate::backend::jit_rt::axiom_tensor_load_gguf(cp.as_ptr()) };
+                let path = arg_text(&eval_args, 0);
+                let p = unsafe { crate::backend::jit_rt::axiom_tensor_load_gguf(path.as_ptr()) };
                 Ok(Value::TensorPtr(p as usize))
             }
             ("Arena", "freed_bytes") => Ok(Value::U64(self.world.counters().freed_bytes)),
@@ -1059,36 +762,21 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "push_str" => {
-                            if let Some(Value::Str(s)) = eval_args.first() {
-                                sb.push_str(s);
-                            }
+                            sb.extend(arg_text(&eval_args, 0).c_str().to_bytes());
                             Ok(Value::Unit)
                         }
                         "push_slice" => {
-                            if let (Some(Value::Str(s)), Some(st), Some(en)) =
-                                (eval_args.first(), eval_args.get(1), eval_args.get(2))
-                            {
-                                let a = st.as_i128().unwrap_or(0).max(0) as usize;
-                                let b = en.as_i128().unwrap_or(0).max(0) as usize;
-                                let bytes = s.as_bytes();
-                                if a < bytes.len() && b > a {
-                                    sb.push_str(&String::from_utf8_lossy(
-                                        &bytes[a..b.min(bytes.len())],
-                                    ));
-                                }
-                            }
+                            let text = arg_text(&eval_args, 0);
+                            let (start, end) = (arg_u64(&eval_args, 1), arg_u64(&eval_args, 2));
+                            sb.extend(part_of(text.c_str().to_bytes(), start, end));
                             Ok(Value::Unit)
                         }
                         "push_byte" => {
-                            let b = (eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0)
-                                as u64
-                                & 0xff) as u8;
-                            sb.push(b as char);
+                            sb.push(arg_u64(&eval_args, 0) as u8);
                             Ok(Value::Unit)
                         }
                         "push_u64" => {
-                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            sb.push_str(&v.to_string());
+                            sb.extend(arg_u64(&eval_args, 0).to_string().as_bytes());
                             Ok(Value::Unit)
                         }
                         "len" => Ok(Value::U64(sb.len() as u64)),
@@ -1096,7 +784,7 @@ impl<'a> Interpreter<'a> {
                             sb.clear();
                             Ok(Value::Unit)
                         }
-                        "as_str" => Ok(Value::Str(sb.clone())),
+                        "as_str" => Ok(Value::Str(Text::new(sb))),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown StrBuf method '{}'",
                             method
@@ -1218,13 +906,9 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "save_gguf" => {
-                            let path = match eval_args.first() {
-                                Some(Value::Str(s)) => s.as_str(),
-                                _ => "",
-                            };
-                            let cp = CString::new(path).unwrap_or_default();
+                            let path = arg_text(&eval_args, 0);
                             let ok = unsafe {
-                                crate::backend::jit_rt::axiom_tensor_save_gguf(p, cp.as_ptr())
+                                crate::backend::jit_rt::axiom_tensor_save_gguf(p, path.as_ptr())
                             };
                             Ok(Value::Bool(ok != 0))
                         }

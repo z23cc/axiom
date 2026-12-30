@@ -399,7 +399,7 @@ mod store {
                 (Codec::F64, _) => integer
                     .filter(|n| (*n as f64) as i128 == *n)
                     .map(|n| Cell::Real(n as f64)),
-                (Codec::Str, Value::Str(s)) => Some(Cell::Text(s.clone())),
+                (Codec::Str, Value::Str(s)) => s.as_utf8().map(|s| Cell::Text(s.to_string())),
                 (Codec::Str, _) => None,
             };
             cell.ok_or_else(|| "the program's value does not fit this type".into())
@@ -413,7 +413,7 @@ mod store {
                 (Codec::Bool, Cell::Int(n @ (0 | 1))) => Value::Bool(*n == 1),
                 (Codec::Key(table), Cell::Int(n)) => Value::Key(table.clone(), *n as u64),
                 (Codec::F64, Cell::Real(x)) => Value::F64(*x),
-                (Codec::Str, Cell::Text(s)) => Value::Str(s.clone()),
+                (Codec::Str, Cell::Text(s)) => Value::Str(s.as_str().into()),
                 (
                     Codec::U64 | Codec::I64 | Codec::F64 | Codec::Bool | Codec::Str | Codec::Key(_),
                     cell,

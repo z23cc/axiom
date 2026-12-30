@@ -9,5 +9,5 @@ pub mod sim;
 pub(crate) mod sweep;
 
 pub use interpreter::{
-    Interpreter, NetMessage, Outcome, RuntimeFault, TraceEvent, Value, VirtualWorld,
+    Interpreter, NetMessage, Outcome, RuntimeFault, Text, TraceEvent, Value, VirtualWorld,
 };

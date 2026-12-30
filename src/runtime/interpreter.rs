@@ -4,7 +4,7 @@ use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CStr};
 use std::sync::Arc;
 
 mod expr;
@@ -18,11 +18,13 @@ mod ordered_map;
 mod pipeline;
 mod stmt;
 mod tasks;
+mod text;
 mod vector;
 use int_ty::{eval_bitwise, keep_int_ty, same_int_ty};
 use memory::{Container, Owners};
 pub use ordered_map::OrderedMap;
 use tasks::{Program, Stack, Tasks};
+pub use text::Text;
 use vector::arg_u64;
 pub use vector::{Elem, Vector};
 
@@ -32,7 +34,7 @@ pub enum Value {
     I64(i64),
     F64(f64),
     Bool(bool),
-    Str(String),
+    Str(Text),
     Unit,
     Key(String, u64),
     VecHandle(usize),
@@ -53,7 +55,7 @@ impl Value {
         match self {
             Value::U64(v) => v.to_string(),
             Value::I64(v) => v.to_string(),
-            Value::F64(v) => format!("{}", v),
+            Value::F64(v) => crate::backend::jit_rt::format_f64(*v),
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => format!("\"{}\"", s),
             Value::Unit => "()".into(),
@@ -114,7 +116,7 @@ impl Value {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MapKey {
     Int(u64),
-    Str(String),
+    Str(Text),
 }
 
 impl MapKey {
@@ -225,7 +227,7 @@ pub struct VirtualWorld {
     pub vecs: Vec<Vector>,
     pub maps: Vec<OrderedMap>,
     pub chans: Vec<VecDeque<Value>>,
-    pub strbufs: Vec<String>,
+    pub strbufs: Vec<Vec<u8>>,
     owners: Owners,
     /// The declared element types of the containers that hold untyped values: maps, channels and
     /// vectors of `Elem::Other`. One that is not here holds `u64`, as far as the program says.
@@ -234,7 +236,7 @@ pub struct VirtualWorld {
     pub console_out: Vec<String>,
     /// Print each line at once instead of keeping it in `console_out`.
     pub live_console: bool,
-    pub out_buf: String,
+    pub out_buf: Vec<u8>,
     pub cli_args: Vec<String>,
     pub steps: usize,
     pub max_steps: usize,
@@ -262,7 +264,7 @@ impl VirtualWorld {
             audit_log: Vec::new(),
             console_out: Vec::new(),
             live_console: false,
-            out_buf: String::new(),
+            out_buf: Vec::new(),
             cli_args: Vec::new(),
             steps: 0,
             max_steps: 10_000_000,

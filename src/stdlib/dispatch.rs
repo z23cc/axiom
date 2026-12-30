@@ -2,11 +2,11 @@ use super::ForeignPtr;
 use crate::{
     ast::Module,
     backend::jit_rt,
-    runtime::{Interpreter, RuntimeFault, Value, VirtualWorld},
+    runtime::{Interpreter, RuntimeFault, Text, Value, VirtualWorld},
 };
 use std::{
     collections::BTreeMap,
-    ffi::{c_void, CStr, CString},
+    ffi::{c_void, CString},
 };
 
 #[derive(Default)]
@@ -45,11 +45,11 @@ pub(crate) fn call_extern_runtime(
     resources: &mut Resources,
 ) -> Option<Result<Value, RuntimeFault>> {
     let cstr_arg = |i: usize| match args.get(i) {
-        Some(Value::Str(s)) => CString::new(s.as_str()).unwrap_or_default(),
-        _ => CString::default(),
+        Some(Value::Str(s)) => s.clone(),
+        _ => Text::default(),
     };
     let str_arg = |i: usize| match args.get(i) {
-        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     };
     let u64_arg = |i: usize| args.get(i).and_then(Value::as_i128).unwrap_or(0) as u64;
@@ -126,12 +126,7 @@ pub(crate) fn call_extern_runtime(
                         key: *const std::ffi::c_char,
                     ) -> *const std::ffi::c_char;
                 }
-                let ptr = ax_json_doc_borrow_str(ptr_arg(0), k.as_ptr());
-                if ptr.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
-                }
+                Text::copy_of(ax_json_doc_borrow_str(ptr_arg(0), k.as_ptr()))
             };
             Ok(Value::Str(out))
         }
@@ -150,13 +145,7 @@ pub(crate) fn call_extern_runtime(
         "axiom_json_get_str" => {
             let (doc, key) = (cstr_arg(0), cstr_arg(1));
             let text = unsafe { jit_rt::axiom_json_get_str(doc.as_ptr(), key.as_ptr()) };
-            Ok(Value::Str(if text.is_null() {
-                String::new()
-            } else {
-                unsafe { CStr::from_ptr(text) }
-                    .to_string_lossy()
-                    .into_owned()
-            }))
+            Ok(Value::Str(unsafe { Text::copy_of(text) }))
         }
 
         // ---- std_http ----
@@ -404,11 +393,12 @@ fn serve_interpreter_dynamic_router(
                 if rm == "*" || rm == method {
                     if let Some(param) = match_http_route_pattern(pat, path) {
                         let mut interp = Interpreter::new(&module, seed);
-                        let mut call_args = vec![Value::Str(param), Value::Str(body.clone())];
+                        let mut call_args =
+                            [param, body.clone()].map(|text| Value::Str(text.into()));
                         match interp.call_fn(hname, &mut call_args) {
                             Ok(Value::Str(s)) => {
                                 resp_status = "200 OK";
-                                resp_body = s;
+                                resp_body = s.to_string();
                             }
                             Ok(other) => {
                                 resp_status = "200 OK";

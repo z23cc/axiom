@@ -18,7 +18,7 @@ fn argument(m: &Module, ty: &TypeExpr, raw: &json::Value) -> Option<Value> {
             .filter(|n| n.is_finite())
             .map(Value::F64),
         (TypeExpr::Bool, J::Bool(b)) => Some(Value::Bool(*b)),
-        (TypeExpr::Str, J::String(s)) if s.len() <= 4096 => Some(Value::Str(s.clone())),
+        (TypeExpr::Str, J::String(s)) if s.len() <= 4096 => Some(Value::Str(s.as_str().into())),
         (TypeExpr::Unit, J::Null) => Some(Value::Unit),
         (TypeExpr::Named(name), J::Object(map)) => {
             let def = m.items.iter().find_map(|item| match item {

@@ -558,7 +558,7 @@ fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
         (Codec::Bool, Bool(b)) => Some(Value::Bool(*b)),
         // The generated client bridge sends every argument as a number.
         (Codec::Bool, Number(n)) if n == "0" || n == "1" => Some(Value::Bool(n == "1")),
-        (Codec::Str, Text(s)) => Some(Value::Str(s.clone())),
+        (Codec::Str, Text(s)) => Some(Value::Str(s.as_str().into())),
         _ => None,
     };
     value.ok_or_else(|| {

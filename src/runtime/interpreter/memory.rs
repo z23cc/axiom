@@ -8,6 +8,8 @@ use crate::backend::jit_rt::{
     ax_mem_track_alloc, ax_mem_track_free, axiom_arena_freed_bytes, axiom_mem_freed_allocs,
     axiom_mem_live_allocs, axiom_tensor_drop,
 };
+use std::alloc::{alloc, dealloc, Layout};
+use std::hint::black_box;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Container {
@@ -47,6 +49,26 @@ impl Counters {
                 freed_bytes: axiom_arena_freed_bytes(),
             }
         }
+    }
+}
+
+/// Asks the system for the memory that a native program gets for `count` elements of `size` bytes.
+/// The interpreter itself takes memory only for the elements that are there.
+pub(super) fn reserve(count: u64, size: u64, refused: &str) -> Result<(), RuntimeFault> {
+    let bytes = count.saturating_mul(size).max(1);
+    let given = Layout::from_size_align(bytes as usize, 16).is_ok_and(|layout| {
+        // SAFETY: the size is not 0, and the memory is given back with the same layout.
+        unsafe {
+            let memory = black_box(alloc(layout));
+            if !memory.is_null() {
+                dealloc(memory, layout);
+            }
+            !memory.is_null()
+        }
+    });
+    match given {
+        true => Ok(()),
+        false => Err(RuntimeFault::RuntimeError(refused.into())),
     }
 }
 
@@ -97,6 +119,13 @@ impl VirtualWorld {
         }
     }
 
+    /// Runs `exit`, the end of an arena that the program does not have.
+    pub(super) fn exit_own_arena(&mut self, exit: impl FnOnce()) {
+        let before = Counters::now().freed_bytes;
+        exit();
+        self.owners.start.freed_bytes += Counters::now().freed_bytes - before;
+    }
+
     /// From here on nobody owns the new containers. Returns whether they had an owner before.
     pub(super) fn stop_counting(&mut self) -> bool {
         std::mem::replace(&mut self.owners.counting, false)
@@ -127,9 +156,8 @@ impl VirtualWorld {
         self.own(Value::ChanHandle(self.chans.len() - 1))
     }
 
-    pub(super) fn new_strbuf(&mut self, cap: usize) -> Value {
-        self.strbufs
-            .push(String::with_capacity(cap.min(16_777_216)));
+    pub(super) fn new_strbuf(&mut self) -> Value {
+        self.strbufs.push(Vec::new());
         self.own(Value::StrBufHandle(self.strbufs.len() - 1))
     }
 

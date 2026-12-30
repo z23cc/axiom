@@ -110,10 +110,23 @@ fn element_ty(name: &str) -> Option<TypeExpr> {
 impl Interpreter<'_> {
     /// An element read from `container`, or the zero that a missing one reads as.
     pub(super) fn element(&mut self, container: Container, stored: Option<Value>) -> Value {
-        let v = stored.unwrap_or(Value::U64(0));
         match self.world.elem_tys.get(&container).cloned() {
-            Some(ty) => self.conform(v, &ty),
-            None => v,
+            Some(ty) => {
+                let v = stored.unwrap_or_else(|| self.zero(&ty));
+                self.conform(v, &ty)
+            }
+            None => stored.unwrap_or(Value::U64(0)),
+        }
+    }
+
+    /// What native code has in a place of type `ty` that nobody wrote.
+    pub(super) fn zero(&self, ty: &TypeExpr) -> Value {
+        match self.types.resolve(ty) {
+            TypeExpr::F64 => Value::F64(0.0),
+            TypeExpr::Bool => Value::Bool(false),
+            TypeExpr::Str => Value::Str(Text::default()),
+            TypeExpr::Key(table) => Value::Key(table.clone(), 0),
+            _ => Value::U64(0),
         }
     }
 

@@ -17,7 +17,7 @@ impl<'a> Interpreter<'a> {
             }
             Expr::FloatLit(bits, _) => Ok(Value::F64(f64::from_bits(*bits))),
             Expr::BoolLit(b, _) => Ok(Value::Bool(*b)),
-            Expr::StrLit(s, _) => Ok(Value::Str(s.clone())),
+            Expr::StrLit(s, _) => Ok(Value::Str(s.as_str().into())),
             Expr::UnitLit(_) => Ok(Value::Unit),
             Expr::Hole { name, span } => {
                 if let Some(probe) = &mut self.probe {
@@ -284,7 +284,7 @@ impl<'a> Interpreter<'a> {
                         n >= *start && n < *end
                     }
                 }),
-                (Pattern::Str(s), Value::Str(vs)) => s == vs,
+                (Pattern::Str(s), Value::Str(vs)) => Text::from(s.as_str()) == *vs,
                 (Pattern::Or(alts), _) => {
                     for alt in alts {
                         let snap_env = arm_env.clone();
@@ -377,21 +377,15 @@ impl<'a> Interpreter<'a> {
         parts: &[FormatPart],
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
-        let mut out = String::new();
+        let mut out = Vec::new();
         for p in parts {
-            match p {
-                FormatPart::Lit(s) => out.push_str(s),
-                FormatPart::Expr(pe) => {
-                    let v = self.eval_expr(pe, env)?;
-                    match v {
-                        Value::Str(s) => out.push_str(&s),
-                        Value::F64(f) => out.push_str(&format!("{}", f)),
-                        other => out.push_str(&other.display()),
-                    }
-                }
-            }
+            let part = match p {
+                FormatPart::Lit(s) => s.as_str().into(),
+                FormatPart::Expr(pe) => self.eval_expr(pe, env)?.text(),
+            };
+            out.extend(part.c_str().to_bytes());
         }
-        Ok(Value::Str(out))
+        Ok(Value::Str(Text::new(&out)))
     }
 
     /// `ty` is the type of the place that gets the vector, if that is known.

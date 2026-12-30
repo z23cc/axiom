@@ -1157,7 +1157,7 @@ fn parse_scalar_ce(ty: &TypeExpr, raw: &str) -> Value {
         TypeExpr::U64 => Value::U64(t.parse::<u64>().unwrap_or(0)),
         TypeExpr::I64 => Value::I64(t.parse::<i64>().unwrap_or(0)),
         TypeExpr::Bool => Value::Bool(t == "true"),
-        TypeExpr::Str => Value::Str(t.to_string()),
+        TypeExpr::Str => Value::Str(t.into()),
         TypeExpr::Key(tbl) => Value::Key(tbl.clone(), t.parse::<u64>().unwrap_or(0)),
         _ => Value::U64(t.parse::<u64>().unwrap_or(0)),
     }
