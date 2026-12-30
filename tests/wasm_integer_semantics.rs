@@ -176,3 +176,32 @@ fn wasm_select_reduction_uses_simd_only_for_wrapping_arithmetic() {
         "assert.throws(() => f.total(9n), /unreachable/);",
     );
 }
+
+#[test]
+fn wasm_vectorizes_an_unfiltered_affine_sum_only_when_the_map_is_safe() {
+    let source = r#"module sum
+        fn total(n: u64) -> u64 {
+            let mut v = Vec.with_capacity(n);
+            for i in 0..n { v.push(i -% 1); }
+            v.map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)
+        }
+    "#;
+    let wrapping = emit_wasm_module(&parse_module(source).unwrap(), &Default::default()).unwrap();
+    assert!(wrapping.simd_loops_vectorized > 0);
+    run_in_v8(
+        &wrapping.bytes,
+        "for (const n of [8n, 9n]) {
+            let sum = 7n;
+            for (let i = 0n; i < n; ++i) sum += (i - 1n) * 3n + 1n;
+            assert.equal(f.total(n), bits(sum));
+        }",
+    );
+
+    let checked = source.replace("x *% 3 +% 1", "x * 3 + 1");
+    let checked = emit_wasm_module(&parse_module(&checked).unwrap(), &Default::default()).unwrap();
+    assert_eq!(checked.simd_loops_vectorized, 0);
+    run_in_v8(
+        &checked.bytes,
+        "assert.throws(() => f.total(9n), /unreachable/);",
+    );
+}

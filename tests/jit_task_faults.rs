@@ -105,6 +105,59 @@ fn arena_unwind_keeps_the_enclosing_frame_and_reclaims_inner_slabs() {
 }
 
 #[test]
+fn a_fault_reclaims_a_backlogged_channel_with_a_pending_sender() {
+    use axiom::backend::inc_jit::IncrementalJitEngine;
+    use axiom::jit_rt::axiom_mem_live_allocs;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let (done, completion) = channel();
+    let worker = std::thread::spawn(move || {
+        let base = unsafe { axiom_mem_live_allocs() };
+        let mut engine = IncrementalJitEngine::new();
+        // The sender must fill the queue before the fault and cannot finish until cancellation.
+        let bad = parse_module(
+            "module cleanup
+             fn main() -> u64 {
+                 let ch = Channel<u64>.new();
+                 let ready = Channel<u64>.new();
+                 let gate = Channel<u64>.new();
+                 spawn {
+                     for i in 0..30000 { ch.send(i); }
+                     ready.send(0);
+                     ch.send(gate.recv());
+                 }
+                 42 / ready.recv()
+             }",
+        )
+        .unwrap();
+        let good = parse_module(
+            "module cleanup
+             fn main() -> u64 {
+                 let ch = Channel<u64>.new();
+                 spawn { ch.send(42); }
+                 ch.recv()
+             }",
+        )
+        .unwrap();
+        let msg = engine.run_incremental(&bad).unwrap_err();
+        assert!(msg.contains("division by zero"), "{msg}");
+        assert_eq!(unsafe { axiom_mem_live_allocs() }, base);
+        assert_eq!(
+            engine.run_incremental(&good).unwrap().value,
+            JitValue::U64(42)
+        );
+        assert_eq!(unsafe { axiom_mem_live_allocs() }, base);
+        done.send(()).unwrap();
+    });
+    if let Err(RecvTimeoutError::Timeout) =
+        completion.recv_timeout(std::time::Duration::from_secs(20))
+    {
+        panic!("the pending sender did not finish after the fault");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
 fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
     use axiom::backend::inc_jit::IncrementalJitEngine;
     use axiom::jit_rt::axiom_mem_live_allocs;

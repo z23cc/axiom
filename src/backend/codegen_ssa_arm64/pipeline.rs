@@ -1,52 +1,18 @@
-//! NEON kernel for fused `filter().map().fold(+%)` loops in SSA-Direct ARM64 codegen.
+//! NEON kernels for reductions over vectors in SSA-Direct ARM64 codegen.
 //!
-//! Masking the mapped lanes costs as many operations per element as the scalar loop. This kernel
-//! instead moves an affine map out of the loop:
-//!   `sum(a * x + b)` over the kept `x` is `a * sum(x) + b * count`.
-//! The equation is exact modulo 2^64, so it holds for each map that wraps or cannot overflow.
+//! Masking the mapped lanes of a fused `filter().map().fold(+%)` costs as many operations per
+//! element as the scalar loop, so [`AffineKernel`] has the map outside the loop.
 //!
 //! Loops without a filter can also shift and combine the bits of the element first, and use values
 //! from before the loop. See [`LaneSum`].
 
 use super::*;
+use crate::opt::ssa::{Affine, AffineKernel, LaneTest};
 
 /// Elements in one round of the loop: two `LDP`s of two registers with two lanes.
 const ROUND: u32 = 8;
 /// With fewer elements than this, the setup and the final sums cost more than the lanes save.
 pub(super) const MIN_ELEMS: u32 = 2 * ROUND;
-
-/// `a * x + b` modulo 2^64.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Affine {
-    a: u64,
-    b: u64,
-}
-
-/// A comparison that gives all ones or all zeros in each lane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaneTest {
-    /// `x & c != 0`
-    Bits,
-    Eq,
-    Gt,
-    Ge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Filter {
-    /// The bits of the element to compare, if not all of them.
-    bits: Option<u64>,
-    test: LaneTest,
-    with: u64,
-    /// Whether the filter keeps the elements that pass the test, or the others.
-    keeps_passing: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AffineReduction {
-    filter: Option<Filter>,
-    map: Affine,
-}
 
 /// The values of a loop with one `VecGet` and one accumulator.
 pub(super) struct ReductionValues {
@@ -64,7 +30,7 @@ pub(super) struct ReductionRegs {
 }
 
 pub(super) enum Kernel {
-    Affine(AffineReduction),
+    Affine(AffineKernel),
     LaneSum(LaneSum),
 }
 
@@ -83,195 +49,16 @@ pub(super) struct ColdKernel<'a> {
 }
 
 pub(super) fn match_kernel(
+    affine: Option<AffineKernel>,
     ssa: &SsaFn,
     body: &[SsaInst],
     vals: &ReductionValues,
     const_ints: &HashMap<ValueId, i128>,
     val_types: &HashMap<ValueId, SsaType>,
 ) -> Option<Kernel> {
-    match_affine_reduction(ssa, body, vals, const_ints, val_types)
+    affine
         .map(Kernel::Affine)
         .or_else(|| match_lane_sum(ssa, body, vals, const_ints, val_types).map(Kernel::LaneSum))
-}
-
-struct Matcher<'a> {
-    body: HashMap<ValueId, &'a SsaInst>,
-    const_ints: &'a HashMap<ValueId, i128>,
-    val_types: &'a HashMap<ValueId, SsaType>,
-    proven: &'a BTreeSet<ValueId>,
-    elem: ValueId,
-    maps: HashMap<ValueId, Affine>,
-    used: BTreeSet<ValueId>,
-}
-
-impl Matcher<'_> {
-    fn constant(&self, v: ValueId) -> Option<u64> {
-        self.const_ints.get(&v).map(|&c| c as u64)
-    }
-
-    /// The operation of `v` in the loop. The kernel drops it, so it must not be able to fault.
-    fn take(&mut self, v: ValueId) -> Option<&SsaOp> {
-        let inst = *self.body.get(&v)?;
-        if inst.may_overflow(self.proven) {
-            return None;
-        }
-        self.used.insert(v);
-        Some(&inst.op)
-    }
-
-    fn affine(&mut self, v: ValueId) -> Option<Affine> {
-        if v == self.elem {
-            return Some(Affine { a: 1, b: 0 });
-        }
-        if let Some(b) = self.constant(v) {
-            return Some(Affine { a: 0, b });
-        }
-        // A value can have many uses, so visit it once.
-        if let Some(&known) = self.maps.get(&v) {
-            return Some(known);
-        }
-        let map = self.affine_op(v)?;
-        self.maps.insert(v, map);
-        Some(map)
-    }
-
-    fn affine_op(&mut self, v: ValueId) -> Option<Affine> {
-        let (op, lhs, rhs) = match *self.take(v)? {
-            SsaOp::Copy(src) => return self.affine(src),
-            SsaOp::BinOp { op, lhs, rhs } => (op, lhs, rhs),
-            _ => return None,
-        };
-        let (l, r) = (self.affine(lhs)?, self.affine(rhs)?);
-        let scaled = |v: Affine, by: u64| Affine {
-            a: v.a.wrapping_mul(by),
-            b: v.b.wrapping_mul(by),
-        };
-        match op {
-            BinOp::Add | BinOp::WrapAdd => Some(Affine {
-                a: l.a.wrapping_add(r.a),
-                b: l.b.wrapping_add(r.b),
-            }),
-            BinOp::Sub | BinOp::WrapSub => Some(Affine {
-                a: l.a.wrapping_sub(r.a),
-                b: l.b.wrapping_sub(r.b),
-            }),
-            BinOp::Mul | BinOp::WrapMul if r.a == 0 => Some(scaled(l, r.b)),
-            BinOp::Mul | BinOp::WrapMul if l.a == 0 => Some(scaled(r, l.b)),
-            BinOp::Shl if r.a == 0 && r.b < 64 => Some(scaled(l, 1 << r.b)),
-            _ => None,
-        }
-    }
-
-    fn filter(&mut self, cond: ValueId) -> Option<Filter> {
-        let SsaOp::BinOp { op, lhs, rhs } = *self.take(cond)? else {
-            return None;
-        };
-        // The lanes compare without a sign.
-        let is_u64 = |v| self.val_types.get(v) == Some(&SsaType::U64);
-        if ![lhs, rhs].iter().all(is_u64) {
-            return None;
-        }
-        let (op, tested, with) = if let Some(c) = self.constant(rhs) {
-            (op, lhs, c)
-        } else {
-            let mirrored = match op {
-                BinOp::Lt => BinOp::Gt,
-                BinOp::Le => BinOp::Ge,
-                BinOp::Gt => BinOp::Lt,
-                BinOp::Ge => BinOp::Le,
-                other => other,
-            };
-            (mirrored, rhs, self.constant(lhs)?)
-        };
-        let bits = if tested == self.elem {
-            None
-        } else {
-            let SsaOp::BinOp {
-                op: BinOp::BitAnd,
-                lhs,
-                rhs,
-            } = *self.take(tested)?
-            else {
-                return None;
-            };
-            match (self.constant(lhs), self.constant(rhs)) {
-                (None, Some(c)) if lhs == self.elem => Some(c),
-                (Some(c), None) if rhs == self.elem => Some(c),
-                _ => return None,
-            }
-        };
-        let (test, keeps_passing) = match op {
-            BinOp::Eq => (LaneTest::Eq, true),
-            BinOp::Ne => (LaneTest::Eq, false),
-            BinOp::Gt => (LaneTest::Gt, true),
-            BinOp::Le => (LaneTest::Gt, false),
-            BinOp::Ge => (LaneTest::Ge, true),
-            BinOp::Lt => (LaneTest::Ge, false),
-            _ => return None,
-        };
-        Some(match bits {
-            Some(c) if test == LaneTest::Eq && with == 0 => Filter {
-                bits: None,
-                test: LaneTest::Bits,
-                with: c,
-                keeps_passing: !keeps_passing,
-            },
-            _ => Filter {
-                bits,
-                test,
-                with,
-                keeps_passing,
-            },
-        })
-    }
-}
-
-/// Matches a loop body that adds an affine map of each kept element, and does nothing else.
-fn match_affine_reduction(
-    ssa: &SsaFn,
-    body: &[SsaInst],
-    vals: &ReductionValues,
-    const_ints: &HashMap<ValueId, i128>,
-    val_types: &HashMap<ValueId, SsaType>,
-) -> Option<AffineReduction> {
-    let mut m = Matcher {
-        body: body.iter().map(|i| (i.id, i)).collect(),
-        const_ints,
-        val_types,
-        proven: &ssa.proven_ops,
-        elem: vals.elem,
-        maps: HashMap::new(),
-        used: BTreeSet::from([vals.elem, vals.acc_next, vals.iv_next]),
-    };
-    let select = match m.body.get(&vals.delta).map(|i| &i.op) {
-        Some(&SsaOp::Select {
-            cond,
-            then_val,
-            else_val,
-        }) => Some((cond, then_val, else_val)),
-        _ => None,
-    };
-    let (filter, map) = if let Some((cond, then_val, else_val)) = select {
-        m.used.insert(vals.delta);
-        let mut filter = m.filter(cond)?;
-        let mapped = if m.constant(else_val) == Some(0) {
-            then_val
-        } else if m.constant(then_val) == Some(0) {
-            filter.keeps_passing = !filter.keeps_passing;
-            else_val
-        } else {
-            return None;
-        };
-        (Some(filter), m.affine(mapped)?)
-    } else {
-        (None, m.affine(vals.delta)?)
-    };
-    // Whatever the kernel would leave out must have no effect.
-    let covered = |i: &SsaInst| m.used.contains(&i.id) || matches!(i.op, SsaOp::ConstInt(_));
-    if (map.a == 0 && (filter.is_none() || map.b == 0)) || !body.iter().all(covered) {
-        return None;
-    }
-    Some(AffineReduction { filter, map })
 }
 
 /// A loop that adds `f(t)` for each element, where `t` is the element after some [`LaneOp`]s and `f`
@@ -575,7 +362,7 @@ pub(super) fn emit_offsets(words: &mut Vec<u32>, acc: u32, of_zero: u32) {
 /// Uses `X0..X3`, `X16`, `V0..V5` and `V24..V31`: the register allocator gives them to no value.
 pub(super) fn emit_affine_reduction(
     words: &mut Vec<u32>,
-    plan: &AffineReduction,
+    plan: &AffineKernel,
     regs: &ReductionRegs,
 ) -> u32 {
     const ELEMS: [u32; 2] = [0, 1];

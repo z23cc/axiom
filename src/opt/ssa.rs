@@ -23,6 +23,7 @@
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+mod affine;
 mod cfg_build;
 mod desugar;
 mod dom;
@@ -34,6 +35,7 @@ mod passes;
 mod reconstruct;
 pub mod simd;
 
+pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
 pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop, VecSimdOp};
 
 use cfg_build::*;

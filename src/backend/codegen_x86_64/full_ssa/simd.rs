@@ -53,7 +53,15 @@ impl X86Emitter {
                 gi += 1;
             }
         }
-        self.emit_x86_ext_rt_call(callee)?;
+        if expected_ret_f64.is_none() && fi == 0 {
+            let (symbol, tail) = intrinsics::begin(&mut self.code, callee, gi);
+            if let Some(symbol) = symbol {
+                self.emit_x86_ext_rt_call(symbol)?;
+            }
+            tail.finish(&mut self.code);
+        } else {
+            self.emit_x86_ext_rt_call(callee)?;
+        }
         if ret_f64 {
             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
         } else if i8_bool_ret {

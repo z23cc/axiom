@@ -1,0 +1,14 @@
+module affine
+fn main() -> u64 {
+    let n = 200003;
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n { v.push((5 * i + 1) & 1023); }
+    let mut checksum = 0;
+    for pass in 0..40 {
+        let s = v.filter(|x| (x & 3) != 2)
+                 .map(|x| x *% 7 +% 5)
+                 .fold(pass, |acc, y| acc +% y);
+        checksum +%= s;
+    }
+    checksum
+}

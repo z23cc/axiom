@@ -7,7 +7,10 @@ use engines::{runs, ENGINES};
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 const FIND_BYTE_NATIVE: &[&[&str]] = &[
     LLVM,
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
     &["run", "--jit"],
 ];
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh";
@@ -332,7 +335,10 @@ fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
     gives_compiled(source, "40");
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn find_byte_stays_within_the_current_string() {
     let source = r#"module scan
@@ -364,7 +370,10 @@ fn find_byte_stays_within_the_current_string() {
     runs(source, ENGINES, "42");
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn parse_u64_at_stops_at_each_digit_boundary_and_wraps() {
     let source = r#"module digits
@@ -385,7 +394,10 @@ fn parse_u64_at_stops_at_each_digit_boundary_and_wraps() {
     runs(source, ENGINES, "42");
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn find_byte_reaches_the_last_byte_from_short_and_long_offsets() {
     let source = r#"module tail

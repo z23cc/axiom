@@ -14,8 +14,16 @@ from platform import machine
 from statistics import median
 from time import perf_counter_ns
 
+from gate import Gate, add_arguments
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+RUNTIME_CASES = {
+    "affine": 21501022780,
+    "channel": 200000 * 199999 // 2,
+    "map_reads": 8 * 50000 * 50001 // 2,
+    "scan": 123456789012345 * 400000 % (1 << 64),
+}
 
 
 def fixtures(folder):
@@ -143,6 +151,7 @@ def measure(version, folder, case, mode, expected, trial):
 
 
 def compare(root, versions, runs, selected=None):
+    measurements = []
     dirs = [root / "baseline", root / "candidate"]
     sources = {
         "ledger": ROOT / "examples/soa_perf_bench.ax",
@@ -155,6 +164,7 @@ def compare(root, versions, runs, selected=None):
         "window": HERE / "window.ax",
         "checked_map": HERE / "checked_map.ax",
         "reduction": HERE / "reduction.ax",
+        **{name: HERE / f"{name}.ax" for name in RUNTIME_CASES},
     }
     for folder in dirs:
         folder.mkdir()
@@ -191,6 +201,7 @@ def compare(root, versions, runs, selected=None):
         ("reduction", sum(n * (n - 1) // 2 + 7 for n in range(65539 - 255, 65540)), ("warm",)),
     ]
     for name, expected in [
+        *RUNTIME_CASES.items(),
         ("arena", 8001600),
         ("reserve", 321791),
         ("multi_fill", 1000015),
@@ -236,13 +247,33 @@ def compare(root, versions, runs, selected=None):
                       for col in zip(*group) if col[0] != ""),
                     file=sys.stderr,
                 )
+            measurements.append((name, mode, samples))
     if selected and "self" not in selected:
-        return
+        return measurements
     for folder in dirs:
         run([folder / "cc", dirs[0] / "self.ax", folder / "next.ll"], folder)
     ir = [(f / "next.ll").read_bytes() for f in dirs]
     if not ir[0] or ir[0] != ir[1]:
         raise RuntimeError("bootstrap output differs")
+    return measurements
+
+
+def evaluate(gate, measurements):
+    for name, mode, samples in measurements:
+        columns = [(1, "rss_mib", "rss")]
+        if mode in ("cold", "warm"):
+            columns.append((2, "jit_compile_ms", "compile" if mode == "cold" else "warm_compile"))
+            # Compiler stress fixtures can execute in less than one timer tick.
+            if name in RUNTIME_CASES or name in (
+                "checked_map", "reduction", "arena", "dense", "threshold", "multi_fill"
+            ):
+                columns.append((3, "jit_exec_ms", "exec"))
+        else:
+            columns.append((0, "wall_ms", "exec" if mode == "aot" else "compile"))
+        for index, column, metric in columns:
+            base, new = ([row[index] for row in group] for group in samples)
+            gate.record(name, mode, column, metric, base, new)
+    return gate.failed()
 
 
 if __name__ == "__main__":
@@ -250,11 +281,14 @@ if __name__ == "__main__":
     parser.add_argument("binaries", type=Path, nargs=2)
     parser.add_argument("--runs", type=int, default=11)
     parser.add_argument("--case", action="append", help="only run this workload (repeatable)")
+    add_arguments(parser)
     args = parser.parse_args()
+    gate = Gate(parser, args)
     if (sys.platform, machine()) not in {
         ("darwin", "arm64"),
         ("linux", "x86_64"),
     } or args.runs < 1:
         parser.error("requires a supported JIT host and at least one run")
     with tempfile.TemporaryDirectory() as temp:
-        compare(Path(temp), [p.resolve() for p in args.binaries], args.runs, args.case)
+        measurements = compare(Path(temp), [p.resolve() for p in args.binaries], args.runs, args.case)
+    raise SystemExit(int(evaluate(gate, measurements)))

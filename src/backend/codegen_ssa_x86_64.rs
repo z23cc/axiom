@@ -20,6 +20,7 @@ pub struct SsaX86Code {
     pub call_patches: Vec<(usize, String)>, // rel32 offset inside `bytes`
     pub ext_call_patches: Vec<(usize, String)>,
     pub loops_unrolled: usize,
+    pub loops_vectorized: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
     pub spills_avoided: usize,
@@ -29,6 +30,9 @@ pub struct SsaX86Code {
 }
 
 mod enc;
+mod reduction;
+#[cfg(test)]
+mod reductions_tests;
 mod regalloc;
 mod unroll;
 
@@ -204,6 +208,7 @@ fn emit_ssa_fn_x86_64_inner(
     let mut call_patches: Vec<(usize, String)> = Vec::new();
     let mut ext_call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
+    let mut loops_vectorized = 0usize;
     let mut f64_ops = 0usize;
 
     // Frame setup: push RBP whenever spills exist so `[RBP + disp32]` is 100% Call-safe!
@@ -784,7 +789,12 @@ fn emit_ssa_fn_x86_64_inner(
                     code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
                 }
                 if matches!(inst.op, SsaOp::RuntimeCall { .. }) {
-                    emit_rt_call(code, ext_call_patches, callee)?;
+                    let (symbol, tail) =
+                        crate::backend::codegen_x86_64::intrinsics::begin(code, callee, args.len());
+                    if let Some(symbol) = symbol {
+                        emit_rt_call(code, ext_call_patches, symbol)?;
+                    }
+                    tail.finish(code);
                     if inst.ty == SsaType::Bool {
                         code.extend_from_slice(&[0x0f, 0xb6, 0xc0]);
                     } // MOVZX EAX, AL
@@ -1129,9 +1139,36 @@ fn emit_ssa_fn_x86_64_inner(
     let mut jmp_patches: Vec<(usize, BlockId)> = Vec::new();
     let mut jcc_patches: Vec<(usize, BlockId)> = Vec::new();
 
+    let mut scalar_tails = HashMap::new();
     for &bid in &rpo {
         bb_offsets.insert(bid, code.len());
 
+        if let Some(r) = ssa.affine_reduction_at(bid, &const_ints, &val_types) {
+            if let Some(kernel) = r
+                .kernel
+                .filter(|_| const_ints.get(&r.limit).is_none_or(|&n| n >= 16))
+            {
+                let SsaOp::VecGet { vec_val, .. } = inst_by_id.get(&r.elem)?.op else {
+                    return None;
+                };
+                // An enclosing loop can force the vector and both phis onto the stack.
+                let vec = mat_gpr(&mut code, vec_val, RDX)?;
+                let iv = mat_gpr(&mut code, r.iv, RCX)?;
+                let limit = mat_gpr(&mut code, r.limit, RSI)?;
+                if let Some(skips) = reduction::emit(&mut code, &kernel, vec, iv, limit) {
+                    let seed = mat_gpr(&mut code, r.acc, RDI)?;
+                    emit_alu_rr(&mut code, 0x01, RAX, seed);
+                    store_gpr(&mut code, *loc_of.get(&r.acc)?, RAX);
+                    store_gpr(&mut code, *loc_of.get(&r.iv)?, RCX);
+                    for site in skips {
+                        let skip = (code.len() - site - 4) as i32;
+                        code[site..site + 4].copy_from_slice(&skip.to_le_bytes());
+                    }
+                    scalar_tails.insert((r.body, bid), code.len());
+                    loops_vectorized += 1;
+                }
+            }
+        }
         if let Some(plan) = unroll_plans.get(&bid) {
             {
                 if let Some(&PhysLoc::Gpr(iv_reg)) = loc_of.get(&plan.iv_phi) {
@@ -1208,8 +1245,13 @@ fn emit_ssa_fn_x86_64_inner(
             Terminator::Jump(target) => {
                 emit_phi_moves(&mut code, bid, target)?;
                 code.push(0xe9);
-                jmp_patches.push((code.len(), target));
-                code.extend_from_slice(&[0, 0, 0, 0]);
+                // Only entry from outside the loop needs to test the vector threshold.
+                if let Some(&tail) = scalar_tails.get(&(bid, target)) {
+                    code.extend((-((code.len() + 4 - tail) as i32)).to_le_bytes());
+                } else {
+                    jmp_patches.push((code.len(), target));
+                    code.extend_from_slice(&[0, 0, 0, 0]);
+                }
             }
             Terminator::Branch {
                 cond,
@@ -1305,6 +1347,7 @@ fn emit_ssa_fn_x86_64_inner(
         call_patches,
         ext_call_patches,
         loops_unrolled,
+        loops_vectorized,
         regs_allocated: loc_of.len(),
         reused_regs,
         spills_avoided,

@@ -3,7 +3,7 @@ use super::*;
 type NaturalLoop = (BlockId, BlockId, BTreeSet<BlockId>);
 
 /// The value `n` has once it is held in a register of type `ty`.
-fn wrap_int(ty: &SsaType, n: i128) -> i128 {
+pub(super) fn wrap_int(ty: &SsaType, n: i128) -> i128 {
     match ty {
         SsaType::U64 => n as u64 as i128,
         SsaType::I64 => n as i64 as i128,
@@ -1725,7 +1725,7 @@ impl SsaFn {
     // PASS 5: COPY PROPAGATION & REVERSE MARK-SWEEP SSA DCE
     // ========================================================================
 
-    pub(super) fn run_copy_prop_and_dce(&mut self) {
+    pub(crate) fn run_copy_prop_and_dce(&mut self) {
         // 1. Copy propagation + StructInit/FieldGet scalar forwarding
         let val_tys = self.value_types_map();
         let mut struct_inits = HashMap::new();

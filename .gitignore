@@ -7,3 +7,4 @@
 *.wasm
 dist_*/
 .DS_Store
+/bench/performance/__pycache__/

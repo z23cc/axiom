@@ -1,0 +1,17 @@
+module digits
+fn main() -> u64 {
+    let mut b = StrBuf.with_capacity(800000);
+    for i in 0..50000 { b.push_str("123456789012345,"); }
+    let s = b.as_str();
+    let mut total = 0;
+    for pass in 0..8 {
+        let mut pos: i64 = 0;
+        while pos >= 0 {
+            let end = Str.find_byte(s, 44, pos);
+            if end < 0 { break; }
+            total +%= Str.parse_u64_at(s, pos);
+            pos = end + 1;
+        }
+    }
+    total
+}

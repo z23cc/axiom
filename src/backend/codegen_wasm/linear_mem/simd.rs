@@ -10,7 +10,7 @@
 //!   - `VecAxpyReduce`: `for i in start..end { acc +/-= y[i] +/- x[i] * s }` (strict IEEE-754 exact!)
 
 use super::*;
-use crate::opt::ssa::{SsaSimdKind, SsaSimdLoop, VecSimdOp};
+use crate::opt::ssa::{Affine, AffineReduction, Guard, SsaSimdKind, SsaSimdLoop, VecSimdOp};
 
 pub(super) const VAL_V128: u8 = 0x7B;
 
@@ -994,6 +994,8 @@ pub(super) struct WasmSelectVecLoop {
     /// Ordered indices into `ssa.blocks[body_bb].insts` to evaluate as `v128` lanes.
     pub(super) ops: Vec<usize>,
     pub(super) delta_mode: SelectDeltaMode,
+    /// A map to apply after the loop to the sum and the number of the kept elements.
+    pub(super) after: Option<Affine>,
 }
 
 pub(super) enum SelectDeltaMode {
@@ -1025,9 +1027,11 @@ pub(super) fn detect_wasm_select_vec_loops(
         }
     }
 
+    let affine = ssa.affine_reductions();
     let mut out = BTreeMap::new();
     for hdr in &ssa.blocks {
-        if let Some(svl) = match_wasm_select_vec_loop(ssa, hdr.id, val_tys, &const_ints) {
+        let affine = affine.get(&hdr.id).filter(|r| r.hoist_pays());
+        if let Some(svl) = match_wasm_select_vec_loop(ssa, hdr.id, val_tys, &const_ints, affine) {
             out.insert(hdr.id, svl);
         }
     }
@@ -1039,6 +1043,7 @@ fn match_wasm_select_vec_loop(
     hdr_id: usize,
     val_tys: &BTreeMap<ValueId, SsaType>,
     const_ints: &BTreeMap<ValueId, i64>,
+    affine: Option<&AffineReduction>,
 ) -> Option<WasmSelectVecLoop> {
     let hdr = ssa.blocks.get(hdr_id)?;
     if hdr.phis.len() != 2 {
@@ -1072,7 +1077,8 @@ fn match_wasm_select_vec_loop(
     {
         return None;
     }
-    let signed_iv = iv_phi_node.ty == SsaType::I64;
+    // Match scalar '<', including a signed limit with an unsigned index.
+    let signed_iv = iv_phi_node.ty == SsaType::I64 || val_tys.get(&end_val) == Some(&SsaType::I64);
 
     let body = ssa.blocks.get(body_bb)?;
     if !body.phis.is_empty() || body.term != Terminator::Jump(hdr_id) || body.insts.len() < 3 {
@@ -1080,7 +1086,7 @@ fn match_wasm_select_vec_loop(
     }
 
     // `end_val` must be loop-invariant (not defined in `body`, and if in `hdr` must be a `ConstInt`).
-    if body.insts.iter().any(|i| i.id == end_val) {
+    if hdr.phis.iter().any(|p| p.id == end_val) || body.insts.iter().any(|i| i.id == end_val) {
         return None;
     }
     let end_const = if hdr.insts.iter().any(|i| i.id == end_val) {
@@ -1240,9 +1246,6 @@ fn match_wasm_select_vec_loop(
             }
             SsaOp::ConstInt(_) | SsaOp::ConstBool(_) => {}
             SsaOp::Copy(v) | SsaOp::Coerce { val: v, .. } | SsaOp::IntToBool(v) => {
-                if *v == iv_phi || *v == acc_phi_node.id || *v == acc_next {
-                    return None;
-                }
                 if !matches!(
                     val_tys.get(v),
                     Some(SsaType::U64 | SsaType::I64 | SsaType::Bool)
@@ -1250,27 +1253,12 @@ fn match_wasm_select_vec_loop(
                     return None;
                 }
             }
-            SsaOp::UnaryOp { op, val } => {
-                if *val == iv_phi || *val == acc_phi_node.id || *val == acc_next {
-                    return None;
-                }
-                match op {
-                    UnaryOp::Not if val_tys.get(val) == Some(&SsaType::Bool) => {}
-                    UnaryOp::Neg
-                        if matches!(val_tys.get(val), Some(SsaType::I64 | SsaType::U64)) => {}
-                    _ => return None,
-                }
-            }
+            SsaOp::UnaryOp { op, val } => match op {
+                UnaryOp::Not if val_tys.get(val) == Some(&SsaType::Bool) => {}
+                UnaryOp::Neg if matches!(val_tys.get(val), Some(SsaType::I64 | SsaType::U64)) => {}
+                _ => return None,
+            },
             SsaOp::BinOp { op, lhs, rhs } => {
-                if *lhs == iv_phi
-                    || *rhs == iv_phi
-                    || *lhs == acc_phi_node.id
-                    || *rhs == acc_phi_node.id
-                    || *lhs == acc_next
-                    || *rhs == acc_next
-                {
-                    return None;
-                }
                 let lty = val_tys.get(lhs)?;
                 let rty = val_tys.get(rhs)?;
                 if !matches!(lty, SsaType::U64 | SsaType::I64 | SsaType::Bool)
@@ -1304,17 +1292,7 @@ fn match_wasm_select_vec_loop(
                     _ => return None,
                 }
             }
-            SsaOp::Select {
-                cond,
-                then_val,
-                else_val,
-            } => {
-                if [*cond, *then_val, *else_val]
-                    .iter()
-                    .any(|v| *v == iv_phi || *v == acc_phi_node.id || *v == acc_next)
-                {
-                    return None;
-                }
+            SsaOp::Select { cond, .. } => {
                 if val_tys.get(cond) != Some(&SsaType::Bool) {
                     return None;
                 }
@@ -1325,7 +1303,55 @@ fn match_wasm_select_vec_loop(
         ops.push(idx);
     }
 
-    if vec_gets.is_empty() || !has_select {
+    if vec_gets.is_empty() || !(has_select || affine.is_some()) {
+        return None;
+    }
+
+    let mut delta_mode = delta_mode;
+    if let Some(r) = affine {
+        // The lanes only add and count the elements that the guard keeps.
+        let mapped = r.elem;
+        delta_mode = match r.guard {
+            Some(Guard { cond, keeps: true }) => SelectDeltaMode::SelectThen { cond, mapped },
+            Some(Guard { cond, keeps: false }) => SelectDeltaMode::SelectElse { cond, mapped },
+            None => SelectDeltaMode::Direct(mapped),
+        };
+        let mut needed = BTreeSet::from([mapped]);
+        needed.extend(r.guard.map(|g| g.cond));
+        for inst in body.insts.iter().rev() {
+            if needed.contains(&inst.id) {
+                needed.extend(inst.op.operands());
+            }
+        }
+        ops.retain(|&idx| needed.contains(&body.insts[idx].id));
+    }
+
+    // The vector prefix runs before the scalar header. A splat can read only
+    // a value from outside the loop, never a skipped update or header local.
+    let mut unavailable = body_defs;
+    unavailable.extend(hdr_defs);
+    unavailable.extend([iv_phi, acc_phi_node.id]);
+    for &index in &ops {
+        let inst = &body.insts[index];
+        // VecGet uses the explicitly advanced pointer checked above.
+        if !matches!(inst.op, SsaOp::VecGet { .. }) {
+            let mut missing = false;
+            inst.op
+                .visit_operands(|v| missing |= unavailable.contains(&v));
+            if missing {
+                return None;
+            }
+        }
+        unavailable.remove(&inst.id);
+    }
+    let missing = match delta_mode {
+        SelectDeltaMode::Direct(v) => unavailable.contains(&v),
+        SelectDeltaMode::SelectThen { cond, mapped }
+        | SelectDeltaMode::SelectElse { cond, mapped } => {
+            unavailable.contains(&cond) || unavailable.contains(&mapped)
+        }
+    };
+    if missing {
         return None;
     }
 
@@ -1340,6 +1366,7 @@ fn match_wasm_select_vec_loop(
         vec_gets,
         ops,
         delta_mode,
+        after: affine.map(|r| r.map),
     })
 }
 
@@ -1467,6 +1494,19 @@ pub(super) fn emit_wasm_select_vec_loop(
     code.extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     code.push(0x21);
     write_u32_leb(code, simdl.v_acc);
+    // The kept elements to count, by lane, as a mask that is all ones for one of them.
+    let counted = match svl.delta_mode {
+        SelectDeltaMode::SelectThen { cond, .. } => Some((cond, true)),
+        SelectDeltaMode::SelectElse { cond, .. } => Some((cond, false)),
+        SelectDeltaMode::Direct(_) => None,
+    }
+    .filter(|_| svl.after.is_some_and(|map| map.b != 0));
+    let v_count = simdl.v_tmp;
+    if counted.is_some() {
+        code.extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        code.push(0x21);
+        write_u32_leb(code, v_count);
+    }
     code.push(0x41);
     write_i64_sleb(code, 0);
     code.push(0x21);
@@ -1660,6 +1700,17 @@ pub(super) fn emit_wasm_select_vec_loop(
     }
     code.push(0x21);
     write_u32_leb(code, simdl.v_acc);
+    if let Some((cond, keeps)) = counted {
+        code.push(0x20);
+        write_u32_leb(code, v_count);
+        emit_v128_operand(cond, &svl_locs.v_vals, val_locals, val_tys, code)?;
+        if !keeps {
+            code.extend_from_slice(&[0xFD, 0x4D]); // v128.not
+        }
+        code.extend_from_slice(&[0xFD, 0xD1, 0x01]); // i64x2.sub
+        code.push(0x21);
+        write_u32_leb(code, v_count);
+    }
 
     // sc.idx += 2; br 0
     code.push(0x20);
@@ -1675,15 +1726,40 @@ pub(super) fn emit_wasm_select_vec_loop(
 
     // Horizontal reduce `simdl.v_acc` into `acc_phi`
     let red_op = if svl.is_xor { 0x85 } else { 0x7C }; // i64.xor / i64.add
+    let emit_total = |lanes: u32, code: &mut Vec<u8>| {
+        code.push(0x20);
+        write_u32_leb(code, lanes);
+        code.extend_from_slice(&[0xFD, 0x1D, 0]); // i64x2.extract_lane 0
+        code.push(0x20);
+        write_u32_leb(code, lanes);
+        code.extend_from_slice(&[0xFD, 0x1D, 1]); // i64x2.extract_lane 1
+        code.push(red_op);
+    };
+    let emit_scale = |by: u64, code: &mut Vec<u8>| {
+        if by != 1 {
+            code.push(0x42);
+            write_i64_sleb(code, by as i64);
+            code.push(0x7E); // i64.mul
+        }
+    };
     code.push(0x20);
     write_u32_leb(code, acc_loc);
-    code.push(0x20);
-    write_u32_leb(code, simdl.v_acc);
-    code.extend_from_slice(&[0xFD, 0x1D, 0]); // i64x2.extract_lane 0
-    code.push(red_op);
-    code.push(0x20);
-    write_u32_leb(code, simdl.v_acc);
-    code.extend_from_slice(&[0xFD, 0x1D, 1]); // i64x2.extract_lane 1
+    emit_total(simdl.v_acc, code);
+    if let Some(Affine { a, b }) = svl.after {
+        emit_scale(a, code);
+        if b != 0 {
+            code.push(0x7C); // i64.add
+            if counted.is_some() {
+                emit_total(v_count, code);
+            } else {
+                // Without a guard, the lanes keep each element.
+                code.push(0x20);
+                write_u32_leb(code, sc.end);
+                code.push(0xAD); // i64.extend_i32_u
+            }
+            emit_scale(b, code);
+        }
+    }
     code.push(red_op);
     code.push(0x21);
     write_u32_leb(code, acc_loc);

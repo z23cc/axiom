@@ -30,6 +30,9 @@ The last four CSV columns are wall time in milliseconds, peak resident memory in
 - `arena` creates 32 vectors of 250,000 entries each. The compiler can reserve once for simple fixed-count fills. `reserve` grows one vector in 157 steps. Arena tail growth only works in place while no other allocation intervenes and the slab has enough room.
 - `multi_fill` fills two vectors together over a range with a nonzero starting index. The two allocations alternate during growth unless the compiler reserves their final capacities.
 - `reduction` adds 256 different vector prefixes into a checksum. Each checked unsigned reduction starts at 7. The lengths include all tails of the eight-element SIMD kernel.
+- `affine` filters 200,003 elements and sums a wrapping affine map with a different seed each pass.
+- `channel` uses four producers and one consumer. The sum checks the result, but does not verify delivery of each individual message.
+- `map_reads` alternates hits and misses over 50,000 keys. `scan` searches a buffer for delimiters and parses 400,000 decimal fields.
 - `sparse` reserves four million Map entries and inserts 128. Skipping writes to unused pages reduces RSS but does not reduce the virtual address reservation. `threshold` updates an existing key at the 7/8 load limit. `dense` writes 750,000 keys with capacity reserved.
 
 Allocation counters can change with storage reuse. Map iteration order can change when the table rehashes at different times. Native Vec and Map capacity overflow and allocation failures now report a panic with exit code 102.
@@ -88,3 +91,51 @@ python3 bench/performance/arena.py "$baseline/target/release/axiom" target/relea
 The optional threshold requires at least five pairs. Exit status 1 indicates
 an execution median over the allowed regression or a zero baseline median.
 Compilation times are reported separately. Omit the threshold for exploratory runs.
+
+## Paired regression gate
+
+Both scripts accept `--gate advisory` and `--gate enforce`. Without either flag
+or a report, their existing output and exit codes stay the same. For example,
+use these commands on an idle host with the two builds prepared above.
+
+```sh
+python3 bench/performance/compare.py "$baseline/target/release/axiom" target/release/axiom \
+    --case many --case vector_loops --case checked_map --case affine \
+    --case channel --case map_reads --case scan --runs 101 \
+    --gate enforce --report compile.json > compile.csv
+python3 bench/performance/arena.py "$baseline/target/release/axiom" target/release/axiom \
+    --runs 31 --gate advisory --report paired.json > arena.json
+```
+
+The JSON report keeps each series of [baseline, candidate] pairs in trial
+order. Positive percentages mean higher costs. The estimate compares the
+two medians or the two nearest-rank P95s. The 95% interval uses 2,000
+deterministic bootstrap resamples of complete pairs. For example, a P50
+increase from 10 to 11 ms is 10%. Each interval describes one metric on
+this machine. It does not correct for correlated trials or multiple tests.
+
+| Cost | P50 warning | P50 failure |
+|---|---:|---:|
+| Execution | 3% | 5% |
+| Compilation or check | 5% | 10% |
+| Warm JIT compilation | 3% | 8% |
+| Peak RSS | 5% | 10% |
+
+P95 uses 8% and 15% for every metric. Warnings require the estimate to
+exceed the warning level. Failures require both the estimate and the lower
+confidence limit to exceed the failure level. P50 needs 21 pairs, P95 needs
+101. Below either minimum the corresponding status is `insufficient` and
+does not affect the verdict. Enforcement requires at least 21 pairs and exits
+1 for any confirmed failure. Advisory runs still fail on invalid measurements,
+including zero baseline values, and on incorrect program results.
+`--report` alone selects advisory mode. The older `--max-regression-pct`
+threshold in `arena.py` remains an independent check.
+
+The arena gates both Axiom timings. The compiler comparison gates RSS,
+AOT wall time, build/check time and JIT compilation time. It also gates JIT
+execution on `affine`, `channel`, `map_reads`, `scan`, `checked_map`, `reduction`, `arena`, `dense`, `threshold`
+and `multi_fill`. Very short compiler fixtures only report execution in
+the raw CSV. Pull requests run an advisory Linux subset against the merge
+commit's first parent. Manual workflow runs use 101 pairs against the first
+parent and allow enforcement. Inspect the uploaded samples and repeat a
+flagged comparison on a quiet machine before attributing it to a change.

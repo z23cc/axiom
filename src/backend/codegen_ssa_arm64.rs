@@ -1508,8 +1508,17 @@ fn emit_ssa_fn_arm64_inner(
                                     iv: iv_reg,
                                     acc,
                                 };
-                                let kernel =
-                                    match_kernel(ssa, body, &vals, &const_ints, &val_types)?;
+                                let affine = ssa
+                                    .affine_reduction_at(bid, &const_ints, &val_types)
+                                    .and_then(|r| r.kernel);
+                                let kernel = match_kernel(
+                                    affine,
+                                    ssa,
+                                    body,
+                                    &vals,
+                                    &const_ints,
+                                    &val_types,
+                                )?;
                                 Some((kernel, body, vals, regs))
                             });
 

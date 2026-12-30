@@ -1292,8 +1292,14 @@ impl LlvmCodegen<'_> {
         let (fn_body, purity_attr) = if let Some(mut ssa) =
             lowering.promoted_optimized_with_proof(f, self.current_fn_proven)
         {
+            let branches = ssa.stats.branches_pruned;
             ssa.if_convert_diamonds_strict();
+            if ssa.stats.branches_pruned != branches {
+                // A split reduction leaves its old update dead.
+                ssa.run_copy_prop_and_dce();
+            }
             ssa.merge_linear_blocks();
+            ssa.hoist_affine_maps();
             let saved = (
                 self.tmp_counter,
                 self.lbl_counter,
@@ -1311,8 +1317,12 @@ impl LlvmCodegen<'_> {
                     self.elided_checks,
                     self.guarded_checks,
                 ) = saved;
-                let (full_ssa, workers) =
+                let (mut full_ssa, mut workers) =
                     lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+                full_ssa.hoist_affine_maps();
+                workers
+                    .iter_mut()
+                    .for_each(crate::ssa::SsaFn::hoist_affine_maps);
                 self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
                 for w in &workers {
                     let wir = self.emit_worker_ssa_fn(w)?;
@@ -1323,8 +1333,12 @@ impl LlvmCodegen<'_> {
                 (body, pattr)
             }
         } else {
-            let (full_ssa, workers) =
+            let (mut full_ssa, mut workers) =
                 lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+            full_ssa.hoist_affine_maps();
+            workers
+                .iter_mut()
+                .for_each(crate::ssa::SsaFn::hoist_affine_maps);
             self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
             for w in &workers {
                 let wir = self.emit_worker_ssa_fn(w)?;
@@ -1716,6 +1730,43 @@ mod tests {
                 let divisor = line.split_once(", ").unwrap().1;
                 assert!(ir.contains(&format!("{divisor} = select i1 ")));
             }
+        }
+    }
+
+    #[test]
+    fn the_map_of_an_affine_sum_is_after_its_loop() {
+        // A string parameter needs full SSA.
+        for (path, param) in [("; SSA direct", "k: u64"), ("; SSA full", "k: str")] {
+            let source = format!(
+                "module sums
+                 fn sum(v: Vec<u64>, {param}) -> u64 {{
+                     v.filter(|x| x < 20).map(|x| x * 3 + 5).fold(7, |a, y| a +% y)
+                 }}"
+            );
+            let (ir, ..) = emit_llvm_ir(&parse_module(&source).unwrap(), &BTreeSet::new()).unwrap();
+            let start = ir.find("@axiom_fn_sum(").unwrap();
+            let body = &ir[start..start + ir[start..].find("\n}").unwrap()];
+            assert!(body.contains(path), "{body}");
+            let block = |needle: &str| {
+                let mut blocks = body.split("\nbb").filter(|b| b.contains(needle));
+                let found = blocks.next().unwrap_or_else(|| panic!("{needle}: {body}"));
+                assert!(blocks.next().is_none(), "{needle}: {body}");
+                found
+            };
+
+            let each = block(" = select i1 ");
+            assert!(!each.contains(" = mul "), "{path}: {each}");
+            assert_eq!(each.matches(" = select i1 ").count(), 2, "{path}: {each}");
+            // LLVM uses lanes for the direct loop because of this.
+            let hint = each.contains("!llvm.loop !11");
+            assert_eq!(hint, path == "; SSA direct", "{path}: {each}");
+            // The totals wrap, whatever is known about each element.
+            let after = block(" = mul i64 ");
+            assert!(
+                after.contains(", 3\n") && after.contains(", 5\n"),
+                "{after}"
+            );
+            assert!(!after.contains("nuw"), "{path}: {after}");
         }
     }
 

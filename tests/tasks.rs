@@ -137,6 +137,119 @@ fn every_message_wakes_a_receiver() {
     unsafe { axiom_chan_drop(channel as *mut _) };
 }
 
+// Raw receives have no deadline. Keep the channel alive if a worker gets stuck.
+fn check_channel_progress(check: fn()) {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (done, completion) = channel();
+    let worker = std::thread::spawn(move || {
+        check();
+        done.send(()).unwrap();
+    });
+    if let Err(RecvTimeoutError::Timeout) =
+        completion.recv_timeout(std::time::Duration::from_secs(20))
+    {
+        panic!("channel operations did not finish");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn channel_delivers_each_message_once_in_sender_order() {
+    use axiom::jit_rt::{
+        axiom_chan_drop, axiom_chan_len, axiom_chan_new, axiom_chan_recv, axiom_chan_send,
+    };
+    const N: usize = 50_000;
+    check_channel_progress(|| {
+        for round in 0..4 {
+            let channel = unsafe { axiom_chan_new() } as usize;
+            assert_ne!(channel, 0);
+            let base = round * 4 * N;
+            let mut seen = vec![false; 4 * N];
+            std::thread::scope(|scope| {
+                let mut receivers = Vec::new();
+                for _ in 0..4 {
+                    receivers.push(scope.spawn(move || {
+                        (0..N)
+                            .map(|_| unsafe { axiom_chan_recv(channel as *mut _) })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for sender in 0..4 {
+                    scope.spawn(move || {
+                        for i in 0..N {
+                            let id = base + sender * N + i;
+                            unsafe { axiom_chan_send(channel as *mut _, id as u64) };
+                        }
+                    });
+                }
+                for receiver in receivers {
+                    let mut last = [None; 4];
+                    for id in receiver.join().unwrap() {
+                        let index = id as usize - base;
+                        assert!(!seen[index], "duplicate message {id}");
+                        seen[index] = true;
+                        let sender = index / N;
+                        assert!(last[sender] < Some(id), "out of order message {id}");
+                        last[sender] = Some(id);
+                    }
+                }
+            });
+            assert!(seen.iter().all(|&s| s));
+            assert_eq!(unsafe { axiom_chan_len(channel as *mut _) }, 0);
+            unsafe { axiom_chan_drop(channel as *mut _) };
+        }
+    });
+}
+
+#[test]
+fn channel_can_refill_after_draining_a_large_backlog() {
+    use axiom::jit_rt::{
+        axiom_chan_drop, axiom_chan_len, axiom_chan_new, axiom_chan_recv, axiom_chan_send,
+    };
+    check_channel_progress(|| unsafe {
+        let ch = axiom_chan_new();
+        assert!(!ch.is_null());
+        let mut first = 0;
+        for count in [131_072, 1, 65_537, 4_094, 262_144] {
+            for i in first..first + count {
+                axiom_chan_send(ch, i);
+            }
+            for i in first..first + count {
+                assert_eq!(axiom_chan_recv(ch), i);
+            }
+            assert_eq!(axiom_chan_len(ch), 0);
+            first += count;
+        }
+        axiom_chan_drop(ch);
+    });
+}
+
+#[test]
+fn channel_drop_after_partial_and_complete_reads() {
+    use axiom::jit_rt::{
+        axiom_chan_drop, axiom_chan_len, axiom_chan_new, axiom_chan_recv, axiom_chan_send,
+        axiom_mem_live_allocs,
+    };
+    check_channel_progress(|| unsafe {
+        let base = axiom_mem_live_allocs();
+        for (rounds, sent, read) in [(16, 32_000, 13_000), (1_000, 1, 1)] {
+            for round in 0..rounds {
+                let channel = axiom_chan_new();
+                assert!(!channel.is_null());
+                for i in 0..sent {
+                    axiom_chan_send(channel, round * sent + i);
+                }
+                for i in 0..read {
+                    assert_eq!(axiom_chan_recv(channel), round * sent + i);
+                }
+                assert_eq!(axiom_chan_len(channel), sent - read);
+                axiom_chan_drop(channel);
+                assert_eq!(axiom_mem_live_allocs(), base);
+            }
+        }
+    });
+}
+
 /// More tasks wait than there are cores, and the last ones have to start all the same.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]

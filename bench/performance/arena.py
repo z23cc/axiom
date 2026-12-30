@@ -8,6 +8,8 @@ from statistics import median
 import subprocess
 import tempfile
 
+from gate import Gate, add_arguments
+
 ENGINES = {
     "axiom-llvm": "Axiom (LLVM -O3)",
     "axiom-jit": "Axiom (ARM64 JIT)",
@@ -63,7 +65,9 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--max-regression-pct", type=float)
+    add_arguments(parser)
     args = parser.parse_args()
+    gate = Gate(parser, args)
     limit = args.max_regression_pct
     if args.runs < 1 or (limit is not None and (
         not math.isfinite(limit) or limit < 0 or args.runs < 5
@@ -88,6 +92,8 @@ def main():
     results, failed = [], False
     for key in sorted(samples[0]):
         name, engine, metric = key
+        gate.record(name, engine, metric, "exec" if metric == "run_ms" else "compile",
+                    samples[0][key], samples[1][key])
         base, new = [stats(sample[key]) for sample in samples]
         delta = 100 * (new["p50"] / base["p50"] - 1) if base["p50"] else None
         if limit is not None and metric == "run_ms":
@@ -95,7 +101,7 @@ def main():
         results.append(dict(workload=name, engine=engine, metric=metric, baseline=base,
                             candidate=new, p50_change_pct=delta))
     print(json.dumps(dict(pairs=args.runs, checksums=reference[2], results=results), indent=2))
-    return int(failed)
+    return int(gate.failed() or failed)
 
 
 if __name__ == "__main__":

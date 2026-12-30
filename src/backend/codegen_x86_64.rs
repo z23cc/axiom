@@ -6,6 +6,7 @@
 
 mod fn_cache;
 mod full_ssa;
+pub(crate) mod intrinsics;
 
 use self::fn_cache::{CachedX86FnCode, Mode};
 use crate::ast::*;
@@ -778,6 +779,7 @@ impl X86Emitter {
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.simd_loops_vectorized += ssa_code.loops_vectorized;
                     self.ssa_spills_used += ssa_code.spills_used;
                     self.ssa_f64_ops += ssa_code.f64_ops;
                     self.regalloc_reused_regs += ssa_code.reused_regs;
@@ -791,7 +793,7 @@ impl X86Emitter {
                             jit_rt_patches: Vec::new(),
                             needs_print_u64: false,
                             needs_print_i64: false,
-                            simd_loops: 0,
+                            simd_loops: ssa_code.loops_vectorized as u32,
                             regalloc_reused: ssa_code.reused_regs as u32,
                             spills_avoided: ssa_code.spills_avoided as u32,
                             ssa_direct: true,
@@ -839,6 +841,7 @@ impl X86Emitter {
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.simd_loops_vectorized += ssa_code.loops_vectorized;
                     self.ssa_spills_used += ssa_code.spills_used;
                     self.ssa_f64_ops += ssa_code.f64_ops;
                     self.regalloc_reused_regs += ssa_code.reused_regs;
@@ -852,7 +855,7 @@ impl X86Emitter {
                             jit_rt_patches: Vec::new(),
                             needs_print_u64: false,
                             needs_print_i64: false,
-                            simd_loops: 0,
+                            simd_loops: ssa_code.loops_vectorized as u32,
                             regalloc_reused: ssa_code.reused_regs as u32,
                             spills_avoided: ssa_code.spills_avoided as u32,
                             ssa_direct: true,
@@ -1551,3 +1554,6 @@ pub(crate) fn jit_run_native_input(
         Err("in-process native JIT requires Apple Silicon macOS or Linux x86_64".into())
     }
 }
+
+#[cfg(test)]
+mod runtime_tests;

@@ -346,3 +346,263 @@ fn gvn_only_shares_total_unsigned_constant_divisions() {
         );
     }
 }
+
+fn reduction_module(source: &str) -> Module {
+    let mut module = parse_module(&format!("module m\n{source}")).unwrap();
+    crate::mono::specialize_module(&mut module);
+    module
+}
+
+fn lower_reductions(source: &str) -> (Option<SsaFn>, SsaFn) {
+    let module = reduction_module(source);
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected function")
+    };
+    let lowering = SsaLowering::new(&module);
+    let direct = lowering.for_codegen_with_proof(f, false);
+    let full = lowering.lower_full(f, false, &mut 0).unwrap().0;
+    (direct, full)
+}
+
+fn check_reductions(source: &str, check: impl Fn(&[AffineReduction], &str)) {
+    let (direct, full) = lower_reductions(source);
+    for (path, ssa) in [("direct", direct.unwrap()), ("full", full)] {
+        let hits: Vec<_> = ssa.affine_reductions().into_values().collect();
+        check(&hits, &format!("{path}: {source}"));
+    }
+}
+
+#[test]
+fn affine_kernels_keep_the_right_lanes_and_scale_the_offset() {
+    use affine::LaneFilter;
+    use LaneTest::*;
+    let filter = |bits, test, with, keeps_passing| {
+        Some(LaneFilter {
+            bits,
+            test,
+            with,
+            keeps_passing,
+        })
+    };
+    for (body, a, b, keeps, lanes) in [
+        (
+            "v.filter(|x| 8 < x).map(|x| (x +% 3) *% 5).fold(7, |a, y| a +% y)",
+            5,
+            15,
+            Some(true),
+            filter(None, Gt, 8, true),
+        ),
+        (
+            "v.filter(|x| x % 2 == 0).map(|x| (x << 2) +% 5).fold(7, |a, y| a +% y)",
+            4,
+            5,
+            Some(true),
+            filter(None, Bits, 1, false),
+        ),
+        (
+            "v.filter(|x| (x & 7) == 3).fold(7, |a, y| a +% y)",
+            1,
+            0,
+            Some(true),
+            filter(Some(7), Eq, 3, true),
+        ),
+        (
+            "v.filter(|x| x < 20).map(|x| x * 3 + 1).fold(7, |a, y| a +% y)",
+            3,
+            1,
+            Some(true),
+            filter(None, Ge, 20, false),
+        ),
+        (
+            "let mut acc = 7;
+             for i in 0..v.len() {
+                 let x = v.get(i);
+                 if x < 8 {} else { acc = acc +% (x *% 5 +% 2); }
+             }
+             acc",
+            5,
+            2,
+            Some(false),
+            filter(None, Ge, 8, true),
+        ),
+        ("v.map(|x| x *% 5).fold(7, |a, y| a +% y)", 5, 0, None, None),
+    ] {
+        let source = format!("fn f(v: Vec<u64>) -> u64 {{ {body} }}");
+        check_reductions(&source, |hits, case| {
+            let [r] = hits else {
+                panic!("{case}: {hits:?}")
+            };
+            let map = Affine { a, b };
+            assert_eq!(r.map, map, "{case}");
+            assert_eq!(r.guard.map(|g| g.keeps), keeps, "{case}");
+            assert_eq!(
+                r.kernel,
+                Some(AffineKernel { filter: lanes, map }),
+                "{case}"
+            );
+        });
+    }
+}
+
+#[test]
+fn an_affine_sum_can_have_a_filter_the_lanes_cannot_compute() {
+    let no_kernel = |hits: &[AffineReduction], case: &str| {
+        let [r] = hits else {
+            panic!("{case}: {hits:?}")
+        };
+        assert_eq!(r.map, Affine { a: 3, b: 1 }, "{case}");
+        assert_eq!(r.guard.map(|g| g.keeps), Some(true), "{case}");
+        assert_eq!(r.kernel, None, "{case}");
+    };
+    let source = |guard| {
+        format!(
+            "fn f(v: Vec<u64>, k: u64) -> u64 {{
+            v.filter(|x| {guard}).map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)
+        }}"
+        )
+    };
+    for guard in ["x % 3 == 0", "x < k"] {
+        check_reductions(&source(guard), no_kernel);
+    }
+    // Comparing an unsigned vector element with a negative literal needs full SSA.
+    let (_, full) = lower_reductions(&source("x < -1"));
+    let hits: Vec<_> = full.affine_reductions().into_values().collect();
+    no_kernel(&hits, "x < -1");
+}
+
+#[test]
+fn affine_reductions_require_safe_integer_sums_and_independent_elements() {
+    let none = |hits: &[AffineReduction], case: &str| assert!(hits.is_empty(), "{case}: {hits:?}");
+    for source in [
+        "fn f(v: Vec<u64>) -> u64 { v.map(|x| x * 5).fold(7, |a, y| a +% y) }",
+        "fn f(v: Vec<u64>) -> u64 { v.fold(7, |a, y| a + y) }",
+        "fn f(v: Vec<u64>) -> u64 { v.fold(7, |a, y| a ^ y) }",
+        "fn f(v: Vec<f64>) -> f64 { v.fold(1.0, |a, y| a + y) }",
+        "fn f(v: Vec<u64>) -> u64 { v.map(|x| x *% x).fold(7, |a, y| a +% y) }",
+    ] {
+        check_reductions(source, none);
+    }
+    for body in [
+        "acc = acc +% (x +% i);",
+        "if acc < x { acc = acc +% x; }",
+        "if acc +% x < 100 { acc = acc +% x; }",
+        "let y = acc + x; acc = acc +% x;",
+        "acc = acc +% x; n = n -% 1;",
+    ] {
+        let source = format!(
+            "fn f(v: Vec<u64>) -> u64 {{
+                let mut n = v.len();
+                let mut acc = 7;
+                let mut i = 0;
+                while i < n {{ let x = v.get(i); {body} i = i + 1; }}
+                acc
+            }}"
+        );
+        check_reductions(&source, none);
+    }
+}
+
+fn llvm_reductions(body: &str) -> [SsaFn; 2] {
+    let module = reduction_module(&format!("fn sum(v: Vec<u64>) -> u64 {{ {body} }}"));
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected function")
+    };
+    let lowering = SsaLowering::new(&module);
+    let mut direct = lowering.promoted_optimized(f).unwrap();
+    direct.if_convert_diamonds();
+    direct.run_copy_prop_and_dce();
+    direct.merge_linear_blocks();
+    [direct, lowering.lower_full(f, false, &mut 0).unwrap().0]
+}
+
+#[test]
+fn hoisting_counts_only_filtered_offsets_and_wraps_the_new_sums() {
+    for (body, phis) in [
+        (
+            "v.filter(|x| x < 20).map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)",
+            3,
+        ),
+        (
+            "v.filter(|x| x < 20).map(|x| x * 3 + 1).fold(7, |a, y| a +% y)",
+            3,
+        ),
+        (
+            "v.filter(|x| x < 20).map(|x| x *% 5).fold(7, |a, y| a +% y)",
+            2,
+        ),
+        ("v.map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)", 2),
+    ] {
+        for mut ssa in llvm_reductions(body) {
+            let reductions = ssa.affine_reductions();
+            assert_eq!(reductions.len(), 1, "{body}");
+            let r = reductions.values().next().unwrap();
+            let first_new = ssa.next_val;
+            ssa.hoist_affine_maps();
+            ssa.verify_ssa().unwrap();
+
+            assert_eq!(ssa.blocks[r.header].phis.len(), phis, "{body}");
+            assert!(
+                !ssa.blocks[r.body].insts.iter().any(|i| matches!(
+                    i.op,
+                    SsaOp::BinOp {
+                        op: BinOp::Mul | BinOp::WrapMul,
+                        ..
+                    }
+                )),
+                "{body}"
+            );
+            let mut adds = 0;
+            let mut products = 0;
+            for inst in instructions(&ssa).filter(|i| i.id >= first_new) {
+                let SsaOp::BinOp { op, .. } = inst.op else {
+                    continue;
+                };
+                assert!(!ssa.proven_ops.contains(&inst.id), "{body}");
+                match op {
+                    BinOp::WrapAdd => adds += 1,
+                    BinOp::WrapMul => products += 1,
+                    BinOp::WrapSub if r.guard.is_none() => {}
+                    _ => panic!("{body}: unexpected {op:?}"),
+                }
+            }
+            // One product for the elements and, if needed, one for the offset.
+            let terms = 1 + usize::from(r.map.b != 0);
+            assert_eq!(products, terms, "{body}");
+            assert_eq!(adds, phis - 1 + terms, "{body}");
+        }
+    }
+}
+
+#[test]
+fn hoisting_leaves_cheap_maps_and_possible_faults_alone() {
+    for chain in [
+        "filter(|x| x > 8)",
+        "filter(|x| x > 8).map(|x| x +% 5)",
+        "filter(|x| x > 8).map(|x| 1 -% x)",
+        "map(|x| x)",
+        "map(|x| x * 3 + 1)",
+    ] {
+        let body = format!("v.{chain}.fold(7, |a, y| a +% y)");
+        for mut ssa in llvm_reductions(&body) {
+            let before = ssa.dump();
+            ssa.hoist_affine_maps();
+            ssa.verify_ssa().unwrap();
+            assert_eq!(ssa.dump(), before, "{body}");
+        }
+    }
+}
+
+#[test]
+fn hoisting_rewrites_both_sums_when_one_seeds_the_next() {
+    let body = "let first = v.filter(|x| x > 8).map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y);
+                v.filter(|x| x < 12).map(|x| x *% 5 +% 2).fold(first, |a, y| a +% y)";
+    for mut ssa in llvm_reductions(body) {
+        let reductions = ssa.affine_reductions();
+        assert_eq!(reductions.len(), 2);
+        ssa.hoist_affine_maps();
+        ssa.verify_ssa().unwrap();
+        for r in reductions.values() {
+            assert_eq!(ssa.blocks[r.header].phis.len(), 3);
+        }
+    }
+}

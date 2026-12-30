@@ -1,0 +1,56 @@
+name: Paired performance
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'runtime/**'
+      - 'bench/performance/**'
+      - '.github/workflows/performance.yml'
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: Reject confirmed regressions only on a stable host
+        type: choice
+        options: [advisory, enforce]
+        default: advisory
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y z3 clang libsqlite3-dev
+      - run: python3 -m unittest discover -s bench/performance -p test_gate.py
+      - name: Build the first parent and the proposed revision
+        run: |
+          mkdir "$RUNNER_TEMP/base"
+          git archive HEAD^ | tar -x -C "$RUNNER_TEMP/base"
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked)
+          cargo build --release --locked
+      - name: Compare compiler and runtime
+        env:
+          MODE: ${{ inputs.gate || 'advisory' }}
+        run: |
+          pairs=21
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then pairs=101; fi
+          python3 bench/performance/compare.py "$RUNNER_TEMP/base/target/release/axiom" \
+            target/release/axiom --case many --case checked_map --case vector_loops \
+            --case affine --case channel --case map_reads --case scan \
+            --runs "$pairs" --gate "$MODE" --report paired.json > samples.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-linux
+          path: |
+            paired.json
+            samples.csv
