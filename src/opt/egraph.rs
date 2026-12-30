@@ -78,10 +78,10 @@ impl OptStats {
 
 type EId = usize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ENode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ENode<'e> {
     Const(i128),
-    Var(String),
+    Var(&'e str),
     Add(EId, EId),
     Sub(EId, EId),
     Mul(EId, EId),
@@ -94,14 +94,14 @@ enum ENode {
     BitXor(EId, EId),
 }
 
-struct EGraph {
+struct EGraph<'e> {
     parent: Vec<EId>,
-    classes: BTreeMap<EId, Vec<ENode>>,
-    memo: HashMap<ENode, EId>,
+    classes: BTreeMap<EId, Vec<ENode<'e>>>,
+    memo: HashMap<ENode<'e>, EId>,
     worklist: Vec<EId>,
 }
 
-impl EGraph {
+impl<'e> EGraph<'e> {
     fn new() -> Self {
         EGraph {
             parent: Vec::new(),
@@ -120,10 +120,10 @@ impl EGraph {
         id
     }
 
-    fn canonicalize(&mut self, node: &ENode) -> ENode {
+    fn canonicalize(&mut self, node: &ENode<'e>) -> ENode<'e> {
         match node {
             ENode::Const(c) => ENode::Const(*c),
-            ENode::Var(s) => ENode::Var(s.clone()),
+            ENode::Var(s) => ENode::Var(s),
             ENode::Add(a, b) => ENode::Add(self.find(*a), self.find(*b)),
             ENode::Sub(a, b) => ENode::Sub(self.find(*a), self.find(*b)),
             ENode::Mul(a, b) => ENode::Mul(self.find(*a), self.find(*b)),
@@ -137,14 +137,14 @@ impl EGraph {
         }
     }
 
-    fn add(&mut self, node: ENode) -> EId {
+    fn add(&mut self, node: ENode<'e>) -> EId {
         let canon = self.canonicalize(&node);
         if let Some(&id) = self.memo.get(&canon) {
             return self.find(id);
         }
         let id = self.parent.len();
         self.parent.push(id);
-        self.classes.insert(id, vec![canon.clone()]);
+        self.classes.insert(id, vec![canon]);
         self.memo.insert(canon, id);
         id
     }
@@ -224,228 +224,227 @@ impl EGraph {
     }
 
     /// Run bounded equality saturation until fixed point (or 8 iterations / 256 classes cap).
-    fn saturate(&mut self) {
-        for _iter in 0..8 {
+    fn saturate(&mut self) -> bool {
+        for iter in 0..8 {
             if self.classes.len() > 256 {
                 break;
             }
             let mut merges: Vec<(EId, ENode)> = Vec::new();
             let mut direct_unions: Vec<(EId, EId)> = Vec::new();
 
-            let snapshot: Vec<(EId, Vec<ENode>)> =
-                self.classes.iter().map(|(k, v)| (*k, v.clone())).collect();
-
-            for (cid, nodes) in &snapshot {
-                for node in nodes {
-                    match *node {
-                        ENode::Add(a, b) => {
-                            // Constant folding
-                            if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if let Some(s) =
-                                    ca.checked_add(cb).filter(|&v| v <= u64::MAX as i128)
-                                {
-                                    merges.push((*cid, ENode::Const(s)));
-                                }
-                            }
-                            // Identity: x + 0 == x
-                            if self.const_val(b) == Some(0) {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(a) == Some(0) {
-                                direct_unions.push((*cid, b));
-                            }
-                            // Commutativity
-                            merges.push((*cid, ENode::Add(b, a)));
-                            // Associative constant folding: (x + c1) + c2 => x + (c1 + c2)
-                            if let Some(c2) = self.const_val(b) {
-                                if let Some(anodes) = self.classes.get(&a).cloned() {
-                                    for an in anodes {
-                                        if let ENode::Add(x, y) = an {
-                                            if let Some(c1) = self.const_val(y) {
-                                                if let Some(s) = c1
-                                                    .checked_add(c2)
-                                                    .filter(|&v| v <= u64::MAX as i128)
-                                                {
-                                                    let cs = self.add(ENode::Const(s));
-                                                    merges.push((*cid, ENode::Add(x, cs)));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Factoring: (k * x) + (k * y) => k * (x + y) (eliminates a multiply!)
-                            if let (Some(anodes), Some(bnodes)) =
-                                (self.classes.get(&a), self.classes.get(&b))
-                            {
-                                let a_muls: Vec<(EId, EId)> = anodes
-                                    .iter()
-                                    .filter_map(|n| match *n {
-                                        ENode::Mul(x, y) => Some((x, y)),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                let b_muls: Vec<(EId, EId)> = bnodes
-                                    .iter()
-                                    .filter_map(|n| match *n {
-                                        ENode::Mul(x, y) => Some((x, y)),
-                                        _ => None,
-                                    })
-                                    .collect();
-                                for (ax, ay) in &a_muls {
-                                    for (bx, by) in &b_muls {
-                                        // An arbitrary k may be zero, in which case a+b
-                                        // could overflow even though both products are zero.
-                                        if ax == bx && self.const_val(*ax).is_some_and(|k| k > 0) {
-                                            let sum = self.add(ENode::Add(*ay, *by));
-                                            merges.push((*cid, ENode::Mul(*ax, sum)));
-                                        }
-                                    }
-                                }
+            let mut snapshot = Vec::with_capacity(self.memo.len());
+            for (&cid, nodes) in &self.classes {
+                snapshot.extend(nodes.iter().map(|&node| (cid, node)));
+            }
+            for (cid, node) in &snapshot {
+                match *node {
+                    ENode::Add(a, b) => {
+                        // Constant folding
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
+                            if let Some(s) = ca.checked_add(cb).filter(|&v| v <= u64::MAX as i128) {
+                                merges.push((*cid, ENode::Const(s)));
                             }
                         }
-                        ENode::Sub(a, b) => {
-                            if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if let Some(d) = ca.checked_sub(cb) {
-                                    if d >= 0 {
-                                        merges.push((*cid, ENode::Const(d)));
-                                    }
-                                }
-                            }
-                            if self.const_val(b) == Some(0) {
-                                direct_unions.push((*cid, a));
-                            }
-                            if a == b {
-                                merges.push((*cid, ENode::Const(0)));
-                            }
-                        }
-                        ENode::Mul(a, b) => {
-                            if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if let Some(p) =
-                                    ca.checked_mul(cb).filter(|&v| v <= u64::MAX as i128)
-                                {
-                                    merges.push((*cid, ENode::Const(p)));
-                                }
-                            }
-                            if self.const_val(b) == Some(0) || self.const_val(a) == Some(0) {
-                                merges.push((*cid, ENode::Const(0)));
-                            }
-                            if self.const_val(b) == Some(1) {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(a) == Some(1) {
-                                direct_unions.push((*cid, b));
-                            }
-                            merges.push((*cid, ENode::Mul(b, a)));
-                            // Strength reduction: x * 2^k => x << k (6 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b) {
-                                if c > 1 && (c & (c - 1)) == 0 {
-                                    let shift = c.trailing_zeros() as i128;
-                                    if shift <= 63 && self.fits_before_shift(a, shift as u32) {
-                                        let cs = self.add(ENode::Const(shift));
-                                        merges.push((*cid, ENode::Shl(a, cs)));
-                                    }
-                                }
-                            }
-                            // Associative constant folding: (x * c1) * c2 => x * (c1 * c2)
-                            if let Some(c2) = self.const_val(b) {
-                                if let Some(anodes) = self.classes.get(&a).cloned() {
-                                    for an in anodes {
-                                        if let ENode::Mul(x, y) = an {
-                                            if let Some(c1) = self.const_val(y) {
-                                                if let Some(p) = c1
-                                                    .checked_mul(c2)
-                                                    .filter(|&v| v <= u64::MAX as i128)
-                                                {
-                                                    let cp = self.add(ENode::Const(p));
-                                                    merges.push((*cid, ENode::Mul(x, cp)));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ENode::Div(a, b) => {
-                            if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if cb != 0 {
-                                    merges.push((*cid, ENode::Const(ca / cb)));
-                                }
-                            }
-                            if self.const_val(b) == Some(1) {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(a) == Some(0)
-                                && self.const_val(b).map(|v| v != 0).unwrap_or(false)
-                            {
-                                merges.push((*cid, ENode::Const(0)));
-                            }
-                            // Strength reduction: x / 2^k => x >> k (24 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b) {
-                                if c > 1 && (c & (c - 1)) == 0 {
-                                    let shift = c.trailing_zeros() as i128;
-                                    if shift <= 60 {
-                                        let cs = self.add(ENode::Const(shift));
-                                        merges.push((*cid, ENode::Shr(a, cs)));
-                                    }
-                                }
-                            }
-                        }
-                        ENode::Mod(a, b) => {
-                            if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if cb != 0 {
-                                    merges.push((*cid, ENode::Const(ca % cb)));
-                                }
-                            }
-                            if self.const_val(b) == Some(1) {
-                                merges.push((*cid, ENode::Const(0)));
-                            }
-                            // Strength reduction: x % 2^k => x & (2^k - 1) (24 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b) {
-                                if c > 1 && (c & (c - 1)) == 0 && c <= (1i128 << 60) {
-                                    let mask = self.add(ENode::Const(c - 1));
-                                    merges.push((*cid, ENode::BitAnd(a, mask)));
-                                }
-                            }
-                        }
-                        ENode::BitAnd(a, b) => {
-                            if a == b {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(b) == Some(0) || self.const_val(a) == Some(0) {
-                                merges.push((*cid, ENode::Const(0)));
-                            }
-                        }
-                        ENode::BitOr(a, b) => {
-                            if a == b {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(b) == Some(0) {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(a) == Some(0) {
-                                direct_unions.push((*cid, b));
-                            }
-                        }
-                        ENode::BitXor(a, b) => {
-                            if a == b {
-                                merges.push((*cid, ENode::Const(0)));
-                            }
-                            if self.const_val(b) == Some(0) {
-                                direct_unions.push((*cid, a));
-                            }
-                            if self.const_val(a) == Some(0) {
-                                direct_unions.push((*cid, b));
-                            }
-                        }
-                        ENode::Shl(a, b) | ENode::Shr(a, b) if self.const_val(b) == Some(0) => {
+                        // Identity: x + 0 == x
+                        if self.const_val(b) == Some(0) {
                             direct_unions.push((*cid, a));
                         }
-                        _ => {}
+                        if self.const_val(a) == Some(0) {
+                            direct_unions.push((*cid, b));
+                        }
+                        // Commutativity
+                        merges.push((*cid, ENode::Add(b, a)));
+                        // Associative constant folding: (x + c1) + c2 => x + (c1 + c2)
+                        if let Some(c2) = self.const_val(b) {
+                            if let Some(anodes) = self.classes.get(&a).cloned() {
+                                for an in anodes {
+                                    if let ENode::Add(x, y) = an {
+                                        if let Some(c1) = self.const_val(y) {
+                                            if let Some(s) = c1
+                                                .checked_add(c2)
+                                                .filter(|&v| v <= u64::MAX as i128)
+                                            {
+                                                let cs = self.add(ENode::Const(s));
+                                                merges.push((*cid, ENode::Add(x, cs)));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Factoring: (k * x) + (k * y) => k * (x + y) (eliminates a multiply!)
+                        if let (Some(anodes), Some(bnodes)) =
+                            (self.classes.get(&a), self.classes.get(&b))
+                        {
+                            let a_muls: Vec<(EId, EId)> = anodes
+                                .iter()
+                                .filter_map(|n| match *n {
+                                    ENode::Mul(x, y) => Some((x, y)),
+                                    _ => None,
+                                })
+                                .collect();
+                            let b_muls: Vec<(EId, EId)> = bnodes
+                                .iter()
+                                .filter_map(|n| match *n {
+                                    ENode::Mul(x, y) => Some((x, y)),
+                                    _ => None,
+                                })
+                                .collect();
+                            for (ax, ay) in &a_muls {
+                                for (bx, by) in &b_muls {
+                                    // An arbitrary k may be zero, in which case a+b
+                                    // could overflow even though both products are zero.
+                                    if ax == bx && self.const_val(*ax).is_some_and(|k| k > 0) {
+                                        let sum = self.add(ENode::Add(*ay, *by));
+                                        merges.push((*cid, ENode::Mul(*ax, sum)));
+                                    }
+                                }
+                            }
+                        }
                     }
+                    ENode::Sub(a, b) => {
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
+                            if let Some(d) = ca.checked_sub(cb) {
+                                if d >= 0 {
+                                    merges.push((*cid, ENode::Const(d)));
+                                }
+                            }
+                        }
+                        if self.const_val(b) == Some(0) {
+                            direct_unions.push((*cid, a));
+                        }
+                        if a == b {
+                            merges.push((*cid, ENode::Const(0)));
+                        }
+                    }
+                    ENode::Mul(a, b) => {
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
+                            if let Some(p) = ca.checked_mul(cb).filter(|&v| v <= u64::MAX as i128) {
+                                merges.push((*cid, ENode::Const(p)));
+                            }
+                        }
+                        if self.const_val(b) == Some(0) || self.const_val(a) == Some(0) {
+                            merges.push((*cid, ENode::Const(0)));
+                        }
+                        if self.const_val(b) == Some(1) {
+                            direct_unions.push((*cid, a));
+                        }
+                        if self.const_val(a) == Some(1) {
+                            direct_unions.push((*cid, b));
+                        }
+                        merges.push((*cid, ENode::Mul(b, a)));
+                        // Strength reduction: x * 2^k => x << k (6 cycles -> 1 cycle!)
+                        if let Some(c) = self.const_val(b) {
+                            if c > 1 && (c & (c - 1)) == 0 {
+                                let shift = c.trailing_zeros() as i128;
+                                if shift <= 63 && self.fits_before_shift(a, shift as u32) {
+                                    let cs = self.add(ENode::Const(shift));
+                                    merges.push((*cid, ENode::Shl(a, cs)));
+                                }
+                            }
+                        }
+                        // Associative constant folding: (x * c1) * c2 => x * (c1 * c2)
+                        if let Some(c2) = self.const_val(b) {
+                            if let Some(anodes) = self.classes.get(&a).cloned() {
+                                for an in anodes {
+                                    if let ENode::Mul(x, y) = an {
+                                        if let Some(c1) = self.const_val(y) {
+                                            if let Some(p) = c1
+                                                .checked_mul(c2)
+                                                .filter(|&v| v <= u64::MAX as i128)
+                                            {
+                                                let cp = self.add(ENode::Const(p));
+                                                merges.push((*cid, ENode::Mul(x, cp)));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ENode::Div(a, b) => {
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
+                            if cb != 0 {
+                                merges.push((*cid, ENode::Const(ca / cb)));
+                            }
+                        }
+                        if self.const_val(b) == Some(1) {
+                            direct_unions.push((*cid, a));
+                        }
+                        if self.const_val(a) == Some(0)
+                            && self.const_val(b).map(|v| v != 0).unwrap_or(false)
+                        {
+                            merges.push((*cid, ENode::Const(0)));
+                        }
+                        // Strength reduction: x / 2^k => x >> k (24 cycles -> 1 cycle!)
+                        if let Some(c) = self.const_val(b) {
+                            if c > 1 && (c & (c - 1)) == 0 {
+                                let shift = c.trailing_zeros() as i128;
+                                if shift <= 60 {
+                                    let cs = self.add(ENode::Const(shift));
+                                    merges.push((*cid, ENode::Shr(a, cs)));
+                                }
+                            }
+                        }
+                    }
+                    ENode::Mod(a, b) => {
+                        if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
+                            if cb != 0 {
+                                merges.push((*cid, ENode::Const(ca % cb)));
+                            }
+                        }
+                        if self.const_val(b) == Some(1) {
+                            merges.push((*cid, ENode::Const(0)));
+                        }
+                        // Strength reduction: x % 2^k => x & (2^k - 1) (24 cycles -> 1 cycle!)
+                        if let Some(c) = self.const_val(b) {
+                            if c > 1 && (c & (c - 1)) == 0 && c <= (1i128 << 60) {
+                                let mask = self.add(ENode::Const(c - 1));
+                                merges.push((*cid, ENode::BitAnd(a, mask)));
+                            }
+                        }
+                    }
+                    ENode::BitAnd(a, b) => {
+                        if a == b {
+                            direct_unions.push((*cid, a));
+                        }
+                        if self.const_val(b) == Some(0) || self.const_val(a) == Some(0) {
+                            merges.push((*cid, ENode::Const(0)));
+                        }
+                    }
+                    ENode::BitOr(a, b) => {
+                        if a == b {
+                            direct_unions.push((*cid, a));
+                        }
+                        if self.const_val(b) == Some(0) {
+                            direct_unions.push((*cid, a));
+                        }
+                        if self.const_val(a) == Some(0) {
+                            direct_unions.push((*cid, b));
+                        }
+                    }
+                    ENode::BitXor(a, b) => {
+                        if a == b {
+                            merges.push((*cid, ENode::Const(0)));
+                        }
+                        if self.const_val(b) == Some(0) {
+                            direct_unions.push((*cid, a));
+                        }
+                        if self.const_val(a) == Some(0) {
+                            direct_unions.push((*cid, b));
+                        }
+                    }
+                    ENode::Shl(a, b) | ENode::Shr(a, b) if self.const_val(b) == Some(0) => {
+                        direct_unions.push((*cid, a));
+                    }
+                    _ => {}
                 }
             }
 
+            // Without any rewrite, the input already has the only possible cost.
+            if merges.is_empty() && direct_unions.is_empty() {
+                return iter != 0;
+            }
             let prev_classes = self.classes.len();
             let prev_memo = self.memo.len();
             for (cid, enode) in merges {
@@ -460,10 +459,11 @@ impl EGraph {
                 break;
             }
         }
+        true
     }
 
     /// Cost-guided global extraction (hardware latency weights: Const/Var=1, Add/Sub=2, Mul=6, Div/Mod=24)
-    fn extract(&mut self, root: EId, span: Span) -> (Expr, usize) {
+    fn extract_cheaper(&mut self, root: EId, span: Span, before: usize) -> Option<(Expr, usize)> {
         let mut best: BTreeMap<EId, (usize, ENode)> = BTreeMap::new();
         for _ in 0..16 {
             let mut changed = false;
@@ -472,7 +472,7 @@ impl EGraph {
                     if let Some(c) = node_cost(node, &best) {
                         let better = best.get(&cid).map(|(old, _)| c < *old).unwrap_or(true);
                         if better {
-                            best.insert(cid, (c, node.clone()));
+                            best.insert(cid, (c, *node));
                             changed = true;
                         }
                     }
@@ -483,9 +483,8 @@ impl EGraph {
             }
         }
         let r = self.find(root);
-        let cost = best.get(&r).map(|(c, _)| *c).unwrap_or(100);
-        let expr = rebuild_expr(r, &best, span, 0);
-        (expr, cost)
+        let cost = best.get(&r)?.0;
+        (cost < before).then(|| (rebuild_expr(r, &best, span, 0), cost))
     }
 }
 
@@ -509,7 +508,7 @@ fn rebuild_expr(id: EId, best: &BTreeMap<EId, (usize, ENode)>, span: Span, depth
     }
     match best.get(&id).map(|(_, n)| n) {
         Some(ENode::Const(c)) => Expr::IntLit(*c, span),
-        Some(ENode::Var(s)) => Expr::Var(s.clone(), span),
+        Some(ENode::Var(s)) => Expr::Var((*s).to_owned(), span),
         Some(ENode::Add(a, b)) => Expr::Binary {
             op: BinOp::Add,
             lhs: Box::new(rebuild_expr(*a, best, span, depth + 1)),
@@ -574,27 +573,30 @@ fn rebuild_expr(id: EId, best: &BTreeMap<EId, (usize, ENode)>, span: Span, depth
     }
 }
 
-fn expr_cost(e: &Expr) -> usize {
+// Reject unsupported subtrees and oversized inputs before interning any nodes.
+fn input_cost(e: &Expr, remaining: &mut usize) -> Option<usize> {
+    *remaining = remaining.checked_sub(1)?;
     match e {
-        Expr::IntLit(_, _) | Expr::Var(_, _) => 1,
+        Expr::IntLit(v, _) if u64::try_from(*v).is_ok() => Some(1),
+        Expr::Var(_, _) => Some(1),
         Expr::Binary { op, lhs, rhs, .. } => {
             let op_c = match op {
                 BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => 1,
                 BinOp::Add | BinOp::Sub => 2,
                 BinOp::Mul => 6,
                 BinOp::Div | BinOp::Mod => 24,
-                _ => 2,
+                _ => return None,
             };
-            op_c + expr_cost(lhs) + expr_cost(rhs)
+            Some(op_c + input_cost(lhs, remaining)? + input_cost(rhs, remaining)?)
         }
-        _ => 10,
+        _ => None,
     }
 }
 
-fn lower_to_egraph(e: &Expr, eg: &mut EGraph) -> Option<EId> {
+fn lower_to_egraph<'e>(e: &'e Expr, eg: &mut EGraph<'e>) -> Option<EId> {
     match e {
         Expr::IntLit(v, _) if u64::try_from(*v).is_ok() => Some(eg.add(ENode::Const(*v))),
-        Expr::Var(s, _) => Some(eg.add(ENode::Var(s.clone()))),
+        Expr::Var(s, _) => Some(eg.add(ENode::Var(s))),
         Expr::Binary { op, lhs, rhs, .. } => {
             let a = lower_to_egraph(lhs, eg)?;
             let b = lower_to_egraph(rhs, eg)?;
@@ -617,26 +619,13 @@ fn lower_to_egraph(e: &Expr, eg: &mut EGraph) -> Option<EId> {
     }
 }
 
-fn expr_node_count(e: &Expr) -> usize {
-    match e {
-        Expr::Binary { lhs, rhs, .. } => 1 + expr_node_count(lhs) + expr_node_count(rhs),
-        Expr::Unary { expr, .. } => 1 + expr_node_count(expr),
-        _ => 1,
-    }
-}
-
 /// Optimize a pure arithmetic expression over `u64` variables using E-Graph equality saturation,
 /// validating both the result bits and first arithmetic fault with Z3.
 pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
-    optimize_int_expr(expr, true)
+    optimize_int_expr(expr, || true)
 }
 
-fn optimize_int_expr(expr: &Expr, unsigned: bool) -> Option<(Expr, usize, usize)> {
-    // Scope information only proves u64. Other leaves can be i64, mixed
-    // signed/unsigned or floating point; applying u64 laws to them is unsound.
-    if !unsigned {
-        return None;
-    }
+fn optimize_int_expr(expr: &Expr, unsigned: impl FnOnce() -> bool) -> Option<(Expr, usize, usize)> {
     // Only run on compound arithmetic expressions within combinatorial saturation budget
     let Expr::Binary { op, lhs, rhs, .. } = expr else {
         return None;
@@ -657,16 +646,22 @@ fn optimize_int_expr(expr: &Expr, unsigned: bool) -> Option<(Expr, usize, usize)
         ) if a != b => true,
         _ => false,
     };
-    if is_trivial_irreducible || expr_node_count(expr) > 24 {
+    if is_trivial_irreducible {
         return None;
     }
-    let before = expr_cost(expr);
+    let before = input_cost(expr, &mut 24)?;
+    // Only ask for type information on bounded candidates. Applying u64 laws
+    // to mixed or signed operands would be unsound.
+    if !unsigned() {
+        return None;
+    }
     let mut eg = EGraph::new();
     let root = lower_to_egraph(expr, &mut eg)?;
-    eg.saturate();
-    let (best_expr, after) = eg.extract(root, expr.span());
-    let better = after < before && checked::equivalent(expr, &best_expr);
-    better.then_some((best_expr, before, after))
+    if !eg.saturate() {
+        return None;
+    }
+    let (best_expr, after) = eg.extract_cheaper(root, expr.span(), before)?;
+    checked::equivalent(expr, &best_expr).then_some((best_expr, before, after))
 }
 
 /// Z3 Translation Validation for GPU kernel fusion:

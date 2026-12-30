@@ -195,7 +195,7 @@ fn opt_expr_recursive(
     scope: &mut U64Scope<'_>,
     stats: &mut OptStats,
 ) {
-    if let Some((better, before, after)) = optimize_int_expr(expr, scope.is_u64(expr)) {
+    if let Some((better, before, after)) = optimize_int_expr(expr, || scope.is_u64(expr)) {
         *expr = better;
         stats.exprs_optimized += 1;
         stats.cost_before += before;
