@@ -2800,12 +2800,8 @@ fn prove_all() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     let mut proven: u64 = 0;
-    let mut checked: u64 = 0;
     let mut fi: u64 = 0;
     while fi < Fns.len() {
-        if Fns[fi].req_head != 0 {
-            checked += 1;
-        }
         if Fns[fi].ens_head != 0 {
             let calls = check_provable(fi);
             let answer = solve(fi);
@@ -2823,13 +2819,40 @@ fn prove_all() -> u64
         }
         fi += 1;
     }
+    proven
+}
+
+// The prover reads only functions with `ensures`. A call from another function has no proof of
+// `requires`: the program checks it when it runs, and `--verify-only` has no run, so it refuses.
+fn report_proofs(proven: u64, verify_only: bool)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+{
+    let mut count: u64 = 0;
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        let mut nid = Fns[fi].first_node;
+        while Fns[fi].ens_head == 0 && nid < Fns[fi].last_node {
+            let is_method = AstNodes[nid].kind == 7 && AstNodes[nid].d == 4;
+            if (is_method || AstNodes[nid].kind == 4) && Fns[AstNodes[nid].e].req_head != 0 {
+                let mut name = AstNodes[nid].tok;
+                if is_method {
+                    name = AstNodes[nid].a;
+                }
+                if verify_only {
+                    refuse_name(name, "UNPROVEN `requires` of ", ": the caller has no `ensures`, so only a run checks it");
+                }
+                count += 1;
+            }
+            nid += 1;
+        }
+        fi += 1;
+    }
     if proven > 0 {
         Console.print("[axiomc-self] Z3 Formal Verification: PROVEN functions:", proven);
     }
-    if checked > 0 {
-        Console.print("[axiomc-self] `requires` is not proven where a function without `ensures` calls; each call checks it when it runs. Functions:", checked);
+    if count > 0 {
+        Console.print("[axiomc-self] UNPROVEN `requires` at calls from functions without `ensures`, checked when the program runs:", count);
     }
-    proven
 }
 
 // ============================================================================
@@ -5269,6 +5292,7 @@ fn compile(mode: str, in_path: str, out_path: str)
     check_all();
     State[0].code = 5;
     let proven = prove_all();
+    report_proofs(proven, is_mode(mode, "--verify-only"));
 
     if is_mode(mode, "--verify-only") {
         Console.print("[axiomc-self] VERIFY OK | modules:", LoadedMods.len(), "| tokens:", tokens, "| fns:", Fns.len());

@@ -667,6 +667,8 @@ fn a_contract_is_proven_only_if_it_holds() {
         // Only the contract of a callee counts.
         (calls(&format!("{positive} {{ x }}"), &format!("{one} {{ g(x) }}")), weak),
         (calls("{ if x > 0 { return x; } 1 }", &format!("{one} {{ g(x) }}")), weak),
+        // Nothing runs here that could check a `requires` which has no proof.
+        (calls(&format!("{positive} {{ x }}"), "{ g(0) }"), "t:3:23: UNPROVEN `requires` of `g`"),
     ];
     #[rustfmt::skip]
     let kept = [
