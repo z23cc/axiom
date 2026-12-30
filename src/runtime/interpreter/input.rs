@@ -66,7 +66,7 @@ impl Interpreter<'_> {
             Input::Map(_, entries) => {
                 let (key_ty, value_ty) = crate::check::parse_map_kv_tys(&ty.display())
                     .unwrap_or((TypeExpr::U64, TypeExpr::U64));
-                let mut map = BTreeMap::new();
+                let mut map = OrderedMap::default();
                 for (key, value) in entries {
                     if let Ok(key) = MapKey::new(self.place(key, &key_ty)) {
                         map.insert(key, self.place(value, &value_ty));

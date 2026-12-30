@@ -973,30 +973,16 @@ impl<'a> Interpreter<'a> {
                 }
                 if let Some(Value::MapHandle(mid)) = place {
                     if method == "keys" {
-                        let keys: Vec<MapKey> = self
-                            .world
-                            .maps
-                            .get(mid)
-                            .ok_or_else(|| RuntimeFault::RuntimeError("invalid Map handle".into()))?
-                            .keys()
-                            .cloned()
-                            .collect();
-                        let keys = keys.into_iter().map(|key| match key {
-                            MapKey::Int(n) => Value::U64(n),
-                            MapKey::Str(s) => Value::Str(s),
+                        let keys = self.world.maps[mid].iter().map(|(key, _)| match key {
+                            MapKey::Int(n) => Value::U64(*n),
+                            MapKey::Str(s) => Value::Str(s.clone()),
                         });
                         let keys = Vector::literal(&keys.collect::<Vec<_>>())?;
                         return Ok(self.world.new_vec(keys));
                     }
                     if method == "values" {
-                        let vals: Vec<Value> = self
-                            .world
-                            .maps
-                            .get(mid)
-                            .ok_or_else(|| RuntimeFault::RuntimeError("invalid Map handle".into()))?
-                            .values()
-                            .cloned()
-                            .collect();
+                        let vals = self.world.maps[mid].iter().map(|(_, value)| value.clone());
+                        let vals: Vec<_> = vals.collect();
                         let signed = self.world.i64_containers.contains(&Container::Map(mid));
                         let vals = if signed {
                             Vector::holding(Elem::I64, &vals)?
@@ -1030,10 +1016,10 @@ impl<'a> Interpreter<'a> {
                             Ok(map.get(&k).cloned().unwrap_or(def))
                         }
                         "clear" => {
-                            map.clear();
+                            *map = OrderedMap::default();
                             Ok(Value::Unit)
                         }
-                        "has" => Ok(Value::Bool(map.contains_key(&key()?))),
+                        "has" => Ok(Value::Bool(map.get(&key()?).is_some())),
                         "len" => Ok(Value::U64(map.len() as u64)),
                         "remove" => Ok(Value::Bool(map.remove(&key()?).is_some())),
                         _ => Err(RuntimeFault::RuntimeError(format!(

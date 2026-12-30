@@ -106,7 +106,7 @@ impl VirtualWorld {
     }
 
     pub(super) fn new_map(&mut self) -> Value {
-        self.maps.push(BTreeMap::new());
+        self.maps.push(OrderedMap::default());
         self.own(Value::MapHandle(self.maps.len() - 1))
     }
 

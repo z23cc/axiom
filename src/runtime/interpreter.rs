@@ -14,12 +14,14 @@ pub(crate) mod live;
 mod memory;
 mod methods;
 mod olds;
+mod ordered_map;
 mod pipeline;
 mod stmt;
 mod tasks;
 mod vector;
 use int_ty::{eval_bitwise, keep_int_ty, same_int_ty};
 use memory::{Container, Owners};
+pub use ordered_map::OrderedMap;
 use tasks::{Program, Stack, Tasks};
 use vector::arg_u64;
 pub use vector::{Elem, Vector};
@@ -221,7 +223,7 @@ pub struct VirtualWorld {
     pub next_msg_id: u64,
     pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     pub vecs: Vec<Vector>,
-    pub maps: Vec<BTreeMap<MapKey, Value>>,
+    pub maps: Vec<OrderedMap>,
     pub chans: Vec<VecDeque<Value>>,
     pub strbufs: Vec<String>,
     owners: Owners,
