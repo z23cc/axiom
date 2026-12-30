@@ -115,7 +115,7 @@ fn settle_b(amount: u64) -> u64
 
 #[test]
 fn autofix_repairs_effects_overflow_and_synthesizes_hole_to_proven() {
-    let src = include_str!("../../examples/autofix_messy_draft.ax");
+    let src = include_str!("../../examples/verification/autofix_messy_draft.ax");
     let rep = auto_fix_source(src).expect("auto_fix_source");
     assert!(
         rep.fully_proven,
@@ -141,7 +141,7 @@ fn autofix_repairs_effects_overflow_and_synthesizes_hole_to_proven() {
 #[test]
 fn studio_http_api_serves_ui_check_and_autofix() {
     let st = start_studio_background(0).expect("start studio");
-    let messy = include_str!("../../examples/autofix_messy_draft.ax");
+    let messy = include_str!("../../examples/verification/autofix_messy_draft.ax");
     let js = format!(
         "Promise.all([\
            fetch('{url}/').then(r=>r.text()),\
@@ -167,9 +167,9 @@ fn studio_http_api_serves_ui_check_and_autofix() {
 
 #[test]
 fn autofix_infers_and_z3_proves_loop_invariant_automatically() {
-    // 1. Triangular loop (`examples/auto_invariant_loop.ax`) has ZERO manual `invariant { ... }`
+    // 1. Triangular loop (`examples/verification/auto_invariant_loop.ax`) has ZERO manual `invariant { ... }`
     //    annotations and is now proven directly by SMT's built-in accumulator synthesis!
-    let tri_src = include_str!("../../examples/auto_invariant_loop.ax");
+    let tri_src = include_str!("../../examples/verification/auto_invariant_loop.ax");
     let tri_check = acp::analyze_source(tri_src).unwrap();
     assert_eq!(tri_check.tier1[0].status, VerifyStatus::Proven);
 
@@ -222,7 +222,7 @@ fn v10_native_lsp_diagnostics_z3_codelens_hover_and_autofix_codeaction() {
     assert!(init[0].contains("\"codeActionProvider\":true"));
 
     // 2. didOpen on proven billing module -> 0 diagnostics + Z3 Proven CodeLens + CSG Hover!
-    let proven_src = include_str!("../../examples/billing_proven.ax");
+    let proven_src = include_str!("../../examples/billing/billing_proven.ax");
     let open_proven = format!(
         "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///billing.ax\",\"text\":{}}}}}}}",
         axiom::json::esc(proven_src)
@@ -248,7 +248,7 @@ fn v10_native_lsp_diagnostics_z3_codelens_hover_and_autofix_codeaction() {
     );
 
     // 3. didOpen on messy draft -> diagnostics + 1-click Axiom Auto-Fix CodeAction!
-    let messy_src = include_str!("../../examples/autofix_messy_draft.ax");
+    let messy_src = include_str!("../../examples/verification/autofix_messy_draft.ax");
     let open_messy = format!(
         "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///messy.ax\",\"text\":{}}}}}}}",
         axiom::json::esc(messy_src)
@@ -509,7 +509,7 @@ test "cegis synthesized functions exact" {
     );
 
     // 2. Time-Travel Counterexample Trace Debugger on ACID table + linear typestate overflow!
-    let buggy_src = include_str!("../../examples/billing_buggy_overflow.ax");
+    let buggy_src = include_str!("../../examples/billing/billing_buggy_overflow.ax");
     let m_buggy = parse_module(buggy_src).expect("parse billing_buggy_overflow");
     let tr_rep = trace_module_counterexamples(&m_buggy);
     assert_eq!(tr_rep.traces.len(), 1);

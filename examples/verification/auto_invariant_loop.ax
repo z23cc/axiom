@@ -1,7 +1,7 @@
 module auto_invariant_demo
 
 // ZERO loop invariants written by the human!
-// Run `axiom fix examples/auto_invariant_demo.ax` — Axiom automatically generalizes
+// Run `axiom fix examples/verification/auto_invariant_loop.ax` — Axiom automatically generalizes
 // the postcondition into `invariant { i <= n, acc * 2 == i * (i + 1) }` and
 // proves the entire loop mathematically in Z3!
 fn sum_upto_no_inv(n: u64) -> u64

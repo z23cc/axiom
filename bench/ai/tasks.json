@@ -1,0 +1,17 @@
+{
+  "reserve": {
+    "prompt": "Return stock x left after filling order y. Reject the whole order if stock is insufficient.",
+    "ensures": "if y <= x { r == x - y } else { r == x }",
+    "cases": [[0, 0, 0], [9, 0, 9], [50, 8, 42], [8, 8, 0], [3, 9, 3]]
+  },
+  "distance": {
+    "prompt": "Return the absolute distance between two unsigned meter readings x and y.",
+    "ensures": "if x >= y { r == x - y } else { r == y - x }",
+    "cases": [[0, 0, 0], [7, 7, 0], [20, 4, 16], [2, 19, 17], [0, 1000000, 1000000]]
+  },
+  "cap": {
+    "prompt": "Return the payable amount for claim x subject to a hard limit y.",
+    "ensures": "if x <= y { r == x } else { r == y }",
+    "cases": [[0, 8, 0], [12, 8, 8], [42, 42, 42], [9, 0, 0], [4, 10, 4]]
+  }
+}

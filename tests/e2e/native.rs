@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn native_llvm_backend_emits_proof_guided_nuw_and_runs_arm64_binary() {
-    let src = include_str!("../../examples/billing_proven.ax");
+    let src = include_str!("../../examples/billing/billing_proven.ax");
     let report = acp::analyze_source(src).unwrap();
     let proven: BTreeSet<String> = report
         .tier1
@@ -109,7 +109,7 @@ fn main() -> u64 {
 #[test]
 fn zero_trust_ffi_taints_returns_requires_ffi_effect_and_links_libc() {
     // 1. Clean audited FFI compiles & executes natively calling real libc `labs(-42)` -> 42!
-    let src = include_str!("../../examples/zero_trust_ffi.ax");
+    let src = include_str!("../../examples/systems/zero_trust_ffi.ax");
     let rep = acp::analyze_source(src).unwrap();
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
     let m = parse_module(src).unwrap();
@@ -283,7 +283,7 @@ fn main() -> u64 {
 
 #[test]
 fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
-    let src = include_str!("../../examples/v12_mach1000.ax");
+    let src = include_str!("../../examples/archive/v12_mach1000.ax");
     let rep = acp::analyze_source(src).expect("analyze v12_mach1000");
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
 
@@ -344,7 +344,7 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
 
 #[test]
 fn v14_arm64_map_jit_zero_disk_and_struct_payload_enum_match() {
-    let src = include_str!("../../examples/v14_zero_latency_jit.ax");
+    let src = include_str!("../../examples/archive/v14_zero_latency_jit.ax");
     let rep = acp::analyze_source(src).expect("analyze v14_zero_latency_jit");
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
 
@@ -526,7 +526,7 @@ fn main() -> u64
 
 #[test]
 fn v16_zero_llvm_jit_runtime_bridge_vec_map_closures_and_metal_gpu() {
-    let src = include_str!("../../examples/v16_singularity.ax");
+    let src = include_str!("../../examples/archive/v16_singularity.ax");
     let rep = acp::analyze_source(src).expect("analyze v16_singularity");
     assert!(
         !rep.tier0.has_errors(),

@@ -18,18 +18,18 @@ fn faults(source: &str, fault: &str) {
 #[test]
 fn the_examples_run_alike() {
     runs(
-        include_str!("../examples/v22_ssa_concurrent_ownership.ax"),
+        include_str!("../examples/archive/v22_ssa_concurrent_ownership.ax"),
         ENGINES,
         "2722",
     );
     runs(
-        include_str!("../examples/v30_apex_singularity.ax"),
+        include_str!("../examples/archive/v30_apex_singularity.ax"),
         ENGINES,
         "1037645",
     );
     // Its recursion is only fast in the form that the native backends find for it.
     faults(
-        include_str!("../examples/v14_zero_latency_jit.ax"),
+        include_str!("../examples/archive/v14_zero_latency_jit.ax"),
         "deterministic step fuel exhausted",
     );
 }

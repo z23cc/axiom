@@ -15,7 +15,7 @@ typestate Payment {
 //   1. Missing `uses { Accounts, Clock, AuditLog }`
 //   2. Missing u64 overflow guard on Accounts[p.to].balance += p.amount
 //   3. Incomplete typed hole `?delta` in `credit_exact`
-// Run `axiom fix examples/autofix_messy_draft.ax` to auto-repair & prove everything!
+// Run `axiom fix examples/verification/autofix_messy_draft.ax` to auto-repair & prove everything!
 @server
 fn settle_draft(
     take p: Payment<Pending>,

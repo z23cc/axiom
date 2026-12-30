@@ -15,59 +15,90 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-fn usage() {
-    eprintln!(
-        "Axiom v3.2 — Systems-Velocity Singularity: Explicit 64-bit Wrapping Arithmetic (`+%`/`-%`/`*%`) + LLVM Range Overflow Elision, Inline `AxVec` Memory Layout (LLVM & SSA-Direct ARM64/x86_64) + Pruned SSA Alpha-Renaming, Branchless If-Conversion (`Select` -> ARM64 `CSEL`/x86_64 `CMOV`) & Hardware IEEE `CRC32B` Loop-Idiom Recognition (1.88× faster than `clang -O3`!), Cache-Line-Packed 16-Byte Flat `AxMap`, Single-Pass RFC-8259 `Json.parse` (`JsonDoc`) & Bounds-Hoisted Direct NEON/SSE2 `Vec` SIMD Loops
+const USAGE: &str = concat!(
+    "Axiom ",
+    env!("CARGO_PKG_VERSION"),
+    r#"
+USAGE: axiom <command> [arguments] [options]
+Start a project
+  axiom init demo
+  axiom run demo
+  axiom test demo
 
-USAGE:
-  axiom diff-fuzz    [--seeds 200] [--seed 0x03100A10] [--json] (12 program families, host JIT execution and both native emitters)
-  axiom inspect-debug <binary> [--pc 0x...] [--json]        (inspect embedded AXDBG01 source-line debug map & resolve PC)
-  axiom superopt     <file.ax> [--json]            (Z3-verified auto-superoptimizer & live bare-metal JIT tournament)
-  axiom repo-map     <dir|file.ax> [--json]        (Spec-First whole-repo semantic index; strips 100% fn bodies, saves 85-99% tokens)
-  axiom daemon       [--socket /tmp/axiomd.sock]   (start zero-cold-start resident axiomd CSG incremental JIT daemon)
-  axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)
-  axiom impact       <file.ax|dir> <symbol> [--json] (whole-repo semantic blast-radius, affected Z3 theorems, tests & token savings)
+Build & Run
+  axiom init         <dir> [--name <pkg>]
+  axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234]
+                     [--db ./durable.db]
+  axiom build        <file.ax|dir>
+                     [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi]
+                     [--cert [--sign-key seed.bin]] [-o out]
+                     [--emit-ssa] [--emit-llvm] [--run]
+  axiom test         <file.ax|dir> [--jit] [--incremental]
+  axiom fmt          <file.ax>
+  axiom pkg          <dir> [--json]
+  axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]
+  axiom split        <file.ax|dir> [-o dist_dir]
+  axiom serve        <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
+  axiom studio       [--port 8080]
+  axiom daemon       [--socket /tmp/axiomd.sock] [--cache-dir <dir>]
+  axiom bootstrap    [bootstrap/axiomc_self.ax]
+  axiom inspect-debug <binary> [--pc 0x...] [--json]
+
+Verify & Proof
   axiom check        <file.ax|dir> [--strength] [--json] [--incremental]
+      --strength warns about weak contracts in check and infer-specs.
   axiom captures     <file.ax|dir> [--json]
-  axiom prove        <file.ax|dir> --fn NAME [--noninterference] [--alethe NEW_DIR] [--json]
+      Summarize effects, callbacks and how parameter memory escapes.
+  axiom prove        <file.ax|dir> --fn NAME
+                     [--noninterference] [--alethe NEW_DIR] [--json]
+      --noninterference checks public return independence from secrets.
+      --alethe writes proof evidence to a new directory for replay.
   axiom replay-proof <dir> --digest MANIFEST_SHA256 [--json]
-  axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json] (single-call Autonomous AI Verification Loop)
-  axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only) [--json]
-  axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
-  axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json] (in-process --jit million-exec/s concolic fuzzer)
-  axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]  (zero-trust C header -> Tainted extern fn bindgen)
-  axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + Z3 CEGIS branched synthesis + auto-guards)
-  axiom heal         <file.ax|dir> [--write] [--mem] [--json] (AI-Native 6.0 autonomous workspace heal: AutoFix + Z3 infer-specs + mem gate)
-  axiom infer-specs  <file.ax|dir> [--write] [--strength] [--json] (AI-Native 6.0 bottom-up Z3-proven workspace contract inference + multi-file writeback)
-  axiom migrate      <file> [--from auto|python|go|rust|blood] [--json] (translate to verified, optimized Axiom)
-  axiom pkg          <dir> [--json]                (audit axiom.toml capability sandbox & CSG dependency hashes)
-  axiom init         <dir> [--name <pkg>]          (scaffold an axiom.toml multi-file package with src/main.ax + tests)
-  axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
-  axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
-  axiom profile      <file.ax|dir> [--mem] [--no-live] [--json] (Static + Live OS Memory Profiler: RSS, footprint, Auto-SoA DCE, Auto-Arena & leak delta)
-  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-99% tokens)
-  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi] [--cert [--sign-key seed.bin]] [-o out] [--emit-ssa] [--emit-llvm] [--run]
-  axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
-  axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
-  axiom split     <file.ax|dir> [-o dist_dir]
-  axiom serve     <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
-  axiom studio    [--port 8080]                 (launch interactive zero-config Axiom Web Studio)
-  axiom lsp       (start native JSON-RPC 2.0 Language Server with inline Z3 CodeLens & Auto-Fix)
-  axiom mcp       (start native MCP JSON-RPC 2.0 server over stdio)
-  axiom patch     <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
-  axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234|sim://...] [--jit] [--json]
-  axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...|sim://cluster:...] [--json]
-  axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
-  axiom holes     <file.ax|dir> [--live | --fn NAME --inputs '[{{\"x\":8}}]'] [--json]
-  axiom audit       <file.ax|dir> [--json]
-  axiom audit-diff  <old.ax> <new.ax> [--mem] [--perf] [--strength] [--json] (Axiom Lock + memory/perf regression gate)
-  axiom diff-verify <old.ax> <new.ax> [--json]
-  axiom synth       <spec.ax> [--write] [--json]
-  axiom fmt         <file.ax>
-  axiom bench     (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
-  axiom compare   [--arena [--quick] [--json]] (run objective Axiom vs C/Rust/Go/Python/TS comparison)"
-    );
-}
+  axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only)
+                     [--json]
+  axiom audit        <file.ax|dir> [--json]
+  axiom audit-diff   <old.ax> <new.ax> [--mem] [--perf] [--strength] [--json]
+      --strength fails on contract warnings in the new module.
+  axiom diff-verify  <old.ax> <new.ax> [--json]
+  axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json]
+      Eligible functions use the JIT automatically without --jit.
+  axiom trace        <file.ax|dir> [--json]
+
+AI Agent Tools
+  axiom repo-map     <dir|file.ax> [--json]
+  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json]
+  axiom slice        <file.ax|dir> <symbol> [--budget 500] [--json]
+  axiom impact       <file.ax|dir> <symbol> [--json]
+  axiom holes        <file.ax|dir> [--live | --fn NAME --inputs '[{"x":8}]']
+                     [--json]
+      Use --live to observe holes while running test blocks.
+  axiom patch        <file.ax> --fn <name>
+                     (--hole <id> --expr <e> | --body <blk>
+                      | --guard <cond> --ret <e>) [--write] [--json]
+  axiom synth        <spec.ax> [--write] [--json]
+  axiom fix          <file.ax> [--write] [--json]
+  axiom infer-specs  <file.ax|dir> [--write] [--strength] [--json]
+  axiom heal         <file.ax|dir> [--write] [--mem] [--json]
+  axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json]
+  axiom ship         <spec.ax> [-o out]
+                     [--iters 50000] [--fast] [--write] [--json]
+  axiom migrate      <file> [--from auto|python|go|rust|blood] [--json]
+  axiom lsp
+  axiom mcp
+
+Bench & Sim
+  axiom bench
+  axiom compare      [--arena [--quick] [--json]]
+  axiom profile      <file.ax|dir> [--mem] [--no-live] [--json]
+  axiom explain      <file.ax|dir> [--json]
+  axiom superopt     <file.ax> [--json]
+  axiom sim          <file.ax|dir> [--seeds 300]
+                     [--seed 0x1234|sim://...] [--jit] [--json]
+  axiom cluster-sim  <file.ax|dir> [--nodes 3] [--seeds 150]
+                     [--drop-pct 15] [--dup-pct 20]
+                     [--seed 0x...|sim://cluster:...] [--json]
+  axiom diff-fuzz    [--seeds 200] [--seed 0x03100A10] [--json]"#
+);
 
 pub(super) fn parse_seed(s: &str) -> u64 {
     let clean = s
@@ -113,11 +144,15 @@ pub(super) fn key_arg(args: &[String], flag: &str) -> Option<[u8; 32]> {
 pub fn run() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        usage();
+        eprintln!("{USAGE}");
         process::exit(1);
     }
 
     let cmd = args[1].as_str();
+    if matches!(cmd, "--help" | "-h" | "help") {
+        println!("{USAGE}");
+        return;
+    }
     let json_flag = args.iter().any(|a| a == "--json");
 
     if cmd == "mcp" {
@@ -282,7 +317,7 @@ pub fn run() {
     }
 
     if args.len() < 3 {
-        usage();
+        eprintln!("{USAGE}");
         process::exit(1);
     }
     let path = Path::new(&args[2]);
@@ -317,6 +352,6 @@ pub fn run() {
         }
         return;
     }
-    usage();
+    eprintln!("{USAGE}");
     process::exit(1);
 }

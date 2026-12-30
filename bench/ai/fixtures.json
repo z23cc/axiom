@@ -1,0 +1,18 @@
+{
+  "language": "axiom",
+  "model": null,
+  "context": "handwritten smoke fixtures, no generation",
+  "max_attempts": 2,
+  "tasks": {
+    "reserve": [
+      {"body": "x"},
+      {"body": "if y <= x { x - y } else { x }"}
+    ],
+    "distance": [
+      {"body": "if x >= y { x - y } else { y - x }"}
+    ],
+    "cap": [
+      {"body": "Time.now_ns()"}
+    ]
+  }
+}

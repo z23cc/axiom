@@ -5,7 +5,7 @@ module v13_ai_mach1000
 //   - Automatic unannotated pure tree-recursion `@memo` (`trib(40)` in 2 us, ZERO `@memo` needed!)
 //   - Z3-proven Step-3 closed-form loop (`step3_sum(1_000_000)` -> O(1) in <1 us!)
 //   - Peephole ARM64 `MADD`/`MSUB` multiply-accumulate fusion & immediate-constant branchless `CSEL`
-//   - Inspectable by AI agents via `axiom explain examples/v13_ai_mach1000.ax --json` & `axiom context-pack`
+//   - Inspectable by AI agents via `axiom explain examples/archive/v13_ai_mach1000.ax --json` & `axiom context-pack`
 
 fn fib(n: u64) -> u64 {
     if n < 2 {

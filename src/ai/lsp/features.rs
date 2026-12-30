@@ -3,7 +3,7 @@
 use super::navigation::{collect_workspace_docs, format_lsp_range};
 use super::LspState;
 use crate::acp;
-use crate::ast::{Block, Item, Module, Span, Stmt};
+use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
 use crate::autofix::auto_fix_source;
 use crate::fmt;
 use crate::json::esc;
@@ -142,6 +142,46 @@ pub(super) fn build_code_lenses(src: &str) -> Vec<String> {
     lenses
 }
 
+fn function_at(m: &Module, line: usize) -> Option<&FnDef> {
+    let f = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) if f.span.line <= line => Some(f),
+            _ => None,
+        })
+        .next_back()?;
+    (line < super::intellisense::next_item_line(m, f.span.line)).then_some(f)
+}
+
+fn guidance(f: &FnDef, report: &crate::check::CheckResult) -> Vec<(String, &'static str)> {
+    if report.holes.iter().any(|h| h.fn_name == f.name) {
+        return vec![("axiom holes FILE --live".into(), "Run bounded tests to inspect the first reached hole per run. External and method calls are unsupported.")];
+    }
+    let mut tips = vec![
+        ("axiom captures FILE".into(), "Inspect conservative effects, callbacks and parameter escapes. Empty results do not prove purity."),
+        ("axiom check FILE --strength".into(), "Check scalar postconditions for vacuity and surviving mutations. Bounded warnings do not change proof status."),
+    ];
+    let prove = format!("axiom prove FILE --fn {}", f.name);
+    let ni = format!("{prove} --noninterference");
+    let secret = f.params.iter().any(|p| p.ty.is_secret());
+    let target = if secret && f.ensures.is_empty() && f.requires.is_empty() {
+        &ni
+    } else {
+        &prove
+    };
+    tips.push((format!("{target} --alethe NEW_DIR"), "CLI only. Export evidence with cvc5 and Carcara for a pure loop-free scalar target without calls. Ordinary proof needs ensures."));
+    let reason = if !secret {
+        "Requires a Secret parameter. Checks public return independence, excluding timing."
+    } else if !f.requires.is_empty() {
+        "Unsupported with requires. Public return independence needs unrestricted inputs."
+    } else {
+        "Compare public returns with independent Secret inputs. Pure loop-free scalar functions without calls only. Timing is excluded."
+    };
+    tips.push((ni, reason));
+    tips
+}
+
 pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Option<String> {
     let m = parse_module(src).ok()?;
     // First check if hovering directly on a Z3 Refinement Type declaration!
@@ -160,15 +200,7 @@ pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Opti
     }
     let rep = acp::analyze_module(&m);
     let perf = explain_module_perf(&m);
-    let mut best_fn = None;
-    for item in &m.items {
-        if let Item::Fn(f) = item {
-            if f.span.line <= target_line_1based {
-                best_fn = Some(f);
-            }
-        }
-    }
-    let f = best_fn?;
+    let f = function_at(&m, target_line_1based)?;
     let sig = fmt::format_fn_signature(f);
     let hash = rep
         .csg
@@ -211,13 +243,16 @@ pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Opti
             }
         }
     }
+    for (command, reason) in guidance(f, &rep.tier0) {
+        extra.push_str(&format!("\n\n`{command}` — {reason}"));
+    }
     Some(format!(
         "```axiom\n{}\n```\n\n**CSG Hash**: `{}#{}`  \n**Z3 Verification**: {}{}",
         sig, f.name, hash, z3, extra
     ))
 }
 
-pub(super) fn build_code_actions(uri: &str, src: &str) -> Vec<String> {
+pub(super) fn build_code_actions(uri: &str, src: &str, line: usize) -> Vec<String> {
     let mut actions = Vec::new();
     let line_count = src.lines().count() + 1;
     if src.contains('?') {
@@ -264,6 +299,19 @@ pub(super) fn build_code_actions(uri: &str, src: &str) -> Vec<String> {
                 line_count,
                 esc(&rep.fixed_source)
             ));
+        }
+    }
+    if let Ok(m) = parse_module(src) {
+        if let Some(f) = function_at(&m, line) {
+            for (title, reason) in guidance(f, &crate::check::check_module(&m)) {
+                actions.push(
+                    serde_json::json!({
+                        "title":title, "kind":"source.axiom.guidance",
+                        "disabled":{"reason":format!("Run manually. {reason}")}
+                    })
+                    .to_string(),
+                );
+            }
         }
     }
     actions

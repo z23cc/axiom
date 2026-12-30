@@ -1,0 +1,173 @@
+"""Offline replay of reviewed Axiom function bodies or imported observations."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+TASKS = Path(__file__).with_name("tasks.json")
+FLAGS = ("compile", "proof", "functional", "engine_agreement")
+
+
+def summarize(attempts):
+    if not attempts:
+        raise ValueError("expected at least one attempt")
+    first = attempts[0]
+    metrics = {key + "_pass_at_1": first.get(key) for key in FLAGS[:3]}
+    for key in ("proof_coverage", "engine_agreement", "purity_violations"):
+        metrics[key] = first.get(key)
+    cost = 0
+    for index, row in enumerate(attempts):
+        tokens = row.get("tokens")
+        cost = None if cost is None or tokens is None else cost + tokens
+        solved = (all(row.get(key) is True for key in FLAGS)
+                  and row.get("purity_violations") == 0)
+        if solved:
+            break
+    return dict(metrics, solved=solved, repair_rounds=index,
+                tokens_to_solution=cost if solved else None)
+
+
+def invoke(binary, directory, *args):
+    try:
+        return subprocess.run([binary, *args], cwd=directory, capture_output=True,
+                              text=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def check(result):
+    if result is None:
+        return {"error": "check timeout"}
+    if result.returncode == 1 and "parse error" in result.stderr:
+        return {"compile": False, "error": "parse error"}
+    try:
+        report = json.loads(result.stdout)
+    except ValueError:
+        return {"error": f"missing check JSON (exit {result.returncode})"}
+    diagnostics = report["tier0_diagnostics"]
+    row = {"compile": report["status"] != "TIER0_ERROR" and not report["typed_holes"],
+           "purity_violations": sum(d["code"] == "PURE_EFFECT_VIOLATION"
+                                    for d in diagnostics),
+           "diagnostics": [d["code"] for d in diagnostics]}
+    for item in report["tier1_verifications"]:
+        if not item["symbol"].startswith("sample.solve#"):
+            continue
+        status = item["status"]
+        row["proof_status"] = status
+        count = item["obligations_checked"]
+        if count:
+            row["proof_coverage"] = item["obligations_proven"] / count
+            if status == "PROVEN" and item["obligations_proven"] == count:
+                row["proof"] = True
+        if status == "PROOF_FAILED":
+            row["proof"] = False
+    return row
+
+
+def answer(result):
+    if result is not None and result.returncode == 0:
+        match = re.search(r"=> (\d+)\s*$", result.stdout)
+        if match:
+            return int(match[1])
+    return None
+
+
+def verdict(comparisons):
+    if False in comparisons:
+        return False
+    return None if None in comparisons else True
+
+
+def replay(binary, task, body):
+    header = "pure module sample\nfn solve(x: u64, y: u64) -> u64 "
+    block = "{\n" + body + "\n}\n"
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "sample.ax"
+        path.write_text(header + "ensures |r| { " + task["ensures"] + " } " + block)
+        row = check(invoke(binary, directory, "check", path.name, "--json"))
+        if not row.get("compile"):
+            return row
+
+        # The run command rejects failed proofs. Test the same body independently.
+        outputs, correct, agree = [], [], []
+        for x, y, expected in task["cases"]:
+            path.write_text(header + block + f"fn main() -> u64 {{ solve({x}, {y}) }}\n")
+            pair = [answer(invoke(binary, directory, "run", path.name, *flags))
+                    for flags in ([], ["--jit"])]
+            outputs.append(pair)
+            correct.extend(None if n is None else n == expected for n in pair)
+            agree.append(None if None in pair else pair[0] == pair[1])
+        return dict(row, outputs=outputs, functional=verdict(correct),
+                    engine_agreement=verdict(agree))
+
+
+def validate(row):
+    for key in FLAGS:
+        if row.get(key) is not None and type(row[key]) is not bool:
+            raise ValueError(f"invalid {key}")
+    for key in ("tokens", "purity_violations"):
+        if row.get(key) is not None and (type(row[key]) is not int or row[key] < 0):
+            raise ValueError(f"invalid {key}")
+    fraction = row.get("proof_coverage")
+    if fraction is not None and (type(fraction) not in (int, float) or not 0 <= fraction <= 1):
+        raise ValueError("invalid proof_coverage")
+
+
+def evaluate(data, binary):
+    spec = TASKS.read_bytes()
+    tasks = json.loads(spec)
+    if set(data["tasks"]) != set(tasks):
+        raise ValueError("provide attempts for every task in tasks.json")
+    budget = data["max_attempts"]
+    if type(budget) is not int or budget < 1:
+        raise ValueError("max_attempts must be a positive integer")
+    report = {key: data[key] for key in ("language", "model", "context", "max_attempts")}
+    report.update(mode="replay" if binary else "import",
+                  tasks_sha256=hashlib.sha256(spec).hexdigest(), tasks={})
+    if binary:
+        if data["language"] != "axiom":
+            raise ValueError("only Axiom replay is supported")
+        report["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    for name, task in tasks.items():
+        attempts = data["tasks"][name]
+        if not isinstance(attempts, list) or not 1 <= len(attempts) <= budget:
+            raise ValueError(f"invalid attempt count for {name}")
+        rows = []
+        for attempt in attempts:
+            validate(attempt)
+            if binary:
+                row = replay(binary, task, attempt["body"])
+                row["tokens"] = attempt.get("tokens")
+            else:
+                if "body" in attempt:
+                    raise ValueError("replay bodies require --axiom")
+                row = attempt
+            rows.append(row)
+        report["tasks"][name] = {"attempts": rows, "metrics": summarize(rows)}
+    report["pass_at_1"] = {}
+    for key in FLAGS[:3]:
+        values = [task["metrics"][key + "_pass_at_1"] for task in report["tasks"].values()]
+        known = len(values) - values.count(None)
+        passed = values.count(True)
+        report["pass_at_1"][key] = dict(passed=passed, known=known,
+                                         unknown=len(values) - known,
+                                         rate=passed / known if known else None)
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--axiom", type=Path, help="execute trusted bodies with this local CLI")
+    args = parser.parse_args()
+    try:
+        raw = args.manifest.read_bytes()
+        output = evaluate(json.loads(raw), args.axiom.resolve() if args.axiom else None)
+        output["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+        print(json.dumps(output, indent=2, sort_keys=True, allow_nan=False))
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        parser.error(str(error))

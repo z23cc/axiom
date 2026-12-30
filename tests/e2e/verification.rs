@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn billing_proven_passes_tier0_z3_and_runs_deterministically() {
-    let src = include_str!("../../examples/billing_proven.ax");
+    let src = include_str!("../../examples/billing/billing_proven.ax");
     let report = acp::analyze_source(src).expect("should parse");
     assert!(
         !report.tier0.has_errors(),
@@ -40,7 +40,7 @@ fn billing_proven_passes_tier0_z3_and_runs_deterministically() {
 
 #[test]
 fn billing_buggy_overflow_caught_by_z3_with_counterexample() {
-    let src = include_str!("../../examples/billing_buggy_overflow.ax");
+    let src = include_str!("../../examples/billing/billing_buggy_overflow.ax");
     let report = acp::analyze_source(src).expect("should parse");
     assert!(!report.tier0.has_errors());
 
@@ -65,7 +65,7 @@ fn billing_buggy_overflow_caught_by_z3_with_counterexample() {
 
 #[test]
 fn tier0_catches_ownership_infoflow_effects_aliasing_and_tiers() {
-    let src = include_str!("../../examples/tier0_safety_demo.ax");
+    let src = include_str!("../../examples/verification/tier0_safety_demo.ax");
     let report = acp::analyze_source(src).expect("should parse");
     let codes: Vec<&str> = report
         .tier0
@@ -103,7 +103,7 @@ fn tier0_catches_ownership_infoflow_effects_aliasing_and_tiers() {
 
 #[test]
 fn tier2_deterministic_sim_finds_and_shrinks_bug() {
-    let src = include_str!("../../examples/sim_counterexample.ax");
+    let src = include_str!("../../examples/verification/sim_counterexample.ax");
     let m = parse_module(src).expect("should parse");
     let reports = simulate_module(&m, 250, None);
 
@@ -127,7 +127,7 @@ fn tier2_deterministic_sim_finds_and_shrinks_bug() {
 
 #[test]
 fn audit_manifest_and_json_protocol_produce_valid_output() {
-    let src = include_str!("../../examples/billing_proven.ax");
+    let src = include_str!("../../examples/billing/billing_proven.ax");
     let manifest = acp::render_audit_manifest(src, false).expect("audit text");
     assert!(manifest.contains("✓ Proven (SMT_T1)"));
     assert!(manifest.contains("fn settle"));
@@ -196,7 +196,7 @@ fn reckless_caller(amount: u64) -> u64
 
 #[test]
 fn inductive_loop_invariant_proves_while_loop_in_z3() {
-    let src = include_str!("../../examples/inductive_loop_proof.ax");
+    let src = include_str!("../../examples/verification/inductive_loop_proof.ax");
     let rep = acp::analyze_source(src).unwrap();
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
     let v = rep

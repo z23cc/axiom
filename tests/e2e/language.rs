@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn v10_zero_cost_effects_generics_enum_f64_bitwise_and_metal_simdgroup_matmul() {
     // 1. Showcase passes Tier 0 + Z3 verification cleanly
-    let src = include_str!("../../examples/v10_showcase.ax");
+    let src = include_str!("../../examples/archive/v10_showcase.ax");
     let rep = acp::analyze_source(src).expect("analyze v10_showcase");
     assert!(
         !rep.tier0.has_errors(),
@@ -144,8 +144,8 @@ impl Area for Box2 {
         bt_rep.tier0.diagnostics
     );
 
-    // 3. Full `examples/v17_omnipotence.ax` showcase: comptime fold + static trait impl + ? propagation!
-    let showcase = include_str!("../../examples/v17_omnipotence.ax");
+    // 3. Full `examples/archive/v17_omnipotence.ax` showcase: comptime fold + static trait impl + ? propagation!
+    let showcase = include_str!("../../examples/archive/v17_omnipotence.ax");
     let show_rep = acp::analyze_source(showcase).expect("analyze v17_omnipotence");
     assert!(
         !show_rep.tier0.has_errors(),

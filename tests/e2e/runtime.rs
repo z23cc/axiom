@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn durable_sqlite_persists_across_independent_interpreter_restarts() {
-    let src = include_str!("../../examples/billing_fullstack.ax");
+    let src = include_str!("../../examples/billing/billing_fullstack.ax");
     let m = parse_module(src).unwrap();
     let db_path = std::env::temp_dir().join("axiom_test_durable_restart.db");
     let _ = std::fs::remove_file(&db_path);
@@ -99,7 +99,7 @@ fn sum_n(n: u64) -> u64 {
 
 #[test]
 fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
-    let src = include_str!("../../examples/billing_fullstack.ax");
+    let src = include_str!("../../examples/billing/billing_fullstack.ax");
     let m = parse_module(src).unwrap();
 
     let dist_dir = std::env::temp_dir().join("axiom_test_fullstack_dist");

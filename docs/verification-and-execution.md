@@ -1,0 +1,138 @@
+# Verification and execution
+
+## Verification policy
+
+After Tier 0 static checks pass, Tier 1 reports a status for each function. The strictest status in the module determines whether a command can proceed.
+
+| Tier 1 status | Meaning | `check` and `check --incremental` exit code | Interpreter (`run`) | `run --jit` and `build` |
+| --- | --- | --- | --- | --- |
+| `PROVEN` | Z3 proved every generated obligation, with at least one checked. | 0 | Allowed | Allowed |
+| `UNCHECKED` | No local proof obligations were checked. | 0 | Allowed | Allowed |
+| `FALLBACK_SIM` | Verification was inconclusive, for example due to an unsupported expression or a solver timeout. | 2 | Checks contracts on executed paths | Blocked |
+| `PROOF_FAILED` | An obligation has a counterexample, or the input constraints are inconsistent. | 2 | Blocked | Blocked |
+
+Tier 1 checks the function's input constraints separately from its body. An impossible combination of parameter ranges, refinements and `requires` produces `UNSATISFIABLE_PRECONDITION` in the verification note. An inconclusive entry check reports `PRECONDITION_UNKNOWN` and falls back to simulation. A satisfiable entry alone contributes zero proven obligations.
+
+Proofs cover the generated obligations under the function's assumptions. For example, a function with only a `requires` clause can be `UNCHECKED` because it assumes the precondition. When Z3 verifies a caller, it checks the callee's precondition at each modeled call. An `UNCHECKED` caller may pass `check` with an invalid argument. For direct calls from such functions, the CLI (`run --jit`, `build`, `ship`) adds a runtime assertion at the callee's entry. A violation stops native execution with exit code 102 or traps in WebAssembly. The interpreter reports a contract violation. A successful check gives no proof of unspecified behavior or of the generated machine code.
+
+To inspect proof coverage, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
+
+`run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
+
+### Container contracts, captures and independent checks
+
+[Runnable example](../examples/proof_views.ax) · [Offline evidence and trust boundaries](certificates.md#per-function-alethe-evidence)
+
+```sh
+axiom check examples/proof_views.ax --json
+axiom captures examples/proof_views.ax --json
+axiom prove examples/proof_views.ax --fn public_value --noninterference --json
+```
+
+- In specifications, use `v.view().len()`, `v.view().get(i)` and `m.view().has(k)` on named read-only inputs, locals and results. The supported containers are `Vec` of u64, `Vec<u8>` and maps with u64 keys and u64 or i64 values. Use a u64 variable or literal for the index. A vector read adds a bounds obligation. A map read follows the existing missing-key semantics. Guards and interpreter contracts lower views to ordinary reads without materializing snapshots. Executable code cannot store a view.
+- Tier 1 can expand a vector sum with a known length or a direct upper bound through 16 elements in `requires`. The verifier tracks length bounds through `push` and `pop` and applies the limit to the length at the sum. It tries an inductive element relationship for a zero-based identity fill followed by an indexed read. Z3 must prove the base and step before the relationship can be used.
+- `captures` summarizes declared effects, possible callback invocations in tasks or arenas, named callback effects and parameter memory that may be returned, shared or stored. Check `limitations` for unresolved generic code and merged origin bits. These are conservative summaries. An empty list does not establish purity.
+- `prove --noninterference` compares two runs with the same public inputs and independent `Secret` arguments. It checks the actual implementations, including explicit declassification, without assuming their postconditions. It requires an unrestricted, loop-free scalar function with no effects, calls or failure clauses. Only public return values and arithmetic safety are checked. Timing, resource use, I/O and concurrent observations remain outside this check.
+
+### Inspect contract strength
+
+```sh
+axiom check main.ax --strength --json
+axiom infer-specs main.ax --strength --json
+axiom audit-diff before.ax after.ax --strength --json
+```
+
+A proven postcondition can leave the result unconstrained. For example, `r >= 0` holds for every `u64`. The optional `contract_strength` report replaces the return value with an independent input of the declared type and checks all postconditions together under the original preconditions. During inference, individual scalar clauses proved true for an arbitrary result are discarded even without the flag.
+
+The report tests one change at a time, including a tenfold change in a positive constant divisor and replacing the body with zero, false or a matching input. For example, under `1 <= x <= 10`, both `x + 1` and `x - 1` meet `r <= 11`. A survivor needs both a Z3 witness of different behavior on a permitted input and a fresh proof of the changed body. The report distinguishes equivalent changes, rejections by postconditions, arithmetic faults and inconclusive results. A surviving change or an unrestricted result triggers `WEAK_OR_VACUOUS_ENSURES`.
+
+- `check` and `infer-specs` report warnings. The original Tier 1 results and code generation policy stay intact. `audit-diff --strength` fails on warnings in the proposed module, including pre-existing ones.
+- The analysis considers proven postconditions on read-only `u64`, `i64` and `bool` functions with simple contracts. Mutations cover scalar additions, subtractions, comparisons and boolean operators in supported straight-line and conditional code. The budget allows eight mutations per function and 64 probes per module including independent-result checks. See `truncated`, `vacuous` (null for unknown) and individual outcomes. Finding no survivor does not prove specification completeness.
+- MCP accepts `check_strength: true` on `axiom_check`, `axiom_infer_specs` and `axiom_audit_diff`. Incremental cache statistics describe the original verification. Optional probes run separately.
+
+### Observe an unfinished expression
+
+```sh
+axiom holes examples/ai_typed_holes.ax --fn checkout --inputs '[{"cart":{"subtotal":100,"discount":15}}]' --json
+axiom holes main.ax --live --json
+```
+
+By default `holes` returns static information only. Supply named input objects or use `--live` to run the module's test blocks. MCP `axiom_holes` accepts `source` with optional `fn` and `inputs`, or `live: true`. Each sample stops at the first hole and returns its location, visible values, call stack and observed branch decisions. Join the hit with `typed_holes` by function and location. A sample can also finish without reaching a hole or report a fault. Ordinary execution still stops on unfinished code.
+
+A batch accepts up to 16 samples. Each uses an independent deterministic world with a 10,000-step limit, 64 call frames and the last 64 branch decisions. Arguments support scalars and simple records. Probes reject unsupported operations such as methods, external calls, spawned tasks and arena blocks. Snapshots hide values outside the supported plain types.
+
+### Integer behavior and proof scope
+
+For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Signed division truncates toward zero, with `i64::MIN / -1` returning `i64::MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
+
+The native JIT returns an arithmetic error to its caller after joining child tasks. On that error the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries exit with code 101 on an arithmetic fault. WebAssembly traps.
+
+- `synth` requires a complete proof with at least one obligation per function, no remaining holes or static errors, and all tests passing for `fully_proven`.
+- `diff-verify` compares the return value and first arithmetic fault for supported scalar functions. Unsupported constructs can yield `UNCHECKED`.
+- `superopt` reports the fastest measured candidate separately from source equivalence. A winning time comes from three runs on one input. The Z3 checks in [the native rule tests](../src/backend/integer/rules.rs) cover selected integer guards and reductions. They leave register allocation and the rest of the compiler outside the proof.
+
+### Replaying a failure
+
+Pass the complete `replay_seed` back to `axiom sim file.ax --seed <URI>` or `axiom cluster-sim file.ax --seed <URI>` with the same program. A native replay includes the generator prefix length and function name. A cluster replay includes the node count and drop and duplication percentages. Older cluster seeds require the original network settings. Shrinking keeps the observed failure and, for cluster schedules, checks that a send enabled each retained delivery.
+
+Cluster simulation checks the sum of `node_metric` against the **upper bound** from `expected_cluster_sum` after each successful delivery, including duplicates. `CLUSTER_VERIFIED` covers the observed checks only. A run with no checks or a batch that hits the 80-step limit with pending messages reports `CLUSTER_INCONCLUSIVE` unless a fault was found. Both return exit code 0. Inspect the JSON status for coverage. A reported bug returns exit code 2.
+
+The totals `invariant_checks`, `unchecked_seeds` and `step_limit_seeds` cover the batch. `last_run` describes the final or failing seed and includes the replay URI, stop reason, pending count and final sum when available. An all-dropped schedule may have a final sum without any delivery checks. For an example of convergence under reordered and repeated updates, run `axiom cluster-sim examples/distributed_max.ax --nodes 3 --drop-pct 0 --dup-pct 40 --seeds 1 --json`. Each version is at most 3. A final sum of 9 after the queue empties means all three replicas reached 3.
+
+## Entry points and backend tests
+
+`axiom run main.ax --jit --fn other` calls `other()` directly. The default is `main()`. Both `--fn other` and `--fn=other` select a single zero-argument entry. The JIT accepts a single scalar result or `unit` and checks entry preconditions before execution. Missing functions, duplicate selectors and unsupported return types produce errors.
+
+Run `cargo test --test backend_matrix` with Clang and Node.js installed. Each shared case has an expected value and separate tests for the interpreter, native JIT (macOS ARM64 or Linux x86_64), LLVM executable and WebAssembly in V8. For a compiler regression, add the smallest reproducing program and its expected result to [the matrix](../tests/backend_matrix.rs). Use [entry tests](../tests/jit_entry.rs) or [verification tests](../tests/verification_policy.rs) for CLI diagnostics and rejection cases.
+
+For a release-to-release comparison, see [compiler and runtime benchmarks](../bench/performance/README.md). The script checks program outputs and records cold and warm JIT times, incremental workspace checks, native build times and peak resident memory in separate columns.
+
+### Incremental compilation in the daemon
+
+The daemon keeps the last successfully checked inline source and its report in memory. An identical request can reuse that report and, when available, the linked native code. Each run still executes the program and each test request runs the tests. The daemon drops the syntax tree after the request. When a test or a fresh compilation needs the tree again, the daemon parses the source on demand.
+
+A source edit uses the per-function caches. A request with a path reloads the workspace and its imports. Inconclusive proofs are retried. The response field `compile_us` measures JIT compilation only. Measure a full request over the socket to include JSON decoding, checking and transport.
+
+### SSA and allocation optimizations
+
+The SSA optimizer reuses dominating values and recognizes small associative trees of wrapping and bitwise operations. It preserves checked arithmetic order, floating-point order and potentially faulting calls. The checked unsigned SIMD reduction accumulates four independent pairs of 32-bit limbs before widening the result. Tests check carry and fault equivalence with Z3 and compare the runtime kernel to scalar results across alignment offsets and tails.
+
+Inside explicit arenas, eligible loops with local numeric vectors can reclaim scratch storage after each iteration. Aliases, early exits, external references or observed memory counters inhibit this optimization. Adjacent vector constructors followed by straight-line pushes can reserve for multiple destinations. The start may be a u64 literal or a read-only u64 parameter. The exclusive bound can also be an immutable `let end: u64` immediately before the constructors. For a positive constant stride the compiler counts trips before allocation. A runtime guard retains ordinary growth for tiny or oversized fills and possible induction overflow. Speculative capacity is bounded at 8 MiB across the destinations. Modules observing allocation counters skip this optimization. See the [comparison harness](../bench/performance/README.md) to measure these workloads.
+
+SSA bounds and capacity checks share a definition index for each optimization round. SIMD detection delays indexing stack slots until the loop shape matches. Native ARM64 and x86-64 reuse the SIMD candidates detected during function selection. The checked vector map handles eight u64 additions or subtractions per batch. It replays a failing batch in scalar order and preserves writes through the last successful element. Successful CLI execution can hand the checked module directly to the JIT. Full semantic graphs remain available for check reports, rejected programs and certificates.
+
+### Custom GPU maps
+
+For `Table.gpu_apply` and `Table.gpu_apply2`, the compiler selects one of three paths.
+
+- **Direct** runs a single Metal pass for eligible operations such as wrapping arithmetic and bitwise selection.
+- **Checked** finds the first faulting row on Metal before writing. A second pass computes and stores the rows preceding that row, or the whole column if every row passed. The CPU resumes at the faulting row to raise the usual error. This extra evaluation can increase the cost of a long loop.
+- **CPU only** runs the compiled row function when Metal cannot preserve its semantics, including `f64` computations. For integer columns, a `bool` parameter reads the low bit and an `f64` parameter receives a numeric conversion. Floating-point results written to integer columns truncate toward zero and saturate at the integer limits.
+
+Metal is attempted from 65,536 rows. Set `AXIOM_GPU_DEVICE=measured` to raise the threshold to 262,144 for loop-free kernels with at most two arithmetic operators. Use `cpu` to force CPU execution or `metal` to request Metal even for small tables. Unsupported kernels still use the CPU. `AXIOM_GPU_THREADS` accepts 64, 128 or 256 (default), capped by device limits. If a submitted in-place Metal command fails, execution stops to avoid applying a map twice.
+
+Set `AXIOM_GPU_TRACE=1` to see the actual device, reason, threshold, row count, pipeline cache status and threadgroup size on stderr. On replay, `cpu_from` gives the first row left for the CPU. The device is `mixed` if Metal committed a prefix or `cpu` when row zero faulted. On macOS, `init_ns` records Metal initialization and waiting, `pipeline_ns` covers pipeline lookup or creation, and `dispatch_ns` covers submission through completion. These timings exclude CPU fallback execution. See the [device comparison](../bench/performance/README.md) for whole-call measurements.
+
+## Ownership and native execution
+
+A concrete struct can implement `Drop`, and structs containing owned or `Drop` fields receive synthesized recursive drop glue (`__ax_drop_glue_<Struct>`). The compiler tracks 3-state ownership (`Owned`/`Borrowed`/`Mixed`), checks destructor signatures and effects, evaluates return values, and inserts cleanup in reverse order for owned locals, `take` parameters, and conditionally-moved owners via per-owner drop flags (`__ax_live_*`). Moving a value with `take` transfers cleanup to the receiver. When a function returns one of two owners through a tail `if` or `match`, each branch releases the unused owner.
+
+```axiom
+module resources
+import std_ffi;
+
+struct Guard { id: u64 }
+impl Drop for Guard {
+    fn drop(self) uses { Console } { Console.print("released", self.id); }
+}
+fn consume(take b: OwnedBuffer) -> u64 uses { Ffi } { b.size }
+fn main() -> u64 uses { Console, Ffi } {
+    let g = Guard { id: 20 };
+    let b = alloc_buffer(41);
+    consume(take b)
+}
+```
+
+`std_ffi` wraps `malloc` and `free` in `OwnedBuffer`. Its `Ptr` is opaque. Foreign code must honor the declared C ABI and pointer lifetime. Use the interpreter or LLVM native builds for this example. Direct JIT does not resolve these extern declarations.
+
+LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Time`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.

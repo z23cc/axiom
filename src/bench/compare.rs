@@ -20,7 +20,7 @@ fn non_empty_lines(s: &str) -> usize {
 }
 
 pub fn run_language_comparison(repo_root: &Path) -> Result<String, String> {
-    let axiom_src = fs::read_to_string(repo_root.join("examples/billing_fullstack.ax"))
+    let axiom_src = fs::read_to_string(repo_root.join("examples/billing/billing_fullstack.ax"))
         .map_err(|e| format!("missing billing_fullstack.ax: {}", e))?;
 
     let rust_schema = fs::read_to_string(repo_root.join("bench/reference_rust_ts/schema.sql"))

@@ -27,10 +27,13 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
     assert!(built.soa_tables.contains(&"Tokens".to_string()));
     assert!(built.soa_tables.contains(&"AstNodes".to_string()));
 
-    // 3. Stage-1 (written 100% in Axiom!) compiles `examples/bootstrap_target.ax` -> LLVM IR!
+    // 3. Stage-1 (written 100% in Axiom!) compiles `examples/bootstrap/bootstrap_target.ax` -> LLVM IR!
     let stage1_ll = std::env::temp_dir().join("axiom_test_stage1_out.ll");
     let s1_run = Command::new(&built.bin_path)
-        .args(["examples/bootstrap_target.ax", stage1_ll.to_str().unwrap()])
+        .args([
+            "examples/bootstrap/bootstrap_target.ax",
+            stage1_ll.to_str().unwrap(),
+        ])
         .output()
         .expect("run axiomc_stage1");
     assert!(
@@ -189,9 +192,12 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
         "stage2.ll and stage3.ll must be 100% byte-identical!"
     );
 
-    // Stage-2 compiles `examples/bootstrap_target.ax` -> native binary -> outputs 3635586!
+    // Stage-2 compiles `examples/bootstrap/bootstrap_target.ax` -> native binary -> outputs 3635586!
     let t_out = Command::new(&stage2_bin)
-        .args(["examples/bootstrap_target.ax", target_ll.to_str().unwrap()])
+        .args([
+            "examples/bootstrap/bootstrap_target.ax",
+            target_ll.to_str().unwrap(),
+        ])
         .output()
         .expect("Stage-2 compile bootstrap_target.ax");
     assert!(t_out.status.success());
@@ -317,7 +323,7 @@ fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
     let w_run = Command::new(&s2_bin)
         .args([
             "--wasm",
-            "examples/bootstrap_target.ax",
+            "examples/bootstrap/bootstrap_target.ax",
             target_wasm.to_str().unwrap(),
         ])
         .output()
@@ -377,7 +383,11 @@ fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
 
     // 5. Stage-2 Direct Native ARM64 Mach-O Machine Code (`--arm64`, ZERO clang/ld/codesign/LLVM!)
     for (ax_in, bin_out, expected_num) in [
-        ("examples/bootstrap_target.ax", &target_a64, "3635586"),
+        (
+            "examples/bootstrap/bootstrap_target.ax",
+            &target_a64,
+            "3635586",
+        ),
         ("examples/bootstrap_multifile/app_main.ax", &mf_a64, "400"),
     ] {
         let a_run = Command::new(&s2_bin)
@@ -503,7 +513,8 @@ fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
     let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
         .expect("build self-hosted axiomc_self");
 
-    let target_ax = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bootstrap_target.ax");
+    let target_ax =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bootstrap/bootstrap_target.ax");
     let out_elf = std::env::temp_dir().join("axiom_v16_self_target_x64.elf");
     let comp = Command::new(&built.bin_path)
         .args([

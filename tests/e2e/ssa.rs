@@ -73,8 +73,8 @@ fn main() -> u64 {
         axiom::codegen_arm64::JitValue::U64(expected_reg)
     );
 
-    // 2. Full `examples/v20_foundation_singularity.ax` Showcase End-to-End (LLVM + Zero-LLVM JIT)!
-    let showcase = include_str!("../../examples/v20_foundation_singularity.ax");
+    // 2. Full `examples/archive/v20_foundation_singularity.ax` Showcase End-to-End (LLVM + Zero-LLVM JIT)!
+    let showcase = include_str!("../../examples/archive/v20_foundation_singularity.ax");
     let show_rep = acp::analyze_source(showcase).expect("analyze v20 showcase");
     assert!(
         !show_rep.tier0.has_errors(),
@@ -209,7 +209,7 @@ fn main() -> u64 {
 
 #[test]
 fn v22_full_ssa_concurrent_ownership_showcase_end_to_end() {
-    let showcase = include_str!("../../examples/v22_ssa_concurrent_ownership.ax");
+    let showcase = include_str!("../../examples/archive/v22_ssa_concurrent_ownership.ax");
     let rep = acp::analyze_source(showcase).expect("analyze v22 showcase");
     assert!(
         !rep.tier0.has_errors(),
@@ -464,7 +464,7 @@ fn v30_csg_incremental_jit_200_fn_edit_one_parallel_compile_and_daemon() {
 
 #[test]
 fn v30_full_apex_singularity_showcase_end_to_end() {
-    let showcase = include_str!("../../examples/v30_apex_singularity.ax");
+    let showcase = include_str!("../../examples/archive/v30_apex_singularity.ax");
     let rep = acp::analyze_source(showcase).expect("analyze v30 showcase");
     assert!(
         !rep.tier0.has_errors(),
@@ -663,7 +663,7 @@ fn v31_zero_miscompilation_differential_compiler_fuzzer_200_programs() {
 
 #[test]
 fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
-    let showcase = include_str!("../../examples/v31_ironclad_production.ax");
+    let showcase = include_str!("../../examples/archive/v31_ironclad_production.ax");
     let rep = acp::analyze_source(showcase).expect("analyze v31 showcase");
     assert!(
         !rep.tier0.has_errors(),
@@ -752,7 +752,7 @@ fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
 #[test]
 fn v32_showcase_end_to_end_and_simd_vec_checked() {
     let src = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/v32_systems_velocity.ax"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/archive/v32_systems_velocity.ax"),
     )
     .expect("read v32_systems_velocity.ax");
     let m = parse_module(&src).expect("parse v32 showcase");

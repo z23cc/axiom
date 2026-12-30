@@ -1,0 +1,22 @@
+# Proof and analysis tools
+
+Use MCP `tools/list` for argument schemas. The following example calls the in-process prover with a complete source string.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_prove","arguments":{"source":"module demo\nfn f(x: u64) -> u64 ensures |r| { r == x } { x }","fn":"f"}}}
+```
+
+Parse the JSON text in `result.content[0].text`. Check for `error` before using the report. Both `axiom_prove` and `axiom_captures` require complete, well-typed source. They reject extra arguments, including paths, and never run a supplied command.
+
+## Choose the check
+
+- **Postcondition** — `axiom_prove` requires `fn` and an `ensures` clause for ordinary Tier 1 proof. A successful result identifies the function, property, `PROVEN` status and positive obligation count. Supported functions are pure, scalar and loop-free, with read-only parameters, no calls and no failure clauses.
+- **Public return** — Set `noninterference: true` for `prove --noninterference`. The verifier compares implementations with identical public inputs and independent `Secret` values, ignoring the target's postconditions. At least one secret parameter and no preconditions are required. The check covers public return equality and arithmetic safety. Timing, resource use and concurrent observations are outside its scope.
+- **Portable evidence** — `--alethe` is CLI-only. For example, run `axiom prove examples/proof_views.ax --fn public_value --noninterference --alethe NEW_DIR --json` with a fresh output directory, cvc5 and Carcara. An MCP proof produces no bundle. See [evidence and replay](certificates.md#per-function-alethe-evidence).
+- **Captures** — Pass only `source` to `axiom_captures` for the same conservative report as `axiom captures FILE --json`. Inspect effects, callback uses, parameter escapes and limitations. Empty summaries cannot establish purity.
+- **Typed holes** — `axiom_holes` defaults to static inspection. Add `live: true` for `holes --live` using test blocks, or provide `fn` and `inputs` for named samples. Each bounded run stops at its first hole, completes or faults. Methods, external calls, spawned tasks and arenas are unsupported.
+- **Contract strength** — Set `check_strength: true` on `axiom_check`, `axiom_infer_specs` or `axiom_audit_diff` for `--strength`. Inspect `contract_strength` for vacuity, surviving mutations and truncation. These bounded scalar checks cannot establish completeness. Warnings leave ordinary verification unchanged but fail the strength-enabled audit of the proposed module.
+
+## Editor behavior
+
+Hover over a top-level function or request code actions at its line. Functions with typed holes show live sampling guidance. Other functions show analysis commands and proof prerequisites. Replace `FILE` and `NEW_DIR` manually. These hints do not certify eligibility or run the commands. The corresponding `source.axiom.guidance` actions are disabled and contain neither edits nor executable commands. Clients that hide disabled actions can use hover. Existing synthesis, inference and repair actions remain separate.

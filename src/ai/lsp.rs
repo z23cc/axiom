@@ -176,7 +176,14 @@ fn dispatch(state: &mut LspState, message: &Value) -> Vec<String> {
         "textDocument/codeAction" => {
             let rid = id.unwrap_or_else(|| "null".into());
             let text = state.docs.get(uri).cloned().unwrap_or_default();
-            let actions = build_code_actions(uri, &text);
+            let line = params
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|p| p.get("line"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let actions = build_code_actions(uri, &text, line as usize + 1);
             vec![format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
                 rid,

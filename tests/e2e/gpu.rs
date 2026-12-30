@@ -6,7 +6,7 @@ fn silicon_10m_metal_gpu_and_simd_executes_exact_math() {
     // fill_seq(10_000_000, 1) -> [1, 2, ..., 10_000_000]
     // map_gpu(balance, 2, 5)  -> [7, 9, ..., 20_000_005]
     // sum = 2 * (N*(N+1)/2) + 5*N = N*(N+1) + 5*N = 10^7 * 10_000_006 = 100_000_060_000_000
-    let src = include_str!("../../examples/silicon_10m_gpu.ax");
+    let src = include_str!("../../examples/systems/silicon_10m_gpu.ax");
     let m = parse_module(src).unwrap();
     let out_bin = std::env::temp_dir().join("axiom_test_10m_gpu_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("compile 10M GPU");
@@ -62,7 +62,7 @@ fn run() -> u64 uses { T } {
 
 #[test]
 fn custom_gpu_fn_compiles_to_metal_shader_and_runs_with_exact_results() {
-    let src = include_str!("../../examples/gpu_custom_shader.ax");
+    let src = include_str!("../../examples/systems/gpu_custom_shader.ax");
     let rep = acp::analyze_source(src).unwrap();
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
     let proven: BTreeSet<String> = rep
@@ -116,8 +116,8 @@ fn v11_persistent_z3_pool_memo_closed_form_loop_and_metal_f16() {
         bad_rep.tier0.diagnostics
     );
 
-    // 2. Verify `examples/v11_hyperspeed.ax` passes Tier 0 + Tier 1 + built-in `test` blocks!
-    let src = include_str!("../../examples/v11_hyperspeed.ax");
+    // 2. Verify `examples/archive/v11_hyperspeed.ax` passes Tier 0 + Tier 1 + built-in `test` blocks!
+    let src = include_str!("../../examples/archive/v11_hyperspeed.ax");
     let rep = acp::analyze_source(src).expect("analyze v11_hyperspeed");
     assert!(
         !rep.tier0.has_errors(),
@@ -252,7 +252,7 @@ fn f4(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + 4 } { x + 4 }
     assert!(z3_pool::recommended_parallelism() >= 2);
 
     // 2. Quadratic + Nested O(n^2) Triangular + ForRange O(1) synthesis + Auto Pure Recursion Memo!
-    let alg_src = include_str!("../../examples/v12_mach1000.ax");
+    let alg_src = include_str!("../../examples/archive/v12_mach1000.ax");
     let m_alg = parse_module(alg_src).expect("parse v12_mach1000");
     let mut m_opt = m_alg.clone();
     let stats = optimize_module(&mut m_opt);
@@ -317,8 +317,8 @@ fn main() -> u64
 
 #[test]
 fn v13_ologn_matrix_fast_pow_step_s_madd_csel_disk_cache_and_metal_f16_relu() {
-    // 1. Showcase `examples/v13_ai_mach1000.ax` in interpreter tests + Stage-0 `--fast` ARM64!
-    let src = include_str!("../../examples/v13_ai_mach1000.ax");
+    // 1. Showcase `examples/archive/v13_ai_mach1000.ax` in interpreter tests + Stage-0 `--fast` ARM64!
+    let src = include_str!("../../examples/archive/v13_ai_mach1000.ax");
     let rep = acp::analyze_source(src).expect("analyze v13_ai_mach1000");
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
     let m = parse_module(src).expect("parse v13_ai_mach1000");
@@ -509,7 +509,7 @@ fn bad() -> u64 {
     );
 
     // 2. Full `v15_apex_domination.ax` showcase: Tier 0 clean + deterministic tests + native GCD/pthread + Metal 3!
-    let src = include_str!("../../examples/v15_apex_domination.ax");
+    let src = include_str!("../../examples/archive/v15_apex_domination.ax");
     let rep = acp::analyze_source(src).expect("analyze v15_apex_domination");
     assert!(
         !rep.tier0.has_errors(),
@@ -716,7 +716,7 @@ fn main() -> u64 uses { Gpu } {
 
 #[test]
 fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
-    let showcase = include_str!("../../examples/v18_transcendence.ax");
+    let showcase = include_str!("../../examples/archive/v18_transcendence.ax");
     let rep = acp::analyze_source(showcase).expect("analyze v18_transcendence");
     assert!(
         !rep.tier0.has_errors(),
@@ -796,7 +796,7 @@ fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
 
 #[test]
 fn v19_pure_axiom_q4_llm_forward_pass_rope_silu_argmax_and_multi_tensor_gguf() {
-    let src = include_str!("../../examples/v19_apex_singularity.ax");
+    let src = include_str!("../../examples/archive/v19_apex_singularity.ax");
     let rep = acp::analyze_source(src).expect("analyze v19_apex_singularity.ax");
     assert!(
         !rep.tier0.has_errors(),

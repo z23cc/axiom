@@ -154,8 +154,8 @@ def compare(root, versions, runs, selected=None):
     measurements = []
     dirs = [root / "baseline", root / "candidate"]
     sources = {
-        "ledger": ROOT / "examples/soa_perf_bench.ax",
-        "v32": ROOT / "examples/v32_systems_velocity.ax",
+        "ledger": ROOT / "examples/systems/soa_perf_bench.ax",
+        "v32": ROOT / "examples/archive/v32_systems_velocity.ax",
         "self": ROOT / "bootstrap/axiomc_self.ax",
         "arena": HERE / "arena.ax",
         "reserve": HERE / "reserve.ax",

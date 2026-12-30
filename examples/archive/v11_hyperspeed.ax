@@ -6,7 +6,7 @@ module v11_hyperspeed
 //   - Z3-proven Closed-Form Loop Synthesis (`sum_billion(1_000_000_000)` -> O(1) in <1 us!)
 //   - Apple Silicon Metal 3 SRAM-tiled FP16 `simdgroup_half8x8` GEMM (`Gpu.matmul_f16`, 12.2 TFLOPS!)
 //     & zero-spill FP32 `simdgroup_float8x8` GEMM (`Gpu.matmul_f32`) + GPU `simd_sum` reduction
-//   - Built-in `test "..."` blocks verified by `axiom test examples/v11_hyperspeed.ax`
+//   - Built-in `test "..."` blocks verified by `axiom test examples/archive/v11_hyperspeed.ax`
 
 @memo
 fn fib_memo(n: u64) -> u64 {

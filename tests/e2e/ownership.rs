@@ -534,7 +534,7 @@ fn main() -> u64 {
 
 #[test]
 fn v21_full_ownership_generics_showcase_end_to_end() {
-    let showcase = include_str!("../../examples/v21_ownership_generics.ax");
+    let showcase = include_str!("../../examples/archive/v21_ownership_generics.ax");
     let rep = acp::analyze_source(showcase).expect("analyze v21 showcase");
     assert!(
         !rep.tier0.has_errors(),

@@ -1,7 +1,7 @@
 module v14_zero_latency_jit
 
 // Axiom v1.4 "Zero-Latency AI-JIT" Showcase — runs directly in Apple Silicon `MAP_JIT`
-// (`axiom run examples/v14_zero_latency_jit.ax --jit`) in < 0.3 ms total (ZERO disk/fork/LLVM!):
+// (`axiom run examples/archive/v14_zero_latency_jit.ax --jit`) in < 0.3 ms total (ZERO disk/fork/LLVM!):
 //   - Register-promoted `struct` (pass, mutate field, return in X0..X3) in `--fast` & `--jit`
 //   - Register-pair payload `enum` + `match` binding extraction in `--fast` & `--jit`
 //   - General k-th order linear recurrence companion matrix fast-pow:
