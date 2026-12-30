@@ -162,6 +162,14 @@ fn superopt_distinguishes_source_proofs_from_benchmark_agreement() {
     for (body, expected) in [
         ("x +% 1", DiffStatus::Equivalent),
         (
+            "let unused = 1; let mut r = 0; if x <= 5 && 5 - x > 2 { r = 1; } r",
+            DiffStatus::Equivalent,
+        ),
+        (
+            "let unused = 1; let mut r = 0; if x > 5 || 5 - x > 2 { r = 1; } r",
+            DiffStatus::Equivalent,
+        ),
+        (
             "let mut i: u64 = 0; while i < x { i += 1; } i",
             DiffStatus::Unchecked,
         ),

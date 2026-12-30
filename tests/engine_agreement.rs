@@ -931,13 +931,30 @@ fn a_call_in_a_loop_stays_after_what_comes_before_it() {
     };
     let printed = program("uses { Console }", "Console.print(\"step\", i);");
     let ended = program("uses { Io }", "Io.exit(7);");
+    // The value of an assignment comes before the key of its row.
+    let assigned = "module order
+         @server table T { a: u64 }
+         fn share(n: u64) -> u64 { 100 / n }
+         fn value(i: u64) -> u64 uses { Console } { Console.print(\"step\", i); i - 1 }
+         fn main() -> u64 uses { T, Console } {
+             T.insert(1);
+             let n = 0;
+             for i in 0..3 { T[share(n)].a = value(i); }
+             0
+         }";
     // The interpreter prints nothing on a fault and reports an exit as a fault.
     for args in &ALL[1..] {
         let fault = if args.contains(&"--jit") { 1 } else { 101 };
-        let (out, err) = support::cli(&printed, args, fault);
-        assert!(out.contains("step 0"), "{args:?}: {out}{err}");
+        for source in [&printed, assigned] {
+            let (out, err) = support::cli(source, args, fault);
+            assert!(out.contains("step 0"), "{args:?}: {out}{err}");
+        }
         support::cli(&ended, args, 7);
     }
+    stops_native(assigned, "arithmetic underflow", 101);
+    stops(&program("", "t -= 1;"), "arithmetic underflow", 101);
+    let overflow = program("", "t += 18446744073709551615; t += 1;");
+    stops(&overflow, "arithmetic overflow", 101);
     stops(&program("", "assert(n != 0);"), "assertion failed", 102);
     stops(
         "module order
