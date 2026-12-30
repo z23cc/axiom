@@ -132,7 +132,7 @@ void ax_jit_propagate_fault(void) {
         siglongjmp(tl_jit_guard->target, 1);
 }
 
-static void ax_scope_wake_all_locked(AxMemScope* scope);
+static void ax_scope_end_waiters_locked(AxMemScope* scope);
 
 // The first reason to end the invocation counts. The entry reads it after it has joined the thread
 // that writes it. The caller holds `state_mu`.
@@ -144,7 +144,7 @@ static void ax_jit_record_locked(AxJitFault* run, int code, const char* text, ui
         run->exit_status = exit_status;
     }
     run->scope->faulted = 1;
-    ax_scope_wake_all_locked(run->scope);
+    ax_scope_end_waiters_locked(run->scope);
 }
 
 // Ends the JIT invocation that this thread works for.
@@ -927,7 +927,8 @@ static __thread AxTaskGroup* tl_task_group = NULL;
 static __thread AxTaskGroup* tl_parent_group = NULL;
 // Where this thread goes on when what it runs ends early. NULL in `main`, which never does.
 static __thread sigjmp_buf* tl_part_end = NULL;
-static __thread int tl_is_handler = 0;
+// This thread works for a handler of a server: it runs the handler, or what the handler started.
+static __thread int tl_of_handler = 0;
 
 AxMemScope* ax_cur_mem_scope(void) {
     if (g_ax_mem_scope) return g_ax_mem_scope;
@@ -975,9 +976,13 @@ static int ax_waiter_wake_locked(AxWaiter* w) {
     return 1;
 }
 
-static void ax_scope_wake_all_locked(AxMemScope* scope) {
+static int ax_waiter_ends(const AxWaiter* w) {
+    return w->scope->faulted || (w->scope->ending_sleepers && w->counted);
+}
+
+static void ax_scope_end_waiters_locked(AxMemScope* scope) {
     for (AxWaiter* w = scope->sleep_head; w; w = w->s_next) {
-        if (ax_waiter_wake_locked(w)) w->ended = 1;
+        if (ax_waiter_ends(w) && ax_waiter_wake_locked(w)) w->ended = 1;
     }
 }
 
@@ -988,14 +993,15 @@ static void ax_scope_check_locked(AxMemScope* scope) {
     if (!scope->track_deadlock || scope->faulted || scope->ending_sleepers) return;
     int64_t unstarted = __atomic_load_n(&scope->unstarted_tasks, __ATOMIC_RELAXED);
     if (scope->live_tasks == 0 || scope->blocked_tasks + unstarted < scope->live_tasks) return;
-    if (!scope->main_done && scope->active_servers > 0) return;
     const char* fault = "deadlock: every task waits, and no task is left to send a message";
     if (unstarted > 0) {
         if (!ax_ws_no_thread_left()) return;
         fault = "too many tasks wait at the same time, and no thread is left for the others";
     } else if (scope->main_done) {
         scope->ending_sleepers = 1;
-        ax_scope_wake_all_locked(scope);
+        ax_scope_end_waiters_locked(scope);
+        return;
+    } else if (scope->active_servers > 0) {
         return;
     }
     if (!scope->run) ax_fault(102, "%s", fault);
@@ -1007,17 +1013,33 @@ static void ax_scope_end_task_locked(AxMemScope* scope) {
     else ax_scope_check_locked(scope);
 }
 
-// Returns whether the program ends before anything wakes `w`.
+// Returns whether the program ends before anything wakes `w`. The work of a handler can go on for as
+// long as a network call of it when `main` has ended.
 static int ax_waiter_sleep_locked(AxWaiter* w) {
     AxMemScope* scope = w->scope;
-    if (scope->faulted || scope->ending_sleepers) return w->woken = 1;
+    if (ax_waiter_ends(w)) return w->woken = 1;
+    ax_ws_enter_blocking();
     ax_waiter_link_sleep(scope, w);
-    if (w->counted) {
-        scope->blocked_tasks++;
-        ax_scope_check_locked(scope);
+    if (w->counted) scope->blocked_tasks++;
+    ax_scope_check_locked(scope);
+    while (!w->woken) {
+        if (w->counted || !scope->run) {
+            pthread_cond_wait(w->cv, &scope->state_mu);
+        } else if (ax_jit_io_ended()) {
+            w->woken = w->ended = 1;
+        } else {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 50 * 1000000;
+            if (until.tv_nsec >= 1000000000) {
+                until.tv_nsec -= 1000000000;
+                until.tv_sec++;
+            }
+            pthread_cond_timedwait(w->cv, &scope->state_mu, &until);
+        }
     }
-    while (!w->woken) pthread_cond_wait(w->cv, &scope->state_mu);
     ax_waiter_unlink_sleep(scope, w);
+    ax_ws_leave_blocking();
     return w->ended;
 }
 
@@ -1113,9 +1135,6 @@ static void ax_program_end_tasks(AxMemScope* scope) {
     scope->main_done = 1;
     ax_scope_end_task_locked(scope);
     while (scope->live_tasks > 0) pthread_cond_wait(&scope->state_cv, &scope->state_mu);
-    // Only the handlers of a server can still wait.
-    scope->ending_sleepers = 1;
-    ax_scope_wake_all_locked(scope);
     pthread_mutex_unlock(&scope->state_mu);
 }
 
@@ -3929,18 +3948,15 @@ uint64_t axiom_chan_recv(void* cp) {
         if (claimed) break;
 
         AxMemScope* scope = ax_cur_mem_scope();
-        ax_ws_enter_blocking();
-
         pthread_mutex_lock(&ch->mu);
         atomic_fetch_add_explicit(&ch->waiters, 1, memory_order_seq_cst);
         if (ax_chan_try_claim_deq(ch, &pos)) {
             atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
             pthread_mutex_unlock(&ch->mu);
-            ax_ws_leave_blocking();
             break;
         }
 
-        AxWaiter w = { .cv = &ax_tls_get()->wait_cv, .scope = scope, .on_ch = 1, .counted = !tl_is_handler };
+        AxWaiter w = { .cv = &ax_tls_get()->wait_cv, .scope = scope, .on_ch = 1, .counted = !tl_of_handler };
         ax_waiter_link_queue(&ch->wait_head, &ch->wait_tail, &w);
         pthread_mutex_lock(&scope->state_mu);
         pthread_mutex_unlock(&ch->mu);
@@ -3957,9 +3973,8 @@ uint64_t axiom_chan_recv(void* cp) {
                 ax_chan_wake_one_locked(ch);
             }
             pthread_mutex_unlock(&ch->mu);
+            ax_part_end();
         }
-        ax_ws_leave_blocking();
-        if (ended) ax_part_end();
     }
 
     uint64_t sid = pos >> AX_CHAN_SEG_SHIFT;
@@ -4061,7 +4076,7 @@ typedef struct AxFork {
     // thing that such a thread does here. The caller takes both locks before it returns.
     _Atomic int64_t helping;
     pthread_cond_t* cv;   // Of the caller while it sleeps.
-    int counted;          // The caller is in `blocked_tasks`.
+    int of_handler;
     int ended;            // A part ended early, because the program ends.
 } AxFork;
 
@@ -4076,6 +4091,7 @@ typedef struct {
     AxTaskGroup* parent_group;
     AxFork* fork;
     uint8_t use_inline;
+    uint8_t of_handler;
 } AxWsTask;
 
 // Canonical C11 Lock-Free Chase-Lev Work-Stealing Deque (PPoPP 2013):
@@ -4126,7 +4142,6 @@ typedef struct {
     _Atomic int32_t sleepers;
     int32_t wakeups;
     int32_t total_workers;
-    int32_t max_workers;       // The system may give fewer threads than AX_WS_MAX_TOTAL_WORKERS.
     _Atomic int32_t blocked_workers;
     _Atomic uint64_t executed;
     _Atomic uint64_t steals;
@@ -4311,6 +4326,7 @@ typedef struct {
     AxMemScope* scope;
     AxTaskGroup* group;   // NULL gives the part a group of its own in `parent`, once it starts a task.
     AxTaskGroup* parent;
+    int of_handler;
 } AxPart;
 
 // Runs `p` on this thread and always comes back: also after a fault, and when the program ends before
@@ -4323,6 +4339,7 @@ static int ax_run_part(const AxPart* p, AxTaskGroup** own_group) {
     AxJitGuard* guard = tl_jit_guard;
     AxArenaFrame* arena = tl_arena;
     AxArenaFrame* left_arenas = tl_left_arenas;
+    int of_handler = tl_of_handler;
 
     AxJitGuard own_guard = { .fault = p->scope->run };
     g_ax_mem_scope = p->scope;
@@ -4330,6 +4347,7 @@ static int ax_run_part(const AxPart* p, AxTaskGroup** own_group) {
     tl_parent_group = p->parent;
     tl_part_end = &own_guard.target;
     tl_jit_guard = own_guard.fault ? &own_guard : NULL;
+    tl_of_handler = p->of_handler;
     volatile int done = 0;
     if (!ax_jit_has_fault() && sigsetjmp(own_guard.target, 0) == 0) {
         if (p->chunk_fn) p->chunk_fn(p->lo, p->hi, p->ctx);
@@ -4344,6 +4362,7 @@ static int ax_run_part(const AxPart* p, AxTaskGroup** own_group) {
     tl_parent_group = parent;
     tl_part_end = part_end;
     tl_jit_guard = guard;
+    tl_of_handler = of_handler;
     atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
     return done;
 }
@@ -4365,10 +4384,12 @@ static AxTaskGroup* ax_current_task_group(AxMemScope* scope) {
     return g;
 }
 
-static void ax_group_add_task(AxMemScope* scope, AxTaskGroup* group) {
+static void ax_group_add_task(AxMemScope* scope, AxTaskGroup* group, int of_handler) {
     pthread_mutex_lock(&scope->state_mu);
-    scope->live_tasks++;
-    __atomic_add_fetch(&scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
+    if (!of_handler) {
+        scope->live_tasks++;
+        __atomic_add_fetch(&scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
+    }
     for (AxTaskGroup* g = group; g; g = g->parent) {
         g->active++;
         g->refs++;
@@ -4381,7 +4402,8 @@ static int ax_group_release_locked(AxTaskGroup* g) {
     return g && !g->is_root && --g->refs == 0;
 }
 
-static void ax_group_finish_task(AxMemScope* scope, AxTaskGroup* parent_group, AxTaskGroup* own_group) {
+static void ax_group_finish_task(AxMemScope* scope, AxTaskGroup* parent_group, AxTaskGroup* own_group,
+                                 int of_handler) {
     AxTaskGroup* free_list = NULL;
     pthread_mutex_lock(&scope->state_mu);
     if (ax_group_release_locked(own_group)) {
@@ -4399,7 +4421,7 @@ static void ax_group_finish_task(AxMemScope* scope, AxTaskGroup* parent_group, A
         }
         g = next_parent;
     }
-    ax_scope_end_task_locked(scope);
+    if (!of_handler) ax_scope_end_task_locked(scope);
     pthread_mutex_unlock(&scope->state_mu);
     while (free_list) {
         AxTaskGroup* nxt = free_list->parent;
@@ -4457,7 +4479,7 @@ static int ax_fork_help(AxWsTask* out) {
     pthread_mutex_lock(&g_ws_pool.fork_mu);
     AxFork* f = atomic_load_explicit(&g_ws_pool.first_fork, memory_order_relaxed);
     if (f) {
-        *out = (AxWsTask){ .fork = f, .scope = f->scope };
+        *out = (AxWsTask){ .fork = f, .scope = f->scope, .of_handler = (uint8_t)f->of_handler };
         ax_fork_take_locked(f, &out->part);
         atomic_fetch_add_explicit(&f->helping, 1, memory_order_relaxed);
     }
@@ -4467,7 +4489,7 @@ static int ax_fork_help(AxWsTask* out) {
 
 static void ax_fork_run_part(AxFork* f, uint64_t part, int helps) {
     AxMemScope* scope = f->scope;
-    AxPart p = { .chunk_fn = f->chunk_fn, .ctx = f->ctx, .scope = scope };
+    AxPart p = { .chunk_fn = f->chunk_fn, .ctx = f->ctx, .scope = scope, .of_handler = f->of_handler };
     if (f->chunk_fn) {
         ax_chunk_bounds(f->start, f->end, f->chunk_sz, part, &p.lo, &p.hi);
         p.group = f->group;
@@ -4482,11 +4504,12 @@ static void ax_fork_run_part(AxFork* f, uint64_t part, int helps) {
     int release = ax_group_release_locked(own_group);
     if (!done) f->ended = 1;
     if (helps) {
+        int of_handler = f->of_handler;
         if (atomic_fetch_sub_explicit(&f->helping, 1, memory_order_relaxed) == 1 && f->cv) {
-            if (f->counted) scope->blocked_tasks--;
+            if (!of_handler) scope->blocked_tasks--;
             pthread_cond_signal(f->cv);
         }
-        ax_scope_end_task_locked(scope);
+        if (!of_handler) ax_scope_end_task_locked(scope);
     }
     pthread_mutex_unlock(&scope->state_mu);
     if (release) free(own_group);
@@ -4494,18 +4517,18 @@ static void ax_fork_run_part(AxFork* f, uint64_t part, int helps) {
 
 static void ax_ws_exec_task(AxWsTask* t) {
     ax_str_len_forget_all();
-    __atomic_sub_fetch(&t->scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
+    if (!t->of_handler) __atomic_sub_fetch(&t->scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
     if (t->fork) {
         ax_fork_run_part(t->fork, t->part, 1);
         return;
     }
     AxPart p = {
         .fn = t->task_fn, .ctx = t->use_inline ? (void*)t->inline_ctx : t->ctx,
-        .scope = t->scope, .parent = t->parent_group,
+        .scope = t->scope, .parent = t->parent_group, .of_handler = t->of_handler,
     };
     AxTaskGroup* own_group;
     ax_run_part(&p, &own_group);
-    ax_group_finish_task(t->scope, t->parent_group, own_group);
+    ax_group_finish_task(t->scope, t->parent_group, own_group, t->of_handler);
 }
 
 static int ax_ws_try_pop_or_steal(int self_wid, AxWsTask* out) {
@@ -4594,9 +4617,9 @@ static void* ax_ws_worker_main(void* raw) {
     }
 }
 
-// The caller holds `wake_mu`. Returns 0 if there can be no more threads.
+// The caller holds `wake_mu`. Returns 0 if the system gives no more threads, or the pool has too many.
 static int ax_ws_start_worker(int wid) {
-    if (g_ws_pool.total_workers >= g_ws_pool.max_workers) return 0;
+    if (g_ws_pool.total_workers >= AX_WS_MAX_TOTAL_WORKERS) return 0;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -4604,9 +4627,9 @@ static int ax_ws_start_worker(int wid) {
     pthread_t thread;
     int failed = pthread_create(&thread, &attr, ax_ws_worker_main, (void*)(intptr_t)wid);
     pthread_attr_destroy(&attr);
-    if (failed) g_ws_pool.max_workers = g_ws_pool.total_workers;
-    else g_ws_pool.total_workers++;
-    return !failed;
+    if (failed) return 0;
+    g_ws_pool.total_workers++;
+    return 1;
 }
 
 static void ax_ws_pool_init_impl(void) {
@@ -4614,7 +4637,6 @@ static void ax_ws_pool_init_impl(void) {
     int w = (ncpu >= 2) ? (int)ncpu : 2;
     if (w > AX_WS_MAX_WORKERS) w = AX_WS_MAX_WORKERS;
     g_ws_pool.num_workers = w;
-    g_ws_pool.max_workers = AX_WS_MAX_TOTAL_WORKERS;
     g_ws_pool.global_q = ax_ws_gq_new();
     pthread_mutex_init(&g_ws_pool.fork_mu, NULL);
     pthread_mutex_init(&g_ws_pool.wake_mu, NULL);
@@ -4683,8 +4705,8 @@ void ax_ws_leave_blocking(void) {
 // Whether a task that has not started stays so until one of the others ends.
 static int ax_ws_no_thread_left(void) {
     pthread_mutex_lock(&g_ws_pool.wake_mu);
-    int none = g_ws_pool.total_workers >= g_ws_pool.max_workers
-        && atomic_load_explicit(&g_ws_pool.blocked_workers, memory_order_seq_cst) >= g_ws_pool.total_workers;
+    int none = atomic_load_explicit(&g_ws_pool.blocked_workers, memory_order_seq_cst) >= g_ws_pool.total_workers
+        && !ax_ws_start_worker(-1);
     pthread_mutex_unlock(&g_ws_pool.wake_mu);
     return none;
 }
@@ -4705,13 +4727,16 @@ static void ax_fork_run(AxFork* f) {
     ax_ws_ensure_init();
     AxMemScope* scope = f->scope = ax_cur_mem_scope();
     f->group = ax_current_task_group(scope);
+    f->of_handler = tl_of_handler;
     uint64_t others = f->count - 1;
     f->next = 1;
     if (others > 0) {
-        pthread_mutex_lock(&scope->state_mu);
-        scope->live_tasks += (int64_t)others;
-        __atomic_add_fetch(&scope->unstarted_tasks, (int64_t)others, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&scope->state_mu);
+        if (!f->of_handler) {
+            pthread_mutex_lock(&scope->state_mu);
+            scope->live_tasks += (int64_t)others;
+            __atomic_add_fetch(&scope->unstarted_tasks, (int64_t)others, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&scope->state_mu);
+        }
         atomic_fetch_add_explicit(&g_ws_pool.pending, others, memory_order_seq_cst);
         ax_fork_add(f);
         ax_ws_wake(others);
@@ -4722,6 +4747,7 @@ static void ax_fork_run(AxFork* f) {
         int more = ax_fork_take_locked(f, &part);
         pthread_mutex_unlock(&g_ws_pool.fork_mu);
         if (!more) break;
+        if (f->of_handler) continue;
         // This part is now the work of the caller, which is counted already.
         pthread_mutex_lock(&scope->state_mu);
         __atomic_sub_fetch(&scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
@@ -4730,23 +4756,19 @@ static void ax_fork_run(AxFork* f) {
     }
 
     AxSpin spin = {0};
-    int sleeps;
-    while ((sleeps = atomic_load_explicit(&f->helping, memory_order_relaxed) > 0) && ax_spin(&spin)) {}
-    if (sleeps) ax_ws_enter_blocking();
+    while (atomic_load_explicit(&f->helping, memory_order_relaxed) > 0 && ax_spin(&spin)) {}
     pthread_mutex_lock(&scope->state_mu);
     if (atomic_load_explicit(&f->helping, memory_order_relaxed) > 0) {
+        ax_ws_enter_blocking();
         f->cv = &ax_tls_get()->wait_cv;
-        f->counted = !tl_is_handler;
-        if (f->counted) {
-            scope->blocked_tasks++;
-            ax_scope_check_locked(scope);
-        }
+        if (!f->of_handler) scope->blocked_tasks++;
+        ax_scope_check_locked(scope);
         while (atomic_load_explicit(&f->helping, memory_order_relaxed) > 0) {
             pthread_cond_wait(f->cv, &scope->state_mu);
         }
+        ax_ws_leave_blocking();
     }
     pthread_mutex_unlock(&scope->state_mu);
-    if (sleeps) ax_ws_leave_blocking();
     ax_str_len_forget_all();
     if (f->ended || ax_jit_has_fault()) ax_part_end();
 }
@@ -4783,10 +4805,11 @@ static void ax_spawn(AxWsTask t) {
     ax_ws_ensure_init();
     t.scope = ax_cur_mem_scope();
     t.parent_group = ax_current_task_group(t.scope);
-    ax_group_add_task(t.scope, t.parent_group);
+    t.of_handler = (uint8_t)tl_of_handler;
+    ax_group_add_task(t.scope, t.parent_group, t.of_handler);
     if (!ax_ws_submit_task(t)) {
-        __atomic_sub_fetch(&t.scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
-        ax_group_finish_task(t.scope, t.parent_group, NULL);
+        if (!t.of_handler) __atomic_sub_fetch(&t.scope->unstarted_tasks, 1, __ATOMIC_RELAXED);
+        ax_group_finish_task(t.scope, t.parent_group, NULL, t.of_handler);
         ax_fault(102, "task allocation failed");
     }
     ax_ws_wake(1);
@@ -4804,19 +4827,16 @@ void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uin
 static int ax_join_group(AxTaskGroup* group) {
     AxMemScope* scope = group->scope;
     AxSpin spin = {0};
-    int sleeps;
-    while ((sleeps = atomic_load_explicit(&group->active, memory_order_relaxed) > 0) && ax_spin(&spin)) {}
-    if (sleeps) ax_ws_enter_blocking();
+    while (atomic_load_explicit(&group->active, memory_order_relaxed) > 0 && ax_spin(&spin)) {}
     int ended = 0;
     pthread_mutex_lock(&scope->state_mu);
     if (group->active > 0) {
-        AxWaiter w = { .cv = &ax_tls_get()->wait_cv, .scope = scope, .counted = !tl_is_handler };
+        AxWaiter w = { .cv = &ax_tls_get()->wait_cv, .scope = scope, .counted = !tl_of_handler };
         ax_waiter_link_queue(&group->wait_head, &group->wait_tail, &w);
         ended = ax_waiter_sleep_locked(&w);
         ax_waiter_unlink_queue(&group->wait_head, &group->wait_tail, &w);
     }
     pthread_mutex_unlock(&scope->state_mu);
-    if (sleeps) ax_ws_leave_blocking();
     ax_str_len_forget_all();
     return ended;
 }
@@ -4828,10 +4848,8 @@ void axiom_spawn_wait_all(void) {
 
 void ax_call_handler(AxMemScope* scope, axiom_par_task_fn fn, void* ctx) {
     AxTaskGroup group = { .scope = scope, .refs = 1, .is_root = 1 };
-    AxPart p = { .fn = fn, .ctx = ctx, .scope = scope, .group = &group };
+    AxPart p = { .fn = fn, .ctx = ctx, .scope = scope, .group = &group, .of_handler = 1 };
     AxTaskGroup* own_group;
-    int was_handler = tl_is_handler;
-    tl_is_handler = 1;
     ax_run_part(&p, &own_group);
     // The frame holds `group`, so this waits for its tasks also when the program ends.
     pthread_mutex_lock(&scope->state_mu);
@@ -4842,7 +4860,6 @@ void ax_call_handler(AxMemScope* scope, axiom_par_task_fn fn, void* ctx) {
         ax_waiter_unlink_queue(&group.wait_head, &group.wait_tail, &w);
     }
     pthread_mutex_unlock(&scope->state_mu);
-    tl_is_handler = was_handler;
     ax_str_len_forget_all();
 }
 

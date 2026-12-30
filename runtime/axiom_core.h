@@ -60,8 +60,9 @@ typedef struct {
     uint64_t arena_freed;  // Bytes.
     pthread_mutex_t state_mu;
     pthread_cond_t state_cv;
-    // `main`, every task, and every chunk or branch that a loop or block leaves to other threads. The
-    // handlers of a server are not among them: they work for a client, and `main` can end before them.
+    // `main`, every task, and every chunk or branch that a loop or block leaves to other threads. What
+    // the handler of a server does is in none of the three numbers, and neither are the tasks that it
+    // starts: they work for a client, and `main` can end before them.
     int64_t live_tasks;
     int64_t blocked_tasks;    // Those that wait for a message or for the end of others of them.
     int64_t unstarted_tasks;  // Those that no thread has taken yet. Atomic.
