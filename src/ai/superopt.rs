@@ -21,7 +21,7 @@ use crate::fmt;
 use crate::json;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_module;
-use crate::rewrite::{rewrite, Edits};
+use crate::rewrite::{keeps_comments, rewrite, Edits};
 use crate::runtime::Interpreter;
 use crate::synth::{diff_verify_parsed, DiffStatus};
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,7 +129,7 @@ fn patched_texts(source: &str, d: &Diagnostic, patch: &AutoPatch) -> Result<Vec<
         }
         _ => Vec::new(),
     };
-    texts.retain(|text| text != source);
+    texts.retain(|text| text != source && keeps_comments(source, text).is_ok());
     Ok(texts)
 }
 
