@@ -44,6 +44,8 @@ pub(super) struct Scope<'p, 'a> {
     pub(super) owned: Vec<Owner>,
     /// The owners outside of the block that a jump can leave.
     pub(super) outer: Vec<Owner>,
+    /// The ones in `owned` whose value goes to the expression that reads them.
+    pub(super) in_transit: BTreeSet<String>,
     /// The variables whose value leaves the block, which does not drop them.
     escaped: BTreeSet<String>,
     /// The variables that lose their value on some paths only.
@@ -88,6 +90,7 @@ pub(super) fn process_block(
         temps: Vec::new(),
         owned: Vec::new(),
         outer,
+        in_transit: BTreeSet::new(),
         escaped,
         cond_moved,
         seen: BTreeSet::new(),
@@ -111,12 +114,16 @@ pub(super) fn process_block(
     blk.stmts = scope.out;
 }
 
-fn flag_stmt(flag: String, live: bool, span: Span) -> Stmt {
+pub(super) fn flag_stmt(flag: String, live: bool, span: Span) -> Stmt {
+    flag_from(flag, Expr::BoolLit(live, span), span)
+}
+
+fn flag_from(flag: String, value: Expr, span: Span) -> Stmt {
     Stmt::Let {
         mutable: true,
         name: flag,
         ty: Some(TypeExpr::Bool),
-        value: Expr::BoolLit(live, span),
+        value,
         span,
     }
 }
@@ -169,7 +176,7 @@ impl Scope<'_, '_> {
 
     /// Whether a value of this kind has an owner here. The memory of an arena goes with the arena,
     /// but the destructor of a program always runs.
-    fn has_owner(&self, kind: OwnedKind) -> bool {
+    pub(super) fn has_owner(&self, kind: OwnedKind) -> bool {
         !self.in_arena || matches!(kind, OwnedKind::Custom(_))
     }
 
@@ -181,23 +188,52 @@ impl Scope<'_, '_> {
 
     /// Rewrites the blocks in `e`, and ends the ownership of the variables that `e` moves.
     pub(super) fn eval(&mut self, e: &mut Expr, match_is_value: bool, span: Span) {
+        self.clear_flags_in_arms(e);
+        let mut moved = BTreeSet::new();
+        collect_moved_in_expr(e, self.pass.ip, &self.vars.types, &mut moved);
+        let mut used = BTreeSet::new();
+        collect_all_vars_in_expr(e, &mut used);
+        moved.extend(self.in_transit.intersection(&used).cloned());
+        self.in_transit.retain(|name| !used.contains(name));
+
+        let mut vars = self.vars.clone();
+        if can_leave(e) {
+            // The flags are cleared before `e`, but a jump out of `e` comes before the move.
+            for name in &moved {
+                if let Some(flag) = self.vars.flags.get(name).cloned() {
+                    let copy = self.new_name(&format!("__ax_live_{name}_"));
+                    vars.flags.insert(name.clone(), copy.clone());
+                    self.out.push(flag_from(copy, Expr::Var(flag, span), span));
+                }
+            }
+        }
         let live = self.live();
-        let (pass, vars) = (&mut *self.pass, &self.vars);
-        visit_expr_blocks(e, match_is_value, &mut |blk: &mut Block, is_value| {
-            let (vars, live) = (vars.clone(), live.clone());
+        let pass = &mut *self.pass;
+        visit_expr_blocks(e, match_is_value, &mut |blk, is_value, bound| {
+            let (mut vars, live) = (vars.clone(), live.clone());
+            if let Some((pattern, scrutinee)) = bound {
+                let Vars {
+                    types, borrowed, ..
+                } = &mut vars;
+                bind_pattern(pattern, scrutinee, types, borrowed, pass.ip);
+            }
             process_block(pass, blk, self.in_arena, is_value, vars, Vec::new(), live);
         });
-        disarm_moved_expr(
-            e,
-            span,
-            self.pass.ip,
-            &self.vars.types,
-            &mut self.out,
-            &mut self.owned,
-            &mut self.outer,
-            &self.vars.flags,
-            &mut self.pass.moves_tracked,
-        );
+        for name in &moved {
+            self.disarm(name, span);
+        }
+    }
+
+    /// Ends the ownership of a variable.
+    fn disarm(&mut self, name: &str, span: Span) {
+        if let Some(flag) = self.vars.flags.get(name) {
+            self.out.push(make_clear_flag_stmt(flag, span));
+        }
+        for live in [&mut self.owned, &mut self.outer] {
+            let before = live.len();
+            live.retain(|(owner, _)| owner != name);
+            self.pass.moves_tracked += before - live.len();
+        }
     }
 
     /// Rewrites a block that is a part of a statement.
@@ -315,8 +351,7 @@ impl Scope<'_, '_> {
                 ..
             } => {
                 if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
-                    self.hoist_before(key, value);
-                    self.hoist(value);
+                    self.hoist_in_order(key, value);
                     self.eval(key, true, *span);
                 } else {
                     self.hoist(value);
@@ -519,20 +554,13 @@ impl Scope<'_, '_> {
             .map(|name| (name.clone(), span))
             .collect();
         for name in &moved {
-            disarm_var_name(
-                name,
-                span,
-                &mut self.out,
-                &mut self.owned,
-                &mut self.outer,
-                &self.vars.flags,
-                &mut self.pass.moves_tracked,
-            );
+            self.disarm(name, span);
         }
         let mut used = BTreeSet::new();
         collect_all_vars_in_block(body, &mut used);
         for name in used.difference(&moved) {
-            if self.vars.kinds.get(name) == Some(&OwnedKind::Channel) {
+            let ty = self.vars.types.get(name);
+            if ty.and_then(|ty| self.pass.ip.kind_from_type(ty)) == Some(OwnedKind::Channel) {
                 self.out.push(make_retain_stmt(name, span));
                 task_owned.push((name.clone(), span));
             }

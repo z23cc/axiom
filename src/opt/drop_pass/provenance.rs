@@ -219,7 +219,6 @@ pub(super) fn expr_provenance_inner(
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            let sty = infer_expr_type(scrutinee, None, var_types, soa_ret_vars, ip);
             let scrut_prov = expr_provenance_inner(
                 scrutinee,
                 var_types,
@@ -236,23 +235,8 @@ pub(super) fn expr_provenance_inner(
                 let mut arm_tys = var_types.clone();
                 let mut arm_borrowed = borrowed_vars.clone();
                 let mut arm_soa = soa_ret_vars.clone();
-                bind_pattern_provenance(
-                    &arm.pattern,
-                    sty.as_ref(),
-                    &mut arm_tys,
-                    &mut arm_borrowed,
-                    ip,
-                );
-                if let Pattern::Variant {
-                    typestate,
-                    variant,
-                    bind: Some(b),
-                } = &arm.pattern
-                {
-                    arm_tys.insert(
-                        b.clone(),
-                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                    );
+                bind_pattern(&arm.pattern, scrutinee, &mut arm_tys, &mut arm_borrowed, ip);
+                if let Pattern::Variant { bind: Some(b), .. } = &arm.pattern {
                     // Extracting an owned payload field out of an owned enum transfers ownership!
                     if scrut_prov == Provenance::Owned && arm_extracts_owned_variant_field(arm, ip)
                     {
@@ -275,33 +259,27 @@ pub(super) fn expr_provenance_inner(
     }
 }
 
-fn bind_pattern_provenance(
-    pat: &Pattern,
-    ty: Option<&TypeExpr>,
-    arm_tys: &mut BTreeMap<String, TypeExpr>,
-    arm_borrowed: &mut BTreeSet<String>,
+/// Adds the names that `pattern` binds in a `match` on `scrutinee`. They stand for the value of the
+/// scrutinee, which keeps its owner.
+pub(super) fn bind_pattern(
+    pattern: &Pattern,
+    scrutinee: &Expr,
+    types: &mut BTreeMap<String, TypeExpr>,
+    borrowed: &mut BTreeSet<String>,
     ip: &InterprocInfo,
 ) {
-    match pat {
-        Pattern::Bind(b) => {
-            if let Some(st) = ty {
-                arm_tys.insert(b.clone(), st.clone());
-                if ip.kind_from_type(st).is_some() {
-                    arm_borrowed.insert(b.clone());
-                }
-            }
+    let outer = |name: &str| types.get(name).cloned().map(Some);
+    let bound = (ip.declared_types).pattern_vars(pattern, scrutinee, &outer);
+    let bound: Vec<_> = bound
+        .into_iter()
+        .filter_map(|(name, ty)| Some((name.to_string(), ty?)))
+        .collect();
+    for (name, ty) in bound {
+        let is_payload = matches!(ty, TypeExpr::Typestate(..));
+        if !is_payload && ip.kind_from_type(&ty).is_some() {
+            borrowed.insert(name.clone());
         }
-        Pattern::Tuple(ps) => {
-            let sname = ty.and_then(|t| match ip.resolve_ty(t) {
-                TypeExpr::Named(n) => Some(n.as_str()),
-                _ => None,
-            });
-            for (i, p) in ps.iter().enumerate() {
-                let sub_ty = sname.and_then(|n| ip.declared_types.field(n, &format!("_{i}")));
-                bind_pattern_provenance(p, sub_ty, arm_tys, arm_borrowed, ip);
-            }
-        }
-        _ => {}
+        types.insert(name, ty);
     }
 }
 
@@ -452,31 +430,13 @@ pub(super) fn mark_owned_arms_set_flag_expr(
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            let sty = infer_expr_type(scrutinee, None, var_types, soa_ret_vars, ip);
             for arm in arms {
                 if expr_always_terminates(&arm.body) {
                     continue;
                 }
                 let mut arm_tys = var_types.clone();
                 let mut arm_borrowed = borrowed_vars.clone();
-                bind_pattern_provenance(
-                    &arm.pattern,
-                    sty.as_ref(),
-                    &mut arm_tys,
-                    &mut arm_borrowed,
-                    ip,
-                );
-                if let Pattern::Variant {
-                    typestate,
-                    variant,
-                    bind: Some(b),
-                } = &arm.pattern
-                {
-                    arm_tys.insert(
-                        b.clone(),
-                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                    );
-                }
+                bind_pattern(&arm.pattern, scrutinee, &mut arm_tys, &mut arm_borrowed, ip);
                 let asp = arm.body.span();
                 match expr_provenance(&arm.body, &arm_tys, &arm_borrowed, soa_ret_vars, ip) {
                     Provenance::Owned => {
