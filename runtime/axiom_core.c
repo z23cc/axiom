@@ -2194,7 +2194,7 @@ uint64_t axiom_vec_f32_bytes(void* vp) {
     return v ? v->len * sizeof(float) : 0;
 }
 
-// === SwissTable 16-Byte SIMD Probing (ARM64 NEON / x86_64 SSE2) for AxMap & AxStrMap ===
+// === SwissTable 16-Byte SIMD Probing (ARM64 NEON / x86_64 SSE2) for AxMap ===
 #define AX_CTRL_EMPTY   ((uint8_t)0x80u)
 #define AX_CTRL_DELETED ((uint8_t)0xFEu)
 
@@ -2250,267 +2250,322 @@ static inline uint64_t ax_swiss_hash_u64(uint64_t x) {
     return x;
 }
 
+// Both kinds of map keep their entries in the order of insertion. A new value for a key leaves the key
+// where it is, and a key that is removed and set again comes last. The table finds the entry of a key.
 typedef struct {
     uint64_t key;
     uint64_t val;
 } AxMapEntry;
 
+typedef struct {
+    char* key;  // NULL after `remove`.
+    uint64_t val;
+    size_t len;
+} AxTextEntry;
+
+typedef struct {
+    uint8_t* ctrl;    // cap + 16 mirrored control bytes
+    void* entries;    // AxMapEntry or AxTextEntry. The memory of the other two arrays, too.
+    uint64_t len;
+    uint64_t used;    // The entries with the removed ones.
+    uint64_t cap;
+    uint32_t* slots;  // The entry of each control byte.
+    AxArenaFrame* arena;
+    uint32_t jit_slot;
+    uint8_t owns_vals;  // Each value is a packet of `ax_map_packet`, or 0 in a removed entry.
+} AxMap;
+
+// The direct JITs load these fields in emit_map_get and map_probe.
+_Static_assert(offsetof(AxMap, ctrl) == 0 && offsetof(AxMap, entries) == 8 &&
+               offsetof(AxMap, cap) == 32 && offsetof(AxMap, slots) == 40 &&
+               sizeof(AxMapEntry) == 16 && offsetof(AxMapEntry, key) == 0 &&
+               offsetof(AxMapEntry, val) == 8,
+               "Update the inline Map.get probes for the new table layout");
+
+typedef struct {
+    uint64_t hash;
+    uint64_t word;
+    const char* text;
+    size_t len;
+} AxMapKey;
+
+#define AX_MAP_NONE UINT64_MAX
+// `text` is a constant in each caller, so both kinds of map get code of their own.
+#define AX_MAP_FN static inline __attribute__((always_inline))
+
 static _Noreturn void ax_map_alloc_failed(void) {
     ax_fault(102, "Map allocation failed or capacity exceeded");
 }
 
+static inline uint64_t ax_map_room(uint64_t cap) { return cap - cap / 8; }
+
 static inline uint64_t ax_swiss_next_pow2_for(uint64_t want_elems) {
-    // The last slot in the 7/8 load budget is usable. Avoid doubling a
-    // reservation of exactly 14, 28, ... entries, and never multiply the request.
     if (want_elems > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
     // Keep the existing limit on speculative reservations. Actual insertions
     // may grow beyond it, with a size check at each table allocation.
     uint64_t cap = 16;
-    while (want_elems > cap - cap / 8 && cap < (1ULL << 30)) cap *= 2;
+    while (want_elems > ax_map_room(cap) && cap < (1ULL << 30)) cap *= 2;
     return cap;
 }
 
-typedef struct {
-    uint8_t* ctrl;      // cap + 16 mirrored control bytes
-    AxMapEntry* entries;
-    uint64_t len;
-    uint64_t growth_left;
-    uint64_t cap;
-    AxArenaFrame* arena;
-    uint32_t jit_slot;
-    uint8_t owns_vals;  // each value is a packet of `ax_map_new_packet`
-} AxMap;
-
-// The words of one map value that needs more than the word of its entry.
-static void* ax_map_new_packet(AxArenaFrame* arena, uint64_t words) {
-    size_t bytes = (size_t)words * sizeof(uint64_t);
-    void* packet = arena ? ax_arena_alloc_in(arena, bytes, 8) : malloc(bytes);
-    if (!packet) ax_map_alloc_failed();
-    return packet;
+static inline AxMapKey ax_map_word(uint64_t key) {
+    return (AxMapKey){ .hash = ax_swiss_hash_u64(key), .word = key };
 }
 
-#if defined(__aarch64__)
-// The ARM64 direct JIT loads these fields in emit_map_get.
-_Static_assert(offsetof(AxMap, ctrl) == 0 && offsetof(AxMap, entries) == 8 &&
-               offsetof(AxMap, cap) == 32 && sizeof(AxMapEntry) == 16 &&
-               offsetof(AxMapEntry, key) == 0 && offsetof(AxMapEntry, val) == 8,
-               "Update the ARM64 Map.get probe for the new table layout");
-#endif
-
-static inline void ax_map_set_ctrl(AxMap* m, uint64_t idx, uint8_t tag) {
-    m->ctrl[idx] = tag;
-    if (idx < 16) m->ctrl[m->cap + idx] = tag;
+// Reads `len` bytes, or up to the first NUL if `len` is SIZE_MAX.
+static inline AxMapKey ax_map_text(const char* key, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    size_t i = 0;
+    for (; i < len && (key[i] || len != SIZE_MAX); i++) {
+        h ^= (uint8_t)key[i];
+        h *= 1099511628211ULL;
+    }
+    return (AxMapKey){ .hash = h, .text = key, .len = i };
 }
 
-static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
-    if (new_cap > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
-    size_t ctrl_bytes = (size_t)(new_cap + 16);
-    size_t ent_bytes = (size_t)new_cap * sizeof(AxMapEntry);
-    uint8_t* nc = NULL;
-    AxMapEntry* ne = NULL;
-    if (m->arena) {
-        // Control bytes are filled below. Only occupied slots have initialized payloads.
-        nc = (uint8_t*)ax_arena_alloc_in(m->arena, ctrl_bytes, 16);
-        ne = (AxMapEntry*)ax_arena_alloc_in(m->arena, ent_bytes, 16);
-    } else {
-        nc = (uint8_t*)malloc(ctrl_bytes);
-        ne = (AxMapEntry*)malloc(ent_bytes);
-    }
-    if (!nc || !ne) {
-        if (!m->arena) { free(nc); free(ne); }
-        ax_map_alloc_failed();
-    }
-    memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
-    uint8_t* old_ctrl = m->ctrl;
-    AxMapEntry* old_entries = m->entries;
-    uint64_t old_cap = m->cap;
-    m->ctrl = nc;
-    m->entries = ne;
-    m->cap = new_cap;
-    m->growth_left = (new_cap * 7ULL) / 8ULL;
-    uint64_t mask = new_cap - 1;
-    if (old_ctrl && old_entries) {
-        for (uint64_t i = 0; i < old_cap; i++) {
-            uint8_t tag = old_ctrl[i];
-            if ((tag & 0x80u) == 0) {
-                uint64_t k = old_entries[i].key;
-                uint64_t h = ax_swiss_hash_u64(k);
-                uint64_t pos = (h >> 7) & mask;
-                for (uint64_t step = 0;; step += 16) {
-                    AxSwissMask em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
-                    if (em) {
-                        uint64_t dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
-                        ax_map_set_ctrl(m, dst, tag);
-                        m->entries[dst] = old_entries[i];
-                        m->growth_left--;
-                        break;
-                    }
-                    pos = (pos + step + 16) & mask;
-                }
+AX_MAP_FN AxMapKey ax_map_key_of(const AxMap* m, uint64_t at, int text) {
+    if (!text) return ax_map_word(((AxMapEntry*)m->entries)[at].key);
+    const AxTextEntry* e = &((AxTextEntry*)m->entries)[at];
+    return ax_map_text(e->key, e->len);
+}
+
+AX_MAP_FN uint64_t* ax_map_val(const AxMap* m, uint64_t at, int text) {
+    return text ? &((AxTextEntry*)m->entries)[at].val : &((AxMapEntry*)m->entries)[at].val;
+}
+
+// The control byte of `key`, or AX_MAP_NONE and in `free_slot` the one that a new entry takes.
+AX_MAP_FN uint64_t ax_map_find(const AxMap* m, const AxMapKey* key, uint64_t* free_slot, int text) {
+    uint8_t tag = (uint8_t)(key->hash & 0x7Fu);
+    uint64_t mask = m->cap - 1;
+    uint64_t pos = (key->hash >> 7) & mask;
+    if (free_slot) *free_slot = AX_MAP_NONE;
+    for (uint64_t step = 0;; step += 16) {
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, tag);
+        while (match) {
+            uint64_t slot = (pos + (uint64_t)ax_swiss_first(match)) & mask;
+            uint32_t at = m->slots[slot];
+            if (text) {
+                const AxTextEntry* e = &((AxTextEntry*)m->entries)[at];
+                if (e->len == key->len && memcmp(e->key, key->text, key->len) == 0) return slot;
+            } else if (((AxMapEntry*)m->entries)[at].key == key->word) {
+                return slot;
             }
+            match &= match - 1;
         }
-        if (!m->arena) {
-            free(old_ctrl);
-            free(old_entries);
+        if (free_slot && *free_slot == AX_MAP_NONE) {
+            AxSwissMask open = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
+            if (open) *free_slot = (pos + (uint64_t)ax_swiss_first(open)) & mask;
         }
+        // At most `used` control bytes are not empty, so this ends.
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return AX_MAP_NONE;
+        pos = (pos + step + 16) & mask;
     }
 }
 
-void* axiom_map_with_capacity(uint64_t cap_elems) {
+static inline void ax_map_set_ctrl(AxMap* m, uint64_t slot, uint8_t tag) {
+    m->ctrl[slot] = tag;
+    if (slot < 16) m->ctrl[m->cap + slot] = tag;
+}
+
+static inline void ax_map_set_slot(AxMap* m, uint64_t slot, uint64_t hash, uint64_t at) {
+    ax_map_set_ctrl(m, slot, (uint8_t)(hash & 0x7Fu));
+    m->slots[slot] = (uint32_t)at;
+}
+
+AX_MAP_FN int ax_map_has_entry(const AxMap* m, uint64_t at, int text) {
+    if (m->used == m->len) return 1;
+    if (text) return ((AxTextEntry*)m->entries)[at].key != NULL;
+    // The table has no way to the entry of a removed key, or only to a later one.
+    AxMapKey key = ax_map_key_of(m, at, 0);
+    uint64_t slot = ax_map_find(m, &key, NULL, 0);
+    return slot != AX_MAP_NONE && m->slots[slot] == at;
+}
+
+// Moves the entries together and builds the table for `cap` control bytes. With the same `cap` the
+// memory stays, or a map that changes its keys all the time would fill its arena.
+AX_MAP_FN void ax_map_rebuild(AxMap* m, uint64_t cap, int text) {
+    size_t entry = text ? sizeof(AxTextEntry) : sizeof(AxMapEntry);
+    AxMap next = *m;
+    if (cap != m->cap) {
+        // An entry has a number of 32 bits.
+        if (cap > (1ULL << 32)) ax_map_alloc_failed();
+        size_t entries = ax_map_room(cap) * entry;
+        size_t bytes = entries + cap * sizeof(uint32_t) + cap + 16;
+        next.entries = m->arena ? ax_arena_alloc_in(m->arena, bytes, 16) : malloc(bytes);
+        if (!next.entries) ax_map_alloc_failed();
+        next.slots = (uint32_t*)((char*)next.entries + entries);
+        next.ctrl = (uint8_t*)(next.slots + cap);
+        next.cap = cap;
+    }
+    uint64_t kept = 0;
+    for (uint64_t at = 0; at < m->used; at++) {
+        if (!ax_map_has_entry(m, at, text)) continue;
+        char* to = (char*)next.entries + kept++ * entry;
+        const char* from = (const char*)m->entries + at * entry;
+        if (to != from) memcpy(to, from, entry);
+    }
+    if (cap != m->cap && !m->arena) free(m->entries);
+    next.used = kept;
+    *m = next;
+    memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(cap + 16));
+    uint64_t mask = cap - 1;
+    for (uint64_t at = 0; at < kept; at++) {
+        uint64_t hash = ax_map_key_of(m, at, text).hash;
+        uint64_t pos = (hash >> 7) & mask;
+        AxSwissMask open;
+        for (uint64_t step = 0; !(open = ax_swiss_match_empty_or_deleted(m->ctrl + pos)); step += 16)
+            pos = (pos + step + 16) & mask;
+        ax_map_set_slot(m, (pos + (uint64_t)ax_swiss_first(open)) & mask, hash, at);
+    }
+}
+
+AX_MAP_FN void* ax_map_make(uint64_t cap_elems, void (*drop)(void*), int text) {
     AxMap* m = (AxMap*)ax_arena_alloc_aligned(sizeof(AxMap), 8);
     if (m) {
         m->arena = tl_arena;
     } else {
         m = (AxMap*)calloc(1, sizeof(AxMap));
         if (!m) ax_map_alloc_failed();
-        ax_handle_open(m, &m->jit_slot, axiom_map_drop);
+        ax_handle_open(m, &m->jit_slot, drop);
     }
-    uint64_t init_cap = ax_swiss_next_pow2_for(cap_elems);
-    ax_map_alloc_table(m, init_cap);
+    ax_map_rebuild(m, ax_swiss_next_pow2_for(cap_elems), text);
     return m;
 }
 
-void* axiom_map_new(void) {
-    return axiom_map_with_capacity(0);
-}
-
-void axiom_map_reserve(void* mp, uint64_t cap_elems) {
-    AxMap* m = (AxMap*)mp;
+AX_MAP_FN void ax_map_make_room(AxMap* m, uint64_t cap_elems, int text) {
     if (!m || cap_elems == 0) return;
     uint64_t need_cap = ax_swiss_next_pow2_for(cap_elems);
-    if (need_cap > m->cap) {
-        ax_map_alloc_table(m, need_cap);
+    if (need_cap > m->cap) ax_map_rebuild(m, need_cap, text);
+}
+
+AX_MAP_FN void ax_map_put(AxMap* m, AxMapKey key, uint64_t val, int text) {
+    uint64_t free_slot;
+    uint64_t slot = ax_map_find(m, &key, &free_slot, text);
+    if (slot != AX_MAP_NONE) {
+        *ax_map_val(m, m->slots[slot], text) = val;
+        return;
+    }
+    uint64_t room = ax_map_room(m->cap);
+    if (__builtin_expect(m->used == room, 0)) {
+        // It costs a pass over all entries, so it has to make room for a part of them.
+        ax_map_rebuild(m, room - m->len < room / 8 ? m->cap * 2 : m->cap, text);
+        ax_map_find(m, &key, &free_slot, text);
+    }
+    if (text) {
+        char* copy = (char*)(m->arena ? ax_arena_alloc_in(m->arena, key.len + 1, 1) : malloc(key.len + 1));
+        if (!copy) ax_map_alloc_failed();
+        memcpy(copy, key.text, key.len);
+        ((AxTextEntry*)m->entries)[m->used] = (AxTextEntry){ copy, val, key.len };
+    } else {
+        ((AxMapEntry*)m->entries)[m->used] = (AxMapEntry){ key.word, val };
+    }
+    ax_map_set_slot(m, free_slot, key.hash, m->used++);
+    m->len++;
+}
+
+// The value of `key`, or NULL.
+AX_MAP_FN uint64_t* ax_map_at(const AxMap* m, AxMapKey key, int text) {
+    if (!m || m->cap == 0) return NULL;
+    uint64_t slot = ax_map_find(m, &key, NULL, text);
+    return slot == AX_MAP_NONE ? NULL : ax_map_val(m, m->slots[slot], text);
+}
+
+// The packet of `key`, for the caller to fill. It holds the words of a value that needs more than the
+// word of its entry, and the entry owns it.
+AX_MAP_FN void* ax_map_packet(AxMap* m, AxMapKey key, uint64_t words, int text) {
+    const uint64_t* val = ax_map_at(m, key, text);
+    if (val) return (void*)(uintptr_t)*val;
+    size_t bytes = (size_t)words * sizeof(uint64_t);
+    void* packet = m->arena ? ax_arena_alloc_in(m->arena, bytes, 8) : malloc(bytes);
+    if (!packet) ax_map_alloc_failed();
+    m->owns_vals = !m->arena;
+    ax_map_put(m, key, (uint64_t)(uintptr_t)packet, text);
+    return packet;
+}
+
+AX_MAP_FN int ax_map_take_out(AxMap* m, AxMapKey key, int text) {
+    if (!m || m->cap == 0) return 0;
+    uint64_t slot = ax_map_find(m, &key, NULL, text);
+    if (slot == AX_MAP_NONE) return 0;
+    if (m->owns_vals) {
+        uint64_t* val = ax_map_val(m, m->slots[slot], text);
+        free((void*)(uintptr_t)*val);
+        *val = 0;
+    }
+    if (text) {
+        AxTextEntry* e = &((AxTextEntry*)m->entries)[m->slots[slot]];
+        if (!m->arena) free(e->key);
+        e->key = NULL;
+    }
+    ax_map_set_ctrl(m, slot, AX_CTRL_DELETED);
+    m->len--;
+    return 1;
+}
+
+AX_MAP_FN void* ax_map_all_values(const AxMap* m, int text) {
+    if (!m || m->len == 0) return axiom_vec_new();
+    void* out = axiom_vec_with_capacity(m->len);
+    for (uint64_t at = 0; at < m->used; at++) {
+        if (ax_map_has_entry(m, at, text)) axiom_vec_push(out, *ax_map_val(m, at, text));
+    }
+    return out;
+}
+
+// Frees what the entries own. A removed entry owns nothing.
+AX_MAP_FN void ax_map_free_entries(AxMap* m, int text) {
+    if (m->arena || !(text || m->owns_vals)) return;
+    for (uint64_t at = 0; at < m->used; at++) {
+        if (text) free(((AxTextEntry*)m->entries)[at].key);
+        if (m->owns_vals) free((void*)(uintptr_t)*ax_map_val(m, at, text));
     }
 }
 
-static void ax_map_free_packets(AxMap* m) {
-    if (!m->owns_vals) return;
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0) free((void*)(uintptr_t)m->entries[i].val);
-    }
+static void ax_map_empty(AxMap* m) {
+    memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
+    m->len = m->used = 0;
 }
+
+static void ax_map_free(AxMap* m) {
+    if (m->arena) return;
+    free(m->entries);
+    ax_handle_close(m, &m->jit_slot);
+    free(m);
+}
+
+void* axiom_map_with_capacity(uint64_t cap_elems) { return ax_map_make(cap_elems, axiom_map_drop, 0); }
+void* axiom_map_new(void) { return axiom_map_with_capacity(0); }
+void axiom_map_reserve(void* mp, uint64_t cap_elems) { ax_map_make_room((AxMap*)mp, cap_elems, 0); }
 
 void axiom_map_drop(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m) return;
-    if (m->arena) return;
-    ax_map_free_packets(m);
-    free(m->ctrl);
-    free(m->entries);
-    ax_handle_close(m, &m->jit_slot);
-    free(m);
+    ax_map_free_entries(m, 0);
+    ax_map_free(m);
 }
 
 void* axiom_map_keys(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m || m->len == 0) return axiom_vec_new();
     void* out = axiom_vec_with_capacity(m->len);
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0) {
-            axiom_vec_push(out, m->entries[i].key);
-        }
+    for (uint64_t at = 0; at < m->used; at++) {
+        if (ax_map_has_entry(m, at, 0)) axiom_vec_push(out, ((AxMapEntry*)m->entries)[at].key);
     }
     return out;
 }
 
-void* axiom_map_values(void* mp) {
-    AxMap* m = (AxMap*)mp;
-    if (!m || m->len == 0) return axiom_vec_new();
-    void* out = axiom_vec_with_capacity(m->len);
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0) {
-            axiom_vec_push(out, m->entries[i].val);
-        }
-    }
-    return out;
-}
+void* axiom_map_values(void* mp) { return ax_map_all_values((AxMap*)mp, 0); }
 
 void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
-    AxMap* m = (AxMap*)mp;
-    if (!m) return;
-    uint64_t h = ax_swiss_hash_u64(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    uint64_t first_del = UINT64_MAX;
-    for (uint64_t step = 0;;) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (m->entries[idx].key == key) {
-                m->entries[idx].val = val;
-                return;
-            }
-            match &= match - 1;
-        }
-        if (first_del == UINT64_MAX) {
-            AxSwissMask dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
-            if (dm) first_del = (pos + (uint64_t)ax_swiss_first(dm)) & mask;
-        }
-        AxSwissMask em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
-        if (em) {
-            uint64_t dst;
-            if (first_del != UINT64_MAX) {
-                dst = first_del;
-            } else if (__builtin_expect(m->growth_left == 0, 0)) {
-                // Updating a key or reusing a tombstone consumes no empty slots.
-                uint64_t next_cap = m->len * 2ULL >= m->cap ? m->cap * 2ULL : m->cap;
-                ax_map_alloc_table(m, next_cap);
-                mask = m->cap - 1;
-                pos = (h >> 7) & mask;
-                step = 0;
-                continue;
-            } else {
-                dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
-                m->growth_left--;
-            }
-            ax_map_set_ctrl(m, dst, h2);
-            m->entries[dst].key = key;
-            m->entries[dst].val = val;
-            m->len++;
-            return;
-        }
-        step += 16;
-        pos = (pos + step) & mask;
-    }
+    if (mp) ax_map_put((AxMap*)mp, ax_map_word(key), val, 0);
 }
 
 uint64_t axiom_map_get(void* mp, uint64_t key) {
-    AxMap* m = (AxMap*)mp;
-    if (!m || m->cap == 0) return 0;
-    uint64_t h = ax_swiss_hash_u64(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    for (uint64_t step = 0;; step += 16) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (m->entries[idx].key == key) return m->entries[idx].val;
-            match &= match - 1;
-        }
-        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
-        pos = (pos + step + 16) & mask;
-    }
+    const uint64_t* val = ax_map_at((AxMap*)mp, ax_map_word(key), 0);
+    return val ? *val : 0;
 }
 
 int8_t axiom_map_has(void* mp, uint64_t key) {
-    AxMap* m = (AxMap*)mp;
-    if (!m || m->cap == 0) return 0;
-    uint64_t h = ax_swiss_hash_u64(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    for (uint64_t step = 0;; step += 16) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (m->entries[idx].key == key) return 1;
-            match &= match - 1;
-        }
-        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
-        pos = (pos + step + 16) & mask;
-    }
+    return ax_map_at((AxMap*)mp, ax_map_word(key), 0) != NULL;
 }
 
 uint64_t axiom_map_len(void* mp) {
@@ -2519,49 +2574,81 @@ uint64_t axiom_map_len(void* mp) {
 }
 
 int8_t axiom_map_remove(void* mp, uint64_t key) {
-    AxMap* m = (AxMap*)mp;
-    if (!m || m->cap == 0) return 0;
-    uint64_t h = ax_swiss_hash_u64(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    for (uint64_t step = 0;; step += 16) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (m->entries[idx].key == key) {
-                if (m->owns_vals) free((void*)(uintptr_t)m->entries[idx].val);
-                ax_map_set_ctrl(m, idx, AX_CTRL_DELETED);
-                m->entries[idx].val = 0;
-                m->len--;
-                return 1;
-            }
-            match &= match - 1;
-        }
-        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
-        pos = (pos + step + 16) & mask;
-    }
-}
-
-// The packet of `key`, for the caller to fill. The entry owns it.
-void* axiom_map_packet(void* mp, uint64_t key, uint64_t words) {
-    AxMap* m = (AxMap*)mp;
-    void* packet = (void*)(uintptr_t)axiom_map_get(m, key);
-    if (!packet) {
-        packet = ax_map_new_packet(m->arena, words);
-        m->owns_vals = !m->arena;
-        axiom_map_set(m, key, (uint64_t)(uintptr_t)packet);
-    }
-    return packet;
+    return (int8_t)ax_map_take_out((AxMap*)mp, ax_map_word(key), 0);
 }
 
 void axiom_map_clear(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m || m->cap == 0) return;
-    ax_map_free_packets(m);
-    memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
-    m->len = 0;
-    m->growth_left = (m->cap * 7) / 8;
+    ax_map_free_entries(m, 0);
+    ax_map_empty(m);
+}
+
+void* axiom_map_packet(void* mp, uint64_t key, uint64_t words) {
+    return ax_map_packet((AxMap*)mp, ax_map_word(key), words, 0);
+}
+
+void* axiom_smap_with_capacity(uint64_t cap_elems) { return ax_map_make(cap_elems, axiom_smap_drop, 1); }
+void* axiom_smap_new(void) { return axiom_smap_with_capacity(0); }
+void axiom_smap_reserve(void* mp, uint64_t cap_elems) { ax_map_make_room((AxMap*)mp, cap_elems, 1); }
+
+void axiom_smap_drop(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    if (!m) return;
+    ax_map_free_entries(m, 1);
+    ax_map_free(m);
+}
+
+static inline AxMapKey ax_smap_key(const char* key) {
+    // One pass over the key is enough where a NUL ends it.
+    return ax_map_text(key ? key : "", ax_nul_texts() ? ax_str_size(key) : SIZE_MAX);
+}
+
+void axiom_smap_set(void* mp, const char* key, uint64_t val) {
+    if (mp) ax_map_put((AxMap*)mp, ax_smap_key(key), val, 1);
+}
+
+uint64_t axiom_smap_get(void* mp, const char* key) {
+    const uint64_t* val = ax_map_at((AxMap*)mp, ax_smap_key(key), 1);
+    return val ? *val : 0;
+}
+
+uint64_t axiom_smap_has(void* mp, const char* key) {
+    return ax_map_at((AxMap*)mp, ax_smap_key(key), 1) != NULL;
+}
+
+uint64_t axiom_smap_len(void* mp) { return axiom_map_len(mp); }
+
+void* axiom_smap_keys(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->len == 0) return axiom_vec_new();
+    void* out = axiom_vec_with_capacity(m->len);
+    for (uint64_t at = 0; at < m->used; at++) {
+        const AxTextEntry* e = &((AxTextEntry*)m->entries)[at];
+        if (!e->key) continue;
+        char* copy = ax_alloc_str_buf(e->len);
+        if (!copy) ax_fault(102, "Str allocation failed");
+        memcpy(copy, e->key, e->len);
+        axiom_vec_push(out, (uint64_t)(uintptr_t)ax_str_made(copy, e->len));
+    }
+    return out;
+}
+
+void* axiom_smap_values(void* mp) { return ax_map_all_values((AxMap*)mp, 1); }
+
+uint64_t axiom_smap_remove(void* mp, const char* key) {
+    return (uint64_t)ax_map_take_out((AxMap*)mp, ax_smap_key(key), 1);
+}
+
+void axiom_smap_clear(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->cap == 0) return;
+    ax_map_free_entries(m, 1);
+    ax_map_empty(m);
+}
+
+void* axiom_smap_packet(void* mp, const char* key, uint64_t words) {
+    return ax_map_packet((AxMap*)mp, ax_smap_key(key), words, 1);
 }
 
 static int g_axiom_argc = 0;
@@ -3542,323 +3629,12 @@ double axiom_vec_sum_f64(void* vp) {
     return acc;
 }
 
-typedef struct {
-    uint8_t* ctrl;      // cap + 16 mirrored SwissTable control bytes
-    char** keys;
-    uint64_t* vals;
-    uint64_t len;
-    uint64_t growth_left;
-    uint64_t cap;
-    AxArenaFrame* arena;
-    uint32_t jit_slot;
-    uint8_t owns_vals;  // as in AxMap
-} AxStrMap;
-
-static uint64_t ax_fnv1a_str(const char* s) {
-    uint64_t h = 14695981039346656037ULL;
-    if (!s) return h;
-    while (*s) {
-        h ^= (uint8_t)(*s++);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 char* ax_strdup(const char* s) {
     if (!s) return NULL;
     size_t n = strlen(s) + 1;
     char* p = (char*)malloc(n);
     if (p) memcpy(p, s, n);
     return p;
-}
-
-static inline void ax_smap_set_ctrl(AxStrMap* m, uint64_t idx, uint8_t tag) {
-    m->ctrl[idx] = tag;
-    if (idx < 16) m->ctrl[m->cap + idx] = tag;
-}
-
-static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
-    if (new_cap > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
-    size_t ctrl_bytes = (size_t)(new_cap + 16);
-    uint8_t* nc = NULL;
-    char** nk = NULL;
-    uint64_t* nv = NULL;
-    if (m->arena) {
-        // Control bytes are filled below. Only occupied slots have initialized payloads.
-        nc = (uint8_t*)ax_arena_alloc_in(m->arena, ctrl_bytes, 16);
-        nk = (char**)ax_arena_alloc_in(m->arena, (size_t)new_cap * sizeof(char*), 16);
-        nv = (uint64_t*)ax_arena_alloc_in(m->arena, (size_t)new_cap * sizeof(uint64_t), 16);
-    } else {
-        nc = (uint8_t*)malloc(ctrl_bytes);
-        nk = (char**)malloc((size_t)new_cap * sizeof(char*));
-        nv = (uint64_t*)malloc((size_t)new_cap * sizeof(uint64_t));
-    }
-    if (!nc || !nk || !nv) {
-        if (!m->arena) { free(nc); free(nk); free(nv); }
-        ax_map_alloc_failed();
-    }
-    memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
-    uint8_t* oc = m->ctrl;
-    char** ok = m->keys;
-    uint64_t* ov = m->vals;
-    uint64_t old_cap = m->cap;
-    m->ctrl = nc;
-    m->keys = nk;
-    m->vals = nv;
-    m->cap = new_cap;
-    m->growth_left = (new_cap * 7ULL) / 8ULL;
-    uint64_t mask = new_cap - 1;
-    if (oc && ok && ov) {
-        for (uint64_t i = 0; i < old_cap; i++) {
-            uint8_t tag = oc[i];
-            if ((tag & 0x80u) == 0) {
-                uint64_t h = ax_fnv1a_str(ok[i]);
-                uint64_t pos = (h >> 7) & mask;
-                for (uint64_t step = 0;; step += 16) {
-                    AxSwissMask em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
-                    if (em) {
-                        uint64_t dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
-                        ax_smap_set_ctrl(m, dst, tag);
-                        m->keys[dst] = ok[i];
-                        m->vals[dst] = ov[i];
-                        m->growth_left--;
-                        break;
-                    }
-                    pos = (pos + step + 16) & mask;
-                }
-            }
-        }
-        if (!m->arena) {
-            free(oc); free(ok); free(ov);
-        }
-    }
-}
-
-void* axiom_smap_with_capacity(uint64_t cap_elems) {
-    AxStrMap* m = (AxStrMap*)ax_arena_alloc_aligned(sizeof(AxStrMap), 8);
-    if (m) {
-        m->arena = tl_arena;
-    } else {
-        m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
-        if (!m) ax_map_alloc_failed();
-        ax_handle_open(m, &m->jit_slot, axiom_smap_drop);
-    }
-    uint64_t init_cap = ax_swiss_next_pow2_for(cap_elems);
-    ax_smap_alloc_table(m, init_cap);
-    return m;
-}
-
-void* axiom_smap_new(void) {
-    return axiom_smap_with_capacity(0);
-}
-
-void axiom_smap_reserve(void* mp, uint64_t cap_elems) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || cap_elems == 0) return;
-    uint64_t need_cap = ax_swiss_next_pow2_for(cap_elems);
-    if (need_cap > m->cap) {
-        ax_smap_alloc_table(m, need_cap);
-    }
-}
-
-static void ax_smap_free_entries(AxStrMap* m) {
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) != 0) continue;
-        free(m->keys[i]);
-        if (m->owns_vals) free((void*)(uintptr_t)m->vals[i]);
-    }
-}
-
-void axiom_smap_drop(void* mp) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m) return;
-    if (m->arena) return;
-    ax_smap_free_entries(m);
-    free(m->ctrl);
-    free(m->keys);
-    free(m->vals);
-    ax_handle_close(m, &m->jit_slot);
-    free(m);
-}
-
-void axiom_smap_set(void* mp, const char* key, uint64_t val) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m) return;
-    if (!key) key = "";
-    uint64_t h = ax_fnv1a_str(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    uint64_t first_del = UINT64_MAX;
-    for (uint64_t step = 0;;) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (strcmp(m->keys[idx], key) == 0) {
-                m->vals[idx] = val;
-                return;
-            }
-            match &= match - 1;
-        }
-        if (first_del == UINT64_MAX) {
-            AxSwissMask dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
-            if (dm) first_del = (pos + (uint64_t)ax_swiss_first(dm)) & mask;
-        }
-        AxSwissMask em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
-        if (em) {
-            uint64_t dst;
-            if (first_del != UINT64_MAX) {
-                dst = first_del;
-            } else if (__builtin_expect(m->growth_left == 0, 0)) {
-                // Updating a key or reusing a tombstone consumes no empty slots.
-                uint64_t next_cap = m->len * 2ULL >= m->cap ? m->cap * 2ULL : m->cap;
-                ax_smap_alloc_table(m, next_cap);
-                mask = m->cap - 1;
-                pos = (h >> 7) & mask;
-                step = 0;
-                continue;
-            } else {
-                dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
-                m->growth_left--;
-            }
-            size_t kn = strlen(key) + 1;
-            char* kp = (char*)(m->arena ? ax_arena_alloc_in(m->arena, kn, 1) : malloc(kn));
-            if (!kp) ax_map_alloc_failed();
-            memcpy(kp, key, kn);
-            m->keys[dst] = kp;
-            m->vals[dst] = val;
-            ax_smap_set_ctrl(m, dst, h2);
-            m->len++;
-            return;
-        }
-        step += 16;
-        pos = (pos + step) & mask;
-    }
-}
-
-uint64_t axiom_smap_get(void* mp, const char* key) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || m->cap == 0) return 0;
-    if (!key) key = "";
-    uint64_t h = ax_fnv1a_str(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    for (uint64_t step = 0;; step += 16) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (strcmp(m->keys[idx], key) == 0) return m->vals[idx];
-            match &= match - 1;
-        }
-        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
-        pos = (pos + step + 16) & mask;
-    }
-}
-
-void* axiom_smap_packet(void* mp, const char* key, uint64_t words) {
-    AxStrMap* m = (AxStrMap*)mp;
-    void* packet = (void*)(uintptr_t)axiom_smap_get(m, key);
-    if (!packet) {
-        packet = ax_map_new_packet(m->arena, words);
-        m->owns_vals = !m->arena;
-        axiom_smap_set(m, key, (uint64_t)(uintptr_t)packet);
-    }
-    return packet;
-}
-
-uint64_t axiom_smap_has(void* mp, const char* key) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || m->cap == 0) return 0;
-    if (!key) key = "";
-    uint64_t h = ax_fnv1a_str(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    for (uint64_t step = 0;; step += 16) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (strcmp(m->keys[idx], key) == 0) return 1;
-            match &= match - 1;
-        }
-        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
-        pos = (pos + step + 16) & mask;
-    }
-}
-
-uint64_t axiom_smap_len(void* mp) {
-    AxStrMap* m = (AxStrMap*)mp;
-    return m ? m->len : 0;
-}
-
-void* axiom_smap_keys(void* mp) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || m->len == 0) return axiom_vec_new();
-    void* out = axiom_vec_with_capacity(m->len);
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0) {
-            const char* k = m->keys[i] ? m->keys[i] : "";
-            size_t kn = strlen(k);
-            char* copy = ax_alloc_str_buf(kn + 1);
-            if (copy) {
-                memcpy(copy, k, kn + 1);
-                axiom_vec_push(out, (uint64_t)(uintptr_t)copy);
-            } else {
-                axiom_vec_push(out, (uint64_t)(uintptr_t)"");
-            }
-        }
-    }
-    return out;
-}
-
-void* axiom_smap_values(void* mp) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || m->len == 0) return axiom_vec_new();
-    void* out = axiom_vec_with_capacity(m->len);
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0) {
-            axiom_vec_push(out, m->vals[i]);
-        }
-    }
-    return out;
-}
-
-uint64_t axiom_smap_remove(void* mp, const char* key) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || m->cap == 0) return 0;
-    if (!key) key = "";
-    uint64_t h = ax_fnv1a_str(key);
-    uint8_t h2 = (uint8_t)(h & 0x7Fu);
-    uint64_t mask = m->cap - 1;
-    uint64_t pos = (h >> 7) & mask;
-    for (uint64_t step = 0;; step += 16) {
-        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
-        while (match) {
-            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            if (strcmp(m->keys[idx], key) == 0) {
-                if (!m->arena) free(m->keys[idx]);
-                if (m->owns_vals) free((void*)(uintptr_t)m->vals[idx]);
-                m->keys[idx] = NULL;
-                m->vals[idx] = 0;
-                ax_smap_set_ctrl(m, idx, AX_CTRL_DELETED);
-                m->len--;
-                return 1;
-            }
-            match &= match - 1;
-        }
-        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
-        pos = (pos + step + 16) & mask;
-    }
-}
-
-void axiom_smap_clear(void* mp) {
-    AxStrMap* m = (AxStrMap*)mp;
-    if (!m || m->cap == 0) return;
-    if (!m->arena) ax_smap_free_entries(m);
-    memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
-    m->len = 0;
-    m->growth_left = (m->cap * 7) / 8;
 }
 
 #include <sched.h>

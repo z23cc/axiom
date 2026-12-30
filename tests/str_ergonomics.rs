@@ -517,12 +517,12 @@ fn a_zero_byte_is_a_byte_of_a_text() {
             "3430",
         ),
         (
-            "let mut m = Map<str, u64>.new(); m.set(s, 5); m.get(\"A\") * 10 + m.len()",
-            "51",
+            "let mut m = Map<str, u64>.new(); m.set(s, 5); m.set(\"A\", 6); m.get(s) * 10 + m.len()",
+            "52",
         ),
         (
             "let mut m = Map<str, u64>.new(); m.set(s, 5); let keys = m.keys(); keys.get(0).len()",
-            "1",
+            "3",
         ),
         (
             "let mut t = StrBuf.new(); t.push_str(s); t.push_byte(67); t.len()",

@@ -213,6 +213,8 @@ fn emit_map_get(words: &mut Vec<u32>, fallback: u64) {
     words.push(0xdac0_10e7); // CLZ X7, X7
     words.push(0x8b47_08c6); // ADD X6, X6, X7, LSR #2
     words.push(enc_and_reg(6, 6, 4));
+    words.push(enc_ldr_x_uoff(5, 0, 5)); // slots
+    words.push(0xb866_78a6); // LDR W6, [X5, X6, LSL #2]
     words.push(enc_add_reg_lsl(3, 3, 6, 4));
     words.push(enc_ldr_x_uoff(2, 3, 0));
     words.push(enc_cmp_reg(2, 1));
