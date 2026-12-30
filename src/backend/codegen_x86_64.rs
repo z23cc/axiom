@@ -887,7 +887,7 @@ impl X86Emitter {
             && param_slots == 1
             && ret_words == 1
         {
-            let table = vec![0u64; 2048 * 3].into_boxed_slice();
+            let table = vec![0u64; 4096 * 2].into_boxed_slice();
             let ptr = table.as_ptr() as usize as u64;
             self.pinned_memo_tables.push(table);
             self.memo_fn_count += 1;

@@ -337,19 +337,17 @@ impl Arm64Emitter {
         memo_idx: Option<usize>,
     ) {
         if let (Some(midx), Some(key_off)) = (memo_idx, layout.memo_key_off) {
-            // Save return X0 -> X12, load key -> X11, store [1, key, X12] into memo slot
-            self.emit(enc_mov_reg(12, 0));
+            // Load key -> X11, store [1, X0] into its memo slot
             self.emit_load_fp_neg(11, key_off);
+            self.emit(0xd34c_fd6a); // LSR X10, X11, #12
+            let j_skip = self.emit(0);
             let adrp_idx = self.emit(0);
             self.adrp_patches.push((adrp_idx, midx));
-            self.emit(0x9240_296a); // AND X10, X11, #0x7ff
-            self.emit(0xd37b_e94a); // LSL X10, X10, #5
-            self.emit(0x8b0a_0129); // ADD X9, X9, X10
+            self.emit(0x8b0b_1129); // ADD X9, X9, X11, LSL #4
+            self.emit(0xf900_0520); // STR X0, [X9, #8]
             self.emit(0xd280_002d); // MOVZ X13, #1
-            self.emit(0xf900_012d); // STR X13, [X9]
-            self.emit(0xf900_052b); // STR X11, [X9, #8]
-            self.emit(0xf900_092c); // STR X12, [X9, #16]
-            self.emit(enc_mov_reg(0, 12));
+            self.emit(0xc89f_fd2d); // STLR X13, [X9]
+            self.words[j_skip] = enc_cbnz(10, j_skip, self.words.len());
         }
         self.emit_full_ssa_raw_epilogue();
     }

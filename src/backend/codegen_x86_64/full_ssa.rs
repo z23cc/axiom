@@ -84,25 +84,25 @@ impl X86Emitter {
         }
         let total_param_words = arg_idx;
 
-        // @memo L1 direct-mapped cache lookup
+        // @memo lookup. Threads share the table without a lock: each key below 4096 has its own slot
+        // [ready, value], every thread writes the same value into it, and `ready` is stored after the
+        // value. x86 keeps the order of stores and the order of loads.
         if let (Some(table_ptr), Some(key_off)) = (memo_ptr, layout.memo_key_off) {
             self.emit_store_rbp_neg_argreg(key_off, 0); // save RDI (param 0)
+            self.emit(&[0x48, 0x81, 0xff, 0x00, 0x10, 0x00, 0x00]); // CMP RDI, 4096
+            self.emit(&[0x0f, 0x83]); // JAE miss
+            let j_miss1 = self.code.len();
+            self.emit_i32(0);
             self.emit(&[0x48, 0x89, 0xf8]); // MOV RAX, RDI
-            self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
-            self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
-            self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
+            self.emit(&[0x48, 0xc1, 0xe0, 0x04]); // SHL RAX, 4
             self.emit(&[0x49, 0xba]); // MOV R10, imm64
             self.emit_u64(table_ptr);
             self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
             self.emit(&[0x49, 0x83, 0x3a, 0x00]); // CMP QWORD [R10], 0
             self.emit(&[0x0f, 0x84]); // JE miss
-            let j_miss1 = self.code.len();
-            self.emit_i32(0);
-            self.emit(&[0x49, 0x39, 0x7a, 0x08]); // CMP [R10 + 8], RDI
-            self.emit(&[0x0f, 0x85]); // JNE miss
             let j_miss2 = self.code.len();
             self.emit_i32(0);
-            self.emit(&[0x49, 0x8b, 0x42, 0x10]); // MOV RAX, [R10 + 16]
+            self.emit(&[0x49, 0x8b, 0x42, 0x08]); // MOV RAX, [R10 + 8]
             self.emit_epilogue();
             let miss_pos = self.code.len();
             self.patch_rel32(j_miss1, miss_pos);

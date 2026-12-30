@@ -1285,7 +1285,8 @@ impl LlvmCodegen<'_> {
             ir.push_str(&format!("; [✓ Z3 PROVEN] `{}`\n", f.name));
         }
         if is_memo_u64 {
-            // Zero-lock direct-mapped L1-hot memoization cache for pure `@memo` functions!
+            // Threads share the cache without a lock: each key has its own slot, every thread writes
+            // the same value into it, and `valid` is published after the value.
             ir.push_str(&format!(
                 "@__memo_{n}_valid = internal global [4096 x i8] zeroinitializer\n\
                  @__memo_{n}_vals = internal global [4096 x i64] zeroinitializer\n\
@@ -1295,18 +1296,18 @@ impl LlvmCodegen<'_> {
                    br i1 %in_rng, label %chk, label %uncached\n\
                  chk:\n\
                    %vp = getelementptr inbounds [4096 x i8], ptr @__memo_{n}_valid, i64 0, i64 %k\n\
-                   %v = load i8, ptr %vp\n\
+                   %v = load atomic i8, ptr %vp acquire, align 1\n\
                    %hit = icmp ne i8 %v, 0\n\
                    br i1 %hit, label %ret_hit, label %miss\n\
                  ret_hit:\n\
                    %dp = getelementptr inbounds [4096 x i64], ptr @__memo_{n}_vals, i64 0, i64 %k\n\
-                   %cv = load i64, ptr %dp\n\
+                   %cv = load atomic i64, ptr %dp monotonic, align 8\n\
                    ret i64 %cv\n\
                  miss:\n\
                    %res = call i64 @axiom_fn_{n}__memo_impl(i64 %k)\n\
                    %dp2 = getelementptr inbounds [4096 x i64], ptr @__memo_{n}_vals, i64 0, i64 %k\n\
-                   store i64 %res, ptr %dp2\n\
-                   store i8 1, ptr %vp\n\
+                   store atomic i64 %res, ptr %dp2 monotonic, align 8\n\
+                   store atomic i8 1, ptr %vp release, align 1\n\
                    ret i64 %res\n\
                  uncached:\n\
                    %res2 = call i64 @axiom_fn_{n}__memo_impl(i64 %k)\n\

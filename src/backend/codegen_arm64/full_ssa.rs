@@ -88,25 +88,23 @@ impl Arm64Emitter {
         }
         let total_param_words = arg_reg;
 
-        // @memo L1 lookup right after saving param 0
+        // @memo lookup right after saving param 0. Threads share the table without a lock: each key
+        // below 4096 has its own slot [ready, value], every thread writes the same value into it, and
+        // `ready` is published after the value.
         if let (Some(midx), Some(key_off)) = (memo_idx, layout.memo_key_off) {
             self.emit_store_fp_neg(0, key_off); // X0 is still param 0
-            self.emit(enc_mov_reg(12, 0)); // X12 = key
+            self.emit(0xd34c_fc0a); // LSR X10, X0, #12
+            let j_miss1 = self.emit(0);
             let adrp_idx = self.emit(0);
             self.adrp_patches.push((adrp_idx, midx));
-            self.emit(0x9240_298a); // AND X10, X12, #0x7ff
-            self.emit(0xd37b_e94a); // LSL X10, X10, #5
-            self.emit(0x8b0a_0129); // ADD X9, X9, X10
-            self.emit(0xf940_012b); // LDR X11, [X9]
-            let j_miss1 = self.emit(0);
-            self.emit(0xf940_052b); // LDR X11, [X9, #8]
-            self.emit(enc_cmp_reg(11, 12));
+            self.emit(0x8b00_1129); // ADD X9, X9, X0, LSL #4
+            self.emit(0xc8df_fd2b); // LDAR X11, [X9]
             let j_miss2 = self.emit(0);
-            self.emit(0xf940_0920); // LDR X0, [X9, #16]
+            self.emit(0xf940_0520); // LDR X0, [X9, #8]
             self.emit_full_ssa_raw_epilogue();
             let miss_pos = self.words.len();
-            self.words[j_miss1] = enc_cbz(11, j_miss1, miss_pos);
-            self.words[j_miss2] = enc_b_cond(j_miss2, miss_pos, COND_NE);
+            self.words[j_miss1] = enc_cbnz(10, j_miss1, miss_pos);
+            self.words[j_miss2] = enc_cbz(11, j_miss2, miss_pos);
         }
 
         let mut use_counts: HashMap<ValueId, usize> = HashMap::new();

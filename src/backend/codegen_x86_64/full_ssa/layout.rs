@@ -455,16 +455,17 @@ impl X86Emitter {
         if let (Some(table_ptr), Some(key_off)) = (memo_ptr, layout.memo_key_off) {
             self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX (save ret)
             self.emit_load_rbp_neg_rax(key_off); // RAX = key
-            self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX (save key)
-            self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
-            self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
-            self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
+            self.emit(&[0x48, 0x3d, 0x00, 0x10, 0x00, 0x00]); // CMP RAX, 4096
+            self.emit(&[0x0f, 0x83]); // JAE skip
+            let j_skip = self.code.len();
+            self.emit_i32(0);
+            self.emit(&[0x48, 0xc1, 0xe0, 0x04]); // SHL RAX, 4
             self.emit(&[0x49, 0xba]); // MOV R10, imm64
             self.emit_u64(table_ptr);
             self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
+            self.emit(&[0x49, 0x89, 0x4a, 0x08]); // MOV [R10 + 8], RCX
             self.emit(&[0x49, 0xc7, 0x02, 0x01, 0x00, 0x00, 0x00]); // MOV QWORD [R10], 1
-            self.emit(&[0x49, 0x89, 0x52, 0x08]); // MOV [R10 + 8], RDX
-            self.emit(&[0x49, 0x89, 0x4a, 0x10]); // MOV [R10 + 16], RCX
+            self.patch_rel32(j_skip, self.code.len());
             self.emit(&[0x48, 0x89, 0xc8]); // MOV RAX, RCX
         }
         self.emit_epilogue();
