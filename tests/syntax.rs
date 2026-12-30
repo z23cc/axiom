@@ -5,6 +5,7 @@ mod support;
 use axiom::ast::{BinOp, Expr, Item, Tier};
 use axiom::parser::{parse_expr_str, parse_module};
 use engines::{agree, runs, ENGINES};
+use support::cli;
 
 /// `source` has an error at `§`. The message can name the place of `¶`.
 fn refused(source: &str, message: &str) {
@@ -82,6 +83,27 @@ fn a_comment_has_an_end() {
         refused(
             &format!("module m {comment} fn main() -> u64 {{ 1 }} {comment} §let"),
             "expected top-level item",
+        );
+    }
+    refused(
+        "module m\nfn main() -> u64 { 1 // é😀§",
+        "expected ';' or '}'",
+    );
+}
+
+#[test]
+fn an_error_in_a_hole_is_at_the_string() {
+    for (hole, message) in [
+        ("1 + ", "unexpected token Eof"),
+        ("1 2", "unexpected trailing token Int(2)"),
+        ("(1", "expected ')'"),
+        ("1 € 2", "unexpected character '€'"),
+        ("Str.len(\\\"a\\\\qb\\\")", "unknown escape `\\q`"),
+        ("f\\\"{1 + }\\\"", "unexpected token Eof"),
+    ] {
+        refused(
+            &format!("module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f§\"é\\n {{1}} {{{hole}}}\") }}"),
+            message,
         );
     }
 }
@@ -235,6 +257,81 @@ fn an_equal_name_somewhere_else_is_legal() {
 }
 
 #[test]
+fn the_alternatives_of_a_pattern_bind_the_same_names() {
+    for (pattern, second, first) in [
+        ("1 | §p", "'p'", "nothing"),
+        ("p | §1", "nothing", "'p'"),
+        ("p | §q", "'q'", "'p'"),
+        ("1 | 2 | §p", "'p'", "nothing"),
+        ("(1 | §p, p)", "'p'", "nothing"),
+        ("(1, (2, p | §_))", "nothing", "'p'"),
+        ("(p, q) | §(p, 1)", "'p'", "'p', 'q'"),
+        ("S.A(q) | §S.B(p)", "'p'", "'q'"),
+        ("(S.A(q) | §S.B(p), p)", "'p'", "'q'"),
+        ("S.A(p) | §S.B(_)", "nothing", "'p'"),
+        ("S.C | §S.A(p)", "'p'", "nothing"),
+        ("Some(p) | §None", "nothing", "'p'"),
+    ] {
+        refused(
+            &format!("module m\nfn f(s: S) -> u64 {{ match s {{ {pattern} => 1, _ => 0 }} }}"),
+            &format!("this alternative binds {second}, and the first one binds {first}: all have to bind the same names"),
+        );
+    }
+    for pattern in [
+        "(p, q) | (q, p)",
+        "(S.A(p) | S.B(p), None)",
+        "Ok(p) | Err(p)",
+    ] {
+        let source = format!("module m\nfn f(s: S) -> u64 {{ match s {{ {pattern} => 1 }} }}");
+        parse_module(&source).unwrap();
+    }
+    let source = "module m
+        enum S { A { x: u64 }, B { x: u64 }, C }
+        fn f(s: S) -> u64 { match s { S.A(p) | S.B(p) => p.x, S.C => 2 } }
+        fn main() -> u64 { f(S.C) }";
+    cli(source, &["check"], 0);
+}
+
+#[test]
+fn a_pattern_can_have_none_more_than_once() {
+    agree(
+        "module m
+         enum S { A { x: u64 }, B { x: u64 }, C }
+         fn two(a: Option<u64>, b: Option<u64>) -> u64 { match (a, b) { (None, None) => 42, _ => 7 } }
+         fn three(a: Option<u64>, b: Option<u64>, n: u64) -> u64 {
+             match (a, (b, n)) { (None, (None, x)) => x, _ => 7 }
+         }
+         fn wild(s: S) -> u64 { match s { S.A(_) | S.B(_) => 1, S.C => 2 } }
+         fn main() -> u64 {
+             if two(Some(1), None) + two(None, Some(1)) + two(Some(1), Some(1)) != 21 { return 1; }
+             if three(None, Some(1), 5) + three(Some(1), None, 5) != 14 { return 2; }
+             if three(None, None, 5) != 5 { return 3; }
+             if wild(S.A { x: 1 }) * 100 + wild(S.B { x: 1 }) * 10 + wild(S.C) != 112 { return 4; }
+             two(None, None)
+         }",
+        42,
+    );
+}
+
+/// `N {}` could be a struct.
+#[test]
+fn the_bound_of_a_loop_ends_before_the_body() {
+    agree(
+        "module m
+         fn f(N: u64) -> u64 {
+             let mut s = 40;
+             par_for i in 0..N {}
+             par_for i in N..N {}
+             for i in 0..N {}
+             for i in 0..N { s = s + 1; }
+             s
+         }
+         fn main() -> u64 { f(2) }",
+        42,
+    );
+}
+
+#[test]
 fn a_path_with_colons_is_no_pattern() {
     for (arms, path, variant) in [
         ("§S::B => 1, _ => 2", "S::B", "S.B"),
@@ -261,7 +358,7 @@ fn a_path_with_colons_is_no_pattern() {
 }
 
 #[test]
-fn an_operator_cannot_follow_the_value_of_an_if() {
+fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
     let function = |code: &str| format!("module m\nfn f(c: bool, n: i64) -> i64 {{ {code} }}");
     for first in [
         "if c { 5 } else { 6 }",
@@ -271,7 +368,12 @@ fn an_operator_cannot_follow_the_value_of_an_if() {
         "if c { return 1; } else { 6 }",
         "n = 2; if c { g() } else { h() }",
         "while c { if c { 5 } else { 6 } NEXT }",
+        "match n { 0 => 5, _ => 6 }",
+        "n = 2; match c { true => g(), _ => h() }",
+        "if c { match n { 0 => 5, _ => 6 } NEXT }",
     ] {
+        let last = first.rfind("match").max(first.rfind("if c")).unwrap();
+        let what = first[last..].split(' ').next().unwrap();
         let with = |next| match first.contains("NEXT") {
             true => first.replace("NEXT", &format!("§{next}")),
             false => format!("{first}\n §{next}"),
@@ -279,7 +381,7 @@ fn an_operator_cannot_follow_the_value_of_an_if() {
         for next in ["- 1", "-n", "(1)", "(n, n)", "[1]", "|x| x", "|| true"] {
             refused(
                 &function(&with(next)),
-                "this could go on with the value of the `if` before it, or start a new expression: put the `if` in parentheses, or a `;` after it",
+                &format!("this could go on with the value of the `{what}` before it, or start a new expression: put the `{what}` in parentheses, or a `;` after it"),
             );
         }
     }
@@ -289,10 +391,21 @@ fn an_operator_cannot_follow_the_value_of_an_if() {
         ("(if c { 5 } else if n < 3 { 6 } else { 7 }) - 1", 4, 6),
         ("let x = if c { 5 } else { 6 } - 1; x", 4, 5),
         ("match n { 3 => if c { 5 } else { 6 } - 1, _ => 0 }", 4, 5),
+        ("match n { 3 => 5, _ => 6 } + 1", 6, 6),
+        ("(match c { true => 5, _ => 6 }) - 1", 4, 5),
+        ("let x = match c { true => 5, _ => 6 } - 1; x", 4, 5),
         // The value is dropped.
+        (
+            "match c { true => 5, _ => 6 }; -n + match c { true => 1, _ => 2 } - 1",
+            -3,
+            -2,
+        ),
+        ("match c { true => g(), _ => 6 }; (n)", 3, 3),
         ("if c { g() } else { g() }; -n", -3, -3),
         ("if c { 5 } else if n < 3 { 6 } else { 7 }; (n)", 3, 3),
         // The `if` has no value.
+        ("if c { n = 1; }; n", 1, 3),
+        ("if c { n = 1; } else { n = 2; }; -n", -1, -2),
         ("if c { n = 1; } -n", -1, -3),
         ("if c { n = 1; } else { n = 2; } -n", -1, -2),
         ("if c { 5 } else { n = 1; } -n", -3, -1),
@@ -375,6 +488,12 @@ fn an_item_takes_only_the_modifiers_that_it_supports() {
         "module m\npub @server §@memo durable table T { a: u64 }",
         "a table cannot be `@memo`",
     );
+    for modifier in ["pub", "priv", "pub priv"] {
+        refused(
+            &format!("module m\ntrait T {{ fn f(self) -> u64;\n §{modifier} fn g(self) -> u64; }}"),
+            "expected 'fn', found Ident(\"p",
+        );
+    }
     for (modifiers, message) in [
         (
             "@server §@client",

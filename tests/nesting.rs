@@ -3,6 +3,9 @@
 mod engines;
 mod support;
 use engines::{runs, ENGINES};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, Stdio};
 use support::cli;
 
 const ITEMS: &str = "module m
@@ -45,15 +48,13 @@ fn a_program_that_is_nested_too_deep_is_refused() {
         (["match 1 { ", "(_, ", "_", ")", " => 1 }"], 2004),
         (["let f = ", "|x| ", "1", "", "; 7"], 2005),
         (["let A = 1; ", "A<", "1", "", "; 7"], 1015),
-        // A place inside of an f-string counts from the start of its expression.
-        (["Str.len(f\"{", "(", "7", ")", "}\")"], 498),
+        (["Str.len(f\"{", "(", "7", ")", "}\")"], 10),
     ] {
         let source = nested(20_000, shape);
-        let line = if shape[0].contains("f\"") { 1 } else { 6 };
         for command in ["check", "run"] {
             // The status is an exit code, not a signal.
             let (_, err) = cli(&source, &[command], 1);
-            let message = format!("at {line}:{col}: nested more than 500 levels deep");
+            let message = format!("at 6:{col}: nested more than 500 levels deep");
             assert!(err.contains(&message), "{command} {shape:?}\n{err}");
         }
     }
@@ -138,4 +139,27 @@ fn a_thread_that_generates_code_has_a_stack_for_a_deep_function() {
     // The tests of a program run on the incremental JIT.
     let (out, _) = cli(&source, &["test", "--jit"], 0);
     assert!(out.contains("1 passed; 0 failed"), "{out}");
+}
+
+#[test]
+fn a_tournament_has_a_stack_for_a_deep_candidate() {
+    let body = format!("{{ {}x{} }}", "(".repeat(480), ")".repeat(480));
+    let source = format!("module m\nfn f(x: u64) -> u64 {body}\nfn main() -> u64 {{ f(7) }}");
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "axiom_tournament",
+        "arguments": {"source": source, "fn_name": "f", "candidates": [body]},
+    }});
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(mcp.stdin.take().unwrap(), "{request}").unwrap();
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let report: Value = serde_json::from_str(report).unwrap();
+    assert_eq!(report["winner_index"], 0, "{report}");
 }
