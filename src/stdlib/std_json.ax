@@ -296,7 +296,7 @@ fn __json_escape_str(s: str) -> str {
         i = i + 1;
     }
     if chunk_start == 0 {
-        return s;
+        return Str.slice(s, 0, n);
     }
     if chunk_start < n {
         out = Str.concat(out, Str.slice(s, chunk_start, n));
@@ -304,64 +304,114 @@ fn __json_escape_str(s: str) -> str {
     out
 }
 
-pub fn __json_unescape_str(s: str, start: u64, end: u64) -> str {
-    let mut has_bs: bool = false;
-    let mut scan: u64 = start;
-    while scan < end {
-        if Str.byte_at(s, scan) == 0x5C {
-            has_bs = true;
-            scan = end;
-        } else {
-            scan = scan + 1;
+// Whether the text of a JSON number is an integer from 0 to 2^64-1.
+pub fn __json_is_u64_text(s: str) -> bool {
+    let n: u64 = Str.len(s);
+    if n == 0 || n > 20 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    let mut smaller: bool = n < 20;
+    while i < n {
+        let c: u64 = Str.byte_at(s, i);
+        if !__json_is_digit(c) {
+            return false;
         }
+        if !smaller {
+            let limit: u64 = Str.byte_at("18446744073709551615", i);
+            if c > limit {
+                return false;
+            }
+            smaller = c < limit;
+        }
+        i = i + 1;
     }
-    if !has_bs {
-        return Str.slice(s, start, end);
+    true
+}
+
+struct JsonUtf8 {
+    priv data: Vec<u8>,
+}
+
+impl JsonUtf8 {
+    // `c` is a Unicode scalar value, so the bytes stay valid UTF-8.
+    priv fn push_scalar(mut self, c: u64) -> unit {
+        if c < 0x80 {
+            self.data.push(c);
+            return;
+        }
+        if c < 0x800 {
+            self.data.push(0xC0 | (c >> 6));
+        } else {
+            if c < 0x10000 {
+                self.data.push(0xE0 | (c >> 12));
+            } else {
+                self.data.push(0xF0 | (c >> 18));
+                self.data.push(0x80 | ((c >> 12) & 0x3F));
+            }
+            self.data.push(0x80 | ((c >> 6) & 0x3F));
+        }
+        self.data.push(0x80 | (c & 0x3F));
     }
-    let mut out: str = "";
-    let mut chunk_start: u64 = start;
+
+    priv fn text(self) -> str {
+        self.data.__copy_utf8()
+    }
+}
+
+fn __json_hex4(s: str, pos: u64) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: u64 = pos;
+    while i < pos + 4 {
+        let c: u64 = Str.byte_at(s, i);
+        let base: u64 = if c <= 0x39 { 0x30 } else { if c <= 0x46 { 0x37 } else { 0x57 } };
+        v = v * 16 + (c - base);
+        i = i + 1;
+    }
+    v
+}
+
+// Decodes the string token `s[start..end]`, which `__json_skip_string` accepted. The result keeps
+// its quotes. It is empty if a `str` cannot hold the text: U+0000, or half of a surrogate pair.
+pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
+    let mut out = JsonUtf8 { data: Vec<u8>.with_capacity(end - start) };
     let mut i: u64 = start;
     while i < end {
-        if Str.byte_at(s, i) == 0x5C && i + 1 < end {
-            if i > chunk_start {
-                out = Str.concat(out, Str.slice(s, chunk_start, i));
-            }
+        let b: u64 = Str.byte_at(s, i);
+        if b != 0x5C {
+            out.data.push(b);
+            i = i + 1;
+        } else {
             let esc: u64 = Str.byte_at(s, i + 1);
-            if esc == 0x22 {
-                out = Str.concat(out, "\"");
-            } else {
-                if esc == 0x5C {
-                    out = Str.concat(out, "\\");
-                } else {
-                    if esc == 0x2F {
-                        out = Str.concat(out, "/");
-                    } else {
-                        if esc == 0x6E {
-                            out = Str.concat(out, "\n");
-                        } else {
-                            if esc == 0x72 {
-                                out = Str.concat(out, "\r");
-                            } else {
-                                if esc == 0x74 {
-                                    out = Str.concat(out, "\t");
-                                } else {
-                                    out = Str.concat(out, Str.slice(s, i + 1, i + 2));
-                                }
-                            }
-                        }
+            let mut c: u64 = esc;
+            i = i + 2;
+            if esc == 0x62 { c = 0x08; }
+            if esc == 0x66 { c = 0x0C; }
+            if esc == 0x6E { c = 0x0A; }
+            if esc == 0x72 { c = 0x0D; }
+            if esc == 0x74 { c = 0x09; }
+            if esc == 0x75 {
+                c = __json_hex4(s, i);
+                i = i + 4;
+                if c == 0 || (c >= 0xDC00 && c <= 0xDFFF) {
+                    return "";
+                }
+                if c >= 0xD800 && c <= 0xDBFF {
+                    if Str.byte_at(s, i) != 0x5C || Str.byte_at(s, i + 1) != 0x75 {
+                        return "";
                     }
+                    let low: u64 = __json_hex4(s, i + 2);
+                    if low < 0xDC00 || low > 0xDFFF {
+                        return "";
+                    }
+                    c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                    i = i + 6;
                 }
             }
-            i = i + 2;
-            chunk_start = i;
-        } else {
-            i = i + 1;
+            out.push_scalar(c);
         }
     }
-    if chunk_start < end {
-        out = Str.concat(out, Str.slice(s, chunk_start, end));
-    }
-    out
+    out.text()
 }
 
 // Pure-Axiom owned RFC-8259 JSON object parser, builder, and serializer
@@ -424,7 +474,11 @@ impl JsonObj {
             if ke > n {
                 return obj;
             }
-            let key: str = __json_unescape_str(json, p + 1, ke - 1);
+            let quoted_key: str = __json_decode_str(json, p, ke);
+            if Str.len(quoted_key) == 0 {
+                return obj;
+            }
+            let key: str = Str.slice(quoted_key, 1, Str.len(quoted_key) - 1);
             p = __json_skip_ws(json, ke, n);
             if p >= n || Str.byte_at(json, p) != 0x3A {
                 return obj;
@@ -439,7 +493,11 @@ impl JsonObj {
                 if ve > n {
                     return obj;
                 }
-                obj.set_str(key, __json_unescape_str(json, p + 1, ve - 1));
+                let quoted: str = __json_decode_str(json, p, ve);
+                if Str.len(quoted) == 0 {
+                    return obj;
+                }
+                obj.set_str(key, Str.slice(quoted, 1, Str.len(quoted) - 1));
                 p = ve;
             } else {
                 if ch == 0x74 && __json_match_lit(json, p, n, "true") {
@@ -454,34 +512,14 @@ impl JsonObj {
                             obj.set_null(key);
                             p = p + 4;
                         } else {
-                            if __json_is_digit(ch) {
-                                let ve: u64 = __json_skip_number(json, p, n);
-                                if ve > n {
-                                    return obj;
-                                }
-                                let mut acc: u64 = 0;
-                                let mut np: u64 = p;
-                                while np < ve && __json_is_digit(Str.byte_at(json, np)) {
-                                    acc = acc * 10 + (Str.byte_at(json, np) - 0x30);
-                                    np = np + 1;
-                                }
-                                obj.set_u64(key, acc);
-                                p = ve;
-                            } else {
-                                let ve: u64 = __json_skip_value(json, p, n, 0);
-                                if ve > n {
-                                    return obj;
-                                }
-                                if !obj.kinds.has(key) {
-                                    let ks: u64 = Str.len(obj.keys_blob);
-                                    let kl: u64 = Str.len(key);
-                                    obj.key_spans.push((ks << 32) | (kl & 0xFFFFFFFF));
-                                    obj.keys_blob = Str.concat(obj.keys_blob, key);
-                                }
-                                obj.kinds.set(key, 5);
-                                obj.vals.set(key, Str.slice(json, p, ve));
-                                p = ve;
+                            let ve: u64 = __json_skip_value(json, p, n, 0);
+                            if ve > n {
+                                return obj;
                             }
+                            let raw: str = Str.slice(json, p, ve);
+                            let kind: u64 = if __json_is_u64_text(raw) { 1 } else { 5 };
+                            obj.put(key, kind, raw);
+                            p = ve;
                         }
                     }
                 }
@@ -525,7 +563,7 @@ impl JsonObj {
     }
 
     pub fn get_u64(self, key: str) -> u64 {
-        if self.kinds.has(key) {
+        if self.kind(key) == 1 {
             Str.to_u64(self.vals.get(key))
         } else {
             0
@@ -541,56 +579,37 @@ impl JsonObj {
     }
 
     pub fn get_bool(self, key: str) -> bool {
-        if self.kinds.has(key) {
-            Str.eq(self.vals.get(key), "1")
-        } else {
-            false
-        }
+        self.kind(key) == 3 && Str.eq(self.vals.get(key), "1")
     }
 
-    pub fn set_u64(mut self, key: str, val: u64) -> unit {
+    // `kind` is 1 for an integer of a u64, 2 for a text, 3 for a bool, 4 for null, and 5 for every
+    // other value. A number of kind 1 or 5 and what is nested keep their source text.
+    fn put(mut self, key: str, kind: u64, val: str) -> unit {
         if !self.kinds.has(key) {
             let ks: u64 = Str.len(self.keys_blob);
             let kl: u64 = Str.len(key);
             self.key_spans.push((ks << 32) | (kl & 0xFFFFFFFF));
             self.keys_blob = Str.concat(self.keys_blob, key);
         }
-        self.kinds.set(key, 1);
-        self.vals.set(key, __json_u64_to_str(val));
-    }
-
-    pub fn set_str(mut self, key: str, val: str) -> unit {
-        if !self.kinds.has(key) {
-            let ks: u64 = Str.len(self.keys_blob);
-            let kl: u64 = Str.len(key);
-            self.key_spans.push((ks << 32) | (kl & 0xFFFFFFFF));
-            self.keys_blob = Str.concat(self.keys_blob, key);
-        }
-        self.kinds.set(key, 2);
+        self.kinds.set(key, kind);
         self.vals.set(key, val);
     }
 
+    pub fn set_u64(mut self, key: str, val: u64) -> unit {
+        self.put(key, 1, __json_u64_to_str(val));
+    }
+
+    pub fn set_str(mut self, key: str, val: str) -> unit {
+        self.put(key, 2, val);
+    }
+
     pub fn set_bool(mut self, key: str, val: bool) -> unit {
-        if !self.kinds.has(key) {
-            let ks: u64 = Str.len(self.keys_blob);
-            let kl: u64 = Str.len(key);
-            self.key_spans.push((ks << 32) | (kl & 0xFFFFFFFF));
-            self.keys_blob = Str.concat(self.keys_blob, key);
-        }
-        self.kinds.set(key, 3);
         let bs: str = if val { "1" } else { "0" };
-        self.vals.set(key, bs);
+        self.put(key, 3, bs);
     }
 
     pub fn set_null(mut self, key: str) -> unit {
-        if !self.kinds.has(key) {
-            let ks: u64 = Str.len(self.keys_blob);
-            let kl: u64 = Str.len(key);
-            self.key_spans.push((ks << 32) | (kl & 0xFFFFFFFF));
-            self.keys_blob = Str.concat(self.keys_blob, key);
-        }
-        self.kinds.set(key, 4);
-        self.vals.set(key, "");
+        self.put(key, 4, "");
     }
 
     pub fn to_json(self) -> str {
@@ -754,21 +773,16 @@ impl Json {
     }
     pub fn get_u64(json: str, key: str) -> Tainted<u64> {
         let n: u64 = Str.len(json);
-        let mut q: u64 = __json_find_val_idx(json, key);
-        if q >= n {
+        let start: u64 = __json_find_val_idx(json, key);
+        let end: u64 = __json_skip_number(json, start, n);
+        if end > n {
             return 0;
         }
-        let mut acc: u64 = 0;
-        while q < n {
-            let b: u64 = Str.byte_at(json, q);
-            if b >= 0x30 && b <= 0x39 {
-                acc = acc * 10 + (b - 0x30);
-                q = q + 1;
-            } else {
-                q = n;
-            }
+        let number: str = Str.slice(json, start, end);
+        if !__json_is_u64_text(number) {
+            return 0;
         }
-        acc
+        Str.to_u64(number)
     }
     pub fn get_str(json: str, key: str) -> Tainted<str> {
         let n: u64 = Str.len(json);

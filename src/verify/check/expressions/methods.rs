@@ -1177,7 +1177,10 @@ impl Checker<'_> {
             // The embedded Bytes methods validate the complete input first.
             if n == "Vec<u8>"
                 && args.is_empty()
-                && f.origin_module.as_deref() == Some("<stdlib>/std_bytes")
+                && matches!(
+                    f.origin_module.as_deref(),
+                    Some("<stdlib>/std_bytes" | "<stdlib>/std_json")
+                )
                 && f.params.first().is_some_and(|p| {
                     p.name == "self"
                         && matches!(

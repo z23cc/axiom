@@ -103,28 +103,7 @@ pub fn json_as_bool(v: JsonValue) -> bool {
 }
 
 pub fn json_is_u64(v: JsonValue) -> bool {
-    let s: str = v.raw;
-    let n: u64 = Str.len(s);
-    if n == 0 || n > 20 {
-        return false;
-    }
-    let mut i: u64 = 0;
-    let mut smaller: bool = n < 20;
-    while i < n {
-        let c: u64 = Str.byte_at(s, i);
-        if c < 48 || c > 57 {
-            return false;
-        }
-        if !smaller {
-            let limit: u64 = Str.byte_at("18446744073709551615", i);
-            if c > limit {
-                return false;
-            }
-            smaller = c < limit;
-        }
-        i = i + 1;
-    }
-    true
+    __json_is_u64_text(v.raw)
 }
 
 pub fn json_as_u64(v: JsonValue) -> u64 {
@@ -134,68 +113,12 @@ pub fn json_as_u64(v: JsonValue) -> u64 {
     0
 }
 
-fn __jv_hex(c: u64) -> u64 {
-    if c <= 57 {
-        return c - 48;
-    }
-    if c <= 70 {
-        return c - 55;
-    }
-    c - 87
-}
-
-// Str has no scalar constructor. Fail closed on unrepresentable escapes.
-// The result retains its quotes so an empty decoded string is unambiguous.
-fn __jv_decode(s: str, start: u64, end: u64) -> str {
-    let ascii: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
-    let mut i: u64 = start + 1;
-    let mut chunk: u64 = i;
-    let mut out: str = "\"";
-    while i < end - 1 {
-        if Str.byte_at(s, i) == 92 {
-            out = Str.concat(out, Str.slice(s, chunk, i));
-            let esc: u64 = Str.byte_at(s, i + 1);
-            if esc == 117 {
-                let mut c: u64 = 0;
-                let mut j: u64 = i + 2;
-                while j < i + 6 {
-                    c = c * 16 + __jv_hex(Str.byte_at(s, j));
-                    j = j + 1;
-                }
-                if c >= 32 && c <= 126 {
-                    out = Str.concat(out, Str.slice(ascii, c - 32, c - 31));
-                } else {
-                    if c != 9 && c != 10 && c != 13 {
-                        return "";
-                    }
-                    let controls: str = "\t\n  \r";
-                    out = Str.concat(out, Str.slice(controls, c - 9, c - 8));
-                }
-                i = i + 6;
-            } else {
-                if esc == 98 || esc == 102 {
-                    return "";
-                }
-                out = Str.concat(out, __json_unescape_str(s, i, i + 2));
-                i = i + 2;
-            }
-            chunk = i;
-        } else {
-            i = i + 1;
-        }
-    }
-    if chunk == start + 1 {
-        return Str.slice(s, start, end);
-    }
-    Str.concat(out, Str.slice(s, chunk, end))
-}
-
 pub fn json_is_str(v: JsonValue) -> bool {
     let n: u64 = Str.len(v.raw);
     if n < 2 || Str.byte_at(v.raw, 0) != 34 {
         return false;
     }
-    Str.len(__jv_decode(v.raw, 0, n)) != 0
+    Str.len(__json_decode_str(v.raw, 0, n)) != 0
 }
 
 pub fn json_as_str(v: JsonValue) -> str {
@@ -203,7 +126,7 @@ pub fn json_as_str(v: JsonValue) -> str {
     if n < 2 || Str.byte_at(v.raw, 0) != 34 {
         return "";
     }
-    let decoded: str = __jv_decode(v.raw, 0, n);
+    let decoded: str = __json_decode_str(v.raw, 0, n);
     if Str.len(decoded) == 0 {
         return "";
     }
@@ -226,7 +149,7 @@ fn __jv_child(s: str, object: bool, key: str, index: u64) -> JsonValue {
         let mut hit: bool = i == index;
         if object {
             let after: u64 = __json_skip_string(s, p, n);
-            let decoded: str = __jv_decode(s, p, after);
+            let decoded: str = __json_decode_str(s, p, after);
             hit = false;
             if Str.len(decoded) >= 2 {
                 hit = Str.eq(Str.slice(decoded, 1, Str.len(decoded) - 1), key);

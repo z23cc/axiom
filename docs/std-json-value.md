@@ -39,12 +39,16 @@ queries. `json_valid(value)` is true for JSON null.
 
 Check the type before reading when a fallback could be real data.
 Signed numbers (including `-0`), fractions, exponents, overflow and quoted
-digits fail the unsigned check. Strings support literal UTF-8, escaped
-quotes, slash, backslash, tab, newline and carriage return. Unicode escapes
-for printable ASCII and those three whitespace characters also decode.
-Other Unicode escapes, backspace and form feed remain syntactically valid
-but fail the string check and cannot match keys. Use literal UTF-8 for
-non-ASCII characters.
+digits fail the unsigned check. Strings decode every JSON escape, including
+surrogate pairs. A string with `\u0000` or half of a surrogate pair is valid
+JSON, but no `str` can hold it: it fails the string check and cannot match a
+key.
+
+`JsonObj` uses the same rules. It keeps the source text of a number that is not
+a `u64` (`1.75`, `3e8`, `-1`, `18446744073709551616`): `kind` is 5, `get_str`
+gives the text, `get_u64` gives 0 and `to_json` writes it unchanged. `get_u64`
+and `get_bool` read only a value of their own type. `JsonObj.parse` refuses a
+document with a key or a direct value that no `str` can hold.
 
 ## Returning a typed error
 
