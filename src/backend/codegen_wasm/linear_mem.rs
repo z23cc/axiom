@@ -176,7 +176,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_strbuf_push_u64"
                         if args.len() == 2 => {}
                     "axiom_strbuf_push_slice" if args.len() == 4 => {}
-                    "axiom_map_set" | "axiom_smap_set" if args.len() == 3 => {}
+                    "axiom_map_set" | "axiom_smap_set" | "axiom_map_packet"
+                    | "axiom_smap_packet"
+                        if args.len() == 3 => {}
                     "axiom_map_get" | "axiom_map_has" | "axiom_map_remove" | "axiom_smap_get"
                     | "axiom_smap_has" | "axiom_smap_remove"
                         if args.len() == 2 => {}

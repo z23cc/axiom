@@ -74,6 +74,13 @@ pub fn emit_llvm_ir_with_debug(
                 structs.insert(s.name.as_str(), s);
             }
             Item::Table(t) => {
+                for field in &t.fields {
+                    let mut ty = &field.ty;
+                    while let TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) = ty {
+                        ty = inner;
+                    }
+                    crate::backend::table::check_column(t, field, ty)?;
+                }
                 soa_tables.push(t.name.clone());
                 tables.insert(t.name.as_str(), t);
             }
@@ -248,6 +255,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_smap_with_capacity(i64)\n");
     header.push_str("declare void @axiom_smap_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_smap_set(ptr, ptr, i64)\n");
+    header.push_str("declare ptr @axiom_smap_packet(ptr, ptr, i64)\n");
     header.push_str("declare i64 @axiom_smap_get(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_smap_has(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_smap_len(ptr) readonly nounwind willreturn\n");
@@ -411,6 +419,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_map_with_capacity(i64)\n");
     header.push_str("declare void @axiom_map_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_map_set(ptr, i64, i64)\n");
+    header.push_str("declare ptr @axiom_map_packet(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_map_get(ptr, i64) readonly nounwind willreturn\n");
     header.push_str("declare i8 @axiom_map_has(ptr, i64) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_map_len(ptr) readonly nounwind willreturn\n");

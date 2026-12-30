@@ -1818,7 +1818,16 @@ typedef struct {
     uint64_t cap;
     AxArenaFrame* arena;
     uint32_t jit_slot;
+    uint8_t owns_vals;  // each value is a packet of `ax_map_new_packet`
 } AxMap;
+
+// The words of one map value that needs more than the word of its entry.
+static void* ax_map_new_packet(AxArenaFrame* arena, uint64_t words) {
+    size_t bytes = (size_t)words * sizeof(uint64_t);
+    void* packet = arena ? ax_arena_alloc_in(arena, bytes, 8) : malloc(bytes);
+    if (!packet) ax_map_alloc_failed();
+    return packet;
+}
 
 #if defined(__aarch64__)
 // The ARM64 direct JIT loads these fields in emit_map_get.
@@ -1914,10 +1923,18 @@ void axiom_map_reserve(void* mp, uint64_t cap_elems) {
     }
 }
 
+static void ax_map_free_packets(AxMap* m) {
+    if (!m->owns_vals) return;
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) == 0) free((void*)(uintptr_t)m->entries[i].val);
+    }
+}
+
 void axiom_map_drop(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m) return;
     if (m->arena) return;
+    ax_map_free_packets(m);
     free(m->ctrl);
     free(m->entries);
     ax_handle_close(m, &m->jit_slot);
@@ -2053,6 +2070,7 @@ int8_t axiom_map_remove(void* mp, uint64_t key) {
         while (match) {
             uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (m->entries[idx].key == key) {
+                if (m->owns_vals) free((void*)(uintptr_t)m->entries[idx].val);
                 ax_map_set_ctrl(m, idx, AX_CTRL_DELETED);
                 m->entries[idx].val = 0;
                 m->len--;
@@ -2065,9 +2083,22 @@ int8_t axiom_map_remove(void* mp, uint64_t key) {
     }
 }
 
+// The packet of `key`, for the caller to fill. The entry owns it.
+void* axiom_map_packet(void* mp, uint64_t key, uint64_t words) {
+    AxMap* m = (AxMap*)mp;
+    void* packet = (void*)(uintptr_t)axiom_map_get(m, key);
+    if (!packet) {
+        packet = ax_map_new_packet(m->arena, words);
+        m->owns_vals = !m->arena;
+        axiom_map_set(m, key, (uint64_t)(uintptr_t)packet);
+    }
+    return packet;
+}
+
 void axiom_map_clear(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m || m->cap == 0) return;
+    ax_map_free_packets(m);
     memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
     m->len = 0;
     m->growth_left = (m->cap * 7) / 8;
@@ -2996,6 +3027,7 @@ typedef struct {
     uint64_t cap;
     AxArenaFrame* arena;
     uint32_t jit_slot;
+    uint8_t owns_vals;  // as in AxMap
 } AxStrMap;
 
 static uint64_t ax_fnv1a_str(const char* s) {
@@ -3105,13 +3137,19 @@ void axiom_smap_reserve(void* mp, uint64_t cap_elems) {
     }
 }
 
+static void ax_smap_free_entries(AxStrMap* m) {
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) != 0) continue;
+        free(m->keys[i]);
+        if (m->owns_vals) free((void*)(uintptr_t)m->vals[i]);
+    }
+}
+
 void axiom_smap_drop(void* mp) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m) return;
     if (m->arena) return;
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0) free(m->keys[i]);
-    }
+    ax_smap_free_entries(m);
     free(m->ctrl);
     free(m->keys);
     free(m->vals);
@@ -3194,6 +3232,17 @@ uint64_t axiom_smap_get(void* mp, const char* key) {
     }
 }
 
+void* axiom_smap_packet(void* mp, const char* key, uint64_t words) {
+    AxStrMap* m = (AxStrMap*)mp;
+    void* packet = (void*)(uintptr_t)axiom_smap_get(m, key);
+    if (!packet) {
+        packet = ax_map_new_packet(m->arena, words);
+        m->owns_vals = !m->arena;
+        axiom_smap_set(m, key, (uint64_t)(uintptr_t)packet);
+    }
+    return packet;
+}
+
 uint64_t axiom_smap_has(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || m->cap == 0) return 0;
@@ -3265,6 +3314,7 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
             uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (strcmp(m->keys[idx], key) == 0) {
                 if (!m->arena) free(m->keys[idx]);
+                if (m->owns_vals) free((void*)(uintptr_t)m->vals[idx]);
                 m->keys[idx] = NULL;
                 m->vals[idx] = 0;
                 ax_smap_set_ctrl(m, idx, AX_CTRL_DELETED);
@@ -3281,11 +3331,7 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 void axiom_smap_clear(void* mp) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || m->cap == 0) return;
-    if (!m->arena) {
-        for (uint64_t i = 0; i < m->cap; i++) {
-            if ((m->ctrl[i] & 0x80u) == 0) free(m->keys[i]);
-        }
-    }
+    if (!m->arena) ax_smap_free_entries(m);
     memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
     m->len = 0;
     m->growth_left = (m->cap * 7) / 8;

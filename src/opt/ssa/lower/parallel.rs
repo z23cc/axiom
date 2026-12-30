@@ -449,6 +449,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             sub.set_term(sub.cur_bb, Terminator::Return(None));
         }
+        sub.refuse_wide_words()?;
 
         let mut ssa = SsaFn {
             name,

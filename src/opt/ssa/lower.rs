@@ -5,6 +5,7 @@
 
 mod expr;
 mod extern_call;
+mod maps;
 mod methods;
 mod parallel;
 mod patterns;
@@ -137,7 +138,7 @@ fn lower_full(
         };
         ctx.set_term(ctx.cur_bb, Terminator::Return(rv));
     }
-    ctx.refuse_wide_unions()?;
+    ctx.refuse_wide_words()?;
 
     let mut extra = std::mem::take(&mut ctx.extra_workers);
     let mut ssa = SsaFn {
@@ -200,10 +201,22 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     }
 
     /// A union of types without a common representation is one word, and a struct or an enum does
-    /// not fit into it.
-    fn refuse_wide_unions(&self) -> Result<(), String> {
+    /// not fit into it. Neither does it fit into the word of a container.
+    fn refuse_wide_words(&self) -> Result<(), String> {
         for inst in self.blocks.iter().flat_map(|block| &block.insts) {
             let ty = self.val_ty(inst.id);
+            let boxed = match inst.op {
+                SsaOp::BoxI64(val) => Some(self.val_ty(val)),
+                SsaOp::UnboxI64 { .. } => Some(ty.clone()),
+                _ => None,
+            };
+            if let Some(boxed) = boxed.filter(|ty| self.packet_words(ty).is_some()) {
+                return Err(format!(
+                    "ssa lower: line {}: a compiled program cannot keep a value of type `{}` in this container",
+                    inst.span.line,
+                    boxed.display()
+                ));
+            }
             let TypeExpr::Union(parts) = &ty else {
                 continue;
             };

@@ -1,5 +1,5 @@
 //! Shared direct-backend ABI for runtime/ax_table.c.
-use crate::ast::{Item, Module, TableDef, TypeExpr};
+use crate::ast::{FieldDef, Item, Module, TableDef, TypeExpr};
 use crate::frontend::fn_key::{self, FnKey};
 use crate::opt::ssa::{SsaLowering, SsaOp, SsaTableOp, ValueId};
 use crate::util::sha256::sha256_bytes;
@@ -11,6 +11,22 @@ fn definitions(m: &Module) -> impl Iterator<Item = &TableDef> {
         Item::Table(t) => Some(t),
         _ => None,
     })
+}
+
+/// A row keeps one word for each column and owns nothing: a container would be gone with the
+/// function that made it.
+pub(super) fn check_column(t: &TableDef, field: &FieldDef, ty: &TypeExpr) -> Result<(), String> {
+    use TypeExpr::*;
+    if matches!(ty, U64 | I64 | Key(_) | F64 | Bool | Str) {
+        return Ok(());
+    }
+    Err(format!(
+        "line {}: a compiled program cannot keep a `{}` in the table column {}.{}; a column holds a number, a `bool`, a `str` or a key",
+        field.span.line,
+        ty.display(),
+        t.name,
+        field.name
+    ))
 }
 
 // The normal key includes referenced definitions but an unrelated table can
@@ -121,22 +137,7 @@ impl Tables {
         let mut tables = HashMap::new();
         for (id, t) in definitions(m).enumerate() {
             for field in &t.fields {
-                if !matches!(
-                    field.ty,
-                    TypeExpr::U64
-                        | TypeExpr::I64
-                        | TypeExpr::Key(_)
-                        | TypeExpr::F64
-                        | TypeExpr::Bool
-                        | TypeExpr::Str
-                ) {
-                    return Err(format!(
-                        "--fast: unsupported table column {}.{} of type {}",
-                        t.name,
-                        field.name,
-                        field.ty.display()
-                    ));
-                }
+                check_column(t, field, &field.ty)?;
             }
             tables.insert(t.name.clone(), (id as u64, t.clone()));
         }

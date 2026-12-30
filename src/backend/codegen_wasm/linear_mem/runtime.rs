@@ -1024,6 +1024,31 @@ pub(super) fn emit_wasm_runtime_call(
             write_u32_leb(code, 4);
             code.push(0xAD); // i64.extend_i32_u
         }
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(callee.as_str(), "axiom_map_packet" | "axiom_smap_packet") =>
+        {
+            get(&args[2].1, code)?;
+            code.push(0x42);
+            write_i64_sleb(code, 3);
+            code.push(0x86); // i64.shl: words to bytes
+            emit_wasm_alloc(sc.ptr, rt_helpers, mem_pool, code);
+            get(&args[0].1, code)?;
+            get(&args[1].1, code)?;
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0xAD); // i64.extend_i32_u
+            let set = if callee == "axiom_map_packet" {
+                RtHelper::MapSet
+            } else {
+                RtHelper::SMapSet
+            };
+            let helper_idx = rt_helpers.require(set, mem_pool);
+            code.push(0x10);
+            write_u32_leb(code, helper_idx);
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0xAD);
+        }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_clear" => {
             get(&args[0].1, code)?;
             code.push(0xA7);
