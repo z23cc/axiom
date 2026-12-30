@@ -735,17 +735,24 @@ impl Arm64Emitter {
                     let j_null = self.emit(0);
                     self.emit(0x8b0a_0129); // ADD X9, X9, X10
                     let loop_top = self.words.len();
-                    self.emit(0x3840_152a); // LDRB W10, [X9], #1
-                    self.emit(0xd100_c14a); // SUB X10, X10, #48
-                    self.emit(0xf100_255f); // CMP X10, #9
-                    let j_done = self.emit(0);
-                    self.emit(0x8b00_080b); // ADD X11, X0, X0, LSL #2
-                    self.emit(0x8b0b_0540); // ADD X0, X10, X11, LSL #1
+                    // Each digit guards the next load, including at the terminator.
+                    let mut exits = [0; 4];
+                    for (offset, exit) in exits.iter_mut().enumerate() {
+                        self.emit(0x3940_012a | ((offset as u32) << 10)); // LDRB W10, [X9, #offset]
+                        self.emit(0xd100_c14a); // SUB X10, X10, #48
+                        self.emit(0xf100_255f); // CMP X10, #9
+                        *exit = self.emit(0);
+                        self.emit(0x8b00_080b); // ADD X11, X0, X0, LSL #2
+                        self.emit(0x8b0b_0540); // ADD X0, X10, X11, LSL #1
+                    }
+                    self.emit(enc_add_imm(9, 9, exits.len() as u32));
                     let back = self.words.len();
                     self.emit(enc_b(back, loop_top));
                     let done = self.words.len();
                     self.words[j_null] = enc_cbz(9, j_null, done);
-                    self.words[j_done] = enc_b_cond(j_done, done, COND_HI);
+                    for exit in exits {
+                        self.words[exit] = enc_b_cond(exit, done, COND_HI);
+                    }
                     self.emit_store_val_word(layout, inst.id, 0, 0);
                     return Ok(());
                 }
