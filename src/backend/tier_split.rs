@@ -608,13 +608,15 @@ fn build_client_bridge_mjs(
            const bytes = fs.readFileSync(wasmPath);\n\
            const handler = rpcHandler || createHttpRpcTransport(baseUrl || 'http://127.0.0.1:8787');\n\
            let clock = 1700000001n;\n\
+           let wasmMemory = null;\n\
            const {{ instance }} = await WebAssembly.instantiate(bytes, {{\n\
              env: {{\n\
                rpc_call: (id, a0, a1, a2) => handler(id, a0, a1, a2),\n\
                clock_now: () => ++clock,\n\
-               console_i64: (v) => console.log('[Axiom Wasm]', v.toString()),\n\
+               console_str: (ptr, len) => console.log(new TextDecoder().decode(new Uint8Array(wasmMemory.buffer, ptr, len))),\n\
              }},\n\
            }});\n\
+           wasmMemory = instance.exports.memory;\n\
            return {{\n\
              exports: instance.exports,\n\
              exportedNames: {exports_json},\n\

@@ -6,6 +6,7 @@
 
 use super::collections::{emit_clamp_index, RtHelper, WasmRtHelpers};
 use super::desugar::{rpc_id, RPC_ARGS};
+use super::print::{emit_print, prints_f64, F64_TEXT};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
     write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, IMPORT_RPC_CALL, VAL_F64,
@@ -983,53 +984,20 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 }
                 SsaOp::Print { args } => {
                     has_result = false;
-                    for av in args {
-                        let aty = val_tys.get(av)?;
-                        if is_wasi {
-                            match aty {
-                                SsaType::Str => {
-                                    get(av, &mut code)?;
-                                    let h = rt_helpers.require(RtHelper::WasiWriteStr, mem_pool);
-                                    code.push(0x10);
-                                    write_u32_leb(&mut code, h);
-                                }
-                                SsaType::I64 => {
-                                    get(av, &mut code)?;
-                                    let h = rt_helpers.require(RtHelper::WasiWriteI64, mem_pool);
-                                    code.push(0x10);
-                                    write_u32_leb(&mut code, h);
-                                }
-                                SsaType::Bool => {
-                                    get(av, &mut code)?;
-                                    code.push(0xAD);
-                                    let h = rt_helpers.require(RtHelper::WasiWriteU64, mem_pool);
-                                    code.push(0x10);
-                                    write_u32_leb(&mut code, h);
-                                }
-                                _ if full_ssa_wasm_val_ty(aty)? == VAL_I64 => {
-                                    get(av, &mut code)?;
-                                    let h = rt_helpers.require(RtHelper::WasiWriteU64, mem_pool);
-                                    code.push(0x10);
-                                    write_u32_leb(&mut code, h);
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            match full_ssa_wasm_val_ty(aty)? {
-                                VAL_I64 => {
-                                    get(av, &mut code)?;
-                                    code.push(0x10);
-                                    write_u32_leb(&mut code, 2); // env.console_i64
-                                }
-                                VAL_I32 => {
-                                    get(av, &mut code)?;
-                                    code.push(0xAD);
-                                    code.push(0x10);
-                                    write_u32_leb(&mut code, 2);
-                                }
-                                _ => {}
-                            }
-                        }
+                    let values: Option<Vec<_>> = args
+                        .iter()
+                        .map(|v| Some((val_tys.get(v)?, *val_locals.get(v)?)))
+                        .collect();
+                    let end = if is_wasi {
+                        RtHelper::WasiPrintEnd
+                    } else {
+                        RtHelper::PrintEnd
+                    };
+                    let (line, helpers) = (sc.i64a, &mut *rt_helpers);
+                    if let Err(reason) = emit_print(
+                        &values?, line, end, fn_indices, helpers, mem_pool, &mut code,
+                    ) {
+                        return Some(Err(reason));
                     }
                 }
                 SsaOp::Assert { cond } => {

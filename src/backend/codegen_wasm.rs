@@ -5,7 +5,8 @@
 //! Host imports (module `"env"`):
 //!   func 0: `rpc_call(rpc_id: i32, a0: i64, a1: i64, a2: i64) -> i64`
 //!   func 1: `clock_now() -> i64`
-//!   func 2: `console_i64(val: i64) -> ()`
+//!   func 2: `console_str(ptr: i32, len: i32) -> ()`, one line of UTF-8 text in `memory`; imported
+//!           only by a module that prints
 
 use crate::ast::*;
 use crate::backend::layout::NativeTypeLayout;
@@ -15,6 +16,7 @@ use std::collections::BTreeMap;
 mod collections;
 mod desugar;
 mod linear_mem;
+mod print;
 mod validate;
 use collections::{RtHelper, WasmRtHelpers};
 use linear_mem::{
@@ -29,6 +31,7 @@ const WASM_PAGE: u32 = 65536;
 const WASM_MEMORY_EXPORT: &str = "memory";
 const IMPORT_RPC_CALL: u32 = 0;
 const IMPORT_CLOCK_NOW: u32 = 1;
+const IMPORT_CONSOLE_STR: u32 = 2;
 
 /// Module-level WebAssembly linear memory pool: deduplicated static UTF-8 strings
 /// (`[u32 len][utf8 bytes][0]` starting at byte offset 1024) + bump-allocator heap base.
@@ -126,6 +129,7 @@ fn emit_wasm_module_impl(
 ) -> Result<WasmBuildResult, String> {
     let mut m_spec = m_in.clone();
     let rpc_imports_used = desugar::desugar(&mut m_spec, rpc_bindings)?;
+    let print_layout = Ok(print::add_print_functions(&mut m_spec, is_wasi)?);
     let _ = crate::mono::specialize_module(&mut m_spec);
     let m = &m_spec;
     let exported_candidates: Vec<&FnDef> = m
@@ -164,14 +168,18 @@ fn emit_wasm_module_impl(
     //   8: path_open(i32, i32, i32, i32, i32, i64, i64, i32, i32) -> i32
     //   9: fd_read(i32, i32, i32, i32) -> i32
     //  10: fd_close(i32) -> i32
-    let import_count: u32 = if is_wasi { 11 } else { 3 };
-
     // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
     let lowering = SsaLowering::new(m);
     let type_layout = NativeTypeLayout::from_module(m, "wasm");
     let (candidate_helpers, lowered) =
         collect_reachable_internal_helpers(m, &exported_candidates, &lowering);
+    let prints = lowered.values().flatten().any(print::prints);
+    let import_count = match (is_wasi, prints) {
+        (true, _) => 11,
+        (false, true) => IMPORT_CONSOLE_STR + 1,
+        (false, false) => IMPORT_CONSOLE_STR,
+    };
     let export_count = exported_candidates.len();
 
     // Try compiling with internal helpers first; if any helper uses host-only ops unsupported
@@ -199,7 +207,7 @@ fn emit_wasm_module_impl(
             // Env mode:
             //   Type 0: (i32, i64, i64, i64) -> (i64)  [env.rpc_call]
             //   Type 1: () -> (i64)                    [env.clock_now]
-            //   Type 2: (i64) -> ()                    [env.console_i64]
+            //   Type 2: (i32, i32) -> ()               [env.console_str]
             // WASI mode:
             //   Type 0: (i32, i32, i32, i32) -> (i32)  [fd_write, fd_read]
             //   Type 1: (i32, i32) -> (i32)            [args_sizes_get, args_get, random_get, environ_*]
@@ -226,7 +234,7 @@ fn emit_wasm_module_impl(
                 vec![
                     (vec![VAL_I32, VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
                     (vec![], vec![VAL_I64]),
-                    (vec![VAL_I64], vec![]),
+                    (vec![VAL_I32, VAL_I32], vec![]),
                 ]
             };
 
@@ -269,7 +277,12 @@ fn emit_wasm_module_impl(
                         ssa.merge_linear_blocks();
                         emit_wasm_body_from_ssa(f, &ssa, &fn_indices, &fn_defs_map, &mut rt_helpers)
                     });
-                let body = match (scalar, &type_layout, &lowered[&f.name]) {
+                let layout = if f.name.ends_with('#') {
+                    &print_layout
+                } else {
+                    &type_layout
+                };
+                let body = match (scalar, layout, &lowered[&f.name]) {
                     (Some(body), ..) => Ok(body),
                     (_, Err(reason), _) | (_, _, Err(reason)) => Err(reason.clone()),
                     (_, Ok(layout), Ok(ssa)) => emit_wasm_body_from_full_ssa(
@@ -320,25 +333,11 @@ fn emit_wasm_module_impl(
                         rt_helpers.require(RtHelper::StrByteLen, &mut mem_pool),
                     ));
                 }
-                let wasi_start_helper = if is_wasi {
-                    let main_def = fn_defs_map["main"];
-                    match &main_def.ret_ty {
-                        TypeExpr::Unit => None,
-                        TypeExpr::Str => {
-                            Some(rt_helpers.require(RtHelper::WasiWriteStr, &mut mem_pool))
-                        }
-                        TypeExpr::I64 | TypeExpr::F64 => {
-                            Some(rt_helpers.require(RtHelper::WasiWriteI64, &mut mem_pool))
-                        }
-                        _ => Some(rt_helpers.require(RtHelper::WasiWriteU64, &mut mem_pool)),
-                    }
-                } else {
-                    None
-                };
                 rt_helpers.emit_into(&mut types, &mut fn_type_indices, &mut code_bodies);
                 if is_wasi {
-                    let main_idx = fn_indices["main"];
-                    let main_def = fn_defs_map["main"];
+                    let entry = fn_indices
+                        .get(print::PRINT_MAIN)
+                        .unwrap_or(&fn_indices["main"]);
                     let start_idx = import_count + code_bodies.len() as u32;
                     let start_sig = (Vec::new(), Vec::new());
                     let start_tidx = if let Some(pos) = types.iter().position(|t| t == &start_sig) {
@@ -351,30 +350,9 @@ fn emit_wasm_module_impl(
                     fn_type_indices.push(start_tidx);
 
                     let mut sbody = vec![0x00]; // 0 extra locals
-                    sbody.push(0x10); // call main
-                    write_u32_leb(&mut sbody, main_idx);
-                    match (&main_def.ret_ty, wasi_start_helper) {
-                        (TypeExpr::Unit, _) => {
-                            sbody.push(0x1A); // drop unit i64
-                        }
-                        (TypeExpr::Bool, Some(wh)) => {
-                            sbody.push(0xAD); // i64.extend_i32_u
-                            sbody.push(0x10);
-                            write_u32_leb(&mut sbody, wh);
-                        }
-                        (TypeExpr::F64, Some(wh)) => {
-                            sbody.push(0xB0); // i64.trunc_f64_s
-                            sbody.push(0x10);
-                            write_u32_leb(&mut sbody, wh);
-                        }
-                        (_, Some(wh)) => {
-                            sbody.push(0x10);
-                            write_u32_leb(&mut sbody, wh);
-                        }
-                        (_, None) => {
-                            sbody.push(0x1A);
-                        }
-                    }
+                    sbody.push(0x10); // call
+                    write_u32_leb(&mut sbody, *entry);
+                    sbody.push(0x1A); // drop unit i64
                     sbody.push(0x0B); // end
                     code_bodies.push(sbody);
                     abi_exports.push(("_start", start_idx));
@@ -410,10 +388,10 @@ fn emit_wasm_module_impl(
     }
     write_section(&mut wasm, 1, &sec1);
 
-    // Section 2: Import (11 WASI preview1 syscalls in WASI mode, or 3 host fns in "env")
+    // Section 2: Import (11 WASI preview1 syscalls in WASI mode, or the host fns in "env")
     let mut sec2 = Vec::new();
+    write_u32_leb(&mut sec2, import_count);
     if is_wasi {
-        write_u32_leb(&mut sec2, 11);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_write", 0);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "args_sizes_get", 1);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "args_get", 1);
@@ -426,10 +404,11 @@ fn emit_wasm_module_impl(
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_read", 0);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_close", 5);
     } else {
-        write_u32_leb(&mut sec2, 3);
         write_import_func(&mut sec2, "env", "rpc_call", 0);
         write_import_func(&mut sec2, "env", "clock_now", 1);
-        write_import_func(&mut sec2, "env", "console_i64", 2);
+        if prints {
+            write_import_func(&mut sec2, "env", "console_str", 2);
+        }
     }
     write_section(&mut wasm, 2, &sec2);
 
@@ -469,7 +448,7 @@ fn emit_wasm_module_impl(
     let user_exports: Vec<(&str, u32)> = (import_count..)
         .zip(&exported_candidates)
         .map(|(idx, f)| (f.name.as_str(), idx))
-        .filter(|(name, _)| !backend_owns(name))
+        .filter(|(name, _)| *name != print::PRINT_MAIN && !backend_owns(name))
         .collect();
     let mut sec7 = Vec::new();
     write_u32_leb(

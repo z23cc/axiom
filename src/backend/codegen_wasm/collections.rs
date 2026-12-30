@@ -4,7 +4,10 @@
 //! Helpers are registered lazily by `emit_wasm_body_from_full_ssa` and emitted as internal
 //! (non-exported) WASM functions appended after user functions so call sites stay compact.
 
-use super::{write_i64_sleb, write_u32_leb, WasmMemPool, VAL_F64, VAL_I32, VAL_I64};
+use super::print::{LIMBS_SLOT, LINE_SLOT};
+use super::{
+    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CONSOLE_STR, VAL_F64, VAL_I32, VAL_I64,
+};
 use crate::ast::BinOp;
 use std::collections::BTreeMap;
 
@@ -34,9 +37,9 @@ pub(super) enum RtHelper {
     VecContainsStr,
     VecSumSimd,
     VecSumF64Simd,
-    WasiWriteU64,
-    WasiWriteI64,
-    WasiWriteStr,
+    PrintBegin,
+    PrintEnd,
+    WasiPrintEnd,
     WasiArgc,
     WasiArg,
     WasiClockNs,
@@ -108,10 +111,9 @@ impl RtHelper {
             | RtHelper::VecContainsStr => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::VecSumSimd => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecSumF64Simd => (vec![VAL_I64], vec![VAL_F64]),
-            RtHelper::WasiWriteU64 | RtHelper::WasiWriteI64 | RtHelper::WasiWriteStr => {
-                (vec![VAL_I64], vec![])
-            }
-            RtHelper::WasiArgc
+            RtHelper::PrintEnd | RtHelper::WasiPrintEnd => (vec![VAL_I64], vec![]),
+            RtHelper::PrintBegin
+            | RtHelper::WasiArgc
             | RtHelper::WasiClockNs
             | RtHelper::WasiClockMs
             | RtHelper::WasiRandU64 => (vec![], vec![VAL_I64]),
@@ -212,6 +214,13 @@ impl WasmRtHelpers {
             RtHelper::StrBufNew => {
                 self.require(RtHelper::StrBufWithCap, mem_pool);
             }
+            RtHelper::PrintBegin => {
+                self.require(RtHelper::StrBufNew, mem_pool);
+                self.require(RtHelper::VecWithCap, mem_pool);
+            }
+            RtHelper::WasiPrintEnd => {
+                self.require(RtHelper::StrBufPushByte, mem_pool);
+            }
             RtHelper::StrBufPushByte | RtHelper::StrBufPushStr | RtHelper::StrBufPushSlice => {
                 self.require(RtHelper::StrBufReserve, mem_pool);
             }
@@ -254,9 +263,7 @@ impl WasmRtHelpers {
             | RtHelper::VecContainsF64
             | RtHelper::VecSumSimd
             | RtHelper::VecSumF64Simd
-            | RtHelper::WasiWriteU64
-            | RtHelper::WasiWriteI64
-            | RtHelper::WasiWriteStr
+            | RtHelper::PrintEnd
             | RtHelper::WasiArgc
             | RtHelper::WasiClockNs
             | RtHelper::WasiClockMs
@@ -354,9 +361,12 @@ impl WasmRtHelpers {
             RtHelper::VecContainsStr => emit_vec_contains_str(self.idx(RtHelper::StrEqI32)),
             RtHelper::VecSumSimd => emit_vec_sum_simd(),
             RtHelper::VecSumF64Simd => emit_vec_sum_f64_simd(),
-            RtHelper::WasiWriteU64 => emit_wasi_write_u64(),
-            RtHelper::WasiWriteI64 => emit_wasi_write_i64(),
-            RtHelper::WasiWriteStr => emit_wasi_write_str(),
+            RtHelper::PrintBegin => emit_print_begin(
+                self.idx(RtHelper::StrBufNew),
+                self.idx(RtHelper::VecWithCap),
+            ),
+            RtHelper::PrintEnd => emit_print_end(),
+            RtHelper::WasiPrintEnd => emit_wasi_print_end(self.idx(RtHelper::StrBufPushByte)),
             RtHelper::WasiArgc => emit_wasi_argc(),
             RtHelper::WasiArg => {
                 emit_wasi_arg(self.idx(RtHelper::BumpAlloc), self.idx(RtHelper::StrAlloc))
@@ -2427,187 +2437,109 @@ fn emit_vec_sum_f64_simd() -> Vec<u8> {
     ])
 }
 
-/// WASI preview1 (`fd_write` = func 0): format unsigned `u64` + `\n` to stdout using low scratch `0..64`.
-fn emit_wasi_write_u64() -> Vec<u8> {
+/// `() -> i64`: the empty `StrBuf` that every `Console.print` writes its line in.
+fn emit_print_begin(strbuf_new_idx: u32, vec_with_cap_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // param: 0=val(i64); locals: 1=pos(i32), 2=v(i64)
-    a.i32_const(63);
-    a.i32_const(10); // '\n'
-    a.i32_store8(0);
-    a.i32_const(63);
-    a.local_set(1);
-    a.local_get(0);
-    a.local_set(2);
-
-    a.loop_();
-    a.local_get(1);
-    a.i32_const(1);
-    a.i32_sub();
-    a.local_tee(1);
-    a.local_get(2);
-    a.i64_const(10);
-    a.i64_rem_u();
-    a.i32_wrap_i64();
-    a.i32_const(48);
-    a.i32_add();
-    a.i32_store8(0);
-    a.local_get(2);
-    a.i64_const(10);
-    a.i64_div_u();
-    a.local_tee(2);
+    // locals: 0=line(i64)
+    a.i32_const(LINE_SLOT);
+    a.i64_load(0);
+    a.local_tee(0);
+    a.i64_eqz();
+    a.if_void();
+    a.i32_const(LINE_SLOT);
+    a.call(strbuf_new_idx);
+    a.local_tee(0);
+    a.i64_store(0);
+    a.i32_const(LIMBS_SLOT);
     a.i64_const(0);
-    a.i64_ne();
-    a.br_if(0);
+    a.call(vec_with_cap_idx);
+    a.i64_store(0);
     a.end();
 
-    // iovec[0] at 0..8: { buf_ptr: pos, buf_len: 64 - pos }
+    a.local_get(0);
+    a.i32_wrap_i64();
     a.i32_const(0);
-    a.local_get(1);
-    a.i32_store(0);
-    a.i32_const(4);
-    a.i32_const(64);
-    a.local_get(1);
-    a.i32_sub();
-    a.i32_store(0);
-
-    // fd_write(1, 0, 1, 8)
-    a.i32_const(1);
+    a.i32_store(4);
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.i32_load(0);
     a.i32_const(0);
-    a.i32_const(1);
-    a.i32_const(8);
-    a.call(0);
-    a.drop_();
-    a.finish(&[VAL_I32, VAL_I64])
+    a.i32_store(0);
+    a.local_get(0);
+    a.finish(&[VAL_I64])
 }
 
-/// WASI preview1 (`fd_write` = func 0): format signed `i64` + `\n` to stdout using low scratch `0..64`.
-fn emit_wasi_write_i64() -> Vec<u8> {
+/// `(line: i64)`: gives the line to the host, which ends it.
+fn emit_print_end() -> Vec<u8> {
     let mut a = WasmAsm::new();
-    // param: 0=val(i64); locals: 1=pos(i32), 2=v(i64), 3=neg(i32)
-    a.i32_const(63);
-    a.i32_const(10); // '\n'
-    a.i32_store8(0);
-    a.i32_const(63);
-    a.local_set(1);
-
-    a.local_get(0);
-    a.i64_const(0);
-    a.i64_lt_s();
-    a.if_void();
-    a.i32_const(1);
-    a.local_set(3);
-    a.i64_const(0);
-    a.local_get(0);
-    a.i64_sub();
-    a.local_set(2);
-    a.else_();
-    a.i32_const(0);
-    a.local_set(3);
-    a.local_get(0);
-    a.local_set(2);
-    a.end();
-
-    a.loop_();
-    a.local_get(1);
-    a.i32_const(1);
-    a.i32_sub();
-    a.local_tee(1);
-    a.local_get(2);
-    a.i64_const(10);
-    a.i64_rem_u();
-    a.i32_wrap_i64();
-    a.i32_const(48);
-    a.i32_add();
-    a.i32_store8(0);
-    a.local_get(2);
-    a.i64_const(10);
-    a.i64_div_u();
-    a.local_tee(2);
-    a.i64_const(0);
-    a.i64_ne();
-    a.br_if(0);
-    a.end();
-
-    a.local_get(3);
-    a.if_void();
-    a.local_get(1);
-    a.i32_const(1);
-    a.i32_sub();
-    a.local_tee(1);
-    a.i32_const(45); // '-'
-    a.i32_store8(0);
-    a.end();
-
-    a.i32_const(0);
-    a.local_get(1);
-    a.i32_store(0);
-    a.i32_const(4);
-    a.i32_const(64);
-    a.local_get(1);
-    a.i32_sub();
-    a.i32_store(0);
-
-    a.i32_const(1);
-    a.i32_const(0);
-    a.i32_const(1);
-    a.i32_const(8);
-    a.call(0);
-    a.drop_();
-    a.finish(&[VAL_I32, VAL_I64, VAL_I32])
-}
-
-/// WASI preview1 (`fd_write` = func 0): write Axiom linear-memory `str` (`[len: i32, bytes...]`) + `\n`.
-fn emit_wasi_write_str() -> Vec<u8> {
-    let mut a = WasmAsm::new();
-    // param: 0=s(i64); locals: 1=sp(i32)
-    a.i32_const(32);
-    a.i32_const(10); // '\n'
-    a.i32_store8(0);
-
+    // locals: 1=data(i32)
     a.local_get(0);
     a.i32_wrap_i64();
+    a.i32_load(0);
     a.local_tee(1);
-    a.i32_eqz();
-    a.if_void();
-    a.i32_const(0);
-    a.i32_const(32);
-    a.i32_store(0);
-    a.i32_const(4);
-    a.i32_const(1);
-    a.i32_store(0);
-    a.i32_const(1);
-    a.i32_const(0);
-    a.i32_const(1);
-    a.i32_const(24);
-    a.call(0);
-    a.drop_();
-    a.ret();
-    a.end();
-
-    // iovec[0]: { sp + 4, i32.load(sp) }, iovec[1]: { 32, 1 }
-    a.i32_const(0);
-    a.local_get(1);
     a.i32_const(4);
     a.i32_add();
-    a.i32_store(0);
-    a.i32_const(4);
     a.local_get(1);
     a.i32_load(0);
-    a.i32_store(0);
-    a.i32_const(8);
-    a.i32_const(32);
-    a.i32_store(0);
-    a.i32_const(12);
-    a.i32_const(1);
-    a.i32_store(0);
+    a.call(IMPORT_CONSOLE_STR);
+    a.finish(&[VAL_I32])
+}
 
+/// `(line: i64)`: writes the line and `\n` to stdout. `fd_write` (func 0) may take only a part.
+fn emit_wasi_print_end(push_byte_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 1=data(i32), 2=written(i32)
+    a.local_get(0);
+    a.i64_const(10);
+    a.call(push_byte_idx);
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.i32_load(0);
+    a.local_set(1);
+    // iovec at 0..8: { address, length }; the number of written bytes goes to 8.
+    a.i32_const(0);
+    a.local_get(1);
+    a.i32_const(4);
+    a.i32_add();
+    a.i32_store(0);
+    a.i32_const(0);
+    a.local_get(1);
+    a.i32_load(0);
+    a.i32_store(4);
+
+    a.loop_();
     a.i32_const(1);
     a.i32_const(0);
-    a.i32_const(2);
-    a.i32_const(24);
+    a.i32_const(1);
+    a.i32_const(8);
     a.call(0);
-    a.drop_();
-    a.finish(&[VAL_I32])
+    a.if_void();
+    a.ret();
+    a.end();
+    a.i32_const(0);
+    a.i32_load(8);
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+    a.i32_const(0);
+    a.i32_const(0);
+    a.i32_load(0);
+    a.local_get(2);
+    a.i32_add();
+    a.i32_store(0);
+    a.i32_const(0);
+    a.i32_const(0);
+    a.i32_load(4);
+    a.local_get(2);
+    a.i32_sub();
+    a.i32_store(4);
+    a.i32_const(0);
+    a.i32_load(4);
+    a.br_if(0);
+    a.end();
+    a.finish(&[VAL_I32, VAL_I32])
 }
 
 /// `StrBuf.new() -> i64`: delegates to `StrBufWithCap(64)`.

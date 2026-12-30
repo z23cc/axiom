@@ -91,17 +91,20 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
             Ok(_) => Err("it starts a task, and a Wasm module has one thread".to_string()),
             Err(reason) => Err(reason),
         };
-        for inst in ssa
+        let insts = ssa
             .iter()
             .flat_map(|ssa| &ssa.blocks)
-            .flat_map(|bb| &bb.insts)
-        {
-            if let SsaOp::Call { callee, .. } = &inst.op {
-                if let Some(&hf) = by_name.get(callee.as_str()) {
-                    if visited.insert(hf.name.as_str()) {
-                        helpers.push(hf);
-                        queue.push_back(hf);
-                    }
+            .flat_map(|bb| &bb.insts);
+        let formatter = ssa.iter().any(prints_f64).then_some(F64_TEXT);
+        let calls = insts.filter_map(|inst| match &inst.op {
+            SsaOp::Call { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        });
+        for callee in calls.chain(formatter) {
+            if let Some(&hf) = by_name.get(callee) {
+                if visited.insert(hf.name.as_str()) {
+                    helpers.push(hf);
+                    queue.push_back(hf);
                 }
             }
         }
