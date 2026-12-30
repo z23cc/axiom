@@ -1,4 +1,5 @@
 use super::*;
+use crate::opt::operands::{is_constant, move_out, operands, InOrder, Role};
 
 /// Lexically alpha-rename shadowed or sibling block-scoped `let` bindings so functions
 /// with multiple loops/branches reusing names (e.g. HeapSort) lower cleanly into Pruned SSA!
@@ -245,10 +246,40 @@ fn infer_simple_if_expr_ty(
     }
 }
 
+fn has_if_operand(e: &mut Expr) -> bool {
+    matches!(e, Expr::IfExpr { .. }) || operands(e).into_iter().any(|(e, _)| has_if_operand(e))
+}
+
+/// `hoist_if_exprs_in_expr` for each of `operands`, which run in this order. Each has the type to
+/// take for an `if` that does not show its own.
+fn hoist_if_exprs_in_operands<'e>(
+    operands: impl IntoIterator<Item = ((&'e mut Expr, Role), Option<TypeExpr>)>,
+    out_stmts: &mut Vec<Stmt>,
+    var_tys: &mut BTreeMap<String, TypeExpr>,
+    counter: &mut usize,
+) {
+    let mut order = InOrder::default();
+    for ((e, role), hint) in operands {
+        let mut moved = Vec::new();
+        if role != Role::InPlace {
+            hoist_if_exprs_in_expr(e, &mut moved, var_tys, hint.as_ref(), counter);
+        }
+        order.add((e, role), moved, out_stmts, |e, out| {
+            if !is_constant(e) {
+                *counter += 1;
+                let name = format!("$if_operand_{counter}");
+                let ty = infer_simple_if_expr_ty(e, var_tys, None);
+                var_tys.extend(ty.map(|ty| (name.clone(), ty)));
+                move_out(e, name, None, out);
+            }
+        });
+    }
+}
+
 fn hoist_if_exprs_in_expr(
     e: &mut Expr,
     out_stmts: &mut Vec<Stmt>,
-    var_tys: &BTreeMap<String, TypeExpr>,
+    var_tys: &mut BTreeMap<String, TypeExpr>,
     fallback_ty: Option<&TypeExpr>,
     counter: &mut usize,
 ) {
@@ -256,34 +287,55 @@ fn hoist_if_exprs_in_expr(
         Expr::Unary { expr, .. } | Expr::Sanitize { expr, .. } | Expr::Declassify { expr, .. } => {
             hoist_if_exprs_in_expr(expr, out_stmts, var_tys, fallback_ty, counter);
         }
+        Expr::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            lhs,
+            rhs,
+            span,
+        } => {
+            // The right side runs only for one value of the left side, and so do its branches.
+            if !has_if_operand(rhs) {
+                hoist_if_exprs_in_expr(lhs, out_stmts, var_tys, Some(&TypeExpr::Bool), counter);
+                return;
+            }
+            let span = *span;
+            let take = |e: &mut Expr| std::mem::replace(e, Expr::UnitLit(span));
+            let (cond, rhs) = (Box::new(take(lhs)), take(rhs));
+            let known = Expr::BoolLit(*op == BinOp::Or, span);
+            let (then_tail, else_tail) = match op {
+                BinOp::And => (rhs, known),
+                _ => (known, rhs),
+            };
+            let block = |tail| Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(tail)),
+                span,
+            };
+            *e = Expr::IfExpr {
+                cond,
+                then_blk: block(then_tail),
+                else_blk: block(else_tail),
+                span,
+            };
+            hoist_if_exprs_in_expr(e, out_stmts, var_tys, Some(&TypeExpr::Bool), counter);
+        }
         Expr::Binary { op, lhs, rhs, .. } => {
-            let arith_fb = !matches!(
-                op,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            let hints = match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    [None, None]
+                }
+                _ => [&*rhs, &*lhs].map(|e| infer_simple_if_expr_ty(e, var_tys, fallback_ty)),
+            };
+            hoist_if_exprs_in_operands(
+                operands(e).into_iter().zip(hints),
+                out_stmts,
+                var_tys,
+                counter,
             );
-            let rhs_hint = if arith_fb {
-                infer_simple_if_expr_ty(rhs, var_tys, fallback_ty)
-            } else {
-                None
-            };
-            hoist_if_exprs_in_expr(lhs, out_stmts, var_tys, rhs_hint.as_ref(), counter);
-            let lhs_hint = if arith_fb {
-                infer_simple_if_expr_ty(lhs, var_tys, fallback_ty)
-            } else {
-                None
-            };
-            hoist_if_exprs_in_expr(rhs, out_stmts, var_tys, lhs_hint.as_ref(), counter);
         }
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            for a in args {
-                hoist_if_exprs_in_expr(&mut a.expr, out_stmts, var_tys, None, counter);
-            }
-        }
-        Expr::MethodCallExpr { receiver, args, .. } => {
-            hoist_if_exprs_in_expr(receiver, out_stmts, var_tys, None, counter);
-            for a in args {
-                hoist_if_exprs_in_expr(&mut a.expr, out_stmts, var_tys, None, counter);
-            }
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
+            let operands = operands(e).into_iter().map(|operand| (operand, None));
+            hoist_if_exprs_in_operands(operands, out_stmts, var_tys, counter);
         }
         Expr::IfExpr { .. } => {
             if let Expr::IfExpr {
