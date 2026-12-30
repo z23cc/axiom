@@ -393,6 +393,17 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
                 report.seeds_tested += 1;
                 report.unchecked_seeds += 1;
                 report.out_of_steps_seeds += 1;
+                report.last_run = Some(ClusterRun {
+                    replay_seed: replay_seed(),
+                    stop_reason: "out_of_steps",
+                    pending_messages: 0,
+                    deliveries: 0,
+                    invariant_checks: 0,
+                    final_checks: 0,
+                    expected_final_sum: None,
+                    expected_sum: None,
+                    final_sum: None,
+                });
                 continue;
             }
         };
