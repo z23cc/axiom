@@ -73,15 +73,18 @@ pub fn diff_verify_modules(old_src: &str, new_src: &str) -> Result<DiffVerifyRep
         parse_module(old_src).map_err(|e| format!("old module parse error: {}", e.message))?;
     let new_raw =
         parse_module(new_src).map_err(|e| format!("new module parse error: {}", e.message))?;
+    for (version, src) in [("old", old_src), ("new", new_src)] {
+        fmt::comments(src).map_err(|e| format!("{version} module: {}", e.message))?;
+    }
     Ok(diff_verify_parsed(&old_raw, &new_raw))
 }
 
 /// Compare two already-parsed Axiom modules directly with Z3 (`∀x: old(x) == new(x)` + Axiom Lock).
 pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
     // Never normalize both inputs with the optimizer whose rewrites we are checking.
-    let old_raw_fns = functions_by_name(old_raw);
-    let new_raw_fns = functions_by_name(new_raw);
     let mut results = Vec::new();
+    let old_raw_fns = functions_by_name(old_raw, &mut results);
+    let new_raw_fns = functions_by_name(new_raw, &mut results);
     for (name, old_f_raw) in &old_raw_fns {
         let Some(new_f_raw) = new_raw_fns.get(name) else {
             results.push(unmatched(name, DiffStatus::OnlyInOld));
@@ -131,27 +134,41 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
         }
     }
     for (from, other) in [(old_raw, new_raw), (new_raw, old_raw)] {
+        let others = declarations(other);
         for item in declarations(from) {
-            if !declarations(other).any(|it| fmt::same_meaning(item, it)) {
-                let text = fmt::format_item(item);
+            if !others.iter().any(|it| fmt::same_meaning(&item, it)) {
+                let text = fmt::format_item(&item);
                 let name = text.lines().next().unwrap_or_default();
-                let name = name.trim_end_matches(['{', ' ']);
+                let name = name.trim_end_matches(['{', '}', ' ']);
                 if !results.iter().any(|r| r.fn_name == name) {
-                    results.push(FnDiffResult {
-                        detail: "this declaration is not the same in both versions".into(),
-                        ..unmatched(name, DiffStatus::Unchecked)
-                    });
+                    let why = "this declaration is not the same in both versions";
+                    results.push(unchecked(name, why));
                 }
             }
         }
     }
+    for name in old_raw.public_symbols.difference(&new_raw.public_symbols) {
+        if new_raw_fns.contains_key(name) || !old_raw_fns.contains_key(name) {
+            let why = "the new version does not export this name";
+            results.push(unchecked(&format!("pub {name}"), why));
+        }
+    }
+    let lines = |list: &[String]| list.iter().cloned().collect::<BTreeSet<_>>();
+    for import in lines(&old_raw.imports).symmetric_difference(&lines(&new_raw.imports)) {
+        let why = "only one version has this import";
+        results.push(unchecked(&format!("import {import}"), why));
+    }
+    if old_raw.pure_modules.is_empty() != new_raw.pure_modules.is_empty() {
+        results.push(unchecked("pure", "only one version is a pure module"));
+    }
 
-    let all_equivalent = !results.is_empty()
-        && results.iter().all(|r| {
-            // A new function changes nothing that the old version had.
-            r.status == DiffStatus::OnlyInNew
-                || r.status == DiffStatus::Equivalent && r.contract_preserved
-        });
+    let is_equivalent =
+        |r: &FnDiffResult| r.status == DiffStatus::Equivalent && r.contract_preserved;
+    // A new function changes nothing that the old version had, and shows nothing about it.
+    let all_equivalent = results.iter().any(is_equivalent)
+        && results
+            .iter()
+            .all(|r| r.status == DiffStatus::OnlyInNew || is_equivalent(r));
 
     DiffVerifyReport {
         old_module: old_raw.name.clone(),
@@ -161,29 +178,57 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
     }
 }
 
-/// The functions of `m`, and its methods as `Type.method`.
-fn functions_by_name(m: &Module) -> BTreeMap<String, &FnDef> {
+/// The functions of `m`, and its methods as `Type.method` or `Trait for Type.method`. A name that
+/// two functions have goes to `results`, since nobody can tell which one it means.
+fn functions_by_name<'a>(
+    m: &'a Module,
+    results: &mut Vec<FnDiffResult>,
+) -> BTreeMap<String, &'a FnDef> {
     let mut functions = BTreeMap::new();
+    let mut add = |name: String, f: &'a FnDef| {
+        if functions.insert(name.clone(), f).is_some() {
+            results.push(unchecked(
+                &name,
+                "one version has two functions with this name",
+            ));
+        }
+    };
     for item in &m.items {
         match item {
-            Item::Fn(f) => {
-                functions.insert(f.name.clone(), f);
+            Item::Fn(f) => add(f.name.clone(), f),
+            Item::Impl(im) => {
+                let owner = match im.trait_name.as_str() {
+                    "" => im.target_ty.clone(),
+                    name => format!("{name} for {}", im.target_ty),
+                };
+                for f in &im.methods {
+                    add(format!("{owner}.{}", f.name), f);
+                }
             }
-            Item::Impl(im) => functions.extend(
-                im.methods
-                    .iter()
-                    .map(|f| (format!("{}.{}", im.target_ty, f.name), f)),
-            ),
             _ => {}
         }
     }
     functions
 }
 
-/// The items that give the functions of `m` their meaning.
-fn declarations(m: &Module) -> impl Iterator<Item = &Item> {
-    let code = |it: &&Item| matches!(it, Item::Fn(_) | Item::Impl(_) | Item::Test(_));
-    m.items.iter().filter(move |it| !code(it))
+/// The items that give the functions of `m` their meaning, and the heads of its `impl` blocks.
+fn declarations(m: &Module) -> Vec<Item> {
+    let items = m.items.iter().filter_map(|it| match it {
+        Item::Fn(_) | Item::Test(_) => None,
+        Item::Impl(im) => Some(Item::Impl(ImplDef {
+            methods: Vec::new(),
+            ..im.clone()
+        })),
+        _ => Some(it.clone()),
+    });
+    items.collect()
+}
+
+fn unchecked(name: &str, detail: &str) -> FnDiffResult {
+    FnDiffResult {
+        detail: detail.into(),
+        ..unmatched(name, DiffStatus::Unchecked)
+    }
 }
 
 fn unmatched(name: &str, status: DiffStatus) -> FnDiffResult {
