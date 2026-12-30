@@ -21,15 +21,19 @@ impl FullLowerCtx<'_, '_> {
                 f.link_name
             ));
         }
-        let mut operands = Vec::with_capacity(args.len());
-        for (arg, param) in args.iter().zip(&f.params) {
-            let val = self.lower_expr(&arg.expr, env)?;
-            operands.push(self.coerce(val, &param.ty, span));
+        let mut given = Vec::with_capacity(args.len());
+        for arg in args {
+            given.push(self.lower_expr(&arg.expr, env)?);
         }
-        for (&val, c) in operands.iter().zip(&signature.params) {
-            let Some((least, most)) = c.range() else {
+        let mut operands = Vec::with_capacity(args.len());
+        for ((val, param), c) in given.into_iter().zip(&f.params).zip(&signature.params) {
+            operands.push(self.coerce(val, &param.ty, span));
+            let Some((mut least, most)) = c.range() else {
                 continue;
             };
+            if self.val_ty(val) == TypeExpr::U64 {
+                least = 0;
+            }
             let val = self.coerce(val, &TypeExpr::U64, span);
             let start = self.int(i128::from(least as u64), span);
             let distance = self.word(BinOp::WrapSub, val, start, span);

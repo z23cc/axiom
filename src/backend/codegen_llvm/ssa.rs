@@ -995,13 +995,15 @@ impl LlvmCodegen<'_> {
                     operands.push(format!("{} {reg}", self.c_param(c, &v.ty)));
                 }
                 let operands = operands.join(", ");
+                // LLVM knows the functions of libc, and may replace a call that C leaves undefined.
                 let result = self.c_result(c_signature.ret, ret_ty);
+                let call = format!("call {result} @{callee}({operands}) nobuiltin\n");
                 if *ret_ty == TypeExpr::Unit {
-                    ir.push_str(&format!("  call {result} @{callee}({operands})\n"));
+                    ir.push_str(&format!("  {call}"));
                     Ok("0".into())
                 } else {
                     let out = self.tmp();
-                    ir.push_str(&format!("  {out} = call {result} @{callee}({operands})\n"));
+                    ir.push_str(&format!("  {out} = {call}"));
                     Ok(self.value_from_c(out, c_signature.ret, ir))
                 }
             }
