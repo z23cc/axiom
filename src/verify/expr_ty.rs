@@ -1347,6 +1347,7 @@ pub(crate) fn vec_elem_arg(method: &str) -> Option<usize> {
 pub(crate) fn converts_to_elem(found: &TypeExpr, elem: &TypeExpr) -> bool {
     match elem {
         TypeExpr::U64 => matches!(found, TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_)),
+        TypeExpr::I64 => matches!(found, TypeExpr::U64),
         TypeExpr::F64 => matches!(found, TypeExpr::U64 | TypeExpr::I64),
         _ => false,
     }
