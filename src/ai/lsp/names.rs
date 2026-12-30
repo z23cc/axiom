@@ -130,8 +130,13 @@ fn holes(text: &[(usize, char)]) -> Vec<Vec<(usize, char)>> {
 
 const MARK: &str = "__axiom_use_";
 
-/// The meaning of each occurrence of `name` in `src`, a file of a program with these `modules`.
-pub(super) fn uses(src: &str, name: &str, modules: &[&Module]) -> Result<Vec<Use>, String> {
+/// The meaning of each occurrence of `name` in `src`, which is this module of a program, or a file
+/// whose imports cannot be loaded.
+pub(super) fn uses(
+    src: &str,
+    name: &str,
+    program: Option<(&LoadedWorkspace, &str)>,
+) -> Result<Vec<Use>, String> {
     let places = occurrences(src, name)?;
     if name == "self" {
         return uses_of_self(src, places);
@@ -145,7 +150,24 @@ pub(super) fn uses(src: &str, name: &str, modules: &[&Module]) -> Result<Vec<Use
     }
     marked.push_str(&src[done..]);
     let module = parse_module(&marked).map_err(|e| e.message)?;
-    let states = modules.iter().flat_map(|m| states_with(m, name));
+    let alone;
+    let names;
+    let modules = match program {
+        Some((ws, _)) => ws.modules(),
+        None => {
+            alone = parse_module(src).map_err(|e| e.message)?;
+            vec![&alone]
+        }
+    };
+    let has_state: Box<dyn Fn(&str) -> bool> = match program {
+        Some((ws, module)) => {
+            names = ws.names();
+            Box::new(|base| names.has_state(module, base, name))
+        }
+        None => Box::new(
+            |base| matches!(defines(modules[0], base), Some(Item::Typestate(ts)) if ts.has_state(name)),
+        ),
+    };
     let mut walk = Walk {
         uses: places
             .into_iter()
@@ -157,7 +179,7 @@ pub(super) fn uses(src: &str, name: &str, modules: &[&Module]) -> Result<Vec<Use
             })
             .collect(),
         mixed: Vec::new(),
-        states: states.collect(),
+        has_state,
         called: Vec::new(),
         vars: Vec::new(),
         types: Vec::new(),
@@ -195,15 +217,6 @@ fn uses_of_self(src: &str, places: Vec<(usize, usize)>) -> Result<Vec<Use>, Stri
     Ok(places.iter().map(one).collect())
 }
 
-fn states_with(m: &Module, variant: &str) -> Vec<String> {
-    let states = m.items.iter().filter_map(|item| match item {
-        Item::Typestate(ts) if ts.type_params.is_empty() => Some(ts),
-        _ => None,
-    });
-    let has = |ts: &&TypestateDef| ts.variants.iter().any(|v| v.name == variant);
-    states.filter(has).map(|ts| ts.name.clone()).collect()
-}
-
 /// The marks in `text`, each with the text before and after it.
 fn marks(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
     text.match_indices(MARK).filter_map(move |(at, _)| {
@@ -214,15 +227,20 @@ fn marks(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
     })
 }
 
-fn unmarked(text: &str) -> &str {
-    text.split(MARK).next().unwrap_or(text)
+fn unmarked(text: &str) -> String {
+    let mut parts = text.split(MARK);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        out.push_str(part.split_once('_').map_or(part, |(_, after)| after));
+    }
+    out
 }
 
-struct Walk {
+struct Walk<'a> {
     uses: Vec<Use>,
     mixed: Vec<usize>,
-    /// The typestates that have a variant with the name.
-    states: Vec<String>,
+    /// Whether a type is a typestate that has a variant with the name.
+    has_state: Box<dyn Fn(&str) -> bool + 'a>,
     /// Calls of a local variable.
     called: Vec<usize>,
     /// The bindings of the name in the scopes around, the innermost one last.
@@ -230,7 +248,7 @@ struct Walk {
     types: Vec<usize>,
 }
 
-impl Walk {
+impl Walk<'_> {
     fn set(&mut self, nth: usize, meaning: Meaning) {
         let old = self.uses[nth].meaning.replace(meaning);
         if old.is_some() && old != self.uses[nth].meaning {
@@ -260,7 +278,7 @@ impl Walk {
             } else if let Some(path) = before.strip_suffix("::") {
                 let is_path = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
                 let start = path.trim_end_matches(is_path).len();
-                Meaning::Symbol(Some(path[start..].to_owned()))
+                Meaning::Symbol(Some(unmarked(&path[start..])))
             } else if let Some(binding) = param {
                 Meaning::Local(binding)
             } else {
@@ -437,7 +455,7 @@ impl Walk {
 
     fn applied(&mut self, base: &str, args: &str) {
         self.type_name(base);
-        if self.states.iter().any(|name| *name == unmarked(base)) {
+        if (self.has_state)(&unmarked(base)) {
             return self.other(args, "a variant");
         }
         for arg in split_top_level(args, ',') {
@@ -802,7 +820,7 @@ pub(super) fn rename(
         return Ok(None);
     }
     let ws = state.load(uri).ok_or("the document is not open")??;
-    let found = uses(src, old, &ws.modules())?;
+    let found = uses(src, old, Some((&ws, &ws.entry_module)))?;
     let Some(here) = found.iter().find(|u| u.start <= offset && offset <= u.end) else {
         return Ok(None);
     };
@@ -828,7 +846,9 @@ pub(super) fn rename(
                 if ws.modules().iter().any(|m| defines(m, new).is_some()) {
                     return Err(format!("a module here defines '{new}'"));
                 }
-                let mut found = uses(src, old, &ws.modules())?;
+                let mut files = ws.files.iter();
+                let module = files.find(|(_, (path, ..))| *path == file);
+                let mut found = uses(src, old, module.map(|(name, _)| (ws, name.as_str())))?;
                 found.retain(|u| inside(u.start));
                 let unclear = found.iter().any(|u| u.meaning.is_none());
                 found.retain(|u| u.meaning == Some(Meaning::Local(binding)));
@@ -1045,7 +1065,7 @@ fn rename_symbol(
         if edits.contains_key(path) || !src.contains(old) {
             continue;
         }
-        let found = uses(src, old, &ws.modules())?;
+        let found = uses(src, old, Some((ws, module)))?;
         if found.iter().any(|u| u.meaning.is_none()) {
             return Err(format!(
                 "it is not clear what each '{old}' means in '{place}'"

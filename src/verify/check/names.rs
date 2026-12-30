@@ -1,5 +1,6 @@
 use super::*;
 use crate::frontend::namespaces::method_symbol;
+use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::btree_map::Entry;
 
 /// A call of one of these never reaches a function of the program. The other built-in functions
@@ -80,9 +81,12 @@ pub(super) fn duplicate_names(m: &Module) -> Vec<Diagnostic> {
 
 /// Two `extern fn` of one C symbol are the same function, so they must have the same types.
 fn conflicting_symbols(m: &Module) -> Vec<Diagnostic> {
+    let declared = DeclaredTypes::of(m);
     let types = |ef: &ExternFnDef| {
-        let params = ef.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
-        (params, ef.ret_ty.clone())
+        let params = ef.params.iter().map(|p| &p.ty);
+        let types = params.chain([&ef.ret_ty]);
+        let types = types.map(|ty| declared.resolve(ty).clone());
+        types.collect::<Vec<_>>()
     };
     let mut first: BTreeMap<&str, &ExternFnDef> = BTreeMap::new();
     let mut found = Vec::new();

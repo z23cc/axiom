@@ -212,6 +212,7 @@ impl Desugar<'_> {
             binding.rpc_id,
             ExternFnDef {
                 name: callee.clone(),
+                link_name: callee.clone(),
                 params,
                 ret_ty: TypeExpr::U64,
                 uses: None,

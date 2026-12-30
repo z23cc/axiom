@@ -5,6 +5,7 @@ use super::position::LineIndex;
 use super::LspState;
 use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
 use crate::fmt;
+use crate::frontend::workspace::LoadedWorkspace;
 use crate::json::esc;
 use crate::parser::parse_module;
 use std::path::{Path, PathBuf};
@@ -304,21 +305,13 @@ pub(crate) fn find_top_level_def_in_module(
     Some(location(uri, &range))
 }
 
-/// The modules of the program of `uri`, or its own one if an import is wrong.
-fn program(state: &LspState, uri: &str, src: &str) -> Vec<Module> {
-    match state.load(uri) {
-        Some(Ok(ws)) => ws.files.into_values().map(|(_, _, m)| m).collect(),
-        _ => parse_module(src).into_iter().collect(),
-    }
-}
-
 fn use_at(
     src: &str,
     ident: &str,
     offset: usize,
-    modules: &[&Module],
+    ws: Option<&LoadedWorkspace>,
 ) -> Option<(Vec<Use>, Meaning)> {
-    let all = uses(src, ident, modules).ok()?;
+    let all = uses(src, ident, ws.map(|ws| (ws, ws.entry_module.as_str()))).ok()?;
     let here = all.iter().find(|u| u.start <= offset && offset <= u.end)?;
     let meaning = here.meaning.clone()?;
     Some((all, meaning))
@@ -332,23 +325,22 @@ pub(crate) fn build_definition(
 ) -> Option<String> {
     let (ident, qualifier) = ident_at(src, offset)?;
     // 1. Local variable / parameter inside the enclosing function
-    let program = program(state, uri, src);
-    let modules: Vec<&Module> = program.iter().collect();
-    let meaning = use_at(src, ident, offset, &modules).map(|(_, meaning)| meaning);
+    let ws = state.load(uri).and_then(Result::ok);
+    let meaning = use_at(src, ident, offset, ws.as_ref()).map(|(_, meaning)| meaning);
     if let Some(Meaning::Local(at)) = meaning {
         let range = LineIndex::new(src).range(at, at + ident.len());
         return Some(location(uri, &range));
     }
 
     // 2. The item that the name, or the name before the `.`, refers to
-    if let Some(Ok(ws)) = state.load(uri) {
+    if let Some(ws) = &ws {
         let names = ws.names();
         let module = &ws.entry_module;
         let found = match (&meaning, qualifier) {
             (Some(Meaning::Symbol(_)), _) => Some((owner(&names, module, ident, &meaning), None)),
             (_, Some(name)) => {
                 let at = name.as_ptr() as usize - src.as_ptr() as usize;
-                let meaning = use_at(src, name, at, &modules).map(|(_, meaning)| meaning);
+                let meaning = use_at(src, name, at, Some(ws)).map(|(_, meaning)| meaning);
                 let owner = owner(&names, module, name, &meaning);
                 owner.map(|owner| (Some(owner), qualifier))
             }
@@ -382,13 +374,13 @@ fn symbol_places(
     uri: &str,
     src: &str,
     ident: &str,
-    modules: &[&Module],
     file: Option<&Path>,
 ) -> Vec<(usize, usize)> {
-    let Ok(all) = uses(src, ident, modules) else {
+    let ws = state.sources().load(&state.path_of(uri)).ok();
+    let program = ws.as_ref().map(|ws| (ws, ws.entry_module.as_str()));
+    let Ok(all) = uses(src, ident, program) else {
         return name_places(src, ident);
     };
-    let ws = state.sources().load(&state.path_of(uri)).ok();
     let names = ws.as_ref().map(|ws| (ws, ws.names()));
     let same = |meaning: &Option<Meaning>| match (meaning, &names) {
         (None, _) | (Some(Meaning::Symbol(_)), None) => true,
@@ -429,9 +421,8 @@ pub(crate) fn build_references(
     let Some((ident, qualifier)) = ident_at(src, offset) else {
         return Vec::new();
     };
-    let program = program(state, uri, src);
-    let modules: Vec<&Module> = program.iter().collect();
-    let Some((all, meaning)) = use_at(src, ident, offset, &modules) else {
+    let ws = state.load(uri).and_then(Result::ok);
+    let Some((all, meaning)) = use_at(src, ident, offset, ws.as_ref()) else {
         return Vec::new();
     };
     if let Meaning::Local(at) = meaning {
@@ -441,13 +432,12 @@ pub(crate) fn build_references(
         return locations(uri, src, &places);
     }
     let meaning = Some(meaning);
-    let ws = state.load(uri).and_then(Result::ok);
     let file = ws.as_ref().and_then(|ws| {
         let owner = owner(&ws.names(), &ws.entry_module, ident, &meaning)?;
         Some(ws.files[owner].0.as_path())
     });
     let places = |uri: &str, src: &str| match meaning {
-        Some(Meaning::Symbol(_)) => symbol_places(state, uri, src, ident, &modules, file),
+        Some(Meaning::Symbol(_)) => symbol_places(state, uri, src, ident, file),
         _ => name_places(src, ident),
     };
     let declaration = (!include_decl)

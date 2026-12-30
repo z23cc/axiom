@@ -8,7 +8,8 @@
 //! the name `<module>__<item>`, whatever the other modules define. Only the items of the entry
 //! module keep their names, and those of the library modules that the compiler itself refers to.
 //! An item of the entry module gets its long name, too, if another module means something else by
-//! the short one.
+//! the short one. If a name is taken, also by the function of a method, the item gets a number.
+//! Only a table never gets another name, because its name can be in a database.
 
 use crate::ast::*;
 use crate::verify::check::BUILT_IN;
@@ -26,7 +27,7 @@ pub fn merge_namespaced_modules_with_aliases(
     files: &Files,
     import_aliases: &BTreeMap<(String, String), String>,
 ) -> Module {
-    let mut program = Program::new(entry, files);
+    let mut program = Program::new(entry, files, import_aliases);
     let modules: Vec<&String> = files
         .keys()
         .filter(|name| *name != entry)
@@ -49,8 +50,8 @@ pub fn merge_namespaced_modules_with_aliases(
         (items, reserved, violations)
     };
     let (mut items, reserved, mut visibility_violations) = join(&program);
-    program.reserved.extend(reserved);
-    if program.reserved.iter().any(|name| program.has(entry, name)) {
+    if reserved.iter().any(|name| program.has(entry, name)) {
+        program.name_items(&reserved);
         (items, _, visibility_violations) = join(&program);
     }
 
@@ -81,9 +82,17 @@ impl<'a> Names<'a> {
         aliases: &'a BTreeMap<(String, String), String>,
     ) -> Self {
         Self {
-            program: Program::new(entry, files),
+            program: Program::new(entry, files, aliases),
             aliases,
         }
+    }
+
+    /// Whether `base` is an enum without type parameters in `module` that has this state.
+    pub fn has_state(&self, module: &str, base: &str, state: &str) -> bool {
+        let module = self.program.files.get_key_value(module);
+        module.is_some_and(|(module, _)| {
+            Resolver::new(&self.program, module, self.aliases).is_state(base, state)
+        })
     }
 
     /// The module with the item that `text`, such as `f` or `lib::f`, refers to in `module`. A
@@ -131,19 +140,35 @@ struct Program<'a> {
     tests: BTreeMap<&'a str, usize>,
     /// Library modules that the compiler links by the names of their items.
     linked: BTreeSet<&'a str>,
-    /// The names in the joined module that an item of the entry module cannot have.
-    reserved: BTreeSet<String>,
+    /// The methods of each type, by its module and name.
+    methods: BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>,
+    /// The functions of the methods of built-in types.
+    built_in_methods: BTreeSet<String>,
+    /// The name in the joined module of each item, by its module and name.
+    texts: BTreeMap<(&'a str, &'a str), String>,
+    /// All names of `texts`, and those of the functions of methods.
+    taken: BTreeSet<String>,
+    /// How the names of the copies of each generic item start.
+    families: BTreeSet<String>,
 }
 
 impl<'a> Program<'a> {
-    fn new(entry: &'a str, files: &'a Files) -> Self {
+    fn new(
+        entry: &'a str,
+        files: &'a Files,
+        aliases: &'a BTreeMap<(String, String), String>,
+    ) -> Self {
         let mut program = Self {
             entry,
             files,
             definitions: BTreeMap::new(),
             tests: BTreeMap::new(),
             linked: BTreeSet::new(),
-            reserved: BTreeSet::new(),
+            methods: BTreeMap::new(),
+            built_in_methods: BTreeSet::new(),
+            texts: BTreeMap::new(),
+            taken: BTreeSet::new(),
+            families: BTreeSet::new(),
         };
         for (name, (path, _, module)) in files {
             if path.starts_with("<stdlib>") && crate::stdlib::is_linked_by_name(name) {
@@ -164,21 +189,121 @@ impl<'a> Program<'a> {
                 *program.tests.entry(test).or_default() += 1;
             }
         }
-        let mut names = BTreeSet::new();
-        for (module, definitions) in &program.definitions {
-            if *module != entry {
-                names.extend(definitions.keys().map(|name| program.text(module, name)));
-            }
-        }
-        for (module, (_, _, parsed)) in files.iter().filter(|(name, _)| *name != entry) {
+        let mut methods: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        let mut built_in_methods = BTreeSet::new();
+        for (module, (_, _, parsed)) in files {
+            let resolver = Resolver::new(&program, module, aliases);
             for item in &parsed.items {
                 let Item::Impl(im) = item else { continue };
-                let target = program.text(module, base_type(&im.target_ty));
-                names.extend(im.methods.iter().map(|m| method_symbol(&target, &m.name)));
+                let names = im.methods.iter().map(|m| m.name.as_str());
+                match resolver.item_of(base_type(&im.target_ty)) {
+                    Some(target) => methods.entry(target).or_default().extend(names),
+                    None => built_in_methods.extend(names.map(|m| method_symbol(&im.target_ty, m))),
+                }
             }
         }
-        program.reserved = names;
+        program.methods = methods;
+        program.built_in_methods = built_in_methods;
+        program.name_items(&BTreeSet::new());
         program
+    }
+
+    /// Gives each item its name in the joined module. No item of the entry module keeps a name of
+    /// `reserved`.
+    fn name_items(&mut self, reserved: &BTreeSet<String>) {
+        self.texts.clear();
+        self.taken = self.built_in_methods.clone();
+        let (mut imported, mut own) = (Vec::new(), Vec::new());
+        for (&module, definitions) in &self.definitions {
+            for (&name, item) in definitions {
+                let is_entry = module == self.entry;
+                let is_table = matches!(item, Item::Table(_));
+                // The checker refuses a function with the name of a built-in one.
+                let keeps = self.linked.contains(module)
+                    || BUILT_IN.contains(&name)
+                    || is_entry && (name == "main" || is_table);
+                if keeps {
+                    self.texts.insert((module, name), name.to_string());
+                } else if is_table {
+                    self.texts
+                        .insert((module, name), format!("{module}__{name}"));
+                } else if is_entry {
+                    own.push((module, name));
+                } else {
+                    imported.push((module, name));
+                }
+            }
+        }
+        self.families.clear();
+        for (key, text) in &self.texts {
+            self.taken.extend(self.symbols(*key, text));
+            self.families.extend(self.family(*key, text));
+        }
+        for key in imported {
+            self.take_long(key);
+        }
+        own.retain(|key| reserved.contains(key.1) || !self.take(*key, key.1.to_string()));
+        for key in own {
+            self.take_long(key);
+        }
+    }
+
+    fn take_long(&mut self, key: (&'a str, &'a str)) {
+        let long = format!("{}__{}", key.0, key.1);
+        let mut text = long.clone();
+        let mut number = 2;
+        while !self.take(key, text) {
+            text = format!("n{number}__{long}");
+            number += 1;
+        }
+    }
+
+    /// The names that the joined module gets with the item `key` under the name `text`.
+    fn symbols(&self, key: (&'a str, &'a str), text: &str) -> Vec<String> {
+        let methods = self.methods.get(&key).into_iter().flatten();
+        let methods = methods.map(|method| method_symbol(text, method));
+        methods.chain([text.to_string()]).collect()
+    }
+
+    /// How the names of the copies of a generic item start, such as `Box__u64`.
+    fn family(&self, key: (&'a str, &'a str), text: &str) -> Option<String> {
+        let params = match self.definitions[key.0][key.1] {
+            Item::Struct(s) => &s.type_params,
+            Item::Typestate(ts) => &ts.type_params,
+            Item::Fn(f) => &f.type_params,
+            _ => return None,
+        };
+        (!params.is_empty()).then(|| format!("{text}__"))
+    }
+
+    /// Gives the item `key` the name `text`, if nothing else in the joined module can have it or a
+    /// name that comes with it.
+    fn take(&mut self, key: (&'a str, &'a str), text: String) -> bool {
+        let symbols = self.symbols(key, &text);
+        let family = self.family(key, &text);
+        let is_in = |family: &String, name: &String| name.starts_with(family.as_str());
+        let is_free = !symbols.iter().any(|symbol| {
+            self.taken.contains(symbol) || self.families.iter().any(|f| is_in(f, symbol))
+        }) && !family.iter().any(|family| {
+            let mut after = self.taken.range(family.clone()..);
+            after.next().is_some_and(|name| is_in(family, name))
+        });
+        if is_free {
+            self.taken.extend(symbols);
+            self.families.extend(family);
+            self.texts.insert(key, text);
+        }
+        is_free
+    }
+
+    /// Whether a variable of `module` cannot have the name `name` in the joined module.
+    fn is_taken(&self, module: &str, name: &str) -> bool {
+        // Any other item of the entry module gives way to the variables of an import.
+        let is_table = || {
+            let item = self.definitions[self.entry].get(name);
+            matches!(item, Some(Item::Table(_)))
+        };
+        self.taken.contains(name) && (name.contains("__") || module != self.entry && is_table())
     }
 
     fn has(&self, module: &str, name: &str) -> bool {
@@ -195,17 +320,7 @@ impl<'a> Program<'a> {
 
     /// The name of an item in the joined module.
     fn text(&self, module: &str, name: &str) -> String {
-        let keeps = if module == self.entry {
-            name == "main" || !self.reserved.contains(name)
-        } else {
-            self.linked.contains(module)
-        };
-        // The checker refuses a function with the name of a built-in one.
-        if keeps || BUILT_IN.contains(&name) {
-            name.to_string()
-        } else {
-            format!("{module}__{name}")
-        }
+        self.texts[&(module, name)].clone()
     }
 }
 
@@ -233,8 +348,8 @@ fn leading_columns(method: &str) -> usize {
     }
 }
 
-struct Resolver<'a> {
-    program: &'a Program<'a>,
+struct Resolver<'p, 'a> {
+    program: &'p Program<'a>,
     module: &'a str,
     /// What can stand before `::`, and the module that it means.
     prefixes: BTreeMap<&'a str, &'a str>,
@@ -246,19 +361,21 @@ struct Resolver<'a> {
     locals: Vec<(String, String)>,
     /// The names that the current item calls.
     called: BTreeSet<String>,
+    /// The items that the current item refers to with a prefix, by their names in the joined module.
+    qualified: BTreeSet<String>,
     /// The names in the joined module with a meaning that is not an item.
     reserved: BTreeSet<String>,
     violations: Vec<VisibilityViolation>,
     span: Span,
 }
 
-impl<'a> Resolver<'a> {
+impl<'p, 'a> Resolver<'p, 'a> {
     fn new(
-        program: &'a Program<'a>,
+        program: &'p Program<'a>,
         module: &'a str,
         aliases: &'a BTreeMap<(String, String), String>,
     ) -> Self {
-        let mut prefixes = BTreeMap::from([(module, module)]);
+        let mut prefixes = BTreeMap::new();
         let mut imports = BTreeSet::new();
         for spec in &program.files[module].2.imports {
             let (path, alias) = crate::workspace::parse_import_spec(spec);
@@ -273,13 +390,12 @@ impl<'a> Resolver<'a> {
             if target != module {
                 imports.insert(target.as_str());
             }
-            // The name of a module gives way to an alias.
+            prefixes.insert(path, target.as_str());
+            prefixes.insert(alias.unwrap_or(leaf), target);
+        }
+        // The name that a module declares gives way to the names that an import binds.
+        for target in imports.iter().copied().chain([module]) {
             prefixes.entry(target).or_insert(target);
-            prefixes.insert(path, target);
-            prefixes.insert(leaf, target);
-            if let Some(alias) = alias {
-                prefixes.insert(alias, target);
-            }
         }
         Self {
             program,
@@ -289,6 +405,7 @@ impl<'a> Resolver<'a> {
             types: Vec::new(),
             locals: Vec::new(),
             called: BTreeSet::new(),
+            qualified: BTreeSet::new(),
             reserved: BTreeSet::new(),
             violations: Vec::new(),
             span: Span::default(),
@@ -296,8 +413,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolved(&mut self, item: &Item) -> Item {
-        // The names of variables depend on what the item calls.
+        // The names of variables depend on what the item refers to.
         self.called.clear();
+        self.qualified.clear();
         let reported = self.violations.len();
         self.item(&mut item.clone());
         self.violations.truncate(reported);
@@ -353,10 +471,16 @@ impl<'a> Resolver<'a> {
             }
             [] => {
                 let imports = self.imports.iter().copied();
-                let private = imports.clone().find(|m| program.has(m, raw));
-                let private = private.filter(|_| !is_built_in(raw))?;
-                self.report(private, raw, NameProblem::Private);
-                private
+                let mut private = imports.filter(|m| program.has(m, raw));
+                let first = private.next().filter(|_| !is_built_in(raw))?;
+                let problem = match private.next() {
+                    Some(other) => NameProblem::Ambiguous {
+                        other: other.to_string(),
+                    },
+                    None => NameProblem::Private,
+                };
+                self.report(first, raw, problem);
+                first
             }
         };
         Some((module, raw.to_string()))
@@ -365,7 +489,11 @@ impl<'a> Resolver<'a> {
     /// The name in the joined module of the item that `raw` refers to.
     fn reference(&mut self, raw: &str) -> String {
         if let Some((module, name)) = self.find(raw) {
-            return self.program.text(module, &name);
+            let text = self.program.text(module, &name);
+            if raw.contains("::") {
+                self.qualified.insert(text.clone());
+            }
+            return text;
         }
         if raw == "main" && self.module != self.program.entry {
             return format!("{}__{raw}", self.module);
@@ -376,11 +504,18 @@ impl<'a> Resolver<'a> {
 
     /// The item that `raw` refers to, if it is one.
     fn definition(&self, raw: &str) -> Option<&'a Item> {
+        let (module, name) = self.item_of(raw)?;
+        self.program.definitions[module].get(name).copied()
+    }
+
+    /// The module and the name of the item that `raw` refers to, if it is one.
+    fn item_of(&self, raw: &str) -> Option<(&'a str, &'a str)> {
         let (module, name) = match raw.rsplit_once("::") {
             Some((prefix, name)) => (*self.prefixes.get(prefix)?, name),
             None => (*self.candidates(raw).first()?, raw),
         };
-        self.program.definitions[module].get(name).copied()
+        let (name, _) = self.program.definitions[module].get_key_value(name)?;
+        Some((module, name))
     }
 
     fn local(&mut self, name: &str) -> Option<String> {
@@ -392,17 +527,21 @@ impl<'a> Resolver<'a> {
     }
 
     /// A call by the name of a variable runs the variable if it is a closure, and otherwise the
-    /// function of the same name. Only the checker knows the type, so both get the same name.
+    /// function of the same name. Only the checker knows the type, so both get the same name. But
+    /// if the item with the variable also refers to the function with a prefix, that has to stay
+    /// the function, and a call without a prefix is one of the variable.
     fn bind(&mut self, name: &mut String) {
-        let mut text = name.clone();
-        if self.called.contains(name) {
-            if let [module] = self.candidates(name)[..] {
-                text = self.program.text(module, name);
-            }
-        }
-        if text == *name && self.program.reserved.contains(name) && name.contains("__") {
-            text.push_str("__local");
-        }
+        let item = match self.candidates(name)[..] {
+            [module] => Some(self.program.text(module, name)),
+            _ => None,
+        };
+        let shared = item.filter(|text| self.called.contains(name) || text == name);
+        let is_qualified = |text: &String| self.qualified.contains(text);
+        let text = match shared {
+            Some(text) if !is_qualified(&text) => text,
+            None if !self.program.is_taken(self.module, name) => name.clone(),
+            _ => format!("{name}__local"),
+        };
         self.locals
             .push((std::mem::replace(name, text.clone()), text));
     }
@@ -458,8 +597,7 @@ impl<'a> Resolver<'a> {
 
     /// Whether `Base<arg>` is the enum `Base` in the state `arg`.
     fn is_state(&self, base: &str, arg: &str) -> bool {
-        matches!(self.definition(base), Some(Item::Typestate(ts))
-            if ts.type_params.is_empty() && ts.variants.iter().any(|v| v.name == arg))
+        matches!(self.definition(base), Some(Item::Typestate(ts)) if ts.has_state(arg))
     }
 
     fn ty(&mut self, ty: &mut TypeExpr) {

@@ -75,6 +75,13 @@ pub struct TraitDef {
     pub span: Span,
 }
 
+impl TypestateDef {
+    /// Whether `Name<state>` is this enum in one of its states.
+    pub fn has_state(&self, state: &str) -> bool {
+        self.type_params.is_empty() && self.variants.iter().any(|v| v.name == state)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImplDef {
     pub type_params: Vec<String>,

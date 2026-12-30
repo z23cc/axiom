@@ -5,11 +5,12 @@ mod dispatch;
 pub(crate) use dispatch::{call_extern_runtime, Resources};
 
 use crate::ast::*;
+use crate::frontend::namespaces::item_name;
 use crate::opt::shorthand;
 use crate::verify::check::Diagnostic;
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     sync::{
         atomic::{AtomicPtr, Ordering},
@@ -67,12 +68,11 @@ fn parsed_stdlib(mod_name: &str) -> Option<&'static Module> {
     auto_modules().get(mod_name)
 }
 
-fn auto_modules() -> &'static std::collections::HashMap<&'static str, Module> {
-    use std::collections::HashMap;
+fn auto_modules() -> &'static BTreeMap<&'static str, Module> {
     use std::sync::OnceLock;
-    static CACHE: OnceLock<HashMap<&'static str, Module>> = OnceLock::new();
+    static CACHE: OnceLock<BTreeMap<&'static str, Module>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let mut m = HashMap::new();
+        let mut m = BTreeMap::new();
         for name in [
             "std_ffi",
             "std_bytes",
@@ -103,10 +103,17 @@ pub(crate) fn is_linked_by_name(name: &str) -> bool {
     parsed_stdlib(name).is_some()
 }
 
-/// Whether `name` is a public item of a module that `is_linked_by_name`.
+/// Whether `name` is a public item of a module that `is_linked_by_name`. All items are public in a
+/// module without any `pub`.
 pub(crate) fn is_linked_item(name: &str) -> bool {
     let mut modules = auto_modules().values();
-    modules.any(|m| m.public_symbols.contains(name))
+    modules.any(|m| {
+        let mut items = m.items.iter().filter_map(item_name);
+        m.public_symbols.contains(name)
+            || m.public_symbols.is_empty()
+                && !m.private_symbols.contains(name)
+                && items.any(|item| item == name)
+    })
 }
 
 /// Scan `m` for references to standard-library resource types (`Json`/`JsonDoc`, `HttpRouter`,
@@ -320,8 +327,8 @@ fn referenced_items(m: &Module) -> Referenced {
 /// Prune uncalled `<stdlib>/*` helper functions not reachable from `main` (post-monomorphization).
 /// Keeps 100% of user functions untouched while avoiding optimizing/emitting unused stdlib methods.
 pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
-    use std::collections::{HashMap, VecDeque};
-    let mut fn_map: HashMap<&str, &FnDef> = HashMap::new();
+    use std::collections::VecDeque;
+    let mut fn_map: BTreeMap<&str, &FnDef> = BTreeMap::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
             fn_map.insert(f.name.as_str(), f);
@@ -490,7 +497,7 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
 
     // The lowering finds the type of a receiver later, so the name of a method means the method
     // of every type.
-    let mut methods: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut methods: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for name in fn_map.keys() {
         for (at, _) in name.match_indices("__") {
             methods.entry(&name[at + 2..]).or_default().push(name);
