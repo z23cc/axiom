@@ -583,6 +583,9 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             if let Some(eb) = else_blk {
                 out.push_str(" else ");
                 out.push_str(&format_block(eb, level));
+                if block_value_if(then_blk, eb) {
+                    out.push(';');
+                }
             }
             out
         }
@@ -647,8 +650,8 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             format!(
                 "par_for {} in {}..{}{} {}",
                 var,
-                expr_at(start, level),
-                before_block(end, level),
+                condition(start, level),
+                condition(end, level),
                 red,
                 format_block(body, level)
             )
@@ -700,18 +703,6 @@ fn condition(e: &Expr, level: usize) -> String {
     }
 }
 
-/// An expression in front of a block, where `Name {` would start the literal of a struct.
-fn before_block(e: &Expr, level: usize) -> String {
-    let text = expr_at(e, level);
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let last = text.trim_end_matches(word).len();
-    if text[last..].starts_with(char::is_uppercase) {
-        format!("({text})")
-    } else {
-        text
-    }
-}
-
 /// The value in front of `.name` or `?`.
 fn receiver_at(e: &Expr, level: usize) -> String {
     let text = expr_at(e, level);
@@ -729,9 +720,13 @@ pub fn format_expr(e: &Expr) -> String {
 pub(crate) fn clause_source(e: &Expr) -> String {
     let text = format_expr(e);
     match e {
-        Expr::Binary { .. } => text[1..text.len() - 1].to_string(),
+        Expr::Binary { .. } => without_brackets(text),
         _ => text,
     }
+}
+
+fn without_brackets(text: String) -> String {
+    text[1..text.len() - 1].to_string()
 }
 
 fn expr_at(e: &Expr, level: usize) -> String {
@@ -761,11 +756,20 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
             };
-            format!("({}{})", p, expr_at(expr, level))
+            // The parser counts brackets as levels, and it takes only so many.
+            let text = match &**expr {
+                Expr::Unary { .. } => without_brackets(expr_at(expr, level)),
+                _ => expr_at(expr, level),
+            };
+            let gap = if text.starts_with('-') { " " } else { "" };
+            format!("({p}{gap}{text})")
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             let left = match &**lhs {
                 Expr::Closure { .. } => receiver_at(lhs, level),
+                Expr::Binary { op: first, .. } if first.level() == op.level() => {
+                    without_brackets(expr_at(lhs, level))
+                }
                 _ => expr_at(lhs, level),
             };
             format!("({} {} {})", left, op.as_str(), expr_at(rhs, level))

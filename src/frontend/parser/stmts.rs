@@ -31,7 +31,15 @@ impl Parser {
                     self.expect(&TokenKind::Semi, "';'")?;
                     stmts.push(Stmt::Continue(sp));
                 }
-                TokenKind::Ident(ref kw) if kw == "par_for" => stmts.push(self.parse_par_for()?),
+                TokenKind::Ident(ref kw)
+                    if kw == "par_for"
+                        && self
+                            .tokens
+                            .get(self.pos + 1)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_))) =>
+                {
+                    stmts.push(self.parse_par_for()?);
+                }
                 TokenKind::Ident(ref kw)
                     if kw == "parallel"
                         && self

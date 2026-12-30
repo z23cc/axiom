@@ -5,30 +5,29 @@ use crate::ast::*;
 use crate::lexer::TokenKind;
 use crate::opt::shorthand;
 
-/// How tightly a binary operator binds, and what it does. All of them group to the left.
-fn binary_op(token: &TokenKind) -> Option<(u8, BinOp)> {
+fn binary_op(token: &TokenKind) -> Option<BinOp> {
     Some(match token {
-        TokenKind::OrOr => (0, BinOp::Or),
-        TokenKind::AndAnd => (1, BinOp::And),
-        TokenKind::Pipe => (2, BinOp::BitOr),
-        TokenKind::Caret => (3, BinOp::BitXor),
-        TokenKind::Amp => (4, BinOp::BitAnd),
-        TokenKind::EqEq => (5, BinOp::Eq),
-        TokenKind::BangEq => (5, BinOp::Ne),
-        TokenKind::Lt => (5, BinOp::Lt),
-        TokenKind::Le => (5, BinOp::Le),
-        TokenKind::Gt => (5, BinOp::Gt),
-        TokenKind::Ge => (5, BinOp::Ge),
-        TokenKind::Shl => (6, BinOp::Shl),
-        TokenKind::Shr => (6, BinOp::Shr),
-        TokenKind::Plus => (7, BinOp::Add),
-        TokenKind::Minus => (7, BinOp::Sub),
-        TokenKind::PlusPct => (7, BinOp::WrapAdd),
-        TokenKind::MinusPct => (7, BinOp::WrapSub),
-        TokenKind::Star => (8, BinOp::Mul),
-        TokenKind::StarPct => (8, BinOp::WrapMul),
-        TokenKind::Slash => (8, BinOp::Div),
-        TokenKind::Percent => (8, BinOp::Mod),
+        TokenKind::OrOr => BinOp::Or,
+        TokenKind::AndAnd => BinOp::And,
+        TokenKind::Pipe => BinOp::BitOr,
+        TokenKind::Caret => BinOp::BitXor,
+        TokenKind::Amp => BinOp::BitAnd,
+        TokenKind::EqEq => BinOp::Eq,
+        TokenKind::BangEq => BinOp::Ne,
+        TokenKind::Lt => BinOp::Lt,
+        TokenKind::Le => BinOp::Le,
+        TokenKind::Gt => BinOp::Gt,
+        TokenKind::Ge => BinOp::Ge,
+        TokenKind::Shl => BinOp::Shl,
+        TokenKind::Shr => BinOp::Shr,
+        TokenKind::Plus => BinOp::Add,
+        TokenKind::Minus => BinOp::Sub,
+        TokenKind::PlusPct => BinOp::WrapAdd,
+        TokenKind::MinusPct => BinOp::WrapSub,
+        TokenKind::Star => BinOp::Mul,
+        TokenKind::StarPct => BinOp::WrapMul,
+        TokenKind::Slash => BinOp::Div,
+        TokenKind::Percent => BinOp::Mod,
         _ => return None,
     })
 }
@@ -42,9 +41,9 @@ impl Parser {
     fn parse_binary(&mut self, min: u8) -> Result<Expr, ParseError> {
         let outer = std::mem::take(&mut self.height);
         let mut lhs = self.parse_unary()?;
-        while let Some((level, op)) = binary_op(&self.peek().kind).filter(|(l, _)| *l >= min) {
+        while let Some(op) = binary_op(&self.peek().kind).filter(|op| op.level() >= min) {
             self.bump();
-            let rhs = self.parse_binary(level + 1)?;
+            let rhs = self.parse_binary(op.level() + 1)?;
             self.grow()?;
             let span = lhs.span();
             lhs = Expr::Binary {

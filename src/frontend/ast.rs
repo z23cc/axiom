@@ -822,6 +822,21 @@ pub enum BinOp {
 }
 
 impl BinOp {
+    /// How tightly the operator binds. All of them group to the left.
+    pub(crate) fn level(self) -> u8 {
+        match self {
+            BinOp::Or => 0,
+            BinOp::And => 1,
+            BinOp::BitOr => 2,
+            BinOp::BitXor => 3,
+            BinOp::BitAnd => 4,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 5,
+            BinOp::Shl | BinOp::Shr => 6,
+            BinOp::Add | BinOp::Sub | BinOp::WrapAdd | BinOp::WrapSub => 7,
+            BinOp::Mul | BinOp::WrapMul | BinOp::Div | BinOp::Mod => 8,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             BinOp::Add => "+",
