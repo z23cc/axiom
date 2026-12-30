@@ -52,11 +52,16 @@ static inline const char* ax_json_find_val(const char* json, const char* key) {
 uint64_t axiom_json_get_u64(const char* json, const char* key) {
     const char* q = ax_json_find_val(json, key);
     if (!q) return 0;
+    if (!((unsigned char)(*q - '0') <= 9u)) return 0;
+    if (*q == '0' && ((unsigned char)(q[1] - '0') <= 9u)) return 0;
     uint64_t v = 0;
     while ((unsigned char)(*q - '0') <= 9u) {
-        v = v * 10ULL + (uint64_t)(*q - '0');
+        uint64_t d = (uint64_t)(*q - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return 0;
+        v = v * 10ULL + d;
         q++;
     }
+    if (*q == '.' || *q == 'e' || *q == 'E') return 0;
     return v;
 }
 
@@ -76,7 +81,7 @@ const char* axiom_json_get_str(const char* json, const char* key) {
 
 typedef struct {
     char* key;
-    uint32_t key_len;
+    size_t key_len;
     uint8_t kind;
     uint64_t num_val;
     char* str_val;
@@ -94,6 +99,47 @@ static inline const char* ax_json_skip_ws(const char* p) {
     return p;
 }
 
+static inline int ax_json_hex_val(char h) {
+    if (h >= '0' && h <= '9') return h - '0';
+    if (h >= 'a' && h <= 'f') return 10 + (h - 'a');
+    if (h >= 'A' && h <= 'F') return 10 + (h - 'A');
+    return -1;
+}
+
+static int ax_json_parse_hex4(const char* p, uint32_t* out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int d = ax_json_hex_val(p[i]);
+        if (d < 0) return 0;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return 1;
+}
+
+static size_t ax_json_encode_utf8(uint32_t cp, char* dst) {
+    if (cp <= 0x7Fu) {
+        dst[0] = (char)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        dst[0] = (char)(0xC0u | (cp >> 6));
+        dst[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        dst[0] = (char)(0xE0u | (cp >> 12));
+        dst[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (char)(0xF0u | (cp >> 18));
+    dst[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
 static const char* ax_json_skip_value(const char* p, int depth);
 
 static const char* ax_json_skip_string(const char* p) {
@@ -107,11 +153,18 @@ static const char* ax_json_skip_string(const char* p) {
             p++;
             if (!*p) return NULL;
             if (*p == 'u') {
-                for (int i = 1; i <= 4; i++) {
-                    char h = p[i];
-                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return NULL;
-                }
+                uint32_t cp = 0;
+                if (!ax_json_parse_hex4(p + 1, &cp)) return NULL;
                 p += 5;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (p[0] != '\\' || p[1] != 'u') return NULL;
+                    uint32_t lo = 0;
+                    if (!ax_json_parse_hex4(p + 2, &lo)) return NULL;
+                    if (lo < 0xDC00u || lo > 0xDFFFu) return NULL;
+                    p += 6;
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return NULL;
+                }
                 continue;
             }
             if (!(*p == '"' || *p == '\\' || *p == '/' || *p == 'b' || *p == 'f' || *p == 'n' || *p == 'r' || *p == 't')) return NULL;
@@ -119,6 +172,92 @@ static const char* ax_json_skip_string(const char* p) {
         p++;
     }
     return NULL;
+}
+
+// Decodes a validated JSON string literal `[start..end)` (where `start` points to the opening `"`
+// and `end` points one past the closing `"`) into a newly heap-allocated UTF-8 string.
+static char* ax_json_decode_string(const char* start, const char* end, size_t* out_len) {
+    if (!start || !end || end < start + 2 || *start != '"' || end[-1] != '"') return NULL;
+    const char* p = start + 1;
+    const char* limit = end - 1;
+    size_t raw_len = (size_t)(limit - p);
+    char* buf = (char*)malloc(raw_len + 1);
+    if (!buf) return NULL;
+    size_t w = 0;
+    while (p < limit) {
+        unsigned char c = (unsigned char)*p;
+        if (c != '\\') {
+            buf[w++] = (char)c;
+            p++;
+            continue;
+        }
+        p++;
+        if (p >= limit) {
+            free(buf);
+            return NULL;
+        }
+        switch (*p) {
+            case '"':  buf[w++] = '"';  p++; break;
+            case '\\': buf[w++] = '\\'; p++; break;
+            case '/':  buf[w++] = '/';  p++; break;
+            case 'b':  buf[w++] = '\b'; p++; break;
+            case 'f':  buf[w++] = '\f'; p++; break;
+            case 'n':  buf[w++] = '\n'; p++; break;
+            case 'r':  buf[w++] = '\r'; p++; break;
+            case 't':  buf[w++] = '\t'; p++; break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (p + 5 > limit || !ax_json_parse_hex4(p + 1, &cp)) {
+                    free(buf);
+                    return NULL;
+                }
+                p += 5;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    uint32_t lo = 0;
+                    if (p + 6 > limit || p[0] != '\\' || p[1] != 'u' || !ax_json_parse_hex4(p + 2, &lo) || lo < 0xDC00u || lo > 0xDFFFu) {
+                        free(buf);
+                        return NULL;
+                    }
+                    p += 6;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    free(buf);
+                    return NULL;
+                }
+                w += ax_json_encode_utf8(cp, buf + w);
+                break;
+            }
+            default:
+                free(buf);
+                return NULL;
+        }
+    }
+    buf[w] = '\0';
+    if (out_len) *out_len = w;
+    return buf;
+}
+
+static const char* ax_json_skip_number(const char* p) {
+    if (*p == '-') p++;
+    if (*p == '0') {
+        p++;
+    } else if (*p >= '1' && *p <= '9') {
+        while ((unsigned char)(*p - '0') <= 9u) p++;
+    } else {
+        return NULL;
+    }
+    if (*p == '.') {
+        p++;
+        if (!((unsigned char)(*p - '0') <= 9u)) return NULL;
+        while ((unsigned char)(*p - '0') <= 9u) p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!((unsigned char)(*p - '0') <= 9u)) return NULL;
+        while ((unsigned char)(*p - '0') <= 9u) p++;
+    }
+    return p;
 }
 
 static const char* ax_json_skip_value(const char* p, int depth) {
@@ -157,47 +296,48 @@ static const char* ax_json_skip_value(const char* p, int depth) {
     if (strncmp(p, "false", 5) == 0) return p + 5;
     if (strncmp(p, "null", 4) == 0) return p + 4;
     if (*p == '-' || ((unsigned char)(*p - '0') <= 9u)) {
-        if (*p == '-') p++;
-        if (!((unsigned char)(*p - '0') <= 9u)) return NULL;
-        while ((unsigned char)(*p - '0') <= 9u) p++;
-        if (*p == '.') {
-            p++;
-            if (!((unsigned char)(*p - '0') <= 9u)) return NULL;
-            while ((unsigned char)(*p - '0') <= 9u) p++;
-        }
-        if (*p == 'e' || *p == 'E') {
-            p++;
-            if (*p == '+' || *p == '-') p++;
-            if (!((unsigned char)(*p - '0') <= 9u)) return NULL;
-            while ((unsigned char)(*p - '0') <= 9u) p++;
-        }
-        return p;
+        return ax_json_skip_number(p);
     }
     return NULL;
 }
 
-static void ax_json_doc_push(AxJsonDoc* doc, const char* k, size_t klen, uint8_t kind, uint64_t num, const char* s, size_t slen) {
+// Takes ownership of heap-allocated `key` and optional `str_val`. Overwrites in place on
+// duplicate keys (last-wins, deduplicated `len()`). Frees both buffers on allocation failure.
+static int ax_json_doc_set(AxJsonDoc* doc, char* key, size_t klen, uint8_t kind, uint64_t num, char* str_val) {
+    for (uint64_t i = 0; i < doc->count; i++) {
+        if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
+            free(key);
+            free(doc->fields[i].str_val);
+            doc->fields[i].kind = kind;
+            doc->fields[i].num_val = num;
+            doc->fields[i].str_val = str_val;
+            return 1;
+        }
+    }
     if (doc->count == doc->cap) {
         uint64_t nc = doc->cap == 0 ? 16 : doc->cap * 2;
-        doc->fields = (AxJsonField*)realloc(doc->fields, (size_t)nc * sizeof(AxJsonField));
+        if (nc < doc->cap || nc > SIZE_MAX / sizeof(AxJsonField)) {
+            free(key);
+            free(str_val);
+            return 0;
+        }
+        AxJsonField* nf = (AxJsonField*)realloc(doc->fields, (size_t)nc * sizeof(AxJsonField));
+        if (!nf) {
+            free(key);
+            free(str_val);
+            return 0;
+        }
+        doc->fields = nf;
         doc->cap = nc;
     }
     AxJsonField* f = &doc->fields[doc->count++];
-    f->key = (char*)malloc(klen + 1);
-    memcpy(f->key, k, klen);
-    f->key[klen] = '\0';
-    f->key_len = (uint32_t)klen;
+    f->key = key;
+    f->key_len = klen;
     f->kind = kind;
     f->num_val = num;
-    if (s) {
-        f->str_val = (char*)malloc(slen + 1);
-        memcpy(f->str_val, s, slen);
-        f->str_val[slen] = '\0';
-    } else {
-        f->str_val = NULL;
-    }
+    f->str_val = str_val;
+    return 1;
 }
-
 
 void* axiom_json_parse(const char* json) {
     AxJsonDoc* doc = (AxJsonDoc*)calloc(1, sizeof(AxJsonDoc));
@@ -216,43 +356,71 @@ void* axiom_json_parse(const char* json) {
     }
     for (;;) {
         if (*p != '"') return doc;
-        const char* ks = p + 1;
         const char* ke = ax_json_skip_string(p);
         if (!ke) return doc;
-        size_t klen = (size_t)((ke - 1) - ks);
+        size_t klen = 0;
+        char* key = ax_json_decode_string(p, ke, &klen);
+        if (!key) return doc;
         p = ax_json_skip_ws(ke);
-        if (*p != ':') return doc;
+        if (*p != ':') {
+            free(key);
+            return doc;
+        }
         p = ax_json_skip_ws(p + 1);
         if (*p == '"') {
-            const char* vs = p + 1;
             const char* ve = ax_json_skip_string(p);
-            if (!ve) return doc;
-            ax_json_doc_push(doc, ks, klen, 2, 0, vs, (size_t)((ve - 1) - vs));
+            if (!ve) {
+                free(key);
+                return doc;
+            }
+            char* sval = ax_json_decode_string(p, ve, NULL);
+            if (!sval) {
+                free(key);
+                return doc;
+            }
+            if (!ax_json_doc_set(doc, key, klen, 2, 0, sval)) return doc;
             p = ve;
         } else if (strncmp(p, "true", 4) == 0) {
-            ax_json_doc_push(doc, ks, klen, 3, 1, NULL, 0);
+            if (!ax_json_doc_set(doc, key, klen, 3, 1, NULL)) return doc;
             p += 4;
         } else if (strncmp(p, "false", 5) == 0) {
-            ax_json_doc_push(doc, ks, klen, 3, 0, NULL, 0);
+            if (!ax_json_doc_set(doc, key, klen, 3, 0, NULL)) return doc;
             p += 5;
         } else if (strncmp(p, "null", 4) == 0) {
-            ax_json_doc_push(doc, ks, klen, 4, 0, NULL, 0);
+            if (!ax_json_doc_set(doc, key, klen, 4, 0, NULL)) return doc;
             p += 4;
-        } else if ((unsigned char)(*p - '0') <= 9u) {
-            uint64_t v = 0;
-            const char* np = p;
-            while ((unsigned char)(*np - '0') <= 9u) {
-                v = v * 10ULL + (uint64_t)(*np - '0');
-                np++;
+        } else if (*p == '-' || ((unsigned char)(*p - '0') <= 9u)) {
+            const char* ve = ax_json_skip_number(p);
+            if (!ve) {
+                free(key);
+                return doc;
             }
-            const char* ve = ax_json_skip_value(p, 0);
-            if (!ve) return doc;
-            ax_json_doc_push(doc, ks, klen, 1, v, NULL, 0);
+            int is_u64 = (*p != '-');
+            uint64_t v = 0;
+            if (is_u64) {
+                for (const char* np = p; np < ve; np++) {
+                    unsigned char ch = (unsigned char)*np;
+                    if (ch < '0' || ch > '9') {
+                        is_u64 = 0;
+                        break;
+                    }
+                    uint64_t d = (uint64_t)(ch - '0');
+                    if (v > (UINT64_MAX - d) / 10ULL) {
+                        is_u64 = 0;
+                        break;
+                    }
+                    v = v * 10ULL + d;
+                }
+            }
+            if (!ax_json_doc_set(doc, key, klen, is_u64 ? 1 : 5, is_u64 ? v : 0, NULL)) return doc;
             p = ve;
         } else {
             const char* ve = ax_json_skip_value(p, 0);
-            if (!ve) return doc;
-            ax_json_doc_push(doc, ks, klen, 5, 0, NULL, 0);
+            if (!ve) {
+                free(key);
+                return doc;
+            }
+            if (!ax_json_doc_set(doc, key, klen, 5, 0, NULL)) return doc;
             p = ve;
         }
         p = ax_json_skip_ws(p);
@@ -284,12 +452,12 @@ uint64_t axiom_json_doc_is_valid(void* dp) {
 
 uint64_t axiom_json_doc_len(void* dp) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
-    return doc ? doc->count : 0;
+    return (doc && doc->valid) ? doc->count : 0;
 }
 
 uint64_t axiom_json_doc_has(void* dp, const char* key) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !key) return 0;
+    if (!doc || !doc->valid || !key) return 0;
     size_t klen = strlen(key);
     for (uint64_t i = 0; i < doc->count; i++) {
         if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) return 1;
@@ -299,11 +467,11 @@ uint64_t axiom_json_doc_has(void* dp, const char* key) {
 
 uint64_t axiom_json_doc_get_u64(void* dp, const char* key) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !key) return 0;
+    if (!doc || !doc->valid || !key) return 0;
     size_t klen = strlen(key);
     for (uint64_t i = 0; i < doc->count; i++) {
         if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
-            return doc->fields[i].num_val;
+            return doc->fields[i].kind == 1 ? doc->fields[i].num_val : 0;
         }
     }
     return 0;
@@ -311,11 +479,11 @@ uint64_t axiom_json_doc_get_u64(void* dp, const char* key) {
 
 const char* ax_json_doc_borrow_str(void* dp, const char* key) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !key) return "";
+    if (!doc || !doc->valid || !key) return "";
     size_t klen = strlen(key);
     for (uint64_t i = 0; i < doc->count; i++) {
         if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
-            return doc->fields[i].str_val ? doc->fields[i].str_val : "";
+            return (doc->fields[i].kind == 2 && doc->fields[i].str_val) ? doc->fields[i].str_val : "";
         }
     }
     return "";
@@ -329,11 +497,11 @@ const char* axiom_json_doc_get_str(void* dp, const char* key) {
 
 uint64_t axiom_json_doc_get_bool(void* dp, const char* key) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !key) return 0;
+    if (!doc || !doc->valid || !key) return 0;
     size_t klen = strlen(key);
     for (uint64_t i = 0; i < doc->count; i++) {
         if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
-            return doc->fields[i].num_val != 0 ? 1 : 0;
+            return (doc->fields[i].kind == 3 && doc->fields[i].num_val != 0) ? 1 : 0;
         }
     }
     return 0;

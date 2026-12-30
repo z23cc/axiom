@@ -6,14 +6,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
 
 // ============================================================================
 // Virtualizable OS Hardware Abstraction Layer (HAL) — Real OS + Deterministic DST
 // ============================================================================
 
 static pthread_mutex_t g_ax_hal_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_ax_real_clock = 1700000001ULL;
-static uint64_t g_ax_real_rng = 0x9E3779B97F4A7C15ULL;
 
 static uint64_t ax_xorshift64star_step(uint64_t* state) {
     uint64_t x = *state;
@@ -39,15 +45,60 @@ static uint64_t ax_real_now_ns(void* ctx) {
 
 static uint64_t ax_real_clock_now(void* ctx) {
     (void)ctx;
-    return __atomic_add_fetch(&g_ax_real_clock, 1ULL, __ATOMIC_RELAXED);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec;
 }
 
 static uint64_t ax_real_rand_u64(void* ctx) {
     (void)ctx;
-    pthread_mutex_lock(&g_ax_hal_mu);
-    uint64_t out = ax_xorshift64star_step(&g_ax_real_rng);
-    pthread_mutex_unlock(&g_ax_hal_mu);
+    uint64_t out = 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&out, sizeof(out));
     return out;
+#else
+    unsigned char* dst = (unsigned char*)&out;
+    size_t need = sizeof(out);
+    size_t got = 0;
+#if defined(__linux__)
+    while (got < need) {
+        ssize_t r = getrandom(dst + got, need - got, 0);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (got == need) {
+        return out;
+    }
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        while (got < need) {
+            ssize_t r = read(fd, dst + got, need - got);
+            if (r > 0) {
+                got += (size_t)r;
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(fd);
+    }
+    if (got == need) {
+        return out;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t fallback = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^ (uint64_t)(uintptr_t)&out;
+    return ax_xorshift64star_step(&fallback);
+#endif
 }
 
 static const char* ax_real_fs_read_text(void* ctx, const char* path) {
