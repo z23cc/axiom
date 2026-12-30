@@ -331,6 +331,8 @@ extern "C" {
     pub fn axiom_time_now_ns() -> u64;
     pub fn axiom_clock_now() -> u64;
     pub fn axiom_rand_next_u64() -> u64;
+    pub fn axiom_rand_range(lo: u64, hi: u64) -> u64;
+    pub fn ax_rand_pick(word: u64, lo: u64, hi: u64) -> u64;
     pub fn axiom_hal_set_virtual(seed: u64);
     pub fn axiom_hal_advance_us(delta_us: u64);
     pub fn axiom_hal_fs_inject_write_fault(fail_writes: u64);
@@ -685,6 +687,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_time_now_ns" => (axiom_time_now_ns as *const () as usize as u64, false),
         "axiom_clock_now" => (axiom_clock_now as *const () as usize as u64, false),
         "axiom_rand_next_u64" => (axiom_rand_next_u64 as *const () as usize as u64, false),
+        "axiom_rand_range" => (axiom_rand_range as *const () as usize as u64, false),
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
         "axiom_console_f64" => (axiom_console_f64 as *const () as usize as u64, false),

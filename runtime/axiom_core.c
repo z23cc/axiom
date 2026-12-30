@@ -187,6 +187,17 @@ _Noreturn void axiom_fault(int fault) {
     }
 }
 
+// The number of `lo..hi` that the random number `word` stands for.
+uint64_t ax_rand_pick(uint64_t word, uint64_t lo, uint64_t hi) {
+    if (lo >= hi) ax_fault(101, "Rand.range: no number from %llu to %llu",
+                           (unsigned long long)lo, (unsigned long long)hi);
+    return lo + word % (hi - lo);
+}
+
+uint64_t axiom_rand_range(uint64_t lo, uint64_t hi) {
+    return ax_rand_pick(axiom_rand_next_u64(), lo, hi);
+}
+
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>

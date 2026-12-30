@@ -289,10 +289,10 @@ impl<'a> Interpreter<'a> {
             }
             ("Rand", "next_u64") => Ok(Value::U64(self.world.next_u64())),
             ("Rand", "range") if eval_args.len() == 2 => {
-                let lo = eval_args[0].as_i128().unwrap_or(0) as u64;
-                let hi = eval_args[1].as_i128().unwrap_or(1) as u64;
-                let span = hi.saturating_sub(lo).max(1);
-                Ok(Value::U64(lo + (self.world.next_u64() % span)))
+                let word = self.world.next_u64();
+                let (lo, hi) = (arg_u64(&eval_args, 0), arg_u64(&eval_args, 1));
+                let pick = || unsafe { crate::backend::jit_rt::ax_rand_pick(word, lo, hi) };
+                checked(pick).map(Value::U64)
             }
             ("Console", "print") => {
                 let words: Vec<_> = eval_args.iter().map(Value::text).collect();

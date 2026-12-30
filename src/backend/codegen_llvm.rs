@@ -356,6 +356,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_time_now_ns()\n");
     header.push_str("declare i64 @axiom_clock_now()\n");
     header.push_str("declare i64 @axiom_rand_next_u64()\n");
+    header.push_str("declare i64 @axiom_rand_range(i64, i64)\n");
     header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
     header.push_str("declare noalias ptr @axiom_vec_new()\n");

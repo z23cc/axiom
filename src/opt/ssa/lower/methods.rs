@@ -326,6 +326,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Rand", "next_u64") => {
                 return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalRandNext, span));
             }
+            ("Rand", "range") if args.len() == 2 => {
+                let lo = self.lower_expr(&args[0].expr, env)?;
+                let hi = self.lower_expr(&args[1].expr, env)?;
+                return Ok(self.emit_rt("axiom_rand_range", &[lo, hi], TypeExpr::U64, span));
+            }
             ("AuditLog", "record") => {
                 for a in args {
                     let _ = self.lower_expr(&a.expr, env)?;

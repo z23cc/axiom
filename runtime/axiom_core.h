@@ -198,6 +198,8 @@ uint64_t axiom_time_now_ns(void);
 uint64_t axiom_time_now_ms(void);
 uint64_t axiom_clock_now(void);
 uint64_t axiom_rand_next_u64(void);
+uint64_t axiom_rand_range(uint64_t lo, uint64_t hi);
+uint64_t ax_rand_pick(uint64_t word, uint64_t lo, uint64_t hi);
 const char* axiom_fs_read_text(const char* path);
 uint64_t axiom_fs_write_text(const char* path, const char* content);
 uint64_t ax_real_net_http_serve_bg(void* ctx, uint64_t port, const char* body);
