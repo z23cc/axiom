@@ -127,18 +127,8 @@ impl Parser {
                 }
                 // Check VariantLit: `Payment.Settled { ... }` or unit enum variant `Shape.Empty`
                 if let Expr::Var(ref base_name, bspan) = expr {
-                    let last_seg = base_name.rsplit("::").next().unwrap_or(base_name);
-                    let upper_base = last_seg
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-                    let upper_field = field
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-                    if upper_base && upper_field && !self.check(&TokenKind::LParen) {
+                    let upper_field = field.starts_with(char::is_uppercase);
+                    if is_type_name(base_name) && upper_field && !self.check(&TokenKind::LParen) {
                         let fields =
                             if self.check(&TokenKind::LBrace) && self.looks_like_struct_lit() {
                                 self.parse_struct_field_inits()?
@@ -474,12 +464,7 @@ impl Parser {
                     let (sub, _) = self.expect_ident("qualified symbol name")?;
                     name = format!("{}::{}", name, sub);
                 }
-                let is_upper_head = name
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&name)
-                    .trim_start_matches('_')
-                    .starts_with(char::is_uppercase);
+                let is_upper_head = is_type_name(&name);
                 if is_upper_head && self.check(&TokenKind::Lt) {
                     if let Some(targs) = self.try_parse_expr_type_args() {
                         if name == "Channel" && targs == "u64" {

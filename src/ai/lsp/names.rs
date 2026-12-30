@@ -810,10 +810,9 @@ pub(super) fn rename(
     if !is_valid_rename_ident(old) {
         return Err(format!("'{old}' belongs to the language"));
     }
-    let upper = |name: &str| name.starts_with(|c: char| c.is_ascii_uppercase());
-    if upper(old) != upper(new) {
+    if is_type_name(old) != is_type_name(new) {
         return Err(format!(
-            "'{old}' and '{new}' must both start with a capital letter, or neither"
+            "'{old}' and '{new}' must both be written like the name of a type (`Point`, `lib__Point`), or neither"
         ));
     }
     if old == new {

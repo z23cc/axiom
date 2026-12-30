@@ -424,6 +424,15 @@ pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
+/// Whether a name in an expression is the name of a type. A capital letter says so, in the source
+/// (`lib::Point`) and in the joined module (`lib__Point`).
+pub(crate) fn is_type_name(name: &str) -> bool {
+    let head = name.split('<').next().unwrap_or(name);
+    let own = head.rsplit("::").next().unwrap_or(head);
+    own.split("__")
+        .any(|part| part.trim_start_matches('_').starts_with(char::is_uppercase))
+}
+
 /// Where the bracket ends that is open at the start of `text`, the text of a type.
 pub(crate) fn closing(text: &str, open: char, close: char) -> Option<usize> {
     let mut depth = 0usize;
