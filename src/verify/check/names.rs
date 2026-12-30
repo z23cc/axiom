@@ -12,6 +12,9 @@ pub(crate) const BUILT_IN_EFFECTS: [&str; 13] = [
     "Time",
 ];
 
+/// These have a method `len`, and so has every table.
+const LIKE_TABLES: [&str; 2] = ["Out", "Str"];
+
 /// What an item defines. An impl adds to a type and has no name of its own.
 fn definition(item: &Item) -> Option<(&'static str, &str, Span)> {
     Some(match item {
@@ -45,6 +48,9 @@ pub(super) fn duplicate_names(m: &Module) -> Vec<Diagnostic> {
         let is_fn = matches!(kind, "function" | "extern function");
         let (owner, suggestion) = if is_fn && BUILT_IN.contains(&name) {
             ("a built-in function".to_string(), "rename it")
+        } else if kind == "table" && LIKE_TABLES.contains(&name) {
+            let owner = format!("a built-in type, and `{name}.len` would mean both");
+            (owner, "rename it")
         } else if let Some((im, method)) = methods.get(name).filter(|_| is_fn) {
             (
                 format!(
