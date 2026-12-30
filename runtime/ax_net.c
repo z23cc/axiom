@@ -1044,10 +1044,13 @@ void axiom_tcp_reply(void* sp, uint64_t used, const char* reply) {
         ax_str_len_forget(c->in, c->in_cap);
         c->in_len -= used;
         memmove(c->in, c->in + used, c->in_len + 1);
-        if (!c->in_len && c->in_cap > AX_TCP_CHUNK) {
-            free(c->in);
-            c->in = NULL;
-            c->in_cap = 0;
+        // The room for a large request would let the next inputs be as large.
+        if (c->in_cap > AX_TCP_CHUNK && c->in_len < AX_TCP_CHUNK) {
+            char* smaller = realloc(c->in, AX_TCP_CHUNK);
+            if (smaller) {
+                c->in = smaller;
+                c->in_cap = AX_TCP_CHUNK;
+            }
         }
     }
     c->more = used && c->in_len;

@@ -104,6 +104,8 @@ pub struct Kv {
     priv heap: Vec<u8>,
     // The start and end of each argument of the current frame.
     priv args: Vec<u64>,
+    // The bytes of the key in use. Taking a slice of the input measures all of the input.
+    priv key: StrBuf,
     // The number that `header` read.
     priv number: u64,
     // The input broke the protocol, and `out` ends with the reason.
@@ -121,6 +123,7 @@ impl Kv {
             free: Map<u64, u64>.new(),
             heap: Vec<u8>.new(),
             args: Vec<u64>.new(),
+            key: StrBuf.new(),
             number: 0,
             broken: false,
             out: StrBuf.new(),
@@ -256,23 +259,28 @@ impl Kv {
     }
 
     fn command(self, input: str) -> Command {
-        let start = self.args.get(0);
+        let mut i = self.args.get(0);
         let end = self.args.get(1);
-        let mut found: Command = Command.Unknown;
-        if end - start > 6 { return found; }
-        arena {
-            let name = Str.to_upper(Str.slice(input, start, end));
-            if Str.eq(name, "GET") { found = Command.Get; }
-            else if Str.eq(name, "SET") { found = Command.Set; }
-            else if Str.eq(name, "INCR") { found = Command.Incr; }
-            else if Str.eq(name, "DECR") { found = Command.Decr; }
-            else if Str.eq(name, "DEL") { found = Command.Del; }
-            else if Str.eq(name, "EXISTS") { found = Command.Exists; }
-            else if Str.eq(name, "PING") { found = Command.Ping; }
-            else if Str.eq(name, "ECHO") { found = Command.Echo; }
-            else if Str.eq(name, "DBSIZE") { found = Command.DbSize; }
+        if end - i > 6 { return Command.Unknown; }
+        let mut name = 0;
+        while i < end {
+            let b = Str.byte_at(input, i);
+            name = name * 256 + if b >= 97 && b <= 122 { b - 32 } else { b };
+            i = i + 1;
         }
-        found
+        // The names in ASCII.
+        match name {
+            0x474554 => Command.Get,
+            0x534554 => Command.Set,
+            0x494E4352 => Command.Incr,
+            0x44454352 => Command.Decr,
+            0x44454C => Command.Del,
+            0x455849535453 => Command.Exists,
+            0x50494E47 => Command.Ping,
+            0x4543484F => Command.Echo,
+            0x444253495A45 => Command.DbSize,
+            _ => Command.Unknown,
+        }
     }
 
     fn ping(mut self, input: str, argc: u64) -> unit {
@@ -294,7 +302,8 @@ impl Kv {
         }
         let start = self.args.get(4);
         let end = self.args.get(5);
-        self.store(input, input, start, end);
+        let slot = self.find(input, 1);
+        self.store(slot, input, start, end);
         self.out.push_str("+OK\r\n");
     }
 
@@ -350,7 +359,7 @@ impl Kv {
             let slot = self.find(input, arg);
             if slot != 0 {
                 self.release(slot);
-                arena { self.index.remove(self.key(input, arg)); }
+                self.index.remove(self.key.as_str());
                 removed = removed + 1;
             }
             arg = arg + 1;
@@ -393,7 +402,7 @@ impl Kv {
             let mut text = StrBuf.new();
             if next < 0 { text.push_byte(45); }
             text.push_u64(magnitude(next));
-            self.store(input, text.as_str(), 0, text.len());
+            self.store(slot, text.as_str(), 0, text.len());
             self.out.push_byte(58);
             self.out.push_str(text.as_str());
             self.out.push_str("\r\n");
@@ -429,27 +438,28 @@ impl Kv {
         Option<i64>.Some { value: -n }
     }
 
-    // A map can keep this string, so it is not a view of a buffer that changes.
-    fn key(self, input: str, arg: u64) -> str {
-        Str.slice(input, self.args.get(arg * 2), self.args.get(arg * 2 + 1))
+    // Loads the key in argument `arg` and returns its slot, or 0.
+    fn find(mut self, input: str, arg: u64) -> u64 {
+        let mut i = self.args.get(arg * 2);
+        let end = self.args.get(arg * 2 + 1);
+        self.key.clear();
+        while i < end {
+            self.key.push_byte(Str.byte_at(input, i));
+            i = i + 1;
+        }
+        self.index.get_or(self.key.as_str(), 0)
     }
 
-    // The slot of the key, or 0.
-    fn find(self, input: str, arg: u64) -> u64 {
-        let mut slot = 0;
-        arena { slot = self.index.get_or(self.key(input, arg), 0); }
-        slot
-    }
-
-    // Sets the key in argument 1 to `text[start..end]`.
-    fn store(mut self, input: str, text: str, start: u64, end: u64) -> unit {
+    // Sets the key that `find` loaded, with the slot it returned, to `text[start..end]`.
+    fn store(mut self, found: u64, text: str, start: u64, end: u64) -> unit {
         let len = end - start;
         let size = block_size(len);
-        let mut slot = self.find(input, 1);
+        let mut slot = found;
         if slot == 0 || self.sizes.get(slot - 1) != size {
             if slot != 0 { self.release(slot); }
             slot = self.acquire(size);
-            arena { self.index.set(self.key(input, 1), slot); }
+            // Some engines keep the string in the map, so it cannot be the buffer itself.
+            arena { self.index.set(Str.slice(self.key.as_str(), 0, self.key.len()), slot); }
         }
         self.lens.set(slot - 1, len);
         let block = self.starts.get(slot - 1);
