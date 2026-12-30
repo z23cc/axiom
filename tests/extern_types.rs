@@ -283,12 +283,53 @@ fn main() -> i64 uses { Ffi } { f(-2147483648) }";
     let byte = "module m
 extern fn abs(x: i32) -> u8;
 fn main() -> u64 uses { Ffi } { sanitize(abs(-300)) }";
+    // 1 and 0 are the only values of a `bool` in C.
+    let truth = "module m
+extern fn abs(x: i32) -> bool;
+fn main() -> u64 uses { Ffi } {
+    let yes = sanitize(abs(-1)); let no = sanitize(abs(0));
+    if no { 1 } else { if yes { if yes == true && no == false && !no { 2 } else { 3 } } else { 4 } }
+}";
     let order = "module m
 extern fn strcasecmp(a: str, b: str) -> i32;
 fn main() -> i64 uses { Ffi } { sanitize(strcasecmp(\"a\", \"b\")) }";
-    let native = engines::ALL[engines::ALL.len() - 1];
-    for (source, value) in [(abs, "-2147483648"), (byte, "44"), (order, "-1")] {
-        engines::runs(source, &[native], value);
+    // The JIT can only call the runtime, and the interpreter has no `strcasecmp`.
+    let mut with_abs = engines::ALL.to_vec();
+    with_abs.retain(|args| !args.contains(&"--jit"));
+    let native = &engines::ALL[engines::ALL.len() - 1..];
+    engines::runs(abs, &with_abs, "-2147483648");
+    engines::runs(byte, &with_abs, "44");
+    engines::runs(truth, &with_abs, "2");
+    engines::runs(order, native, "-1");
+}
+
+#[test]
+fn the_interpreter_checks_that_an_argument_fits_its_c_type() {
+    use axiom::runtime::interpreter::{Interpreter, RuntimeFault};
+
+    for (param, ty, x, fits) in [
+        ("i32", "i64", "2147483647", true),
+        ("i32", "i64", "5000000000", false),
+        ("i32", "i64", "-2147483649", false),
+        ("i32", "u64", "2147483648", false),
+        ("u8", "u64", "255", true),
+        ("u8", "u64", "256", false),
+    ] {
+        // `axiom run` refuses most of these programs before they start.
+        let source = format!(
+            "module m
+extern fn abs(x: {param}) -> i32;
+fn main() -> i64 uses {{ Ffi }} {{ let x: {ty} = {x}; sanitize(abs(x)) }}"
+        );
+        let module = parse_module(&source).unwrap();
+        match Interpreter::new(&module, 1).call_fn("main", &mut []) {
+            Ok(value) => {
+                assert!(fits, "{source}\n{value:?}");
+                assert_eq!(value.as_i128(), x.parse().ok(), "{source}");
+            }
+            Err(RuntimeFault::Overflow(_)) => assert!(!fits, "{source}"),
+            Err(fault) => panic!("{source}\n{fault:?}"),
+        }
     }
 }
 

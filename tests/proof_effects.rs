@@ -839,6 +839,39 @@ fn table_writes_in_handlers_and_destructors_need_simulation() {
 }
 
 #[test]
+fn a_proof_knows_only_the_range_of_an_extern_result() {
+    let externs = "type Port = u64 where self > 0;
+        type Code = i32 where self != 5;
+        extern fn abs(x: i32) -> i32;
+        extern fn byte(x: u64) -> u8;
+        extern fn port() -> Port;
+        extern fn code() -> Code;
+        extern fn wide() -> i64;";
+    for (ty, claim, body, status) in [
+        ("i32", "true", "sanitize(abs(k))", Proven),
+        ("i32", "true", "let g = abs(k); sanitize(g)", Proven),
+        ("i32", "r >= 0", "sanitize(abs(k))", FallbackSim),
+        ("u64", "r <= 255", "sanitize(byte(3))", Proven),
+        ("u64", "r <= 254", "sanitize(byte(3))", FallbackSim),
+        ("i32", "true", "sanitize(wide())", FallbackSim),
+        // The condition of an alias is not a part of its C type.
+        ("Port", "true", "sanitize(port())", FallbackSim),
+        ("Code", "true", "sanitize(code())", FallbackSim),
+        ("i64", "r <= 2147483647", "sanitize(code())", Proven),
+        // Two calls can give two results.
+        (
+            "bool",
+            "r",
+            "sanitize(abs(k)) == sanitize(abs(k))",
+            FallbackSim,
+        ),
+    ] {
+        let source = format!("{externs}\nfn f(k: i32) -> {ty} uses {{ Ffi }} CLAIM {{ {body} }}");
+        assert_claim(&source, claim, status);
+    }
+}
+
+#[test]
 fn generated_names_do_not_alias_parameters() {
     for (source, status) in [
         (
