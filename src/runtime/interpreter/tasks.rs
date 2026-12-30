@@ -226,6 +226,8 @@ impl<'a> Interpreter<'a> {
             fns: self.fns.clone(),
             types: self.types.clone(),
             tests: self.tests.clone(),
+            olds: self.olds.clone(),
+            on_entry: self.on_entry.clone(),
             handlers: self.handlers.clone(),
             memo_cache: BTreeMap::new(),
             resources: crate::stdlib::Resources::default(),

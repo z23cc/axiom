@@ -1,45 +1,13 @@
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
-use crate::opt::mono::merged_stage;
-use crate::verify::expr_ty::{vec_elem_ty, wrong_elem_in_closure};
 
-fn wrong_elem(vec: &str, value: Option<&Value>) -> RuntimeFault {
-    let found = value.unwrap_or(&Value::Unit).display();
-    RuntimeFault::RuntimeError(wrong_elem_in_closure(vec, &found))
-}
-
-/// `value` as an element of a `vec` of integers.
-pub(super) fn word_elem(vec: &str, value: Option<&Value>) -> Result<u64, RuntimeFault> {
-    let word = value.and_then(|v| v.as_i128().or(v.as_bool().map(i128::from)));
-    Ok(word.ok_or_else(|| wrong_elem(vec, value))? as u64)
-}
-
-/// `value` as an element of a `vec` of floats.
-pub(super) fn float_elem(vec: &str, value: Option<&Value>) -> Result<f64, RuntimeFault> {
-    value
-        .and_then(Value::as_f64)
-        .ok_or_else(|| wrong_elem(vec, value))
-}
-
-/// `value` as an element of a `Vec<str>`.
-pub(super) fn str_elem(value: Option<&Value>) -> Result<&String, RuntimeFault> {
-    match value {
-        Some(Value::Str(s)) => Ok(s),
-        _ => Err(wrong_elem("Vec<str>", value)),
+/// The limit of `axiom_map_with_capacity`, which stores 16 bytes for each entry.
+fn check_map_capacity(args: &[Value]) -> Result<(), RuntimeFault> {
+    if arg_u64(args, 0) > i64::MAX as u64 / 16 {
+        let text = "Map allocation failed or capacity exceeded";
+        return Err(RuntimeFault::RuntimeError(text.into()));
     }
-}
-
-/// A value of a pipeline, for the `Vec` that keeps it. `lower_tries_and_ranges` makes a loop of
-/// every pipeline whose values do not fit.
-fn stage_item(value: &Value) -> Result<u64, RuntimeFault> {
-    let item = match value {
-        Value::Unit => Some(0),
-        value => value.as_i128().and_then(|n| u64::try_from(n).ok()),
-    };
-    item.ok_or_else(|| {
-        let value = value.display();
-        RuntimeFault::RuntimeError(format!("a pipeline cannot keep {value} in a `Vec` of u64"))
-    })
+    Ok(())
 }
 
 impl<'a> Interpreter<'a> {
@@ -50,11 +18,9 @@ impl<'a> Interpreter<'a> {
         method: &str,
         args: &[CallArg],
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         if let ("U64" | "I64", "from_bits", [arg]) = (receiver, method, args) {
-            let word = match self.eval_expr(&arg.expr, env, old_env, old_tables)? {
+            let word = match self.eval_expr(&arg.expr, env)? {
                 Value::I64(n) => n as u64,
                 Value::U64(n) => n,
                 _ => {
@@ -74,220 +40,8 @@ impl<'a> Interpreter<'a> {
         if self.probe.is_some() {
             return Err(live::unsupported("method calls"));
         }
-        let (method, merged) = merged_stage(method);
-        if let ("Range", "new", [lo, hi]) = (receiver, method, args) {
-            let lo = stage_item(&self.eval_expr(&lo.expr, env, old_env, old_tables)?)?;
-            let hi = stage_item(&self.eval_expr(&hi.expr, env, old_env, old_tables)?)?;
-            return Ok(self.world.stage_vec((lo..hi).collect(), true));
-        }
-        // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`, `.count()`, `.collect()`)
-        if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
-            if matches!(
-                method,
-                "map" | "filter" | "fold" | "count" | "collect" | "any" | "all" | "find"
-            ) {
-                let items = self.world.vecs.get(vid).cloned().unwrap_or_default();
-                type ResolvedCallable = (
-                    Vec<String>,
-                    Box<Expr>,
-                    BTreeMap<String, Value>,
-                    Option<String>,
-                );
-                let resolve_fn_arg = |this: &mut Self,
-                                      expr: &Expr,
-                                      env: &mut BTreeMap<String, Value>,
-                                      err_msg: &str|
-                 -> Result<ResolvedCallable, RuntimeFault> {
-                    if let Expr::Closure { params, body, .. } = expr {
-                        return Ok((params.clone(), body.clone(), env.clone(), None));
-                    }
-                    match this.eval_expr(expr, env, old_env, old_tables)? {
-                        Value::ClosureVal(params, body, cap_env) => {
-                            Ok((params, body, Arc::unwrap_or_clone(cap_env), None))
-                        }
-                        Value::FnRef(fname) => Ok((
-                            Vec::new(),
-                            Box::new(Expr::UnitLit(Span::default())),
-                            BTreeMap::new(),
-                            Some(fname),
-                        )),
-                        _ => Err(RuntimeFault::RuntimeError(err_msg.into())),
-                    }
-                };
-                return match method {
-                    "count" => Ok(Value::U64(items.len() as u64)),
-                    "collect" => Ok(self.world.stage_vec(items, false)),
-                    "map" => {
-                        let Some(a0) = args.first() else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.map expects a closure `|x| expr`".into(),
-                            ));
-                        };
-                        let (params, body, base_env, fn_ref) = resolve_fn_arg(
-                            self,
-                            &a0.expr,
-                            env,
-                            "Vec.map expects a closure `|x| expr`",
-                        )?;
-                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
-                        let mut out_vec = Vec::with_capacity(items.len());
-                        for val in items {
-                            let res = if let Some(ref fname) = fn_ref {
-                                self.call_fn(fname, &mut [Value::U64(val)])?
-                            } else {
-                                let mut cenv = base_env.clone();
-                                cenv.insert(p.clone(), Value::U64(val));
-                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
-                            };
-                            out_vec.push(stage_item(&res)?);
-                        }
-                        Ok(self.world.stage_vec(out_vec, merged))
-                    }
-                    "filter" => {
-                        let Some(a0) = args.first() else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.filter expects a closure `|x| pred`".into(),
-                            ));
-                        };
-                        let (params, body, base_env, fn_ref) = resolve_fn_arg(
-                            self,
-                            &a0.expr,
-                            env,
-                            "Vec.filter expects a closure `|x| pred`",
-                        )?;
-                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
-                        let mut out_vec = Vec::new();
-                        for val in items {
-                            let res = if let Some(ref fname) = fn_ref {
-                                self.call_fn(fname, &mut [Value::U64(val)])?
-                            } else {
-                                let mut cenv = base_env.clone();
-                                cenv.insert(p.clone(), Value::U64(val));
-                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
-                            };
-                            if matches!(res, Value::Bool(true)) {
-                                out_vec.push(val);
-                            }
-                        }
-                        Ok(self.world.stage_vec(out_vec, merged))
-                    }
-                    "any" => {
-                        let Some(a0) = args.first() else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.any expects a predicate `|x| pred`".into(),
-                            ));
-                        };
-                        let (params, body, base_env, fn_ref) = resolve_fn_arg(
-                            self,
-                            &a0.expr,
-                            env,
-                            "Vec.any expects a predicate `|x| pred`",
-                        )?;
-                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
-                        for val in items {
-                            let res = if let Some(ref fname) = fn_ref {
-                                self.call_fn(fname, &mut [Value::U64(val)])?
-                            } else {
-                                let mut cenv = base_env.clone();
-                                cenv.insert(p.clone(), Value::U64(val));
-                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
-                            };
-                            if matches!(res, Value::Bool(true)) {
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        Ok(Value::Bool(false))
-                    }
-                    "all" => {
-                        let Some(a0) = args.first() else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.all expects a predicate `|x| pred`".into(),
-                            ));
-                        };
-                        let (params, body, base_env, fn_ref) = resolve_fn_arg(
-                            self,
-                            &a0.expr,
-                            env,
-                            "Vec.all expects a predicate `|x| pred`",
-                        )?;
-                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
-                        for val in items {
-                            let res = if let Some(ref fname) = fn_ref {
-                                self.call_fn(fname, &mut [Value::U64(val)])?
-                            } else {
-                                let mut cenv = base_env.clone();
-                                cenv.insert(p.clone(), Value::U64(val));
-                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
-                            };
-                            if !matches!(res, Value::Bool(true)) {
-                                return Ok(Value::Bool(false));
-                            }
-                        }
-                        Ok(Value::Bool(true))
-                    }
-                    "find" => {
-                        let Some(a0) = args.first() else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.find expects a predicate `|x| pred`".into(),
-                            ));
-                        };
-                        let (params, body, base_env, fn_ref) = resolve_fn_arg(
-                            self,
-                            &a0.expr,
-                            env,
-                            "Vec.find expects a predicate `|x| pred`",
-                        )?;
-                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
-                        for val in items {
-                            let res = if let Some(ref fname) = fn_ref {
-                                self.call_fn(fname, &mut [Value::U64(val)])?
-                            } else {
-                                let mut cenv = base_env.clone();
-                                cenv.insert(p.clone(), Value::U64(val));
-                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
-                            };
-                            if matches!(res, Value::Bool(true)) {
-                                return Ok(Value::I64(val as i64));
-                            }
-                        }
-                        Ok(Value::I64(-1))
-                    }
-                    "fold" => {
-                        let init = if let Some(a0) = args.first() {
-                            stage_item(&self.eval_expr(&a0.expr, env, old_env, old_tables)?)?
-                        } else {
-                            0
-                        };
-                        let Some(a1) = args.get(1) else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.fold expects `(init, |acc, x| expr)`".into(),
-                            ));
-                        };
-                        let (params, body, base_env, fn_ref) = resolve_fn_arg(
-                            self,
-                            &a1.expr,
-                            env,
-                            "Vec.fold expects `(init, |acc, x| expr)`",
-                        )?;
-                        let ap = params.first().cloned().unwrap_or_else(|| "acc".into());
-                        let xp = params.get(1).cloned().unwrap_or_else(|| "x".into());
-                        let mut acc = init;
-                        for val in items {
-                            let res = if let Some(ref fname) = fn_ref {
-                                self.call_fn(fname, &mut [Value::U64(acc), Value::U64(val)])?
-                            } else {
-                                let mut cenv = base_env.clone();
-                                cenv.insert(ap.clone(), Value::U64(acc));
-                                cenv.insert(xp.clone(), Value::U64(val));
-                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
-                            };
-                            acc = stage_item(&res)?;
-                        }
-                        Ok(Value::U64(acc))
-                    }
-                    _ => unreachable!(),
-                };
-            }
+        if let Some(value) = self.eval_stage(receiver, method, args, env)? {
+            return Ok(value);
         }
         // Declarative columnar ops pass column name as first ident arg
         if self.tables_def.contains_key(receiver)
@@ -312,10 +66,7 @@ impl<'a> Interpreter<'a> {
                     return Ok(Value::U64(total));
                 }
                 "add_all" => {
-                    let delta = self
-                        .eval_expr(&args[1].expr, env, old_env, old_tables)?
-                        .as_i128()
-                        .unwrap_or(0) as u64;
+                    let delta = self.eval_expr(&args[1].expr, env)?.as_i128().unwrap_or(0) as u64;
                     if let Some(rows) = self.world.tables.get_mut(receiver) {
                         for r in rows {
                             if let Some(v) = r.get_mut(&col_name) {
@@ -326,14 +77,8 @@ impl<'a> Interpreter<'a> {
                     return Ok(Value::Unit);
                 }
                 "map_gpu" => {
-                    let mul = self
-                        .eval_expr(&args[1].expr, env, old_env, old_tables)?
-                        .as_i128()
-                        .unwrap_or(1) as u64;
-                    let add = self
-                        .eval_expr(&args[2].expr, env, old_env, old_tables)?
-                        .as_i128()
-                        .unwrap_or(0) as u64;
+                    let mul = self.eval_expr(&args[1].expr, env)?.as_i128().unwrap_or(1) as u64;
+                    let add = self.eval_expr(&args[2].expr, env)?.as_i128().unwrap_or(0) as u64;
                     if let Some(rows) = self.world.tables.get_mut(receiver) {
                         for r in rows {
                             if let Some(v) = r.get_mut(&col_name) {
@@ -344,14 +89,8 @@ impl<'a> Interpreter<'a> {
                     return Ok(Value::Unit);
                 }
                 "map_reduce_sum_gpu" => {
-                    let mul = self
-                        .eval_expr(&args[1].expr, env, old_env, old_tables)?
-                        .as_i128()
-                        .unwrap_or(1) as u64;
-                    let add = self
-                        .eval_expr(&args[2].expr, env, old_env, old_tables)?
-                        .as_i128()
-                        .unwrap_or(0) as u64;
+                    let mul = self.eval_expr(&args[1].expr, env)?.as_i128().unwrap_or(1) as u64;
+                    let add = self.eval_expr(&args[2].expr, env)?.as_i128().unwrap_or(0) as u64;
                     let mut total: u64 = 0;
                     if let Some(rows) = self.world.tables.get_mut(receiver) {
                         for r in rows {
@@ -373,7 +112,7 @@ impl<'a> Interpreter<'a> {
                         }
                     };
                     let extra_arg = if let Some(a2) = args.get(2) {
-                        Some(self.eval_expr(&a2.expr, env, old_env, old_tables)?)
+                        Some(self.eval_expr(&a2.expr, env)?)
                     } else {
                         None
                     };
@@ -418,7 +157,7 @@ impl<'a> Interpreter<'a> {
                         }
                     };
                     let extra_arg = if let Some(a3) = args.get(3) {
-                        Some(self.eval_expr(&a3.expr, env, old_env, old_tables)?)
+                        Some(self.eval_expr(&a3.expr, env)?)
                     } else {
                         None
                     };
@@ -452,9 +191,19 @@ impl<'a> Interpreter<'a> {
                 _ => unreachable!(),
             }
         }
+        // The receiver is the first operand, so the arguments cannot change it.
+        let place = env.get(receiver).cloned();
         let mut eval_args = Vec::new();
         for a in args {
-            eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+            eval_args.push(self.eval_expr(&a.expr, env)?);
+        }
+        if receiver == "Gpu" {
+            let n = arg_u64(&eval_args, 0) as usize;
+            self.spend(match method {
+                "rmsnorm" | "softmax" => n,
+                "gemv_q4_f16" => n.saturating_mul(arg_u64(&eval_args, 1) as usize),
+                _ => n.saturating_mul(n),
+            })?;
         }
         match (receiver, method) {
             ("Str", "len") => {
@@ -542,28 +291,31 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Str(out))
             }
             ("Str", "split") => {
-                let parts: Vec<String> = match (eval_args.first(), eval_args.get(1)) {
+                let parts: Vec<Value> = match (eval_args.first(), eval_args.get(1)) {
                     (Some(Value::Str(s)), Some(Value::Str(delim))) => {
                         if delim.is_empty() {
-                            s.bytes().map(|b| (b as char).to_string()).collect()
+                            let bytes = s.bytes().map(|b| (b as char).to_string());
+                            bytes.map(Value::Str).collect()
                         } else {
-                            s.split(delim.as_str()).map(String::from).collect()
+                            let parts = s.split(delim.as_str()).map(String::from);
+                            parts.map(Value::Str).collect()
                         }
                     }
                     _ => Vec::new(),
                 };
-                let id = self.world.vec_strs.len();
-                self.world.vec_strs.push(parts);
-                Ok(Value::VecStrHandle(id))
+                let parts = Vector::holding(Elem::Str, &parts)?;
+                Ok(self.world.new_vec(parts))
             }
             ("Str", "join") => {
                 let out = match (eval_args.first(), eval_args.get(1)) {
-                    (Some(Value::VecStrHandle(vid)), Some(Value::Str(sep))) => self
-                        .world
-                        .vec_strs
-                        .get(*vid)
-                        .map(|v| v.join(sep.as_str()))
-                        .unwrap_or_default(),
+                    (Some(Value::VecHandle(id)), Some(Value::Str(sep))) => {
+                        let parts = self.world.vecs[*id].items().iter();
+                        let parts = parts.filter_map(|part| match part {
+                            Value::Str(s) => Some(s.as_str()),
+                            _ => None,
+                        });
+                        parts.collect::<Vec<_>>().join(sep)
+                    }
                     _ => String::new(),
                 };
                 Ok(Value::Str(out))
@@ -953,26 +705,24 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::U64(n as u64))
             }
             (tbl, "reserve") if self.tables_def.contains_key(tbl) => {
-                let cap = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                self.world
-                    .tables
-                    .entry(tbl.to_string())
-                    .or_default()
-                    .reserve(cap);
+                if arg_u64(&eval_args, 0) > i64::MAX as u64 / 8 {
+                    return Err(RuntimeFault::RuntimeError("table capacity exceeded".into()));
+                }
                 Ok(Value::Unit)
             }
             (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
-                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let n = arg_u64(&eval_args, 0);
+                let start = arg_u64(&eval_args, 1);
+                self.spend(n as usize)?;
                 let tdef = self.tables_def[tbl].clone();
-                let mut filled = Vec::with_capacity(n as usize);
+                let mut filled = Vec::new();
                 for i in 0..n {
                     let mut row = BTreeMap::new();
                     for col in &tdef.fields {
                         let v = match col.ty {
                             TypeExpr::Str => Value::Str(String::new()),
                             TypeExpr::Bool => Value::Bool(false),
-                            _ => self.conform(Value::U64(start + i), &col.ty),
+                            _ => self.conform(Value::U64(start.wrapping_add(i)), &col.ty),
                         };
                         row.insert(col.name.clone(), v);
                     }
@@ -1157,17 +907,18 @@ impl<'a> Interpreter<'a> {
                 let res = unsafe { crate::backend::jit_rt::axiom_gpu_gemv_q4_f16(rows, cols) };
                 Ok(Value::F64(res))
             }
-            // The capacity changes only the speed of a native program.
-            ("Vec", "new_f64" | "with_capacity_f64") => Ok(self.world.new_vec("Vec<f64>")),
-            ("Vec", "new_str" | "with_capacity_str") => Ok(self.world.new_vec("Vec<str>")),
-            ("Vec", "new_u8" | "with_capacity_u8") => Ok(self.world.new_vec("Vec<u8>")),
-            ("Vec", "new_f32" | "with_capacity_f32") => Ok(self.world.new_vec("Vec<f32>")),
-            (vec, "new" | "with_capacity") if vec_elem_ty(vec).is_some() => {
-                Ok(self.world.new_vec(vec))
+            ("Vec", "new_f64" | "with_capacity_f64") => self.make_vec(Elem::F64, &eval_args),
+            ("Vec", "new_str" | "with_capacity_str") => self.make_vec(Elem::Str, &eval_args),
+            ("Vec", "new_u8" | "with_capacity_u8") => self.make_vec(Elem::U8, &eval_args),
+            ("Vec", "new_f32" | "with_capacity_f32") => self.make_vec(Elem::F32, &eval_args),
+            (vec, "new" | "with_capacity") if Elem::of(&self.types, vec).is_some() => {
+                let elem = Elem::of(&self.types, vec).unwrap_or(Elem::U64);
+                self.make_vec(elem, &eval_args)
             }
             (ty, "new" | "new_str" | "with_capacity" | "with_capacity_str")
                 if parse_map_kv_tys(ty).is_some() =>
             {
+                check_map_capacity(&eval_args)?;
                 let map = self.world.new_map();
                 Ok(self.conform(map, &TypeExpr::Named(ty.to_string())))
             }
@@ -1217,99 +968,10 @@ impl<'a> Interpreter<'a> {
             ("Mem", "live_allocs") => Ok(Value::U64(self.world.counters().live_allocs)),
             ("Mem", "freed_allocs") => Ok(Value::U64(self.world.counters().freed_allocs)),
             _ => {
-                if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
-                    let vec =
-                        self.world.vecs.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec handle".into())
-                        })?;
-                    return match method {
-                        "push" => {
-                            vec.push(word_elem("Vec", eval_args.first())?);
-                            Ok(Value::Unit)
-                        }
-                        "get" | "get_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = *vec.get(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "Vec index {} out of bounds (len={})",
-                                    idx,
-                                    vec.len()
-                                ))
-                            })?;
-                            Ok(Value::U64(val))
-                        }
-                        "set" | "set_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = word_elem("Vec", eval_args.get(1))?;
-                            let vlen = vec.len();
-                            let slot = vec.get_mut(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "Vec set index {} out of bounds (len={})",
-                                    idx, vlen
-                                ))
-                            })?;
-                            *slot = val;
-                            Ok(Value::Unit)
-                        }
-                        "len" => Ok(Value::U64(vec.len() as u64)),
-                        "pop" => Ok(Value::U64(vec.pop().unwrap_or(0))),
-                        "sort" => {
-                            vec.sort_unstable();
-                            Ok(Value::Unit)
-                        }
-                        "reverse" => {
-                            vec.reverse();
-                            Ok(Value::Unit)
-                        }
-                        "clear" => {
-                            vec.clear();
-                            Ok(Value::Unit)
-                        }
-                        "contains" => {
-                            let needle = word_elem("Vec", eval_args.first())?;
-                            Ok(Value::Bool(vec.contains(&needle)))
-                        }
-                        "slice" => {
-                            let s = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .max(0) as usize;
-                            let e = eval_args
-                                .get(1)
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .max(0) as usize;
-                            let sliced = if s < vec.len() && s < e {
-                                vec[s..e.min(vec.len())].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            Ok(self.world.stage_vec(sliced, false))
-                        }
-                        "sum" => Ok(Value::U64(vec.iter().copied().fold(0, u64::wrapping_add))),
-                        "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
-                        "reserve" => {
-                            let cap = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .clamp(0, 16_777_216)
-                                as usize;
-                            if cap > vec.len() {
-                                vec.reserve(cap - vec.len());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Vec method '{}'",
-                            method
-                        ))),
-                    };
+                if let Some(Value::VecHandle(id)) = place {
+                    return self.call_vec(id, method, &eval_args);
                 }
-                if let Some(Value::MapHandle(mid)) = env.get(receiver).cloned() {
+                if let Some(Value::MapHandle(mid)) = place {
                     if method == "keys" {
                         let keys: Vec<MapKey> = self
                             .world
@@ -1319,29 +981,12 @@ impl<'a> Interpreter<'a> {
                             .keys()
                             .cloned()
                             .collect();
-                        if matches!(keys.first(), Some(MapKey::Str(_))) {
-                            let id = self.world.vec_strs.len();
-                            self.world.vec_strs.push(
-                                keys.into_iter()
-                                    .map(|k| match k {
-                                        MapKey::Str(s) => s,
-                                        MapKey::Int(n) => n.to_string(),
-                                    })
-                                    .collect(),
-                            );
-                            return Ok(Value::VecStrHandle(id));
-                        } else {
-                            let id = self.world.vecs.len();
-                            self.world.vecs.push(
-                                keys.into_iter()
-                                    .map(|k| match k {
-                                        MapKey::Int(n) => n,
-                                        MapKey::Str(_) => 0,
-                                    })
-                                    .collect(),
-                            );
-                            return Ok(Value::VecHandle(id));
-                        }
+                        let keys = keys.into_iter().map(|key| match key {
+                            MapKey::Int(n) => Value::U64(n),
+                            MapKey::Str(s) => Value::Str(s),
+                        });
+                        let keys = Vector::literal(&keys.collect::<Vec<_>>())?;
+                        return Ok(self.world.new_vec(keys));
                     }
                     if method == "values" {
                         let vals: Vec<Value> = self
@@ -1352,38 +997,16 @@ impl<'a> Interpreter<'a> {
                             .values()
                             .cloned()
                             .collect();
-                        return match vals.first() {
-                            Some(Value::Str(_)) => {
-                                let id = self.world.vec_strs.len();
-                                self.world.vec_strs.push(
-                                    vals.into_iter()
-                                        .map(|v| match v {
-                                            Value::Str(s) => s,
-                                            other => other.display(),
-                                        })
-                                        .collect(),
-                                );
-                                Ok(Value::VecStrHandle(id))
-                            }
-                            Some(Value::F64(_)) => {
-                                let id = self.world.vec_f64s.len();
-                                self.world.vec_f64s.push(
-                                    vals.into_iter()
-                                        .map(|v| v.as_f64().unwrap_or(0.0))
-                                        .collect(),
-                                );
-                                Ok(Value::VecF64Handle(id))
-                            }
-                            _ => {
-                                let id = self.world.vecs.len();
-                                self.world.vecs.push(
-                                    vals.into_iter()
-                                        .map(|v| v.as_i128().unwrap_or(0) as u64)
-                                        .collect(),
-                                );
-                                Ok(Value::VecHandle(id))
-                            }
+                        let signed = self.world.i64_containers.contains(&Container::Map(mid));
+                        let vals = if signed {
+                            Vector::holding(Elem::I64, &vals)?
+                        } else {
+                            Vector::literal(&vals)?
                         };
+                        return Ok(self.world.new_vec(vals));
+                    }
+                    if method == "reserve" {
+                        return check_map_capacity(&eval_args).map(|()| Value::Unit);
                     }
                     let map =
                         self.world.maps.get_mut(mid).ok_or_else(|| {
@@ -1412,7 +1035,6 @@ impl<'a> Interpreter<'a> {
                         }
                         "has" => Ok(Value::Bool(map.contains_key(&key()?))),
                         "len" => Ok(Value::U64(map.len() as u64)),
-                        "reserve" => Ok(Value::Unit),
                         "remove" => Ok(Value::Bool(map.remove(&key()?).is_some())),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Map method '{}'",
@@ -1420,334 +1042,7 @@ impl<'a> Interpreter<'a> {
                         ))),
                     };
                 }
-                if let Some(Value::VecF64Handle(vid)) = env.get(receiver).cloned() {
-                    let vec = self.world.vec_f64s.get_mut(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
-                    })?;
-                    return match method {
-                        "push" => {
-                            vec.push(float_elem("Vec<f64>", eval_args.first())?);
-                            Ok(Value::Unit)
-                        }
-                        "get" | "get_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            Ok(Value::F64(*vec.get(idx).unwrap_or(&0.0)))
-                        }
-                        "set" | "set_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let v = float_elem("Vec<f64>", eval_args.get(1))?;
-                            if let Some(slot) = vec.get_mut(idx) {
-                                *slot = v;
-                            }
-                            Ok(Value::Unit)
-                        }
-                        "len" => Ok(Value::U64(vec.len() as u64)),
-                        "sort" => {
-                            vec.sort_by(|a, b| a.total_cmp(b));
-                            Ok(Value::Unit)
-                        }
-                        "reverse" => {
-                            vec.reverse();
-                            Ok(Value::Unit)
-                        }
-                        "clear" => {
-                            vec.clear();
-                            Ok(Value::Unit)
-                        }
-                        "contains" => {
-                            let needle = float_elem("Vec<f64>", eval_args.first())?;
-                            Ok(Value::Bool(vec.contains(&needle)))
-                        }
-                        "slice" => {
-                            let s = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .max(0) as usize;
-                            let e = eval_args
-                                .get(1)
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .max(0) as usize;
-                            let sliced = if s < vec.len() && s < e {
-                                vec[s..e.min(vec.len())].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            let id = self.world.vec_f64s.len();
-                            self.world.vec_f64s.push(sliced);
-                            Ok(Value::VecF64Handle(id))
-                        }
-                        "sum" => Ok(Value::F64(vec.iter().copied().sum())),
-                        "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
-                        "reserve" => {
-                            let cap = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .clamp(0, 16_777_216)
-                                as usize;
-                            if cap > vec.len() {
-                                vec.reserve(cap - vec.len());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Vec<f64> method '{}'",
-                            method
-                        ))),
-                    };
-                }
-                if let Some(Value::VecU8Handle(vid)) = env.get(receiver).cloned() {
-                    let vec = self.world.vec_u8s.get_mut(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<u8> handle".into())
-                    })?;
-                    return match method {
-                        "push" => {
-                            vec.push(word_elem("Vec<u8>", eval_args.first())? as u8);
-                            Ok(Value::Unit)
-                        }
-                        "get" | "get_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = *vec.get(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "Vec<u8> index {} out of bounds (len={})",
-                                    idx,
-                                    vec.len()
-                                ))
-                            })?;
-                            Ok(Value::U64(val as u64))
-                        }
-                        "set" | "set_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = word_elem("Vec<u8>", eval_args.get(1))? as u8;
-                            let vlen = vec.len();
-                            let slot = vec.get_mut(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "Vec<u8> set index {} out of bounds (len={})",
-                                    idx, vlen
-                                ))
-                            })?;
-                            *slot = val;
-                            Ok(Value::Unit)
-                        }
-                        "len" => Ok(Value::U64(vec.len() as u64)),
-                        "pop" => Ok(Value::U64(vec.pop().unwrap_or(0) as u64)),
-                        "__freeze_utf8" | "__copy_utf8" => {
-                            let bytes = if method == "__freeze_utf8" {
-                                std::mem::take(vec)
-                            } else {
-                                vec.clone()
-                            };
-                            String::from_utf8(bytes)
-                                .map(Value::Str)
-                                .map_err(|_| RuntimeFault::RuntimeError("invalid UTF-8".into()))
-                        }
-                        "sum" => Ok(Value::U64(vec.iter().map(|&b| b as u64).sum())),
-                        "bytes" => Ok(Value::U64(vec.len() as u64)),
-                        "reserve" => {
-                            let cap = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .clamp(0, 16_777_216)
-                                as usize;
-                            if cap > vec.len() {
-                                vec.reserve(cap - vec.len());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Vec<u8> method '{}'",
-                            method
-                        ))),
-                    };
-                }
-                if let Some(Value::VecF32Handle(vid)) = env.get(receiver).cloned() {
-                    let vec = self.world.vec_f32s.get_mut(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<f32> handle".into())
-                    })?;
-                    return match method {
-                        "push" => {
-                            vec.push(float_elem("Vec<f32>", eval_args.first())? as f32);
-                            Ok(Value::Unit)
-                        }
-                        "get" | "get_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = *vec.get(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "Vec<f32> index {} out of bounds (len={})",
-                                    idx,
-                                    vec.len()
-                                ))
-                            })?;
-                            Ok(Value::F64(val as f64))
-                        }
-                        "set" | "set_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = float_elem("Vec<f32>", eval_args.get(1))?;
-                            let vlen = vec.len();
-                            let slot = vec.get_mut(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "Vec<f32> set index {} out of bounds (len={})",
-                                    idx, vlen
-                                ))
-                            })?;
-                            *slot = val as f32;
-                            Ok(Value::Unit)
-                        }
-                        "len" => Ok(Value::U64(vec.len() as u64)),
-                        "pop" => Ok(Value::F64(vec.pop().unwrap_or(0.0) as f64)),
-                        "sum" => Ok(Value::F64(vec.iter().map(|&x| x as f64).sum())),
-                        "bytes" => Ok(Value::U64((vec.len() * 4) as u64)),
-                        "reserve" => {
-                            let cap = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .clamp(0, 16_777_216)
-                                as usize;
-                            if cap > vec.len() {
-                                vec.reserve(cap - vec.len());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Vec<f32> method '{}'",
-                            method
-                        ))),
-                    };
-                }
-                if let Some(Value::VecStrHandle(vid)) = env.get(receiver).cloned() {
-                    let vec = self.world.vec_strs.get_mut(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
-                    })?;
-                    return match method {
-                        "push" => {
-                            vec.push(str_elem(eval_args.first())?.clone());
-                            Ok(Value::Unit)
-                        }
-                        "get" | "get_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            Ok(Value::Str(vec.get(idx).cloned().unwrap_or_default()))
-                        }
-                        "set" | "set_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let s = str_elem(eval_args.get(1))?.clone();
-                            if let Some(slot) = vec.get_mut(idx) {
-                                *slot = s;
-                            }
-                            Ok(Value::Unit)
-                        }
-                        "len" => Ok(Value::U64(vec.len() as u64)),
-                        "sort" => {
-                            vec.sort();
-                            Ok(Value::Unit)
-                        }
-                        "reverse" => {
-                            vec.reverse();
-                            Ok(Value::Unit)
-                        }
-                        "clear" => {
-                            vec.clear();
-                            Ok(Value::Unit)
-                        }
-                        "contains" => {
-                            let needle = str_elem(eval_args.first())?;
-                            Ok(Value::Bool(vec.contains(needle)))
-                        }
-                        "slice" => {
-                            let s = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .max(0) as usize;
-                            let e = eval_args
-                                .get(1)
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .max(0) as usize;
-                            let sliced = if s < vec.len() && s < e {
-                                vec[s..e.min(vec.len())].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            let id = self.world.vec_strs.len();
-                            self.world.vec_strs.push(sliced);
-                            Ok(Value::VecStrHandle(id))
-                        }
-                        "reserve" => {
-                            let cap = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .clamp(0, 16_777_216)
-                                as usize;
-                            if cap > vec.len() {
-                                vec.reserve(cap - vec.len());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Vec<str> method '{}'",
-                            method
-                        ))),
-                    };
-                }
-                if let Some(Value::VecStructHandle(vid)) = env.get(receiver).cloned() {
-                    let vec = self.world.vec_structs.get_mut(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
-                    })?;
-                    return match method {
-                        "push" => {
-                            if let Some(v) = eval_args.first() {
-                                vec.push(v.clone());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        "reserve" => {
-                            let cap = eval_args
-                                .first()
-                                .and_then(|x| x.as_i128())
-                                .unwrap_or(0)
-                                .clamp(0, 16_777_216)
-                                as usize;
-                            if cap > vec.len() {
-                                vec.reserve(cap - vec.len());
-                            }
-                            Ok(Value::Unit)
-                        }
-                        "get" | "get_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            Ok(vec.get(idx).cloned().unwrap_or(Value::Unit))
-                        }
-                        "set" | "set_unchecked" => {
-                            let idx =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            if let Some(v) = eval_args.get(1) {
-                                if let Some(slot) = vec.get_mut(idx) {
-                                    *slot = v.clone();
-                                }
-                            }
-                            Ok(Value::Unit)
-                        }
-                        "len" => Ok(Value::U64(vec.len() as u64)),
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Vec<struct> method '{}'",
-                            method
-                        ))),
-                    };
-                }
-                if let Some(Value::StrBufHandle(id)) = env.get(receiver).cloned() {
+                if let Some(Value::StrBufHandle(id)) = place {
                     let sb = self.world.strbufs.get_mut(id).ok_or_else(|| {
                         RuntimeFault::RuntimeError("invalid StrBuf handle".into())
                     })?;
@@ -1797,7 +1092,7 @@ impl<'a> Interpreter<'a> {
                         ))),
                     };
                 }
-                if let Some(Value::ChanHandle(cid)) = env.get(receiver).cloned() {
+                if let Some(Value::ChanHandle(cid)) = place {
                     if method == "recv" {
                         self.wait_for_message(cid)?;
                     }
@@ -1821,7 +1116,7 @@ impl<'a> Interpreter<'a> {
                         ))),
                     };
                 }
-                if let Some(Value::TensorPtr(tp)) = env.get(receiver).cloned() {
+                if let Some(Value::TensorPtr(tp)) = place {
                     let p = tp as *mut c_void;
                     return match method {
                         "rows" => Ok(Value::U64(unsafe {
@@ -1956,7 +1251,7 @@ impl<'a> Interpreter<'a> {
                         ))),
                     };
                 }
-                if let Some(recv_val) = env.get(receiver).cloned() {
+                if let Some(recv_val) = place {
                     let tname = match &recv_val {
                         Value::Struct(n, _) | Value::Variant(n, _, _) => Some(n.clone()),
                         _ => None,
@@ -2024,15 +1319,14 @@ impl<'a> Interpreter<'a> {
                     return Ok(res);
                 }
                 // Dynamic Algebraic Effect Handler dispatch!
-                let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {
-                    if eff == receiver {
-                        arms.iter().find(|a| a.op_name == method).cloned()
-                    } else {
-                        None
-                    }
-                });
-                if let Some(arm) = matched_arm {
-                    let mut arm_env = env.clone();
+                let handlers = self.handlers.iter().enumerate().rev();
+                let matched_arm = handlers
+                    .filter(|(_, handler)| handler.effect == receiver)
+                    .find_map(|(nth, handler)| {
+                        let arm = handler.arms.iter().find(|a| a.op_name == method)?;
+                        Some((nth, arm.clone(), handler.env.clone()))
+                    });
+                if let Some((nth, arm, mut arm_env)) = matched_arm {
                     let (param_tys, ret_ty) = match self.types.effect_op(receiver, method) {
                         Some(op) => (
                             op.params.iter().map(|p| p.ty.clone()).collect(),
@@ -2044,8 +1338,12 @@ impl<'a> Interpreter<'a> {
                         let val = self.conform_opt(val, param_tys.get(i));
                         arm_env.insert(pname.clone(), val);
                     }
-                    let v = self.eval_own_body(&arm.body, &mut arm_env, old_env, old_tables)?;
-                    return Ok(self.conform_opt(v, ret_ty.as_ref()));
+                    // The arm is outside of its own `handle`.
+                    let inner = self.handlers.split_off(nth);
+                    let v = self.eval_own_body(&arm.body, &mut arm_env);
+                    self.handlers.truncate(nth);
+                    self.handlers.extend(inner);
+                    return Ok(self.conform_opt(v?, ret_ty.as_ref()));
                 }
                 Err(RuntimeFault::RuntimeError(format!(
                     "unsupported method call '{}.{}'",

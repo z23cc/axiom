@@ -1,4 +1,3 @@
-use super::methods::{float_elem, str_elem, word_elem};
 use super::*;
 
 impl<'a> Interpreter<'a> {
@@ -21,10 +20,8 @@ impl<'a> Interpreter<'a> {
         &mut self,
         body: &Expr,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
-        match self.eval_expr(body, env, old_env, old_tables) {
+        match self.eval_expr(body, env) {
             Err(RuntimeFault::ReturnFromExpr(v)) => Ok(*v),
             Err(RuntimeFault::BreakFromExpr | RuntimeFault::ContinueFromExpr) => Ok(Value::Unit),
             res => res,
@@ -66,9 +63,9 @@ impl<'a> Interpreter<'a> {
                     let mut v = match value {
                         Expr::VecLit { elems, .. } => {
                             self.tick()?;
-                            self.eval_vec_lit(elems, ty.as_ref(), env, None, None)?
+                            self.eval_vec_lit(elems, ty.as_ref(), env)?
                         }
-                        _ => self.eval_expr(value, env, None, None)?,
+                        _ => self.eval_expr(value, env)?,
                     };
                     if let Some(ty) = ty {
                         v = self.conform(v, ty);
@@ -98,7 +95,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Stmt::Return { value, .. } => {
                     let v = match value {
-                        Some(e) => self.eval_expr(e, env, None, None)?,
+                        Some(e) => self.eval_expr(e, env)?,
                         None => Value::Unit,
                     };
                     return Ok(ControlFlow::Return(v));
@@ -107,7 +104,7 @@ impl<'a> Interpreter<'a> {
                     err_name, message, ..
                 } => {
                     let m = match message {
-                        Some(e) => Some(self.eval_expr(e, env, None, None)?.display()),
+                        Some(e) => Some(self.eval_expr(e, env)?.display()),
                         None => None,
                     };
                     return Err(RuntimeFault::DeclaredFail(err_name.clone(), m));
@@ -118,7 +115,7 @@ impl<'a> Interpreter<'a> {
                     else_blk,
                     span,
                 } => {
-                    let c = self.eval_expr(cond, env, None, None)?;
+                    let c = self.eval_expr(cond, env)?;
                     let taken = c.as_bool() == Some(true);
                     self.observe_condition(cond, taken);
                     if self.world.trace_enabled {
@@ -142,28 +139,49 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Stmt::While {
-                    cond, body, span, ..
-                } => loop {
-                    let taken = self.eval_expr(cond, env, None, None)?.as_bool() == Some(true);
-                    self.observe_condition(cond, taken);
-                    if !taken {
-                        break;
+                    cond,
+                    invariants,
+                    decreases,
+                    body,
+                    span,
+                } => {
+                    let mut measure = None;
+                    loop {
+                        for invariant in invariants {
+                            if self.eval_own_body(invariant, env)?.as_bool() != Some(true) {
+                                let clause = fmt::format_expr(invariant);
+                                return Err(RuntimeFault::InvariantViolated(clause));
+                            }
+                        }
+                        let taken = self.eval_expr(cond, env)?.as_bool() == Some(true);
+                        self.observe_condition(cond, taken);
+                        if !taken {
+                            break;
+                        }
+                        if let Some(decreases) = decreases {
+                            let now = self.eval_own_body(decreases, env)?.as_i128().unwrap_or(0);
+                            if now < 0 || measure.is_some_and(|before| now >= before) {
+                                let clause = fmt::format_expr(decreases);
+                                return Err(RuntimeFault::DecreasesViolated(clause));
+                            }
+                            measure = Some(now);
+                        }
+                        self.tick()?;
+                        if self.world.trace_enabled {
+                            self.world.record_trace(
+                                span.line,
+                                "while",
+                                format!("loop ({}) => true", fmt::format_expr(cond)),
+                                env,
+                            );
+                        }
+                        match self.exec_block(body, env)? {
+                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                            ControlFlow::Break => break,
+                            ControlFlow::Continue | ControlFlow::Normal(_) => {}
+                        }
                     }
-                    self.tick()?;
-                    if self.world.trace_enabled {
-                        self.world.record_trace(
-                            span.line,
-                            "while",
-                            format!("loop ({}) => true", fmt::format_expr(cond)),
-                            env,
-                        );
-                    }
-                    match self.exec_block(body, env)? {
-                        ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
-                        ControlFlow::Break => break,
-                        ControlFlow::Continue | ControlFlow::Normal(_) => {}
-                    }
-                },
+                }
                 Stmt::ForRange {
                     var,
                     start,
@@ -178,11 +196,8 @@ impl<'a> Interpreter<'a> {
                     body,
                     ..
                 } => {
-                    let s = self
-                        .eval_expr(start, env, None, None)?
-                        .as_i128()
-                        .unwrap_or(0) as u64;
-                    let e = self.eval_expr(end, env, None, None)?.as_i128().unwrap_or(0) as u64;
+                    let s = self.eval_expr(start, env)?.as_i128().unwrap_or(0) as u64;
+                    let e = self.eval_expr(end, env)?.as_i128().unwrap_or(0) as u64;
                     for i in s..e {
                         self.tick()?;
                         if let Some(probe) = &mut self.probe {
@@ -229,12 +244,12 @@ impl<'a> Interpreter<'a> {
                 Stmt::Break(_) => return Ok(ControlFlow::Break),
                 Stmt::Continue(_) => return Ok(ControlFlow::Continue),
                 Stmt::ExprStmt { expr, .. } => {
-                    let _ = self.eval_expr(expr, env, None, None)?;
+                    let _ = self.eval_expr(expr, env)?;
                 }
             }
         }
         if let Some(ref tail) = blk.tail {
-            let v = self.eval_expr(tail, env, None, None)?;
+            let v = self.eval_expr(tail, env)?;
             Ok(ControlFlow::Normal(v))
         } else {
             Ok(ControlFlow::Normal(Value::Unit))
@@ -249,56 +264,9 @@ impl<'a> Interpreter<'a> {
         body: &Block,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
-        let iv = self.eval_expr(iter, env, None, None)?;
-        let items: Vec<Value> = match iv {
-            Value::VecHandle(vid) => self
-                .world
-                .vecs
-                .get(vid)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(Value::U64)
-                .collect(),
-            Value::VecF64Handle(vid) => self
-                .world
-                .vec_f64s
-                .get(vid)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(Value::F64)
-                .collect(),
-            Value::VecStrHandle(vid) => self
-                .world
-                .vec_strs
-                .get(vid)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(Value::Str)
-                .collect(),
-            Value::VecU8Handle(vid) => self
-                .world
-                .vec_u8s
-                .get(vid)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| Value::U64(b as u64))
-                .collect(),
-            Value::VecF32Handle(vid) => self
-                .world
-                .vec_f32s
-                .get(vid)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|x| Value::F64(x as f64))
-                .collect(),
-            Value::VecStructHandle(vid) => {
-                self.world.vec_structs.get(vid).cloned().unwrap_or_default()
-            }
+        let iv = self.eval_expr(iter, env)?;
+        let items = match iv {
+            Value::VecHandle(id) => self.world.vecs[id].clone(),
             other => {
                 return Err(RuntimeFault::RuntimeError(format!(
                     "cannot iterate over {}",
@@ -306,7 +274,8 @@ impl<'a> Interpreter<'a> {
                 )));
             }
         };
-        for (index, item) in items.into_iter().enumerate() {
+        for index in 0.. {
+            let Some(item) = items.at(index) else { break };
             self.tick()?;
             if let Some(probe) = &mut self.probe {
                 probe.decision(
@@ -334,9 +303,9 @@ impl<'a> Interpreter<'a> {
         span: Span,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<(), RuntimeFault> {
-        let rhs = self.eval_expr(value, env, None, None)?;
         match target {
             LValue::Var(vname, _) => {
+                let rhs = self.eval_expr(value, env)?;
                 let new_v = if op == AssignOp::Assign {
                     rhs
                 } else {
@@ -362,6 +331,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             LValue::Field { base, field, .. } => {
+                let rhs = self.eval_expr(value, env)?;
                 let label = format!("{}.{}", base, field);
                 let old_val = match env.get(base) {
                     Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) => {
@@ -385,7 +355,8 @@ impl<'a> Interpreter<'a> {
             LValue::TableField {
                 table, key, field, ..
             } => {
-                let kval = self.eval_expr(key, env, None, None)?;
+                let rhs = self.eval_expr(value, env)?;
+                let kval = self.eval_expr(key, env)?;
                 let idx = kval.row_index()?;
                 let label = format!("{}[{}].{}", table, idx, field);
                 let rows = self.world.tables.get_mut(table).ok_or_else(|| {
@@ -422,124 +393,33 @@ impl<'a> Interpreter<'a> {
                 }
             }
             LValue::Index { base, index, .. } => {
-                let iv = self.eval_expr(index, env, None, None)?;
                 let bval = env.get(base).cloned().ok_or_else(|| {
                     RuntimeFault::RuntimeError(format!("undefined collection '{}'", base))
                 })?;
+                let iv = self.eval_expr(index, env)?;
                 match bval {
-                    Value::VecHandle(vid) => {
-                        let idx = iv.as_i128().unwrap_or(0) as usize;
-                        let v = self.world.vecs.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec handle".into())
-                        })?;
-                        if idx >= v.len() {
-                            return Err(RuntimeFault::RuntimeError(format!(
-                                "Vec index {} out of bounds (len={})",
-                                idx,
-                                v.len()
-                            )));
-                        }
-                        let old = Value::U64(v[idx]);
-                        let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        v[idx] = word_elem("Vec", Some(&nv))?;
-                    }
-                    Value::VecF64Handle(vid) => {
-                        let idx = iv.as_i128().unwrap_or(0) as usize;
-                        let v = self.world.vec_f64s.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
-                        })?;
-                        if idx >= v.len() {
-                            return Err(RuntimeFault::RuntimeError(format!(
-                                "Vec<f64> index {} out of bounds (len={})",
-                                idx,
-                                v.len()
-                            )));
-                        }
-                        let rhs = float_elem("Vec<f64>", Some(&rhs))?;
-                        let nv = match op {
-                            AssignOp::Assign => rhs,
-                            AssignOp::AddAssign => v[idx] + rhs,
-                            AssignOp::SubAssign => v[idx] - rhs,
+                    Value::VecHandle(id) => {
+                        let index = arg_u64(&[iv], 0);
+                        let new = if op == AssignOp::Assign {
+                            self.eval_expr(value, env)?
+                        } else {
+                            let old = self.world.vecs[id].get(index)?;
+                            let rhs = self.eval_expr(value, env)?;
+                            apply_assign_op(&old, op, &rhs, base)?
                         };
-                        v[idx] = nv;
+                        self.world.vecs[id].set(index, &new)?;
                     }
-                    Value::VecStrHandle(vid) => {
-                        let idx = iv.as_i128().unwrap_or(0) as usize;
-                        let v = self.world.vec_strs.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
-                        })?;
-                        if idx >= v.len() {
-                            return Err(RuntimeFault::RuntimeError(format!(
-                                "Vec<str> index {} out of bounds (len={})",
-                                idx,
-                                v.len()
-                            )));
-                        }
-                        v[idx] = str_elem(Some(&rhs))?.clone();
-                    }
-                    Value::VecU8Handle(vid) => {
-                        let idx = iv.as_i128().unwrap_or(0) as usize;
-                        let v = self.world.vec_u8s.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec<u8> handle".into())
-                        })?;
-                        if idx >= v.len() {
-                            return Err(RuntimeFault::RuntimeError(format!(
-                                "Vec<u8> index {} out of bounds (len={})",
-                                idx,
-                                v.len()
-                            )));
-                        }
-                        let old = Value::U64(v[idx] as u64);
-                        let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        v[idx] = word_elem("Vec<u8>", Some(&nv))? as u8;
-                    }
-                    Value::VecF32Handle(vid) => {
-                        let idx = iv.as_i128().unwrap_or(0) as usize;
-                        let v = self.world.vec_f32s.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec<f32> handle".into())
-                        })?;
-                        if idx >= v.len() {
-                            return Err(RuntimeFault::RuntimeError(format!(
-                                "Vec<f32> index {} out of bounds (len={})",
-                                idx,
-                                v.len()
-                            )));
-                        }
-                        let cur = v[idx] as f64;
-                        let rhs = float_elem("Vec<f32>", Some(&rhs))?;
-                        let nv = match op {
-                            AssignOp::Assign => rhs,
-                            AssignOp::AddAssign => cur + rhs,
-                            AssignOp::SubAssign => cur - rhs,
+                    Value::MapHandle(id) => {
+                        let key = MapKey::new(iv)?;
+                        let new = if op == AssignOp::Assign {
+                            self.eval_expr(value, env)?
+                        } else {
+                            let stored = self.world.maps[id].get(&key).cloned();
+                            let old = self.world.element(Container::Map(id), stored);
+                            let rhs = self.eval_expr(value, env)?;
+                            apply_assign_op(&old, op, &rhs, base)?
                         };
-                        v[idx] = nv as f32;
-                    }
-                    Value::VecStructHandle(vid) => {
-                        let idx = iv.as_i128().unwrap_or(0) as usize;
-                        let v = self.world.vec_structs.get_mut(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
-                        })?;
-                        if idx >= v.len() {
-                            return Err(RuntimeFault::RuntimeError(format!(
-                                "Vec<struct> index {} out of bounds (len={})",
-                                idx,
-                                v.len()
-                            )));
-                        }
-                        v[idx] = rhs;
-                    }
-                    Value::MapHandle(mid) => {
-                        let k = MapKey::new(iv)?;
-                        let stored = self
-                            .world
-                            .maps
-                            .get(mid)
-                            .ok_or_else(|| RuntimeFault::RuntimeError("invalid Map handle".into()))?
-                            .get(&k)
-                            .cloned();
-                        let old = self.world.element(Container::Map(mid), stored);
-                        let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        self.world.maps[mid].insert(k, nv);
+                        self.world.maps[id].insert(key, new);
                     }
                     _ => {
                         return Err(RuntimeFault::RuntimeError(format!(

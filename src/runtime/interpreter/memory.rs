@@ -12,11 +12,6 @@ use crate::backend::jit_rt::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Container {
     Vec(usize),
-    VecF64(usize),
-    VecStr(usize),
-    VecU8(usize),
-    VecF32(usize),
-    VecStruct(usize),
     Map(usize),
     Chan(usize),
     StrBuf(usize),
@@ -26,11 +21,6 @@ impl Value {
     pub(super) fn container(&self) -> Option<Container> {
         Some(match self {
             Value::VecHandle(id) => Container::Vec(*id),
-            Value::VecF64Handle(id) => Container::VecF64(*id),
-            Value::VecStrHandle(id) => Container::VecStr(*id),
-            Value::VecU8Handle(id) => Container::VecU8(*id),
-            Value::VecF32Handle(id) => Container::VecF32(*id),
-            Value::VecStructHandle(id) => Container::VecStruct(*id),
             Value::MapHandle(id) => Container::Map(*id),
             Value::ChanHandle(id) => Container::Chan(*id),
             Value::StrBufHandle(id) => Container::StrBuf(*id),
@@ -64,9 +54,6 @@ impl Counters {
 pub(super) struct Owners {
     /// The number of owners of each container. The runtime counts the containers in here as live.
     count: BTreeMap<Container, usize>,
-    /// The vector that a place holds instead of one it was given, see `retype_vec`. Whoever gave
-    /// the old one may still have to drop it.
-    retyped: BTreeMap<Container, Container>,
     /// The counters when the program started. Other programs ran in this thread before.
     start: Counters,
 }
@@ -75,7 +62,6 @@ impl Default for Owners {
     fn default() -> Self {
         Owners {
             count: BTreeMap::new(),
-            retyped: BTreeMap::new(),
             start: Counters::now(),
         }
     }
@@ -108,19 +94,15 @@ impl VirtualWorld {
         }
     }
 
-    pub(super) fn new_vec(&mut self, ty: &str) -> Value {
-        let vec = self.empty_vec(ty);
+    pub(super) fn new_vec(&mut self, vec: Vector) -> Value {
+        let vec = self.new_stage(vec);
         self.own(vec)
     }
 
-    /// What a `map` or `filter` returns. Nobody owns the vector of a `merged` one.
-    pub(super) fn stage_vec(&mut self, items: Vec<u64>, merged: bool) -> Value {
-        self.vecs.push(items);
-        let vec = Value::VecHandle(self.vecs.len() - 1);
-        if merged {
-            return vec;
-        }
-        self.own(vec)
+    /// A vector that nobody owns, because a native program does not make it.
+    pub(super) fn new_stage(&mut self, vec: Vector) -> Value {
+        self.vecs.push(vec);
+        Value::VecHandle(self.vecs.len() - 1)
     }
 
     pub(super) fn new_map(&mut self) -> Value {
@@ -139,79 +121,45 @@ impl VirtualWorld {
         self.own(Value::StrBufHandle(self.strbufs.len() - 1))
     }
 
-    fn empty_vec(&mut self, ty: &str) -> Value {
-        match ty {
-            "Vec" | "Vec<u64>" => {
-                self.vecs.push(Vec::new());
-                Value::VecHandle(self.vecs.len() - 1)
-            }
-            "Vec<f64>" => {
-                self.vec_f64s.push(Vec::new());
-                Value::VecF64Handle(self.vec_f64s.len() - 1)
-            }
-            "Vec<str>" => {
-                self.vec_strs.push(Vec::new());
-                Value::VecStrHandle(self.vec_strs.len() - 1)
-            }
-            "Vec<u8>" => {
-                self.vec_u8s.push(Vec::new());
-                Value::VecU8Handle(self.vec_u8s.len() - 1)
-            }
-            "Vec<f32>" => {
-                self.vec_f32s.push(Vec::new());
-                Value::VecF32Handle(self.vec_f32s.len() - 1)
-            }
-            _ => {
-                self.vec_structs.push(Vec::new());
-                Value::VecStructHandle(self.vec_structs.len() - 1)
-            }
-        }
-    }
-
-    /// Whether `v` is a vector that a place of type `ty` holds as another one: `Vec.new()` does
-    /// not say what the vector is for, and `[1, 2]` is no `Vec<u8>` by itself.
-    pub(super) fn is_untyped_vec(&self, v: &Value, ty: &str) -> bool {
+    /// `v` with its own copy of every container in it. Nobody owns the copies.
+    pub(super) fn copy_of(&mut self, v: &Value) -> Value {
         match v {
-            Value::VecHandle(id) => ty == "Vec<u8>" || self.vecs[*id].is_empty(),
-            Value::VecF64Handle(_) => ty == "Vec<f32>",
-            _ => false,
-        }
-    }
-
-    /// A vector of type `ty` in the place of `untyped`.
-    pub(super) fn retype_vec(&mut self, untyped: &Value, ty: &str) -> Value {
-        let vec = self.empty_vec(ty);
-        match (untyped, &vec) {
-            (Value::VecHandle(from), Value::VecU8Handle(to)) => {
-                self.vec_u8s[*to] = self.vecs[*from].iter().map(|&n| n as u8).collect();
+            Value::VecHandle(id) => {
+                let vec = self.vecs[*id].clone();
+                let items: Vec<_> = vec.items().iter().map(|item| self.copy_of(item)).collect();
+                self.new_stage(vec.with_items(items))
             }
-            (Value::VecF64Handle(from), Value::VecF32Handle(to)) => {
-                self.vec_f32s[*to] = self.vec_f64s[*from].iter().map(|&n| n as f32).collect();
+            Value::MapHandle(id) => {
+                let map = self.maps[*id].clone();
+                let copy = map.iter().map(|(key, v)| (key.clone(), self.copy_of(v)));
+                let copy = copy.collect();
+                self.maps.push(copy);
+                let copy = Value::MapHandle(self.maps.len() - 1);
+                self.reassign(Some(v), copy)
             }
-            _ => {}
-        }
-        if let (Some(old), Some(new)) = (untyped.container(), vec.container()) {
-            if let Some(owners) = self.owners.count.remove(&old) {
-                self.owners.count.insert(new, owners);
-                self.owners.retyped.insert(old, new);
+            Value::StrBufHandle(id) => {
+                self.strbufs.push(self.strbufs[*id].clone());
+                Value::StrBufHandle(self.strbufs.len() - 1)
             }
+            Value::Struct(name, fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|(name, v)| (name.clone(), self.copy_of(v)));
+                Value::Struct(name.clone(), fields.collect())
+            }
+            Value::Variant(name, variant, fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|(name, v)| (name.clone(), self.copy_of(v)));
+                Value::Variant(name.clone(), variant.clone(), fields.collect())
+            }
+            v => v.clone(),
         }
-        vec
     }
 
     /// Counts the new container `v`, which has one owner. An arena frees its vectors and maps itself.
-    pub(super) fn own(&mut self, v: Value) -> Value {
-        let in_arena = matches!(
-            v,
-            Value::VecHandle(_)
-                | Value::VecF64Handle(_)
-                | Value::VecStrHandle(_)
-                | Value::VecU8Handle(_)
-                | Value::VecF32Handle(_)
-                | Value::VecStructHandle(_)
-                | Value::MapHandle(_)
-                | Value::StrBufHandle(_)
-        ) && tasks::in_arena();
+    fn own(&mut self, v: Value) -> Value {
+        let in_arena = !matches!(v, Value::ChanHandle(_)) && tasks::in_arena();
         if let Some(container) = v.container().filter(|_| !in_arena) {
             self.owners.count.insert(container, 1);
             unsafe { ax_mem_track_alloc() };
@@ -231,12 +179,9 @@ impl VirtualWorld {
         if let Value::TensorPtr(p) = v {
             unsafe { axiom_tensor_drop(*p as *mut c_void) };
         }
-        let Some(mut container) = v.container() else {
+        let Some(container) = v.container() else {
             return;
         };
-        while let Some(new) = self.owners.retyped.get(&container) {
-            container = *new;
-        }
         if let Some(owners) = self.owners.count.get_mut(&container) {
             *owners -= 1;
             if *owners == 0 {

@@ -23,7 +23,7 @@ impl Interpreter<'_> {
         let value = self.place(value, ty);
         let mut env = BTreeMap::from([("self".to_string(), value)]);
         self.world.steps = 0;
-        let holds = self.eval_own_body(predicate, &mut env, None, None);
+        let holds = self.eval_own_body(predicate, &mut env);
         matches!(holds, Ok(Value::Bool(true)))
     }
 
@@ -94,40 +94,10 @@ impl Interpreter<'_> {
     }
 
     fn place_vec(&mut self, items: &[Input], name: &str) -> Value {
-        let elem = vec_elem_ty(name).unwrap_or(TypeExpr::U64);
-        let kind = match (name, self.types.resolve(&elem)) {
-            ("Vec<u8>" | "Vec<f32>", _) => name,
-            (_, TypeExpr::F64) => "Vec<f64>",
-            (_, TypeExpr::Str) => "Vec<str>",
-            (_, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_)) => "Vec",
-            _ => name,
-        };
-        let vec = self.world.new_vec(kind);
-        for item in items {
-            let item = self.place(item, &elem);
-            match vec {
-                Value::VecHandle(id) => {
-                    let word = item.as_i128().or(item.as_bool().map(i128::from));
-                    self.world.vecs[id].push(word.unwrap_or(0) as u64);
-                }
-                Value::VecU8Handle(id) => {
-                    self.world.vec_u8s[id].push(item.as_i128().unwrap_or(0) as u8)
-                }
-                Value::VecF64Handle(id) => {
-                    self.world.vec_f64s[id].push(item.as_f64().unwrap_or(0.0))
-                }
-                Value::VecF32Handle(id) => {
-                    self.world.vec_f32s[id].push(item.as_f64().unwrap_or(0.0) as f32)
-                }
-                Value::VecStrHandle(id) => {
-                    if let Value::Str(s) = item {
-                        self.world.vec_strs[id].push(s);
-                    }
-                }
-                Value::VecStructHandle(id) => self.world.vec_structs[id].push(item),
-                _ => unreachable!("`new_vec` makes a vector"),
-            }
-        }
-        vec
+        let ty = vec_elem_ty(name).unwrap_or(TypeExpr::U64);
+        let elem = Elem::of(&self.types, name).unwrap_or(Elem::U64);
+        let items: Vec<_> = items.iter().map(|item| self.place(item, &ty)).collect();
+        let vec = Vector::holding(elem, &items).expect("an input has its declared type");
+        self.world.new_vec(vec)
     }
 }

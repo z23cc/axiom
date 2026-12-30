@@ -256,10 +256,12 @@ fn make(n: u64) -> Bytes {
     let Value::Struct(_, fields) = result else {
         panic!("expected Bytes, got {result:?}");
     };
-    let Some(Value::VecU8Handle(index)) = fields.get("data") else {
+    let Some(Value::VecHandle(index)) = fields.get("data") else {
         panic!("expected packed Bytes.data, got {fields:?}");
     };
-    assert_eq!(interp.world.vec_u8s[*index], [0, 255, 128]);
+    let data = &interp.world.vecs[*index];
+    assert_eq!(data.elem(), axiom::runtime::interpreter::Elem::U8);
+    assert_eq!(data.items(), [0, 255, 128].map(Value::U64));
 }
 
 case!(

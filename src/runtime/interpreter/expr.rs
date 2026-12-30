@@ -1,14 +1,10 @@
-use super::methods::{float_elem, str_elem, word_elem};
 use super::*;
-use crate::verify::expr_ty::vec_elem_ty;
 
 impl<'a> Interpreter<'a> {
     pub(super) fn eval_expr(
         &mut self,
         expr: &Expr,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         self.tick()?;
         match expr {
@@ -38,19 +34,16 @@ impl<'a> Interpreter<'a> {
                 .or_else(|| self.fns.contains_key(n).then(|| Value::FnRef(n.clone())))
                 .ok_or_else(|| RuntimeFault::RuntimeError(format!("unknown var '{}'", n))),
             Expr::Old(inner, _) => {
-                let mut oe = old_env.cloned().unwrap_or_else(|| env.clone());
-                let saved_tables = self.world.tables.clone();
-                if let Some(ot) = old_tables {
-                    self.world.tables = ot.clone();
+                let on_entry = self.on_entry.iter().find(|(old, _)| *old == **inner);
+                match on_entry {
+                    Some((_, value)) => value.clone(),
+                    None => self.eval_expr(inner, env),
                 }
-                let res = self.eval_expr(inner, &mut oe, old_env, old_tables);
-                self.world.tables = saved_tables;
-                res
             }
             Expr::Unary {
                 op, expr: inner, ..
             } => {
-                let v = self.eval_expr(inner, env, old_env, old_tables)?;
+                let v = self.eval_expr(inner, env)?;
                 match op {
                     UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
                     UnaryOp::Neg => match v {
@@ -62,13 +55,11 @@ impl<'a> Interpreter<'a> {
                     },
                 }
             }
-            Expr::Binary { op, lhs, rhs, .. } => {
-                self.eval_binary(*op, lhs, rhs, expr, env, old_env, old_tables)
-            }
+            Expr::Binary { op, lhs, rhs, .. } => self.eval_binary(*op, lhs, rhs, expr, env),
             Expr::FieldAccess {
                 expr: inner, field, ..
             } => {
-                let base = self.eval_expr(inner, env, old_env, old_tables)?;
+                let base = self.eval_expr(inner, env)?;
                 match base {
                     Value::Struct(_, fs) | Value::Variant(_, _, fs) => {
                         fs.get(field).cloned().ok_or_else(|| {
@@ -82,13 +73,11 @@ impl<'a> Interpreter<'a> {
                     ))),
                 }
             }
-            Expr::TableIndex { table, key, .. } => {
-                self.eval_table_index(table, key, env, old_env, old_tables)
-            }
+            Expr::TableIndex { table, key, .. } => self.eval_table_index(table, key, env),
             Expr::StructLit { name, fields, .. } => {
                 let mut map = BTreeMap::new();
                 for (k, v) in fields {
-                    let v = self.eval_expr(v, env, old_env, old_tables)?;
+                    let v = self.eval_expr(v, env)?;
                     let ty = self.types.field(name, k).cloned();
                     map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
                 }
@@ -102,31 +91,29 @@ impl<'a> Interpreter<'a> {
             } => {
                 let mut map = BTreeMap::new();
                 for (k, v) in fields {
-                    let v = self.eval_expr(v, env, old_env, old_tables)?;
+                    let v = self.eval_expr(v, env)?;
                     let ty = self.types.variant_field(typestate, variant, k).cloned();
                     map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
                 }
                 Ok(Value::Variant(typestate.clone(), variant.clone(), map))
             }
-            Expr::Call { callee, args, .. } => {
-                self.eval_call(callee, args, env, old_env, old_tables)
-            }
+            Expr::Call { callee, args, .. } => self.eval_call(callee, args, env),
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
                 ..
-            } => self.eval_method_call(receiver, method, args, env, old_env, old_tables),
+            } => self.eval_method_call(receiver, method, args, env),
             Expr::MethodCallExpr {
                 receiver,
                 method,
                 args,
                 ..
             } => {
-                let recv_val = self.eval_expr(receiver, env, old_env, old_tables)?;
+                let recv_val = self.eval_expr(receiver, env)?;
                 let tmp_name = format!("__ax_recv_expr_{}__", env.len());
                 let saved = env.insert(tmp_name.clone(), recv_val);
-                let res = self.eval_method_call(&tmp_name, method, args, env, old_env, old_tables);
+                let res = self.eval_method_call(&tmp_name, method, args, env);
                 let updated = env.remove(&tmp_name);
                 if let Some(prev) = saved {
                     env.insert(tmp_name, prev);
@@ -141,7 +128,7 @@ impl<'a> Interpreter<'a> {
                 res
             }
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
-                self.eval_expr(inner, env, old_env, old_tables)
+                self.eval_expr(inner, env)
             }
             Expr::TierRpc { body, .. } => match self.exec_block(body, env)? {
                 ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
@@ -149,14 +136,14 @@ impl<'a> Interpreter<'a> {
             },
             Expr::Match {
                 scrutinee, arms, ..
-            } => self.eval_match(scrutinee, arms, env, old_env, old_tables),
+            } => self.eval_match(scrutinee, arms, env),
             Expr::IfExpr {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                let c = self.eval_expr(cond, env, old_env, old_tables)?;
+                let c = self.eval_expr(cond, env)?;
                 self.observe_condition(cond, c.as_bool() == Some(true));
                 let (blk, other) = if c.as_bool() == Some(true) {
                     (then_blk, else_blk)
@@ -173,8 +160,12 @@ impl<'a> Interpreter<'a> {
             Expr::Handle {
                 body, effect, arms, ..
             } => {
-                self.handlers.push((effect.clone(), arms.clone()));
-                let res = self.eval_expr(body, env, old_env, old_tables);
+                self.handlers.push(Handler {
+                    effect: effect.clone(),
+                    arms: arms.clone(),
+                    env: env.clone(),
+                });
+                let res = self.eval_expr(body, env);
                 self.handlers.pop();
                 res
             }
@@ -185,12 +176,10 @@ impl<'a> Interpreter<'a> {
                 let captured = Arc::new(env.clone());
                 Ok(Value::ClosureVal(params.clone(), body.clone(), captured))
             }
-            Expr::Comptime { expr: inner, .. } => {
-                self.eval_own_body(inner, env, old_env, old_tables)
-            }
-            Expr::Try { expr: inner, .. } => self.eval_try(inner, env, old_env, old_tables),
-            Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env, old_env, old_tables),
-            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, None, env, old_env, old_tables),
+            Expr::Comptime { expr: inner, .. } => self.eval_own_body(inner, env),
+            Expr::Try { expr: inner, .. } => self.eval_try(inner, env),
+            Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env),
+            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, None, env),
         }
     }
 
@@ -199,10 +188,8 @@ impl<'a> Interpreter<'a> {
         &mut self,
         inner: &Expr,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
-        let v = self.eval_expr(inner, env, old_env, old_tables)?;
+        let v = self.eval_expr(inner, env)?;
         if let Value::Variant(ref ts, ref variant, ref fields) = v {
             if let Some(kind) = self.types.classify_try_ty(&TypeExpr::Named(ts.clone())) {
                 match (kind, variant.as_str()) {
@@ -235,97 +222,11 @@ impl<'a> Interpreter<'a> {
         table: &str,
         key: &Expr,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
-        let kv = self.eval_expr(key, env, old_env, old_tables)?;
+        let kv = self.eval_expr(key, env)?;
         if let Some(bval) = env.get(table).cloned() {
             return match bval {
-                Value::VecHandle(vid) => {
-                    let idx = kv.as_i128().unwrap_or(0) as usize;
-                    let v =
-                        self.world.vecs.get(vid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Vec handle".into())
-                        })?;
-                    let val = *v.get(idx).ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!(
-                            "Vec index {} out of bounds (len={})",
-                            idx,
-                            v.len()
-                        ))
-                    })?;
-                    Ok(Value::U64(val))
-                }
-                Value::VecF64Handle(vid) => {
-                    let idx = kv.as_i128().unwrap_or(0) as usize;
-                    let v = self.world.vec_f64s.get(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
-                    })?;
-                    let val = *v.get(idx).ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!(
-                            "Vec<f64> index {} out of bounds (len={})",
-                            idx,
-                            v.len()
-                        ))
-                    })?;
-                    Ok(Value::F64(val))
-                }
-                Value::VecStrHandle(vid) => {
-                    let idx = kv.as_i128().unwrap_or(0) as usize;
-                    let v = self.world.vec_strs.get(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
-                    })?;
-                    let val = v.get(idx).cloned().ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!(
-                            "Vec<str> index {} out of bounds (len={})",
-                            idx,
-                            v.len()
-                        ))
-                    })?;
-                    Ok(Value::Str(val))
-                }
-                Value::VecU8Handle(vid) => {
-                    let idx = kv.as_i128().unwrap_or(0) as usize;
-                    let v = self.world.vec_u8s.get(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<u8> handle".into())
-                    })?;
-                    let val = *v.get(idx).ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!(
-                            "Vec<u8> index {} out of bounds (len={})",
-                            idx,
-                            v.len()
-                        ))
-                    })?;
-                    Ok(Value::U64(val as u64))
-                }
-                Value::VecF32Handle(vid) => {
-                    let idx = kv.as_i128().unwrap_or(0) as usize;
-                    let v = self.world.vec_f32s.get(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<f32> handle".into())
-                    })?;
-                    let val = *v.get(idx).ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!(
-                            "Vec<f32> index {} out of bounds (len={})",
-                            idx,
-                            v.len()
-                        ))
-                    })?;
-                    Ok(Value::F64(val as f64))
-                }
-                Value::VecStructHandle(vid) => {
-                    let idx = kv.as_i128().unwrap_or(0) as usize;
-                    let v = self.world.vec_structs.get(vid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
-                    })?;
-                    let val = v.get(idx).cloned().ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!(
-                            "Vec<struct> index {} out of bounds (len={})",
-                            idx,
-                            v.len()
-                        ))
-                    })?;
-                    Ok(val)
-                }
+                Value::VecHandle(id) => self.world.vecs[id].get(arg_u64(&[kv], 0)),
                 Value::MapHandle(mid) => {
                     let k = MapKey::new(kv)?;
                     let m =
@@ -359,10 +260,8 @@ impl<'a> Interpreter<'a> {
         scrutinee: &Expr,
         arms: &[MatchArm],
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
-        let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
+        let sv = self.eval_expr(scrutinee, env)?;
         fn match_pattern(
             pat: &Pattern,
             val: &Value,
@@ -463,7 +362,7 @@ impl<'a> Interpreter<'a> {
                     }
                 };
                 if let Some(ref g) = arm.guard {
-                    let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables);
+                    let gv = self.eval_expr(g, &mut arm_env);
                     sync_outer(env, &arm_env, &bound_names);
                     let taken = gv?.as_bool() == Some(true);
                     self.observe_condition(g, taken);
@@ -471,7 +370,7 @@ impl<'a> Interpreter<'a> {
                         continue;
                     }
                 }
-                let res = self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                let res = self.eval_expr(&arm.body, &mut arm_env);
                 sync_outer(env, &arm_env, &bound_names);
                 return res.map(|v| self.join_match(v, scrutinee, arms, env));
             }
@@ -484,15 +383,13 @@ impl<'a> Interpreter<'a> {
         &mut self,
         parts: &[FormatPart],
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         let mut out = String::new();
         for p in parts {
             match p {
                 FormatPart::Lit(s) => out.push_str(s),
                 FormatPart::Expr(pe) => {
-                    let v = self.eval_expr(pe, env, old_env, old_tables)?;
+                    let v = self.eval_expr(pe, env)?;
                     match v {
                         Value::Str(s) => out.push_str(&s),
                         Value::F64(f) => out.push_str(&format!("{}", f)),
@@ -511,48 +408,21 @@ impl<'a> Interpreter<'a> {
         elems: &[Expr],
         ty: Option<&TypeExpr>,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         let mut vals = Vec::with_capacity(elems.len());
         for el in elems {
-            vals.push(self.eval_expr(el, env, old_env, old_tables)?);
+            vals.push(self.eval_expr(el, env)?);
         }
-        let of_floats = ty.is_some_and(|ty| {
-            matches!(self.types.resolve(ty),
-                TypeExpr::Named(name) if vec_elem_ty(name) == Some(TypeExpr::F64))
+        let elem = ty.and_then(|ty| match self.types.resolve(ty) {
+            // The bare name does not say what the vector holds.
+            TypeExpr::Named(name) if name != "Vec" => Elem::of(&self.types, name),
+            _ => None,
         });
-        let vec = match vals.first() {
-            first if of_floats || matches!(first, Some(Value::F64(_))) => {
-                let id = self.world.vec_f64s.len();
-                let floats = vals.iter().map(|v| float_elem("Vec<f64>", Some(v)));
-                self.world.vec_f64s.push(floats.collect::<Result<_, _>>()?);
-                Value::VecF64Handle(id)
-            }
-            Some(Value::Str(_)) => {
-                let id = self.world.vec_strs.len();
-                let strs = vals.iter().map(|v| str_elem(Some(v)).cloned());
-                self.world.vec_strs.push(strs.collect::<Result<_, _>>()?);
-                Value::VecStrHandle(id)
-            }
-            Some(Value::Struct(_, _)) | Some(Value::Variant(_, _, _)) => {
-                let id = self.world.vec_structs.len();
-                self.world.vec_structs.push(vals);
-                Value::VecStructHandle(id)
-            }
-            _ => {
-                let id = self.world.vecs.len();
-                let words = vals.iter().map(|v| match v {
-                    // See `only_counts`.
-                    Value::Unit | Value::TensorPtr(_) => Ok(0),
-                    v if v.container().is_some() => Ok(0),
-                    v => word_elem("Vec", Some(v)),
-                });
-                self.world.vecs.push(words.collect::<Result<_, _>>()?);
-                Value::VecHandle(id)
-            }
+        let vec = match elem {
+            Some(elem) => Vector::holding(elem, &vals)?,
+            None => Vector::literal(&vals)?,
         };
-        Ok(self.world.own(vec))
+        Ok(self.world.new_vec(vec))
     }
 
     #[inline(never)]
@@ -564,27 +434,25 @@ impl<'a> Interpreter<'a> {
         rhs: &Expr,
         expr: &Expr,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         if op == BinOp::And {
-            let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            let l = self.eval_expr(lhs, env)?;
             self.observe_condition(lhs, l.as_bool() == Some(true));
             if l.as_bool() == Some(false) {
                 return Ok(Value::Bool(false));
             }
-            return self.eval_expr(rhs, env, old_env, old_tables);
+            return self.eval_expr(rhs, env);
         }
         if op == BinOp::Or {
-            let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            let l = self.eval_expr(lhs, env)?;
             self.observe_condition(lhs, l.as_bool() == Some(true));
             if l.as_bool() == Some(true) {
                 return Ok(Value::Bool(true));
             }
-            return self.eval_expr(rhs, env, old_env, old_tables);
+            return self.eval_expr(rhs, env);
         }
-        let l = self.eval_expr(lhs, env, old_env, old_tables)?;
-        let r = self.eval_expr(rhs, env, old_env, old_tables)?;
+        let l = self.eval_expr(lhs, env)?;
+        let r = self.eval_expr(rhs, env)?;
         let is_float = matches!(l, Value::F64(_)) || matches!(r, Value::F64(_));
         if is_float {
             let lf = l.as_f64().unwrap_or(0.0);
@@ -675,8 +543,6 @@ impl<'a> Interpreter<'a> {
         callee: &str,
         args: &[CallArg],
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         // The variable of a function reference can have the name of another function.
         let target = match env.get(callee) {
@@ -687,19 +553,19 @@ impl<'a> Interpreter<'a> {
                 let captured = captured.clone();
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+                    eval_args.push(self.eval_expr(&a.expr, env)?);
                 }
                 let mut cenv = Arc::unwrap_or_clone(captured);
                 for (p, v) in cparams.into_iter().zip(eval_args) {
                     cenv.insert(p, v);
                 }
-                return self.eval_own_body(&cbody, &mut cenv, old_env, old_tables);
+                return self.eval_own_body(&cbody, &mut cenv);
             }
             _ => None,
         };
         let callee = target.as_deref().unwrap_or(callee);
         if callee == "assert" && args.len() == 1 {
-            let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+            let v = self.eval_expr(&args[0].expr, env)?;
             if v.as_bool() != Some(true) {
                 return Err(RuntimeFault::AssertionFailed(fmt::format_expr(
                     &args[0].expr,
@@ -708,8 +574,8 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::Unit);
         }
         if callee == "assert_eq" && args.len() == 2 {
-            let a = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
-            let b = self.eval_expr(&args[1].expr, env, old_env, old_tables)?;
+            let a = self.eval_expr(&args[0].expr, env)?;
+            let b = self.eval_expr(&args[1].expr, env)?;
             if !values_eq(&a, &b) {
                 return Err(RuntimeFault::AssertionFailed(format!(
                     "assert_eq failed: left = {}, right = {}",
@@ -722,7 +588,7 @@ impl<'a> Interpreter<'a> {
         let mut evaluated = Vec::with_capacity(args.len());
         let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
         for (idx, a) in args.iter().enumerate() {
-            evaluated.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+            evaluated.push(self.eval_expr(&a.expr, env)?);
             if a.mode == ParamMode::Mut {
                 if let Some((root, fields)) = extract_mut_target(&a.expr) {
                     mut_targets.push((idx, root, fields));

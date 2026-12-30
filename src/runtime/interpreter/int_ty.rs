@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
-use crate::verify::expr_ty::{vec_elem_ty, VarTy};
+use crate::verify::expr_ty::VarTy;
 
 type Env = BTreeMap<String, Value>;
 
@@ -30,19 +30,15 @@ impl VirtualWorld {
                 self.i64_containers.insert(to);
             }
         }
-        let vec_ty = match old {
-            Some(Value::VecF64Handle(_)) => Some("Vec<f64>"),
-            Some(Value::VecStrHandle(_)) => Some("Vec<str>"),
-            Some(Value::VecU8Handle(_)) => Some("Vec<u8>"),
-            Some(Value::VecF32Handle(_)) => Some("Vec<f32>"),
-            Some(Value::VecStructHandle(_)) => Some("Vec<_>"),
-            _ => None,
-        };
-        match (old, new, vec_ty) {
-            (Some(Value::I64(_)), Value::U64(n), _) => Value::I64(n as i64),
-            (_, new, Some(ty)) if self.is_untyped_vec(&new, ty) => self.retype_vec(&new, ty),
-            (_, new, _) => new,
+        match (old, &new) {
+            (Some(Value::I64(_)), Value::U64(n)) => return Value::I64(*n as i64),
+            (Some(Value::VecHandle(old)), Value::VecHandle(new)) => {
+                let elem = self.vecs[*old].elem();
+                self.vecs[*new].become_(elem);
+            }
+            _ => {}
         }
+        new
     }
 }
 
@@ -124,14 +120,11 @@ impl Interpreter<'_> {
         match (v, self.types.resolve(ty)) {
             (Value::U64(n), TypeExpr::I64) => Value::I64(n as i64),
             (Value::I64(n), TypeExpr::U64) => Value::U64(n as u64),
-            (v, TypeExpr::Named(name))
-                if self.world.is_untyped_vec(&v, name)
-                    && (name == "Vec<u8>"
-                        || vec_elem_ty(name)
-                            .is_some_and(|elem| *self.types.resolve(&elem) != TypeExpr::U64)) =>
-            {
-                let name = name.clone();
-                self.world.retype_vec(&v, &name)
+            (Value::VecHandle(id), TypeExpr::Named(name)) => {
+                if let Some(elem) = Elem::of(&self.types, name) {
+                    self.world.vecs[id].become_(elem);
+                }
+                Value::VecHandle(id)
             }
             (v, TypeExpr::Named(name)) => {
                 if let Some(container) = v.container() {
@@ -207,18 +200,15 @@ impl Interpreter<'_> {
             Value::Key(table, _) => TypeExpr::Key(table.clone()),
             Value::Struct(n, _) => named(n),
             Value::Variant(ts, variant, _) => TypeExpr::Typestate(ts.clone(), variant.clone()),
-            Value::VecHandle(_) => named("Vec"),
-            Value::VecF64Handle(_) => named("Vec<f64>"),
-            Value::VecStrHandle(_) => named("Vec<str>"),
-            Value::VecU8Handle(_) => named("Vec<u8>"),
-            Value::VecF32Handle(_) => named("Vec<f32>"),
+            Value::VecHandle(id) => match self.world.vecs[*id].elem() {
+                Elem::Other => return None,
+                elem => named(elem.vec_name()),
+            },
             Value::MapHandle(id) => named(&format!("Map<u64,{}>", int(Container::Map(*id)))),
             Value::ChanHandle(id) => named(&format!("Channel<{}>", int(Container::Chan(*id)))),
             Value::StrBufHandle(_) => named("StrBuf"),
             Value::TensorPtr(_) => named("Tensor"),
-            Value::VecStructHandle(_) | Value::FnRef(_) | Value::Ptr(_) | Value::ClosureVal(..) => {
-                return None
-            }
+            Value::FnRef(_) | Value::Ptr(_) | Value::ClosureVal(..) => return None,
         })
     }
 }

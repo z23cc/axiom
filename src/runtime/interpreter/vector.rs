@@ -1,0 +1,388 @@
+//! The vectors of a program. All of them have one representation and one table of methods.
+
+use super::*;
+use crate::verify::expr_ty::{vec_elem_ty, wrong_elem_in_closure, DeclaredTypes};
+
+/// What a vector holds. Every element of a vector has this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    /// Also the type of a vector that the program did not declare, see `Vector::become_`.
+    U64,
+    I64,
+    U8,
+    F64,
+    F32,
+    Str,
+    /// Structs, enums, containers and the other types, as they are.
+    Other,
+}
+
+#[derive(Debug, Clone)]
+enum Items {
+    List(Vec<Value>),
+    /// The numbers of a `Range`, which no program can change.
+    Range(u64, u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct Vector {
+    elem: Elem,
+    items: Items,
+    /// Whether it is a value between two stages of a pipeline, which native code never stores.
+    stage: bool,
+}
+
+/// `AxVec` of `runtime/axiom_core.c`.
+#[repr(C)]
+struct AxVec {
+    data: *mut u64,
+    len: u64,
+    cap: u64,
+    arena: *mut c_void,
+    jit_slot: u32,
+}
+
+/// `value` as an integer element.
+fn word(value: &Value) -> Option<u64> {
+    let word = value.as_i128().or(value.as_bool().map(i128::from));
+    word.map(|n| n as u64)
+}
+
+pub(super) fn arg_u64(args: &[Value], nth: usize) -> u64 {
+    args.get(nth).and_then(Value::as_i128).unwrap_or(0) as u64
+}
+
+impl Elem {
+    /// The elements of a vector of the type `name`.
+    pub(super) fn of(types: &DeclaredTypes, name: &str) -> Option<Elem> {
+        let elem = vec_elem_ty(name)?;
+        Some(match name {
+            "Vec<u8>" => Elem::U8,
+            "Vec<f32>" => Elem::F32,
+            _ => match types.resolve(&elem) {
+                TypeExpr::U64 => Elem::U64,
+                TypeExpr::I64 => Elem::I64,
+                TypeExpr::F64 => Elem::F64,
+                TypeExpr::Str => Elem::Str,
+                _ => Elem::Other,
+            },
+        })
+    }
+
+    fn of_literal(items: &[Value]) -> Elem {
+        match items.first() {
+            Some(Value::F64(_)) => Elem::F64,
+            Some(Value::Str(_)) => Elem::Str,
+            Some(first) if word(first).is_none() => Elem::Other,
+            _ => Elem::U64,
+        }
+    }
+
+    pub(super) fn vec_name(self) -> &'static str {
+        match self {
+            Elem::U64 => "Vec",
+            Elem::I64 => "Vec<i64>",
+            Elem::U8 => "Vec<u8>",
+            Elem::F64 => "Vec<f64>",
+            Elem::F32 => "Vec<f32>",
+            Elem::Str => "Vec<str>",
+            Elem::Other => "Vec<_>",
+        }
+    }
+
+    /// `value` as an element.
+    fn hold(self, value: &Value) -> Result<Value, RuntimeFault> {
+        let held = match self {
+            Elem::U64 => word(value).map(Value::U64),
+            Elem::I64 => word(value).map(|n| Value::I64(n as i64)),
+            Elem::U8 => word(value).map(|n| Value::U64(n as u8 as u64)),
+            Elem::F64 => value.as_f64().map(Value::F64),
+            Elem::F32 => value.as_f64().map(|n| Value::F64(n as f32 as f64)),
+            Elem::Str => matches!(value, Value::Str(_)).then(|| value.clone()),
+            Elem::Other => Some(value.clone()),
+        };
+        held.ok_or_else(|| {
+            RuntimeFault::RuntimeError(wrong_elem_in_closure(self.vec_name(), &value.display()))
+        })
+    }
+
+    /// The bytes of one element in a native program.
+    fn size(self) -> u64 {
+        match self {
+            Elem::U8 => 1,
+            Elem::F32 => 4,
+            _ => 8,
+        }
+    }
+}
+
+impl Vector {
+    pub(super) fn new(elem: Elem) -> Self {
+        Vector {
+            elem,
+            items: Items::List(Vec::new()),
+            stage: false,
+        }
+    }
+
+    pub(super) fn holding(elem: Elem, items: &[Value]) -> Result<Self, RuntimeFault> {
+        let items: Result<_, _> = items.iter().map(|item| elem.hold(item)).collect();
+        Ok(Vector {
+            elem,
+            items: Items::List(items?),
+            stage: false,
+        })
+    }
+
+    /// The vector of a literal that is in no place with a declared type.
+    pub(super) fn literal(items: &[Value]) -> Result<Self, RuntimeFault> {
+        Vector::holding(Elem::of_literal(items), items)
+    }
+
+    pub(super) fn range(lo: u64, hi: u64) -> Self {
+        Vector {
+            elem: Elem::U64,
+            items: Items::Range(lo, hi.max(lo)),
+            stage: true,
+        }
+    }
+
+    pub(super) fn into_stage(self, stage: bool) -> Self {
+        Vector { stage, ..self }
+    }
+
+    pub(super) fn with_items(self, items: Vec<Value>) -> Self {
+        let items = Items::List(items);
+        Vector { items, ..self }
+    }
+
+    pub fn elem(&self) -> Elem {
+        self.elem
+    }
+
+    /// The elements, unless it is a `Range`.
+    pub fn items(&self) -> &[Value] {
+        match &self.items {
+            Items::List(items) => items,
+            Items::Range(..) => &[],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self.items {
+            Items::List(ref items) => items.len(),
+            Items::Range(lo, hi) => (hi - lo) as usize,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn at(&self, index: usize) -> Option<Value> {
+        match &self.items {
+            Items::List(items) => items.get(index).cloned(),
+            Items::Range(..) if index >= self.len() => None,
+            Items::Range(lo, _) => Some(Value::U64(lo + index as u64)),
+        }
+    }
+
+    fn list(&mut self) -> Result<&mut Vec<Value>, RuntimeFault> {
+        match &mut self.items {
+            Items::List(items) => Ok(items),
+            Items::Range(..) => Err(RuntimeFault::RuntimeError("cannot change a Range".into())),
+        }
+    }
+
+    /// The element type of the place that the vector is in: `Vec.new()` does not say what it is
+    /// for, and `[1, 2]` is no `Vec<u8>` by itself.
+    pub(super) fn become_(&mut self, elem: Elem) {
+        if self.elem == elem || elem == Elem::U64 {
+            return;
+        }
+        if let Items::List(items) = &self.items {
+            if let Ok(vec) = Vector::holding(elem, items) {
+                *self = vec;
+            }
+        }
+    }
+
+    /// The fault of the runtime, with the names that it has for the vectors.
+    fn out_of_bounds(&self, what: &str, index: u64) -> RuntimeFault {
+        let name = match self.elem {
+            Elem::U8 | Elem::F32 => self.elem.vec_name(),
+            _ => "Vec",
+        };
+        let len = self.len();
+        RuntimeFault::RuntimeError(format!(
+            "{name}{what} index {index} out of bounds (len={len})"
+        ))
+    }
+
+    pub(super) fn get(&self, index: u64) -> Result<Value, RuntimeFault> {
+        self.at(index as usize)
+            .ok_or_else(|| self.out_of_bounds("", index))
+    }
+
+    pub(super) fn set(&mut self, index: u64, value: &Value) -> Result<(), RuntimeFault> {
+        let value = self.elem.hold(value)?;
+        if index >= self.len() as u64 {
+            return Err(self.out_of_bounds(" set", index));
+        }
+        self.list()?[index as usize] = value;
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, value: &Value) -> Result<(), RuntimeFault> {
+        let value = self.elem.hold(value)?;
+        self.list()?.push(value);
+        Ok(())
+    }
+
+    pub(super) fn reserve(&mut self, count: u64) -> Result<(), RuntimeFault> {
+        if count > i64::MAX as u64 / self.elem.size() {
+            return Err(RuntimeFault::RuntimeError("Vec capacity overflow".into()));
+        }
+        Ok(())
+    }
+
+    fn sort(&mut self) -> Result<(), RuntimeFault> {
+        let elem = self.elem;
+        let items = self.list()?;
+        let text = |item: &Value| match item {
+            Value::Str(s) => s.clone(),
+            other => other.display(),
+        };
+        if elem == Elem::Str {
+            items.sort_by_key(text);
+            return Ok(());
+        }
+        let bits = items.iter().map(|item| match item {
+            Value::F64(n) => n.to_bits(),
+            item => word(item).unwrap_or(0),
+        });
+        let mut words: Vec<u64> = bits.collect();
+        let mut view = AxVec {
+            data: words.as_mut_ptr(),
+            len: words.len() as u64,
+            cap: words.len() as u64,
+            arena: std::ptr::null_mut(),
+            jit_slot: 0,
+        };
+        let view = std::ptr::from_mut(&mut view).cast();
+        // SAFETY: a sort only moves the words that `view` points to.
+        unsafe {
+            if elem == Elem::F64 {
+                crate::backend::jit_rt::axiom_vec_sort_f64(view);
+            } else {
+                crate::backend::jit_rt::axiom_vec_sort(view);
+            }
+        }
+        for (item, bits) in items.iter_mut().zip(words) {
+            *item = match item {
+                Value::F64(_) => Value::F64(f64::from_bits(bits)),
+                _ => Value::U64(bits),
+            };
+        }
+        Ok(())
+    }
+
+    fn sum(&self) -> Result<Value, RuntimeFault> {
+        if matches!(self.elem, Elem::F64 | Elem::F32) {
+            let floats = self.items().iter().filter_map(Value::as_f64);
+            return Ok(Value::F64(floats.fold(0.0, |sum, n| sum + n)));
+        }
+        let mut sum = 0u64;
+        for item in self.items() {
+            let (next, wrapped) = sum.overflowing_add(word(item).unwrap_or(0));
+            // A pipeline adds with `+`.
+            if wrapped && self.stage {
+                return Err(RuntimeFault::Overflow("u64_overflow on sum".into()));
+            }
+            sum = next;
+        }
+        Ok(Value::U64(sum))
+    }
+
+    fn bytes(&mut self, take: bool) -> Result<Value, RuntimeFault> {
+        let items = self.list()?;
+        let bytes = items.iter().map(|item| word(item).unwrap_or(0) as u8);
+        let text = String::from_utf8(bytes.collect())
+            .map_err(|_| RuntimeFault::RuntimeError("invalid UTF-8".into()))?;
+        if take {
+            items.clear();
+        }
+        Ok(Value::Str(text))
+    }
+}
+
+impl Interpreter<'_> {
+    pub(super) fn call_vec(
+        &mut self,
+        id: usize,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, RuntimeFault> {
+        let vec = &mut self.world.vecs[id];
+        let arg = |nth: usize| args.get(nth).unwrap_or(&Value::Unit);
+        match method {
+            "push" => vec.push(arg(0))?,
+            "get" | "get_unchecked" => return vec.get(arg_u64(args, 0)),
+            "set" | "set_unchecked" => vec.set(arg_u64(args, 0), arg(1))?,
+            "len" => return Ok(Value::U64(vec.len() as u64)),
+            "pop" => {
+                let zero = match vec.elem {
+                    Elem::F64 | Elem::F32 => Value::F64(0.0),
+                    _ => Value::U64(0),
+                };
+                return Ok(vec.list()?.pop().unwrap_or(zero));
+            }
+            "sort" => vec.sort()?,
+            "reverse" => vec.list()?.reverse(),
+            "clear" => vec.list()?.clear(),
+            "contains" => {
+                let needle = vec.elem.hold(arg(0))?;
+                return Ok(Value::Bool(vec.items().contains(&needle)));
+            }
+            "slice" => {
+                let end = vec.len().min(arg_u64(args, 1) as usize);
+                let start = end.min(arg_u64(args, 0) as usize);
+                let slice = Vector::holding(vec.elem, &vec.items()[start..end])?;
+                return Ok(self.world.new_vec(slice));
+            }
+            "sum" => {
+                if let Items::Range(lo, hi) = vec.items {
+                    return self.sum_range(lo, hi);
+                }
+                return vec.sum();
+            }
+            "bytes" => return Ok(Value::U64(vec.len() as u64 * vec.elem.size())),
+            "reserve" => vec.reserve(arg_u64(args, 0))?,
+            "__freeze_utf8" | "__copy_utf8" => return vec.bytes(method == "__freeze_utf8"),
+            _ => {
+                let name = vec.elem.vec_name();
+                let fault = format!("unknown {name} method '{method}'");
+                return Err(RuntimeFault::RuntimeError(fault));
+            }
+        }
+        Ok(Value::Unit)
+    }
+
+    /// `Vec.new()`, or `Vec.with_capacity(n)`.
+    pub(super) fn make_vec(&mut self, elem: Elem, args: &[Value]) -> Result<Value, RuntimeFault> {
+        let mut vec = Vector::new(elem);
+        vec.reserve(arg_u64(args, 0))?;
+        Ok(self.world.new_vec(vec))
+    }
+
+    fn sum_range(&mut self, lo: u64, hi: u64) -> Result<Value, RuntimeFault> {
+        let mut sum = 0u64;
+        for n in lo..hi {
+            self.tick()?;
+            sum = sum
+                .checked_add(n)
+                .ok_or_else(|| RuntimeFault::Overflow("u64_overflow on sum".into()))?;
+        }
+        Ok(Value::U64(sum))
+    }
+}

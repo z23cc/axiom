@@ -13,11 +13,16 @@ mod int_ty;
 pub(crate) mod live;
 mod memory;
 mod methods;
+mod olds;
+mod pipeline;
 mod stmt;
 mod tasks;
+mod vector;
 use int_ty::{eval_bitwise, keep_int_ty, same_int_ty};
 use memory::{Container, Owners};
 use tasks::{Program, Stack, Tasks};
+use vector::arg_u64;
+pub use vector::{Elem, Vector};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -29,11 +34,6 @@ pub enum Value {
     Unit,
     Key(String, u64),
     VecHandle(usize),
-    VecF64Handle(usize),
-    VecStrHandle(usize),
-    VecU8Handle(usize),
-    VecF32Handle(usize),
-    VecStructHandle(usize),
     MapHandle(usize),
     ChanHandle(usize),
     StrBufHandle(usize),
@@ -57,11 +57,6 @@ impl Value {
             Value::Unit => "()".into(),
             Value::Key(t, id) => format!("Key<{}>#{}", t, id),
             Value::VecHandle(id) => format!("Vec#{}", id),
-            Value::VecF64Handle(id) => format!("Vec<f64>#{}", id),
-            Value::VecStrHandle(id) => format!("Vec<str>#{}", id),
-            Value::VecU8Handle(id) => format!("Vec<u8>#{}", id),
-            Value::VecF32Handle(id) => format!("Vec<f32>#{}", id),
-            Value::VecStructHandle(id) => format!("Vec<struct>#{}", id),
             Value::MapHandle(id) => format!("Map#{}", id),
             Value::ChanHandle(id) => format!("Channel#{}", id),
             Value::StrBufHandle(id) => format!("StrBuf#{}", id),
@@ -142,6 +137,8 @@ pub enum RuntimeFault {
     DivByZero(String),
     RequiresViolated(String),
     EnsuresViolated(String),
+    InvariantViolated(String),
+    DecreasesViolated(String),
     AssertionFailed(String),
     DeclaredFail(String, Option<String>),
     RuntimeError(String),
@@ -166,6 +163,8 @@ impl RuntimeFault {
             RuntimeFault::DivByZero(s) => format!("div_by_zero: {}", s),
             RuntimeFault::RequiresViolated(s) => format!("requires violated: {}", s),
             RuntimeFault::EnsuresViolated(s) => format!("ensures violated: {}", s),
+            RuntimeFault::InvariantViolated(s) => format!("invariant violated: {}", s),
+            RuntimeFault::DecreasesViolated(s) => format!("decreases violated: {}", s),
             RuntimeFault::AssertionFailed(s) => format!("assertion failed: {}", s),
             RuntimeFault::DeclaredFail(e, m) => match m {
                 Some(msg) => format!("fail {}({})", e, msg),
@@ -221,17 +220,13 @@ pub struct VirtualWorld {
     pub outbox: Vec<NetMessage>,
     pub next_msg_id: u64,
     pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
-    pub vecs: Vec<Vec<u64>>,
-    pub vec_f64s: Vec<Vec<f64>>,
-    pub vec_strs: Vec<Vec<String>>,
-    pub vec_u8s: Vec<Vec<u8>>,
-    pub vec_f32s: Vec<Vec<f32>>,
-    pub vec_structs: Vec<Vec<Value>>,
+    pub vecs: Vec<Vector>,
     pub maps: Vec<BTreeMap<MapKey, Value>>,
     pub chans: Vec<VecDeque<Value>>,
     pub strbufs: Vec<String>,
     owners: Owners,
-    /// Containers hold untyped values. The ones declared with `i64` elements are recorded here.
+    /// Maps and channels hold untyped values. The ones declared with `i64` elements are recorded
+    /// here.
     i64_containers: BTreeSet<Container>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
@@ -257,11 +252,6 @@ impl VirtualWorld {
             next_msg_id: 1,
             tables: BTreeMap::new(),
             vecs: Vec::new(),
-            vec_f64s: Vec::new(),
-            vec_strs: Vec::new(),
-            vec_u8s: Vec::new(),
-            vec_f32s: Vec::new(),
-            vec_structs: Vec::new(),
             maps: Vec::new(),
             chans: Vec::new(),
             strbufs: Vec::new(),
@@ -321,13 +311,25 @@ enum ControlFlow {
     Continue,
 }
 
+/// The arms of a `handle`, with the variables of the place where the program has them.
+#[derive(Clone)]
+struct Handler {
+    effect: String,
+    arms: Vec<HandlerArm>,
+    env: BTreeMap<String, Value>,
+}
+
 pub struct Interpreter<'a> {
     module: Program<'a>,
     tables_def: Arc<BTreeMap<String, Arc<TableDef>>>,
     fns: Arc<BTreeMap<String, Arc<FnDef>>>,
     types: Arc<DeclaredTypes>,
     tests: Arc<BTreeMap<String, Block>>,
-    handlers: Vec<(String, Vec<HandlerArm>)>,
+    /// The expressions in the `old(..)` of each function that has some.
+    olds: Arc<BTreeMap<String, Vec<Expr>>>,
+    /// The ones of the current call, with the value or the fault that they had on entry.
+    on_entry: Vec<(Expr, Result<Value, RuntimeFault>)>,
+    handlers: Vec<Handler>,
     memo_cache: BTreeMap<(String, i128), Value>,
     resources: crate::stdlib::Resources,
     pub world: VirtualWorld,
@@ -355,6 +357,7 @@ impl<'a> Interpreter<'a> {
         crate::opt::mono::mark_merged_stages(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();
+        let mut olds = BTreeMap::new();
         let types = DeclaredTypes::of(&lowered);
         let mut tests = BTreeMap::new();
         let mut tables_def = BTreeMap::new();
@@ -364,6 +367,10 @@ impl<'a> Interpreter<'a> {
                     tables_def.insert(t.name.clone(), Arc::new(t));
                 }
                 Item::Fn(f) => {
+                    let of_fn = olds::of_fn(&f);
+                    if !of_fn.is_empty() {
+                        olds.insert(f.name.clone(), of_fn);
+                    }
                     fns.insert(f.name.clone(), Arc::new(f));
                 }
                 Item::Test(t) => {
@@ -371,10 +378,15 @@ impl<'a> Interpreter<'a> {
                 }
                 Item::Impl(im) => {
                     for mf in im.methods {
+                        let of_fn = olds::of_fn(&mf);
+                        let base = im.target_ty.split_once('<').map(|(base, _)| base);
                         let mf = Arc::new(mf);
-                        fns.insert(format!("{}__{}", im.target_ty, mf.name), mf.clone());
-                        if let Some((base, _)) = im.target_ty.split_once('<') {
-                            fns.insert(format!("{}__{}", base, mf.name), mf);
+                        for target in std::iter::once(im.target_ty.as_str()).chain(base) {
+                            let name = format!("{target}__{}", mf.name);
+                            if !of_fn.is_empty() {
+                                olds.insert(name.clone(), of_fn.clone());
+                            }
+                            fns.insert(name, mf.clone());
                         }
                     }
                 }
@@ -392,6 +404,8 @@ impl<'a> Interpreter<'a> {
             tests: Arc::new(tests),
             fns: Arc::new(fns),
             types: Arc::new(types),
+            olds: Arc::new(olds),
+            on_entry: Vec::new(),
             handlers: Vec::new(),
             memo_cache: BTreeMap::new(),
             resources: crate::stdlib::Resources::default(),
@@ -469,57 +483,15 @@ impl<'a> Interpreter<'a> {
                 .record_trace(f.span.line, "call", format!("enter fn {}", name), &env);
         }
 
-        let need_old = !f.requires.is_empty() || !f.ensures.is_empty();
-        let old_env = if need_old { Some(env.clone()) } else { None };
-        let old_tables = if need_old {
-            Some(self.world.tables.clone())
-        } else {
-            None
-        };
-
-        let accepted = self.check_requires(&f, &mut env, old_env.as_ref(), old_tables.as_ref());
+        let accepted = self.check_requires(&f, &mut env);
         self.rejected |= self.depth == 1 && accepted.is_err();
         accepted?;
 
-        let ret_val = match self.exec_block(&f.body, &mut env) {
-            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform(v, &f.ret_ty),
-            Ok(ControlFlow::Break | ControlFlow::Continue) => self.conform(Value::Unit, &f.ret_ty),
-            Err(fault) => {
-                self.world
-                    .record_trace(f.span.line, "fault", fault.display(), &env);
-                return Err(fault);
-            }
-        };
-
-        // Check `ensures`
-        if !f.ensures.is_empty() {
-            let mut ens_env = env.clone();
-            if let Some(ref bind) = f.ensures_bind {
-                ens_env.insert(bind.clone(), ret_val.clone());
-            }
-            for ens in &f.ensures {
-                let ev =
-                    self.eval_own_body(ens, &mut ens_env, old_env.as_ref(), old_tables.as_ref())?;
-                if ev.as_bool() != Some(true) {
-                    let es = fmt::format_expr(ens);
-                    self.world.record_trace(
-                        ens.span().line,
-                        "fault",
-                        format!("ensures violated: {} (ret={})", es, ret_val.display()),
-                        &ens_env,
-                    );
-                    return Err(RuntimeFault::EnsuresViolated(es));
-                }
-            }
-        }
-        if self.world.trace_enabled {
-            self.world.record_trace(
-                f.span.line,
-                "return",
-                format!("fn {} => {}", name, ret_val.display()),
-                &env,
-            );
-        }
+        let on_entry = self.state_on_entry(name, &mut env);
+        let of_caller = std::mem::replace(&mut self.on_entry, on_entry);
+        let result = self.run_body(&f, name, &mut env);
+        self.on_entry = of_caller;
+        let ret_val = result?;
 
         // Write back `mut` parameters (Mutable Value Semantics inout!)
         for (idx, p) in f.params.iter().enumerate() {
@@ -538,15 +510,79 @@ impl<'a> Interpreter<'a> {
         Ok(ret_val)
     }
 
+    /// The values that the `old(..)` of `name` stand for. One that faults is a fault of the clause
+    /// that reads it, which can have a condition before it.
+    fn state_on_entry(
+        &mut self,
+        name: &str,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Vec<(Expr, Result<Value, RuntimeFault>)> {
+        let olds = self.olds.clone();
+        // The expression of an `old(..)` in here is one of the caller's.
+        let of_caller = std::mem::take(&mut self.on_entry);
+        let olds = olds.get(name).into_iter().flatten().map(|old| {
+            let value = self.eval_own_body(old, env);
+            (old.clone(), value.map(|value| self.world.copy_of(&value)))
+        });
+        let olds = olds.collect();
+        self.on_entry = of_caller;
+        olds
+    }
+
+    fn run_body(
+        &mut self,
+        f: &FnDef,
+        name: &str,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<Value, RuntimeFault> {
+        let ret_val = match self.exec_block(&f.body, env) {
+            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform(v, &f.ret_ty),
+            Ok(ControlFlow::Break | ControlFlow::Continue) => self.conform(Value::Unit, &f.ret_ty),
+            Err(fault) => {
+                self.world
+                    .record_trace(f.span.line, "fault", fault.display(), env);
+                return Err(fault);
+            }
+        };
+
+        // Check `ensures`
+        if !f.ensures.is_empty() {
+            let mut ens_env = env.clone();
+            if let Some(ref bind) = f.ensures_bind {
+                ens_env.insert(bind.clone(), ret_val.clone());
+            }
+            for ens in &f.ensures {
+                let ev = self.eval_own_body(ens, &mut ens_env)?;
+                if ev.as_bool() != Some(true) {
+                    let es = fmt::format_expr(ens);
+                    self.world.record_trace(
+                        ens.span().line,
+                        "fault",
+                        format!("ensures violated: {} (ret={})", es, ret_val.display()),
+                        &ens_env,
+                    );
+                    return Err(RuntimeFault::EnsuresViolated(es));
+                }
+            }
+        }
+        if self.world.trace_enabled {
+            self.world.record_trace(
+                f.span.line,
+                "return",
+                format!("fn {} => {}", name, ret_val.display()),
+                env,
+            );
+        }
+        Ok(ret_val)
+    }
+
     fn check_requires(
         &mut self,
         f: &FnDef,
         env: &mut BTreeMap<String, Value>,
-        old_env: Option<&BTreeMap<String, Value>>,
-        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<(), RuntimeFault> {
         for req in &f.requires {
-            let holds = self.eval_own_body(req, env, old_env, old_tables)?.as_bool() == Some(true);
+            let holds = self.eval_own_body(req, env)?.as_bool() == Some(true);
             self.observe_condition(req, holds);
             if !holds {
                 let rs = fmt::format_expr(req);
@@ -584,7 +620,12 @@ impl<'a> Interpreter<'a> {
     }
 
     fn tick(&mut self) -> Result<(), RuntimeFault> {
-        self.world.steps += 1;
+        self.spend(1)
+    }
+
+    /// Pays for `count` elements before a builtin makes them.
+    fn spend(&mut self, count: usize) -> Result<(), RuntimeFault> {
+        self.world.steps = self.world.steps.saturating_add(count);
         if self.world.steps > self.world.max_steps {
             return Err(RuntimeFault::StepLimitExceeded);
         }
