@@ -6,8 +6,17 @@ use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::Interpreter;
 use crate::smt::{verify_module, VerifyStatus};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+/// A path that no other run of the suite uses.
+fn temporary(name: &str) -> PathBuf {
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let run = RUN.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{name}_{}_{run}", std::process::id()))
+}
 
 pub fn run_full_benchmark_suite() -> Result<String, String> {
     let mut out = String::new();
@@ -224,7 +233,7 @@ fn main() -> u64
     let interp_ns_per_row = (interp_us_1k as f64 * 1000.0) / 1_000.0;
 
     // Compile to native ARM64 Mach-O binary via LLVM 23 `-O3` and run 1,000,000 rows!
-    let tmp_bin = std::env::temp_dir().join("axiom_soa_bench_bin");
+    let tmp_bin = temporary("axiom_soa_bench_bin");
     let build = compile_to_native(&soa_mod, &proven, &tmp_bin, false)?;
     let t_native = Instant::now();
     let run_out = Command::new(&build.bin_path)
@@ -273,7 +282,7 @@ fn main() -> u64
 }
 "#;
     let gpu_mod = parse_module(gpu_src).map_err(|e| e.message)?;
-    let gpu_bin = std::env::temp_dir().join("axiom_silicon_10m_bin");
+    let gpu_bin = temporary("axiom_silicon_10m_bin");
     let gpu_build = compile_to_native(&gpu_mod, &BTreeSet::new(), &gpu_bin, false)?;
     let t_gpu = Instant::now();
     let gpu_run = Command::new(&gpu_build.bin_path)
@@ -352,7 +361,7 @@ fn main() -> u64
         .filter(|v| v.status == VerifyStatus::Proven)
         .map(|v| v.fn_name.clone())
         .collect();
-    let fused_bin = std::env::temp_dir().join("axiom_v05_superopt_bin");
+    let fused_bin = temporary("axiom_v05_superopt_bin");
     let fused_build = compile_to_native(&fused_mod, &fused_proven, &fused_bin, false)?;
     let fused_run = Command::new(&fused_build.bin_path)
         .output()
