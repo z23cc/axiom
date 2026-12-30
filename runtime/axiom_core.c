@@ -487,11 +487,18 @@ uint64_t axiom_str_count_byte(const char* s, uint64_t byte) {
     return count;
 }
 
+static inline int ax_range_in_bounds(size_t slen, uint64_t start, uint64_t len) {
+    return start <= slen && len <= (uint64_t)(slen - (size_t)start);
+}
+
 uint64_t axiom_str_parse_u64_at(const char* s, uint64_t pos) {
     if (!s) return 0;
+    size_t slen = ax_strlen_fast(s);
+    if (pos >= slen) return 0;
     const uint8_t* p = (const uint8_t*)s + (size_t)pos;
+    const uint8_t* end = (const uint8_t*)s + slen;
     uint64_t acc = 0;
-    while (*p >= (uint8_t)'0' && *p <= (uint8_t)'9') {
+    while (p < end && *p >= (uint8_t)'0' && *p <= (uint8_t)'9') {
         acc = acc * 10u + (uint64_t)(*p - (uint8_t)'0');
         p++;
     }
@@ -499,12 +506,13 @@ uint64_t axiom_str_parse_u64_at(const char* s, uint64_t pos) {
 }
 
 uint64_t axiom_str_eq(const char* a, const char* b) {
-    if (!a && !b) return 1;
-    if (!a || !b) return 0;
+    if (!a) a = "";
+    if (!b) b = "";
     return strcmp(a, b) == 0 ? 1 : 0;
 }
 uint64_t axiom_str_contains(const char* haystack, const char* needle) {
-    if (!haystack || !needle) return 0;
+    if (!haystack) haystack = "";
+    if (!needle) needle = "";
     size_t nlen = strlen(needle);
     if (nlen == 0) return 1;
     size_t hlen = strlen(haystack);
@@ -534,9 +542,26 @@ const char* axiom_str_concat(const char* a, const char* b) {
     out[la + lb] = '\0';
     return out;
 }
+static inline int ax_is_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
 uint64_t axiom_str_to_u64(const char* s) {
     if (!s) return 0;
-    return (uint64_t)strtoull(s, NULL, 10);
+    const unsigned char* p = (const unsigned char*)s;
+    while (ax_is_ascii_space(*p)) p++;
+    if (*p == '+') p++;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t acc = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (acc > (UINT64_MAX - d) / 10ULL) return 0;
+        acc = acc * 10ULL + d;
+        p++;
+    }
+    while (ax_is_ascii_space(*p)) p++;
+    if (*p != '\0') return 0;
+    return acc;
 }
 
 // === Wave 11 Arena-Aware Mutable String Builder (`StrBuf`) ===
@@ -548,19 +573,18 @@ typedef struct {
     uint32_t jit_slot;
 } AxStrBuf;
 
+static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_cap,
+                         size_t elem_size, AxArenaFrame* arena);
+
 static void ax_strbuf_reserve_impl(AxStrBuf* sb, uint64_t need) {
     if (need <= sb->cap) return;
+    if (need > (uint64_t)PTRDIFF_MAX) ax_fault(102, "StrBuf capacity overflow");
     uint64_t ncap = sb->cap < 64 ? 64 : sb->cap;
-    while (ncap < need) ncap *= 2;
+    if (ncap <= (uint64_t)PTRDIFF_MAX / 2) ncap *= 2;
+    else ncap = (uint64_t)PTRDIFF_MAX;
+    if (ncap < need) ncap = need;
     ax_str_len_forget(sb->data, sb->cap);
-    char* nd;
-    if (sb->arena) {
-        nd = (char*)ax_arena_alloc_in(sb->arena, (size_t)ncap, 8);
-        if (nd && sb->len > 0) memcpy(nd, sb->data, (size_t)sb->len);
-    } else {
-        nd = (char*)realloc(sb->data, (size_t)ncap);
-    }
-    if (!nd) return;
+    char* nd = (char*)ax_vec_grow(sb->data, sb->len, sb->cap, ncap, 1, sb->arena);
     nd[sb->len] = '\0';
     sb->data = nd;
     sb->cap = ncap;
@@ -578,20 +602,37 @@ void* axiom_strbuf_new(void) {
 }
 
 void* axiom_strbuf_with_capacity(uint64_t cap) {
+    uint64_t need;
+    if (__builtin_add_overflow(cap, 1ULL, &need) || need > (uint64_t)PTRDIFF_MAX) {
+        ax_fault(102, "StrBuf capacity overflow");
+    }
     AxStrBuf* sb = (AxStrBuf*)axiom_strbuf_new();
-    if (!sb) return NULL;
-    if (cap > 0) ax_strbuf_reserve_impl(sb, cap + 1);
+    if (!sb) ax_fault(102, "StrBuf allocation failed");
+    if (cap > 0) ax_strbuf_reserve_impl(sb, need);
     return sb;
+}
+
+static void ax_strbuf_append_checked(AxStrBuf* sb, const char* s, uint64_t n) {
+    uint64_t next_len, need;
+    if (__builtin_add_overflow(sb->len, n, &next_len) ||
+        __builtin_add_overflow(next_len, 1ULL, &need)) {
+        ax_fault(102, "StrBuf capacity overflow");
+    }
+    int aliased = sb->data &&
+        (uintptr_t)s >= (uintptr_t)sb->data &&
+        (uintptr_t)s - (uintptr_t)sb->data < (size_t)sb->cap;
+    size_t alias_off = aliased ? (size_t)(s - sb->data) : 0;
+    ax_strbuf_reserve_impl(sb, need);
+    if (aliased) s = sb->data + alias_off;
+    memmove(sb->data + sb->len, s, (size_t)n);
+    sb->len = next_len;
+    sb->data[sb->len] = '\0';
 }
 
 void axiom_strbuf_push_bytes(void* sbp, const char* s, uint64_t n) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb || !s || n == 0) return;
-    ax_strbuf_reserve_impl(sb, sb->len + n + 1);
-    if (!sb->data) return;
-    memcpy(sb->data + sb->len, s, (size_t)n);
-    sb->len += n;
-    sb->data[sb->len] = '\0';
+    ax_strbuf_append_checked(sb, s, n);
 }
 
 void axiom_strbuf_push_str(void* sbp, const char* s) {
@@ -599,11 +640,7 @@ void axiom_strbuf_push_str(void* sbp, const char* s) {
     if (!sb || !s) return;
     size_t n = strlen(s);
     if (n == 0) return;
-    ax_strbuf_reserve_impl(sb, sb->len + (uint64_t)n + 1);
-    if (!sb->data) return;
-    memcpy(sb->data + sb->len, s, n);
-    sb->len += (uint64_t)n;
-    sb->data[sb->len] = '\0';
+    ax_strbuf_append_checked(sb, s, (uint64_t)n);
 }
 
 void axiom_strbuf_push_slice(void* sbp, const char* s, uint64_t start, uint64_t end) {
@@ -613,18 +650,17 @@ void axiom_strbuf_push_slice(void* sbp, const char* s, uint64_t start, uint64_t 
     if (start >= slen) return;
     if (end > slen) end = (uint64_t)slen;
     uint64_t n = end - start;
-    ax_strbuf_reserve_impl(sb, sb->len + n + 1);
-    if (!sb->data) return;
-    memcpy(sb->data + sb->len, s + start, (size_t)n);
-    sb->len += n;
-    sb->data[sb->len] = '\0';
+    ax_strbuf_append_checked(sb, s + start, n);
 }
 
 void axiom_strbuf_push_byte(void* sbp, uint64_t b) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb) return;
-    ax_strbuf_reserve_impl(sb, sb->len + 2);
-    if (!sb->data) return;
+    uint64_t need;
+    if (__builtin_add_overflow(sb->len, 2ULL, &need)) {
+        ax_fault(102, "StrBuf capacity overflow");
+    }
+    ax_strbuf_reserve_impl(sb, need);
     sb->data[sb->len++] = (char)(b & 0xFFu);
     sb->data[sb->len] = '\0';
 }
@@ -657,10 +693,14 @@ void axiom_strbuf_push_u64(void* sbp, uint64_t v) {
         tmp[--pos] = (char)('0' + v);
     }
     uint64_t n = (uint64_t)(24 - pos);
-    ax_strbuf_reserve_impl(sb, sb->len + n + 1);
-    if (!sb->data) return;
+    uint64_t next_len, need;
+    if (__builtin_add_overflow(sb->len, n, &next_len) ||
+        __builtin_add_overflow(next_len, 1ULL, &need)) {
+        ax_fault(102, "StrBuf capacity overflow");
+    }
+    ax_strbuf_reserve_impl(sb, need);
     memcpy(sb->data + sb->len, tmp + pos, (size_t)n);
-    sb->len += n;
+    sb->len = next_len;
     sb->data[sb->len] = '\0';
 }
 
@@ -677,16 +717,18 @@ void axiom_strbuf_clear(void* sbp) {
     if (sb->data) sb->data[0] = '\0';
 }
 
-// Inline appends bypass the runtime. Publish the actual byte count at
-// as_str, including any zero bytes written before the final terminator.
+// Return an independent immutable snapshot so later mutations or drops of the
+// StrBuf never alias or invalidate the returned str value.
 const char* axiom_strbuf_as_str(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
-    if (!sb || !sb->data) return "";
-    AxStrLen* recent = ax_str_len();
-    AxStrLen* known = ax_str_len_lookup(recent, sb->data);
-    if (known) known->len = sb->len;
-    else ax_str_len_insert(recent, sb->data, sb->len);
-    return sb->data;
+    if (!sb || !sb->data || sb->len == 0) return "";
+    size_t n = (size_t)sb->len;
+    char* out = ax_alloc_str_buf(n);
+    if (!out) ax_fault(102, "Str allocation failed");
+    memcpy(out, sb->data, n);
+    out[n] = '\0';
+    ax_str_len_insert(ax_str_len(), out, n);
+    return out;
 }
 
 void axiom_strbuf_drop(void* sbp) {
@@ -2078,45 +2120,78 @@ uint64_t axiom_str_byte_at(const char* s, uint64_t idx) {
 }
 
 int8_t axiom_str_eq_slice(const char* src, uint64_t start, uint64_t len, const char* lit) {
-    if (!src || !lit) return 0;
+    if (!src) src = "";
+    if (!lit) lit = "";
     size_t slen = ax_strlen_fast(src);
-    if (start + len > slen) return 0;
+    if (!ax_range_in_bounds(slen, start, len)) return 0;
     size_t llen = strlen(lit);
     if (len != llen) return 0;
     return memcmp(src + start, lit, (size_t)len) == 0 ? 1 : 0;
 }
 
 int8_t axiom_str_slice_eq(const char* src, uint64_t s1, uint64_t l1, uint64_t s2, uint64_t l2) {
-    if (!src || l1 != l2) return 0;
+    if (l1 != l2) return 0;
+    if (!src) src = "";
     size_t slen = ax_strlen_fast(src);
-    if (s1 + l1 > slen || s2 + l2 > slen) return 0;
+    if (!ax_range_in_bounds(slen, s1, l1) || !ax_range_in_bounds(slen, s2, l2)) return 0;
     return memcmp(src + s1, src + s2, (size_t)l1) == 0 ? 1 : 0;
 }
 
+static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER;
 static char* g_out_buf = NULL;
 static size_t g_out_len = 0;
 static size_t g_out_cap = 0;
 
-static void out_ensure(size_t extra) {
-    if (g_out_len + extra + 1 <= g_out_cap) return;
-    size_t next = g_out_cap == 0 ? 4096 : g_out_cap * 2;
-    while (next < g_out_len + extra + 1) next *= 2;
-    g_out_buf = (char*)realloc(g_out_buf, next);
+static void out_ensure_locked(size_t extra) {
+    size_t need;
+    if (__builtin_add_overflow(g_out_len, extra, &need) ||
+        __builtin_add_overflow(need, (size_t)1, &need) ||
+        need > (size_t)PTRDIFF_MAX) {
+        pthread_mutex_unlock(&g_out_mu);
+        ax_fault(102, "Out capacity overflow");
+    }
+    if (need <= g_out_cap) return;
+    size_t next = g_out_cap == 0 ? 4096 : g_out_cap;
+    if (next <= (size_t)PTRDIFF_MAX / 2) next *= 2;
+    else next = (size_t)PTRDIFF_MAX;
+    if (next < need) next = need;
+    char* nd = (char*)realloc(g_out_buf, next);
+    if (!nd) {
+        pthread_mutex_unlock(&g_out_mu);
+        ax_fault(102, "Out allocation failed");
+    }
+    g_out_buf = nd;
     g_out_cap = next;
 }
 
+static void out_append_locked(const char* src, size_t n) {
+    if (n == 0) return;
+    out_ensure_locked(n);
+    memcpy(g_out_buf + g_out_len, src, n);
+    g_out_len += n;
+    g_out_buf[g_out_len] = '\0';
+}
+
+static void out_byte_locked(uint64_t b) {
+    out_ensure_locked(1);
+    g_out_buf[g_out_len++] = (char)(uint8_t)(b & 0xFF);
+    g_out_buf[g_out_len] = '\0';
+}
+
 void axiom_out_reset(void) {
+    pthread_mutex_lock(&g_out_mu);
     g_out_len = 0;
     if (g_out_buf) g_out_buf[0] = '\0';
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 void axiom_out_str(const char* s) {
     if (!s) return;
     size_t n = strlen(s);
-    out_ensure(n);
-    memcpy(g_out_buf + g_out_len, s, n);
-    g_out_len += n;
-    g_out_buf[g_out_len] = '\0';
+    if (n == 0) return;
+    pthread_mutex_lock(&g_out_mu);
+    out_append_locked(s, n);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 void axiom_out_u64(uint64_t v) {
@@ -2187,10 +2262,14 @@ int8_t axiom_out_write_exec_file(const char* path) {
 const char* axiom_io_read_sibling(const char* base_path, const char* src, uint64_t start, uint64_t len) {
     if (!base_path || !src || len == 0) return "";
     size_t slen = ax_strlen_fast(src);
-    if (start + len > slen) return "";
+    if (!ax_range_in_bounds(slen, start, len)) return "";
     const char* slash = strrchr(base_path, '/');
     size_t dir_len = slash ? (size_t)(slash - base_path + 1) : 0;
-    size_t total = dir_len + (size_t)len + 4;
+    size_t total;
+    if (__builtin_add_overflow(dir_len, (size_t)len, &total) ||
+        __builtin_add_overflow(total, 4, &total)) {
+        return "";
+    }
     char* full = (char*)malloc(total);
     if (!full) return "";
     if (dir_len > 0) memcpy(full, base_path, dir_len);
@@ -2861,7 +2940,8 @@ void axiom_smap_drop(void* mp) {
 
 void axiom_smap_set(void* mp, const char* key, uint64_t val) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key) return;
+    if (!m) return;
+    if (!key) key = "";
     uint64_t h = ax_fnv1a_str(key);
     uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
@@ -2915,7 +2995,8 @@ void axiom_smap_set(void* mp, const char* key, uint64_t val) {
 
 uint64_t axiom_smap_get(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key || m->cap == 0) return 0;
+    if (!m || m->cap == 0) return 0;
+    if (!key) key = "";
     uint64_t h = ax_fnv1a_str(key);
     uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
@@ -2934,7 +3015,8 @@ uint64_t axiom_smap_get(void* mp, const char* key) {
 
 uint64_t axiom_smap_has(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key || m->cap == 0) return 0;
+    if (!m || m->cap == 0) return 0;
+    if (!key) key = "";
     uint64_t h = ax_fnv1a_str(key);
     uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
@@ -2990,7 +3072,8 @@ void* axiom_smap_values(void* mp) {
 
 uint64_t axiom_smap_remove(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key || m->cap == 0) return 0;
+    if (!m || m->cap == 0) return 0;
+    if (!key) key = "";
     uint64_t h = ax_fnv1a_str(key);
     uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
@@ -4337,13 +4420,15 @@ const char* axiom_str_trim(const char* s) {
 }
 
 uint64_t axiom_str_starts_with(const char* s, const char* pfx) {
-    if (!s || !pfx) return 0;
+    if (!s) s = "";
+    if (!pfx) pfx = "";
     size_t plen = strlen(pfx);
     return strncmp(s, pfx, plen) == 0 ? 1ULL : 0ULL;
 }
 
 uint64_t axiom_str_ends_with(const char* s, const char* sfx) {
-    if (!s || !sfx) return 0;
+    if (!s) s = "";
+    if (!sfx) sfx = "";
     size_t slen = strlen(s);
     size_t flen = strlen(sfx);
     if (flen > slen) return 0;
@@ -4351,8 +4436,14 @@ uint64_t axiom_str_ends_with(const char* s, const char* sfx) {
 }
 
 const char* axiom_str_replace(const char* s, const char* from, const char* to) {
-    if (!s) return "";
-    if (!from || from[0] == '\0') return s;
+    if (!s) s = "";
+    if (!from || from[0] == '\0') {
+        size_t slen = strlen(s);
+        char* copy = ax_alloc_str_buf(slen);
+        if (!copy) ax_fault(102, "Str allocation failed");
+        memcpy(copy, s, slen + 1);
+        return copy;
+    }
     const char* rep = to ? to : "";
     size_t flen = strlen(from);
     size_t rlen = strlen(rep);

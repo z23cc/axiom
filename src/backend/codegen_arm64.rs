@@ -391,6 +391,17 @@ fn ssa_is_mode_dependent(ssa: &SsaFn) -> bool {
         })
 }
 
+fn ssa_uses_parse_u64_at(ssa: &SsaFn) -> bool {
+    ssa.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|i| {
+            matches!(
+                &i.op,
+                SsaOp::RuntimeCall { callee, .. } if callee == "axiom_str_parse_u64_at"
+            )
+        })
+    })
+}
+
 fn ssa_uses_jit_trampoline(ssa: &SsaFn) -> bool {
     ssa.blocks.iter().any(|bb| {
         bb.insts.iter().any(|i| {
@@ -1070,7 +1081,9 @@ impl Arm64Emitter {
             tried_direct = true;
             if let Some(ssa_fn) = lowering.for_codegen(f) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
-                let ssa_code_opt = if self.obj_mode {
+                let ssa_code_opt = if ssa_uses_parse_u64_at(&ssa_fn) {
+                    None
+                } else if self.obj_mode {
                     emit_ssa_fn_arm64_obj(&ssa_fn)
                 } else {
                     emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode)
@@ -1165,7 +1178,9 @@ impl Arm64Emitter {
         };
         if let Some(ssa_fn) = direct_candidate {
             self.ssa_opt_stats.record_ssa_fn_stats(ssa_fn);
-            let ssa_code_opt = if self.obj_mode {
+            let ssa_code_opt = if ssa_uses_parse_u64_at(ssa_fn) {
+                None
+            } else if self.obj_mode {
                 emit_ssa_fn_arm64_obj(ssa_fn)
             } else {
                 emit_ssa_fn_arm64_with_rt(ssa_fn, self.jit_mode)
@@ -1707,32 +1722,34 @@ pub(crate) fn compile_single_fn_arm64_jit(
         }
     }
     if let Some(ssa_fn) = lowering.for_codegen(f) {
-        if let Some(c) = crate::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn) {
-            let entry = CachedFnCode {
-                words: c.words.clone(),
-                call_patches: c.call_patches.clone(),
-                adrp_patches: Vec::new(),
-                str_patches: Vec::new(),
-                jit_str_patches: Vec::new(),
-                jit_rt_patches: Vec::new(),
-                needs_print_u64: false,
-                needs_print_i64: false,
-                needs_print_f64: false,
-                simd_loops: 0,
-                regalloc_reused: c.reused_regs as u32,
-                spills_avoided: c.spills_avoided as u32,
-                ssa_direct: true,
-                ssa_loops_unrolled: c.loops_unrolled as u32,
-                ssa_spills_used: c.spills_used as u32,
-                ssa_f64_ops: c.f64_ops as u32,
-            };
-            fn_cache::store(&[(*key, Mode::Jit, entry)]);
-            return Ok(Some(SingleArm64JitFn {
-                words: c.words,
-                call_patches: c.call_patches,
-                loops_unrolled: c.loops_unrolled,
-                pinned_strings: Vec::new(),
-            }));
+        if !ssa_uses_parse_u64_at(&ssa_fn) {
+            if let Some(c) = crate::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn) {
+                let entry = CachedFnCode {
+                    words: c.words.clone(),
+                    call_patches: c.call_patches.clone(),
+                    adrp_patches: Vec::new(),
+                    str_patches: Vec::new(),
+                    jit_str_patches: Vec::new(),
+                    jit_rt_patches: Vec::new(),
+                    needs_print_u64: false,
+                    needs_print_i64: false,
+                    needs_print_f64: false,
+                    simd_loops: 0,
+                    regalloc_reused: c.reused_regs as u32,
+                    spills_avoided: c.spills_avoided as u32,
+                    ssa_direct: true,
+                    ssa_loops_unrolled: c.loops_unrolled as u32,
+                    ssa_spills_used: c.spills_used as u32,
+                    ssa_f64_ops: c.f64_ops as u32,
+                };
+                fn_cache::store(&[(*key, Mode::Jit, entry)]);
+                return Ok(Some(SingleArm64JitFn {
+                    words: c.words,
+                    call_patches: c.call_patches,
+                    loops_unrolled: c.loops_unrolled,
+                    pinned_strings: Vec::new(),
+                }));
+            }
         }
     }
     let mut par_counter = 0usize;

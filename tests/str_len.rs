@@ -241,7 +241,7 @@ fn a_scan_measures_a_large_text_once() {
     let source = r#"module m
         fn main() -> u64 {
           let mut text = StrBuf.new();
-          while Str.len(text.as_str()) < 4000000 { text.push_byte(97); }
+          while text.len() < 4000000 { text.push_byte(97); }
           let s = text.as_str();
           let mut copy = StrBuf.new();
           let mut sum = 0;

@@ -5,6 +5,7 @@ pub(crate) enum Tail {
     None,
     MapHit(usize),
     Scan,
+    ParseU64,
 }
 
 pub(crate) fn begin<'a>(code: &mut Vec<u8>, name: &'a str, argc: usize) -> (Option<&'a str>, Tail) {
@@ -16,8 +17,9 @@ pub(crate) fn begin<'a>(code: &mut Vec<u8>, name: &'a str, argc: usize) -> (Opti
             (Some("axiom_str_len"), Tail::Scan)
         }
         ("axiom_str_parse_u64_at", 2) => {
-            parse(code);
-            (None, Tail::None)
+            // Preserve s and pos across str_len with 16-byte stack alignment.
+            code.extend([0x57, 0x56]);
+            (Some("axiom_str_len"), Tail::ParseU64)
         }
         _ => (Some(name), Tail::None),
     }
@@ -29,6 +31,7 @@ impl Tail {
             Self::None => {}
             Self::MapHit(jump) => bind(code, jump),
             Self::Scan => scan(code),
+            Self::ParseU64 => parse(code),
         }
     }
 }
@@ -136,35 +139,25 @@ fn scan(c: &mut Vec<u8>) {
     bind(c, done);
 }
 
-// As in axiom_str_parse_u64_at, pos points into a NUL-terminated string.
-// Stop on any non-digit and accumulate modulo 2^64.
+// RAX holds axiom_str_len(s) (0 when s is null). Return 0 for pos >= len;
+// otherwise parse decimal digits strictly within [pos, len) modulo 2^64.
 fn parse(c: &mut Vec<u8>) {
-    c.extend([0x31, 0xc0, 0x48, 0x85, 0xff]);
-    let null = branch(c, 0x74);
-    c.extend([0x48, 0x01, 0xf7]);
+    c.extend([0x5e, 0x5f]); // pop rsi (pos); pop rdi (s)
+    c.extend([0x48, 0x39, 0xc6]); // cmp rsi, rax (pos >= len)
+    let past = branch(c, 0x73);
+    c.extend([0x4c, 0x8d, 0x04, 0x07]); // lea r8, [rdi + rax] (end)
+    c.extend([0x48, 0x01, 0xf7]); // add rdi, rsi (p = s + pos)
+    c.extend([0x31, 0xc0]); // xor eax, eax (acc = 0)
     let digit = c.len();
-    // Check each byte before loading the next, even in a group crossing a page.
-    let mut stops = [0; 4];
-    for (offset, stop) in stops.iter_mut().enumerate() {
-        c.extend([
-            0x0f,
-            0xb6,
-            0x4f,
-            offset as u8,
-            0x83,
-            0xe9,
-            48,
-            0x83,
-            0xf9,
-            9,
-        ]);
-        *stop = branch(c, 0x77);
-        c.extend([0x48, 0x8d, 0x04, 0x80, 0x48, 0x8d, 0x04, 0x41]); // acc * 10 + digit
-    }
-    c.extend([0x48, 0x83, 0xc7, 4]);
+    c.extend([0x4c, 0x39, 0xc7]); // cmp rdi, r8 (p >= end)
+    let at_end = branch(c, 0x73);
+    c.extend([0x0f, 0xb6, 0x0f, 0x83, 0xe9, 48, 0x83, 0xf9, 9]);
+    let stop = branch(c, 0x77);
+    c.extend([0x48, 0x8d, 0x04, 0x80, 0x48, 0x8d, 0x04, 0x41]); // acc * 10 + digit
+    c.extend([0x48, 0xff, 0xc7]); // inc rdi
     back(c, 0xeb, digit);
-    for stop in stops {
-        bind(c, stop);
-    }
-    bind(c, null);
+    bind(c, past);
+    c.extend([0x31, 0xc0]); // xor eax, eax
+    bind(c, at_end);
+    bind(c, stop);
 }

@@ -227,8 +227,32 @@ impl Arm64Emitter {
                 self.emit(enc_cset(0, COND_NE));
                 self.emit_store_val_word(layout, inst.id, 0, 0);
             }
-            SsaOp::BoxI64(v) | SsaOp::UnboxI64 { val: v, .. } => {
+            SsaOp::BoxI64(v) => {
                 self.emit_load_val_word(layout, *v, 0, 0);
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::UnboxI64 { val: v, to_ty } => {
+                self.emit_load_val_word(layout, *v, 0, 0);
+                if *to_ty == TypeExpr::Str {
+                    let j_nonnull = self.emit(0);
+                    if self.jit_mode {
+                        let cs = std::ffi::CString::new("").unwrap();
+                        let ptr = cs.as_ptr() as usize as u64;
+                        self.pinned_strings.push(cs);
+                        let site = self.words.len();
+                        for w in encode_imm64_fixed4(0, ptr) {
+                            self.emit(w);
+                        }
+                        self.jit_str_patches.push((site, Vec::new()));
+                    } else {
+                        let site = self.emit(0);
+                        self.emit(0);
+                        self.str_patches.push((site, vec![0]));
+                        self.emit(enc_mov_reg(0, 1));
+                    }
+                    let done = self.words.len();
+                    self.words[j_nonnull] = enc_cbnz(0, j_nonnull, done);
+                }
                 self.emit_store_val_word(layout, inst.id, 0, 0);
             }
             SsaOp::Coerce { val, to_ty } => {
@@ -734,34 +758,6 @@ impl Arm64Emitter {
                 {
                     return Ok(());
                 }
-                if callee == "axiom_str_parse_u64_at" && args.len() == 2 {
-                    self.emit_load_val_word(layout, args[0].1, 0, 9);
-                    self.emit_load_val_word(layout, args[1].1, 0, 10);
-                    self.emit(0xd280_0000); // MOVZ X0, #0
-                    let j_null = self.emit(0);
-                    self.emit(0x8b0a_0129); // ADD X9, X9, X10
-                    let loop_top = self.words.len();
-                    // Each digit guards the next load, including at the terminator.
-                    let mut exits = [0; 4];
-                    for (offset, exit) in exits.iter_mut().enumerate() {
-                        self.emit(0x3940_012a | ((offset as u32) << 10)); // LDRB W10, [X9, #offset]
-                        self.emit(0xd100_c14a); // SUB X10, X10, #48
-                        self.emit(0xf100_255f); // CMP X10, #9
-                        *exit = self.emit(0);
-                        self.emit(0x8b00_080b); // ADD X11, X0, X0, LSL #2
-                        self.emit(0x8b0b_0540); // ADD X0, X10, X11, LSL #1
-                    }
-                    self.emit(enc_add_imm(9, 9, exits.len() as u32));
-                    let back = self.words.len();
-                    self.emit(enc_b(back, loop_top));
-                    let done = self.words.len();
-                    self.words[j_null] = enc_cbz(9, j_null, done);
-                    for exit in exits {
-                        self.words[exit] = enc_b_cond(exit, done, COND_HI);
-                    }
-                    self.emit_store_val_word(layout, inst.id, 0, 0);
-                    return Ok(());
-                }
                 if callee == "axiom_strbuf_len" && args.len() == 1 {
                     self.emit_load_val_word(layout, args[0].1, 0, 9);
                     self.emit(0xd280_0000); // MOVZ X0, #0
@@ -1032,6 +1028,7 @@ impl Arm64Emitter {
                         if ty == SsaType::Str {
                             // Inline NUL-terminated strlen + macOS SVC #0x80 write (works in both --fast and --jit!)
                             self.emit_load_val_word(layout, *a, 0, 1); // X1 = ptr
+                            let j_null = self.emit(0);
                             self.emit(0xd280_0002); // MOVZ X2, #0 (len)
                             let sl_top = self.words.len();
                             self.emit(0x3862_6823); // LDRB W3, [X1, X2]
@@ -1042,13 +1039,28 @@ impl Arm64Emitter {
                             self.emit(0xd280_0020); // MOVZ X0, #1 (stdout)
                             self.emit(0xd280_0090); // MOVZ X16, #4 (SYS_write)
                             self.emit(0xd400_1001); // SVC #0x80
+                            let done = self.words.len();
+                            self.words[j_null] = enc_cbz(1, j_null, done);
+                        } else if ty == SsaType::F64 {
+                            if !self.obj_mode && !self.jit_mode {
+                                return Err("printing f64 requires the linked ARM64 runtime".into());
+                            }
+                            self.emit_load_val_word(layout, *a, 0, 0);
+                            self.emit(enc_fmov_d_from_x(0, 0));
+                            self.emit_ext_rt_call("axiom_console_f64")?;
+                        } else if ty == SsaType::Bool {
+                            self.emit_load_val_word(layout, *a, 0, 0);
+                            let j_false = self.emit(0);
+                            self.emit_write_literal(b"true");
+                            let j_done = self.emit(0);
+                            let false_pos = self.words.len();
+                            self.emit_write_literal(b"false");
+                            let done_pos = self.words.len();
+                            self.words[j_false] = enc_cbz(0, j_false, false_pos);
+                            self.words[j_done] = enc_b(j_done, done_pos);
                         } else {
                             self.emit_load_val_word(layout, *a, 0, 0);
                             let helper = match ty {
-                                SsaType::F64 => {
-                                    self.needs_print_f64 = true;
-                                    "__axiom_print_f64"
-                                }
                                 SsaType::I64 => {
                                     self.needs_print_i64 = true;
                                     "__axiom_print_i64"

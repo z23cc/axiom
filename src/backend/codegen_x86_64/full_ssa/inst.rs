@@ -224,8 +224,33 @@ impl X86Emitter {
                 self.emit(&[0x84, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
                 self.emit_store_val_word_rax(layout, inst.id, 0);
             }
-            SsaOp::BoxI64(v) | SsaOp::UnboxI64 { val: v, .. } => {
+            SsaOp::BoxI64(v) => {
                 self.emit_load_val_word_rax(layout, *v, 0);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::UnboxI64 { val: v, to_ty } => {
+                self.emit_load_val_word_rax(layout, *v, 0);
+                if *to_ty == TypeExpr::Str {
+                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x85]); // TEST RAX, RAX; JNZ .done
+                    let j_nonnull = self.code.len();
+                    self.emit_i32(0);
+                    if self.jit_mode {
+                        let cs = std::ffi::CString::new("").unwrap();
+                        let ptr = cs.as_ptr() as usize as u64;
+                        self.pinned_strings.push(cs);
+                        self.emit(&[0x48, 0xb8]); // MOV RAX, imm64
+                        let site = self.code.len();
+                        self.emit_u64(ptr);
+                        self.jit_str_patches.push((site, Vec::new()));
+                    } else {
+                        self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
+                        let p = self.code.len();
+                        self.emit_i32(0);
+                        self.str_patches.push((p, vec![0]));
+                    }
+                    let done = self.code.len();
+                    self.patch_rel32(j_nonnull, done);
+                }
                 self.emit_store_val_word_rax(layout, inst.id, 0);
             }
             SsaOp::Coerce { val, to_ty } => {
@@ -928,6 +953,9 @@ impl X86Emitter {
                         } else if ty == SsaType::Str {
                             // Inline NUL-terminated strlen + Linux SYS_write(1, RSI, RDX)
                             self.emit_load_val_word_rax(layout, *a, 0);
+                            self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // TEST RAX, RAX; JZ .done
+                            let j_null = self.code.len();
+                            self.emit_i32(0);
                             self.emit(&[0x48, 0x89, 0xc6]); // MOV RSI, RAX
                             self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
                             self.emit(&[
@@ -939,6 +967,22 @@ impl X86Emitter {
                             self.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // MOV EAX, 1 (SYS_write)
                             self.emit(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // MOV EDI, 1 (stdout)
                             self.emit(&[0x0f, 0x05]); // SYSCALL
+                            let done = self.code.len();
+                            self.patch_rel32(j_null, done);
+                        } else if ty == SsaType::Bool {
+                            self.emit_load_val_word_rax(layout, *a, 0);
+                            self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // TEST RAX, RAX; JZ .false
+                            let j_false = self.code.len();
+                            self.emit_i32(0);
+                            self.emit_write_literal(b"true");
+                            self.emit(&[0xe9]); // JMP .done
+                            let j_done = self.code.len();
+                            self.emit_i32(0);
+                            let false_pos = self.code.len();
+                            self.patch_rel32(j_false, false_pos);
+                            self.emit_write_literal(b"false");
+                            let done_pos = self.code.len();
+                            self.patch_rel32(j_done, done_pos);
                         } else {
                             self.emit_load_val_word_rax(layout, *a, 0);
                             self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX

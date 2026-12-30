@@ -314,7 +314,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n");
     header.push_str("declare i64 @axiom_strbuf_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare void @axiom_strbuf_clear(ptr)\n");
-    header.push_str("declare ptr @axiom_strbuf_as_str(ptr) readonly nounwind willreturn\n");
+    header.push_str("declare ptr @axiom_strbuf_as_str(ptr)\n");
     header.push_str("declare void @axiom_strbuf_drop(ptr)\n");
     header
         .push_str("declare i64 @axiom_str_find_byte(ptr, i64, i64) readonly nounwind willreturn\n");
@@ -627,16 +627,21 @@ slow:\n\
 }\n\n\
 define internal i64 @__ax_str_parse_u64_at_inline(ptr %s, i64 %pos) readonly nounwind willreturn {\n\
 entry:\n\
-  %isnull = icmp eq ptr %s, null\n\
-  br i1 %isnull, label %ret0, label %pre\n\
+  %len = call i64 @axiom_str_len(ptr %s)\n\
+  %valid = icmp ult i64 %pos, %len\n\
+  br i1 %valid, label %pre, label %ret0\n\
 ret0:\n\
   ret i64 0\n\
 pre:\n\
   %p0 = getelementptr inbounds i8, ptr %s, i64 %pos\n\
+  %end = getelementptr inbounds i8, ptr %s, i64 %len\n\
   br label %loop\n\
 loop:\n\
   %p = phi ptr [ %p0, %pre ], [ %pn, %body ]\n\
   %acc = phi i64 [ 0, %pre ], [ %acc2, %body ]\n\
+  %in = icmp ult ptr %p, %end\n\
+  br i1 %in, label %load, label %done\n\
+load:\n\
   %c = load i8, ptr %p, align 1, !tbaa !10\n\
   %d = sub i8 %c, 48\n\
   %isd = icmp ult i8 %d, 10\n\
@@ -1386,6 +1391,16 @@ impl LlvmCodegen<'_> {
                     return t;
                 }
             }
+        }
+        if *ty == TypeExpr::Str {
+            let empty = self.intern_str("");
+            let is_null = self.tmp();
+            let p = self.tmp();
+            let res = self.tmp();
+            ir.push_str(&format!(
+                "  {is_null} = icmp eq i64 {reg}, 0\n  {p} = inttoptr i64 {reg} to ptr\n  {res} = select i1 {is_null}, ptr {empty}, ptr {p}\n"
+            ));
+            return res;
         }
         match self.llvm_ty(ty).as_str() {
             "i64" => reg.to_string(),

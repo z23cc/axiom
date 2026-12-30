@@ -74,8 +74,9 @@ fn find_byte_gets_the_length_before_scanning_with_sse2() {
 fn parse_u64_at_accumulates_digits_inline() {
     check_object(
         "fn digits(s: str, pos: u64) -> u64 { Str.parse_u64_at(s, pos) }",
-        &[],
+        &["axiom_str_len"],
         &[
+            CALL_REL32,
             &[0x48, 0x8d, 0x04, 0x80], // 5 * acc
             &[0x48, 0x8d, 0x04, 0x41], // digit + 2 * (5 * acc)
         ],
