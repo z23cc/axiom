@@ -105,20 +105,70 @@ pub(crate) fn is_constant(e: &Expr) -> bool {
     )
 }
 
-/// Whether `e` only reads and calculates. Two such expressions can run in any order, and more
-/// than once.
-pub(crate) fn only_reads(e: &Expr) -> bool {
+/// Whether `e` changes nothing. It can still fail. `is_container` tells whether a variable has a
+/// container, because a method of another type can do anything.
+pub(crate) fn only_reads(e: &Expr, is_container: &dyn Fn(&str) -> bool) -> bool {
     match e {
-        Expr::Var(..) => true,
         Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
         | Expr::TableIndex { key: expr, .. }
         | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. } => only_reads(expr),
-        Expr::Binary { lhs, rhs, .. } => only_reads(lhs) && only_reads(rhs),
-        Expr::MethodCall { method, args, .. } => {
+        | Expr::Sanitize { expr, .. } => only_reads(expr, is_container),
+        Expr::Binary { lhs, rhs, .. } => {
+            only_reads(lhs, is_container) && only_reads(rhs, is_container)
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
             matches!(method.as_str(), "get" | "get_unchecked" | "len")
-                && args.iter().all(|a| only_reads(&a.expr))
+                && is_container(receiver)
+                && args.iter().all(|a| only_reads(&a.expr, is_container))
+        }
+        _ => cannot_fail(e),
+    }
+}
+
+/// Whether `e` only reads variables and cannot fail. While these keep their values, it can run at
+/// any time, and more than once.
+pub(crate) fn cannot_fail(e: &Expr) -> bool {
+    match e {
+        Expr::Var(..) => true,
+        Expr::FieldAccess { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => cannot_fail(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let op_cannot_fail = match op {
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Shl
+                | BinOp::Shr => false,
+                BinOp::WrapAdd
+                | BinOp::WrapSub
+                | BinOp::WrapMul
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or => true,
+            };
+            op_cannot_fail && cannot_fail(lhs) && cannot_fail(rhs)
         }
         _ => is_constant(e),
     }

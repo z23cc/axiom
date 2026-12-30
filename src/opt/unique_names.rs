@@ -3,7 +3,11 @@
 
 use crate::ast::*;
 use crate::opt::generic_fns::{lookup, Env};
-use crate::verify::expr_ty::{hides_fn, DeclaredTypes};
+use crate::opt::mono::merged_stage;
+use crate::verify::expr_ty::{
+    base_name, container_method_ty, hides_fn, is_pipeline_method, pipeline_elem_ty, vec_elem_ty,
+    DeclaredTypes,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Renames each variable that has the name of another variable of its function or of an item of the
@@ -23,11 +27,15 @@ pub(crate) fn give_unique_names(m: &mut Module) {
                 items.tables.insert(t.name.clone());
             }
             Item::Impl(im) => {
+                let target = base_name(&im.target_ty);
                 for f in &im.methods {
-                    if f.params.first().is_none_or(|p| p.name != "self") {
-                        let method = (im.target_ty.clone(), f.name.clone());
-                        items.static_methods.insert(method);
-                    }
+                    let has_self = f.params.first().is_some_and(|p| p.name == "self");
+                    let methods = match has_self {
+                        true => &mut items.methods,
+                        false => &mut items.static_methods,
+                    };
+                    let of_target = methods.entry(target.to_string()).or_default();
+                    of_target.insert(f.name.clone());
                 }
             }
             _ => {}
@@ -37,7 +45,11 @@ pub(crate) fn give_unique_names(m: &mut Module) {
         let mut names = Names {
             types: &types,
             items: &items,
-            used: items.fns.union(&items.tables).cloned().collect(),
+            used: (items.fns.iter())
+                .chain(&items.tables)
+                .chain(items.static_methods.keys())
+                .cloned()
+                .collect(),
             renamed: BTreeMap::new(),
             vars: Env::new(),
             counter: 0,
@@ -66,8 +78,13 @@ pub(crate) fn give_unique_names(m: &mut Module) {
 struct Items {
     fns: BTreeSet<String>,
     tables: BTreeSet<String>,
-    static_methods: BTreeSet<(String, String)>,
+    /// By the name of the type without its arguments.
+    methods: BTreeMap<String, BTreeSet<String>>,
+    static_methods: BTreeMap<String, BTreeSet<String>>,
 }
+
+/// What a variable without a known type gets if it cannot have a closure.
+const NO_CLOSURE: TypeExpr = TypeExpr::U64;
 
 struct Names<'m> {
     types: &'m DeclaredTypes,
@@ -102,9 +119,9 @@ impl Names<'_> {
 
     /// Runs `inner` in a scope of its own.
     fn scope(&mut self, inner: impl FnOnce(&mut Self)) {
-        let around = self.renamed.clone();
+        let around = (self.renamed.clone(), self.vars.clone());
         inner(self);
-        self.renamed = around;
+        (self.renamed, self.vars) = around;
     }
 
     fn use_of(&self, name: &mut String) {
@@ -115,6 +132,71 @@ impl Names<'_> {
 
     fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
         self.types.expr_ty(e, &lookup(&self.vars))
+    }
+
+    /// The type of what a loop over a value of type `ty` gives.
+    fn elem_ty(&self, ty: &TypeExpr) -> Option<TypeExpr> {
+        let ty = self.types.resolve(ty);
+        pipeline_elem_ty(ty).or_else(|| match ty {
+            TypeExpr::Named(container) => vec_elem_ty(container),
+            _ => None,
+        })
+    }
+
+    /// The types of the parameters of a closure that `method` of a value of type `ty` gets.
+    fn stage_params(
+        &self,
+        ty: Option<&TypeExpr>,
+        method: &str,
+        args: &[CallArg],
+    ) -> Option<Vec<TypeExpr>> {
+        let (method, _) = merged_stage(method);
+        let elem = pipeline_elem_ty(self.types.resolve(ty?))?;
+        match (method, args) {
+            ("fold", [init, _]) => Some(vec![self.ty_of(&init.expr)?, elem]),
+            _ => is_pipeline_method(method).then(|| vec![elem]),
+        }
+    }
+
+    /// Whether `receiver.method(..)` is a call of a static method, and not of a method of the
+    /// variable `receiver`, which is called `unique` now.
+    fn is_static_call(&self, receiver: &str, unique: &str, method: &str) -> bool {
+        let has = |methods: &BTreeMap<String, BTreeSet<String>>, ty: &str| {
+            (methods.get(base_name(ty))).is_some_and(|names| names.contains(method))
+        };
+        if !has(&self.items.static_methods, receiver) {
+            return false;
+        }
+        let var = self.vars.get(unique).and_then(Option::as_ref);
+        !var.is_some_and(|ty| match self.types.resolve(ty) {
+            TypeExpr::Str => container_method_ty("str", method).is_some(),
+            TypeExpr::Named(ty) | TypeExpr::Typestate(ty, _) => {
+                has(&self.items.methods, ty) || container_method_ty(ty, method).is_some()
+            }
+            _ => false,
+        })
+    }
+
+    /// The arguments of `method`, for a receiver of type `ty`.
+    fn stage_args(&mut self, ty: Option<TypeExpr>, method: &str, args: &mut [CallArg]) {
+        let tys = self.stage_params(ty.as_ref(), method, args);
+        for a in args {
+            self.closure(&mut a.expr, tys.as_deref().unwrap_or_default());
+        }
+    }
+
+    /// The closure `e` gets parameters of the types `tys`, as far as they are known.
+    fn closure(&mut self, e: &mut Expr, tys: &[TypeExpr]) {
+        let Expr::Closure { params, body, .. } = e else {
+            return self.expr(e);
+        };
+        self.scope(|names| {
+            for (nth, param) in params.iter_mut().enumerate() {
+                let ty = tys.get(nth).unwrap_or(&NO_CLOSURE);
+                names.declare(param, Some(ty.clone()));
+            }
+            names.expr(body);
+        });
     }
 
     fn block(&mut self, b: &mut Block) {
@@ -223,10 +305,8 @@ impl Names<'_> {
                 var, iter, body, ..
             } => {
                 self.expr(iter);
-                self.scope(|names| {
-                    names.declare(var, None);
-                    names.open_block(body);
-                });
+                let ty = self.ty_of(iter).and_then(|ty| self.elem_ty(&ty));
+                self.range_body(var, ty.unwrap_or(NO_CLOSURE), body);
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 self.block(body);
@@ -244,8 +324,9 @@ impl Names<'_> {
                 if !self.items.fns.contains(callee) || (unique != *callee && hides_fn(&var)) {
                     *callee = unique;
                 }
-                for a in args {
-                    self.expr(&mut a.expr);
+                for (nth, a) in args.iter_mut().enumerate() {
+                    let tys = self.types.closure_params(callee, nth);
+                    self.closure(&mut a.expr, &tys.unwrap_or_default());
                 }
             }
             Expr::MethodCall {
@@ -254,13 +335,13 @@ impl Names<'_> {
                 args,
                 ..
             } => {
-                let method = (receiver.clone(), method.clone());
-                if !self.items.static_methods.contains(&method) {
-                    self.use_of(receiver);
+                let mut unique = receiver.clone();
+                self.use_of(&mut unique);
+                if !self.is_static_call(receiver, &unique, method) {
+                    *receiver = unique;
                 }
-                for a in args {
-                    self.expr(&mut a.expr);
-                }
+                let ty = self.vars.get(receiver).cloned().flatten();
+                self.stage_args(ty, method, args);
             }
             Expr::TableIndex { table, key, .. } => {
                 if !self.items.tables.contains(table) {
@@ -268,11 +349,15 @@ impl Names<'_> {
                 }
                 self.expr(key);
             }
-            Expr::MethodCallExpr { receiver, args, .. } => {
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
                 self.expr(receiver);
-                for a in args {
-                    self.expr(&mut a.expr);
-                }
+                let ty = self.ty_of(receiver);
+                self.stage_args(ty, method, args);
             }
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
@@ -353,12 +438,7 @@ impl Names<'_> {
                     });
                 }
             }
-            Expr::Closure { params, body, .. } => self.scope(|names| {
-                for param in params {
-                    names.declare(param, None);
-                }
-                names.expr(body);
-            }),
+            Expr::Closure { .. } => self.closure(e, &[]),
             Expr::TierRpc { body, .. } => self.block(body),
             Expr::IntLit(..)
             | Expr::FloatLit(..)

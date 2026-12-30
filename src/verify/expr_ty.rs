@@ -111,7 +111,7 @@ pub(crate) fn classify_try_variants(
 }
 
 /// `Box` of `Box<u64>`.
-pub(super) fn base_name(ty: &str) -> &str {
+pub(crate) fn base_name(ty: &str) -> &str {
     ty.split_once('<').map_or(ty, |(base, _)| base).trim()
 }
 

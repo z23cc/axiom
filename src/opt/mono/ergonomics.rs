@@ -2,9 +2,11 @@ use super::closures::{changes_in_place, free_vars};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
+use crate::opt::egraph::{collect_expr_mutated_vars, collect_loop_mutated_vars, MutatedVars};
 use crate::opt::generic_fns::{lookup, Env};
-use crate::opt::operands::{is_constant, move_out, only_reads, operands, InOrder, Role};
+use crate::opt::operands::{
+    cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
+};
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
 use std::rc::Rc;
@@ -895,6 +897,12 @@ impl<'a> Bounds<'a> {
 pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
     let presize = lower_tries_and_ranges(m);
     let types = DeclaredTypes::of(m);
+    let dropped = (m.items.iter())
+        .filter_map(|item| match item {
+            Item::Impl(im) if im.trait_name == "Drop" => Some(im.target_ty.clone()),
+            _ => None,
+        })
+        .collect();
     let locals_of = |params: &[Param], target: Option<&str>| {
         let target = target.map(|name| TypeExpr::Named(name.to_string()));
         let ty = |p: &Param| match &target {
@@ -903,6 +911,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
         };
         Locals {
             types: &types,
+            dropped: &dropped,
             vars: (params.iter().map(|p| (p.name.clone(), Some(ty(p))))).collect(),
         }
     };
@@ -964,6 +973,8 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
 #[derive(Clone)]
 struct Locals<'t> {
     types: &'t DeclaredTypes,
+    /// The types with a `Drop` impl.
+    dropped: &'t BTreeSet<String>,
     vars: Env,
 }
 
@@ -985,12 +996,15 @@ impl Locals<'_> {
         known.contains(&name.as_str()).then_some(name)
     }
 
-    /// Gives the operand `e` a variable. A container stays where it is, because a second name for
-    /// it is no copy.
+    /// Gives the operand `e` a variable. A variable with a container stays where it is, because a
+    /// second name for it is no copy. One with a `Drop` impl stays, because this would move it.
     fn bind_operand(&mut self, e: &mut Expr, counter: &mut usize, out: &mut Vec<Stmt>) {
         let ty = self.ty_of(e);
-        let is_container = |ty: &TypeExpr| self.types.is_container(ty);
-        let shares = (ty.as_ref()).is_some_and(|ty| self.types.has_part(ty, &is_container));
+        let has_no_copy = |ty: &TypeExpr| {
+            self.types.is_container(ty)
+                || matches!(ty, TypeExpr::Named(name) if self.dropped.contains(name))
+        };
+        let shares = (ty.as_ref()).is_some_and(|ty| self.types.has_part(ty, &has_no_copy));
         match e {
             Expr::Var(..) if shares => {}
             Expr::FieldAccess { expr, .. }
@@ -1069,6 +1083,38 @@ fn lower_ergo_in_place(
     if !literals.is_empty() {
         let unit = Expr::UnitLit(e.span());
         *e = std::mem::replace(e, unit).in_block(literals);
+    }
+}
+
+/// Whether `e` is a closure, and one of the operands after it changes a variable that it reads.
+fn reads_before_change(e: &Expr, later: &[(&mut Expr, Role)]) -> bool {
+    let Expr::Closure { params, body, .. } = e else {
+        return false;
+    };
+    let mut changed = BTreeSet::new();
+    for (e, _) in later {
+        collect_expr_mutated_vars(e, &mut changed);
+    }
+    !changed.is_disjoint(&free_vars(params, body))
+}
+
+/// Gives each closure that `call` gets a variable in `hoist`, if a later operand changes what the
+/// closure reads.
+fn make_closures_first(
+    call: &mut Expr,
+    locals: &mut Locals<'_>,
+    hoist: &mut Vec<Stmt>,
+    counter: &mut usize,
+) {
+    let mut operands = operands(call);
+    let nth = |nth: &usize| reads_before_change(operands[*nth].0, &operands[nth + 1..]);
+    let Some(last) = (0..operands.len()).rfind(nth) else {
+        return;
+    };
+    for (e, role) in &mut operands[..=last] {
+        if *role == Role::Value {
+            locals.bind_operand(e, counter, hoist);
+        }
     }
 }
 
@@ -1181,6 +1227,7 @@ fn lower_ergo_expr(
                     stats,
                 );
             }
+            make_closures_first(e, locals, hoist, counter);
         }
         Expr::MethodCallExpr { receiver, args, .. } => {
             let args = args.iter_mut().map(|a| (&mut a.expr, Role::InPlace));
@@ -1715,12 +1762,16 @@ fn lower_ergo_block(
                     stats,
                 );
                 // First the place, once, then the value, and then the old value for `+=`.
-                if !operands.iter().all(|e| only_reads(e)) {
-                    if let [at, value] = operands.as_mut_slice() {
+                if let [at, value] = operands.as_mut_slice() {
+                    let is_container = |name: &str| {
+                        let ty = locals.vars.get(name).and_then(Option::as_ref);
+                        ty.is_some_and(|ty| locals.types.is_container(ty))
+                    };
+                    if !cannot_fail(at) || !only_reads(value, &is_container) {
                         locals.bind_operand(at, counter, &mut hoist);
-                        if *op != AssignOp::Assign {
-                            locals.bind_operand(value, counter, &mut hoist);
-                        }
+                    }
+                    if *op != AssignOp::Assign && !cannot_fail(value) {
+                        locals.bind_operand(value, counter, &mut hoist);
                     }
                 }
                 if let LValue::Index { base, index, .. } = target {
