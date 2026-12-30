@@ -1,5 +1,8 @@
 use crate::ast::*;
-use crate::durable_sqlite::{column_codec, Access, Codec, SqliteStore};
+use crate::durable_sqlite::{
+    column_codec, validate_module_schema, Access, Codec, Snapshot, SqliteStore,
+};
+use crate::fmt;
 use crate::json;
 use crate::runtime::{Interpreter, RuntimeFault, Value};
 use crate::tier_split::{split_fullstack, SplitBundle};
@@ -7,7 +10,7 @@ use crate::verify::expr_ty::DeclaredTypes;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -49,8 +52,9 @@ pub fn start_server_background(
     bootstrap_main_if_empty: bool,
 ) -> Result<RunningServer, String> {
     let bundle = split_fullstack(m)?;
+    // Before the database is opened, which creates the file.
+    validate_module_schema(&bundle.server_module)?;
     let store = SqliteStore::open(db_path)?;
-    store.ensure_schema(&bundle.server_module)?;
     fill_database(&store, &bundle.server_module, bootstrap_main_if_empty)?;
 
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -59,8 +63,11 @@ pub fn start_server_background(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
-    let db_path_buf = db_path.to_path_buf();
-    let bundle_clone = bundle.clone();
+    let service = Service {
+        module: with_refinement_checks(&bundle.server_module),
+        bundle: bundle.clone(),
+        db_path: db_path.to_path_buf(),
+    };
 
     let handle = thread::spawn(move || {
         for stream_res in listener.incoming() {
@@ -68,7 +75,7 @@ pub fn start_server_background(
                 break;
             }
             match stream_res {
-                Ok(mut stream) => handle_connection(&mut stream, &bundle_clone, &db_path_buf),
+                Ok(mut stream) => handle_connection(&mut stream, &service),
                 Err(e) => {
                     eprintln!("serve: cannot accept a connection: {e}");
                     // Without free file descriptors the next accept fails at once too.
@@ -87,22 +94,18 @@ pub fn start_server_background(
     })
 }
 
-/// Reads all durable rows once, so that a server never starts on data it cannot read. If there are
-/// none and `bootstrap` is set, stores what `main` inserts: everything, or nothing if it faults.
+/// Creates or checks the tables and reads all rows once, so that a server never starts on data it
+/// cannot read. If there are none and `bootstrap` is set, stores what `main` inserts. All of it is
+/// one transaction: after an error the database is as it was.
 fn fill_database(store: &SqliteStore, m: &Module, bootstrap: bool) -> Result<(), String> {
     let has_main = m
         .items
         .iter()
         .any(|it| matches!(it, Item::Fn(f) if f.name == "main"));
     let mut interp = live_interpreter(m)?;
-    if !(bootstrap && has_main) {
-        return store.transaction(Access::Read, || {
-            store.load(m, &mut interp.world).map(|_| ())
-        });
-    }
-    store.transaction(Access::Write, || {
+    store.with_schema(m, || {
         let loaded = store.load(m, &mut interp.world)?;
-        if loaded.row_count() > 0 {
+        if !(bootstrap && has_main) || loaded.row_count() > 0 {
             return Ok(());
         }
         interp.call_fn("main", &mut []).map_err(|fault| {
@@ -113,6 +116,104 @@ fn fill_database(store: &SqliteStore, m: &Module, bootstrap: bool) -> Result<(),
         })?;
         store.write_changes(m, &interp.world, &loaded).map(|_| ())
     })
+}
+
+/// What the server thread needs to answer requests.
+struct Service {
+    bundle: SplitBundle,
+    /// The server module of `bundle` and a function for each `where` of a type.
+    module: Module,
+    db_path: PathBuf,
+}
+
+/// Whether `alias` is only another name, without a `where`.
+fn is_plain(alias: &RefinementTypeDef) -> bool {
+    matches!(alias.predicate, Expr::BoolLit(true, _))
+}
+
+fn refinement_fn(alias: &str) -> String {
+    format!("__axiom_where_{alias}")
+}
+
+/// `m` with a function `fn(self: Base) -> bool` for the condition of each refinement type. The
+/// proofs take these conditions as true for every parameter, so a request has to satisfy them.
+fn with_refinement_checks(m: &Module) -> Module {
+    let mut out = m.clone();
+    for item in &m.items {
+        let Item::TypeAlias(alias) = item else {
+            continue;
+        };
+        if is_plain(alias) {
+            continue;
+        }
+        out.items.push(Item::Fn(FnDef {
+            tier: Tier::Server,
+            reactive: false,
+            memo: false,
+            fast_math: false,
+            is_priv: false,
+            origin_module: None,
+            name: refinement_fn(&alias.name),
+            type_params: Vec::new(),
+            type_bounds: Vec::new(),
+            params: vec![Param {
+                mode: ParamMode::Read,
+                name: "self".into(),
+                ty: alias.base_ty.clone(),
+                span: alias.span,
+            }],
+            ret_ty: TypeExpr::Bool,
+            uses: Vec::new(),
+            fails: Vec::new(),
+            requires: Vec::new(),
+            ensures_bind: None,
+            ensures: Vec::new(),
+            decreases: None,
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(alias.predicate.clone())),
+                span: alias.span,
+            },
+            span: alias.span,
+        }));
+    }
+    out
+}
+
+/// Checks `arg` against the condition of each refinement type that `ty` goes through. The base is
+/// first, because a condition can rely on the one before it.
+fn check_refinements(
+    interp: &mut Interpreter,
+    m: &Module,
+    ty: &TypeExpr,
+    arg: &Value,
+) -> Result<(), String> {
+    let name = match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+            return check_refinements(interp, m, inner, arg)
+        }
+        TypeExpr::Named(name) => name,
+        _ => return Ok(()),
+    };
+    let alias = m.items.iter().find_map(|it| match it {
+        Item::TypeAlias(alias) if alias.name == *name => Some(alias),
+        _ => None,
+    });
+    let Some(alias) = alias else { return Ok(()) };
+    // This ends, because Tier 0 refuses a cycle of aliases.
+    check_refinements(interp, m, &alias.base_ty, arg)?;
+    if is_plain(alias) {
+        return Ok(());
+    }
+    let condition = fmt::format_expr(&alias.predicate);
+    match interp.call_fn(&refinement_fn(name), &mut [arg.clone()]) {
+        Ok(Value::Bool(true)) => Ok(()),
+        Ok(_) => Err(format!("not a `{name}`, which needs `{condition}`")),
+        Err(fault) => Err(format!(
+            "cannot check `{condition}` of `{name}`: {}",
+            fault.display()
+        )),
+    }
 }
 
 /// An interpreter with the time and the randomness of this machine. `VirtualWorld` is made for
@@ -207,11 +308,11 @@ impl Response {
 
 /// Serves one request. Whatever goes wrong, the client gets a reply and an internal error is
 /// logged.
-fn handle_connection(stream: &mut TcpStream, bundle: &SplitBundle, db_path: &Path) {
+fn handle_connection(stream: &mut TcpStream, service: &Service) {
     let (response, read_all) = match read_request(stream) {
         Ok(None) => return,
         Ok(Some(request)) => {
-            let served = catch_unwind(AssertUnwindSafe(|| respond(&request, bundle, db_path)));
+            let served = catch_unwind(AssertUnwindSafe(|| respond(&request, service)));
             let served = served.unwrap_or_else(|panic| {
                 let text = panic
                     .downcast_ref::<String>()
@@ -241,14 +342,15 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut buf = Vec::new();
     let head_len = loop {
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end;
-        }
-        if buf.len() > MAX_HEAD_BYTES {
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+        if end.map_or(buf.len(), |end| end + 4) > MAX_HEAD_BYTES {
             return Err(Response::error(
                 "431 Request Header Fields Too Large",
                 "the request headers are too large",
             ));
+        }
+        if let Some(end) = end {
+            break end;
         }
         match read_some(stream, &mut buf, deadline) {
             Ok(0) | Err(_) if buf.is_empty() => return Ok(None),
@@ -272,6 +374,10 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
         let Some((name, value)) = line.split_once(':') else {
             return Err(bad("a header line has no colon"));
         };
+        // Not ignored, because another server could read `Content-Length : 5` as a length.
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return Err(bad("a header name is empty or has a space"));
+        }
         let value = value.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(Response::error(
@@ -361,13 +467,14 @@ fn discard_input(stream: &mut TcpStream) {
 }
 
 /// An `Err` is a failure of the server and not of the request.
-fn respond(request: &Request, bundle: &SplitBundle, db_path: &Path) -> Result<Response, String> {
+fn respond(request: &Request, service: &Service) -> Result<Response, String> {
+    let bundle = &service.bundle;
     Ok(match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
             let payload = format!(
                 "{{\"status\":\"ok\",\"module\":{},\"durable_db\":{},\"rpc_endpoints\":{}}}",
                 json::esc(&bundle.module_name),
-                json::esc(&db_path.display().to_string()),
+                json::esc(&service.db_path.display().to_string()),
                 bundle.rpc_endpoints.len()
             );
             Response::json("200 OK", payload)
@@ -392,7 +499,7 @@ fn respond(request: &Request, bundle: &SplitBundle, db_path: &Path) -> Result<Re
                 ));
             };
             match decode_args(&request.body, fdef, &bundle.server_module) {
-                Ok(args) => call_rpc(fdef, args, &bundle.server_module, db_path)?,
+                Ok(args) => call_rpc(fdef, args, service)?,
                 Err(e) => Response::rpc_error(fn_name, &e),
             }
         }
@@ -464,15 +571,20 @@ fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
 
 /// Runs `f` on the durable tables and stores what it changed. The reply is only written after the
 /// commit.
-fn call_rpc(
-    f: &FnDef,
-    mut args: Vec<Value>,
-    m: &Module,
-    db_path: &Path,
-) -> Result<Response, String> {
-    let store = SqliteStore::open(db_path)?;
+fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Response, String> {
+    let m = &service.module;
     let mut interp = live_interpreter(m)?;
-    let mut run = |interp: &mut Interpreter, loaded: &mut crate::durable_sqlite::Snapshot| {
+    for (p, arg) in f.params.iter().zip(&args) {
+        if let Err(e) = check_refinements(&mut interp, m, &p.ty, arg) {
+            let e = format!("argument `{}` of '{}': {e}", p.name, f.name);
+            return Ok(Response::rpc_error(&f.name, &e));
+        }
+    }
+    // The checks do not count towards the step limit of the handler.
+    interp.world.steps = 0;
+
+    let store = SqliteStore::open(&service.db_path)?;
+    let mut run = |interp: &mut Interpreter, loaded: &mut Snapshot| {
         for arg in &mut args {
             loaded.key_to_world(arg);
         }

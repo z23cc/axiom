@@ -591,7 +591,7 @@ mod sqlite {
 
     #[test]
     fn faulting_main_leaves_no_bootstrap_rows() {
-        let db = Database::new();
+        let mut db = Database::new();
         let m = module(
             "
             @server durable table Accounts { balance: u64 }
@@ -605,7 +605,19 @@ mod sqlite {
         );
         let err = db.refused(&m);
         assert!(err.contains("main") && err.contains("div_by_zero"), "{err}");
-        db.check("NOT EXISTS (SELECT 1 FROM Accounts)");
+        db.check("NOT EXISTS (SELECT 1 FROM sqlite_master)");
+
+        let different = module(
+            "
+            @server durable table Accounts { code: str, active: bool }
+            @server fn add(code: str, active: bool) -> u64 uses { Accounts } {
+                Accounts.insert(code, active);
+                Accounts.len()
+            }
+        ",
+        );
+        let port = db.start(&different);
+        assert_eq!(rpc(port, "add", json!(["DE-77", true]))["result"], 1);
     }
 
     #[test]
@@ -669,5 +681,465 @@ mod sqlite {
             let now = rpc(port, "now", json!([]))["result"].as_u64().unwrap();
             assert!((before - 3..=seconds() + 3).contains(&now), "{now}");
         }
+    }
+
+    fn journal_version_bytes(db: &Database) -> [u8; 2] {
+        let bytes = fs::read(db.path()).unwrap();
+        assert!(
+            bytes.len() >= 20,
+            "database file too small: {}",
+            bytes.len()
+        );
+        [bytes[18], bytes[19]]
+    }
+
+    #[test]
+    fn atomic_adoption_leaves_no_schema_table_on_row_mismatch() {
+        let mut db = Database::new();
+        db.open()
+            .exec("CREATE TABLE T (__key INTEGER PRIMARY KEY, n INTEGER NOT NULL); INSERT INTO T VALUES (0, 2);")
+            .unwrap();
+        let as_bool = module("@server durable table T { n: bool }");
+        assert!(db.open().ensure_schema(&as_bool).is_err());
+        db.check("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
+        db.refused(&as_bool);
+        db.check("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
+
+        let as_u64 = module(
+            "
+            @server durable table T { n: u64 }
+            @server fn get(k: Key<T>) -> u64 uses { T } { T[k].n }
+        ",
+        );
+        let port = db.start(&as_u64);
+        assert_eq!(rpc(port, "get", json!([0]))["result"], 2);
+        let mut loaded = Interpreter::new(&as_u64, 1);
+        assert_eq!(
+            db.open()
+                .load_into_world(&as_u64, &mut loaded.world)
+                .unwrap(),
+            1
+        );
+        assert_eq!(loaded.world.tables["T"][0]["n"], Value::U64(2));
+        db.check("EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
+    }
+
+    #[test]
+    fn refused_module_has_no_file_or_journal_mode_side_effects() {
+        let bad_struct = module(
+            "
+            struct Point { x: u64 }
+            @server durable table T { p: Point }
+        ",
+        );
+        let fresh = Database::new();
+        fresh.refused(&bad_struct);
+        assert!(
+            !fresh.path().exists(),
+            "refused module created a database file"
+        );
+
+        let db = Database::new();
+        db.open()
+            .exec("CREATE TABLE T (__key INTEGER PRIMARY KEY, n INTEGER NOT NULL); INSERT INTO T VALUES (0, 2);")
+            .unwrap();
+        assert_eq!(journal_version_bytes(&db), [1, 1]);
+
+        assert!(db.open().ensure_schema(&bad_struct).is_err());
+        assert_eq!(journal_version_bytes(&db), [1, 1]);
+
+        let as_bool = module("@server durable table T { n: bool }");
+        assert!(db.open().ensure_schema(&as_bool).is_err());
+        assert_eq!(journal_version_bytes(&db), [1, 1]);
+        db.refused(&as_bool);
+        assert_eq!(journal_version_bytes(&db), [1, 1]);
+
+        let as_u64 = module("@server durable table T { n: u64 }");
+        db.open().ensure_schema(&as_u64).unwrap();
+        assert_eq!(journal_version_bytes(&db), [2, 2]);
+    }
+
+    #[test]
+    fn legacy_alias_text_columns_migrate_safely_and_reject_invalid_cases() {
+        let aliased = module(
+            "
+            type Id = u64;
+            type Delta = i64;
+            type Flag = bool;
+            type Ref = Key<A>;
+            type Rate = f64;
+            @server durable table A { v: u64 }
+            @server durable table T { id: Id, delta: Delta, flag: Flag, target: Ref, rate: Rate }
+            @server fn read_id(k: Key<T>) -> u64 uses { T } { T[k].id }
+            @server fn read_delta(k: Key<T>) -> i64 uses { T } { T[k].delta }
+            @server fn read_flag(k: Key<T>) -> bool uses { T } { T[k].flag }
+            @server fn read_ref(k: Key<T>) -> Key<A> uses { T } { T[k].target }
+            @server fn follow_ref(k: Key<T>) -> u64 uses { T, A } { let a = T[k].target; A[a].v }
+            @server fn rate_eq(k: Key<T>, expected: f64) -> bool uses { T } { T[k].rate == expected }
+        ",
+        );
+
+        let setup_legacy = |db: &Database, second_id: &str| {
+            db.open()
+                .exec(&format!(
+                    "
+                    CREATE TABLE A (__key INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+                    INSERT INTO A VALUES (5, 99);
+                    CREATE TABLE T (
+                        __key INTEGER PRIMARY KEY,
+                        id TEXT NOT NULL,
+                        delta TEXT NOT NULL,
+                        flag TEXT NOT NULL,
+                        target TEXT NOT NULL,
+                        rate TEXT NOT NULL
+                    );
+                    INSERT INTO T VALUES
+                        (3, '42', '-5', '1', '5', '2.5'),
+                        (10, '{second_id}', '0', '0', '5', '5');
+                "
+                ))
+                .unwrap();
+        };
+
+        let mut db = Database::new();
+        setup_legacy(&db, "-1");
+        db.open()
+            .exec(
+                "
+                CREATE TABLE Audit (k INTEGER NOT NULL);
+                CREATE INDEX idx_t_id ON T(id);
+                CREATE TRIGGER trg_t_insert AFTER INSERT ON T
+                BEGIN INSERT INTO Audit VALUES (NEW.__key); END;
+            ",
+            )
+            .unwrap();
+
+        let port = db.start(&aliased);
+        assert_eq!(rpc(port, "read_id", json!([3]))["result"], 42);
+        assert_eq!(rpc(port, "read_id", json!([10]))["result"], u64::MAX);
+        assert_eq!(rpc(port, "read_delta", json!([3]))["result"], -5);
+        assert_eq!(rpc(port, "read_delta", json!([10]))["result"], 0);
+        assert_eq!(rpc(port, "read_flag", json!([3]))["result"], true);
+        assert_eq!(rpc(port, "read_flag", json!([10]))["result"], false);
+        assert_eq!(rpc(port, "read_ref", json!([3]))["result"], 5);
+        assert_eq!(rpc(port, "follow_ref", json!([3]))["result"], 99);
+        assert_eq!(rpc(port, "rate_eq", json!([3, 2.5]))["result"], true);
+        assert_eq!(rpc(port, "rate_eq", json!([10, 5.0]))["result"], true);
+
+        let mut loaded = Interpreter::new(&aliased, 1);
+        assert_eq!(
+            db.open()
+                .load_into_world(&aliased, &mut loaded.world)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            loaded.world.tables["T"][0],
+            BTreeMap::from([
+                ("id".into(), Value::U64(42)),
+                ("delta".into(), Value::I64(-5)),
+                ("flag".into(), Value::Bool(true)),
+                ("target".into(), Value::Key("A".into(), 0)),
+                ("rate".into(), Value::F64(2.5)),
+            ])
+        );
+        assert_eq!(
+            loaded.world.tables["T"][1],
+            BTreeMap::from([
+                ("id".into(), Value::U64(u64::MAX)),
+                ("delta".into(), Value::I64(0)),
+                ("flag".into(), Value::Bool(false)),
+                ("target".into(), Value::Key("A".into(), 0)),
+                ("rate".into(), Value::F64(5.0)),
+            ])
+        );
+        db.check(
+            "(SELECT group_concat(name || ':' || type) FROM
+                (SELECT name, type FROM pragma_table_info('T') ORDER BY cid))
+             = '__key:INTEGER,id:INTEGER,delta:INTEGER,flag:INTEGER,target:INTEGER,rate:REAL'",
+        );
+        db.check(
+            "(SELECT COUNT(*) FROM T WHERE
+                typeof(id) = 'integer' AND typeof(delta) = 'integer'
+                AND typeof(flag) = 'integer' AND typeof(target) = 'integer'
+                AND typeof(rate) = 'real') = 2",
+        );
+        db.check("(SELECT group_concat(__key) FROM (SELECT __key FROM T ORDER BY __key)) = '3,10'");
+        db.check(
+            "EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_t_id')
+             AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_t_insert')",
+        );
+        db.check("NOT EXISTS (SELECT 1 FROM Audit)");
+
+        let bad = Database::new();
+        setup_legacy(&bad, "4x");
+        assert!(bad.open().ensure_schema(&aliased).is_err());
+        bad.refused(&aliased);
+        bad.check("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
+        bad.check(
+            "(SELECT group_concat(name || ':' || type) FROM
+                (SELECT name, type FROM pragma_table_info('T') ORDER BY cid))
+             = '__key:INTEGER,id:TEXT,delta:TEXT,flag:TEXT,target:TEXT,rate:TEXT'",
+        );
+        bad.check(
+            "(SELECT typeof(id) = 'text' AND id = '42' FROM T WHERE __key = 3)
+             AND (SELECT typeof(id) = 'text' AND id = '4x' FROM T WHERE __key = 10)",
+        );
+
+        let direct = Database::new();
+        direct
+            .open()
+            .exec("CREATE TABLE T (__key INTEGER PRIMARY KEY, n TEXT NOT NULL); INSERT INTO T VALUES (0, '42');")
+            .unwrap();
+        let plain = module("@server durable table T { n: u64 }");
+        assert!(direct.open().ensure_schema(&plain).is_err());
+        direct.refused(&plain);
+        direct.check("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
+        direct.check("(SELECT type FROM pragma_table_info('T') WHERE name = 'n') = 'TEXT'");
+    }
+
+    #[test]
+    fn manual_alter_table_and_schema_reset_migrations() {
+        let mut db = Database::new();
+        let m1 = module("@server durable table T { n: u64 }");
+        db.open().ensure_schema(&m1).unwrap();
+        db.open().exec("INSERT INTO T VALUES (0, 10)").unwrap();
+
+        db.open()
+            .exec("ALTER TABLE T ADD COLUMN m INTEGER NOT NULL DEFAULT 0")
+            .unwrap();
+        let m2 = module("@server durable table T { n: u64, m: u64 }");
+        db.start(&m2);
+        let mut loaded = Interpreter::new(&m2, 1);
+        assert_eq!(
+            db.open().load_into_world(&m2, &mut loaded.world).unwrap(),
+            1
+        );
+        assert_eq!(loaded.world.tables["T"][0]["n"], Value::U64(10));
+        assert_eq!(loaded.world.tables["T"][0]["m"], Value::U64(0));
+        db.check("(SELECT columns FROM __axiom_schema WHERE name = 'T') = 'm: u64, n: u64'");
+
+        if let Some(srv) = db.server.take() {
+            srv.stop();
+        }
+        db.open().exec("ALTER TABLE T DROP COLUMN m").unwrap();
+        db.start(&m1);
+        db.check("(SELECT columns FROM __axiom_schema WHERE name = 'T') = 'n: u64'");
+
+        if let Some(srv) = db.server.take() {
+            srv.stop();
+        }
+        let m_i64 = module("@server durable table T { n: i64 }");
+        let err = db.open().ensure_schema(&m_i64).unwrap_err();
+        assert!(err.contains("__axiom_schema"), "{err}");
+        let err = db.refused(&m_i64);
+        assert!(err.contains("__axiom_schema"), "{err}");
+
+        db.open()
+            .exec("ALTER TABLE T ADD COLUMN k INTEGER NOT NULL DEFAULT 0")
+            .unwrap();
+        let m_i64_k = module("@server durable table T { n: i64, k: u64 }");
+        let err = db.open().ensure_schema(&m_i64_k).unwrap_err();
+        assert!(err.contains("__axiom_schema"), "{err}");
+        let err = db.refused(&m_i64_k);
+        assert!(err.contains("__axiom_schema"), "{err}");
+        db.check("(SELECT columns FROM __axiom_schema WHERE name = 'T') = 'n: u64'");
+
+        db.open()
+            .exec("DELETE FROM __axiom_schema WHERE name = 'T'")
+            .unwrap();
+        db.start(&m_i64_k);
+        let mut loaded = Interpreter::new(&m_i64_k, 2);
+        assert_eq!(
+            db.open()
+                .load_into_world(&m_i64_k, &mut loaded.world)
+                .unwrap(),
+            1
+        );
+        assert_eq!(loaded.world.tables["T"][0]["n"], Value::I64(10));
+        assert_eq!(loaded.world.tables["T"][0]["k"], Value::U64(0));
+        db.check("(SELECT columns FROM __axiom_schema WHERE name = 'T') = 'k: u64, n: i64'");
+
+        if let Some(srv) = db.server.take() {
+            srv.stop();
+        }
+        db.open()
+            .exec("ALTER TABLE T ADD COLUMN b INTEGER NOT NULL DEFAULT 7")
+            .unwrap();
+        let m_bad_bool = module("@server durable table T { n: i64, k: u64, b: bool }");
+        assert!(db.open().ensure_schema(&m_bad_bool).is_err());
+        db.refused(&m_bad_bool);
+        db.check("(SELECT columns FROM __axiom_schema WHERE name = 'T') = 'k: u64, n: i64'");
+    }
+
+    #[test]
+    fn key_type_mismatch_sentinel_collision_and_keys_from_world() {
+        let m = module(
+            "
+            @server durable table A { v: u64 }
+            @server durable table B { v: u64 }
+            @server durable table L { a: Key<A> }
+            @server fn insert_b(kb: Key<B>) -> u64 uses { L } { L.insert(kb); 0 }
+            @server fn insert_raw(raw: u64) -> u64 uses { L } { L.insert(raw); 0 }
+        ",
+        );
+        let mut db = Database::new();
+        let port = db.start(&m);
+        db.open()
+            .exec("INSERT INTO A VALUES (3, 10), (8, 20); INSERT INTO B VALUES (7, 99);")
+            .unwrap();
+
+        reply(post(port, "insert_b", r#"{"args":[7]}"#), 500);
+        db.check("NOT EXISTS (SELECT 1 FROM L)");
+
+        // Key 5 is below the highest key in A (8) and absent, so its world position is u64::MAX.
+        db.open().exec("INSERT INTO L VALUES (0, 5)").unwrap();
+        reply(
+            post(port, "insert_raw", &json!({"args": [u64::MAX]}).to_string()),
+            500,
+        );
+        db.check("(SELECT COUNT(*) FROM L) = 1 AND (SELECT a FROM L WHERE __key = 0) = 5");
+
+        assert_eq!(rpc(port, "insert_raw", json!([1]))["persisted_rows"], 1);
+        db.check(
+            "(SELECT COUNT(*) FROM L) = 2
+             AND (SELECT a FROM L WHERE __key = 0) = 5
+             AND (SELECT a FROM L WHERE __key = 1) = 8",
+        );
+
+        let store = db.open();
+        let mut interp = Interpreter::new(&m, 1);
+        store.load_into_world(&m, &mut interp.world).unwrap();
+
+        let mut single = Value::Key("A".into(), 1);
+        store.keys_from_world(&mut single).unwrap();
+        assert_eq!(single, Value::Key("A".into(), 8));
+
+        let mut dangling = Value::Key("A".into(), u64::MAX);
+        store.keys_from_world(&mut dangling).unwrap();
+        assert_eq!(dangling, Value::Key("A".into(), 5));
+
+        let mut packed = Value::Struct(
+            "Pair".into(),
+            BTreeMap::from([
+                ("first".into(), Value::Key("A".into(), 0)),
+                ("second".into(), Value::Key("A".into(), 1)),
+                ("count".into(), Value::U64(1)),
+            ]),
+        );
+        store.keys_from_world(&mut packed).unwrap();
+        assert_eq!(
+            packed,
+            Value::Struct(
+                "Pair".into(),
+                BTreeMap::from([
+                    ("first".into(), Value::Key("A".into(), 3)),
+                    ("second".into(), Value::Key("A".into(), 8)),
+                    ("count".into(), Value::U64(1)),
+                ]),
+            )
+        );
+    }
+
+    #[test]
+    fn zero_column_durable_table_inserts_and_counts() {
+        let m = module(
+            "
+            @server durable table Z { }
+            @server fn add() -> Key<Z> uses { Z } { Z.insert() }
+            @server fn count() -> u64 uses { Z } { Z.len() }
+        ",
+        );
+        let mut db = Database::new();
+        let port = db.start(&m);
+        let first = rpc(port, "add", json!([]));
+        assert_eq!(first["result"], 0);
+        assert_eq!(first["persisted_rows"], 1);
+        let second = rpc(port, "add", json!([]));
+        assert_eq!(second["result"], 1);
+        assert_eq!(second["persisted_rows"], 1);
+        assert_eq!(rpc(port, "count", json!([]))["result"], 2);
+
+        let port = db.start(&m);
+        assert_eq!(rpc(port, "count", json!([]))["result"], 2);
+        db.check("(SELECT group_concat(__key) FROM (SELECT __key FROM Z ORDER BY __key)) = '0,1'");
+    }
+
+    #[test]
+    fn http_enforces_header_size_limit_and_colon_spacing() {
+        let mut db = Database::new();
+        let port = db.start(&module(CALC));
+        let body = r#"{"args":[-5,7]}"#;
+        let prefix = format!(
+            "POST /rpc/calc HTTP/1.1\r\nContent-Length: {}\r\nX-Pad: ",
+            body.len()
+        );
+        let send_padded = |head_bytes: usize| {
+            let pad_len = head_bytes - prefix.len() - 4;
+            let mut request = Vec::with_capacity(head_bytes + body.len());
+            request.extend_from_slice(prefix.as_bytes());
+            request.resize(prefix.len() + pad_len, b'a');
+            request.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(request.len(), head_bytes);
+            request.extend_from_slice(body.as_bytes());
+            let mut stream = connect(port);
+            stream.write_all(&request).unwrap();
+            stream
+        };
+
+        assert_eq!(reply(send_padded(65_536), 200)["result"], 1007);
+        reply(send_padded(65_537), 431);
+        reply(send_padded(70 * 1024), 431);
+
+        let mut stream = connect(port);
+        write!(
+            stream,
+            "POST /rpc/calc HTTP/1.1\r\nContent-Length : 11\r\n\r\n{{\"args\":[]}}"
+        )
+        .unwrap();
+        reply(stream, 400);
+        assert_eq!(rpc(port, "calc", json!([-5, 7]))["result"], 1007);
+    }
+
+    #[test]
+    fn refinement_parameters_are_checked_before_handler_runs() {
+        let mut db = Database::new();
+        let port = db.start(&module(
+            r#"
+            type Port = u64 where self >= 1 && self <= 65535;
+            type Low = Port where self < 1024;
+            type Name = str where self != "";
+            @server durable table Log { port: u64, name: str }
+            @server fn record(p: Low, name: Name) -> u64 uses { Log } {
+                Log.insert(p, name);
+                Log.len()
+            }
+            type Pos = u64 where self > 0;
+            type Small = Pos where 100 / self > 1;
+            @server fn small(n: Small) -> u64 { n }
+        "#,
+        ));
+        for args in [
+            json!([0, "ok"]),
+            json!([1024, "ok"]),
+            json!([70_000, "ok"]),
+            json!([80, ""]),
+        ] {
+            reply(
+                post(port, "record", &json!({"args": args}).to_string()),
+                400,
+            );
+        }
+        db.check("NOT EXISTS (SELECT 1 FROM Log)");
+        // The condition of the base comes first, so the division never sees 0.
+        let error = reply(post(port, "small", r#"{"args":[0]}"#), 400);
+        assert!(error.to_string().contains("not a `Pos`"), "{error}");
+
+        assert_eq!(rpc(port, "record", json!([1, "a"]))["result"], 1);
+        assert_eq!(rpc(port, "record", json!([1023, "b"]))["result"], 2);
+        db.check(
+            "(SELECT group_concat(port || ':' || name) FROM
+                (SELECT port, name FROM Log ORDER BY __key)) = '1:a,1023:b'",
+        );
     }
 }
