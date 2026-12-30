@@ -374,7 +374,7 @@ impl DeclaredTypes {
 
     /// Whether `is` holds for `ty`, or for the type of a value that a struct or an enum of this
     /// type has in itself.
-    pub(super) fn has_part(&self, ty: &TypeExpr, is: &dyn Fn(&TypeExpr) -> bool) -> bool {
+    pub(crate) fn has_part(&self, ty: &TypeExpr, is: &dyn Fn(&TypeExpr) -> bool) -> bool {
         self.find_part(ty, is, &mut BTreeSet::new())
     }
 
