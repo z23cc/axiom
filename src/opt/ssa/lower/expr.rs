@@ -341,7 +341,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         *span,
                     ))
                 } else {
-                    Err(self.unknown_var(name))
+                    Err(self.unknown_var(name, *span))
                 }
             }
             Expr::Unary {

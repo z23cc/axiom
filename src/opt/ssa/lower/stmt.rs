@@ -74,7 +74,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         let slot = env
                             .get(vname)
                             .cloned()
-                            .ok_or_else(|| self.unknown_var(vname))?;
+                            .ok_or_else(|| self.unknown_var(vname, *span))?;
                         self.check_writable(vname, slot.ptr)?;
                         let new_val = if *op == AssignOp::Assign {
                             self.coerce(rhs, &slot.ty, *span)

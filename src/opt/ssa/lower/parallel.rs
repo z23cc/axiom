@@ -197,7 +197,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let total = total.map(|reduce| self.reduction_of(reduce, env, span));
         let total = total.transpose()?;
         if self.module.one_thread {
-            return self.lower_turns_in_place(var, (start, end), total, body, env, span);
+            let around = self.totals.len();
+            self.totals.extend(reduce.clone());
+            self.lower_turns_in_place(var, (start, end), total, body, env, span)?;
+            self.totals.truncate(around);
+            return Ok(());
         }
         let mut uses = vars_of_block(body);
         uses.remove(var);
@@ -216,6 +220,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let &[lo, hi, ctx_ptr] = params else {
                     return Err("ssa lower: a `par_for` worker has three parameters".into());
                 };
+                sub.totals.extend(reduce.clone());
                 sub.reduction = total.as_ref().map(|total| sub.empty_part(total, span));
                 sub.lower_chunk(var, (lo, hi), body, wenv, span)?;
                 if let Some(part) = sub.reduction.take() {
@@ -506,6 +511,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     fn worker_ctx(&mut self, kind: SsaWorkerKind) -> FullLowerCtx<'m, '_> {
         let mut ctx = FullLowerCtx::new(self.module, self.par_counter, TypeExpr::Unit);
         ctx.worker = Some(kind);
+        ctx.totals = self.totals.clone();
         ctx
     }
 }

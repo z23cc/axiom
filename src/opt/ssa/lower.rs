@@ -55,6 +55,9 @@ struct FullLowerCtx<'m, 'c> {
     /// The part of the accumulator in a `par_for` worker. It is not in the environment, so that
     /// nothing but `lower_term` can use it.
     reduction: Option<Reduction>,
+    /// The accumulators of every `par_for` around this code, also of the function that starts a
+    /// worker.
+    totals: Vec<(String, BinOp)>,
     /// The next turn of the `par_for` around this code, and the arenas that are open there. A
     /// `return` in the body ends the turn.
     turn: Option<(BlockId, usize)>,
@@ -188,6 +191,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             leaves: false,
             read_only: BTreeSet::new(),
             reduction: None,
+            totals: Vec::new(),
             turn: None,
         }
     }
@@ -308,7 +312,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             Expr::Var(vname, _) => {
                 let slot = env
                     .get(vname)
-                    .ok_or_else(|| format!("ssa lower: unknown mut var '{vname}'"))?;
+                    .ok_or_else(|| self.unknown_var(vname, span))?;
                 self.check_writable(vname, slot.ptr)?;
                 Ok((slot.ptr, slot.ty.clone()))
             }

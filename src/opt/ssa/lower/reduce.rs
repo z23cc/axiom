@@ -55,7 +55,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             (None, Some(outer)) if outer.name == *name && outer.op == *op => {
                 return Ok(outer.clone());
             }
-            (None, _) => return Err(self.unknown_var(name)),
+            (None, _) => return Err(self.unknown_var(name, span)),
         };
         let kind = Kind::of(*op, &ty).ok_or_else(|| {
             format!(
@@ -114,10 +114,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             {
                 sum.clone()
             }
-            _ => return Err(self.unknown_var(total)),
+            _ => return Err(self.unknown_var(total, span)),
         };
         let Expr::Binary { rhs, .. } = value else {
-            return Err(self.unknown_var(total));
+            return Err(self.unknown_var(total, span));
         };
         let term = self.lower_expr(rhs, env)?;
         let term = self.coerce(term, &sum.ty, span);
@@ -264,13 +264,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         self.reduction.as_ref().is_some_and(|sum| sum.name == name)
     }
 
-    pub(super) fn unknown_var(&self, name: &str) -> String {
-        match &self.reduction {
-            Some(sum) if sum.name == name => format!(
-                "ssa lower: the body of `reduce({op}: {name})` can only add to `{name}`: `{name} = {name} {op} term`",
-                op = sum.op.as_str()
+    pub(super) fn unknown_var(&self, name: &str, span: Span) -> String {
+        let line = span.line;
+        match self.totals.iter().rfind(|(total, _)| total == name) {
+            Some((_, op)) => format!(
+                "ssa lower: line {line}: the body of `reduce({op}: {name})` can only add to `{name}`: `{name} = {name} {op} term`, not in a `parallel` or in a `par_for` without `reduce({op}: {name})`",
+                op = op.as_str()
             ),
-            _ => format!("ssa lower: unknown var '{name}'"),
+            None => format!("ssa lower: line {line}: unknown var '{name}'"),
         }
     }
 
