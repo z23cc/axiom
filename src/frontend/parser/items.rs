@@ -128,6 +128,7 @@ impl Parser {
             let mod_origin = Some(name.clone());
             match &mut item {
                 Item::Struct(s) => s.origin_module = mod_origin,
+                Item::Test(t) => t.origin_module = mod_origin,
                 Item::Fn(f) => {
                     f.is_priv = vis == 2;
                     f.origin_module = mod_origin;
@@ -538,7 +539,12 @@ impl Parser {
             }
         };
         let body = self.parse_block()?;
-        Ok(TestDef { name, body, span })
+        Ok(TestDef {
+            name,
+            origin_module: None,
+            body,
+            span,
+        })
     }
 
     pub(super) fn parse_ident_brace_list(&mut self) -> Result<Vec<String>, ParseError> {

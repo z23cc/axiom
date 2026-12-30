@@ -72,6 +72,7 @@ pub fn format_item(item: &Item) -> String {
         Item::ExternFn(ef) => format_extern_fn(ef),
         Item::Test(TestDef {
             name,
+            origin_module: _,
             body,
             span: _,
         }) => format!("test {} {}", quote(name), format_block(body, 0)),

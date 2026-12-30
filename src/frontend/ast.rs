@@ -117,6 +117,7 @@ pub struct EffectDef {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TestDef {
     pub name: String,
+    pub origin_module: Option<String>,
     pub body: Block,
     pub span: Span,
 }

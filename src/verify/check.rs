@@ -679,6 +679,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
             Item::Test(t) => {
                 let name = format!("test::{}", t.name);
                 let mut synth = FnDef::of_body(name, &m.name, t.body.clone(), t.span);
+                synth.origin_module.clone_from(&t.origin_module);
                 synth.uses = vec![
                     "Console".into(),
                     "Clock".into(),

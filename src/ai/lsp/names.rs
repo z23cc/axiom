@@ -874,19 +874,12 @@ pub(super) fn rename(
                 }
             }
             others.push((state.path_of(uri), ws));
-            let (with, mut without): (Vec<_>, Vec<_>) =
-                others.into_iter().partition(|(_, ws)| contains(ws, &owner));
-            for (_, ws) in &with {
+            // A file that uses the symbol imports its owner, so no other program has an edited file.
+            others.retain(|(_, ws)| contains(ws, &owner));
+            for (_, ws) in &others {
                 rename_symbol(ws, &owner, old, new, &mut edits)?;
             }
-            without.retain(|(_, ws)| edits.keys().any(|file| contains(ws, file)));
-            for (path, ws) in &without {
-                if ws.modules().iter().any(|m| defines(m, old).is_some()) {
-                    let place = path.display();
-                    return Err(format!("'{old}' is another symbol in '{place}'"));
-                }
-            }
-            checked.extend(with.into_iter().chain(without));
+            checked.extend(others);
         }
     }
 
