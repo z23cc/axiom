@@ -5,11 +5,8 @@ use super::*;
 
 pub(super) const SORT: &str = "(_ FloatingPoint 11 53)";
 
-#[derive(Default)]
 struct Fragment {
     has_float: bool,
-    add_or_sub: bool,
-    multiply: bool,
 }
 
 fn scalar(ty: &TypeExpr) -> bool {
@@ -32,14 +29,10 @@ pub(super) fn supports(f: &FnDef) -> bool {
     }
     let mut fragment = Fragment {
         has_float: f.ret_ty == TypeExpr::F64 || f.params.iter().any(|p| p.ty == TypeExpr::F64),
-        ..Fragment::default()
     };
     fragment.block(&f.body)
         && f.requires.iter().chain(&f.ensures).all(|e| fragment.expr(e))
         && fragment.has_float
-        // LLVM permits contraction even without @fast_math. A fused operation
-        // rounds once, so separate fp.mul and fp.add would not be a proof.
-        && !(fragment.add_or_sub && fragment.multiply)
 }
 
 impl Fragment {
@@ -70,21 +63,22 @@ impl Fragment {
             Expr::Var(..) | Expr::BoolLit(..) => true,
             Expr::Unary { expr, .. } => self.expr(expr),
             Expr::Binary { op, lhs, rhs, .. } => {
-                match op {
-                    BinOp::Add | BinOp::Sub => self.add_or_sub = true,
-                    BinOp::Mul => self.multiply = true,
-                    BinOp::Div
-                    | BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or => {}
-                    _ => return false,
-                }
-                self.expr(lhs) && self.expr(rhs)
+                let followed = matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                );
+                followed && self.expr(lhs) && self.expr(rhs)
             }
             Expr::IfExpr {
                 cond,

@@ -95,7 +95,7 @@ These limits stop mistakes, not attacks: a program can do what the user who star
 
 ### Scalar floating-point contracts
 
-`check` and `prove` use Z3's `QF_BVFP` logic for pure, loop-free functions over `f64` and `bool` with no calls. The supported operations include comparisons, negation, addition, subtraction, multiplication, division, Boolean conditions, local bindings and branches. Arithmetic rounds to the nearest binary64 value with ties to even. The verifier excludes `@fast_math`, remainder and functions combining multiplication with addition or subtraction, where a backend could fuse operations and round only once.
+`check` and `prove` use Z3's `QF_BVFP` logic for pure, loop-free functions over `f64` and `bool` with no calls. The supported operations include comparisons, negation, addition, subtraction, multiplication, division, Boolean conditions, local bindings and branches. Arithmetic rounds to the nearest binary64 value with ties to even. Each operation rounds once: only `@fast_math` lets a backend fuse a multiplication with an addition. The verifier excludes `@fast_math` and remainder.
 
 ```axiom
 fn identity(x: f64) -> f64 requires { x == x } ensures |r| { r == x } { x + 0.0 }
