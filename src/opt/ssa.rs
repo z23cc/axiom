@@ -30,6 +30,7 @@ mod desugar;
 mod dom;
 mod gvn;
 mod inline;
+mod liveness;
 mod lower;
 mod normalize;
 mod passes;
@@ -37,6 +38,7 @@ mod reconstruct;
 pub mod simd;
 
 pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
+pub(crate) use liveness::LiveRanges;
 pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop, VecSimdOp};
 
 use cfg_build::*;

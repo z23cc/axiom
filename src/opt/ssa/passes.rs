@@ -863,39 +863,38 @@ impl SsaFn {
     // PASS 3: NATURAL LOOP DETECTION & LOOP-INVARIANT CODE MOTION (LICM)
     // ========================================================================
 
+    /// Every loop with one entry edge, as `(preheader, header, body)`. All the back edges of a
+    /// header belong to one loop.
     pub fn detect_natural_loops(&self) -> Vec<(BlockId, BlockId, BTreeSet<BlockId>)> {
-        let mut loops = Vec::new();
+        let mut latches: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
         for bb in &self.blocks {
             for &succ in &bb.succs {
                 if self.dominates(succ, bb.id) {
-                    // Back-edge: bb.id -> succ (header = succ)
-                    let mut body = BTreeSet::new();
-                    body.insert(succ);
-                    let mut stack = Vec::new();
-                    if body.insert(bb.id) {
-                        stack.push(bb.id);
-                    }
-                    while let Some(cur) = stack.pop() {
-                        for &p in &self.blocks[cur].preds {
-                            if body.insert(p) {
-                                stack.push(p);
-                            }
-                        }
-                    }
-                    // Find unique preheader outside the loop
-                    let outside_preds: Vec<BlockId> = self.blocks[succ]
-                        .preds
-                        .iter()
-                        .copied()
-                        .filter(|p| !body.contains(p))
-                        .collect();
-                    if outside_preds.len() == 1 {
-                        loops.push((outside_preds[0], succ, body));
-                    }
+                    latches.entry(succ).or_default().push(bb.id);
                 }
             }
         }
-        loops
+        let mut loops = Vec::new();
+        for (header, latches) in latches {
+            let last_latch = latches.iter().copied().max();
+            let mut body = BTreeSet::from([header]);
+            let mut stack = latches;
+            while let Some(cur) = stack.pop() {
+                if body.insert(cur) {
+                    stack.extend(&self.blocks[cur].preds);
+                }
+            }
+            let mut outside = self.blocks[header]
+                .preds
+                .iter()
+                .copied()
+                .filter(|p| !body.contains(p));
+            if let (Some(preheader), None) = (outside.next(), outside.next()) {
+                loops.push((last_latch, (preheader, header, body)));
+            }
+        }
+        loops.sort_by_key(|(last_latch, _)| *last_latch);
+        loops.into_iter().map(|(_, found)| found).collect()
     }
 
     /// The values that can have the register of a loop variable, each with the phi of that
@@ -1285,8 +1284,8 @@ impl SsaFn {
             if backedge_count != 1 {
                 continue;
             }
-            // A loop with multiple latches may be absent from the list of
-            // natural loops. Check the CFG for nested backedges directly.
+            // The list of natural loops has no loop with more than one entry edge. Check the CFG for
+            // nested backedges directly.
             if loop_blocks.iter().any(|&b| {
                 self.blocks[b].succs.iter().any(|&target| {
                     target != header && loop_blocks.contains(&target) && self.dominates(target, b)

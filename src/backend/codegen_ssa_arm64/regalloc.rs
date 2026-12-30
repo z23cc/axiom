@@ -1,7 +1,7 @@
-//! Live-interval analysis, natural-loop range extension, Phi-latch coalescing,
-//! and Poletto-Sarkar linear-scan register allocation for SSA-Direct ARM64.
+//! Phi-latch coalescing and Poletto-Sarkar linear-scan register allocation for SSA-Direct ARM64.
 
 use super::*;
+use crate::opt::ssa::LiveRanges;
 
 pub(super) struct Arm64RegAlloc<'a> {
     pub(super) uses_jit_rt: bool,
@@ -180,99 +180,11 @@ pub(super) fn allocate_arm64_regs<'a>(
         }
     }
 
-    // Compute linear instruction positions & live intervals across RPO + natural loops!
-    let mut block_start: HashMap<BlockId, usize> = HashMap::new();
-    let mut block_end: HashMap<BlockId, usize> = HashMap::new();
-    let mut intervals: HashMap<ValueId, (usize, usize)> = HashMap::new();
-    let mut pos = 0usize;
-
-    for &bid in rpo {
-        block_start.insert(bid, pos);
-        let bb = &ssa.blocks[bid];
-        for phi in &bb.phis {
-            intervals.insert(phi.id, (pos, pos));
-        }
-        pos += 1;
-        let extend_fused_uses =
-            |v: ValueId, cur_pos: usize, intervals: &mut HashMap<ValueId, (usize, usize)>| {
-                if let Some(ci) = inst_by_id.get(&v) {
-                    for op in ci.op.operands() {
-                        if fused_cmps.contains(&op) {
-                            if let Some(mi) = inst_by_id.get(&op) {
-                                for mop in mi.op.operands() {
-                                    if let Some(iv) = intervals.get_mut(&mop) {
-                                        iv.1 = iv.1.max(cur_pos);
-                                    }
-                                }
-                            }
-                        } else if let Some(iv) = intervals.get_mut(&op) {
-                            iv.1 = iv.1.max(cur_pos);
-                        }
-                    }
-                }
-            };
-        for inst in &bb.insts {
-            if !is_const(inst.id) && !fused_cmps.contains(&inst.id) && inst.ty != SsaType::Unit {
-                intervals.insert(inst.id, (pos, pos));
-            }
-            for op in inst.op.operands() {
-                if fused_cmps.contains(&op) {
-                    extend_fused_uses(op, pos, &mut intervals);
-                } else if let Some(iv) = intervals.get_mut(&op) {
-                    iv.1 = iv.1.max(pos);
-                }
-            }
-            pos += 1;
-        }
-        match bb.term {
-            Terminator::Branch { cond, .. } => {
-                if fused_cmps.contains(&cond) {
-                    extend_fused_uses(cond, pos, &mut intervals);
-                } else if let Some(iv) = intervals.get_mut(&cond) {
-                    iv.1 = iv.1.max(pos);
-                }
-            }
-            Terminator::Return(Some(v)) => {
-                if let Some(iv) = intervals.get_mut(&v) {
-                    iv.1 = iv.1.max(pos);
-                }
-            }
-            _ => {}
-        }
-        block_end.insert(bid, pos);
-        pos += 1;
-    }
-
-    // Extend live ranges across Phi incoming edges & natural loop bodies!
-    let loops = ssa.detect_natural_loops();
-    for &bid in rpo {
-        for phi in &ssa.blocks[bid].phis {
-            for &(pred, val) in &phi.incoming {
-                if let Some(&pend) = block_end.get(&pred) {
-                    if let Some(iv) = intervals.get_mut(&val) {
-                        iv.1 = iv.1.max(pend);
-                    }
-                }
-            }
-        }
-    }
-    for (_pre, header, lbody) in &loops {
-        let Some(&h_start) = block_start.get(header) else {
-            continue;
-        };
-        let max_end = lbody
-            .iter()
-            .filter_map(|b| block_end.get(b).copied())
-            .max()
-            .unwrap_or(h_start);
-        for iv in intervals.values_mut() {
-            if iv.0 <= h_start && iv.1 >= h_start {
-                iv.1 = iv.1.max(max_end);
-            }
-        }
-    }
+    let live = LiveRanges::new(ssa, rpo, &fused_cmps, is_const);
+    let mut intervals = live.intervals();
 
     // Phi-Latch Coalescing
+    let loops = ssa.detect_natural_loops();
     let phi_coalesce_target = ssa.in_place_updates(&loops, &fused_cmps);
     for (next, phi) in &phi_coalesce_target {
         // `next` can live on after the loop. The register is not free before that.
@@ -435,6 +347,10 @@ pub(super) fn allocate_arm64_regs<'a>(
                 }
             }
         }
+    }
+
+    if cfg!(debug_assertions) {
+        live.check(|v| loc_of[&v]);
     }
 
     let spill_frame = (next_spill_slot * 8).div_ceil(16) * 16;
