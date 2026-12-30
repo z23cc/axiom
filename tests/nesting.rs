@@ -111,3 +111,31 @@ fn a_long_program_is_not_a_deep_one() {
         runs(&nested(600, shape), &ENGINES[..1], value);
     }
 }
+
+/// From 16 functions on, the code generators share the work between threads.
+#[test]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn a_thread_that_generates_code_has_a_stack_for_a_deep_function() {
+    let deep = |i| {
+        format!(
+            "fn f{i}(x: u64) -> u64 {{ x{} + {i} }}\n",
+            " + x".repeat(497)
+        )
+    };
+    let functions: String = (0..16).map(deep).collect();
+    let calls: Vec<String> = (0..16).map(|i| format!("f{i}(1)")).collect();
+    let calls = calls.join(" + ");
+    let source = format!(
+        "module m\n{functions}fn main() -> u64 {{ {calls} }}\ntest \"sum\" {{ assert({calls} == 8088); }}"
+    );
+    let fast: &[&str] = &["build", "--fast", "-o", "./prog", "--run"];
+    runs(&source, &[&["run", "--jit"], fast], "8088");
+    let x86 = ["build", "--target", "x86_64-fast", "-o", "./prog"];
+    cli(&source, &x86, 0);
+    // The tests of a program run on the incremental JIT.
+    let (out, _) = cli(&source, &["test", "--jit"], 0);
+    assert!(out.contains("1 passed; 0 failed"), "{out}");
+}
