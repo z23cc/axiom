@@ -3,10 +3,16 @@
 mod engines;
 mod support;
 
-use engines::{agree, refused, runs, ALL};
+use engines::{agree, refused, runs, traps, ALL};
 
 /// The program ends with `fault` on every engine that compiles it.
 fn stops(source: &str, fault: &str, native_exit: i32) {
+    traps(source);
+    stops_native(source, fault, native_exit);
+}
+
+/// `stops` for a program that Wasm refuses.
+fn stops_native(source: &str, fault: &str, native_exit: i32) {
     for args in ALL.iter().rev() {
         let jit = args.contains(&"--jit");
         if args[0] == "run" && !jit {
@@ -289,7 +295,7 @@ value inf -inf NaN
 #[test]
 fn a_failed_assertion_in_a_task_ends_the_program() {
     let start = std::time::Instant::now();
-    stops(
+    stops_native(
         "module task
          fn main() -> u64 uses { Task } { spawn { assert(false); } Task.join_all(); 0 }",
         "assertion failed",
@@ -803,4 +809,108 @@ fn the_result_of_a_parallel_loop_can_overflow() {
         "arithmetic overflow",
         101,
     );
+}
+
+#[test]
+fn a_value_used_after_a_loop_with_continue_is_kept() {
+    for (source, value) in [
+        (
+            "module kept
+             fn weigh(n: u64, p: u64) -> u64 {
+                 let mut s = 0;
+                 let mut k = 0;
+                 while k < n {
+                     k = k + 1;
+                     if k % 3 == 0 { continue; }
+                     s = s +% (k *% p) ^ k;
+                 }
+                 s +% p
+             }
+             fn main() -> u64 { weigh(100, 77) }",
+            259497,
+        ),
+        (
+            "module kept
+             fn keep(n: u64, bias: u64) -> u64 {
+                 let mut i = 0;
+                 while i < n { i = i + 1; if i % 2 == 0 { continue; } }
+                 bias
+             }
+             fn main() -> u64 { keep(50, 3) }",
+            3,
+        ),
+        (
+            "module kept
+             fn sum(v: Vec, bias: u64) -> u64 {
+                 let mut i = 0;
+                 let mut t = 0;
+                 while i < v.len() {
+                     let x = v.get(i);
+                     i = i + 1;
+                     if x == 0 { continue; }
+                     t = t + x;
+                 }
+                 t * 100 + bias
+             }
+             fn main() -> u64 { sum([1, 0, 2], 9) }",
+            309,
+        ),
+    ] {
+        agree(source, value);
+    }
+}
+
+#[test]
+fn a_reduction_can_have_fewer_rounds_than_lanes() {
+    agree(
+        "module short
+         fn f(p: u64) -> u64 {
+             let mut a = 7;
+             let mut b = a;
+             let mut y = p;
+             for i in 0..3 { y = y ^ (a *% b); }
+             y
+         }
+         fn main() -> u64 { f(0) }",
+        49,
+    );
+}
+
+#[test]
+fn a_loop_with_negative_products_stops_at_its_limit() {
+    agree(
+        "module limit
+         fn f(start: i64, n: u64) -> i64 {
+             let mut j = start;
+             let mut t: i64 = 0;
+             for i in 0..n { t = t + j * 3; j = j + 1; }
+             t
+         }
+         fn main() -> u64 { if f(-100, 8) == -2316 { 1 } else { 0 } }",
+        1,
+    );
+}
+
+#[test]
+fn an_unused_parameter_does_not_replace_a_used_one() {
+    for (source, value) in [
+        (
+            "module unused
+             fn fifth(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 { let mut x = e; x }
+             fn main() -> u64 { fifth(1, 2, 3, 4, 50) }",
+            50,
+        ),
+        (
+            "module unused
+             fn sixth(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+                 let mut x = f;
+                 for i in 0..3 { x = x *% e; }
+                 x
+             }
+             fn main() -> u64 { sixth(1, 2, 3, 4, 5, 6) }",
+            750,
+        ),
+    ] {
+        agree(source, value);
+    }
 }

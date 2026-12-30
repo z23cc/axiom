@@ -39,10 +39,19 @@ pub const ALL: &[&[&str]] = &[
 /// `main` returns `value` on every engine of `ALL` and on Wasm.
 #[allow(dead_code)]
 pub fn agree(source: &str, value: u64) {
+    runs(source, ALL, &value.to_string());
+    wasm(source, &format!("equal(main(), {value}n)"));
+}
+
+/// `main` traps on Wasm, which gives no reason.
+#[allow(dead_code)]
+pub fn traps(source: &str) {
+    wasm(source, "throws(main, WebAssembly.RuntimeError)");
+}
+
+fn wasm(source: &str, assertion: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
-
-    runs(source, ALL, &value.to_string());
 
     let module = axiom::parser::parse_module(source).unwrap();
     let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default())
@@ -51,7 +60,7 @@ pub fn agree(source: &str, value: u64) {
         "const env = {{rpc_call: () => 0n, clock_now: () => 0n, console_i64: () => {{}}}};
          const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
          const {{main}} = new WebAssembly.Instance(wasm, {{env}}).exports;
-         require('node:assert/strict').equal(main(), {value}n);"
+         require('node:assert/strict').{assertion};"
     );
     let mut child = Command::new("node")
         .args(["-e", &script])
