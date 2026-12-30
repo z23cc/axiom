@@ -1,4 +1,8 @@
+import json
+from pathlib import Path
+from subprocess import CompletedProcess
 import unittest
+from unittest.mock import patch
 
 import driver
 
@@ -63,6 +67,112 @@ class SummarizeTests(unittest.TestCase):
             self.assertIsNone(result[key], key)
         self.assertIs(result["solved"], True)
         self.assertIsNone(result["tokens_to_solution"])
+
+
+class ReplayTests(unittest.TestCase):
+    def test_custom_harness_runs_both_engines_even_after_failed_proof(self):
+        task = {
+            "setup": "struct Bucket { tokens: u64 }",
+            "signature": "fn solve(b: Bucket) -> u64",
+            "requires": "b.tokens > 0",
+            "ensures": "r == b.tokens - 1",
+            "cases": [{"call": "solve(Bucket { tokens: 8 })", "expected": 7}],
+        }
+        driver.validate_task(task)
+        calls = []
+
+        def invoke(binary, directory, command, filename, *flags):
+            self.assertEqual(binary, "axiom")
+            source = (Path(directory) / filename).read_text()
+            calls.append((command, flags, source.split()))
+            if command == "check":
+                report = {
+                    "status": "PROOF_FAILED", "typed_holes": [], "tier0_diagnostics": [],
+                    "tier1_verifications": [{
+                        "symbol": "sample.solve#0", "status": "PROOF_FAILED",
+                        "obligations_checked": 1, "obligations_proven": 0,
+                    }],
+                }
+                return CompletedProcess(command, 1, json.dumps(report), "")
+            return CompletedProcess(command, 0, "=> 8" if "--jit" in flags else "=> 7")
+
+        with patch.object(driver, "invoke", invoke):
+            row = driver.replay("axiom", task, "b.tokens")
+        header = "pure module sample struct Bucket { tokens: u64 } fn solve(b: Bucket) -> u64 "
+        check = header + "requires { b.tokens > 0 } ensures |r| { r == b.tokens - 1 } { b.tokens }"
+        run = header + "{ b.tokens } fn main() -> u64 { solve(Bucket { tokens: 8 }) }"
+        self.assertEqual(calls, [
+            ("check", ("--json",), check.split()),
+            ("run", (), run.split()),
+            ("run", ("--jit",), run.split()),
+        ])
+        self.assertIs(row["proof"], False)
+        self.assertEqual(row["outputs"], [[7, 8]])
+        self.assertIs(row["functional"], False)
+        self.assertIs(row["engine_agreement"], False)
+
+    def test_default_signature_case(self):
+        case = [3, 5, 2**64 - 1]
+        driver.validate_task({"ensures": "r >= x", "cases": [case]})
+        self.assertEqual(driver.harness(case), ("solve(3, 5)", 2**64 - 1))
+
+
+class TaskTests(unittest.TestCase):
+    def test_invalid_task_fields_and_cases(self):
+        task = {"ensures": "r == x", "cases": [[1, 2, 1]]}
+        for changes in (
+            {"category": "other"}, {"setup": " "}, {"requires": None},
+            {"signature": ""}, {"ensures": 1}, {"cases": []},
+            {"signature": "fn solve(x: u64) -> u64"},
+            {"cases": [[1, 2]]}, {"cases": [[-1, 2, 1]]},
+            {"cases": [[1, True, 1]]}, {"cases": [{"call": " ", "expected": 0}]},
+            {"cases": [{"call": "solve(1, 2)"}]},
+            {"cases": [{"call": "solve(1, 2)", "expected": 2**64}]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                driver.validate_task({**task, **changes})
+
+    def test_offline_fixtures_cover_all_tasks(self):
+        tasks = json.loads(driver.TASKS.read_bytes())
+        fixtures = json.loads(driver.TASKS.with_name("fixtures.json").read_bytes())
+        self.assertEqual(tasks.keys(), fixtures["tasks"].keys())
+        self.assertEqual(len(tasks), 18)
+        self.assertEqual({t["category"] for t in tasks.values()}, set(driver.CATEGORIES))
+        for name, task in tasks.items():
+            with self.subTest(name=name):
+                driver.validate_task(task)
+                self.assertTrue(task["prompt"].strip())
+                attempts = fixtures["tasks"][name]
+                self.assertTrue(1 <= len(attempts) <= fixtures["max_attempts"])
+                for attempt in attempts:
+                    driver.validate(attempt)
+                    self.assertTrue(attempt["body"].strip())
+
+    def test_category_rates_exclude_unknowns_and_count_repairs_as_solved(self):
+        default = {"ensures": "r == x", "cases": [[1, 2, 1]]}
+        tasks = {"a": default, "b": default, "c": default,
+                 "d": dict(default, category="bitwise")}
+        data = {
+            "language": "axiom", "model": None, "context": "", "max_attempts": 2,
+            "tasks": {"a": [solution()], "b": [solution(proof=False), solution()],
+                      "c": [solution(proof=None)], "d": [{}]},
+        }
+        with patch.object(driver, "TASKS") as spec:
+            spec.read_bytes.return_value = json.dumps(tasks).encode()
+            report = driver.evaluate(data, None)
+        categories = report["by_category"]
+        self.assertEqual(set(categories), {"arithmetic", "bitwise"})
+        self.assertEqual(categories["arithmetic"], {
+            "total": 3, "solved": 2, "pass_at_1": {
+                "compile": dict(passed=3, known=3, unknown=0, rate=1),
+                "proof": dict(passed=1, known=2, unknown=1, rate=0.5),
+                "functional": dict(passed=3, known=3, unknown=0, rate=1),
+            },
+        })
+        self.assertEqual(categories["bitwise"]["pass_at_1"]["proof"],
+                         dict(passed=0, known=0, unknown=1, rate=None))
+        self.assertEqual(report["pass_at_1"]["proof"],
+                         dict(passed=1, known=2, unknown=2, rate=0.5))
 
 
 if __name__ == "__main__":

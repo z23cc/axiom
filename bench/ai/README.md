@@ -1,7 +1,7 @@
 # Axiom AI Bench
 
-Replay **trusted, reviewed** offline attempts for three small unsigned-integer tasks.
-The included bodies are handwritten smoke fixtures. There are no model results,
+Replay **trusted, reviewed** offline attempts for 18 tasks.
+The included bodies are handwritten fixtures. There are no model results,
 API calls, generation, automatic repairs or language rankings here.
 
 ## Run from the repository root
@@ -15,27 +15,53 @@ python3 -B bench/ai/driver.py bench/ai/fixtures.json --axiom target/debug/axiom
 python3 -B -m unittest discover -s bench/ai
 ```
 
-Passing `--axiom` executes candidate code locally. Review every body and the
-binary first. Temporary working directories and a ten-second timeout per CLI
+Passing `--axiom` executes candidate code locally. Review the binary, task source and all
+attempts first. Temporary working directories and a ten-second timeout per CLI
 invocation provide **no sandbox**. Never feed raw model output to this runner.
 Use import mode for evidence from another evaluation environment.
 
-Expected fixture behavior
+## Expected fixture results
 
-* `distance` passes on its first attempt.
-* `reserve` first returns unchanged stock. The engines agree but the answer
-  and proof fail. Its second body solves it in one repair.
-* `cap` reads the clock. Tier 0 rejects the effect and proof and runtime
-  observations remain unknown.
+| Category | Tasks | First try solved | Solved after up to one repair |
+| --- | ---: | ---: | ---: |
+| arithmetic | 5 | 2 | 5 |
+| bitwise | 4 | 4 | 4 |
+| state_machine | 5 | 5 | 5 |
+| containers | 4 | 3 | 4 |
+
+Fourteen bodies pass immediately. For `reserve`, `saturating_add` and
+`ring_buffer_next_index`, the first bodies fail both proof and functional
+checks. The engines agree on the wrong answers. The first `cap` body calls
+`Console.print`, triggering `PURE_EFFECT_VIOLATION` and leaving proof and
+runtime observations unknown. Each second attempt passes.
+
+## Task format
+
+Each entry in `tasks.json` has a prompt, an `ensures` expression and a nonempty
+list of cases. The optional `category` defaults to `arithmetic`. The table
+above lists all allowed values. The driver generates a pure module named
+`sample`, optional module-level `setup` declarations, then the `signature`
+(default `fn solve(x: u64, y: u64) -> u64`). Supply the contents of the
+optional `requires { ... }` and mandatory `ensures |r| { ... }` clauses
+without their wrappers.
+
+With the default signature, cases can be `[x, y, expected]` triples.
+Custom signatures require objects with a `call` expression and a u64
+`expected` value. The expression becomes the body of `fn main() -> u64`
+on both engines. For example, a case can inspect a returned variant.
+
+```json
+{"call": "match solve(3, 4) { Some(v) => v, None => 99 }", "expected": 99}
+```
+
+Choose cases satisfying the preconditions and distinguish error values
+from valid results on those inputs. The runtime harness omits both clauses.
 
 ## Record a run
 
 Copy fixtures.json. Keep one ordered list of attempts per ID in tasks.json.
-The task text, postcondition and hand-calculated triples [x, y, expected]
-are fixed independently of each body. Supply only the inside of
-`fn solve(x: u64, y: u64) -> u64` in `body`, without outer braces. The driver
-adds the pure module, signature, postcondition and runtime entry point.
-Review that bodies respect this boundary. All supplied attempts are evaluated.
+Supply only the inside of `solve` in `body`, without outer braces. Review
+that bodies respect this boundary. All supplied attempts are evaluated.
 
 Set a single `model` revision and `context` (exact shared prompt, settings,
 repair feedback policy or immutable reference) for the run. Use null for
@@ -60,11 +86,13 @@ and replay binary. Timing and temporary paths are excluded.
   the contract because the CLI gates execution on proof success. Each output
   pair is [interpreter, host JIT] in case order. Functional success requires
   both engines to match every expected answer. Agreement compares the two
-  engines only. These five public cases per task are finite smoke checks.
+  engines only. The 81 public cases are finite checks.
 * Missing, blocked, timed out or unreadable observations stay unknown
   (absent or null). A known mismatch still fails a comparison. First-attempt
   rates divide passes by known observations and include unknown counts.
   Compare denominators before interpreting rates.
+* Each entry in `by_category` includes `total`, `solved` and the same
+  `pass_at_1` breakdown as the full report.
 * Task metrics use the first attempt for pass@1, coverage, agreement and
   purity. Solved means at least one attempt has all four flags true and zero
   purity violations. False means no confirmed solution. Repair rounds count

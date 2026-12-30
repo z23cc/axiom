@@ -1,18 +1,110 @@
 {
   "language": "axiom",
   "model": null,
-  "context": "handwritten smoke fixtures, no generation",
+  "context": "Handwritten offline attempts, no generation",
   "max_attempts": 2,
   "tasks": {
     "reserve": [
-      {"body": "x"},
-      {"body": "if y <= x { x - y } else { x }"}
+      {
+        "body": "x"
+      },
+      {
+        "body": "if y <= x { x - y } else { x }"
+      }
     ],
     "distance": [
-      {"body": "if x >= y { x - y } else { y - x }"}
+      {
+        "body": "if x >= y { x - y } else { y - x }"
+      }
     ],
     "cap": [
-      {"body": "Time.now_ns()"}
+      {
+        "body": "Console.print(x); if x <= y { x } else { y }"
+      },
+      {
+        "body": "if x <= y { x } else { y }"
+      }
+    ],
+    "saturating_add": [
+      {
+        "body": "x +% y"
+      },
+      {
+        "body": "if x > U64.MAX - y { U64.MAX } else { x + y }"
+      }
+    ],
+    "clamp_range": [
+      {
+        "body": "if x < lo { lo } else { if x > hi { hi } else { x } }"
+      }
+    ],
+    "mask_low_bits": [
+      {
+        "body": "x & 255"
+      }
+    ],
+    "clear_low_bit": [
+      {
+        "body": "if x == 0 { 0 } else { x & (x - 1) }"
+      }
+    ],
+    "is_even_via_mask": [
+      {
+        "body": "(x & 1) ^ 1"
+      }
+    ],
+    "pack_u32_halves": [
+      {
+        "body": "(x << 32) | y"
+      }
+    ],
+    "safe_debit_opt": [
+      {
+        "body": "if y > x { None } else { Some(x - y) }"
+      }
+    ],
+    "checked_transfer_result": [
+      {
+        "body": "if y == 0 { return Err(1); }\nif y > x { Err(2) } else { Ok(x - y) }"
+      }
+    ],
+    "token_bucket_consume": [
+      {
+        "body": "let next = if cost <= b.tokens { Some(b.tokens - cost) } else { None };\nmatch next { Some(n) => n, None => b.tokens }"
+      }
+    ],
+    "idempotent_seq_apply": [
+      {
+        "body": "let event = if y > x { Some(y) } else { None };\nmatch event { Some(n) if n - x == 1 => n, Some(_) => x, None => x }"
+      }
+    ],
+    "escrow_release_step": [
+      {
+        "body": "let approved = if y == 1 { Ok(x) } else { Err(1) };\nlet funds = approved?;\nif funds == 0 { Err(2) } else { Ok(funds) }"
+      }
+    ],
+    "safe_vec_get_or": [
+      {
+        "body": "if i < v.len() { v.get(i) } else { fallback }"
+      }
+    ],
+    "bounded_slice_len": [
+      {
+        "body": "let available = n - start;\nif count < available { count } else { available }"
+      }
+    ],
+    "ring_buffer_next_index": [
+      {
+        "body": "x + 1"
+      },
+      {
+        "body": "if x + 1 == y { 0 } else { x + 1 }"
+      }
+    ],
+    "binary_search_step": [
+      {
+        "body": "x + (y - x) / 2"
+      }
     ]
   }
 }

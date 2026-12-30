@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 
 TASKS = Path(__file__).with_name("tasks.json")
+DEFAULT_SIGNATURE = "fn solve(x: u64, y: u64) -> u64"
+CATEGORIES = ("arithmetic", "bitwise", "state_machine", "containers")
 FLAGS = ("compile", "proof", "functional", "engine_agreement")
 
 
@@ -82,20 +84,54 @@ def verdict(comparisons):
     return None if None in comparisons else True
 
 
+def harness(case):
+    if isinstance(case, dict):
+        return case["call"], case["expected"]
+    x, y, expected = case
+    return f"solve({x}, {y})", expected
+
+
+def validate_task(task):
+    if task.get("category", "arithmetic") not in CATEGORIES:
+        raise ValueError("invalid category")
+    for key in ("setup", "signature", "requires", "ensures"):
+        if key in task or key == "ensures":
+            if not isinstance(task.get(key), str) or not task[key].strip():
+                raise ValueError(f"invalid {key}")
+    if not isinstance(task.get("cases"), list) or not task["cases"]:
+        raise ValueError("expected nonempty cases")
+    for case in task["cases"]:
+        if isinstance(case, dict):
+            if not isinstance(case.get("call"), str) or not case["call"].strip():
+                raise ValueError("invalid case call")
+            values = [case.get("expected")]
+        elif "signature" not in task and isinstance(case, list) and len(case) == 3:
+            values = case
+        else:
+            raise ValueError("invalid case for signature")
+        if any(type(n) is not int or not 0 <= n < 2**64 for n in values):
+            raise ValueError("expected u64 case values")
+
+
 def replay(binary, task, body):
-    header = "pure module sample\nfn solve(x: u64, y: u64) -> u64 "
+    header = "pure module sample\n"
+    if "setup" in task:
+        header += task["setup"] + "\n"
+    header += task.get("signature", DEFAULT_SIGNATURE) + " "
+    requires = "requires { " + task["requires"] + " } " if "requires" in task else ""
     block = "{\n" + body + "\n}\n"
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "sample.ax"
-        path.write_text(header + "ensures |r| { " + task["ensures"] + " } " + block)
+        path.write_text(header + requires + "ensures |r| { " + task["ensures"] + " } " + block)
         row = check(invoke(binary, directory, "check", path.name, "--json"))
         if not row.get("compile"):
             return row
 
         # The run command rejects failed proofs. Test the same body independently.
         outputs, correct, agree = [], [], []
-        for x, y, expected in task["cases"]:
-            path.write_text(header + block + f"fn main() -> u64 {{ solve({x}, {y}) }}\n")
+        for case in task["cases"]:
+            call, expected = harness(case)
+            path.write_text(header + block + f"fn main() -> u64 {{ {call} }}\n")
             pair = [answer(invoke(binary, directory, "run", path.name, *flags))
                     for flags in ([], ["--jit"])]
             outputs.append(pair)
@@ -132,7 +168,9 @@ def evaluate(data, binary):
         if data["language"] != "axiom":
             raise ValueError("only Axiom replay is supported")
         report["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    groups = {}
     for name, task in tasks.items():
+        validate_task(task)
         attempts = data["tasks"][name]
         if not isinstance(attempts, list) or not 1 <= len(attempts) <= budget:
             raise ValueError(f"invalid attempt count for {name}")
@@ -148,15 +186,26 @@ def evaluate(data, binary):
                 row = attempt
             rows.append(row)
         report["tasks"][name] = {"attempts": rows, "metrics": summarize(rows)}
-    report["pass_at_1"] = {}
+        groups.setdefault(task.get("category", "arithmetic"), []).append(report["tasks"][name])
+    report["pass_at_1"] = pass_at_1(report["tasks"].values())
+    report["by_category"] = {
+        category: dict(total=len(group), solved=sum(t["metrics"]["solved"] for t in group),
+                       pass_at_1=pass_at_1(group))
+        for category, group in groups.items()
+    }
+    return report
+
+
+def pass_at_1(group):
+    rates = {}
     for key in FLAGS[:3]:
-        values = [task["metrics"][key + "_pass_at_1"] for task in report["tasks"].values()]
+        values = [task["metrics"][key + "_pass_at_1"] for task in group]
         known = len(values) - values.count(None)
         passed = values.count(True)
-        report["pass_at_1"][key] = dict(passed=passed, known=known,
-                                         unknown=len(values) - known,
-                                         rate=passed / known if known else None)
-    return report
+        rates[key] = dict(passed=passed, known=known,
+                          unknown=len(values) - known,
+                          rate=passed / known if known else None)
+    return rates
 
 
 if __name__ == "__main__":
