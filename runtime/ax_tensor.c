@@ -642,6 +642,8 @@ typedef struct {
     AxGgufMeta* meta;
     size_t* meta_index;
     size_t count, capacity, meta_count, meta_capacity, meta_buckets;
+    FILE* open_file;
+    void* open_spans;
     uint32_t jit_slot;
 } AxGguf;
 
@@ -728,6 +730,8 @@ void axiom_gguf_drop(void* gp) {
     free(g->entries);
     free(g->meta);
     free(g->meta_index);
+    if (g->open_file) fclose(g->open_file);
+    free(g->open_spans);
     ax_handle_close(g, &g->jit_slot);
     free(g);
 }
@@ -1043,7 +1047,9 @@ static int ax_gguf_read(FILE* f, AxGguf* g) {
     if (!count) return 1;
     AxGgufSpan* spans = malloc(bytes);
     if (!spans) return 0;
+    g->open_spans = spans;
     int ok = ax_read_entries(&r, g, spans, count, alignment);
+    g->open_spans = NULL;
     free(spans);
     return ok;
 }
@@ -1052,9 +1058,11 @@ void* axiom_gguf_open(const char* path) {
     AxGguf* g = axiom_gguf_new();
     FILE* f = path ? fopen(path, "rb") : NULL;
     if (!f) return g;
+    g->open_file = f;
     void* arena = ax_arena_leave();
     int ok = ax_gguf_read(f, g);
     ax_arena_return(arena);
+    g->open_file = NULL;
     fclose(f);
     if (ok) return g;
     axiom_gguf_drop(g);

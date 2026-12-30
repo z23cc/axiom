@@ -116,7 +116,10 @@ static const char* ax_http_fetch(const char* method, const char* host, uint64_t 
     // A server can refuse a request before it has read all of it. The reply says why.
     if (fd >= 0) ax_send_all(fd, req, size);
     free(req);
-    if (fd < 0) return "";
+    if (fd < 0) {
+        ax_jit_propagate_fault();
+        return "";
+    }
     size_t cap = 4096, len = 0;
     char* buf = malloc(cap);
     while (buf) {
@@ -136,6 +139,10 @@ static const char* ax_http_fetch(const char* method, const char* host, uint64_t 
         else if ((errno != EAGAIN && errno != EWOULDBLOCK) || !ax_socket_wait(fd, POLLIN)) break;
     }
     close(fd);
+    if (ax_jit_has_fault()) {
+        free(buf);
+        ax_jit_propagate_fault();
+    }
     if (!buf) return "";
     buf[len] = '\0';
     const char* sep = strstr(buf, "\r\n\r\n");
@@ -170,7 +177,24 @@ typedef struct {
     uint64_t count;
     uint64_t refs;
     AxMemScope* owner;
+    uint32_t jit_slot;
 } AxHttpRouter;
+
+static void ax_destroy_http_router(void* rp) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r) return;
+    for (uint64_t i = 0; i < r->count; i++) {
+        free(r->methods[i]);
+        free(r->paths[i]);
+        free(r->bodies[i]);
+    }
+    if (r->owner) {
+        __atomic_sub_fetch(&r->owner->live, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&r->owner->freed, 1, __ATOMIC_RELAXED);
+    }
+    ax_handle_give(r, &r->jit_slot);
+    free(r);
+}
 
 void* axiom_http_router_new(void) {
     AxHttpRouter* r = (AxHttpRouter*)calloc(1, sizeof(AxHttpRouter));
@@ -178,6 +202,7 @@ void* axiom_http_router_new(void) {
         r->refs = 1;
         r->owner = ax_cur_mem_scope();
         ax_mem_track_alloc();
+        ax_handle_keep(r, &r->jit_slot, ax_destroy_http_router);
     }
     return r;
 }
@@ -191,16 +216,7 @@ static AxHttpRouter* ax_router_retain(AxHttpRouter* r) {
 void axiom_http_router_drop(void* rp) {
     AxHttpRouter* r = (AxHttpRouter*)rp;
     if (!r || __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL)) return;
-    for (uint64_t i = 0; i < r->count; i++) {
-        free(r->methods[i]);
-        free(r->paths[i]);
-        free(r->bodies[i]);
-    }
-    if (r->owner) {
-        __atomic_sub_fetch(&r->owner->live, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&r->owner->freed, 1, __ATOMIC_RELAXED);
-    }
-    free(r);
+    ax_destroy_http_router(r);
 }
 
 void axiom_http_router_route_method(void* rp, const char* method, const char* path, const char* body) {
@@ -334,6 +350,7 @@ typedef struct {
 } AxTcpEvent;
 
 typedef struct {
+    AxJitServer jit;
     int listen_fd;
     int queue;
     int wake[2];
@@ -343,6 +360,7 @@ typedef struct {
     uint8_t handles_signals;
     uint8_t flushed_stdout;
     uint8_t http;
+    uint8_t jit_owned;
     uint64_t sweep_ms;
     struct sigaction old_int, old_term;
     AxTcpConn *conns, *current;
@@ -637,16 +655,29 @@ fail:
     return NULL;
 }
 
+static void ax_tcp_jit_stop(AxJitServer* jit) {
+    AxTcpServer* s = (AxTcpServer*)jit;
+    s->jit_owned = 0;
+    axiom_tcp_close(s);
+}
+
 void* axiom_tcp_listen(uint64_t port) {
     AxTcpServer* s = ax_tcp_open(port);
-    // The first server of the process ends on Ctrl-C. A second signal has its usual effect.
-    if (s && ax_tcp_wake_fd < 0) {
+    if (!s) return NULL;
+    // The first server of a native process ends on Ctrl-C. A second signal has its usual effect.
+    // A JIT invocation must not replace the host process's signal handlers.
+    if (!ax_jit_run() && ax_tcp_wake_fd < 0) {
         ax_tcp_wake_fd = s->wake[1];
         s->handles_signals = 1;
         struct sigaction action = { .sa_handler = ax_tcp_on_signal, .sa_flags = (int)SA_RESETHAND };
         sigemptyset(&action.sa_mask);
         sigaction(SIGINT, &action, &s->old_int);
         sigaction(SIGTERM, &action, &s->old_term);
+    }
+    if (ax_jit_run()) {
+        s->jit.stop = ax_tcp_jit_stop;
+        s->jit_owned = 1;
+        ax_jit_own(&s->jit);
     }
     return s;
 }
@@ -804,6 +835,10 @@ void axiom_tcp_close(void* sp) {
     if (s->wake[0] >= 0) close(s->wake[0]);
     if (s->wake[1] >= 0) close(s->wake[1]);
     if (s->listen_fd >= 0) close(s->listen_fd);
+    if (s->jit_owned) {
+        s->jit_owned = 0;
+        ax_jit_disown(&s->jit);
+    }
     free(s);
 }
 
@@ -1052,7 +1087,7 @@ static void ax_http_route(AxHttpServer* h, AxTcpConn* c) {
     } else {
         void* page = axiom_strbuf_new();
         ax_route_render(page, r->bodies[i], r->paths[i], path, body);
-        ax_http_answer(h->tcp, c, "200 OK", axiom_strbuf_as_str(page), axiom_strbuf_len(page));
+        ax_http_answer(h->tcp, c, "200 OK", axiom_strbuf_borrow_str(page), axiom_strbuf_len(page));
         axiom_strbuf_drop(page);
     }
 }

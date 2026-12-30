@@ -93,6 +93,7 @@ typedef void (*axiom_par_task_fn)(void* ctx);
 // A server that JIT code started. Its threads run that code, so `stop` ends and joins them before
 // the invocation returns and the code is unmapped.
 typedef struct AxJitServer {
+    struct AxJitServer* prev;
     struct AxJitServer* next;
     void (*stop)(struct AxJitServer*);
 } AxJitServer;
@@ -100,8 +101,14 @@ typedef struct AxJitServer {
 void* ax_jit_run(void);
 // Gives the server to that invocation, which must exist.
 void ax_jit_own(AxJitServer* server);
+// Removes a server that the program already closed before the invocation ended.
+void ax_jit_disown(AxJitServer* server);
 // Whether that invocation failed, or ended a moment ago, and nothing should wait for a peer any more.
 int ax_jit_io_ended(void);
+// Whether that invocation already recorded a fault or `Io.exit`.
+int ax_jit_has_fault(void);
+// Unwinds the current JIT thread if its invocation already recorded a fault or `Io.exit`.
+void ax_jit_propagate_fault(void);
 // Calls `fn` as a part of `run` (NULL in a native program) and joins the tasks that it leaves behind.
 void ax_jit_call(void* run, axiom_par_task_fn fn, void* ctx);
 
