@@ -183,9 +183,11 @@ fn cannot_fault(e: &Expr, float: bool) -> bool {
                 && cannot_fault(expr, float)
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            let (total, float) = match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => (float, float),
-                BinOp::Mod | BinOp::Shl | BinOp::Shr => (false, false),
+            let total = match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                    float || is_float(lhs) || is_float(rhs)
+                }
+                BinOp::Mod | BinOp::Shl | BinOp::Shr => false,
                 BinOp::WrapAdd
                 | BinOp::WrapSub
                 | BinOp::WrapMul
@@ -199,9 +201,10 @@ fn cannot_fault(e: &Expr, float: bool) -> bool {
                 | BinOp::Gt
                 | BinOp::Ge
                 | BinOp::And
-                | BinOp::Or => (true, false),
+                | BinOp::Or => true,
             };
-            total && cannot_fault(lhs, float) && cannot_fault(rhs, float)
+            // A float operator can have an integer as one side: `1.5 + (10 / z)`.
+            total && [lhs, rhs].iter().all(|e| cannot_fault(e, is_float(e)))
         }
         Expr::IfExpr {
             cond,
@@ -213,6 +216,19 @@ fn cannot_fault(e: &Expr, float: bool) -> bool {
                 b.stmts.is_empty() && b.tail.as_deref().is_none_or(|e| cannot_fault(e, float))
             };
             cannot_fault(cond, false) && total(then_blk) && total(else_blk)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the form of `e` alone shows that it is a float.
+fn is_float(e: &Expr) -> bool {
+    match e {
+        Expr::FloatLit(..) => true,
+        Expr::Unary { expr, .. } => is_float(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                && (is_float(lhs) || is_float(rhs))
         }
         _ => false,
     }

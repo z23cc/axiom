@@ -5,15 +5,18 @@
 //! it, so later writes to the vector cannot change it.
 
 use super::dead_columns::{MadeHere, INDEX_CHECK};
+use super::replaced::{names_in, ReplacedParams};
 use super::walk::{expr_parts, stmt_parts, Part};
 use super::*;
 use crate::opt::mono::REFUSED_CALL;
-use crate::verify::expr_ty::{hides_fn, vec_elem_ty, VarTy};
+use crate::verify::expr_ty::{closure_sig, hides_fn, vec_elem_ty, VarTy};
 
 pub(super) struct SigParam {
     pub(super) mode: ParamMode,
     pub(super) ty: TypeExpr,
     pub(super) layout: Option<Rc<Layout>>,
+    /// The variable of the caller can have another value after the call.
+    pub(super) replaced: bool,
 }
 
 /// What a caller sees of a function. The parameters of a method do not count `self`.
@@ -35,6 +38,21 @@ pub(super) struct Program {
     pub(super) types: DeclaredTypes,
     pub(super) fns: BTreeMap<String, Signature>,
     pub(super) methods: BTreeMap<(String, String), Signature>,
+    pub(super) replaced: ReplacedParams,
+    /// The structs with a vector whose elements a function can replace through something else than
+    /// the parameter that holds it: another parameter for the same vector, or a closure.
+    pub(super) aliased: BTreeSet<String>,
+}
+
+/// What the functions of a module need from it.
+#[derive(Default)]
+pub(super) struct Found {
+    /// The last number in a name.
+    pub(super) next: usize,
+    /// The structs whose vectors need `returned_struct`.
+    pub(super) packed: BTreeSet<String>,
+    /// See `Program::aliased`.
+    pub(super) aliased: BTreeSet<String>,
 }
 
 impl Program {
@@ -115,9 +133,11 @@ enum Tail {
 
 pub(super) struct Lowering<'p> {
     program: &'p Program,
-    next: &'p mut usize,
+    found: &'p mut Found,
     scope: Vec<(String, Binding)>,
     vectors: Vec<Vector>,
+    /// How many of the vectors are parameters.
+    params: usize,
     elements: Vec<Element>,
     changes: Vec<(VectorId, Change)>,
     /// The vectors with elements that a closure or a handler can replace whenever it runs.
@@ -127,12 +147,13 @@ pub(super) struct Lowering<'p> {
 }
 
 impl<'p> Lowering<'p> {
-    pub(super) fn new(program: &'p Program, next: &'p mut usize) -> Self {
+    pub(super) fn new(program: &'p Program, found: &'p mut Found) -> Self {
         Self {
             program,
-            next,
+            found,
             scope: Vec::new(),
             vectors: Vec::new(),
+            params: 0,
             elements: Vec::new(),
             changes: Vec::new(),
             replaced_in_closures: BTreeSet::new(),
@@ -164,6 +185,7 @@ impl<'p> Lowering<'p> {
                 f.params.push(param);
             }
         }
+        self.params = self.vectors.len();
         for clause in f.requires.iter_mut().chain(&mut f.decreases) {
             self.expr(clause);
         }
@@ -208,15 +230,18 @@ impl<'p> Lowering<'p> {
             v.columns.iter().cloned().zip(float).collect()
         };
         let made_here = self.vectors.iter().filter(|v| v.made_here).map(columns);
-        dead_columns::remove(body, &made_here.collect::<Vec<_>>(), self.next);
+        dead_columns::remove(body, &made_here.collect::<Vec<_>>(), &mut self.found.next);
+        let in_closures = self.replaced_in_closures.iter();
+        let aliased = in_closures.map(|id| self.vectors[*id].layout.struct_name.clone());
+        self.found.aliased.extend(aliased);
         self.vectors.len()
     }
 
     // --- Names -------------------------------------------------------------------------------
 
     fn fresh(&mut self, what: &str) -> String {
-        *self.next += 1;
-        format!("__ax_soa_{what}_{}", self.next)
+        self.found.next += 1;
+        format!("__ax_soa_{what}_{}", self.found.next)
     }
 
     fn declare(&mut self, name: String, binding: Binding) {
@@ -267,11 +292,12 @@ impl<'p> Lowering<'p> {
     }
 
     fn new_vector(&mut self, layout: &Rc<Layout>, name: &str, made_here: bool) -> VectorId {
-        *self.next += 1;
-        let number = *self.next;
+        self.found.next += 1;
+        let number = self.found.next;
         // The numbers identify the column. The name helps to read the output, and `mem_profile`
         // counts the columns by it. The drop pass gives `__soa_read_` a meaning.
-        let name = if name == "read" { "v" } else { name };
+        let clashes = format!("__soa_{name}__").contains("__soa_read_");
+        let name = if clashes { "v" } else { name };
         let column = |nth| format!("__soa_{name}__{number}_{nth}");
         self.vectors.push(Vector {
             layout: layout.clone(),
@@ -338,6 +364,7 @@ impl<'p> Lowering<'p> {
             | Expr::Match { .. } => {
                 let first = self.vectors.len();
                 self.pack(&mut value, layout, first);
+                self.found.packed.insert(layout.struct_name.clone());
                 let whole = self.fresh("vec");
                 out.push(bind(&whole, Some(layout.returned_ty()), value, span));
                 let id = self.new_vector(layout, name, false);
@@ -712,8 +739,8 @@ impl<'p> Lowering<'p> {
         }
         if used.is_empty() && read.checked {
             let check = get(&read.columns[0]);
-            *self.next += 1;
-            let name = format!("{INDEX_CHECK}{}", self.next);
+            self.found.next += 1;
+            let name = format!("{INDEX_CHECK}{}", self.found.next);
             stmts.push(bind(&name, None, check, span));
         }
         if whole {
@@ -728,8 +755,8 @@ impl<'p> Lowering<'p> {
     /// that the vector still owns it.
     fn whole_struct(&mut self, element: ElementId, span: Span) -> Expr {
         let layout = self.elements[element].layout.clone();
-        *self.next += 1;
-        let name = format!("__soa_read_{}", self.next);
+        self.found.next += 1;
+        let name = format!("__soa_read_{}", self.found.next);
         let ty = TypeExpr::Named(layout.struct_name.clone());
         let mut columns = 0..layout.columns.len();
         let value = self.struct_lit(&layout.struct_name, element, &mut columns, span);
@@ -1027,6 +1054,9 @@ impl<'p> Lowering<'p> {
             return;
         };
         let id = self.bind_vector(iter, &layout, "iter", out);
+        let is_aliased =
+            id < self.params && self.program.aliased.contains(layout.struct_name.as_str());
+        let runs_closure = is_aliased && self.runs_closure(&mut body);
         let before = self.changes.len();
         let element = self.new_element(&layout);
         self.declare(var.clone(), Binding::Element(element));
@@ -1039,8 +1069,14 @@ impl<'p> Lowering<'p> {
         let read_len = method_call(&columns[0], "len", Vec::new(), span);
         out.push(bind(var_name(&len), Some(TypeExpr::U64), read_len, span));
         // The loop gives the elements that were there at its start.
-        if self.changes[before..].contains(&(id, Change::Replaced))
+        let is_same = |other: VectorId| {
+            let is_param = other < self.params;
+            other == id || (is_aliased && is_param && self.vectors[other].layout == layout)
+        };
+        let mut changes = self.changes[before..].iter();
+        if changes.any(|(other, change)| *change == Change::Replaced && is_same(*other))
             || self.replaced_in_closures.contains(&id)
+            || runs_closure
         {
             for (nth, column) in layout.columns.iter().enumerate() {
                 let element = &self.elements[element];
@@ -1136,6 +1172,22 @@ impl<'p> Lowering<'p> {
                 None => self.expr(key),
             },
             Expr::VecLit { .. } if self.layout_of(e).is_some() => self.refuse_vector(e),
+            Expr::Binary {
+                op: BinOp::Eq | BinOp::Ne,
+                lhs,
+                rhs,
+                ..
+            } if self.layout_of(lhs).is_some() && self.layout_of(rhs).is_some() => {
+                // Two vectors are equal if they are the same one.
+                let mut stmts = Vec::new();
+                for side in [lhs, rhs] {
+                    let layout = self.layout_of(side).expect("a vector of structs");
+                    let vector = std::mem::replace(&mut **side, Expr::UnitLit(span));
+                    let id = self.bind_vector(vector, &layout, "side", &mut stmts);
+                    **side = Expr::Var(self.vectors[id].columns[0].clone(), span);
+                }
+                in_block(e, stmts);
+            }
             Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
                 self.call_for_value(e)
             }
@@ -1321,17 +1373,31 @@ impl<'p> Lowering<'p> {
             let named = matches!(&arg.expr, Expr::Var(name, _) if self.vector(name).is_some());
             layout(nth).is_some() && !named
         };
-        let last_new = args.iter().enumerate().rposition(is_new);
+        let last_new = args.iter().enumerate().rposition(is_new).unwrap_or(0);
+        let mut later: Vec<Expr> = args
+            .iter()
+            .take(last_new + 1)
+            .map(|a| a.expr.clone())
+            .collect();
 
+        let mut given = BTreeSet::new();
         for (nth, mut arg) in std::mem::take(args).into_iter().enumerate() {
+            let runs_first = nth < last_new;
+            let later = later.get_mut(nth + 1..).unwrap_or_default();
             if let Some(layout) = layout(nth) {
                 let id = self.bind_vector(arg.expr, &layout, "arg", out);
+                if !given.insert(id) {
+                    self.found.aliased.insert(layout.struct_name.clone());
+                }
                 let mode = match arg.mode {
                     ParamMode::Read => param(nth).map_or(ParamMode::Read, |p| p.mode),
                     mode => mode,
                 };
                 if mode != ParamMode::Read {
                     self.changed(id, Change::Replaced);
+                }
+                if param(nth).is_some_and(|p| p.replaced) {
+                    self.vectors[id].reassigned = Some(arg.span);
                 }
                 args.extend(self.vectors[id].columns.iter().map(|column| CallArg {
                     mode,
@@ -1340,33 +1406,84 @@ impl<'p> Lowering<'p> {
                 }));
                 continue;
             }
-            let runs_first = last_new.is_some_and(|last| nth < last) && arg.mode == ParamMode::Read;
             let is_place = match &arg.expr {
-                Expr::Var(name, _) => !matches!(
-                    self.var_ty(name),
-                    Some(Some(
-                        TypeExpr::U64
-                            | TypeExpr::I64
-                            | TypeExpr::F64
-                            | TypeExpr::Bool
-                            | TypeExpr::Str
-                    ))
-                ),
+                Expr::Var(..) => !param(nth).is_some_and(|p| self.is_copied(&p.ty)),
                 e => matches!(e, Expr::Closure { .. }),
             };
-            self.expr(&mut arg.expr);
-            if runs_first && !is_place && !is_literal(&arg.expr) {
-                let name = self.fresh("arg");
-                let value = std::mem::replace(&mut arg.expr, Expr::Var(name.clone(), arg.span));
-                out.push(bind(
-                    &name,
-                    param(nth).map(|p| p.ty.clone()),
-                    value,
-                    arg.span,
-                ));
+            // The call gets the last vector that such a variable had.
+            let ty = self.ty_of(&arg.expr);
+            let is_vector = matches!(&ty, Some(TypeExpr::Named(ty)) if vec_elem_ty(ty).is_some());
+            if runs_first && (is_place || arg.mode == ParamMode::Mut) {
+                if !is_vector && self.replaced_by(later, &mut arg.expr) {
+                    let what = "an argument that changes while the call makes a vector of";
+                    let layout = layout(last_new).expect("a new vector");
+                    let expr = refusal(what, &layout, arg.span);
+                    out.push(Stmt::ExprStmt {
+                        expr,
+                        span: arg.span,
+                    });
+                }
+                self.expr(&mut arg.expr);
+            } else {
+                self.expr(&mut arg.expr);
+                if runs_first && !is_literal(&arg.expr) {
+                    let name = self.fresh("arg");
+                    let value = std::mem::replace(&mut arg.expr, Expr::Var(name.clone(), arg.span));
+                    out.push(bind(
+                        &name,
+                        param(nth).map(|p| p.ty.clone()),
+                        value,
+                        arg.span,
+                    ));
+                }
             }
             args.push(arg);
         }
+    }
+
+    fn runs_closure(&self, body: &mut Block) -> bool {
+        let no_names = BTreeSet::new();
+        let is_closure = |name: &str| self.is_closure(name);
+        self.program.replaced.block(body, &no_names, &is_closure)
+    }
+
+    fn is_closure(&self, name: &str) -> bool {
+        match self.var_ty(name) {
+            Some(Some(ty)) => closure_sig(&ty).is_some(),
+            var => hides_fn(&var),
+        }
+    }
+
+    /// Whether another variable can hold a copy of the value, with nothing to drop twice.
+    fn is_copied(&self, ty: &TypeExpr) -> bool {
+        match self.program.types.resolve(ty) {
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str => true,
+            TypeExpr::Named(name) => {
+                matches!(name.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
+                    || (self.program.layouts.contains_key(name) && !self.has_drop(name))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the struct, or a struct inside it, has a `drop` method.
+    fn has_drop(&self, name: &str) -> bool {
+        let Some(def) = self.program.structs.get(name) else {
+            return false;
+        };
+        let method = (name.to_string(), "drop".to_string());
+        self.program.methods.contains_key(&method)
+            || def.fields.iter().any(|field| {
+                matches!(self.program.types.resolve(&field.ty), TypeExpr::Named(name) if self.has_drop(name))
+            })
+    }
+
+    /// Whether one of the `later` arguments can replace what `arg` reads.
+    fn replaced_by(&self, later: &mut [Expr], arg: &mut Expr) -> bool {
+        let names = names_in(arg);
+        let is_closure = |name: &str| self.is_closure(name);
+        let mut later = later.iter_mut();
+        later.any(|e| self.program.replaced.expr(e, &names, &is_closure))
     }
 }
 

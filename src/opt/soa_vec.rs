@@ -18,10 +18,12 @@ use std::rc::Rc;
 mod dead_columns;
 mod layout;
 mod lower;
+mod replaced;
 mod walk;
 
 use layout::*;
 use lower::*;
+use replaced::ReplacedParams;
 
 /// Returns how many vectors of structs the module handles.
 pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
@@ -42,20 +44,24 @@ pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
         types,
         fns: BTreeMap::new(),
         methods: BTreeMap::new(),
+        replaced: ReplacedParams::of(m),
+        aliased: BTreeSet::new(),
     };
 
-    let mut returned = BTreeSet::new();
+    let mut packed = BTreeSet::new();
     for item in &m.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() => {
-                let sig = signature(f, &program);
-                returned.extend(sig.returned.as_ref().map(|l| l.struct_name.clone()));
+                let replaced = |nth| program.replaced.by_fn(&f.name, nth);
+                let sig = signature(f, &program, replaced);
+                packed.extend(sig.returned.as_ref().map(|l| l.struct_name.clone()));
                 program.fns.insert(f.name.clone(), sig);
             }
             Item::Impl(im) if im.type_params.is_empty() => {
                 for f in &im.methods {
-                    let sig = signature(f, &program);
-                    returned.extend(sig.returned.as_ref().map(|l| l.struct_name.clone()));
+                    let replaced = |nth| program.replaced.by_method(&f.name, nth);
+                    let sig = signature(f, &program, replaced);
+                    packed.extend(sig.returned.as_ref().map(|l| l.struct_name.clone()));
                     let name = (im.target_ty.clone(), f.name.clone());
                     program.methods.insert(name, sig);
                 }
@@ -64,42 +70,56 @@ pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
         }
     }
 
+    let original = m.items.clone();
+    let (mut vectors, mut found) = lower(m, &program);
+    if !found.aliased.is_empty() {
+        // Rare, and known only now. The loops of a function have to copy what they read.
+        m.items = original;
+        program.aliased = found.aliased;
+        (vectors, found) = lower(m, &program);
+    }
+    packed.extend(found.packed);
+    let packed = packed.iter().map(|name| {
+        let span = program.structs[name].span;
+        Item::Struct(program.layouts[name].returned_def(span))
+    });
+    m.items.splice(0..0, packed);
+    vectors
+}
+
+fn lower(m: &mut Module, program: &Program) -> (usize, Found) {
     let mut vectors = 0;
-    let mut next = 0;
+    let mut found = Found::default();
     for item in &mut m.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() => {
-                vectors += Lowering::new(&program, &mut next).function(f, None);
+                vectors += Lowering::new(program, &mut found).function(f, None);
             }
             Item::Impl(im) if im.type_params.is_empty() => {
                 for f in &mut im.methods {
-                    let lowering = Lowering::new(&program, &mut next);
+                    let lowering = Lowering::new(program, &mut found);
                     vectors += lowering.function(f, Some(&im.target_ty));
                 }
             }
             Item::Test(t) => {
-                vectors += Lowering::new(&program, &mut next).test(&mut t.body);
+                vectors += Lowering::new(program, &mut found).test(&mut t.body);
             }
             _ => {}
         }
     }
-    let returned = returned.iter().map(|name| {
-        let span = program.structs[name].span;
-        Item::Struct(program.layouts[name].returned_def(span))
-    });
-    m.items.splice(0..0, returned);
-    vectors
+    (vectors, found)
 }
 
-fn signature(f: &FnDef, program: &Program) -> Signature {
+fn signature(f: &FnDef, program: &Program, replaced: impl Fn(usize) -> bool) -> Signature {
     let params = f.params.iter().filter(|p| p.name != "self");
-    let param = |p: &Param| SigParam {
+    let param = |(nth, p): (usize, &Param)| SigParam {
         mode: p.mode,
         ty: p.ty.clone(),
         layout: program.vector_layout(&p.ty),
+        replaced: replaced(nth),
     };
     Signature {
-        params: params.map(param).collect(),
+        params: params.enumerate().map(param).collect(),
         returned: program.vector_layout(&f.ret_ty),
     }
 }

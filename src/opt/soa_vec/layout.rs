@@ -131,14 +131,14 @@ impl Repr {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Column {
     /// `["pos", "x"]` for the field `x` of the field `pos`.
     pub(super) path: Vec<String>,
     pub(super) repr: Repr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Layout {
     pub(super) struct_name: String,
     pub(super) columns: Vec<Column>,

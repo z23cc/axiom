@@ -26,8 +26,9 @@ const FORMS: &[(&str, u64)] = &[
     ("let v = mk(3); let mut s = 0; for p in v { s = s * 10 + k(p.a) + p.n; } s", 234),
     ("let mut v = mk(3); let mut s = 0; for p in v { v[2] = P { a: C, n: 9 }; v.push(p); s = s * 10 + k(p.a) + p.n; } s * 100 + at(v, 2)", 23439),
     ("let mut v = mk(3); let mut i = 0; for p in v { v[i] = P { a: C, n: p.n }; i += k(p.a); } at(v, 0) + at(v, 2)", 64),
-    ("let v = mk(4); let mut s = 0; for i in 0..v.len() { if i == 1 { continue; } if i == 3 { break; } s += at(v, i); } s", 24),
+    ("let read_v = mk(4); let mut s = 0; for i in 0..read_v.len() { if i == 1 { continue; } if i == 3 { break; } s += at(read_v, i); } s", 24),
     // Arguments and results.
+    ("let mut x = 3; tens(x, [P { a: A, n: next(mut x) }]) * 10 + x", 344),
     ("sum(mk(3)) * 100 + sum([P { a: C, n: 4 }])", 303),
     ("let mut v = mk(1); add(mut v, C); add(mut v, B); at(v, 1) * 100 + at(v, 2)", 3727),
     ("let v = mk(2); let p = first(v); k(p.a) * 100 + v[0].plus(v)", 104),
@@ -41,6 +42,7 @@ const FORMS: &[(&str, u64)] = &[
 ];
 
 const ITEMS: &str = "
+type Num = u64
 struct P { a: T, n: u64 }
 struct D { a: T, b: T }
 struct Q { p: P, m: u64 }
@@ -52,6 +54,8 @@ fn at(v: Vec<P>, i: u64) -> u64 { k(v[i].a) * 10 + v[i].n }
 fn first(v: Vec<P>) -> P { v[0] }
 fn sum(v: Vec<P>) -> u64 { let mut s = 0; for p in v { s += k(p.a); } s }
 fn add(mut v: Vec<P>, x: T) { v.push(P { a: x, n: 7 }); }
+fn next(mut x: Num) -> u64 { x += 1; x }
+fn tens(x: Num, v: Vec<P>) -> u64 { x * 10 + v[0].n }
 fn either(c: u64, n: u64) -> Vec<P> { let x = mk(n); if c == 0 { return x; } let y = mk(1); if c == 1 { y } else { x } }
 ";
 
@@ -135,11 +139,43 @@ fn columns_belong_to_one_vector_and_one_field() {
         ("struct P { a: u64, b: u64 }
           fn next(mut c: u64) -> u64 { c = c + 1; c }
           fn main() -> u64 { let mut c = 0; let mut v = Vec<P>.new(); v.push(P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
+        ("struct P { a: u64, b: u64 }
+          fn both(mut v: Vec<P>, w: Vec<P>) -> u64 { let mut s = 0; for p in w { v[1] = P { a: 9, b: 9 }; s = s * 10 + p.a; } s }
+          fn main() -> u64 { let mut v = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]; let w = v; both(mut v, w) * 10 + w[1].a }", "139"),
+        ("struct P { a: u64, b: u64 }
+          fn each(v: Vec<P>, f: fn(u64) -> u64) -> u64 { let mut s = 0; for p in v { s = s * 10 + p.a + f(0); } s }
+          fn main() -> u64 { let mut v = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]; each(v, |x| if x == 0 { v[1] = P { a: 9, b: 9 }; 0 } else { x }) * 10 + v[1].a }", "139"),
+        ("struct P { a: u64, b: u64 }
+          fn made(mut p: P) -> Vec<P> { p.a = 7; [P { a: 1, b: 2 }] }
+          fn tens(p: P, v: Vec<P>) -> u64 { p.a * 10 + v[0].b }
+          fn main() -> u64 { let mut p = P { a: 1, b: 2 }; tens(p, made(mut p)) * 10 + p.a }", "127"),
+        ("struct P { a: u64, b: u64 }
+          fn mk() -> Vec<P> { [P { a: 1, b: 2 }] }
+          fn main() -> u64 { let v = mk(); let w = v; let n = if v == w { 1 } else { 0 }; if v == mk() || mk() == mk() { n + 2 } else { n } }", "1"),
+        ("struct P { a: u64, b: u64 }
+          fn main() -> u64 { let c = 1; let v = if c == 1 { [P { a: 1, b: 2 }] } else { [P { a: 3, b: 4 }] }; v[0].a * 10 + v[0].b }", "12"),
     ];
     for (source, value) in programs {
         let source = format!("module m\n{source}");
         runs(&source, ENGINES, value);
         runs(&source, &[LLVM], value);
+    }
+}
+
+#[test]
+fn an_argument_beside_a_new_vector_is_dropped_once() {
+    let source = "module m
+struct Inner { id: u64 }
+impl Drop for Inner { fn drop(self) uses { Console } { Console.print(self.id); } }
+struct Outer { inner: Inner, n: u64 }
+struct P { a: u64, b: u64 }
+fn tens(o: Outer, v: Vec<P>) -> u64 { o.n * 10 + v[0].b }
+fn main() -> u64 uses { Console } {
+    let o = Outer { inner: Inner { id: 77 }, n: 1 };
+    tens(o, [P { a: 1, b: 2 }])
+}";
+    for args in ENGINES.iter().chain([&LLVM]) {
+        assert_eq!(printed(source, args), [77], "{args:?}");
     }
 }
 
@@ -151,6 +187,7 @@ fn an_unused_field_or_element_still_faults() {
             "let mut v = Vec<P>.new(); v.push(P { a: 1, b: z - 1 }); v[0].a",
             "underflow",
         ),
+        ("let v = [F { a: 1, f: 1.5 + (10 / z) }]; v[0].a", "div"),
         (
             "let v = [P { a: 1, b: 2 }]; let p = v[z + 1]; if z + 1 < v.len() { p.a } else { 0 }",
             "out of bounds",
@@ -168,14 +205,15 @@ fn an_unused_field_or_element_still_faults() {
         let source = format!(
             "module m
              struct P {{ a: u64, b: u64 }}
+             struct F {{ a: u64, f: f64 }}
              fn f(z: u64) -> u64 {{ {body} }}
              fn main() -> u64 {{ f(0) }}"
         );
         for args in ENGINES.iter().chain([&LLVM]) {
             let exit = match (args[1..].first(), fault) {
                 (None, _) => 2,
-                (_, "out of bounds") => 102,
                 (Some(&"--jit"), _) => 1,
+                (_, "out of bounds") => 102,
                 _ => 101,
             };
             let (out, err) = cli(&source, args, exit);
@@ -186,15 +224,26 @@ fn an_unused_field_or_element_still_faults() {
 
 #[test]
 fn a_use_that_columns_cannot_do_names_its_line() {
-    let source = "module m
-struct P { a: u64, b: u64 }
-fn main() -> u64 {
-    let mut v = [P { a: 1, b: 2 }];
-    let w = v;
-    v = [P { a: 3, b: 4 }];
-    v[0].a * 10 + w[0].a
-}";
-    runs(source, &ENGINES[..1], "31");
-    let (_, err) = cli(source, LLVM, 1);
-    assert!(err.contains("line 6: only the interpreter runs"), "{err}");
+    let programs = [
+        ("v = [P { a: 3, b: 4 }];\n v[0].a * 10 + w[0].a", "31"),
+        ("replace(mut v);\n v[0].a * 10 + w[0].a", "31"),
+        ("tens(|y| y + x, made(mut x))", "12"),
+    ];
+    for (body, value) in programs {
+        let source = format!(
+            "module m
+struct P {{ a: u64, b: u64 }}
+fn replace(mut v: Vec<P>) {{ v = [P {{ a: 3, b: 4 }}]; }}
+fn made(mut x: u64) -> Vec<P> {{ x = 7; [P {{ a: 1, b: 2 }}] }}
+fn tens(f: fn(u64) -> u64, w: Vec<P>) -> u64 {{ f(0) * 10 + w[0].b }}
+fn main() -> u64 {{
+    let mut v = [P {{ a: 1, b: 2 }}];
+    let w = v; let mut x = 1;
+    {body}
+}}"
+        );
+        runs(&source, &ENGINES[..1], value);
+        let (_, err) = cli(&source, LLVM, 1);
+        assert!(err.contains("line 9: only the interpreter runs"), "{err}");
+    }
 }
