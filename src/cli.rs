@@ -117,6 +117,12 @@ pub(super) fn flag_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// The word at `place`, unless the options start there.
+fn argument(args: &[String], place: usize) -> Option<&str> {
+    let word = args.get(place).map(String::as_str);
+    word.filter(|word| !word.starts_with('-'))
+}
+
 pub(super) fn cert_error(message: impl std::fmt::Display) -> ! {
     eprintln!("certificate error: {message}");
     process::exit(1)
@@ -189,7 +195,7 @@ pub fn run() {
         return;
     }
     if cmd == "init" {
-        let dir = Path::new(args.get(2).map(String::as_str).unwrap_or("."));
+        let dir = Path::new(argument(&args, 2).unwrap_or("."));
         let pkg_name = flag_val(&args, "--name").unwrap_or_else(|| {
             dir.file_name()
                 .and_then(|n| n.to_str())

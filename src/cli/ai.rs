@@ -1,6 +1,6 @@
 //! CLI subcommands for AI tooling, formal audits, synthesis, auto-fix, patching, and diagnostics.
 
-use super::{cert_error, flag_val, key_arg, parse_seed};
+use super::{argument, cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::csg::SemanticGraph;
@@ -786,10 +786,13 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             }
         }
         "pkg" => {
-            let target_dir = if args.get(2).map(|s| s.as_str()) == Some("check") {
-                args.get(3).map(Path::new).unwrap_or_else(|| Path::new("."))
-            } else {
-                path
+            let target_dir = match (args[2].as_str(), argument(args, 3)) {
+                ("check", dir) => Path::new(dir.unwrap_or(".")),
+                (_, None) => path,
+                (first, Some(_)) => {
+                    eprintln!("axiom pkg: two arguments need 'check' first, not '{first}'");
+                    process::exit(1);
+                }
             };
             match verify_package_manifest(target_dir) {
                 Ok(rep) => {
