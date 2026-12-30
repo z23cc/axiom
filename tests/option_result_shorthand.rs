@@ -564,6 +564,92 @@ fn main() -> u64 { f(None) }
 }
 
 #[test]
+fn a_compiled_program_names_the_line_of_a_union_that_does_not_say_its_type() {
+    const ENUM: &str = "use an enum with a variant for each";
+    // Wasm refuses the value in `main`, before the function that gets it.
+    for (source, native, wasm) in [
+        (
+            r#"module options
+fn f(
+    x: Option<u64> | Option<str>,
+) -> u64 {
+    match x { Option<u64>.Some(n) => n.value, _ => 0 }
+}
+fn main() -> u64 {
+    let n = 42;
+    f(Some(n))
+}
+"#,
+            ("line 5: a compiled program does not know which type", ENUM),
+            ("line 9: a compiled program cannot hold a value", ENUM),
+        ),
+        (
+            r#"module enums
+enum E { A { x: u64 }, B { x: u64 } }
+enum F { A { x: u64 }, B { x: u64 } }
+fn f(
+    v: E | F,
+) -> u64 {
+    match v { E.A(e) => e.x, E.B(e) => 2, F.A(e) => e.x + 1, F.B(e) => 4 }
+}
+fn main() -> u64 {
+    let e = F.A { x: 41 };
+    f(e)
+}
+"#,
+            ("line 7: a compiled program does not know which type", ENUM),
+            ("line 11: a compiled program cannot hold a value", ENUM),
+        ),
+        (
+            r#"module number_pattern
+fn f(
+    x: u64 | str,
+) -> u64 {
+    match x { 5 => 42, _ => 0 }
+}
+fn main() -> u64 { f(5) }
+"#,
+            ("line 5: a compiled program does not know which type", ENUM),
+            ("`main`", "a union of different types is not available"),
+        ),
+        (
+            r#"module passed_on
+struct P { n: u64 }
+fn f(x: u64 | P) -> u64 { 42 }
+fn main() -> u64 {
+    let p = P { n: 1 };
+    f(p)
+}
+"#,
+            ("line 3: a compiled program cannot hold a value", ENUM),
+            ("line 6: a compiled program cannot hold a value", ENUM),
+        ),
+    ] {
+        support::cli(source, &["check"], 0);
+        engines::runs(source, &[&["run"]], "42");
+        for args in &engines::ALL[1..] {
+            let (_, err) = support::cli(source, args, 1);
+            assert!(
+                err.contains(native.0) && err.contains(native.1),
+                "{args:?}: {source}\n{err}"
+            );
+        }
+        let module = axiom::parser::parse_module(source).unwrap();
+        let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+        assert!(
+            err.contains(wasm.0) && err.contains(wasm.1),
+            "Wasm: {source}\n{err}"
+        );
+    }
+    let words = r#"module words
+fn id(x: u64 | f64) -> u64 | f64 { x }
+fn f(x: u64 | f64) -> u64 { 21 }
+fn main() -> u64 { f(id(2.5)) + f(id(7)) }
+"#;
+    engines::runs(words, engines::ALL, "42");
+}
+
+#[test]
 fn vector_elements_supply_the_type_of_none_in_either_order() {
     for body in [
         "let v = [Some(42), None]; match v[1] { Some => 1, _ => 42 }",

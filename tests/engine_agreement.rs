@@ -1521,6 +1521,114 @@ fn main() -> u64 { f(7) }
 }
 
 #[test]
+fn a_union_of_states_of_one_enum_is_that_enum() {
+    let main = "module m
+typestate Conn { Open { n: u64 }, Shut { why: str }, Gone }
+type Live = Conn<Open> | Conn<Shut>;
+type Any = Live | Conn<Gone>;
+struct Link { a: u64, c: Any }
+fn mk(n: u64) -> Live { if n > 2 { return Conn.Open { n: n }; } Conn.Shut { why: \"abc\" } }
+fn any(n: u64) -> Any { if n == 0 { return Conn.Gone; } mk(n) }
+fn score(c: Any) -> u64 { match c { Conn.Open(o) => o.n, Conn.Shut(w) => w.why.len(), Conn.Gone => 9 } }
+fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
+fn some(o: Option<Live>) -> u64 { match o { Some(c) => score(c), None => 1 } }
+fn ok(n: u64) -> Result<Live, str> { if n > 9 { return Err(\"no\"); } let c = mk(n); Ok(c) }";
+    for (body, value) in [
+        ("score(any(7)) * 100 + score(any(1)) * 10 + score(any(0))", 739),
+        ("field(Link { a: 4, c: any(6) }) * 100 + field(Link { a: 1, c: any(0) })", 4619),
+        ("some(Some(mk(5))) * 100 + some(Some(mk(1))) * 10 + some(None)", 531),
+        ("match ok(5) { Ok(c) => score(c), Err(e) => 1 } * 10 + match ok(10) { Ok(c) => score(c), Err(e) => Str.len(e) }", 52),
+    ] {
+        agree(&format!("{main}\nfn main() -> u64 {{ {body} }}"), value);
+    }
+
+    // The JIT and `--fast` have one word for the fields of a variant.
+    let wide = r#"module m
+typestate Conn { Open { n: u64, s: str }, Shut { why: str }, Gone }
+type Live = Conn<Open> | Conn<Shut>;
+type Any = Live | Conn<Gone>;
+struct Link { a: u64, c: Any }
+fn mk(n: u64) -> Any { if n > 2 { return Conn.Open { n: n, s: "xy" }; } if n == 2 { return Conn.Gone; } Conn.Shut { why: "abc" } }
+fn score(c: Any) -> u64 { match c { Conn.Open(o) => o.n + o.s.len(), Conn.Shut(w) => w.why.len(), Conn.Gone => 9 } }
+fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
+fn main() -> u64 { score(mk(5)) * 10000 + score(mk(1)) * 1000 + score(mk(2)) * 100 + field(Link { a: 3, c: mk(4) }) }"#;
+    runs(wide, &[ALL[0], ALL[ALL.len() - 1]], "73936");
+    engines::wasm_gives(wide, 73936);
+}
+
+#[test]
+fn a_compiled_union_of_states_frees_what_it_owns() {
+    for turn in [
+        "t += size(mk(i));",
+        "t += match mk(i) { R.Has(h) => h.v.len(), R.Not(w) => w.why.len() };",
+        "let b = Link { c: mk(i) }; t += size(b.c);",
+        "let c = mk(i); if i < 5 { t += i + 1; }",
+    ] {
+        let source = format!(
+            r#"module m
+typestate R {{ Has {{ v: Vec<u64> }}, Not {{ why: str }} }}
+type Either = R<Has> | R<Not>;
+struct Link {{ c: Either }}
+fn mk(n: u64) -> R<Has> | R<Not> {{ if n > 2 {{ return R.Has {{ v: [n, n] }}; }} R.Not {{ why: "abc" }} }}
+fn size(c: Either) -> u64 {{ match c {{ R.Has(h) => h.v.len(), R.Not(w) => w.why.len() }} }}
+fn main() -> u64 {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ {turn} }} t * 100 + Mem.live_allocs() - m }}"#
+        );
+        runs(&source, &ALL[1..], "1500");
+    }
+}
+
+#[test]
+fn every_alternative_of_a_pattern_binds_the_names() {
+    agree(
+        r#"module m
+enum E { A { x: u64 }, B { y: u64 }, C }
+fn place(p: (u64, u64, u64)) -> u64 { match p { (1, x, _) | (_, 1, x) | (x, _, 1) => x, _ => 0 } }
+fn swap(p: (u64, u64, u64)) -> u64 { match p { (1, x, y) | (2, y, x) => x * 10 + y, _ => 0 } }
+fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, x, y) | (x, 1, y) if x > 1 => x * 10 + y, (_, x, _) => x } }
+fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A(a), 1) | (E.A(a), 2) if a.x > 5 => a.x, (E.A(_), k) | (E.C, k) => k, (E.B(b), k) => b.y + k } }
+fn deep(p: (u64, (u64, u64))) -> u64 { match p { (1, (x, _)) | (2, (_, x)) => x, (_, (1, x) | (x, 1)) => x * 10, _ => 0 } }
+fn hide(p: (u64, u64)) -> u64 { let x = 100; let y = match p { (1, x) | (x, 1) => x, _ => 0 }; x + y }
+fn lead(p: (u64, u64)) -> u64 { match p { (0 | 1, x) | (x, 7..9) => x, _ => 9 } }
+fn main() -> u64 {
+    if place((1, 5, 6)) * 100 + place((3, 1, 7)) * 10 + place((8, 2, 1)) != 578 { return 1; }
+    if swap((1, 5, 6)) * 100 + swap((2, 5, 6)) != 5665 { return 2; }
+    if guard((1, 4, 2)) * 1000 + guard((6, 1, 3)) * 10 + guard((1, 1, 5)) != 42631 { return 3; }
+    if state(E.A { x: 7 }, 2) * 1000 + state(E.A { x: 5 }, 1) * 100 + state(E.B { y: 3 }, 1) * 10 + state(E.C, 6) != 7146 { return 4; }
+    if deep((1, (5, 6))) * 1000 + deep((2, (5, 6))) * 100 + deep((3, (1, 2))) + deep((3, (3, 1))) != 5650 { return 5; }
+    if hide((1, 5)) * 1000 + hide((6, 1)) != 105106 { return 6; }
+    if lead((1, 5)) * 100 + lead((4, 8)) * 10 + lead((4, 9)) != 549 { return 7; }
+    42
+}"#,
+        42,
+    );
+
+    for (score, value) in [
+        (
+            "(n, n + 1) { (1, x) | (x, 1) => size(e) + x, (a, b) => a + b }",
+            "3600",
+        ),
+        (
+            "(e, n) { (E.A(a), 3) | (E.A(a), 4) => a.v.len() * 10, (_, z) => z }",
+            "4800",
+        ),
+        (
+            "(e, n) { (E.A(a), 3) | (E.A(a), 4) if a.v.get(0) > 3 => a.v.len() * 10, (_, z) => z }",
+            "3100",
+        ),
+    ] {
+        let source = format!(
+            r#"module m
+enum E {{ A {{ v: Vec<u64> }}, B }}
+fn mk(n: u64) -> E {{ if n == 0 {{ E.B }} else {{ E.A {{ v: [n, n + 1] }} }} }}
+fn size(e: E) -> u64 {{ match e {{ E.A(a) => a.v.len(), E.B => 0 }} }}
+fn score(take e: E, n: u64) -> u64 {{ match {score} }}
+fn main() -> u64 {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ t += score(take mk(i), i); }} t * 100 + Mem.live_allocs() - m }}"#
+        );
+        runs(&source, ALL, value);
+    }
+}
+
+#[test]
 fn par_for_and_parallel_work_in_methods() {
     agree(
         r#"module m
