@@ -742,7 +742,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
              let ignored = ins.check(v);
              v.len()
          }",
-        &[("caller", VerifyStatus::Proven)],
+        &[("caller", VerifyStatus::FallbackSim)],
     );
 
     check_statuses(
@@ -785,4 +785,37 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
             ("c", VerifyStatus::Proven),
         ],
     );
+}
+
+#[test]
+fn uncontracted_mut_field_borrow_and_gpu_table_apply_on_refined_types_fall_back() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    for (source, name) in [
+        (
+            "module m
+             type Positive = u64 where self > 0;
+             struct P { a: Positive, b: u64 }
+             fn bump(mut x: u64) { x = 0; }
+             fn reset(mut p: P) { bump(mut p.a); }",
+            "reset",
+        ),
+        (
+            "module m
+             type Positive = u64 where self > 0;
+             table T { a: Positive, b: u64 }
+             @gpu fn zero(x: u64) -> u64 { 0 }
+             fn wipe() uses { T } { T.gpu_apply(a, zero); }",
+            "wipe",
+        ),
+    ] {
+        let m = parse_module(source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+        let v = verify_module(&m)
+            .into_iter()
+            .find(|r| r.fn_name == name)
+            .unwrap();
+        assert_eq!(v.status, VerifyStatus::FallbackSim, "{name}: {v:?}");
+    }
 }

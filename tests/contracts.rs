@@ -693,7 +693,7 @@ fn auto_inv_buggy_post(n: u64) -> u64
         ("auto_inv_triangular", VerifyStatus::Proven),
         ("auto_inv_vec_fill", VerifyStatus::Proven),
         ("auto_inv_countdown", VerifyStatus::Proven),
-        ("auto_inv_buggy_post", VerifyStatus::ProofFailed),
+        ("auto_inv_buggy_post", VerifyStatus::FallbackSim),
     ] {
         let v = smt::verify_single_fn(&m, name).unwrap();
         assert_eq!(v.status, expected, "fn `{name}`: {v:?}");
@@ -905,6 +905,44 @@ fn text_equality_tracks_length_transitivity_and_contradictions() {
     let chk = axiom::check::check_module(&m);
     assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
     let v = smt::verify_single_fn(&m, "f").unwrap();
+    assert_eq!(v.status, VerifyStatus::ProofFailed, "{v:?}");
+    assert!(
+        v.note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("UNSATISFIABLE_PRECONDITION")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn empty_string_is_unique_by_length_and_equality() {
+    verify_fn(
+        r#"fn is_empty(s: str) -> bool requires { Str.len(s) == 0 } ensures |r| { r } { s == "" }"#,
+        "is_empty",
+        VerifyStatus::Proven,
+    );
+    verify_fn(
+        r#"fn is_empty(s: str) -> bool ensures |r| { r == (s == "") } { s.len() == 0 }"#,
+        "is_empty",
+        VerifyStatus::Proven,
+    );
+}
+
+#[test]
+fn contradictory_requires_is_unsatisfiable_even_with_untracked_conjunct() {
+    let m = parse_module(
+        "module m
+        struct Boxed { x: u64 }
+        impl Boxed { fn flag(self: Boxed) -> bool { true } }
+        fn vacuous(b: Boxed, x: u64) -> u64
+            requires { x > 10 && b.flag(), x < 5 }
+            ensures |r| { r < 5 }
+        { x }",
+    )
+    .unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+    let v = smt::verify_single_fn(&m, "vacuous").unwrap();
     assert_eq!(v.status, VerifyStatus::ProofFailed, "{v:?}");
     assert!(
         v.note

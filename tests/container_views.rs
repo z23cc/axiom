@@ -281,7 +281,7 @@ fn induction_proves_only_the_requested_identity_fill() {
         source.replace("j < n", "j <= n"),
         source.replace("v.push(i)", "v.push(42)"),
     ] {
-        verify(&bad, &[("element", ProofFailed)]);
+        verify(&bad, &[("element", FallbackSim)]);
     }
 }
 
@@ -507,5 +507,19 @@ fn nested_vector_sum_and_generic_push_fall_back() {
         "module m
          fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v = Vec.new(); v.push(x); 0 }",
         &[("bad", FallbackSim)],
+    );
+}
+
+#[test]
+fn map_len_fits_without_overflow_and_clear_sets_length_to_zero() {
+    verify(
+        "module m
+         fn insert_len(mut m: Map<u64, u64>, k: u64) -> u64
+             requires { !m.has(k) } ensures |r| { r == old(m.len()) + 1 }
+         { m.set(k, 1); m.len() }
+         fn clear_len(mut m: Map<u64, u64>) -> u64
+             ensures |r| { r == 0 }
+         { m.clear(); m.len() }",
+        &[("insert_len", Proven), ("clear_len", Proven)],
     );
 }

@@ -1042,3 +1042,62 @@ fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
         ],
     );
 }
+
+#[test]
+fn user_and_effect_len_or_eq_are_not_treated_as_string_methods() {
+    assert_statuses(
+        r#"struct Custom { x: u64 }
+           impl Custom { fn len(s: str) -> u64 { 999 } }
+           fn victim() -> u64 ensures |r| { r == 5 } { Custom.len("hello") }"#,
+        &[("victim", FallbackSim)],
+    );
+    assert_statuses(
+        r#"effect Oracle { fn eq(a: str, b: str) -> bool; }
+           fn victim() -> bool uses { Oracle } ensures |r| { r } { Oracle.eq("a", "a") }"#,
+        &[("victim", FallbackSim)],
+    );
+}
+
+#[test]
+fn container_aliased_through_tier_block_method_or_effect_falls_back() {
+    for (source, name) in [
+        (
+            "@server
+             fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
+                 let mut w = @server { v }; w.push(3); v.len()
+             }",
+            "victim",
+        ),
+        (
+            "fn id(v: Vec) -> Vec { @server { v } }
+             fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
+                 let mut w = id(v); w.push(3); v.len()
+             }",
+            "victim",
+        ),
+        (
+            "struct H { v: Vec }
+             fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
+                 let mut w = H { v: @server { v } }; w.v.push(3); v.len()
+             }",
+            "victim",
+        ),
+        (
+            "struct B { n: u64 }
+             impl B { fn feed(self, v: Vec<u64>) -> u64 { let mut w = v; w.push(1); 0 } }
+             fn f(b: B) -> u64 ensures |r| { r == 0 } {
+                 let mut v: Vec<u64> = Vec.new(); b.feed(v); v.len()
+             }",
+            "f",
+        ),
+        (
+            "effect Sink { fn put(v: Vec<u64>) -> u64; }
+             fn f() -> u64 uses { Sink } ensures |r| { r == 0 } {
+                 let mut v: Vec<u64> = Vec.new(); Sink.put(v); v.len()
+             }",
+            "f",
+        ),
+    ] {
+        assert_statuses(source, &[(name, FallbackSim)]);
+    }
+}

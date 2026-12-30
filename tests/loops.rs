@@ -134,7 +134,7 @@ fn an_index_from_a_range_can_be_out_of_bounds() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The proof does not follow `Str.len(s)` and `w[i]`, so only the run can check these conditions.
+/// The proof does not follow `Str.trim(s)` and `w[i]`, so only the run can check these conditions.
 #[test]
 fn the_interpreter_checks_the_conditions_of_a_loop() {
     let count = |start: u64, condition: &str| {
@@ -158,20 +158,20 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
     for (source, fault) in [
         // Before a loop without a round, in a later round, and only at the end.
         (
-            count(9, "invariant { i <= Str.len(s) }"),
-            "invariant violated: (i <= Str.len(s))",
+            count(9, "invariant { i <= Str.len(Str.trim(s)) }"),
+            "invariant violated: (i <= Str.len(Str.trim(s)))",
         ),
         (
-            count(0, "invariant { i <= Str.len(s) }"),
-            "invariant violated: (i <= Str.len(s))",
+            count(0, "invariant { i <= Str.len(Str.trim(s)) }"),
+            "invariant violated: (i <= Str.len(Str.trim(s)))",
         ),
         (
-            count(0, "invariant { i <= Str.len(s) + 1 }"),
-            "invariant violated: (i <= (Str.len(s) + 1))",
+            count(0, "invariant { i <= Str.len(Str.trim(s)) + 1 }"),
+            "invariant violated: (i <= (Str.len(Str.trim(s)) + 1))",
         ),
         (
-            count(0, "decreases { Str.len(s) }"),
-            "decreases violated: Str.len(s)",
+            count(0, "decreases { Str.len(Str.trim(s)) }"),
+            "decreases violated: Str.len(Str.trim(s))",
         ),
         (walk("[1, 0, -1]"), "decreases violated: w[i]"),
     ] {
@@ -182,7 +182,7 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
         );
     }
     for (source, value) in [
-        (count(0, "invariant { i <= Str.len(s) + 2 }"), "5"),
+        (count(0, "invariant { i <= Str.len(Str.trim(s)) + 2 }"), "5"),
         (walk("[2, 1, 0]"), "3"),
     ] {
         engines::runs(&source, &[&["run"]], value);

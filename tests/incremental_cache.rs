@@ -1038,3 +1038,44 @@ fn decreases_cache_invalidates_when_callee_body_changes() {
     let _ = fs::remove_dir_all(&warm_root);
     let _ = fs::remove_dir_all(&cold_root);
 }
+
+#[test]
+fn proof_cache_invalidates_unchecked_fn_when_refined_field_name_is_added() {
+    let v1 = "module m
+struct Plain { val: u64 }
+fn bad() -> u64 { let mut p = Plain { val: 1 }; p.val = 1 - 2; p.val }
+";
+    let v2 = format!("{v1}type Pos = u64 where self > 0;\nstruct Guarded {{ val: Pos }}\n");
+
+    let warm_root = test_dir("refined-field-warm");
+    let cold_root = test_dir("refined-field-cold");
+
+    fs::write(warm_root.join("main.ax"), v1).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&cli_isolated(
+        &warm_root,
+        &["check", "main.ax", "--json"],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(first["tier1_verifications"][0]["status"], "UNCHECKED");
+
+    fs::write(warm_root.join("main.ax"), &v2).unwrap();
+    let warm: serde_json::Value = serde_json::from_str(&cli_isolated(
+        &warm_root,
+        &["check", "main.ax", "--json"],
+        2,
+    ))
+    .unwrap();
+    fs::write(cold_root.join("main.ax"), &v2).unwrap();
+    let cold: serde_json::Value = serde_json::from_str(&cli_isolated(
+        &cold_root,
+        &["check", "main.ax", "--json"],
+        2,
+    ))
+    .unwrap();
+    assert_eq!(warm["tier1_verifications"][0]["status"], "PROOF_FAILED");
+    assert_eq!(cold["tier1_verifications"][0]["status"], "PROOF_FAILED");
+
+    let _ = fs::remove_dir_all(&warm_root);
+    let _ = fs::remove_dir_all(&cold_root);
+}

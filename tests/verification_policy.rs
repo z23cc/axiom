@@ -174,4 +174,5 @@ fn loop_updating_two_variables_without_invariant_falls_back() {
     assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
     let v = axiom::smt::verify_single_fn(&m, "last").unwrap();
     assert_eq!(v.status, axiom::smt::VerifyStatus::FallbackSim, "{v:?}");
+    assert!(v.counterexample.is_none(), "{v:?}");
 }
