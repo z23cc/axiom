@@ -1,5 +1,6 @@
 //! Vectors and maps. The length of every vector is exact, so each access has an obligation.
-//! Elements are followed if they are integers, and any other element that is read is a new value.
+//! Elements are followed if every engine keeps them as words, and any other element that is read
+//! is a new value.
 
 use super::*;
 use crate::verify::expr_ty::{container_elem_ty, tracked_map_val_ty, vec_elem_ty};
@@ -7,12 +8,13 @@ use crate::verify::expr_ty::{container_elem_ty, tracked_map_val_ty, vec_elem_ty}
 /// Above this a vector that changes its type loses its elements, but not its length.
 const MAX_CONVERTED: usize = 64;
 
-/// The range of the elements of a vector of type `ty_name`, if they are integers.
-fn elem_range(ty_name: &str, elem_ty: &TypeExpr) -> Option<Range> {
-    if ty_name == "Vec<u8>" {
-        return Some(("0", "255"));
+/// The range of the elements of a vector of type `ty_name`, if a proof follows them.
+fn elem_range(ty_name: &str) -> Option<Range> {
+    match ty_name {
+        "Vec<u8>" => Some(("0", "255")),
+        "Vec" | "Vec<u64>" => int_range(&TypeExpr::U64),
+        _ => None,
     }
-    int_range(elem_ty)
 }
 
 impl SmtBuilder<'_> {
@@ -24,7 +26,7 @@ impl SmtBuilder<'_> {
     ) -> Option<SymVal> {
         let elem_ty = self.types.resolve(&vec_elem_ty(ty_name)?).clone();
         Some(SymVal::Vec {
-            arr: match elem_range(ty_name, &elem_ty) {
+            arr: match elem_range(ty_name) {
                 Some(range) => elems(self, range),
                 None => String::new(),
             },
@@ -81,7 +83,7 @@ impl SmtBuilder<'_> {
         if !arr.is_empty() {
             for (i, elem) in elems.into_iter().enumerate() {
                 let Some(word) = self.stored_word(elem, ty_name, &elem_ty) else {
-                    return self.any_vec("elems", ty_name, len);
+                    return self.untracked(|this| this.any_vec("elems", ty_name, len));
                 };
                 arr = self
                     .symbols
@@ -208,7 +210,7 @@ impl SmtBuilder<'_> {
                     let elem = self.select(arr, &at, state);
                     return Some(SymVal::Int(elem, elem_ty.clone()));
                 }
-                Some(self.any_elem(elem_ty, state))
+                self.any_vec_elem(elem_ty, state)
             }
             SymVal::Map {
                 vals,
@@ -236,6 +238,37 @@ impl SmtBuilder<'_> {
         self.untracked(|this| this.fresh_val_for_type("element", elem_ty, &mut state.assumptions))
     }
 
+    /// An element of a vector whose elements are not followed. The interpreter can hold a `u64` in
+    /// a `Vec<i64>`, so not even the range of such an element is known.
+    fn any_vec_elem(&mut self, elem_ty: &TypeExpr, state: &mut SymState) -> Option<SymVal> {
+        if *elem_ty == TypeExpr::I64 {
+            self.unsupported_reason =
+                Some("a proof does not follow the elements of a `Vec<i64>`".into());
+            return None;
+        }
+        Some(self.any_elem(elem_ty, state))
+    }
+
+    /// `arr` with `value` at `at`. A vector whose elements are not followed has no array.
+    fn store_elem(
+        &mut self,
+        arr: String,
+        at: &str,
+        value: SymVal,
+        ty_name: &str,
+        elem_ty: &TypeExpr,
+    ) -> Option<String> {
+        if arr.is_empty() {
+            return Some(arr);
+        }
+        let Some(word) = self.stored_word(value, ty_name, elem_ty) else {
+            self.unsupported_reason = Some(format!("a `{ty_name}` cannot hold such an element"));
+            return None;
+        };
+        let store = format!("(store {arr} {at} {word})");
+        Some(self.symbols.short(INT_ARRAY, store))
+    }
+
     /// `container` after `container[index] = value`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_elem(
@@ -249,21 +282,15 @@ impl SmtBuilder<'_> {
     ) -> Option<SymVal> {
         match container {
             SymVal::Vec {
-                mut arr,
+                arr,
                 len,
                 ty_name,
                 elem_ty,
             } => {
                 let at = Self::word(at)?;
                 self.vec_bounds(label, &len, index, &at, state);
-                if !arr.is_empty() {
-                    let word = self.stored_word(value, &ty_name, &elem_ty)?;
-                    arr = self
-                        .symbols
-                        .short(INT_ARRAY, format!("(store {arr} {at} {word})"));
-                }
                 Some(SymVal::Vec {
-                    arr,
+                    arr: self.store_elem(arr, &at, value, &ty_name, &elem_ty)?,
                     len,
                     ty_name,
                     elem_ty,
@@ -362,18 +389,14 @@ impl SmtBuilder<'_> {
                         Some((SymVal::Int(size, TypeExpr::U64), None))
                     }
                     ("push", [_]) => {
-                        let mut pushed = String::new();
-                        if !arr.is_empty() {
-                            let word = self.stored_word(values.next()?, &ty_name, &elem_ty)?;
-                            let store = format!("(store {arr} {len} {word})");
-                            pushed = self.symbols.short(INT_ARRAY, store);
-                        }
+                        let pushed =
+                            self.store_elem(arr, &len, values.next()?, &ty_name, &elem_ty)?;
                         let len = self.symbols.short("Int", format!("(+ {len} 1)"));
                         Some((SymVal::Unit, with(pushed, len)))
                     }
                     ("pop", []) => {
                         let popped = if arr.is_empty() {
-                            self.any_elem(&elem_ty, state)
+                            self.any_vec_elem(&elem_ty, state)?
                         } else {
                             let last = self.select(&arr, &format!("(- {len} 1)"), state);
                             let last = format!("(ite (= {len} 0) 0 {last})");
@@ -383,9 +406,7 @@ impl SmtBuilder<'_> {
                         let rest = self.symbols.short("Int", rest);
                         Some((popped, with(arr, rest)))
                     }
-                    ("sum", []) if elem_ty == TypeExpr::U64 => {
-                        Some((self.vec_sum(&arr, &len, state), None))
-                    }
+                    ("sum", []) if !arr.is_empty() => Some((self.vec_sum(&arr, &len, state), None)),
                     ("sort" | "reverse", []) => {
                         let moved = self.untracked(|this| this.any_vec(label, &ty_name, len));
                         Some((SymVal::Unit, moved))

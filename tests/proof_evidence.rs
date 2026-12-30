@@ -235,5 +235,5 @@ fn bool_match_remaining_alethe_round_trip() {
     let verified: Value = serde_json::from_slice(&replay.stdout).unwrap();
     assert_eq!(verified["status"], "VALID");
     assert_eq!(verified["function"], "remaining");
-    assert_eq!(verified["obligations"], 4);
+    assert_eq!(verified["obligations"], 5);
 }

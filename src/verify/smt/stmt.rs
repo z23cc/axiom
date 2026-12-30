@@ -472,6 +472,10 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
         out_paths: &mut Vec<SymState>,
     ) -> Option<SymState> {
+        if self.mode == Mode::Ghost {
+            self.unsupported_reason = Some("a proof does not follow a loop in a measure".into());
+            return None;
+        }
         // An invariant that the program does not have is never run.
         let (checked, known) = if synthesized {
             (Mode::Ghost, Mode::Ghost)

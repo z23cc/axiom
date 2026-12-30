@@ -529,6 +529,13 @@ fn verify_fn(
     // allows verification to continue but is not a proof of any obligation.
     // Evidence generation keeps the independent entry check and the full query list.
     let integer_fast_path = export.is_none() && !builder.symbols.floats;
+    if check_entry && builder.symbols.mention_untracked(&init_state.assumptions) {
+        return fallback(
+            "PRECONDITION_UNKNOWN: a requires clause or a refinement of a parameter depends on a \
+             value that a proof does not follow"
+                .into(),
+        );
+    }
     if check_entry
         && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &init_state.assumptions))
     {

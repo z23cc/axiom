@@ -1140,11 +1140,10 @@ impl<'a> SmtBuilder<'a> {
         // Case 3: Multi-path (or deep) callee with a verified Refinement return type ->
         // modular refinement summary (callee's own return refinement is independently proven
         // by `verify_module`, while its parameter refinements were checked above).
-        let has_ret_refinement = matches!(
-            &callee_fn.ret_ty,
-            TypeExpr::Named(aname) if self.refinements.contains_key(aname)
-        );
-        if has_ret_refinement && callee_fn.fails.is_empty() && self.mode != Mode::Ghost {
+        if self.is_refined(&callee_fn.ret_ty)
+            && callee_fn.fails.is_empty()
+            && self.mode != Mode::Ghost
+        {
             if self.mode == Mode::Runs
                 && self.cur_fn_decreases.is_some()
                 && callee != self.cur_fn_name
@@ -1872,6 +1871,18 @@ impl<'a> SmtBuilder<'a> {
                 Some(Err(SymVal::Variant(ret_enum, "Err".into(), rfs)))
             }
             _ => None,
+        }
+    }
+
+    /// Whether not every value of the base type is a value of `ty`.
+    fn is_refined(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.is_refined(inner),
+            TypeExpr::Named(name) => self.refinements.get(name).is_some_and(|alias| {
+                !matches!(alias.predicate, Expr::BoolLit(true, _))
+                    || self.is_refined(&alias.base_ty)
+            }),
+            _ => false,
         }
     }
 

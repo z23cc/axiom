@@ -256,6 +256,11 @@ impl Symbols {
             }
         }
     }
+
+    pub(super) fn mention_untracked(&self, terms: &[String]) -> bool {
+        let mentioned = self.reached_by(terms);
+        mentioned.iter().any(|&i| self.list[i].untracked)
+    }
 }
 
 pub(super) const INT_ARRAY: &str = "(Array Int Int)";
