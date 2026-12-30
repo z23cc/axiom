@@ -1867,7 +1867,27 @@ const RUN: &[&[&str]] = &[
 
 #[test]
 fn migrate_keeps_the_values_of_the_source() {
+    let numbers = format!(
+        r#"
+fn mixed(a: i64, b: i64, c: i64, d: i64) -> i64 {{ a - b + c - d }}
+fn right(a: i64, b: i64, c: i64, d: i64) -> i64 {{ a - (b - c - d) }}
+fn sum(x: i64) -> i64 {{ x{} }}
+fn main() {{
+    let late = -1;
+    let decides: i64 = late - 4;
+    let wide: i64 = 1 << 31;
+    println!("{{}}", decides);
+    println!("{{}}", wide);
+    println!("{{}}", 5 * 7 - 40);
+    println!("{{}}", mixed(10, 4, 1, 2));
+    println!("{{}}", right(10, 4, 1, 2));
+    println!("{{}}", sum(-2));
+}}
+"#,
+        " + x".repeat(399)
+    );
     for (language, source, wanted) in [
+        ("rust", &numbers[..], "-5\n2147483648\n-5\n5\n9\n-800\n"),
         ("python", PYTHON, "15\nhttp://x // y\n32\n3\n"),
         (
             "go",
@@ -1973,6 +1993,27 @@ fn migrate_refuses_what_has_no_exact_form() {
             "rust",
             "line 2: ",
             "fn main() {\n    let x = 5;\n    println!(\"{}\", x);\n}\n",
+        ),
+        // Rust computes all of these in an i32.
+        (
+            "rust",
+            "line 2: ",
+            "fn f(n: i64) {\n    let mut x = -1;\n    for _i in 0..n { x = x * 2; }\n    println!(\"{}\", x);\n}\nfn main() { f(40); }\n",
+        ),
+        (
+            "rust",
+            "line 2: ",
+            "fn f(n: i64) {\n    let mut x = 1;\n    for _i in 0..n { x = -x * 2; }\n    println!(\"{}\", x);\n}\nfn main() { f(40); }\n",
+        ),
+        (
+            "rust",
+            "line 2: ",
+            "fn main() {\n    println!(\"{}\", 1 << 31);\n}\n",
+        ),
+        (
+            "rust",
+            "line 2: ",
+            "fn main() {\n    if (1 << 31) > 0 { println!(\"more\"); } else { println!(\"less\"); }\n}\n",
         ),
     ] {
         let (out, err) = support::cli(source, &["migrate", "--from", language], 1);
