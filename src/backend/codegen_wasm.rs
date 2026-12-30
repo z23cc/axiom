@@ -131,6 +131,7 @@ fn emit_wasm_module_impl(
     let rpc_imports_used = desugar::desugar(&mut m_spec, rpc_bindings)?;
     print::add_print_functions(&mut m_spec, is_wasi)?;
     let _ = crate::mono::specialize_module(&mut m_spec);
+    print::keep_unit_main_silent(&mut m_spec);
     let m = &m_spec;
     let exported_candidates: Vec<&FnDef> = m
         .items

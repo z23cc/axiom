@@ -20,11 +20,7 @@ pub(super) const PRINT_MAIN: &str = "print_main#";
 /// Adds the functions of `print.ax`, and for WASI the one that prints the result of `main`.
 pub(super) fn add_print_functions(m: &mut Module, is_wasi: bool) -> Result<(), String> {
     let mut source = format!("module print\n{}", include_str!("print.ax"));
-    let main_has_result = m
-        .items
-        .iter()
-        .any(|item| matches!(item, Item::Fn(f) if f.name == "main" && f.ret_ty != TypeExpr::Unit));
-    if is_wasi && main_has_result {
+    if is_wasi {
         source.push_str("fn print_main() uses {Console} { Console.print(main()); }\n");
     }
     let module = crate::frontend::parser::parse_module(&source).map_err(|e| format!("{e:?}"))?;
@@ -36,6 +32,19 @@ pub(super) fn add_print_functions(m: &mut Module, is_wasi: bool) -> Result<(), S
         m.items.push(item);
     }
     Ok(())
+}
+
+/// Removes the function that prints the result of `main` if that is `()`. `m` must be specialized,
+/// because an alias hides the type before that.
+pub(super) fn keep_unit_main_silent(m: &mut Module) {
+    let silent = m.items.iter().any(|item| {
+        matches!(item, Item::Fn(f)
+            if f.name == "main" && SsaType::from_type_expr(&f.ret_ty) == SsaType::Unit)
+    });
+    if silent {
+        m.items
+            .retain(|item| !matches!(item, Item::Fn(f) if f.name == PRINT_MAIN));
+    }
 }
 
 fn rename_calls(part: Part<'_>) {
