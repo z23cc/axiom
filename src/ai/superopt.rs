@@ -24,9 +24,10 @@ use crate::parser::parse_module;
 use crate::rewrite::{keeps_comments, rewrite, Edits};
 use crate::runtime::Interpreter;
 use crate::synth::{diff_verify_parsed, DiffStatus};
+use crate::workspace::walk_ax_files;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 // ============================================================================
@@ -221,38 +222,8 @@ pub struct RepoSpecIndex {
     pub index_markdown: String,
 }
 
-fn collect_ax_files(root: &Path, out: &mut Vec<PathBuf>) {
-    if root.is_file() {
-        if root.extension().and_then(|e| e.to_str()) == Some("ax") {
-            out.push(root.to_path_buf());
-        }
-        return;
-    }
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if p.is_dir() {
-            if matches!(name, ".git" | "target" | ".axiom" | "node_modules" | "dist") {
-                continue;
-            }
-            collect_ax_files(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("ax") {
-            out.push(p);
-        }
-    }
-}
-
 fn extract_module_spec_text(m: &Module, csg: &SemanticGraph) -> (String, usize, usize) {
-    let pure = if m.pure_modules.contains(&m.name) {
-        "pure "
-    } else {
-        ""
-    };
-    let mut out = format!("{pure}module {}\n", m.name);
+    let mut out = format!("{}\n", fmt::module_line(m));
     for import in &m.imports {
         out.push_str(&format!("import {import};\n"));
     }
@@ -294,8 +265,7 @@ pub(crate) fn read_module(path: &Path) -> Result<(String, Module), String> {
 /// Build a Spec-First Whole-Repo Semantic Index across a directory or single `.ax` file,
 /// stripping 100% of function bodies for massive (80–99%) AI token compression.
 pub fn build_repo_spec_index(root: &Path) -> Result<RepoSpecIndex, String> {
-    let mut ax_files = Vec::new();
-    collect_ax_files(root, &mut ax_files);
+    let ax_files = walk_ax_files(root)?;
     if ax_files.is_empty() {
         return Err(format!("no .ax files found under '{}'", root.display()));
     }
@@ -353,10 +323,11 @@ pub fn build_repo_spec_index(root: &Path) -> Result<RepoSpecIndex, String> {
     }
 
     if files.is_empty() {
-        return Err(format!(
-            "no valid .ax modules parsed under '{}'",
-            root.display()
-        ));
+        let mut message = format!("no valid .ax modules parsed under '{}'", root.display());
+        for (path, why) in skipped {
+            message.push_str(&format!("\n{path}: {why}"));
+        }
+        return Err(message);
     }
 
     let raw_tokens_est = (raw_bytes / 4).max(1);

@@ -16,6 +16,7 @@ use crate::oracle::{
 };
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::rewrite::{write_output, write_sources, SourceChange};
+use crate::superopt::read_module;
 use crate::workspace::load_workspace;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -919,11 +920,11 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     }
                 }
             } else {
-                let ws = load_workspace(path).unwrap_or_else(|e| {
+                let (_, module) = read_module(path).unwrap_or_else(|e| {
                     eprintln!("error: {}", e);
                     process::exit(1);
                 });
-                let pack = build_context_pack(&ws.merged);
+                let pack = build_context_pack(&module);
                 if json_flag {
                     println!("{}", render_context_pack_json(&pack));
                 } else {

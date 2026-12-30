@@ -3,12 +3,11 @@
 //! Both refuse a text that is not the wanted program or that has lost a comment.
 
 use crate::ai::evidence;
-use crate::ai::oracle::collect_ax_files;
 use crate::ast::*;
 use crate::fmt;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_module;
-use crate::workspace::load_workspace;
+use crate::workspace::{load_workspace, walk_ax_files};
 use std::hash::Hash;
 use std::io::Write;
 use std::ops::Range;
@@ -768,7 +767,7 @@ fn unchecked_callers(
     let root = root.and_then(|root| root.canonicalize().ok());
     let mut files = Vec::new();
     for all in root.as_deref().into_iter().chain(project) {
-        collect_ax_files(all, &mut files);
+        files.extend(walk_ax_files(all)?);
     }
     // Without a manifest, an import starts in the folder of the file that has it.
     for entries in folder.ancestors().filter_map(|p| std::fs::read_dir(p).ok()) {

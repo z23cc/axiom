@@ -7,6 +7,7 @@ use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::csg::SemanticGraph;
 use crate::egraph::{optimize_module, OptStats};
 use crate::fmt;
+use crate::frontend::fn_key::visit_strings;
 use crate::json;
 use crate::mono::specialize_module;
 use crate::parser::parse_module;
@@ -14,9 +15,10 @@ use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::{Interpreter, TraceEvent, Value};
 use crate::smt::VerifyStatus;
 use crate::superopt::read_module;
+use crate::workspace::walk_ax_files;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::hash::Hash;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ============================================================================
@@ -464,7 +466,10 @@ pub struct ContextPack {
 
 /// An item without bodies, under a comment with its hash and `tag`.
 fn outline(m: &Module, item: &Item, csg: &SemanticGraph, tag: &str) -> String {
-    let node = fmt::item_name(item).and_then(|name| csg.nodes.get(name));
+    let node = match item {
+        Item::Impl(im) => csg.nodes.get(&format!("impl::{}", im.target_ty)),
+        _ => fmt::item_name(item).and_then(|name| csg.nodes.get(name)),
+    };
     let head = node.map_or(String::new(), |node| format!("// {}{tag}\n", node.hash));
     let body = match item {
         Item::Fn(_) => " { /* ... */ }",
@@ -477,10 +482,9 @@ pub fn build_context_pack(m: &Module) -> ContextPack {
     let full_src = fmt::format_module(m);
     let csg = SemanticGraph::build(m);
 
-    let mut skel = String::new();
-    skel.push_str(&format!("module {}\n", m.name));
+    let mut skel = format!("{}\n", fmt::module_line(m));
     for imp in &m.imports {
-        skel.push_str(&format!("import {}\n", imp));
+        skel.push_str(&format!("import {imp};\n"));
     }
     skel.push('\n');
 
@@ -533,175 +537,33 @@ pub struct WorkspaceContextPack {
     pub skeleton: String,
 }
 
-pub(crate) fn collect_ax_files(root: &Path, out: &mut Vec<PathBuf>) {
-    if root.is_file() {
-        if root.extension().and_then(|s| s.to_str()) == Some("ax") {
-            out.push(root.to_path_buf());
+/// The names in a part of a program.
+fn words(part: &impl Hash) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    visit_strings(part, |text| {
+        // A number and a length come as their bytes, and 97 is not the name `a`.
+        if !text.contains('\0') {
+            let names = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+            words.extend(names.filter(|name| !name.is_empty()).map(String::from));
         }
-        return;
-    }
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+    });
+    words
+}
+
+/// What `item` declares, each with the names in it. The method `m` of the type `T` is `T__m`.
+fn declared(item: &Item) -> Vec<(String, BTreeSet<String>)> {
+    let Item::Impl(im) = item else {
+        let name = fmt::item_name(item);
+        return name.map(|n| (n.into(), words(item))).into_iter().collect();
     };
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    for ent in entries.flatten() {
-        let p = ent.path();
-        let name = ent.file_name();
-        let ns = name.to_string_lossy();
-        if ns.starts_with('.') || ns == "target" || ns == "node_modules" {
-            continue;
-        }
-        if p.is_dir() {
-            dirs.push(p);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("ax") {
-            files.push(p);
-        }
-    }
-    files.sort();
-    dirs.sort();
-    out.extend(files);
-    for d in dirs {
-        collect_ax_files(&d, out);
-    }
-}
-
-fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
-    match e {
-        Expr::Call { callee, args, .. } => {
-            out.insert(callee.clone());
-            for a in args {
-                collect_expr_refs(&a.expr, out);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            out.insert(receiver.clone());
-            for a in args {
-                collect_expr_refs(&a.expr, out);
-            }
-        }
-        Expr::StructLit { name, fields, .. } => {
-            out.insert(name.clone());
-            for (_, v) in fields {
-                collect_expr_refs(v, out);
-            }
-        }
-        Expr::VariantLit {
-            typestate, fields, ..
-        } => {
-            out.insert(typestate.clone());
-            for (_, v) in fields {
-                collect_expr_refs(v, out);
-            }
-        }
-        Expr::TableIndex { table, key, .. } => {
-            out.insert(table.clone());
-            collect_expr_refs(key, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_refs(lhs, out);
-            collect_expr_refs(rhs, out);
-        }
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
-        | Expr::Old(expr, _)
-        | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. } => collect_expr_refs(expr, out),
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            collect_expr_refs(cond, out);
-            collect_block_refs(then_blk, out);
-            collect_block_refs(else_blk, out);
-        }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_expr_refs(scrutinee, out);
-            for a in arms {
-                if let Pattern::Variant { typestate, .. } = &a.pattern {
-                    out.insert(typestate.clone());
-                }
-                collect_expr_refs(&a.body, out);
-            }
-        }
-        Expr::Handle {
-            body, effect, arms, ..
-        } => {
-            out.insert(effect.clone());
-            collect_expr_refs(body, out);
-            for a in arms {
-                collect_expr_refs(&a.body, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
-    for s in &blk.stmts {
-        match s {
-            Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
-                collect_expr_refs(value, out);
-            }
-            Stmt::Assign { target, value, .. } => {
-                if let LValue::TableField { table, key, .. } = target {
-                    out.insert(table.clone());
-                    collect_expr_refs(key, out);
-                }
-                collect_expr_refs(value, out);
-            }
-            Stmt::Return { value: Some(v), .. } => collect_expr_refs(v, out),
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                collect_expr_refs(cond, out);
-                collect_block_refs(then_blk, out);
-                if let Some(eb) = else_blk {
-                    collect_block_refs(eb, out);
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                collect_expr_refs(cond, out);
-                collect_block_refs(body, out);
-            }
-            Stmt::ForRange {
-                start, end, body, ..
-            } => {
-                collect_expr_refs(start, out);
-                collect_expr_refs(end, out);
-                collect_block_refs(body, out);
-            }
-            _ => {}
-        }
-    }
-    if let Some(t) = &blk.tail {
-        collect_expr_refs(t, out);
-    }
-}
-
-fn collect_type_refs(ty: &TypeExpr, out: &mut BTreeSet<String>) {
-    match ty {
-        TypeExpr::Named(n) | TypeExpr::Key(n) => {
-            out.insert(n.clone());
-        }
-        TypeExpr::Typestate(ts, _) => {
-            out.insert(ts.clone());
-        }
-        TypeExpr::Union(alts) => {
-            for a in alts {
-                collect_type_refs(a, out);
-            }
-        }
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => collect_type_refs(inner, out),
-        _ => {}
-    }
+    let head = words(&(&im.trait_name, &im.target_ty));
+    let methods = im.methods.iter();
+    methods
+        .map(|f| {
+            let names = head.union(&words(f)).cloned().collect();
+            (format!("{}__{}", im.target_ty, f.name), names)
+        })
+        .collect()
 }
 
 /// Build a multi-file workspace blast-radius context pack!
@@ -713,8 +575,7 @@ pub fn build_workspace_context_pack(
     focus_fn: Option<&str>,
     hops: usize,
 ) -> Result<WorkspaceContextPack, String> {
-    let mut files = Vec::new();
-    collect_ax_files(root, &mut files);
+    let files = walk_ax_files(root)?;
     if files.is_empty() {
         return Err(format!("no `.ax` files found under `{}`", root.display()));
     }
@@ -739,7 +600,8 @@ pub fn build_workspace_context_pack(
         }
     }
     if parsed.is_empty() {
-        return Err(format!("no valid `.ax` modules under `{}`", root.display()));
+        let root = root.display();
+        return Err(format!("no valid `.ax` modules under `{root}`\n{skel}"));
     }
 
     // Build cross-file symbol graph keyed by `(file_idx, symbol_name)` so module-local `main`
@@ -751,85 +613,19 @@ pub fn build_workspace_context_pack(
 
     for (fi, (_, m, _)) in parsed.iter().enumerate() {
         for item in &m.items {
-            match item {
-                Item::Fn(f) => {
-                    let key = (fi, f.name.clone());
-                    all_symbols.insert(key.clone());
+            for (name, refs) in declared(item) {
+                let key = (fi, name.clone());
+                all_symbols.insert(key.clone());
+                if matches!(item, Item::Fn(_) | Item::Impl(_)) {
                     fn_nodes.insert(key.clone());
-                    name_to_nodes
-                        .entry(f.name.clone())
-                        .or_default()
-                        .push(key.clone());
-                    let mut refs = BTreeSet::new();
-                    for p in &f.params {
-                        collect_type_refs(&p.ty, &mut refs);
-                    }
-                    collect_type_refs(&f.ret_ty, &mut refs);
-                    for u in &f.uses {
-                        refs.insert(u.clone());
-                    }
-                    for req in &f.requires {
-                        collect_expr_refs(req, &mut refs);
-                    }
-                    for ens in &f.ensures {
-                        collect_expr_refs(ens, &mut refs);
-                    }
-                    collect_block_refs(&f.body, &mut refs);
-                    raw_refs.insert(key, refs);
                 }
-                Item::Struct(s) => {
-                    let key = (fi, s.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes
-                        .entry(s.name.clone())
-                        .or_default()
-                        .push(key.clone());
-                    let mut refs = BTreeSet::new();
-                    for fld in &s.fields {
-                        collect_type_refs(&fld.ty, &mut refs);
-                    }
-                    raw_refs.insert(key, refs);
+                // A call names only the method, not its type.
+                if let (Item::Impl(_), Some((_, method))) = (item, name.rsplit_once("__")) {
+                    let nodes = name_to_nodes.entry(method.to_string()).or_default();
+                    nodes.push(key.clone());
                 }
-                Item::Table(t) => {
-                    let key = (fi, t.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes.entry(t.name.clone()).or_default().push(key);
-                }
-                Item::Typestate(ts) => {
-                    let key = (fi, ts.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes.entry(ts.name.clone()).or_default().push(key);
-                }
-                Item::Effect(e) => {
-                    let key = (fi, e.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes.entry(e.name.clone()).or_default().push(key);
-                }
-                Item::ExternFn(ef) => {
-                    let key = (fi, ef.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes.entry(ef.name.clone()).or_default().push(key);
-                }
-                Item::Test(_) => {}
-                Item::TypeAlias(td) => {
-                    let key = (fi, td.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes.entry(td.name.clone()).or_default().push(key);
-                }
-                Item::Trait(tr) => {
-                    let key = (fi, tr.name.clone());
-                    all_symbols.insert(key.clone());
-                    name_to_nodes.entry(tr.name.clone()).or_default().push(key);
-                }
-                Item::Impl(im) => {
-                    for mf in &im.methods {
-                        let mname = format!("{}__{}", im.target_ty, mf.name);
-                        let key = (fi, mname.clone());
-                        all_symbols.insert(key.clone());
-                        fn_nodes.insert(key.clone());
-                        name_to_nodes.entry(mname).or_default().push(key);
-                    }
-                }
+                name_to_nodes.entry(name).or_default().push(key.clone());
+                raw_refs.entry(key).or_default().extend(refs);
             }
         }
     }
@@ -923,17 +719,16 @@ pub fn build_workspace_context_pack(
         let mut file_syms = 0usize;
 
         for item in &m.items {
-            let mut names: Vec<String> =
-                fmt::item_name(item).map(String::from).into_iter().collect();
-            if let Item::Impl(im) = item {
-                let methods = im.methods.iter();
-                names.extend(methods.map(|f| format!("{}__{}", im.target_ty, f.name)));
-            }
+            let mut names: Vec<String> = declared(item).into_iter().map(|(name, _)| name).collect();
             names.retain(|name| included.contains(&(fi, name.clone())));
             if names.is_empty() {
                 continue;
             }
-            let focused = focus.as_ref().is_some_and(|name| names.contains(name));
+            let starts = focus.as_ref().and_then(|name| name_to_nodes.get(name));
+            let focused = starts
+                .into_iter()
+                .flatten()
+                .any(|(file, name)| *file == fi && names.contains(name));
             let tag = if focused { " [FOCUS]" } else { "" };
             file_buf.push_str(&outline(m, item, &csg, tag));
             file_syms += names.len();
@@ -942,7 +737,8 @@ pub fn build_workspace_context_pack(
         if file_syms > 0 {
             files_included += 1;
             symbols_included += file_syms;
-            skel.push_str(&format!("// === file: {} (module {}) ===\n", rel, m.name));
+            let module = fmt::module_line(m);
+            skel.push_str(&format!("// === file: {rel} ({module}) ===\n"));
             skel.push_str(&file_buf);
             skel.push('\n');
         }

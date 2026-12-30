@@ -6,11 +6,7 @@ pub(crate) use text::same_meaning;
 pub use text::{comments, format_source, same_program};
 
 pub fn format_module(m: &Module) -> String {
-    let mut out = String::new();
-    if m.pure_modules.contains(&m.name) {
-        out.push_str("pure ");
-    }
-    out.push_str(&format!("module {}\n", m.name));
+    let mut out = format!("{}\n", module_line(m));
     if !m.imports.is_empty() {
         out.push('\n');
         for imp in &m.imports {
@@ -24,6 +20,12 @@ pub fn format_module(m: &Module) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The first line of `m`.
+pub(crate) fn module_line(m: &Module) -> String {
+    let pure = m.pure_modules.contains(&m.name);
+    format!("{}module {}", if pure { "pure " } else { "" }, m.name)
 }
 
 /// The name that `item` declares.

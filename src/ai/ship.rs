@@ -27,9 +27,10 @@ use crate::parser::parse_module;
 use crate::runtime::Interpreter;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
+use crate::workspace::walk_ax_files;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 // ============================================================================
@@ -438,31 +439,6 @@ pub struct ImpactReport {
     pub token_savings_pct: f64,
 }
 
-fn collect_ax_files(root: &Path, out: &mut Vec<PathBuf>) {
-    if root.is_file() {
-        if root.extension().and_then(|e| e.to_str()) == Some("ax") {
-            out.push(root.to_path_buf());
-        }
-        return;
-    }
-    let Ok(rd) = fs::read_dir(root) else {
-        return;
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | ".git" | "node_modules") {
-                continue;
-            }
-            collect_ax_files(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("ax") {
-            out.push(p);
-        }
-    }
-}
-
 fn analyze_modules_impact(
     root_label: &str,
     parsed_files: &[(String, String, Module)],
@@ -722,8 +698,7 @@ fn collect_callees_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
 }
 
 pub fn analyze_workspace_impact(root: &Path, symbol: &str) -> Result<ImpactReport, String> {
-    let mut files = Vec::new();
-    collect_ax_files(root, &mut files);
+    let files = walk_ax_files(root)?;
     if files.is_empty() {
         return Err(format!("no `.ax` files found under `{}`", root.display()));
     }
