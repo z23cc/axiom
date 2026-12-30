@@ -31,7 +31,7 @@ struct Z3Session {
 /// open. Whoever reads such a pipe, like the thread that waits for clang, would not see its end
 /// before the solver ends, and a worker lives as long as the compiler.
 #[cfg(target_os = "macos")]
-pub(super) fn close_inherited_descriptors(command: &mut Command) {
+pub(crate) fn close_inherited_descriptors(command: &mut Command) {
     use std::ffi::c_void;
     use std::os::unix::process::CommandExt;
     /// `struct proc_fdinfo`
@@ -65,7 +65,7 @@ pub(super) fn close_inherited_descriptors(command: &mut Command) {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn close_inherited_descriptors(command: &mut Command) {
+pub(crate) fn close_inherited_descriptors(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     extern "C" {
         fn syscall(number: i64, ...) -> i64;
@@ -85,7 +85,7 @@ pub(super) fn close_inherited_descriptors(command: &mut Command) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn close_inherited_descriptors(_: &mut Command) {}
+pub(crate) fn close_inherited_descriptors(_: &mut Command) {}
 
 /// More descriptors than a process has open.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

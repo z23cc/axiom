@@ -1,14 +1,19 @@
 //! Resident Axiom daemon: JSON-line requests over a local Unix socket.
 
-use crate::ast::Item;
+use crate::acp::tools::run_tests;
 use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
 use crate::backend::worker::{self, Worker};
 use crate::json::{self, esc, Value};
 use crate::smt::VerifyStatus;
+use crate::util::rpc;
 use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb, ModuleInput};
+use std::io::{self, BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Keeps the JIT cache of functions and the proof cache in memory between requests.
 pub struct AxiomDaemonEngine {
@@ -34,6 +39,12 @@ fn blocked_function(report: &IncrementalCheckReport) -> Result<(), String> {
         Some(v) => Err(format!("{}: {}", v.fn_name, v.status.as_str())),
         None => Ok(()),
     }
+}
+
+fn repo_map(path: &str) -> Result<String, String> {
+    let index = crate::superopt::build_repo_spec_index(Path::new(path))?;
+    let body = crate::superopt::render_repo_spec_json(&index).replace('\n', " ");
+    Ok(format!("{{\"ok\":true,\"repo_map\":{body}}}"))
 }
 
 impl AxiomDaemonEngine {
@@ -70,16 +81,14 @@ impl AxiomDaemonEngine {
         &mut self,
         request: &Value,
     ) -> Result<(ModuleInput<'static>, Arc<IncrementalCheckReport>), String> {
-        if let Some(path) = request.get("path").and_then(Value::as_str) {
-            let ws = crate::workspace::load_workspace(Path::new(path))?;
-            let report = self.verify_db.check_incremental(&ws.merged);
-            Ok((ModuleInput::Loaded(ws.merged), Arc::new(report)))
-        } else {
-            let src = request
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            self.verify_db.check_source(src)
+        match (request.get("path"), request.get("source")) {
+            (Some(Value::String(path)), None) => {
+                let ws = crate::workspace::load_workspace(Path::new(path))?;
+                let report = self.verify_db.check_incremental(&ws.merged);
+                Ok((ModuleInput::Loaded(ws.merged), Arc::new(report)))
+            }
+            (None, Some(Value::String(source))) => self.verify_db.check_source(source),
+            _ => Err("a request needs either 'path' or 'source' as a string".into()),
         }
     }
 
@@ -95,13 +104,11 @@ impl AxiomDaemonEngine {
             "run" => self.run(&request),
             "check" => self.check(&request),
             "test" => self.test(&request),
-            "repo_map" => {
-                let path = request.get("path").and_then(Value::as_str).unwrap_or(".");
-                crate::superopt::build_repo_spec_index(Path::new(path)).map(|idx| {
-                    let body = crate::superopt::render_repo_spec_json(&idx).replace('\n', " ");
-                    format!("{{\"ok\":true,\"repo_map\":{body}}}")
-                })
-            }
+            "repo_map" => match request.get("path") {
+                None => repo_map("."),
+                Some(Value::String(path)) => repo_map(path),
+                Some(_) => Err("'path' is not a string".into()),
+            },
             "stats" => Ok(format!(
                 "{{\"ok\":true,\"total_runs\":{},\"cumulative_cache_hits\":{},\"cumulative_recompiles\":{},\"verify_cache_entries\":{}}}",
                 self.jit.total_runs,
@@ -110,6 +117,7 @@ impl AxiomDaemonEngine {
                 self.verify_db.cache_len()
             )),
             "shutdown" => Ok("{\"ok\":true,\"status\":\"shutting_down\"}".into()),
+            _ if request == Value::Null => Err("the request is not JSON".into()),
             _ => Err("unknown axiomd cmd (use run|check|test|repo_map|stats|shutdown)".into()),
         };
         let mut reply = reply.unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}", esc(&e)));
@@ -177,15 +185,8 @@ impl AxiomDaemonEngine {
             ));
         }
         let m = input.module()?;
-        let (mut passed, mut failed) = (0usize, 0usize);
-        for item in &m.items {
-            if let Item::Test(t) = item {
-                match crate::runtime::Interpreter::new(m, 0xA10_7E57).run_test(t) {
-                    Ok(_) => passed += 1,
-                    Err(_) => failed += 1,
-                }
-            }
-        }
+        let (passed, failures) = run_tests(m);
+        let failed = failures.len();
         Ok(format!(
             "{{\"ok\":{},\"passed\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
             failed == 0,
@@ -243,48 +244,123 @@ pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn serve(socket_path: &Path, mut answer: impl FnMut(&str) -> (String, bool)) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
+extern "C" {
+    fn umask(mask: std::ffi::c_uint) -> std::ffi::c_uint;
+    fn geteuid() -> u32;
+}
 
-    let _ = std::fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path).map_err(|e| {
-        format!(
-            "failed binding axiomd socket {}: {}",
-            socket_path.display(),
-            e
-        )
-    })?;
+/// The owner, the device and the number of the socket at `path`.
+#[cfg(unix)]
+fn socket_at(path: &Path) -> Option<(u32, u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let file = std::fs::symlink_metadata(path).ok()?;
+    let socket = file.file_type().is_socket();
+    socket.then(|| (file.uid(), file.dev(), file.ino()))
+}
+
+/// Listens at `path` for the own user. Only a socket that nobody serves any more is replaced.
+#[cfg(unix)]
+fn listen(path: &Path) -> Result<UnixListener, String> {
+    let bind = || {
+        // SAFETY: only changes with which rights this process creates files.
+        let old = unsafe { umask(0o177) };
+        let listener = UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { umask(old) };
+        listener
+    };
+    let place = path.display();
+    let fault = |e: io::Error| format!("cannot listen at {place}: {e}");
+    match bind() {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+        bound => return bound.map_err(fault),
+    }
+    if socket_at(path).is_none() {
+        return Err(format!("cannot listen at {place}: it is not a socket"));
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(format!("a daemon already listens at {place}")),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path).map_err(fault)?;
+            bind().map_err(fault)
+        }
+        Err(e) => Err(fault(e)),
+    }
+}
+
+/// A request with the way back to its client.
+#[cfg(unix)]
+struct Job {
+    line: String,
+    reply: mpsc::Sender<String>,
+    client: UnixStream,
+}
+
+/// Reads the requests of one client. A client that is slow or silent only blocks itself.
+#[cfg(unix)]
+fn attend(client: UnixStream, jobs: &mpsc::Sender<Job>) -> io::Result<()> {
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(&client);
+    while let Some(line) = rpc::read_line(&mut reader, rpc::LIMIT)? {
+        let (reply, replies) = mpsc::channel();
+        let job = Job {
+            line: String::from_utf8(line).unwrap_or_default(),
+            reply,
+            client: client.try_clone()?,
+        };
+        let (Ok(()), Ok(reply)) = (jobs.send(job), replies.recv()) else {
+            break;
+        };
+        (&client).write_all(reply.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve(socket_path: &Path, mut answer: impl FnMut(&str) -> (String, bool)) -> Result<(), String> {
+    let listener = listen(socket_path)?;
+    let own = socket_at(socket_path);
     eprintln!(
         "⚡ axiomd v3.2 resident engine listening on {}",
         socket_path.display()
     );
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else {
-            continue;
-        };
-        let mut line = String::new();
-        let mut reader = BufReader::new(&stream);
-        if reader.read_line(&mut line).is_err() {
-            continue;
+    let (jobs, queue) = mpsc::channel();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let jobs = jobs.clone();
+            let started = client.and_then(|client| {
+                let attend = move || attend(client, &jobs);
+                thread::Builder::new().spawn(attend).map(drop)
+            });
+            if started.is_err() {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
-        let (resp, shutdown) = answer(&line);
-        let _ = stream.write_all(resp.as_bytes());
+    });
+    for mut job in queue {
+        let (reply, shutdown) = answer(&job.line);
         if shutdown {
+            let _ = job.client.write_all(reply.as_bytes());
             break;
         }
+        let _ = job.reply.send(reply);
     }
-    let _ = std::fs::remove_file(socket_path);
+    if socket_at(socket_path) == own {
+        let _ = std::fs::remove_file(socket_path);
+    }
     Ok(())
 }
 
 /// Send a single JSON-line request to a running `axiomd` Unix socket, returning the reply line.
+///
+/// A socket of another user could answer anything, so nobody asks it.
 #[cfg(unix)]
 pub fn try_query_daemon(socket_path: &Path, request_json: &str) -> Option<String> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
+    let (owner, ..) = socket_at(socket_path)?;
+    // SAFETY: only returns the user of this process.
+    if owner != unsafe { geteuid() } {
+        return None;
+    }
     let mut stream = UnixStream::connect(socket_path).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));

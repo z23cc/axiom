@@ -134,6 +134,8 @@ impl Drop for Group {
 impl Group {
     fn start(mut command: Command, stdin: Stdio) -> io::Result<Group> {
         let (output, theirs) = UnixStream::pair()?;
+        // Other threads of the server have connections open.
+        crate::verify::z3_pool::close_inherited_descriptors(&mut command);
         let child = command
             .process_group(0)
             .stdin(stdin)
