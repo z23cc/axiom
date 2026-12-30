@@ -450,3 +450,289 @@ fn studio_goes_on_during_and_after_an_endless_program() {
     );
     assert_eq!(studio.folders(), Vec::<String>::new());
 }
+
+fn framed(body: &[u8]) -> Vec<u8> {
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    [header.as_bytes(), body].concat()
+}
+
+/// The id and the code of the error of a reply, and a list of them for a batch.
+fn short(reply: &Value) -> Value {
+    match reply.as_array() {
+        Some(batch) => batch.iter().map(short).collect(),
+        None => json!([reply["id"], reply["error"]["code"]]),
+    }
+}
+
+/// What `axiom lsp` answers to `input`, what it says at the end, and its exit code.
+fn language_server(input: &[u8]) -> (Value, String, Option<i32>) {
+    let mut server = Server::start(&["lsp"]);
+    let _ = server.child.stdin.take().unwrap().write_all(input);
+    let mut said = [String::new(), String::new()];
+    let mut output = server.child.stdout.take().unwrap();
+    std::io::Read::read_to_string(&mut output, &mut said[0]).unwrap();
+    let mut errors = server.child.stderr.take().unwrap();
+    std::io::Read::read_to_string(&mut errors, &mut said[1]).unwrap();
+    let [output, errors] = said;
+    let replies = output.split("Content-Length: ").skip(1).map(|frame| {
+        let body = frame.split_once("\r\n\r\n").unwrap().1;
+        short(&serde_json::from_str(body).unwrap())
+    });
+    let code = server.child.wait().unwrap().code();
+    (replies.collect(), errors, code)
+}
+
+#[test]
+fn the_language_server_answers_a_bad_body_and_stops_at_a_bad_header() {
+    let shutdown = framed(br#"{"jsonrpc":"2.0", "id":1, "method":"shutdown"}"#);
+    let exit = framed(br#"{"jsonrpc":"2.0", "method":"exit"}"#);
+    let end = [shutdown, exit.clone()].concat();
+    let after = |body: &[u8]| [framed(body), end.clone()].concat();
+    let refused = json!([[null, -32700], [1, null]]);
+    let mut wrong = Vec::new();
+    for (input, replies, reason) in [
+        (after(b"{\"id\":\"\xff\"}"), refused.clone(), ""),
+        (after(b"{"), refused, ""),
+        (end.clone(), json!([[1, null]]), ""),
+        (exit, json!([]), "the client sent exit without shutdown"),
+        (
+            b"Content-Length: 67108865\r\n\r\n{}".to_vec(),
+            json!([]),
+            "the message is too long",
+        ),
+        (
+            b"Content-Type: text\r\n\r\n{}".to_vec(),
+            json!([]),
+            "a message has no Content-Length",
+        ),
+        (
+            b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+            json!([]),
+            "the Content-Length is not valid",
+        ),
+        (
+            b"Content-Length: two\r\n\r\n{}".to_vec(),
+            json!([]),
+            "the Content-Length is not valid",
+        ),
+        (
+            b"Content-Length: 2\r\n".to_vec(),
+            json!([]),
+            "unexpected end of file",
+        ),
+    ] {
+        let expected = match reason {
+            "" => (replies, String::new(), Some(0)),
+            _ => (replies, format!("lsp: {reason}\n"), Some(1)),
+        };
+        let found = language_server(&input);
+        if found != expected {
+            wrong.push((String::from_utf8_lossy(&input).into_owned(), found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn mcp_gives_each_request_one_reply_and_a_wrong_one_an_error() {
+    let tool = |name: &str, arguments: Value| {
+        let params = json!({"name":name, "arguments":arguments});
+        let call = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":params});
+        call.to_string().into_bytes()
+    };
+    let cluster = |key: &str, value: u64| {
+        let arguments = json!({"source":ORDINARY, (key):value});
+        tool("axiom_cluster_sim", arguments)
+    };
+    let mut wrong = Vec::new();
+    for (line, replies, message) in [
+        (
+            b"{\"jsonrpc\":\"2.0\", \"id\":1, \"method\":\"\xff\"}".to_vec(),
+            json!([[null, -32700]]),
+            "",
+        ),
+        (b"{".to_vec(), json!([[null, -32700]]), ""),
+        (
+            br#"[{"jsonrpc":"2.0", "id":1, "method":"ping"}, {"jsonrpc":"2.0", "method":"ping"}, {"jsonrpc":"2.0", "id":2, "method":"nope"}]"#.to_vec(),
+            json!([[[1, null], [2, -32601]]]),
+            "",
+        ),
+        (br#"{"jsonrpc":"2.0", "method":"ping"}"#.to_vec(), json!([]), ""),
+        (br#"{"jsonrpc":"2.0", "method":"nope"}"#.to_vec(), json!([]), ""),
+        (
+            br#"{"jsonrpc":"2.0", "id":1, "method":"nope"}"#.to_vec(),
+            json!([[1, -32601]]),
+            "",
+        ),
+        (br#"{"id":1, "method":"ping"}"#.to_vec(), json!([[1, -32600]]), ""),
+        (
+            tool("axiom_nope", json!({})),
+            json!([[1, -32602]]),
+            "unknown tool 'axiom_nope'",
+        ),
+        (
+            cluster("node", 3),
+            json!([[1, -32602]]),
+            "unknown argument 'node'",
+        ),
+        (
+            tool("axiom_test", json!({"source":7})),
+            json!([[1, -32602]]),
+            "'source' is not of type string",
+        ),
+        (
+            cluster("nodes", 0),
+            json!([[1, -32602]]),
+            "'nodes' is less than 1",
+        ),
+        (
+            cluster("drop_pct", 101),
+            json!([[1, -32602]]),
+            "'drop_pct' is not in the range from 0 to 100",
+        ),
+    ] {
+        let mut mcp = Mcp::start();
+        let _ = mcp.input.write_all(&[&line[..], b"\n"].concat());
+        mcp.send(&json!({"jsonrpc":"2.0", "id":"last", "method":"initialize"}));
+        let mut found = Vec::new();
+        while found.last().is_none_or(|r: &Value| r["id"] != "last" && !r.is_string()) {
+            found.push(mcp.line());
+        }
+        let last = found.pop().unwrap();
+        let codes: Value = found.iter().map(short).collect();
+        let said = Value::from(found.clone()).to_string();
+        if !last["result"].is_object() || codes != replies || !said.contains(message) {
+            found.push(last);
+            wrong.push((String::from_utf8_lossy(&line).into_owned(), found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Starts a daemon at `socket`. Returns the first line that it says, too.
+fn daemon_at(socket: &std::path::Path) -> (Daemon, String) {
+    let mut server = Server::start(&["daemon", "--socket", socket.to_str().unwrap()]);
+    let mut log = BufReader::new(server.child.stderr.take().unwrap());
+    let mut line = String::new();
+    log.read_line(&mut line).unwrap();
+    let daemon = Daemon {
+        socket: socket.to_owned(),
+        _log: log,
+        _server: server,
+    };
+    (daemon, line)
+}
+
+/// The replies to `requests` on one connection.
+fn replies(daemon: &Daemon, requests: &[String]) -> Vec<Value> {
+    let mut stream = UnixStream::connect(&daemon.socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let _ = stream.write_all((requests.join("\n") + "\n").as_bytes());
+    let mut lines = BufReader::new(stream).lines();
+    let line = |_: &String| match lines.next() {
+        Some(Ok(line)) => serde_json::from_str(&line).unwrap_or(Value::String(line)),
+        end => Value::String(format!("no line: {end:?}")),
+    };
+    requests.iter().map(line).collect()
+}
+
+#[test]
+fn a_daemon_takes_only_a_socket_that_nobody_serves() {
+    let mut live = Daemon::start();
+    let folder = live._server.folder.clone();
+    let (file, link) = (folder.join("file"), folder.join("link"));
+    std::fs::write(&file, "text").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let mut wrong = Vec::new();
+    for (socket, reason) in [
+        (&file, "it is not a socket"),
+        (&link, "it is not a socket"),
+        (&live.socket, "a daemon already listens at"),
+    ] {
+        let (mut other, said) = daemon_at(socket);
+        if !said.contains(reason) || other._server.child.wait().unwrap().code() != Some(1) {
+            wrong.push((socket.clone(), said));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
+    assert_eq!(std::fs::read_link(&link).unwrap(), file);
+    assert_eq!(live.run(ORDINARY)["value"], "42");
+
+    live._server.child.kill().unwrap();
+    live._server.child.wait().unwrap();
+    let (next, said) = daemon_at(&live.socket);
+    let mode = std::fs::metadata(&live.socket).unwrap().permissions();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777;
+    assert_eq!(
+        (mode, &next.run(ORDINARY)["value"]),
+        (0o600, &json!("42")),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_daemon_serves_every_client_and_every_request_of_it() {
+    let daemon = Daemon::start();
+    let run = |value: u64| {
+        let source = format!("module m\nfn main() -> u64 {{ {value} }}");
+        json!({"cmd":"run", "source":source}).to_string()
+    };
+    let one_client = replies(&daemon, &[run(1), run(2)]);
+    let _silent = [0, 1].map(|_| UnixStream::connect(&daemon.socket).unwrap());
+    let beside_silent = replies(&daemon, &[run(3)]);
+    let values = |replies: Vec<Value>| -> Vec<Value> {
+        replies.iter().map(|r| r["value"].clone()).collect()
+    };
+    assert_eq!(
+        (values(one_client), values(beside_silent)),
+        (vec![json!("1"), json!("2")], vec![json!("3")])
+    );
+}
+
+#[test]
+fn a_daemon_removes_only_its_own_socket() {
+    let mut first = Daemon::start();
+    let place = first.socket.clone();
+    first.socket = place.with_file_name("moved");
+    std::fs::rename(&place, &first.socket).unwrap();
+    let (mut second, _) = daemon_at(&place);
+    let shutdown = json!({"cmd":"shutdown"});
+    first.ask(&shutdown).unwrap();
+    first._server.child.wait().unwrap();
+    assert_eq!(second.run(ORDINARY)["value"], "42");
+    second.ask(&shutdown).unwrap();
+    second._server.child.wait().unwrap();
+    assert!(!place.exists());
+}
+
+#[test]
+fn a_daemon_refuses_a_request_without_one_clear_source() {
+    let daemon = Daemon::start();
+    std::fs::write(daemon._server.folder.join("m.ax"), ORDINARY).unwrap();
+    let source = "a request needs either 'path' or 'source' as a string";
+    let mut wrong = Vec::new();
+    for (request, error) in [
+        (json!({"cmd":"run"}).to_string(), source),
+        (
+            json!({"cmd":"run", "path":"m.ax", "source":ORDINARY}).to_string(),
+            source,
+        ),
+        (
+            json!({"cmd":"check", "path":7, "source":ORDINARY}).to_string(),
+            source,
+        ),
+        (json!({"cmd":"test", "source":7}).to_string(), source),
+        (
+            json!({"cmd":"repo_map", "path":7}).to_string(),
+            "'path' is not a string",
+        ),
+        ("run m.ax".into(), "the request is not JSON"),
+    ] {
+        let found = replies(&daemon, std::slice::from_ref(&request)).remove(0);
+        if found != json!({"ok":false, "error":error}) {
+            wrong.push((request, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

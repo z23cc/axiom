@@ -182,9 +182,19 @@ fn mcp_simulation_tools_accept_the_reported_uri() {
         serde_json::from_str(&response).unwrap()
     };
     let list = rpc("tools/list", json!({}));
-    for (name, source, field) in [
-        ("axiom_sim", IDENTITY, "/tier2_simulations/0/failure"),
-        ("axiom_cluster_sim", CAUSAL, "/failure"),
+    for (name, source, field, args) in [
+        (
+            "axiom_sim",
+            IDENTITY,
+            "/tier2_simulations/0/failure",
+            json!({"seeds":2}),
+        ),
+        (
+            "axiom_cluster_sim",
+            CAUSAL,
+            "/failure",
+            json!({"seeds":2, "nodes":4, "drop_pct":0, "dup_pct":0}),
+        ),
     ] {
         let schema = list["result"]["tools"]
             .as_array()
@@ -196,13 +206,14 @@ fn mcp_simulation_tools_accept_the_reported_uri() {
             schema["inputSchema"]["properties"]["seed"]["type"],
             "string"
         );
-        let mut call = |args: Value| -> Value {
+        let mut call = |mut args: Value| -> Value {
+            args["source"] = json!(source);
             let resp = rpc("tools/call", json!({"name":name,"arguments":args}));
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
         };
-        let batch = call(json!({"source":source,"seeds":2,"nodes":4,"drop_pct":0,"dup_pct":0}));
+        let batch = call(args);
         let fail = batch.pointer(field).unwrap();
-        let replay = call(json!({"source":source,"seed":fail["replay_seed"].as_str().unwrap()}));
+        let replay = call(json!({"seed":fail["replay_seed"].as_str().unwrap()}));
         assert_eq!(replay.pointer(field).unwrap(), fail);
         if name == "axiom_cluster_sim" {
             assert_eq!(replay["nodes"], 4);

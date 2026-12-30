@@ -1569,8 +1569,14 @@ mod mcp_tests {
         for (suite, answer) in [
             ("", r#"\"suite\": \"stress\""#),
             (r#","suite":"ownership""#, r#"\"suite\": \"ownership\""#),
-            (r#","suite":"nope""#, "unknown suite 'nope'"),
-            (r#","suite":7"#, "unknown suite"),
+            (
+                r#","suite":"nope""#,
+                r#""error":{"code":-32602,"message":"axiom_diff_fuzz: 'suite' is not one of \"stress\", \"ownership\""}"#,
+            ),
+            (
+                r#","suite":7"#,
+                r#""error":{"code":-32602,"message":"axiom_diff_fuzz: 'suite' is not of type string"}"#,
+            ),
         ] {
             let request = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"axiom_diff_fuzz","arguments":{{"seeds":2{suite}}}}}}}"#

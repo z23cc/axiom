@@ -423,3 +423,21 @@ fn aliases_remain_local_to_importers_of_shared_modules() {
         assert!(out.trim_end().ends_with(" 45"), "{args:?}: {out}");
     }
 }
+
+#[test]
+fn a_new_package_allows_the_console_and_passes_its_check() {
+    let root = std::env::temp_dir().join(format!("axiom-init-{}", std::process::id()));
+    let axiom = |command: &str| {
+        let mut axiom = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
+        axiom.arg(command).arg(&root).output().unwrap()
+    };
+    let (init, check) = (axiom("init"), axiom("check"));
+    let manifest = std::fs::read_to_string(root.join("axiom.toml")).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(init.status.success() && check.status.success(), "{check:?}");
+    let manifest: toml::Table = manifest.parse().unwrap();
+    assert_eq!(
+        manifest["capabilities"]["allow"].as_array().unwrap(),
+        &["Console".into()]
+    );
+}

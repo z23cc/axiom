@@ -12,17 +12,27 @@ fn f(x: u64, key: Secret<owner, u64>) -> u64 ensures |r| { r == x } {
     if k == 0 { x } else { x +% 0 }
 }";
 
-fn mcp(method: &str, params: Value) -> Value {
+fn reply(method: &str, params: Value) -> Value {
     let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
     let reply = handle_mcp_message(&mut McpState::default(), &request.to_string()).unwrap();
     let response: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(response["id"], 1);
-    response["result"].clone()
+    response
+}
+
+fn mcp(method: &str, params: Value) -> Value {
+    reply(method, params)["result"].clone()
+}
+
+fn text(result: &Value) -> Value {
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 fn call(name: &str, arguments: Value) -> Value {
-    let result = mcp("tools/call", json!({"name":name, "arguments":arguments}));
-    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    text(&mcp(
+        "tools/call",
+        json!({"name":name, "arguments":arguments}),
+    ))
 }
 
 #[test]
@@ -77,21 +87,26 @@ fn mcp_prove_selects_the_requested_property_and_rejects_file_options() {
     assert_eq!(independent["property"], "public_return_independence");
 
     // Each request would prove successfully if the extra argument were ignored.
-    for (key, value) in [
-        ("alethe", json!("evidence")),
-        ("path", json!("input.ax")),
-        ("noninterference", json!(true)),
-    ] {
-        let result = call(
-            "axiom_prove",
-            json!({"source":IDENTITY, "fn":"f", (key):value}),
-        );
-        assert!(
-            result["error"].as_str().is_some_and(|s| !s.is_empty()),
-            "{key}: {result}"
-        );
-        assert_ne!(result["status"], "PROVEN");
+    let prove = |key: &str, value: Value| {
+        let arguments = json!({"source":IDENTITY, "fn":"f", (key):value});
+        reply(
+            "tools/call",
+            json!({"name":"axiom_prove", "arguments":arguments}),
+        )
+    };
+    for (key, value) in [("alethe", "evidence"), ("path", "input.ax")] {
+        let error =
+            json!({"code":-32602, "message":format!("axiom_prove: unknown argument '{key}'")});
+        assert_eq!(prove(key, json!(value))["error"], error);
     }
+    let refused = prove("noninterference", json!(true));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let refused = text(&refused["result"]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"].as_str().is_some_and(|s| !s.is_empty()),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -180,6 +195,101 @@ fn lsp_hover_and_disabled_actions_offer_guidance_without_applying_changes() {
                 }
             }
             assert!(found, "missing {hint}: {actions}");
+        }
+    }
+}
+
+#[test]
+fn mcp_runs_only_a_program_that_passes_its_check() {
+    let program = "module m
+fn on_init(node: u64, n: u64) uses { Net } { if node == 0 { Net.send(1, 1, 100, 1001); } }
+fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) uses { Net } {}
+fn node_metric(node: u64) -> u64 { 0 }
+fn f(x: u64) -> u64 requires { x < 50 } ensures |r| { r > x } { x + 1 }
+test \"f\" { assert(f(1) == 2); }";
+    let broken = format!("{program}\nfn wrong() -> u64 {{ \"text\" }}");
+    let mut wrong = Vec::new();
+    for (name, option) in [
+        ("axiom_sim", "seeds"),
+        ("axiom_cluster_sim", "seeds"),
+        ("axiom_fuzz", "iters"),
+        ("axiom_test", ""),
+    ] {
+        let run = |source: &str| {
+            let mut arguments = json!({"source":source});
+            if !option.is_empty() {
+                arguments[option] = json!(2);
+            }
+            mcp("tools/call", json!({"name":name, "arguments":arguments}))
+        };
+        let (right, refused) = (run(program), run(&broken));
+        let answer = text(&refused);
+        let error = answer["error"].as_str().unwrap_or_default();
+        let only_error = answer == json!({"ok":false, "error":error});
+        if right["isError"] != false
+            || refused["isError"] != true
+            || !only_error
+            || !error.contains("[RETURN_TYPE_MISMATCH]")
+        {
+            wrong.push((name, right, refused));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn mcp_refuses_a_source_together_with_a_folder() {
+    let source = "module a\nfn main() -> u64 { 1 }";
+    let root = std::env::temp_dir().join(format!("axiom-mcp-root-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.ax"), source).unwrap();
+    let mut wrong = Vec::new();
+    for (name, extra) in [
+        ("axiom_context_pack", None),
+        ("axiom_infer_specs", None),
+        ("axiom_heal_workspace", None),
+        ("axiom_impact", Some("symbol")),
+        ("axiom_repo_map", None),
+    ] {
+        let mut arguments = json!({"source":source, "root":root});
+        if let Some(extra) = extra {
+            arguments[extra] = json!("main");
+        }
+        let result = mcp("tools/call", json!({"name":name, "arguments":arguments}));
+        let error = json!({"ok":false, "error":"give either 'source' or 'root'"});
+        if (&result["isError"], text(&result)) != (&json!(true), error) {
+            wrong.push((name, result));
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn both_formatters_keep_comments() {
+    let source = "// first
+module m
+fn f(a:u64)->u64{a+1} // second
+fn g(a:u64)->u64{
+    // third
+    a
+}
+";
+    let uri = "file:///comments.ax";
+    let document = json!({"uri":uri, "languageId":"axiom", "version":1, "text":source});
+    let open = json!({"jsonrpc":"2.0", "method":"textDocument/didOpen",
+        "params":{"textDocument":document}});
+    let format = json!({"jsonrpc":"2.0", "id":1, "method":"textDocument/formatting",
+        "params":{"textDocument":{"uri":uri}}});
+    let mut state = LspState::default();
+    handle_lsp_message(&mut state, &open.to_string());
+    let replies = handle_lsp_message(&mut state, &format.to_string());
+    let edits: Value = serde_json::from_str(&replies[0]).unwrap();
+    let tool = call("axiom_fmt", json!({"source":source}));
+    for formatted in [&edits["result"][0]["newText"], &tool["formatted"]] {
+        let formatted = formatted.as_str().unwrap();
+        for part in ["// first", "// second", "// third", "fn f(a: u64) -> u64"] {
+            assert!(formatted.contains(part), "no {part}: {formatted}");
         }
     }
 }

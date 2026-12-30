@@ -21,12 +21,19 @@ fn rpc(request: Value) -> Value {
     serde_json::from_str(&response).unwrap()
 }
 
-fn tool(args: Value) -> Value {
-    let response = rpc(json!({
+fn request(args: Value) -> Value {
+    rpc(json!({
         "jsonrpc":"2.0", "id":1, "method":"tools/call",
         "params":{"name":"axiom_holes", "arguments":args}
-    }));
+    }))
+}
+
+fn text(response: &Value) -> Value {
     serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn tool(args: Value) -> Value {
+    text(&request(args))
 }
 
 #[test]
@@ -183,17 +190,27 @@ fn unsupported_host_effects_stop_before_the_operation() {
 
 #[test]
 fn bad_requests_never_fall_back_to_running_tests_or_coercing_integers() {
+    for rows in [json!([]), json!(vec![json!({"x":1}); 17])] {
+        let r = request(json!({"source":PROBE,"fn":"fee","inputs":rows}));
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        let message = "axiom_holes: 'inputs' is not in the range from 1 to 16";
+        assert_eq!(r["error"]["message"], message);
+    }
+    let refused = |args: Value| {
+        let r = request(args);
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let answer = text(&r);
+        assert_eq!(answer["ok"], false, "{r}");
+        assert!(answer["error"].is_string(), "{r}");
+    };
     for rows in [
-        json!([]),
         json!([{}]),
         json!([{"x":1,"y":2}]),
         json!([{"x":true}]),
         json!([{"x":-1}]),
         json!([{"x":1.5}]),
-        json!(vec![json!({"x":1}); 17]),
     ] {
-        let r = tool(json!({"source":PROBE,"fn":"fee","inputs":rows}));
-        assert!(r["error"].is_string(), "{r}");
+        refused(json!({"source":PROBE,"fn":"fee","inputs":rows}));
     }
     let (_, err) = support::cli(
         PROBE,
@@ -212,8 +229,7 @@ fn bad_requests_never_fall_back_to_running_tests_or_coercing_integers() {
         .as_str()
         .unwrap()
         .contains("overflow"));
-    let r = tool(json!({"source":PROBE,"fn":"fee","inputs":[{"x":1}],"live":false}));
-    assert!(r["error"].is_string(), "{r}");
+    refused(json!({"source":PROBE,"fn":"fee","inputs":[{"x":1}],"live":false}));
 }
 
 #[test]
