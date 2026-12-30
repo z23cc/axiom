@@ -589,3 +589,185 @@ fn an_exit_ends_the_program_with_its_status() {
         assert!(out.trim_end().ends_with("before"), "{args:?}: {out}{err}");
     }
 }
+
+#[test]
+fn a_helper_in_a_condition_converts_its_argument() {
+    for (source, value) in [
+        (
+            "module helper
+             fn negative(x: i64) -> bool { x < 0 }
+             fn f(n: u64) -> u64 { if n != 5 && negative(n) { 1 } else { 0 } }
+             fn main() -> u64 { f(18446744073709551615) }",
+            1,
+        ),
+        (
+            "module helper
+             fn small(x: i64) -> bool { x / 2 < 10 }
+             fn f(n: u64) -> u64 { if n == 5 || small(n) { 1 } else { 0 } }
+             fn main() -> u64 { f(18446744073709551615) }",
+            1,
+        ),
+        (
+            "module helper
+             fn negative(x: i64) -> bool { x < 0 }
+             fn f(start: u64) -> u64 {
+                 let mut n = start;
+                 let mut steps = 0;
+                 while negative(n) { n = n +% 1; steps = steps + 1; }
+                 steps
+             }
+             fn main() -> u64 { f(18446744073709551611) }",
+            5,
+        ),
+    ] {
+        agree(source, value);
+    }
+}
+
+#[test]
+fn the_right_side_of_a_short_circuit_runs_only_if_needed() {
+    let max = "18446744073709551615";
+    for (condition, a, b, value) in [
+        ("a <= b && b - a > 2", "3", "1", 0),
+        ("a > b || b - a > 2", "3", "1", 1),
+        ("a < 9 && a + b > 2", "9", max, 0),
+        ("a < 9 && a * b > 2", "9", max, 0),
+        ("a <= b && b - a >= 2 && 4 <= b - a - 2", "3", "1", 0),
+    ] {
+        agree(
+            &format!(
+                "module short
+                 fn f(a: u64, b: u64) -> bool {{ {condition} }}
+                 fn main() -> u64 {{ if f({a}, {b}) {{ 1 }} else {{ 0 }} }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_known_u64_compares_with_an_i64_as_signed() {
+    agree(
+        "module mixed
+         fn f(p: i64) -> u64 {
+             let big: u64 = 1 << 63;
+             let zero = p - p;
+             if big < zero { 1 } else { 0 }
+         }
+         fn main() -> u64 { f(3) }",
+        1,
+    );
+}
+
+#[test]
+fn a_crc_loop_keeps_the_bits_above_32() {
+    for (ty, shift, main, value) in [
+        // The count of a shift is its low six bits, so this is `x >> 6`.
+        ("u64", 70, "crc(18446744073709551615)", 1125899151675506),
+        ("i64", 32, "if crc(-1) == -755167118 { 1 } else { 0 }", 1),
+    ] {
+        agree(
+            &format!(
+                "module crc
+                 fn crc(x: {ty}) -> {ty} {{
+                     let mut c = x >> {shift};
+                     for k in 0..8 {{
+                         if (c & 1) == 1 {{ c = (c >> 1) ^ 3988292384; }} else {{ c = c >> 1; }}
+                     }}
+                     c
+                 }}
+                 fn main() -> u64 {{ {main} }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_vector_picked_by_an_if_is_one_of_the_two() {
+    agree(
+        "module pick
+         fn f(k: u64) -> u64 {
+             let mut v = Vec.new();
+             let mut w = Vec.new();
+             v.push(1);
+             w.push(2);
+             let mut p = if k > 3 { v } else { w };
+             p.set(0, 7);
+             p.get(0)
+         }
+         fn main() -> u64 { f(7) * 10 + f(0) }",
+        77,
+    );
+    stops(
+        "module pick
+         fn f(c: bool, x: u64) -> u64 {
+             let mut a = Vec.new();
+             let mut b = Vec.new();
+             let mut w = a;
+             if c { w = b; }
+             w.push(x);
+             a.get(0) + 1
+         }
+         fn main() -> u64 { f(false, 18446744073709551615) }",
+        "arithmetic overflow",
+        101,
+    );
+    stops(
+        "module pick
+         fn f(c: bool) -> u64 {
+             let mut a = Vec.new();
+             a.push(1);
+             a.push(2);
+             let mut b = Vec.new();
+             let mut w = a;
+             if c { w = b; }
+             let mut s = 0;
+             let mut i = 0;
+             while i < a.len() {
+                 if i == 1 { let p = w.pop(); }
+                 s = s + a.get(i);
+                 i = i + 1;
+             }
+             s
+         }
+         fn main() -> u64 { f(false) }",
+        "out of bounds",
+        102,
+    );
+}
+
+#[test]
+fn a_value_that_moves_through_six_variables_can_overflow() {
+    stops(
+        "module delay
+         fn f(n: u64, z: u64) -> u64 {
+             let mut a = 0;
+             let mut b = 0;
+             let mut c = 0;
+             let mut d = 0;
+             let mut e = 0;
+             let mut g = 0;
+             for i in 0..n { a = b; b = c; c = d; d = e; e = g; g = z; }
+             a + 1
+         }
+         fn main() -> u64 { f(6, 18446744073709551615) }",
+        "arithmetic overflow",
+        101,
+    );
+}
+
+#[test]
+fn a_guard_in_a_loop_does_not_cover_the_code_after_it() {
+    stops(
+        "module guard
+         fn f(n: u64, m: u64) -> u64 {
+             let mut t = 0;
+             for i in 0..m { if n > 5 { t = t +% (n - 5); } }
+             t +% (n - 5)
+         }
+         fn main() -> u64 { f(3, 4) }",
+        "arithmetic underflow",
+        101,
+    );
+}
