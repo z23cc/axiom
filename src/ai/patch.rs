@@ -1,11 +1,12 @@
 use crate::acp::{self, FullCheckReport};
+use crate::ai::evidence;
 use crate::ast::*;
 use crate::csg::semantic_hash;
 use crate::fmt;
 use crate::json;
 use crate::parser::{parse_block_str, parse_expr_str, parse_module};
 use crate::rewrite::{accept, rewrite, Edits};
-use crate::smt::VerifyStatus;
+use crate::smt::{FnVerification, VerifyStatus};
 
 #[derive(Debug, Clone)]
 pub enum PatchOp {
@@ -82,11 +83,11 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
     let check_json = acp::render_check_json(&report);
 
     let tier0_ok = !report.tier0.has_errors();
-    let tier1_failed = report
-        .tier1
-        .iter()
-        .any(|v| v.status == VerifyStatus::ProofFailed);
-    let committed = axioms_preserved && tier0_ok && !tier1_failed;
+    let new_hole = report.tier0.holes.len() > crate::check::check_module(&orig_mod).holes.len();
+    let refuted = |v: &FnVerification| v.status == VerifyStatus::ProofFailed;
+    let tier1_ok = !report.tier1.iter().any(refuted)
+        && newly_blocked(&orig_mod, &patched_mod, &report).is_none();
+    let committed = axioms_preserved && tier0_ok && tier1_ok && !new_hole;
 
     let target_status = report
         .tier1
@@ -105,11 +106,15 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
             "ROLLED BACK ({}) on `{}` | {} Tier 0 safety error(s)",
             op_kind,
             fn_name,
-            report.tier0.diagnostics.len()
+            evidence::error_count(&report)
         )
+    } else if !axioms_preserved {
+        format!("ROLLED BACK ({op_kind}) on `{fn_name}` | a signature or a contract has changed")
+    } else if new_hole {
+        format!("ROLLED BACK ({op_kind}) on `{fn_name}` | the patch adds a hole")
     } else {
         format!(
-            "ROLLED BACK ({}) on `{}` | Tier 1 Z3 proof failed (see counterexample)",
+            "ROLLED BACK ({}) on `{}` | Tier 1 Z3 proof failed or is missing",
             op_kind, fn_name
         )
     };
@@ -128,6 +133,32 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
         check_json,
         summary,
     })
+}
+
+/// A function without the proof that it needs, if the patch has changed it or it had the proof.
+fn newly_blocked(old: &Module, new: &Module, report: &FullCheckReport) -> Option<String> {
+    let blocked = |report: &FullCheckReport| -> Vec<String> {
+        let blocked = report.tier1.iter().filter(|v| v.status.blocks_codegen());
+        blocked.map(|v| v.fn_name.clone()).collect()
+    };
+    let mut now = blocked(report);
+    let kept = |name: &String| {
+        let same = |a: &Item| old.items.iter().any(|b| fmt::same_meaning(a, b));
+        let functions = new.items.iter();
+        let mut functions = functions.filter(|it| matches!(it, Item::Fn(f) if f.name == *name));
+        functions.all(same)
+    };
+    if let Some(at) = now.iter().position(|name| !kept(name)) {
+        return Some(now.swap_remove(at));
+    }
+    if now.is_empty() {
+        return None;
+    }
+    let before = acp::analyze_module(old);
+    // An error stops the proofs, so nobody knows what they would have said.
+    let known = blocked(&before);
+    now.into_iter()
+        .find(|name| !before.tier0.has_errors() && !known.contains(name))
 }
 
 /// `src` with `op` in it, and the name and the kind of what has changed.
