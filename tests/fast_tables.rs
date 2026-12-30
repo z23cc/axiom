@@ -3,10 +3,15 @@
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
 use axiom::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
 use axiom::codegen_x86_64::compile_to_x86_64_jit_bytes;
 use axiom::inc_jit::{AxiomDaemonEngine, IncrementalJitEngine};
 use axiom::parser::parse_module;
+use engines::{runs, ALL};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -135,6 +140,60 @@ fn native_and_jit_report_bounds_and_capacity_faults() {
         let err = AxiomDaemonEngine::new().run_source(&source).unwrap_err();
         assert!(err.contains(expected), "{name}: {err}");
     }
+}
+
+#[test]
+fn a_table_that_cannot_grow_ends_the_program() {
+    for op in [
+        // The size of a column in bytes wraps to 8.
+        "reserve(2305843009213693953)",
+        "fill_seq(2305843009213693953, 0)",
+        // The size fits in 64 bits, but no host can allocate it.
+        "reserve(400000000000000)",
+    ] {
+        let source = format!(
+            "module capacity
+             table T {{ x: u64, }}
+             fn main() -> u64 uses {{ T }} {{ let _k = T.insert(1); T.{op}; T.len() }}"
+        );
+        for args in &ALL[1..] {
+            let exit = if args[0] == "run" { 1 } else { 101 };
+            let (out, err) = support::cli(&source, args, exit);
+            assert!(
+                format!("{out}{err}").contains("table capacity exceeded"),
+                "{args:?} {op}: {out}{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fill_seq_appends_rows_with_empty_columns() {
+    // After `clear`, the new rows reuse the memory of the old ones.
+    let program = |column: &str, value: &str, empty: &str| {
+        format!(
+            "module fill
+             table T {{ id: u64, {column}, }}
+             fn main() -> u64 uses {{ T }} {{
+                 let _k = T.insert(77, {value});
+                 T.fill_seq(3, 10);
+                 if T.len() != 4 || T[0].id != 77 || T[1].id != 10 || T[3].id != 12 {{ return 1; }}
+                 if T[0].v != {value} {{ return 2; }}
+                 for i in 1..4 {{ if T[i].v != {empty} {{ return 3; }} }}
+                 T.clear();
+                 for i in 0..4 {{ let _j = T.insert(i, {value}); }}
+                 T.clear();
+                 T.fill_seq(4, 5);
+                 if T.len() != 4 || T[0].id != 5 || T[3].id != 8 {{ return 4; }}
+                 for i in 0..4 {{ if T[i].v != {empty} {{ return 5; }} }}
+                 42
+             }}"
+        )
+    };
+    runs(&program("v: str", "\"old\"", "\"\""), ALL, "42");
+    runs(&program("v: bool", "true", "false"), ALL, "42");
+    // The interpreter numbers an f64 column, and LLVM refuses a table that has one.
+    runs(&program("v: f64", "2.5", "0.0"), &ALL[1..3], "42");
 }
 
 #[test]

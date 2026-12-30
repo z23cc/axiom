@@ -215,6 +215,78 @@ fn a_proven_function_keeps_its_runtime_checks() {
 }
 
 #[test]
+fn concurrent_writes_to_out_stay_whole() {
+    let source = r#"module out
+        fn main() -> u64 uses { Out, Task } {
+            Out.reset();
+            for _t in 0..4 { spawn { for _i in 0..5000 { Out.str("abcdefgh"); } } }
+            par_for i in 0..20000 { Out.str("ABCDEFGH"); }
+            Task.join_all();
+            let s = Out.snapshot();
+            if Out.len() != 320000 || s.len() != 320000 { return 1; }
+            let mut low = 0;
+            let mut high = 0;
+            for i in 0..40000 {
+                if Str.eq_slice(s, i * 8, 8, "abcdefgh") { low = low + 1; }
+                if Str.eq_slice(s, i * 8, 8, "ABCDEFGH") { high = high + 1; }
+            }
+            if low == 20000 && high == 20000 { 42 } else { 2 }
+        }"#;
+    // The JIT has no `Out`, and this many turns exhaust the fuel of the interpreter.
+    for args in ALL.iter().filter(|args| args[0] == "build") {
+        runs(source, &[args], "42");
+    }
+}
+
+#[test]
+fn par_for_covers_a_range_that_ends_at_the_largest_integer() {
+    let source = "module near
+        fn main() -> u64 {
+            let mut n = 0;
+            par_for i in 18446744073709549614..18446744073709551615 reduce(+: n) { n = n + 1; }
+            n
+        }";
+    runs(source, ALL, "2001");
+    stops(
+        "module wide
+         fn main() -> u64 {
+             let v = [1, 2, 3];
+             let mut n = 0;
+             par_for i in 0..18446744073709551615 reduce(+: n) { n = n + v[i]; }
+             n
+         }",
+        "out of bounds",
+        102,
+    );
+}
+
+#[test]
+fn numbers_and_booleans_have_one_text() {
+    let source = r#"module text
+        fn main() -> f64 uses { Console } {
+            let zero = 0.0;
+            Console.print("f64", 0.0015, 0.00001, 1.0 / 3.0, 1234567.0);
+            Console.print("bool", 1 == 1, 1 == 2);
+            Console.print("str", f"{1000000.0}", f"{1234567.891}", f"{16777217.0}" != f"{16777218.0}");
+            Console.print("literal", 1.0 / 0.0, 0.0 / 0.0);
+            Console.print("value", 1.0 / zero, 0.0 - 1.0 / zero, zero / zero);
+            0.001
+        }"#;
+    let text = "f64 0.0015 0.00001 0.3333333333333333 1234567
+bool true false
+str 1000000 1234567.891 true
+literal inf NaN
+value inf -inf NaN
+";
+    for args in ALL {
+        let (out, _) = support::cli(source, args, 0);
+        assert!(out.contains(text), "{args:?}: {out}");
+        assert!(out.trim_end().ends_with(" 0.001"), "{args:?}: {out}");
+    }
+    runs("module nan fn main() -> f64 { 0.0 / 0.0 }", ALL, "NaN");
+}
+
+#[test]
 fn a_failed_assertion_in_a_task_ends_the_program() {
     let start = std::time::Instant::now();
     stops(

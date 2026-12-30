@@ -1,7 +1,10 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
 use axiom::parser::parse_module;
 use axiom::runtime::{Interpreter, RuntimeFault, Value};
+use engines::{runs, ALL};
 
 const SOURCE: &str = r#"pure module string_checks
 type Name = str;
@@ -140,4 +143,158 @@ fn node_wasm() {
     std::fs::remove_file(target).unwrap();
     let output = result.expect("Node.js is required to execute Wasm");
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn an_offset_past_the_end_reads_nothing() {
+    // The digits are next to `s` in memory. A read past its end finds them.
+    let parse = r#"module parse
+        fn main() -> u64 {
+            let s = Str.concat("ab", "7");
+            let digits = Str.concat("99999999", "99999999");
+            let mut found = 0;
+            for i in 3..200 { if Str.parse_u64_at(s, i) != 0 { found = found + 1; } }
+            if Str.parse_u64_at(s, 18446744073709551615) != 0 { found = found + 1; }
+            if Str.parse_u64_at(s, 2) == 7 && digits.len() == 16 { found } else { 1000 }
+        }"#;
+    runs(parse, ALL, "0");
+
+    // The JIT has none of these functions.
+    for args in ALL.iter().filter(|args| args[0] == "build") {
+        for (body, value) in [
+            // `start + len` wraps to a small number.
+            ("yes(Str.slice_eq(s, big, 3, big, 3))", "0"),
+            ("yes(Str.slice_eq(s, 0, 3, big, 3))", "0"),
+            ("yes(Str.slice_eq(s, 0, 3, 3, 3))", "1"),
+            ("yes(Str.eq_slice(s, big, 3, \"abc\"))", "0"),
+            ("yes(Str.eq_slice(s, 4, 3, \"bc\"))", "0"),
+            ("yes(Str.eq_slice(s, 3, 3, \"abc\"))", "1"),
+            ("Out.slice(s, 2, big); Out.len()", "4"),
+            ("Out.slice(s, big, 2); Out.len()", "0"),
+            ("Out.slice(s, 6, 1); Out.len()", "0"),
+        ] {
+            let source = format!(
+                "module offsets
+                 fn yes(b: bool) -> u64 {{ if b {{ 1 }} else {{ 0 }} }}
+                 fn main() -> u64 uses {{ Out }} {{
+                     let s = \"abcabc\";
+                     let big = 18446744073709551615;
+                     Out.reset();
+                     {body}
+                 }}"
+            );
+            runs(&source, &[args], value);
+        }
+    }
+}
+
+#[test]
+fn a_buffer_snapshot_is_independent_of_its_buffer() {
+    for (helper, body) in [
+        // The buffers in `reuse` take the memory of the dropped one.
+        (
+            "fn text() -> str { let mut b = StrBuf.new(); b.push_str(\"kept\"); b.as_str() }",
+            "let s = text(); reuse(); if s == \"kept\" { 42 } else { 0 }",
+        ),
+        (
+            "fn text() -> str {
+                 let mut b = StrBuf.new(); b.push_str(\"kept\"); Str.replace(b.as_str(), \"\", \"q\")
+             }",
+            "let s = text(); reuse(); if s == \"kept\" { 42 } else { 0 }",
+        ),
+        (
+            "",
+            "let mut b = StrBuf.new();
+             let mut all = Vec<str>.new();
+             for i in 0..3 { b.clear(); b.push_str(\"n\"); b.push_u64(i); all.push(b.as_str()); }
+             b.push_str(\"-tail\");
+             if all[0] == \"n0\" && all[1] == \"n1\" && all[2] == \"n2\" { 42 } else { 0 }",
+        ),
+        // An append of the buffer to itself, which moves it several times.
+        (
+            "",
+            "let mut b = StrBuf.new();
+             b.push_str(\"0123456789\");
+             for _i in 0..6 { b.push_str(b.as_str()); }
+             let s = b.as_str();
+             for i in 0..64 {
+                 if Str.slice(s, i * 10, i * 10 + 10) != \"0123456789\" { return i; }
+             }
+             if b.len() == 640 { 42 } else { 0 }",
+        ),
+    ] {
+        let source = format!(
+            "module snapshots
+             {helper}
+             fn reuse() {{ for _i in 0..50 {{ let mut b = StrBuf.new(); b.push_str(\"zzzz\"); }} }}
+             fn main() -> u64 {{ {body} }}"
+        );
+        runs(&source, ALL, "42");
+    }
+}
+
+#[test]
+fn a_buffer_that_cannot_exist_ends_the_program() {
+    for capacity in ["9223372036854775813", "18446744073709551615"] {
+        let source = format!(
+            "module capacity
+             fn main() -> u64 {{
+                 let mut b = StrBuf.with_capacity({capacity}); b.push_str(\"x\"); b.len()
+             }}"
+        );
+        for args in &ALL[1..] {
+            let exit = if args[0] == "run" { 1 } else { 102 };
+            let (out, err) = support::cli(&source, args, exit);
+            assert!(
+                format!("{out}{err}").contains("StrBuf capacity overflow"),
+                "{args:?} {capacity}: {out}{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn to_u64_reads_only_a_whole_number() {
+    // Each text that has the right value sets one bit.
+    let source = r#"module whole
+        fn main() -> u64 {
+            let mut bits = 0;
+            if Str.to_u64("-5") == 0 { bits = bits + 1; }
+            if Str.to_u64("12abc") == 0 { bits = bits + 2; }
+            if Str.to_u64("99999999999999999999") == 0 { bits = bits + 4; }
+            if Str.to_u64("18446744073709551616") == 0 { bits = bits + 8; }
+            if Str.to_u64("18446744073709551615") == 18446744073709551615 { bits = bits + 16; }
+            if Str.to_u64("  +42  ") == 42 { bits = bits + 32; }
+            bits
+        }"#;
+    runs(source, ALL, "63");
+}
+
+#[test]
+fn a_missing_text_entry_is_the_empty_text() {
+    for (key, set, get) in [("str", "\"k\"", "\"none\""), ("u64", "1", "9")] {
+        let source = format!(
+            "module missing
+             fn main() -> u64 uses {{ Console }} {{
+                 let mut m = Map<{key}, str>.new();
+                 m.set({set}, \"v\");
+                 let s = m.get({get});
+                 let mut counts = Map<str, u64>.new();
+                 counts.set(s, 7);
+                 let mut bits = 0;
+                 if s == \"\" {{ bits = bits + 1; }}
+                 if Str.contains(s, \"\") {{ bits = bits + 2; }}
+                 if s.len() == 0 {{ bits = bits + 4; }}
+                 if counts.get(\"\") == 7 && counts.get(s) == 7 {{ bits = bits + 8; }}
+                 if m.get({set}) == \"v\" {{ bits = bits + 16; }}
+                 Console.print(\"bits\", bits);
+                 Console.print(\"<\", s, \">\");
+                 bits
+             }}"
+        );
+        for args in &ALL[1..] {
+            let (out, _) = support::cli(&source, args, 0);
+            assert!(out.contains("bits 31\n<  >\n"), "{args:?} {key}: {out}");
+        }
+    }
 }
