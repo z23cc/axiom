@@ -13,6 +13,8 @@ pub(super) enum SymVal {
     Unit,
     Struct(String, BTreeMap<String, SymVal>),
     Variant(String, String, BTreeMap<String, SymVal>),
+    /// One concrete Variant per constructor, with disjoint, exhaustive guards.
+    Variants(String, Vec<(String, SymVal)>),
     /// Tracked `Vec` (`Vec`, `Vec<f64>`, `Vec<str>`) modeled in SMT Array theory (`arr` for `u64`
     /// elements + exact symbolic `len` for bounds-safety proofs on all `Vec` element types).
     Vec {
@@ -45,7 +47,7 @@ impl SymVal {
             SymVal::Bool(_) => TypeExpr::Bool,
             SymVal::Float(_) => TypeExpr::F64,
             SymVal::Unit => TypeExpr::Unit,
-            SymVal::Struct(n, _) => TypeExpr::Named(n.clone()),
+            SymVal::Struct(n, _) | SymVal::Variants(n, _) => TypeExpr::Named(n.clone()),
             SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
             SymVal::Vec { ty_name, .. } => TypeExpr::Named(ty_name.clone()),
             SymVal::Map { ty_name, .. } => TypeExpr::Named(ty_name.clone()),

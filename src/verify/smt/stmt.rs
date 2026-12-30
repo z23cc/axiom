@@ -40,8 +40,9 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
         out_paths: &mut Vec<SymState>,
     ) -> Option<()> {
-        if out_paths.len() > 48 {
-            self.unsupported_reason = Some("path explosion limit reached (>48 paths)".into());
+        if out_paths.len() > MAX_PATHS {
+            self.unsupported_reason =
+                Some(format!("path explosion limit reached (>{MAX_PATHS} paths)"));
         }
         if self.unsupported_reason.is_some() {
             return None;

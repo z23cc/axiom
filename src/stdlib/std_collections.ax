@@ -168,10 +168,23 @@ impl MinHeap {
     }
 }
 
-pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64> {
+pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
+    ensures |r| {
+        match r {
+            Option<u64>.Some(hit) => hit.value < values.len()
+                && values.get(hit.value) == key
+                && (hit.value == 0 || values.get(hit.value - 1) < key),
+            Option<u64>.None => true,
+        }
+    }
+{
     let mut lo: u64 = 0;
     let mut hi = values.len();
-    while lo < hi {
+    while lo < hi
+        invariant { lo <= hi && hi <= values.len() }
+        invariant { lo == 0 || values.get(lo - 1) < key }
+        decreases { hi - lo }
+    {
         let mid = lo + (hi - lo) / 2;
         if values.get(mid) < key {
             lo = mid + 1;

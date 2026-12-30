@@ -24,6 +24,7 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) symbols: Symbols,
     pub(super) fresh_counter: usize,
     pub(super) inline_depth: usize,
+    pub(super) expanding_enums: BTreeSet<String>,
     /// The functions of which a condition is being evaluated, outermost first.
     pub(super) conditions_of: Vec<String>,
     pub(super) obligations: Vec<Obligation>,
@@ -98,6 +99,9 @@ impl<'a> SmtBuilder<'a> {
             }
             (SymVal::Variant(ts, v, a), SymVal::Variant(us, w, b)) if ts == us && v == w => {
                 SymVal::Variant(ts, v, self.either_fields(cond, a, b)?)
+            }
+            (a @ (SymVal::Variant(..) | SymVal::Variants(..)), b) => {
+                self.join_variants(cond, a, b)?
             }
             (
                 SymVal::Vec {
@@ -339,6 +343,9 @@ impl<'a> SmtBuilder<'a> {
                 self.make_param_val(prefix, human_prefix, inner, assumptions, inspect)
             }
             TypeExpr::Named(sname) => {
+                if let Some(def) = self.typestates.get(sname) {
+                    return self.enum_input(def, prefix, human_prefix, assumptions, inspect);
+                }
                 if let Some(td) = self.refinements.get(sname) {
                     return self.make_param_val(
                         prefix,
@@ -576,6 +583,9 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
         check_safety: bool,
     ) -> Option<SymVal> {
+        if let SymVal::Variants(_, cases) = scrutinee {
+            return self.match_variants(cases, arms, state, initial, check_safety);
+        }
         let (arm, rest) = arms.split_first()?;
         fn smt_int_lit(n: i128) -> String {
             if n < 0 {
@@ -1107,9 +1117,14 @@ impl<'a> SmtBuilder<'a> {
                 return done.return_val.map(|v| self.conform(v, &callee_fn.ret_ty));
             }
 
-            // Merge 2..=4 pure, side-effect-free return paths (e.g. `max`, `min`, `abs`, `clamp`)
-            // into exact nested SMT `(ite cond val1 val2)` expressions!
-            if (2..=4).contains(&sub_paths.len())
+            // Keep the scalar inlining budget. Enum joins coalesce paths by constructor.
+            let limit = if matches!(&callee_fn.ret_ty, TypeExpr::Named(n) if self.typestates.contains_key(n))
+            {
+                MAX_PATHS
+            } else {
+                4
+            };
+            if (2..=limit).contains(&sub_paths.len())
                 && callee_fn.params.iter().all(|p| p.mode != ParamMode::Mut)
                 && sub_paths
                     .iter()
@@ -1973,6 +1988,10 @@ impl<'a> SmtBuilder<'a> {
             }
             Expr::Try { expr: inner, .. } => {
                 let v = self.eval_expr(inner, state, initial, check_safety)?;
+                // Only a statement boundary can propagate a conditional early return.
+                if matches!(v, SymVal::Variants(..)) {
+                    return None;
+                }
                 if let SymVal::Variant(ref ts, ref variant, ref fields) = v {
                     if let Some(kind) = self.types.classify_try_ty(&TypeExpr::Named(ts.clone())) {
                         return match (kind, variant.as_str()) {
@@ -2042,6 +2061,28 @@ impl<'a> SmtBuilder<'a> {
         cur: &mut SymState,
         initial: &SymState,
     ) -> Option<Vec<(SymState, SymVal)>> {
+        let paths = self.try_sources(inner, cur, initial)?;
+        let mut out = Vec::new();
+        for (state, val) in paths {
+            if let SymVal::Variants(_, cases) = val {
+                for (guard, case) in cases {
+                    let mut branch = state.clone();
+                    branch.path_conds.push(guard);
+                    out.push((branch, case));
+                }
+            } else {
+                out.push((state, val));
+            }
+        }
+        Some(out)
+    }
+
+    fn try_sources(
+        &mut self,
+        inner: &Expr,
+        cur: &mut SymState,
+        initial: &SymState,
+    ) -> Option<Vec<(SymState, SymVal)>> {
         if let Expr::Call { callee, args, .. } = inner {
             if self.inline_depth < 4 && callee != &self.cur_fn_name {
                 if let Some(callee_fn) = self.fns.get(callee).cloned() {
@@ -2103,7 +2144,7 @@ impl<'a> SmtBuilder<'a> {
                         self.inline_depth -= 1;
                         self.cur_fn_ret_ty = saved_ret_ty;
                         complete?;
-                        if (1..=4).contains(&sub_paths.len())
+                        if (1..=MAX_PATHS).contains(&sub_paths.len())
                             && sub_paths
                                 .iter()
                                 .all(|p| !p.failed && p.return_val.is_some())
@@ -2122,6 +2163,10 @@ impl<'a> SmtBuilder<'a> {
                             }
                             return Some(out);
                         }
+                        // The arguments have already been evaluated. Never execute them twice.
+                        self.unsupported_reason =
+                            Some(format!("unsupported return paths in `{callee}?`"));
+                        return None;
                     }
                 }
             }

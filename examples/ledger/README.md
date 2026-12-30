@@ -57,8 +57,13 @@ The example returns the left balance, printed as `42n` by Node.
 The scalar contracts prove exact subtraction and addition under their
 respective bounds. Each change has the same magnitude, so conservation
 does not require forming a potentially overflowing sum of both balances.
-The strength report covers `debit` and `credit`. The branching logic in
-`apply` is tested separately and has no whole-function SMT proof.
+Run `axiom check examples/ledger/ledger.ax --json` to inspect the Tier 1
+results for `debit`, `credit` and `apply`. The postcondition on `apply`
+checks all six rejection codes in priority order, both transfer directions,
+the new replay fields and the emitted event. For an exact retry it checks
+that every state field stays unchanged and no event is emitted.
+The contract on `replay` uses these results across three calls to `apply`
+to prove success with balances 42 and 18 and last ID 3.
 
 ## A JSON transfer through two hosts
 
@@ -144,6 +149,7 @@ axiom prove examples/ledger/ledger.ax --fn debit --alethe debit-evidence --json
 axiom prove examples/ledger/ledger.ax --fn credit --alethe credit-evidence --json
 ```
 
-Each function has four obligations under its stated preconditions.
-Request ordering, authorization and event handling still rely on tests
-and the bounded simulations above.
+Each function has four obligations under its stated preconditions. These
+independent certificates cover the two scalar helpers. The Tier 1 proof of
+`apply` covers one transition. Host authorization, delivery and persistence
+still rely on the tests and bounded simulations above.

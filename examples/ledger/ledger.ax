@@ -35,7 +35,41 @@ fn reject(code: u64) -> Result<Transition, LedgerError> {
     Err(LedgerError { code })
 }
 
-fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
+fn apply(state: State, command: Command) -> Result<Transition, LedgerError>
+    ensures |r| {
+        match r {
+            Err(e) => if command.id == 0 || command.id < state.last_id {
+                e.code == 1
+            } else if command.id == state.last_id {
+                e.code == 2 && (command.from != state.last_from || command.amount != state.last_amount)
+            } else if command.from > 1 {
+                e.code == 3
+            } else if command.amount == 0 {
+                e.code == 4
+            } else if command.from == 0 {
+                (e.code == 5 && command.amount > state.left) ||
+                (e.code == 6 && command.amount <= state.left && command.amount > U64.MAX - state.right)
+            } else {
+                (e.code == 5 && command.amount > state.right) ||
+                (e.code == 6 && command.amount <= state.right && command.amount > U64.MAX - state.left)
+            },
+            Ok(t) => command.id != 0 && t.state.last_id == command.id
+                && t.state.last_from == command.from && t.state.last_amount == command.amount
+                && match t.event {
+                    None => command.id == state.last_id && command.from == state.last_from
+                        && command.amount == state.last_amount
+                        && t.state.left == state.left && t.state.right == state.right,
+                    Some(e) => command.id > state.last_id && command.from <= 1 && command.amount > 0
+                        && e.id == command.id && e.from == command.from && e.amount == command.amount
+                        && (if command.from == 0 {
+                            t.state.left + command.amount == state.left && t.state.right == state.right + command.amount
+                        } else {
+                            t.state.right + command.amount == state.right && t.state.left == state.left + command.amount
+                        }),
+                },
+        }
+    }
+{
     if command.id == 0 || command.id < state.last_id { return reject(1); }
     if command.id == state.last_id {
         if command.from != state.last_from || command.amount != state.last_amount {

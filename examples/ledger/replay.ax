@@ -2,7 +2,14 @@ module replay
 
 import ledger;
 
-fn replay() -> Result<Transition, LedgerError> {
+fn replay() -> Result<Transition, LedgerError>
+    ensures |r| {
+        match r {
+            Ok(t) => t.state.left == 42 && t.state.right == 18 && t.state.last_id == 3,
+            Err(_) => false,
+        }
+    }
+{
     let start = initial(50, 10);
     let first = Command { id: 1, from: 0, amount: 12 };
     let sent = apply(start, first)?;

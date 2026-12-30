@@ -5,6 +5,7 @@ mod octagon;
 pub(crate) mod proof;
 mod stmt;
 mod symbols;
+mod variants;
 mod z3;
 
 use eval::*;
@@ -25,6 +26,7 @@ const I64_MIN_STR: &str = "(- 9223372036854775808)";
 const I64_MAX_STR: &str = "9223372036854775807";
 const TWO_63: &str = "9223372036854775808";
 const TWO_64: &str = "18446744073709551616";
+const MAX_PATHS: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyStatus {
@@ -462,6 +464,7 @@ fn verify_fn(
         },
         fresh_counter: 0,
         inline_depth: 0,
+        expanding_enums: BTreeSet::new(),
         conditions_of: Vec::new(),
         obligations: Vec::new(),
         unsupported_reason: None,
