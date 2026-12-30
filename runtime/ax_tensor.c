@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Noreturn void axiom_integer_fault(int fault);
+_Noreturn void axiom_fault(int fault);
 
 // Proving the full extent at construction bounds every in-range row-major index.
 static int ax_tensor_bytes(uint64_t rows, uint64_t cols, size_t elem, size_t* bytes) {
@@ -17,7 +17,7 @@ static int ax_tensor_bytes(uint64_t rows, uint64_t cols, size_t elem, size_t* by
 
 static size_t ax_float_bytes(uint64_t rows, uint64_t cols) {
     size_t bytes;
-    if (!ax_tensor_bytes(rows, cols, sizeof(float), &bytes)) axiom_integer_fault(1);
+    if (!ax_tensor_bytes(rows, cols, sizeof(float), &bytes)) axiom_fault(1);
     return bytes;
 }
 
@@ -50,12 +50,12 @@ static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_ini
     AxTensorBox* box = ax_arena_alloc_aligned(sizeof(*box), _Alignof(AxTensorBox));
     int arena = box != NULL;
     if (!arena) box = calloc(1, sizeof(*box));
-    if (!box) axiom_integer_fault(1);
+    if (!box) axiom_fault(1);
     AxTensor* t = &box->base;
     t->data = ax_tensor_buffer(bytes, arena, zero_init);
     if (!t->data) {
         if (!arena) free(box);
-        axiom_integer_fault(1);
+        axiom_fault(1);
     }
     t->rows = rows;
     t->cols = cols;
@@ -333,7 +333,7 @@ static size_t ax_alloc_q4(AxTensor* t) {
     if (!ax_tensor_bytes(t->rows, t->q4_blocks_per_row, sizeof(AxQ4Block), &bytes) ||
         !(t->q4_data = ax_tensor_buffer(bytes, t->is_arena, 0))) {
         axiom_tensor_drop(t);
-        axiom_integer_fault(1);
+        axiom_fault(1);
     }
     return bytes;
 }
@@ -513,7 +513,7 @@ void* axiom_kv_new(uint64_t max_seq, uint64_t head_dim) {
     if (!head_dim) head_dim = 1;
     size_t bytes = ax_float_bytes(max_seq, head_dim);
     AxKvCache* kv = calloc(1, sizeof(*kv));
-    if (!kv) axiom_integer_fault(1);
+    if (!kv) axiom_fault(1);
     kv->max_seq = max_seq;
     kv->head_dim = head_dim;
     kv->k_data = calloc(1, bytes);
@@ -522,7 +522,7 @@ void* axiom_kv_new(uint64_t max_seq, uint64_t head_dim) {
         free(kv->k_data);
         free(kv->v_data);
         free(kv);
-        axiom_integer_fault(1);
+        axiom_fault(1);
     }
     ax_mem_track_alloc();
     return kv;
@@ -567,7 +567,7 @@ void* axiom_kv_attend(void* kvp, void* qp) {
     float* scores = (float*)malloc(ax_float_bytes(S, 1));
     if (!scores) {
         axiom_tensor_drop(out);
-        axiom_integer_fault(1);
+        axiom_fault(1);
     }
     for (uint64_t qi = 0; qi < Q; qi++) {
         const float* qr = q->data + qi * D;
@@ -680,9 +680,9 @@ static int ax_gguf_rehash_meta(AxGguf* g) {
 static void* ax_gguf_grow(void* array, size_t* capacity, size_t elem) {
     size_t next = 8, bytes;
     if ((*capacity && __builtin_mul_overflow(*capacity, 2, &next)) ||
-        !ax_tensor_bytes(next, 1, elem, &bytes)) axiom_integer_fault(1);
+        !ax_tensor_bytes(next, 1, elem, &bytes)) axiom_fault(1);
     void* p = realloc(array, bytes);
-    if (!p) axiom_integer_fault(1);
+    if (!p) axiom_fault(1);
     *capacity = next;
     return p;
 }
@@ -691,7 +691,7 @@ static AxGgufEntry* ax_gguf_entry(AxGguf* g, const char* name) {
     if (g->count == g->capacity)
         g->entries = ax_gguf_grow(g->entries, &g->capacity, sizeof(*g->entries));
     char* copy = ax_strdup(name);
-    if (!copy) axiom_integer_fault(1);
+    if (!copy) axiom_fault(1);
     AxGgufEntry* e = &g->entries[g->count++];
     *e = (AxGgufEntry){.name = copy};
     return e;
@@ -699,7 +699,7 @@ static AxGgufEntry* ax_gguf_entry(AxGguf* g, const char* name) {
 
 void* axiom_gguf_new(void) {
     AxGguf* g = calloc(1, sizeof(*g));
-    if (!g) axiom_integer_fault(1);
+    if (!g) axiom_fault(1);
     ax_mem_track_alloc();
     return g;
 }
@@ -751,7 +751,7 @@ static int ax_gguf_set_meta(AxGguf* g, const char* key, uint64_t value) {
 }
 
 void axiom_gguf_set_meta_u64(void* gp, const char* key, uint64_t value) {
-    if (!ax_gguf_set_meta(gp, key, value)) axiom_integer_fault(1);
+    if (!ax_gguf_set_meta(gp, key, value)) axiom_fault(1);
 }
 
 uint64_t axiom_gguf_get_meta_u64(void* gp, const char* key) {

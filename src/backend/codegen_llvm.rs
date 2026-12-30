@@ -455,8 +455,7 @@ pub fn emit_llvm_ir_with_debug(
         ));
     }
     header.push_str("declare i32 @printf(ptr, ...)\n");
-    header.push_str("declare void @exit(i32)\n");
-    header.push_str("declare void @axiom_integer_fault(i32) cold noreturn\n");
+    header.push_str("declare void @axiom_fault(i32) cold noreturn\n");
     for op in ["uadd", "usub", "umul", "sadd", "ssub", "smul"] {
         header.push_str(&format!(
             "declare {{ i64, i1 }} @llvm.{op}.with.overflow.i64(i64, i64)\n"
@@ -474,8 +473,6 @@ pub fn emit_llvm_ir_with_debug(
     let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
     let (ret_i64_esc, ret_i64_len) = llvm_escape_cstr("[Axiom Native] %lld\n");
     let (ret_f64_esc, ret_f64_len) = llvm_escape_cstr("[Axiom Native] %.6g\n");
-    let (panic_esc, panic_len) = llvm_escape_cstr("[Axiom Panic] arithmetic overflow!\n");
-    let (oob_esc, oob_len) = llvm_escape_cstr("[Axiom Panic] Vec index out of bounds!\n");
     header.push_str(&format!(
         "@.fmt_ret_u64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_len, ret_esc
@@ -488,14 +485,6 @@ pub fn emit_llvm_ir_with_debug(
         "@.fmt_ret_f64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_f64_len, ret_f64_esc
     ));
-    header.push_str(&format!(
-        "@.fmt_panic = private unnamed_addr constant [{} x i8] c\"{}\"\n",
-        panic_len, panic_esc
-    ));
-    header.push_str(&format!(
-        "@.fmt_oob = private unnamed_addr constant [{} x i8] c\"{}\"\n",
-        oob_len, oob_esc
-    ));
     for (idx, s) in cg.str_lits.iter().enumerate() {
         let (escaped, byte_len) = llvm_escape_cstr(s);
         header.push_str(&format!(
@@ -505,21 +494,9 @@ pub fn emit_llvm_ir_with_debug(
     }
     header.push('\n');
 
-    // Runtime helpers (panic, deterministic clock, deterministic xorshift64* rng, audit receipt)
+    // Runtime helpers (deterministic clock, deterministic xorshift64* rng, audit receipt)
     header.push_str(
-        "define internal void @__axiom_panic_overflow() cold noreturn {\n\
-         entry:\n\
-           call i32 (ptr, ...) @printf(ptr @.fmt_panic)\n\
-           call void @exit(i32 101)\n\
-           unreachable\n\
-         }\n\n\
-         define internal void @__axiom_panic_oob() cold noreturn {\n\
-         entry:\n\
-           call i32 (ptr, ...) @printf(ptr @.fmt_oob)\n\
-           call void @exit(i32 102)\n\
-           unreachable\n\
-         }\n\n\
-         define internal i64 @__axiom_audit_next() {\n\
+        "define internal i64 @__axiom_audit_next() {\n\
          entry:\n\
            %c = load i64, ptr @__axiom_audit_seq\n\
            %n = add i64 %c, 1\n\
@@ -1477,7 +1454,7 @@ mod tests {
             assert!(ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64")));
         }
         for fault in 1..=3 {
-            assert!(ir.contains(&format!("call void @axiom_integer_fault(i32 {fault})")));
+            assert!(ir.contains(&format!("call void @axiom_fault(i32 {fault})")));
         }
         assert!(ir.contains("mul i64 %arg_x, %arg_y"));
 
@@ -1501,7 +1478,7 @@ mod tests {
         )
         .unwrap();
         let (ir, ..) = emit_llvm_ir(&module, &BTreeSet::new()).unwrap();
-        let guards = ir.matches("call void @axiom_integer_fault(i32 3)").count();
+        let guards = ir.matches("call void @axiom_fault(i32 3)").count();
         assert_eq!(guards, 2);
         for op in ["sdiv", "srem"] {
             let line = ir

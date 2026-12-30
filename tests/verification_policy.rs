@@ -99,15 +99,18 @@ fn unchecked_caller_still_enforces_the_callees_preconditions() {
     let (_, error) = cli(bad, &["run"], 2);
     assert!(error.contains("requires violated"), "{error}");
 
-    for args in [
-        &["build", "--target", "native", "-o", "./program", "--run"][..],
+    for (args, exit) in [
+        (
+            &["build", "--target", "native", "-o", "./program", "--run"][..],
+            102,
+        ),
         #[cfg(any(
             all(target_os = "macos", target_arch = "aarch64"),
             all(target_os = "linux", target_arch = "x86_64")
         ))]
-        &["run", "--jit"],
+        (&["run", "--jit"], 1),
     ] {
-        cli(bad, args, 102);
+        cli(bad, args, exit);
         let (out, _) = cli(&good, args, 0);
         assert!(out.trim_end().ends_with(" 4"), "{args:?}: {out}");
     }

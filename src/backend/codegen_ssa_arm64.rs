@@ -1951,7 +1951,7 @@ pub(super) fn jit_fault_stub(words: &mut Vec<u32>, fault: Fault) {
     emit_imm64_reg(
         words,
         16,
-        crate::backend::jit_rt::axiom_integer_fault as *const () as usize as u64,
+        crate::backend::jit_rt::axiom_fault as *const () as usize as u64,
     );
     words.push(enc_blr(16));
 }

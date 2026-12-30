@@ -193,7 +193,7 @@ impl LlvmCodegen<'_> {
         ir.push_str(&format!(
             "  br i1 {condition}, label %{trap}, label %{ok}\n\n\
              {trap}:\n\
-             \x20 call void @axiom_integer_fault(i32 {})\n\
+             \x20 call void @axiom_fault(i32 {})\n\
              \x20 unreachable\n\n\
              {ok}:\n",
             fault as u8,
@@ -327,10 +327,22 @@ impl LlvmCodegen<'_> {
                    {} = icmp ult i64 {}, {}\n\
                    br i1 {}, label %{}, label %{}\n\n\
                  {}:\n\
-                   call void @__axiom_panic_oob()\n\
+                   call void @axiom_fault(i32 {})\n\
                    unreachable\n\n\
                  {}:\n",
-                len_p, h, len, len_p, ok, idx, len, ok, l_ok, l_oob, l_oob, l_ok
+                len_p,
+                h,
+                len,
+                len_p,
+                ok,
+                idx,
+                len,
+                ok,
+                l_ok,
+                l_oob,
+                l_oob,
+                Fault::Index as u8,
+                l_ok
             ));
         }
         let data = self.tmp();
@@ -365,10 +377,22 @@ impl LlvmCodegen<'_> {
                    {} = icmp ult i64 {}, {}\n\
                    br i1 {}, label %{}, label %{}\n\n\
                  {}:\n\
-                   call void @__axiom_panic_oob()\n\
+                   call void @axiom_fault(i32 {})\n\
                    unreachable\n\n\
                  {}:\n",
-                len_p, h, len, len_p, ok, idx, len, ok, l_ok, l_oob, l_oob, l_ok
+                len_p,
+                h,
+                len,
+                len_p,
+                ok,
+                idx,
+                len,
+                ok,
+                l_ok,
+                l_oob,
+                l_oob,
+                Fault::Index as u8,
+                l_ok
             ));
         }
         let data = self.tmp();

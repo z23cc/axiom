@@ -6,6 +6,7 @@
 //!   extern calls, arena, match) hit `emit_full_ssa_body` on the same `SsaFn` IR.
 
 use super::*;
+use crate::backend::integer::Fault;
 use crate::ssa::{BlockId, SsaFn, SsaOp, SsaTableOp, SsaType, SsaWorkerKind, Terminator, ValueId};
 use std::fmt::Write;
 
@@ -1328,13 +1329,17 @@ impl LlvmCodegen<'_> {
                 let l_ok = self.lbl("assert_ok");
                 let l_fail = self.lbl("assert_fail");
                 ir.push_str(&format!(
-                    "  br i1 {}, label %{l_ok}, label %{l_fail}\n\n{l_fail}:\n  call void @exit(i32 102)\n  unreachable\n\n{l_ok}:\n",
-                    c.reg
+                    "  br i1 {}, label %{l_ok}, label %{l_fail}\n\n{l_fail}:\n  call void @axiom_fault(i32 {})\n  unreachable\n\n{l_ok}:\n",
+                    c.reg,
+                    Fault::Assertion as u8,
                 ));
                 Ok("0".into())
             }
             SsaOp::Trap => {
-                ir.push_str("  call void @__axiom_panic_overflow()\n");
+                ir.push_str(&format!(
+                    "  call void @axiom_fault(i32 {})\n",
+                    Fault::Declared as u8
+                ));
                 Ok("0".into())
             }
             SsaOp::GlobalClockNow => {

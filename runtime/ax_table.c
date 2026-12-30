@@ -16,7 +16,7 @@ typedef struct AxTables {
 } AxTables;
 
 extern AxTables** axiom_table_slot(void);
-extern _Noreturn void axiom_integer_fault(int);
+extern _Noreturn void axiom_fault(int);
 
 // Keep a row operation atomic with respect to concurrent growth, even when a
 // different table forces the registry itself to move.
@@ -24,7 +24,7 @@ static pthread_mutex_t tables_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static _Noreturn void fail(int code) {
     pthread_mutex_unlock(&tables_lock);
-    axiom_integer_fault(code);
+    axiom_fault(code);
 }
 
 static AxTable* acquire(uint64_t id, uint64_t width) {

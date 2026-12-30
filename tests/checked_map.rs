@@ -99,7 +99,6 @@ fn checked_and_wrapping_maps_match_across_engines() {
 
 #[test]
 fn jit_map_checks_the_first_invalid_read_or_write() {
-    // Only run bounds failures in child processes. Native bounds checks exit.
     let overflow = SOURCE.replace("{ 11 }", "{ 18446744073709551615 }");
     for (program, expected) in [
         (
@@ -115,7 +114,7 @@ fn jit_map_checks_the_first_invalid_read_or_write() {
             "Vec index 20 out of bounds (len=20)",
         ),
     ] {
-        let (out, err) = support::cli(&program, &["run", "--jit"], 102);
+        let (out, err) = support::cli(&program, &["run", "--jit"], 1);
         assert!(err.contains(expected), "{program} {out} {err}");
     }
 }

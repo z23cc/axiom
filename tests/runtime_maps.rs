@@ -117,7 +117,7 @@ fn excessive_capacity_is_rejected_before_allocation() {
         let src = format!(
             "module huge\nfn main() -> u64 {{ let m = {ty}.with_capacity(u64.MAX); m.len() }}"
         );
-        let (_, err) = support::cli(&src, &["run", "--jit"], 102);
+        let (_, err) = support::cli(&src, &["run", "--jit"], 1);
         assert!(err.contains("Map allocation failed"), "{err}");
     }
 }

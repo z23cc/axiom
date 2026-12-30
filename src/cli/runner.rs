@@ -144,113 +144,35 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn rewrite_asserts_to_return_err(blk: &crate::ast::Block) -> crate::ast::Block {
-    use crate::ast::{BinOp, Block, Expr, Span, Stmt, UnaryOp};
-    let mut stmts = Vec::with_capacity(blk.stmts.len());
-    for st in &blk.stmts {
-        match st {
-            Stmt::ExprStmt {
-                expr: Expr::Call { callee, args, span },
-                ..
-            } if callee == "assert" && args.len() == 1 => {
-                stmts.push(Stmt::If {
-                    cond: Expr::Unary {
-                        op: UnaryOp::Not,
-                        expr: Box::new(args[0].expr.clone()),
-                        span: *span,
-                    },
-                    then_blk: Block {
-                        stmts: vec![Stmt::Return {
-                            value: Some(Expr::IntLit(1, *span)),
-                            span: *span,
-                        }],
-                        tail: None,
-                        span: *span,
-                    },
-                    else_blk: None,
-                    span: *span,
-                });
-            }
-            Stmt::ExprStmt {
-                expr: Expr::Call { callee, args, span },
-                ..
-            } if callee == "assert_eq" && args.len() == 2 => {
-                stmts.push(Stmt::If {
-                    cond: Expr::Binary {
-                        op: BinOp::Ne,
-                        lhs: Box::new(args[0].expr.clone()),
-                        rhs: Box::new(args[1].expr.clone()),
-                        span: *span,
-                    },
-                    then_blk: Block {
-                        stmts: vec![Stmt::Return {
-                            value: Some(Expr::IntLit(1, *span)),
-                            span: *span,
-                        }],
-                        tail: None,
-                        span: *span,
-                    },
-                    else_blk: None,
-                    span: *span,
-                });
-            }
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                span,
-            } => stmts.push(Stmt::If {
-                cond: cond.clone(),
-                then_blk: rewrite_asserts_to_return_err(then_blk),
-                else_blk: else_blk.as_ref().map(rewrite_asserts_to_return_err),
-                span: *span,
-            }),
-            Stmt::While {
-                cond,
-                invariants,
-                decreases,
-                body,
-                span,
-            } => stmts.push(Stmt::While {
-                cond: cond.clone(),
-                invariants: invariants.clone(),
-                decreases: decreases.clone(),
-                body: rewrite_asserts_to_return_err(body),
-                span: *span,
-            }),
-            other => stmts.push(other.clone()),
-        }
-    }
-    Block {
-        stmts,
-        tail: Some(Box::new(Expr::IntLit(0, Span::default()))),
-        span: blk.span,
-    }
-}
-
-fn try_run_test_jit(
+/// Run the unchanged body of a test natively. `false` leaves the verdict and its message to the
+/// interpreter: the test failed, or the JIT does not support the module.
+fn passes_with_jit(
     engine: &mut IncrementalJitEngine,
     m: &crate::ast::Module,
     t: &crate::ast::TestDef,
-) -> Option<bool> {
+) -> bool {
+    // Source code cannot name this function, so the test can still call its module's `main`.
+    const ENTRY: &str = "$test";
     if m.items.iter().any(|it| matches!(it, Item::Table(_))) {
-        return None;
+        return false;
+    }
+    let mut body = t.body.clone();
+    if let Some(last) = body.tail.take() {
+        let span = last.span();
+        body.stmts
+            .push(crate::ast::Stmt::ExprStmt { expr: *last, span });
     }
     let mut test_mod = m.clone();
-    test_mod
-        .items
-        .retain(|it| !matches!(it, Item::Fn(f) if f.name == "main"));
-    let body = rewrite_asserts_to_return_err(&t.body);
     test_mod.items.push(Item::Fn(crate::ast::FnDef {
         tier: crate::ast::Tier::Shared,
         reactive: false,
         memo: false,
         fast_math: false,
-        name: "main".into(),
+        name: ENTRY.into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),
         params: Vec::new(),
-        ret_ty: crate::ast::TypeExpr::U64,
+        ret_ty: crate::ast::TypeExpr::Unit,
         uses: vec![
             "Console".into(),
             "Clock".into(),
@@ -271,15 +193,7 @@ fn try_run_test_jit(
         span: t.span,
     }));
     let _hal = crate::backend::jit_rt::VirtualHalGuard::enter(0xA10_7E57);
-    match engine.run_incremental(&test_mod) {
-        Ok(res) => match res.value {
-            crate::codegen_arm64::JitValue::U64(0) | crate::codegen_arm64::JitValue::I64(0) => {
-                Some(true)
-            }
-            _ => Some(false),
-        },
-        Err(_) => None,
-    }
+    engine.run_incremental_entry(&test_mod, ENTRY).is_ok()
 }
 
 pub(super) fn run_axiom_tests(
@@ -337,16 +251,14 @@ pub(super) fn run_axiom_tests(
     for item in &ws.merged.items {
         if let Item::Test(t) = item {
             let tt = Instant::now();
-            if jit_flag {
-                if let Some(true) = try_run_test_jit(&mut jit_engine, &ws.merged, t) {
-                    passed += 1;
-                    println!(
-                        "  ✓ test \"{}\" [JIT] ... ok ({:.2} ms)",
-                        t.name,
-                        tt.elapsed().as_secs_f64() * 1000.0
-                    );
-                    continue;
-                }
+            if jit_flag && passes_with_jit(&mut jit_engine, &ws.merged, t) {
+                passed += 1;
+                println!(
+                    "  ✓ test \"{}\" [JIT] ... ok ({:.2} ms)",
+                    t.name,
+                    tt.elapsed().as_secs_f64() * 1000.0
+                );
+                continue;
             }
             let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
             match interp.run_test(t) {

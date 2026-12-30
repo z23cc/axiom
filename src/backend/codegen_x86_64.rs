@@ -974,10 +974,11 @@ impl X86Emitter {
                 super::codegen_ssa_x86_64::jit_fault_stub(&mut self.code, fault);
             } else if self.obj_mode {
                 self.emit(&[0x48, 0x83, 0xe4, 0xf0, 0xbf, fault as u8, 0, 0, 0]);
-                self.emit_x86_ext_rt_call("axiom_integer_fault")?;
+                self.emit_x86_ext_rt_call("axiom_fault")?;
             } else {
                 self.emit_write_literal(fault.message());
-                self.emit(&[0xb8, 60, 0, 0, 0, 0xbf, 101, 0, 0, 0, 0x0f, 0x05]);
+                let status = fault.exit_code();
+                self.emit(&[0xb8, 60, 0, 0, 0, 0xbf, status, 0, 0, 0, 0x0f, 0x05]);
             }
         }
         if self.needs_print_u64 {

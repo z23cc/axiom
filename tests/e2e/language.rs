@@ -1494,7 +1494,7 @@ fn main() -> u64 {
         let end = rest.find("\n}\n").unwrap_or(rest.len());
         let fn_ir = &rest[..end];
         assert!(
-            fn_ir.contains("@__axiom_panic_oob"),
+            fn_ir.contains("call void @axiom_fault(i32 8)"),
             "proven fn {fname} lost its bounds check:\n{fn_ir}"
         );
     }
@@ -3077,7 +3077,7 @@ fn main() -> u64 {
     let f_end = ir[f_start..].find("\n}\n").unwrap();
     let fill_ir = &ir[f_start..f_start + f_end];
     assert!(
-        !fill_ir.contains("@__axiom_panic_overflow"),
+        !fill_ir.contains("call void @axiom_fault(i32 1)"),
         "expected VRP to eliminate ALL overflow traps in fill loop:\n{fill_ir}"
     );
     assert!(

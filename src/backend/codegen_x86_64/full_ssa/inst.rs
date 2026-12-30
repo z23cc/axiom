@@ -1,8 +1,16 @@
 //! Instruction lowering for x86_64 Full-SSA (`SsaInst` -> AMD64/SSE2 machine bytes).
 
 use super::*;
+use crate::backend::integer::Fault;
 
 impl X86Emitter {
+    /// The rel32 of a jump to the cold code of `fault`.
+    fn emit_fault_target(&mut self, fault: Fault) {
+        self.call_patches
+            .push((self.code.len(), fault.label().into()));
+        self.emit_i32(0);
+    }
+
     pub(super) fn emit_full_ssa_inst(
         &mut self,
         inst: &SsaInst,
@@ -952,19 +960,12 @@ impl X86Emitter {
             }
             SsaOp::Assert { cond } => {
                 self.emit_load_val_word_rax(layout, *cond, 0);
-                self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x85]); // TEST RAX, RAX; JNZ ok
-                let j_ok = self.code.len();
-                self.emit_i32(0);
-                self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // MOV EAX, 60 (SYS_exit)
-                self.emit(&[0xbf, 0x66, 0x00, 0x00, 0x00]); // MOV EDI, 102
-                self.emit(&[0x0f, 0x05]); // SYSCALL
-                let ok_pos = self.code.len();
-                self.patch_rel32(j_ok, ok_pos);
+                self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // TEST RAX, RAX; JZ fault
+                self.emit_fault_target(Fault::Assertion);
             }
             SsaOp::Trap => {
-                self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]);
-                self.emit(&[0xbf, 0x66, 0x00, 0x00, 0x00]);
-                self.emit(&[0x0f, 0x05]);
+                self.emit(&[0xe9]); // JMP fault
+                self.emit_fault_target(Fault::Declared);
             }
             SsaOp::CtxLoad { ctx_ptr, idx, .. } => {
                 self.emit_load_val_word_r11(layout, *ctx_ptr, 0);

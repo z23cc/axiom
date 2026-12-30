@@ -12,7 +12,6 @@ use crate::frontend::fn_key::Digest;
 use crate::opt::mono::specialize_module;
 use crate::opt::ssa::SsaLowering;
 use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb, ModuleInput};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -56,19 +55,10 @@ pub struct IncrementalJitEngine {
 
 struct Refreshed {
     fn_names: Vec<String>,
-    main_tag: u8,
+    entry_tag: u8,
     cache_hits: usize,
     recompiled: usize,
     parallel_threads: usize,
-}
-
-fn module_needs_specialization(module: &Module) -> bool {
-    module.items.iter().any(|it| match it {
-        Item::Impl(_) => true,
-        Item::Fn(f) => !f.type_params.is_empty(),
-        Item::Struct(s) => !s.type_params.is_empty(),
-        _ => false,
-    })
 }
 
 /// Bring `cache` up to date for every function of `module`, compiling only those whose key
@@ -78,16 +68,15 @@ fn module_needs_specialization(module: &Module) -> bool {
 fn refresh<T: Send>(
     cache: &mut HashMap<String, CachedFn<T>>,
     module: &Module,
+    entry: &str,
     emit: impl Fn(&Module, &SsaLowering, &FnDef, Digest) -> Result<Option<CachedFn<T>>, String> + Sync,
 ) -> Result<Option<Refreshed>, String> {
-    let specialized: Cow<'_, Module> = if module_needs_specialization(module) {
-        let mut owned = module.clone();
-        let _ = specialize_module(&mut owned);
-        Cow::Owned(owned)
-    } else {
-        Cow::Borrowed(module)
-    };
-    let active = specialized.as_ref();
+    // Not an optimization. It checks the arguments of calls, inserts the drops and gives the
+    // meaning of the language to constructs that `SsaLowering` would read differently.
+    let mut active = module.clone();
+    specialize_module(&mut active);
+    let active = &active;
+    let entry_tag = super::jit_entry_kind(active, entry)?;
 
     let fns: Vec<&FnDef> = active
         .items
@@ -97,14 +86,6 @@ fn refresh<T: Send>(
             _ => None,
         })
         .collect();
-    if fns.is_empty() {
-        return Ok(None);
-    }
-    let main_fn = fns
-        .iter()
-        .find(|f| f.name == "main")
-        .ok_or("incremental JIT requires `fn main()`")?;
-    let main_tag = main_kind_tag_of(&main_fn.ret_ty);
 
     let lowering = SsaLowering::new(active);
     // `cache` is by name. As in the linked code, the last function with a name wins.
@@ -156,19 +137,10 @@ fn refresh<T: Send>(
     Ok(complete.then(|| Refreshed {
         cache_hits: fn_names.len() - recompiled,
         fn_names,
-        main_tag,
+        entry_tag,
         recompiled,
         parallel_threads,
     }))
-}
-
-fn main_kind_tag_of(ty: &TypeExpr) -> u8 {
-    match ty {
-        TypeExpr::I64 => 1,
-        TypeExpr::F64 => 2,
-        TypeExpr::Bool => 3,
-        _ => 0,
-    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -192,25 +164,38 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u32>>, String> {
+        self.compile_arm64_entry(module, "main")
+    }
+
+    fn compile_arm64_entry(
+        &mut self,
+        module: &Module,
+        entry: &str,
+    ) -> Result<Option<IncCompiledOutput<u32>>, String> {
         self.linked = None;
         let Some(Refreshed {
             fn_names,
-            main_tag,
+            entry_tag,
             cache_hits,
             recompiled,
             parallel_threads,
-        }) = refresh(&mut self.arm64_cache, module, |m, lowering, f, key| {
-            let Some(c) = compile_single_fn_arm64_jit(m, lowering, f, &key)? else {
-                return Ok(None);
-            };
-            Ok(Some(CachedFn {
-                key,
-                code: c.words,
-                call_patches: c.call_patches,
-                loops_unrolled: c.loops_unrolled,
-                _pinned_strings: c.pinned_strings,
-            }))
-        })?
+        }) = refresh(
+            &mut self.arm64_cache,
+            module,
+            entry,
+            |m, lowering, f, key| {
+                let Some(c) = compile_single_fn_arm64_jit(m, lowering, f, &key)? else {
+                    return Ok(None);
+                };
+                Ok(Some(CachedFn {
+                    key,
+                    code: c.words,
+                    call_patches: c.call_patches,
+                    loops_unrolled: c.loops_unrolled,
+                    _pinned_strings: c.pinned_strings,
+                }))
+            },
+        )?
         else {
             return Ok(None);
         };
@@ -225,37 +210,31 @@ impl IncrementalJitEngine {
         let mut all_patches: Vec<(usize, &str)> = Vec::new();
         let mut loops_unrolled = 0usize;
 
-        // C-ABI entry stub: STP X29, X30, [SP, #-16]!; BL main; LDP X29, X30, [SP], #16; RET
+        // C-ABI entry stub: STP X29, X30, [SP, #-16]!; BL entry; LDP X29, X30, [SP], #16; RET
         words.push(0xa9bf_7bfd);
-        let main_bl_site = words.len();
+        all_patches.push((words.len(), entry));
         words.push(0x9400_0000);
         words.push(0xa8c1_7bfd);
         words.push(0xd65f_03c0);
 
         for name in &fn_names {
-            let entry = &self.arm64_cache[name];
+            let cached = &self.arm64_cache[name];
             let base = words.len();
             fn_offsets.insert(name.as_str(), base);
-            words.extend_from_slice(&entry.code);
-            for (rel, callee) in &entry.call_patches {
+            words.extend_from_slice(&cached.code);
+            for (rel, callee) in &cached.call_patches {
                 all_patches.push((base + *rel, callee.as_str()));
             }
-            loops_unrolled += entry.loops_unrolled;
+            loops_unrolled += cached.loops_unrolled;
         }
 
-        // Patch BL main & all inter-function BL relocations!
+        // Patch all inter-function BL relocations!
         for fault in super::integer::Fault::ALL {
             if all_patches.iter().any(|(_, name)| *name == fault.label()) {
                 fn_offsets.insert(fault.label(), words.len());
                 super::codegen_ssa_arm64::jit_fault_stub(&mut words, fault);
             }
         }
-        let main_off = *fn_offsets
-            .get("main")
-            .ok_or_else(|| "missing `main` offset".to_string())?;
-        let main_delta = (main_off as isize - main_bl_site as isize) as i32;
-        words[main_bl_site] = 0x9400_0000 | ((main_delta as u32) & 0x03ff_ffff);
-
         for (site, callee) in all_patches {
             let target = *fn_offsets
                 .get(callee)
@@ -268,7 +247,7 @@ impl IncrementalJitEngine {
         self.cumulative_recompiles += recompiled;
         Ok(Some((
             words,
-            main_tag,
+            entry_tag,
             fn_names.len(),
             cache_hits,
             recompiled,
@@ -283,14 +262,22 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u8>>, String> {
+        self.compile_x86_64_entry(module, "main")
+    }
+
+    fn compile_x86_64_entry(
+        &mut self,
+        module: &Module,
+        entry: &str,
+    ) -> Result<Option<IncCompiledOutput<u8>>, String> {
         self.linked = None;
         let Some(Refreshed {
             fn_names,
-            main_tag,
+            entry_tag,
             cache_hits,
             recompiled,
             parallel_threads,
-        }) = refresh(&mut self.x86_cache, module, |m, lowering, f, key| {
+        }) = refresh(&mut self.x86_cache, module, entry, |m, lowering, f, key| {
             let Some(c) = compile_single_fn_x86_64_jit(m, lowering, f, &key)? else {
                 return Ok(None);
             };
@@ -316,21 +303,21 @@ impl IncrementalJitEngine {
         let mut all_patches: Vec<(usize, &str)> = Vec::new();
         let mut loops_unrolled = 0usize;
 
-        // C-ABI entry stub: SUB RSP, 8; CALL main; ADD RSP, 8; RET
+        // C-ABI entry stub: SUB RSP, 8; CALL entry; ADD RSP, 8; RET
         bytes.extend_from_slice(&[0x48, 0x83, 0xec, 0x08, 0xe8]);
-        let main_rel = bytes.len();
+        all_patches.push((bytes.len(), entry));
         bytes.extend_from_slice(&[0, 0, 0, 0]);
         bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08, 0xc3]);
 
         for name in &fn_names {
-            let entry = &self.x86_cache[name];
+            let cached = &self.x86_cache[name];
             let base = bytes.len();
             fn_offsets.insert(name.as_str(), base);
-            bytes.extend_from_slice(&entry.code);
-            for (rel, callee) in &entry.call_patches {
+            bytes.extend_from_slice(&cached.code);
+            for (rel, callee) in &cached.call_patches {
                 all_patches.push((base + *rel, callee.as_str()));
             }
-            loops_unrolled += entry.loops_unrolled;
+            loops_unrolled += cached.loops_unrolled;
         }
 
         for fault in super::integer::Fault::ALL {
@@ -339,12 +326,6 @@ impl IncrementalJitEngine {
                 super::codegen_ssa_x86_64::jit_fault_stub(&mut bytes, fault);
             }
         }
-        let main_off = *fn_offsets
-            .get("main")
-            .ok_or_else(|| "missing `main` offset".to_string())?;
-        let rmain = (main_off as isize) - ((main_rel + 4) as isize);
-        bytes[main_rel..main_rel + 4].copy_from_slice(&(rmain as i32).to_le_bytes());
-
         for (site, callee) in all_patches {
             let target = *fn_offsets
                 .get(callee)
@@ -357,7 +338,7 @@ impl IncrementalJitEngine {
         self.cumulative_recompiles += recompiled;
         Ok(Some((
             bytes,
-            main_tag,
+            entry_tag,
             fn_names.len(),
             cache_hits,
             recompiled,
@@ -370,7 +351,15 @@ impl IncrementalJitEngine {
     /// `mmap(RWX)` on Linux x86_64), seamlessly falling back to the full JIT compiler for
     /// non-SSA-direct modules (GPU, HttpRouter, GGUF, etc.)!
     pub fn run_incremental(&mut self, module: &Module) -> Result<IncrementalRunResult, String> {
-        self.run_impl(ModuleInput::Borrowed(module))
+        self.run_incremental_entry(module, "main")
+    }
+
+    pub(crate) fn run_incremental_entry(
+        &mut self,
+        module: &Module,
+        entry: &str,
+    ) -> Result<IncrementalRunResult, String> {
+        self.run_impl(ModuleInput::Borrowed(module), entry)
     }
 
     #[cfg(any(
@@ -380,7 +369,9 @@ impl IncrementalJitEngine {
     fn prepare_native(
         &mut self,
         input: &mut ModuleInput<'_>,
+        entry: &str,
     ) -> Result<Option<NativeImage>, String> {
+        // An inline source always runs its `main`, so its image does not name the entry.
         if let (ModuleInput::Inline { source: owner, .. }, Some((previous, image))) =
             (&*input, &self.linked)
         {
@@ -390,9 +381,9 @@ impl IncrementalJitEngine {
             }
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let built = self.compile_arm64_incremental(input.module()?)?;
+        let built = self.compile_arm64_entry(input.module()?, entry)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let built = self.compile_x86_64_incremental(input.module()?)?;
+        let built = self.compile_x86_64_entry(input.module()?, entry)?;
         let Some((code, tag, n, hits, dirty, threads, loops)) = built else {
             return Ok(None);
         };
@@ -404,7 +395,11 @@ impl IncrementalJitEngine {
         Ok(Some((code, tag, n, hits, dirty, threads, loops)))
     }
 
-    fn run_impl(&mut self, mut input: ModuleInput<'_>) -> Result<IncrementalRunResult, String> {
+    fn run_impl(
+        &mut self,
+        mut input: ModuleInput<'_>,
+        entry: &str,
+    ) -> Result<IncrementalRunResult, String> {
         self.total_runs += 1;
         let t_total = Instant::now();
 
@@ -435,13 +430,13 @@ impl IncrementalJitEngine {
             let t_comp = Instant::now();
             if let Some((
                 words,
-                main_tag,
+                entry_tag,
                 total_fns,
                 cache_hits,
                 recompiled_fns,
                 parallel_threads,
                 loops_unrolled,
-            )) = self.prepare_native(&mut input)?
+            )) = self.prepare_native(&mut input, entry)?
             {
                 let compile_us = t_comp.elapsed().as_micros();
                 let code_bytes = words.len() * 4;
@@ -478,7 +473,7 @@ impl IncrementalJitEngine {
                     munmap(ptr, map_sz);
                 }
                 let raw_ret = raw_ret?;
-                let value = match main_tag {
+                let value = match entry_tag {
                     1 => JitValue::I64(raw_ret as i64),
                     2 => JitValue::F64(f64::from_bits(raw_ret)),
                     3 => JitValue::Bool(raw_ret != 0),
@@ -524,13 +519,13 @@ impl IncrementalJitEngine {
             let t_comp = Instant::now();
             if let Some((
                 bytes,
-                main_tag,
+                entry_tag,
                 total_fns,
                 cache_hits,
                 recompiled_fns,
                 parallel_threads,
                 loops_unrolled,
-            )) = self.prepare_native(&mut input)?
+            )) = self.prepare_native(&mut input, entry)?
             {
                 let compile_us = t_comp.elapsed().as_micros();
                 let map_sz = bytes.len().max(16).div_ceil(4096) * 4096;
@@ -559,7 +554,7 @@ impl IncrementalJitEngine {
                     munmap(ptr, map_sz);
                 }
                 let raw_ret = raw_ret?;
-                let value = match main_tag {
+                let value = match entry_tag {
                     1 => JitValue::I64(raw_ret as i64),
                     2 => JitValue::F64(f64::from_bits(raw_ret)),
                     3 => JitValue::Bool(raw_ret != 0),
@@ -583,7 +578,7 @@ impl IncrementalJitEngine {
 
         // Seamless fallback to full JIT compiler (supports Metal 3 GPU, pthreads, GGUF, HttpRouter!)
         let module = input.module()?;
-        let res = crate::backend::codegen_x86_64::jit_run_native(module)?;
+        let res = crate::backend::codegen_x86_64::jit_run_native_entry(module, entry)?;
         Ok(IncrementalRunResult {
             value: res.value,
             total_fns: module
@@ -645,7 +640,7 @@ impl AxiomDaemonEngine {
         {
             return Err(format!("{}: {}", v.fn_name, v.status.as_str()));
         }
-        self.jit.run_impl(m)
+        self.jit.run_impl(m, "main")
     }
 
     pub fn check_source_incremental(
@@ -713,7 +708,7 @@ impl AxiomDaemonEngine {
                             false,
                         );
                     }
-                    match self.jit.run_impl(m) {
+                    match self.jit.run_impl(m, "main") {
                         Ok(r) => (
                             format!(
                                 "{{\"ok\":true,\"value\":{},\"compile_us\":{},\"exec_ns\":{},\"cache_hits\":{},\"recompiled_fns\":{},\"parallel_threads\":{},\"z3_cache_hits\":{},\"z3_invocations\":{}}}\n",

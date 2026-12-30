@@ -1315,10 +1315,10 @@ impl Arm64Emitter {
                 super::codegen_ssa_arm64::jit_fault_stub(&mut self.words, fault);
             } else if self.obj_mode {
                 self.emit_imm64(fault as u64);
-                self.emit_ext_rt_call("axiom_integer_fault")?;
+                self.emit_ext_rt_call("axiom_fault")?;
             } else {
                 self.emit_write_literal(fault.message());
-                self.emit_imm64(101);
+                self.emit_imm64(fault.exit_code().into());
                 self.emit(0xd280_0030);
                 self.emit(0xd400_1001);
             }

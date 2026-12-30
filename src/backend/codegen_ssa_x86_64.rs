@@ -1425,7 +1425,7 @@ pub(super) fn jit_fault_stub(code: &mut Vec<u8>, fault: Fault) {
     emit_mov_ri64(
         code,
         RAX,
-        crate::backend::jit_rt::axiom_integer_fault as *const () as usize as u64,
+        crate::backend::jit_rt::axiom_fault as *const () as usize as u64,
     );
     code.extend_from_slice(&[0xff, 0xd0]);
 }

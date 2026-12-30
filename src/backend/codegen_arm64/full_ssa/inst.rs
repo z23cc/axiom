@@ -1,8 +1,14 @@
 //! Instruction lowering for ARM64 Full-SSA (`SsaInst` -> AArch64 machine words).
 
 use super::*;
+use crate::backend::integer::Fault;
 
 impl Arm64Emitter {
+    fn emit_fault(&mut self, fault: Fault) {
+        let site = self.emit(0x9400_0000); // BL, to the cold code of `fault`
+        self.call_patches.push((site, fault.label().into()));
+    }
+
     pub(super) fn emit_full_ssa_inst(
         &mut self,
         inst: &SsaInst,
@@ -1061,18 +1067,10 @@ impl Arm64Emitter {
             }
             SsaOp::Assert { cond } => {
                 self.emit_load_val_word(layout, *cond, 0, 0);
-                let j_ok = self.emit(0);
-                self.emit(0xd280_0cc0); // MOVZ X0, #102
-                self.emit(0xd280_0030); // MOVZ X16, #1 (SYS_exit)
-                self.emit(0xd400_1001); // SVC #0x80
-                let ok_pos = self.words.len();
-                self.words[j_ok] = enc_cbnz(0, j_ok, ok_pos);
+                self.emit(enc_cbnz(0, 0, 2));
+                self.emit_fault(Fault::Assertion);
             }
-            SsaOp::Trap => {
-                self.emit(0xd280_0cc0); // MOVZ X0, #102
-                self.emit(0xd280_0030); // MOVZ X16, #1 (SYS_exit)
-                self.emit(0xd400_1001); // SVC #0x80
-            }
+            SsaOp::Trap => self.emit_fault(Fault::Declared),
             SsaOp::CtxLoad { ctx_ptr, idx, .. } => {
                 self.emit_load_val_word(layout, *ctx_ptr, 0, 9);
                 self.emit(0xf940_0000 | (((*idx as u32) & 0xfff) << 10) | (9 << 5));

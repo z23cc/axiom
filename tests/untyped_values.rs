@@ -462,9 +462,8 @@ fn an_index_is_checked_when_its_name_or_the_one_of_its_vector_is_hidden() {
             "module m\nfn main() -> u64 {{ let v = [1, 9]; let mut sum = 0; \
             for i in 0..v.len() {{ {body} }} sum }}"
         );
-        for args in ENGINES.iter().chain(&[LLVM]) {
-            let native = args.len() > 1;
-            cli(&source, args, if native { 102 } else { 2 });
+        for (args, exit) in ENGINES.iter().zip([2, 1]).chain([(&LLVM, 102)]) {
+            cli(&source, args, exit);
         }
     }
 }

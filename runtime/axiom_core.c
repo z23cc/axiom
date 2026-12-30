@@ -6,6 +6,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,10 +31,11 @@ typedef struct {
     uint32_t* index;
 } AxJitHandle;
 
-enum { AX_JIT_INLINE_HANDLES = 8 };
+enum { AX_JIT_INLINE_HANDLES = 8, AX_FAULT_TEXT = 128 };
 
 typedef struct {
     _Atomic int code;
+    char text[AX_FAULT_TEXT];
     pthread_mutex_t lock;
     uint32_t count;
     uint32_t capacity;
@@ -113,19 +115,44 @@ static inline void ax_jit_propagate_fault(void) {
         siglongjmp(tl_jit_guard->target, 1);
 }
 
-_Noreturn void axiom_integer_fault(int fault) {
+// Every fault of compiled code ends here. A JIT invocation belongs to a tool that goes on, so it
+// returns the text of its first fault. A native program prints the text and exits with `status`.
+static _Noreturn void ax_fault(int status, const char* format, ...) {
+    char text[AX_FAULT_TEXT];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
     if (tl_jit_guard) {
+        AxJitFault* run = tl_jit_guard->fault;
         int expected = 0;
-        atomic_compare_exchange_strong_explicit(&tl_jit_guard->fault->code, &expected, fault,
-                                                memory_order_release, memory_order_relaxed);
+        // The entry reads the text after it has joined the thread that writes it.
+        if (atomic_compare_exchange_strong_explicit(&run->code, &expected, status,
+                                                    memory_order_release, memory_order_relaxed))
+            memcpy(run->text, text, sizeof(text));
         siglongjmp(tl_jit_guard->target, 1);
     }
-    const char *reason = fault == 1 ? "arithmetic overflow" :
-                         fault == 2 ? "arithmetic underflow" :
-                         fault == 4 ? "table index out of bounds" :
-                         fault == 5 ? "table capacity exceeded" : "division by zero";
-    fprintf(stderr, "[Axiom Panic] %s\n", reason);
-    exit(101);
+    fprintf(stderr, "[Axiom Panic] %s\n", text);
+    exit(status);
+}
+
+static _Noreturn void ax_index_fault(const char* access, uint64_t index, uint64_t len) {
+    ax_fault(102, "%s index %llu out of bounds (len=%llu)", access,
+             (unsigned long long)index, (unsigned long long)len);
+}
+
+// The numbers are those of `Fault` in src/backend/integer.rs and of ax_table.c.
+_Noreturn void axiom_fault(int fault) {
+    switch (fault) {
+    case 1: ax_fault(101, "arithmetic overflow");
+    case 2: ax_fault(101, "arithmetic underflow");
+    case 3: ax_fault(101, "division by zero");
+    case 4: ax_fault(101, "table index out of bounds");
+    case 5: ax_fault(101, "table capacity exceeded");
+    case 6: ax_fault(102, "assertion failed");
+    case 7: ax_fault(102, "declared failure");
+    default: ax_fault(102, "Vec index out of bounds");
+    }
 }
 
 #ifdef __APPLE__
@@ -732,7 +759,8 @@ static void ax_run_entry(uint64_t (*entry)(void), uint64_t* out, AxJitFault* fau
     tl_jit_guard = previous;
 }
 
-int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out) {
+// Returns 0, or another number with the reason in `text`, which has room for AX_FAULT_TEXT bytes.
+int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out, char* text) {
     AxJitHandle local[AX_JIT_INLINE_HANDLES];
     AxJitFault fault = { .code = 0, .lock = PTHREAD_MUTEX_INITIALIZER,
                          .count = 0, .capacity = AX_JIT_INLINE_HANDLES, .handles = local };
@@ -750,6 +778,7 @@ int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out) {
     // Only the failed invocation owns these handles. None can reach
     // the caller, and every task that could use one has joined.
     if (code) {
+        memcpy(text, fault.text, sizeof(fault.text));
         while (fault.count) {
             AxJitHandle h = fault.handles[--fault.count];
             h.drop(h.handle);
@@ -809,8 +838,7 @@ typedef struct {
 } AxVec;
 
 static _Noreturn void ax_vec_alloc_failed(void) {
-    fprintf(stderr, "[Axiom Panic] Vec allocation failed\n");
-    exit(102);
+    ax_fault(102, "Vec allocation failed");
 }
 
 // Grow the data buffer only. A tail allocation can use the rest of the current
@@ -818,10 +846,7 @@ static _Noreturn void ax_vec_alloc_failed(void) {
 static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_cap,
                          size_t elem_size, AxArenaFrame* arena) {
     // Leave room for slab alignment and keep doubling representable in uint64_t.
-    if (new_cap > PTRDIFF_MAX / elem_size) {
-        fprintf(stderr, "[Axiom Panic] Vec capacity overflow\n");
-        exit(102);
-    }
+    if (new_cap > PTRDIFF_MAX / elem_size) ax_fault(102, "Vec capacity overflow");
     size_t bytes = (size_t)new_cap * elem_size;
     void* next;
     if (arena) {
@@ -888,21 +913,13 @@ void axiom_vec_push(void* vp, uint64_t val) {
 
 uint64_t axiom_vec_get(void* vp, uint64_t idx) {
     AxVec* v = (AxVec*)vp;
-    if (!v || idx >= v->len) {
-        fprintf(stderr, "[Axiom Panic] Vec index %llu out of bounds (len=%llu)\n",
-                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
-        exit(102);
-    }
+    if (!v || idx >= v->len) ax_index_fault("Vec", idx, v ? v->len : 0);
     return v->data[idx];
 }
 
 void axiom_vec_set(void* vp, uint64_t idx, uint64_t val) {
     AxVec* v = (AxVec*)vp;
-    if (!v || idx >= v->len) {
-        fprintf(stderr, "[Axiom Panic] Vec set index %llu out of bounds (len=%llu)\n",
-                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
-        exit(102);
-    }
+    if (!v || idx >= v->len) ax_index_fault("Vec set", idx, v ? v->len : 0);
     v->data[idx] = val;
 }
 
@@ -1273,7 +1290,7 @@ uint64_t axiom_checked_reduce(const uint64_t *src, uint64_t n, uint64_t acc, uin
         __uint128_t sum = ((__uint128_t)(hi[0] + hi[1]) << 32) + lo[0] + lo[1];
         if (i < count) sum += src[i];
         if (sub ? sum > acc : sum > UINT64_MAX - acc)
-            axiom_integer_fault(sub ? 2 : 1);
+            axiom_fault(sub ? 2 : 1);
         acc = sub ? acc - (uint64_t)sum : acc + (uint64_t)sum;
         src += count;
         n -= count;
@@ -1325,7 +1342,7 @@ uint64_t axiom_checked_map_prefix(const uint64_t *a, const uint64_t *b, uint64_t
 void axiom_checked_map(const uint64_t *a, const uint64_t *b, uint64_t *dst,
                        uint64_t n, uint64_t sub) {
     if (axiom_checked_map_prefix(a, b, dst, n, sub) != n)
-        axiom_integer_fault(sub ? 2 : 1);
+        axiom_fault(sub ? 2 : 1);
 }
 
 // Called only for nonempty ranges. A later bounds failure must not mask
@@ -1354,7 +1371,7 @@ void axiom_checked_map_range(void *av, void *bv, void *dv,
     uint64_t value;
     if (flags & SUB ? __builtin_sub_overflow(x, y, &value)
                     : __builtin_add_overflow(x, y, &value))
-        axiom_integer_fault(flags & SUB ? 2 : 1);
+        axiom_fault(flags & SUB ? 2 : 1);
     axiom_vec_set(dst, start, value);
 }
 
@@ -1449,21 +1466,13 @@ void axiom_vec_u8_push(void* vp, uint64_t val) {
 
 uint64_t axiom_vec_u8_get(void* vp, uint64_t idx) {
     AxVecU8* v = (AxVecU8*)vp;
-    if (!v || idx >= v->len) {
-        fprintf(stderr, "[Axiom Panic] Vec<u8> index %llu out of bounds (len=%llu)\n",
-                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
-        exit(102);
-    }
+    if (!v || idx >= v->len) ax_index_fault("Vec<u8>", idx, v ? v->len : 0);
     return (uint64_t)v->data[idx];
 }
 
 void axiom_vec_u8_set(void* vp, uint64_t idx, uint64_t val) {
     AxVecU8* v = (AxVecU8*)vp;
-    if (!v || idx >= v->len) {
-        fprintf(stderr, "[Axiom Panic] Vec<u8> set index %llu out of bounds (len=%llu)\n",
-                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
-        exit(102);
-    }
+    if (!v || idx >= v->len) ax_index_fault("Vec<u8> set", idx, v ? v->len : 0);
     v->data[idx] = (uint8_t)val;
 }
 
@@ -1556,21 +1565,13 @@ void axiom_vec_f32_push(void* vp, double val) {
 
 double axiom_vec_f32_get(void* vp, uint64_t idx) {
     AxVecF32* v = (AxVecF32*)vp;
-    if (!v || idx >= v->len) {
-        fprintf(stderr, "[Axiom Panic] Vec<f32> index %llu out of bounds (len=%llu)\n",
-                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
-        exit(102);
-    }
+    if (!v || idx >= v->len) ax_index_fault("Vec<f32>", idx, v ? v->len : 0);
     return (double)v->data[idx];
 }
 
 void axiom_vec_f32_set(void* vp, uint64_t idx, double val) {
     AxVecF32* v = (AxVecF32*)vp;
-    if (!v || idx >= v->len) {
-        fprintf(stderr, "[Axiom Panic] Vec<f32> set index %llu out of bounds (len=%llu)\n",
-                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
-        exit(102);
-    }
+    if (!v || idx >= v->len) ax_index_fault("Vec<f32> set", idx, v ? v->len : 0);
     v->data[idx] = (float)val;
 }
 
@@ -1670,8 +1671,7 @@ typedef struct {
 } AxMapEntry;
 
 static _Noreturn void ax_map_alloc_failed(void) {
-    fprintf(stderr, "[Axiom Panic] Map allocation failed or capacity exceeded\n");
-    exit(102);
+    ax_fault(102, "Map allocation failed or capacity exceeded");
 }
 
 static inline uint64_t ax_swiss_next_pow2_for(uint64_t want_elems) {

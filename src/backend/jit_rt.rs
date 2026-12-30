@@ -5,11 +5,14 @@
 //! pointers so both Apple Silicon ARM64 `MAP_JIT` and Linux x86_64 `mmap(RWX)` JIT can invoke
 //! full native collections & GPU kernels in **< 1 ms compile time with ZERO LLVM / clang / ld**!
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
+
+/// The same constant as in runtime/axiom_core.c.
+const AX_FAULT_TEXT: usize = 128;
 
 extern "C" {
-    fn axiom_checked_entry(entry: extern "C" fn() -> u64, out: *mut u64) -> i32;
-    pub(super) fn axiom_integer_fault(fault: i32) -> !;
+    fn axiom_checked_entry(entry: extern "C" fn() -> u64, out: *mut u64, text: *mut c_char) -> i32;
+    pub(super) fn axiom_fault(fault: i32) -> !;
     pub fn malloc(size: usize) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
 
@@ -310,13 +313,12 @@ extern "C" {
 /// can then unmap its code on both the success and error paths.
 pub(crate) fn checked_entry(entry: extern "C" fn() -> u64) -> Result<u64, String> {
     let mut value = 0;
-    match unsafe { axiom_checked_entry(entry, &mut value) } {
+    let mut text: [c_char; AX_FAULT_TEXT] = [0; AX_FAULT_TEXT];
+    match unsafe { axiom_checked_entry(entry, &mut value, text.as_mut_ptr()) } {
         0 => Ok(value),
-        1 => Err("arithmetic overflow".into()),
-        2 => Err("arithmetic underflow".into()),
-        4 => Err("table index out of bounds".into()),
-        5 => Err("table capacity exceeded".into()),
-        _ => Err("division by zero".into()),
+        _ => Err(unsafe { CStr::from_ptr(text.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()),
     }
 }
 
@@ -336,7 +338,6 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_checked_reduce" => (axiom_checked_reduce as *const () as usize as u64, false),
         "axiom_checked_map" => (axiom_checked_map as *const () as usize as u64, false),
         "axiom_checked_map_range" => (axiom_checked_map_range as *const () as usize as u64, false),
-        "axiom_integer_fault" => (axiom_integer_fault as *const () as usize as u64, false),
         "axiom_vec_new" => (axiom_vec_new as *const () as usize as u64, false),
         "axiom_vec_with_capacity" => (axiom_vec_with_capacity as *const () as usize as u64, false),
         "axiom_vec_reserve" => (axiom_vec_reserve as *const () as usize as u64, false),
