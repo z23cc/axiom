@@ -626,7 +626,7 @@ impl X86Emitter {
         let compiled_chunks: Vec<Result<Vec<CompiledX86Fn>, String>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(n_threads);
             for chunk in misses.chunks(chunk_len) {
-                handles.push(s.spawn(move || {
+                let work = move || {
                     let mut scratch =
                         X86Emitter::new_scratch(layout_template.clone(), tables.clone(), jit_mode);
                     let mut out = Vec::with_capacity(chunk.len());
@@ -635,7 +635,9 @@ impl X86Emitter {
                         out.push(scratch.take_compiled_fn(f.name.clone()));
                     }
                     Ok(out)
-                }));
+                };
+                let thread = crate::parser::pass_thread().spawn_scoped(s, work);
+                handles.push(thread.expect("start a codegen thread"));
             }
             handles
                 .into_iter()

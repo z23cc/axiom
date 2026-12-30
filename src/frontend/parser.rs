@@ -32,6 +32,11 @@ pub fn parse_block_str(src: &str) -> Result<Block, ParseError> {
 pub const STACK_SIZE: usize = 64 << 20;
 const MAX_HEIGHT: usize = 500;
 
+/// A thread for a pass over the syntax tree or over the code made from it.
+pub(crate) fn pass_thread() -> std::thread::Builder {
+    std::thread::Builder::new().stack_size(STACK_SIZE)
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,

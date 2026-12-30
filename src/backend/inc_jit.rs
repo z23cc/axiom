@@ -113,7 +113,11 @@ fn refresh<T: Send>(
         std::thread::scope(|s| {
             let handles: Vec<_> = dirty
                 .chunks(dirty.len().div_ceil(parallel_threads))
-                .map(|chunk| s.spawn(|| chunk.iter().map(compile).collect::<Vec<_>>()))
+                .map(|chunk| {
+                    let work = || chunk.iter().map(compile).collect::<Vec<_>>();
+                    let thread = crate::parser::pass_thread().spawn_scoped(s, work);
+                    thread.expect("start a codegen thread")
+                })
                 .collect();
             let chunks: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
             let chunks: Result<Vec<_>, _> = chunks.into_iter().collect();
