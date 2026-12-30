@@ -43,7 +43,7 @@ impl LlvmCodegen<'_> {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let pred = match op {
                         BinOp::Eq => "oeq",
-                        BinOp::Ne => "one",
+                        BinOp::Ne => "une", // NaN compares unequal, including to itself.
                         BinOp::Lt => "olt",
                         BinOp::Le => "ole",
                         BinOp::Gt => "ogt",

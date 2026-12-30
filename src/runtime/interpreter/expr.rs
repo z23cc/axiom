@@ -590,8 +590,8 @@ impl<'a> Interpreter<'a> {
             let lf = l.as_f64().unwrap_or(0.0);
             let rf = r.as_f64().unwrap_or(0.0);
             return match op {
-                BinOp::Eq => Ok(Value::Bool((lf - rf).abs() < 1e-12)),
-                BinOp::Ne => Ok(Value::Bool((lf - rf).abs() >= 1e-12)),
+                BinOp::Eq => Ok(Value::Bool(lf == rf)),
+                BinOp::Ne => Ok(Value::Bool(lf != rf)),
                 BinOp::Lt => Ok(Value::Bool(lf < rf)),
                 BinOp::Le => Ok(Value::Bool(lf <= rf)),
                 BinOp::Gt => Ok(Value::Bool(lf > rf)),
