@@ -282,6 +282,31 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         Ok(())
     }
 
+    /// Evaluates the fields of a literal as they are written and returns them as they are declared.
+    fn lower_literal_fields(
+        &mut self,
+        what: &str,
+        declared: &[FieldDef],
+        written: &[(String, Expr)],
+        env: &mut BTreeMap<String, VarSlot>,
+        span: Span,
+    ) -> Result<Vec<ValueId>, String> {
+        let mut vals = vec![None; declared.len()];
+        for (name, value) in written {
+            let nth = declared
+                .iter()
+                .position(|field| &field.name == name)
+                .filter(|&nth| vals[nth].is_none())
+                .ok_or_else(|| format!("ssa lower: unknown or second field {what}.{name}"))?;
+            let val = self.lower_expr(value, env)?;
+            vals[nth] = Some(self.coerce(val, &declared[nth].ty, span));
+        }
+        let all = vals.into_iter().zip(declared).map(|(val, field)| {
+            val.ok_or_else(|| format!("ssa lower: missing field {what}.{}", field.name))
+        });
+        all.collect()
+    }
+
     pub(super) fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -528,25 +553,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
             }
             Expr::StructLit { name, fields, span } => {
-                let sdef = self
+                let sdef = *self
                     .module
                     .structs
                     .get(name.as_str())
-                    .cloned()
                     .ok_or_else(|| format!("ssa lower: unknown struct '{name}'"))?;
-                let mut fvals = Vec::with_capacity(sdef.fields.len());
-                for fdef in &sdef.fields {
-                    let fexpr = fields
-                        .iter()
-                        .find(|(k, _)| k == &fdef.name)
-                        .map(|(_, e)| e)
-                        .ok_or_else(|| {
-                            format!("ssa lower: missing field {}.{}", name, fdef.name)
-                        })?;
-                    let fv = self.lower_expr(fexpr, env)?;
-                    let cv = self.coerce(fv, &fdef.ty, *span);
-                    fvals.push(cv);
-                }
+                let fvals = self.lower_literal_fields(name, &sdef.fields, fields, env, *span)?;
                 Ok(self.emit_ty(
                     TypeExpr::Named(name.clone()),
                     SsaOp::StructInit {
@@ -562,28 +574,19 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 fields,
                 span,
             } => {
-                let ts = self
+                let ts = *self
                     .module
                     .typestates
                     .get(typestate.as_str())
-                    .cloned()
                     .ok_or_else(|| format!("ssa lower: unknown typestate '{typestate}'"))?;
                 let vidx = ts
                     .variants
                     .iter()
                     .position(|v| &v.name == variant)
                     .ok_or_else(|| format!("ssa lower: missing variant {typestate}.{variant}"))?;
-                let vdef = &ts.variants[vidx];
-                let mut fvals = Vec::with_capacity(vdef.fields.len());
-                for fdef in &vdef.fields {
-                    if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == &fdef.name) {
-                        let fv = self.lower_expr(fexpr, env)?;
-                        let cv = self.coerce(fv, &fdef.ty, *span);
-                        fvals.push(cv);
-                    } else {
-                        fvals.push(self.default_val(&fdef.ty, *span));
-                    }
-                }
+                let what = format!("{typestate}.{variant}");
+                let declared = &ts.variants[vidx].fields;
+                let fvals = self.lower_literal_fields(&what, declared, fields, env, *span)?;
                 Ok(self.emit_ty(
                     TypeExpr::Typestate(typestate.clone(), variant.clone()),
                     SsaOp::VariantInit {
