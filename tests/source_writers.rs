@@ -304,6 +304,77 @@ pub fn part(c: bool, d: u64) -> u64 ensures |r| { r <= 10 } { if c { 10 / d } el
     assert_none(faults);
 }
 
+/// A library and, in a folder beside it, a program that calls it in the wrong order. The library
+/// has a link to its own parent folder and one to nothing, and with `linked` one to the program.
+#[cfg(unix)]
+fn library_with_links(linked: bool) -> Folder {
+    use std::os::unix::fs::symlink;
+    let folder = Folder::new(&[
+        (
+            "lib/axiom.toml",
+            "[package]\nname = \"lib\"\nentry = \"src/lib.ax\"\n",
+        ),
+        ("lib/src/lib.ax", CLAMP),
+        (
+            "app/axiom.toml",
+            "[package]\nname = \"app\"\nentry = \"src/app.ax\"\n[dependencies]\nlib = { path = \"../lib/src/lib.ax\" }\n",
+        ),
+        (
+            "app/src/app.ax",
+            "module app\nimport lib;\nfn g() -> u64 { return clamp(1, 9, 3); }\n",
+        ),
+    ]);
+    symlink("..", folder.path("lib/src/up")).unwrap();
+    symlink("nowhere", folder.path("lib/src/gone.ax")).unwrap();
+    if linked {
+        symlink("../app/src", folder.path("lib/consumers")).unwrap();
+    }
+    folder
+}
+
+#[cfg(unix)]
+const CLAMP: &str = "module lib
+fn clamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { return lo; } if x > hi { return hi; } return x; }
+";
+
+#[cfg(unix)]
+#[test]
+fn a_caller_behind_a_link_keeps_a_function_as_it_is() {
+    let mut faults = Vec::new();
+    for command in ["infer-specs", "heal"] {
+        for linked in [true, false] {
+            let folder = library_with_links(linked);
+            assert!(folder.checks("app"));
+            let (code, out) = folder.axiom(&format!("{command} lib/src/lib.ax --write"));
+            let text = folder.read("lib/src/lib.ax");
+            let right = match linked {
+                true => code == Some(1) && out.contains("app.ax") && text == CLAMP,
+                // Nobody calls it here, so it gets the precondition that `g` does not meet.
+                false => code == Some(0) && text.contains("requires { lo <= hi }"),
+            };
+            if !right {
+                faults.push(format!(
+                    "{command}, linked: {linked}: exit {code:?}\n{out}\n{text}"
+                ));
+            }
+        }
+    }
+    assert_none(faults);
+}
+
+#[cfg(unix)]
+#[test]
+fn impact_finds_a_caller_behind_a_link() {
+    let folder = library_with_links(true);
+    let (code, out) = folder.axiom("impact lib clamp --json");
+    assert_eq!(code, Some(0), "{out}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["direct_callers"], json!(["g"]), "{out}");
+    assert_eq!(report["defining_file"], "lib/src/lib.ax", "{out}");
+    // Each file once, whatever leads to it.
+    assert_eq!(report["files_scanned"], 2, "{out}");
+}
+
 #[test]
 fn qualified_calls_of_a_correct_project_stay_as_they_are() {
     let mut faults = Vec::new();

@@ -2383,6 +2383,89 @@ fn a_context_pack_finds_who_uses_the_focus_in_other_files() {
 }
 
 #[test]
+fn a_context_pack_tells_items_of_one_name_apart() {
+    let p = "module lib
+        pub struct P { x: u64 }
+        impl P { pub fn area(self) -> u64 { self.x } }
+    ";
+    let mut faults = Vec::new();
+    for (focus, shown, absent, lib, app) in [
+        (
+            "caller",
+            "pub fn total(a: u64) -> u64",
+            "fn total() -> u64",
+            "module lib
+            pub fn total(a: u64) -> u64 { a + 1 }",
+            "module app
+            import lib;
+            fn total() -> u64 { 2 }
+            fn caller(a: u64) -> u64 { lib::total(a) }",
+        ),
+        (
+            "mk",
+            "impl P {\n    fn area(self) -> u64;",
+            "fn other",
+            p,
+            "module app
+            import lib;
+            struct Q { y: u64 }
+            impl Q { fn area(self) -> u64 { self.y } }
+            fn mk(p: P) -> u64 { p.area() }
+            fn other() -> u64 { 1 }",
+        ),
+        (
+            "P.area",
+            "impl Q {\n    fn area(self) -> u64;",
+            "fn other",
+            p,
+            "module app
+            import lib;
+            struct Q { p: P }
+            impl Q { fn area(self) -> u64 { return self.p.area(); } }
+            fn other() -> u64 { 1 }",
+        ),
+        (
+            "A.get",
+            "[FOCUS]\nimpl A {\n    fn get(self) -> u64;",
+            "impl B",
+            "module lib
+            pub struct A { x: u64 }
+            impl A { pub fn get(self) -> u64 { self.x } }
+            pub struct B1 { y: u64 }
+            impl B1 { pub fn get(self) -> u64 { self.y } }",
+            "module app
+            import lib;
+            struct B2 { y: u64 }
+            impl B2 { fn get(self) -> u64 { self.y } }",
+        ),
+        (
+            "P.target",
+            "[FOCUS]\nimpl<T> P<T> {\n    fn target(self) -> u64;",
+            "fn other",
+            "module lib
+            pub struct P<T> { v: T, n: u64 }
+            impl<T> P<T> { pub fn target(self) -> u64 { self.n } }",
+            "module app
+            import lib;
+            fn other() -> u64 { 1 }",
+        ),
+    ] {
+        let root = temp_folder();
+        std::fs::write(root.join("lib.ax"), lib).unwrap();
+        std::fs::write(root.join("app.ax"), app).unwrap();
+        let ws = load_workspace(&root.join("app.ax")).unwrap();
+        let checked = acp::analyze_module(&ws.merged).tier0;
+        assert!(!checked.has_errors(), "{app}: {:?}", checked.diagnostics);
+        let text = build_workspace_context_pack(&root, Some(focus), 1)
+            .map_or_else(|why| why, |pack| pack.skeleton);
+        if !text.contains(shown) || text.contains(absent) {
+            faults.push(format!("{focus} of {app}:\n{text}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn heal_accepts_a_module_that_is_imported_under_another_name() {
     let root = temp_folder();
     let library = "module lib_a\npub fn half(n: u64, d: u64) -> u64 { n / d }\n";
