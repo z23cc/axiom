@@ -100,9 +100,9 @@ impl SsaType {
             TypeExpr::Bool => SsaType::Bool,
             TypeExpr::Str => SsaType::Str,
             TypeExpr::Unit => SsaType::Unit,
-            TypeExpr::Named(n) => SsaType::Ptr(n.clone()),
+            TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => SsaType::Ptr(n.clone()),
+            TypeExpr::Union(_) => SsaType::Agg(ty.clone()),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => Self::from_type_expr(inner),
-            _ => SsaType::U64,
         }
     }
 

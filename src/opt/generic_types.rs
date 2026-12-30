@@ -1012,7 +1012,7 @@ pub fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
 }
 
 /// The type `base<args>`. A container of `u64` is written without arguments.
-fn generic_instance(base: &str, args: &str) -> TypeExpr {
+pub(crate) fn generic_instance(base: &str, args: &str) -> TypeExpr {
     TypeExpr::Named(match (base, args) {
         ("Vec" | "Channel", "u64") | ("Map", "u64,u64") => base.into(),
         _ => format!("{base}<{args}>"),

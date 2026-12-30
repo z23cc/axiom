@@ -67,6 +67,7 @@ fn lower_high_level_constructs(m: &mut Module) -> MonoStats {
     // 3. Lower SoA `Vec<MyStruct>` (including nested structs, cross-fn params/returns, and concrete generic structs!)
     stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
     lower_refinement_types(m, &mut stats);
+    crate::opt::unions::join_states(m);
     // 4. The passes from here on see no closures, callbacks and effects.
     lower_closures(m, &mut stats);
     lower_ergonomics_and_bounds(m, &mut stats);

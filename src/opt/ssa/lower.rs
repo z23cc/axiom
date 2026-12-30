@@ -7,6 +7,7 @@ mod expr;
 mod extern_call;
 mod methods;
 mod parallel;
+mod patterns;
 mod promote;
 mod reduce;
 mod stmt;
@@ -136,6 +137,7 @@ fn lower_full(
         };
         ctx.set_term(ctx.cur_bb, Terminator::Return(rv));
     }
+    ctx.refuse_wide_unions()?;
 
     let mut extra = std::mem::take(&mut ctx.extra_workers);
     let mut ssa = SsaFn {
@@ -195,6 +197,25 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             totals: Vec::new(),
             turn: None,
         }
+    }
+
+    /// A union of types without a common representation is one word, and a struct or an enum does
+    /// not fit into it.
+    fn refuse_wide_unions(&self) -> Result<(), String> {
+        for inst in self.blocks.iter().flat_map(|block| &block.insts) {
+            let ty = self.val_ty(inst.id);
+            let TypeExpr::Union(parts) = &ty else {
+                continue;
+            };
+            if parts.iter().any(|part| self.packet_words(part).is_some()) {
+                return Err(format!(
+                    "ssa lower: line {}: a compiled program cannot hold a value of type `{}`; use an enum with a variant for each",
+                    inst.span.line,
+                    ty.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Leaves the arenas inside of the outer `depth` ones.

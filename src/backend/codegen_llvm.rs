@@ -1056,13 +1056,7 @@ impl LlvmCodegen<'_> {
                 }
             }
             TypeExpr::Typestate(ts, _) => format!("%ts.{}", ts),
-            TypeExpr::Union(alts) => {
-                if let Some(TypeExpr::Typestate(ts, _)) = alts.first() {
-                    format!("%ts.{}", ts)
-                } else {
-                    "i64".into()
-                }
-            }
+            TypeExpr::Union(_) => "i64".into(),
         }
     }
 

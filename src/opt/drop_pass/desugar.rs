@@ -252,26 +252,35 @@ pub(super) fn alpha_rename_expr(
         } => {
             alpha_rename_expr(scrutinee, used, rename, ip, counter);
             for arm in arms {
-                let mut arm_rename = rename.clone();
+                // The alternatives of a pattern share their names.
+                let mut names = BTreeMap::new();
                 fn rename_pat(
                     pat: &mut Pattern,
                     used: &mut BTreeSet<String>,
-                    arm_rename: &mut BTreeMap<String, String>,
+                    names: &mut BTreeMap<String, String>,
                     counter: &mut usize,
                 ) {
                     match pat {
                         Pattern::Bind(b) | Pattern::Variant { bind: Some(b), .. } => {
-                            bind(b, used, arm_rename, counter);
+                            if let Some(name) = names.get(b) {
+                                *b = name.clone();
+                                return;
+                            }
+                            let name = b.clone();
+                            bind(b, used, names, counter);
+                            names.insert(name, b.clone());
                         }
                         Pattern::Tuple(ps) | Pattern::Or(ps) => {
                             for p in ps {
-                                rename_pat(p, used, arm_rename, counter);
+                                rename_pat(p, used, names, counter);
                             }
                         }
                         _ => {}
                     }
                 }
-                rename_pat(&mut arm.pattern, used, &mut arm_rename, counter);
+                rename_pat(&mut arm.pattern, used, &mut names, counter);
+                let mut arm_rename = rename.clone();
+                arm_rename.extend(names);
                 if let Some(g) = &mut arm.guard {
                     alpha_rename_expr(g, used, &arm_rename, ip, counter);
                 }

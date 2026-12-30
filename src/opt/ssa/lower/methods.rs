@@ -61,12 +61,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let ty = unwrap_ty(ty);
         let name = match &ty {
             TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name,
-            TypeExpr::Union(states) => {
-                let states = states
-                    .iter()
-                    .filter(|ty| matches!(ty, TypeExpr::Typestate(..)));
-                return states.filter_map(|state| self.packet_words(state)).max();
-            }
             _ => return None,
         };
         let words = |fields: &[FieldDef]| -> usize {
