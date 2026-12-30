@@ -50,7 +50,6 @@ pub(super) struct ColdKernel<'a> {
 
 pub(super) fn match_kernel(
     affine: Option<AffineKernel>,
-    ssa: &SsaFn,
     body: &[SsaInst],
     vals: &ReductionValues,
     const_ints: &HashMap<ValueId, i128>,
@@ -58,7 +57,7 @@ pub(super) fn match_kernel(
 ) -> Option<Kernel> {
     affine
         .map(Kernel::Affine)
-        .or_else(|| match_lane_sum(ssa, body, vals, const_ints, val_types).map(Kernel::LaneSum))
+        .or_else(|| match_lane_sum(body, vals, const_ints, val_types).map(Kernel::LaneSum))
 }
 
 /// A loop that adds `f(t)` for each element, where `t` is the element after some [`LaneOp`]s and `f`
@@ -101,7 +100,6 @@ struct LaneMatcher<'a> {
     body: &'a [SsaInst],
     const_ints: &'a HashMap<ValueId, i128>,
     val_types: &'a HashMap<ValueId, SsaType>,
-    proven: &'a BTreeSet<ValueId>,
     elem: ValueId,
     lane: Option<ValueId>,
     shapes: HashMap<ValueId, Shape>,
@@ -196,7 +194,7 @@ impl LaneMatcher<'_> {
         let body = self.body;
         let inst = body.iter().find(|i| i.id == v)?;
         // A checked operation would see the sum of the lanes, which no element has to equal.
-        if !matches!(inst.ty, SsaType::U64 | SsaType::I64) || inst.may_overflow(self.proven) {
+        if !matches!(inst.ty, SsaType::U64 | SsaType::I64) || inst.may_overflow() {
             return None;
         }
         let (op, lhs, rhs) = match inst.op {
@@ -227,7 +225,6 @@ impl LaneMatcher<'_> {
 
 /// Matches a loop body that adds `f(t)` of each element, and does nothing else.
 fn match_lane_sum(
-    ssa: &SsaFn,
     body: &[SsaInst],
     vals: &ReductionValues,
     const_ints: &HashMap<ValueId, i128>,
@@ -237,7 +234,6 @@ fn match_lane_sum(
         body,
         const_ints,
         val_types,
-        proven: &ssa.proven_ops,
         elem: vals.elem,
         lane: None,
         shapes: HashMap::new(),

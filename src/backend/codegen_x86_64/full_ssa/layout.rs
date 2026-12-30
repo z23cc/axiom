@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) struct X86FullSsaLayout {
-    pub(super) proven_ops: std::collections::BTreeSet<ValueId>,
     pub(super) val_types: HashMap<ValueId, SsaType>,
     pub(super) val_words: HashMap<ValueId, usize>,
     /// Byte distance BELOW RBP where word 0 of `ValueId` lives: `[RBP - off + k*8]`.
@@ -131,7 +130,6 @@ impl X86Emitter {
 
         frame_bytes = frame_bytes.div_ceil(16) * 16;
         X86FullSsaLayout {
-            proven_ops: ssa.proven_ops.clone(),
             val_types,
             val_words,
             val_offs,

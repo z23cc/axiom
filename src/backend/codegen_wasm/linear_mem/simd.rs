@@ -1120,7 +1120,7 @@ fn match_wasm_select_vec_loop(
     if body
         .insts
         .iter()
-        .any(|inst| inst.id != iv_next && inst.may_overflow(&ssa.proven_ops))
+        .any(|inst| inst.id != iv_next && inst.may_overflow())
     {
         return None;
     }

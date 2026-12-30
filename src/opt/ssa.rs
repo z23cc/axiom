@@ -60,6 +60,7 @@ pub struct SsaOptStats {
     pub gvn_eliminated: usize,
     pub licm_hoisted: usize,
     pub bounds_elided: usize,
+    pub overflow_checks_elided: usize,
     pub dce_removed: usize,
     pub verified_fns: usize,
 }
@@ -783,7 +784,6 @@ pub struct SsaFn {
     pub var_types: BTreeMap<String, SsaType>,
     pub is_full_ssa: bool,
     pub param_modes: Vec<ParamMode>,
-    pub proven_ops: BTreeSet<ValueId>,
     pub worker_kind: Option<SsaWorkerKind>,
 }
 

@@ -39,7 +39,7 @@ fn arithmetic_flags_match_wide_integer_ranges() {
             &[0x48, 0x0f, 0xaf, 0xc1],
         ),
     ] {
-        assert!(needs_check(op, false, None));
+        assert!(needs_check(op, None));
         let (mut a, mut p, mut b, mut q) = (vec![], vec![], vec![], vec![]);
         arm::checked_binop(&mut a, &mut p, op, signed, [0, 0, 1]);
         x86::checked_binop(&mut b, &mut q, op, signed);
@@ -107,7 +107,7 @@ fn arithmetic_flags_match_wide_integer_ranges() {
 fn division_guards_and_strength_reductions() {
     use BinOp::*;
     for op in [Div, Mod] {
-        assert!(needs_check(op, false, Some(0)));
+        assert!(needs_check(op, Some(0)));
         for signed in [false, true] {
             let (mut a, mut p, mut b, mut q) = (vec![], vec![], vec![], vec![]);
             arm::checked_binop(&mut a, &mut p, op, signed, [0, 0, 1]);

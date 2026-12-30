@@ -362,11 +362,7 @@ impl Arm64Emitter {
                 if !is_fp {
                     let lc = layout.const_ints.get(lhs).copied();
                     let rc = layout.const_ints.get(rhs).copied();
-                    if crate::backend::integer::needs_check(
-                        *op,
-                        layout.proven_ops.contains(&inst.id),
-                        rc,
-                    ) {
+                    if crate::backend::integer::needs_check(*op, rc) {
                         self.emit_load_val_word(layout, *lhs, 0, 0);
                         self.emit_load_val_word(layout, *rhs, 0, 1);
                         crate::backend::codegen_ssa_arm64::checked_binop(

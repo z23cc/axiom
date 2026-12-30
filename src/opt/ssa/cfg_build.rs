@@ -1032,7 +1032,6 @@ pub(super) fn build_ssa_fn(f: &FnDef, fn_sigs: &BTreeMap<String, FnSigInfo>) -> 
         var_types: b.var_types,
         is_full_ssa: false,
         param_modes: f.params.iter().map(|p| p.mode).collect(),
-        proven_ops: BTreeSet::new(),
         worker_kind: None,
     };
     ssa.rebuild_cfg_edges();

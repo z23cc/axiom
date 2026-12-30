@@ -659,7 +659,7 @@ fn emit_wasm_body_from_ssa(
     fn_defs: &BTreeMap<String, &FnDef>,
     helpers: &mut WasmRtHelpers,
 ) -> Option<Vec<u8>> {
-    let mut arithmetic = WasmArithmetic { ssa, helpers };
+    let mut arithmetic = WasmArithmetic { helpers };
     if ssa.params.len() != f.params.len() {
         return None;
     }
@@ -994,7 +994,6 @@ fn emit_wasm_phi_copies(
 }
 
 struct WasmArithmetic<'a> {
-    ssa: &'a SsaFn,
     helpers: &'a mut WasmRtHelpers,
 }
 
@@ -1200,12 +1199,8 @@ fn emit_wasm_ssa_tree_val(
                 *op,
                 val_tys.get(lhs)?,
                 val_tys.get(rhs)?,
-                // A nonzero proof alone cannot exclude MIN / -1.
-                if *op == BinOp::Div {
-                    matches!(defs.get(rhs).map(|v| &v.op), Some(SsaOp::ConstInt(n)) if *n as i64 != -1)
-                } else {
-                    arithmetic.ssa.proven_ops.contains(&inst.id)
-                },
+                *op == BinOp::Div
+                    && matches!(defs.get(rhs).map(|v| &v.op), Some(SsaOp::ConstInt(n)) if *n as i64 != -1),
                 arithmetic.helpers,
                 out,
             )?;
@@ -1290,7 +1285,7 @@ fn emit_wasm_ssa_inst(
                 *op,
                 val_tys.get(lhs)?,
                 val_tys.get(rhs)?,
-                *op != BinOp::Div && arithmetic.ssa.proven_ops.contains(&inst.id),
+                false,
                 arithmetic.helpers,
                 out,
             )?;

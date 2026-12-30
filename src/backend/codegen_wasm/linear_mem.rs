@@ -1108,7 +1108,6 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                             fn_indices,
                             fn_defs,
                             &mut super::WasmArithmetic {
-                                ssa,
                                 helpers: rt_helpers,
                             },
                             &mut code,
@@ -1123,7 +1122,6 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         fn_indices,
                         fn_defs,
                         &mut super::WasmArithmetic {
-                            ssa,
                             helpers: rt_helpers,
                         },
                         &mut code,

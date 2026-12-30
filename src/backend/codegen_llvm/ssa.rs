@@ -86,8 +86,7 @@ impl LlvmCodegen<'_> {
                         if self.llvm_ty(&l.ty) != self.llvm_ty(&r.ty) {
                             return None;
                         }
-                        let proven = ssa.proven_ops.contains(&inst.id);
-                        self.emit_binary_values(op, l, r, proven, body).ok()?.reg
+                        self.emit_binary_values(op, l, r, body).ok()?.reg
                     }
                     SsaOp::UnaryOp { op, val } => {
                         let dst = self.tmp();
@@ -491,7 +490,6 @@ impl LlvmCodegen<'_> {
                     &values,
                     &cap_allocas,
                     &par_task_allocas,
-                    ssa,
                     body,
                 )?;
                 values.insert(inst.id, LlvmVal { ty, reg: out });
@@ -783,7 +781,6 @@ impl LlvmCodegen<'_> {
         values: &BTreeMap<ValueId, LlvmVal>,
         cap_allocas: &BTreeMap<ValueId, String>,
         par_task_allocas: &BTreeMap<ValueId, (String, String)>,
-        ssa: &SsaFn,
         ir: &mut String,
     ) -> Result<String, String> {
         let get = |id: &ValueId| -> Result<LlvmVal, String> {
@@ -917,8 +914,7 @@ impl LlvmCodegen<'_> {
             SsaOp::BinOp { op, lhs, rhs } => {
                 let l = get(lhs)?;
                 let r = get(rhs)?;
-                let proven = ssa.proven_ops.contains(&inst.id);
-                Ok(self.emit_binary_values(op, l, r, proven, ir)?.reg)
+                Ok(self.emit_binary_values(op, l, r, ir)?.reg)
             }
             SsaOp::UnaryOp { op, val } => {
                 let v = get(val)?;

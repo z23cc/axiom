@@ -485,7 +485,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         if embed_debug { " (DWARF -g)" } else { "" }
                     );
                     println!(
-                        "  SoA Columnar Tables: [{}] | Range analysis: {} overflow checks elided (`nuw`), {} runtime-guarded",
+                        "  SoA Columnar Tables: [{}] | Range analysis: {} overflow checks elided, {} runtime-guarded",
                         res.soa_tables.join(", "),
                         res.elided_overflow_checks,
                         res.guarded_overflow_checks

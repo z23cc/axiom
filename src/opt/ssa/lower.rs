@@ -38,7 +38,6 @@ struct FullLowerCtx<'m, 'c> {
     cur_bb: BlockId,
     next_val: ValueId,
     val_types: HashMap<ValueId, TypeExpr>,
-    proven_ops: BTreeSet<ValueId>,
     strictly_lt_max: BTreeSet<String>,
     arena_depth: usize,
     /// `(continue_bb, break_bb, arena_depth_at_entry)` stack for `break`/`continue` lowering.
@@ -138,7 +137,6 @@ fn lower_full(
         var_types: BTreeMap::new(),
         is_full_ssa: true,
         param_modes,
-        proven_ops: ctx.proven_ops,
         worker_kind: None,
     };
     ssa.rebuild_cfg_edges();
@@ -169,7 +167,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             cur_bb: 0,
             next_val: 0,
             val_types: HashMap::new(),
-            proven_ops: BTreeSet::new(),
             strictly_lt_max: BTreeSet::new(),
             arena_depth: 0,
             loop_stack: Vec::new(),

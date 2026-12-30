@@ -694,7 +694,7 @@ fn emit_ssa_fn_arm64_inner(
                 let rc = const_ints.get(rhs).copied();
                 let lc = const_ints.get(lhs).copied();
 
-                if super::integer::needs_check(*op, ssa.proven_ops.contains(&inst.id), rc) {
+                if super::integer::needs_check(*op, rc) {
                     let rn = mat_gpr(words, *lhs, 15)?;
                     let rm = mat_gpr(words, *rhs, 16)?;
                     checked_binop(words, call_patches, *op, is_signed, [rd, rn, rm]);
@@ -1448,9 +1448,7 @@ fn emit_ssa_fn_arm64_inner(
                                 if inst.id == acc_next {
                                     if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
                                         let is_xor = match op {
-                                            BinOp::Add | BinOp::WrapAdd
-                                                if !inst.may_overflow(&ssa.proven_ops) =>
-                                            {
+                                            BinOp::Add | BinOp::WrapAdd if !inst.may_overflow() => {
                                                 false
                                             }
                                             BinOp::BitXor => true,
@@ -1511,14 +1509,8 @@ fn emit_ssa_fn_arm64_inner(
                                 let affine = ssa
                                     .affine_reduction_at(bid, &const_ints, &val_types)
                                     .and_then(|r| r.kernel);
-                                let kernel = match_kernel(
-                                    affine,
-                                    ssa,
-                                    body,
-                                    &vals,
-                                    &const_ints,
-                                    &val_types,
-                                )?;
+                                let kernel =
+                                    match_kernel(affine, body, &vals, &const_ints, &val_types)?;
                                 Some((kernel, body, vals, regs))
                             });
 

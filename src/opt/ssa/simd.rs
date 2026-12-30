@@ -371,7 +371,7 @@ fn match_simd_loop(
     // other unproven arithmetic must keep its original scalar order.
     let mut checked_arithmetic = false;
     for inst in prefix {
-        if inst.may_overflow(&ssa.proven_ops) {
+        if inst.may_overflow() {
             if checked_arithmetic
                 || inst.ty != SsaType::U64
                 || !matches!(

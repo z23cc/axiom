@@ -555,7 +555,6 @@ fn hoisting_counts_only_filtered_offsets_and_wraps_the_new_sums() {
                 let SsaOp::BinOp { op, .. } = inst.op else {
                     continue;
                 };
-                assert!(!ssa.proven_ops.contains(&inst.id), "{body}");
                 match op {
                     BinOp::WrapAdd => adds += 1,
                     BinOp::WrapMul => products += 1,

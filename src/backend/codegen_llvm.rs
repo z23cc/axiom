@@ -187,7 +187,7 @@ pub fn emit_llvm_ir_with_debug(
     let mut header = String::new();
     header.push_str(&format!("; Axiom Native LLVM IR — module `{}`\n", m.name));
     header.push_str(&format!(
-        "; Range analysis: {} overflow checks elided (nuw/nsw), {} runtime-guarded\n",
+        "; Range analysis: {} overflow checks elided, {} runtime-guarded\n",
         cg.elided_checks, cg.guarded_checks
     ));
     header.push_str(&format!(
@@ -987,6 +987,11 @@ fn attach_dbg_locations(body: &str, loc_md: usize, out: &mut String) {
 }
 
 impl LlvmCodegen<'_> {
+    fn record_ssa_stats(&mut self, ssa: &crate::ssa::SsaFn) {
+        self.ssa_opt_stats.record_ssa_fn_stats(ssa);
+        self.elided_checks += ssa.stats.overflow_checks_elided;
+    }
+
     fn tmp(&mut self) -> String {
         self.tmp_counter += 1;
         format!("%t{}", self.tmp_counter)
@@ -1316,22 +1321,12 @@ impl LlvmCodegen<'_> {
             ssa.merge_linear_blocks();
             ssa.hoist_affine_maps();
             crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(&mut ssa);
-            let saved = (
-                self.tmp_counter,
-                self.lbl_counter,
-                self.elided_checks,
-                self.guarded_checks,
-            );
+            let saved = (self.tmp_counter, self.lbl_counter, self.guarded_checks);
             let body = self.emit_ssa_body(f, &ssa);
             if body.is_some() {
-                self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
+                self.record_ssa_stats(&ssa);
             } else {
-                (
-                    self.tmp_counter,
-                    self.lbl_counter,
-                    self.elided_checks,
-                    self.guarded_checks,
-                ) = saved;
+                (self.tmp_counter, self.lbl_counter, self.guarded_checks) = saved;
             }
             body
         });
@@ -1346,8 +1341,9 @@ impl LlvmCodegen<'_> {
                     w.hoist_affine_maps();
                     crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str(w);
                 });
-                self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
+                self.record_ssa_stats(&full_ssa);
                 for w in &workers {
+                    self.elided_checks += w.stats.overflow_checks_elided;
                     let wir = self.emit_worker_ssa_fn(w)?;
                     self.extra_fn_ir.push_str(&wir);
                 }

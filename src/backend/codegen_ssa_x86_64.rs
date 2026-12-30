@@ -611,7 +611,7 @@ fn emit_ssa_fn_x86_64_inner(
                     || val_types.get(rhs) == Some(&SsaType::I64);
                 let rc = const_ints.get(rhs).copied();
 
-                if super::integer::needs_check(*op, ssa.proven_ops.contains(&inst.id), rc)
+                if super::integer::needs_check(*op, rc)
                     || (is_signed
                         && matches!(op, BinOp::Div | BinOp::Mod)
                         && rc.is_none_or(|c| c as i64 == -1))

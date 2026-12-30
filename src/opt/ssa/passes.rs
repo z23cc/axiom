@@ -14,7 +14,7 @@ pub(super) fn wrap_int(ty: &SsaType, n: i128) -> i128 {
 
 impl SsaInst {
     /// An integer exception is observable even when the result is unused.
-    pub(crate) fn may_overflow(&self, proven: &BTreeSet<ValueId>) -> bool {
+    pub(crate) fn may_overflow(&self) -> bool {
         matches!(self.ty, SsaType::U64 | SsaType::I64)
             && matches!(
                 self.op,
@@ -23,7 +23,6 @@ impl SsaInst {
                     ..
                 }
             )
-            && !proven.contains(&self.id)
     }
 }
 
@@ -492,111 +491,43 @@ impl SsaFn {
 
     /// Track `[lo, hi]` `u64` value intervals across constants, bitmasks (`&`), shifts,
     /// remainders, interval arithmetic, and locally populated `Vec` element bounds.
-    /// Proves overflow/underflow/div-by-zero impossible (`proven_ops`) so `if_convert_diamonds`
-    /// flattens filtered iterator loops into branchless `Select`/`CSEL` and LLVM auto-vectorizes!
+    /// Checked arithmetic that cannot overflow becomes its wrapping operation, so later passes can
+    /// move it, `if_convert_diamonds` flattens filtered iterator loops into branchless
+    /// `Select`/`CSEL`, and LLVM auto-vectorizes!
     pub fn run_value_range_propagation(&mut self) {
-        // The only outputs are strength reductions and proven checked
-        // arithmetic. Most pure wrapping or bitwise kernels need neither.
-        let mut local_vecs = BTreeSet::new();
-        let mut needs_range = false;
-        let mut has_division = false;
-        for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
-            match &inst.op {
-                SsaOp::MethodCall {
-                    receiver_val: None,
-                    receiver_name,
-                    method,
-                    ..
-                } if receiver_name == "Vec"
-                    && matches!(method.as_str(), "new" | "with_capacity") =>
-                {
-                    local_vecs.insert(inst.id);
-                }
-                SsaOp::RuntimeCall { callee, .. }
-                    if matches!(callee.as_str(), "axiom_vec_new" | "axiom_vec_with_capacity")
-                        && matches!(&inst.ty, SsaType::Ptr(name) if name == "Vec") =>
-                {
-                    local_vecs.insert(inst.id);
-                }
-                _ => {}
-            }
-            if inst.ty == SsaType::U64 {
-                match inst.op {
-                    SsaOp::BinOp {
-                        op: BinOp::Div | BinOp::Mod,
-                        ..
-                    } => has_division = true,
-                    SsaOp::BinOp {
-                        op: BinOp::Add | BinOp::Sub | BinOp::Mul,
-                        ..
-                    } => {
-                        needs_range |= !self.proven_ops.contains(&inst.id);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if has_division {
+        let has_op = |ssa: &Self, ops: &[BinOp]| {
+            ssa.blocks.iter().flat_map(|bb| &bb.insts).any(|i| {
+                matches!(&i.op, SsaOp::BinOp { op, .. } if ops.contains(op)) && i.ty == SsaType::U64
+            })
+        };
+        if has_op(self, &[BinOp::Div, BinOp::Mod]) {
             self.reduce_pow2_divisions();
-        } else if !needs_range {
+        }
+        if !has_op(self, &[BinOp::Add, BinOp::Sub, BinOp::Mul]) {
             return;
         }
 
-        // Phase 2: Identify locally created `Vec` handles whose elements are ONLY written inside
-        // this function via `push`/`push_unchecked`/`VecSet` (never escaped to mutating calls).
-        let mut vec_writes: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-        let mut escaped_vecs: BTreeSet<ValueId> = BTreeSet::new();
-        if !local_vecs.is_empty() {
-            for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
-                match &inst.op {
-                    SsaOp::MethodCall {
-                        receiver_val: Some(rv),
-                        method,
-                        args,
-                        ..
-                    } if local_vecs.contains(rv) => {
-                        if matches!(method.as_str(), "push" | "push_unchecked") && args.len() == 1 {
-                            vec_writes.entry(*rv).or_default().push(args[0].1);
-                        } else if !matches!(
-                            method.as_str(),
-                            "len"
-                                | "get"
-                                | "get_unchecked"
-                                | "sum"
-                                | "reserve"
-                                | "__set_len"
-                                | "__drop"
-                        ) {
-                            escaped_vecs.insert(*rv);
-                        }
-                    }
-                    SsaOp::VecSet { vec_val, val, .. } if local_vecs.contains(vec_val) => {
-                        vec_writes.entry(*vec_val).or_default().push(*val);
-                    }
-                    SsaOp::VecGet { .. } | SsaOp::VecLen { .. } => {}
-                    SsaOp::RuntimeCall { callee, args }
-                        if !args.is_empty()
-                            && local_vecs.contains(&args[0].1)
-                            && matches!(
-                                callee.as_str(),
-                                "axiom_vec_len"
-                                    | "axiom_vec_sum"
-                                    | "axiom_vec_bytes"
-                                    | "axiom_vec_reserve"
-                                    | "axiom_vec_drop"
-                            ) => {}
-                    _ => {
-                        inst.op.visit_operands(|op| {
-                            if local_vecs.contains(&op) {
-                                escaped_vecs.insert(op);
-                            }
-                        });
+        // Phase 2: The values written to each vector that only this function can reach.
+        // `None` if the elements are not known.
+        let aliases = VecAliases::new(self);
+        let mut vec_writes: BTreeMap<ValueId, Option<Vec<ValueId>>> = BTreeMap::new();
+        for inst in self.blocks.iter().flat_map(|bb| &bb.insts) {
+            let Some((vec, action)) = vec_use(&inst.op) else {
+                continue;
+            };
+            let Some(class) = aliases.private_class(vec) else {
+                continue;
+            };
+            let writes = vec_writes.entry(class).or_insert_with(|| Some(Vec::new()));
+            match action {
+                VecUse::Read | VecUse::Resize => {}
+                VecUse::Write(val) | VecUse::Push(val) => {
+                    if let Some(writes) = writes {
+                        writes.push(val);
                     }
                 }
+                VecUse::Any => *writes = None,
             }
-        }
-        for ev in escaped_vecs {
-            local_vecs.remove(&ev);
         }
 
         // Phase 3: Edge-sensitive fixpoint interval propagation `[lo, hi]` for `U64` values
@@ -665,14 +596,15 @@ impl SsaFn {
         };
 
         // Compute narrowed interval for `v` at block `bid` using all dominating branch guards.
+        let dominance = self.dominance_order();
         let effective_range = |v: ValueId,
                                bid: BlockId,
                                ranges: &[Option<(u64, u64)>],
-                               facts: &[(BlockId, ValueId, u64, u64)]|
+                               facts: &HashMap<ValueId, Vec<(BlockId, u64, u64)>>|
          -> (u64, u64) {
             let (mut lo, mut hi) = ranges[v].unwrap_or((0, u64::MAX));
-            for &(guard_bb, fv, flo, fhi) in facts {
-                if fv == v && self.dominates(guard_bb, bid) {
+            for &(guard_bb, flo, fhi) in facts.get(&v).into_iter().flatten() {
+                if dominance.dominates(guard_bb, bid) {
                     let nlo = lo.max(flo);
                     let nhi = hi.min(fhi);
                     if nlo <= nhi {
@@ -684,54 +616,75 @@ impl SsaFn {
             (lo, hi)
         };
 
-        let mut branch_facts: Vec<(BlockId, ValueId, u64, u64)> = Vec::new();
+        // A range can shrink while the rounds are few. After that the phis and the vectors only grow,
+        // each at most twice, so that the rounds end.
+        const FREE_ROUNDS: usize = 4;
+        const MAX_ROUNDS: usize = 64;
+        let grow = |old: Option<(u64, u64)>, next: (u64, u64), round: usize| {
+            let Some((old_lo, old_hi)) = old else {
+                return next;
+            };
+            let (mut lo, mut hi) = next;
+            if round >= FREE_ROUNDS {
+                (lo, hi) = (lo.min(old_lo), hi.max(old_hi));
+            }
+            (
+                if lo < old_lo { 0 } else { lo },
+                if hi > old_hi { u64::MAX } else { hi },
+            )
+        };
 
-        for round in 0..5 {
+        let mut branch_facts: HashMap<ValueId, Vec<(BlockId, u64, u64)>> = HashMap::new();
+        let mut stable = false;
+        for round in 0..MAX_ROUNDS {
             let mut changed = false;
             // Rebuild dominating-branch narrowing facts from current ranges.
             branch_facts.clear();
+            let mut fact = |guard_bb, v, lo, hi| {
+                branch_facts.entry(v).or_default().push((guard_bb, lo, hi));
+            };
             for &(guard_bb, op, lhs, rhs) in &guarded_edges {
                 let (l1, h1) = ranges[lhs].unwrap_or((0, u64::MAX));
                 let (l2, h2) = ranges[rhs].unwrap_or((0, u64::MAX));
                 match op {
                     BinOp::Lt => {
                         if h2 > 0 {
-                            branch_facts.push((guard_bb, lhs, 0, h2 - 1));
+                            fact(guard_bb, lhs, 0, h2 - 1);
                         }
                         if l1 < u64::MAX {
-                            branch_facts.push((guard_bb, rhs, l1 + 1, u64::MAX));
+                            fact(guard_bb, rhs, l1 + 1, u64::MAX);
                         }
                     }
                     BinOp::Le => {
-                        branch_facts.push((guard_bb, lhs, 0, h2));
-                        branch_facts.push((guard_bb, rhs, l1, u64::MAX));
+                        fact(guard_bb, lhs, 0, h2);
+                        fact(guard_bb, rhs, l1, u64::MAX);
                     }
                     BinOp::Gt => {
                         if h1 > 0 {
-                            branch_facts.push((guard_bb, rhs, 0, h1 - 1));
+                            fact(guard_bb, rhs, 0, h1 - 1);
                         }
                         if l2 < u64::MAX {
-                            branch_facts.push((guard_bb, lhs, l2 + 1, u64::MAX));
+                            fact(guard_bb, lhs, l2 + 1, u64::MAX);
                         }
                     }
                     BinOp::Ge => {
-                        branch_facts.push((guard_bb, rhs, 0, h1));
-                        branch_facts.push((guard_bb, lhs, l2, u64::MAX));
+                        fact(guard_bb, rhs, 0, h1);
+                        fact(guard_bb, lhs, l2, u64::MAX);
                     }
                     BinOp::Eq => {
                         let lo = l1.max(l2);
                         let hi = h1.min(h2);
                         if lo <= hi {
-                            branch_facts.push((guard_bb, lhs, lo, hi));
-                            branch_facts.push((guard_bb, rhs, lo, hi));
+                            fact(guard_bb, lhs, lo, hi);
+                            fact(guard_bb, rhs, lo, hi);
                         }
                     }
                     BinOp::Ne => {
                         if l2 == 0 && h2 == 0 {
-                            branch_facts.push((guard_bb, lhs, 1, u64::MAX));
+                            fact(guard_bb, lhs, 1, u64::MAX);
                         }
                         if l1 == 0 && h1 == 0 {
-                            branch_facts.push((guard_bb, rhs, 1, u64::MAX));
+                            fact(guard_bb, rhs, 1, u64::MAX);
                         }
                     }
                     _ => {}
@@ -739,26 +692,21 @@ impl SsaFn {
             }
 
             // Update tracked Vec element ranges from current write value ranges.
-            for &vv in &local_vecs {
-                let mut acc: Option<(u64, u64)> = None;
-                let mut unknown = false;
-                if let Some(ws) = vec_writes.get(&vv) {
-                    for &w in ws {
-                        if let Some(r) = ranges[w] {
-                            acc = join(acc, Some(r));
-                        } else {
-                            unknown = true;
-                            break;
-                        }
-                    }
+            for (&class, writes) in &vec_writes {
+                let written = writes
+                    .as_ref()
+                    .and_then(|ws| ws.iter().map(|&w| ranges[w]).collect::<Option<Vec<_>>>());
+                let mut next = match written {
+                    Some(rs) => rs.into_iter().fold(None, |acc, r| join(acc, Some(r))),
+                    None => Some((0, u64::MAX)),
                 }
-                let next = if unknown {
-                    (0, u64::MAX)
-                } else {
-                    acc.unwrap_or((0, 0))
-                };
-                if vec_elem_ranges.get(&vv) != Some(&next) {
-                    vec_elem_ranges.insert(vv, next);
+                .unwrap_or((0, 0));
+                let old = vec_elem_ranges.get(&class).copied();
+                if round >= FREE_ROUNDS {
+                    next = grow(old, next, round);
+                }
+                if old != Some(next) {
+                    vec_elem_ranges.insert(class, next);
                     changed = true;
                 }
             }
@@ -781,7 +729,7 @@ impl SsaFn {
                             any_top = true;
                         }
                     }
-                    let mut next = if any_top {
+                    let next = if any_top {
                         (0, u64::MAX)
                     } else if let Some(r) = acc {
                         r
@@ -790,14 +738,7 @@ impl SsaFn {
                     };
                     // Sound widening for loop-carried Phis: if a Phi's interval strictly grows
                     // on a subsequent fixpoint round, immediately widen the growing endpoint(s).
-                    if let Some((old_lo, old_hi)) = ranges[phi.id] {
-                        if next.0 < old_lo {
-                            next.0 = 0;
-                        }
-                        if next.1 > old_hi {
-                            next.1 = u64::MAX;
-                        }
-                    }
+                    let next = grow(ranges[phi.id], next, round);
                     if ranges[phi.id] != Some(next) {
                         ranges[phi.id] = Some(next);
                         changed = true;
@@ -825,12 +766,10 @@ impl SsaFn {
                             let (l2, h2) = get_r(*else_val);
                             (l1.min(l2), h1.max(h2))
                         }
-                        SsaOp::VecGet { vec_val, .. } if local_vecs.contains(vec_val) => {
-                            vec_elem_ranges
-                                .get(vec_val)
-                                .copied()
-                                .unwrap_or((0, u64::MAX))
-                        }
+                        SsaOp::VecGet { vec_val, .. } => aliases
+                            .private_class(*vec_val)
+                            .and_then(|class| vec_elem_ranges.get(&class).copied())
+                            .unwrap_or((0, u64::MAX)),
                         SsaOp::BinOp { op, lhs, rhs } => {
                             let (l1, h1) = get_r(*lhs);
                             let (l2, h2) = get_r(*rhs);
@@ -880,35 +819,44 @@ impl SsaFn {
                 }
             }
             if !changed {
+                stable = true;
                 break;
             }
         }
+        // Only a round without a change shows that all the ranges hold together.
+        if !stable {
+            return;
+        }
 
-        // Phase 4: Mark all statically proven overflow/underflow/div0-free `U64` ops in `proven_ops`,
-        // using dominating-branch narrowed intervals at each instruction's block!
-        let mut newly_proven = Vec::new();
+        // Phase 4: Rewrite all `U64` ops that cannot overflow, using dominating-branch narrowed
+        // intervals at each instruction's block!
+        let mut proven = Vec::new();
         for bb in &self.blocks {
-            for inst in &bb.insts {
-                if inst.ty != SsaType::U64 || self.proven_ops.contains(&inst.id) {
+            for (at, inst) in bb.insts.iter().enumerate() {
+                if inst.ty != SsaType::U64 {
                     continue;
                 }
                 if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
                     let (l1, h1) = effective_range(lhs, bb.id, &ranges, &branch_facts);
-                    let (l2, h2) = effective_range(rhs, bb.id, &ranges, &branch_facts);
-                    let safe = match op {
-                        BinOp::Add => (h1 as u128) + (h2 as u128) <= u64::MAX as u128,
-                        BinOp::Sub => l1 >= h2,
-                        BinOp::Mul => (h1 as u128) * (h2 as u128) <= u64::MAX as u128,
-                        BinOp::Div | BinOp::Mod => l2 >= 1,
-                        _ => false,
+                    let (_, h2) = effective_range(rhs, bb.id, &ranges, &branch_facts);
+                    let (safe, wrapping) = match op {
+                        BinOp::Add => (h1.checked_add(h2).is_some(), BinOp::WrapAdd),
+                        BinOp::Sub => (l1 >= h2, BinOp::WrapSub),
+                        BinOp::Mul => (h1.checked_mul(h2).is_some(), BinOp::WrapMul),
+                        _ => continue,
                     };
                     if safe {
-                        newly_proven.push(inst.id);
+                        proven.push((bb.id, at, wrapping));
                     }
                 }
             }
         }
-        self.proven_ops.extend(newly_proven);
+        self.stats.overflow_checks_elided += proven.len();
+        for (bb, at, wrapping) in proven {
+            if let SsaOp::BinOp { op, .. } = &mut self.blocks[bb].insts[at].op {
+                *op = wrapping;
+            }
+        }
     }
 
     // ========================================================================
@@ -1080,7 +1028,7 @@ impl SsaFn {
                         let safe_op = match &inst.op {
                             SsaOp::VecLen { vec_val, .. } => fixed_vecs.contains(vec_val),
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
-                            other => other.is_hoistable_pure() && !inst.may_overflow(&self.proven_ops),
+                            other => other.is_hoistable_pure() && !inst.may_overflow(),
                         };
                         let nontrivial = !matches!(
                             inst.op,
@@ -1711,7 +1659,7 @@ impl SsaFn {
                 // Promoted calls are removable only if the whole chain is
                 // trap-free. Full-SSA has additional ABI and ownership effects.
                 let keep_root = !inst.op.is_pure()
-                    || inst.may_overflow(&self.proven_ops)
+                    || inst.may_overflow()
                     || (self.is_full_ssa
                         && matches!(inst.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }))
                     || matches!(
@@ -1792,7 +1740,7 @@ impl SsaFn {
         on_true: bool,
     ) -> Vec<SsaInst> {
         let mut arm = std::mem::take(&mut self.blocks[block].insts);
-        if !arm.last().is_some_and(|i| i.may_overflow(&self.proven_ops)) {
+        if !arm.last().is_some_and(|i| i.may_overflow()) {
             return arm;
         }
         let mut update = arm.pop().unwrap();
@@ -1826,7 +1774,7 @@ impl SsaFn {
 
     /// Flatten short, pure diamonds and triangles into branchless selects.
     pub fn if_convert_diamonds(&mut self) {
-        fn can_predicate(arm: &BasicBlock, proven: &BTreeSet<ValueId>) -> bool {
+        fn can_predicate(arm: &BasicBlock) -> bool {
             // Only the final update can need a mask. A divisor must never
             // be speculated, even with a branch-local proof of nonzero.
             arm.insts
@@ -1842,7 +1790,7 @@ impl SsaFn {
                     | SsaOp::Crc32Byte { .. } => true,
                     SsaOp::BinOp { op, .. } => {
                         !matches!(op, BinOp::Div | BinOp::Mod)
-                            && (idx + 1 == arm.insts.len() || !inst.may_overflow(proven))
+                            && (idx + 1 == arm.insts.len() || !inst.may_overflow())
                     }
                     _ => false,
                 })
@@ -1880,8 +1828,8 @@ impl SsaFn {
                             && self.blocks[m1].preds.contains(&else_bb)
                             && self.blocks[then_bb].insts.len() <= 8
                             && self.blocks[else_bb].insts.len() <= 8
-                            && can_predicate(&self.blocks[then_bb], &self.proven_ops)
-                            && can_predicate(&self.blocks[else_bb], &self.proven_ops) =>
+                            && can_predicate(&self.blocks[then_bb])
+                            && can_predicate(&self.blocks[else_bb]) =>
                     {
                         Some(m1)
                     }
@@ -2014,7 +1962,7 @@ impl SsaFn {
                     && self.blocks[else_bb].preds.contains(&cond_bb)
                     && self.blocks[else_bb].preds.contains(&then_bb)
                     && self.blocks[then_bb].insts.len() <= 8
-                    && can_predicate(&self.blocks[then_bb], &self.proven_ops);
+                    && can_predicate(&self.blocks[then_bb]);
 
                 if tri_then {
                     let merge_bb = else_bb;
@@ -2311,9 +2259,11 @@ impl SsaFn {
             // Verify no side effects in body and no external uses of body insts or bit_phi
             // The matched bit counter runs from 0 to 8. Other checked
             // operations (including unused results) must keep their traps.
-            if self.blocks[body].insts.iter().any(|i| {
-                !i.op.is_pure() || (Some(i.id) != bit_next && i.may_overflow(&self.proven_ops))
-            }) {
+            if self.blocks[body]
+                .insts
+                .iter()
+                .any(|i| !i.op.is_pure() || (Some(i.id) != bit_next && i.may_overflow()))
+            {
                 continue;
             }
             let mut internal_defs: BTreeSet<ValueId> =

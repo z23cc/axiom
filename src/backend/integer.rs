@@ -55,15 +55,14 @@ impl Fault {
     }
 }
 
-/// Only an established range proof or a nonzero constant can remove a guard.
+/// The range analysis gives an operation that cannot overflow as a wrapping one.
 /// x86 IDIV also needs a special case for MIN / -1 even when zero is excluded.
-pub(crate) fn needs_check(op: BinOp, proven: bool, rhs: Option<i128>) -> bool {
-    !proven
-        && match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul => true,
-            BinOp::Div | BinOp::Mod => rhs.is_none_or(|v| v as u64 == 0),
-            _ => false,
-        }
+pub(crate) fn needs_check(op: BinOp, rhs: Option<i128>) -> bool {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul => true,
+        BinOp::Div | BinOp::Mod => rhs.is_none_or(|v| v as u64 == 0),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

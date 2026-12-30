@@ -7,7 +7,6 @@ impl LlvmCodegen<'_> {
         op: &BinOp,
         l: LlvmVal,
         r: LlvmVal,
-        proven: bool,
         ir: &mut String,
     ) -> Result<LlvmVal, String> {
         if l.ty == TypeExpr::F64 || r.ty == TypeExpr::F64 {
@@ -101,11 +100,11 @@ impl LlvmCodegen<'_> {
                 })
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                let reg = self.emit_integer_arithmetic(*op, &l.reg, &r.reg, is_signed, proven, ir);
+                let reg = self.emit_integer_arithmetic(*op, &l.reg, &r.reg, is_signed, ir);
                 Ok(LlvmVal { reg, ty: res_ty })
             }
             BinOp::Div | BinOp::Mod => {
-                let reg = self.emit_integer_division(*op, &l.reg, &r.reg, is_signed, proven, ir);
+                let reg = self.emit_integer_division(*op, &l.reg, &r.reg, is_signed, ir);
                 Ok(LlvmVal { reg, ty: res_ty })
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
@@ -206,7 +205,6 @@ impl LlvmCodegen<'_> {
         lhs: &str,
         rhs: &str,
         signed: bool,
-        proven: bool,
         ir: &mut String,
     ) -> String {
         let instr = match op {
@@ -216,13 +214,6 @@ impl LlvmCodegen<'_> {
             _ => unreachable!(),
         };
         let out = self.tmp();
-        if !needs_check(op, proven, None) {
-            self.elided_checks += 1;
-            let nowrap = if signed { "nsw" } else { "nuw" };
-            ir.push_str(&format!("  {out} = {instr} {nowrap} i64 {lhs}, {rhs}\n"));
-            return out;
-        }
-
         self.guarded_checks += 1;
         let prefix = if signed { "s" } else { "u" };
         let pair = self.tmp();
@@ -247,11 +238,10 @@ impl LlvmCodegen<'_> {
         lhs: &str,
         rhs: &str,
         signed: bool,
-        proven: bool,
         ir: &mut String,
     ) -> String {
         let divisor = rhs.parse::<i128>().ok();
-        if needs_check(op, proven, divisor) {
+        if needs_check(op, divisor) {
             let zero = self.tmp();
             ir.push_str(&format!("  {zero} = icmp eq i64 {rhs}, 0\n"));
             self.emit_integer_guard(&zero, Fault::Zero, ir);

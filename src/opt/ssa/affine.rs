@@ -73,12 +73,7 @@ pub(crate) struct AffineReduction {
 }
 
 /// The facts about the whole function that the matcher needs.
-struct Facts<'a> {
-    ssa: &'a SsaFn,
-    values: Values<'a>,
-}
-
-enum Values<'a> {
+enum Facts<'a> {
     Collected {
         constants: HashMap<ValueId, u64>,
         types: Vec<Option<&'a SsaType>>,
@@ -100,26 +95,23 @@ impl<'a> Facts<'a> {
                 _ => None,
             })
             .collect();
-        Self {
-            ssa,
-            values: Values::Collected {
-                constants,
-                types: ssa.value_types_map(),
-            },
+        Self::Collected {
+            constants,
+            types: ssa.value_types_map(),
         }
     }
 
     fn constant(&self, v: ValueId) -> Option<u64> {
-        match &self.values {
-            Values::Collected { constants, .. } => constants.get(&v).copied(),
-            Values::Allocated { constants, .. } => constants.get(&v).map(|&c| c as u64),
+        match self {
+            Self::Collected { constants, .. } => constants.get(&v).copied(),
+            Self::Allocated { constants, .. } => constants.get(&v).map(|&c| c as u64),
         }
     }
 
     fn is_u64(&self, v: ValueId) -> bool {
-        let ty = match &self.values {
-            Values::Collected { types, .. } => types[v],
-            Values::Allocated { types, .. } => types.get(&v),
+        let ty = match self {
+            Self::Collected { types, .. } => types[v],
+            Self::Allocated { types, .. } => types.get(&v),
         };
         ty == Some(&SsaType::U64)
     }
@@ -137,7 +129,7 @@ impl Matcher<'_> {
     /// The operation of `v` in the loop. A kernel drops it, so it must not be able to fault.
     fn take(&mut self, v: ValueId) -> Option<&SsaOp> {
         let inst = *self.body.get(&v)?;
-        if inst.may_overflow(&self.facts.ssa.proven_ops) {
+        if inst.may_overflow() {
             return None;
         }
         self.used.insert(v);
@@ -286,10 +278,7 @@ impl SsaFn {
     ) -> Option<AffineReduction> {
         let bb = &self.blocks[header];
         let body = self.affine_body(bb)?;
-        let facts = Facts {
-            ssa: self,
-            values: Values::Allocated { constants, types },
-        };
+        let facts = Facts::Allocated { constants, types };
         match_reduction(&facts, bb, body)
     }
 
@@ -328,7 +317,6 @@ impl SsaFn {
         let phis = &self.blocks[r.header].phis;
         let ty = phis.iter().find(|p| p.id == r.acc).unwrap().ty.clone();
         let int = |n| SsaOp::ConstInt(wrap_int(&ty, i128::from(n)));
-        // These sums wrap, so they are not in `proven_ops` like the ones that they replace.
         let bin = |op, lhs, rhs| SsaOp::BinOp { op, lhs, rhs };
 
         let zero = self.append(r.preheader, &ty, int(0));
@@ -504,7 +492,7 @@ fn match_reduction(
                 op: BinOp::Add | BinOp::WrapAdd,
                 lhs,
                 rhs,
-            } if !sum.may_overflow(&facts.ssa.proven_ops) => match (lhs == acc, rhs == acc) {
+            } if !sum.may_overflow() => match (lhs == acc, rhs == acc) {
                 (true, false) => Some(rhs),
                 (false, true) => Some(lhs),
                 _ => None,

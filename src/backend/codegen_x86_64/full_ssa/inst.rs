@@ -353,13 +353,10 @@ impl X86Emitter {
                 if !is_fp {
                     let lc = layout.const_ints.get(lhs).copied();
                     let rc = layout.const_ints.get(rhs).copied();
-                    if crate::backend::integer::needs_check(
-                        *op,
-                        layout.proven_ops.contains(&inst.id),
-                        rc,
-                    ) || (signed
-                        && matches!(op, BinOp::Div | BinOp::Mod)
-                        && rc.is_none_or(|c| c as i64 == -1))
+                    if crate::backend::integer::needs_check(*op, rc)
+                        || (signed
+                            && matches!(op, BinOp::Div | BinOp::Mod)
+                            && rc.is_none_or(|c| c as i64 == -1))
                     {
                         self.emit_load_val_word_rax(layout, *lhs, 0);
                         self.emit_load_val_word_rcx(layout, *rhs, 0);

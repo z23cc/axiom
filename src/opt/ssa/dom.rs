@@ -2,6 +2,17 @@ use super::*;
 
 // ============================================================================
 
+/// For each block, when a walk over the dominator tree enters it and when it enters the last block
+/// below it. Answers many questions about one CFG faster than `SsaFn::dominates`.
+pub(super) struct DominanceOrder(Vec<(usize, usize)>);
+
+impl DominanceOrder {
+    pub(super) fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        let ((first, last), (entered, _)) = (self.0[a], self.0[b]);
+        a == b || (first <= entered && entered <= last)
+    }
+}
+
 impl SsaFn {
     pub(super) fn rebuild_cfg_edges(&mut self) {
         for bb in &mut self.blocks {
@@ -133,6 +144,23 @@ impl SsaFn {
             guard += 1;
         }
         false
+    }
+
+    pub(super) fn dominance_order(&self) -> DominanceOrder {
+        let mut order = DominanceOrder(vec![(usize::MAX, 0); self.blocks.len()]);
+        let mut entered = 0;
+        let mut stack = vec![(self.entry, false)];
+        while let Some((bb, done)) = stack.pop() {
+            if done {
+                order.0[bb].1 = entered;
+                continue;
+            }
+            entered += 1;
+            order.0[bb].0 = entered;
+            stack.push((bb, true));
+            stack.extend(self.dom_children[bb].iter().map(|&child| (child, false)));
+        }
+        order
     }
 
     pub(super) fn compute_dominance_frontiers(&mut self) {
@@ -381,6 +409,7 @@ impl SsaFn {
             }
         }
 
+        let dominance = self.dominance_order();
         let check_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), String> {
             let Some(&Some((def_bb, def_pos))) = def_loc.get(val) else {
                 return Err(format!(
@@ -397,7 +426,7 @@ impl SsaFn {
                 }
                 return Ok(());
             }
-            if !self.dominates(def_bb, use_bb) {
+            if !dominance.dominates(def_bb, use_bb) {
                 return Err(format!(
                     "SSA violation in `{}`: def of %v{} in bb{} does not dominate use in bb{}",
                     self.name, val, def_bb, use_bb

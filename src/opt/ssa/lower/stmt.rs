@@ -439,13 +439,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     let next = self.emit_ty(
                         idx_ty.clone(),
                         SsaOp::BinOp {
-                            op: BinOp::Add,
+                            op: BinOp::WrapAdd,
                             lhs: cur2,
                             rhs: one,
                         },
                         *span,
                     );
-                    self.proven_ops.insert(next);
                     self.emit_store(iv_slot, next, *span);
                     self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
                 }
@@ -812,13 +811,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             let next = sub.emit_ty(
                 TypeExpr::U64,
                 SsaOp::BinOp {
-                    op: BinOp::Add,
+                    op: BinOp::WrapAdd,
                     lhs: cur2,
                     rhs: one,
                 },
                 span,
             );
-            sub.proven_ops.insert(next);
             sub.emit_store(iv_slot, next, span);
             sub.set_term(sub.cur_bb, Terminator::Jump(cond_bb));
         }
@@ -858,7 +856,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             var_types: BTreeMap::new(),
             is_full_ssa: true,
             param_modes: vec![ParamMode::Read, ParamMode::Read, ParamMode::Read],
-            proven_ops: sub.proven_ops,
             worker_kind: Some(SsaWorkerKind::ParFor),
         };
         ssa.rebuild_cfg_edges();
@@ -940,7 +937,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             var_types: BTreeMap::new(),
             is_full_ssa: true,
             param_modes: vec![ParamMode::Read],
-            proven_ops: sub.proven_ops,
             worker_kind: Some(kind),
         };
         ssa.rebuild_cfg_edges();
@@ -960,7 +956,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             cur_bb: 0,
             next_val: 0,
             val_types: HashMap::new(),
-            proven_ops: BTreeSet::new(),
             strictly_lt_max: BTreeSet::new(),
             arena_depth: 0,
             loop_stack: Vec::new(),

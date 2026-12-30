@@ -429,22 +429,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 } else {
                     (l, r)
                 };
-                let id = self.emit_ty(
-                    out_ty,
-                    SsaOp::BinOp {
-                        op: *op,
-                        lhs: l,
-                        rhs: r,
-                    },
-                    *span,
-                );
-                if matches!(op, BinOp::Add)
+                let op = if matches!(op, BinOp::Add)
                     && self.expr_is_strictly_lt_u64_max(lhs)
                     && matches!(rhs.as_ref(), Expr::IntLit(1, _))
                 {
-                    self.proven_ops.insert(id);
-                }
-                Ok(id)
+                    BinOp::WrapAdd
+                } else {
+                    *op
+                };
+                let sum = SsaOp::BinOp { op, lhs: l, rhs: r };
+                Ok(self.emit_ty(out_ty, sum, *span))
             }
             Expr::FieldAccess {
                 expr: inner,
