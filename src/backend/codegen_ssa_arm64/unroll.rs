@@ -8,7 +8,6 @@ pub(super) struct UnrollPlan {
     pub(super) body_chain: Vec<BlockId>,
     pub(super) iv_phi: ValueId,
     pub(super) limit_val: ValueId,
-    pub(super) uses_mod: bool,
 }
 
 pub(super) fn detect_unrollable_loops(
@@ -66,7 +65,6 @@ pub(super) fn detect_unrollable_loops(
         let mut cur = then_bb;
         let mut ok = true;
         let mut total_insts = 0usize;
-        let mut uses_mod = false;
         while cur != *header {
             if !lbody.contains(&cur) || chain.contains(&cur) || !ssa.blocks[cur].phis.is_empty() {
                 ok = false;
@@ -79,16 +77,6 @@ pub(super) fn detect_unrollable_loops(
                 ) {
                     ok = false;
                     break;
-                }
-                if matches!(
-                    inst.op,
-                    SsaOp::BinOp { op: BinOp::Mod, .. }
-                        | SsaOp::VecGet { .. }
-                        | SsaOp::VecSet { .. }
-                        | SsaOp::VecLen { .. }
-                        | SsaOp::Select { .. }
-                ) {
-                    uses_mod = true;
                 }
                 total_insts += 1;
             }
@@ -141,7 +129,6 @@ pub(super) fn detect_unrollable_loops(
                 body_chain: chain,
                 iv_phi: *iv_phi,
                 limit_val: *limit_val,
-                uses_mod,
             },
         );
     }

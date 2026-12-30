@@ -1599,13 +1599,11 @@ fn emit_ssa_fn_arm64_inner(
                                 }
                             }
                             words.push(enc_add_imm(iv_reg, iv_reg, 4));
-                            if plan.uses_mod || spill_frame > 0 {
-                                if let Some(c) = const_lim {
-                                    emit_imm64_reg(&mut words, 17, (c - 4) as u64);
-                                } else {
-                                    let lim_reg = lim_reg_opt.unwrap();
-                                    words.push(enc_sub_imm(17, lim_reg, 4));
-                                }
+                            if let Some(c) = const_lim {
+                                emit_imm64_reg(&mut words, 17, (c - 4) as u64);
+                            } else {
+                                let lim_reg = lim_reg_opt.unwrap();
+                                words.push(enc_sub_imm(17, lim_reg, 4));
                             }
                             words.push(enc_cmp_reg(iv_reg, 17));
                             let back_pos = words.len();
@@ -1637,13 +1635,11 @@ fn emit_ssa_fn_arm64_inner(
                                 }
                                 emit_phi_moves(&mut words, plan.latch, plan.header)?;
                             }
-                            if plan.uses_mod || spill_frame > 0 {
-                                if let Some(c) = const_lim {
-                                    emit_imm64_reg(&mut words, 17, (c - 4) as u64);
-                                } else {
-                                    let lim_reg = lim_reg_opt.unwrap();
-                                    words.push(enc_sub_imm(17, lim_reg, 4));
-                                }
+                            if let Some(c) = const_lim {
+                                emit_imm64_reg(&mut words, 17, (c - 4) as u64);
+                            } else {
+                                let lim_reg = lim_reg_opt.unwrap();
+                                words.push(enc_sub_imm(17, lim_reg, 4));
                             }
                             words.push(enc_cmp_reg(iv_reg, 17));
                             let back_pos = words.len();
