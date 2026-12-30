@@ -14,7 +14,6 @@ use crate::oracle::{
     render_perf_explain_human, render_perf_explain_json, render_workspace_context_pack_json,
     trace_module_counterexamples,
 };
-use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::workspace::load_workspace;
 use std::fs;
@@ -601,8 +600,8 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("error reading '{}': {}", path.display(), e);
                 process::exit(1);
             });
-            match parse_module(&src) {
-                Ok(m) => print!("{}", fmt::format_module(&m)),
+            match fmt::format_source(&src) {
+                Ok(text) => print!("{text}"),
                 Err(e) => {
                     eprintln!(
                         "parse error at {}:{}: {}",

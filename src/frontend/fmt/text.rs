@@ -1,0 +1,292 @@
+//! Layout of source text. Works on the tokens and comments of the text, never on the AST, so every
+//! token and every comment stays as the user wrote it.
+
+use crate::ast::Module;
+use crate::lexer::{tokenize, Token, TokenKind};
+use crate::parser::{parse_module, ParseError};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+/// The comments of `src` in order, without the spaces at the end of their lines.
+pub fn comments(src: &str) -> Result<Vec<String>, ParseError> {
+    Ok(pieces(src)?
+        .into_iter()
+        .filter(|p| p.token.is_none())
+        .map(|p| normal_comment(p.text))
+        .collect())
+}
+
+fn normal_comment(text: &str) -> String {
+    text.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether two modules are the same program. Positions do not count, and neither do the numbers in
+/// the names that the parser makes up from a position (`__tup_57`).
+pub fn same_program(a: &Module, b: &Module) -> bool {
+    Fingerprint::of(a) == Fingerprint::of(b)
+}
+
+/// Everything that `Hash` reads from a value, which is every part of it except the positions.
+#[derive(Default)]
+struct Fingerprint {
+    bytes: Vec<u8>,
+    made_up: HashMap<Vec<u8>, usize>,
+}
+
+impl Fingerprint {
+    fn of(value: &impl Hash) -> Vec<u8> {
+        let mut fingerprint = Fingerprint::default();
+        value.hash(&mut fingerprint);
+        fingerprint.bytes
+    }
+}
+
+/// The start of a name that the parser makes up, up to the position in it.
+fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
+    const PREFIXES: [&str; 8] = [
+        "__tup_",
+        "__map_lit_",
+        "__map_",
+        "__mk_",
+        "__mv_",
+        "__mi_",
+        "__ei_",
+        "__ev_",
+    ];
+    PREFIXES.into_iter().find(|prefix| {
+        name.strip_prefix(prefix.as_bytes()).is_some_and(|rest| {
+            rest.first().is_some_and(u8::is_ascii_digit)
+                && rest.iter().all(|b| b.is_ascii_digit() || *b == b'_')
+        })
+    })
+}
+
+impl Hasher for Fingerprint {
+    fn finish(&self) -> u64 {
+        0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let Some(prefix) = made_up_prefix(bytes) else {
+            self.bytes.extend_from_slice(bytes);
+            return;
+        };
+        let next = self.made_up.len();
+        let nth = *self.made_up.entry(bytes.to_vec()).or_insert(next);
+        self.bytes
+            .extend_from_slice(format!("{prefix}#{nth}").as_bytes());
+    }
+
+    // Numbers do not go through `write`, which only sees text.
+    fn write_u8(&mut self, n: u8) {
+        self.bytes.push(n);
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.bytes.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.bytes.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, n: u128) {
+        self.bytes.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.bytes.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+/// A token, or a comment if `token` is `None`.
+struct Piece<'a> {
+    token: Option<TokenKind>,
+    text: &'a str,
+    /// The spaces and line breaks in front of it.
+    gap: &'a str,
+}
+
+impl Piece<'_> {
+    fn is(&self, kind: &TokenKind) -> bool {
+        self.token.as_ref() == Some(kind)
+    }
+
+    fn opens(&self) -> bool {
+        matches!(
+            self.token,
+            Some(TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket)
+        )
+    }
+
+    fn closes(&self) -> bool {
+        matches!(
+            self.token,
+            Some(TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket)
+        )
+    }
+}
+
+fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
+    let tokens = tokenize(src).map_err(|e| ParseError {
+        message: e.message,
+        span: e.span,
+    })?;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    for Token { kind, span } in tokens {
+        let gap = loop {
+            let rest = &src[at..span.start];
+            let (gap, rest) = rest.split_at(rest.len() - rest.trim_start().len());
+            if rest.is_empty() {
+                break gap;
+            }
+            let len = if rest.starts_with("//") {
+                rest.find('\n').unwrap_or(rest.len())
+            } else {
+                rest[2..].find("*/").map_or(rest.len(), |end| end + 4)
+            };
+            out.push(Piece {
+                token: None,
+                text: rest[..len].trim_end(),
+                gap,
+            });
+            at += gap.len() + len;
+        };
+        if kind != TokenKind::Eof {
+            out.push(Piece {
+                token: Some(kind),
+                text: &src[span.start..span.end],
+                gap,
+            });
+        }
+        at = span.end;
+    }
+    Ok(out)
+}
+
+/// `src` with one style of indentation, spacing and blank lines. Line breaks stay where they are.
+pub fn format_source(src: &str) -> Result<String, ParseError> {
+    parse_module(src)?;
+    let pieces = pieces(src)?;
+    let mut out = String::with_capacity(src.len());
+    // The indentation of the line that has the bracket, for each open bracket.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut line = 0usize;
+    for (at, piece) in pieces.iter().enumerate() {
+        let before = at.checked_sub(1).map(|i| &pieces[i]);
+        let newlines = piece.gap.matches('\n').count();
+        let starts_line = before.is_none() || newlines > 0;
+        if starts_line {
+            let code = pieces[at..].iter().find(|p| p.token.is_some());
+            let previous = pieces[..at].iter().rev().find(|p| p.token.is_some());
+            line = match code {
+                Some(code) if piece.closes() || !code.closes() => {
+                    let closers = pieces[at..].iter().take_while(|p| p.closes()).count();
+                    let depth = open.len().saturating_sub(closers);
+                    match open.get(depth) {
+                        Some((indent, _)) => *indent,
+                        None => {
+                            let base = open.last().map_or(0, |(indent, _)| indent + 1);
+                            let in_block = open.last().is_none_or(|(_, brace)| *brace);
+                            base + usize::from(continues(previous, code, in_block))
+                        }
+                    }
+                }
+                _ => open.last().map_or(0, |(indent, _)| indent + 1),
+            };
+            if let Some(before) = before {
+                out.push('\n');
+                if newlines > 1 && !before.opens() && !piece.closes() {
+                    out.push('\n');
+                }
+            }
+            out.push_str(&"    ".repeat(line));
+        } else if let Some(before) = before {
+            out.push_str(space(before, piece));
+        }
+        out.push_str(piece.text);
+        if piece.opens() {
+            open.push((line, piece.is(&TokenKind::LBrace)));
+        } else if piece.closes() {
+            open.pop();
+        }
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// Whether a line that starts with `code` goes on with what `previous` left open.
+fn continues(previous: Option<&Piece>, code: &Piece, in_block: bool) -> bool {
+    use TokenKind::*;
+    let Some(previous) = previous.and_then(|p| p.token.as_ref()) else {
+        return false;
+    };
+    let word =
+        |kind: &TokenKind, words: &[&str]| matches!(kind, Ident(w) if words.contains(&w.as_str()));
+    match &code.token {
+        Some(LBrace | Else) => false,
+        Some(Uses | Fails | Requires | Ensures | Invariant | Dot | Arrow) => true,
+        Some(kind) if word(kind, &["decreases", "where"]) => true,
+        Some(
+            Module | Import | Struct | Table | Durable | Typestate | Enum | Effect | Test | Extern
+            | Fn | Reactive,
+        ) if in_block => false,
+        Some(kind)
+            if in_block
+                && (matches!(kind, AtIdent(_))
+                    || word(kind, &["pub", "priv", "type", "trait", "impl", "pure"])) =>
+        {
+            false
+        }
+        _ => !matches!(
+            previous,
+            Semi | Comma | LBrace | RBrace | LParen | LBracket | AtIdent(_)
+        ),
+    }
+}
+
+/// The space between two pieces on one line.
+fn space<'a>(before: &Piece, piece: &Piece<'a>) -> &'a str {
+    use TokenKind::*;
+    if piece.token.is_none() {
+        // Comments at the ends of lines are often in one column.
+        return piece.gap;
+    }
+    if matches!(piece.token, Some(Comma | Semi)) {
+        return "";
+    }
+    let spaced = |p: &Piece| {
+        matches!(
+            p.token,
+            Some(
+                Eq | PlusEq
+                    | MinusEq
+                    | StarEq
+                    | SlashEq
+                    | PlusPctEq
+                    | EqEq
+                    | BangEq
+                    | Le
+                    | Ge
+                    | AndAnd
+                    | Arrow
+                    | FatArrow
+            )
+        )
+    };
+    let braces = (before.is(&LBrace), piece.is(&RBrace));
+    let wide = match braces {
+        (true, true) => false,
+        (true, false) | (false, true) => true,
+        _ => spaced(before) || spaced(piece) || matches!(before.token, Some(Comma | Colon)),
+    };
+    if wide || !piece.gap.is_empty() {
+        " "
+    } else {
+        ""
+    }
+}

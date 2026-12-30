@@ -1,5 +1,9 @@
 use crate::ast::*;
 
+mod text;
+
+pub use text::{comments, format_source, same_program};
+
 pub fn format_module(m: &Module) -> String {
     let mut out = String::new();
     if m.pure_modules.contains(&m.name) {
@@ -44,121 +48,293 @@ pub fn format_item(item: &Item) -> String {
         Item::Table(t) => format_table(t),
         Item::Typestate(ts) => format_typestate(ts),
         Item::Effect(ef) => format_effect(ef),
-        Item::Fn(f) => format_fn(f, true),
-        Item::ExternFn(ef) => {
-            let params: Vec<String> = ef
-                .params
-                .iter()
-                .map(|p| format!("{}: {}", p.name, p.ty.display()))
-                .collect();
-            format!(
-                "extern fn {}({}) -> {};",
-                ef.name,
-                params.join(", "),
-                ef.ret_ty.display()
-            )
-        }
-        Item::Test(t) => format!("test \"{}\" {}", t.name, format_block(&t.body, 0)),
-        Item::TypeAlias(td) => format!(
+        Item::Fn(f) => format_fn(f, None, 0, true),
+        Item::ExternFn(ef) => format_extern_fn(ef),
+        Item::Test(TestDef {
+            name,
+            body,
+            span: _,
+        }) => format!("test {} {}", quote(name), format_block(body, 0)),
+        Item::TypeAlias(RefinementTypeDef {
+            name,
+            base_ty,
+            predicate,
+            span: _,
+        }) => format!(
             "type {} = {} where {};",
-            td.name,
-            td.base_ty.display(),
-            format_expr(&td.predicate)
+            name,
+            type_source(base_ty),
+            format_expr(predicate)
         ),
-        Item::Trait(tr) => {
-            let mut out = format!("trait {} {{\n", tr.name);
-            for m in &tr.methods {
-                let ps: Vec<String> = m
-                    .params
-                    .iter()
-                    .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
-                    .collect();
-                out.push_str(&format!(
-                    "    fn {}({}) -> {};\n",
-                    m.name,
-                    ps.join(", "),
-                    m.ret_ty.display()
-                ));
-            }
-            out.push('}');
-            out
-        }
-        Item::Impl(im) => {
-            let tparams = if im.type_params.is_empty() {
-                String::new()
-            } else {
-                format!("<{}>", im.type_params.join(", "))
-            };
-            let mut out = if im.trait_name.is_empty() {
-                format!("impl{} {} {{\n", tparams, im.target_ty)
-            } else {
-                format!(
-                    "impl{} {} for {} {{\n",
-                    tparams, im.trait_name, im.target_ty
-                )
-            };
-            for m in &im.methods {
-                out.push_str(&format!("    {}\n", format_fn(m, true)));
-            }
-            out.push('}');
-            out
-        }
+        Item::Trait(tr) => format_trait(tr),
+        Item::Impl(im) => format_impl(im),
     }
 }
 
 pub fn format_fn_signature(f: &FnDef) -> String {
-    format_fn(f, false)
+    format_fn(f, None, 0, false)
+}
+
+/// The type as a program writes it. `TypeExpr::display` spells a function type `Fn<(A)->B>`.
+pub(crate) fn type_source(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Union(alts) => alts
+            .iter()
+            .map(|alt| {
+                let text = type_source(alt);
+                if text.starts_with("fn(") {
+                    format!("({text})")
+                } else {
+                    text
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | "),
+        TypeExpr::Secret(owner, inner) => format!("Secret<{}, {}>", owner, type_source(inner)),
+        TypeExpr::Tainted(inner) => format!("Tainted<{}>", type_source(inner)),
+        TypeExpr::I64
+        | TypeExpr::U64
+        | TypeExpr::F64
+        | TypeExpr::Bool
+        | TypeExpr::Str
+        | TypeExpr::Unit
+        | TypeExpr::Named(_)
+        | TypeExpr::Key(_)
+        | TypeExpr::Typestate(..) => type_name_source(&ty.display()),
+    }
+}
+
+/// The name of a type, with each `Fn<(A)->B>` in it written as `fn(A) -> B`.
+fn type_name_source(name: &str) -> String {
+    const HEAD: &str = "Fn<(";
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(at) = rest.find(HEAD) {
+        let (before, tail) = rest.split_at(at);
+        let inner = &tail[HEAD.len()..];
+        let in_name = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let parts = (!in_name).then(|| {
+            let params = closing(inner, '(', ')')?;
+            let ret = inner[params + 1..].strip_prefix("->")?;
+            Some((&inner[..params], ret, closing(ret, '<', '>')?))
+        });
+        let Some((params, ret, ret_end)) = parts.flatten() else {
+            out.push_str(before);
+            out.push_str(HEAD);
+            rest = inner;
+            continue;
+        };
+        out.push_str(before);
+        out.push_str(&format!(
+            "fn({}) -> {}",
+            type_name_source(params),
+            type_name_source(&ret[..ret_end])
+        ));
+        rest = &ret[ret_end + 1..];
+    }
+    out + rest
+}
+
+/// Where the bracket ends that is open at the start of `text`.
+fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut before = ' ';
+    for (at, ch) in text.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close && !(ch == '>' && before == '-') {
+            if depth == 0 {
+                return Some(at);
+            }
+            depth -= 1;
+        }
+        before = ch;
+    }
+    None
+}
+
+fn format_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
+    }
+}
+
+/// `this` is the type that `self` has when it is written without one.
+fn format_params(params: &[Param], this: Option<&str>) -> String {
+    let texts: Vec<String> = params
+        .iter()
+        .map(
+            |Param {
+                 mode,
+                 name,
+                 ty,
+                 span: _,
+             }| {
+                if name == "self"
+                    && matches!((ty, this), (TypeExpr::Named(n), Some(this)) if n == this)
+                {
+                    format!("{}self", mode.prefix())
+                } else {
+                    format!("{}{}: {}", mode.prefix(), name, type_source(ty))
+                }
+            },
+        )
+        .collect();
+    texts.join(", ")
+}
+
+fn format_field(f: &FieldDef) -> String {
+    let FieldDef {
+        name,
+        ty,
+        is_priv,
+        span: _,
+    } = f;
+    let vis = if *is_priv { "priv " } else { "" };
+    format!("{vis}{name}: {}", type_source(ty))
+}
+
+fn format_extern_fn(ef: &ExternFnDef) -> String {
+    let ExternFnDef {
+        name,
+        params,
+        ret_ty,
+        uses,
+        trusted_stdlib: _,
+        is_priv: _,
+        origin_module: _,
+        span: _,
+    } = ef;
+    let uses = uses
+        .as_ref()
+        .map(|effects| format!(" uses {{ {} }}", effects.join(", ")))
+        .unwrap_or_default();
+    format!(
+        "extern fn {}({}) -> {}{};",
+        name,
+        format_params(params, None),
+        type_source(ret_ty),
+        uses
+    )
+}
+
+fn format_trait(tr: &TraitDef) -> String {
+    let TraitDef {
+        name,
+        methods,
+        span: _,
+    } = tr;
+    let mut out = format!("trait {name} {{\n");
+    for TraitMethodSig {
+        name,
+        params,
+        ret_ty,
+        span: _,
+    } in methods
+    {
+        out.push_str(&format!(
+            "    fn {}({}) -> {};\n",
+            name,
+            format_params(params, Some("Self")),
+            type_source(ret_ty)
+        ));
+    }
+    out.push('}');
+    out
+}
+
+fn format_impl(im: &ImplDef) -> String {
+    let ImplDef {
+        type_params,
+        trait_name,
+        target_ty,
+        methods,
+        span: _,
+    } = im;
+    let target = type_name_source(target_ty);
+    let of_trait = if trait_name.is_empty() {
+        String::new()
+    } else {
+        format!("{} for ", type_name_source(trait_name))
+    };
+    let mut out = format!(
+        "impl{} {of_trait}{target} {{\n",
+        format_type_params(type_params)
+    );
+    for f in methods {
+        let vis = if f.is_priv { "priv " } else { "" };
+        out.push_str(&format!(
+            "    {vis}{}\n",
+            format_fn(f, Some(target_ty), 1, true)
+        ));
+    }
+    out.push('}');
+    out
 }
 
 fn format_struct(s: &StructDef) -> String {
-    let tparams = if s.type_params.is_empty() {
-        String::new()
-    } else {
-        format!("<{}>", s.type_params.join(", "))
-    };
-    let mut out = format!("struct {}{} {{\n", s.name, tparams);
-    for f in &s.fields {
-        out.push_str(&format!("    {}: {},\n", f.name, f.ty.display()));
+    let StructDef {
+        name,
+        type_params,
+        fields,
+        origin_module: _,
+        span: _,
+    } = s;
+    let mut out = format!("struct {}{} {{\n", name, format_type_params(type_params));
+    for f in fields {
+        out.push_str(&format!("    {},\n", format_field(f)));
     }
     out.push('}');
     out
 }
 
 fn format_table(t: &TableDef) -> String {
-    let mut prefix = String::new();
-    if t.tier != Tier::Shared {
-        prefix.push_str(t.tier.as_str());
-        prefix.push(' ');
+    let TableDef {
+        tier,
+        durable,
+        name,
+        fields,
+        span: _,
+    } = t;
+    let mut out = String::new();
+    if *tier != Tier::Shared {
+        out.push_str(tier.as_str());
+        out.push(' ');
     }
-    if t.durable {
-        prefix.push_str("durable ");
+    if *durable {
+        out.push_str("durable ");
     }
-    let mut out = format!("{}table {} {{\n", prefix, t.name);
-    for f in &t.fields {
-        out.push_str(&format!("    {}: {},\n", f.name, f.ty.display()));
+    out.push_str(&format!("table {name} {{\n"));
+    for f in fields {
+        out.push_str(&format!("    {},\n", format_field(f)));
     }
     out.push('}');
     out
 }
 
 fn format_typestate(ts: &TypestateDef) -> String {
-    let kw = if ts.is_linear { "typestate" } else { "enum" };
-    let tparams = if ts.type_params.is_empty() {
-        String::new()
-    } else {
-        format!("<{}>", ts.type_params.join(", "))
-    };
-    let mut out = format!("{} {}{} {{\n", kw, ts.name, tparams);
-    for v in &ts.variants {
-        if v.fields.is_empty() {
-            out.push_str(&format!("    {},\n", v.name));
+    let TypestateDef {
+        name,
+        type_params,
+        is_linear,
+        variants,
+        span: _,
+    } = ts;
+    let kw = if *is_linear { "typestate" } else { "enum" };
+    let mut out = format!("{kw} {name}{} {{\n", format_type_params(type_params));
+    for StateVariant {
+        name,
+        fields,
+        span: _,
+    } in variants
+    {
+        if fields.is_empty() {
+            out.push_str(&format!("    {name},\n"));
         } else {
-            let fields: Vec<String> = v
-                .fields
-                .iter()
-                .map(|f| format!("{}: {}", f.name, f.ty.display()))
-                .collect();
-            out.push_str(&format!("    {} {{ {} }},\n", v.name, fields.join(", ")));
+            let fields: Vec<String> = fields.iter().map(format_field).collect();
+            out.push_str(&format!("    {name} {{ {} }},\n", fields.join(", ")));
         }
     }
     out.push('}');
@@ -166,98 +342,116 @@ fn format_typestate(ts: &TypestateDef) -> String {
 }
 
 fn format_effect(ef: &EffectDef) -> String {
-    let mut out = format!("effect {} {{\n", ef.name);
-    for op in &ef.ops {
-        let params: Vec<String> = op
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.display()))
-            .collect();
+    let EffectDef { name, ops, span: _ } = ef;
+    let mut out = format!("effect {name} {{\n");
+    for EffectOpDef {
+        name,
+        params,
+        ret_ty,
+        span: _,
+    } in ops
+    {
         out.push_str(&format!(
             "    fn {}({}) -> {};\n",
-            op.name,
-            params.join(", "),
-            op.ret_ty.display()
+            name,
+            format_params(params, None),
+            type_source(ret_ty)
         ));
     }
     out.push('}');
     out
 }
 
-fn format_fn(f: &FnDef, include_body: bool) -> String {
+fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_body: bool) -> String {
+    let FnDef {
+        tier,
+        reactive,
+        memo,
+        fast_math,
+        is_priv: _,
+        origin_module: _,
+        name,
+        type_params,
+        type_bounds,
+        params,
+        ret_ty,
+        uses,
+        fails,
+        requires,
+        ensures_bind,
+        ensures,
+        decreases,
+        body,
+        span: _,
+    } = f;
     let mut out = String::new();
-    if f.tier != Tier::Shared {
-        out.push_str(f.tier.as_str());
+    if *tier != Tier::Shared {
+        out.push_str(tier.as_str());
         out.push(' ');
     }
-    if f.memo {
+    if *memo {
         out.push_str("@memo ");
     }
-    if f.fast_math {
+    if *fast_math {
         out.push_str("@fast_math ");
     }
-    if f.reactive {
+    if *reactive {
         out.push_str("reactive ");
     }
-    let params: Vec<String> = f
-        .params
+    let bounded: Vec<String> = type_params
         .iter()
-        .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
+        .map(|tp| {
+            let bounds: Vec<&str> = type_bounds
+                .iter()
+                .filter(|(p, _)| p == tp)
+                .map(|(_, tr)| tr.as_str())
+                .collect();
+            if bounds.is_empty() {
+                tp.clone()
+            } else {
+                format!("{}: {}", tp, bounds.join(" + "))
+            }
+        })
         .collect();
-    let tparams = if f.type_params.is_empty() {
-        String::new()
-    } else {
-        let formatted: Vec<String> = f
-            .type_params
-            .iter()
-            .map(|tp| {
-                let bs: Vec<&str> = f
-                    .type_bounds
-                    .iter()
-                    .filter(|(p, _)| p == tp)
-                    .map(|(_, tr)| tr.as_str())
-                    .collect();
-                if bs.is_empty() {
-                    tp.clone()
-                } else {
-                    format!("{}: {}", tp, bs.join(" + "))
-                }
-            })
-            .collect();
-        format!("<{}>", formatted.join(", "))
+    out.push_str(&format!(
+        "fn {}{}({})",
+        name,
+        format_type_params(&bounded),
+        format_params(params, this)
+    ));
+    if *ret_ty != TypeExpr::Unit {
+        out.push_str(&format!(" -> {}", type_source(ret_ty)));
+    }
+    let clause = format!("\n{}", indent(level + 1));
+    let list = |clauses: &[Expr]| -> String {
+        let texts: Vec<String> = clauses.iter().map(format_expr).collect();
+        texts.join(", ")
     };
-    out.push_str(&format!("fn {}{}({})", f.name, tparams, params.join(", ")));
-    if f.ret_ty != TypeExpr::Unit {
-        out.push_str(&format!(" -> {}", f.ret_ty.display()));
+    if !uses.is_empty() {
+        out.push_str(&format!("{clause}uses {{ {} }}", uses.join(", ")));
     }
-    if !f.uses.is_empty() {
-        out.push_str(&format!("\n    uses {{ {} }}", f.uses.join(", ")));
+    if !fails.is_empty() {
+        out.push_str(&format!("{clause}fails {{ {} }}", fails.join(", ")));
     }
-    if !f.fails.is_empty() {
-        out.push_str(&format!("\n    fails {{ {} }}", f.fails.join(", ")));
+    if !requires.is_empty() {
+        out.push_str(&format!("{clause}requires {{ {} }}", list(requires)));
     }
-    if !f.requires.is_empty() {
-        let reqs: Vec<String> = f.requires.iter().map(format_expr).collect();
-        out.push_str(&format!("\n    requires {{ {} }}", reqs.join(", ")));
+    if !ensures.is_empty() || ensures_bind.is_some() {
+        let bind = ensures_bind
+            .as_ref()
+            .map(|bind| format!("|{bind}| "))
+            .unwrap_or_default();
+        out.push_str(&format!("{clause}ensures {bind}{{ {} }}", list(ensures)));
     }
-    if !f.ensures.is_empty() {
-        let ens: Vec<String> = f.ensures.iter().map(format_expr).collect();
-        if let Some(ref bind) = f.ensures_bind {
-            out.push_str(&format!(
-                "\n    ensures |{}| {{ {} }}",
-                bind,
-                ens.join(", ")
-            ));
-        } else {
-            out.push_str(&format!("\n    ensures {{ {} }}", ens.join(", ")));
-        }
-    }
-    if let Some(ref dec) = f.decreases {
-        out.push_str(&format!("\n    decreases {}", format_expr(dec)));
+    if let Some(measure) = decreases {
+        out.push_str(&format!(
+            "{clause}decreases {}",
+            before_block(measure, level)
+        ));
     }
     if include_body {
-        out.push('\n');
-        out.push_str(&format_block(&f.body, 0));
+        out.push_str(&format!("\n{}", indent(level)));
+        out.push_str(&format_block(body, level));
     }
     out
 }
@@ -275,7 +469,14 @@ pub fn format_block(b: &Block, level: usize) -> String {
     }
     if let Some(ref tail) = b.tail {
         out.push_str(&indent(level + 1));
-        out.push_str(&format_expr(tail));
+        let text = expr_at(tail, level + 1);
+        let bare = match &**tail {
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => block_value_if(then_blk, else_blk),
+            _ => true,
+        };
+        out.push_str(&if bare { text } else { format!("({text})") });
         out.push('\n');
     }
     out.push_str(&indent(level));
@@ -283,14 +484,14 @@ pub fn format_block(b: &Block, level: usize) -> String {
     out
 }
 
-fn format_lvalue(lv: &LValue) -> String {
+fn format_lvalue(lv: &LValue, level: usize) -> String {
     match lv {
         LValue::Var(v, _) => v.clone(),
         LValue::Field { base, field, .. } => format!("{}.{}", base, field),
         LValue::TableField {
             table, key, field, ..
-        } => format!("{}[{}].{}", table, format_expr(key), field),
-        LValue::Index { base, index, .. } => format!("{}[{}]", base, format_expr(index)),
+        } => format!("{}[{}].{}", table, expr_at(key, level), field),
+        LValue::Index { base, index, .. } => format!("{}[{}]", base, expr_at(index, level)),
     }
 }
 
@@ -306,26 +507,26 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             let m = if *mutable { "mut " } else { "" };
             let t = ty
                 .as_ref()
-                .map(|x| format!(": {}", x.display()))
+                .map(|x| format!(": {}", type_source(x)))
                 .unwrap_or_default();
-            format!("let {}{}{} = {};", m, name, t, format_expr(value))
+            format!("let {}{}{} = {};", m, name, t, expr_at(value, level))
         }
         Stmt::Assign {
             target, op, value, ..
         } => format!(
             "{} {} {};",
-            format_lvalue(target),
+            format_lvalue(target, level),
             op.as_str(),
-            format_expr(value)
+            expr_at(value, level)
         ),
         Stmt::Return { value, .. } => match value {
-            Some(v) => format!("return {};", format_expr(v)),
+            Some(v) => format!("return {};", expr_at(v, level)),
             None => "return;".into(),
         },
         Stmt::Fail {
             err_name, message, ..
         } => match message {
-            Some(m) => format!("fail {}({});", err_name, format_expr(m)),
+            Some(m) => format!("fail {}({});", err_name, expr_at(m, level)),
             None => format!("fail {};", err_name),
         },
         Stmt::If {
@@ -334,7 +535,11 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             else_blk,
             ..
         } => {
-            let mut out = format!("if {} {}", format_expr(cond), format_block(then_blk, level));
+            let mut out = format!(
+                "if {} {}",
+                condition(cond, level),
+                format_block(then_blk, level)
+            );
             if let Some(eb) = else_blk {
                 out.push_str(" else ");
                 out.push_str(&format_block(eb, level));
@@ -356,11 +561,11 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             };
             let dec = decreases
                 .as_ref()
-                .map(|d| format!(" decreases {}", format_expr(d)))
+                .map(|d| format!(" decreases {}", before_block(d, level)))
                 .unwrap_or_default();
             format!(
                 "while {}{}{} {}",
-                format_expr(cond),
+                condition(cond, level),
                 inv,
                 dec,
                 format_block(body, level)
@@ -375,8 +580,8 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
         } => format!(
             "for {} in {}..{} {}",
             var,
-            format_expr(start),
-            format_expr(end),
+            condition(start, level),
+            condition(end, level),
             format_block(body, level)
         ),
         Stmt::ForIn {
@@ -384,7 +589,7 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
         } => format!(
             "for {} in {} {}",
             var,
-            format_expr(iter),
+            condition(iter, level),
             format_block(body, level)
         ),
         Stmt::ParFor {
@@ -402,8 +607,8 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             format!(
                 "par_for {} in {}..{}{} {}",
                 var,
-                format_expr(start),
-                format_expr(end),
+                expr_at(start, level),
+                before_block(end, level),
                 red,
                 format_block(body, level)
             )
@@ -413,12 +618,76 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
         Stmt::Arena { body, .. } => format!("arena {}", format_block(body, level)),
         Stmt::Break(_) => "break;".into(),
         Stmt::Continue(_) => "continue;".into(),
-        Stmt::ExprStmt { expr, .. } => format!("{};", format_expr(expr)),
+        Stmt::ExprStmt { expr, .. } => match expr {
+            Expr::IfExpr { .. } => format!("({});", expr_at(expr, level)),
+            _ => format!("{};", expr_at(expr, level)),
+        },
+    }
+}
+
+/// Whether the parser reads an `if` at the end of a block as the value of the block.
+fn block_value_if(then_blk: &Block, else_blk: &Block) -> bool {
+    let both = [then_blk, else_blk];
+    both.iter().any(|b| b.tail.is_some())
+        && both
+            .iter()
+            .all(|b| b.tail.is_some() || block_always_terminates(b))
+}
+
+/// `text` as a string literal.
+pub(crate) fn quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            ch => out.push(ch),
+        }
+    }
+    out + "\""
+}
+
+/// An expression where a `{` after a type name would start the block of a statement.
+fn condition(e: &Expr, level: usize) -> String {
+    let text = expr_at(e, level);
+    if text.contains("{  }") {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// An expression in front of a block, where `Name {` would start the literal of a struct.
+fn before_block(e: &Expr, level: usize) -> String {
+    let text = expr_at(e, level);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let last = text.trim_end_matches(word).len();
+    if text[last..].starts_with(char::is_uppercase) {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// The value in front of `.name` or `?`.
+fn receiver_at(e: &Expr, level: usize) -> String {
+    let text = expr_at(e, level);
+    match e {
+        Expr::Closure { .. } | Expr::IfExpr { .. } => format!("({text})"),
+        _ => text,
     }
 }
 
 pub fn format_expr(e: &Expr) -> String {
+    expr_at(e, 0)
+}
+
+fn expr_at(e: &Expr, level: usize) -> String {
     match e {
+        Expr::IntLit(v, _) if *v == i64::MIN as i128 => "i64.MIN".into(),
         Expr::IntLit(v, _) => v.to_string(),
         Expr::FloatLit(bits, _) => {
             let f = f64::from_bits(*bits);
@@ -430,10 +699,10 @@ pub fn format_expr(e: &Expr) -> String {
             }
         }
         Expr::BoolLit(b, _) => b.to_string(),
-        Expr::StrLit(s, _) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Expr::StrLit(s, _) => quote(s),
         Expr::UnitLit(_) => "()".into(),
         Expr::Var(n, _) => n.clone(),
-        Expr::Old(inner, _) => format!("old({})", format_expr(inner)),
+        Expr::Old(inner, _) => format!("old({})", expr_at(inner, level)),
         Expr::Hole { name, .. } => match name {
             Some(n) => format!("?{}", n),
             None => "?".into(),
@@ -443,24 +712,23 @@ pub fn format_expr(e: &Expr) -> String {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
             };
-            format!("({}{})", p, format_expr(expr))
+            format!("({}{})", p, expr_at(expr, level))
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            format!(
-                "({} {} {})",
-                format_expr(lhs),
-                op.as_str(),
-                format_expr(rhs)
-            )
+            let left = match &**lhs {
+                Expr::Closure { .. } => receiver_at(lhs, level),
+                _ => expr_at(lhs, level),
+            };
+            format!("({} {} {})", left, op.as_str(), expr_at(rhs, level))
         }
-        Expr::FieldAccess { expr, field, .. } => format!("{}.{}", format_expr(expr), field),
-        Expr::TableIndex { table, key, .. } => format!("{}[{}]", table, format_expr(key)),
+        Expr::FieldAccess { expr, field, .. } => format!("{}.{}", receiver_at(expr, level), field),
+        Expr::TableIndex { table, key, .. } => format!("{}[{}]", table, expr_at(key, level)),
         Expr::StructLit { name, fields, .. } => {
             let fs: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", k, format_expr(v)))
+                .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            format!("{} {{ {} }}", name, fs.join(", "))
+            format!("{} {{ {} }}", type_name_source(name), fs.join(", "))
         }
         Expr::VariantLit {
             typestate,
@@ -470,14 +738,19 @@ pub fn format_expr(e: &Expr) -> String {
         } => {
             let fs: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", k, format_expr(v)))
+                .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            format!("{}.{} {{ {} }}", typestate, variant, fs.join(", "))
+            let name = type_name_source(typestate);
+            if fs.is_empty() {
+                format!("{name}.{variant}")
+            } else {
+                format!("{name}.{variant} {{ {} }}", fs.join(", "))
+            }
         }
         Expr::Call { callee, args, .. } => {
             let a: Vec<String> = args
                 .iter()
-                .map(|x| format!("{}{}", x.mode.prefix(), format_expr(&x.expr)))
+                .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
             format!("{}({})", callee, a.join(", "))
         }
@@ -489,9 +762,14 @@ pub fn format_expr(e: &Expr) -> String {
         } => {
             let a: Vec<String> = args
                 .iter()
-                .map(|x| format!("{}{}", x.mode.prefix(), format_expr(&x.expr)))
+                .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
-            format!("{}.{}({})", receiver, method, a.join(", "))
+            format!(
+                "{}.{}({})",
+                type_name_source(receiver),
+                method,
+                a.join(", ")
+            )
         }
         Expr::MethodCallExpr {
             receiver,
@@ -501,13 +779,20 @@ pub fn format_expr(e: &Expr) -> String {
         } => {
             let a: Vec<String> = args
                 .iter()
-                .map(|x| format!("{}{}", x.mode.prefix(), format_expr(&x.expr)))
+                .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
-            format!("{}.{}({})", format_expr(receiver), method, a.join(", "))
+            format!(
+                "{}.{}({})",
+                receiver_at(receiver, level),
+                method,
+                a.join(", ")
+            )
         }
-        Expr::Declassify { expr, .. } => format!("audit declassify({})", format_expr(expr)),
-        Expr::Sanitize { expr, .. } => format!("sanitize({})", format_expr(expr)),
-        Expr::TierRpc { tier, body, .. } => format!("{} {}", tier.as_str(), format_block(body, 0)),
+        Expr::Declassify { expr, .. } => format!("audit declassify({})", expr_at(expr, level)),
+        Expr::Sanitize { expr, .. } => format!("sanitize({})", expr_at(expr, level)),
+        Expr::TierRpc { tier, body, .. } => {
+            format!("{} {}", tier.as_str(), format_block(body, level))
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -517,17 +802,21 @@ pub fn format_expr(e: &Expr) -> String {
                     Some(g) => format!(
                         "{} if {} => {}",
                         format_pattern(&arm.pattern),
-                        format_expr(g),
-                        format_expr(&arm.body)
+                        expr_at(g, level),
+                        expr_at(&arm.body, level)
                     ),
                     None => format!(
                         "{} => {}",
                         format_pattern(&arm.pattern),
-                        format_expr(&arm.body)
+                        expr_at(&arm.body, level)
                     ),
                 })
                 .collect();
-            format!("match {} {{ {} }}", format_expr(scrutinee), a.join(", "))
+            format!(
+                "match {} {{ {} }}",
+                condition(scrutinee, level),
+                a.join(", ")
+            )
         }
         Expr::IfExpr {
             cond,
@@ -536,9 +825,9 @@ pub fn format_expr(e: &Expr) -> String {
             ..
         } => format!(
             "if {} {} else {}",
-            format_expr(cond),
-            format_block(then_blk, 0),
-            format_block(else_blk, 0)
+            condition(cond, level),
+            format_block(then_blk, level),
+            format_block(else_blk, level)
         ),
         Expr::Handle {
             body, effect, arms, ..
@@ -550,36 +839,33 @@ pub fn format_expr(e: &Expr) -> String {
                         "{}({}) => {}",
                         arm.op_name,
                         arm.params.join(", "),
-                        format_expr(&arm.body)
+                        expr_at(&arm.body, level)
                     )
                 })
                 .collect();
             format!(
                 "handle {} with {} {{ {} }}",
-                format_expr(body),
+                expr_at(body, level),
                 effect,
                 a.join(", ")
             )
         }
         Expr::Closure { params, body, .. } => {
-            format!("|{}| {}", params.join(", "), format_expr(body))
+            format!("|{}| {}", params.join(", "), expr_at(body, level))
         }
-        Expr::Comptime { expr, .. } => format!("comptime({})", format_expr(expr)),
-        Expr::Try { expr, .. } => format!("{}?", format_expr(expr)),
+        Expr::Comptime { expr, .. } => format!("comptime({})", expr_at(expr, level)),
+        Expr::Try { expr, .. } => format!("{}?", receiver_at(expr, level)),
         Expr::FormatStr { parts, .. } => {
-            let mut s = String::from("f\"");
+            let mut raw = String::new();
             for p in parts {
                 match p {
-                    FormatPart::Lit(l) => s.push_str(&l.replace('\\', "\\\\").replace('"', "\\\"")),
-                    FormatPart::Expr(e) => {
-                        s.push('{');
-                        s.push_str(&format_expr(e));
-                        s.push('}');
+                    FormatPart::Lit(l) => {
+                        raw.push_str(&l.replace('{', "{{").replace('}', "}}"));
                     }
+                    FormatPart::Expr(e) => raw.push_str(&format!("{{{}}}", expr_at(e, level))),
                 }
             }
-            s.push('"');
-            s
+            format!("f{}", quote(&raw))
         }
         Expr::VecLit { elems, .. } => {
             let items: Vec<String> = elems.iter().map(format_expr).collect();
@@ -605,7 +891,7 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             }
         }
         Pattern::Bool(b) => b.to_string(),
-        Pattern::Str(s) => format!("{:?}", s),
+        Pattern::Str(s) => quote(s),
         Pattern::Tuple(ps) => {
             let parts: Vec<String> = ps.iter().map(format_pattern).collect();
             format!("({})", parts.join(", "))
@@ -626,9 +912,12 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             typestate,
             variant,
             bind,
-        } => match bind {
-            Some(b) => format!("{}<{}>({})", typestate, variant, b),
-            None => format!("{}<{}>", typestate, variant),
-        },
+        } => {
+            let name = type_name_source(typestate);
+            match bind {
+                Some(b) => format!("{name}.{variant}({b})"),
+                None => format!("{name}.{variant}"),
+            }
+        }
     }
 }
