@@ -74,6 +74,29 @@ fn dispatch(daemon: &mut AxiomDaemonEngine, request: &Value) -> Value {
 }
 
 #[test]
+fn daemon_decodes_multiline_source_and_accepts_only_unique_top_level_keys() {
+    let mut daemon = AxiomDaemonEngine::new();
+    let mut send = |line: &str| {
+        let (reply, shutdown) = daemon.handle_request_line(line);
+        assert!(!shutdown, "{line}");
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let reply = send(
+        r#"{"meta":{"cmd":"shutdown","source":"bad","path":"missing.ax"},"cmd":"run","source":"module wire\n// 中文\nfn main() -> u64 { Str.to_u64(\"42\") }"}"#,
+    );
+    assert_eq!(reply["value"], "42", "{reply}");
+
+    for duplicate in [
+        r#"{"cmd":"stats","\u0063md":"shutdown"}"#,
+        r#"{"cmd":"run","source":"module a\nfn main() -> u64 { 1 }","source":"module b\nfn main() -> u64 { 2 }"}"#,
+    ] {
+        let rejected = send(duplicate);
+        assert_eq!(rejected["ok"], false, "{rejected}");
+    }
+    assert_eq!(daemon.jit.total_runs, 1);
+}
+
+#[test]
 fn warm_run_rechecks_dependencies_and_rejects_invalid_edits_before_jit() {
     let mut daemon = AxiomDaemonEngine::new();
     let source = "module checks

@@ -51,6 +51,31 @@ fn unicode_escapes_decode_pairs_and_reject_isolated_surrogates() {
 }
 
 #[test]
+fn long_utf8_runs_survive_escaped_separators() {
+    let span = "aé编🚀".repeat(512);
+    let source = format!(r#""{span}\n{span}\"{span}\\{span}\u0021{span}""#);
+    let expected = format!("{span}\n{span}\"{span}\\{span}!{span}");
+    assert_eq!(parse(&source).unwrap().as_str(), Some(expected.as_str()));
+}
+
+#[test]
+fn strings_reject_raw_controls_and_malformed_tails_after_utf8() {
+    for control in '\0'..='\x1f' {
+        let source = format!(r#""é中🚀{control}end""#);
+        assert!(parse(&source).is_none(), "{source:?}");
+    }
+    for source in [
+        r#""é中🚀"#,
+        r#""é中🚀\"#,
+        r#""é中🚀\u12"#,
+        r#""é中🚀\n尾\q""#,
+        r#""é中🚀\字""#,
+    ] {
+        assert!(parse(source).is_none(), "{source:?}");
+    }
+}
+
+#[test]
 fn nesting_limit_applies_across_arrays_and_objects() {
     let at_limit = format!("{}0{}", r#"{"x":["#.repeat(64), "]}".repeat(64));
     assert!(parse(&at_limit).is_some());
