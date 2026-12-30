@@ -885,6 +885,36 @@ pub fn helper(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x 
 }
 
 #[test]
+fn an_error_that_can_be_in_two_files_is_at_the_import() {
+    let lib = "module lib
+struct Circle { r: u64 }
+impl Circle {
+    fn new(r: u64) -> Circle {
+        let bad: u64 = \"oops\";
+        Circle { r: r }
+    }
+}";
+    let main = "module main
+import lib;
+struct Square { w: u64 }
+impl Square { fn new(w: u64) -> Square {
+        let fine: u64 = w * 2 + 1;
+        Square { w: fine }
+    }
+}";
+    let folder = Folder::new("two-files", &[("lib.ax", lib), ("main.ax", main)]);
+    let root = folder.0.canonicalize().unwrap();
+    let root = root.display();
+    let uri = folder.uri("main.ax");
+    let shown = Editor::default().show(&uri, main).remove(&uri).unwrap();
+    let start = format!("1: {root}/lib.ax or {root}/main.ax:5:9: [TYPE_MISMATCH] ");
+    assert!(
+        shown.len() == 1 && shown[0].starts_with(&start),
+        "{shown:?}"
+    );
+}
+
+#[test]
 fn a_change_of_an_open_document_updates_the_documents_that_import_it() {
     let lib = "module lib\npub fn helper(x: u64) -> u64 { x }";
     let without = "module lib\npub fn other(x: u64) -> u64 { x }";

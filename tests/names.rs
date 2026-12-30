@@ -318,7 +318,7 @@ impl Circle {
 import lib;
 struct Square { w: u64 }
 impl Square {
-    fn new(w: u64) -> Square { Square { w: w } }
+    fn new(w: u64) -> Square { Square { w: w, h: 1 } }
     fn area(self) -> u64 { self.w * self.q }
 }
 fn main() -> u64 { 0 }";
@@ -348,6 +348,7 @@ fn main() -> u64 { 0 }",
             "module lib\npub fn ok() -> u64 { 1 }\ntest \"bad\" {\n    let x: u64 = \"wrong\";\n}",
             "[TYPE_MISMATCH] lib.ax:4:5: test::bad ",
         ),
+        (square, shapes, "[UNKNOWN_FIELD] 5:32: new "),
         (square, shapes, "[UNKNOWN_FIELD] 6:42: area "),
     ] {
         let (out, _) = workspace(main, &[("lib.ax", lib)], &["check"], 2);
@@ -356,6 +357,40 @@ fn main() -> u64 { 0 }",
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn an_error_that_can_be_in_two_files_names_both() {
+    let lib = "module lib
+struct Circle { r: u64 }
+impl Circle {
+    fn new(r: u64) -> Circle {
+        let bad: u64 = \"oops\";
+        Circle { r: r }
+    }
+}";
+    let main = "module main
+import lib;
+struct Square { w: u64 }
+impl Square { fn new(w: u64) -> Square {
+        let fine: u64 = w * 2 + 1;
+        Square { w: fine }
+    }
+}
+fn main() -> u64 { 0 }";
+    let check = |args| workspace(main, &[("lib.ax", lib)], args, 2).0;
+    let text = check(&["check"]);
+    let json: serde_json::Value = serde_json::from_str(&check(&["check", "--json"])).unwrap();
+    let error = &json["tier0_diagnostics"][0];
+    assert_eq!(
+        (
+            text.contains("[TYPE_MISMATCH] lib.ax or main.ax:5:9: new "),
+            error["file"].as_str(),
+            error["line"].as_u64()
+        ),
+        (true, Some("lib.ax or main.ax"), Some(5)),
+        "{text}"
+    );
 }
 
 #[test]
