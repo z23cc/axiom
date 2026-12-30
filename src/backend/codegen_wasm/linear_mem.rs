@@ -5,9 +5,11 @@
 //! references, and internal helper calls directly to standalone `.wasm` bytecode.
 
 use super::collections::{RtHelper, WasmRtHelpers};
+use super::desugar::{rpc_id, RPC_ARGS};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
-    write_i64_sleb, write_u32_leb, WasmMemPool, VAL_F64, VAL_I32, VAL_I64,
+    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, IMPORT_RPC_CALL, VAL_F64,
+    VAL_I32, VAL_I64,
 };
 use crate::ast::*;
 use crate::backend::layout::NativeTypeLayout;
@@ -40,7 +42,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     rt_helpers: &mut WasmRtHelpers,
     is_wasi: bool,
     simd_loops_vectorized: &mut usize,
-) -> Option<Vec<u8>> {
+) -> Option<Result<Vec<u8>, String>> {
     if ssa.params.len() != f.params.len() {
         return None;
     }
@@ -95,11 +97,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 | SsaOp::Assert { .. }
                 | SsaOp::Trap => {}
                 SsaOp::GlobalClockNow => {}
-                SsaOp::GlobalRandNext => {
-                    if !is_wasi {
-                        return None;
-                    }
-                }
+                SsaOp::GlobalRandNext if is_wasi => {}
                 SsaOp::Alloca(ty) => {
                     // Unit-valued matches in generated enum drops use a scratch
                     // slot. Emission below allocates at least one Wasm word.
@@ -261,19 +259,12 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_strbuf_as_str"
                     | "axiom_strbuf_drop"
                         if args.len() == 1 => {}
-                    _ => return None,
+                    _ => return Some(Err(unsupported(&inst.op))),
                 },
-                SsaOp::BinOp { op, .. } => {
-                    if matches!(op, BinOp::And | BinOp::Or) {
-                        return None;
-                    }
-                }
-                SsaOp::Call { callee, .. } => {
-                    if !fn_indices.contains_key(callee) {
-                        return None;
-                    }
-                }
-                _ => return None,
+                SsaOp::BinOp { op, .. } if !matches!(op, BinOp::And | BinOp::Or) => {}
+                SsaOp::Call { callee, .. } if fn_indices.contains_key(callee) => {}
+                SsaOp::ExternCall { callee, .. } if rpc_id(callee).is_some() => {}
+                op => return Some(Err(unsupported(op))),
             }
         }
     }
@@ -519,6 +510,22 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     let ret_w = wasm_val_ty(&callee_def.ret_ty);
                     let dst_w = full_ssa_wasm_val_ty(&inst.ty)?;
                     emit_wasm_coerce(ret_w, dst_w, &mut code)?;
+                }
+                SsaOp::ExternCall { callee, args, .. } => {
+                    code.push(0x41); // i32.const endpoint
+                    write_i64_sleb(&mut code, rpc_id(callee)? as i64);
+                    for slot in 0..RPC_ARGS {
+                        if let Some(av) = args.get(slot) {
+                            get(av, &mut code)?;
+                            if full_ssa_wasm_val_ty(val_tys.get(av)?)? == VAL_I32 {
+                                code.push(0xAD); // i64.extend_i32_u
+                            }
+                        } else {
+                            emit_wasm_zero(VAL_I64, &mut code);
+                        }
+                    }
+                    code.push(0x10);
+                    write_u32_leb(&mut code, IMPORT_RPC_CALL);
                 }
                 SsaOp::Alloca(aty) => {
                     let w = layout.type_expr_word_width(aty).max(1) as u32;
@@ -1075,7 +1082,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         write_u32_leb(&mut code, h);
                     } else {
                         code.push(0x10);
-                        write_u32_leb(&mut code, 1); // env.clock_now
+                        write_u32_leb(&mut code, IMPORT_CLOCK_NOW);
                     }
                 }
                 SsaOp::GlobalRandNext => {
@@ -1217,5 +1224,21 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         body.push(*lty);
     }
     body.extend_from_slice(&code);
-    Some(body)
+    Some(Ok(body))
+}
+
+/// Why a program that uses `op` is refused.
+fn unsupported(op: &SsaOp) -> String {
+    let what = match op {
+        SsaOp::RuntimeCall { callee, .. } => format!("the runtime function `{callee}`"),
+        SsaOp::MethodCall { method, .. } => format!("the method `{method}`"),
+        SsaOp::Call { callee, .. } => format!("the function `{callee}`"),
+        SsaOp::ExternCall { callee, .. } => format!("the extern function `{callee}`"),
+        op => {
+            let text = format!("{op:?}");
+            let name = text.split(|c: char| !c.is_alphanumeric()).next();
+            format!("the operation `{}`", name.unwrap_or_default())
+        }
+    };
+    format!("{what} is not available on Wasm")
 }

@@ -43,7 +43,7 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
     m: &'a Module,
     roots: &[&'a FnDef],
     lowering: &crate::opt::ssa::SsaLowering<'a>,
-) -> (Vec<&'a FnDef>, BTreeMap<String, SsaFn>) {
+) -> (Vec<&'a FnDef>, BTreeMap<String, Result<SsaFn, String>>) {
     let mut by_name: BTreeMap<&str, &'a FnDef> = BTreeMap::new();
     let mut order: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, it) in m.items.iter().enumerate() {
@@ -59,37 +59,32 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
     let mut visited: BTreeSet<&str> = root_names.clone();
     let mut queue: VecDeque<&'a FnDef> = roots.iter().copied().collect();
     let mut helpers: Vec<&'a FnDef> = Vec::new();
-    let mut lowered_cache: BTreeMap<String, SsaFn> = BTreeMap::new();
+    let mut lowered = BTreeMap::new();
 
     while let Some(f) = queue.pop_front() {
-        if super::super::block_has_tier_rpc(&f.body) {
-            continue;
-        }
-        let mut par_counter = 0usize;
-        let Ok((ssa, extra)) = lowering.lower_full(f, &mut par_counter) else {
-            continue;
+        let ssa = match lowering.lower_full(f, &mut 0) {
+            Ok((ssa, workers)) if workers.is_empty() => Ok(ssa),
+            Ok(_) => Err("it starts a task, and a Wasm module has one thread".to_string()),
+            Err(reason) => Err(reason),
         };
-        if !extra.is_empty() {
-            continue;
-        }
-        for bb in &ssa.blocks {
-            for inst in &bb.insts {
-                if let SsaOp::Call { callee, .. } = &inst.op {
-                    if let Some(&hf) = by_name.get(callee.as_str()) {
-                        if visited.insert(hf.name.as_str())
-                            && !super::super::block_has_tier_rpc(&hf.body)
-                        {
-                            helpers.push(hf);
-                            queue.push_back(hf);
-                        }
+        for inst in ssa
+            .iter()
+            .flat_map(|ssa| &ssa.blocks)
+            .flat_map(|bb| &bb.insts)
+        {
+            if let SsaOp::Call { callee, .. } = &inst.op {
+                if let Some(&hf) = by_name.get(callee.as_str()) {
+                    if visited.insert(hf.name.as_str()) {
+                        helpers.push(hf);
+                        queue.push_back(hf);
                     }
                 }
             }
         }
-        lowered_cache.insert(f.name.clone(), ssa);
+        lowered.insert(f.name.clone(), ssa);
     }
     helpers.sort_by_key(|f| order.get(f.name.as_str()).copied().unwrap_or(usize::MAX));
-    (helpers, lowered_cache)
+    (helpers, lowered)
 }
 
 pub(super) struct ScratchLocals {

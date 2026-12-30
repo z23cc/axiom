@@ -1915,12 +1915,12 @@ impl Payload {
 
 // Walking.
 
-enum Part<'e> {
+pub(crate) enum Part<'e> {
     Expr(&'e mut Expr),
     Block(&'e mut Block),
 }
 
-fn each_stmt_part(stmt: &mut Stmt, f: &mut dyn FnMut(Part<'_>)) {
+pub(crate) fn each_stmt_part(stmt: &mut Stmt, f: &mut dyn FnMut(Part<'_>)) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => f(Part::Expr(value)),
         Stmt::Assign { target, value, .. } => {
@@ -1975,7 +1975,7 @@ fn each_stmt_part(stmt: &mut Stmt, f: &mut dyn FnMut(Part<'_>)) {
     }
 }
 
-fn each_part(e: &mut Expr, f: &mut dyn FnMut(Part<'_>)) {
+pub(crate) fn each_part(e: &mut Expr, f: &mut dyn FnMut(Part<'_>)) {
     match e {
         Expr::IntLit(..)
         | Expr::FloatLit(..)
@@ -2043,7 +2043,7 @@ fn each_part(e: &mut Expr, f: &mut dyn FnMut(Part<'_>)) {
 }
 
 /// Calls `f` for the expressions in the statements of `b`, but not for the parts of them.
-fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
     for stmt in &mut b.stmts {
         each_stmt_part(stmt, &mut |part| match part {
             Part::Expr(e) => f(e),

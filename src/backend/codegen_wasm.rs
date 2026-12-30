@@ -13,7 +13,9 @@ use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::BTreeMap;
 
 mod collections;
+mod desugar;
 mod linear_mem;
+mod validate;
 use collections::{RtHelper, WasmRtHelpers};
 use linear_mem::{
     collect_reachable_internal_helpers, emit_wasm_body_from_full_ssa, wasm_param_val_ty,
@@ -23,6 +25,10 @@ const VAL_I32: u8 = 0x7F;
 const VAL_I64: u8 = 0x7E;
 const VAL_F64: u8 = 0x7C;
 const WASM_DATA_BASE: u32 = 1024;
+const WASM_PAGE: u32 = 65536;
+const WASM_MEMORY_EXPORT: &str = "memory";
+const IMPORT_RPC_CALL: u32 = 0;
+const IMPORT_CLOCK_NOW: u32 = 1;
 
 /// Module-level WebAssembly linear memory pool: deduplicated static UTF-8 strings
 /// (`[u32 len][utf8 bytes][0]` starting at byte offset 1024) + bump-allocator heap base.
@@ -119,6 +125,7 @@ fn emit_wasm_module_impl(
     is_wasi: bool,
 ) -> Result<WasmBuildResult, String> {
     let mut m_spec = m_in.clone();
+    let rpc_imports_used = desugar::desugar(&mut m_spec, rpc_bindings)?;
     let _ = crate::mono::specialize_module(&mut m_spec);
     let m = &m_spec;
     let exported_candidates: Vec<&FnDef> = m
@@ -162,26 +169,22 @@ fn emit_wasm_module_impl(
     // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
     let lowering = SsaLowering::new(m);
-    let type_layout = NativeTypeLayout::from_module(m, "wasm").ok();
-    let (candidate_helpers, lowered_cache) = if type_layout.is_some() {
-        collect_reachable_internal_helpers(m, &exported_candidates, &lowering)
-    } else {
-        (Vec::new(), BTreeMap::new())
-    };
+    let type_layout = NativeTypeLayout::from_module(m, "wasm");
+    let (candidate_helpers, lowered) =
+        collect_reachable_internal_helpers(m, &exported_candidates, &lowering);
     let export_count = exported_candidates.len();
 
     // Try compiling with internal helpers first; if any helper uses host-only ops unsupported
     // in WASM, cleanly retry with exported scalar functions only (never leaving dangling calls).
+    let mut refused_helper = None;
     let (
         types,
         fn_type_indices,
         code_bodies,
         mem_pool,
-        total_rpc_calls,
         ssa_compiled_fns,
         simd_loops_vectorized,
-        exported_fns,
-        abi_exports,
+        backend_exports,
     ) = 'compile: {
         for include_helpers in [true, false] {
             if include_helpers && candidate_helpers.is_empty() {
@@ -252,119 +255,53 @@ fn emit_wasm_module_impl(
             let mut mem_pool = WasmMemPool::default();
             let mut rt_helpers = WasmRtHelpers::new(import_count + fns.len() as u32);
             let mut code_bodies: Vec<Vec<u8>> = Vec::new();
-            let mut total_rpc_calls = 0usize;
-            let mut ssa_compiled_fns = 0usize;
             let mut simd_loops_vectorized = 0usize;
-            let mut exported_fns = Vec::new();
             let mut helpers_ok = true;
 
             for (idx, f) in fns.iter().enumerate() {
                 let is_export = idx < export_count;
-                let has_rpc = block_has_tier_rpc(&f.body);
-                if !has_rpc {
-                    if is_export {
-                        if let Some(mut ssa_fn) = lowering.promoted_optimized(f) {
-                            let uses_wasi_host_op = is_wasi
-                                && ssa_fn.blocks.iter().any(|bb| {
-                                    bb.insts.iter().any(|i| {
-                                        matches!(
-                                            i.op,
-                                            SsaOp::GlobalClockNow | SsaOp::GlobalRandNext
-                                        )
-                                    })
-                                });
-                            if !uses_wasi_host_op {
-                                ssa_fn.if_convert_diamonds();
-                                ssa_fn.merge_linear_blocks();
-                                if let Some(body) = emit_wasm_body_from_ssa(
-                                    f,
-                                    &ssa_fn,
-                                    &fn_indices,
-                                    &fn_defs_map,
-                                    &mut rt_helpers,
-                                ) {
-                                    code_bodies.push(body);
-                                    ssa_compiled_fns += 1;
-                                    exported_fns.push(f.name.clone());
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(ref tl) = type_layout {
-                        if let Some(full_ssa) = lowered_cache.get(&f.name) {
-                            if let Some(body) = emit_wasm_body_from_full_ssa(
-                                f,
-                                full_ssa,
-                                tl,
-                                &fn_indices,
-                                &fn_defs_map,
-                                &mut mem_pool,
-                                &mut rt_helpers,
-                                is_wasi,
-                                &mut simd_loops_vectorized,
-                            ) {
-                                code_bodies.push(body);
-                                ssa_compiled_fns += 1;
-                                if is_export {
-                                    exported_fns.push(f.name.clone());
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if !is_export {
-                    helpers_ok = false;
-                    break;
-                }
-                let mut fc = FnWasmCompiler {
-                    helpers: &mut rt_helpers,
-                    fn_name: f.name.clone(),
-                    fn_indices: &fn_indices,
-                    fn_defs: &fn_defs_map,
-                    rpc_bindings,
-                    locals: BTreeMap::new(),
-                    extra_local_types: Vec::new(),
-                    next_local: 0,
-                    rpc_site_counter: 0,
-                    rpc_calls_emitted: 0,
+                let scalar = is_export
+                    .then(|| lowering.promoted_optimized(f))
+                    .flatten()
+                    .filter(|ssa| !(is_wasi && uses_host_value(ssa)))
+                    .and_then(|mut ssa| {
+                        ssa.if_convert_diamonds();
+                        ssa.merge_linear_blocks();
+                        emit_wasm_body_from_ssa(f, &ssa, &fn_indices, &fn_defs_map, &mut rt_helpers)
+                    });
+                let body = match (scalar, &type_layout, &lowered[&f.name]) {
+                    (Some(body), ..) => Ok(body),
+                    (_, Err(reason), _) | (_, _, Err(reason)) => Err(reason.clone()),
+                    (_, Ok(layout), Ok(ssa)) => emit_wasm_body_from_full_ssa(
+                        f,
+                        ssa,
+                        layout,
+                        &fn_indices,
+                        &fn_defs_map,
+                        &mut mem_pool,
+                        &mut rt_helpers,
+                        is_wasi,
+                        &mut simd_loops_vectorized,
+                    )
+                    .unwrap_or_else(|| Err("a value in it has no form on Wasm".into())),
                 };
-                for p in &f.params {
-                    let lidx = fc.next_local;
-                    fc.next_local += 1;
-                    fc.locals
-                        .insert(p.name.clone(), (lidx, wasm_val_ty(&p.ty), p.ty.clone()));
-                }
-
-                let mut expr_bytes = Vec::new();
-                let (terminated, _) = fc.emit_block(&f.body, &mut expr_bytes)?;
-                if !terminated && f.body.tail.is_none() {
-                    if wasm_val_ty(&f.ret_ty) == VAL_I32 {
-                        expr_bytes.push(0x41); // i32.const 0
-                        write_i64_sleb(&mut expr_bytes, 0);
-                    } else {
-                        expr_bytes.push(0x42); // i64.const 0
-                        write_i64_sleb(&mut expr_bytes, 0);
+                match body {
+                    Ok(body) => code_bodies.push(body),
+                    Err(reason) => {
+                        let refused = format!("wasm: cannot compile `{}`: {reason}", f.name);
+                        if is_export {
+                            return Err(refused_helper.unwrap_or(refused));
+                        }
+                        refused_helper = Some(refused);
+                        helpers_ok = false;
+                        break;
                     }
                 }
-                expr_bytes.push(0x0B); // end function
-
-                let mut body = Vec::new();
-                write_u32_leb(&mut body, fc.extra_local_types.len() as u32);
-                for lty in &fc.extra_local_types {
-                    write_u32_leb(&mut body, 1);
-                    body.push(*lty);
-                }
-                body.extend_from_slice(&expr_bytes);
-
-                code_bodies.push(body);
-                total_rpc_calls += fc.rpc_calls_emitted;
-                exported_fns.push(f.name.clone());
             }
 
             if helpers_ok {
                 let mut abi_exports: Vec<(&'static str, u32)> = Vec::new();
+                let ssa_compiled_fns = code_bodies.len();
                 if export_str_abi {
                     abi_exports.push((
                         "axiom_alloc",
@@ -441,17 +378,14 @@ fn emit_wasm_module_impl(
                     sbody.push(0x0B); // end
                     code_bodies.push(sbody);
                     abi_exports.push(("_start", start_idx));
-                    exported_fns.insert(0, "_start".into());
                 }
                 break 'compile (
                     types,
                     fn_type_indices,
                     code_bodies,
                     mem_pool,
-                    total_rpc_calls,
                     ssa_compiled_fns,
                     simd_loops_vectorized,
-                    exported_fns,
                     abi_exports,
                 );
             }
@@ -507,11 +441,11 @@ fn emit_wasm_module_impl(
     }
     write_section(&mut wasm, 3, &sec3);
 
-    // Section 5: Memory (1 page = 64 KiB)
+    // Section 5: Memory (large enough for the static data)
     let mut sec5 = Vec::new();
     write_u32_leb(&mut sec5, 1);
     sec5.push(0x00); // min only
-    write_u32_leb(&mut sec5, 1);
+    write_u32_leb(&mut sec5, mem_pool.heap_base().div_ceil(WASM_PAGE));
     write_section(&mut wasm, 5, &sec5);
 
     // Section 6: Global (`$heap_ptr: mut i32` bump allocator, emitted only when needed)
@@ -527,13 +461,23 @@ fn emit_wasm_module_impl(
     }
 
     // Section 7: Export ("memory" + exported user functions + optional linear-memory ABI helpers)
+    // Wasm has one name space for all exports. The host needs the names of the backend, so a user
+    // function with the same name stays callable only from inside the module.
+    let backend_owns = |name: &str| {
+        name == WASM_MEMORY_EXPORT || backend_exports.iter().any(|(owned, _)| *owned == name)
+    };
+    let user_exports: Vec<(&str, u32)> = (import_count..)
+        .zip(&exported_candidates)
+        .map(|(idx, f)| (f.name.as_str(), idx))
+        .filter(|(name, _)| !backend_owns(name))
+        .collect();
     let mut sec7 = Vec::new();
-    write_u32_leb(&mut sec7, (1 + export_count + abi_exports.len()) as u32);
-    write_export(&mut sec7, "memory", 0x02, 0);
-    for (i, f) in exported_candidates.iter().enumerate() {
-        write_export(&mut sec7, &f.name, 0x00, import_count + i as u32);
-    }
-    for (name, fidx) in &abi_exports {
+    write_u32_leb(
+        &mut sec7,
+        (1 + user_exports.len() + backend_exports.len()) as u32,
+    );
+    write_export(&mut sec7, WASM_MEMORY_EXPORT, 0x02, 0);
+    for (name, fidx) in user_exports.iter().chain(&backend_exports) {
         write_export(&mut sec7, name, 0x00, *fidx);
     }
     write_section(&mut wasm, 7, &sec7);
@@ -560,84 +504,26 @@ fn emit_wasm_module_impl(
         write_section(&mut wasm, 11, &sec11);
     }
 
+    validate::validate_module(&wasm)
+        .map_err(|e| format!("wasm: the compiler produced an invalid module: {e}"))?;
+
+    let start = is_wasi.then_some("_start");
     Ok(WasmBuildResult {
         bytes: wasm,
-        exported_fns,
-        rpc_imports_used: total_rpc_calls,
+        exported_fns: start
+            .into_iter()
+            .chain(user_exports.iter().map(|(name, _)| *name))
+            .map(String::from)
+            .collect(),
+        rpc_imports_used,
         ssa_compiled_fns,
         simd_loops_vectorized,
     })
 }
 
-fn block_has_tier_rpc(blk: &Block) -> bool {
-    blk.stmts.iter().any(|st| match st {
-        Stmt::Let { value, .. }
-        | Stmt::Assign { value, .. }
-        | Stmt::ExprStmt { expr: value, .. } => expr_has_tier_rpc(value),
-        Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
-            value.as_ref().is_some_and(expr_has_tier_rpc)
-        }
-        Stmt::If {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            expr_has_tier_rpc(cond)
-                || block_has_tier_rpc(then_blk)
-                || else_blk.as_ref().is_some_and(block_has_tier_rpc)
-        }
-        Stmt::While { cond, body, .. } => expr_has_tier_rpc(cond) || block_has_tier_rpc(body),
-        Stmt::ForRange {
-            start, end, body, ..
-        }
-        | Stmt::ParFor {
-            start, end, body, ..
-        } => expr_has_tier_rpc(start) || expr_has_tier_rpc(end) || block_has_tier_rpc(body),
-        Stmt::ForIn { iter, body, .. } => expr_has_tier_rpc(iter) || block_has_tier_rpc(body),
-        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-            block_has_tier_rpc(body)
-        }
-        Stmt::Break(_) | Stmt::Continue(_) => false,
-    }) || blk.tail.as_deref().is_some_and(expr_has_tier_rpc)
-}
-
-fn expr_has_tier_rpc(e: &Expr) -> bool {
-    match e {
-        Expr::TierRpc { .. } => true,
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
-        | Expr::TableIndex { key: expr, .. }
-        | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. }
-        | Expr::Old(expr, _) => expr_has_tier_rpc(expr),
-        Expr::Binary { lhs, rhs, .. } => expr_has_tier_rpc(lhs) || expr_has_tier_rpc(rhs),
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            args.iter().any(|a| expr_has_tier_rpc(&a.expr))
-        }
-        Expr::MethodCallExpr { receiver, args, .. } => {
-            expr_has_tier_rpc(receiver) || args.iter().any(|a| expr_has_tier_rpc(&a.expr))
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            expr_has_tier_rpc(cond) || block_has_tier_rpc(then_blk) || block_has_tier_rpc(else_blk)
-        }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            expr_has_tier_rpc(scrutinee)
-                || arms.iter().any(|a| {
-                    a.guard.as_ref().is_some_and(expr_has_tier_rpc) || expr_has_tier_rpc(&a.body)
-                })
-        }
-        _ => false,
-    }
+fn uses_host_value(ssa: &SsaFn) -> bool {
+    let mut ops = ssa.blocks.iter().flat_map(|bb| &bb.insts).map(|i| &i.op);
+    ops.any(|op| matches!(op, SsaOp::GlobalClockNow | SsaOp::GlobalRandNext))
 }
 
 fn ssa_wasm_val_ty(ty: &SsaType) -> Option<u8> {
@@ -1302,7 +1188,7 @@ fn emit_wasm_ssa_inst(
         }
         SsaOp::GlobalClockNow => {
             out.push(0x10);
-            write_u32_leb(out, 1); // env.clock_now
+            write_u32_leb(out, IMPORT_CLOCK_NOW);
         }
         SsaOp::Call { callee, args, .. } => {
             let target_idx = *fn_indices.get(callee)?;
@@ -1372,440 +1258,6 @@ fn wasm_val_ty(ty: &TypeExpr) -> u8 {
         TypeExpr::F64 => VAL_F64,
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => wasm_val_ty(inner),
         _ => VAL_I64,
-    }
-}
-
-struct FnWasmCompiler<'a> {
-    helpers: &'a mut WasmRtHelpers,
-    fn_name: String,
-    fn_indices: &'a BTreeMap<String, u32>,
-    fn_defs: &'a BTreeMap<String, &'a FnDef>,
-    rpc_bindings: &'a BTreeMap<(String, usize), RpcSiteBinding>,
-    locals: BTreeMap<String, (u32, u8, TypeExpr)>,
-    extra_local_types: Vec<u8>,
-    next_local: u32,
-    rpc_site_counter: usize,
-    rpc_calls_emitted: usize,
-}
-
-impl<'a> FnWasmCompiler<'a> {
-    fn alloc_local(&mut self, name: &str, ty: TypeExpr) -> u32 {
-        let wty = wasm_val_ty(&ty);
-        let idx = self.next_local;
-        self.next_local += 1;
-        self.extra_local_types.push(wty);
-        self.locals.insert(name.to_string(), (idx, wty, ty));
-        idx
-    }
-
-    fn emit_block(&mut self, blk: &Block, out: &mut Vec<u8>) -> Result<(bool, TypeExpr), String> {
-        for stmt in &blk.stmts {
-            if self.emit_stmt(stmt, out)? {
-                return Ok((true, TypeExpr::Unit));
-            }
-        }
-        let ty = if let Some(ref tail) = blk.tail {
-            self.emit_expr(tail, out)?
-        } else {
-            TypeExpr::Unit
-        };
-        Ok((false, ty))
-    }
-
-    fn emit_stmt(&mut self, stmt: &Stmt, out: &mut Vec<u8>) -> Result<bool, String> {
-        match stmt {
-            Stmt::Let {
-                name, ty, value, ..
-            } => {
-                let ety = self.emit_expr(value, out)?;
-                let final_ty = ty.clone().unwrap_or(ety);
-                let idx = self.alloc_local(name, final_ty);
-                out.push(0x21); // local.set
-                write_u32_leb(out, idx);
-                Ok(false)
-            }
-            Stmt::Assign {
-                target, op, value, ..
-            } => {
-                if let LValue::Var(vname, _) = target {
-                    let (idx, _, vty) = self
-                        .locals
-                        .get(vname)
-                        .cloned()
-                        .ok_or_else(|| format!("wasm: unknown local '{}'", vname))?;
-                    match op {
-                        AssignOp::Assign => {
-                            let _ = self.emit_expr(value, out)?;
-                        }
-                        AssignOp::AddAssign | AssignOp::SubAssign => {
-                            out.push(0x20); // local.get
-                            write_u32_leb(out, idx);
-                            let rhs = self.emit_expr(value, out)?;
-                            let binary = if *op == AssignOp::AddAssign {
-                                BinOp::Add
-                            } else {
-                                BinOp::Sub
-                            };
-                            self.emit_numeric_op(binary, &vty, &rhs, out)?;
-                        }
-                    }
-                    out.push(0x21); // local.set
-                    write_u32_leb(out, idx);
-                    Ok(false)
-                } else {
-                    Err("wasm: only local variable assignment supported in @client tier".into())
-                }
-            }
-            Stmt::Return { value, .. } => {
-                if let Some(e) = value {
-                    let _ = self.emit_expr(e, out)?;
-                } else {
-                    out.push(0x42);
-                    write_i64_sleb(out, 0);
-                }
-                out.push(0x0F); // return
-                Ok(true)
-            }
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                let _ = self.emit_expr(cond, out)?;
-                out.push(0x04); // if
-                out.push(0x40); // void blocktype
-                let _ = self.emit_block(then_blk, out)?;
-                if let Some(eb) = else_blk {
-                    out.push(0x05); // else
-                    let _ = self.emit_block(eb, out)?;
-                }
-                out.push(0x0B); // end
-                Ok(false)
-            }
-            Stmt::While { cond, body, .. } => {
-                // block $break
-                //   loop $cont
-                //     <cond>
-                //     i32.eqz
-                //     br_if 1 ($break)
-                //     <body>
-                //     br 0 ($cont)
-                //   end
-                // end
-                out.push(0x02);
-                out.push(0x40);
-                out.push(0x03);
-                out.push(0x40);
-                let _ = self.emit_expr(cond, out)?;
-                out.push(0x45); // i32.eqz
-                out.push(0x0D); // br_if
-                write_u32_leb(out, 1);
-                let _ = self.emit_block(body, out)?;
-                out.push(0x0C); // br
-                write_u32_leb(out, 0);
-                out.push(0x0B); // end loop
-                out.push(0x0B); // end block
-                Ok(false)
-            }
-            Stmt::ForRange {
-                var,
-                start,
-                end,
-                body,
-                ..
-            }
-            | Stmt::ParFor {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
-                let _ = self.emit_expr(start, out)?;
-                let idx_var = self.alloc_local(var, TypeExpr::U64);
-                out.push(0x21);
-                write_u32_leb(out, idx_var);
-                let _ = self.emit_expr(end, out)?;
-                let end_var =
-                    self.alloc_local(&format!("__end_{}", self.next_local), TypeExpr::U64);
-                out.push(0x21);
-                write_u32_leb(out, end_var);
-                out.push(0x02);
-                out.push(0x40);
-                out.push(0x03);
-                out.push(0x40);
-                out.push(0x20);
-                write_u32_leb(out, idx_var);
-                out.push(0x20);
-                write_u32_leb(out, end_var);
-                out.push(0x5A); // i64.ge_u
-                out.push(0x0D);
-                write_u32_leb(out, 1);
-                let _ = self.emit_block(body, out)?;
-                out.push(0x20);
-                write_u32_leb(out, idx_var);
-                out.push(0x42);
-                write_i64_sleb(out, 1);
-                out.push(0x7C); // i64.add
-                out.push(0x21);
-                write_u32_leb(out, idx_var);
-                out.push(0x0C);
-                write_u32_leb(out, 0);
-                out.push(0x0B);
-                out.push(0x0B);
-                Ok(false)
-            }
-            Stmt::ForIn { .. } => Err("unlowered `for-in` in Wasm backend".into()),
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                let _ = self.emit_block(body, out)?;
-                Ok(false)
-            }
-            Stmt::Break(_) | Stmt::Continue(_) => {
-                Err("`break`/`continue` in Wasm requires Full-SSA path".into())
-            }
-            Stmt::ExprStmt { expr, .. } => {
-                let _ = self.emit_expr(expr, out)?;
-                out.push(0x1A); // drop
-                Ok(false)
-            }
-            Stmt::Fail { .. } => {
-                out.push(0x00); // unreachable trap
-                Ok(true)
-            }
-        }
-    }
-
-    fn emit_numeric_op(
-        &mut self,
-        op: BinOp,
-        lhs: &TypeExpr,
-        rhs: &TypeExpr,
-        out: &mut Vec<u8>,
-    ) -> Result<(), String> {
-        let ty = |t: &TypeExpr| match t {
-            TypeExpr::I64 => SsaType::I64,
-            TypeExpr::F64 => SsaType::F64,
-            _ => SsaType::U64,
-        };
-        emit_wasm_binop(op, &ty(lhs), &ty(rhs), false, self.helpers, out)
-            .ok_or_else(|| format!("wasm: unsupported numeric operation {op:?}"))
-    }
-
-    fn emit_expr(&mut self, expr: &Expr, out: &mut Vec<u8>) -> Result<TypeExpr, String> {
-        match expr {
-            Expr::IntLit(v, _) => {
-                out.push(0x42); // i64.const
-                write_i64_sleb(out, *v as i64);
-                Ok(if *v >= 0 {
-                    TypeExpr::U64
-                } else {
-                    TypeExpr::I64
-                })
-            }
-            Expr::BoolLit(b, _) => {
-                out.push(0x41); // i32.const
-                write_i64_sleb(out, if *b { 1 } else { 0 });
-                Ok(TypeExpr::Bool)
-            }
-            Expr::UnitLit(_) => {
-                out.push(0x42);
-                write_i64_sleb(out, 0);
-                Ok(TypeExpr::Unit)
-            }
-            Expr::Var(name, _) => {
-                let (idx, _, ty) = self
-                    .locals
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| format!("wasm: unknown local '{}'", name))?;
-                out.push(0x20); // local.get
-                write_u32_leb(out, idx);
-                Ok(ty)
-            }
-            Expr::Unary {
-                op, expr: inner, ..
-            } => {
-                match op {
-                    UnaryOp::Not => {
-                        let _ = self.emit_expr(inner, out)?;
-                        out.push(0x45); // i32.eqz
-                        Ok(TypeExpr::Bool)
-                    }
-                    UnaryOp::Neg => {
-                        out.push(0x42);
-                        write_i64_sleb(out, 0);
-                        let _ = self.emit_expr(inner, out)?;
-                        out.push(0x7D); // i64.sub
-                        Ok(TypeExpr::I64)
-                    }
-                }
-            }
-            Expr::Binary { op, lhs, rhs, .. } => {
-                let lt = self.emit_expr(lhs, out)?;
-                // The AST path handles RPCs and other expressions that do not lower to SSA.
-                // A WebAssembly select or bitwise operation would evaluate both sides.
-                if matches!(op, BinOp::And | BinOp::Or) {
-                    out.extend_from_slice(&[0x04, VAL_I32]); // if (result i32)
-                    if *op == BinOp::And {
-                        self.emit_expr(rhs, out)?;
-                        out.extend_from_slice(&[0x05, 0x41, 0]); // else false
-                    } else {
-                        out.extend_from_slice(&[0x41, 1, 0x05]); // true, else
-                        self.emit_expr(rhs, out)?;
-                    }
-                    out.push(0x0B);
-                    return Ok(TypeExpr::Bool);
-                }
-                let rt = self.emit_expr(rhs, out)?;
-                let signed = lt == TypeExpr::I64 || rt == TypeExpr::I64;
-                let num_ty = if signed { TypeExpr::I64 } else { TypeExpr::U64 };
-                match op {
-                    BinOp::Add
-                    | BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Mod
-                    | BinOp::WrapAdd
-                    | BinOp::WrapSub
-                    | BinOp::WrapMul
-                    | BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor
-                    | BinOp::Shl
-                    | BinOp::Shr => {
-                        self.emit_numeric_op(*op, &lt, &rt, out)?;
-                        Ok(num_ty)
-                    }
-                    BinOp::Eq => {
-                        out.push(if lt == TypeExpr::Bool { 0x46 } else { 0x51 });
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::Ne => {
-                        out.push(if lt == TypeExpr::Bool { 0x47 } else { 0x52 });
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::Lt => {
-                        out.push(if signed { 0x53 } else { 0x54 });
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::Le => {
-                        out.push(if signed { 0x57 } else { 0x58 });
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::Gt => {
-                        out.push(if signed { 0x55 } else { 0x56 });
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::Ge => {
-                        out.push(if signed { 0x59 } else { 0x5A });
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::And | BinOp::Or => unreachable!("short circuit emitted above"),
-                }
-            }
-            Expr::Call { callee, args, .. } => {
-                let target_idx = *self
-                    .fn_indices
-                    .get(callee)
-                    .ok_or_else(|| format!("wasm: unknown callee '{}'", callee))?;
-                for a in args {
-                    let _ = self.emit_expr(&a.expr, out)?;
-                }
-                out.push(0x10); // call
-                write_u32_leb(out, target_idx);
-                let ret = self
-                    .fn_defs
-                    .get(callee)
-                    .map(|f| f.ret_ty.clone())
-                    .unwrap_or(TypeExpr::U64);
-                Ok(ret)
-            }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } => match (receiver.as_str(), method.as_str()) {
-                ("Clock", "now") => {
-                    out.push(0x10);
-                    write_u32_leb(out, 1); // env.clock_now
-                    Ok(TypeExpr::U64)
-                }
-                ("Console", "print") => {
-                    if let Some(a0) = args.first() {
-                        let _ = self.emit_expr(&a0.expr, out)?;
-                        out.push(0x10);
-                        write_u32_leb(out, 2); // env.console_i64
-                    }
-                    out.push(0x42);
-                    write_i64_sleb(out, 0);
-                    Ok(TypeExpr::Unit)
-                }
-                _ => Err(format!(
-                    "wasm: unsupported host call {}.{}",
-                    receiver, method
-                )),
-            },
-            Expr::TierRpc { .. } => {
-                // Lower `@server { ... }` inside `@client` directly to `env.rpc_call(rpc_id, a0, a1, a2)`!
-                let key = (self.fn_name.clone(), self.rpc_site_counter);
-                self.rpc_site_counter += 1;
-                let binding = self.rpc_bindings.get(&key).ok_or_else(|| {
-                    format!(
-                        "wasm: missing RPC binding for @server block #{} in `{}`",
-                        key.1, self.fn_name
-                    )
-                })?;
-                out.push(0x41); // i32.const rpc_id
-                write_i64_sleb(out, binding.rpc_id as i64);
-                for slot in 0..3 {
-                    if let Some(vname) = binding.captured_vars.get(slot) {
-                        let (lidx, wty, _) = self
-                            .locals
-                            .get(vname)
-                            .cloned()
-                            .ok_or_else(|| format!("wasm: missing captured var '{}'", vname))?;
-                        out.push(0x20); // local.get
-                        write_u32_leb(out, lidx);
-                        if wty == VAL_I32 {
-                            out.push(0xAD); // i64.extend_i32_u
-                        }
-                    } else {
-                        out.push(0x42); // i64.const 0
-                        write_i64_sleb(out, 0);
-                    }
-                }
-                out.push(0x10); // call 0 (env.rpc_call)
-                write_u32_leb(out, 0);
-                self.rpc_calls_emitted += 1;
-                Ok(TypeExpr::U64)
-            }
-            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
-                self.emit_expr(inner, out)
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                let _ = self.emit_expr(cond, out)?;
-                out.push(0x04); // if -> i64
-                out.push(VAL_I64);
-                let (_, then_ty) = self.emit_block(then_blk, out)?;
-                out.push(0x05); // else
-                let (_, else_ty) = self.emit_block(else_blk, out)?;
-                out.push(0x0B); // end
-                                // As in the interpreter, i64 dominates a u64 literal at a join.
-                Ok(if then_ty == TypeExpr::I64 || else_ty == TypeExpr::I64 {
-                    TypeExpr::I64
-                } else {
-                    TypeExpr::U64
-                })
-            }
-            other => Err(format!("wasm: unsupported expr {:?}", other)),
-        }
     }
 }
 
