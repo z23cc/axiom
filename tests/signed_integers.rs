@@ -402,6 +402,10 @@ fn signed_container_values() {
         "fn main() -> u64 { let m: Map<u64, i64> = Map.new(); let v = m.get(3); if v -% 1 < 0 { 1 } else { 0 } }",
         r#"fn main() -> u64 { let mut m: Map<str, i64> = Map<str, i64>.new(); m.set("key", 0); if m.get("key") -% 1 < 0 { 1 } else { 0 } }"#,
         "fn main() -> u64 { let ch: Channel<i64> = Channel.new(); ch.send(0); if ch.recv() -% 1 < 0 { 1 } else { 0 } }",
+        "fn main() -> u64 { let w: Vec<i64> = [-4, -5]; if w[0] < 0 && w.get(0) / 2 == -2 { 1 } else { 0 } }",
+        "fn below(w: Vec<i64>) -> u64 { let mut n = 0; for x in w { if x < 0 { n += 1; } } n }\nfn main() -> u64 { below([-4, 5]) }",
+        "fn make() -> Vec<i64> { [-4, 5] }\nfn main() -> u64 { let w = make(); if w[0] / 2 == -2 { 1 } else { 0 } }",
+        "struct B { w: Vec<i64> }\nfn main() -> u64 { let b = B { w: [-4, 5] }; if b.w.get(0) < 0 { 1 } else { 0 } }",
     ] {
         check(source, 1);
     }
@@ -473,6 +477,20 @@ fn return_scope_in_handlers_workers_comptime_and_guards() {
         ("fn f(mut n: u64) -> u64 { match 1 { x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }", 507),
     ] {
         check_all(source, expected);
+    }
+}
+
+/// The native engines do not compile these programs yet.
+#[test]
+fn a_handler_sees_the_variables_and_handlers_around_it() {
+    for (items, expected) in [
+        ("fn f(k: u64) -> u64 uses { Rate } { Rate.rate(1) }\nfn main() -> u64 { let k: u64 = 5; handle f(100) with Rate { rate(x) => x + k } }", 6),
+        ("fn f() -> u64 uses { Rate } { Rate.rate(1) }\nfn main() -> u64 { let k: u64 = 5; handle f() with Rate { rate(x) => x + k } }", 6),
+        ("fn f() -> u64 uses { Rate } { let k: u64 = 5; Rate.rate(1) + k - k }\nfn main() -> u64 { let k: u64 = 100; handle f() with Rate { rate(x) => x + k } }", 101),
+        ("fn f() -> u64 uses { Rate } { Rate.rate(1) }\nfn twice() -> u64 uses { Rate } { handle f() with Rate { rate(x) => Rate.rate(x + 1) * 2 } }\nfn main() -> u64 { handle twice() with Rate { rate(x) => x + 200 } }", 404),
+    ] {
+        let source = format!("effect Rate {{ fn rate(x: u64) -> u64; }}\n{items}");
+        run(&source, expected, &[Interpreter], &[]);
     }
 }
 

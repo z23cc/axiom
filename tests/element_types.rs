@@ -179,6 +179,38 @@ fn a_vector_converts_numbers() {
 }
 
 #[test]
+fn every_vector_checks_its_index() {
+    for (ty, value, vec) in [
+        ("u64", "1", "Vec"),
+        ("i64", "-1", "Vec"),
+        ("f64", "1.5", "Vec"),
+        ("str", r#""a""#, "Vec"),
+        ("P", "P { n: 1, m: 2 }", "Vec"),
+        ("u8", "1", "Vec<u8>"),
+        ("f32", "1.5", "Vec<f32>"),
+    ] {
+        let field = if ty == "P" { ".n" } else { "" };
+        for (access, op) in [
+            (format!("let x = v.get(1){field};"), "index"),
+            (format!("let x = v[1]{field};"), "index"),
+            (format!("v.set(1, {value});"), "set index"),
+            (format!("v[1] = {value};"), "set index"),
+        ] {
+            let source = main_of(&format!(
+                "let mut v = Vec<{ty}>.new(); v.push({value}); {access} v.len()"
+            ));
+            for args in ENGINES {
+                let (out, err) = cli(&source, args, 1);
+                assert!(
+                    format!("{out}{err}").contains(&format!("{vec} {op} 1 out of bounds (len=1)")),
+                    "{args:?}: {source}\n{out}{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_generic_function_can_fill_a_vector() {
     let source = r#"module m
         fn all<T>(x: T) -> Vec<T> { let mut v = Vec<T>.new(); v.push(x); v.push(x); v }

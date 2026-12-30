@@ -134,6 +134,61 @@ fn an_index_from_a_range_can_be_out_of_bounds() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The proof does not follow `Str.len(s)` and `w[i]`, so only the run can check these conditions.
+#[test]
+fn the_interpreter_checks_the_conditions_of_a_loop() {
+    let count = |start: u64, condition: &str| {
+        format!(
+            "module m
+             fn count(s: str, n: u64) -> u64 {{
+                 let mut i: u64 = {start}; while i < n {condition} {{ i += 1; }} i
+             }}
+             fn main() -> u64 {{ count(\"abc\", 5) }}"
+        )
+    };
+    let walk = |list: &str| {
+        format!(
+            "module m
+             fn walk(w: Vec<i64>) -> u64 {{
+                 let mut i: u64 = 0; while i < w.len() decreases {{ w[i] }} {{ i += 1; }} i
+             }}
+             fn main() -> u64 {{ walk({list}) }}"
+        )
+    };
+    for (source, fault) in [
+        // Before a loop without a round, in a later round, and only at the end.
+        (
+            count(9, "invariant { i <= Str.len(s) }"),
+            "invariant violated: (i <= Str.len(s))",
+        ),
+        (
+            count(0, "invariant { i <= Str.len(s) }"),
+            "invariant violated: (i <= Str.len(s))",
+        ),
+        (
+            count(0, "invariant { i <= Str.len(s) + 1 }"),
+            "invariant violated: (i <= (Str.len(s) + 1))",
+        ),
+        (
+            count(0, "decreases { Str.len(s) }"),
+            "decreases violated: Str.len(s)",
+        ),
+        (walk("[1, 0, -1]"), "decreases violated: w[i]"),
+    ] {
+        let (out, err) = cli(&source, &["run"], 1);
+        assert!(
+            format!("{out}{err}").contains(fault),
+            "{source}\n{out}{err}"
+        );
+    }
+    for (source, value) in [
+        (count(0, "invariant { i <= Str.len(s) + 2 }"), "5"),
+        (walk("[2, 1, 0]"), "3"),
+    ] {
+        engines::runs(&source, &[&["run"]], value);
+    }
+}
+
 /// The loop goes on with the vector that it started with.
 #[test]
 fn the_body_can_give_the_variable_another_vector() {

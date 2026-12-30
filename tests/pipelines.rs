@@ -401,6 +401,26 @@ fn a_pipeline_checks_only_the_kept_elements() {
 }
 
 #[test]
+fn the_sum_of_a_pipeline_can_overflow() {
+    for sum in [
+        "v.map(|x| x).sum()",
+        "v.filter(|x| x > 0).sum()",
+        "Range.new(0, 3).map(|x| x + 9223372036854775807).sum()",
+    ] {
+        let source =
+            format!("module m\nfn main() -> u64 {{ let v = [18446744073709551615, 2]; {sum} }}");
+        for args in ENGINES {
+            let (out, err) = cli(&source, args, 1);
+            assert!(
+                format!("{out}{err}").contains("overflow"),
+                "{args:?} {sum}: {out} {err}"
+            );
+        }
+    }
+    all_give(&[("u64", "let v = [18446744073709551615, 2]; v.sum()", "1")]);
+}
+
+#[test]
 fn lane_sum_wraps_with_invariants_across_rounds_and_tails() {
     let sum = "fn sum(len: u64, k: u64, b: u64, mask: u64) -> u64 {
         let mut v = Vec.with_capacity(len);

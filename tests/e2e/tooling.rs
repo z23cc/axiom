@@ -1125,6 +1125,53 @@ fn a_failed_test_shows_what_it_printed() {
 }
 
 #[test]
+fn a_huge_allocation_does_not_stop_the_next_test() {
+    let (max, many) = ("18446744073709551615", "4000000000000000000");
+    let map = "let mut m = Map<u64, u64>.new();";
+    for (body, result) in [
+        (
+            format!("Range.new(0, {many}).map(|x| x & 1).sum()"),
+            "INCONCLUSIVE",
+        ),
+        (
+            format!("let v = Vec.with_capacity({max}); v.len()"),
+            "Vec capacity overflow",
+        ),
+        (
+            format!("let mut v = [1]; v.reserve({max}); v.len()"),
+            "Vec capacity overflow",
+        ),
+        (
+            format!("{map} m.reserve({max}); m.len()"),
+            "Map allocation failed or capacity exceeded",
+        ),
+        (
+            format!("T.reserve({max}); T.len()"),
+            "table capacity exceeded",
+        ),
+        (format!("T.fill_seq({many}, 1); T.len()"), "INCONCLUSIVE"),
+    ] {
+        let source = format!(
+            "module tests
+             table T {{ a: u64 }}
+             fn make() -> u64 uses {{ T }} {{ {body} }}
+             test huge {{ assert_eq(make(), 1); }}
+             test next {{ assert_eq(1, 1); }}"
+        );
+        let (out, err) = support::cli(&source, &["test"], 1);
+        let line = |name: &str| out.lines().find(|line| line.contains(name));
+        assert!(
+            line("\"huge\"").is_some_and(|line| line.contains(result)),
+            "{body}\n{out}{err}"
+        );
+        assert!(
+            line("\"next\"").is_some_and(|line| line.contains("... ok")),
+            "{body}\n{out}{err}"
+        );
+    }
+}
+
+#[test]
 fn v17_zero_trust_c_bindgen_and_ai_native_lsp_v2_perf_codelens_synth() {
     // 1. Zero-Trust C Header Bindgen (`axiom bindgen`)
     let c_hdr = r#"

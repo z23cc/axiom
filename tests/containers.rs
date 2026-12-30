@@ -412,6 +412,64 @@ fn a_method_of_a_field_takes_every_kind_of_argument() {
 }
 
 #[test]
+fn an_assignment_and_a_call_read_from_left_to_right() {
+    let vec = "let mut v = [5, 0, 0];";
+    let map = "let mut m = Map<u64, u64>.new(); m[0] = 5;";
+    for (body, value) in [
+        (
+            format!("{vec} let mut c = 0; v[log(mut c, 1)] = log(mut c, 2); c"),
+            "12",
+        ),
+        (
+            format!("{map} let mut c = 0; m[log(mut c, 1)] = log(mut c, 2); c"),
+            "12",
+        ),
+        (format!("{vec} v[0] += wipe(mut v); v[0]"), "6"),
+        (format!("{map} m[0] += wipe_map(mut m); m[0]"), "6"),
+        ("let mut s = S { n: 1 }; s.add(s.bump())".to_string(), "1"),
+    ] {
+        runs(
+            &format!(
+                "struct S {{ n: u64 }}
+                 impl S {{
+                     fn bump(mut self) -> u64 {{ self.n = 50; 0 }}
+                     fn add(self, k: u64) -> u64 {{ self.n + k }}
+                 }}
+                 fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
+                 fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
+                 fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// Every NaN comes last, and two zeros keep their order.
+#[test]
+fn every_engine_sorts_fractions_in_the_same_order() {
+    for (list, digit, value) in [
+        (
+            "[3.0, nan, 1.0, -nan, 2.0]",
+            "if x == 1.0 { 1 } else if x == 2.0 { 2 } else if x == 3.0 { 3 } else { 9 }",
+            "12399",
+        ),
+        ("[z, -z]", "if 1.0 / x > 0.0 { 1 } else { 2 }", "12"),
+        ("[-z, z]", "if 1.0 / x > 0.0 { 1 } else { 2 }", "21"),
+    ] {
+        let source = format!(
+            "module m
+             fn main() -> u64 {{
+                 let z = 0.0; let nan = z / z;
+                 let mut v: Vec<f64> = {list}; v.sort();
+                 let mut digits = 0; for x in v {{ digits = digits * 10 + {digit}; }} digits
+             }}"
+        );
+        engines::runs(&source, engines::ALL, value);
+    }
+}
+
+#[test]
 fn an_integer_becomes_a_float_in_a_vector_of_floats() {
     for (body, value) in [
         ("v.push(1); v.push(2.5); v.sum() == 4.0", "1"),

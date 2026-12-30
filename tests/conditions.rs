@@ -75,6 +75,83 @@ fn a_condition_can_call_its_function_behind_a_guard() {
     }
 }
 
+/// `Str.len(s)` keeps the proof from deciding these conditions before the run.
+#[test]
+fn old_reads_a_container_as_it_was_on_entry() {
+    let vec = "let mut v = [7]; f(mut v, \"ab\")";
+    let map = "let mut m = Map<u64, u64>.new(); m[1] = 5; f(mut m, \"ab\")";
+    let run = |params: &str, ensures: &str, body: &str, main: &str, exit: i32| {
+        let source = format!(
+            "module m
+             table T {{ a: u64 }}
+             fn f({params}) -> u64 uses {{ T }} ensures |r| {{ {ensures} }} {{ {body} 1 }}
+             fn main() -> u64 uses {{ T }} {{ T.insert(5); {main} }}"
+        );
+        let (out, err) = cli(&source, &["run"], exit);
+        (source, out + &err)
+    };
+    for (params, ensures, body, main) in [
+        (
+            "mut v: Vec<u64>, s: str",
+            "v.len() == old(v.len()) + Str.len(s)",
+            "v.push(1); v.push(2);",
+            vec,
+        ),
+        (
+            "mut m: Map<u64, u64>, s: str",
+            "m.len() == old(m.len()) + 1, m[1] == old(m[1]) + Str.len(s)",
+            "m[1] = m[1] + Str.len(s); m[2] = 1;",
+            map,
+        ),
+        (
+            "mut v: Vec<u64>, s: str",
+            "v.len() + v[0] == old(v.len()) + old(v[0]) + Str.len(s) + 1",
+            "v.push(1); v[0] = v[0] + Str.len(s);",
+            vec,
+        ),
+        (
+            "mut v: Vec<u64>, s: str",
+            "T[0].a + v.len() == old(T[0].a) + old(v.len()) + Str.len(s) + 1",
+            "T[0].a += Str.len(s); v.push(1);",
+            vec,
+        ),
+    ] {
+        let (source, out) = run(params, ensures, body, main, 0);
+        assert!(out.trim_end().ends_with("=> 1"), "{source}\n{out}");
+    }
+    for (params, ensures, body, main) in [
+        (
+            "mut v: Vec<u64>, s: str",
+            "v.len() + Str.len(s) == old(v.len()) + 2",
+            "v.push(1);",
+            vec,
+        ),
+        (
+            "mut m: Map<u64, u64>, s: str",
+            "m[1] + Str.len(s) == old(m[1]) + 2",
+            "m[1] = 9;",
+            map,
+        ),
+        (
+            "mut b: StrBuf, s: str",
+            "b.len() == old(b.len())",
+            "b.push_str(s);",
+            "let mut b = StrBuf.new(); f(mut b, \"ab\")",
+        ),
+    ] {
+        let (source, out) = run(params, ensures, body, main, 1);
+        assert!(out.contains("ensures violated: "), "{source}\n{out}");
+    }
+    let recursive = "module m
+        fn f(mut v: Vec<u64>, s: str, n: u64) -> u64
+            ensures |r| { v.len() + Str.len(s) == old(v.len()) + n + 2 }
+            decreases { n }
+        { if n > 0 { v.push(n); f(mut v, s, n - 1); } 1 }
+        fn main() -> u64 { let mut v = [7]; f(mut v, \"ab\", 3) }";
+    let (out, _) = cli(recursive, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 1"), "{out}");
+}
+
 #[test]
 fn recursive_postconditions_request_simulation() {
     for (source, name) in [
