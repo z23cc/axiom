@@ -105,6 +105,69 @@ fn bounded_strength_reduction_and_safe_identities_still_apply() {
 }
 
 #[test]
+fn unsupported_parents_still_optimize_only_unsigned_children() {
+    let mut module = parse_module(
+        "module children
+        fn wrapped(x: u64, y: u64) -> u64 { (x / 4) +% y }
+        fn mixed(x: u64, y: i64) -> i64 { (x / 4) + ((y + 1) / 4) }",
+    )
+    .unwrap();
+    let stats = optimize_module_for_codegen(&mut module);
+    let formatted = axiom::fmt::format_module(&module);
+    assert_eq!(stats.exprs_optimized, 2, "{formatted}");
+    assert_eq!(formatted.matches(">>").count(), 2, "{formatted}");
+
+    let mut i = Interpreter::new(&module, 1);
+    assert_eq!(
+        i.call_fn("wrapped", &mut [Value::U64(4), Value::U64(u64::MAX)])
+            .unwrap(),
+        Value::U64(0)
+    );
+    // Signed -7 / 4 truncates toward zero, unlike an arithmetic right shift.
+    assert_eq!(
+        i.call_fn("mixed", &mut [Value::U64(12), Value::I64(-8)])
+            .unwrap(),
+        Value::I64(2)
+    );
+    assert!(matches!(
+        i.call_fn("mixed", &mut [Value::U64(12), Value::I64(i64::MAX)]),
+        Err(RuntimeFault::Overflow(_))
+    ));
+}
+
+#[test]
+fn saturation_budget_skips_large_roots_but_visits_their_children() {
+    // Binary trees have odd size. A unary minus adds one node at the 24-node boundary.
+    let child = format!("(x{}) / 4", " >> 1".repeat(9)); // 21 nodes
+    let inside = format!("({child}) >> 1"); // 23
+    let boundary = format!("(-y) + ({child})"); // 24
+    let over = format!("({inside}) >> 1"); // 25
+    let (best, before, after) = optimize_expr_egraph(&parse_expr_str(&inside).unwrap()).unwrap();
+    assert!(after < before);
+    assert!(optimize_expr_egraph(&best).is_none());
+    assert!(optimize_expr_egraph(&parse_expr_str(&over).unwrap()).is_none());
+
+    let mut module = parse_module(&format!(
+        "module budget
+        fn boundary(x: u64, y: i64) -> i64 {{ {boundary} }}
+        fn over(x: u64) -> u64 {{ {over} }}"
+    ))
+    .unwrap();
+    let stats = optimize_module_for_codegen(&mut module);
+    assert_eq!(stats.exprs_optimized, 2);
+    let mut i = Interpreter::new(&module, 1);
+    assert_eq!(
+        i.call_fn("boundary", &mut [Value::U64(6144), Value::I64(1)])
+            .unwrap(),
+        Value::I64(2)
+    );
+    assert_eq!(
+        i.call_fn("over", &mut [Value::U64(u64::MAX)]).unwrap(),
+        Value::U64(u64::MAX >> 13)
+    );
+}
+
+#[test]
 fn synthesized_matrix_does_not_evaluate_unused_powers_or_skip_modulo_zero() {
     let mut module = parse_module(
         r#"module fib_traps
