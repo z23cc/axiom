@@ -1,5 +1,5 @@
 //! Programs that have the same value on every engine, or that no engine runs.
-use crate::support::cli;
+use crate::support::{cli, workspace};
 
 #[allow(dead_code)]
 #[cfg(any(
@@ -59,11 +59,36 @@ pub fn wasm_main(source: &str) -> String {
 /// What the JavaScript `code` prints, which can call `main` and each function in `exports`.
 #[allow(dead_code)]
 pub fn wasm(source: &str, code: &str) -> String {
+    let module = axiom::parser::parse_module(source).unwrap();
+    wasm_module(&module, source, code)
+}
+
+/// `agree` for a program that also has `files`.
+#[allow(dead_code)]
+pub fn agree_in(source: &str, files: &[(&str, &str)], value: u64) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    runs_in(source, files, ALL, &value.to_string());
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("axiom-wasm-{}-{id}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for (name, text) in files.iter().chain([&("main.ax", source)]) {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let program = axiom::workspace::load_workspace(&root.join("main.ax"));
+    std::fs::remove_dir_all(root).unwrap();
+    let print = "process.stdout.write(main().toString());";
+    let found = wasm_module(&program.unwrap().merged, source, print);
+    assert_eq!(found, value.to_string(), "Wasm: {source}");
+}
+
+#[allow(dead_code)]
+fn wasm_module(module: &axiom::ast::Module, source: &str, code: &str) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let module = axiom::parser::parse_module(source).unwrap();
-    let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default())
+    let wasm = axiom::codegen_wasm::emit_wasm_module(module, &Default::default())
         .unwrap_or_else(|e| panic!("{e}: {source}"));
     let script = format!(
         "const env = {{ rpc_call: () => 0n, clock_now: () => 0n, console_str: () => {{}} }};
@@ -90,8 +115,13 @@ pub fn wasm(source: &str, code: &str) -> String {
 }
 
 pub fn runs(source: &str, engines: &[&[&str]], value: &str) {
+    runs_in(source, &[], engines, value);
+}
+
+/// `runs` for a program that also has `files`.
+pub fn runs_in(source: &str, files: &[(&str, &str)], engines: &[&[&str]], value: &str) {
     for args in engines {
-        let (out, _) = cli(source, args, 0);
+        let (out, _) = workspace(source, files, args, 0);
         assert!(
             out.trim_end().ends_with(&format!(" {value}")),
             "{args:?}: {source}\n{out}"
