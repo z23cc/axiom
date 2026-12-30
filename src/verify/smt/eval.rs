@@ -1040,8 +1040,8 @@ impl<'a> SmtBuilder<'a> {
         self.fns.get(callee).cloned()
     }
 
-    /// Foreign code can return anything, but it has no way to change a value of the program,
-    /// other than the contents of a container.
+    /// Foreign code can return anything that its C type holds, but it has no way to change a value
+    /// of the program, other than the contents of a container.
     fn eval_extern_call(
         &mut self,
         f: &ExternFnDef,
@@ -1058,7 +1058,13 @@ impl<'a> SmtBuilder<'a> {
         let values = self.conform_args(&f.params, values);
         self.refine_args(&f.name, &f.params, &values, state)?;
         let facts = &mut state.assumptions;
-        Some(self.untracked(|this| this.fresh_val_for_type(&f.name, &f.ret_ty, facts)))
+        let result = self.untracked(|this| this.fresh_val_for_type(&f.name, &f.ret_ty, facts));
+        let range = f.c_signature.as_ref().and_then(|c| c.ret.range());
+        if let (SymVal::Int(n, _), Some((least, most))) = (&result, range) {
+            let least = least.unsigned_abs();
+            state.assume(format!("(and (<= (- {least}) {n}) (<= {n} {most}))"));
+        }
+        Some(result)
     }
 
     pub(super) fn eval_call_interprocedural(

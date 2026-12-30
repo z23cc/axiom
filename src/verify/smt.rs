@@ -88,6 +88,10 @@ pub struct FnVerification {
 /// A proof needs the declared type of each field.
 pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
     let mut concrete = crate::stdlib::with_referenced_stdlib(m);
+    let is_extern = |item: &Item| matches!(item, Item::ExternFn(_));
+    if concrete.items.iter().any(is_extern) {
+        crate::opt::c_abi::resolve_c_signatures(concrete.to_mut());
+    }
     if crate::opt::generic_types::has_generic_adts(&concrete) {
         monomorphize_generic_fns(concrete.to_mut(), OnUnknownType::KeepCall);
         crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());
