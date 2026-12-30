@@ -30,7 +30,7 @@ fn exact_sums_use_the_current_length() {
             ensures |r| { r == v.get(0) +% v.get(1) } { v.sum() }
         fn bad(v: Vec) -> u64 requires { v.len() == 1 }
             ensures |r| { r == 42 } { v.sum() }
-        fn unknown(v: Vec) -> u64 requires { v.len() <= 1 }
+        fn may_have_one(v: Vec) -> u64 requires { v.len() <= 1 }
             ensures |r| { r == 0 } { v.sum() }
         fn changed(mut v: Vec) -> u64 requires { v.len() == 0 }
             ensures |r| { r == 0 } { v.push(7); v.sum() }
@@ -44,7 +44,7 @@ fn exact_sums_use_the_current_length() {
             ("input", Proven),
             ("reversed", Proven),
             ("bad", ProofFailed),
-            ("unknown", FallbackSim),
+            ("may_have_one", ProofFailed),
             ("changed", ProofFailed),
             ("bounded", Proven),
             ("too_big", FallbackSim),
@@ -66,7 +66,7 @@ fn exact_input_length_follows_push_and_pop_without_reusing_stale_facts() {
             ensures |r| { r == 42 } { let x = v.pop(); v.push(42); v.sum() }
         fn replace(mut v: Vec) -> u64 requires { v.len() == 1 }
             ensures |r| { r == 0 } { let x = v.pop(); v.push(42); v.sum() }
-        fn unknown(mut v: Vec) -> u64 requires { v.len() <= 1 }
+        fn append_to_maybe_nonempty(mut v: Vec) -> u64 requires { v.len() <= 1 }
             ensures |r| { r == 42 } { v.push(42); v.sum() }
         fn limit(mut v: Vec<u8>) -> u64 requires { v.len() == 15 }
             ensures |r| { r <= 4080 } { v.push(255); v.sum() }
@@ -79,10 +79,107 @@ fn exact_input_length_follows_push_and_pop_without_reusing_stale_facts() {
             ("remove", Proven),
             ("empty", Proven),
             ("replace", ProofFailed),
-            ("unknown", FallbackSim),
+            ("append_to_maybe_nonempty", ProofFailed),
             ("limit", Proven),
             ("over", FallbackSim),
         ],
+    );
+}
+
+#[test]
+fn bounded_byte_sums_respect_each_supported_upper_bound() {
+    for max in 0..=16 {
+        verify(
+            &format!(
+                "module bytes
+                fn capped(v: Vec<u8>) -> u64 requires {{ v.len() <= {max} }}
+                    ensures |r| {{ r <= {} }} {{ v.sum() }}",
+                max * 255
+            ),
+            &[("capped", Proven)],
+        );
+    }
+}
+
+#[test]
+fn guarded_sums_count_only_present_elements_and_wrap() {
+    verify(
+        r#"module guarded
+        fn prefix(v: Vec) -> u64 requires { v.len() < 3 }
+            ensures |r| { v.len() != 0 || r == 0,
+                          v.len() != 1 || r == v.get(0),
+                          v.len() != 2 || r == v.get(0) +% v.get(1) } { v.sum() }
+        fn reversed(v: Vec<u8>) -> u64 requires { 16 >= v.len() }
+            ensures |r| { r <= 4080 } { v.sum() }
+        fn strict(v: Vec<u8>) -> u64 requires { 17 > v.len() }
+            ensures |r| { r <= 4080 } { v.sum() }
+        fn too_low(v: Vec<u8>) -> u64 requires { v.len() <= 16 }
+            ensures |r| { r < 4080 } { v.sum() }
+        "#,
+        &[
+            ("prefix", Proven),
+            ("reversed", Proven),
+            ("strict", Proven),
+            ("too_low", ProofFailed),
+        ],
+    );
+}
+
+#[test]
+fn guarded_sums_follow_push_and_saturating_pop() {
+    verify(
+        r#"module updates
+        fn append(mut v: Vec<u8>) -> u64 requires { v.len() <= 15 }
+            ensures |r| { r >= 1, r <= 3826 } { v.push(257); v.sum() }
+        fn remove(mut v: Vec) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
+        fn may_remain(mut v: Vec) -> u64 requires { v.len() <= 2 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
+        fn over(mut v: Vec<u8>) -> u64 requires { v.len() <= 16 }
+            ensures |r| { r <= 4335 } { v.push(255); v.sum() }
+        "#,
+        &[
+            ("append", Proven),
+            ("remove", Proven),
+            ("may_remain", ProofFailed),
+            ("over", FallbackSim),
+        ],
+    );
+}
+
+#[test]
+fn sums_without_a_supported_upper_bound_fall_back() {
+    verify(
+        r#"module unsupported
+        fn large(v: Vec<u8>) -> u64 requires { v.len() <= 17 }
+            ensures |r| { r <= 4335 } { v.sum() }
+        fn unbounded(v: Vec) -> u64 ensures |r| { r == 0 } { v.sum() }
+        fn lower(v: Vec) -> u64 requires { v.len() >= 1 }
+            ensures |r| { r == 0 } { v.sum() }
+        "#,
+        &[
+            ("large", FallbackSim),
+            ("unbounded", FallbackSim),
+            ("lower", FallbackSim),
+        ],
+    );
+}
+
+#[test]
+fn guarded_sum_does_not_hide_an_earlier_bounds_fault() {
+    let module = parse_module(
+        r#"module faults
+        fn first(v: Vec) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 0 } { let x = v.get(0); v.sum() }"#,
+    )
+    .unwrap();
+    let check = check_module(&module);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let proof = verify_single_fn(&module, "first").unwrap();
+    assert_eq!(proof.status, ProofFailed, "{proof:?}");
+    assert_eq!(
+        proof.counterexample.unwrap().fault,
+        "vec_index_out_of_bounds"
     );
 }
 
