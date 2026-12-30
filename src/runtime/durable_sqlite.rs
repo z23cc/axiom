@@ -333,32 +333,44 @@ mod store {
     }
 
     impl Codec {
+        /// `T.insert` takes a value of any type. An integer, a `bool` or a key is stored in a column
+        /// of another of these types if it fits there, and everything else is an error.
         fn encode(&self, v: &Value, keys: &Snapshot) -> Result<Cell, String> {
-            Ok(match (self, v) {
+            let integer = match v {
+                Value::U64(n) => Some(i128::from(*n)),
+                Value::I64(n) => Some(i128::from(*n)),
+                Value::Bool(b) => Some(i128::from(*b)),
+                Value::Key(table, n) => Some(i128::from(keys.stored_key(table, *n)?)),
+                _ => None,
+            };
+            let cell = match (self, v) {
+                (Codec::Key(_), Value::Key(..)) => integer.map(|n| Cell::Int(n as i64)),
+                (Codec::Key(table), Value::U64(_) | Value::I64(_)) => {
+                    match integer.and_then(|n| u64::try_from(n).ok()) {
+                        Some(position) => Some(Cell::Int(keys.stored_key(table, position)?)),
+                        None => None,
+                    }
+                }
+                (Codec::Key(_), _) => None,
                 // SQLite has no unsigned integers. The bits are kept.
-                (Codec::U64, Value::U64(n)) => Cell::Int(*n as i64),
-                (Codec::I64, Value::I64(n)) => Cell::Int(*n),
-                (Codec::Bool, Value::Bool(b)) => Cell::Int((*b).into()),
-                // The checker takes an integer literal for a key or an `f64`.
-                (Codec::Key(table), Value::Key(_, n) | Value::U64(n)) => {
-                    Cell::Int(keys.stored_key(table, *n)?)
-                }
-                (Codec::F64, Value::U64(n)) if (*n as f64) as u128 == u128::from(*n) => {
-                    Cell::Real(*n as f64)
-                }
-                (Codec::F64, Value::I64(n)) if (*n as f64) as i128 == i128::from(*n) => {
-                    Cell::Real(*n as f64)
-                }
+                (Codec::U64, _) => integer
+                    .and_then(|n| u64::try_from(n).ok())
+                    .map(|n| Cell::Int(n as i64)),
+                (Codec::I64, _) => integer.and_then(|n| i64::try_from(n).ok()).map(Cell::Int),
+                (Codec::Bool, _) => integer
+                    .filter(|n| matches!(n, 0 | 1))
+                    .map(|n| Cell::Int(n as i64)),
                 (Codec::F64, Value::F64(x)) if x.is_nan() => {
                     return Err("SQLite cannot store NaN".into())
                 }
-                (Codec::F64, Value::F64(x)) => Cell::Real(*x),
-                (Codec::Str, Value::Str(s)) => Cell::Text(s.clone()),
-                (
-                    Codec::U64 | Codec::I64 | Codec::F64 | Codec::Bool | Codec::Str | Codec::Key(_),
-                    _,
-                ) => return Err("the program's value does not have this type".into()),
-            })
+                (Codec::F64, Value::F64(x)) => Some(Cell::Real(*x)),
+                (Codec::F64, _) => integer
+                    .filter(|n| (*n as f64) as i128 == *n)
+                    .map(|n| Cell::Real(n as f64)),
+                (Codec::Str, Value::Str(s)) => Some(Cell::Text(s.clone())),
+                (Codec::Str, _) => None,
+            };
+            cell.ok_or_else(|| "the program's value does not fit this type".into())
         }
 
         /// A `Key` comes back as it is stored. `Snapshot::key_to_world` makes it a row position.

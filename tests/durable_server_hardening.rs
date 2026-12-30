@@ -157,6 +157,33 @@ mod sqlite {
         assert_eq!(output.world.tables, input.world.tables);
     }
 
+    // Tier 0 does not check the types of the arguments of `insert`.
+    #[test]
+    fn inserted_integers_are_stored_if_they_fit_the_column() {
+        let mut db = Database::new();
+        let port = db.start(&module(
+            r#"
+            @server durable table A { v: u64 }
+            @server durable table L { id: u64, k: Key<A>, b: bool, f: f64, n: u64 }
+            @server durable table S { s: str }
+            @server durable table B { b: bool }
+            @server fn link(k: Key<A>) -> u64 uses { L } { L.insert(k, 1, 1, 7, true); 0 }
+            @server fn text() -> u64 uses { S } { S.insert(1); 0 }
+            @server fn flag() -> u64 uses { B } { B.insert(2); 0 }
+        "#,
+        ));
+        db.open()
+            .exec("INSERT INTO A VALUES (3, 10), (5, 11)")
+            .unwrap();
+        assert_eq!(rpc(port, "link", json!([5]))["persisted_rows"], 1);
+        // The key is the stored one, and the literal `1` in a key column is the second row.
+        db.check("(SELECT id = 5 AND k = 5 AND b = 1 AND f = 7.0 AND typeof(f) = 'real' AND n = 1 FROM L)");
+        for name in ["text", "flag"] {
+            reply(post(port, name, r#"{"args":[]}"#), 500);
+        }
+        db.check("NOT EXISTS (SELECT 1 FROM S) AND NOT EXISTS (SELECT 1 FROM B)");
+    }
+
     #[test]
     fn unsupported_columns_prevent_creation_and_startup() {
         let db = Database::new();
