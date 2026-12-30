@@ -302,6 +302,19 @@ fn main() -> u64 { r(5) }";
 }
 
 #[test]
+fn a_program_that_is_measured_has_the_time_limit_of_programs() {
+    let mut mcp = Mcp::start();
+    let [stopped, next] = [ENDLESS_LOOP, ORDINARY].map(|source| {
+        mcp.send(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"axiom_profile_mem", "arguments":{"source":source, "live":true}}}));
+        answer(&mcp.line())
+    });
+    assert_eq!(stopped["error"], STOPPED, "{stopped}");
+    assert_eq!(next["live"]["exit_ok"], true, "{next}");
+    assert_eq!(next["functions"][0]["fn_name"], "main", "{next}");
+}
+
+#[test]
 fn the_daemon_keeps_its_proofs_when_a_program_is_stopped() {
     let proven = "module m
 fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";

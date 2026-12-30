@@ -2319,3 +2319,119 @@ fn a_context_pack_needs_a_focus_that_exists() {
         assert!(err.contains(&reason), "{focus}: {err}");
     }
 }
+
+#[test]
+fn a_context_pack_finds_who_uses_the_focus_in_other_files() {
+    let root = temp_folder();
+    let library = "module lib_b
+        pub struct Token { v: u64 }
+        impl Token { pub fn twice(self) -> u64 { self.v * 2 } }
+        pub fn make_token(v: u64) -> Token { Token { v: v } }
+        pub fn a() -> u64 { 1 }
+    ";
+    let main = "module main
+        import lib_b;
+        fn total() -> u64 { let t = lib_b::make_token(5); t.twice() }
+        fn number() -> u64 { 97 }
+    ";
+    std::fs::write(root.join("lib_b.ax"), library).unwrap();
+    std::fs::write(root.join("main.ax"), main).unwrap();
+    let ws = load_workspace(&root).unwrap();
+    assert!(!acp::analyze_module(&ws.merged).tier0.has_errors());
+
+    let pack = |focus| {
+        let pack = build_workspace_context_pack(&root, Some(focus), 1).unwrap();
+        pack.skeleton
+    };
+    let token = "pub struct Token {\n    v: u64,\n}\n";
+    let caller = "fn total() -> u64 { /* ... */ }\n";
+    for (focus, shown, neighbours) in [
+        (
+            "Token.twice",
+            "impl Token {\n    fn twice(self) -> u64;\n}\n",
+            &[token, caller][..],
+        ),
+        (
+            "twice",
+            "impl Token {\n    fn twice(self) -> u64;\n}\n",
+            &[token, caller],
+        ),
+        (
+            "make_token",
+            "pub fn make_token(v: u64) -> Token { /* ... */ }\n",
+            &[token, caller],
+        ),
+        // The bytes of the number 97 are the letter `a`.
+        ("a", "pub fn a() -> u64 { /* ... */ }\n", &[]),
+        ("number", "fn number() -> u64 { /* ... */ }\n", &[]),
+    ] {
+        let text = pack(focus);
+        let (before, after) = text.split_once(" [FOCUS]\n").unwrap();
+        let hash = before.rsplit_once("// #").map_or("", |(_, hash)| hash);
+        assert!(
+            hash.len() == 12 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "{focus}: {text}"
+        );
+        assert!(after.starts_with(shown), "{focus}: {text}");
+        for neighbour in neighbours {
+            assert!(text.contains(neighbour), "{focus}, {neighbour}: {text}");
+        }
+        // One line with a hash for each item.
+        let items = text.matches("// #").count();
+        assert_eq!(items, 1 + neighbours.len(), "{focus}: {text}");
+    }
+}
+
+#[test]
+fn heal_accepts_a_module_that_is_imported_under_another_name() {
+    let root = temp_folder();
+    let library = "module lib_a\npub fn half(n: u64, d: u64) -> u64 { n / d }\n";
+    let main = "module main\nimport lib_a as la;\nfn main() -> u64 { la::half(10, 2) }\n";
+    std::fs::write(root.join("lib_a.ax"), library).unwrap();
+    std::fs::write(root.join("main.ax"), main).unwrap();
+    let healed = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(&root)
+        .args(["heal", ".", "--json"])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&healed.stdout);
+    assert!(healed.status.success(), "{report}");
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["tier0_errors_before"], 0, "{report}");
+    assert_eq!(report["tier0_errors_after"], 0, "{report}");
+    assert_eq!(report["audit_gate_passed"], true, "{report}");
+}
+
+#[test]
+fn the_loops_that_explain_recommends_are_offloaded() {
+    let explain = |body: &str| -> serde_json::Value {
+        let source = format!(
+            "module m
+             table Ledger {{ col: u64, other: u64 }}
+             fn work(n: u64) -> u64 uses {{ Ledger }} {{ let mut acc: u64 = 0; {body} acc }}"
+        );
+        support::cli(&source, &["check"], 0);
+        let (out, _) = support::cli(&source, &["explain", "--json"], 0);
+        serde_json::from_str(&out).unwrap()
+    };
+    let offloaded = |report: &serde_json::Value| {
+        let loops = &report["summary"]["auto_gpu_loops_offloaded"];
+        loops.as_u64().unwrap()
+    };
+    for body in [
+        "for i in 0..n { Ledger[i].other = Ledger[i].other * 3 + 7; }",
+        "for i in 0..n { acc = acc + Ledger[i].other; }",
+    ] {
+        let report = explain(body);
+        assert_eq!(offloaded(&report), 0, "{report}");
+        let hints = report["functions"][0]["missed_opportunities"]
+            .as_array()
+            .unwrap();
+        let hints = hints.iter().map(|hint| hint.as_str().unwrap());
+        let quoted = hints.flat_map(|hint| hint.split('`').skip(1).step_by(2));
+        let loops: Vec<&str> = quoted.filter(|text| text.starts_with("for ")).collect();
+        assert_eq!(loops.len(), 2, "{report}");
+        let report = explain(&loops.join("\n"));
+        assert_eq!(offloaded(&report), 2, "{loops:?}: {report}");
+    }
+}
