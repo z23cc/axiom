@@ -1495,12 +1495,8 @@ impl LlvmCodegen<'_> {
             } => {
                 let kv = get(key)?;
                 let lty = self.llvm_ty(ty);
-                let load_ty = match lty.as_str() {
-                    "ptr" => "ptr",
-                    "double" => "double",
-                    _ => "i64",
-                };
-                let cell = self.emit_table_cell(table, field, load_ty, &kv.reg, ir);
+                let load_ty = self.column_storage(ty);
+                let cell = self.emit_table_cell(table, field, &load_ty, &kv.reg, ir);
                 let raw = self.tmp();
                 ir.push_str(&format!("  {raw} = load {load_ty}, ptr {cell}\n"));
                 if lty == "i1" {
@@ -1521,11 +1517,7 @@ impl LlvmCodegen<'_> {
                 let kv = get(key)?;
                 let vv = get(val)?;
                 let lty = self.llvm_ty(ty);
-                let store_ty = match lty.as_str() {
-                    "ptr" => "ptr",
-                    "double" => "double",
-                    _ => "i64",
-                };
+                let store_ty = self.column_storage(ty);
                 let vreg = if lty == "i1" {
                     let ext = self.tmp();
                     ir.push_str(&format!("  {ext} = zext i1 {} to i64\n", vv.reg));
@@ -1533,7 +1525,7 @@ impl LlvmCodegen<'_> {
                 } else {
                     self.emit_llvm_coerce(&vv, ty, ir)
                 };
-                let cell = self.emit_table_cell(table, field, store_ty, &kv.reg, ir);
+                let cell = self.emit_table_cell(table, field, &store_ty, &kv.reg, ir);
                 ir.push_str(&format!("  store {store_ty} {vreg}, ptr {cell}\n"));
                 Ok("0".into())
             }

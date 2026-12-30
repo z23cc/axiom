@@ -545,13 +545,10 @@ void* axiom_realloc_aligned(void* old_ptr, uint64_t old_bytes, uint64_t new_byte
     return fresh;
 }
 
-void* axiom_table_realloc_col(void* old_ptr, uint64_t old_cap, uint64_t new_cap) {
-    if (new_cap > (uint64_t)PTRDIFF_MAX / sizeof(uint64_t)) {
-        axiom_fault(5);
-    }
-    uint64_t old_bytes = old_cap * sizeof(uint64_t);
-    uint64_t new_bytes = new_cap * sizeof(uint64_t);
-    return axiom_realloc_aligned(old_ptr, old_bytes, new_bytes);
+void* axiom_table_realloc_col(void* old_ptr, uint64_t old_cap, uint64_t new_cap, uint64_t row_bytes) {
+    uint64_t new_bytes;
+    if (__builtin_mul_overflow(new_cap, row_bytes, &new_bytes)) axiom_fault(5);
+    return axiom_realloc_aligned(old_ptr, old_cap * row_bytes, new_bytes);
 }
 
 void axiom_table_fill_const(uint64_t* col, uint64_t len, uint64_t val) {

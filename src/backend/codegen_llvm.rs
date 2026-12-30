@@ -225,8 +225,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @free(ptr)\n");
     header.push_str("declare i64 @axiom_timer_us()\n");
     header.push_str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
-    header.push_str("declare ptr @axiom_table_realloc_col(ptr, i64, i64)\n");
+    header.push_str("declare ptr @axiom_table_realloc_col(ptr, i64, i64, i64)\n");
     header.push_str("declare void @axiom_table_fill_const(ptr, i64, i64)\n");
+    header.push_str("declare void @llvm.memset.p0.i64(ptr writeonly, i8, i64, i1 immarg)\n");
     header.push_str("declare void @axiom_parallel_fill_seq(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_parallel_sum_u64(ptr, i64)\n");
     header.push_str("declare void @axiom_parallel_for(i64, i64, ptr, ptr)\n");
@@ -995,6 +996,11 @@ fn attach_dbg_locations(body: &str, loc_md: usize, out: &mut String) {
     }
 }
 
+/// The bytes of one `stored` in an array, as a constant that LLVM computes.
+fn row_bytes(stored: &str) -> String {
+    format!("ptrtoint (ptr getelementptr ({stored}, ptr null, i64 1) to i64)")
+}
+
 impl LlvmCodegen<'_> {
     fn record_ssa_stats(&mut self, ssa: &crate::ssa::SsaFn) {
         self.ssa_opt_stats.record_ssa_fn_stats(ssa);
@@ -1074,6 +1080,15 @@ impl LlvmCodegen<'_> {
         }
     }
 
+    /// The type of one row in a table column of type `ty`. A `bool` has a word, which `sum`, the GPU
+    /// kernels and SQLite read.
+    fn column_storage(&self, ty: &TypeExpr) -> String {
+        match self.llvm_ty(ty).as_str() {
+            "i1" => "i64".into(),
+            stored => stored.into(),
+        }
+    }
+
     fn emit_soa_table(&mut self, t: &TableDef) -> String {
         let mut out = format!("; === True SoA Columnar Table `{}` ===\n", t.name);
         out.push_str(&format!("@tbl_{}_len = internal global i64 0\n", t.name));
@@ -1104,10 +1119,11 @@ impl LlvmCodegen<'_> {
         for col in &t.fields {
             out.push_str(&format!(
                 "  %old_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
-                   %new_{c} = call ptr @axiom_table_realloc_col(ptr %old_{c}, i64 %cap, i64 %req)\n\
+                   %new_{c} = call ptr @axiom_table_realloc_col(ptr %old_{c}, i64 %cap, i64 %req, i64 {row_bytes})\n\
                    store ptr %new_{c}, ptr @tbl_{t}_col_{c}\n",
                 t = t.name,
-                c = col.name
+                c = col.name,
+                row_bytes = row_bytes(&self.column_storage(&col.ty))
             ));
         }
         out.push_str(&format!(
@@ -1144,9 +1160,10 @@ impl LlvmCodegen<'_> {
             t = t.name
         ));
         for col in &t.fields {
+            let stored = self.column_storage(&col.ty);
             out.push_str(&format!(
                 "  %col_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
-                   %dst_{c} = getelementptr inbounds i64, ptr %col_{c}, i64 %old_len\n",
+                   %dst_{c} = getelementptr inbounds {stored}, ptr %col_{c}, i64 %old_len\n",
                 t = t.name,
                 c = col.name
             ));
@@ -1164,8 +1181,10 @@ impl LlvmCodegen<'_> {
                 ));
             } else {
                 out.push_str(&format!(
-                    "  call void @axiom_table_fill_const(ptr %dst_{c}, i64 %n, i64 0)\n",
-                    c = col.name
+                    "  %bytes_{c} = mul i64 %n, {row_bytes}\n\
+                       call void @llvm.memset.p0.i64(ptr %dst_{c}, i8 0, i64 %bytes_{c}, i1 false)\n",
+                    c = col.name,
+                    row_bytes = row_bytes(&stored)
                 ));
             }
         }
@@ -1208,17 +1227,11 @@ impl LlvmCodegen<'_> {
             t.name
         ));
         for (i, col) in t.fields.iter().enumerate() {
-            let lty = self.llvm_ty(&col.ty);
-            let slot_val = if lty == "i1" {
+            let slot_val = if self.llvm_ty(&col.ty) == "i1" {
                 out.push_str(&format!("  %ext_{} = zext i1 %c{} to i64\n", i, i));
                 format!("%ext_{}", i)
             } else {
                 format!("%c{}", i)
-            };
-            let store_ty = match lty.as_str() {
-                "ptr" => "ptr",
-                "double" => "double",
-                _ => "i64",
             };
             out.push_str(&format!(
                 "  %arr_{i} = load ptr, ptr @tbl_{t}_col_{c}\n\
@@ -1227,7 +1240,7 @@ impl LlvmCodegen<'_> {
                 i = i,
                 t = t.name,
                 c = col.name,
-                st = store_ty,
+                st = self.column_storage(&col.ty),
                 v = slot_val
             ));
         }
