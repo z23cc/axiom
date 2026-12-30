@@ -423,13 +423,12 @@ fn byte_vector_literals_narrow_elements_to_u8() {
 
 #[test]
 fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
+    verify(
+        "module m
+         fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { true } { v[i] }",
+        &[("f", FallbackSim)],
+    );
     for (wrong, right) in [
-        (
-            "module m
-             fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { true } { v[i] }",
-            "module m
-             fn f(v: Vec<i64>, i: u64) -> i64 requires { i < v.len() } ensures |r| { true } { v[i] }",
-        ),
         (
             "module m
              fn f(mut v: Vec<i64>, i: u64) -> u64 ensures |r| { r == 1 } { v.set(i, -7); 1 }",
@@ -472,4 +471,41 @@ fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
         verify(wrong, &[("f", ProofFailed)]);
         verify(right, &[("f", Proven)]);
     }
+}
+
+#[test]
+fn signed_and_aliased_vector_elements_fall_back_and_keep_bounds() {
+    for source in [
+        "module m
+         fn f() -> bool ensures |r| { r } { let v: Vec<i64> = [-1]; v[0] < 0 }",
+        "module m
+         type Pos = u64 where self > 0;
+         fn f() -> u64 ensures |r| { r == 15 } {
+             let mut v = Vec<Pos>.new(); let p: Pos = 10; v.push(p); v[0] += 5; v[0]
+         }",
+    ] {
+        verify(source, &[("f", FallbackSim)]);
+    }
+    let m = parse_module(
+        "module m
+         fn f(v: Vec<i64>) -> u64 ensures |r| { r == 0 } { let x = v[0]; 0 }",
+    )
+    .unwrap();
+    assert!(!check_module(&m).has_errors());
+    let proof = verify_single_fn(&m, "f").unwrap();
+    assert_ne!(proof.status, Proven, "{proof:?}");
+}
+
+#[test]
+fn nested_vector_sum_and_generic_push_fall_back() {
+    verify(
+        "module m
+         fn f() -> u64 ensures |r| { r == 0 } { let v = [[1, 2], [3]]; v.sum() }",
+        &[("f", FallbackSim)],
+    );
+    verify(
+        "module m
+         fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v = Vec.new(); v.push(x); 0 }",
+        &[("bad", FallbackSim)],
+    );
 }

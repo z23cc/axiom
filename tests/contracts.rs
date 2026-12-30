@@ -635,3 +635,48 @@ fn contract_expressions_prove_checked_arithmetic_and_bounds() {
         verify_fn(right, "f", VerifyStatus::Proven);
     }
 }
+
+#[test]
+fn loops_in_measures_add_no_facts() {
+    for source in [
+        "fn ghost_loop(x: u64) -> u64 {
+             let mut i: u64 = 0;
+             while i < (x - x) * (18446744073709551615 + 1) { i += 1; }
+             i
+         }
+         fn victim(x: u64) -> u64 decreases ghost_loop(x) ensures |r| { r == 999 } { 0 }",
+        "fn ghost_loop(y: i64) -> i64 {
+             let mut i: u64 = 0;
+             while (y + 0 >= -9223372036854775808) && i < 1
+                 invariant { i <= 1 }
+                 decreases 1 - i
+             { i += 1; }
+             0
+         }
+         fn victim(x: i64) -> i64
+             decreases ghost_loop(x + 1)
+             ensures |r| { r < 9223372036854775807 }
+         { x }",
+    ] {
+        verify_fn(source, "victim", VerifyStatus::FallbackSim);
+    }
+}
+
+#[test]
+fn untracked_requires_clause_reports_precondition_unknown() {
+    let m = parse_module(
+        r#"module m
+        fn f() -> u64 requires { "left" == "right" } ensures |r| { r == 1 } { 0 }"#,
+    )
+    .unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+    let v = smt::verify_single_fn(&m, "f").unwrap();
+    assert_eq!(v.status, VerifyStatus::FallbackSim, "{v:?}");
+    assert!(
+        v.note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("PRECONDITION_UNKNOWN")),
+        "{v:?}"
+    );
+}

@@ -900,6 +900,10 @@ fn function_parameter_shadowing_a_global_does_not_use_its_body() {
 
 #[test]
 fn untracked_container_indexing_and_compound_assignment_require_safety() {
+    assert_statuses(
+        "fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { r <= 9223372036854775807 } { v[i] }",
+        &[("f", FallbackSim)],
+    );
     for (wrong, wrong_status, right) in [
         (
             "struct S { a: u64 }
@@ -908,12 +912,6 @@ fn untracked_container_indexing_and_compound_assignment_require_safety() {
             "struct S { a: u64 }
              fn f(v: Vec<S>, i: u64) -> u64
                  requires { i < v.len() } ensures |r| { r <= 18446744073709551615 } { v[i].a }",
-        ),
-        (
-            "fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { r <= 9223372036854775807 } { v[i] }",
-            ProofFailed,
-            "fn f(v: Vec<i64>, i: u64) -> i64
-                 requires { i < v.len() } ensures |r| { r <= 9223372036854775807 } { v[i] }",
         ),
         (
             r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] += 1; i }"#,

@@ -412,3 +412,56 @@ fn refined_type_aliases_enforce_base_alias_predicates() {
         verify_f(right, VerifyStatus::Proven);
     }
 }
+
+#[test]
+fn tainted_refinement_and_plain_alias_summaries_match_their_predicates() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let tainted_src = "module m
+        type Port = u64 where self >= 1 && self <= 65535;
+        fn five_tainted(p: Port) -> Tainted<Port> {
+            let p1: Port = 1;
+            let p2: Port = 2;
+            let p3: Port = 3;
+            let p4: Port = 4;
+            let p5: Port = 5;
+            if p == 1 { return taint(p2); }
+            if p == 2 { return taint(p3); }
+            if p == 3 { return taint(p4); }
+            if p == 4 { return taint(p5); }
+            taint(p1)
+        }
+        fn call_tainted(p: Port) -> u64 ensures |r| { r <= 100000 } {
+            let next: Tainted<Port> = five_tainted(p);
+            let clean: Port = sanitize(next);
+            100000 / clean
+        }
+        fn main() -> u64 { call_tainted(1) }";
+    let m = parse_module(tainted_src).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let results = verify_module(&m);
+    assert!(!results.is_empty());
+    for v in &results {
+        assert_eq!(v.status, VerifyStatus::Proven, "{v:?}");
+    }
+
+    let plain_src = "module m
+        type PlainU64 = u64;
+        fn pick(n: u64) -> PlainU64 {
+            if n == 1 { return 1; }
+            if n == 2 { return 2; }
+            if n == 3 { return 3; }
+            if n == 4 { return 4; }
+            5
+        }
+        fn caller(n: u64) -> u64 ensures |r| { r <= 5 } { pick(n) }";
+    let m = parse_module(plain_src).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let caller = verify_module(&m)
+        .into_iter()
+        .find(|v| v.fn_name == "caller")
+        .unwrap();
+    assert_eq!(caller.status, VerifyStatus::FallbackSim, "{caller:?}");
+}
