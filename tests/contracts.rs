@@ -120,7 +120,10 @@ fn run_db_reports_disabled_sqlite_feature_cleanly() {
         fn main() -> u64 { 7 }";
     let module = parse_module(source).unwrap();
     let ddl = axiom::durable_sqlite::generate_schema_sql(&module);
-    assert!(ddl.contains("CREATE TABLE IF NOT EXISTS \"Accounts\""), "{ddl}");
+    assert!(
+        ddl.contains("CREATE TABLE IF NOT EXISTS \"Accounts\""),
+        "{ddl}"
+    );
 
     let program = Program::new("sqlite-disabled", source);
     let db = program.0.join("accounts.db");
