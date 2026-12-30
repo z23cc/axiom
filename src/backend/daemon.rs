@@ -244,9 +244,63 @@ pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-extern "C" {
-    fn umask(mask: std::ffi::c_uint) -> std::ffi::c_uint;
-    fn geteuid() -> u32;
+fn own_user() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: only returns the user of this process.
+    unsafe { geteuid() }
+}
+
+/// The user who runs the program at the other end.
+#[cfg(target_os = "linux")]
+fn user_of(client: &UnixStream) -> io::Result<u32> {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn getsockopt(
+            socket: c_int,
+            level: c_int,
+            name: c_int,
+            value: *mut c_void,
+            size: *mut u32,
+        ) -> c_int;
+    }
+    const SOL_SOCKET: c_int = 1;
+    const SO_PEERCRED: c_int = 17;
+    // A `struct ucred`: the process, the user and the group.
+    let mut peer = [u32::MAX; 3];
+    let mut size = std::mem::size_of_val(&peer) as u32;
+    let value = peer.as_mut_ptr().cast();
+    // SAFETY: the kernel writes at most `size` bytes to `peer`.
+    match unsafe {
+        getsockopt(
+            client.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            value,
+            &mut size,
+        )
+    } {
+        0 => Ok(peer[1]),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The user who runs the program at the other end.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn user_of(client: &UnixStream) -> io::Result<u32> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn getpeereid(socket: c_int, user: *mut u32, group: *mut u32) -> c_int;
+    }
+    let (mut user, mut group) = (u32::MAX, u32::MAX);
+    // SAFETY: writes one number to each place.
+    match unsafe { getpeereid(client.as_raw_fd(), &mut user, &mut group) } {
+        0 => Ok(user),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// The owner, the device and the number of the socket at `path`.
@@ -258,16 +312,16 @@ fn socket_at(path: &Path) -> Option<(u32, u64, u64)> {
     socket.then(|| (file.uid(), file.dev(), file.ino()))
 }
 
-/// Listens at `path` for the own user. Only a socket that nobody serves any more is replaced.
+/// Listens at `path`. Only a socket that nobody serves any more is replaced.
 #[cfg(unix)]
 fn listen(path: &Path) -> Result<UnixListener, String> {
-    let bind = || {
-        // SAFETY: only changes with which rights this process creates files.
-        let old = unsafe { umask(0o177) };
-        let listener = UnixListener::bind(path);
-        // SAFETY: as above.
-        unsafe { umask(old) };
-        listener
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let bind = || -> io::Result<UnixListener> {
+        let listener = UnixListener::bind(path)?;
+        // `umask` would also change what the other threads create.
+        std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        Ok(listener)
     };
     let place = path.display();
     let fault = |e: io::Error| format!("cannot listen at {place}: {e}");
@@ -297,8 +351,13 @@ struct Job {
 }
 
 /// Reads the requests of one client. A client that is slow or silent only blocks itself.
+///
+/// Another user can connect before the socket has its rights, but is not served.
 #[cfg(unix)]
 fn attend(client: UnixStream, jobs: &mpsc::Sender<Job>) -> io::Result<()> {
+    if user_of(&client)? != own_user() {
+        return Ok(());
+    }
     client.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(&client);
     while let Some(line) = rpc::read_line(&mut reader, rpc::LIMIT)? {
@@ -357,8 +416,7 @@ fn serve(socket_path: &Path, mut answer: impl FnMut(&str) -> (String, bool)) -> 
 #[cfg(unix)]
 pub fn try_query_daemon(socket_path: &Path, request_json: &str) -> Option<String> {
     let (owner, ..) = socket_at(socket_path)?;
-    // SAFETY: only returns the user of this process.
-    if owner != unsafe { geteuid() } {
+    if owner != own_user() {
         return None;
     }
     let mut stream = UnixStream::connect(socket_path).ok()?;

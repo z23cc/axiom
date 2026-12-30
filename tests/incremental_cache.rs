@@ -768,6 +768,32 @@ fn main() -> u64 {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_daemon_changes_nothing_that_other_threads_create() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = test_dir("daemon-rights");
+    let rights = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode();
+    let expected = rights(&root);
+    let nowhere = root.join("missing").join("axiomd.sock");
+    let daemon = std::thread::spawn(move || {
+        for _ in 0..20_000 {
+            let mut server = AxiomDaemonEngine::new();
+            assert!(server.serve_unix_socket(&nowhere).is_err());
+        }
+    });
+    let mut wrong = Vec::new();
+    while !daemon.is_finished() {
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        wrong.extend(Some(rights(&folder)).filter(|found| *found != expected));
+        fs::remove_dir(&folder).unwrap();
+    }
+    daemon.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(wrong.is_empty(), "{} folders: {:o}", wrong.len(), wrong[0]);
+}
+
+#[test]
 fn axiomd_shared_incremental_db_and_cli_incremental_check_test() {
     let src = r#"module daemon_inc_demo
 fn double_safe(x: u64) -> u64
