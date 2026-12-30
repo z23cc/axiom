@@ -343,6 +343,9 @@ impl SmtBuilder<'_> {
         state: &mut SymState,
         values: Vec<SymVal>,
     ) -> Option<(SymVal, Option<SymVal>)> {
+        for (arg, value) in args.iter().zip(&values) {
+            self.not_shared(&arg.expr, value)?;
+        }
         let mut values = values.into_iter();
         match (method, args) {
             ("get" | "get_unchecked", [index]) => {

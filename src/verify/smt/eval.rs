@@ -16,8 +16,7 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) tables: &'a BTreeMap<String, TableDef>,
     pub(super) typestates: &'a BTreeMap<String, TypestateDef>,
     pub(super) fns: &'a BTreeMap<String, FnDef>,
-    /// By the type without its arguments, and the name.
-    pub(super) methods: &'a BTreeMap<(String, String), Vec<FnDef>>,
+    pub(super) methods: &'a BTreeMap<(String, String), Vec<Vec<Param>>>,
     pub(super) refinements: &'a BTreeMap<String, RefinementTypeDef>,
     pub(super) types: &'a DeclaredTypes,
     pub(super) effects: EffectScan<'a>,
@@ -515,11 +514,10 @@ impl<'a> SmtBuilder<'a> {
         match ty {
             TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::I64 => {}
             TypeExpr::Bool => return Some(SymVal::Bool(cell)),
-            TypeExpr::Str => {
+            _ => {
                 let facts = &mut state.assumptions;
                 return Some(self.untracked(|this| this.fresh_val_for_type(field, &ty, facts)));
             }
-            _ => return Some(SymVal::Opaque(ty)),
         }
         if ty != TypeExpr::I64 {
             let label = format!("old({table}[{human_key}].{field})");
@@ -974,20 +972,17 @@ impl<'a> SmtBuilder<'a> {
         Some(())
     }
 
-    /// The arguments of a call as values of the types of `params`.
     fn eval_args(
         &mut self,
-        params: &[Param],
         args: &[CallArg],
         state: &mut SymState,
         initial: &SymState,
     ) -> Option<Vec<SymVal>> {
         let mut lent = Vec::with_capacity(args.len());
         let mut values = Vec::with_capacity(args.len());
-        for (p, a) in params.iter().zip(args) {
-            let v = self.eval_expr(&a.expr, state, initial)?;
+        for a in args {
+            values.push(self.eval_expr(&a.expr, state, initial)?);
             lent.push(current_place(state, &a.expr).cloned());
-            values.push(self.conform(v, &p.ty));
         }
         for (a, lent) in args.iter().zip(&lent) {
             if current_place(state, &a.expr) != lent.as_ref() {
@@ -999,6 +994,12 @@ impl<'a> SmtBuilder<'a> {
             }
         }
         Some(values)
+    }
+
+    /// `values` as values of the types of `params`.
+    fn conform_args(&mut self, params: &[Param], values: Vec<SymVal>) -> Vec<SymVal> {
+        let args = params.iter().zip(values);
+        args.map(|(p, v)| self.conform(v, &p.ty)).collect()
     }
 
     fn refine_args(
@@ -1026,6 +1027,27 @@ impl<'a> SmtBuilder<'a> {
         self.fns.get(callee).cloned()
     }
 
+    /// Foreign code can return anything, but it has no way to change a value of the program,
+    /// other than the contents of a container.
+    fn eval_extern_call(
+        &mut self,
+        f: &ExternFnDef,
+        args: &[CallArg],
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<SymVal> {
+        let values = self.eval_args(args, state, initial)?;
+        if values.iter().any(SymVal::holds_container)
+            || f.params.iter().any(|p| p.mode != ParamMode::Read)
+        {
+            return None;
+        }
+        let values = self.conform_args(&f.params, values);
+        self.refine_args(&f.name, &f.params, &values, state)?;
+        let facts = &mut state.assumptions;
+        Some(self.untracked(|this| this.fresh_val_for_type(&f.name, &f.ret_ty, facts)))
+    }
+
     pub(super) fn eval_call_interprocedural(
         &mut self,
         callee: &str,
@@ -1036,8 +1058,13 @@ impl<'a> SmtBuilder<'a> {
         if (callee == "secret" || callee == "taint") && args.len() == 1 {
             return self.eval_expr(&args[0].expr, state, initial);
         }
+        let types = self.types;
+        if let (Some(f), false) = (types.extern_fn(callee), state.vars.contains_key(callee)) {
+            return self.eval_extern_call(f, args, state, initial);
+        }
         let callee_fn = self.called_fn(callee, state)?;
-        let eval_args = self.eval_args(&callee_fn.params, args, state, initial)?;
+        let eval_args = self.eval_args(args, state, initial)?;
+        let eval_args = self.conform_args(&callee_fn.params, eval_args);
 
         // A contract says what is true after a run, and a measure never runs.
         if self.mode == Mode::Ghost
@@ -1646,14 +1673,14 @@ impl<'a> SmtBuilder<'a> {
                     let ty = self.types.expr_ty(expr, &state.var_tys());
                     if let Some(TypeExpr::Named(ty)) = ty {
                         if let Some(empty) = self.empty_container(&ty) {
-                            self.eval_method_args(args, state, initial)?;
+                            self.eval_args(args, state, initial)?;
                             return Some(empty);
                         }
                     }
                 }
                 // Arguments may mutate this very receiver (e.g. v.push(v.pop())).
                 // Read its current contents only after evaluating them, exactly once.
-                let values = self.eval_method_args(args, state, initial)?;
+                let values = self.eval_args(args, state, initial)?;
                 if let Some(recv_val @ (SymVal::Vec { .. } | SymVal::Map { .. })) =
                     state.vars.get(receiver).cloned()
                 {
@@ -1662,7 +1689,7 @@ impl<'a> SmtBuilder<'a> {
                         self.container_method(recv_val, receiver, method, args, state, values)
                     {
                         if let Some(next_recv) = updated {
-                            state.vars.insert(receiver.clone(), next_recv);
+                            self.store(receiver, &[], next_recv, state)?;
                         }
                         return Some(ret_val);
                     }
@@ -1688,7 +1715,7 @@ impl<'a> SmtBuilder<'a> {
                 // A specification view projects the current symbolic array.
                 if let Some(name) = view_receiver(receiver, method, args) {
                     if let Some(SymVal::Vec { .. } | SymVal::Map { .. }) = state.vars.get(name) {
-                        let values = self.eval_method_args(args, state, initial)?;
+                        let values = self.eval_args(args, state, initial)?;
                         let (value, _) = self.container_method(
                             state.vars.get(name)?.clone(),
                             name,
@@ -1701,7 +1728,7 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
                 let recv_val = self.eval_expr(receiver, state, initial)?;
-                let values = self.eval_method_args(args, state, initial)?;
+                let values = self.eval_args(args, state, initial)?;
                 if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
                     let label = fmt::format_expr(receiver);
                     if let Some((ret_val, updated)) = self.container_method(
@@ -1714,9 +1741,8 @@ impl<'a> SmtBuilder<'a> {
                     ) {
                         if let Some(next_recv) = updated {
                             // The change of a computed container can be seen elsewhere, too.
-                            if !update_place_val(state, receiver, next_recv) {
-                                return None;
-                            }
+                            let (root, path) = place_path(receiver)?;
+                            self.store(root, &path, next_recv, state)?;
                         }
                         return Some(ret_val);
                     }
@@ -1840,7 +1866,8 @@ impl<'a> SmtBuilder<'a> {
                         && callee_fn.fails.is_empty()
                         && self.types.classify_try_ty(&callee_fn.ret_ty).is_some()
                     {
-                        let eval_args = self.eval_args(&callee_fn.params, args, cur, initial)?;
+                        let eval_args = self.eval_args(args, cur, initial)?;
+                        let eval_args = self.conform_args(&callee_fn.params, eval_args);
                         self.refine_args(callee, &callee_fn.params, &eval_args, cur)?;
                         let params = callee_fn.params.iter().map(|p| p.name.clone());
                         let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
@@ -1962,7 +1989,7 @@ impl<'a> SmtBuilder<'a> {
         };
         let methods = self.methods;
         let key = (owner.to_string(), method.to_string());
-        let candidates: Vec<&FnDef> = match methods.get(&key) {
+        let candidates: Vec<&Vec<Param>> = match methods.get(&key) {
             Some(known) => known.iter().collect(),
             // Without the type of the receiver it can be any method of this name.
             None if receiver.is_some() => {
@@ -1971,23 +1998,22 @@ impl<'a> SmtBuilder<'a> {
             }
             None => Vec::new(),
         };
-        let is_free = |f: &&FnDef| !f.params.iter().any(|p| self.is_refined(&p.ty));
+        let is_free = |params: &&Vec<Param>| !params.iter().any(|p| self.is_refined(&p.ty));
         if candidates.iter().all(is_free) {
             return Some(effects);
         }
-        let [f] = candidates[..] else {
+        let [params] = candidates[..] else {
             self.unsupported_reason = Some(format!(
                 "it is not known which `{method}` runs, and one of them has a refined parameter"
             ));
             return None;
         };
         let values: Vec<_> = receiver.into_iter().chain(values).collect();
-        if values.len() != f.params.len() {
+        if values.len() != params.len() {
             return None;
         }
-        let args = f.params.iter().zip(values);
-        let args: Vec<_> = args.map(|(p, v)| self.conform(v, &p.ty)).collect();
-        self.refine_args(&format!("{owner}.{method}"), &f.params, &args, state)?;
+        let args = self.conform_args(params, values);
+        self.refine_args(&format!("{owner}.{method}"), params, &args, state)?;
         Some(effects)
     }
 
@@ -2001,17 +2027,6 @@ impl<'a> SmtBuilder<'a> {
             }),
             _ => false,
         }
-    }
-
-    fn eval_method_args(
-        &mut self,
-        args: &[CallArg],
-        state: &mut SymState,
-        initial: &SymState,
-    ) -> Option<Vec<SymVal>> {
-        args.iter()
-            .map(|arg| self.eval_binding(&arg.expr, state, initial))
-            .collect()
     }
 }
 
@@ -2046,41 +2061,15 @@ fn current_place<'a>(state: &'a SymState, place: &Expr) -> Option<&'a SymVal> {
     }
 }
 
-fn update_place_val(state: &mut SymState, place: &Expr, new_val: SymVal) -> bool {
-    fn set_in_fields(val: &mut SymVal, path: &[&str], new_val: SymVal) -> bool {
-        let Some((first, rest)) = path.split_first() else {
-            *val = new_val;
-            return true;
-        };
-        let fields = match val {
-            SymVal::Struct(_, fs) | SymVal::Variant(_, _, fs) => fs,
-            _ => return false,
-        };
-        if rest.is_empty() {
-            fields.insert((*first).to_string(), new_val);
-            true
-        } else if let Some(inner) = fields.get_mut(*first) {
-            set_in_fields(inner, rest, new_val)
-        } else {
-            false
+/// The variable and the fields in `x.a.b`.
+fn place_path(place: &Expr) -> Option<(&str, Vec<&str>)> {
+    match place {
+        Expr::Var(root, _) => Some((root, Vec::new())),
+        Expr::FieldAccess { expr, field, .. } => {
+            let (root, mut path) = place_path(expr)?;
+            path.push(field);
+            Some((root, path))
         }
-    }
-    let mut fields_rev = Vec::new();
-    let mut cur = place;
-    while let Expr::FieldAccess { expr, field, .. } = cur {
-        fields_rev.push(field.as_str());
-        cur = expr;
-    }
-    let Expr::Var(root, _) = cur else {
-        return false;
-    };
-    fields_rev.reverse();
-    if fields_rev.is_empty() {
-        state.vars.insert(root.clone(), new_val);
-        true
-    } else if let Some(root_val) = state.vars.get_mut(root) {
-        set_in_fields(root_val, &fields_rev, new_val)
-    } else {
-        false
+        _ => None,
     }
 }

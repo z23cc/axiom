@@ -17,14 +17,19 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
     ) -> Option<SymVal> {
         let value = self.eval_expr(expr, state, initial)?;
-        // Copying an SMT array into another binding loses shared mutations.
+        self.not_shared(expr, &value)?;
+        Some(value)
+    }
+
+    /// Copying an SMT array into another binding loses shared mutations.
+    pub(super) fn not_shared(&mut self, expr: &Expr, value: &SymVal) -> Option<()> {
         if value.holds_container() && matches!(expr, Expr::Var(..) | Expr::FieldAccess { .. }) {
             self.unsupported_reason = Some(
                 "shared container bindings require alias tracking; falling back to Tier 2 simulation".into(),
             );
             return None;
         }
-        Some(value)
+        Some(())
     }
 
     /// Follows every path from `state` to the end of `stmts` and `tail`. `None` means that a
@@ -347,6 +352,21 @@ impl<'a> SmtBuilder<'a> {
                 None
             }
             Stmt::ExprStmt {
+                expr: Expr::Try { expr: inner, .. },
+                ..
+            } => {
+                for (mut path, raw) in self.eval_try_source_paths(inner, &mut cur, initial)? {
+                    if let Err(early) = self.split_try_val(raw)? {
+                        path.return_val = Some(early);
+                        path.returned = true;
+                        out_paths.push(path);
+                    } else {
+                        self.exec_stmts(rest, tail, path, initial, out_paths)?;
+                    }
+                }
+                Some(())
+            }
+            Stmt::ExprStmt {
                 expr: Expr::TierRpc { body, .. },
                 ..
             } => {
@@ -387,11 +407,54 @@ impl<'a> SmtBuilder<'a> {
             Some(ty) => self.conform(v, &ty),
             None => v,
         };
-        if let Some(ty) = state.declared.get(name).cloned() {
-            self.refine(None, name, &v, &ty, state)?;
-        }
-        state.vars.insert(name.into(), v);
+        self.store(name, &[], v, state)
+    }
+
+    /// Puts `v` into the field at the end of `path`, or into the variable `name` itself. That
+    /// changes every value on the way there, so each of them must still be one of its type.
+    pub(super) fn store(
+        &mut self,
+        name: &str,
+        path: &[&str],
+        v: SymVal,
+        state: &mut SymState,
+    ) -> Option<()> {
+        let ty = state.declared.get(name).cloned();
+        let mut held = match path {
+            [] => SymVal::Unit,
+            _ => state.vars.get(name)?.clone(),
+        };
+        self.store_in(name, &mut held, ty.as_ref(), path, v, state)?;
+        state.vars.insert(name.into(), held);
         Some(())
+    }
+
+    /// `store` for the value `held` of `place`, which has the type `ty`.
+    fn store_in(
+        &mut self,
+        place: &str,
+        held: &mut SymVal,
+        ty: Option<&TypeExpr>,
+        path: &[&str],
+        v: SymVal,
+        state: &mut SymState,
+    ) -> Option<()> {
+        if let [field, path @ ..] = path {
+            let types = self.types;
+            let (fields, ty) = match held {
+                SymVal::Struct(s, fields) => (fields, types.field(s, field)),
+                SymVal::Variant(t, v, fields) => (fields, types.variant_field(t, v, field)),
+                _ => return None,
+            };
+            let place = format!("{place}.{field}");
+            self.store_in(&place, fields.get_mut(*field)?, ty, path, v, state)?;
+        } else {
+            *held = v;
+        }
+        match ty {
+            Some(ty) => self.refine(None, place, held, ty, state),
+            None => Some(()),
+        }
     }
 
     /// The index or the key runs first and then the value. `op=` reads its place after that.
@@ -413,23 +476,14 @@ impl<'a> SmtBuilder<'a> {
             LValue::Field { base, field, .. } => {
                 let place = format!("{base}.{field}");
                 let rhs = self.eval_binding(value, state, initial)?;
-                let types = self.types;
-                let (fields, ty) = match state.vars.get(base)? {
-                    SymVal::Struct(s, fields) => (fields, types.field(s, field)),
-                    SymVal::Variant(t, v, fields) => (fields, types.variant_field(t, v, field)),
-                    _ => return None,
-                };
-                let old = fields.get(field)?.clone();
-                let new = self.compound_assign(&place, old, op, rhs, value, state)?;
-                if let Some(ty) = ty {
-                    self.refine(None, &place, &new, ty, state)?;
-                }
                 let (SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields)) =
-                    state.vars.get_mut(base)?
+                    state.vars.get(base)?
                 else {
                     return None;
                 };
-                fields.insert(field.clone(), new);
+                let old = fields.get(field)?.clone();
+                let new = self.compound_assign(&place, old, op, rhs, value, state)?;
+                self.store(base, &[field], new, state)?;
             }
             LValue::TableField {
                 table, key, field, ..
@@ -459,7 +513,7 @@ impl<'a> SmtBuilder<'a> {
                     new = self.compound_assign(&place, old, op, new, value, state)?;
                 }
                 let changed = self.write_elem(container, base, index, at, new, state)?;
-                state.vars.insert(base.clone(), changed);
+                self.store(base, &[], changed, state)?;
             }
         }
         Some(())

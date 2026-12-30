@@ -2,6 +2,7 @@ mod bv;
 mod containers;
 mod eval;
 mod fp;
+mod index;
 mod octagon;
 pub(crate) mod proof;
 mod stmt;
@@ -10,6 +11,7 @@ mod variants;
 mod z3;
 
 use eval::*;
+use index::ObligationIndex;
 use symbols::*;
 use z3::*;
 
@@ -209,123 +211,6 @@ fn spawn_prover<'scope, T: Send + 'scope>(
         .expect("cannot start a verification worker")
 }
 
-fn block_has_loop_contract(blk: &Block) -> bool {
-    for s in &blk.stmts {
-        match s {
-            Stmt::While {
-                invariants,
-                decreases,
-                ..
-            } if !invariants.is_empty() || decreases.is_some() => return true,
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ForIn { body, .. }
-            | Stmt::ParFor { body, .. }
-            | Stmt::Parallel { body, .. }
-            | Stmt::Spawn { body, .. }
-            | Stmt::Arena { body, .. }
-                if block_has_loop_contract(body) =>
-            {
-                return true;
-            }
-            Stmt::If {
-                then_blk, else_blk, ..
-            } if block_has_loop_contract(then_blk)
-                || else_blk.as_ref().is_some_and(block_has_loop_contract) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// The names of the places whose type has a predicate. Code that puts a value into such a place
-/// names the type, or the field, the column or the function that declares the place.
-#[derive(Default)]
-struct ObligationIndex<'a> {
-    refinements: BTreeSet<&'a str>,
-    places: BTreeSet<&'a str>,
-}
-
-impl<'a> ObligationIndex<'a> {
-    fn new(m: &'a Module) -> Self {
-        let mut index = Self::default();
-        loop {
-            let known = index.refinements.len();
-            for item in &m.items {
-                if let Item::TypeAlias(alias) = item {
-                    let is_plain = matches!(alias.predicate, Expr::BoolLit(true, _));
-                    if !is_plain || index.is_refined(&alias.base_ty) {
-                        index.refinements.insert(&alias.name);
-                    }
-                }
-            }
-            if index.refinements.len() == known {
-                break;
-            }
-        }
-        if index.refinements.is_empty() {
-            return index;
-        }
-        for item in &m.items {
-            match item {
-                Item::Struct(s) => index.add_fields(&s.fields),
-                Item::Table(t) => index.add_fields(&t.fields),
-                Item::Typestate(t) => t.variants.iter().for_each(|v| index.add_fields(&v.fields)),
-                Item::Fn(f) => index.add_fn(f),
-                Item::Impl(i) => i.methods.iter().for_each(|f| index.add_fn(f)),
-                Item::TypeAlias(_)
-                | Item::Effect(_)
-                | Item::ExternFn(_)
-                | Item::Test(_)
-                | Item::Trait(_) => {}
-            }
-        }
-        index
-    }
-
-    fn add_fields(&mut self, fields: &'a [FieldDef]) {
-        for field in fields {
-            if self.is_refined(&field.ty) {
-                self.places.insert(&field.name);
-            }
-        }
-    }
-
-    fn add_fn(&mut self, f: &'a FnDef) {
-        if f.params.iter().any(|p| self.is_refined(&p.ty)) {
-            self.places.insert(&f.name);
-        }
-    }
-
-    /// Whether `ty` itself has a predicate. One inside of `Vec<T>` is not checked.
-    fn is_refined(&self, ty: &TypeExpr) -> bool {
-        let mut found = false;
-        visit_strings(ty, |name| found |= self.refinements.contains(name));
-        found
-    }
-
-    fn needs_prover(&self, f: &FnDef) -> bool {
-        !f.requires.is_empty()
-            || !f.ensures.is_empty()
-            || f.decreases.is_some()
-            || block_has_loop_contract(&f.body)
-            || (!self.refinements.is_empty() && self.fills_refined_place(f))
-    }
-
-    fn fills_refined_place(&self, f: &FnDef) -> bool {
-        let mut found = false;
-        visit_strings(f, |text| {
-            let mut names = text.split(|c| !is_name_char(c));
-            found |=
-                self.refinements.contains(text) || names.any(|name| self.places.contains(name));
-        });
-        found
-    }
-}
-
 fn unchecked(f: &FnDef) -> FnVerification {
     FnVerification {
         fn_name: f.name.clone(),
@@ -356,7 +241,9 @@ struct Definitions {
     fns: BTreeMap<String, FnDef>,
     refinements: BTreeMap<String, RefinementTypeDef>,
     types: DeclaredTypes,
-    methods: BTreeMap<(String, String), Vec<FnDef>>,
+    /// The parameters of the methods and the operations, by the type without its arguments or the
+    /// effect, and the name.
+    methods: BTreeMap<(String, String), Vec<Vec<Param>>>,
     method_effects: MethodTable,
     call_graph: CallGraph,
     /// The types whose `drop`, or that of something they hold, can change a table.
@@ -408,10 +295,16 @@ impl Definitions {
                         let key = (owner.to_string(), f.name.clone());
                         let effects = defs.method_effects.entry(key.clone()).or_default();
                         effects.include(f);
-                        defs.methods.entry(key).or_default().push(f.clone());
+                        defs.methods.entry(key).or_default().push(f.params.clone());
                     }
                 }
-                Item::Effect(_) | Item::ExternFn(_) | Item::Test(_) | Item::Trait(_) => {}
+                Item::Effect(e) => {
+                    for op in &e.ops {
+                        let key = (e.name.clone(), op.name.clone());
+                        defs.methods.entry(key).or_default().push(op.params.clone());
+                    }
+                }
+                Item::ExternFn(_) | Item::Test(_) | Item::Trait(_) => {}
             }
         }
         defs.drop_writers = defs.drop_writers(m);

@@ -373,7 +373,7 @@ impl<'a> Symbols<'a> {
     }
 }
 
-pub(crate) fn is_name_char(c: char) -> bool {
+fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
