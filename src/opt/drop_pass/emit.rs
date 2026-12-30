@@ -549,9 +549,13 @@ pub(super) fn process_block(
                 }
                 if !to_drop.is_empty() {
                     if let Some(rv) = value.as_ref() {
+                        // A local string may still refer to a StrBuf via as_str().
                         if expr_mentions_any(rv, &to_drop)
                             || to_drop.iter().any(|(v, _)| {
-                                matches!(var_kinds.get(v), Some(OwnedKind::Custom(_)))
+                                matches!(
+                                    var_kinds.get(v),
+                                    Some(OwnedKind::Custom(_) | OwnedKind::StrBuf)
+                                )
                             })
                         {
                             *counter += 1;
@@ -1099,10 +1103,14 @@ pub(super) fn process_block(
             }
             if !to_drop.is_empty() {
                 if let Some(tail_expr) = blk.tail.as_ref() {
+                    // Evaluate borrowed strings before dropping their buffers.
                     if expr_mentions_any(tail_expr, &to_drop)
-                        || to_drop
-                            .iter()
-                            .any(|(v, _)| matches!(var_kinds.get(v), Some(OwnedKind::Custom(_))))
+                        || to_drop.iter().any(|(v, _)| {
+                            matches!(
+                                var_kinds.get(v),
+                                Some(OwnedKind::Custom(_) | OwnedKind::StrBuf)
+                            )
+                        })
                     {
                         *counter += 1;
                         let tmp = format!("__ax_drop_tail_{}", *counter);

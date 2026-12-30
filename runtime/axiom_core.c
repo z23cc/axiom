@@ -624,25 +624,16 @@ void axiom_strbuf_clear(void* sbp) {
     if (sb->data) sb->data[0] = '\0';
 }
 
-// Compiled code appends without a call to the runtime. The text before the known end is the same.
-static __attribute__((noinline)) const char* ax_str_len_extend(const AxStrBuf* sb) {
-    AxStrLen* known = ax_str_len_lookup(ax_str_len(), sb->data);
-    if (known) {
-        if (known->len <= sb->len) known->len += strlen(sb->data + known->len);
-        else known->ptr = NULL;
-    }
-    return sb->data;
-}
-
+// Inline appends bypass the runtime. Publish the actual byte count at
+// as_str, including any zero bytes written before the final terminator.
 const char* axiom_strbuf_as_str(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb || !sb->data) return "";
-    AxStrLen* recent = ax_str_len_cheap();
-    if (recent) {
-        const AxStrLen* known = ax_str_len_lookup(recent, sb->data);
-        if (!known || known->len == sb->len) return sb->data;
-    }
-    return ax_str_len_extend(sb);
+    AxStrLen* recent = ax_str_len();
+    AxStrLen* known = ax_str_len_lookup(recent, sb->data);
+    if (known) known->len = sb->len;
+    else ax_str_len_insert(recent, sb->data, sb->len);
+    return sb->data;
 }
 
 void axiom_strbuf_drop(void* sbp) {

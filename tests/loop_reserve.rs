@@ -359,3 +359,21 @@ fn stride_capacity_proof_requires_space_for_every_push() {
         assert!(ir.contains("vpush_grow"), "{ir}");
     }
 }
+
+#[test]
+fn an_outer_continue_preserves_pushes_across_inner_loop_entries() {
+    let source = "module reenter
+        fn main() -> u64 {
+            let mut v = Vec.with_capacity(6);
+            let mut k = 0;
+            while k < 4 {
+                k += 1;
+                if k == 2 { continue; }
+                for i in 0..2 { v.push(i); }
+            }
+            v.len()
+        }";
+    engines::runs(source, engines::ENGINES, "6");
+    let llvm = &["build", "--target", "native", "-o", "./prog", "--run"];
+    engines::runs(source, &[llvm], "6");
+}

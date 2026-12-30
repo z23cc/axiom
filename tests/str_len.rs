@@ -5,6 +5,11 @@ mod support;
 use engines::{runs, ENGINES};
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+const FIND_BYTE_NATIVE: &[&[&str]] = &[
+    LLVM,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    &["run", "--jit"],
+];
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh";
 
 fn gives(source: &str, value: &str) {
@@ -249,6 +254,19 @@ fn a_scan_measures_a_large_text_once() {
     gives_compiled(source, "392000000");
 }
 
+#[test]
+fn find_byte_finds_an_embedded_zero_in_a_string_buffer() {
+    let source = r#"module embedded
+        fn main() -> u64 {
+            let mut b = StrBuf.new();
+            b.push_str("a"); b.push_byte(0); b.push_str("b");
+            let t = b.as_str();
+            if Str.find_byte(t, 0, 0) == 1 { 1 } else { 0 }
+        }"#;
+    runs(source, &[&["run"]], "1");
+    runs(source, FIND_BYTE_NATIVE, "1");
+}
+
 /// Recomputing the length on every switch would scan over 6 TB before the CLI timeout.
 #[test]
 fn find_byte_alternates_between_two_growing_buffers() {
@@ -277,7 +295,7 @@ fn find_byte_alternates_between_two_growing_buffers() {
           if Str.find_byte(short, 44, 9) < 0 { found += 1; }
           found
         }"#;
-    gives_compiled(source, "1200004");
+    runs(source, FIND_BYTE_NATIVE, "1200004");
 }
 
 #[test]

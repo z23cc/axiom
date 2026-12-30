@@ -1381,7 +1381,6 @@ impl SsaFn {
     }
 
     fn elide_capacity_checks(&mut self, loops: &[NaturalLoop], defs: &[Option<(BlockId, usize)>]) {
-        let all_loop_headers: BTreeSet<BlockId> = loops.iter().map(|&(_, h, _)| h).collect();
         let definition = |v: &ValueId| {
             let (bb, idx) = defs[*v]?;
             Some(&self.blocks[bb].insts[idx].op)
@@ -1436,7 +1435,7 @@ impl SsaFn {
         let mut to_scalarize: Vec<(BlockId, usize, ValueId, ValueId, BlockId, ValueId)> =
             Vec::new();
 
-        for (li, &(_preheader, header, ref loop_blocks)) in loops.iter().enumerate() {
+        for &(_, header, ref loop_blocks) in loops {
             // Require single backedge and no nested inner loops inside `loop_blocks`.
             let backedge_count = self.blocks[header]
                 .preds
@@ -1446,10 +1445,13 @@ impl SsaFn {
             if backedge_count != 1 {
                 continue;
             }
-            if loop_blocks
-                .iter()
-                .any(|&b| b != header && all_loop_headers.contains(&b))
-            {
+            // A loop with multiple latches may be absent from the list of
+            // natural loops. Check the CFG for nested backedges directly.
+            if loop_blocks.iter().any(|&b| {
+                self.blocks[b].succs.iter().any(|&target| {
+                    target != header && loop_blocks.contains(&target) && self.dominates(target, b)
+                })
+            }) {
                 continue;
             }
 
@@ -1539,7 +1541,7 @@ impl SsaFn {
                 }
             }
 
-            for (vec_v, sites) in loop_pushes {
+            'vector: for (vec_v, sites) in loop_pushes {
                 // The header also executes on the final failed comparison.
                 if sites.iter().any(|&(bb, _)| bb == header) {
                     continue;
@@ -1584,15 +1586,6 @@ impl SsaFn {
                 if loop_blocks.contains(&def_bb) || !self.dominates(def_bb, header) {
                     continue;
                 }
-                // Every enclosing outer loop containing `header` must also contain `def_bb`
-                // so `with_capacity(limit)` runs fresh before every execution of this loop!
-                let same_outer_loops = loops.iter().enumerate().all(|(oi, (_, _, ob))| {
-                    oi == li || !ob.contains(&header) || ob.contains(&def_bb)
-                });
-                if !same_outer_loops {
-                    continue;
-                }
-
                 // Inside `loop_blocks`: no other mutating or escaping uses of `vec_v`.
                 let (push_bb, push_idx) = sites[0];
                 let aliases_phi = |bb: BlockId| {
@@ -1626,9 +1619,12 @@ impl SsaFn {
                         continue;
                     }
                     for &p in &self.blocks[cur].preds {
-                        if !loop_blocks.contains(&p) {
-                            work.push(p);
+                        // A path back from a previous fill without visiting
+                        // the constructor means the vector may already be full.
+                        if loop_blocks.contains(&p) {
+                            continue 'vector;
                         }
+                        work.push(p);
                     }
                 }
                 let bad_before_loop = pre_blocks.iter().any(|&pb| {
