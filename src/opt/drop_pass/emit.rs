@@ -74,7 +74,7 @@ pub(super) fn process_block(
     outer: Vec<Owner>,
 ) {
     let ip = pass.ip;
-    blk.stmts = bind_loop_inputs(std::mem::take(&mut blk.stmts), ip, &mut pass.counter);
+    blk.stmts = bind_loop_vecs(std::mem::take(&mut blk.stmts), &mut pass.counter);
     let mut cond_moved = BTreeSet::new();
     collect_cond_moved_in_block(blk, ip, &vars.types, false, false, &mut cond_moved);
     let mut escaped = BTreeSet::new();
@@ -410,6 +410,12 @@ impl Scope<'_, '_> {
             Stmt::While {
                 cond, body, span, ..
             } => {
+                self.split_short_circuits(cond);
+                if self.needs_place(cond) {
+                    // The condition runs in each turn, and so does what it needs before it.
+                    let whole = std::mem::replace(cond, Expr::UnitLit(*span));
+                    *cond = whole.in_block(Vec::new());
+                }
                 self.eval(cond, true, *span);
                 self.inner(body, self.vars.clone(), Some((loop_mark.into(), *span)));
             }
@@ -445,6 +451,14 @@ impl Scope<'_, '_> {
                 span,
                 ..
             } => {
+                self.split_short_circuits(start);
+                self.split_short_circuits(end);
+                if self.needs_place(start) || self.needs_place(end) {
+                    for bound in [&mut *start, &mut *end] {
+                        let bind = bind_loop_input(bound, &mut self.pass.counter);
+                        self.stmt(bind);
+                    }
+                }
                 self.eval(start, true, *span);
                 self.eval(end, true, *span);
                 self.inner(body, self.vars.clone(), Some((loop_mark.into(), *span)));

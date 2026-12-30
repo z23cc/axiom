@@ -104,8 +104,6 @@ pub(super) struct InterprocInfo {
     pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
-    pub(super) fn_ret_types: BTreeMap<String, TypeExpr>,
-    pub(super) impl_method_ret_types: BTreeMap<(String, String), TypeExpr>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
     /// `(type_name, method_name)` -> `take` flags for arguments AFTER optional `self`.
     pub(super) impl_method_take_params: BTreeMap<(String, String), Vec<bool>>,
@@ -685,8 +683,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }));
     }
 
-    let mut fn_ret_types = BTreeMap::new();
-    let mut impl_method_ret_types = BTreeMap::new();
     let mut fn_take_params = BTreeMap::new();
     let mut impl_method_take_params = BTreeMap::new();
     let mut static_methods = BTreeSet::new();
@@ -695,8 +691,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         if let Item::Impl(im) = item {
             if im.type_params.is_empty() {
                 for mf in &im.methods {
-                    impl_method_ret_types
-                        .insert((im.target_ty.clone(), mf.name.clone()), mf.ret_ty.clone());
                     let has_self = mf.params.first().is_some_and(|p| p.name == "self");
                     if !has_self {
                         static_methods.insert((im.target_ty.clone(), mf.name.clone()));
@@ -718,7 +712,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
             }
         }
         if let Item::Fn(f) = item {
-            fn_ret_types.insert(f.name.clone(), f.ret_ty.clone());
             let takes: Vec<bool> = f.params.iter().map(|p| p.mode == ParamMode::Take).collect();
             if takes.iter().any(|&t| t) {
                 fn_take_params.insert(f.name.clone(), takes);
@@ -745,8 +738,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         enum_owned_fields,
         type_aliases,
         declared_types,
-        fn_ret_types,
-        impl_method_ret_types,
         fn_take_params,
         impl_method_take_params,
         static_methods,
@@ -797,7 +788,6 @@ fn insert_drops(pass: &mut Pass, body: &mut Block, params: &[Param]) {
         pass.ip,
         &mut pass.counter,
     );
-    desugar_short_circuit_block(body, pass.ip);
 
     let mut vars = Vars::default();
     let mut owned = Vec::new();

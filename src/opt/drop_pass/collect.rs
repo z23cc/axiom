@@ -226,8 +226,11 @@ pub(super) fn collect_cond_moved_in_expr(
                 collect_cond_moved_in_expr(&arm.body, ip, var_types, out);
             }
         }
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs, .. } => {
             collect_cond_moved_in_expr(lhs, ip, var_types, out);
+            if matches!(op, BinOp::And | BinOp::Or) {
+                collect_moved_in_expr(rhs, ip, var_types, out);
+            }
             collect_cond_moved_in_expr(rhs, ip, var_types, out);
         }
         Expr::Unary { expr: x, .. }
@@ -694,9 +697,11 @@ pub(super) fn collect_moved_in_expr(
                 collect_moved_in_expr(&a.expr, ip, var_types, moved);
             }
         }
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs, .. } => {
             collect_moved_in_expr(lhs, ip, var_types, moved);
-            collect_moved_in_expr(rhs, ip, var_types, moved);
+            if !matches!(op, BinOp::And | BinOp::Or) {
+                collect_moved_in_expr(rhs, ip, var_types, moved);
+            }
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }

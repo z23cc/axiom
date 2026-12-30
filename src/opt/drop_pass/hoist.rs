@@ -345,8 +345,53 @@ impl Scope<'_, '_> {
         count.map(|count| (count, uses))
     }
 
+    /// Whether something in `e` has to run in front of `e`.
+    pub(super) fn needs_place(&self, e: &mut Expr) -> bool {
+        self.to_bind(e).is_some()
+    }
+
+    /// Makes an `if` of each `&&` and `||` in `e` that makes or ends an owner on its right side,
+    /// which does not run every time.
+    pub(super) fn split_short_circuits(&self, e: &mut Expr) {
+        for (operand, _) in operands(e) {
+            self.split_short_circuits(operand);
+        }
+        let Expr::Binary { op, lhs, rhs, span } = e else {
+            return;
+        };
+        if !matches!(op, BinOp::And | BinOp::Or)
+            || !(self.changes_owners(rhs) || self.needs_place(rhs))
+        {
+            return;
+        }
+        let span = *span;
+        let take = |e: &mut Box<Expr>| std::mem::replace(e, Box::new(Expr::UnitLit(span)));
+        let (cond, rhs) = (take(lhs), take(rhs));
+        let known = Box::new(Expr::BoolLit(*op == BinOp::Or, span));
+        let (then, otherwise) = match op {
+            BinOp::And => (rhs, known),
+            _ => (known, rhs),
+        };
+        let block = |tail| Block {
+            stmts: Vec::new(),
+            tail: Some(tail),
+            span,
+        };
+        *e = Expr::IfExpr {
+            cond,
+            then_blk: block(then),
+            else_blk: block(otherwise),
+            span,
+        };
+    }
+
     /// Moves the new owners out of `e` that it only reads.
     pub(super) fn hoist(&mut self, e: &mut Expr) {
+        self.split_short_circuits(e);
+        self.hoist_operands(e);
+    }
+
+    fn hoist_operands(&mut self, e: &mut Expr) {
         let Some((count, uses)) = self.to_bind(e) else {
             return;
         };
@@ -362,7 +407,7 @@ impl Scope<'_, '_> {
             if role == Role::InPlace {
                 continue;
             }
-            self.hoist(operand);
+            self.hoist_operands(operand);
             if role == Role::Place {
                 continue;
             }
@@ -395,12 +440,13 @@ impl Scope<'_, '_> {
     /// Moves the new owners out of the operands `first` and `then` of a statement.
     pub(super) fn hoist_in_order(&mut self, first: &mut Expr, then: &mut Expr) {
         self.hoist(first);
-        if self.to_bind(then).is_some() || (self.changes_owners(first) && can_leave(then)) {
+        self.split_short_circuits(then);
+        if self.needs_place(then) || (self.changes_owners(first) && can_leave(then)) {
             let mut names = BTreeSet::new();
             collect_all_vars_in_expr(then, &mut names);
             self.bind(first, Use::Keeps, &names);
         }
-        self.hoist(then);
+        self.hoist_operands(then);
     }
 
     /// Puts a new owner that nobody keeps into a variable, which ends with the statement.
