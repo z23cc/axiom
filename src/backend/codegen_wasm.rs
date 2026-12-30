@@ -11,7 +11,7 @@
 use crate::ast::*;
 use crate::backend::layout::NativeTypeLayout;
 use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, SsaType, Terminator, ValueId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod collections;
 mod desugar;
@@ -135,15 +135,19 @@ fn emit_wasm_module_impl(
     let _ = crate::mono::specialize_module(&mut m_spec);
     print::keep_unit_main_silent(&mut m_spec);
     let m = &m_spec;
+    let public = public_fns(m_in);
+    let has_wasm_types = if export_str_abi || is_wasi {
+        is_wasm_str_abi_fn
+    } else {
+        is_wasm_compilable_fn
+    };
     let exported_candidates: Vec<&FnDef> = m
         .items
         .iter()
         .filter_map(|it| match it {
-            Item::Fn(f)
-                if ((export_str_abi || is_wasi) && is_wasm_str_abi_fn(f))
-                    || (!(export_str_abi || is_wasi) && is_wasm_compilable_fn(f)) =>
-            {
-                Some(f)
+            Item::Fn(f) => {
+                let entry = f.name == print::PRINT_MAIN || (is_wasi && f.name == "main");
+                ((entry || public.contains(f.name.as_str())) && has_wasm_types(f)).then_some(f)
             }
             _ => None,
         })
@@ -450,7 +454,7 @@ fn emit_wasm_module_impl(
     let user_exports: Vec<(&str, u32)> = (import_count..)
         .zip(&exported_candidates)
         .map(|(idx, f)| (f.name.as_str(), idx))
-        .filter(|(name, _)| *name != print::PRINT_MAIN && !backend_owns(name))
+        .filter(|(name, _)| public.contains(name) && !backend_owns(name))
         .collect();
     let mut sec7 = Vec::new();
     write_u32_leb(
@@ -1197,6 +1201,45 @@ fn emit_wasm_ssa_inst(
         _ => return None,
     }
     Some(())
+}
+
+/// The functions of `m` that the host may call. It can read what they return, so a function with a
+/// `Secret` in its type is not one. This needs `m` as it was written, because specialization
+/// removes the labels and adds functions.
+fn public_fns(m: &Module) -> BTreeSet<&str> {
+    let aliases: BTreeMap<_, _> = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::TypeAlias(alias) => Some((alias.name.as_str(), &alias.base_ty)),
+            _ => None,
+        })
+        .collect();
+    let is_public = |ty: &TypeExpr| {
+        let (mut ty, mut names) = (ty, 0);
+        loop {
+            ty = match ty {
+                TypeExpr::Secret(..) => return false,
+                TypeExpr::Tainted(inner) => inner,
+                TypeExpr::Named(name) => match aliases.get(name.as_str()) {
+                    // Only the checker refuses a cycle of aliases.
+                    Some(base) if names < aliases.len() => {
+                        names += 1;
+                        base
+                    }
+                    _ => return true,
+                },
+                _ => return true,
+            };
+        }
+    };
+    let fns = m.items.iter().filter_map(|item| match item {
+        Item::Fn(f) => Some(f),
+        _ => None,
+    });
+    fns.filter(|f| is_public(&f.ret_ty) && f.params.iter().all(|p| is_public(&p.ty)))
+        .map(|f| f.name.as_str())
+        .collect()
 }
 
 fn is_wasm_compilable_fn(f: &FnDef) -> bool {

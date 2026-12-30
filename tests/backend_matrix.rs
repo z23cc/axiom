@@ -518,6 +518,8 @@ fn wasi_main_unit_alias_and_secret_print_no_result() {
         let module = axiom::parser::parse_module(source).unwrap();
         let wasi = emit_wasi_module(&module).unwrap();
         assert_eq!(wasi_stdout(&wasi.bytes), expected, "{source}");
+        let main_exported = wasi.exported_fns.iter().any(|name| name == "main");
+        assert_eq!(main_exported, !source.contains("Secret"), "{source}");
     }
 }
 
