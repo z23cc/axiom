@@ -194,30 +194,66 @@ fn llvm() {
 #[test]
 fn node_wasm() {
     for source in [SOURCE, GROWTH] {
-        check_wasm(source);
+        check_wasm("main", source, "assert.equal(instance().main(), 0n);");
     }
 }
 
-fn check_wasm(source: &str) {
-    let target = std::env::temp_dir().join(format!("axiom-bytes-utf8-{}.wasm", std::process::id()));
+#[test]
+fn a_text_at_the_end_of_the_wasm_memory_can_be_copied() {
+    let source = r#"module edge
+import std_bytes;
+fn frozen(n: u64) -> str {
+    let mut b = Bytes.with_capacity(n);
+    for i in 0..n { b.push(97 + i % 26); }
+    match b.into_utf8() {
+        Result<str, BytesError>.Ok(v) => v.value,
+        Result<str, BytesError>.Err(_) => "failed",
+    }
+}
+fn keyed(n: u64, pad: u64) -> u64 {
+    let mut m: Map<str, u64> = StrMap.new();
+    m.set("a", 1);
+    let p: Vec<u64> = Vec.with_capacity(pad);
+    let t = frozen(n);
+    m.remove("a");
+    m.set(t, 7);
+    m.get(t) + p.len()
+}
+fn main() -> u64 { keyed(7, 14096) }
+"#;
+    let (out, _) = support::cli(source, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 7"), "{out}");
+    // Over all these sizes the end of the text passes every place in a page of 64 KiB.
+    check_wasm(
+        "edge",
+        source,
+        "for (let pad = 8192n; pad <= 16384n; pad += 2n)
+             assert.equal(instance().keyed(7n, pad), 7n, `pad ${pad}`);",
+    );
+}
+
+fn check_wasm(name: &str, source: &str, checks: &str) {
+    let file = format!("axiom-bytes-utf8-{name}-{}.wasm", std::process::id());
+    let target = std::env::temp_dir().join(file);
     support::cli(
         source,
         &["build", "--target", "wasm", "-o", target.to_str().unwrap()],
         0,
     );
     let script = r#"
-        const bytes = require('node:fs').readFileSync(process.argv[1]);
+        const assert = require('node:assert/strict');
         const env = { rpc_call() { throw new Error("unexpected RPC"); },
                       clock_now: () => 0n };
-        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
-        const result = require('node:vm').runInNewContext(
-            'instance.exports.main()', { instance }, { timeout: 5000 }
+        const wasm = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+        const instance = () => new WebAssembly.Instance(wasm, { env }).exports;
+        require('node:vm').runInNewContext(
+            process.argv[2], { assert, instance }, { timeout: 5000 }
         );
-        require('node:assert/strict').equal(result, 0n);
     "#;
     let result = Command::new("node")
         .args(["-e", script])
         .arg(&target)
+        .arg(checks)
         .output();
     std::fs::remove_file(target).unwrap();
     let output = result.expect("Node.js is required to execute Wasm");

@@ -964,13 +964,14 @@ fn emit_vec_new(alloc_idx: u32) -> Vec<u8> {
 /// it.
 const VEC_DATA: i32 = 8;
 
-/// Pushes the size of the block for the capacity in local `capacity`. A vector of bytes has room for
-/// the NUL that ends a `str`.
+/// Pushes the size of the block for the capacity in local `capacity`. A vector of bytes can become a
+/// `str` that begins 4 bytes after the block. So it has room for the NUL, and for 4 bytes more that
+/// a copy of the `str` in words can read.
 fn push_vec_block_size(a: &mut WasmAsm, capacity: u32, packed: bool) {
     a.local_get(capacity);
     a.i64_const(if packed { 0 } else { 3 });
     a.i64_shl();
-    a.i64_const(i64::from(VEC_DATA) + i64::from(packed));
+    a.i64_const(i64::from(VEC_DATA) + if packed { 5 } else { 0 });
     a.i64_add();
 }
 

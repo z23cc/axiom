@@ -14,7 +14,7 @@
 //!
 //! Structs, enums and `mut` scalars are in the frame of their function, on a stack of chunks. A
 //! chunk is a block of the root scope whose last 16 bytes begin with the address of the next chunk.
-//! Chunks stay, so the stack holds as much as its deepest call needed.
+//! Chunks stay, so the stack holds at most about twice what its deepest call needed.
 
 use super::WasmAsm;
 use crate::backend::codegen_wasm::{write_u32_leb, VAL_I32, VAL_I64};
@@ -718,7 +718,8 @@ pub(super) fn emit_drop(free: u32, before_data: i32) -> Vec<u8> {
 }
 
 /// `(from: i32, to: i32, bytes: i32) -> ()` in words of 8 bytes, so it can copy up to 7 bytes more.
-/// The size of a block leaves room for them.
+/// Both blocks need room for them. A block has it if the copy begins where the block does, because
+/// its size is a multiple of 16.
 pub(super) fn emit_copy_words() -> Vec<u8> {
     let mut a = WasmAsm::new();
     // locals: 3=end of the source
