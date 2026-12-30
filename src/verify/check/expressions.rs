@@ -671,7 +671,10 @@ impl Checker<'_> {
                     return TypeExpr::Unit;
                 }
 
-                if let Some(target_fn) = self.fns.get(callee).copied() {
+                // The engines run the closure if a function has the same name.
+                let local = env.get(callee).cloned();
+                let hides = (local.as_ref()).is_some_and(|var| closure_sig(&var.ty).is_some());
+                if let Some(target_fn) = self.fns.get(callee).filter(|_| !hides).copied() {
                     self.check_callable_invocation(
                         callee,
                         target_fn,
@@ -683,7 +686,7 @@ impl Checker<'_> {
                         env,
                         in_contract,
                     )
-                } else if let Some(ef) = self.extern_fns.get(callee).cloned() {
+                } else if let Some(ef) = self.extern_fns.get(callee).filter(|_| !hides).cloned() {
                     if (ef.is_priv || ef.trusted_stdlib)
                         && !Self::same_module(&f.origin_module, &ef.origin_module)
                         && !self.diagnostics.iter().any(|d| {
@@ -778,7 +781,7 @@ impl Checker<'_> {
                     } else {
                         TypeExpr::Tainted(Box::new(ef.ret_ty))
                     }
-                } else if let Some(cinfo) = env.get(callee).cloned() {
+                } else if let Some(cinfo) = local {
                     if let Some((fparams, fret)) = cinfo.ty.fn_signature() {
                         if let TypeExpr::Fn { uses, .. } = &cinfo.ty {
                             self.call_signature(callee, uses, f, *span);
@@ -823,45 +826,34 @@ impl Checker<'_> {
                         }
                         return fret;
                     }
-                    if let TypeExpr::Named(ref cname) = cinfo.ty {
-                        if let Some(inner) = cname
-                            .strip_prefix("__Closure<")
-                            .and_then(|s| s.strip_suffix('>'))
-                        {
-                            if let Some((arity_s, ret_s)) = inner.split_once(',') {
-                                let expected_arity: usize = arity_s.parse().unwrap_or(0);
-                                if args.len() != expected_arity {
-                                    self.error(
-                                        "ARG_COUNT_MISMATCH",
-                                        &f.name,
-                                        *span,
-                                        format!(
-                                            "closure '{}' expects {} argument(s), got {}",
-                                            callee,
-                                            expected_arity,
-                                            args.len()
-                                        ),
-                                        vec![],
-                                    );
-                                }
-                                for a in args {
-                                    self.check_expr(
-                                        &a.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        None,
-                                        in_contract,
-                                    );
-                                }
-                                self.refuse_moved_closure(cinfo.binding_id, f, *span);
-                                self.call_closure(callee, cinfo.binding_id, f, active_tier, *span);
-                                return match TypeExpr::parse(ret_s) {
-                                    TypeExpr::Named(_) => TypeExpr::U64,
-                                    ty => ty,
-                                };
-                            }
+                    if let Some((takes, ret)) = closure_sig(&cinfo.ty) {
+                        let gets: Vec<_> = args
+                            .iter()
+                            .map(|a| {
+                                let (e, tier) = (&a.expr, active_tier);
+                                let ty = self.check_expr(e, f, tier, env, None, in_contract);
+                                (ty, Self::is_guess(e, env))
+                            })
+                            .collect();
+                        self.refuse_moved_closure(cinfo.binding_id, f, *span);
+                        if gets.len() != takes.len() {
+                            self.error(
+                                "ARG_COUNT_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "closure '{callee}' expects {} argument(s), got {}",
+                                    takes.len(),
+                                    gets.len()
+                                ),
+                                vec![],
+                            );
+                            return ret;
                         }
+                        let closure = (callee.as_str(), cinfo.binding_id);
+                        return self
+                            .call_closure(closure, &gets, f, active_tier, *span)
+                            .unwrap_or(ret);
                     }
                     self.error(
                         "UNKNOWN_FUNCTION",
@@ -1128,12 +1120,19 @@ impl Checker<'_> {
                     }
                     for arm in arms {
                         if let Some(op) = eff_def.ops.iter().find(|o| o.name == arm.op_name) {
-                            let mut arm_env = env.clone();
+                            // Like a closure, it can run more than once.
+                            let mut arm_env = self.captured_env(env);
                             for (pname, op_param) in arm.params.iter().zip(op.params.iter()) {
-                                let owned = !self.is_owned_heap_handle_ty(&op_param.ty);
+                                let owned = op_param.mode == ParamMode::Take
+                                    || !self.is_owned_heap_handle_ty(&op_param.ty);
                                 let vi = self.new_var(op_param.ty.clone(), false, false, owned);
+                                if op_param.mode == ParamMode::Read {
+                                    self.lent.insert(vi.binding_id);
+                                }
                                 self.bind(&mut arm_env, pname, vi, f, arm.span);
                             }
+                            // The code that runs the operation gets the value.
+                            self.keep(&arm.body);
                             let aty = self.check_expr(
                                 &arm.body,
                                 f,
@@ -1204,14 +1203,13 @@ impl Checker<'_> {
                 let has_name = self.named_closure.take() == Some(*span);
                 let mut cenv = self.captured_env(env);
                 for p in params {
-                    let id = self.new_var(TypeExpr::U64, false, false, false).binding_id;
-                    self.bind(&mut cenv, p, Self::closure_param(id), f, *span);
+                    let mut vi = self.new_var(TypeExpr::U64, false, false, false);
+                    vi.guessed = true;
+                    self.bind(&mut cenv, p, vi, f, *span);
                 }
                 let (ret_ty, facts) =
                     self.check_closure_body(body, f, active_tier, cenv, None, in_contract);
-                if has_name {
-                    self.closure_facts.insert((span.line, span.col), facts);
-                } else {
+                if !has_name {
                     // Nothing tells later which closure runs.
                     let handled = std::mem::take(&mut self.handled_effects);
                     self.run_closure("closure", &facts, f, *span);

@@ -12,6 +12,7 @@ TASKS = Path(__file__).with_name("tasks.json")
 DEFAULT_SIGNATURE = "fn solve(x: u64, y: u64) -> u64"
 CATEGORIES = ("arithmetic", "bitwise", "state_machine", "containers")
 FLAGS = ("compile", "proof", "functional", "engine_agreement")
+PURITY = ("UNDECLARED_EFFECT", "CALLBACK_EFFECT", "CONTRACT_EFFECT", "PURE_EFFECT_VIOLATION")
 
 
 def summarize(attempts):
@@ -52,8 +53,7 @@ def check(result):
         return {"error": f"missing check JSON (exit {result.returncode})"}
     diagnostics = report["tier0_diagnostics"]
     row = {"compile": report["status"] != "TIER0_ERROR" and not report["typed_holes"],
-           "purity_violations": sum(d["code"] == "PURE_EFFECT_VIOLATION"
-                                    for d in diagnostics),
+           "purity_violations": sum(d["code"] in PURITY for d in diagnostics),
            "diagnostics": [d["code"] for d in diagnostics]}
     for item in report["tier1_verifications"]:
         if not item["symbol"].startswith("sample.solve#"):

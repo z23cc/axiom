@@ -635,41 +635,43 @@ fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
     ]);
 }
 
-/// A closure can return an argument that is a container. The owner frees it, and nothing else does.
+/// Like a function, a closure only borrows what it gets. It can return a container that it makes.
 #[test]
-fn a_container_that_a_closure_returns_has_one_owner() {
-    // A second free would let the new vectors share memory with the old one.
-    let after = |code: &str, old: &str| {
-        format!("{code} let a = [7, 8]; let b = [3, 4]; {old} * 100 + a[0] * 10 + b[1]")
-    };
-    let of_vector = [
-        "let v = [1, 5]; let g = |x| x; let c = g(v);",
-        "let v = [1, 5]; let g = |x| x; g(v);",
-        "let v = [1, 5]; let g = |x| x; let c = g([2, 3]);",
-        "let v = [1, 5]; let g = |x| x; let h = |x| g(x); let c = h(v); let d = h(c);",
-        "let v = [1, 5]; let g = |x| x; let c = if v[0] == 1 { g(v) } else { g(v) };",
-        "let v = [1, 5]; let g = |x| if x == x { let y = x; y } else { x }; let c = g(v);",
-        "let v = [1, 5]; let g = |x| x; for i in 0..3 { let c = g(v); let d = g([i, i]); }",
-        "let v = [1, 5]; let g = |x| [x, 1]; for i in 0..3 { let c = g(i); g(i); }",
-    ];
-    let bodies = of_vector.map(|code| after(code, "v[1]"));
-    let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "574"));
+fn a_closure_returns_only_new_containers() {
+    for body in [
+        "let g = |x| x; let c = g(v);",
+        "let g = |x| x; g(v);",
+        "let g = |x| x; let c = g([2, 3]);",
+        "let g = |x| x; let h = |x| g(x); h(v);",
+        "let g = |x| if 1 == 1 { let y = x; y } else { [2] }; g(v);",
+        "let w = Names { all: words(), n: 5 }; let g = |x| x; g(w);",
+        "let g = |x| x; ap(v, g);",
+        "ap(v, |x| x);",
+    ] {
+        let source = format!(
+            "module m
+             struct Names {{ all: Vec<str>, n: u64 }}
+             fn words() -> Vec<str> {{ let mut v = Vec.new_str(); v.push(\"ab\"); v }}
+             fn ap(v: Vec, h: fn(Vec) -> Vec) {{ let mut c = h(v); c.push(1); }}
+             fn main() {{ let v = [1, 5]; {body} }}"
+        );
+        let report = refused(&source, "MVS_BORROW_ESCAPE_RETURN");
+        assert!(report.contains("a closure can run many times"), "{report}");
+    }
+    // A second free would let the last vectors share memory with the ones before.
+    let after = "let a = [7, 8]; let b = [3, 4]; c[0] * 1000 + v[1] * 100 + a[0] * 10 + b[1]";
+    let bodies = [
+        "let v = [1, 5]; let g = |x| [x, 1]; for i in 0..3 { let d = g(i); g(i); } let c = g(2);",
+        "let v = [1, 5]; let g = |x| [x, 1]; let h = |x| g(x + 1); let c = h(1); h(1);",
+        "let v = [1, 5]; let g = |x| [x, 1]; let c = if v[0] == 1 { g(2) } else { [2] };",
+    ]
+    .map(|code| format!("{code} {after}"));
+    let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "2574"));
     all_give(&cases);
-    let of_struct = "let w = Names { all: words(), n: 5 }; let g = |x| x; let c = g(w); g(w);";
-    all_give(&[("u64", &after(of_struct, "w.all.len()"), "274")]);
     // Two containers are equal if they are the same one.
     all_give(&[
         ("bool", "let v = [1]; let w = [1]; v == v && v != w", "true"),
-        (
-            "bool",
-            "let v = [1]; let g = |x| x; let h = |x| [x]; g(v) == g(v) && h(1) != h(1)",
-            "true",
-        ),
-        (
-            "bool",
-            "let g = |x| x; let c = g([1]); let d = [1]; let e = g([1]); c != d && c != e",
-            "true",
-        ),
+        ("bool", "let g = |x| [x]; g(1) != g(1)", "true"),
     ]);
 }
 

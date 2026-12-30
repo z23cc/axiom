@@ -136,7 +136,7 @@ fn duplicates() -> u64 {
     0
 }
 
-fn main() -> u64 uses { Ffi } {
+fn main() -> u64 uses { Ffi, Mem } {
     let before = Mem.live_allocs();
     let invalid = invalid_docs();
     if invalid != 0 { return invalid; }
@@ -276,7 +276,7 @@ fn levels() -> u64 {
 
 fn objects(main: &str) -> String {
     let functions = OBJECTS.replace("CONTROLS", "\x01\x08\x0c\\n\\r\\t/\\\"\\\\");
-    format!("module json_objects\n{functions}\nfn main() -> u64 {{ {main} }}")
+    format!("module json_objects\n{functions}\nfn main() -> u64 uses {{ Mem }} {{ {main} }}")
 }
 
 #[test]
@@ -450,7 +450,7 @@ fn parse_once(raw: str) -> u64 {
     if doc.has("missing") { return 5; }
     42
 }
-fn main() -> u64 uses { Fs } {
+fn main() -> u64 uses { Fs, Mem } {
     let raw = sanitize(Fs.read_text("./large.json"));
     let before = Mem.live_allocs();
     let res = parse_once(raw);

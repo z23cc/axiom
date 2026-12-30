@@ -7,8 +7,8 @@ use crate::verify::expr_ty::container_elem_ty;
 /// A variable that a value can share its storage with.
 #[derive(Clone)]
 pub(super) struct Root {
-    var: usize,
-    name: String,
+    pub(super) var: usize,
+    pub(super) name: String,
 }
 
 type Locals = BTreeMap<String, Vec<Root>>;
@@ -98,6 +98,8 @@ impl Checker<'_> {
                 };
                 arms.iter().flat_map(of_arm).collect()
             }
+            Expr::Handle { body, .. } => self.roots_in(body, env, locals),
+            Expr::TierRpc { body, .. } => self.tail_roots(body, env, locals),
             _ => Vec::new(),
         }
     }
@@ -172,11 +174,25 @@ impl Checker<'_> {
     /// Whether `method` of a container of type `ty` gives an element that stays in it.
     fn gives_element(&self, ty: Option<&TypeExpr>, method: &str) -> bool {
         match ty.map(|ty| self.resolve_alias(ty)) {
-            Some(TypeExpr::Named(owner)) => builtins::lookup(owner, method, false)
-                .is_some_and(|op| !op.mutates && matches!(op.ret, "T" | "V" | "Vec<V>")),
+            Some(map @ TypeExpr::Named(owner)) => {
+                let op = builtins::lookup(owner, method, false);
+                op.is_some_and(|op| match op.ret {
+                    "T" | "V" => !op.mutates,
+                    // The vector is a new one, but not what it has from the map.
+                    "Vec<V>" => container_elem_ty(map).is_some_and(|ty| self.shares_storage(&ty)),
+                    _ => false,
+                })
+            }
             Some(_) => false,
-            None => matches!(method, "get" | "get_unchecked" | "get_or" | "values"),
+            None => matches!(method, "get" | "get_or" | "values"),
         }
+    }
+
+    /// Whether a change of one copy of a value of type `ty` can change another one.
+    pub(super) fn shares_storage(&self, ty: &TypeExpr) -> bool {
+        let is_struct =
+            matches!(self.resolve_alias(ty), TypeExpr::Named(n) if self.structs.contains_key(n));
+        is_struct || self.is_shared_storage(ty)
     }
 
     /// Whether every name for this storage shares it. The holders of a channel change it together.
@@ -279,19 +295,26 @@ impl Checker<'_> {
         (receiver, method): (&Expr, &str),
         args: &[CallArg],
         f: &FnDef,
+        active_tier: Tier,
         env: &BTreeMap<String, VarInfo>,
     ) {
         let receivers = self.roots(receiver, env);
         for arg in args {
-            let shares = self.place_ty(&arg.expr, env).is_none_or(|ty| {
-                let is_struct = matches!(self.resolve_alias(&ty), TypeExpr::Named(n) if self.structs.contains_key(n));
-                is_struct || self.is_shared_storage(&ty)
-            });
             let roots = self.roots(&arg.expr, env);
             let same = roots
                 .iter()
                 .find(|root| receivers.iter().any(|other| other.var == root.var));
-            if let Some(root) = same.filter(|_| shares) {
+            let Some(root) = same else {
+                continue;
+            };
+            let moves = self.moves.clone();
+            let in_contract = self.in_contract;
+            let (ty, _) = self.quietly(|checker| {
+                let env = &mut env.clone();
+                checker.check_expr(&arg.expr, f, active_tier, env, None, in_contract)
+            });
+            self.moves = moves;
+            if self.shares_storage(&ty) {
                 self.error(
                     "MVS_ALIASING_VIOLATION",
                     &f.name,

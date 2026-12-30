@@ -462,7 +462,7 @@ fn a_function_passes_its_callback_on() {
             "let k = 1; one(|x| x + k, 3)",
             36,
         ),
-        // 3 * 1 + 4 * 2 + 5 * 3, then 4 * 4 + 1 + 5 * 5 + 1, and 5 calls.
+        // (3 + 4 + 5) * 2, then 4 * 2 + 1 + 5 * 2 + 1.
         (
             "fn each(v: Vec<u64>, i: u64, f: fn(u64) -> u64) -> u64 {
                  if i >= v.len() { return 0; }
@@ -471,10 +471,10 @@ fn a_function_passes_its_callback_on() {
              fn both(v: Vec<u64>, f: fn(u64) -> u64) -> u64 {
                  each(v, 0, f) * 10 + each(v, 1, |x| f(x) + 1)
              }",
-            "let mut log: Vec<u64> = Vec.new();
-             let r = both([3, 4, 5], |x| if true { log.push(x); x * log.len() } else { 0 });
+            "let log: Vec<u64> = [7, 8];
+             let r = both([3, 4, 5], |x| if true { x * log.len() } else { 0 });
              r * 100 + log.len()",
-            30305,
+            26002,
         ),
         // (6 + 8) * 2, (12 + 16) * 2 and (1 + 4) * 2
         (
@@ -756,22 +756,11 @@ fn a_closure_can_call_a_generic_function() {
         runs(&source, ALL, value);
         assert_eq!(wasm_main(&source), value, "Wasm: {source}");
     }
-    // Two calls give two types. Native code has one type for a closure, and gives no other value.
-    for (body, value) in [
-        ("let g = |x| half(x); let a = g(8); g(-7)", "-3"),
-        ("let g = |x| half(x); let a = ap(9, g); ap(-4, g)", "-2"),
+    // Two calls give two types, and the call in the closure can have only one of them.
+    for body in [
+        "let g = |x| half(x); let a = g(8); g(-7)",
+        "let g = |x| half(x); let a = ap(9, g); ap(-4, g)",
     ] {
-        let source = program(bx, "i64", body);
-        runs(&source, &[&["run"]], value);
-        for args in &ALL[1..] {
-            let (out, err) = cli(&source, args, 1);
-            assert!(
-                err.contains("ssa lower: "),
-                "{args:?}: {source}\n{out}{err}"
-            );
-        }
-        let module = axiom::parser::parse_module(&source).unwrap();
-        let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default());
-        assert!(wasm.is_err(), "Wasm: {source}");
+        refused(&program(bx, "i64", body), "TYPE_MISMATCH");
     }
 }

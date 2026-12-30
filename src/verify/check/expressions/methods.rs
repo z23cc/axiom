@@ -113,7 +113,7 @@ impl Checker<'_> {
                 span,
                 format!(
                     "{}.{} expects ({}) but got {} arguments",
-                    op.owner,
+                    op.display_owner(),
                     op.name,
                     op.params.join(", "),
                     count
@@ -121,7 +121,7 @@ impl Checker<'_> {
                 vec![],
             );
         }
-        if !matches!(op.effect, "" | "Table")
+        if !matches!(op.effect, "" | builtins::TABLE)
             && !(self.in_contract && op.owner == "Channel" && op.name == "len")
         {
             self.require_effect(op.effect, f, span);
@@ -190,7 +190,7 @@ impl Checker<'_> {
             format!(
                 "`{}` of {} takes {} here, found {}",
                 op.name,
-                op.owner,
+                op.display_owner(),
                 expected.display(),
                 found.display()
             ),
@@ -617,7 +617,8 @@ impl Checker<'_> {
                                 if self_param.mode == ParamMode::Mut {
                                     let receiver = Expr::Var(other.to_string(), *span);
                                     let call = format!("{tname}.{method}");
-                                    self.check_receiver_overlap((&receiver, &call), args, f, env);
+                                    let method = (&receiver, call.as_str());
+                                    self.check_receiver_overlap(method, args, f, active_tier, env);
                                     self.note_change(vinfo.binding_id, other);
                                 }
                                 if self_param.mode == ParamMode::Mut && !vinfo.mutable {
@@ -762,13 +763,13 @@ impl Checker<'_> {
                         TypeExpr::Unit
                     }
                 } else if self.tables.contains_key(other) {
-                    let Some(op) = builtins::lookup("Table", method, false) else {
+                    let Some(op) = builtins::lookup(builtins::TABLE, method, false) else {
                         self.error(
                             "UNKNOWN_METHOD",
                             &f.name,
                             *span,
                             format!("{other} has no method '{method}'"),
-                            builtins::suggest("Table", method, false),
+                            builtins::suggest(builtins::TABLE, method, false),
                         );
                         return TypeExpr::Unit;
                     };
@@ -1023,7 +1024,8 @@ impl Checker<'_> {
                 } else if let Some(self_param) = mf.params.first() {
                     if self_param.mode == ParamMode::Mut {
                         let call = format!("{tname}.{method}");
-                        self.check_receiver_overlap((receiver, &call), args, f, env);
+                        let method = (receiver, call.as_str());
+                        self.check_receiver_overlap(method, args, f, active_tier, env);
                         self.check_part_change(root_var.as_deref(), receiver, &rty, f, env, *span);
                     }
                     if self_param.mode == ParamMode::Mut && !root_mut {
@@ -1106,6 +1108,7 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) {
+        self.keep(&a.expr);
         let aty = self.check_expr(&a.expr, f, active_tier, env, Some(elem_ty), in_contract);
         if !self.type_assignable(&aty, elem_ty) {
             self.error(

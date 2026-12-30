@@ -96,8 +96,9 @@ fn every_form_works_with_every_type_of_field() {
              if left_{nth} != live_{nth} {{ Console.print({nth}999999); }}\n"
         );
     }
-    let source =
-        format!("module m\n{ITEMS}{functions}fn main() -> u64 uses {{ Console }} {{ {main} 0 }}");
+    let source = format!(
+        "module m\n{ITEMS}{functions}fn main() -> u64 uses {{ Console, Mem }} {{ {main} 0 }}"
+    );
     let expected: Vec<u64> = FORMS.iter().map(|(_, value)| *value).collect();
     for [ty, a, b, c, is_a, is_b] in [
         ["u64", "7", "8", "18446744073709551615", "x == A", "x == B"],
@@ -142,9 +143,6 @@ fn columns_belong_to_one_vector_and_one_field() {
         ("struct P { a: u64, b: u64 }
           fn both(mut v: Vec<P>, w: Vec<P>) -> u64 { let mut s = 0; for p in w { v[1] = P { a: 9, b: 9 }; s = s * 10 + p.a; } s }
           fn main() -> u64 { let mut v = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]; let w = v; both(mut v, w) * 10 + w[1].a }", "139"),
-        ("struct P { a: u64, b: u64 }
-          fn each(v: Vec<P>, f: fn(u64) -> u64) -> u64 { let mut s = 0; for p in v { s = s * 10 + p.a + f(0); } s }
-          fn main() -> u64 { let mut v = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]; each(v, |x| if x == 0 { v[1] = P { a: 9, b: 9 }; 0 } else { x }) * 10 + v[1].a }", "139"),
         ("struct P { a: u64, b: u64 }
           fn made(mut p: P) -> Vec<P> { p.a = 7; [P { a: 1, b: 2 }] }
           fn tens(p: P, v: Vec<P>) -> u64 { p.a * 10 + v[0].b }

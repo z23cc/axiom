@@ -93,11 +93,6 @@ pub(super) fn is_returned_soa_vec(ty: Option<&TypeExpr>) -> bool {
     matches!(ty, Some(TypeExpr::Named(name)) if name.starts_with("__SoaVec_"))
 }
 
-/// Whether `e` calls a closure that can return one of its arguments.
-pub(super) fn is_lent(e: &Expr, ip: &InterprocInfo) -> bool {
-    matches!(peel_transparent(e), Expr::Call { callee, .. } if ip.lending_closures.contains(callee))
-}
-
 pub(super) fn block_tail_provenance(
     blk: &Block,
     var_types: &BTreeMap<String, TypeExpr>,
@@ -203,7 +198,6 @@ pub(super) fn expr_provenance_inner(
                 Provenance::Owned
             }
         }
-        Expr::Call { .. } if is_lent(val, ip) => Provenance::Borrowed,
         Expr::StructLit { .. }
         | Expr::VariantLit { .. }
         | Expr::VecLit { .. }

@@ -1326,19 +1326,19 @@ fn a_change_in_a_struct_that_a_vector_holds_falls_back() {
 fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
     assert_statuses(
         "table T { n: u64 }
-         @client fn a(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 100 } {
+         @client fn a(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 100 } {
              @server { 100 - x }
          }
-         @client fn b(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 101 } {
+         @client fn b(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 101 } {
              let y = @server { let d = 100 - x; d }; y + 1
          }
-         @client fn c(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 99 } {
+         @client fn c(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 99 } {
              @server { 100 - x }
          }
-         @client fn d(x: u64) -> u64 requires { x <= 100 } ensures |r| { r <= 100 } {
+         @client fn d(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 100 } {
              let x2 = @server { if x > 5 { return 1; } x }; x2
          }
-         @client fn put(k: Key<T>, x: u64) -> u64 uses { T } requires { k < T.len() }
+         @client fn put(k: Key<T>, x: u64) -> u64 uses { Net, T } requires { k < T.len() }
              ensures |r| { T[k].n == x && r == x } {
              @server { T[k].n = x; }; T[k].n
          }",
@@ -1377,34 +1377,19 @@ fn user_and_effect_len_or_eq_are_not_treated_as_string_methods() {
 }
 
 #[test]
-fn container_aliased_through_tier_block_method_or_effect_falls_back() {
+fn container_aliased_through_tier_block_or_effect_falls_back() {
     for (source, name) in [
         (
             "@server
-             fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
+             fn victim(mut v: Vec) -> u64 uses { Net } requires { v.len() == 0 } ensures |r| { r == 0 } {
                  let mut w = @server { v }; w.push(3); v.len()
              }",
             "victim",
         ),
         (
-            "fn grow(v: Vec) -> u64 { let mut w = @server { v }; w.push(3); 0 }
-             fn victim(mut v: Vec) -> u64 requires { v.len() == 0 } ensures |r| { r == 0 } {
-                 grow(v); v.len()
-             }",
-            "victim",
-        ),
-        (
             "struct H { v: Vec }
-             fn f() -> u64 ensures |r| { r == 0 } {
+             fn f() -> u64 uses { Net } ensures |r| { r == 0 } {
                  let h = H { v: Vec.new() }; let mut w = @server { h.v }; w.push(3); h.v.len()
-             }",
-            "f",
-        ),
-        (
-            "struct B { n: u64 }
-             impl B { fn feed(self, v: Vec<u64>) -> u64 { let mut w = v; w.push(1); 0 } }
-             fn f(b: B) -> u64 ensures |r| { r == 0 } {
-                 let mut v: Vec<u64> = Vec.new(); b.feed(v); v.len()
              }",
             "f",
         ),
@@ -1448,16 +1433,12 @@ fn callers_follow_method_bodies_and_check_method_safety() {
 }
 
 #[test]
-fn methods_follow_borrowed_and_mut_containers_but_fall_back_on_alias() {
+fn methods_follow_borrowed_and_mut_containers() {
     assert_statuses(
         "struct B { n: u64 }
          impl B {
-             fn feed(self, v: Vec<u64>) -> u64 { let mut w = v; w.push(1); 0 }
              fn look(self, v: Vec<u64>) -> u64 { v.len() }
              fn add(self, mut v: Vec<u64>) { v.push(self.n); }
-         }
-         fn f(b: B) -> u64 ensures |r| { r == 0 } {
-             let mut v: Vec<u64> = Vec.new(); b.feed(v); v.len()
          }
          fn g(b: B) -> u64 ensures |r| { r == 0 } {
              let mut v: Vec<u64> = Vec.new(); b.look(v); v.len()
@@ -1465,7 +1446,7 @@ fn methods_follow_borrowed_and_mut_containers_but_fall_back_on_alias() {
          fn h(b: B) -> u64 ensures |r| { r == b.n } {
              let mut v: Vec<u64> = Vec.new(); b.add(mut v); v[0]
          }",
-        &[("f", FallbackSim), ("g", Proven), ("h", Proven)],
+        &[("g", Proven), ("h", Proven)],
     );
 }
 

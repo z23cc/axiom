@@ -122,7 +122,8 @@ impl EffectScan<'_> {
         Self::mut_args(args, out);
         if self.tables.contains_key(receiver) {
             if method != "reserve"
-                && super::builtins::lookup("Table", method, false).is_some_and(|op| op.mutates)
+                && super::builtins::lookup(super::builtins::TABLE, method, false)
+                    .is_some_and(|op| op.mutates)
             {
                 self.whole_table(receiver, out);
             }
@@ -136,9 +137,9 @@ impl EffectScan<'_> {
         let known = owner.and_then(|o| self.methods.get(&(o.to_string(), method.to_string())));
         if known.is_none()
             && !receiver.is_empty()
-            && super::builtins::OPS
-                .iter()
-                .any(|op| !op.module && op.owner != "Table" && op.name == method && op.mutates)
+            && super::builtins::OPS.iter().any(|op| {
+                !op.module && op.owner != super::builtins::TABLE && op.name == method && op.mutates
+            })
         {
             out.vars.insert(receiver.to_string());
         }

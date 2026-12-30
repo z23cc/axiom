@@ -166,6 +166,9 @@ pub(super) fn build_completions(
                 }
             }
         }
+        for f in crate::stdlib::public_methods(base_ty) {
+            push_item(&f.name, 2, &fmt::format_fn_signature(f));
+        }
         return items;
     }
 
@@ -202,6 +205,9 @@ pub(super) fn build_completions(
                 }
             }
         }
+    }
+    for im in crate::stdlib::public_impls() {
+        push_item(&im.target_ty, 22, "standard library");
     }
     for op in builtins::OPS.iter().filter(|op| op.module) {
         push_item(op.owner, 9, "builtin module");
@@ -443,6 +449,7 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "comptime"
             | "decreases"
     ) || builtins::OPS.iter().any(|op| op.owner == name)
+        || crate::stdlib::public_impls().any(|im| im.target_ty == name)
 }
 
 pub(super) fn is_valid_rename_ident(name: &str) -> bool {

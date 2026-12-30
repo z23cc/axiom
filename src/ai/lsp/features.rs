@@ -378,7 +378,7 @@ pub(super) fn builtin_owner<'a>(
             .iter()
             .any(|it| matches!(it, Item::Table(t) if t.name == base))
     }) {
-        ("Table", false)
+        (builtins::TABLE, false)
     } else {
         (receiver, !instance && builtins::is_module(receiver))
     }
@@ -436,14 +436,21 @@ fn infer_inlay_expr_ty(
             if let Some(op) = builtins::lookup(owner, method, module) {
                 return Some(op.result(resolved).display());
             }
-            m.items.iter().find_map(|it| match it {
-                Item::Impl(im) if im.target_ty == *resolved => im
-                    .methods
-                    .iter()
-                    .find(|mf| mf.name == *method)
-                    .map(|mf| mf.ret_ty.display()),
-                _ => None,
-            })
+            m.items
+                .iter()
+                .find_map(|it| match it {
+                    Item::Impl(im) if im.target_ty == *resolved => im
+                        .methods
+                        .iter()
+                        .find(|mf| mf.name == *method)
+                        .map(|mf| mf.ret_ty.display()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    crate::stdlib::public_methods(resolved)
+                        .find(|f| f.name == *method)
+                        .map(|f| f.ret_ty.display())
+                })
         }
         Expr::Binary {
             op:

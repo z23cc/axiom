@@ -186,9 +186,9 @@ fn q4_products_and_archives_reflect_set() {
         r#"module updated
 import std_gguf;
 fn main() -> u64 uses { Fs } {
-    let q = Tensor.fill(1, 32, 1.0).quantize_q4();
+    let mut q = Tensor.fill(1, 32, 1.0).quantize_q4();
     q.set(0, 0, 100.0);
-    let g = Gguf.new();
+    let mut g = Gguf.new();
     g.add_q4_tensor("w", q);
     let x = Tensor.fill(1, 32, 1.0);
     if q.get(0, 0) != 100.0 { return 1; }
@@ -207,7 +207,7 @@ fn q4_products_reflect_sgd() {
     check(
         r#"module trained
 fn main() -> u64 {
-    let q = Tensor.fill(1, 32, 1.0).quantize_q4();
+    let mut q = Tensor.fill(1, 32, 1.0).quantize_q4();
     let ones = Tensor.fill(1, 32, 1.0);
     q.sgd_step(ones, 0.5);
     let value = q.get(0, 0);
@@ -222,7 +222,7 @@ fn unquantized_matmul_q4_has_zero_live_allocation_delta() {
     // Keep both inputs live across both samples of the process-wide counter.
     check(
         r#"module products
-fn main() -> u64 {
+fn main() -> u64 uses { Mem } {
     let w = Tensor.fill(4, 32, 1.0);
     let x = Tensor.fill(1, 32, 1.0);
     let before = Mem.live_allocs();
@@ -247,7 +247,7 @@ fn name(i: u64) -> str {
     Str.concat(digit(i / 100), Str.concat(digit(i / 10 % 10), digit(i % 10)))
 }
 fn main() -> u64 uses { Fs } {
-    let g = Gguf.new();
+    let mut g = Gguf.new();
     let mut value: f64 = 1.0;
     for i in 0..320 {
         let key = name(i);
@@ -350,7 +350,7 @@ fn empty_tensor_round_trips_with_weights_and_metadata() {
         r#"module empty_layer
 import std_gguf;
 fn main() -> u64 uses { Fs } {
-    let g = Gguf.new();
+    let mut g = Gguf.new();
     g.set_meta_u64("layers", 2);
     g.add_tensor("empty", Tensor.zeros(0, 4));
     g.add_tensor("weights", Tensor.fill(2, 4, 3.0));
@@ -370,8 +370,8 @@ fn main() -> u64 uses { Fs } {
 fn parallel_q4_updates_change_every_row_and_product() {
     check(
         r#"module parallel_weights
-fn main() -> u64 {
-    let q = Tensor.zeros(4096, 32).quantize_q4();
+fn main() -> u64 uses { Task } {
+    let mut q = Tensor.zeros(4096, 32).quantize_q4();
     par_for i in 0..4096 { q.set(i, 0, 2.0); }
     if q.sum() != 8192.0 { return 1; }
     let x = Tensor.fill(1, 32, 1.0);
@@ -390,7 +390,7 @@ fn main() -> u64 {
 fn arena_tensor_load_gguf_releases_each_result() {
     check(
         r#"module arena_load
-fn main() -> u64 uses { Fs } {
+fn main() -> u64 uses { Fs, Mem } {
     let w = Tensor.fill(2, 4, 3.0);
     let saved = w.save_gguf("arena.gguf");
     let before = Mem.live_allocs();
@@ -447,7 +447,7 @@ fn save_with_oversized_name_preserves_existing_file() {
         r#"module keep_existing
 import std_gguf;
 fn main() -> u64 uses {{ Fs }} {{
-    let g = Gguf.new();
+    let mut g = Gguf.new();
     g.set_meta_u64({long_name:?}, 7);
     if g.save({path:?}) {{ return 1; }}
     0

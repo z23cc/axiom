@@ -70,7 +70,7 @@ fn the_jit_agrees_with_the_interpreter_on_every_test() {
             test "live 1" { assert_eq(Mem.live_allocs(), 0); }
             test "kv" { let k = KvCache.new(4, 2); assert_eq(k.len(), 3); }
             test "live 2" { assert_eq(Mem.live_allocs(), 0); }
-            test "gguf" { let g = Gguf.new(); g.add_tensor("w", Tensor.fill(2, 2, 1.0)); assert_eq(g.count(), 5); }
+            test "gguf" { let mut g = Gguf.new(); g.add_tensor("w", Tensor.fill(2, 2, 1.0)); assert_eq(g.count(), 5); }
             test "live 3" { assert_eq(Mem.live_allocs(), 0); }"#,
             &["live 1", "live 2", "live 3"],
             &["tensor", "kv", "gguf"],

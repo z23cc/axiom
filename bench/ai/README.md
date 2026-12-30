@@ -32,7 +32,7 @@ Use import mode for evidence from another evaluation environment.
 Fourteen bodies pass immediately. For `reserve`, `saturating_add` and
 `ring_buffer_next_index`, the first bodies fail both proof and functional
 checks. The engines agree on the wrong answers. The first `cap` body calls
-`Console.print`, triggering `PURE_EFFECT_VIOLATION` and leaving proof and
+`Console.print`, triggering `UNDECLARED_EFFECT` and leaving proof and
 runtime observations unknown. Each second attempt passes.
 
 ## Task format
@@ -76,8 +76,9 @@ and replay binary. Timing and temporary paths are excluded.
 ## Interpret a report
 
 * Compile means Tier 0 acceptance with no typed holes, not native codegen.
-  Syntax errors fail compilation. Purity counts PURE_EFFECT_VIOLATION
-  diagnostics in the checked module.
+  Syntax errors fail compilation. Purity counts the UNDECLARED_EFFECT,
+  CALLBACK_EFFECT, CONTRACT_EFFECT and PURE_EFFECT_VIOLATION diagnostics in the
+  checked module.
 * Proof uses `check --json` for solve. PROVEN requires a positive obligation
   count with all checked obligations proved. PROOF_FAILED is false. Coverage
   divides proved by checked obligations, which may exclude unvisited paths.

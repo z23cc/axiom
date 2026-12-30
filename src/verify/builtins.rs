@@ -4,6 +4,9 @@ use super::expr_ty::{map_elem_vec_ty, vec_elem_ty};
 use crate::ast::{Item, Module, TypeExpr};
 use std::collections::BTreeSet;
 
+/// Internal receiver and effect placeholder. No source identifier can spell it.
+pub const TABLE: &str = "<table>";
+
 pub struct Op {
     pub module: bool,
     pub owner: &'static str,
@@ -16,6 +19,14 @@ pub struct Op {
 }
 
 impl Op {
+    pub(crate) fn display_owner(&self) -> &'static str {
+        if self.owner == TABLE {
+            "Table"
+        } else {
+            self.owner
+        }
+    }
+
     pub fn result(&self, receiver: &str) -> TypeExpr {
         if self.module && receiver.contains('<') {
             return match receiver {
@@ -102,7 +113,7 @@ pub fn is_module(owner: &str) -> bool {
 pub(crate) fn builtin_effects() -> BTreeSet<&'static str> {
     let of_ops = OPS.iter().map(|op| op.effect);
     of_ops
-        .filter(|effect| !matches!(*effect, "" | "Table"))
+        .filter(|effect| !matches!(*effect, "" | TABLE))
         .chain(["Ffi"])
         .collect()
 }
@@ -118,7 +129,7 @@ pub(crate) fn all_effects(m: &Module) -> BTreeSet<String> {
 }
 
 macro_rules! op {
-    ($kind:ident $owner:literal, $name:literal, $params:expr, $ret:literal, $effect:literal, $mutates:literal, $doc:literal) => {
+    ($kind:ident $owner:expr, $name:literal, $params:expr, $ret:literal, $effect:expr, $mutates:literal, $doc:literal) => {
         Op {
             module: op!($kind),
             owner: $owner,
@@ -342,17 +353,17 @@ pub const OPS: &[Op] = &[
     op!(instance "StrBuf", "clear", [], "unit", "", true, "Remove all text from the buffer."),
     op!(instance "StrBuf", "as_str", [], "str", "", false, "Return the buffer contents as a string."),
     op!(instance "str", "len", [], "u64", "", false, "Return the UTF-8 length in bytes."),
-    op!(instance "Table", "insert", ["Row..."], "Key<Row>", "Table", true, "Insert values in column order and return the new row key."),
-    op!(instance "Table", "len", [], "u64", "Table", false, "Return the number of rows."),
-    op!(instance "Table", "clear", [], "unit", "Table", true, "Remove every row."),
-    op!(instance "Table", "reserve", ["u64"], "unit", "Table", true, "Reserve storage for rows."),
-    op!(instance "Table", "fill_seq", ["u64", "u64"], "unit", "Table", true, "Append a given number of rows starting at a specified value."),
-    op!(instance "Table", "sum", ["Column"], "u64", "Table", false, "Sum the values in a column."),
-    op!(instance "Table", "add_all", ["Column", "u64"], "unit", "Table", true, "Add a value to each entry in a column."),
-    op!(instance "Table", "map_gpu", ["Column", "u64", "u64"], "unit", "Table", true, "Multiply each column value by a factor and add an offset."),
-    op!(instance "Table", "map_reduce_sum_gpu", ["Column", "u64", "u64"], "u64", "Table", true, "Scale and offset a column in place and return its new sum."),
-    op!(instance "Table", "gpu_apply", ["Column", "GpuFn", "Any?"], "unit", "Table", true, "Apply a GPU function to a column with an optional argument."),
-    op!(instance "Table", "gpu_apply2", ["Column", "Column", "GpuFn", "Any?"], "unit", "Table", true, "Apply a GPU function to two columns and update the first."),
+    op!(instance TABLE, "insert", ["Row..."], "Key<Row>", TABLE, true, "Insert values in column order and return the new row key."),
+    op!(instance TABLE, "len", [], "u64", TABLE, false, "Return the number of rows."),
+    op!(instance TABLE, "clear", [], "unit", TABLE, true, "Remove every row."),
+    op!(instance TABLE, "reserve", ["u64"], "unit", TABLE, true, "Reserve storage for rows."),
+    op!(instance TABLE, "fill_seq", ["u64", "u64"], "unit", TABLE, true, "Append a given number of rows starting at a specified value."),
+    op!(instance TABLE, "sum", ["Column"], "u64", TABLE, false, "Sum the values in a column."),
+    op!(instance TABLE, "add_all", ["Column", "u64"], "unit", TABLE, true, "Add a value to each entry in a column."),
+    op!(instance TABLE, "map_gpu", ["Column", "u64", "u64"], "unit", TABLE, true, "Multiply each column value by a factor and add an offset."),
+    op!(instance TABLE, "map_reduce_sum_gpu", ["Column", "u64", "u64"], "u64", TABLE, true, "Scale and offset a column in place and return its new sum."),
+    op!(instance TABLE, "gpu_apply", ["Column", "GpuFn", "Any?"], "unit", TABLE, true, "Apply a GPU function to a column with an optional argument."),
+    op!(instance TABLE, "gpu_apply2", ["Column", "Column", "GpuFn", "Any?"], "unit", TABLE, true, "Apply a GPU function to two columns and update the first."),
 ];
 
 /// The method of `owner` that `method` is a misspelling of, if there is one.

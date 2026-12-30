@@ -318,7 +318,7 @@ fn a_pattern_can_have_none_more_than_once() {
 fn the_bound_of_a_loop_ends_before_the_body() {
     agree(
         "module m
-         fn f(N: u64) -> u64 {
+         fn f(N: u64) -> u64 uses { Task } {
              let mut s = 40;
              par_for i in 0..N {}
              par_for i in N..N {}
@@ -326,7 +326,7 @@ fn the_bound_of_a_loop_ends_before_the_body() {
              for i in 0..N { s = s + 1; }
              s
          }
-         fn main() -> u64 { f(2) }",
+         fn main() -> u64 uses { Task } { f(2) }",
         42,
     );
 }

@@ -3,7 +3,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::subst_fn_types;
-use crate::verify::expr_ty::{hides_fn, vec_elem_ty, DeclaredTypes, Takes, VarTy};
+use crate::verify::expr_ty::{hides_fn, is_open, vec_elem_ty, DeclaredTypes, Takes, VarTy};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
@@ -589,20 +589,18 @@ impl GenericMonomorphizer {
     fn rewrite_call(&mut self, call: &mut Expr, first: usize, env: &Env) {
         self.rewrite_args(call, first, env);
         if let Expr::Call { callee, args, span } = call {
-            let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
-            let args: Vec<_> = args.iter().map(ty).collect();
-            if let Some(copy) = self.copy_for(callee, &args, env, *span) {
+            if let Some(copy) = self.copy_for(callee, args, env, *span) {
                 *callee = copy;
             }
         }
     }
 
-    /// The name of the copy of `callee` for arguments of types `args`, if `callee` is generic and
-    /// they decide its types.
+    /// The name of the copy of `callee` for the arguments `args`, if `callee` is generic and they
+    /// decide its types.
     fn copy_for(
         &mut self,
         callee: &str,
-        args: &[Option<TypeExpr>],
+        args: &[CallArg],
         env: &Env,
         span: Span,
     ) -> Option<String> {
@@ -611,9 +609,8 @@ impl GenericMonomorphizer {
             return None;
         }
         let params: Vec<_> = template.params.iter().map(|p| p.ty.clone()).collect();
-        let known = self
-            .types
-            .type_args(&template.type_params, (&params, &template.ret_ty), args);
+        let (type_params, sig) = (&template.type_params, (&params[..], &template.ret_ty));
+        let known = (self.types).type_args(type_params, sig, args, &lookup(env));
         let mut subst = match known {
             Ok(subst) => subst,
             Err(partial) if self.on_unknown == OnUnknownType::AssumeU64 => partial,
@@ -681,13 +678,19 @@ impl GenericMonomorphizer {
         spec.name = name.clone();
         spec.type_params.clear();
         spec.type_bounds.clear();
-        // The template does not know the types of the values that it drops.
-        let owns = |p: &Param| match &p.ty {
-            TypeExpr::Fn { .. } => true,
-            _ => p.mode != ParamMode::Read,
+        // The template does not know the types of the values that it drops: it can take them, or a
+        // callback can make them.
+        let owned = |p: &Param| match &p.ty {
+            TypeExpr::Fn { ret, .. } => Some((**ret).clone()),
+            ty => (p.mode != ParamMode::Read).then(|| ty.clone()),
         };
-        if spec.params.iter().any(owns) {
-            for effect in subst.values().flat_map(|ty| self.types.drop_effects(ty)) {
+        let owned: Vec<_> = spec.params.iter().filter_map(owned).collect();
+        for (tp, ty) in &subst {
+            let this = std::slice::from_ref(tp);
+            if !owned.iter().any(|ty| is_open(ty, this, &BTreeMap::new())) {
+                continue;
+            }
+            for effect in self.types.drop_effects(ty) {
                 if !spec.uses.contains(&effect) {
                     spec.uses.push(effect);
                 }

@@ -2,7 +2,7 @@ mod support;
 
 use axiom::check::{check_module, Diagnostic};
 use axiom::parser::parse_module;
-use axiom::verify::builtins::{Op, OPS};
+use axiom::verify::builtins::{Op, OPS, TABLE};
 
 fn errors(items: &str) -> Vec<Diagnostic> {
     let m =
@@ -185,7 +185,7 @@ fn program(op: &Op) -> String {
             "Tensor" => "let mut v = Tensor.zeros(2, 2);",
             "StrBuf" => "let mut v = StrBuf.new();",
             "str" => r#"let v = "";"#,
-            "Table" => {
+            TABLE => {
                 receiver = "Rows";
                 decl = match op.name {
                     "gpu_apply" => "table Rows { a: u64 } @gpu fn kernel(x: u64) -> u64 { x }",
@@ -205,6 +205,8 @@ fn program(op: &Op) -> String {
         .enumerate()
         .filter(|(_, ty)| !ty.ends_with('?'))
         .map(|(i, ty)| match *ty {
+            // A range that is not empty.
+            "u64" if op.owner == "Rand" && i == 1 => "1",
             "u64" | "K" | "V" | "Row..." | "..." => "0",
             "i64" => "-1",
             "str" => "\"\"",
@@ -225,7 +227,7 @@ fn program(op: &Op) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let effect = if op.effect == "Table" {
+    let effect = if op.effect == TABLE {
         "Rows"
     } else {
         op.effect
@@ -246,15 +248,15 @@ fn each_builtin_has_interpreter_and_native_dispatch() {
             let result = check_module(&m);
             assert!(!result.has_errors(), "{source}\n{:?}", result.diagnostics);
         }
-        axiom::runtime::Interpreter::new(&m, 7)
-            .call_fn("main", &mut [])
-            .unwrap_or_else(|e| panic!("{source}\n{e:?}"));
+        match axiom::runtime::Interpreter::new(&m, 7).call_fn("main", &mut []) {
+            Err(axiom::runtime::RuntimeFault::Exit(0)) if op.name == "exit" => {}
+            result => {
+                result.unwrap_or_else(|e| panic!("{source}\n{e:?}"));
+            }
+        }
 
         let native = axiom::codegen_llvm::emit_llvm_ir(&m, &Default::default()).map(|_| ());
-        if matches!(
-            (op.owner, op.name),
-            ("Rand", "range") | ("Net", "send" | "node_id")
-        ) {
+        if matches!((op.owner, op.name), ("Net", "send" | "node_id")) {
             assert!(native.is_err(), "unexpected native support:\n{source}");
         } else {
             native.unwrap_or_else(|e| panic!("{source}\n{e}"));

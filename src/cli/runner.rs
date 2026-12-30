@@ -168,8 +168,10 @@ fn run_with_jit(
         type_bounds: Vec::new(),
         params: Vec::new(),
         ret_ty: crate::ast::TypeExpr::Unit,
-        uses: crate::verify::builtins::all_effects(m)
+        // Handler specialization removes functions that still declare a user effect.
+        uses: crate::verify::builtins::builtin_effects()
             .into_iter()
+            .map(String::from)
             .collect(),
         fails: Vec::new(),
         requires: Vec::new(),

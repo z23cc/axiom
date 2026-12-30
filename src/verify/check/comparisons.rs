@@ -27,12 +27,17 @@ impl Checker<'_> {
             self.error("TYPE_MISMATCH", &f.name, span, message, vec![]);
         }
         // The parts of the left value are read when both operands are there.
-        let shared = self.is_owned_heap_handle_ty(lty);
-        let Some(name) = expr_root_var(lhs).filter(|_| shared) else {
+        if !self.is_owned_heap_handle_ty(lty) {
             return;
-        };
-        let var = env.get(&name).map(|info| info.binding_id);
-        if self.changes[changes..].iter().any(|&v| Some(v) == var) {
+        }
+        let roots = self.roots(lhs, env);
+        let changed = roots.iter().find(|root| {
+            let same = |var: usize| self.moves.shared.others(var).any(|other| other == root.var);
+            self.changes[changes..]
+                .iter()
+                .any(|&var| var == root.var || same(var))
+        });
+        if let Some(name) = changed.map(|root| root.name.clone()) {
             self.error(
                 "MVS_ALIASING_VIOLATION",
                 &f.name,

@@ -180,8 +180,8 @@ fn a_condition_reads_the_program_and_changes_nothing() {
             "11",
         ),
         (
-            "fn f(ch: Channel<u64>, s: str) -> u64 ensures { ch.len() + Str.len(Str.trim(s)) == old(ch).len() + 1 } { ch.recv() }
-             fn main() -> u64 { let ch: Channel<u64> = Channel.new(); ch.send(42); f(ch, \"ab\") }",
+            "fn f(ch: Channel<u64>, s: str) -> u64 uses { Task } ensures { ch.len() + Str.len(Str.trim(s)) == old(ch).len() + 1 } { ch.recv() }
+             fn main() -> u64 uses { Task } { let ch: Channel<u64> = Channel.new(); ch.send(42); f(ch, \"ab\") }",
             "42",
         ),
         (
@@ -200,7 +200,7 @@ fn a_condition_reads_the_program_and_changes_nothing() {
         ),
         (
             "fn f(v: Vec<u64>, s: str) ensures { Str.len(Str.trim(s)) == 1 && old(v).len() == [1, 2].len() } {}
-             fn main() -> u64 { let live = Mem.live_allocs(); f([1, 2], \"a\"); Mem.live_allocs() - live }",
+             fn main() -> u64 uses { Mem } { let live = Mem.live_allocs(); f([1, 2], \"a\"); Mem.live_allocs() - live }",
             "0",
         ),
         (
@@ -249,7 +249,7 @@ fn a_condition_reads_the_program_and_changes_nothing() {
             "0",
         ),
     ] {
-        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        let source = format!("module m\nfn main() -> u64 uses {{ Mem }} {{ {body} }}");
         engines::runs(&source, engines::ALL, value);
     }
 }

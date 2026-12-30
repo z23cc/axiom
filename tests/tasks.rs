@@ -108,8 +108,8 @@ fn a_task_waits_for_a_message_that_comes_later() {
 fn a_spawn_can_be_in_the_tail_of_a_function() {
     runs(
         "module m
-         fn go(k: u64, c: Channel<u64>) -> u64 { if k == 2 { spawn { c.send(5); } 1 } else { 0 } }
-         fn main() -> u64 { let c = Channel<u64>.new(); go(2, c) + c.recv() }",
+         fn go(k: u64, c: Channel<u64>) -> u64 uses { Task } { if k == 2 { spawn { c.send(5); } 1 } else { 0 } }
+         fn main() -> u64 uses { Task } { let c = Channel<u64>.new(); go(2, c) + c.recv() }",
         ALL,
         "6",
     );
@@ -146,7 +146,7 @@ fn a_spawn_can_be_in_the_block_of_any_expression() {
             &format!(
                 "module m
                  fn id(x: u64, y: u64) -> u64 {{ x * 10 + y }}
-                 fn main() -> u64 {{ let c = Channel<u64>.new(); let k = 3; {body} }}"
+                 fn main() -> u64 uses {{ Task }} {{ let c = Channel<u64>.new(); let k = 3; {body} }}"
             ),
             ALL,
             value,
@@ -163,10 +163,10 @@ fn a_task_gets_what_a_match_arm_binds_with_its_type() {
         runs(
             &format!(
                 "module m
-                 fn go(k: {key}, c: Channel<i64>) -> u64 {{
+                 fn go(k: {key}, c: Channel<i64>) -> u64 uses {{ Task }} {{
                      match k {{ {arms} if x < 0 {{ spawn {{ c.send(x / 2); }} 1 }} else {{ 0 }} }}
                  }}
-                 fn main() -> u64 {{
+                 fn main() -> u64 uses {{ Task }} {{
                      let c = Channel<i64>.new(); let r = go({value}, c);
                      if c.recv() == -4 {{ r }} else {{ 99 }}
                  }}"
@@ -182,7 +182,7 @@ fn a_task_gets_the_fields_that_a_struct_has_at_the_spawn() {
     runs(
         "module m
          struct S { a: u64, b: f64, c: bool, d: i64, e: u64, f: u64 }
-         fn main() -> u64 {
+         fn main() -> u64 uses { Task } {
              let c = Channel<u64>.new();
              let mut s = S { a: 1, b: 2.5, c: true, d: -3, e: 4, f: 5 };
              let r = if s.c {
@@ -201,13 +201,13 @@ fn a_task_gets_the_fields_that_a_struct_has_at_the_spawn() {
 fn a_task_can_spawn_in_an_expression() {
     runs(
         "module m
-         fn go(c: Channel<u64>, k: u64) -> u64 {
+         fn go(c: Channel<u64>, k: u64) -> u64 uses { Task } {
              if k > 0 {
                  spawn { let r = if k == 2 { spawn { c.send(k + 1); } 4 } else { 0 }; c.send(r); }
                  1
              } else { 0 }
          }
-         fn main() -> u64 { let c = Channel<u64>.new(); go(c, 2) * 100 + c.recv() + c.recv() }",
+         fn main() -> u64 uses { Task } { let c = Channel<u64>.new(); go(c, 2) * 100 + c.recv() + c.recv() }",
         ALL,
         "107",
     );
@@ -218,11 +218,11 @@ fn a_task_keeps_its_channel_alive_after_the_function_returns() {
     // One allocation is live when `go` has returned, and none when the task has ended.
     runs(
         "module m
-         fn go(k: u64, gate: Channel<u64>, out: Channel<u64>) -> u64 {
+         fn go(k: u64, gate: Channel<u64>, out: Channel<u64>) -> u64 uses { Task } {
              let c = Channel<u64>.new();
              if k == 2 { spawn { gate.recv(); c.send(k + 6); out.send(c.recv()); } 1 } else { 0 }
          }
-         fn main() -> u64 {
+         fn main() -> u64 uses { Task, Mem } {
              let gate = Channel<u64>.new(); let out = Channel<u64>.new();
              let l0 = Mem.live_allocs(); let r = go(2, gate, out); let held = Mem.live_allocs() - l0;
              gate.send(0); Task.join_all();
@@ -286,7 +286,7 @@ fn a_task_gets_a_variable_of_every_type_that_the_compiler_can_find() {
             "1",
         ),
         (
-            "fn go(first: bool) -> u64 {
+            "fn go(first: bool) -> u64 uses { Task } {
                  let x = if first { return 1; } else { return 2; }; spawn { let y = x; } 0
              }",
             "go(true) * 10 + go(false)",
@@ -302,7 +302,7 @@ fn a_task_gets_a_variable_of_every_type_that_the_compiler_can_find() {
             "1",
         ),
     ] {
-        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        let source = format!("module m\n{items}\nfn main() -> u64 uses {{ Task }} {{ {body} }}");
         runs(&source, ALL, value);
     }
 }
@@ -312,7 +312,7 @@ fn a_loop_with_a_spawn_reads_the_elements_from_before_the_loop() {
     runs(
         "module m
          struct P { a: u64, b: u64 }
-         fn main() -> u64 {
+         fn main() -> u64 uses { Task } {
              let c = Channel<u64>.new(); let mut n: u64 = 0;
              let mut v = Vec<i64>.new(); v.push(-8); v.push(-3);
              for x in v {
@@ -357,9 +357,9 @@ fn a_spawn_in_a_server_block_can_take_a_vector_of_the_function() {
             &format!(
                 "module m
                  fn mk(n: u64) -> Vec<u64> {{ let mut v = Vec.new(); v.push(n); v }}
-                 fn eat(take v: Vec<u64>, c: Channel<u64>) {{ c.send(v.get(0)); }}
-                 @client fn go(k: u64, c: Channel<u64>) -> u64 {{ let v = mk(k); @server {{ {block} }} }}
-                 fn main() -> u64 {{ let c = Channel<u64>.new(); let mut s: u64 = 0; {body} s }}"
+                 fn eat(take v: Vec<u64>, c: Channel<u64>) uses {{ Task }} {{ c.send(v.get(0)); }}
+                 @client fn go(k: u64, c: Channel<u64>) -> u64 uses {{ Net, Task }} {{ let v = mk(k); @server {{ {block} }} }}
+                 fn main() -> u64 uses {{ Net, Task }} {{ let c = Channel<u64>.new(); let mut s: u64 = 0; {body} s }}"
             ),
             ALL,
             value,

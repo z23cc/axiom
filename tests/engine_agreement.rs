@@ -66,7 +66,7 @@ fn a_run_that_uses_up_its_steps_is_inconclusive() {
     assert!(err.contains("Inconclusive"), "{err}");
 
     let product = "module m
-        fn main() -> u64 { if Gpu.matmul_f32(400) > 0.0 { 1 } else { 0 } }";
+        fn main() -> u64 uses { Gpu } { if Gpu.matmul_f32(400) > 0.0 { 1 } else { 0 } }";
     let (_, err) = support::cli(product, &["run"], 3);
     assert!(err.contains("Inconclusive"), "{err}");
 }
@@ -374,7 +374,7 @@ fn console_print_writes_the_same_bytes_on_every_engine() {
 #[test]
 fn par_for_covers_a_range_that_ends_at_the_largest_integer() {
     let source = "module near
-        fn main() -> u64 {
+        fn main() -> u64 uses { Task } {
             let mut n = 0;
             par_for i in 18446744073709549614..18446744073709551615 reduce(+: n) { n = n + 1; }
             n
@@ -382,7 +382,7 @@ fn par_for_covers_a_range_that_ends_at_the_largest_integer() {
     runs(source, ALL, "2001");
     stops_native(
         "module wide
-         fn main() -> u64 {
+         fn main() -> u64 uses { Task } {
              let v = [1, 2, 3];
              let mut n = 0;
              par_for i in 0..18446744073709551615 reduce(+: n) { n = n + v[i]; }
@@ -585,10 +585,8 @@ fn a_generic_result_and_a_closure_can_be_compared() {
             "let n: i64 = -7; let v = all(n); if v[1] == n { 1 } else { 0 }",
             1,
         ),
-        // The closure changes only its own copy of `a`.
         (
-            "let mut a = [1, 2];
-             if a != ap(|x| if x > 0 { a = [x]; x } else { 0 }) { a[0] } else { 9 }",
+            "let a = [1, 2]; if a != ap(|x| x + a[0]) { a[0] } else { 9 }",
             1,
         ),
     ] {
@@ -964,7 +962,7 @@ fn a_crc_loop_keeps_the_fault_of_its_condition() {
 fn the_result_of_a_parallel_loop_can_overflow() {
     stops(
         "module reduce
-         fn main() -> u64 {
+         fn main() -> u64 uses { Task } {
              let mut x: u64 = 0;
              par_for i in 0..1 reduce(+%: x) { x = x +% 18446744073709551615; }
              x + 1
@@ -1416,7 +1414,7 @@ fn threads_can_share_a_memo_table() {
         );
     }
     source +=
-        &format!("fn main() -> u64 {{ let n: u64 = 65536; let mut bad: u64 = 0;\n{loops} bad }}");
+        &format!("fn main() -> u64 uses {{ Task }} {{ let n: u64 = 65536; let mut bad: u64 = 0;\n{loops} bad }}");
     let compiled: Vec<_> = ALL[1..]
         .iter()
         .filter(|args| !args.contains(&"--fast"))
@@ -2029,10 +2027,10 @@ fn par_for_and_parallel_work_in_methods() {
     agree(
         r#"module m
 struct A { n: u64 }
-impl A { fn go(self) -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { v.set(i, i + 5); } v.get(0) + v.get(1) * 10 + self.n } }
-trait T { fn t(self) -> u64; }
-impl T for A { fn t(self) -> u64 { parallel { let q = self.n; } self.n + 1 } }
-fn main() -> u64 { let a = A { n: 100 }; a.go() + a.t() }
+impl A { fn go(self) -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { v.set(i, i + 5); } v.get(0) + v.get(1) * 10 + self.n } }
+trait T { fn t(self) -> u64 uses { Task }; }
+impl T for A { fn t(self) -> u64 uses { Task } { parallel { let q = self.n; } self.n + 1 } }
+fn main() -> u64 uses { Task } { let a = A { n: 100 }; a.go() + a.t() }
 "#,
         266,
     );
@@ -2042,14 +2040,14 @@ fn main() -> u64 { let a = A { n: 100 }; a.go() + a.t() }
 fn a_try_in_a_par_for_ends_the_turn_and_a_return_in_its_range_the_function() {
     agree(
         r#"module m
-fn f(n: u64) -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v.set(i, 7); } v.get(0) + v.get(1) }
-fn main() -> u64 { f(0) * 100 + f(2) }
+fn f(n: u64) -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v.set(i, 7); } v.get(0) + v.get(1) }
+fn main() -> u64 uses { Task } { f(0) * 100 + f(2) }
 "#,
         4214,
     );
     agree(
         r#"module m
-fn main() -> u64 { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { let f = |x| if x == 0 { return 10; } else { x }; v.set(i, f(i)); } v.get(0) + v.get(1) }
+fn main() -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { let f = |x| if x == 0 { return 10; } else { x }; v.set(i, f(i)); } v.get(0) + v.get(1) }
 "#,
         11,
     );
@@ -2081,7 +2079,7 @@ fn main() -> u64 uses { Task } { value(f(3)) * 10 + value(f(1)) }
 fn uncalled_wasm_only_errors_do_not_block_build() {
     for (bad_fn, reason) in [
         (
-            "fn bad(p: P) -> u64 { Mem.live_allocs() + p.a }",
+            "fn bad(p: P) -> u64 uses { Mem } { Mem.live_allocs() + p.a }",
             "is not available on Wasm",
         ),
         (
@@ -3066,9 +3064,9 @@ fn a_fault_of_the_value_comes_before_the_one_of_the_index() {
     assert!(err.contains("div_by_zero"), "{out}{err}");
 }
 
-/// The same order holds for a closure that changes something, and in each round of a loop.
+/// The same order holds for a closure, and in each round of a loop.
 #[test]
-fn a_closure_that_changes_something_reads_before_the_later_arguments() {
+fn a_closure_reads_before_the_later_arguments() {
     let items = "struct Pair { x: u64, y: u64 }
          fn ap(f: fn(u64) -> u64, x: u64) -> u64 { f(1) + x }
          fn size(f: fn(u64) -> u64, v: Vec<u64>) -> u64 { f(1) + v.len() }
@@ -3079,10 +3077,10 @@ fn a_closure_that_changes_something_reads_before_the_later_arguments() {
          fn set(mut n: u64) -> u64 { n = 50; 3 }";
     for (body, value) in [
         (
-            "let mut w = [1]; let mut s = Pair { x: 10, y: 20 };
-             let r = ap(|x| if true { w.push(s.x + x); s.x } else { 0 }, renew(mut s));
+            "let mut s = Pair { x: 10, y: 20 };
+             let r = ap(|x| s.x + x, renew(mut s));
              r * 1000 + s.x",
-            10099,
+            11099,
         ),
         (
             "let r = five(lg(mut c, 1), |x| x + c, lg(mut c, 2), |x| x * 2 + c, lg(mut c, 3));
@@ -3091,12 +3089,10 @@ fn a_closure_that_changes_something_reads_before_the_later_arguments() {
         ),
         // The first round reads 1 and the second one 50.
         (
-            "let mut w = [1]; let mut n = 1; let mut i = 0;
-             while i < 3 && ap(|x| if true { w.push(x); x + n } else { 0 }, set(mut n)) < 20 {
-                 i += 1;
-             }
-             i * 10 + w.len()",
-            13,
+            "let mut n = 1; let mut i = 0;
+             while i < 3 && ap(|x| x + n, set(mut n)) < 20 { i += 1; }
+             i",
+            1,
         ),
         (
             "let mut n = 1; let mut i = 0; let mut t = 0;

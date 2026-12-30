@@ -23,7 +23,9 @@ fn twice(f: fn(u64) -> u64) -> u64 { f(1) + f(2) }
 /// its value and leaves no allocation.
 fn no_leaks(cases: &[(&str, u64)]) -> String {
     let bodies: String = (cases.iter().enumerate())
-        .map(|(nth, (body, _))| format!("fn case_{nth}() -> u64 {{ let mut s = 0; {body} s }}\n"))
+        .map(|(nth, (body, _))| {
+            format!("fn case_{nth}() -> u64 uses {{ Task }} {{ let mut s = 0; {body} s }}\n")
+        })
         .collect();
     let checks: String = (cases.iter().enumerate())
         .map(|(nth, (_, value))| {
@@ -35,7 +37,7 @@ fn no_leaks(cases: &[(&str, u64)]) -> String {
         })
         .collect();
     let count = cases.len();
-    format!("module m\n{FNS}{bodies}fn main() -> u64 uses {{ Mem }} {{ {checks} {count} }}")
+    format!("module m\n{FNS}{bodies}fn main() -> u64 uses {{ Mem, Task }} {{ {checks} {count} }}")
 }
 
 fn all_free(cases: &[(&str, u64)]) {
@@ -46,7 +48,7 @@ fn all_free(cases: &[(&str, u64)]) {
 /// The lines that `main` prints, before the report of the engine.
 fn prints(body: &str, lines: &[&str]) {
     prints_and_gives(
-        &format!("fn main() -> u64 uses {{ Console }} {{ {body} 7 }}"),
+        &format!("fn main() -> u64 uses {{ Console, Task }} {{ {body} 7 }}"),
         lines,
         "7",
     );
@@ -234,16 +236,16 @@ fn a_server_block_drops_each_value_once() {
         struct G { id: u64 }
         impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
         fn eat(take g: G) -> u64 uses { Console } { g.id }
-        @client fn takes(k: u64) -> u64 uses { Console } {
+        @client fn takes(k: u64) -> u64 uses { Console, Net } {
             let g = G { id: k }; let n = @server { eat(take g) }; n + 1
         }
-        @client fn makes(k: u64) -> u64 uses { Console } {
+        @client fn makes(k: u64) -> u64 uses { Console, Net } {
             let g = G { id: k }; @server { let s = G { id: k + 1 }; g.id + s.id }
         }
-        @client fn can_take(k: u64) -> u64 uses { Console } {
+        @client fn can_take(k: u64) -> u64 uses { Console, Net } {
             let g = G { id: k }; let n = @server { if k > 20 { eat(take g) } else { 0 } }; n + 1
         }
-        fn main() -> u64 uses { Console } { takes(10) + makes(20) + can_take(30) + can_take(4) }";
+        fn main() -> u64 uses { Console, Net } { takes(10) + makes(20) + can_take(30) + can_take(4) }";
     for args in engines::ALL {
         let (out, _) = cli(source, args, 0);
         let printed: Vec<&str> = (out.lines())
@@ -333,7 +335,7 @@ fn a_return_in_a_par_for_frees_what_the_turn_has_made() {
 #[test]
 fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
     prints_and_gives(
-        "fn main() -> u64 uses { Console } {
+        "fn main() -> u64 uses { Console, Task } {
              let g = G { id: 3 };
              par_for i in 0..4 { for j in 0..3 { if j == 1 { return 9; } } }
              par_for i in 0..4 { return 9; }

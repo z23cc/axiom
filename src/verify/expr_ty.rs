@@ -198,11 +198,45 @@ pub(crate) fn fold_ty(
 
 type Subst = BTreeMap<String, TypeExpr>;
 
+/// Tells the type of the argument with this number, or what it returns if it is a callback that
+/// gets values of these types.
+type ArgTys<'f> = dyn FnMut(usize, Option<Vec<TypeExpr>>) -> Option<TypeExpr> + 'f;
+
+/// The types of the values that a callback gets if its parameters have the types `takes`.
+pub(crate) fn callback_gets(takes: &[TypeExpr], known: &Subst) -> Vec<TypeExpr> {
+    let gets = takes.iter().map(|ty| loaded_ty(subst_type_expr(ty, known)));
+    gets.collect()
+}
+
 /// Whether `ty` has one of the `type_params` that are not `known`.
 pub(crate) fn is_open(ty: &TypeExpr, type_params: &[String], known: &Subst) -> bool {
     let unknown = type_params.iter().filter(|tp| !known.contains_key(*tp));
     let blank: Subst = unknown.map(|tp| (tp.clone(), TypeExpr::Unit)).collect();
     !blank.is_empty() && subst_type_expr(ty, &blank) != *ty
+}
+
+/// Which of the parameters `left` of a call can decide the next of its `type_params`. The values
+/// decide what a callback gets, and that decides what it returns, also for a callback before it. A
+/// callback that gets a value of a type which nothing decides gets `u64`, and `known` says so.
+pub(crate) fn next_param(left: &[&TypeExpr], type_params: &[String], known: &mut Subst) -> usize {
+    if type_params.is_empty() {
+        return 0;
+    }
+    let gets = |param: &TypeExpr| param.fn_signature().map_or(Vec::new(), |(takes, _)| takes);
+    let is_fn = |param: &&TypeExpr| matches!(param, TypeExpr::Fn { .. });
+    let is_ready =
+        |param: &&TypeExpr| !(gets(param).iter()).any(|ty| is_open(ty, type_params, known));
+    let next = left.iter().position(|param| !is_fn(param));
+    if let Some(next) = next.or_else(|| left.iter().position(is_ready)) {
+        return next;
+    }
+    for tp in type_params {
+        let this = std::slice::from_ref(tp);
+        if gets(left[0]).iter().any(|ty| is_open(ty, this, known)) {
+            known.insert(tp.clone(), TypeExpr::U64);
+        }
+    }
+    0
 }
 
 struct Signature {
@@ -224,6 +258,15 @@ impl Signature {
     fn of_method(f: &FnDef) -> Self {
         let has_self = f.params.first().is_some_and(|p| p.name == "self");
         Self::new(f, &f.params[usize::from(has_self)..])
+    }
+
+    fn with(&self, subst: &Subst) -> Self {
+        let params = self.params.iter().map(|ty| subst_type_expr(ty, subst));
+        Signature {
+            type_params: self.type_params.clone(),
+            params: params.collect(),
+            ret: subst_type_expr(&self.ret, subst),
+        }
     }
 }
 
@@ -568,24 +611,17 @@ impl DeclaredTypes {
     }
 
     /// What a method of `owner`, a type name, returns.
-    fn method(
-        &self,
-        owner: &str,
-        method: &str,
-        args: &mut dyn FnMut() -> Vec<Option<TypeExpr>>,
-    ) -> Option<TypeExpr> {
-        self.find_method(owner, method, |sig, subst| {
-            Some(subst_type_expr(&self.returned(sig, args)?, subst))
-        })
+    fn method(&self, owner: &str, method: &str, args: &mut ArgTys) -> Option<TypeExpr> {
+        self.find_method(owner, method, |sig| self.returned(sig, args))
     }
 
     /// The first answer of `get` for a method of `owner` with this name. The arguments of `owner`
-    /// give the types of the second parameter of `get`.
+    /// are in the signature that `get` gets.
     fn find_method<R>(
         &self,
         owner: &str,
         method: &str,
-        mut get: impl FnMut(&Signature, &Subst) -> Option<R>,
+        mut get: impl FnMut(&Signature) -> Option<R>,
     ) -> Option<R> {
         let (base, owner_args) = match parse_generic_inst_str(owner) {
             Some((base, args)) => (base, args),
@@ -604,7 +640,7 @@ impl DeclaredTypes {
                     (subst_type_expr(&m.target, &subst) == subst_type_expr(&owner, &subst))
                         .then_some(())?;
                 }
-                get(&m.sig, &subst)
+                get(&m.sig.with(&subst))
             })
     }
 
@@ -624,88 +660,80 @@ impl DeclaredTypes {
             .then(|| of_self(ret, &TypeExpr::Named(type_param.into())))
     }
 
-    fn returned(
-        &self,
-        sig: &Signature,
-        args: &mut dyn FnMut() -> Vec<Option<TypeExpr>>,
-    ) -> Option<TypeExpr> {
+    fn returned(&self, sig: &Signature, args: &mut ArgTys) -> Option<TypeExpr> {
         if sig.type_params.is_empty() {
             return Some(sig.ret.clone());
         }
-        let mut subst = self
-            .type_args(&sig.type_params, (&sig.params, &sig.ret), &args())
-            .ok()?;
+        let known = self.type_args_by(&sig.type_params, (&sig.params, &sig.ret), args);
+        let mut subst = known.ok()?;
         for tp in &sig.type_params {
             subst.entry(tp.clone()).or_insert(TypeExpr::U64);
         }
         Some(subst_type_expr(&sig.ret, &subst))
     }
 
-    /// `callbacks` for a call of `sig` with arguments of types `args`.
-    fn callbacks_of(
-        &self,
-        sig: &Signature,
-        owner: &Subst,
-        args: &[Option<TypeExpr>],
-    ) -> Vec<Option<Takes>> {
-        let known = self.type_args(&sig.type_params, (&sig.params, &sig.ret), args);
-        let mut known = known.unwrap_or_else(|partial| partial);
-        known.extend(owner.clone());
-        let closed = |ty: &TypeExpr| {
-            (!is_open(ty, &sig.type_params, &known)).then(|| subst_type_expr(ty, &known))
-        };
+    /// `callbacks` for a call of `sig` with the arguments `args`.
+    fn callbacks_of(&self, sig: &Signature, args: &mut ArgTys) -> Vec<Option<Takes>> {
+        let known = self.type_args_by(&sig.type_params, (&sig.params, &sig.ret), args);
+        let known = known.unwrap_or_else(|partial| partial);
         let callback = |param: &TypeExpr| {
-            let (params, _) = param.fn_signature()?;
-            Some(params.iter().map(closed).collect())
+            let (takes, _) = param.fn_signature()?;
+            let decided = takes
+                .iter()
+                .map(|ty| !is_open(ty, &sig.type_params, &known));
+            let gets = callback_gets(&takes, &known).into_iter().zip(decided);
+            Some(gets.map(|(ty, decided)| decided.then_some(ty)).collect())
         };
         sig.params.iter().map(callback).collect()
     }
 
-    /// The types that a call with arguments of types `args` gives to `type_params`. A type
-    /// parameter that no parameter mentions, or only what a function returns, can get none. `Err`
-    /// holds what is known when an argument that decides one of the others has an unknown or a
-    /// wrong type.
+    /// The types that a call with the arguments `args` gives to `type_params`. A type parameter that
+    /// no parameter mentions can get none. `Err` holds what is known when an argument that decides
+    /// one of the others has an unknown or a wrong type.
     pub(crate) fn type_args(
         &self,
         type_params: &[String],
+        sig: (&[TypeExpr], &TypeExpr),
+        args: &[CallArg],
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Result<Subst, Subst> {
+        let mut typer = self.typer(outer);
+        self.type_args_by(type_params, sig, &mut |nth, gets| {
+            typer.arg(args, nth, gets)
+        })
+    }
+
+    fn type_args_by(
+        &self,
+        type_params: &[String],
         (params, ret): (&[TypeExpr], &TypeExpr),
-        args: &[Option<TypeExpr>],
+        args: &mut ArgTys,
     ) -> Result<Subst, Subst> {
         let mut subst = Subst::new();
         let mut complete = true;
-        let (fns, values): (Vec<_>, Vec<_>) =
-            (params.iter().zip(args)).partition(|(param, _)| matches!(param, TypeExpr::Fn { .. }));
-        for (param, arg) in values {
-            let open = |s: &Subst| {
-                type_params
-                    .iter()
-                    .any(|tp| !s.contains_key(tp) && mentions(param, tp))
-            };
-            if !open(&subst) {
+        let mut left: Vec<_> = params.iter().enumerate().collect();
+        while !left.is_empty() {
+            let types: Vec<_> = left.iter().map(|(_, param)| *param).collect();
+            let (nth, param) = left.remove(next_param(&types, type_params, &mut subst));
+            let callback = param.fn_signature();
+            let decides = callback.as_ref().map_or(param, |(_, ret)| ret);
+            if !is_open(decides, type_params, &subst) {
                 continue;
             }
-            let arg = arg.as_ref().map(|arg| match arg {
+            let gets = callback
+                .as_ref()
+                .map(|(takes, _)| callback_gets(takes, &subst));
+            let found = args(nth, gets).map(|ty| match ty {
                 // A value of a generic enum. Its type names the enum, not the variant.
-                TypeExpr::Typestate(inst, _) if inst.contains('<') => TypeExpr::Named(inst.clone()),
+                TypeExpr::Typestate(inst, _) if inst.contains('<') => TypeExpr::Named(inst),
                 // An alias would make `f(x: Id)` and `f(x: u64)` two functions, and would put
                 // its predicate on every result of type `T`.
-                arg => self.aliases.expand(arg),
+                ty => self.aliases.expand(&ty),
             });
-            if let Some(arg) = arg {
-                unify_type_params(param, &arg, type_params, &mut subst);
+            if let Some(found) = found {
+                unify_type_params(decides, &found, type_params, &mut subst);
             }
-            complete &= !open(&subst);
-        }
-        // The values decide what a closure gets. That decides what it returns.
-        for (param, arg) in fns {
-            let sig = arg.as_ref().and_then(closure_sig);
-            if let (Some((takes, ret)), Some((_, returned))) = (param.fn_signature(), sig) {
-                let takes = takes.iter().map(|ty| subst_type_expr(ty, &subst));
-                let takes = takes.enumerate().map(|(nth, ty)| (closure_param(nth), ty));
-                if let Some(returned) = self.at_call(&returned, &takes.collect()) {
-                    unify_type_params(&ret, &returned, type_params, &mut subst);
-                }
-            }
+            complete &= !is_open(decides, type_params, &subst);
         }
         // Only a function that gives a value back as it is keeps its variant. In another type, or
         // next to a second value of this type, any variant can stand.
@@ -1094,23 +1122,23 @@ impl<'e> Typer<'_, 'e> {
             ("assert", [_]) | ("assert_eq", [_, _]) => return Some(TypeExpr::Unit),
             _ => {}
         }
-        self.returned(callee, |typer| typer.arg_tys(args))
+        self.returned(callee, |typer, nth, gets| typer.arg(args, nth, gets))
     }
 
     /// What `callee` returns for arguments of these types.
     fn returned(
         &mut self,
         callee: &str,
-        args: impl Fn(&mut Self) -> Vec<Option<TypeExpr>>,
+        mut args: impl FnMut(&mut Self, usize, Option<Vec<TypeExpr>>) -> Option<TypeExpr>,
     ) -> Option<TypeExpr> {
         let types = self.types;
         let var = self.var(callee);
         if hides_fn(&var) {
-            let (_, ret) = closure_sig(&var??)?;
+            let (takes, ret) = closure_sig(&var??)?;
             let mut params = Subst::new();
-            for (nth, arg) in args(self).into_iter().enumerate() {
+            for nth in 0..takes.len() {
                 let param = closure_param(nth);
-                match arg {
+                match args(self, nth, None) {
                     Some(arg) => drop(params.insert(param, arg)),
                     None if mentions(&ret, &param) => return None,
                     None => {}
@@ -1122,7 +1150,7 @@ impl<'e> Typer<'_, 'e> {
             });
         }
         if let Some(sig) = types.fns.get(callee) {
-            return types.returned(sig, &mut || args(self));
+            return types.returned(sig, &mut |nth, gets| args(self, nth, gets));
         }
         if let Some(f) = types.extern_fn(callee) {
             return Some(match &f.ret_ty {
@@ -1141,8 +1169,7 @@ impl<'e> Typer<'_, 'e> {
                 if hides_fn(&self.var(callee)) {
                     return None;
                 }
-                let args = self.arg_tys(args);
-                return Some(types.callbacks_of(sig, &Subst::new(), &args));
+                return Some(types.callbacks_of(sig, &mut |nth, gets| self.arg(args, nth, gets)));
             }
             Expr::MethodCall {
                 receiver,
@@ -1169,11 +1196,9 @@ impl<'e> Typer<'_, 'e> {
                 _ => Vec::new(),
             });
         }
-        let arg_tys = self.arg_tys(args);
-        let of_owner = |owner: &str| {
-            types.find_method(owner, method, |sig, subst| {
-                Some(types.callbacks_of(sig, subst, &arg_tys))
-            })
+        let args = &mut |nth, gets| self.arg(args, nth, gets);
+        let mut of_owner = |owner: &str| {
+            types.find_method(owner, method, |sig| Some(types.callbacks_of(sig, args)))
         };
         match &receiver {
             TypeExpr::Named(owner) => of_owner(owner),
@@ -1184,8 +1209,18 @@ impl<'e> Typer<'_, 'e> {
         }
     }
 
-    fn arg_tys(&mut self, args: &'e [CallArg]) -> Vec<Option<TypeExpr>> {
-        args.iter().map(|a| self.expr(&a.expr)).collect()
+    /// See `ArgTys`.
+    fn arg(
+        &mut self,
+        args: &'e [CallArg],
+        nth: usize,
+        gets: Option<Vec<TypeExpr>>,
+    ) -> Option<TypeExpr> {
+        let arg = &args.get(nth)?.expr;
+        match gets {
+            Some(gets) => self.returned_by(arg, gets),
+            None => self.expr(arg),
+        }
     }
 
     fn method_call_on_ty(
@@ -1200,17 +1235,15 @@ impl<'e> Typer<'_, 'e> {
                 return self.pipeline_method(elem, method, args);
             }
         }
+        let args = &mut |nth, gets| self.arg(args, nth, gets);
         match types.resolve(&ty) {
             TypeExpr::Str => container_method_ty("str", method),
             TypeExpr::Named(owner) => lowered_method_ty(owner, method)
-                .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
+                .or_else(|| types.method(owner, method, args))
                 .or_else(|| types.bound_method(owner, method)),
             TypeExpr::Typestate(owner, arg) => types
-                .method(owner, method, &mut || self.arg_tys(args))
-                .or_else(|| {
-                    let owner = format!("{owner}<{arg}>");
-                    types.method(&owner, method, &mut || self.arg_tys(args))
-                }),
+                .method(owner, method, args)
+                .or_else(|| types.method(&format!("{owner}<{arg}>"), method, args)),
             _ => None,
         }
     }
@@ -1223,8 +1256,9 @@ impl<'e> Typer<'_, 'e> {
     ) -> Option<TypeExpr> {
         match (method, args) {
             ("map", [f]) => {
-                let ret = self.returned_by(&f.expr, [elem]);
-                Some(pipeline_ty(&ret.unwrap_or(TypeExpr::U64)))
+                let ret = self.returned_by(&f.expr, vec![elem]);
+                let ret = ret.unwrap_or(TypeExpr::U64);
+                Some(pipeline_ty(self.types.resolve(&ret)))
             }
             ("filter" | "collect", _) => Some(pipeline_ty(&elem)),
             ("sum", _) => Some(elem),
@@ -1235,8 +1269,8 @@ impl<'e> Typer<'_, 'e> {
                 let init = self.expr(&init.expr)?;
                 let init = self.types.resolve(&init).clone();
                 let returned = |acc: &TypeExpr| {
-                    let ret = self.returned_by(&f.expr, [acc.clone(), elem.clone()]);
-                    ret.unwrap_or_else(|| acc.clone())
+                    let ret = self.returned_by(&f.expr, vec![acc.clone(), elem.clone()]);
+                    ret.map_or_else(|| acc.clone(), |ret| self.types.resolve(&ret).clone())
                 };
                 Some(fold_ty(init, returned).unwrap_or(TypeExpr::U64))
             }
@@ -1244,30 +1278,21 @@ impl<'e> Typer<'_, 'e> {
         }
     }
 
-    /// The resolved type that the closure `f` returns for parameters of types `params`.
-    fn returned_by<const N: usize>(
-        &mut self,
-        f: &'e Expr,
-        params: [TypeExpr; N],
-    ) -> Option<TypeExpr> {
-        let params = params.map(Some);
-        let ret = match f {
-            Expr::Closure {
-                params: names,
-                body,
-                ..
-            } => {
+    /// What the callback `f` returns if it gets values of the types `gets`.
+    fn returned_by(&mut self, f: &'e Expr, gets: Vec<TypeExpr>) -> Option<TypeExpr> {
+        match f {
+            Expr::Closure { params, body, .. } => {
                 let outer = self.locals.len();
-                let typed = names.iter().map(String::as_str).zip(params);
-                self.locals.extend(typed);
+                let gets = gets.into_iter().map(Some);
+                self.locals
+                    .extend(params.iter().map(String::as_str).zip(gets));
                 let ret = self.expr(body);
                 self.locals.truncate(outer);
-                ret?
+                ret
             }
-            Expr::Var(name, _) => self.returned(name, |_| params.to_vec())?,
-            _ => return None,
-        };
-        Some(self.types.resolve(&ret).clone())
+            Expr::Var(name, _) => self.returned(name, |_, nth, _| gets.get(nth).cloned()),
+            _ => None,
+        }
     }
 
     fn method_call(
@@ -1294,7 +1319,8 @@ impl<'e> Typer<'_, 'e> {
         if let Some(ty) = self.var(receiver) {
             return self.method_call_on_ty(ty?, method, args);
         }
-        if let Some(ty) = types.method(receiver, method, &mut || self.arg_tys(args)) {
+        let args = &mut |nth, gets| self.arg(args, nth, gets);
+        if let Some(ty) = types.method(receiver, method, args) {
             return Some(ty);
         }
         if types.effects.contains_key(receiver) {
@@ -1471,7 +1497,7 @@ pub(crate) fn lowered_method_ty(container: &str, method: &str) -> Option<TypeExp
 }
 
 pub(crate) fn table_method_ty(table: &str, method: &str) -> Option<TypeExpr> {
-    super::builtins::lookup("Table", method, false).map(|op| op.result(table))
+    super::builtins::lookup(super::builtins::TABLE, method, false).map(|op| op.result(table))
 }
 
 pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
@@ -1487,11 +1513,16 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
         return Some(TypeExpr::U64);
     }
     let elem = container.strip_prefix("Vec<")?.strip_suffix('>')?;
-    Some(match elem {
-        "u8" => TypeExpr::U64,
-        "f32" => TypeExpr::F64,
-        _ => TypeExpr::parse(elem),
-    })
+    Some(loaded_ty(TypeExpr::parse(elem)))
+}
+
+/// The type of a value that comes out of a vector which keeps it as a `ty`.
+fn loaded_ty(ty: TypeExpr) -> TypeExpr {
+    match ty {
+        TypeExpr::Named(n) if n == "u8" => TypeExpr::U64,
+        TypeExpr::Named(n) if n == "f32" => TypeExpr::F64,
+        ty => ty,
+    }
 }
 
 /// Which argument of `method` a vector keeps, or compares with its elements.

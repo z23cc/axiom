@@ -71,7 +71,11 @@ impl Checker<'_> {
                 continue;
             };
             let mut names = BTreeSet::new();
-            collect_free_vars_expr(&code.body, &code.params, &mut names);
+            collect_free_vars_expr(
+                &code.body,
+                &code.params.iter().cloned().collect(),
+                &mut names,
+            );
             let mut changed = Changed(BTreeSet::new());
             collect_expr_mutated_vars(&code.body, &mut changed);
             for name in &names {
@@ -386,7 +390,7 @@ impl Checker<'_> {
         self.check_spawn_expr_races(
             &code.body,
             &outer_vars,
-            &code.params,
+            &code.params.iter().cloned().collect(),
             &mut BTreeSet::new(),
             &code.env,
             fn_name,

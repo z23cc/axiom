@@ -261,8 +261,8 @@ fn wasi_parallel_and_parfor_print_same_as_interpreter() {
     use axiom::codegen_wasm::emit_wasi_module;
 
     for source in [
-        "module r1\nfn main() -> u64 uses {Console} { parallel { Console.print(1); Console.print(2); } 0 }",
-        "module r2\nfn main() -> u64 uses {Console} { let mut s: u64 = 0; par_for i in 0..100 reduce(+: s) { s += i; } Console.print(s); s }",
+        "module r1\nfn main() -> u64 uses {Console, Task} { parallel { Console.print(1); Console.print(2); } 0 }",
+        "module r2\nfn main() -> u64 uses {Console, Task} { let mut s: u64 = 0; par_for i in 0..100 reduce(+: s) { s += i; } Console.print(s); s }",
     ] {
         let (mut expected_lines, value) = interpreter_console(source);
         expected_lines.push(value);
@@ -449,7 +449,7 @@ fn parallel_keeps_its_scope() {
     use axiom::codegen_wasm::emit_wasi_module;
 
     engines::agree(
-        "module m\nfn main() -> u64 { let x = 10; parallel { let x = 99; } x }",
+        "module m\nfn main() -> u64 uses { Task } { let x = 10; parallel { let x = 99; } x }",
         10,
     );
 

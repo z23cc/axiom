@@ -4,7 +4,7 @@ use super::*;
 
 /// The operations of a table that leave it as it is.
 fn reads_table(method: &str) -> bool {
-    builtins::lookup("Table", method, false).is_some_and(|op| !op.mutates)
+    builtins::lookup(builtins::TABLE, method, false).is_some_and(|op| !op.mutates)
 }
 
 impl Checker<'_> {

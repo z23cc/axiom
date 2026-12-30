@@ -207,48 +207,57 @@ impl TypedWalk for Scan<'_> {
 mod tests {
     use super::*;
 
+    /// The `uses` of the functions that the compiler makes of `source`, by name.
+    fn helpers(source: &str) -> BTreeMap<String, Vec<String>> {
+        let mut m = crate::parser::parse_module(source).unwrap();
+        specialize_module(&mut m);
+        let fns = m.items.into_iter().filter_map(|item| match item {
+            Item::Fn(f) => Some((f.name, f.uses)),
+            _ => None,
+        });
+        fns.filter(|(name, _)| name.contains('$') || name.starts_with("__ax_spawn"))
+            .collect()
+    }
+
+    fn uses_of<'h>(helpers: &'h BTreeMap<String, Vec<String>>, start: &str) -> &'h [String] {
+        let mut found = helpers.iter().filter(|(name, _)| name.starts_with(start));
+        found
+            .next()
+            .unwrap_or_else(|| panic!("{start}: {helpers:?}"))
+            .1
+    }
+
     #[test]
     fn helpers_use_only_the_effects_of_their_bodies_and_callees() {
-        let mut m = crate::parser::parse_module(
+        let made = helpers(
             "module helpers
              effect E { fn read(x: u64) -> u64; }
-             fn sample(x: u64) -> u64 uses { E } { E.read(x) }
+             struct S { n: u64 }
+             impl S { fn get(self) -> u64 uses { E } { E.read(self.n) } }
+             fn sample(x: u64) -> u64 uses { E } { let s = S { n: x }; s.get() }
              fn read_clock() -> u64 uses { Clock } {
-                 handle sample(1) with E { read(x) => Clock.now() + x }
+                 handle sample(1) with E {
+                     read(x) => if x > 5 { return x; } else { Clock.now() + x }
+                 }
              }
              fn run(c: Channel) uses { Clock, Task, Console } {
                  Console.print(1);
                  spawn { arena { c.send(read_clock()); } }
              }",
-        )
-        .unwrap();
-        specialize_module(&mut m);
-        let find = |prefix: &str| {
-            m.items
-                .iter()
-                .find_map(|item| match item {
-                    Item::Fn(f) if f.name.starts_with(prefix) => Some(&f.uses),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        assert_eq!(find("__eff_E_read_"), &["Clock"]);
-        assert_eq!(find("sample__eff"), &["Clock"]);
-        assert_eq!(find("__ax_spawn_worker_"), &["Clock", "Task"]);
+        );
+        assert_eq!(uses_of(&made, "$closure_"), ["Clock"]);
+        assert_eq!(uses_of(&made, "S__get$copy_"), ["Clock"]);
+        assert_eq!(uses_of(&made, "sample$copy_"), ["Clock"]);
+        assert_eq!(uses_of(&made, "__ax_spawn_worker_"), ["Clock", "Task"]);
     }
 
     #[test]
-    fn hof_substitution_propagates_callback_effects() {
-        let mut m = crate::parser::parse_module(
+    fn a_copy_has_the_effects_of_its_callback() {
+        let made = helpers(
             "module helpers
              fn run(f: fn(u64) -> u64) -> u64 { f(1) }
              fn main() -> u64 uses { Mem } { run(|x| Mem.live_allocs() + x) }",
-        )
-        .unwrap();
-        specialize_module(&mut m);
-        for prefix in ["__ax_hof_cb_", "run__hof_"] {
-            assert!(m.items.iter().any(|item| matches!(item, Item::Fn(f)
-                if f.name.starts_with(prefix) && f.uses == ["Mem"])));
-        }
+        );
+        assert_eq!(uses_of(&made, "run$copy_"), ["Mem"]);
     }
 }

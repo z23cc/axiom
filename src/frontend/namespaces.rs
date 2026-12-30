@@ -377,8 +377,11 @@ fn is_built_in(name: &str) -> bool {
 
 /// How many arguments of the table operation `method` are the names of columns. They come first.
 fn leading_columns(method: &str) -> usize {
-    let params = builtins::lookup("Table", method, false).map_or(&[][..], |op| op.params);
-    params.iter().take_while(|param| **param == "Column").count()
+    let params = builtins::lookup(builtins::TABLE, method, false).map_or(&[][..], |op| op.params);
+    params
+        .iter()
+        .take_while(|param| **param == "Column")
+        .count()
 }
 
 struct Resolver<'p, 'a> {

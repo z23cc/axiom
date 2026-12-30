@@ -11,6 +11,19 @@ pub(super) struct ClosureFacts {
     pub(super) changes: BTreeMap<usize, String>,
 }
 
+/// The type of an argument of a closure, and whether it is only a guess.
+pub(super) type ArgTy = (TypeExpr, bool);
+
+/// The variable that holds a closure, whether a contract runs it, and what it gets.
+pub(super) type RunKey = (usize, bool, Vec<(String, bool)>);
+
+/// What a closure in a variable returns and does for arguments of some types.
+#[derive(Clone)]
+pub(super) struct ClosureRun {
+    ret: TypeExpr,
+    facts: ClosureFacts,
+}
+
 /// The closure whose body is checked now.
 pub(super) struct ClosureFrame {
     /// The variables with a smaller binding id are from around the closure.
@@ -147,56 +160,90 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks the call of the closure in the variable `name`. Without its code it was counted where
-    /// it was made.
+    /// Checks the call of the closure in the variable `name` with arguments of the types `gets`, and
+    /// tells what it returns. Without its code it was counted where it was made.
     pub(super) fn call_closure(
         &mut self,
-        name: &str,
-        closure: usize,
+        (name, closure): (&str, usize),
+        gets: &[ArgTy],
         f: &FnDef,
         active_tier: Tier,
         span: Span,
-    ) {
+    ) -> Option<TypeExpr> {
         let Some(code) = self.closure_code.get(&closure).cloned() else {
-            return;
+            // The check of each of these closures took its parameters as `u64`.
+            if gets.iter().any(|(ty, _)| self.shares_storage(ty)) {
+                self.refuse_one_of_several(name, "what it does with this value", f, span);
+            }
+            return None;
         };
-        if !self.observes(name, &code, f, active_tier, span) {
-            return;
-        }
-        self.run_closure(name, &code.facts, f, span);
+        let run = self.check_run((name, closure), &code, gets, f, active_tier, span);
+        self.run_closure(name, &run.as_ref()?.facts, f, span);
+        run.map(|run| run.ret)
     }
 
-    /// Whether the contract that runs the closure `code` from around it may do so. The check of the
-    /// closure did not know of the contract.
-    fn observes(
+    /// Checks the closure `code` for arguments of the types `gets`, which its `let` could only
+    /// guess. Gives nothing if it was refused.
+    fn check_run(
         &mut self,
-        name: &str,
+        (name, closure): (&str, usize),
         code: &ClosureCode,
+        gets: &[ArgTy],
         f: &FnDef,
         active_tier: Tier,
         span: Span,
-    ) -> bool {
-        if !self.in_contract || code.in_contract {
-            return true;
+    ) -> Option<ClosureRun> {
+        let types = gets.iter().map(|(ty, guessed)| (ty.display(), *guessed));
+        let key = (closure, self.in_contract, types.collect());
+        if let Some(run) = self.closure_runs.get(&key) {
+            return Some(run.clone());
         }
-        let (reported, holes) = (self.diagnostics.len(), self.holes.len());
         let mut env = code.env.clone();
-        for param in &code.params {
-            let id = self.new_var(TypeExpr::U64, false, false, false).binding_id;
-            env.insert(param.clone(), Self::closure_param(id));
+        for (param, (ty, guessed)) in code.params.iter().zip(gets) {
+            let mut var = self.new_var(ty.clone(), false, false, false);
+            var.guessed = *guessed;
+            // It borrows its arguments, as each callback does.
+            self.lent.insert(var.binding_id);
+            env.insert(param.clone(), var);
         }
-        self.check_observer(&code.body, f, active_tier, &env, None);
+        if self.in_contract && !code.in_contract {
+            // The check of the closure did not know of the contract that runs it.
+            let (_, found) = self.quietly(|checker| {
+                checker.check_observer(&code.body, f, active_tier, &env, None);
+            });
+            if let Some(refused) = found.iter().find(|d| d.code == "CONTRACT_EFFECT") {
+                let what = format!(
+                    "runs the closure '{name}', which does more at line {}: {}",
+                    refused.line, refused.message
+                );
+                self.contract_effect(&what, f, span);
+                return None;
+            }
+        }
+        let in_contract = self.in_contract;
+        let ((ret, facts), found) = self.quietly(|checker| {
+            checker.check_closure_body(&code.body, f, active_tier, env, None, in_contract)
+        });
+        let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
+        for d in found {
+            if !self.diagnostics.iter().any(|old| place(old) == place(&d)) {
+                self.diagnostics.push(d);
+            }
+        }
+        let run = ClosureRun { ret, facts };
+        self.closure_runs.insert(key, run.clone());
+        Some(run)
+    }
+
+    /// Runs `check` without a report of what it finds, which this gives.
+    pub(super) fn quietly<T>(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<Diagnostic>) {
+        let (reported, holes) = (self.diagnostics.len(), self.holes.len());
+        let checked = check(self);
         self.holes.truncate(holes);
-        let found = self.diagnostics.split_off(reported);
-        let refused = found.iter().find(|d| d.code == "CONTRACT_EFFECT");
-        if let Some(refused) = refused {
-            let what = format!(
-                "runs the closure '{name}', which does more at line {}: {}",
-                refused.line, refused.message
-            );
-            self.contract_effect(&what, f, span);
-        }
-        refused.is_none()
+        (checked, self.diagnostics.split_off(reported))
     }
 
     /// Refuses a callback that does more than its caller tells. `place` runs it, and its type there
@@ -251,29 +298,35 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks the closure in the variable `name` as a callback.
+    fn refuse_one_of_several(&mut self, name: &str, unknown: &str, f: &FnDef, span: Span) {
+        self.error(
+            "CALLBACK_EFFECT",
+            &f.name,
+            span,
+            format!("'{name}' can hold one of several closures, so {unknown} is not known"),
+            vec!["make one closure and let its body choose what to do".into()],
+        );
+    }
+
+    /// Checks the closure in the variable `name` as a callback that gets arguments of the types
+    /// `gets`, and tells what it returns.
     pub(super) fn check_closure_callback(
         &mut self,
         (name, closure): (&str, usize),
+        gets: &[ArgTy],
         place: (&str, &[String]),
         f: &FnDef,
         active_tier: Tier,
         span: Span,
-    ) {
+    ) -> Option<TypeExpr> {
         let Some(code) = self.closure_code.get(&closure).cloned() else {
-            self.error(
-                "CALLBACK_EFFECT",
-                &f.name,
-                span,
-                format!("'{name}' can hold one of several closures, so its effects are not known"),
-                vec!["make one closure and let its body choose what to do".into()],
-            );
-            return;
+            self.refuse_one_of_several(name, "what it does", f, span);
+            return None;
         };
-        if self.observes(name, &code, f, active_tier, span) {
-            let callback = format!("the closure '{name}'");
-            self.check_callback((&callback, &code.facts), place, f, span);
-        }
+        let run = self.check_run((name, closure), &code, gets, f, active_tier, span)?;
+        let callback = format!("the closure '{name}'");
+        self.check_callback((&callback, &run.facts), place, f, span);
+        Some(run.ret)
     }
 
     /// Checks the function `callee` as a callback.
@@ -332,6 +385,8 @@ impl Checker<'_> {
                 tails.into_iter().flatten().for_each(|tail| self.keep(tail));
             }
             Expr::Match { arms, .. } => arms.iter().for_each(|arm| self.keep(&arm.body)),
+            Expr::Handle { body, .. } => self.keep(body),
+            Expr::TierRpc { body, .. } => body.tail.iter().for_each(|tail| self.keep(tail)),
             _ => {}
         }
     }

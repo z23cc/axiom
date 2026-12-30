@@ -229,7 +229,7 @@ impl Checker<'_> {
                 let env = &mut env.clone();
                 let ty = self.check_expr(&step.expr, f, active_tier, env, None, in_contract);
                 let sig = closure_sig(&ty).filter(|(takes, _)| in_variable && takes.len() == N);
-                let Some((takes, ret)) = sig else {
+                let Some((takes, mut ret)) = sig else {
                     self.error(
                         "TYPE_MISMATCH",
                         &f.name,
@@ -266,7 +266,16 @@ impl Checker<'_> {
                         }
                         _ => {
                             let closure = (name.as_str(), var.binding_id);
-                            self.check_closure_callback(closure, place, f, active_tier, span);
+                            let gets = params.map(|ty| (ty, false));
+                            let found = self.check_closure_callback(
+                                closure,
+                                &gets,
+                                place,
+                                f,
+                                active_tier,
+                                span,
+                            );
+                            ret = found.unwrap_or(ret);
                         }
                     }
                 }

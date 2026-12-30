@@ -1109,3 +1109,18 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1216");
     }
 }
+
+#[test]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn jit_test_entry_survives_custom_effect_specialization() {
+    let source = r#"module demo
+        effect Log { fn put(x: u64) -> u64; }
+        fn calc(x: u64) -> u64 uses { Log } { Log.put(x) + 1 }
+        test "handled" { assert((handle calc(4) with Log { put(x) => x }) == 5); }
+    "#;
+    let output = cli("test-jit-effect", source, &["test", "main.ax", "--jit"], 0);
+    assert!(output.contains("test \"handled\" [JIT] ... ok"), "{output}");
+}

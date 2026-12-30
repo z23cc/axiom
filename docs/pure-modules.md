@@ -90,6 +90,10 @@ have no effects. Use a `for` loop or a `match` to do more for each element. A
 closure in a local variable can have effects and change what it captures. They
 belong to the function that calls it.
 
+A closure only borrows its arguments and what it captures, like a function does
+with parameters without `take`. It can return a container that it makes, but not
+one of these: `MVS_BORROW_ESCAPE_RETURN` reports `|x| x` for a container `x`.
+
 ## Pure modules
 
 A source file can start with `pure module name`. No function in it can declare

@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::verify::expr_ty::is_open;
+use crate::verify::expr_ty::{callback_gets, is_open, next_param};
 
 impl Checker<'_> {
     fn bind_tuple_pattern(
@@ -581,12 +581,10 @@ impl Checker<'_> {
         let type_params = &target_fn.type_params;
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut closures = Vec::new();
-        let mut pairs: Vec<_> = args.iter().zip(params_slice).collect();
-        if !type_params.is_empty() {
-            // The values decide what a closure gets, also the ones after it.
-            pairs.sort_by_key(|(_, param)| matches!(param.ty, TypeExpr::Fn { .. }));
-        }
-        for (arg, param) in pairs {
+        let mut left: Vec<_> = args.iter().zip(params_slice).collect();
+        while !left.is_empty() {
+            let types: Vec<_> = left.iter().map(|(_, param)| &param.ty).collect();
+            let (arg, param) = left.remove(next_param(&types, type_params, &mut generic_subst));
             if param.ty == TypeExpr::Named("HttpHandler".into()) {
                 self.check_http_handler_arg(arg, f, env);
                 continue;
@@ -600,6 +598,7 @@ impl Checker<'_> {
                 let fret = fret.as_ref();
                 let place = format!("parameter '{}' of '{call_name}'", param.name);
                 let place = (place.as_str(), declared.as_slice());
+                let gets = callback_gets(fparams, &generic_subst);
                 match &arg.expr {
                     Expr::Closure {
                         params,
@@ -624,34 +623,23 @@ impl Checker<'_> {
                         self.note_value(&closure, &arg.expr, f, env);
                         closures.push((closure.binding_id, *cspan));
                         let mut cenv = self.captured_env(env);
-                        let mut guessed = false;
-                        for (pn, pty) in params.iter().zip(fparams.iter()) {
-                            let (pty, is_open) = fill_open(pty, type_params, &generic_subst);
-                            let mut vi = self.new_var(pty, false, false, false);
-                            vi.guessed = is_open;
-                            guessed |= is_open;
+                        for (pn, pty) in params.iter().zip(gets) {
+                            let vi = self.new_var(pty, false, false, false);
                             self.lent.insert(vi.binding_id);
                             self.bind(&mut cenv, pn, vi, f, *cspan);
                         }
-                        let (expected, is_open) = fill_open(fret, type_params, &generic_subst);
+                        let expected = subst_type_expr(fret, &generic_subst);
+                        let is_known = !is_open(fret, type_params, &generic_subst);
                         let (bty, facts) = self.check_closure_body(
                             body,
                             f,
                             active_tier,
                             cenv,
-                            (!is_open).then_some(&expected),
+                            is_known.then_some(&expected),
                             in_contract,
                         );
                         self.check_callback(("this closure", &facts), place, f, *cspan);
-                        let fits = if guessed {
-                            // What comes from a guess decides nothing.
-                            is_open
-                                || matches!(bty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Named(_))
-                                || self.type_assignable(&bty, &expected)
-                        } else {
-                            self.takes(fret, &bty, type_params, &mut generic_subst)
-                        };
-                        if !fits {
+                        if !self.takes(fret, &bty, type_params, &mut generic_subst) {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
@@ -669,18 +657,6 @@ impl Checker<'_> {
                     Expr::Var(vn, vspan) => {
                         if let Some(vinfo) = env.get(vn).cloned() {
                             closures.push((vinfo.binding_id, *vspan));
-                            if self.is_owned_heap_handle_ty(fret) && self.closure_lends(&vinfo) {
-                                self.error(
-                                    "MVS_BORROW_ESCAPE_RETURN",
-                                    &f.name,
-                                    *vspan,
-                                    format!(
-                                        "the closure '{vn}' returns a value that it only borrows ({}), but '{call_name}' keeps what it gets",
-                                        fret.display()
-                                    ),
-                                    vec!["return a new value from the closure".into()],
-                                );
-                            }
                             if let TypeExpr::Fn {
                                 params: vp,
                                 ret: vr,
@@ -693,7 +669,7 @@ impl Checker<'_> {
                                 };
                                 let callback = format!("function '{vn}'");
                                 self.check_callback((&callback, &facts), place, f, *vspan);
-                                if vp.len() != fparams.len()
+                                if !self.all_assignable(&gets, vp)
                                     || !self.takes(fret, vr, type_params, &mut generic_subst)
                                 {
                                     self.error(
@@ -709,10 +685,37 @@ impl Checker<'_> {
                                         vec![],
                                     );
                                 }
-                            } else if matches!(&vinfo.ty, TypeExpr::Named(n) if n.starts_with("__Closure<"))
-                            {
+                            } else if let Some((takes, _)) = closure_sig(&vinfo.ty) {
                                 let closure = (vn.as_str(), vinfo.binding_id);
-                                self.check_closure_callback(closure, place, f, active_tier, *vspan);
+                                let gets: Vec<_> = gets.into_iter().map(|ty| (ty, false)).collect();
+                                let wrong = if takes.len() != gets.len() {
+                                    Some(format!("takes {} argument(s)", takes.len()))
+                                } else {
+                                    let ret = self.check_closure_callback(
+                                        closure,
+                                        &gets,
+                                        place,
+                                        f,
+                                        active_tier,
+                                        *vspan,
+                                    );
+                                    ret.filter(|ret| {
+                                        !self.takes(fret, ret, type_params, &mut generic_subst)
+                                    })
+                                    .map(|ret| format!("returns {}", ret.display()))
+                                };
+                                if let Some(wrong) = wrong {
+                                    self.error(
+                                        "TYPE_MISMATCH",
+                                        &f.name,
+                                        *vspan,
+                                        format!(
+                                            "the closure '{vn}' {wrong}, expected {}",
+                                            param.ty.display()
+                                        ),
+                                        vec![],
+                                    );
+                                }
                             } else {
                                 self.error(
                                     "TYPE_MISMATCH",
@@ -729,7 +732,9 @@ impl Checker<'_> {
                         } else if let Some(fn_arg) = self.fns.get(vn).copied() {
                             self.check_fn_callback(fn_arg, place, f, *vspan);
                             let ret = &fn_arg.ret_ty;
-                            if fn_arg.params.len() != fparams.len()
+                            let takes: Vec<_> =
+                                fn_arg.params.iter().map(|p| p.ty.clone()).collect();
+                            if !self.all_assignable(&gets, &takes)
                                 || !self.takes(fret, ret, type_params, &mut generic_subst)
                             {
                                 self.error(
@@ -811,13 +816,14 @@ impl Checker<'_> {
             if param.mode == ParamMode::Take {
                 self.keep(&arg.expr);
             }
-            let (expected, is_open) = fill_open(&param.ty, type_params, &generic_subst);
+            let expected = subst_type_expr(&param.ty, &generic_subst);
+            let is_known = !is_open(&param.ty, type_params, &generic_subst);
             let aty = self.check_expr(
                 &arg.expr,
                 f,
                 active_tier,
                 env,
-                (!is_open).then_some(&expected),
+                is_known.then_some(&expected),
                 in_contract,
             );
             unify_type_params(&param.ty, &aty, type_params, &mut generic_subst);
@@ -976,6 +982,11 @@ impl Checker<'_> {
         }
     }
 
+    fn all_assignable(&self, found: &[TypeExpr], params: &[TypeExpr]) -> bool {
+        let mut pairs = found.iter().zip(params);
+        found.len() == params.len() && pairs.all(|(ty, param)| self.type_assignable(ty, param))
+    }
+
     /// Whether a parameter of type `param` takes a value of type `found`, which can decide what
     /// the `type_params` in it are.
     fn takes(
@@ -988,20 +999,4 @@ impl Checker<'_> {
         unify_type_params(param, found, type_params, known);
         self.type_assignable(found, &subst_type_expr(param, known))
     }
-}
-
-/// Puts the `known` types into `ty`, and the guess `u64` for each of the other `type_params`. Then
-/// says whether `ty` has one of those.
-fn fill_open(
-    ty: &TypeExpr,
-    type_params: &[String],
-    known: &BTreeMap<String, TypeExpr>,
-) -> (TypeExpr, bool) {
-    let mut filled = known.clone();
-    for param in type_params {
-        filled.entry(param.clone()).or_insert(TypeExpr::U64);
-    }
-    let filled = subst_type_expr(ty, &filled);
-    let is_open = filled != subst_type_expr(ty, known);
-    (filled, is_open)
 }

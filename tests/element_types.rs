@@ -17,7 +17,7 @@ type Small = u64 where self < 10;
 ";
 
 fn main_of(body: &str) -> String {
-    format!("{TYPES}fn main() -> u64 {{ {body} }}")
+    format!("{TYPES}fn main() -> u64 uses {{ Task }} {{ {body} }}")
 }
 
 fn gives(body: &str, value: &str) {
@@ -409,14 +409,6 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
             r#"let g = |x| x; let r = g("abc"); let mut v = Vec.new(); v.push(r); v[0]"#,
         ),
         (
-            "Vec",
-            r#"let g = |x| if 1 == 1 { let v = [5, x]; v[1] } else { 0 }; g("abc")"#,
-        ),
-        (
-            "Vec<str>",
-            r#"let g = |x| if 1 == 1 { let v = [x, 5]; v.len() } else { 0 }; g("abc")"#,
-        ),
-        (
             "Vec<str>",
             "let mut v = Vec<str>.new(); let g = |x| v.push(x); g(5); v.len()",
         ),
@@ -431,6 +423,21 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
         (
             "Vec<f32>",
             r#"let mut v = Vec<f32>.new(); let g = |x| v.push(x); g("abc"); v.len()"#,
+        ),
+    ] {
+        // The checker knows what the closure gets at each call.
+        let report = refused(&main_of(body), "TYPE_MISMATCH");
+        assert!(report.contains(&format!("a `{vec}` holds ")), "{report}");
+    }
+    // The checker does not look at the elements of a vector literal.
+    for (vec, body) in [
+        (
+            "Vec",
+            r#"let g = |x| if 1 == 1 { let v = [5, x]; v[1] } else { 0 }; g("abc")"#,
+        ),
+        (
+            "Vec<str>",
+            r#"let g = |x| if 1 == 1 { let v = [x, 5]; v.len() } else { 0 }; g("abc")"#,
         ),
     ] {
         stops(&main_of(body), vec);

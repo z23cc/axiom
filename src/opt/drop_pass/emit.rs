@@ -518,8 +518,6 @@ impl Scope<'_, '_> {
                 let owner = projection_root(value);
                 if let Some(nth) = self.temps.iter().position(|(temp, _)| Some(temp) == owner) {
                     self.owned.push(self.temps.remove(nth));
-                } else if is_lent(value, self.pass.ip) {
-                    self.owned.append(&mut self.temps);
                 }
             }
         }

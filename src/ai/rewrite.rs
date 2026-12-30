@@ -190,6 +190,10 @@ impl<'a> Edits<'a> {
         }
         let brace = old.body.span.start;
         let header = self.token_at(old.span.start)?..self.token_at(brace)?;
+        // The type of a parameter can have a `uses` of its own.
+        let params = |i: &usize| self.tokens[*i].kind == TokenKind::LParen;
+        let params = header.clone().find(params).ok_or("a function has no `(`")?;
+        let header = self.closing(params)?..header.end;
         let mut clauses = Vec::new();
         for (word, old, new) in [
             (TokenKind::Uses, &old.uses, &new.uses),

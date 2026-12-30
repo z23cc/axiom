@@ -1246,3 +1246,33 @@ fn an_unsaved_document_that_an_import_finds_first_updates_the_importer() {
     );
     assert_eq!((opened, closed), (Some(vec![]), Some(vec![])));
 }
+
+#[test]
+fn embedded_library_completions_and_reserved_names() {
+    use super::intellisense::{build_completions, is_reserved_or_builtin};
+    for (prefix, expected) in [
+        ("Bytes.", "from_str"),
+        ("b.", "push"),
+        ("Json.", "parse"),
+        ("j.", "get_u64"),
+        ("Http.", "parse_method"),
+        ("KvStore.", "set"),
+        ("By", "Bytes"),
+        ("Js", "Json"),
+    ] {
+        let src = format!("module m\nfn f() -> u64 {{\nlet b = Bytes.from_str(\"x\");\nlet j = Json.parse(\"{{}}\");\n{prefix}\n0\n}}");
+        let at = src.find(&format!("\n{prefix}\n")).unwrap() + 1 + prefix.len();
+        let items = build_completions(&LspState::default(), "file:///m.ax", &src, at);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.contains(&format!("\"label\":\"{expected}\""))),
+            "{prefix} {items:?}"
+        );
+        assert!(!items
+            .iter()
+            .any(|i| i.contains("\"label\":\"__") || i.contains("\"label\":\"drop\"")));
+    }
+    assert!(is_reserved_or_builtin("Bytes"));
+    assert!(is_reserved_or_builtin("Json"));
+}

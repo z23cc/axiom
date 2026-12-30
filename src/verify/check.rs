@@ -29,7 +29,7 @@ use crate::opt::generic_types::{
 use crate::verify::effects::CallGraph;
 use crate::verify::{builtins, expr_ty::closure_sig};
 pub(crate) use arenas::unsafe_arenas;
-use effects::{ClosureFacts, ClosureFrame};
+use effects::{ClosureFacts, ClosureFrame, ClosureRun, RunKey};
 use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -110,10 +110,9 @@ struct VarInfo {
 
 /// What a closure runs, and the variables that it uses from around it.
 struct ClosureCode {
-    params: BTreeSet<String>,
+    params: Vec<String>,
     body: Expr,
     env: BTreeMap<String, VarInfo>,
-    facts: ClosureFacts,
     in_contract: bool,
 }
 
@@ -429,7 +428,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         impl_traits,
         handled_effects: Vec::new(),
         closure: None,
-        closure_facts: BTreeMap::new(),
+        closure_runs: BTreeMap::new(),
         named_closure: None,
         kept: BTreeSet::new(),
         lent: BTreeSet::new(),
@@ -789,8 +788,8 @@ struct Checker<'m> {
     impl_traits: BTreeSet<(String, String)>,
     handled_effects: Vec<String>,
     closure: Option<ClosureFrame>,
-    /// What the closures of the function do, by the place of each.
-    closure_facts: BTreeMap<(usize, usize), ClosureFacts>,
+    /// What the closures in variables do, for each use that is already checked.
+    closure_runs: BTreeMap<RunKey, ClosureRun>,
     /// The closure that a `let` gives a name. What it does counts where that name is used.
     named_closure: Option<Span>,
     /// The new values that something takes, by the place of the expression that makes each.
@@ -1065,13 +1064,11 @@ impl Checker<'_> {
         }
         self.moves.set_value(var.binding_id, others);
         let code = match value {
-            Expr::Closure { params, body, span } => {
+            Expr::Closure { params, body, .. } => {
                 let names = names.iter().map(|n| n.strip_prefix("fn:").unwrap_or(n));
-                let facts = self.closure_facts.get(&(span.line, span.col));
                 Some(Rc::new(ClosureCode {
-                    facts: facts.cloned().unwrap_or_default(),
                     in_contract: self.in_contract,
-                    params: params.iter().cloned().collect(),
+                    params: params.clone(),
                     body: (**body).clone(),
                     env: names
                         .filter_map(|name| env.get_key_value(name))
@@ -1150,19 +1147,18 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn is_container_read_expr(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+    fn is_container_read_expr(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        let reads = |method: &str| matches!(method, "get" | "get_or");
         match Self::peel_transparent_expr(e) {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
-                matches!(method.as_str(), "get" | "get_or")
+                reads(method)
                     && env
                         .get(receiver)
                         .is_some_and(|v| v.guessed || self.is_container_ty(&v.ty))
             }
-            Expr::MethodCallExpr { method, .. } => {
-                matches!(method.as_str(), "get" | "get_or")
-            }
+            Expr::MethodCallExpr { method, .. } => reads(method),
             _ => false,
         }
     }
@@ -1216,10 +1212,10 @@ impl Checker<'_> {
             Expr::TierRpc { body, .. } => self.block_may_borrow(body),
             Expr::Match { arms, .. } => arms.iter().any(|arm| self.tail_may_borrow(&arm.body)),
             Expr::Handle { body, .. } => self.expr_may_borrow_handle(body, env),
-            // A function gives only what it owns.
-            Expr::Call { callee, .. } => env.get(callee).is_some_and(|v| self.closure_lends(v)),
-            // `?` has moved the value out of its owner.
-            Expr::Try { .. }
+            // A function and a closure give only what they own. `?` has moved the value out of its
+            // owner.
+            Expr::Call { .. }
+            | Expr::Try { .. }
             | Expr::StructLit { .. }
             | Expr::VariantLit { .. }
             | Expr::VecLit { .. }
@@ -1237,35 +1233,6 @@ impl Checker<'_> {
             | Expr::Declassify { .. }
             | Expr::Sanitize { .. }
             | Expr::Comptime { .. } => true,
-        }
-    }
-
-    /// Whether the closure in `var` can give back an argument or a value that it captured.
-    pub(super) fn closure_lends(&self, var: &VarInfo) -> bool {
-        let Some(code) = self.closure_code.get(&var.binding_id) else {
-            // A parameter: the call that passes a closure for it refuses one that lends.
-            return false;
-        };
-        let mut env = code.env.clone();
-        for param in &code.params {
-            env.insert(param.clone(), Self::closure_param(0));
-        }
-        self.expr_may_borrow_handle(&code.body, &env)
-    }
-
-    /// The parameter of a closure in a variable. Its type is a guess, and the closure only borrows
-    /// the value.
-    pub(super) fn closure_param(binding_id: usize) -> VarInfo {
-        VarInfo {
-            binding_id,
-            ty: TypeExpr::U64,
-            guessed: true,
-            match_bounds: None,
-            mutable: false,
-            linear: false,
-            owned: false,
-            moved: false,
-            moved_line: None,
         }
     }
 
@@ -1490,7 +1457,7 @@ impl Checker<'_> {
         self.moves = Moves::default();
         self.borrowing_tails.clear();
         self.closure_code.clear();
-        self.closure_facts.clear();
+        self.closure_runs.clear();
         self.lent.clear();
         self.kept.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();

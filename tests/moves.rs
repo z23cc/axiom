@@ -275,7 +275,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                      fn mk(n: u64) -> T {{ {new} }}
                      fn eat(take x: T) -> u64 {{ x.first() }}
                      {out}
-                     fn main() -> u64 {{ {setup} {code} }}"
+                     fn main() -> u64 uses {{ Task }} {{ {setup} {code} }}"
                 )
                 .replace("out().first()", "let r = out(); r.first()")
                 .replace("first()", first)

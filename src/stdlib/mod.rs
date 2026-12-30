@@ -97,6 +97,28 @@ fn auto_modules() -> &'static BTreeMap<&'static str, Module> {
     })
 }
 
+pub(crate) fn public_impls() -> impl Iterator<Item = &'static ImplDef> {
+    auto_modules().values().flat_map(|m| {
+        m.items.iter().filter_map(|item| match item {
+            Item::Impl(im)
+                if im.trait_name.is_empty()
+                    && m.public_symbols.contains(&im.target_ty)
+                    && !im.target_ty.starts_with("__") =>
+            {
+                Some(im)
+            }
+            _ => None,
+        })
+    })
+}
+
+pub(crate) fn public_methods(owner: &str) -> impl Iterator<Item = &'static FnDef> + '_ {
+    public_impls()
+        .filter(move |im| im.target_ty == owner)
+        .flat_map(|im| &im.methods)
+        .filter(|f| !f.is_priv && !f.name.starts_with("__"))
+}
+
 /// The library modules that `is_linked_by_name`.
 pub(crate) fn linked_modules() -> impl Iterator<Item = (&'static str, &'static Module)> {
     auto_modules().iter().map(|(name, module)| (*name, module))

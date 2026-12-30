@@ -111,6 +111,7 @@ fn every_form_works_with_every_type_of_element() {
 #[test]
 fn a_container_keeps_only_what_nothing_else_owns() {
     let owned_by_another = "a container owns its elements, so it cannot keep";
+    let returned = "a closure cannot return a value that it only borrows";
     let moved = "previously";
     // `x` is a parameter that is only borrowed, and `h.v` a vector that `h` owns.
     let cases = [
@@ -144,11 +145,8 @@ fn a_container_keeps_only_what_nothing_else_owns() {
         ),
         ("let f = |i| [x].len() + i; f(1);", owned_by_another),
         ("put(mut g, x);", owned_by_another),
-        ("let same = |i| i; g.push(same(x));", owned_by_another),
-        (
-            "let same = |i| i; let y = same(x); g.push(y);",
-            owned_by_another,
-        ),
+        ("let same = |i| i; g.push(same(x));", returned),
+        ("let same = |i| i; let y = same(x); g.push(y);", returned),
         (
             "g.push(handle x with Ask { ask(i) => i });",
             owned_by_another,
