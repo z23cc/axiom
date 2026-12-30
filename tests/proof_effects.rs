@@ -872,6 +872,35 @@ fn a_proof_knows_only_the_range_of_an_extern_result() {
 }
 
 #[test]
+fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
+    for (ty, guard, call, status) in [
+        ("u64", "true", "abs(18446744073709551615)", ProofFailed),
+        ("u64", "y > 18446744073709551000", "abs(y)", ProofFailed),
+        ("u64", "y <= 2147483648", "abs(y)", ProofFailed),
+        ("u64", "y <= 2147483647", "abs(y)", Proven),
+        (
+            "i64",
+            "y >= -2147483648 && y <= 2147483647",
+            "abs(y)",
+            Proven,
+        ),
+        ("u64", "y < 257", "byte(y)", ProofFailed),
+        ("u64", "y < 256", "byte(y)", Proven),
+        // C reads a whole word as signed: these numbers arrive as small negative ones.
+        ("u64", "y > 18446744073709551000", "labs(y)", Proven),
+    ] {
+        let source = format!(
+            "type S = i64 where self < 10;
+             extern fn abs(x: i32) -> i32;
+             extern fn byte(x: u8) -> u8;
+             extern fn labs(x: S) -> i64;
+             fn f(y: {ty}) -> u64 uses {{ Ffi }} CLAIM {{ if {guard} {{ let r = {call}; }} 0 }}"
+        );
+        assert_claim(&source, "true", status);
+    }
+}
+
+#[test]
 fn generated_names_do_not_alias_parameters() {
     for (source, status) in [
         (
