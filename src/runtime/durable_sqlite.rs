@@ -1,356 +1,1037 @@
 use crate::ast::*;
-#[cfg(feature = "sqlite")]
-use crate::runtime::Value;
-use crate::runtime::VirtualWorld;
-#[cfg(feature = "sqlite")]
+use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::BTreeMap;
-#[cfg(feature = "sqlite")]
-use std::ffi::{CStr, CString};
-#[cfg(feature = "sqlite")]
-use std::os::raw::{c_char, c_int, c_void};
-use std::path::Path;
 
-#[cfg(feature = "sqlite")]
-#[repr(C)]
-struct Sqlite3 {
-    _private: [u8; 0],
+pub use store::SqliteStore;
+pub(crate) use store::{Access, Snapshot};
+
+/// The primary key that every durable table gets in SQLite.
+const KEY_COLUMN: &str = "__key";
+/// Holds the declared column types. SQLite itself has one INTEGER for `u64`, `i64`, `bool` and
+/// `Key<T>`, so `PRAGMA table_info` cannot tell a change between them.
+const SCHEMA_TABLE: &str = "__axiom_schema";
+
+/// How a value of a scalar type is kept outside the interpreter: in a column, or in a request.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Codec {
+    U64,
+    I64,
+    F64,
+    Bool,
+    Str,
+    /// With the name of the table.
+    Key(String),
 }
 
-#[cfg(feature = "sqlite")]
-#[repr(C)]
-struct Sqlite3Stmt {
-    _private: [u8; 0],
-}
-
-#[cfg(feature = "sqlite")]
-const SQLITE_OK: c_int = 0;
-#[cfg(feature = "sqlite")]
-const SQLITE_ROW: c_int = 100;
-#[cfg(feature = "sqlite")]
-const SQLITE_DONE: c_int = 101;
-
-#[cfg(feature = "sqlite")]
-extern "C" {
-    fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
-    fn sqlite3_close(db: *mut Sqlite3) -> c_int;
-    fn sqlite3_exec(
-        db: *mut Sqlite3,
-        sql: *const c_char,
-        callback: Option<
-            extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-        >,
-        arg: *mut c_void,
-        errmsg: *mut *mut c_char,
-    ) -> c_int;
-    fn sqlite3_free(ptr: *mut c_void);
-    fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
-    fn sqlite3_prepare_v2(
-        db: *mut Sqlite3,
-        z_sql: *const c_char,
-        n_byte: c_int,
-        pp_stmt: *mut *mut Sqlite3Stmt,
-        pz_tail: *mut *const c_char,
-    ) -> c_int;
-    fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
-    fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
-}
-
-#[cfg(feature = "sqlite")]
-pub struct SqliteStore {
-    db: *mut Sqlite3,
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub struct SqliteStore {
-    _private: (),
-}
-
-#[cfg(not(feature = "sqlite"))]
-fn sqlite_disabled() -> String {
-    "SQLite persistence is disabled; rebuild axiom with `--features sqlite`".into()
-}
-
-#[cfg(not(feature = "sqlite"))]
-impl SqliteStore {
-    pub fn open(_path: &Path) -> Result<Self, String> {
-        Err(sqlite_disabled())
-    }
-
-    pub fn exec(&self, _sql: &str) -> Result<(), String> {
-        Err(sqlite_disabled())
-    }
-
-    pub fn ensure_schema(&self, _m: &Module) -> Result<String, String> {
-        Err(sqlite_disabled())
-    }
-
-    pub fn load_into_world(&self, _m: &Module, _world: &mut VirtualWorld) -> Result<usize, String> {
-        Err(sqlite_disabled())
-    }
-
-    pub fn sync_from_world(&self, _m: &Module, _world: &VirtualWorld) -> Result<usize, String> {
-        Err(sqlite_disabled())
+/// The only place that decides which types can be stored. Everything else is an error here.
+pub(crate) fn column_codec(ty: &TypeExpr, types: &DeclaredTypes) -> Result<Codec, String> {
+    match types.resolve(ty) {
+        TypeExpr::U64 => Ok(Codec::U64),
+        TypeExpr::I64 => Ok(Codec::I64),
+        TypeExpr::F64 => Ok(Codec::F64),
+        TypeExpr::Bool => Ok(Codec::Bool),
+        TypeExpr::Str => Ok(Codec::Str),
+        TypeExpr::Key(table) => Ok(Codec::Key(table.clone())),
+        TypeExpr::Unit
+        | TypeExpr::Named(_)
+        | TypeExpr::Typestate(..)
+        | TypeExpr::Union(_)
+        | TypeExpr::Secret(..)
+        | TypeExpr::Tainted(_) => Err(format!(
+            "unsupported type `{}`: only u64, i64, f64, bool, str and Key<T> can be used",
+            ty.display()
+        )),
     }
 }
 
-#[cfg(feature = "sqlite")]
-impl SqliteStore {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+impl Codec {
+    /// The declared type behind aliases and wrappers.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Codec::U64 => "u64".into(),
+            Codec::I64 => "i64".into(),
+            Codec::F64 => "f64".into(),
+            Codec::Bool => "bool".into(),
+            Codec::Str => "str".into(),
+            Codec::Key(table) => format!("Key<{table}>"),
+        }
+    }
+
+    fn sql_type(&self) -> &'static str {
+        match self {
+            Codec::U64 | Codec::I64 | Codec::Bool | Codec::Key(_) => "INTEGER",
+            Codec::F64 => "REAL",
+            Codec::Str => "TEXT",
+        }
+    }
+}
+
+struct Column<'m> {
+    name: &'m str,
+    codec: Codec,
+    secret: bool,
+}
+
+struct DurableTable<'m> {
+    name: &'m str,
+    columns: Vec<Column<'m>>,
+}
+
+/// The durable tables of `m`, if SQLite can keep all of them apart and store every column.
+fn durable_tables(m: &Module) -> Result<Vec<DurableTable<'_>>, String> {
+    let types = DeclaredTypes::of(m);
+    let mut tables = Vec::new();
+    // SQLite ignores the case of names.
+    let mut seen = BTreeMap::from([(SCHEMA_TABLE.to_string(), SCHEMA_TABLE)]);
+    for item in &m.items {
+        let Item::Table(t) = item else { continue };
+        if !t.durable {
+            continue;
+        }
+        if let Some(other) = seen.insert(t.name.to_ascii_lowercase(), &t.name) {
+            return Err(format!(
+                "durable table `{}` has the same name in SQLite as table `{other}`, because SQLite ignores case",
+                t.name
+            ));
+        }
+        let mut columns = Vec::new();
+        let mut names = BTreeMap::from([(KEY_COLUMN.to_string(), KEY_COLUMN)]);
+        for f in &t.fields {
+            if let Some(other) = names.insert(f.name.to_ascii_lowercase(), &f.name) {
+                return Err(format!(
+                    "column `{}` of durable table `{}` has the same name in SQLite as column `{other}`, because SQLite ignores case",
+                    f.name, t.name
+                ));
             }
+            columns.push(Column {
+                name: &f.name,
+                codec: column_codec(&f.ty, &types).map_err(|e| {
+                    format!("column `{}` of durable table `{}` has {e}", f.name, t.name)
+                })?,
+                secret: f.ty.is_secret(),
+            });
         }
-        let cpath =
-            CString::new(path.to_str().ok_or("invalid db path")?).map_err(|e| e.to_string())?;
-        let mut db: *mut Sqlite3 = std::ptr::null_mut();
-        let rc = unsafe { sqlite3_open(cpath.as_ptr(), &mut db) };
-        if rc != SQLITE_OK || db.is_null() {
-            return Err(format!("sqlite3_open failed with code {}", rc));
-        }
-        let store = SqliteStore { db };
-        store.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        Ok(store)
+        tables.push(DurableTable {
+            name: &t.name,
+            columns,
+        });
     }
+    Ok(tables)
+}
 
-    pub fn exec(&self, sql: &str) -> Result<(), String> {
-        let csql = CString::new(sql).map_err(|e| e.to_string())?;
-        let mut errmsg: *mut c_char = std::ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_exec(
-                self.db,
-                csql.as_ptr(),
-                None,
-                std::ptr::null_mut(),
-                &mut errmsg,
-            )
-        };
-        if rc != SQLITE_OK {
-            let msg = if !errmsg.is_null() {
-                let s = unsafe { CStr::from_ptr(errmsg).to_string_lossy().into_owned() };
-                unsafe { sqlite3_free(errmsg as *mut c_void) };
-                s
+/// The DDL for the durable tables of `m`. If they cannot be stored, it is a statement that SQLite
+/// rejects, with the reason in a comment: `axiom split` writes this text to a file.
+pub fn generate_schema_sql(m: &Module) -> String {
+    match durable_tables(m) {
+        Ok(tables) => schema_sql(&m.name, &tables),
+        Err(e) => format!("-- ERROR: {e}\nINVALID AXIOM SCHEMA;\n"),
+    }
+}
+
+fn schema_sql(module: &str, tables: &[DurableTable]) -> String {
+    if tables.is_empty() {
+        return String::new();
+    }
+    let mut out =
+        format!("-- Auto-generated by Axiom Durable Storage Compiler (module `{module}`)\n");
+    for t in tables {
+        let mut col_defs = vec![format!("    {KEY_COLUMN} INTEGER PRIMARY KEY")];
+        for c in &t.columns {
+            let policy_comment = if c.secret {
+                " /* Policy: Secret - server-only */"
             } else {
-                self.last_err()
+                ""
             };
-            return Err(format!("sqlite3_exec error ({}): {}", rc, msg));
+            col_defs.push(format!(
+                "    \"{}\" {} NOT NULL{}",
+                c.name,
+                c.codec.sql_type(),
+                policy_comment
+            ));
         }
-        Ok(())
+        out.push_str(&format!(
+            "CREATE TABLE IF NOT EXISTS \"{}\" (\n{}\n);\n",
+            t.name,
+            col_defs.join(",\n")
+        ));
+    }
+    out
+}
+
+#[cfg(not(feature = "sqlite"))]
+mod store {
+    use crate::ast::Module;
+    use crate::runtime::{Value, VirtualWorld};
+    use std::convert::Infallible;
+    use std::path::Path;
+
+    /// Without SQLite no store can be opened, so no method of an open one can run.
+    pub struct SqliteStore(Infallible);
+    pub(crate) struct Snapshot(Infallible);
+
+    pub(crate) enum Access {
+        Read,
+        Write,
     }
 
-    fn last_err(&self) -> String {
-        unsafe {
-            let p = sqlite3_errmsg(self.db);
-            if p.is_null() {
-                "unknown sqlite error".into()
-            } else {
-                CStr::from_ptr(p).to_string_lossy().into_owned()
+    impl SqliteStore {
+        pub fn open(_path: &Path) -> Result<Self, String> {
+            Err("SQLite persistence is disabled; rebuild axiom with `--features sqlite`".into())
+        }
+
+        pub fn exec(&self, _sql: &str) -> Result<(), String> {
+            match self.0 {}
+        }
+
+        pub fn ensure_schema(&self, _m: &Module) -> Result<String, String> {
+            match self.0 {}
+        }
+
+        pub fn load_into_world(
+            &self,
+            _m: &Module,
+            _world: &mut VirtualWorld,
+        ) -> Result<usize, String> {
+            match self.0 {}
+        }
+
+        pub fn sync_from_world(&self, _m: &Module, _world: &VirtualWorld) -> Result<usize, String> {
+            match self.0 {}
+        }
+
+        pub(crate) fn transaction<T>(
+            &self,
+            _access: Access,
+            _work: impl FnOnce() -> Result<T, String>,
+        ) -> Result<T, String> {
+            match self.0 {}
+        }
+
+        pub(crate) fn load(&self, _m: &Module, _w: &mut VirtualWorld) -> Result<Snapshot, String> {
+            match self.0 {}
+        }
+
+        pub(crate) fn write_changes(
+            &self,
+            _m: &Module,
+            _world: &VirtualWorld,
+            _old: &Snapshot,
+        ) -> Result<usize, String> {
+            match self.0 {}
+        }
+    }
+
+    impl Snapshot {
+        pub(crate) fn row_count(&self) -> usize {
+            match self.0 {}
+        }
+
+        pub(crate) fn is_changed(&self, _m: &Module, _w: &VirtualWorld) -> Result<bool, String> {
+            match self.0 {}
+        }
+
+        pub(crate) fn key_to_world(&mut self, _v: &mut Value) {
+            match self.0 {}
+        }
+
+        pub(crate) fn keys_from_world(&self, _v: &mut Value) -> Result<(), String> {
+            match self.0 {}
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+mod store {
+    use super::{durable_tables, schema_sql, Codec, DurableTable, KEY_COLUMN, SCHEMA_TABLE};
+    use crate::ast::Module;
+    use crate::runtime::{Value, VirtualWorld};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::path::Path;
+
+    #[repr(C)]
+    struct Sqlite3 {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct Sqlite3Stmt {
+        _private: [u8; 0],
+    }
+
+    const SQLITE_OK: c_int = 0;
+    const SQLITE_ROW: c_int = 100;
+    const SQLITE_DONE: c_int = 101;
+    const SQLITE_INTEGER: c_int = 1;
+    const SQLITE_FLOAT: c_int = 2;
+    const SQLITE_TEXT: c_int = 3;
+    const SQLITE_BLOB: c_int = 4;
+
+    /// How long a connection waits for a lock that another one holds.
+    const BUSY_TIMEOUT_MS: c_int = 10_000;
+
+    extern "C" {
+        fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
+        fn sqlite3_close(db: *mut Sqlite3) -> c_int;
+        fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
+        fn sqlite3_exec(
+            db: *mut Sqlite3,
+            sql: *const c_char,
+            callback: Option<
+                extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
+            >,
+            arg: *mut c_void,
+            errmsg: *mut *mut c_char,
+        ) -> c_int;
+        fn sqlite3_free(ptr: *mut c_void);
+        fn sqlite3_errmsg(db: *mut Sqlite3) -> *const c_char;
+        fn sqlite3_prepare_v2(
+            db: *mut Sqlite3,
+            z_sql: *const c_char,
+            n_byte: c_int,
+            pp_stmt: *mut *mut Sqlite3Stmt,
+            pz_tail: *mut *const c_char,
+        ) -> c_int;
+        fn sqlite3_bind_int64(stmt: *mut Sqlite3Stmt, index: c_int, value: i64) -> c_int;
+        fn sqlite3_bind_double(stmt: *mut Sqlite3Stmt, index: c_int, value: f64) -> c_int;
+        fn sqlite3_bind_text(
+            stmt: *mut Sqlite3Stmt,
+            index: c_int,
+            text: *const c_char,
+            n_byte: c_int,
+            destructor: *mut c_void,
+        ) -> c_int;
+        fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
+        fn sqlite3_reset(stmt: *mut Sqlite3Stmt) -> c_int;
+        fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
+        fn sqlite3_column_type(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
+        fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
+        fn sqlite3_column_double(stmt: *mut Sqlite3Stmt, col: c_int) -> f64;
+        fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+        fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
+    }
+
+    /// A value as SQLite stores it.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Cell {
+        Int(i64),
+        Real(f64),
+        Text(String),
+    }
+
+    impl Cell {
+        /// For messages, which must not show the value: the column can be a `Secret`.
+        fn kind(&self) -> &'static str {
+            match self {
+                Cell::Int(_) => "an INTEGER",
+                Cell::Real(_) => "a REAL",
+                Cell::Text(_) => "a TEXT",
             }
         }
     }
 
-    /// Ensure SQLite schema exists for all `durable table` items in module.
-    pub fn ensure_schema(&self, m: &Module) -> Result<String, String> {
-        let ddl = generate_schema_sql(m);
-        if !ddl.trim().is_empty() {
-            self.exec(&ddl)?;
+    impl Codec {
+        fn encode(&self, v: &Value, keys: &Snapshot) -> Result<Cell, String> {
+            Ok(match (self, v) {
+                // SQLite has no unsigned integers. The bits are kept.
+                (Codec::U64, Value::U64(n)) => Cell::Int(*n as i64),
+                (Codec::I64, Value::I64(n)) => Cell::Int(*n),
+                (Codec::Bool, Value::Bool(b)) => Cell::Int((*b).into()),
+                // The checker takes an integer literal for a key or an `f64`.
+                (Codec::Key(table), Value::Key(_, n) | Value::U64(n)) => {
+                    Cell::Int(keys.stored_key(table, *n)?)
+                }
+                (Codec::F64, Value::U64(n)) if (*n as f64) as u128 == u128::from(*n) => {
+                    Cell::Real(*n as f64)
+                }
+                (Codec::F64, Value::I64(n)) if (*n as f64) as i128 == i128::from(*n) => {
+                    Cell::Real(*n as f64)
+                }
+                (Codec::F64, Value::F64(x)) if x.is_nan() => {
+                    return Err("SQLite cannot store NaN".into())
+                }
+                (Codec::F64, Value::F64(x)) => Cell::Real(*x),
+                (Codec::Str, Value::Str(s)) => Cell::Text(s.clone()),
+                (
+                    Codec::U64 | Codec::I64 | Codec::F64 | Codec::Bool | Codec::Str | Codec::Key(_),
+                    _,
+                ) => return Err("the program's value does not have this type".into()),
+            })
         }
-        Ok(ddl)
+
+        /// A `Key` comes back as it is stored. `Snapshot::key_to_world` makes it a row position.
+        fn decode(&self, cell: &Cell) -> Result<Value, String> {
+            Ok(match (self, cell) {
+                (Codec::U64, Cell::Int(n)) => Value::U64(*n as u64),
+                (Codec::I64, Cell::Int(n)) => Value::I64(*n),
+                (Codec::Bool, Cell::Int(n @ (0 | 1))) => Value::Bool(*n == 1),
+                (Codec::Key(table), Cell::Int(n)) => Value::Key(table.clone(), *n as u64),
+                (Codec::F64, Cell::Real(x)) => Value::F64(*x),
+                (Codec::Str, Cell::Text(s)) => Value::Str(s.clone()),
+                (
+                    Codec::U64 | Codec::I64 | Codec::F64 | Codec::Bool | Codec::Str | Codec::Key(_),
+                    cell,
+                ) => {
+                    return Err(format!(
+                        "the database has {} that does not fit",
+                        cell.kind()
+                    ))
+                }
+            })
+        }
     }
 
-    /// Load all persisted `durable table` rows from SQLite into `VirtualWorld`.
-    pub fn load_into_world(&self, m: &Module, world: &mut VirtualWorld) -> Result<usize, String> {
-        let mut total_rows = 0usize;
-        for item in &m.items {
-            if let Item::Table(t) = item {
-                if !t.durable {
-                    continue;
-                }
-                let cols: Vec<String> =
-                    t.fields.iter().map(|f| format!("\"{}\"", f.name)).collect();
-                let sql = format!(
-                    "SELECT __key, {} FROM \"{}\" ORDER BY __key ASC;",
-                    cols.join(", "),
-                    t.name
-                );
-                let csql = CString::new(sql).map_err(|e| e.to_string())?;
-                let mut stmt: *mut Sqlite3Stmt = std::ptr::null_mut();
-                let rc = unsafe {
-                    sqlite3_prepare_v2(self.db, csql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-                };
-                if rc != SQLITE_OK {
-                    return Err(format!(
-                        "sqlite prepare failed for {}: {}",
-                        t.name,
-                        self.last_err()
-                    ));
-                }
+    /// One table as it was read, and the keys of its rows.
+    ///
+    /// In the interpreter a `Key<T>` is the position of a row. The keys in the database can have
+    /// gaps, so the two are translated wherever a key goes in or out.
+    #[derive(Debug, Clone, Default)]
+    struct Loaded {
+        /// The key of each position, ascending. Stays longer than `rows` after `T.clear()`.
+        keys: Vec<i64>,
+        /// The key of the first position after `keys`. Wider than a key, which can be the last one.
+        next_key: i128,
+        rows: Vec<Vec<Cell>>,
+        /// Keys without a row, which are not above all others. They count down from `u64::MAX`, so
+        /// that an access faults and the key is stored again as it was.
+        missing: Vec<i64>,
+    }
 
-                let mut rows = Vec::new();
-                loop {
-                    let step_rc = unsafe { sqlite3_step(stmt) };
-                    if step_rc == SQLITE_ROW {
-                        let mut row = BTreeMap::new();
-                        for (idx, f) in t.fields.iter().enumerate() {
-                            let col_idx = (idx + 1) as c_int;
-                            let val = read_sqlite_col(stmt, col_idx, &f.ty);
-                            row.insert(f.name.clone(), val);
-                        }
-                        rows.push(row);
-                        total_rows += 1;
-                    } else if step_rc == SQLITE_DONE {
-                        break;
-                    } else {
-                        unsafe { sqlite3_finalize(stmt) };
-                        return Err(format!("sqlite step error: {}", self.last_err()));
+    impl Loaded {
+        fn new(keys: Vec<i64>, rows: Vec<Vec<Cell>>) -> Self {
+            let next_key = keys.last().map_or(0, |last| (i128::from(*last) + 1).max(0));
+            Loaded {
+                keys,
+                next_key,
+                rows,
+                missing: Vec::new(),
+            }
+        }
+
+        fn position(&mut self, key: i64) -> u64 {
+            if let Ok(position) = self.keys.binary_search(&key) {
+                return position as u64;
+            }
+            if i128::from(key) >= self.next_key {
+                return self.keys.len() as u64 + (i128::from(key) - self.next_key) as u64;
+            }
+            let known = self.missing.iter().position(|k| *k == key);
+            let nth = known.unwrap_or_else(|| {
+                self.missing.push(key);
+                self.missing.len() - 1
+            });
+            u64::MAX - nth as u64
+        }
+
+        fn key(&self, position: u64) -> Result<i64, String> {
+            if let Some(key) = self.keys.get(position as usize) {
+                return Ok(*key);
+            }
+            if let Some(key) = self.missing.get((u64::MAX - position) as usize) {
+                return Ok(*key);
+            }
+            let key = self.next_key + i128::from(position) - self.keys.len() as i128;
+            i64::try_from(key).map_err(|_| format!("there is no key for row {position}"))
+        }
+
+        fn same_rows(&self, other: &Loaded) -> bool {
+            self.keys[..self.rows.len()] == other.keys[..other.rows.len()]
+                && self.rows == other.rows
+        }
+    }
+
+    /// The durable tables as they were read from the database.
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct Snapshot {
+        tables: BTreeMap<String, Loaded>,
+    }
+
+    /// The rows of the tables that a world has.
+    type EncodedRows = BTreeMap<String, Vec<Vec<Cell>>>;
+
+    impl Snapshot {
+        pub(crate) fn row_count(&self) -> usize {
+            self.tables.values().map(|t| t.rows.len()).sum()
+        }
+
+        /// Turns a stored key into the one that the interpreter uses. Keys of tables that are not
+        /// durable are the same on both sides.
+        pub(crate) fn key_to_world(&mut self, v: &mut Value) {
+            if let Value::Key(table, key) = v {
+                if let Some(t) = self.tables.get_mut(table) {
+                    *key = t.position(*key as i64);
+                }
+            }
+        }
+
+        /// The reverse of `key_to_world`, for all keys in `v`.
+        pub(crate) fn keys_from_world(&self, v: &mut Value) -> Result<(), String> {
+            match v {
+                Value::Key(table, key) => *key = self.stored_key(table, *key)? as u64,
+                Value::Struct(_, fields) | Value::Variant(_, _, fields) => {
+                    for field in fields.values_mut() {
+                        self.keys_from_world(field)?;
                     }
                 }
-                unsafe { sqlite3_finalize(stmt) };
-                world.tables.insert(t.name.clone(), rows);
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn stored_key(&self, table: &str, position: u64) -> Result<i64, String> {
+            match self.tables.get(table) {
+                Some(t) => t.key(position),
+                None => Ok(position as i64),
             }
         }
-        Ok(total_rows)
+
+        fn encode(&self, tables: &[DurableTable], w: &VirtualWorld) -> Result<EncodedRows, String> {
+            let mut out = EncodedRows::new();
+            for t in tables {
+                let Some(rows) = w.tables.get(t.name) else {
+                    continue;
+                };
+                let encode_row = |(position, row): (usize, &BTreeMap<String, Value>)| {
+                    let encode_column = |c: &super::Column| {
+                        row.get(c.name)
+                            .ok_or_else(|| "it has no value".to_string())
+                            .and_then(|v| c.codec.encode(v, self))
+                            .map_err(|e| cell_error(t.name, c, &format!("row {position}"), &e))
+                    };
+                    t.columns.iter().map(encode_column).collect()
+                };
+                let rows = rows
+                    .iter()
+                    .enumerate()
+                    .map(encode_row)
+                    .collect::<Result<_, _>>()?;
+                out.insert(t.name.to_string(), rows);
+            }
+            Ok(out)
+        }
+
+        fn differs(&self, new: &EncodedRows) -> bool {
+            new.iter().any(|(name, rows)| match self.tables.get(name) {
+                Some(old) => old.rows != *rows,
+                None => !rows.is_empty(),
+            })
+        }
+
+        /// Whether the durable tables in `world` are not the ones that were read.
+        pub(crate) fn is_changed(&self, m: &Module, world: &VirtualWorld) -> Result<bool, String> {
+            Ok(self.differs(&self.encode(&durable_tables(m)?, world)?))
+        }
+
+        fn replace_rows(&mut self, new: EncodedRows) -> Result<(), String> {
+            for (name, rows) in new {
+                let t = self.tables.entry(name).or_default();
+                for position in t.keys.len()..rows.len() {
+                    let key = t.key(position as u64)?;
+                    t.keys.push(key);
+                    t.next_key = i128::from(key) + 1;
+                }
+                t.rows = rows;
+            }
+            Ok(())
+        }
     }
 
-    /// Atomically flush all `durable table` rows from `VirtualWorld` into SQLite in a single ACID transaction.
-    pub fn sync_from_world(&self, m: &Module, world: &VirtualWorld) -> Result<usize, String> {
-        let mut written = 0usize;
-        let mut tx = String::new();
-        for item in &m.items {
-            if let Item::Table(t) = item {
-                if !t.durable {
+    fn cell_error(table: &str, c: &super::Column, row: &str, e: &str) -> String {
+        format!(
+            "column `{}` ({}) of durable table `{table}`, {row}: {e}",
+            c.name,
+            c.codec.name()
+        )
+    }
+
+    pub(crate) enum Access {
+        Read,
+        /// Takes the write lock at the start: what is read stays true until the commit.
+        Write,
+    }
+
+    pub struct SqliteStore {
+        db: *mut Sqlite3,
+        /// What `load_into_world` read, for the `sync_from_world` that follows.
+        loaded: RefCell<Snapshot>,
+    }
+
+    struct Statement<'s> {
+        store: &'s SqliteStore,
+        raw: *mut Sqlite3Stmt,
+    }
+
+    impl Statement<'_> {
+        fn check(&self, rc: c_int) -> Result<(), String> {
+            if rc == SQLITE_OK {
+                Ok(())
+            } else {
+                Err(format!(
+                    "sqlite bind error ({rc}): {}",
+                    self.store.last_err()
+                ))
+            }
+        }
+
+        /// Starts the statement again with these parameters.
+        fn bind<'c>(&mut self, cells: impl IntoIterator<Item = &'c Cell>) -> Result<(), String> {
+            // The result of a reset repeats the error of the last step, which was reported then.
+            unsafe { sqlite3_reset(self.raw) };
+            for (index, cell) in (1..).zip(cells) {
+                self.check(match cell {
+                    Cell::Int(n) => unsafe { sqlite3_bind_int64(self.raw, index, *n) },
+                    Cell::Real(x) => unsafe { sqlite3_bind_double(self.raw, index, *x) },
+                    Cell::Text(s) => {
+                        let len = c_int::try_from(s.len())
+                            .map_err(|_| format!("a text of {} bytes is too long", s.len()))?;
+                        // SQLITE_TRANSIENT: SQLite makes its own copy.
+                        let transient = usize::MAX as *mut c_void;
+                        unsafe {
+                            sqlite3_bind_text(self.raw, index, s.as_ptr().cast(), len, transient)
+                        }
+                    }
+                })?;
+            }
+            Ok(())
+        }
+
+        /// Whether there is a row.
+        fn step(&mut self) -> Result<bool, String> {
+            match unsafe { sqlite3_step(self.raw) } {
+                SQLITE_ROW => Ok(true),
+                SQLITE_DONE => Ok(false),
+                rc => Err(format!(
+                    "sqlite step error ({rc}): {}",
+                    self.store.last_err()
+                )),
+            }
+        }
+
+        fn cell(&self, col: c_int) -> Result<Cell, String> {
+            match unsafe { sqlite3_column_type(self.raw, col) } {
+                SQLITE_INTEGER => Ok(Cell::Int(unsafe { sqlite3_column_int64(self.raw, col) })),
+                SQLITE_FLOAT => Ok(Cell::Real(unsafe { sqlite3_column_double(self.raw, col) })),
+                SQLITE_TEXT => {
+                    let text = unsafe { sqlite3_column_text(self.raw, col) };
+                    let len = unsafe { sqlite3_column_bytes(self.raw, col) };
+                    if text.is_null() {
+                        return Err(format!("cannot read a text: {}", self.store.last_err()));
+                    }
+                    let bytes = unsafe { std::slice::from_raw_parts(text, len as usize) };
+                    match std::str::from_utf8(bytes) {
+                        Ok(s) => Ok(Cell::Text(s.to_string())),
+                        Err(_) => Err("the stored text is not valid UTF-8".into()),
+                    }
+                }
+                SQLITE_BLOB => Err("the stored value is a BLOB".into()),
+                _ => Err("the stored value is NULL".into()),
+            }
+        }
+
+        fn text(&self, col: c_int) -> Result<String, String> {
+            match self.cell(col)? {
+                Cell::Text(s) => Ok(s),
+                other => Err(format!("expected a TEXT, got {}", other.kind())),
+            }
+        }
+    }
+
+    impl Drop for Statement<'_> {
+        fn drop(&mut self) {
+            unsafe { sqlite3_finalize(self.raw) };
+        }
+    }
+
+    impl SqliteStore {
+        pub fn open(path: &Path) -> Result<Self, String> {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let cpath =
+                CString::new(path.to_str().ok_or("invalid db path")?).map_err(|e| e.to_string())?;
+            let mut db: *mut Sqlite3 = std::ptr::null_mut();
+            let rc = unsafe { sqlite3_open(cpath.as_ptr(), &mut db) };
+            if db.is_null() {
+                return Err(format!("sqlite3_open failed with code {}", rc));
+            }
+            let store = SqliteStore {
+                db,
+                loaded: RefCell::default(),
+            };
+            if rc != SQLITE_OK {
+                return Err(format!("sqlite3_open error ({}): {}", rc, store.last_err()));
+            }
+            // First, because the change to WAL needs a lock too.
+            unsafe { sqlite3_busy_timeout(store.db, BUSY_TIMEOUT_MS) };
+            store.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+            Ok(store)
+        }
+
+        pub fn exec(&self, sql: &str) -> Result<(), String> {
+            let csql = CString::new(sql).map_err(|e| e.to_string())?;
+            let mut errmsg: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                sqlite3_exec(
+                    self.db,
+                    csql.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut errmsg,
+                )
+            };
+            if rc != SQLITE_OK {
+                let msg = if !errmsg.is_null() {
+                    let s = unsafe { CStr::from_ptr(errmsg).to_string_lossy().into_owned() };
+                    unsafe { sqlite3_free(errmsg as *mut c_void) };
+                    s
+                } else {
+                    self.last_err()
+                };
+                return Err(format!("sqlite3_exec error ({}): {}", rc, msg));
+            }
+            Ok(())
+        }
+
+        fn last_err(&self) -> String {
+            unsafe {
+                let p = sqlite3_errmsg(self.db);
+                if p.is_null() {
+                    "unknown sqlite error".into()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            }
+        }
+
+        fn prepare(&self, sql: &str) -> Result<Statement<'_>, String> {
+            let csql = CString::new(sql).map_err(|e| e.to_string())?;
+            let mut raw: *mut Sqlite3Stmt = std::ptr::null_mut();
+            let rc = unsafe {
+                sqlite3_prepare_v2(self.db, csql.as_ptr(), -1, &mut raw, std::ptr::null_mut())
+            };
+            if rc != SQLITE_OK {
+                return Err(format!(
+                    "sqlite prepare error ({rc}) in `{sql}`: {}",
+                    self.last_err()
+                ));
+            }
+            Ok(Statement { store: self, raw })
+        }
+
+        /// Commits what `work` did, or none of it if it fails.
+        pub(crate) fn transaction<T>(
+            &self,
+            access: Access,
+            work: impl FnOnce() -> Result<T, String>,
+        ) -> Result<T, String> {
+            self.exec(match access {
+                Access::Read => "BEGIN;",
+                Access::Write => "BEGIN IMMEDIATE;",
+            })?;
+            let done = work().and_then(|v| self.exec("COMMIT;").map(|()| v));
+            if done.is_err() {
+                // SQLite has already rolled back after some errors, and then this one fails.
+                let _ = self.exec("ROLLBACK;");
+            }
+            done
+        }
+
+        /// Create the durable tables of `m`, or check that the existing ones have the same columns.
+        /// Nothing changes on an error.
+        pub fn ensure_schema(&self, m: &Module) -> Result<String, String> {
+            let tables = durable_tables(m)?;
+            let ddl = schema_sql(&m.name, &tables);
+            if tables.is_empty() {
+                return Ok(ddl);
+            }
+            self.transaction(Access::Write, || {
+                self.exec(&format!(
+                    "CREATE TABLE IF NOT EXISTS {SCHEMA_TABLE} (name TEXT PRIMARY KEY, columns TEXT NOT NULL);"
+                ))?;
+                let mut known = Vec::new();
+                for t in &tables {
+                    known.push(self.check_table(t).map_err(|e| {
+                        format!(
+                            "the database has another schema for durable table `{}`: {e}. Nothing was changed. Migrate the table or use another database",
+                            t.name
+                        )
+                    })?);
+                }
+                self.exec(&ddl)?;
+                let mut record = self.prepare(&format!(
+                    "INSERT OR REPLACE INTO {SCHEMA_TABLE} (name, columns) VALUES (?, ?)"
+                ))?;
+                for (t, known) in tables.iter().zip(known) {
+                    if !known {
+                        record.bind(&[Cell::Text(t.name.into()), Cell::Text(declared(t))])?;
+                        record.step()?;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(ddl)
+        }
+
+        /// Whether the declared types of the existing table are on record. A database from before
+        /// that record is taken as it is if its columns fit.
+        fn check_table(&self, t: &DurableTable) -> Result<bool, String> {
+            let name = Cell::Text(t.name.into());
+            let mut existing = self.prepare(
+                "SELECT name, type FROM sqlite_master
+                 WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')",
+            )?;
+            existing.bind([&name])?;
+            if !existing.step()? {
+                return Ok(false);
+            }
+            let (found, kind) = (existing.text(0)?, existing.text(1)?);
+            if found != t.name || kind != "table" {
+                return Err(format!("it has a {kind} `{found}`"));
+            }
+
+            let mut stored = BTreeMap::new();
+            let mut info = self.prepare("SELECT name, type, pk FROM pragma_table_info(?)")?;
+            info.bind([&name])?;
+            while info.step()? {
+                let ty = info.text(1)?.to_ascii_uppercase();
+                stored.insert(info.text(0)?, (ty, info.cell(2)? != Cell::Int(0)));
+            }
+            let mut wanted = vec![(KEY_COLUMN, ("INTEGER".to_string(), true))];
+            let columns = t.columns.iter();
+            wanted.extend(columns.map(|c| (c.name, (c.codec.sql_type().to_string(), false))));
+            for (column, want) in &wanted {
+                match stored.remove(*column) {
+                    None => return Err(format!("column `{column}` is missing")),
+                    Some(have) if have != *want => {
+                        let show = |(ty, pk): &(String, bool)| {
+                            format!("{ty}{}", if *pk { " PRIMARY KEY" } else { "" })
+                        };
+                        return Err(format!(
+                            "column `{column}` is {}, but the module needs {}",
+                            show(&have),
+                            show(want)
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(column) = stored.keys().next() {
+                return Err(format!("the module has no column `{column}`"));
+            }
+
+            let mut record = self.prepare(&format!(
+                "SELECT columns FROM {SCHEMA_TABLE} WHERE name = ?"
+            ))?;
+            record.bind([&name])?;
+            if !record.step()? {
+                return Ok(false);
+            }
+            let (have, want) = (record.text(0)?, declared(t));
+            if have != want {
+                return Err(format!(
+                    "its columns were declared as ({have}), but the module has ({want})"
+                ));
+            }
+            Ok(true)
+        }
+
+        fn read(&self, tables: &[DurableTable]) -> Result<Snapshot, String> {
+            let mut snapshot = Snapshot::default();
+            for t in tables {
+                // With the name of the table, because SQLite reads an unknown "column" as a string.
+                let mut cols = vec![format!("\"{}\".{KEY_COLUMN}", t.name)];
+                let named = t.columns.iter();
+                cols.extend(named.map(|c| format!("\"{}\".\"{}\"", t.name, c.name)));
+                let mut select = self.prepare(&format!(
+                    "SELECT {} FROM \"{}\" ORDER BY {KEY_COLUMN} ASC",
+                    cols.join(", "),
+                    t.name
+                ))?;
+                let (mut keys, mut rows) = (Vec::new(), Vec::new());
+                while select.step()? {
+                    let Cell::Int(key) = select.cell(0)? else {
+                        return Err(format!("table `{}` has a key that is not a number", t.name));
+                    };
+                    let cells = (1..).zip(&t.columns).map(|(col, c)| {
+                        let at = |e: String| cell_error(t.name, c, &format!("key {key}"), &e);
+                        let cell = select.cell(col).map_err(at)?;
+                        c.codec.decode(&cell).map_err(at)?;
+                        Ok(cell)
+                    });
+                    rows.push(cells.collect::<Result<_, String>>()?);
+                    keys.push(key);
+                }
+                snapshot
+                    .tables
+                    .insert(t.name.to_string(), Loaded::new(keys, rows));
+            }
+            Ok(snapshot)
+        }
+
+        /// Reads the durable tables into `world`. Belongs in a `transaction`, so that all tables
+        /// are from one moment.
+        pub(crate) fn load(
+            &self,
+            m: &Module,
+            world: &mut VirtualWorld,
+        ) -> Result<Snapshot, String> {
+            let tables = durable_tables(m)?;
+            let mut snapshot = self.read(&tables)?;
+            for t in &tables {
+                let mut rows = Vec::new();
+                for cells in &snapshot.tables[t.name].rows {
+                    let values = t.columns.iter().zip(cells);
+                    rows.push(
+                        values
+                            .map(|(c, cell)| Ok((c.name.to_string(), c.codec.decode(cell)?)))
+                            .collect::<Result<BTreeMap<_, _>, String>>()?,
+                    );
+                }
+                for value in rows.iter_mut().flat_map(|row| row.values_mut()) {
+                    snapshot.key_to_world(value);
+                }
+                world.tables.insert(t.name.to_string(), rows);
+            }
+            Ok(snapshot)
+        }
+
+        /// Writes the rows of `world` that are not as in `old`, and returns how many there are.
+        /// Belongs in the `transaction` that read `old`.
+        pub(crate) fn write_changes(
+            &self,
+            m: &Module,
+            world: &VirtualWorld,
+            old: &Snapshot,
+        ) -> Result<usize, String> {
+            let tables = durable_tables(m)?;
+            self.write(&tables, old, &old.encode(&tables, world)?)
+        }
+
+        fn write(
+            &self,
+            tables: &[DurableTable],
+            old: &Snapshot,
+            new: &EncodedRows,
+        ) -> Result<usize, String> {
+            let empty = Loaded::default();
+            let mut written = 0;
+            for t in tables {
+                let Some(rows) = new.get(t.name) else {
+                    continue;
+                };
+                let old = old.tables.get(t.name).unwrap_or(&empty);
+                if old.rows == *rows {
                     continue;
                 }
-                tx.push_str(&format!("DELETE FROM \"{}\";\n", t.name));
-                if let Some(rows) = world.tables.get(&t.name) {
-                    let cols: Vec<String> =
-                        t.fields.iter().map(|f| format!("\"{}\"", f.name)).collect();
-                    for (key_idx, row) in rows.iter().enumerate() {
-                        let vals: Vec<String> = t
-                            .fields
-                            .iter()
-                            .map(|f| {
-                                let v = row.get(&f.name).cloned().unwrap_or(Value::U64(0));
-                                sql_literal(&v)
-                            })
-                            .collect();
-                        tx.push_str(&format!(
-                            "INSERT INTO \"{}\" (__key, {}) VALUES ({}, {});\n",
-                            t.name,
-                            cols.join(", "),
-                            key_idx,
-                            vals.join(", ")
-                        ));
+                let names: Vec<String> = t
+                    .columns
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.name))
+                    .collect();
+                // Rows are only appended or cleared, so a position keeps its row.
+                let mut update = None;
+                let mut insert = None;
+                for (position, row) in rows.iter().enumerate() {
+                    let key = Cell::Int(old.key(position as u64)?);
+                    let statement = match old.rows.get(position) {
+                        Some(before) if before == row => continue,
+                        Some(_) => match &mut update {
+                            Some(statement) => statement,
+                            none => none.insert(self.prepare(&format!(
+                                    "UPDATE \"{}\" SET {} WHERE {KEY_COLUMN} = ?",
+                                    t.name,
+                                    names
+                                        .iter()
+                                        .map(|n| format!("{n} = ?"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ))?),
+                        },
+                        None => match &mut insert {
+                            Some(statement) => statement,
+                            none => none.insert(self.prepare(&format!(
+                                "INSERT INTO \"{}\" ({}, {KEY_COLUMN}) VALUES ({}?)",
+                                t.name,
+                                names.join(", "),
+                                "?, ".repeat(names.len())
+                            ))?),
+                        },
+                    };
+                    statement.bind(row.iter().chain([&key]))?;
+                    statement.step()?;
+                    written += 1;
+                }
+                if rows.len() < old.rows.len() {
+                    let mut delete = self.prepare(&format!(
+                        "DELETE FROM \"{}\" WHERE {KEY_COLUMN} = ?",
+                        t.name
+                    ))?;
+                    for key in &old.keys[rows.len()..old.rows.len()] {
+                        delete.bind(&[Cell::Int(*key)])?;
+                        delete.step()?;
                         written += 1;
                     }
                 }
             }
+            Ok(written)
         }
-        tx.push_str("COMMIT;\n");
-        self.exec("BEGIN IMMEDIATE;")?;
-        if let Err(e) = self.exec(&tx) {
-            let _ = self.exec("ROLLBACK;");
-            return Err(e);
-        }
-        Ok(written)
-    }
-}
 
-#[cfg(feature = "sqlite")]
-impl Drop for SqliteStore {
-    fn drop(&mut self) {
-        if !self.db.is_null() {
-            unsafe {
-                sqlite3_close(self.db);
+        /// Load all persisted `durable table` rows from SQLite into `VirtualWorld`.
+        pub fn load_into_world(
+            &self,
+            m: &Module,
+            world: &mut VirtualWorld,
+        ) -> Result<usize, String> {
+            let snapshot = self.transaction(Access::Read, || self.load(m, world))?;
+            let count = snapshot.row_count();
+            self.loaded.replace(snapshot);
+            Ok(count)
+        }
+
+        /// Atomically write the rows that changed since `load_into_world`, and return how many
+        /// there are. No transaction spans the two calls, so it is an error if the database has
+        /// other rows by now. Without a load it has to be empty.
+        pub fn sync_from_world(&self, m: &Module, world: &VirtualWorld) -> Result<usize, String> {
+            let tables = durable_tables(m)?;
+            let mut old = self.loaded.borrow_mut();
+            let new = old.encode(&tables, world)?;
+            if !old.differs(&new) {
+                return Ok(0);
             }
+            let written = self.transaction(Access::Write, || {
+                let empty = Loaded::default();
+                for (name, now) in &self.read(&tables)?.tables {
+                    if !now.same_rows(old.tables.get(name).unwrap_or(&empty)) {
+                        return Err(format!(
+                            "another program changed durable table `{name}` since it was read. Nothing was stored"
+                        ));
+                    }
+                }
+                self.write(&tables, &old, &new)
+            })?;
+            old.replace_rows(new)?;
+            Ok(written)
         }
     }
-}
 
-pub fn generate_schema_sql(m: &Module) -> String {
-    let mut out = format!(
-        "-- Auto-generated by Axiom Durable Storage Compiler (module `{}`)\n",
-        m.name
-    );
-    let mut count = 0;
-    for item in &m.items {
-        if let Item::Table(t) = item {
-            if !t.durable {
-                continue;
-            }
-            count += 1;
-            let mut col_defs = vec!["    __key INTEGER PRIMARY KEY".to_string()];
-            for f in &t.fields {
-                let sql_ty = sqlite_type(&f.ty);
-                let policy_comment = if f.ty.is_secret() {
-                    " /* Policy: Secret - server-only */"
-                } else {
-                    ""
-                };
-                col_defs.push(format!(
-                    "    \"{}\" {} NOT NULL{}",
-                    f.name, sql_ty, policy_comment
-                ));
-            }
-            out.push_str(&format!(
-                "CREATE TABLE IF NOT EXISTS \"{}\" (\n{}\n);\n",
-                t.name,
-                col_defs.join(",\n")
-            ));
+    impl Drop for SqliteStore {
+        fn drop(&mut self) {
+            unsafe { sqlite3_close(self.db) };
         }
     }
-    if count == 0 {
-        String::new()
-    } else {
-        out
-    }
-}
 
-fn sqlite_type(ty: &TypeExpr) -> &'static str {
-    match ty {
-        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_) => "INTEGER",
-        TypeExpr::Str => "TEXT",
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => sqlite_type(inner),
-        _ => "TEXT",
-    }
-}
-
-#[cfg(feature = "sqlite")]
-fn read_sqlite_col(stmt: *mut Sqlite3Stmt, col: c_int, ty: &TypeExpr) -> Value {
-    match ty {
-        TypeExpr::U64 => Value::U64(unsafe { sqlite3_column_int64(stmt, col) } as u64),
-        TypeExpr::I64 => Value::I64(unsafe { sqlite3_column_int64(stmt, col) }),
-        TypeExpr::Bool => Value::Bool(unsafe { sqlite3_column_int64(stmt, col) } != 0),
-        TypeExpr::Key(tbl) => Value::Key(tbl.clone(), unsafe { sqlite3_column_int64(stmt, col) }
-            as u64),
-        TypeExpr::Str => {
-            let p = unsafe { sqlite3_column_text(stmt, col) };
-            if p.is_null() {
-                Value::Str(String::new())
-            } else {
-                let s = unsafe {
-                    CStr::from_ptr(p as *const c_char)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                Value::Str(s)
-            }
-        }
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => read_sqlite_col(stmt, col, inner),
-        _ => Value::U64(unsafe { sqlite3_column_int64(stmt, col) } as u64),
-    }
-}
-
-#[cfg(feature = "sqlite")]
-fn sql_literal(v: &Value) -> String {
-    match v {
-        Value::U64(n) => (*n as i64).to_string(),
-        Value::I64(n) => n.to_string(),
-        Value::Bool(b) => if *b { "1" } else { "0" }.into(),
-        Value::Key(_, id) => id.to_string(),
-        Value::Str(s) => format!("'{}'", s.replace('\'', "''")),
-        _ => "0".into(),
+    /// The columns with their declared types, in an order that does not depend on the source.
+    fn declared(t: &DurableTable) -> String {
+        let mut columns: Vec<String> = t
+            .columns
+            .iter()
+            .map(|c| format!("{}: {}", c.name, c.codec.name()))
+            .collect();
+        columns.sort();
+        columns.join(", ")
     }
 }

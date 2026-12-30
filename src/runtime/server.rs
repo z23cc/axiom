@@ -1,16 +1,25 @@
 use crate::ast::*;
-use crate::durable_sqlite::SqliteStore;
+use crate::durable_sqlite::{column_codec, Access, Codec, SqliteStore};
 use crate::json;
-use crate::runtime::{Interpreter, Value};
+use crate::runtime::{Interpreter, RuntimeFault, Value};
 use crate::tier_split::{split_fullstack, SplitBundle};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use crate::verify::expr_ty::DeclaredTypes;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// For a whole request, because one connection is served at a time.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct RunningServer {
     pub port: u16,
@@ -42,23 +51,7 @@ pub fn start_server_background(
     let bundle = split_fullstack(m)?;
     let store = SqliteStore::open(db_path)?;
     store.ensure_schema(&bundle.server_module)?;
-
-    // Optional initial bootstrap if DB has 0 durable rows
-    if bootstrap_main_if_empty {
-        let mut init_interp = Interpreter::new(&bundle.server_module, 0xA10_0000_0001);
-        let existing = store.load_into_world(&bundle.server_module, &mut init_interp.world)?;
-        if existing == 0 {
-            let has_main = bundle
-                .server_module
-                .items
-                .iter()
-                .any(|it| matches!(it, Item::Fn(f) if f.name == "main"));
-            if has_main {
-                let _ = init_interp.call_fn("main", &mut []);
-                store.sync_from_world(&bundle.server_module, &init_interp.world)?;
-            }
-        }
-    }
+    fill_database(&store, &bundle.server_module, bootstrap_main_if_empty)?;
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed binding 127.0.0.1:{}: {}", port, e))?;
@@ -66,18 +59,21 @@ pub fn start_server_background(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
-    let db_path_buf: PathBuf = db_path.to_path_buf();
+    let db_path_buf = db_path.to_path_buf();
     let bundle_clone = bundle.clone();
-    let db_lock = Arc::new(Mutex::new(()));
 
     let handle = thread::spawn(move || {
         for stream_res in listener.incoming() {
             if stop_clone.load(Ordering::SeqCst) {
                 break;
             }
-            if let Ok(mut stream) = stream_res {
-                let _guard = db_lock.lock().ok();
-                let _ = handle_connection(&mut stream, &bundle_clone, &db_path_buf);
+            match stream_res {
+                Ok(mut stream) => handle_connection(&mut stream, &bundle_clone, &db_path_buf),
+                Err(e) => {
+                    eprintln!("serve: cannot accept a connection: {e}");
+                    // Without free file descriptors the next accept fails at once too.
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     });
@@ -89,6 +85,50 @@ pub fn start_server_background(
         stop,
         handle: Some(handle),
     })
+}
+
+/// Reads all durable rows once, so that a server never starts on data it cannot read. If there are
+/// none and `bootstrap` is set, stores what `main` inserts: everything, or nothing if it faults.
+fn fill_database(store: &SqliteStore, m: &Module, bootstrap: bool) -> Result<(), String> {
+    let has_main = m
+        .items
+        .iter()
+        .any(|it| matches!(it, Item::Fn(f) if f.name == "main"));
+    let mut interp = live_interpreter(m)?;
+    if !(bootstrap && has_main) {
+        return store.transaction(Access::Read, || {
+            store.load(m, &mut interp.world).map(|_| ())
+        });
+    }
+    store.transaction(Access::Write, || {
+        let loaded = store.load(m, &mut interp.world)?;
+        if loaded.row_count() > 0 {
+            return Ok(());
+        }
+        interp.call_fn("main", &mut []).map_err(|fault| {
+            format!(
+                "`main` failed to fill the empty database, nothing was stored: {}",
+                fault.display()
+            )
+        })?;
+        store.write_changes(m, &interp.world, &loaded).map(|_| ())
+    })
+}
+
+/// An interpreter with the time and the randomness of this machine. `VirtualWorld` is made for
+/// simulation, where both follow from a seed.
+fn live_interpreter(m: &Module) -> Result<Interpreter<'_>, String> {
+    let mut seed = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map_err(|e| format!("cannot read random bytes from /dev/urandom: {e}"))?;
+    let mut interp = Interpreter::new(m, u64::from_ne_bytes(seed));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the system clock is before 1970".to_string())?;
+    // `Clock.now()` moves the clock on before it returns it.
+    interp.world.clock = now.as_secs().saturating_sub(1);
+    Ok(interp)
 }
 
 pub fn serve_blocking(
@@ -121,27 +161,208 @@ pub fn serve_blocking(
     Ok(())
 }
 
-fn handle_connection(
-    stream: &mut TcpStream,
-    bundle: &SplitBundle,
-    db_path: &Path,
-) -> Result<(), String> {
-    let mut buf = [0u8; 16384];
-    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(());
-    }
-    let method = parts[0];
-    let path = parts[1];
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
 
-    match (method, path) {
+struct Response {
+    status: &'static str,
+    ctype: &'static str,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn json(status: &'static str, body: String) -> Self {
+        Response {
+            status,
+            ctype: "application/json",
+            body: body.into_bytes(),
+        }
+    }
+
+    fn ok(ctype: &'static str, body: &[u8]) -> Self {
+        Response {
+            status: "200 OK",
+            ctype,
+            body: body.to_vec(),
+        }
+    }
+
+    fn error(status: &'static str, error: &str) -> Self {
+        let body = format!("{{\"ok\":false,\"error\":{}}}", json::esc(error));
+        Response::json(status, body)
+    }
+
+    fn rpc_error(endpoint: &str, error: &str) -> Self {
+        let body = format!(
+            "{{\"ok\":false,\"endpoint\":{},\"error\":{}}}",
+            json::esc(endpoint),
+            json::esc(error)
+        );
+        Response::json("400 Bad Request", body)
+    }
+}
+
+/// Serves one request. Whatever goes wrong, the client gets a reply and an internal error is
+/// logged.
+fn handle_connection(stream: &mut TcpStream, bundle: &SplitBundle, db_path: &Path) {
+    let (response, read_all) = match read_request(stream) {
+        Ok(None) => return,
+        Ok(Some(request)) => {
+            let served = catch_unwind(AssertUnwindSafe(|| respond(&request, bundle, db_path)));
+            let served = served.unwrap_or_else(|panic| {
+                let text = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied());
+                Err(format!("panic: {}", text.unwrap_or("unknown")))
+            });
+            let response = served.unwrap_or_else(|e| {
+                eprintln!("serve: {} {} failed: {e}", request.method, request.path);
+                Response::error("500 Internal Server Error", &format!("internal error: {e}"))
+            });
+            (response, true)
+        }
+        Err(response) => (response, false),
+    };
+    if let Err(e) = write_http(stream, &response) {
+        eprintln!("serve: cannot send a reply: {e}");
+    } else if !read_all {
+        // Closing with unread input resets the connection, and the client may lose the reply.
+        discard_input(stream);
+    }
+}
+
+/// Reads up to the end of the body. `None` if the client sent nothing.
+fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, Response> {
+    let bad = |e: &str| Response::error("400 Bad Request", e);
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut buf = Vec::new();
+    let head_len = loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err(Response::error(
+                "431 Request Header Fields Too Large",
+                "the request headers are too large",
+            ));
+        }
+        match read_some(stream, &mut buf, deadline) {
+            Ok(0) | Err(_) if buf.is_empty() => return Ok(None),
+            Ok(0) => return Err(bad("the request ended inside the headers")),
+            Ok(_) => {}
+            Err(e) => return Err(read_error(&e)),
+        }
+    };
+    let body = buf.split_off(head_len + 4);
+    let head = std::str::from_utf8(&buf[..head_len])
+        .map_err(|_| bad("the request headers are not valid UTF-8"))?;
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap_or("").split_whitespace();
+    let (Some(method), Some(path)) = (request_line.next(), request_line.next()) else {
+        return Err(bad("the request line is not valid"));
+    };
+
+    let mut length = None;
+    let mut wants_continue = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(bad("a header line has no colon"));
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(Response::error(
+                "501 Not Implemented",
+                "Transfer-Encoding is not supported, send a Content-Length",
+            ));
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+            if !digits || length.is_some_and(|l| l != value) {
+                return Err(bad("the Content-Length is not valid"));
+            }
+            length = Some(value);
+        } else if name.eq_ignore_ascii_case("expect") {
+            wants_continue = value.eq_ignore_ascii_case("100-continue");
+        }
+    }
+    // A number that does not fit is too large as well.
+    let length = length.map_or(0, |l| l.parse().unwrap_or(usize::MAX));
+    if length > MAX_BODY_BYTES {
+        return Err(Response::error(
+            "413 Content Too Large",
+            &format!("the body is larger than {MAX_BODY_BYTES} bytes"),
+        ));
+    }
+
+    let mut request = Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        body,
+    };
+    if wants_continue && request.body.len() < length {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(|e| read_error(&e))?;
+    }
+    while request.body.len() < length {
+        match read_some(stream, &mut request.body, deadline) {
+            Ok(0) => return Err(bad("the body is shorter than the Content-Length")),
+            Ok(_) => {}
+            Err(e) => return Err(read_error(&e)),
+        }
+    }
+    request.body.truncate(length);
+    Ok(Some(request))
+}
+
+fn read_some(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut chunk) {
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                return Ok(n);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn read_error(e: &std::io::Error) -> Response {
+    match e.kind() {
+        // Which one a read timeout gives depends on the platform.
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+            Response::error("408 Request Timeout", "the request did not arrive in time")
+        }
+        _ => Response::error("400 Bad Request", &format!("cannot read the request: {e}")),
+    }
+}
+
+fn discard_input(stream: &mut TcpStream) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut sink = Vec::new();
+    while let Ok(1..) = read_some(stream, &mut sink, deadline) {
+        sink.clear();
+    }
+}
+
+/// An `Err` is a failure of the server and not of the request.
+fn respond(request: &Request, bundle: &SplitBundle, db_path: &Path) -> Result<Response, String> {
+    Ok(match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
             let payload = format!(
                 "{{\"status\":\"ok\",\"module\":{},\"durable_db\":{},\"rpc_endpoints\":{}}}",
@@ -149,128 +370,183 @@ fn handle_connection(
                 json::esc(&db_path.display().to_string()),
                 bundle.rpc_endpoints.len()
             );
-            write_http(stream, "200 OK", "application/json", payload.as_bytes())
+            Response::json("200 OK", payload)
         }
-        ("GET", "/rpc_manifest.json") => write_http(
-            stream,
-            "200 OK",
-            "application/json",
-            bundle.rpc_manifest_json.as_bytes(),
-        ),
-        ("GET", "/client.wasm") => {
-            write_http(stream, "200 OK", "application/wasm", &bundle.client_wasm)
+        ("GET", "/rpc_manifest.json") => {
+            Response::ok("application/json", bundle.rpc_manifest_json.as_bytes())
         }
-        ("GET", "/client_bridge.mjs") => write_http(
-            stream,
-            "200 OK",
-            "text/javascript",
-            bundle.client_bridge_mjs.as_bytes(),
-        ),
+        ("GET", "/client.wasm") => Response::ok("application/wasm", &bundle.client_wasm),
+        ("GET", "/client_bridge.mjs") => {
+            Response::ok("text/javascript", bundle.client_bridge_mjs.as_bytes())
+        }
         ("POST", p) if p.starts_with("/rpc/") => {
             let fn_name = &p[5..];
-            let nums = parse_json_u64_args(body);
             let target_fn = bundle.server_module.items.iter().find_map(|it| match it {
                 Item::Fn(f) if f.name == fn_name => Some(f),
                 _ => None,
             });
             let Some(fdef) = target_fn else {
-                let err = format!(
-                    "{{\"ok\":false,\"error\":{}}}",
-                    json::esc(&format!("unknown RPC endpoint '{}'", fn_name))
-                );
-                return write_http(stream, "404 Not Found", "application/json", err.as_bytes());
+                return Ok(Response::error(
+                    "404 Not Found",
+                    &format!("unknown RPC endpoint '{}'", fn_name),
+                ));
             };
-
-            let store = SqliteStore::open(db_path)?;
-            let mut interp = Interpreter::new(&bundle.server_module, 0xA10_0000_0001);
-            let _ = store.load_into_world(&bundle.server_module, &mut interp.world)?;
-
-            let mut call_args: Vec<Value> = fdef
-                .params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let raw = *nums.get(i).unwrap_or(&0);
-                    match &p.ty {
-                        TypeExpr::Key(tbl) => Value::Key(tbl.clone(), raw),
-                        TypeExpr::I64 => Value::I64(raw as i64),
-                        TypeExpr::Bool => Value::Bool(raw != 0),
-                        _ => Value::U64(raw),
-                    }
-                })
-                .collect();
-
-            match interp.call_fn(fn_name, &mut call_args) {
-                Ok(val) => {
-                    let persisted = store.sync_from_world(&bundle.server_module, &interp.world)?;
-                    let res_str = match val {
-                        Value::U64(u) => u.to_string(),
-                        Value::I64(i) => i.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Key(_, id) => id.to_string(),
-                        other => json::esc(&other.display()),
-                    };
-                    let ok_json = format!(
-                        "{{\"ok\":true,\"endpoint\":{},\"result\":{},\"persisted_rows\":{}}}",
-                        json::esc(fn_name),
-                        res_str,
-                        persisted
-                    );
-                    write_http(stream, "200 OK", "application/json", ok_json.as_bytes())
-                }
-                Err(fault) => {
-                    let err_json = format!(
-                        "{{\"ok\":false,\"endpoint\":{},\"error\":{}}}",
-                        json::esc(fn_name),
-                        json::esc(&fault.display())
-                    );
-                    write_http(
-                        stream,
-                        "400 Bad Request",
-                        "application/json",
-                        err_json.as_bytes(),
-                    )
-                }
+            match decode_args(&request.body, fdef, &bundle.server_module) {
+                Ok(args) => call_rpc(fdef, args, &bundle.server_module, db_path)?,
+                Err(e) => Response::rpc_error(fn_name, &e),
             }
         }
-        _ => write_http(
-            stream,
-            "404 Not Found",
-            "application/json",
-            b"{\"error\":\"not found\"}",
-        ),
-    }
+        _ => Response::json("404 Not Found", "{\"error\":\"not found\"}".into()),
+    })
 }
 
-fn write_http(
-    stream: &mut TcpStream,
-    status: &str,
-    ctype: &str,
-    body: &[u8],
-) -> Result<(), String> {
+/// The arguments in `{"args": [...]}`, one for each parameter of `f` and of its type. No body is
+/// the same as no arguments.
+fn decode_args(body: &[u8], f: &FnDef, m: &Module) -> Result<Vec<Value>, String> {
+    let body = std::str::from_utf8(body).map_err(|_| "the body is not valid UTF-8")?;
+    let parsed = if body.trim().is_empty() {
+        json::Value::Array(Vec::new())
+    } else {
+        let request = json::parse(body).ok_or("the body is not valid JSON")?;
+        match request {
+            json::Value::Object(mut fields) => fields.remove("args").unwrap_or(json::Value::Null),
+            _ => json::Value::Null,
+        }
+    };
+    let args = parsed
+        .as_array()
+        .ok_or("the body must be an object with an array `args`")?;
+    if args.len() != f.params.len() {
+        return Err(format!(
+            "'{}' expects {} args, got {}",
+            f.name,
+            f.params.len(),
+            args.len()
+        ));
+    }
+    let types = DeclaredTypes::of(m);
+    let decode = |(p, arg): (&Param, &json::Value)| {
+        column_codec(&p.ty, &types)
+            .and_then(|codec| decode_arg(arg, &codec))
+            .map_err(|e| format!("argument `{}` of '{}': {e}", p.name, f.name))
+    };
+    f.params.iter().zip(args).map(decode).collect()
+}
+
+fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
+    use json::Value::{Bool, Number, String as Text};
+    let value = match (codec, arg) {
+        (Codec::U64, Number(n)) => n.parse().ok().map(Value::U64),
+        (Codec::I64, Number(n)) => n.parse().ok().map(Value::I64),
+        (Codec::Key(table), Number(n)) => n.parse().ok().map(|k| Value::Key(table.clone(), k)),
+        (Codec::F64, Number(n)) => {
+            let x = n.parse().ok().filter(|x: &f64| x.is_finite());
+            x.map(Value::F64)
+        }
+        (Codec::Bool, Bool(b)) => Some(Value::Bool(*b)),
+        // The generated client bridge sends every argument as a number.
+        (Codec::Bool, Number(n)) if n == "0" || n == "1" => Some(Value::Bool(n == "1")),
+        (Codec::Str, Text(s)) => Some(Value::Str(s.clone())),
+        _ => None,
+    };
+    value.ok_or_else(|| {
+        let got = match arg {
+            json::Value::Null => "null".into(),
+            Bool(b) => b.to_string(),
+            Number(n) => n.clone(),
+            Text(_) => "a string".into(),
+            json::Value::Array(_) => "an array".into(),
+            json::Value::Object(_) => "an object".into(),
+        };
+        format!("expected {}, got {got}", codec.name())
+    })
+}
+
+/// Runs `f` on the durable tables and stores what it changed. The reply is only written after the
+/// commit.
+fn call_rpc(
+    f: &FnDef,
+    mut args: Vec<Value>,
+    m: &Module,
+    db_path: &Path,
+) -> Result<Response, String> {
+    let store = SqliteStore::open(db_path)?;
+    let mut interp = live_interpreter(m)?;
+    let mut run = |interp: &mut Interpreter, loaded: &mut crate::durable_sqlite::Snapshot| {
+        for arg in &mut args {
+            loaded.key_to_world(arg);
+        }
+        interp.call_fn(&f.name, &mut args)
+    };
+
+    let outcome: Result<(Value, usize), RuntimeFault> = if may_write(f, m) {
+        // One transaction for all of it, so that no other program can commit in between.
+        store.transaction(Access::Write, || {
+            let mut loaded = store.load(m, &mut interp.world)?;
+            let mut result = match run(&mut interp, &mut loaded) {
+                Ok(result) => result,
+                Err(fault) => return Ok(Err(fault)),
+            };
+            let written = store.write_changes(m, &interp.world, &loaded)?;
+            loaded.keys_from_world(&mut result)?;
+            Ok(Ok((result, written)))
+        })?
+    } else {
+        let mut loaded = store.transaction(Access::Read, || store.load(m, &mut interp.world))?;
+        match run(&mut interp, &mut loaded) {
+            Ok(mut result) => {
+                if loaded.is_changed(m, &interp.world)? {
+                    return Err(format!(
+                        "'{}' changed a durable table that it does not declare in `uses`. Nothing was stored",
+                        f.name
+                    ));
+                }
+                loaded.keys_from_world(&mut result)?;
+                Ok((result, 0))
+            }
+            Err(fault) => Err(fault),
+        }
+    };
+
+    Ok(match outcome {
+        Ok((val, persisted)) => {
+            let res_str = match val {
+                Value::U64(u) => u.to_string(),
+                Value::I64(i) => i.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Key(_, id) => id.to_string(),
+                other => json::esc(&other.display()),
+            };
+            let ok_json = format!(
+                "{{\"ok\":true,\"endpoint\":{},\"result\":{},\"persisted_rows\":{}}}",
+                json::esc(&f.name),
+                res_str,
+                persisted
+            );
+            Response::json("200 OK", ok_json)
+        }
+        Err(fault) => Response::rpc_error(&f.name, &fault.display()),
+    })
+}
+
+/// `uses` names a table for reading as well. The handler of a declared effect can use any table.
+fn may_write(f: &FnDef, m: &Module) -> bool {
+    m.items.iter().any(|it| match it {
+        Item::Table(t) => t.durable && f.uses.contains(&t.name),
+        Item::Effect(e) => f.uses.contains(&e.name),
+        _ => false,
+    })
+}
+
+fn write_http(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
     let header = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status,
-        ctype,
-        body.len()
+        response.status,
+        response.ctype,
+        response.body.len()
     );
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.write_all(body).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())
-}
-
-fn parse_json_u64_args(body: &str) -> Vec<u64> {
-    let Some(start) = body.find('[') else {
-        return Vec::new();
-    };
-    let Some(end) = body[start..].find(']') else {
-        return Vec::new();
-    };
-    let inner = &body[start + 1..start + end];
-    inner
-        .split(',')
-        .filter_map(|s| s.trim().parse::<u64>().ok())
-        .collect()
+    stream.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&response.body)?;
+    stream.flush()
 }
