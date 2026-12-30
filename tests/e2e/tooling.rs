@@ -2466,6 +2466,57 @@ fn a_context_pack_tells_items_of_one_name_apart() {
 }
 
 #[test]
+fn a_context_pack_follows_the_imports_of_a_file() {
+    let mut faults = Vec::new();
+    for (focus, shown, absent, files) in [
+        // `db` is the alias of one module and the name of another.
+        (
+            "price",
+            "// === file: fake_db.ax (module fake_db) ===",
+            "// === file: db.ax",
+            [
+                "module db
+                pub fn load(id: u64) -> u64 { return id * 100; }",
+                "module fake_db
+                pub fn load(id: u64) -> u64 { return 7; }",
+                "module app_test
+                import fake_db as db;
+                fn price(id: u64) -> u64 { return db::load(id) + 1; }",
+            ],
+        ),
+        (
+            "S.show",
+            "[FOCUS]\nimpl Show for db::S {\n    fn show(self) -> u64;",
+            "fn load",
+            [
+                "module db
+                pub struct S { id: u64 }",
+                "module fake_db
+                pub fn load(id: u64) -> u64 { return 7; }",
+                "module app_test
+                import db;
+                trait Show { fn show(self) -> u64; }
+                impl Show for db::S { fn show(self) -> u64 { return self.id; } }",
+            ],
+        ),
+    ] {
+        let root = temp_folder();
+        for (name, text) in ["db.ax", "fake_db.ax", "app_test.ax"].iter().zip(files) {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let ws = load_workspace(&root.join("app_test.ax")).unwrap();
+        let checked = acp::analyze_module(&ws.merged).tier0;
+        assert!(!checked.has_errors(), "{focus}: {:?}", checked.diagnostics);
+        let text = build_workspace_context_pack(&root, Some(focus), 1)
+            .map_or_else(|why| why, |pack| pack.skeleton);
+        if !text.contains(shown) || text.contains(absent) {
+            faults.push(format!("{focus}:\n{text}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn heal_accepts_a_module_that_is_imported_under_another_name() {
     let root = temp_folder();
     let library = "module lib_a\npub fn half(n: u64, d: u64) -> u64 { n / d }\n";
