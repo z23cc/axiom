@@ -27,7 +27,8 @@ pub(super) enum SymVal {
         ty_name: String,
         elem_ty: TypeExpr,
     },
-    /// Tracked integer-keyed `Map` (`Map`, `Map<u64, u64>`, `Map<u64, i64>`) modeled in SMT Array theory.
+    /// A `Map` with keys of any type but `bool`. `vals` holds the values if they are integers and
+    /// is empty if not.
     Map {
         vals: String,
         has: String,

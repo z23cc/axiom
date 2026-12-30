@@ -1,9 +1,10 @@
 //! Vectors and maps. The length of every vector is exact, so each access has an obligation.
 //! Elements are followed if every engine keeps them as words, and any other element that is read
-//! is a new value.
+//! is a new value. The same holds for a map with words or texts as keys.
 
 use super::*;
-use crate::verify::expr_ty::{container_elem_ty, tracked_map_val_ty, vec_elem_ty};
+use crate::verify::check::parse_map_kv_tys;
+use crate::verify::expr_ty::{container_elem_ty, vec_elem_ty};
 
 /// Above this a vector that changes its type loses its elements, but not its length.
 const MAX_CONVERTED: usize = 64;
@@ -14,6 +15,23 @@ fn elem_range(ty_name: &str) -> Option<Range> {
         "Vec<u8>" => Some(("0", "255")),
         "Vec" | "Vec<u64>" => int_range(&TypeExpr::U64),
         _ => None,
+    }
+}
+
+/// The range of the values of a map, if a proof follows them.
+fn val_range(val_ty: &TypeExpr) -> Option<Range> {
+    match val_ty {
+        TypeExpr::U64 | TypeExpr::I64 => int_range(val_ty),
+        _ => None,
+    }
+}
+
+/// Whether a missing key gives a value of type `ty`, as 0 or an empty text, and not a fault.
+fn has_zero(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => has_zero(inner),
+        TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => false,
+        _ => true,
     }
 }
 
@@ -43,11 +61,29 @@ impl SmtBuilder<'_> {
         })
     }
 
+    /// The type of the values in a map of type `ty_name`, if a proof follows its keys.
+    pub(super) fn map_val_ty(&self, ty_name: &str) -> Option<TypeExpr> {
+        let (key, val) = parse_map_kv_tys(ty_name)?;
+        matches!(
+            self.types.resolve(&key),
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Key(_) | TypeExpr::Str
+        )
+        .then(|| self.types.resolve(&val).clone())
+    }
+
+    /// Whether `get` of a map of type `ty` faults without the key.
+    pub(super) fn get_needs_key(&self, ty: &TypeExpr) -> bool {
+        let TypeExpr::Named(name) = self.types.resolve(ty) else {
+            return false;
+        };
+        parse_map_kv_tys(name).is_some_and(|(_, val)| !has_zero(self.types.resolve(&val)))
+    }
+
     /// The value of `Vec.new()` and `Map.new()`, if a proof follows this container.
     pub(super) fn empty_container(&mut self, ty_name: &str) -> Option<SymVal> {
-        if let Some(val_ty) = tracked_map_val_ty(ty_name) {
+        if let Some(val_ty) = self.map_val_ty(ty_name) {
             return Some(SymVal::Map {
-                vals: ZEROS.into(),
+                vals: val_range(&val_ty).map_or(String::new(), |_| ZEROS.into()),
                 has: "((as const (Array Int Bool)) false)".into(),
                 len: "0".into(),
                 ty_name: ty_name.into(),
@@ -59,9 +95,12 @@ impl SmtBuilder<'_> {
 
     /// A map of type `ty_name` with unknown content.
     pub(super) fn any_map(&mut self, label: &str, ty_name: &str, len: String) -> Option<SymVal> {
-        let val_ty = tracked_map_val_ty(ty_name)?;
+        let val_ty = self.map_val_ty(ty_name)?;
         Some(SymVal::Map {
-            vals: self.symbols.fresh_array(label, int_range(&val_ty)?),
+            vals: match val_range(&val_ty) {
+                Some(range) => self.symbols.fresh_array(label, range),
+                None => String::new(),
+            },
             has: self
                 .symbols
                 .fresh(&format!("{label}.has"), "(Array Int Bool)"),
@@ -139,14 +178,15 @@ impl SmtBuilder<'_> {
                 len,
                 val_ty,
                 ..
-            } => match tracked_map_val_ty(ty_name) {
-                Some(ty) if ty == val_ty || len == "0" => Some(SymVal::Map {
+            } => match self.map_val_ty(ty_name) {
+                Some(ty) if ty == val_ty => Some(SymVal::Map {
                     vals,
                     has,
                     len,
                     ty_name: ty_name.into(),
-                    val_ty: ty,
+                    val_ty,
                 }),
+                Some(_) if len == "0" => self.empty_container(ty_name),
                 _ => self.untracked(|this| this.any_map("elems", ty_name, len)),
             },
             _ => None,
@@ -166,9 +206,12 @@ impl SmtBuilder<'_> {
         format!("(select {array} {index})")
     }
 
-    /// The key or the index as a word, as every engine passes it on.
+    /// The key or the index as a word, as every engine passes it on. A text has a number.
     fn word(v: SymVal) -> Option<String> {
-        v.into_u64().smt_expr()
+        match v {
+            SymVal::Text { id, .. } => Some(id),
+            v => v.into_u64().smt_expr(),
+        }
     }
 
     fn vec_bounds(
@@ -221,6 +264,22 @@ impl SmtBuilder<'_> {
             } => {
                 let at = Self::word(at)?;
                 let present = self.has_key(has, len, &at, state);
+                if !has_zero(val_ty) {
+                    let key = fmt::format_expr(index);
+                    self.require(
+                        format!("map key safety: {label}.get({key})"),
+                        "map_key_missing".into(),
+                        present,
+                        vec![format!(
+                            "check `{label}.has({key})` before, or use `{label}.get_or`"
+                        )],
+                        state,
+                    );
+                    return Some(self.any_elem(val_ty, state));
+                }
+                if vals.is_empty() {
+                    return Some(self.any_elem(val_ty, state));
+                }
                 let raw = self.select(vals, &at, state);
                 Some(SymVal::Int(
                     format!("(ite {present} {raw} 0)"),
@@ -304,12 +363,15 @@ impl SmtBuilder<'_> {
                 val_ty,
             } => {
                 let at = Self::word(at)?;
-                let word = self.conform(value, &val_ty).smt_expr()?;
                 let present = self.has_key(&has, &len, &at, state);
                 Some(SymVal::Map {
-                    vals: self
-                        .symbols
-                        .short(INT_ARRAY, format!("(store {vals} {at} {word})")),
+                    vals: if vals.is_empty() {
+                        vals
+                    } else {
+                        let word = self.conform(value, &val_ty).smt_expr()?;
+                        let store = format!("(store {vals} {at} {word})");
+                        self.symbols.short(INT_ARRAY, store)
+                    },
                     has: self
                         .symbols
                         .short("(Array Int Bool)", format!("(store {has} {at} true)")),
@@ -434,9 +496,12 @@ impl SmtBuilder<'_> {
                     let key = Self::word(values.next()?)?;
                     let present = self.has_key(&has, &len, &key, state);
                     let without = SymVal::Map {
-                        vals: self
-                            .symbols
-                            .short(INT_ARRAY, format!("(store {vals} {key} 0)")),
+                        vals: if vals.is_empty() {
+                            vals
+                        } else {
+                            self.symbols
+                                .short(INT_ARRAY, format!("(store {vals} {key} 0)"))
+                        },
                         has: self
                             .symbols
                             .short("(Array Int Bool)", format!("(store {has} {key} false)")),

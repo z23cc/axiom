@@ -1,7 +1,7 @@
 //! Symbolic expression, contract, and interprocedural call evaluation for SMT proofs.
 
 use super::*;
-use crate::verify::expr_ty::{tracked_map_val_ty, vec_elem_ty, view_receiver, TryKind};
+use crate::verify::expr_ty::{vec_elem_ty, view_receiver, TryKind};
 
 pub(super) fn u64_domain(term: &str) -> String {
     format!("(and (>= {term} 0) (<= {term} {U64_MAX_STR}))")
@@ -118,7 +118,11 @@ impl<'a> SmtBuilder<'a> {
                 ty_name,
                 val_ty,
             } => SymVal::Map {
-                vals: self.symbols.short(INT_ARRAY, vals),
+                vals: if vals.is_empty() {
+                    vals
+                } else {
+                    self.symbols.short(INT_ARRAY, vals)
+                },
                 has: self.symbols.short("(Array Int Bool)", has),
                 len: self.symbols.short("Int", len),
                 ty_name,
@@ -466,7 +470,7 @@ impl<'a> SmtBuilder<'a> {
                         inspect,
                     );
                 }
-                if vec_elem_ty(sname).is_some() || tracked_map_val_ty(sname).is_some() {
+                if vec_elem_ty(sname).is_some() || self.map_val_ty(sname).is_some() {
                     let len = self.any_len(prefix, human_prefix, assumptions, inspect);
                     let container = match self.any_vec(prefix, sname, len.clone()) {
                         None => self.any_map(prefix, sname, len),
@@ -2076,6 +2080,16 @@ impl<'a> SmtBuilder<'a> {
             self.not_shared(&arg.expr, value)?;
         }
         let receiver_ty = receiver.as_ref().map(SymVal::ty);
+        if method == "get"
+            && receiver_ty
+                .as_ref()
+                .is_some_and(|ty| self.get_needs_key(ty))
+        {
+            self.unsupported_reason = Some(format!(
+                "a proof does not know whether the map `{root}` has the key of a `get`"
+            ));
+            return None;
+        }
         let effects = self
             .effects
             .of_method_call(root, receiver_ty.as_ref(), method, args);
