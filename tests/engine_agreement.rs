@@ -1001,7 +1001,96 @@ fn a_loop_over_a_table_checks_its_arithmetic() {
         stops_native(&program(a, b, body), "arithmetic overflow", 101);
     }
     let wraps = program(large, "1", "T[i].a = T[i].a *% 2 +% 1;");
-    runs(&wraps, &[ALL[0], ALL[ALL.len() - 1]], "90");
+    runs(&wraps, ALL, "90");
+}
+
+#[test]
+fn a_table_column_can_change_twice_in_a_row() {
+    runs(
+        "module twice
+         @server table T { a: u64 }
+         fn main() -> u64 uses { T } {
+             T.insert(1);
+             T.insert(50);
+             T.add_all(a, 10);
+             T.add_all(a, 3);
+             let s = T.sum(a);
+             s
+         }",
+        ALL,
+        "77",
+    );
+}
+
+/// Each round adds a digit that shows what `c` was before the update.
+#[test]
+fn a_comparison_keeps_its_result_when_its_variable_changes() {
+    let digit = "if c { 1 } else { 2 }";
+    for (init, test, update, digit, n, value) in [
+        ("", "i < 2", "i = i + 1;", digit, 4, 1122),
+        ("", "(i & 1) == 0", "i = i + 1;", digit, 4, 1212),
+        (
+            "let mut j = 2;",
+            "i < j",
+            "i = i + 2; j = j + 1;",
+            digit,
+            8,
+            1122,
+        ),
+        (
+            "let mut x = 0.0;",
+            "x < 1.0",
+            "i = i + 1; x = x + 0.5;",
+            digit,
+            4,
+            1122,
+        ),
+        (
+            "",
+            "i < 3",
+            "if i == 1 { i = i + 2; } else { i = i + 1; }",
+            digit,
+            6,
+            11222,
+        ),
+        (
+            "",
+            "i < 2",
+            "i = i + 1;
+             let mut j = 0;
+             while j < 2 {
+                 let d = j < 1;
+                 j = j + 1;
+                 t = t * 10 + (if d { 3 } else { 4 });
+             }",
+            digit,
+            4,
+            341341342342,
+        ),
+        (
+            "let mut a = 1; let mut b = 2;",
+            "a < b",
+            "i = i + 1; let next = a + 1; a = b; b = next;",
+            "if c { a } else { b }",
+            4,
+            2334,
+        ),
+    ] {
+        agree(
+            &format!(
+                "module kept
+                 fn f(n: u64) -> u64 {{
+                     let mut i = 0;
+                     {init}
+                     let mut t = 0;
+                     while i < n {{ let c = {test}; {update} t = t * 10 + ({digit}); }}
+                     t
+                 }}
+                 fn main() -> u64 {{ f({n}) }}"
+            ),
+            value,
+        );
+    }
 }
 
 #[test]
