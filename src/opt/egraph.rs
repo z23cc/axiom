@@ -1524,7 +1524,7 @@ fn hoist_pure_calls_in_block(
                             value,
                             ..
                         } => {
-                            let _ = walk(value) && walk(at);
+                            let _ = walk(at) && walk(value);
                             false
                         }
                         // `+=` and `-=` can overflow.

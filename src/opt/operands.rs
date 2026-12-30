@@ -146,14 +146,10 @@ pub(crate) fn cannot_fail(e: &Expr) -> bool {
         } => cannot_fail(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
             let op_cannot_fail = match op {
-                BinOp::Add
-                | BinOp::Sub
-                | BinOp::Mul
-                | BinOp::Div
-                | BinOp::Mod
-                | BinOp::Shl
-                | BinOp::Shr => false,
-                BinOp::WrapAdd
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => false,
+                BinOp::Shl
+                | BinOp::Shr
+                | BinOp::WrapAdd
                 | BinOp::WrapSub
                 | BinOp::WrapMul
                 | BinOp::BitAnd
