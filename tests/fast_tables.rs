@@ -110,6 +110,81 @@ fn wide_rows_and_column_operations_without_external_tools() {
 }
 
 #[test]
+fn table_columns_of_every_type_keep_their_values_as_they_grow() {
+    // The direct backends refuse a column of a struct.
+    let ends = [ALL[0], ALL[ALL.len() - 1]];
+    let decls = "module columns
+        struct P { a: u64, b: u64, c: u64 }
+        enum E { None, One { v: u64 }, Two { v: u64, w: u64 } }
+        table Row { p: P, e: E, on: bool, x: f64 }
+        fn number(e: E) -> u64 {
+            match e { E.None => 0, E.One(one) => one.v, E.Two(two) => two.v * 10000 + two.w }
+        }";
+    let read_back = format!(
+        "{decls}
+        fn shape(i: u64) -> E {{
+            if i % 3 == 0 {{ E.None }}
+            else if i % 3 == 1 {{ E.One {{ v: i }} }}
+            else {{ E.Two {{ v: i, w: i + 1 }} }}
+        }}
+        fn main() -> u64 uses {{ Row }} {{
+            Row.reserve(2000);
+            for i in 0..3000 {{
+                let _k = Row.insert(P {{ a: i, b: i + 1, c: i + 2 }}, shape(i), i % 2 == 0, 0.5);
+            }}
+            let mut x = 0.0;
+            for i in 0..3000 {{
+                let p = Row[i].p;
+                if p.a != i || p.b != i + 1 || p.c != i + 2 {{ return 1; }}
+                if number(Row[i].e) != number(shape(i)) {{ return 2; }}
+                if Row[i].on != (i % 2 == 0) {{ return 3; }}
+                x = x + Row[i].x;
+            }}
+            if x != 1500.0 {{ return 4; }}
+            Row[2999].p = P {{ a: 7, b: 8, c: 9 }};
+            Row[1500].e = E.Two {{ v: 5, w: 6 }};
+            Row[0].on = false;
+            Row[1].x = 2.5;
+            if Row[2999].p.c != 9 || Row[2998].p.c != 3000 {{ return 5; }}
+            if number(Row[1500].e) != 50006 || number(Row[1499].e) != number(shape(1499)) {{ return 6; }}
+            if Row[0].on || !Row[2].on || Row[1].x != 2.5 || Row[2].x != 0.5 {{ return 7; }}
+            42
+        }}"
+    );
+    runs(&read_back, &ends, "42");
+
+    // Not on the interpreter, where `fill_seq` puts its number into a struct or an enum column, too.
+    let filled = format!(
+        "{decls}
+        fn main() -> u64 uses {{ Row }} {{
+            let _k = Row.insert(P {{ a: 2, b: 3, c: 4 }}, E.Two {{ v: 5, w: 6 }}, true, 0.5);
+            Row.reserve(5000);
+            Row.fill_seq(2000, 10);
+            if Row.len() != 2001 {{ return 1; }}
+            if Row[0].p.c != 4 || number(Row[0].e) != 50006 || !Row[0].on || Row[0].x != 0.5 {{
+                return 2;
+            }}
+            let p = Row[2000].p;
+            if p.a != 0 || p.c != 0 || number(Row[2000].e) != 0 {{ return 3; }}
+            if Row[2000].on || Row[2000].x != 0.0 {{ return 4; }}
+            42
+        }}"
+    );
+    runs(&filled, &ends[1..], "42");
+
+    let floats = "module floats
+        table Row { x: f64 }
+        fn main() -> u64 uses { Row } {
+            for _i in 0..3000 { let _k = Row.insert(0.25); }
+            let mut x = 0.0;
+            for i in 0..3000 { x = x + Row[i].x; }
+            Row[2999].x = 2.5;
+            if x == 750.0 && Row[2999].x == 2.5 && Row[2998].x == 0.25 { 42 } else { 1 }
+        }";
+    runs(floats, ALL, "42");
+}
+
+#[test]
 fn native_and_jit_report_bounds_and_capacity_faults() {
     for (name, op, expected) in [
         ("load", "T[1].x", "table index out of bounds"),
