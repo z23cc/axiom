@@ -9,7 +9,7 @@
 //! Certificate Metadata in a single closed-loop call.
 
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence::proof_complete;
+use crate::ai::evidence::{error_count, proof_complete};
 use crate::ast::{Item, Module};
 use crate::autofix::auto_fix_source;
 use crate::fuzzer::fuzz_module;
@@ -551,7 +551,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
         )
     })?;
     let report = acp::analyze_module(&module);
-    let tier0_errors = report.tier0.diagnostics.len();
+    let tier0_errors = error_count(&report);
     let z3_proven_fns: Vec<String> = report
         .tier1
         .iter()

@@ -14,6 +14,7 @@
 //!    capabilities, and exact AI token savings vs scanning the whole repo.
 
 use crate::acp;
+use crate::ai::evidence::{error_count, module_verified};
 use crate::ast::*;
 use crate::autofix::auto_fix_source;
 use crate::cert::{embed_proof_certificate, verify_proof_binary};
@@ -192,7 +193,7 @@ pub fn ship_project(
         return Ok(failed_early(
             format!(
                 "Tier 0 static safety failed ({} error(s))",
-                report.tier0.diagnostics.len()
+                error_count(&report)
             ),
             &cur_mod,
             cur_src,
@@ -200,6 +201,16 @@ pub fn ship_project(
             stages,
             0,
             0,
+        ));
+    }
+    if let Some(hole) = report.tier0.holes.first() {
+        let error = format!(
+            "the hole `?{}` in `{}` is not filled",
+            hole.id, hole.fn_name
+        );
+        stages.push("holes: FAILED".into());
+        return Ok(failed_early(
+            error, &cur_mod, cur_src, &report, stages, 0, 0,
         ));
     }
     if report.tier1.iter().any(|v| v.status.blocks_codegen()) {
@@ -273,6 +284,18 @@ pub fn ship_project(
         ));
     }
     stages.push(format!("tests: {}/{} passed", tests_passed, tests_total));
+    if tests_passed == 0 && !module_verified(&report) {
+        return Ok(failed_early(
+            "nothing shows that the program is right: it has no contract with a proof and no test"
+                .into(),
+            &cur_mod,
+            cur_src,
+            &report,
+            stages,
+            tests_passed,
+            tests_total,
+        ));
+    }
 
     // Stage 5: Native compilation + AXCERT01 Proof Certificate embedding + offline self-check
     let proven_set: BTreeSet<String> = report
