@@ -44,13 +44,14 @@ fn problem(script: &str, model: Option<&str>) -> Option<String> {
 
 fn retry(script: &str, model: Option<&str>) -> Option<Z3Reply> {
     let input = problem(script, model)?;
-    let mut child = Command::new("bitwuzla")
+    let mut command = Command::new("bitwuzla");
+    command
         .args(["-t", "2000", "-m", "--bv-output-format", "16"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    super::z3_pool::close_inherited_descriptors(&mut command);
+    let mut child = command.spawn().ok()?;
     let sent = child.stdin.take()?.write_all(input.as_bytes());
     let out = child.wait_with_output().ok()?;
     if sent.is_err() || !out.status.success() || !out.stderr.is_empty() {

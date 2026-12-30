@@ -26,28 +26,71 @@ struct Z3Session {
     stdout: BufReader<ChildStdout>,
 }
 
-/// macOS has no `pipe2`, so a process that starts while another thread creates a pipe can inherit
-/// it. A worker lives as long as the compiler: it would keep that pipe open, and whoever reads it,
-/// such as the thread that waits for clang, would never see its end.
+/// A solver can start while another thread has a descriptor that a new process inherits: macOS has
+/// no `pipe2`, and the C runtime does not mark every file and socket. The solver would keep it
+/// open. Whoever reads such a pipe, like the thread that waits for clang, would not see its end
+/// before the solver ends, and a worker lives as long as the compiler.
 #[cfg(target_os = "macos")]
-fn close_inherited_descriptors(command: &mut Command) {
+pub(super) fn close_inherited_descriptors(command: &mut Command) {
+    use std::ffi::c_void;
     use std::os::unix::process::CommandExt;
+    /// `struct proc_fdinfo`
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Open {
+        fd: i32,
+        kind: u32,
+    }
     extern "C" {
+        fn getpid() -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
         fn getdtablesize() -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
+    const PROC_PIDLISTFDS: i32 = 1;
     const F_SETFD: i32 = 2;
     const FD_CLOEXEC: i32 = 1;
-    // SAFETY: both calls are async-signal-safe and only change the new process.
+    // The new process must not allocate.
+    let mut list = vec![Open { fd: 0, kind: 0 }; 1024];
+    // SAFETY: these calls are async-signal-safe and only change the new process.
     unsafe {
-        command.pre_exec(|| {
-            for fd in 3..getdtablesize() {
-                fcntl(fd, F_SETFD, FD_CLOEXEC);
+        command.pre_exec(move || {
+            let size = std::mem::size_of_val(&list[..]) as i32;
+            let used = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, list.as_mut_ptr().cast(), size);
+            if used > 0 && used < size {
+                let count = used as usize / std::mem::size_of::<Open>();
+                for open in list[..count].iter().filter(|open| open.fd > 2) {
+                    fcntl(open.fd, F_SETFD, FD_CLOEXEC);
+                }
+            } else {
+                for fd in 3..getdtablesize() {
+                    fcntl(fd, F_SETFD, FD_CLOEXEC);
+                }
             }
             Ok(())
         });
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn close_inherited_descriptors(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+    }
+    const CLOSE_RANGE: i64 = 436;
+    const CLOSE_RANGE_CLOEXEC: i64 = 4;
+    // SAFETY: this only changes the new process. A kernel before 5.11 refuses it.
+    unsafe {
+        command.pre_exec(|| {
+            syscall(CLOSE_RANGE, 3i64, i64::from(u32::MAX), CLOSE_RANGE_CLOEXEC);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(super) fn close_inherited_descriptors(_: &mut Command) {}
 
 impl Z3Session {
     fn spawn() -> Result<Self, String> {
@@ -62,7 +105,6 @@ impl Z3Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(target_os = "macos")]
         close_inherited_descriptors(&mut command);
         let mut child = command
             .spawn()
