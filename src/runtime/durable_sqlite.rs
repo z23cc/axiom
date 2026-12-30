@@ -307,7 +307,7 @@ mod store {
     use crate::ast::{Module, TypeExpr};
     use crate::runtime::{Value, VirtualWorld};
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::Path;
@@ -968,10 +968,21 @@ mod store {
                 }
             }
             for (old, t, problem) in &found_claims {
-                let related = found_claims.iter();
-                let related: Vec<_> = related
-                    .filter(|(name, other, _)| name == old || other.name == t.name)
-                    .collect();
+                // Whoever makes one of the new tables gives up the old rows of all its names.
+                let mut names = BTreeSet::from([*old]);
+                let mut new = BTreeSet::from([t.name]);
+                let related = loop {
+                    let related: Vec<_> = found_claims
+                        .iter()
+                        .filter(|(name, t, _)| names.contains(name) || new.contains(t.name))
+                        .collect();
+                    let known = (names.len(), new.len());
+                    names.extend(related.iter().map(|(name, ..)| *name));
+                    new.extend(related.iter().map(|(_, t, _)| t.name));
+                    if known == (names.len(), new.len()) {
+                        break related;
+                    }
+                };
                 if owner(old).is_none() && related.len() == 1 && problem.is_none() {
                     continue;
                 }

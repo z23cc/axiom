@@ -398,8 +398,9 @@ struct Resolver<'p, 'a> {
     called: BTreeSet<String>,
     /// The items that the current item refers to with a prefix, by their names in the joined module.
     qualified: BTreeSet<String>,
-    /// The variables of the current item.
-    bound: BTreeSet<String>,
+    /// The names in the joined module of the variables of the current item, with their names in the
+    /// source.
+    bound: BTreeMap<String, String>,
     /// The names in the joined module with a meaning that is not an item.
     reserved: BTreeSet<String>,
     violations: Vec<VisibilityViolation>,
@@ -443,7 +444,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
             locals: Vec::new(),
             called: BTreeSet::new(),
             qualified: BTreeSet::new(),
-            bound: BTreeSet::new(),
+            bound: BTreeMap::new(),
             reserved: BTreeSet::new(),
             violations: Vec::new(),
             span: Span::default(),
@@ -534,9 +535,14 @@ impl<'p, 'a> Resolver<'p, 'a> {
             }
             return text;
         }
-        let is_kept = raw == "main" || self.program.is_entry_table(raw);
+        // A name without a meaning here must not get the meaning that it has in the entry module.
+        let is_kept = raw == "main" || self.program.is_entry_table(raw) && !is_built_in(raw);
         if is_kept && self.module != self.program.entry {
-            return format!("{}__{raw}", self.module);
+            let mut text = format!("{}__{raw}", self.module);
+            while self.program.taken.contains(&text) {
+                text.push('_');
+            }
+            return text;
         }
         self.reserved.insert(raw.to_string());
         raw.to_string()
@@ -571,24 +577,28 @@ impl<'p, 'a> Resolver<'p, 'a> {
     /// if the item with the variable also refers to the function with a prefix, that has to stay
     /// the function, and a call without a prefix is one of the variable.
     fn bind(&mut self, name: &mut String) {
-        self.bound.insert(name.clone());
         let item = match self.candidates(name)[..] {
             [module] => Some(self.program.text(module, name)),
             _ => None,
         };
         let shared = item.filter(|text| self.called.contains(name) || text == name);
         let is_qualified = |text: &String| self.qualified.contains(text);
+        let is_free = |text: &String| {
+            let is_other = self.bound.get(text).is_some_and(|source| source != name);
+            !is_other && !self.program.is_taken(self.module, text)
+        };
         let text = match shared {
             Some(text) if !is_qualified(&text) => text,
-            None if !self.program.is_taken(self.module, name) => name.clone(),
+            None if is_free(name) => name.clone(),
             _ => {
                 let mut text = format!("{name}__local");
-                while self.program.is_taken(self.module, &text) || self.bound.contains(&text) {
+                while !is_free(&text) {
                     text.push_str("__local");
                 }
                 text
             }
         };
+        self.bound.insert(text.clone(), name.clone());
         self.locals
             .push((std::mem::replace(name, text.clone()), text));
     }
