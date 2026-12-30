@@ -54,7 +54,7 @@ impl Drop for Server {
 struct Mcp {
     input: ChildStdin,
     lines: Receiver<String>,
-    _server: Server,
+    server: Server,
 }
 
 impl Mcp {
@@ -71,7 +71,7 @@ impl Mcp {
         Mcp {
             input,
             lines,
-            _server: server,
+            server,
         }
     }
 
@@ -735,4 +735,56 @@ fn a_daemon_refuses_a_request_without_one_clear_source() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn no_process_of_a_request_outlives_it_or_its_server() {
+    let studio = Studio::start();
+    let nap = format!("sleep 61.{:07}", std::process::id());
+    let commands = [
+        "(sleep 1; echo late) &",
+        "sleep 1.5",
+        "true",
+        &format!("{nap} &"),
+    ];
+    let outputs = commands.map(|command| {
+        let program = format!(
+            "module m\nextern fn system(s: str) -> i64;\n\
+            fn main() -> i64 uses {{ Ffi }} {{ sanitize(system({})) }}",
+            json!(command)
+        );
+        studio.ask("/api/run_native", &program)["output"].clone()
+    });
+    let killed_after = |ms| {
+        let mut mcp = Mcp::start();
+        mcp.send(&json!({"jsonrpc":"2.0", "id":0, "method":"initialize"}));
+        assert_eq!(mcp.line()["id"], 0);
+        mcp.send(&jit_run(1, ENDLESS_LOOP));
+        thread::sleep(Duration::from_millis(ms));
+        mcp.server.child.kill().unwrap();
+        format!("axiom worker {} ", mcp.server.child.id())
+    };
+    let mut wanted: Vec<String> = thread::scope(|scope| {
+        let runs: Vec<_> = (1..=24)
+            .map(|ms| scope.spawn(move || killed_after(ms)))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    wanted.push(nap);
+    thread::sleep(Duration::from_secs(1));
+    let ps = Command::new("ps").args(["-Aww", "-o", "pid,args"]).output();
+    let processes = String::from_utf8_lossy(&ps.unwrap().stdout).into_owned();
+    assert!(processes.contains("servers"), "{processes}");
+    let left = processes
+        .lines()
+        .filter(|line| wanted.iter().any(|name| line.contains(name)));
+    let left: Vec<_> = left.collect();
+    for process in &left {
+        let pid = process.split_whitespace().next().unwrap();
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+    assert_eq!(
+        (outputs, left),
+        ([(); 4].map(|()| json!("[Axiom Native] 0\n")), vec![])
+    );
 }
