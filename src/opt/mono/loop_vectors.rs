@@ -220,6 +220,7 @@ impl LoopBody<'_> {
         };
         let elem = vec_elem_ty(vector);
         self.types.has_part(&ty, &|part| match part {
+            TypeExpr::Fn { .. } => true,
             TypeExpr::Named(name) => match vec_elem_ty(name) {
                 Some(held) => {
                     let is_same = |elem: &TypeExpr| self.word(elem) == self.word(&held);

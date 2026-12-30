@@ -174,7 +174,10 @@ fn take_parts(
             return true;
         };
         let plain = |ty: &TypeExpr| match types.resolve(ty) {
-            TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => None,
+            TypeExpr::Named(_)
+            | TypeExpr::Typestate(..)
+            | TypeExpr::Union(_)
+            | TypeExpr::Fn { .. } => None,
             plain => Some(plain.clone()),
         };
         let ty = types.expr_ty(e, vars).as_ref().and_then(plain);

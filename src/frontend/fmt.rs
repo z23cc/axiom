@@ -96,21 +96,19 @@ pub fn format_fn_signature(f: &FnDef) -> String {
     format_fn(f, None, 0, false)
 }
 
-/// The type as a program writes it. `TypeExpr::display` spells a function type `Fn<(A)->B>`.
+/// The type as a program writes it.
 pub(crate) fn type_source(ty: &TypeExpr) -> String {
+    let grouped = |ty: &TypeExpr| match ty {
+        TypeExpr::Union(_) | TypeExpr::Fn { .. } => format!("({})", type_source(ty)),
+        _ => type_source(ty),
+    };
     match ty {
-        TypeExpr::Union(alts) => alts
-            .iter()
-            .map(|alt| {
-                let text = type_source(alt);
-                match alt {
-                    TypeExpr::Union(_) => format!("({text})"),
-                    _ if text.starts_with("fn(") => format!("({text})"),
-                    _ => text,
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" | "),
+        TypeExpr::Union(alts) => alts.iter().map(grouped).collect::<Vec<_>>().join(" | "),
+        TypeExpr::Fn { params, ret, uses } => {
+            let params: Vec<_> = params.iter().map(type_source).collect();
+            let params = params.join(", ");
+            format!("fn({params}) -> {}{}", grouped(ret), display_uses(uses))
+        }
         TypeExpr::Secret(owner, inner) => format!("Secret<{}, {}>", owner, type_source(inner)),
         TypeExpr::Tainted(inner) => format!("Tainted<{}>", type_source(inner)),
         TypeExpr::I64
@@ -121,52 +119,15 @@ pub(crate) fn type_source(ty: &TypeExpr) -> String {
         | TypeExpr::Unit
         | TypeExpr::Named(_)
         | TypeExpr::Key(_)
-        | TypeExpr::Typestate(..) => type_name_source(&ty.display()),
+        | TypeExpr::Typestate(..) => ty.display(),
     }
-}
-
-/// The name of a type, with each `Fn<(A)->B>` in it written as `fn(A) -> B`.
-fn type_name_source(name: &str) -> String {
-    const HEAD: &str = "Fn<(";
-    let mut out = String::new();
-    let mut rest = name;
-    while let Some(at) = rest.find(HEAD) {
-        let (before, tail) = rest.split_at(at);
-        let inner = &tail[HEAD.len()..];
-        let in_name = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
-        let parts = (!in_name).then(|| {
-            let params = closing(inner, '(', ')')?;
-            let ret = inner[params + 1..].strip_prefix("->")?;
-            Some((&inner[..params], ret, closing(ret, '<', '>')?))
-        });
-        let Some((params, ret, ret_end)) = parts.flatten() else {
-            out.push_str(before);
-            out.push_str(HEAD);
-            rest = inner;
-            continue;
-        };
-        out.push_str(before);
-        rest = &ret[ret_end + 1..];
-        let text = format!(
-            "fn({}) -> {}",
-            type_name_source(params),
-            type_name_source(&ret[..ret_end])
-        );
-        if before.ends_with("| ") || rest.starts_with(" |") {
-            out.push_str(&format!("({text})"));
-        } else {
-            out.push_str(&text);
-        }
-    }
-    out + rest
 }
 
 /// The name of a type where the parser does not go on after a `|`.
 fn single_type_source(name: &str) -> String {
-    let text = type_name_source(name);
     let mut depth = 0usize;
     let mut before = ' ';
-    let union = text.chars().any(|ch| {
+    let union = name.chars().any(|ch| {
         match ch {
             '(' | '<' => depth += 1,
             '>' if before == '-' => {}
@@ -177,9 +138,9 @@ fn single_type_source(name: &str) -> String {
         ch == '|' && depth == 0
     });
     if union {
-        format!("({text})")
+        format!("({name})")
     } else {
-        text
+        name.into()
     }
 }
 
@@ -269,14 +230,16 @@ fn format_trait(tr: &TraitDef) -> String {
         name,
         params,
         ret_ty,
+        uses,
         span: _,
     } in methods
     {
         out.push_str(&format!(
-            "    fn {}({}) -> {};\n",
+            "    fn {}({}) -> {}{};\n",
             name,
             format_params(params, Some("Self")),
-            type_source(ret_ty)
+            type_source(ret_ty),
+            display_uses(uses)
         ));
     }
     out.push('}');
@@ -745,7 +708,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::StrLit(s, _) => quote(s),
         Expr::UnitLit(_) => "()".into(),
-        Expr::Var(n, _) => type_name_source(n),
+        Expr::Var(n, _) => n.clone(),
         Expr::Old(inner, _) => format!("old({})", expr_at(inner, level)),
         Expr::Hole { name, .. } => match name {
             Some(n) => format!("?{}", n),
@@ -784,7 +747,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            format!("{} {{ {} }}", type_name_source(name), fs.join(", "))
+            format!("{} {{ {} }}", name, fs.join(", "))
         }
         Expr::VariantLit {
             typestate,
@@ -796,11 +759,10 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            let name = type_name_source(typestate);
             if fs.is_empty() {
-                format!("{name}.{variant}")
+                format!("{typestate}.{variant}")
             } else {
-                format!("{name}.{variant} {{ {} }}", fs.join(", "))
+                format!("{typestate}.{variant} {{ {} }}", fs.join(", "))
             }
         }
         Expr::Call { callee, args, .. } => {
@@ -820,12 +782,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
-            format!(
-                "{}.{}({})",
-                type_name_source(receiver),
-                method,
-                a.join(", ")
-            )
+            format!("{}.{}({})", receiver, method, a.join(", "))
         }
         Expr::MethodCallExpr {
             receiver,
@@ -969,12 +926,11 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             variant,
             bind,
         } => {
-            let name = type_name_source(typestate);
             let word = |c: char| c.is_alphanumeric() || c == '_';
             let state = if variant.chars().all(word) {
-                format!("{name}.{variant}")
+                format!("{typestate}.{variant}")
             } else {
-                format!("{name}<{}>", type_name_source(variant))
+                format!("{typestate}<{variant}>")
             };
             match bind {
                 Some(b) => format!("{state}({b})"),

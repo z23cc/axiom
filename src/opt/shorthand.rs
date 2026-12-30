@@ -294,6 +294,15 @@ fn var(id: usize) -> TypeExpr {
     TypeExpr::Named(format!("?{id}"))
 }
 
+/// A function type for inference, which does not look at effects.
+fn fn_type(params: &[TypeExpr], ret: &TypeExpr) -> TypeExpr {
+    TypeExpr::Fn {
+        params: params.to_vec(),
+        ret: Box::new(ret.clone()),
+        uses: Vec::new(),
+    }
+}
+
 #[derive(Default)]
 struct TypeVar {
     ty: Option<TypeExpr>,
@@ -453,14 +462,11 @@ impl<'a> Desugar<'a> {
         let parts = |ty: &TypeExpr| match ty {
             TypeExpr::Secret(_, inner) => Some(("Secret".into(), vec![(**inner).clone()])),
             TypeExpr::Tainted(inner) => Some(("Tainted".into(), vec![(**inner).clone()])),
-            TypeExpr::Named(name) => match ty.parse_fn_type() {
-                Some((mut params, ret)) => {
-                    params.push(ret);
-                    Some(("Fn".into(), params))
-                }
-                None => parse_generic_inst_str(name),
-            },
-            _ => None,
+            TypeExpr::Named(name) => parse_generic_inst_str(name),
+            _ => ty.fn_signature().map(|(mut params, ret)| {
+                params.push(ret);
+                ("Fn".into(), params)
+            }),
         };
         if let (Some((base_a, args_a)), Some((base_b, args_b))) = (parts(&a), parts(&b)) {
             if base_a == base_b && args_a.len() == args_b.len() {
@@ -842,7 +848,7 @@ impl<'a> Desugar<'a> {
             Expr::Var(name, _) => match (self.in_scope(name), self.decls.fns.get(name.as_str())) {
                 (None, Some(sig)) => {
                     let args = self.fresh_args(&sig.type_params);
-                    let ty = TypeExpr::fn_type(&sig.params, &sig.ret);
+                    let ty = fn_type(&sig.params, &sig.ret);
                     Some(subst_type_expr(&ty, &args))
                 }
                 (ty, _) => ty.flatten(),
@@ -979,7 +985,7 @@ impl<'a> Desugar<'a> {
             }
             Expr::Closure { params, body, .. } => {
                 let place = expected.map(|ty| self.known(ty));
-                let sig = place.as_ref().and_then(TypeExpr::parse_fn_type);
+                let sig = place.as_ref().and_then(TypeExpr::fn_signature);
                 let outer = self.env.len();
                 for (nth, name) in params.iter().enumerate() {
                     let ty = sig.as_ref().and_then(|(takes, _)| takes.get(nth));
@@ -990,7 +996,7 @@ impl<'a> Desugar<'a> {
                 match (sig, body_ty) {
                     (Some((takes, _)), Some(ret)) => {
                         let ret = self.decls.place_ty(&self.known(&ret));
-                        Some(TypeExpr::fn_type(&takes, &ret))
+                        Some(fn_type(&takes, &ret))
                     }
                     _ => self.type_of(e, &[]),
                 }
@@ -1333,7 +1339,7 @@ impl<'a> Desugar<'a> {
             (var, _) => match (var, decls.fns.get(callee), decls.types.extern_fn(callee)) {
                 (Some(Some(ty)), ..) if closure_sig(&ty).is_some() => {
                     // The checker only guesses the parameters of a closure in a variable.
-                    ty.parse_fn_type().map_or(Vec::new(), |(params, _)| params)
+                    ty.fn_signature().map_or(Vec::new(), |(params, _)| params)
                 }
                 (Some(ty), ..) if ty.as_ref().is_none_or(|ty| as_var(ty).is_some()) => Vec::new(),
                 (_, Some(sig), _) => return Some(self.call_of(sig, &Subst::new(), args)),
@@ -1433,7 +1439,7 @@ impl<'a> Desugar<'a> {
             let init_ty = self.expr(&mut init.expr, None);
             let elem = owner.as_ref().and_then(|ty| self.elem_ty(&self.known(ty)));
             let sig = match (&init_ty, elem) {
-                (Some(acc), Some(elem)) => Some(TypeExpr::fn_type(&[acc.clone(), elem], acc)),
+                (Some(acc), Some(elem)) => Some(fn_type(&[acc.clone(), elem], acc)),
                 _ => None,
             };
             self.expr(&mut step.expr, sig.as_ref());
@@ -1457,9 +1463,8 @@ impl<'a> Desugar<'a> {
         owner: &TypeExpr,
         method: &str,
     ) -> (Vec<TypeExpr>, Option<TypeExpr>) {
-        let function = |from: &TypeExpr, to: &TypeExpr| {
-            vec![TypeExpr::fn_type(std::slice::from_ref(from), to)]
-        };
+        let function =
+            |from: &TypeExpr, to: &TypeExpr| vec![fn_type(std::slice::from_ref(from), to)];
         let option = |ty: &TypeExpr| Some(TypeExpr::Named(format!("Option<{}>", ty.display())));
         let result = |ok: &TypeExpr, err: &TypeExpr| {
             TypeExpr::Named(format!("Result<{},{}>", ok.display(), err.display()))

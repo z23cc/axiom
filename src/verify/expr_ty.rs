@@ -66,11 +66,9 @@ fn open_join(types: Vec<TypeExpr>) -> TypeExpr {
 /// what the closure returns.
 pub(crate) fn closure_sig(ty: &TypeExpr) -> Option<(Vec<TypeExpr>, TypeExpr)> {
     let TypeExpr::Named(name) = ty else {
-        return None;
+        return ty.fn_signature();
     };
-    let Some(sig) = name.strip_prefix("__Closure<") else {
-        return ty.parse_fn_type();
-    };
+    let sig = name.strip_prefix("__Closure<")?;
     let (arity, ret) = sig.strip_suffix('>')?.split_once(',')?;
     let params = vec![TypeExpr::U64; arity.parse().ok()?];
     Some((params, TypeExpr::parse(ret)))
@@ -337,7 +335,7 @@ impl DeclaredTypes {
     /// The types of the parameters of the closure that `callee` takes as argument `nth`.
     pub(crate) fn closure_params(&self, callee: &str, nth: usize) -> Option<Vec<TypeExpr>> {
         let param = self.fns.get(callee)?.params.get(nth)?;
-        Some(param.parse_fn_type()?.0)
+        Some(param.fn_signature()?.0)
     }
 
     /// What each argument of `call` gets, if it is a function.
@@ -635,7 +633,7 @@ impl DeclaredTypes {
             (!is_open(ty, &sig.type_params, &known)).then(|| subst_type_expr(ty, &known))
         };
         let callback = |param: &TypeExpr| {
-            let (params, _) = param.parse_fn_type()?;
+            let (params, _) = param.fn_signature()?;
             Some(params.iter().map(closed).collect())
         };
         sig.params.iter().map(callback).collect()
@@ -654,7 +652,7 @@ impl DeclaredTypes {
         let mut subst = Subst::new();
         let mut complete = true;
         let (fns, values): (Vec<_>, Vec<_>) =
-            (params.iter().zip(args)).partition(|(param, _)| param.parse_fn_type().is_some());
+            (params.iter().zip(args)).partition(|(param, _)| matches!(param, TypeExpr::Fn { .. }));
         for (param, arg) in values {
             let open = |s: &Subst| {
                 type_params
@@ -679,7 +677,7 @@ impl DeclaredTypes {
         // The values decide what a closure gets. That decides what it returns.
         for (param, arg) in fns {
             let sig = arg.as_ref().and_then(closure_sig);
-            if let (Some((takes, ret)), Some((_, returned))) = (param.parse_fn_type(), sig) {
+            if let (Some((takes, ret)), Some((_, returned))) = (param.fn_signature(), sig) {
                 let takes = takes.iter().map(|ty| subst_type_expr(ty, &subst));
                 let takes = takes.enumerate().map(|(nth, ty)| (closure_param(nth), ty));
                 if let Some(returned) = self.at_call(&returned, &takes.collect()) {

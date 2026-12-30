@@ -36,6 +36,7 @@ impl Repr {
                 _ => return None,
             },
             TypeExpr::Unit
+            | TypeExpr::Fn { .. }
             | TypeExpr::Key(_)
             | TypeExpr::Typestate(..)
             | TypeExpr::Union(_)

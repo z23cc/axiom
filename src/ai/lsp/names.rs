@@ -376,6 +376,7 @@ impl Walk<'_> {
                 self.symbol(&t.name);
                 for m in &t.methods {
                     self.signature(&m.name, "a method", &m.params, &m.ret_ty);
+                    m.uses.iter().for_each(|effect| self.symbol(effect));
                 }
             }
             Item::ExternFn(f) => {
@@ -464,11 +465,12 @@ impl Walk<'_> {
     }
 
     fn ty(&mut self, ty: &TypeExpr) {
-        if let Some((params, ret)) = ty.parse_fn_type() {
-            params.iter().chain([&ret]).for_each(|ty| self.ty(ty));
-            return;
-        }
         match ty {
+            TypeExpr::Fn { params, ret, uses } => {
+                let types = params.iter().chain([&**ret]);
+                types.for_each(|ty| self.ty(ty));
+                uses.iter().for_each(|effect| self.symbol(effect));
+            }
             TypeExpr::Named(text) => match text.split_once('<') {
                 Some((base, args)) => self.applied(base, args.strip_suffix('>').unwrap_or(args)),
                 None => self.type_name(text),

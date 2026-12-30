@@ -34,7 +34,8 @@ pub(super) fn is_linear_mem_agg(ty: &TypeExpr, layout: &NativeTypeLayout) -> boo
         TypeExpr::Typestate(n, _) => layout.enum_widths.contains_key(n),
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_linear_mem_agg(inner, layout),
         TypeExpr::Union(states) => states.iter().any(|s| is_linear_mem_agg(s, layout)),
-        TypeExpr::U64
+        TypeExpr::Fn { .. }
+        | TypeExpr::U64
         | TypeExpr::I64
         | TypeExpr::F64
         | TypeExpr::Bool

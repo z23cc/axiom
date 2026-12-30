@@ -424,6 +424,7 @@ impl<'a> SmtBuilder<'a> {
         inspect: &mut Vec<(String, String)>,
     ) -> SymVal {
         match ty {
+            TypeExpr::Fn { .. } => SymVal::Struct(ty.display(), BTreeMap::new()),
             TypeExpr::U64 | TypeExpr::Key(_) => {
                 let name = self.symbols.fresh(prefix, "Int");
                 assumptions.push(u64_domain(&name));

@@ -616,7 +616,7 @@ impl Inputs {
                 _ => self.named(&format!("{name}<{state}>"), draws, vm, depth)?,
             },
             TypeExpr::Named(name) => self.named(name, draws, vm, depth)?,
-            TypeExpr::Union(_) => return unsupported(),
+            TypeExpr::Union(_) | TypeExpr::Fn { .. } => return unsupported(),
             TypeExpr::Secret(..) | TypeExpr::Tainted(_) => unreachable!("`base_ty` removes labels"),
         })
     }

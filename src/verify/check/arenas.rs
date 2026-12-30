@@ -527,7 +527,7 @@ impl<'m> Program<'m> {
 
     /// The types of the parameters, if `ty` is the type of a function.
     fn fn_params(&self, ty: &TypeExpr) -> Option<Vec<TypeExpr>> {
-        let (params, _) = self.types.resolve(ty).parse_fn_type()?;
+        let (params, _) = self.types.resolve(ty).fn_signature()?;
         Some(params)
     }
 

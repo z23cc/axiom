@@ -655,15 +655,15 @@ impl<'p, 'a> Resolver<'p, 'a> {
     }
 
     fn ty(&mut self, ty: &mut TypeExpr) {
-        if let Some((mut params, mut ret)) = ty.parse_fn_type() {
-            for param in &mut params {
-                self.ty(param);
-            }
-            self.ty(&mut ret);
-            *ty = TypeExpr::fn_type(&params, &ret);
-            return;
-        }
         match ty {
+            TypeExpr::Fn { params, ret, uses } => {
+                for param in params {
+                    self.ty(param);
+                }
+                self.ty(ret);
+                self.uses(uses);
+                *uses = normalize_uses(std::mem::take(uses));
+            }
             TypeExpr::Named(text) | TypeExpr::Key(text) => self.type_text(text),
             TypeExpr::Typestate(base, arg) => {
                 if !self.is_state(base, arg) {
@@ -765,6 +765,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 for m in &mut tr.methods {
                     self.span = m.span;
                     self.signature(&mut m.params, &mut m.ret_ty);
+                    self.uses(&mut m.uses);
                 }
             }
             Item::Impl(im) => {

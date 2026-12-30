@@ -22,9 +22,11 @@ fn ctx_getter(ty: &TypeExpr) -> &'static str {
         TypeExpr::F64 => "get_f64",
         TypeExpr::I64 => "get_i64",
         TypeExpr::Bool => "get_bool",
-        TypeExpr::Str | TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => {
-            "get_ptr"
-        }
+        TypeExpr::Str
+        | TypeExpr::Fn { .. }
+        | TypeExpr::Named(_)
+        | TypeExpr::Typestate(..)
+        | TypeExpr::Union(_) => "get_ptr",
         TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::Unit => "get_u64",
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => ctx_getter(inner),
     }

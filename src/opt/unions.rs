@@ -44,11 +44,12 @@ fn joined(ty: &TypeExpr, enums: &BTreeSet<String>) -> TypeExpr {
                 _ => TypeExpr::Union(different),
             }
         }
+        TypeExpr::Fn { params, ret, uses } => TypeExpr::Fn {
+            params: params.iter().map(|ty| joined(ty, enums)).collect(),
+            ret: Box::new(joined(ret, enums)),
+            uses: uses.clone(),
+        },
         TypeExpr::Named(text) if text.contains('|') => {
-            if let Some((params, ret)) = ty.parse_fn_type() {
-                let params: Vec<_> = params.iter().map(|ty| joined(ty, enums)).collect();
-                return TypeExpr::fn_type(&params, &joined(&ret, enums));
-            }
             let Some((base, args)) = parse_generic_inst_str(text) else {
                 return ty.clone();
             };

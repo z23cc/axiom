@@ -22,13 +22,21 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
+    pub(super) fn parse_signature_uses(&mut self) -> Result<Vec<String>, ParseError> {
+        if self.eat(&TokenKind::Uses) {
+            Ok(normalize_uses(self.parse_ident_brace_list()?))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn parse_param_type(&mut self) -> Result<TypeExpr, ParseError> {
         // Function type `fn(T1, T2) -> Ret` (zero-cost monomorphized higher-order params)
         if self.eat(&TokenKind::Fn) {
             self.expect(&TokenKind::LParen, "'('")?;
             let mut params = Vec::new();
             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                params.push(self.parse_type()?);
+                params.push(self.parse_param_type()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -39,7 +47,22 @@ impl Parser {
             } else {
                 TypeExpr::Unit
             };
-            return Ok(TypeExpr::fn_type(&params, &ret));
+            return Ok(TypeExpr::Fn {
+                params,
+                ret: Box::new(ret),
+                uses: self.parse_signature_uses()?,
+            });
+        }
+        self.parse_type()
+    }
+
+    pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
+        if self.check(&TokenKind::Fn) {
+            return Err(ParseError {
+                message: "function types are only allowed as function or method parameter types"
+                    .into(),
+                span: self.peek().span,
+            });
         }
         // Unit `()` or tuple types `(T0, T1)` .. `(T0, T1, T2, T3)`
         if self.eat(&TokenKind::LParen) {

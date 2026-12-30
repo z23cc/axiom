@@ -256,7 +256,7 @@ impl<'t> Closures<'t> {
     fn take_template(&mut self, target: Option<&str>, f: &FnDef) -> bool {
         let used = f.uses.iter().filter_map(|name| self.effects.get(name));
         let ops: Vec<_> = used.flatten().cloned().collect();
-        let gets_callback = f.params.iter().any(|p| p.ty.parse_fn_type().is_some());
+        let gets_callback = (f.params.iter()).any(|p| matches!(p.ty, TypeExpr::Fn { .. }));
         if ops.is_empty() && !gets_callback {
             return false;
         }
@@ -617,7 +617,7 @@ impl<'t> Closures<'t> {
             let (arg, later) = args[nth..]
                 .split_first_mut()
                 .expect("one for each parameter");
-            let Some(sig) = p.ty.parse_fn_type() else {
+            let Some(sig) = p.ty.fn_signature() else {
                 if nth < early && arg.mode != ParamMode::Mut {
                     self.expr(&mut arg.expr, scope);
                     let counter = &mut self.counter;
@@ -695,7 +695,7 @@ impl<'t> Closures<'t> {
             Ok(())
         };
         for (p, arg) in params.iter().zip(args.drain(..)) {
-            if p.ty.parse_fn_type().is_some() {
+            if matches!(p.ty, TypeExpr::Fn { .. }) {
                 captured(&p.name, &mut new_params, &mut new_args)?;
             } else {
                 new_params.push(p.clone());
@@ -768,7 +768,7 @@ impl<'t> Closures<'t> {
                     _ => None,
                 };
                 if let Some(mut callback) = callback {
-                    if let Some(sig) = ty.as_ref().and_then(TypeExpr::parse_fn_type) {
+                    if let Some(sig) = ty.as_ref().and_then(TypeExpr::fn_signature) {
                         callback.sig = Some(sig);
                     }
                     scope.bind_callback(name.clone(), callback);

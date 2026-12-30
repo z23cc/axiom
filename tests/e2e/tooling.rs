@@ -1017,7 +1017,7 @@ fn fuzz(source: &str, exit: i32) -> serde_json::Value {
 #[test]
 fn fuzz_passes_only_what_it_ran() {
     let none = "no generated input satisfied `requires`";
-    let callback = "cannot make inputs of type Fn<(u64)->u64>";
+    let callback = "cannot make inputs of type fn(u64) -> u64";
     for (function, exit, status, reason) in [
         (
             "f(x: u64) -> u64 requires { x % 2 == 0 } ensures |r| { r == x } { x }",

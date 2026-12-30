@@ -155,7 +155,7 @@ impl Interpreter<'_> {
             (Value::U64(n), TypeExpr::I64) => Value::I64(n as i64),
             (Value::I64(n), TypeExpr::U64) => Value::U64(n as u64),
             (Value::ClosureVal(mut closure), ty) => {
-                if let Some(ty) = ty.parse_fn_type() {
+                if let Some(ty) = ty.fn_signature() {
                     Arc::make_mut(&mut closure).ty = Some(ty);
                 }
                 Value::ClosureVal(closure)

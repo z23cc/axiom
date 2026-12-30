@@ -33,6 +33,7 @@ pub(crate) fn column_codec(ty: &TypeExpr, types: &DeclaredTypes) -> Result<Codec
         TypeExpr::Str => Ok(Codec::Str),
         TypeExpr::Key(table) => Ok(Codec::Key(table.clone())),
         TypeExpr::Unit
+        | TypeExpr::Fn { .. }
         | TypeExpr::Named(_)
         | TypeExpr::Typestate(..)
         | TypeExpr::Union(_)

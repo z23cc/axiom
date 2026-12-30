@@ -102,6 +102,7 @@ impl SsaType {
             TypeExpr::Bool => SsaType::Bool,
             TypeExpr::Str => SsaType::Str,
             TypeExpr::Unit => SsaType::Unit,
+            TypeExpr::Fn { .. } => SsaType::Ptr(ty.display()),
             TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => SsaType::Ptr(n.clone()),
             TypeExpr::Union(_) => SsaType::Agg(ty.clone()),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => Self::from_type_expr(inner),
@@ -110,6 +111,7 @@ impl SsaType {
 
     pub(crate) fn from_type_expr_full(ty: &TypeExpr, module: &SsaLowering) -> Self {
         match ty {
+            TypeExpr::Fn { .. } => SsaType::Ptr(ty.display()),
             TypeExpr::U64 => SsaType::U64,
             TypeExpr::I64 => SsaType::I64,
             TypeExpr::F64 => SsaType::F64,

@@ -604,7 +604,7 @@ impl Checker<'_> {
                 self.check_http_handler_arg(arg, f, env);
                 continue;
             }
-            if let Some((fparams, fret)) = param.ty.parse_fn_type() {
+            if let Some((fparams, fret)) = param.ty.fn_signature() {
                 match &arg.expr {
                     Expr::Closure {
                         params,
@@ -671,7 +671,7 @@ impl Checker<'_> {
                                     vec!["return a new value from the closure".into()],
                                 );
                             }
-                            if let Some((vp, vr)) = vinfo.ty.parse_fn_type() {
+                            if let Some((vp, vr)) = vinfo.ty.fn_signature() {
                                 if target_fn.origin_module.as_deref() == Some("<stdlib>/std_result")
                                 {
                                     if let Some(g) = &mut self.purity {

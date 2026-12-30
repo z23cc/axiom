@@ -1028,6 +1028,7 @@ impl LlvmCodegen<'_> {
 
     fn llvm_ty(&self, ty: &TypeExpr) -> String {
         match ty {
+            TypeExpr::Fn { .. } => "i64".into(),
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Key(_) | TypeExpr::Unit => "i64".into(),
             TypeExpr::F64 => "double".into(),
             TypeExpr::Bool => "i1".into(),

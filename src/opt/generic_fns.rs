@@ -686,7 +686,8 @@ fn mangle_ty(ty: &TypeExpr) -> String {
         | TypeExpr::Bool
         | TypeExpr::Str
         | TypeExpr::Unit => ty.display(),
-        TypeExpr::Named(n) => {
+        TypeExpr::Named(_) | TypeExpr::Fn { .. } => {
+            let n = ty.display();
             let mut s = String::with_capacity(n.len());
             for ch in n.chars() {
                 if ch.is_ascii_alphanumeric() || ch == '_' {

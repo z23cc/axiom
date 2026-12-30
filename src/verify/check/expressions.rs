@@ -782,7 +782,7 @@ impl Checker<'_> {
                         TypeExpr::Tainted(Box::new(ef.ret_ty))
                     }
                 } else if let Some(cinfo) = env.get(callee).cloned() {
-                    if let Some((fparams, fret)) = cinfo.ty.parse_fn_type() {
+                    if let Some((fparams, fret)) = cinfo.ty.fn_signature() {
                         // The built-in combinators check their callbacks at each call
                         // site. Their specialized bodies are shared across callers.
                         if f.origin_module.as_deref() != Some("<stdlib>/std_result") {

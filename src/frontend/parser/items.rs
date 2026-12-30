@@ -62,7 +62,7 @@ impl Parser {
                 Some(ty) if name == "self" && !self.check(&TokenKind::Colon) => ty.clone(),
                 _ => {
                     self.expect(&TokenKind::Colon, "':'")?;
-                    self.parse_type()?
+                    self.parse_param_type()?
                 }
             };
             params.push(Param {
@@ -326,8 +326,10 @@ impl Parser {
             } else {
                 TypeExpr::Unit
             };
+            let uses = self.parse_signature_uses()?;
             let _ = self.eat(&TokenKind::Semi);
             methods.push(TraitMethodSig {
+                uses,
                 name: mname,
                 params,
                 ret_ty,

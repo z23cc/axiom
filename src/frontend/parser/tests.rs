@@ -1,5 +1,7 @@
 use super::*;
 
+mod function_types;
+
 #[test]
 fn wrapping_operators_share_arithmetic_precedence_and_associativity() {
     let expr = parse_expr_str("a - b +% c *% d").unwrap();

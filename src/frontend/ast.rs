@@ -69,6 +69,7 @@ pub enum Item {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TraitMethodSig {
+    pub uses: Vec<String>,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
@@ -240,6 +241,11 @@ pub struct TypestateDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeExpr {
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        uses: Vec<String>,
+    },
     I64,
     U64,
     F64,
@@ -257,6 +263,19 @@ pub enum TypeExpr {
 impl TypeExpr {
     pub fn display(&self) -> String {
         match self {
+            TypeExpr::Fn { params, ret, uses } => {
+                let params = params
+                    .iter()
+                    .map(Self::display)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Group nested returns so an outer uses clause or union stays unambiguous.
+                let ret = match ret.as_ref() {
+                    Self::Fn { .. } | Self::Union(_) => format!("({})", ret.display()),
+                    _ => ret.display(),
+                };
+                format!("fn({params}) -> {ret}{}", display_uses(uses))
+            }
             TypeExpr::I64 => "i64".into(),
             TypeExpr::U64 => "u64".into(),
             TypeExpr::F64 => "f64".into(),
@@ -276,47 +295,67 @@ impl TypeExpr {
         }
     }
 
-    pub fn fn_type(params: &[TypeExpr], ret: &TypeExpr) -> TypeExpr {
-        let ps = params
-            .iter()
-            .map(|t| t.display())
-            .collect::<Vec<_>>()
-            .join(",");
-        TypeExpr::Named(format!("Fn<({})->{}>", ps, ret.display()))
+    pub(crate) fn fn_signature(&self) -> Option<(Vec<TypeExpr>, TypeExpr)> {
+        match self {
+            Self::Fn { params, ret, .. } => Some((params.clone(), (**ret).clone())),
+            _ => None,
+        }
     }
 
-    pub fn parse_fn_type(&self) -> Option<(Vec<TypeExpr>, TypeExpr)> {
-        let TypeExpr::Named(n) = self else {
+    fn parse_signature(rest: &str) -> Option<Self> {
+        let parts = split_top_level(rest, ')');
+        let [params, tail] = parts.as_slice() else {
             return None;
         };
-        let inner = n.strip_prefix("Fn<(")?;
-        let (pstr, rest) = inner.split_at(closing(inner, '(', ')')?);
-        let rstr = rest.strip_prefix(")->")?;
-        // Only one function type: `Fn<()->A> | Fn<()->B>` is a union.
-        let rstr = rstr.strip_suffix('>')?;
-        if closing(rstr, '<', '>').is_some() {
-            return None;
-        }
-        let params = if pstr.trim().is_empty() {
+        let result = tail.trim().strip_prefix("->")?;
+        let params = if params.trim().is_empty() {
             Vec::new()
         } else {
-            split_top_level(pstr, ',')
+            split_top_level(params, ',')
                 .into_iter()
-                .map(TypeExpr::parse)
+                .map(Self::parse)
                 .collect()
         };
-        Some((params, TypeExpr::parse(rstr)))
+        let (result, uses) = match split_top_level(result, '{').as_slice() {
+            [head, list] => {
+                let result = head.trim_end().strip_suffix("uses")?;
+                let uses = list
+                    .strip_suffix('}')?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                (result, normalize_uses(uses))
+            }
+            _ => (result, vec![]),
+        };
+        Some(Self::Fn {
+            params,
+            ret: Box::new(Self::parse(result)),
+            uses,
+        })
     }
 
     /// The type that `display` writes as `text`. A type in brackets is kept as this text.
     pub(crate) fn parse(text: &str) -> TypeExpr {
         let text = text.trim();
+        let alts = split_top_level(text, '|');
+        if alts.len() > 1 {
+            return TypeExpr::Union(alts.into_iter().map(TypeExpr::parse).collect());
+        }
+        if let Some(signature) = text.strip_prefix("fn(").and_then(Self::parse_signature) {
+            return signature;
+        }
         if text == "()" {
             return TypeExpr::Unit;
         }
         if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             let parts = split_top_level(inner, ',');
             let arity = parts.len();
+            if arity == 1 {
+                return Self::parse(inner);
+            }
             if (2..=4).contains(&arity) {
                 let joined = parts
                     .into_iter()
@@ -325,10 +364,6 @@ impl TypeExpr {
                     .join(",");
                 return TypeExpr::Named(format!("Tuple{}<{}>", arity, joined));
             }
-        }
-        let alts = split_top_level(text, '|');
-        if alts.len() > 1 {
-            return TypeExpr::Union(alts.into_iter().map(TypeExpr::parse).collect());
         }
         let in_brackets_of = |base| {
             let args = text.strip_prefix(base)?.strip_prefix('<')?;
@@ -408,24 +443,36 @@ impl TypeExpr {
     }
 }
 
+pub(crate) fn normalize_uses(mut uses: Vec<String>) -> Vec<String> {
+    uses.sort_unstable();
+    uses.dedup();
+    uses
+}
+
+pub(crate) fn display_uses(uses: &[String]) -> String {
+    if uses.is_empty() {
+        String::new()
+    } else {
+        format!(" uses {{ {} }}", uses.join(", "))
+    }
+}
+
 /// The parts of the text of a type between each `separator` that is not in brackets.
 pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
-    let mut before = ' ';
     for (i, ch) in text.char_indices() {
         match ch {
-            '<' | '(' => depth += 1,
-            '>' if before == '-' => {}
-            '>' | ')' => depth = depth.saturating_sub(1),
             _ if ch == separator && depth == 0 => {
                 parts.push(&text[start..i]);
-                start = i + 1;
+                start = i + ch.len_utf8();
             }
+            '<' | '(' | '{' => depth += 1,
+            '>' if text[..i].ends_with('-') => {}
+            '>' | ')' | '}' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        before = ch;
     }
     parts.push(&text[start..]);
     parts
@@ -438,24 +485,6 @@ pub(crate) fn is_type_name(name: &str) -> bool {
     let own = head.rsplit("::").next().unwrap_or(head);
     own.split("__")
         .any(|part| part.trim_start_matches('_').starts_with(char::is_uppercase))
-}
-
-/// Where the bracket ends that is open at the start of `text`, the text of a type.
-pub(crate) fn closing(text: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut before = ' ';
-    for (at, ch) in text.char_indices() {
-        if ch == open {
-            depth += 1;
-        } else if ch == close && !(ch == '>' && before == '-') {
-            if depth == 0 {
-                return Some(at);
-            }
-            depth -= 1;
-        }
-        before = ch;
-    }
-    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

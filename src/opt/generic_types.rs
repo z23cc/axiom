@@ -681,15 +681,13 @@ impl GenericMonoCtx {
     }
 
     fn rewrite_type(&mut self, ty: &mut TypeExpr) {
-        if let Some((mut params, mut ret)) = ty.parse_fn_type() {
-            for param in &mut params {
-                self.rewrite_type(param);
-            }
-            self.rewrite_type(&mut ret);
-            *ty = TypeExpr::fn_type(&params, &ret);
-            return;
-        }
         match ty {
+            TypeExpr::Fn { params, ret, .. } => {
+                for param in params {
+                    self.rewrite_type(param);
+                }
+                self.rewrite_type(ret);
+            }
             TypeExpr::Named(n) => {
                 *n = self.rewrite_generic_name_str(n);
                 // The state of an enum, which was text in the brackets of another type.
@@ -1023,13 +1021,14 @@ pub(crate) fn generic_instance(base: &str, args: &str) -> TypeExpr {
 
 pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
     match ty {
+        TypeExpr::Fn { params, ret, uses } => TypeExpr::Fn {
+            params: params.iter().map(|p| subst_type_expr(p, subst)).collect(),
+            ret: Box::new(subst_type_expr(ret, subst)),
+            uses: uses.clone(),
+        },
         TypeExpr::Named(n) => {
             if let Some(rep) = subst.get(n) {
                 return rep.clone();
-            }
-            if let Some((params, ret)) = ty.parse_fn_type() {
-                let params: Vec<_> = params.iter().map(|p| subst_type_expr(p, subst)).collect();
-                return TypeExpr::fn_type(&params, &subst_type_expr(&ret, subst));
             }
             if let Some((base, args)) = parse_generic_inst_str(n) {
                 let new_args: Vec<String> = args
@@ -1349,16 +1348,17 @@ impl Aliases {
             TypeExpr::Secret(o, i) => TypeExpr::Secret(o.clone(), Box::new(self.expand(i))),
             TypeExpr::Tainted(i) => TypeExpr::Tainted(Box::new(self.expand(i))),
             TypeExpr::Union(v) => TypeExpr::Union(v.iter().map(|t| self.expand(t)).collect()),
+            TypeExpr::Fn { params, ret, uses } => TypeExpr::Fn {
+                params: params.iter().map(|p| self.expand(p)).collect(),
+                ret: Box::new(self.expand(ret)),
+                uses: uses.clone(),
+            },
             TypeExpr::Named(n) => {
                 if matches!(n.as_str(), "Vec<u8>" | "Vec<f32>") {
                     return ty.clone();
                 }
                 if let Some(target) = self.target(n) {
                     return target.clone();
-                }
-                if let Some((params, ret)) = ty.parse_fn_type() {
-                    let params: Vec<_> = params.iter().map(|p| self.expand(p)).collect();
-                    return TypeExpr::fn_type(&params, &self.expand(&ret));
                 }
                 let Some((base, args)) = parse_generic_inst_str(n) else {
                     return ty.clone();
