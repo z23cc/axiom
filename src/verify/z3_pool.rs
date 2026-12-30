@@ -26,6 +26,29 @@ struct Z3Session {
     stdout: BufReader<ChildStdout>,
 }
 
+/// macOS has no `pipe2`, so a process that starts while another thread creates a pipe can inherit
+/// it. A worker lives as long as the compiler: it would keep that pipe open, and whoever reads it,
+/// such as the thread that waits for clang, would never see its end.
+#[cfg(target_os = "macos")]
+fn close_inherited_descriptors(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn getdtablesize() -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    // SAFETY: both calls are async-signal-safe and only change the new process.
+    unsafe {
+        command.pre_exec(|| {
+            for fd in 3..getdtablesize() {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+}
+
 impl Z3Session {
     fn spawn() -> Result<Self, String> {
         let z3_bin = if std::path::Path::new("/opt/homebrew/bin/z3").exists() {
@@ -33,11 +56,15 @@ impl Z3Session {
         } else {
             "z3"
         };
-        let mut child = Command::new(z3_bin)
+        let mut command = Command::new(z3_bin);
+        command
             .args(["-in", "-smt2"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "macos")]
+        close_inherited_descriptors(&mut command);
+        let mut child = command
             .spawn()
             .map_err(|e| format!("failed to spawn persistent z3: {}", e))?;
         let stdin = child.stdin.take().ok_or("z3 missing stdin")?;
@@ -403,6 +430,34 @@ pub fn recommended_parallelism() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_worker_does_not_keep_a_pipe_of_another_thread_open() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+        extern "C" {
+            fn pipe(ends: *mut i32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_SETFL: i32 = 4;
+        const O_NONBLOCK: i32 = 4;
+        let mut ends = [0i32; 2];
+        // A new pipe is inheritable, as between `pipe` and `fcntl` in the standard library.
+        assert_eq!(unsafe { pipe(ends.as_mut_ptr()) }, 0);
+        let [mut reader, writer] = ends.map(|fd| unsafe { std::fs::File::from_raw_fd(fd) });
+        let worker = Z3Session::spawn().unwrap();
+        drop(writer);
+        unsafe { fcntl(ends[0], F_SETFL, O_NONBLOCK) };
+        // Programs that other tests start now can hold the pipe too, but they end soon.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while reader.read(&mut [0]).is_err() {
+            assert!(Instant::now() < deadline, "the worker holds the write end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(worker);
+    }
 
     #[test]
     fn worker_resets_resource_limits_between_queries_and_batches() {
