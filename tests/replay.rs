@@ -2,8 +2,19 @@ mod support;
 use serde_json::Value;
 
 fn run(source: &str, args: &[&str]) -> Value {
-    let (out, _) = support::cli(source, args, 2);
+    report(source, args, 2)
+}
+
+fn report(source: &str, args: &[&str], exit: i32) -> Value {
+    let (out, _) = support::cli(source, args, exit);
     serde_json::from_str(&out).unwrap()
+}
+
+/// The report of each function that `axiom sim` tried.
+fn sims(source: &str, args: &[&str], exit: i32) -> Vec<Value> {
+    let args = [&["sim", "--json"], args].concat();
+    let report = report(source, &args, exit);
+    report["tier2_simulations"].as_array().unwrap().clone()
 }
 
 const IDENTITY: &str = r#"module replay_case
@@ -241,6 +252,184 @@ fn ident(x: i64) -> i64 ensures |r| { r != -53 } { x }
 }
 
 #[test]
+fn only_the_requires_of_the_called_function_rejects_an_input() {
+    for (body, clause) in [
+        // For most inputs, for every input, and in a call of the function itself.
+        ("if x > 10 { need(0) } else { x }", "(x > 0)"),
+        ("need(x - x)", "(x > 0)"),
+        ("if x == 1 { user(0) } else { x }", "(x != 0)"),
+    ] {
+        let source = format!(
+            "module nested
+             fn need(x: u64) -> u64 requires {{ x > 0 }} {{ x }}
+             fn user(x: u64) -> u64 requires {{ x != 0 }} ensures |r| {{ r <= x }} {{ {body} }}"
+        );
+        let fault = format!("requires violated: {clause}");
+        for mode in [&[][..], &["--jit"]] {
+            let user = &sims(&source, mode, 2)[1];
+            assert_eq!(user["status"], "SIM_FAILED", "{body}");
+            assert_eq!(user["failure"]["fault"], fault, "{body}");
+        }
+        let fuzz = run(&source, &["fuzz", "--json"]);
+        assert_eq!(fuzz["functions"][0]["status"], "FAILED", "{body}");
+        assert_eq!(fuzz["functions"][0]["finding"]["fault"], fault, "{body}");
+    }
+}
+
+#[test]
+fn used_up_steps_are_inconclusive_and_never_a_failure() {
+    let program = |rounds: u64, requires: &str| {
+        format!(
+            "module steps
+             fn count(x: u64) -> u64 {requires} ensures |r| {{ r == {rounds} }} {{
+                 let mut i: u64 = 0;
+                 while i < {rounds} {{ i += 1; }}
+                 i
+             }}
+             test short {{ assert(true); }}
+             test long {{ assert(count(7) == {rounds}); }}"
+        )
+    };
+    // A round takes 5 steps. Two calls use more than 10,000,000 steps, but none does alone.
+    let (enough, too_many) = (1_500_000, 9_000_000);
+    let once = "requires { x == 7 }";
+    let out_of_steps = "the step budget of the interpreter ran out";
+
+    let (out, _) = support::cli(&program(enough, ""), &["test"], 0);
+    assert!(out.contains("2 passed; 0 failed (total"), "{out}");
+    let (out, _) = support::cli(&program(too_many, ""), &["test"], 1);
+    assert!(out.contains("1 passed; 0 failed; 1 inconclusive"), "{out}");
+
+    let sim = &sims(&program(enough, ""), &["--seeds", "2"], 0)[0];
+    assert_eq!(sim["status"], "SIM_VERIFIED");
+    assert_eq!(sim["valid_cases_run"], 2);
+    let sim = &sims(&program(too_many, ""), &["--seeds", "1"], 3)[0];
+    assert_eq!(sim["status"], "SIM_INCONCLUSIVE");
+    assert_eq!(sim["inconclusive"], out_of_steps);
+
+    let args = ["fuzz", "--iters", "64", "--json"];
+    let fuzz = &report(&program(enough, once), &args, 0)["functions"][0];
+    assert_eq!(fuzz["status"], "PASSED");
+    let fuzz = &report(&program(too_many, once), &args, 3)["functions"][0];
+    assert_eq!(fuzz["status"], "INCONCLUSIVE");
+    assert_eq!(fuzz["reason"], out_of_steps);
+}
+
+#[test]
+fn sim_makes_correct_functions_inputs_that_a_program_can_build() {
+    let source = "module inputs
+        type Port = u64 where self >= 1 && self <= 65535;
+        enum Shape { Circle { r: u64 }, Empty }
+        struct Host { port: Port }
+        fn vector(x: Vec<u64>, s: str) -> u64 ensures |r| { r == x.len() + Str.len(s) } { x.len() + Str.len(s) }
+        fn map(x: Map<u64, u64>) -> u64 ensures |r| { r == x.len() } { x.len() }
+        fn shape(x: Shape) -> u64 ensures |r| { r < 2 } { match x { Shape.Circle(c) => 1, Shape.Empty => 0 } }
+        fn option(x: Option<u64>) -> u64 ensures |r| { r == x.unwrap_or(0) } { x.unwrap_or(0) }
+        fn tuple(x: (u64, bool)) -> u64 ensures |r| { r <= x.0 } { if x.1 { x.0 } else { 0 } }
+        fn refined(x: Port) -> bool ensures |r| { r } { x >= 1 && x <= 65535 }
+        fn field(x: Host) -> bool ensures |r| { r } { x.port >= 1 && x.port <= 65535 }";
+    for mode in [&[][..], &["--jit"]] {
+        let reports = sims(source, mode, 0);
+        assert_eq!(reports.len(), 7);
+        for report in reports {
+            assert_eq!(report["status"], "SIM_VERIFIED", "{report}");
+            assert!(report["valid_cases_run"].as_u64() > Some(100), "{report}");
+        }
+    }
+}
+
+#[test]
+fn simplified_inputs_meet_the_predicates_of_their_types() {
+    for (param, requires, body, simplest) in [
+        ("Port", "true", "x", "1"),
+        ("Port", "x > 10", "x", "11"),
+        ("Host", "true", "x.port", "Host { port: 1 }"),
+        (
+            "Link",
+            "true",
+            "match x { Link.Up(u) => u.port, Link.Down => 0 }",
+            "Link.Up { port: 1 }",
+        ),
+        (
+            "Option<Port>",
+            "true",
+            "x.unwrap_or(0)",
+            "Option<Port>.Some { value: 1 }",
+        ),
+        ("Vec<Port>", "true", "x.len()", "[1]"),
+        ("Map<One, Port>", "true", "x.len()", "{1: 1}"),
+    ] {
+        let source = format!(
+            "module refined
+             type Port = u64 where self >= 1 && self <= 65535;
+             type One = u64 where self == 1;
+             struct Host {{ port: Port }}
+             enum Link {{ Up {{ port: Port }}, Down }}
+             fn zero(x: {param}) -> u64 requires {{ {requires} }} ensures |r| {{ r == 0 }} {{ {body} }}"
+        );
+        for mode in [&[][..], &["--jit"]] {
+            let failure = &sims(&source, mode, 2)[0]["failure"];
+            assert_eq!(failure["fault"], "ensures violated: (r == 0)", "{param}");
+            assert_eq!(failure["shrunk_inputs"]["x"], simplest, "{param}");
+        }
+    }
+}
+
+#[test]
+fn sim_without_a_valid_input_is_inconclusive() {
+    for (function, reason) in [
+        (
+            "f(x: u64) -> u64 requires { x > 5, x < 3 }",
+            "no generated input satisfied `requires`",
+        ),
+        (
+            "f(x: Never) -> u64",
+            "no generated input satisfied `requires`",
+        ),
+        (
+            "f(g: fn(u64) -> u64, x: u64) -> u64",
+            "cannot make inputs of type",
+        ),
+        ("f<T>(x: T) -> T", "a generic function has no inputs"),
+    ] {
+        let source = format!(
+            "module none
+             type Never = u64 where self > 5 && self < 3;
+             fn {function} ensures |r| {{ true }} {{ x }}"
+        );
+        for mode in [&[][..], &["--jit"]] {
+            let report = &sims(&source, mode, 3)[0];
+            assert_eq!(report["status"], "SIM_INCONCLUSIVE", "{function}");
+            assert_eq!(report["valid_cases_run"], 0, "{function}");
+            let found = report["inconclusive"].as_str().unwrap();
+            assert!(found.starts_with(reason), "{function}: {found}");
+        }
+    }
+}
+
+#[test]
+fn native_code_tries_the_same_inputs_as_the_interpreter() {
+    let source = "module edges
+        fn next(x: u64) -> u64 ensures |r| { r < 100 } { if x > 1000 && x % 100 == 77 { 100 } else { 0 } }
+        fn magnitude(x: i64) -> i64 ensures |r| { r >= 0 } { if x < 0 { -x } else { x } }";
+    let sweep = |mode: &[&str]| {
+        let mut reports = sims(source, &[&["--seeds", "5000"], mode].concat(), 2);
+        for report in &mut reports {
+            // It names the engine.
+            let failure = report["failure"].as_object_mut().unwrap();
+            failure.remove("replay_seed").unwrap();
+        }
+        reports
+    };
+    let interpreted = sweep(&[]);
+    assert_eq!(
+        interpreted[1]["failure"]["original_inputs"]["x"],
+        i64::MIN.to_string()
+    );
+    assert_eq!(sweep(&["--jit"]), interpreted);
+}
+
+#[test]
 fn cluster_distinguishes_checks_from_drops_and_the_step_limit() {
     let source = include_str!("../examples/distributed_idempotent.ax");
     let simulate = |seed: &str, exit: i32| {
@@ -273,6 +462,42 @@ fn cluster_distinguishes_checks_from_drops_and_the_step_limit() {
     assert_eq!(limited["invariant_checks"], 80);
     assert_eq!(limited["last_run"]["stop_reason"], "step_limit");
     assert_eq!(limited["last_run"]["pending_messages"], 2);
+}
+
+/// Two nodes. The first one sends three messages to the other one.
+fn busy_cluster(on_message: u64, node_metric: u64) -> String {
+    let work = |rounds: u64| format!("let mut i: u64 = 0; while i < {rounds} {{ i += 1; }}");
+    let (on_message, node_metric) = (work(on_message), work(node_metric));
+    format!(
+        "module busy
+         fn on_init(node: u64, n: u64) uses {{ Net }} {{
+             if node == 0 {{ for id in 0..3 {{ Net.send(1, 1, id, id); }} }}
+         }}
+         fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) {{ {on_message} }}
+         fn node_metric(node: u64) -> u64 {{ {node_metric} 1 }}
+         fn expected_cluster_sum(n: u64) -> u64 {{ n }}"
+    )
+}
+
+#[test]
+fn each_call_of_a_cluster_has_its_own_steps() {
+    let args = ["cluster-sim", "--seed", "sim://cluster:0x1/2/0/0", "--json"];
+    // Three messages use more than 10,000,000 steps, but none does alone.
+    let correct = report(&busy_cluster(1_000_000, 0), &args, 0);
+    assert_eq!(correct["status"], "CLUSTER_VERIFIED");
+    assert_eq!(correct["invariant_checks"], 3);
+
+    for (source, deliveries) in [
+        (busy_cluster(9_000_000, 0), 0),
+        (busy_cluster(0, 9_000_000), 1),
+    ] {
+        let stopped = report(&source, &args, 3);
+        assert_eq!(stopped["status"], "CLUSTER_INCONCLUSIVE");
+        assert_eq!(stopped["out_of_steps_seeds"], 1);
+        assert_eq!(stopped["last_run"]["stop_reason"], "out_of_steps");
+        assert_eq!(stopped["total_deliveries"], deliveries);
+        assert_eq!(stopped["failure"], Value::Null);
+    }
 }
 
 #[test]

@@ -992,6 +992,138 @@ fn clean_scale(x: u64) -> u64
     );
 }
 
+fn fuzz(source: &str, exit: i32) -> serde_json::Value {
+    let (out, _) = support::cli(source, &["fuzz", "--iters", "2000", "--json"], exit);
+    serde_json::from_str(&out).unwrap()
+}
+
+#[test]
+fn fuzz_passes_only_what_it_ran() {
+    let none = "no generated input satisfied `requires`";
+    let callback = "cannot make inputs of type Fn<(u64)->u64>";
+    for (function, exit, status, reason) in [
+        (
+            "f(x: u64) -> u64 requires { x % 2 == 0 } ensures |r| { r == x } { x }",
+            0,
+            "PASSED",
+            None,
+        ),
+        (
+            "f(x: u64) -> u64 requires { x > 5, x < 3 } ensures |r| { r == x } { x }",
+            3,
+            "INCONCLUSIVE",
+            Some(none),
+        ),
+        (
+            "f(g: fn(u64) -> u64) -> u64 ensures |r| { r == 1 } { 1 }",
+            3,
+            "INCONCLUSIVE",
+            Some(callback),
+        ),
+        // Wrong for inputs that are far from every number in the text, and for negative ones.
+        (
+            "f(x: u64) -> u64 requires { x > 5000000, x < 6000000 } ensures |r| { r == x }
+             { if x % 1000 > 1 && x % 1000 < 999 { 0 } else { x } }",
+            2,
+            "FAILED",
+            None,
+        ),
+        (
+            "f(x: i64) -> i64 ensures |r| { r >= 0 } { x }",
+            2,
+            "FAILED",
+            None,
+        ),
+    ] {
+        let report = fuzz(&format!("module counts\nfn {function}"), exit);
+        assert_eq!(report["all_passed"], exit == 0, "{function}");
+        let f = &report["functions"][0];
+        assert_eq!(f["status"], status, "{function}");
+        assert_eq!(f["reason"].as_str(), reason, "{function}");
+        let (executed, tried) = (f["executed"].as_u64(), f["iterations_run"].as_u64());
+        match status {
+            "PASSED" => assert!(Some(0) < executed && executed < tried, "{f}"),
+            "INCONCLUSIVE" => assert_eq!(executed, Some(0), "{f}"),
+            _ => {}
+        }
+    }
+
+    let source = "module names
+        fn plain(x: u64) -> u64 { x }
+        fn same<T>(x: T) -> T { x }";
+    let report = fuzz(source, 3);
+    assert_eq!(report["all_passed"], false);
+    assert_eq!(report["functions"], serde_json::json!([]));
+    for (name, error) in [
+        ("plian", "no function `plian`"),
+        ("same", "`same` is generic"),
+    ] {
+        let (_, err) = support::cli(source, &["fuzz", "--fn", name], 1);
+        assert!(err.contains(error), "{err}");
+    }
+}
+
+#[test]
+fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
+    let types = "module typed
+        type Port = u64 where self >= 1 && self <= 65535;
+        struct Host { port: Port }
+        enum Link { Up { port: Port }, Down }";
+    let proven = format!(
+        "{types}
+        fn field(x: Host) -> u64 ensures |r| {{ r == x.port }} {{ x.port }}
+        fn vector(x: Vec<u64>) -> u64 ensures |r| {{ r == x.len() }} {{ x.len() }}
+        fn main() -> u64 {{ field(Host {{ port: 4 }}) }}"
+    );
+    support::cli(&proven, &["verify-loop"], 0);
+    support::cli(&proven, &["ship", "-o", "./prog"], 0);
+    let text = "fn text(x: str) -> u64 ensures |r| { r == Str.len(x) } { Str.len(x) }";
+    let report = fuzz(&format!("{proven}\n{text}"), 0);
+    assert_eq!(report["all_passed"], true);
+    assert_eq!(report["functions"].as_array().unwrap().len(), 3);
+
+    for (param, body, simplest) in [
+        ("Host", "x.port", "Host { port: 1 }"),
+        (
+            "Link",
+            "match x { Link.Up(u) => u.port, Link.Down => 0 }",
+            "Link.Up { port: 1 }",
+        ),
+        (
+            "Option<Port>",
+            "x.unwrap_or(0)",
+            "Option<Port>.Some { value: 1 }",
+        ),
+        ("Vec<Port>", "x.len()", "[1]"),
+        ("Map<bool, Port>", "x.get_or(true, 0)", "{true: 1}"),
+    ] {
+        let source =
+            format!("{types}\nfn zero(x: {param}) -> u64 ensures |r| {{ r == 0 }} {{ {body} }}\n");
+        let finding = &fuzz(&source, 2)["functions"][0]["finding"];
+        assert_eq!(finding["fault"], "ensures violated: (r == 0)", "{param}");
+        assert_eq!(finding["shrunk_inputs"]["x"], simplest, "{param}");
+        let test = finding["regression_test"].as_str().unwrap();
+        let checked = acp::analyze_source(&format!("{source}{test}")).unwrap();
+        assert!(!checked.tier0.has_errors(), "{test}");
+    }
+
+    let negative = "module typed\nfn f(x: f64) -> bool ensures |r| { r } { !(x < 0.0) }";
+    let finding = &fuzz(negative, 2)["functions"][0]["finding"];
+    assert_eq!(finding["fault"], "ensures violated: r");
+}
+
+#[test]
+fn a_failed_test_shows_what_it_printed() {
+    let source = "module tests
+        test bad { Console.print(\"value\", 41); assert_eq(41, 42); }
+        test good { Console.print(\"quiet\"); assert_eq(1, 1); }";
+    let (out, _) = support::cli(source, &["test"], 1);
+    let lines: Vec<_> = out.lines().collect();
+    let failed = lines.iter().position(|line| line.contains("FAILED"));
+    assert_eq!(lines[failed.unwrap() + 1].trim(), "value 41", "{out}");
+    assert!(!out.contains("quiet"), "{out}");
+}
+
 #[test]
 fn v17_zero_trust_c_bindgen_and_ai_native_lsp_v2_perf_codelens_synth() {
     // 1. Zero-Trust C Header Bindgen (`axiom bindgen`)

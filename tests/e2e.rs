@@ -58,6 +58,7 @@ mod ownership;
 mod runtime;
 #[path = "e2e/ssa.rs"]
 mod ssa;
+mod support;
 #[path = "e2e/tooling.rs"]
 mod tooling;
 #[path = "e2e/verification.rs"]
