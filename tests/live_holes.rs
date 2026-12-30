@@ -251,6 +251,23 @@ fn observe() -> u64 {
 }
 
 #[test]
+fn a_hole_shows_the_variable_that_is_visible_there() {
+    let source = r#"module shadows
+fn g(x: u64) -> u64 { let x = x * 2; let x = x + 1; ?q }
+fn f(x: u64) -> u64 {
+    let a = x + 1;
+    let r: u64 = if x > 2 { let a = x * 100; let x: i64 = -4; ?p } else { 0 };
+    a + r
+}
+test "g" { assert_eq(g(5), 0); }
+test "f" { assert_eq(f(5), 0); }"#;
+    let report = cli(source, &["holes", "--live", "--json"]);
+    let values = |nth: usize| &report["samples"][nth]["hit"]["values"];
+    assert_eq!(values(0), &json!({"x":"11"}), "{report}");
+    assert_eq!(values(1), &json!({"a":"500","x":"-4"}), "{report}");
+}
+
+#[test]
 fn short_circuit_and_call_depth_stop_without_guessing_an_answer() {
     let source = r#"module logic
 fn test_input(n: u64) -> bool {

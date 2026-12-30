@@ -366,7 +366,12 @@ fn a_buffer_snapshot_is_independent_of_its_buffer() {
 
 #[test]
 fn a_buffer_that_cannot_exist_ends_the_program() {
-    for capacity in ["9223372036854775813", "18446744073709551615"] {
+    for (capacity, fault) in [
+        ("9223372036854775813", "StrBuf capacity overflow"),
+        ("18446744073709551615", "StrBuf capacity overflow"),
+        // The size is possible, but no host can allocate it.
+        ("288230376151711744", "Vec allocation failed"),
+    ] {
         let source = format!(
             "module capacity
              fn main() -> u64 {{
@@ -377,7 +382,7 @@ fn a_buffer_that_cannot_exist_ends_the_program() {
             let exit = if args[0] == "run" { 1 } else { 102 };
             let (out, err) = support::cli(&source, args, exit);
             assert!(
-                format!("{out}{err}").contains("StrBuf capacity overflow"),
+                format!("{out}{err}").contains(fault),
                 "{args:?} {capacity}: {out}{err}"
             );
         }
@@ -447,6 +452,15 @@ fn on_bytes(body: &str) -> String {
     )
 }
 
+/// The value of `main` on each engine of `ALL`.
+fn results(source: &str) -> Vec<String> {
+    let result = |args: &&[&str]| {
+        let (out, _) = support::cli(source, args, 0);
+        out.trim_end().rsplit(' ').next().unwrap().to_string()
+    };
+    ALL.iter().map(result).collect()
+}
+
 #[test]
 fn a_text_keeps_bytes_that_are_not_utf_8() {
     for (body, value) in [
@@ -507,6 +521,10 @@ fn a_text_ends_at_its_first_zero_byte() {
             "51",
         ),
         (
+            "let mut m = Map<str, u64>.new(); m.set(s, 5); let keys = m.keys(); keys.get(0).len()",
+            "1",
+        ),
+        (
             "let mut t = StrBuf.new(); t.push_str(s); t.push_byte(67); t.len()",
             "2",
         ),
@@ -523,6 +541,45 @@ fn a_text_ends_at_its_first_zero_byte() {
         ));
         runs(&source, ALL, value);
     }
+    let source = "module shown
+         fn main() -> str {
+             let mut b = StrBuf.new(); b.push_str(\"ab\"); b.push_byte(0); b.push_str(\"cd\");
+             b.as_str()
+         }";
+    // Native code does not show a text that `main` returns.
+    runs(source, &[&["run"]], "\"ab\"");
+}
+
+#[test]
+fn a_text_with_a_zero_byte_has_the_same_length_from_comptime() {
+    engines::agree(
+        "module folded
+         fn make() -> str {
+             let mut b = StrBuf.new(); b.push_str(\"ab\"); b.push_byte(0); b.push_str(\"cd\");
+             b.as_str()
+         }
+         fn main() -> u64 { let s: str = comptime(make()); s.len() }",
+        5,
+    );
+}
+
+#[test]
+fn texts_count_for_the_arena_that_has_them() {
+    let freed = results(
+        "module freed
+         fn main() -> u64 {
+             let before = Arena.freed_bytes();
+             arena {
+                 let parts = Str.split(Str.concat(\"hello \", \"world\"), \" \");
+                 let n = parts.len();
+             }
+             Arena.freed_bytes() - before
+         }",
+    );
+    assert!(
+        freed[0] != "0" && freed.iter().all(|n| n == &freed[0]),
+        "{freed:?}"
+    );
 }
 
 #[test]
@@ -553,13 +610,7 @@ fn trim_removes_the_same_characters_on_every_engine() {
         let source = on_bytes(&format!(
             "let s = Str.concat(of({byte}, 97), of({byte}, {byte})); bytes(Str.trim(s))"
         ));
-        let results: Vec<_> = ALL
-            .iter()
-            .map(|args| {
-                let (out, _) = support::cli(&source, args, 0);
-                out.trim_end().rsplit(' ').next().unwrap().to_string()
-            })
-            .collect();
+        let results = results(&source);
         assert!(
             results.iter().all(|r| r == &results[0]),
             "{byte}: {results:?}"

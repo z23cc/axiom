@@ -395,6 +395,51 @@ fn pages(mode: &str) -> String {
 }
 
 #[test]
+fn the_interpreter_sends_the_bytes_that_the_jit_sends() {
+    let functions = r#"
+        fn text(byte: u64) -> str {
+            let mut t = StrBuf.new(); t.push_str("a"); t.push_byte(byte); t.push_str("b");
+            t.as_str()
+        }
+        fn high(_param: str, _body: str) -> str { text(255) }
+        fn zero(_param: str, _body: str) -> str { text(0) }"#;
+    let start = r#"let r = HttpRouter.new();
+        r.route_fn("GET", "/high", high);
+        r.route_fn("GET", "/zero", zero);
+        r.route("/page", text(0));
+        let port = r.serve(0);"#;
+    for args in [&["run"][..], &["run", "--jit"]] {
+        let gate = Gate::new();
+        let source = program(functions, start, gate.port());
+        let run = std::thread::spawn(move || support::cli(&source, args, 0));
+        let (port, waiting) = gate.told();
+        for (path, body) in [
+            ("/high", &b"a\xffb"[..]),
+            ("/zero", &b"a"[..]),
+            ("/page", &b"a"[..]),
+        ] {
+            let mut socket = connect(port);
+            // The interpreter reads a request only once.
+            let request = format!("GET {path} HTTP/1.1\r\n\r\n");
+            socket.write_all(request.as_bytes()).unwrap();
+            let mut reply = Vec::new();
+            socket.read_to_end(&mut reply).unwrap();
+            let length = body.len();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            assert_eq!(
+                reply.escape_ascii().to_string(),
+                [head.as_bytes(), body].concat().escape_ascii().to_string(),
+                "{args:?} {path}"
+            );
+        }
+        go_on(waiting);
+        run.join().unwrap();
+    }
+}
+
+#[test]
 fn whole_requests_get_whole_replies() {
     for mode in MODES {
         let mut server = Native::new(PAGES, &pages(mode));

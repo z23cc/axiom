@@ -522,6 +522,17 @@ fn the_interpreter_folds_a_vector_after_the_first_value() {
     engines::runs(source, &[&["run"]], "99");
 }
 
+#[test]
+fn a_map_takes_memory_for_its_entries_and_not_for_its_capacity() {
+    for capacity in ["1099511627776", "576460752303423487"] {
+        let source = format!(
+            "module m
+             fn main() -> u64 {{ let m = Map<u64, u64>.with_capacity({capacity}); m.len() }}"
+        );
+        engines::runs(&source, engines::ALL, "0");
+    }
+}
+
 /// Every NaN comes last, and two zeros keep their order.
 #[test]
 fn every_engine_sorts_fractions_in_the_same_order() {

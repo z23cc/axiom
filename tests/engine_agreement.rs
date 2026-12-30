@@ -1309,6 +1309,18 @@ fn a_name_ends_with_its_block() {
         ),
         ("for One in [Ten { x: 10 }] { break; } One.val()", 1),
         ("for One in [Ten { x: 10 }] { continue; } One.val()", 1),
+        // Two variables that have the name of a type.
+        (
+            "let One = Ten { x: 10 }; let a = One.val();
+             let One = Ten { x: 42 }; a * 100 + One.val()",
+            1042,
+        ),
+        (
+            "let a = if true { let One = Ten { x: 10 }; One.val() } else { 0 };
+             let b = if true { let One = Ten { x: 42 }; One.val() } else { 0 };
+             a * 100 + b",
+            1042,
+        ),
     ] {
         agree(
             &format!(
@@ -1323,6 +1335,19 @@ fn a_name_ends_with_its_block() {
             value,
         );
     }
+    // The outer `S` has a method of `Op`, and the inner one, a number, the method of the type.
+    agree(
+        "module names
+         enum Op { Inc, Dec }
+         impl Op { fn go(self, n: u64) -> u64 { match self { Op.Inc => n + 1, Op.Dec => n - 1 } } }
+         struct S { q: u64 }
+         impl S { fn go(n: u64) -> u64 { n * 100 } }
+         fn main() -> u64 {
+             let S = Op.Inc;
+             S.go(5) + if true { let S = 3; S.go(S) } else { 0 }
+         }",
+        306,
+    );
 }
 
 #[test]
