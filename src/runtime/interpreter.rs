@@ -378,7 +378,6 @@ impl<'a> Interpreter<'a> {
         lowered.items.extend(templates);
         crate::opt::generic_types::erase_labels(&mut lowered);
         crate::opt::mono::lower_tries_and_ranges(&mut lowered);
-        crate::opt::mono::mark_merged_stages(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();
         let mut with_old = BTreeSet::new();

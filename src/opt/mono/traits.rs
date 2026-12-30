@@ -636,29 +636,6 @@ fn rewrite_trait_calls_expr(
                 );
             }
         }
-        Expr::Handle { body, arms, .. } => {
-            rewrite_trait_calls_expr(body, var_tys, impl_methods, fn_ret_types, struct_fields);
-            for arm in arms {
-                let mut arm_tys = var_tys.clone();
-                for p in &arm.params {
-                    arm_tys.remove(p);
-                }
-                rewrite_trait_calls_expr(
-                    &mut arm.body,
-                    &arm_tys,
-                    impl_methods,
-                    fn_ret_types,
-                    struct_fields,
-                );
-            }
-        }
-        Expr::Closure { params, body, .. } => {
-            let mut c_tys = var_tys.clone();
-            for p in params {
-                c_tys.remove(p);
-            }
-            rewrite_trait_calls_expr(body, &c_tys, impl_methods, fn_ret_types, struct_fields);
-        }
         Expr::TierRpc { body, .. } => {
             rewrite_trait_calls_block(
                 body,

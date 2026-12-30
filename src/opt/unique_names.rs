@@ -3,7 +3,6 @@
 
 use crate::ast::*;
 use crate::opt::generic_fns::{lookup, Env};
-use crate::opt::mono::merged_stage;
 use crate::verify::expr_ty::{
     base_name, container_method_ty, hides_fn, is_pipeline_method, pipeline_elem_ty, vec_elem_ty,
     DeclaredTypes,
@@ -168,7 +167,6 @@ impl Names<'_> {
         method: &str,
         args: &[CallArg],
     ) -> Option<Vec<TypeExpr>> {
-        let (method, _) = merged_stage(method);
         let elem = pipeline_elem_ty(self.types.resolve(ty?))?;
         match (method, args) {
             ("fold", [init, _]) => Some(vec![self.ty_of(&init.expr)?, elem]),

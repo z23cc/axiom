@@ -1014,6 +1014,25 @@ impl Expr {
         }
     }
 
+    /// The block that `in_block` made. No program can write one: its other branch is empty.
+    pub(crate) fn own_block(&mut self) -> Option<&mut Block> {
+        match self {
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } if matches!(**cond, Expr::BoolLit(true, _))
+                && then_blk.tail.is_some()
+                && else_blk.stmts.is_empty()
+                && else_blk.tail.is_none() =>
+            {
+                Some(then_blk)
+            }
+            _ => None,
+        }
+    }
+
     /// A constant of type `i64`. A bare non-negative `IntLit` means `u64`; a negation is
     /// always `i64`, so it carries the type of a non-negative one.
     pub fn i64_const(n: i64, span: Span) -> Expr {

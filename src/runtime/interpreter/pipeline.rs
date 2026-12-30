@@ -2,7 +2,6 @@
 //! Every item that a stage takes uses fuel, because a `Range` has no memory that limits it.
 
 use super::*;
-use crate::opt::mono::merged_stage;
 
 /// What a stage calls for each item.
 enum Callable {
@@ -33,7 +32,6 @@ impl Interpreter<'_> {
         args: &[CallArg],
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Option<Value>, RuntimeFault> {
-        let (method, merged) = merged_stage(method);
         if let ("Range", "new", [lo, hi]) = (receiver, method, args) {
             let lo = stage_item(self.eval_expr(&lo.expr, env)?)?;
             let hi = stage_item(self.eval_expr(&hi.expr, env)?)?;
@@ -104,12 +102,8 @@ impl Interpreter<'_> {
             "all" => Value::Bool(true),
             "find" => Value::I64(-1),
             _ => {
-                let out = Vector::holding(items.elem(), &out)?.into_stage(merged);
-                if merged {
-                    self.world.new_stage(out)
-                } else {
-                    self.world.new_vec(out)
-                }
+                let out = Vector::holding(items.elem(), &out)?;
+                self.world.new_vec(out)
             }
         }))
     }

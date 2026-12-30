@@ -59,6 +59,8 @@ fn every_engine_frees_what_an_expression_makes() {
         // The stages of a chain make one vector together.
         "w.map(|x| x + 1).filter(|x| x > k).map(|x| x * 2)",
     ] {
+        // A loop over a pipeline makes no vector.
+        let in_loop = u64::from(!made.starts_with("w."));
         let bodies = [
             ("let v: Vec = @; v.len()", 1),
             ("let v = @; if v.len() > 0 { return 3; } 4", 1),
@@ -66,8 +68,11 @@ fn every_engine_frees_what_an_expression_makes() {
             ("eat(take @)", 1),
             ("if k > 0 && len(@) > 0 { 5 } else { 6 }", 1),
             ("if k > 9 && len(@) > 0 { 5 } else { 6 }", 0),
-            ("let mut a = 0; for x in @ { a = a + x; } a", 1),
-            ("let mut a = 0; for x in @ { if x > 0 { return a; } } a", 1),
+            ("let mut a = 0; for x in @ { a = a + x; } a", in_loop),
+            (
+                "let mut a = 0; for x in @ { if x > 0 { return a; } } a",
+                in_loop,
+            ),
             ("let mut a = 0; for i in 0..len(@) { a = a + i; } a", 1),
             (
                 "let mut i = 0; while i < 2 && len(@) > 0 { i = i + 1; } i",

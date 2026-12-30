@@ -1,10 +1,10 @@
-//! Turns a pipeline with values that are not `u64` into a typed loop.
-//!
-//! The passes and engines after this one keep the values of a pipeline in a `Vec`, or count them
-//! in `u64`. So `(-2..7).map(|x| x * 2).sum()` becomes a `for` over the range that adds to an
-//! `i64`. A pipeline of `u64` stays as it is, unless the native engines have no code for it.
+//! Turns a pipeline into a typed loop: `(-2..7).map(|x| x * 2).sum()` becomes a `for` over the
+//! range that adds to an `i64`. So each value runs through all steps before the next one starts,
+//! and no step keeps its values.
 
+use super::closures::needs_function;
 use super::*;
+use crate::opt::operands::{is_constant, is_place};
 use crate::verify::expr_ty::{is_pipeline_method, pipeline_elem_ty, DeclaredTypes, VarTy};
 
 type Vars<'v> = &'v dyn Fn(&str) -> VarTy;
@@ -30,12 +30,33 @@ struct Step {
     body: Expr,
     /// What `map` returns, or `None` for `filter`.
     mapped: Option<TypeExpr>,
-    has_name: bool,
 }
 
-/// Whether `closure` is one in a variable, or a function.
-fn has_name(closure: &CallArg) -> bool {
-    matches!(closure.expr, Expr::Var(..))
+/// The parameters and the body of the closure `step`. One whose body cannot run in the loop gets
+/// a variable in `out`, and the body is a call.
+fn step_body<const N: usize>(
+    step: &Expr,
+    counter: &mut usize,
+    out: &mut Vec<Stmt>,
+) -> Option<([String; N], Expr)> {
+    let Expr::Closure { params, body, span } = step else {
+        return step.as_closure();
+    };
+    if !needs_function(params, body) {
+        return step.as_closure();
+    }
+    *counter += 1;
+    let name = format!("__pipeline_step_{counter}");
+    let span = *span;
+    let call = Expr::Var(name.clone(), span).as_closure();
+    out.push(Stmt::Let {
+        mutable: false,
+        name,
+        ty: None,
+        value: step.clone(),
+        span,
+    });
+    call
 }
 
 fn method_call(e: &Expr) -> Option<(Expr, &str, &[CallArg])> {
@@ -73,20 +94,36 @@ fn block(stmts: Vec<Stmt>, span: Span) -> Block {
 }
 
 impl Pipeline {
-    fn of(e: &Expr, types: &DeclaredTypes, vars: Vars) -> Option<Self> {
+    /// The pipeline `e`. `first` gets what runs before the loop.
+    fn of(
+        e: &Expr,
+        types: &DeclaredTypes,
+        vars: Vars,
+        counter: &mut usize,
+        first: &mut Vec<Stmt>,
+    ) -> Option<Self> {
         let elem = || pipeline_elem_ty(types.resolve(&types.expr_ty(e, vars)?));
         if let Some((receiver, method @ ("map" | "filter"), [step])) = method_call(e) {
-            let mut pipeline = Self::of(&receiver, types, vars)?;
-            let ([param], body) = step.expr.as_closure()?;
+            let mut pipeline = Self::of(&receiver, types, vars, counter, first)?;
+            let ([param], mut body) = step_body(&step.expr, counter, first)?;
             let mapped = match method {
                 "map" => Some(elem()?),
                 _ => None,
             };
+            let input = pipeline.elem();
+            let with_param = |name: &str| match name == param {
+                true => Some(Some(input.clone())),
+                false => vars(name),
+            };
+            // A vector keeps `()` as 0.
+            if mapped.is_some() && types.expr_ty(&body, &with_param) == Some(TypeExpr::Unit) {
+                let span = body.span();
+                body = Expr::IntLit(0, span).in_block(vec![Stmt::ExprStmt { expr: body, span }]);
+            }
             pipeline.steps.push(Step {
                 param,
                 body,
                 mapped,
-                has_name: has_name(step),
             });
             return Some(pipeline);
         }
@@ -111,16 +148,16 @@ impl Pipeline {
         })
     }
 
-    /// The loop for `for ... in iter`, if `iter` is a range or gives a value that is not `u64`.
+    /// The loop for `for ... in iter`, if `iter` is a range or has steps.
     pub(super) fn of_loop(
         iter: &Expr,
         types: &DeclaredTypes,
         vars: Vars,
         counter: &mut usize,
+        first: &mut Vec<Stmt>,
     ) -> Option<Self> {
-        let mut pipeline = Self::of(iter, types, vars)?;
-        let is_range = matches!(pipeline.source, Source::Range(..)) && pipeline.steps.is_empty();
-        if !is_range && pipeline.has_only_u64() {
+        let mut pipeline = Self::of(iter, types, vars, counter, first)?;
+        if pipeline.is_vector() {
             return None;
         }
         *counter += 1;
@@ -128,12 +165,61 @@ impl Pipeline {
         Some(pipeline)
     }
 
-    fn has_only_u64(&self) -> bool {
-        let mapped = self.steps.iter().filter_map(|step| step.mapped.as_ref());
-        [&self.first]
-            .into_iter()
-            .chain(mapped)
-            .all(|ty| *ty == TypeExpr::U64)
+    /// Runs the source before the start value `init` of a `fold`. A variable is read by the loop.
+    fn source_before(&mut self, init: &Expr, first: &mut Vec<Stmt>) {
+        if is_constant(init) {
+            return;
+        }
+        let id = self.id;
+        let mut bind = |name: &str, ty: Option<&TypeExpr>, e: &mut Expr| {
+            if is_constant(e) || is_place(e) {
+                return;
+            }
+            let name = format!("__pipeline_{id}_{name}");
+            let span = e.span();
+            first.push(Stmt::Let {
+                mutable: false,
+                name: name.clone(),
+                ty: ty.cloned(),
+                value: std::mem::replace(e, Expr::Var(name, span)),
+                span,
+            });
+        };
+        match &mut self.source {
+            Source::Range(start, end) => {
+                bind("start", Some(&self.first), start);
+                bind("end", Some(&self.first), end);
+            }
+            Source::Vec(vector) => bind("source", None, vector),
+        }
+    }
+
+    /// The type of the values that come out of the steps.
+    fn elem(&self) -> &TypeExpr {
+        let mapped = self
+            .steps
+            .iter()
+            .rev()
+            .find_map(|step| step.mapped.as_ref());
+        mapped.unwrap_or(&self.first)
+    }
+
+    fn is_vector(&self) -> bool {
+        matches!(self.source, Source::Vec(_)) && self.steps.is_empty()
+    }
+
+    /// The number of values, if every value of the source comes out of the steps.
+    fn len(&self) -> Option<Expr> {
+        let Source::Vec(Expr::Var(vector, _)) = &self.source else {
+            return None;
+        };
+        let keeps_all = self.steps.iter().all(|step| step.mapped.is_some());
+        keeps_all.then(|| Expr::MethodCall {
+            receiver: vector.clone(),
+            method: "len".into(),
+            args: Vec::new(),
+            span: self.span,
+        })
     }
 
     /// Runs the block that `body` makes for a value and its type.
@@ -183,7 +269,7 @@ impl Pipeline {
     }
 }
 
-/// `e` as a loop, if it is a pipeline in which a value is not `u64`.
+/// `e` as a loop, if it is a pipeline.
 pub(super) fn typed_pipeline(
     e: &Expr,
     types: &DeclaredTypes,
@@ -193,20 +279,22 @@ pub(super) fn typed_pipeline(
     let (receiver, method, args) = method_call(e)?;
     let ty = types.resolve(&types.expr_ty(e, vars)?).clone();
     let kept = method == "map" || method == "filter";
-    let mut pipeline = Pipeline::of(if kept { e } else { &receiver }, types, vars)?;
-    let is_known = {
-        let steps = pipeline.steps.len() + usize::from(!kept);
-        let on_variable = matches!(pipeline.source, Source::Vec(Expr::Var(..)));
-        let mut names = pipeline.steps.iter().map(|step| step.has_name);
+    let mut run = Vec::new();
+    let source = if kept { e } else { &receiver };
+    let mut pipeline = Pipeline::of(source, types, vars, counter, &mut run)?;
+    if pipeline.is_vector() {
         match method {
-            _ if on_variable && steps == 1 => true,
-            "any" | "all" | "find" => false,
-            _ => !names.any(|has_name| has_name) && !args.last().is_some_and(has_name),
+            "sum" => return None,
+            "count" => {
+                return Some(Expr::MethodCallExpr {
+                    receiver: Box::new(receiver),
+                    method: "len".into(),
+                    args: Vec::new(),
+                    span: e.span(),
+                })
+            }
+            _ => {}
         }
-    };
-    let keeps_u64 = pipeline.has_only_u64() && (method != "fold" || ty == TypeExpr::U64);
-    if is_known && keeps_u64 {
-        return None;
     }
     *counter += 1;
     pipeline.id = *counter;
@@ -219,23 +307,46 @@ pub(super) fn typed_pipeline(
         value,
         span,
     };
-    let run: Vec<Stmt> = match (method, args) {
+    let looped = match (method, args) {
         ("sum", _) => {
             let zero = match ty {
                 TypeExpr::F64 => Expr::FloatLit(0f64.to_bits(), span),
                 _ => Expr::IntLit(0, span),
             };
             let add = |value, _: &TypeExpr| block(vec![assign(AssignOp::AddAssign, value)], span);
-            vec![let_var(&name, &ty, zero), pipeline.into_loop(add)]
+            run.push(let_var(&name, &ty, zero));
+            pipeline.into_loop(add)
+        }
+        ("count", _) if pipeline.steps.is_empty() && pipeline.first == TypeExpr::U64 => {
+            let Source::Range(start, end) = pipeline.source else {
+                return None;
+            };
+            let (first, last) = (format!("{name}_first"), format!("{name}_last"));
+            run.push(let_var(&first, &ty, start));
+            run.push(let_var(&last, &ty, end));
+            let binary = |op| Expr::Binary {
+                op,
+                lhs: Box::new(Expr::Var(last.clone(), span)),
+                rhs: Box::new(Expr::Var(first.clone(), span)),
+                span,
+            };
+            run.push(let_var(&name, &ty, Expr::IntLit(0, span)));
+            Stmt::If {
+                cond: binary(BinOp::Gt),
+                then_blk: block(vec![assign(AssignOp::Assign, binary(BinOp::Sub))], span),
+                else_blk: None,
+                span,
+            }
         }
         ("count", _) => {
             let one = Expr::IntLit(1, span);
             let add = |_, _: &TypeExpr| block(vec![assign(AssignOp::AddAssign, one)], span);
             let zero = Expr::IntLit(0, span);
-            vec![let_var(&name, &ty, zero), pipeline.into_loop(add)]
+            run.push(let_var(&name, &ty, zero));
+            pipeline.into_loop(add)
         }
         ("any" | "all" | "find", [step]) => {
-            let ([x], body) = step.expr.as_closure()?;
+            let ([x], body) = step_body(&step.expr, counter, &mut run)?;
             let found = format!("{name}_found");
             let start = match method {
                 "find" => Expr::i64_const(-1, span),
@@ -268,24 +379,25 @@ pub(super) fn typed_pipeline(
                 };
                 block(vec![search], span)
             };
-            vec![let_var(&name, &ty, start), pipeline.into_loop(search)]
+            run.push(let_var(&name, &ty, start));
+            pipeline.into_loop(search)
         }
         ("fold", [init, step]) => {
-            let ([acc, x], body) = step.expr.as_closure()?;
+            pipeline.source_before(&init.expr, &mut run);
+            run.push(let_var(&name, &ty, init.expr.clone()));
+            let ([acc, x], body) = step_body(&step.expr, counter, &mut run)?;
             let step = |value, elem: &TypeExpr| {
                 let params = vec![let_var(&acc, &ty, result.clone()), let_var(&x, elem, value)];
                 block(vec![assign(AssignOp::Assign, body.in_block(params))], span)
             };
-            vec![
-                let_var(&name, &ty, init.expr.clone()),
-                pipeline.into_loop(step),
-            ]
+            pipeline.into_loop(step)
         }
         // A statement: nothing keeps the values.
         _ if pipeline_elem_ty(&ty) != Some(TypeExpr::U64) => {
             let ignore =
                 |value, _: &TypeExpr| block(vec![Stmt::ExprStmt { expr: value, span }], span);
-            return Some(Expr::UnitLit(span).in_block(vec![pipeline.into_loop(ignore)]));
+            run.push(pipeline.into_loop(ignore));
+            return Some(Expr::UnitLit(span).in_block(run));
         }
         _ => {
             let call = |receiver: &str, method: &str, arg: Option<Expr>| Expr::MethodCall {
@@ -298,9 +410,14 @@ pub(super) fn typed_pipeline(
                 let expr = call(&name, "push", Some(value));
                 block(vec![Stmt::ExprStmt { expr, span }], span)
             };
-            let empty = call("Vec", "new", None);
-            vec![let_var(&name, &ty, empty), pipeline.into_loop(push)]
+            let ctor = match pipeline.len() {
+                Some(len) => call("Vec", "with_capacity", Some(len)),
+                None => call("Vec", "new", None),
+            };
+            run.push(let_var(&name, &ty, ctor));
+            pipeline.into_loop(push)
         }
     };
+    run.push(looped);
     Some(result.in_block(run))
 }

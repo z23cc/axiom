@@ -166,10 +166,6 @@ impl Vector {
         }
     }
 
-    pub(super) fn into_stage(self, stage: bool) -> Self {
-        Vector { stage, ..self }
-    }
-
     /// Calls `f` for each element that is stored. The numbers of a `Range` are not.
     pub(super) fn for_each_mut(&mut self, f: impl FnMut(&mut Value)) {
         if let Items::List(items) = &mut self.items {

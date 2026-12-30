@@ -6,7 +6,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
-use crate::opt::generic_types::{map_module_types, Aliases, Rewrite};
+use crate::opt::generic_types::{map_module_types, Aliases};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Default)]
@@ -67,10 +67,10 @@ fn lower_high_level_constructs(m: &mut Module) -> MonoStats {
     // 3. Lower SoA `Vec<MyStruct>` (including nested structs, cross-fn params/returns, and concrete generic structs!)
     stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
     lower_refinement_types(m, &mut stats);
+    // 4. The passes from here on see no closures, callbacks and effects.
+    lower_closures(m, &mut stats);
     lower_ergonomics_and_bounds(m, &mut stats);
     monomorphize_traits_and_impls(m, &mut stats);
-    specialize_effects(m, &mut stats);
-    defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
     stats
 }
@@ -175,16 +175,14 @@ fn is_scalar_module(m: &Module) -> bool {
 
 mod closures;
 mod comptime;
-mod effects;
 mod ergonomics;
 mod loop_vectors;
 mod pipelines;
 mod traits;
 
-use closures::defunctionalize_vec_closures;
-pub(crate) use closures::{mark_merged_stages, merged_stage, CLOSURE_HELPER, REFUSED_CALL};
+use closures::lower_closures;
+pub(crate) use closures::{CLOSURE_HELPER, REFUSED_CALL};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
-use effects::specialize_effects;
 use ergonomics::lower_ergonomics_and_bounds;
 pub(crate) use ergonomics::lower_tries_and_ranges;
 use traits::monomorphize_traits_and_impls;

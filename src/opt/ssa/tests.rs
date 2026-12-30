@@ -475,7 +475,7 @@ fn affine_reductions_require_safe_integer_sums_and_independent_elements() {
         "fn f(v: Vec<u64>) -> u64 { v.map(|x| x * 5).fold(7, |a, y| a +% y) }",
         "fn f(v: Vec<u64>) -> u64 { v.fold(7, |a, y| a + y) }",
         "fn f(v: Vec<u64>) -> u64 { v.fold(7, |a, y| a ^ y) }",
-        "fn f(v: Vec<f64>) -> f64 { v.fold(1.0, |a, y| a + y) }",
+        "fn f(v: Vec<u64>) -> f64 { v.fold(1.0, |a, y| a + 0.5) }",
         "fn f(v: Vec<u64>) -> u64 { v.map(|x| x *% x).fold(7, |a, y| a +% y) }",
     ] {
         check_reductions(source, none);

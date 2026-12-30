@@ -1,15 +1,13 @@
-use super::closures::free_vars;
 use super::loop_vectors::{gives_new_value, LoopBody, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::egraph::collect_expr_mutated_vars;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
 };
 use crate::verify::check::parse_channel_elem_ty;
-use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
+use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind};
 
 // PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
 // ============================================================================
@@ -26,8 +24,9 @@ use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
 // Observe allocation counters during the existing traversal instead of
 // allocating a whole-module set of call names on the JIT path.
 #[derive(Default)]
-struct RangeLowering {
+pub(crate) struct RangeLowering {
     counter: usize,
+    pipelines: usize,
     has_push: bool,
     observes_allocations: bool,
 }
@@ -42,8 +41,7 @@ impl RangeLowering {
     }
 }
 
-/// Whether fill preallocation is both useful and unobservable in this module.
-pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> bool {
+pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> RangeLowering {
     let types = DeclaredTypes::of(m);
     let mut pass = RangeLowering::default();
     for item in &mut m.items {
@@ -92,7 +90,7 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> bool {
             lower_try_block(&mut f.body, ret_kind, &types, &mut locals, &mut pass);
         }
     }
-    pass.has_push && !pass.observes_allocations
+    pass
 }
 
 /// Replaces a range over `i64` by a loop that every engine counts right.
@@ -260,7 +258,10 @@ fn lower_try_block(
             var, iter, body, ..
         } = &mut stmt
         {
-            if let Some(iter) = Pipeline::of_loop(iter, types, &lookup(locals), &mut pass.counter) {
+            let mut first = Vec::new();
+            let vars = lookup(locals);
+            let pipeline = Pipeline::of_loop(iter, types, &vars, &mut pass.counter, &mut first);
+            if let Some(iter) = pipeline {
                 stmt = iter.into_loop(|value, ty| {
                     let mut stmts = vec![Stmt::Let {
                         mutable: false,
@@ -276,6 +277,8 @@ fn lower_try_block(
                         span: body.span,
                     }
                 });
+                pass.pipelines += 1;
+                stmts.append(&mut first);
             }
         }
         match &mut stmt {
@@ -415,6 +418,7 @@ fn lower_try_expr(
 ) {
     if let Some(typed) = typed_pipeline(e, types, &lookup(locals), &mut pass.counter) {
         *e = typed;
+        pass.pipelines += 1;
     }
     match e {
         Expr::Try { expr: inner, span } => {
@@ -821,11 +825,10 @@ fn copy_vector(vector: &str, copy: &str, ty: Option<&TypeExpr>, span: Span, out:
         Some(ctor) => method_call("Vec", ctor, [], span),
         None => method_call(vector, "slice", [Expr::IntLit(0, span), len.clone()], span),
     };
-    let plain = TypeExpr::Named("Vec".into());
     out.push(Stmt::Let {
         mutable: packed.is_some(),
         name: copy.to_string(),
-        ty: ty.filter(|ty| **ty != plain).cloned(),
+        ty: ty.cloned(),
         value,
         span,
     });
@@ -850,26 +853,32 @@ fn copy_vector(vector: &str, copy: &str, ty: Option<&TypeExpr>, span: Span, out:
     }
 }
 
-pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
-    let presize = lower_tries_and_ranges(m);
-    let types = DeclaredTypes::of(m);
-    let dropped = (m.items.iter())
+/// The types with a `Drop` impl.
+pub(super) fn dropped_types(m: &Module) -> BTreeSet<String> {
+    (m.items.iter())
         .filter_map(|item| match item {
             Item::Impl(im) if im.trait_name == "Drop" => Some(im.target_ty.clone()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
+    let lowered = lower_tries_and_ranges(m);
+    stats.iterator_chains_fused = lowered.pipelines;
+    // Fill preallocation must be both useful and unobservable in this module.
+    let presize = lowered.has_push && !lowered.observes_allocations;
+    let types = DeclaredTypes::of(m);
+    let dropped = dropped_types(m);
     let locals_of = |params: &[Param], target: Option<&str>| {
         let target = target.map(|name| TypeExpr::Named(name.to_string()));
         let ty = |p: &Param| match &target {
             Some(target) if p.name == "self" => target.clone(),
             _ => p.ty.clone(),
         };
-        Locals {
-            types: &types,
-            dropped: &dropped,
-            vars: (params.iter().map(|p| (p.name.clone(), Some(ty(p))))).collect(),
-        }
+        let mut locals = Locals::new(&types, &dropped);
+        (locals.vars).extend(params.iter().map(|p| (p.name.clone(), Some(ty(p)))));
+        locals
     };
     let table_names: BTreeSet<String> = m
         .items
@@ -880,7 +889,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
         })
         .collect();
     let is_container = |ty: &TypeExpr| types.is_container(ty);
-    let mut calls_change = m.items.iter().any(|item| match item {
+    let calls_change = m.items.iter().any(|item| match item {
         Item::Table(t) => (t.fields.iter()).any(|c| types.has_part(&c.ty, &is_container)),
         _ => false,
     });
@@ -902,7 +911,6 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
     let names: Vec<_> = (bodies.iter_mut())
         .map(|(.., body)| Names::of(body))
         .collect();
-    calls_change |= names.iter().any(|names| names.closures_act);
     let mut counter = 0usize;
     for ((params, target, body), names) in bodies.into_iter().zip(names) {
         let mut locals = locals_of(params, target);
@@ -920,21 +928,72 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
 
 /// The variables that some code can use, with their types.
 #[derive(Clone)]
-struct Locals<'t> {
+pub(super) struct Locals<'t> {
     types: &'t DeclaredTypes,
     /// The types with a `Drop` impl.
     dropped: &'t BTreeSet<String>,
-    vars: Env,
+    pub(super) vars: Env,
 }
 
-impl Locals<'_> {
-    fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
+impl<'t> Locals<'t> {
+    pub(super) fn new(types: &'t DeclaredTypes, dropped: &'t BTreeSet<String>) -> Self {
+        let vars = Env::new();
+        Self {
+            types,
+            dropped,
+            vars,
+        }
+    }
+
+    pub(super) fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
         self.types.expr_ty(e, &lookup(&self.vars))
+    }
+
+    /// The type of the variable of a loop over `start..end`.
+    pub(super) fn range_ty(&self, start: &Expr, end: &Expr) -> TypeExpr {
+        self.types.range_ty(start, end, &lookup(&self.vars))
+    }
+
+    /// The type of the variable of a loop over `iter`.
+    pub(super) fn elem_ty(&self, iter: &Expr) -> Option<TypeExpr> {
+        let ty = self.ty_of(iter)?;
+        let ty = self.types.resolve(&ty);
+        pipeline_elem_ty(ty).or_else(|| match ty {
+            TypeExpr::Named(container) => vec_elem_ty(container),
+            _ => None,
+        })
+    }
+
+    /// Whether the variables that `block` declares itself are plain values, which need no `Drop` at
+    /// its end.
+    fn owns_nothing(&self, block: &Block) -> bool {
+        block.stmts.iter().all(|stmt| match stmt {
+            Stmt::Let { name, ty, .. } => {
+                let ty = (ty.as_ref()).or_else(|| self.vars.get(name)?.as_ref());
+                ty.is_some_and(|ty| self.is_scalar(ty))
+            }
+            _ => true,
+        })
+    }
+
+    fn is_scalar(&self, ty: &TypeExpr) -> bool {
+        matches!(
+            self.types.resolve(ty),
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Unit
+        )
+    }
+
+    /// Declares the variables of `pattern` in a `match` on `scrutinee`.
+    pub(super) fn bind_pattern(&mut self, pattern: &Pattern, scrutinee: &Expr) {
+        let bound = (self.types).pattern_vars(pattern, scrutinee, &lookup(&self.vars));
+        let named = bound.into_iter().map(|(name, ty)| (name.to_string(), ty));
+        let named: Vec<_> = named.collect();
+        self.vars.extend(named);
     }
 
     /// Gives the operand `e` a variable. A variable with a container stays where it is, because a
     /// second name for it is no copy. One with a `Drop` impl stays, because this would move it.
-    fn bind_operand(&mut self, e: &mut Expr, counter: &mut usize, out: &mut Vec<Stmt>) {
+    pub(super) fn bind_operand(&mut self, e: &mut Expr, counter: &mut usize, out: &mut Vec<Stmt>) {
         let ty = self.ty_of(e);
         let has_no_copy = |ty: &TypeExpr| {
             self.types.is_container(ty)
@@ -1022,38 +1081,6 @@ fn lower_ergo_in_place(
     }
 }
 
-/// Whether `e` is a closure, and one of the operands after it changes a variable that it reads.
-fn reads_before_change(e: &Expr, later: &[(&mut Expr, Role)]) -> bool {
-    let Expr::Closure { params, body, .. } = e else {
-        return false;
-    };
-    let mut changed = BTreeSet::new();
-    for (e, _) in later {
-        collect_expr_mutated_vars(e, &mut changed);
-    }
-    !changed.is_disjoint(&free_vars(params, body))
-}
-
-/// Gives each closure that `call` gets a variable in `hoist`, if a later operand changes what the
-/// closure reads.
-fn make_closures_first(
-    call: &mut Expr,
-    locals: &mut Locals<'_>,
-    hoist: &mut Vec<Stmt>,
-    counter: &mut usize,
-) {
-    let mut operands = operands(call);
-    let nth = |nth: &usize| reads_before_change(operands[*nth].0, &operands[nth + 1..]);
-    let Some(last) = (0..operands.len()).rfind(nth) else {
-        return;
-    };
-    for (e, role) in &mut operands[..=last] {
-        if *role == Role::Value {
-            locals.bind_operand(e, counter, hoist);
-        }
-    }
-}
-
 /// `lower_ergo_expr` for each of `operands`, which run in this order.
 fn lower_ergo_operands<'e>(
     operands: impl IntoIterator<Item = (&'e mut Expr, Role)>,
@@ -1087,13 +1114,16 @@ fn lower_ergo_expr(
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
-    let callbacks: Vec<_> = match e {
-        Expr::Call { callee, args, .. } => (0..args.len())
-            .map(|nth| locals.types.closure_params(callee, nth))
-            .collect(),
-        Expr::MethodCall { args, .. } => vec![None; args.len()],
-        _ => Vec::new(),
-    };
+    if let Some(block) = e.own_block() {
+        lower_ergo_block(block, table_names, locals, bounds, counter, stats);
+        if locals.owns_nothing(block) {
+            hoist.append(&mut block.stmts);
+            if let Some(tail) = block.tail.take() {
+                *e = *tail;
+            }
+        }
+        return;
+    }
     match e {
         Expr::VecLit { elems, ty, span } => {
             let s = *span;
@@ -1133,14 +1163,9 @@ fn lower_ergo_expr(
         // The literals in the arguments of a call are made in the arguments: a variable made before
         // the statement would keep a literal that the call takes.
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            for (a, tys) in args.iter_mut().zip(callbacks) {
-                if let (Expr::Closure { params, .. }, Some(tys)) = (&a.expr, tys) {
-                    let typed = params.iter().cloned().zip(tys.into_iter().map(Some));
-                    locals.vars.extend(typed);
-                }
+            for a in args {
                 lower_ergo_in_place(&mut a.expr, table_names, locals, bounds, counter, stats);
             }
-            make_closures_first(e, locals, hoist, counter);
         }
         Expr::MethodCallExpr { receiver, args, .. } => {
             let args = args.iter_mut().map(|a| (&mut a.expr, Role::InPlace));
@@ -1167,14 +1192,9 @@ fn lower_ergo_expr(
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            let bound: Vec<Vec<_>> = (arms.iter())
-                .map(|a| {
-                    let vars = lookup(&locals.vars);
-                    let bound = locals.types.pattern_vars(&a.pattern, scrutinee, &vars);
-                    let named = bound.into_iter().map(|(name, ty)| (name.to_string(), ty));
-                    named.collect()
-                })
-                .collect();
+            for arm in arms.iter() {
+                locals.bind_pattern(&arm.pattern, scrutinee);
+            }
             lower_ergo_expr(
                 scrutinee,
                 table_names,
@@ -1184,30 +1204,10 @@ fn lower_ergo_expr(
                 counter,
                 stats,
             );
-            for (a, bound) in arms.iter_mut().zip(bound) {
-                locals.vars.extend(bound);
+            for a in arms {
                 for e in a.guard.iter_mut().chain([&mut a.body]) {
                     lower_ergo_in_place(e, table_names, locals, bounds, counter, stats);
                 }
-            }
-        }
-        Expr::Closure { params, body, .. } => {
-            for p in params {
-                locals.vars.entry(p.clone()).or_default();
-            }
-            lower_ergo_in_place(body, table_names, locals, bounds, counter, stats);
-        }
-        Expr::Handle {
-            body, effect, arms, ..
-        } => {
-            lower_ergo_in_place(body, table_names, locals, bounds, counter, stats);
-            for arm in arms {
-                let op = locals.types.effect_op(effect, &arm.op_name);
-                let tys = op.into_iter().flat_map(|op| &op.params);
-                let tys = tys.map(|p| Some(p.ty.clone()));
-                let params = arm.params.iter().cloned();
-                (locals.vars).extend(params.zip(tys.chain(std::iter::repeat(None))));
-                lower_ergo_in_place(&mut arm.body, table_names, locals, bounds, counter, stats);
             }
         }
         Expr::TierRpc { body, .. } => {
@@ -1685,10 +1685,7 @@ fn lower_ergo_block(
                 span,
             } => {
                 let s = *span;
-                let elem = match locals.ty_of(iter) {
-                    Some(TypeExpr::Named(container)) => vec_elem_ty(&container),
-                    _ => None,
-                };
+                let elem = locals.elem_ty(iter);
                 lower_ergo_expr(
                     iter,
                     table_names,
@@ -1739,25 +1736,36 @@ fn lower_ergo_block(
                 loop_stmts.push(Stmt::Let {
                     mutable: false,
                     name: var.clone(),
-                    // A closure can have a parameter with another type than this, the default.
-                    ty: elem.clone().filter(|ty| *ty != TypeExpr::U64),
+                    ty: elem.clone(),
                     value: method_call(&recv_name, "get", [Expr::Var(idx_name.clone(), s)], s),
                     span: s,
                 });
                 loop_stmts.extend(std::mem::take(&mut body.stmts));
                 out.extend(hoist);
-                out.push(Stmt::Let {
+                let len = method_call(&recv_name, "len", [], s);
+                let mut before_loop = out.len();
+                // If the loop fills a vector of this length, both use one value for it, which shows
+                // the optimiser that every `push` fits.
+                if let Some(Stmt::Let {
+                    value: Expr::MethodCall { method, args, .. },
+                    ..
+                }) = out.last_mut()
+                {
+                    if let ("with_capacity", [capacity]) = (method.as_str(), args.as_mut_slice()) {
+                        if capacity.expr == len {
+                            capacity.expr = Expr::Var(len_name.clone(), s);
+                            before_loop -= 1;
+                        }
+                    }
+                }
+                let len = Stmt::Let {
                     mutable: false,
                     name: len_name.clone(),
                     ty: Some(TypeExpr::U64),
-                    value: Expr::MethodCall {
-                        receiver: recv_name,
-                        method: "len".into(),
-                        args: Vec::new(),
-                        span: s,
-                    },
+                    value: len,
                     span: s,
-                });
+                };
+                out.insert(before_loop, len);
                 out.push(Stmt::ForRange {
                     var: idx_name,
                     start: Expr::IntLit(0, s),

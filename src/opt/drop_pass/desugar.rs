@@ -1,7 +1,6 @@
 //! Shadowed-binding alpha renaming and short-circuit boolean desugaring for deterministic drops.
 
 use super::*;
-use crate::opt::mono::merged_stage;
 
 // ============================================================================
 // PRE-PASS 1: Alpha-rename shadowed bindings so every local has a unique name.
@@ -436,13 +435,11 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                     .any(|(_, v)| expr_may_produce_owned_temp(v, ip))
         }
         Expr::Call { callee, args, .. } => {
-            if callee.starts_with("__ax_vec_map_")
-                || callee.starts_with("__ax_vec_filter_")
-                || ip
-                    .fn_ret_types
-                    .get(callee)
-                    .and_then(|rt| ip.kind_from_type(rt))
-                    .is_some()
+            if ip
+                .fn_ret_types
+                .get(callee)
+                .and_then(|rt| ip.kind_from_type(rt))
+                .is_some()
             {
                 return true;
             }
@@ -460,7 +457,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                 .iter()
                 .any(|((_, m), rt)| m == method && ip.kind_from_type(rt).is_some());
             owned_ret
-                || matches!(merged_stage(method).0, "map" | "filter" | "slice")
+                || matches!(method.as_str(), "map" | "filter" | "slice")
                 || expr_may_produce_owned_temp(receiver, ip)
                 || args
                     .iter()
@@ -495,7 +492,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                         | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
                 )
                 || matches!(
-                    merged_stage(method).0,
+                    method.as_str(),
                     "map"
                         | "filter"
                         | "slice"

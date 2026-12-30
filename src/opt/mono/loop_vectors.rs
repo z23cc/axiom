@@ -15,8 +15,6 @@ pub(super) struct Names {
     made: BTreeSet<String>,
     /// The ones that are used as a value, which can give it another name.
     used: BTreeSet<String>,
-    /// Whether a closure or a handler does more than read variables.
-    pub(super) closures_act: bool,
 }
 
 impl Names {
@@ -74,10 +72,6 @@ impl Names {
             } if !is_vector_method(method) => {
                 self.used.insert(receiver.clone());
             }
-            Expr::Closure { body, .. } => self.closures_act |= acts(body),
-            Expr::Handle { arms, .. } => {
-                self.closures_act |= arms.iter_mut().any(|arm| acts(&mut arm.body));
-            }
             _ => {}
         }
         expr_parts(e, &mut |part| self.part(part));
@@ -87,31 +81,6 @@ impl Names {
     fn is_only_name(&self, name: &str) -> bool {
         self.made.contains(name) && !self.used.contains(name)
     }
-}
-
-/// Whether `e` has a call.
-fn acts(e: &mut Expr) -> bool {
-    let mut found = matches!(
-        e,
-        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. }
-    );
-    fn in_part(part: Part<'_>) -> bool {
-        let mut found = false;
-        match part {
-            Part::Expr(e) => return acts(e),
-            Part::Block(b) => {
-                for stmt in &mut b.stmts {
-                    stmt_parts(stmt, &mut |part| found |= in_part(part));
-                }
-                if let Some(tail) = &mut b.tail {
-                    found |= acts(tail);
-                }
-            }
-        }
-        found
-    }
-    expr_parts(e, &mut |part| found |= in_part(part));
-    found
 }
 
 fn is_vector_method(method: &str) -> bool {
@@ -161,8 +130,7 @@ pub(super) struct LoopBody<'a> {
     pub(super) vars: &'a Env,
     pub(super) vector: &'a Expr,
     pub(super) ty: Option<&'a TypeExpr>,
-    /// Whether a call can change a vector that the program does not give to it: one in a table, or
-    /// one that a closure captured.
+    /// Whether a call can change a vector that the program does not give to it: one in a table.
     pub(super) calls_change: bool,
 }
 
@@ -195,9 +163,7 @@ impl LoopBody<'_> {
     fn changed_by(&self, e: &Expr) -> bool {
         let gets_vector = |args: &[CallArg]| args.iter().any(|a| self.can_be(&a.expr));
         match e {
-            Expr::Call { callee, args, .. } => {
-                self.calls_change || self.vars.contains_key(callee) || gets_vector(args)
-            }
+            Expr::Call { args, .. } => self.calls_change || gets_vector(args),
             Expr::MethodCall {
                 receiver,
                 method,
@@ -259,10 +225,7 @@ impl LoopBody<'_> {
                     let is_same = |elem: &TypeExpr| self.word(elem) == self.word(&held);
                     elem.as_ref().is_none_or(is_same) || !self.is_scalar(&held)
                 }
-                None => {
-                    part.parse_fn_type().is_some()
-                        || name.contains('<') && self.types.is_container(part)
-                }
+                None => name.contains('<') && self.types.is_container(part),
             },
             _ => false,
         })

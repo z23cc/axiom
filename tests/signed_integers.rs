@@ -214,7 +214,7 @@ fn generic_calls_with_closures_require_a_known_argument_type() {
 
     let unresolved = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| half(n); f(0) }";
     run(unresolved, -3, &[Interpreter], &[]);
-    run_expect(unresolved, Err("unknown fn 'half'"), &[Jit, Llvm], &[]);
+    run_expect(unresolved, Err("cannot call `f` here"), &[Jit, Llvm], &[]);
 }
 
 #[test]

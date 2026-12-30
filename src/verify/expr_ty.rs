@@ -9,7 +9,6 @@ use crate::ast::*;
 use crate::opt::generic_types::{
     parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
 };
-use crate::opt::mono::merged_stage;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the code around an expression says about a name: `None` if it is not a variable, and
@@ -327,6 +326,11 @@ impl DeclaredTypes {
     ) -> Option<&TypeExpr> {
         let (_, variants) = self.variants.get(typestate)?;
         field_ty(&variants.iter().find(|v| v.name == variant)?.fields, field)
+    }
+
+    pub(crate) fn is_variant(&self, typestate: &str, variant: &str) -> bool {
+        let variants = self.variants.get(base_name(typestate));
+        variants.is_some_and(|(_, variants)| variants.iter().any(|v| v.name == variant))
     }
 
     /// The representation type behind aliases and security wrappers.
@@ -918,7 +922,6 @@ impl<'e> Typer<'_, 'e> {
         args: &'e [CallArg],
     ) -> Option<TypeExpr> {
         let types = self.types;
-        let (method, _) = merged_stage(method);
         if let Some(elem) = pipeline_elem_ty(types.resolve(&ty)) {
             if is_pipeline_method(method) {
                 return self.pipeline_method(elem, method, args);
