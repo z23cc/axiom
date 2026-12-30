@@ -18,6 +18,13 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MODES: [&str; 2] = ["serve", "serve_async"];
+/// The command that runs a `Server`, and how it serves.
+const SERVERS: [(&str, &str); 4] = [
+    ("build", "serve"),
+    ("build", "serve_async"),
+    ("run", "serve"),
+    ("run", "serve_async"),
+];
 
 /// Replies to requests that a program under test makes. The program tells its port this way, and it
 /// waits for the answer, so the test decides when `main` goes on.
@@ -78,27 +85,34 @@ fn go_on(mut gate: TcpStream) {
     }
 }
 
-struct Native {
+struct Server {
     child: Child,
-    binary: PathBuf,
+    /// The native program, or the source that the interpreter runs.
+    file: PathBuf,
     port: u16,
     // Keeps `main` waiting.
     _gate: TcpStream,
 }
 
-impl Native {
-    /// Builds a program that serves `start` and runs it until the value is dropped.
-    fn new(functions: &str, start: &str) -> Native {
+impl Server {
+    /// Runs a program that serves `start` until the value is dropped, as a native program for
+    /// "build" and in the interpreter for "run".
+    fn new(command: &str, functions: &str, start: &str) -> Server {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let binary = std::env::temp_dir().join(format!("axiom-http-{}-{id}", std::process::id()));
+        let file = std::env::temp_dir().join(format!("axiom-http-{}-{id}", std::process::id()));
         let gate = Gate::new();
-        support::cli(
-            &program(functions, start, gate.port()),
-            &["build", "-o", binary.to_str().unwrap()],
-            0,
-        );
-        let mut child = Command::new(&binary)
+        let source = program(functions, start, gate.port());
+        let mut run = if command == "build" {
+            support::cli(&source, &["build", "-o", file.to_str().unwrap()], 0);
+            Command::new(&file)
+        } else {
+            std::fs::write(&file, source).unwrap();
+            let mut run = Command::new(env!("CARGO_BIN_EXE_axiom"));
+            run.arg(command).arg(&file);
+            run
+        };
+        let mut child = run
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -108,9 +122,9 @@ impl Native {
             let _ = child.kill();
             panic!("the server did not start");
         };
-        Native {
+        Server {
             child,
-            binary,
+            file,
             port,
             _gate: gate,
         }
@@ -121,11 +135,11 @@ impl Native {
     }
 }
 
-impl Drop for Native {
+impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.binary);
+        let _ = std::fs::remove_file(&self.file);
     }
 }
 
@@ -656,6 +670,8 @@ fn pages(mode: &str) -> String {
         r.route_fn("GET", "/dump", dump);
         r.route("/page", page);
         r.route("/t/:id", "id=:id idx=:idx");
+        r.route("/twice", "first");
+        r.route_fn("GET", "/twice", root);
         let port = r.{mode}(0);"#
     )
 }
@@ -668,26 +684,32 @@ fn the_interpreter_sends_the_bytes_that_the_jit_sends() {
             t.as_str()
         }
         fn high(_param: str, _body: str) -> str { text(255) }
-        fn zero(_param: str, _body: str) -> str { text(0) }"#;
+        fn zero(_param: str, _body: str) -> str { text(0) }
+        fn echo(_param: str, body: str) -> str { body }"#;
     let start = r#"let r = HttpRouter.new();
+        r.route_fn("POST", "/echo", echo);
         r.route_fn("GET", "/high", high);
         r.route_fn("GET", "/zero", zero);
         r.route("/page", text(0));
+        r.route("/raw", text(255));
         let port = r.serve(0);"#;
     for args in [&["run"][..], &["run", "--jit"]] {
         let gate = Gate::new();
         let source = program(functions, start, gate.port());
         let run = std::thread::spawn(move || support::cli(&source, args, 0));
         let (port, waiting) = gate.told();
-        for (path, body) in [
-            ("/high", &b"a\xffb"[..]),
-            ("/zero", &b"a"[..]),
-            ("/page", &b"a"[..]),
+        for (request, body) in [
+            (&b"GET /high HTTP/1.1\r\n\r\n"[..], &b"a\xffb"[..]),
+            (b"GET /zero HTTP/1.1\r\n\r\n", b"a"),
+            (b"GET /page HTTP/1.1\r\n\r\n", b"a"),
+            (b"GET /raw HTTP/1.1\r\n\r\n", b"a\xffb"),
+            (
+                b"POST /echo HTTP/1.1\r\nContent-Length: 3\r\n\r\n\xff\xc3b",
+                b"\xff\xc3b",
+            ),
         ] {
             let mut socket = connect(port);
-            // The interpreter reads a request only once.
-            let request = format!("GET {path} HTTP/1.1\r\n\r\n");
-            socket.write_all(request.as_bytes()).unwrap();
+            socket.write_all(request).unwrap();
             let mut reply = Vec::new();
             socket.read_to_end(&mut reply).unwrap();
             let length = body.len();
@@ -697,7 +719,8 @@ fn the_interpreter_sends_the_bytes_that_the_jit_sends() {
             assert_eq!(
                 reply.escape_ascii().to_string(),
                 [head.as_bytes(), body].concat().escape_ascii().to_string(),
-                "{args:?} {path}"
+                "{args:?} {}",
+                request.escape_ascii()
             );
         }
         go_on(waiting);
@@ -707,15 +730,20 @@ fn the_interpreter_sends_the_bytes_that_the_jit_sends() {
 
 #[test]
 fn whole_requests_get_whole_replies() {
-    for mode in MODES {
-        let mut server = Native::new(PAGES, &pages(mode));
+    for (command, mode) in SERVERS {
+        let mut server = Server::new(command, PAGES, &pages(mode));
         let port = server.port;
+        let mode = format!("{command} {mode}");
 
-        let body = "y".repeat(5000);
+        let body = "y".repeat(100_000);
         let long = "v".repeat(1000);
         for (request, expected) in [
             (post("/pay/7", "x=100"), "7:5:x=100".to_string()),
-            (post("/pay/7", &body), format!("7:5000:{body}")),
+            (
+                post("/pay/7", &body[..5000]),
+                format!("7:5000:{}", &body[..5000]),
+            ),
+            (post("/pay/7", &body), format!("7:100000:{body}")),
             (post(&format!("/pay/{long}"), ""), format!("{long}:0:")),
             (
                 b"GET /page HTTP/1.1\r\n\r\n".to_vec(),
@@ -725,18 +753,23 @@ fn whole_requests_get_whole_replies() {
                 b"GET /t/42 HTTP/1.1\r\n\r\n".to_vec(),
                 "id=42 idx=:idx".to_string(),
             ),
+            // The route that came first has the path.
+            (b"GET /twice HTTP/1.1\r\n\r\n".to_vec(), "first".to_string()),
         ] {
             assert_eq!(ask(port, &request), (200, expected), "{mode}");
         }
 
-        // In pieces, first of one byte and then with the body on its own.
+        // In pieces of one byte, with a pause in the head, and then with the body on its own.
         let mut socket = connect(port);
         socket.set_nodelay(true).unwrap();
         let request = post("/pay/7", "x=100");
-        for byte in &request[..request.len() - 5] {
+        for (i, byte) in request[..request.len() - 5].iter().enumerate() {
+            if i == 20 {
+                std::thread::sleep(Duration::from_millis(600));
+            }
             socket.write_all(&[*byte]).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(600));
         socket.write_all(b"x=100").unwrap();
         assert_eq!(read_reply(&mut socket), (200, "7:5:x=100".into()), "{mode}");
 
@@ -782,8 +815,9 @@ fn a_request_that_cannot_be_read_never_reaches_a_handler() {
         (400, head("Content-Length: ")),
         (400, head("Content-Length: 5") + "a\0b=1"),
     ];
-    for mode in MODES {
-        let mut server = Native::new(PAGES, &pages(mode));
+    for (command, mode) in SERVERS {
+        let mut server = Server::new(command, PAGES, &pages(mode));
+        let mode = format!("{command} {mode}");
         for (status, request) in &cases {
             let (got, body) = ask(server.port, request.as_bytes());
             let shown: String = request.chars().take(80).collect();
@@ -802,12 +836,73 @@ fn a_request_that_cannot_be_read_never_reaches_a_handler() {
     }
 }
 
+/// `serve_async` calls one handler at a time.
 #[test]
-fn a_native_server_goes_on_whatever_its_clients_do() {
+fn handlers_of_serve_can_wait_for_each_other() {
+    for command in ["build", "run"] {
+        let inner = Gate::new();
+        let meet = format!(
+            r#"fn meet(param: str, _body: str) -> str uses {{ Net }} {{
+                let go = sanitize(Net.http_get("127.0.0.1", {}, f"/{{param}}"));
+                f"{{param}} {{go}}"
+            }}"#,
+            inner.port()
+        );
+        let start = r#"let r = HttpRouter.new();
+            r.route_fn("GET", "/meet/:n", meet);
+            let port = r.serve(0);"#;
+        let mut server = Server::new(command, &meet, start);
+        let clients = [1, 2].map(|n| {
+            let mut client = connect(server.port);
+            let request = format!("GET /meet/{n} HTTP/1.1\r\n\r\n");
+            client.write_all(request.as_bytes()).unwrap();
+            client
+        });
+        // Both handlers run before one of them can end.
+        let waiting = [inner.told(), inner.told()];
+        for (_, handler) in waiting {
+            go_on(handler);
+        }
+        for (mut client, n) in clients.into_iter().zip([1, 2]) {
+            let reply = (200, format!("{n} ok"));
+            assert_eq!(read_reply(&mut client), reply, "{command}");
+        }
+        server.assert_runs();
+    }
+}
+
+#[test]
+fn a_fault_in_a_handler_of_the_interpreter_fails_its_request_only() {
+    let item = "fn item(param: str, _body: str) -> str {
+        let v = [10, 20]; let i = Str.to_u64(param); f\"{v[i]}\"
+    }";
+    for mode in MODES {
+        let start = format!(
+            r#"let r = HttpRouter.new();
+            r.route_fn("GET", "/item/:n", item);
+            let port = r.{mode}(0);"#
+        );
+        let mut server = Server::new("run", item, &start);
+        for (n, reply) in [(2, (500, "")), (1, (200, "20"))] {
+            let request = format!("GET /item/{n} HTTP/1.1\r\n\r\n");
+            let (status, body) = ask(server.port, request.as_bytes());
+            assert_eq!((status, body.as_str()), reply, "{mode}");
+        }
+        server.assert_runs();
+    }
+}
+
+#[test]
+fn a_server_goes_on_whatever_its_clients_do() {
     let fixed = "let port: u64 = Net.http_serve(0, \"ROOT\");";
-    let starts = MODES.map(pages);
-    for start in [starts[0].as_str(), starts[1].as_str(), fixed] {
-        let mut server = Native::new(PAGES, start);
+    let [serve, serve_async] = MODES.map(pages);
+    for (command, start) in [
+        ("build", serve.as_str()),
+        ("build", &serve_async),
+        ("build", fixed),
+        ("run", &serve),
+    ] {
+        let mut server = Server::new(command, PAGES, start);
         let port = server.port;
         let get = || ask(port, b"GET / HTTP/1.1\r\n\r\n");
         for _ in 0..200 {
