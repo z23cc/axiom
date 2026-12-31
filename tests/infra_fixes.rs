@@ -69,6 +69,18 @@ fn string_keys_fix_the_constructor_and_preserve_the_map_type() {
 }
 
 #[test]
+fn map_constructor_fix_preserves_nested_value_type_after_utf8_text() {
+    let source = "module app
+// 按名称分组
+fn main() -> u64 { let m: Map<str, Vec<u64>> = Map.new(); m.len() }
+";
+    assert_eq!(
+        apply_fix(source, 2, "UNSUPPORTED_MAP_KEY"),
+        source.replace("Map.new()", "Map<str, Vec<u64>>.new()")
+    );
+}
+
+#[test]
 fn missing_mut_marks_only_the_call_argument() {
     let source = "module app\nfn reset(mut n: u64) { n = 0; }\nfn main() -> u64 { let mut x = 1; reset(x); x }\n";
     assert_eq!(
