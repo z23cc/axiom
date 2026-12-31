@@ -508,36 +508,36 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
 
 #[test]
 fn a_zero_byte_is_a_byte_of_a_text() {
+    let program = |body: &str| {
+        on_bytes(&format!(
+            "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(66);
+             let s = b.as_str(); {body}"
+        ))
+    };
     for (body, value) in [
         (
             "Str.len(s) * 1000 + Str.len(Str.concat(s, \"x\")) * 100 + b.len() * 10 + yes(s == \"A\")",
-            "3430",
+            3430,
         ),
         (
             "let mut m = Map<str, u64>.new(); m.set(s, 5); m.set(\"A\", 6); m.get(s) * 10 + m.len()",
-            "52",
+            52,
         ),
         (
             "let mut m = Map<str, u64>.new(); m.set(s, 5); let keys = m.keys(); keys.get(0).len()",
-            "3",
+            3,
         ),
         (
             "let mut t = StrBuf.new(); t.push_str(s); t.push_byte(67); t.len()",
-            "4",
+            4,
         ),
-        ("let t = f\"<{s}>\"; t.len()", "5"),
-        ("yes(Str.contains(s, \"B\"))", "1"),
-        (
-            "Fs.write_text(\"zero.txt\", s); Io.read_file(\"zero.txt\").len()",
-            "3",
-        ),
+        ("let t = f\"<{s}>\"; t.len()", 5),
+        ("yes(Str.contains(s, \"B\"))", 1),
     ] {
-        let source = on_bytes(&format!(
-            "let mut b = StrBuf.new(); b.push_byte(65); b.push_byte(0); b.push_byte(66);
-             let s = b.as_str(); {body}"
-        ));
-        runs(&source, ALL, value);
+        engines::agree(&program(body), value);
     }
+    let file = "Fs.write_text(\"zero.txt\", s); Io.read_file(\"zero.txt\").len()";
+    runs(&program(file), ALL, "3");
     let source = "module shown
          fn main() -> str {
              let mut b = StrBuf.new(); b.push_str(\"ab\"); b.push_byte(0); b.push_str(\"cd\");
@@ -576,7 +576,7 @@ fn no_text_function_stops_at_a_zero_byte() {
          if bytes(sorted[0]) != 65000066 { return 12; }
          42",
     );
-    runs(&source, ALL, "42");
+    engines::agree(&source, 42);
 }
 
 #[test]
