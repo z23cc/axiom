@@ -7,6 +7,7 @@ mod desugar;
 mod emit;
 mod hoist;
 mod provenance;
+mod shares;
 mod views;
 
 pub(crate) use desugar::rename_free;
@@ -16,6 +17,7 @@ use desugar::*;
 use emit::*;
 use hoist::*;
 use provenance::*;
+use shares::*;
 use views::*;
 
 use crate::ast::*;
@@ -116,6 +118,8 @@ pub(super) struct InterprocInfo {
     pub(super) static_methods: BTreeSet<(String, String)>,
     pub(super) fn_names: BTreeSet<String>,
     pub(super) table_names: BTreeSet<String>,
+    /// About the function that the pass is in.
+    pub(super) handles: Handles,
 }
 
 impl InterprocInfo {
@@ -700,7 +704,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     }
 
     let declared_types = DeclaredTypes::of(m);
-    let ip = InterprocInfo {
+    let mut ip = InterprocInfo {
         custom,
         drop_fn_names,
         struct_owned_fields,
@@ -713,50 +717,41 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         static_methods,
         fn_names: existing_fns,
         table_names,
+        handles: Handles::default(),
     };
 
-    let mut pass = Pass {
-        ip: &ip,
-        counter: 0,
-        inserted: 0,
-        moves_tracked: 0,
-    };
+    let mut counts = Counts::default();
     for item in &mut m.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() && !f.name.starts_with("__ax_drop_glue_") => {
-                insert_drops_in_fn(&mut pass, f);
+                insert_drops_in_fn(&mut ip, &mut counts, f);
             }
-            Item::Test(t) => insert_drops(&mut pass, &mut t.body, &[]),
+            Item::Test(t) => insert_drops(&mut ip, &mut counts, &mut t.body, &[]),
             Item::Impl(im) if im.type_params.is_empty() => {
                 im.methods
                     .iter_mut()
-                    .for_each(|f| insert_drops_in_fn(&mut pass, f));
+                    .for_each(|f| insert_drops_in_fn(&mut ip, &mut counts, f));
             }
             _ => {}
         }
     }
-    let counts = (pass.inserted, pass.moves_tracked);
     m.items.extend(synthesized_glues);
-    counts
+    (counts.inserted, counts.moves_tracked)
 }
 
-fn insert_drops_in_fn(pass: &mut Pass, f: &mut FnDef) {
-    if let Some(OwnedKind::Custom(_)) = pass.ip.kind_from_type(&f.ret_ty) {
+fn insert_drops_in_fn(ip: &mut InterprocInfo, counts: &mut Counts, f: &mut FnDef) {
+    if let Some(OwnedKind::Custom(_)) = ip.kind_from_type(&f.ret_ty) {
         f.body.split_owner_returns(true);
     }
-    insert_drops(pass, &mut f.body, &f.params);
+    insert_drops(ip, counts, &mut f.body, &f.params);
 }
 
-fn insert_drops(pass: &mut Pass, body: &mut Block, params: &[Param]) {
+fn insert_drops(ip: &mut InterprocInfo, counts: &mut Counts, body: &mut Block, params: &[Param]) {
     let mut used: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
-    alpha_rename_block(
-        body,
-        &mut used,
-        &BTreeMap::new(),
-        pass.ip,
-        &mut pass.counter,
-    );
+    alpha_rename_block(body, &mut used, &BTreeMap::new(), ip, &mut counts.names);
+    ip.handles = Handles::of(body);
 
+    let pass = &mut Pass { ip, counts };
     let mut vars = Vars::default();
     let mut owned = Vec::new();
     for p in params {

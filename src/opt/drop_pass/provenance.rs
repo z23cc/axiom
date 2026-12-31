@@ -134,6 +134,9 @@ pub(super) fn block_tail_provenance(
             if is_soa_read_binding(name) {
                 local_borrowed.insert(name.clone());
                 local_mixed.remove(name);
+            } else if ip.takes_share(name, local_tys.get(name), value) {
+                local_borrowed.remove(name);
+                local_mixed.remove(name);
             } else {
                 match expr_provenance_inner(
                     value,
@@ -365,9 +368,12 @@ pub(super) fn mark_owned_arms_set_flag_block(
             } else {
                 local_tys.remove(name);
             }
-            if is_soa_read_binding(name)
-                || expr_provenance(value, &local_tys, &local_borrowed, &local_soa, ip)
+            let is_borrowed = || {
+                expr_provenance(value, &local_tys, &local_borrowed, &local_soa, ip)
                     == Provenance::Borrowed
+            };
+            if is_soa_read_binding(name)
+                || (!ip.takes_share(name, local_tys.get(name), value) && is_borrowed())
             {
                 local_borrowed.insert(name.clone());
             } else {

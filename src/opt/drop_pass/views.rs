@@ -51,14 +51,8 @@ impl Views<'_> {
 
     /// Whether a function can return text that a value of this type owns.
     fn has_text(&self, ty: &TypeExpr) -> bool {
-        let (TypeExpr::Named(name) | TypeExpr::Typestate(name, _)) = self.ip.resolve_ty(ty) else {
-            return false;
-        };
-        if let Some(fields) = self.ip.struct_owned_fields.get(name) {
-            let mut types = (fields.iter()).filter_map(|f| self.ip.declared_types.field(name, f));
-            return types.any(|ty| self.has_text(ty));
-        }
-        name == "StrBuf" || self.ip.enum_owned_fields.keys().any(|(of, _)| of == name)
+        let is_text = |ty: &TypeExpr| matches!(ty, TypeExpr::Named(name) if name == "StrBuf");
+        self.ip.declared_types.has_part(ty, &is_text)
     }
 
     /// Adds the owners that the value of `e` can point into.
@@ -152,6 +146,15 @@ impl Views<'_> {
                     self.expr(value);
                     let mut owners = BTreeSet::new();
                     self.of(value, &mut owners);
+                    if let LValue::Var(name, _) = target {
+                        // The variable has a share of the container. Only text is left to point to.
+                        let ty = self.types.get(name);
+                        if ty.is_some_and(|ty| self.ip.counts_owners(ty)) {
+                            let types = &self.types;
+                            let has_text = |ty: &TypeExpr| self.has_text(ty);
+                            owners.retain(|owner| types.get(owner).is_none_or(has_text));
+                        }
+                    }
                     let (LValue::Var(name, _)
                     | LValue::Field { base: name, .. }
                     | LValue::Index { base: name, .. }

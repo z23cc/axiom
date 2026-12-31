@@ -11,13 +11,18 @@ const PARALLEL_TURN: &str = "par_for";
 /// A variable that has to drop its value, and the place that made it.
 pub(super) type Owner = (String, Span);
 
-/// One run of the pass over a module.
-pub(super) struct Pass<'a> {
-    pub(super) ip: &'a InterprocInfo,
+#[derive(Default)]
+pub(super) struct Counts {
     /// The number in the last new name.
-    pub(super) counter: usize,
+    pub(super) names: usize,
     pub(super) inserted: usize,
     pub(super) moves_tracked: usize,
+}
+
+/// One run of the pass over a function.
+pub(super) struct Pass<'a> {
+    pub(super) ip: &'a InterprocInfo,
+    pub(super) counts: &'a mut Counts,
 }
 
 /// What is known about the variables at one place.
@@ -74,8 +79,12 @@ pub(super) fn process_block(
     outer: Vec<Owner>,
 ) {
     let ip = pass.ip;
-    blk.stmts = bind_loop_vecs(std::mem::take(&mut blk.stmts), &mut pass.counter);
+    let stmts = std::mem::take(&mut blk.stmts);
+    blk.stmts = bind_loop_vecs(stmts, &ip.handles.replaced, &mut pass.counts.names);
     let mut cond_moved = BTreeSet::new();
+    // A variable that gets a new value after a move has something to drop again.
+    collect_any_moved_in_block(blk, ip, &vars.types, &mut cond_moved);
+    cond_moved.retain(|name| ip.handles.replaced.contains(name));
     collect_cond_moved_in_block(blk, ip, &vars.types, false, false, &mut cond_moved);
     let mut escaped = BTreeSet::new();
     collect_escaped_in_block(blk, ip, &vars.types, true, &cond_moved, &mut escaped);
@@ -96,7 +105,7 @@ pub(super) fn process_block(
         seen: BTreeSet::new(),
     };
     for (name, span) in initial_owned {
-        if !in_arena && !scope.escaped.contains(&name) && scope.seen.insert(name.clone()) {
+        if !in_arena && !scope.escapes(&name) && scope.seen.insert(name.clone()) {
             if scope.cond_moved.contains(&name) {
                 let flag = scope.new_flag(&name);
                 scope.out.push(flag_stmt(flag, true, span));
@@ -126,8 +135,13 @@ pub(super) fn flag_stmt(flag: String, live: bool, span: Span) -> Stmt {
 
 impl Scope<'_, '_> {
     pub(super) fn new_name(&mut self, prefix: &str) -> String {
-        self.pass.counter += 1;
-        format!("{prefix}{}", self.pass.counter)
+        self.pass.counts.names += 1;
+        format!("{prefix}{}", self.pass.counts.names)
+    }
+
+    /// Whether nobody may drop the variable, because somebody else has its value.
+    fn escapes(&self, name: &str) -> bool {
+        self.escaped.contains(name)
     }
 
     /// A new flag for `owner`. The caller declares it.
@@ -214,10 +228,14 @@ impl Scope<'_, '_> {
         if let Some(flag) = self.vars.flags.get(name) {
             self.out.push(make_clear_flag_stmt(flag, span));
         }
+        // Its flag tells whether a new value came after this one.
+        if self.pass.ip.handles.replaced.contains(name) {
+            return;
+        }
         for live in [&mut self.owned, &mut self.outer] {
             let before = live.len();
             live.retain(|(owner, _)| owner != name);
-            self.pass.moves_tracked += before - live.len();
+            self.pass.counts.moves_tracked += before - live.len();
         }
     }
 
@@ -228,15 +246,15 @@ impl Scope<'_, '_> {
         process_block(self.pass, blk, self.in_arena, false, vars, Vec::new(), live);
     }
 
-    fn drop_owner(&mut self, (name, span): &Owner) {
+    pub(super) fn drop_owner(&mut self, (name, span): &Owner) {
         let Vars { kinds, flags, .. } = &self.vars;
         let drop = make_guarded_drop_stmt(name, *span, kinds, flags, self.pass.ip);
         self.out.push(drop);
-        self.pass.inserted += 1;
+        self.pass.counts.inserted += 1;
     }
 
     /// Drops the owners that live until the end of the statement.
-    fn end_temps(&mut self) {
+    pub(super) fn end_temps(&mut self) {
         for owner in std::mem::take(&mut self.temps).iter().rev() {
             self.drop_owner(owner);
         }
@@ -246,7 +264,7 @@ impl Scope<'_, '_> {
     /// outside of the block that the jump leaves, and `returned` goes to the caller.
     fn owners_left(&self, outer: &[Owner], returned: Option<&str>) -> Vec<Owner> {
         let is_owner =
-            |name: &str| name != LOOP_BODY && name != PARALLEL_TURN && !self.escaped.contains(name);
+            |name: &str| name != LOOP_BODY && name != PARALLEL_TURN && !self.escapes(name);
         let outer = outer.iter().rev().filter(|(name, _)| is_owner(name));
         let owners = (self.owned.iter().rev().chain(outer))
             .filter(|(name, _)| returned != Some(name.as_str()));
@@ -261,7 +279,8 @@ impl Scope<'_, '_> {
             matches!(kind, Some(OwnedKind::Custom(_) | OwnedKind::StrBuf))
         };
         if let Some(value) = value {
-            let reads = expr_mentions_any(value, owners) || can_leave(value);
+            let reads =
+                expr_mentions_any(value, owners) || self.reads_container(value) || can_leave(value);
             if !owners.is_empty() && (reads || owners.iter().any(can_read)) {
                 let name = self.new_name(prefix);
                 let result = Expr::Var(name.clone(), span);
@@ -293,12 +312,9 @@ impl Scope<'_, '_> {
                 span,
                 ..
             } => {
-                let live_flag = self.let_value(name, ty.as_ref(), value, *span);
-                let span = *span;
+                let then = self.let_value(name, ty.as_ref(), value, *span);
                 self.out.push(stmt);
-                if let Some(flag) = live_flag {
-                    self.out.push(flag_stmt(flag, true, span));
-                }
+                self.out.extend(then);
                 self.end_temps();
                 return;
             }
@@ -336,6 +352,13 @@ impl Scope<'_, '_> {
                 span,
                 ..
             } => {
+                if let LValue::Var(name, _) = target {
+                    let ty = self.vars.types.get(name);
+                    if ty.is_some_and(|ty| self.pass.ip.counts_owners(ty)) {
+                        self.replace(name, value, *span);
+                        return;
+                    }
+                }
                 if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
                     self.hoist_in_order(key, value);
                     self.eval(key, true, *span);
@@ -442,7 +465,7 @@ impl Scope<'_, '_> {
                 let needs_place = |e: &mut Expr| self.needs_place(e) || self.changes_owners(e);
                 if needs_place(start) || needs_place(end) {
                     for bound in [&mut *start, &mut *end] {
-                        let bind = bind_loop_input(bound, &mut self.pass.counter);
+                        let bind = bind_loop_input(bound, &mut self.pass.counts.names);
                         self.stmt(bind);
                     }
                 }
@@ -468,24 +491,33 @@ impl Scope<'_, '_> {
         self.out.push(stmt);
     }
 
-    /// Rewrites the value of `let name: ty = value`, and gives `name` its owner. Returns a flag to
-    /// declare after the statement.
+    /// Rewrites the value of `let name: ty = value`, and gives `name` its owner. Returns what has to
+    /// follow the statement.
     fn let_value(
         &mut self,
         name: &str,
         ty: Option<&TypeExpr>,
         value: &mut Expr,
         span: Span,
-    ) -> Option<String> {
+    ) -> Vec<Stmt> {
         self.hoist(value);
         let is_soa_read = is_soa_read_binding(name);
-        let ctor = if is_soa_read {
+        let mut ctor = if is_soa_read {
             None
         } else {
             self.ctor(value, ty)
         };
+        let var_ty = ty.cloned().or_else(|| self.ty(value));
+        let takes_share = self.pass.ip.takes_share(name, var_ty.as_ref(), value);
+        if let (None, true, Some(ty)) = (&ctor, takes_share, &var_ty) {
+            let kind = self.pass.ip.kind_from_type(ty);
+            ctor = kind.map(|kind| (ty.clone(), kind, Provenance::Borrowed));
+        }
+        if let Some((_, kind, _)) = ctor {
+            self.vars.kinds.insert(name.into(), kind);
+        }
         let is_mixed = matches!(ctor, Some((_, kind, Provenance::Mixed))
-            if self.has_owner(kind) && !self.escaped.contains(name));
+            if takes_share || (self.has_owner(kind) && !self.escapes(name)));
         if is_mixed {
             self.flag_from_branches(name, value, span);
         }
@@ -493,22 +525,47 @@ impl Scope<'_, '_> {
         if is_returned_soa_vec(ty) {
             self.vars.soa_ret.insert(name.into());
         }
-        let var_ty = ty.cloned().or_else(|| self.ty(value));
+        let var_ty = var_ty.or_else(|| self.ty(value));
         if let Some(ty) = &var_ty {
             self.vars.types.insert(name.into(), ty.clone());
         }
+        let mut then = Vec::new();
+        if let Expr::Closure { params, body, .. } = value {
+            // The closure has a copy of what it reads, which can be moved or replaced later.
+            let mut read = BTreeSet::new();
+            collect_all_vars_in_expr(body, &mut read);
+            read.retain(|name| !params.contains(name));
+            for of in read {
+                if let Some(ty) = self.vars.types.get(&of).cloned() {
+                    let owners = self.own_parts(Expr::Var(of, span), &ty, &mut then);
+                    self.owned.extend(owners);
+                }
+            }
+        }
+        if let (Expr::Var(..), Some(ty), None) = (peel_transparent(value), &var_ty, &ctor) {
+            if !is_returned_soa_vec(Some(ty)) {
+                let owners = self.own_parts(Expr::Var(name.into(), span), ty, &mut then);
+                self.owned.extend(owners);
+            }
+        }
         if is_soa_read {
             self.vars.borrowed.insert(name.into());
-        } else if let Some((ty, kind, prov)) = ctor {
-            self.vars.kinds.insert(name.into(), kind);
+        } else if let Some((ty, kind, mut prov)) = ctor {
+            if takes_share {
+                then.extend(self.own_share(name, prov, span));
+                prov = Provenance::Owned;
+            }
             self.vars.types.entry(name.into()).or_insert(ty);
             self.vars.borrowed.remove(name);
-            if self.has_owner(kind) && !self.escaped.contains(name) && self.seen.insert(name.into())
+            if (takes_share || self.has_owner(kind))
+                && !self.escapes(name)
+                && self.seen.insert(name.into())
             {
-                let has_flag = prov == Provenance::Owned && self.cond_moved.contains(name);
-                let flag = has_flag.then(|| self.new_flag(name));
+                if prov == Provenance::Owned && self.cond_moved.contains(name) {
+                    let flag = self.new_flag(name);
+                    then.push(flag_stmt(flag, true, span));
+                }
                 self.owned.push((name.into(), span));
-                return flag;
             }
         } else if self.provenance(value) == Provenance::Borrowed {
             self.vars.borrowed.insert(name.into());
@@ -521,10 +578,10 @@ impl Scope<'_, '_> {
                 }
             }
         }
-        None
+        then
     }
 
-    fn provenance(&self, e: &Expr) -> Provenance {
+    pub(super) fn provenance(&self, e: &Expr) -> Provenance {
         let Vars {
             types,
             borrowed,

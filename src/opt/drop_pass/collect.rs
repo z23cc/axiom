@@ -291,24 +291,15 @@ pub(super) fn collect_escaped_in_block(
     for s in &blk.stmts {
         match s {
             Stmt::Let { value, .. } => {
-                if let Expr::Var(v, _) = peel_transparent(value) {
-                    escaped.insert(v.clone());
-                }
                 collect_escaped_in_expr(value, ip, var_types, !top_level, cond_moved, escaped);
             }
             Stmt::Assign { target, value, .. } => {
-                match target {
-                    LValue::Var(v, _) => {
-                        escaped.insert(v.clone());
-                    }
-                    LValue::TableField { key, .. } | LValue::Index { index: key, .. } => {
-                        collect_escaped_in_expr(
-                            key, ip, var_types, !top_level, cond_moved, escaped,
-                        );
-                    }
-                    LValue::Field { .. } => {}
+                if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
+                    collect_escaped_in_expr(key, ip, var_types, !top_level, cond_moved, escaped);
                 }
-                if let Expr::Var(v, _) = peel_transparent(value) {
+                if let (Expr::Var(v, _), false) =
+                    (peel_transparent(value), matches!(target, LValue::Var(..)))
+                {
                     escaped.insert(v.clone());
                 }
                 collect_escaped_in_expr(value, ip, var_types, !top_level, cond_moved, escaped);
@@ -386,6 +377,7 @@ pub(super) fn collect_escaped_in_expr(
         | Expr::UnitLit(_)
         | Expr::Var(_, _)
         | Expr::Old(_, _)
+        | Expr::Closure { .. }
         | Expr::Hole { .. } => {}
         Expr::MethodCall {
             receiver,
@@ -640,9 +632,6 @@ pub(super) fn collect_escaped_in_expr(
             for arm in arms {
                 collect_escaped_in_expr(&arm.body, ip, var_types, true, cond_moved, escaped);
             }
-        }
-        Expr::Closure { body, .. } => {
-            collect_all_vars_in_expr(body, escaped);
         }
         Expr::TierRpc { body, .. } => {
             collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);

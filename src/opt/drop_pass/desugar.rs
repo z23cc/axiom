@@ -305,12 +305,17 @@ pub(super) fn alpha_rename_expr(
     }
 }
 
-/// Gives the vector of each `for` a variable in front of the loop, which owns it.
-pub(super) fn bind_loop_vecs(stmts: Vec<Stmt>, counter: &mut usize) -> Vec<Stmt> {
+/// Gives the vector of each `for` a variable in front of the loop, which owns it. The body of the
+/// loop can replace the ones in `replaced`.
+pub(super) fn bind_loop_vecs(
+    stmts: Vec<Stmt>,
+    replaced: &BTreeSet<String>,
+    counter: &mut usize,
+) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for mut stmt in stmts {
         if let Stmt::ForIn { iter, .. } = &mut stmt {
-            if !matches!(iter, Expr::Var(..)) {
+            if !matches!(iter, Expr::Var(name, _) if !replaced.contains(name)) {
                 out.push(bind_loop_input(iter, counter));
             }
         }

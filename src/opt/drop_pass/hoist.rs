@@ -12,6 +12,8 @@ enum Use {
     Reads,
     /// It passes the value on to a new owner, or gives it as its own value.
     Keeps,
+    /// It can put another value there.
+    Changes,
 }
 
 pub(super) fn make_retain_stmt(var: &str, span: Span) -> Stmt {
@@ -250,6 +252,8 @@ impl Scope<'_, '_> {
                 let takes = takes.is_some_and(|takes| takes.get(nth) == Some(&true));
                 if arg.mode == ParamMode::Take || takes || stores(nth) {
                     Use::Keeps
+                } else if arg.mode == ParamMode::Mut {
+                    Use::Changes
                 } else {
                     Use::Reads
                 }
@@ -328,7 +332,12 @@ impl Scope<'_, '_> {
             return None;
         }
         let uses = self.uses(e);
-        let mut count = None;
+        let replaced = self.replaced_operands(e);
+        let mut count = replaced.iter().rposition(|found| *found);
+        if matches!(e, Expr::MethodCallExpr { .. }) && replaced.first() == Some(&true) {
+            // A receiver is read when the method runs, after all arguments.
+            count = Some(replaced.len());
+        }
         // The flag of a variable is cleared in front of the expression that moves it. So nothing in
         // that expression can leave.
         let moves = self.moves(e);
@@ -339,7 +348,10 @@ impl Scope<'_, '_> {
             }
             let is_new = role == Role::Value && self.ctor(operand, None).is_some();
             let moves_out = self.needs_place(operand);
-            if (is_new && uses[nth] == Use::Reads) || moves_out {
+            if (is_new && uses[nth] != Use::Keeps)
+                || (role == Role::Value && uses[nth] == Use::Changes)
+                || moves_out
+            {
                 count = count.max(Some(nth));
             }
             if (moves || owners_changed) && can_leave(operand) {
@@ -411,18 +423,30 @@ impl Scope<'_, '_> {
             _ => false,
         };
         let mut named_later = names_after(e);
+        let mut replaced = self.replaced_operands(e).into_iter();
         for (nth, (operand, role)) in operands(e).into_iter().enumerate() {
             let named_later = named_later.pop().unwrap_or_default();
+            let is_replaced = replaced.next() == Some(true);
             if role == Role::InPlace {
                 continue;
             }
             self.hoist_operands(operand);
+            if uses[nth] == Use::Changes {
+                if role == Role::Value {
+                    self.hoist_changed(operand);
+                }
+                continue;
+            }
             if role == Role::Place {
+                continue;
+            }
+            if is_replaced {
+                self.keep(operand);
                 continue;
             }
             match self.ctor(operand, None) {
                 Some(ctor) if uses[nth] == Use::Reads => {
-                    self.hoist_temp(operand, ctor, any_arm_moves)
+                    self.hoist_temp(operand, ctor, false, any_arm_moves)
                 }
                 _ if nth < count => self.bind(operand, uses[nth], &named_later),
                 _ => {}
@@ -463,11 +487,28 @@ impl Scope<'_, '_> {
         self.hoist_operands(then);
     }
 
-    /// Puts a new owner that nobody keeps into a variable, which ends with the statement.
+    /// Puts a `mut` argument that has no variable into one. The function that gets it can replace a
+    /// container, so the variable has a share of its own.
+    fn hoist_changed(&mut self, operand: &mut Expr) {
+        let ip = self.pass.ip;
+        let container = self.ty(operand).filter(|ty| ip.counts_owners(ty));
+        let kind = container.as_ref().and_then(|ty| ip.kind_from_type(ty));
+        if let (Some(ty), Some(kind)) = (container, kind) {
+            let made = self.provenance(operand);
+            self.hoist_temp(operand, (ty, kind, made), true, false);
+        } else if let Some(ctor) = self.ctor(operand, None) {
+            self.hoist_temp(operand, ctor, false, false);
+        } else {
+            self.bind(operand, Use::Changes, &BTreeSet::new());
+        }
+    }
+
+    /// Puts an owner that nobody keeps into a variable, which ends with the statement.
     fn hoist_temp(
         &mut self,
         operand: &mut Expr,
         (ty, kind, prov): (TypeExpr, OwnedKind, Provenance),
+        takes_share: bool,
         any_arm_moves: bool,
     ) {
         let span = operand.span();
@@ -486,6 +527,10 @@ impl Scope<'_, '_> {
         self.eval(&mut value, true, span);
         self.define(&name, Some(ty), value, span);
         self.vars.kinds.insert(name.clone(), kind);
+        if takes_share {
+            let own = self.own_share(&name, prov, span);
+            self.out.extend(own);
+        }
         let owners = if is_literal {
             &mut self.owned
         } else {
@@ -533,7 +578,7 @@ impl Scope<'_, '_> {
         }
     }
 
-    fn define(&mut self, name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) {
+    pub(super) fn define(&mut self, name: &str, ty: Option<TypeExpr>, value: Expr, span: Span) {
         if let Some(ty) = &ty {
             self.vars.types.insert(name.into(), ty.clone());
         }
@@ -557,7 +602,7 @@ impl Scope<'_, '_> {
                     for arm in arms {
                         if arm_extracts_owned_variant_field(arm, self.pass.ip) {
                             clear_flag_in_arm(arm, flag);
-                            self.pass.moves_tracked += 1;
+                            self.pass.counts.moves_tracked += 1;
                         }
                     }
                 }

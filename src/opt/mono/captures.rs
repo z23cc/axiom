@@ -68,6 +68,11 @@ impl LastChanges {
         changes
     }
 
+    /// Whether one of these changes gives another value to the variable of `param`.
+    pub(super) fn rebinds(&self, param: &Param) -> bool {
+        self.rebound.contains_key(&param.name)
+    }
+
     /// Whether `code` changes a value in place, such as a vector.
     pub(super) fn has_change_in_place(code: &Expr) -> bool {
         !Self::later([code]).in_place.is_empty()

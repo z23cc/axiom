@@ -444,7 +444,8 @@ impl<'t> Closures<'t> {
         self.expr(&mut body, &mut scope);
         // A closure gives another value to its own variables only, and these are copies of the ones
         // that it captured.
-        let by_reference = params.iter().filter(|p| p.mode == ParamMode::Mut);
+        let changes = LastChanges::later([&body]);
+        let changed = (params.iter()).filter(|p| p.mode == ParamMode::Mut || changes.rebinds(p));
         let own = |p: &Param| Stmt::Let {
             mutable: true,
             name: p.name.clone(),
@@ -453,7 +454,7 @@ impl<'t> Closures<'t> {
             span,
         };
         let body = Block {
-            stmts: by_reference.map(own).collect(),
+            stmts: changed.map(own).collect(),
             tail: Some(Box::new(body)),
             span,
         };

@@ -1,0 +1,252 @@
+//! A container counts its owners: `__retain` adds one, and `__drop` ends one. So two variables can
+//! have the same container, each with a share of its own, and an assignment to one of them ends only
+//! the share of that one. A value of a type that the program declares has one owner.
+
+use super::*;
+use crate::opt::operands::{is_place, operands};
+use crate::opt::shorthand::{each_part, each_stmt_part, Part};
+
+/// The variables of a function whose value does not stay with one name.
+#[derive(Default)]
+pub(in crate::opt) struct Handles {
+    /// They can get another value: from an assignment, or from a function that has them as `mut`.
+    pub(super) replaced: BTreeSet<String>,
+    /// The same, or a field of them can.
+    pub(super) changed: BTreeSet<String>,
+}
+
+impl Handles {
+    pub(super) fn of(body: &mut Block) -> Self {
+        let mut handles = Handles::default();
+        handles.block(body);
+        handles
+    }
+
+    fn block(&mut self, blk: &mut Block) {
+        for stmt in &mut blk.stmts {
+            if let Stmt::Assign {
+                target: LValue::Var(name, _),
+                ..
+            } = stmt
+            {
+                self.replaced.insert(name.clone());
+                self.changed.insert(name.clone());
+            }
+            each_stmt_part(stmt, &mut |part| self.part(part));
+        }
+        if let Some(tail) = &mut blk.tail {
+            self.part(Part::Expr(tail));
+        }
+    }
+
+    fn part(&mut self, part: Part) {
+        let e = match part {
+            Part::Expr(e) => e,
+            Part::Block(blk) => return self.block(blk),
+        };
+        match e {
+            Expr::Call { args, .. }
+            | Expr::MethodCall { args, .. }
+            | Expr::MethodCallExpr { args, .. } => {
+                for arg in args.iter().filter(|arg| arg.mode == ParamMode::Mut) {
+                    if let Expr::Var(name, _) = peel_transparent(&arg.expr) {
+                        self.replaced.insert(name.clone());
+                    }
+                    self.changed.extend(projection_root(&arg.expr).cloned());
+                }
+            }
+            _ => {}
+        }
+        each_part(e, &mut |part| self.part(part));
+    }
+}
+
+impl InterprocInfo {
+    pub(super) fn counts_owners(&self, ty: &TypeExpr) -> bool {
+        (self.kind_from_type(ty)).is_some_and(|kind| !matches!(kind, OwnedKind::Custom(_)))
+    }
+
+    /// Whether the variable of `let name: ty = value` has a share of its own in a container that
+    /// somebody else has, too.
+    pub(super) fn takes_share(&self, name: &str, ty: Option<&TypeExpr>, value: &Expr) -> bool {
+        let is_shared = is_place(peel_transparent(value)) || self.handles.replaced.contains(name);
+        is_shared && !is_soa_read_binding(name) && ty.is_some_and(|ty| self.counts_owners(ty))
+    }
+}
+
+impl Scope<'_, '_> {
+    /// The statement that gives the variable `name` a share of its value, if `made` says that it has
+    /// none. The owner of a `Mixed` value has a flag up to here.
+    pub(super) fn own_share(&mut self, name: &str, made: Provenance, span: Span) -> Option<Stmt> {
+        let retain = make_retain_stmt(name, span);
+        match made {
+            Provenance::Owned => None,
+            Provenance::Borrowed => Some(retain),
+            Provenance::Mixed => {
+                let is_new = Expr::Var(self.vars.flags.remove(name)?, span);
+                Some(Stmt::If {
+                    cond: Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(is_new),
+                        span,
+                    },
+                    then_blk: Block {
+                        stmts: vec![retain],
+                        tail: None,
+                        span,
+                    },
+                    else_blk: None,
+                    span,
+                })
+            }
+        }
+    }
+
+    /// Gives each container in `of` one more owner, because a call that gets the variable of `of` as
+    /// `mut` can replace it there. Returns these owners. An enum keeps its containers.
+    pub(super) fn own_parts(
+        &mut self,
+        of: Expr,
+        ty: &TypeExpr,
+        then: &mut Vec<Stmt>,
+    ) -> Vec<Owner> {
+        let ip = self.pass.ip;
+        let span = of.span();
+        if let Some(kind) = ip.kind_from_type(ty).filter(|_| ip.counts_owners(ty)) {
+            let name = self.new_name("__ax_part_");
+            self.vars.kinds.insert(name.clone(), kind);
+            then.push(Stmt::Let {
+                mutable: false,
+                name: name.clone(),
+                ty: Some(ty.clone()),
+                value: of,
+                span,
+            });
+            then.push(make_retain_stmt(&name, span));
+            return vec![(name, span)];
+        }
+        let (TypeExpr::Named(owner) | TypeExpr::Typestate(owner, _)) = ip.resolve_ty(ty) else {
+            return Vec::new();
+        };
+        let mut owners = Vec::new();
+        for field in ip.struct_owned_fields.get(owner).into_iter().flatten() {
+            if let Some(ty) = ip.declared_types.field(owner, field) {
+                let part = Expr::FieldAccess {
+                    expr: Box::new(of.clone()),
+                    field: field.clone(),
+                    span,
+                };
+                owners.extend(self.own_parts(part, ty, then));
+            }
+        }
+        owners
+    }
+
+    fn has_container(&self, ty: &TypeExpr) -> bool {
+        let ip = self.pass.ip;
+        (ip.declared_types).has_part(ty, &|ty| ip.counts_owners(ty))
+    }
+
+    /// Whether `e` reads something from a container, whose owner can have another name than the
+    /// variable in `e`.
+    pub(super) fn reads_container(&self, e: &Expr) -> bool {
+        let mut used = BTreeSet::new();
+        if !matches!(e, Expr::Var(..)) {
+            collect_all_vars_in_expr(e, &mut used);
+        }
+        let mut types = used.iter().filter_map(|name| self.vars.types.get(name));
+        types.any(|ty| self.has_container(ty))
+    }
+
+    /// Whether `e` reads a container that belongs to one of `names`.
+    fn reads_any(&self, e: &Expr, names: &BTreeSet<String>) -> bool {
+        let reads_owner =
+            || is_place(peel_transparent(e)) || self.provenance(e) == Provenance::Borrowed;
+        let mut used = BTreeSet::new();
+        if !names.is_empty() {
+            collect_all_vars_in_expr(e, &mut used);
+        }
+        !used.is_disjoint(names)
+            && reads_owner()
+            && self.ty(e).is_some_and(|ty| self.has_container(&ty))
+    }
+
+    /// For each operand of `e` the variables that a later one, or an arm, gives another container.
+    /// The last operand comes first.
+    fn changed_after(&self, e: &mut Expr) -> Vec<BTreeSet<String>> {
+        if self.pass.ip.handles.changed.is_empty() {
+            return Vec::new();
+        }
+        let mut later = Handles::default();
+        if let Expr::Match { arms, .. } = e {
+            (arms.iter_mut()).for_each(|arm| later.part(Part::Expr(&mut arm.body)));
+        }
+        let mut after = Vec::new();
+        for (operand, _) in operands(e).into_iter().rev() {
+            after.push(later.changed.clone());
+            later.part(Part::Expr(operand));
+        }
+        after
+    }
+
+    /// Which operands of `e` read a container that a later one replaces.
+    pub(super) fn replaced_operands(&self, e: &mut Expr) -> Vec<bool> {
+        let mut after = self.changed_after(e);
+        if after.iter().all(BTreeSet::is_empty) {
+            return Vec::new();
+        }
+        let operands = operands(e).into_iter();
+        operands
+            .map(|(operand, _)| self.reads_any(operand, &after.pop().unwrap_or_default()))
+            .collect()
+    }
+
+    /// Puts the container that `operand` reads into a variable, with an owner for the statement.
+    pub(super) fn keep(&mut self, operand: &mut Expr) {
+        let Some(ty) = self.ty(operand) else { return };
+        let span = operand.span();
+        let name = self.new_name("__ax_ord_");
+        let mut value = std::mem::replace(operand, Expr::Var(name.clone(), span));
+        self.eval(&mut value, true, span);
+        self.define(&name, Some(ty.clone()), value, span);
+        self.vars.borrowed.insert(name.clone());
+        let mut then = Vec::new();
+        let owners = self.own_parts(Expr::Var(name, span), &ty, &mut then);
+        self.out.extend(then);
+        self.temps.extend(owners);
+    }
+
+    /// Rewrites `name = value`, where `name` has a container: the new container gets its owner, the
+    /// old one loses it, and then the variable changes.
+    pub(super) fn replace(&mut self, name: &str, value: &mut Expr, span: Span) {
+        self.hoist(value);
+        let new = if let Expr::Var(from, _) = peel_transparent(value) {
+            self.out.push(make_retain_stmt(from, span));
+            value.clone()
+        } else {
+            let made = self.provenance(value);
+            let new = self.new_name("__ax_new_");
+            if made == Provenance::Mixed {
+                self.flag_from_branches(&new, value, span);
+            }
+            self.eval(value, true, span);
+            let ty = self.vars.types.get(name).cloned();
+            let value = std::mem::replace(value, Expr::UnitLit(span));
+            self.define(&new, ty, value, span);
+            let own = self.own_share(&new, made, span);
+            self.out.extend(own);
+            Expr::Var(new, span)
+        };
+        self.drop_owner(&(name.into(), span));
+        self.out.push(Stmt::Assign {
+            target: LValue::Var(name.into(), span),
+            op: AssignOp::Assign,
+            value: new,
+            span,
+        });
+        if let Some(flag) = self.vars.flags.get(name) {
+            self.out.push(make_set_flag_stmt(flag, span));
+        }
+        self.end_temps();
+    }
+}
