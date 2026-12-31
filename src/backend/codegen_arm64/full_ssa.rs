@@ -296,7 +296,14 @@ impl Arm64Emitter {
             } else {
                 bb.insts.len()
             };
-            for inst in &bb.insts[..inst_count] {
+            let mut insts = bb.insts[..inst_count].iter().peekable();
+            while let Some(inst) = insts.next() {
+                if let Some(select) = insts.peek() {
+                    if self.try_cmp_select(inst, select, &layout, &use_counts) {
+                        insts.next();
+                        continue;
+                    }
+                }
                 if !matches!(
                     inst.op,
                     SsaOp::ConstFloat(_)
@@ -350,6 +357,57 @@ impl Arm64Emitter {
         self.regalloc_reused_regs += self.reg_cache.hits.saturating_sub(hits_before);
         self.ssa_direct_fns += 1;
         Ok(())
+    }
+
+    // Forward flags directly from a single-use compare. All inputs are
+    // already live at the compare, so neither arm is speculatively evaluated.
+    fn try_cmp_select(
+        &mut self,
+        cmp: &SsaInst,
+        select: &SsaInst,
+        layout: &FullSsaLayout,
+        uses: &HashMap<ValueId, usize>,
+    ) -> bool {
+        let SsaOp::Select {
+            cond,
+            then_val,
+            else_val,
+        } = select.op
+        else {
+            return false;
+        };
+        let SsaOp::BinOp { op, lhs, rhs } = cmp.op else {
+            return false;
+        };
+        if cond != cmp.id
+            || uses.get(&cond) != Some(&1)
+            || !matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            )
+            || !matches!(
+                layout.val_types.get(&select.id),
+                Some(SsaType::I64 | SsaType::U64)
+            )
+        {
+            return false;
+        }
+        let signed = match (layout.val_types.get(&lhs), layout.val_types.get(&rhs)) {
+            (Some(SsaType::U64), Some(SsaType::U64)) => false,
+            (Some(SsaType::I64), Some(SsaType::I64)) => true,
+            _ => return false,
+        };
+        let left = self.full_operand(layout, lhs, 0);
+        let right = self.full_operand(layout, rhs, 1);
+        let yes = self.full_operand(layout, then_val, 2);
+        let no = self.full_operand(layout, else_val, 3);
+        self.emit(enc_cmp_reg(left, right));
+        let dest = self.reg_cache.pinned_reg(select.id).unwrap_or(0);
+        self.emit(enc_csel(dest, yes, no, cmp_cond_true(op, signed)));
+        if dest == 0 {
+            self.emit_store_val_word(layout, select.id, 0, 0);
+        }
+        true
     }
 
     fn emit_phi_moves(
