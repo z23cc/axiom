@@ -1032,3 +1032,75 @@ fn method_calls_on_refined_struct_fields_preserve_or_reject_predicates() {
         assert_eq!(v.status, expected, "{name}: {v:?}");
     }
 }
+
+/// A function checks the condition of a type where it has the value. There, a variable with the
+/// name `limit` would take the place of the function `limit` that the condition calls.
+#[test]
+fn a_variable_cannot_hide_a_function_that_a_condition_calls() {
+    let items = "type Pct = u64 where self <= limit(0);
+        fn limit(x: u64) -> u64 { 100 }
+        struct S { limit: u64 }
+        enum E { A { x: u64 }, B }
+        effect Ask { fn ask(x: u64) -> u64; }";
+    let each = "fn each(f: fn(u64) -> u64) -> u64 { f(1) }";
+    let mut wrong = Vec::new();
+    for function in [
+        // The first one was proven, and `f(|y| 5000, 1000)` gave 1000.
+        "fn f(NAME: fn(u64) -> u64, p: Pct) -> u64 ensures |r| { r <= 100 } { p }",
+        "fn f(mut NAME: u64) -> unit { NAME = 1; }",
+        "impl S { fn f(self, NAME: u64) -> u64 { NAME } }",
+        "fn f<T>(NAME: T) -> T { NAME } fn g() -> u64 { f(1) }",
+        "fn f(x: u64) -> u64 ensures |NAME| { NAME >= 0 } { x }",
+        "fn f() -> u64 { let NAME = 5; NAME }",
+        "fn f(x: u64) -> u64 { let (NAME, b) = (x, 2); b }",
+        "fn f() -> u64 { let mut n = 0; for NAME in 0..3 { n += NAME; } n }",
+        "fn f(v: Vec<u64>) -> u64 { let mut n = 0; for NAME in v { n += NAME; } n }",
+        "fn f() -> u64 uses { Task } {
+             let mut n = 0; par_for NAME in 0..3 reduce(+: n) { n += NAME; } n
+         }",
+        "fn f(e: E) -> u64 { match e { E.A(NAME) => NAME.x, E.B => 0 } }",
+        "fn f(o: Option<u64>) -> u64 { match o { Some(NAME) => NAME, None => 0 } }",
+        "fn f() -> u64 { each(|NAME| NAME) }",
+        "fn f(v: Vec<u64>) -> Vec<u64> { v.map(|NAME| NAME + 1) }",
+        "fn f(x: u64) -> u64 { handle Ask.ask(x) with Ask { ask(NAME) => NAME } }",
+        "test \"t\" { let NAME = 5; assert(NAME == 5); }",
+    ] {
+        let errors = |name: &str| {
+            let function = function.replace("NAME", name);
+            let source = program(&format!("{items}\n{each}\n{function}"));
+            let result = check_module(&parse_module(&source).expect(&function));
+            let errors = result.diagnostics.into_iter();
+            let errors = errors.filter(|d| d.severity == "ERROR");
+            let errors = errors.map(|d| (d.code, d.message, d.suggestions));
+            errors.collect::<Vec<_>>()
+        };
+        let expected = (
+            "RESERVED_SYMBOL".to_owned(),
+            "variable `limit` has the name of a function that the condition of type `Pct` calls"
+                .to_owned(),
+            vec!["rename the variable `limit`".to_owned()],
+        );
+        let (hides, renamed) = (errors("limit"), errors("other"));
+        if hides != [expected] || !renamed.is_empty() {
+            wrong.push(format!("{function}\n  {hides:?}\n  {renamed:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A field is no variable, and a program can call the function and pass it on. Only the
+    // interpreter runs `each`, because a proof does not follow a call of `f`.
+    let source = |x: u64| {
+        format!(
+            "module m\n{items}
+             fn f(p: Pct, max: u64) -> u64 {{ if p < max {{ p }} else {{ max }} }}
+             fn main() -> u64 {{ let s = S {{ limit: 3 }}; f({x}, 1000) + s.limit + limit(5) }}"
+        )
+    };
+    engines::agree(&source(100), 203);
+    let passes = format!("module m\n{items}\n{each}\nfn main() -> u64 {{ each(limit) }}");
+    engines::runs(&passes, &[&["run"]], "100");
+    for engine in engines::ALL {
+        let (status, out, err) = support::outcome(&source(101), &[], engine);
+        assert!(!status.success(), "{engine:?}: {out}{err}");
+    }
+}
