@@ -149,7 +149,7 @@ fn a_name_that_is_bound_again_hides_the_closure_or_what_it_captured() {
         // `t` in the arm is not the `t` in the closure.
         (
             "u64",
-            "let t = 7; let g = |x| x + t; match 9 { t => g(t) * 10 + t }",
+            "let t = 7; let g = |x| x + t; match Some(9) { Some(t) => g(t) * 10 + t, None => 0 }",
             "169",
         ),
         (

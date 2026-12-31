@@ -18,8 +18,10 @@ case should have the same result.
 
 The bare patterns `Some`, `None`, `Ok` and `Err` always select variants,
 even when a local variable has that name. Rename former uppercase catch-all
-bindings and their uses to lowercase. A lowercase pattern introduces a new
-binding. To compare with an existing value, use a guard such as
+bindings and their uses to lowercase. A bare lowercase pattern introduces a
+fresh binding. Reusing a visible local or parameter here is a
+`PATTERN_SHADOW` error, including inside tuple patterns. To compare with
+an existing value, use a guard such as
 `match n { x if x == expected => 1, _ => 0 }`.
 
 In `Some(x)`, `x` is the payload. In `Option<u64>.Some(x)`, it is the

@@ -72,3 +72,34 @@ fn main() -> u64 {
 }";
     assert_eq!(check(source, 0)["status"], "OK");
 }
+
+#[test]
+fn a_bare_pattern_cannot_shadow_a_parameter_or_local() {
+    for item in [
+        "fn f(x: u64, n: u64) -> u64 { match x { n => 1 } }",
+        "fn f(x: u64) -> u64 { let n = 2; match x { n => 1 } }",
+        "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (n, _) => 1 } }",
+    ] {
+        let report = check(&format!("module m\n{item}"), 2);
+        assert!(
+            report["tier0_diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "PATTERN_SHADOW"),
+            "{item}\n{report}"
+        );
+    }
+}
+
+#[test]
+fn fresh_patterns_guards_and_variant_bindings_remain_valid() {
+    let source = "module m
+fn fresh(x: u64) -> u64 { match x { n => n } }
+fn guarded(x: u64, n: u64) -> u64 { match x { v if v == n => v, _ => 0 } }
+fn payload(x: Option<u64>, n: u64) -> u64 { match x { Some(n) => n, None => 0 } }
+fn full(x: Option<u64>, n: u64) -> u64 {
+    match x { Option<u64>.Some(n) => n.value, Option<u64>.None => 0 }
+}";
+    assert_eq!(check(source, 0)["status"], "OK");
+}

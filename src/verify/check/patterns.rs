@@ -38,7 +38,27 @@ impl Checker<'_> {
         let is_only = |only: TypeExpr| types.iter().all(|ty| **ty == only);
         let (kind, fits) = match pattern {
             Pattern::Wildcard => return,
-            Pattern::Bind(name) => return self.bind_part(name, ty.clone(), matched, f, span, env),
+            Pattern::Bind(name) => {
+                // Compare with the scope before the arm, not bindings from another alternative.
+                if matched.env.contains_key(name) {
+                    self.error(
+                        "PATTERN_SHADOW",
+                        &f.name,
+                        span,
+                        format!(
+                            "bare pattern `{name}` hides an existing binding and matches any value"
+                        ),
+                        vec![
+                            format!(
+                                "use a fresh binding and compare it with `{name}` in an `if` guard"
+                            ),
+                            "to bind the value, choose a fresh name, or use `_` to ignore it"
+                                .into(),
+                        ],
+                    );
+                }
+                return self.bind_part(name, ty.clone(), matched, f, span, env);
+            }
             Pattern::Tuple(parts) => {
                 return self.check_tuple_pattern(parts, ty, matched, f, span, env)
             }
