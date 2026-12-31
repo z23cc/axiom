@@ -721,6 +721,21 @@ fn main() -> u64 {{ f(0) }}"
 }
 
 #[test]
+fn saved_bool_rows_survive_replacement_on_wasm() {
+    let program = "fn rows() -> Vec<Vec<bool>> { [[true], [false]] }
+fn read(row: Vec<bool>) -> u64 { if row[0] { 1 } else { 2 } }
+fn main() -> u64 {
+    let mut v = rows();
+    let first = v[0];
+    let second = v.get(1);
+    v[0] = [false];
+    v.set(1, [true]);
+    read(first) * 1000 + read(second) * 100 + read(v[0]) * 10 + read(v.get(1))
+}";
+    engines::agree(program, 1221);
+}
+
+#[test]
 fn a_vector_of_enums_runs_on_wasm_and_builds_for_wasi_and_split() {
     let program = "enum E { X { n: u64 }, Y }
 fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }
