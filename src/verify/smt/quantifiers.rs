@@ -71,6 +71,21 @@ impl Predicate<'_> {
     fn number(&mut self, e: &Expr) -> Option<String> {
         match e {
             Expr::IntLit(n, _) => return Some(u64::try_from(*n).ok()?.to_string()),
+            Expr::FieldAccess { expr, field, .. } => {
+                let Expr::Var(name, _) = &**expr else {
+                    return None;
+                };
+                if name == self.binder {
+                    return None;
+                }
+                let SymVal::Struct(_, fields) = self.state.vars.get(name)? else {
+                    return None;
+                };
+                let SymVal::Int(value, TypeExpr::U64) = fields.get(field)? else {
+                    return None;
+                };
+                return Some(value.clone());
+            }
             Expr::Var(name, _) if name == self.binder => return Some(INDEX.into()),
             Expr::Var(name, _) => {
                 let SymVal::Int(term, TypeExpr::U64) = self.state.vars.get(name)? else {
@@ -119,6 +134,44 @@ impl Predicate<'_> {
             _ => return None,
         };
         Some(format!("(select {} {index})", self.array))
+    }
+
+    // On a finite interval the adjacent comparison extends by induction on
+    // distance (examples/index_lookup/transitive.ax). Match the entire body.
+    fn pair_order(&self, body: &Expr, len: &str) -> Option<String> {
+        let Expr::Binary { op, lhs, rhs, .. } = body else {
+            return None;
+        };
+        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return None;
+        }
+        let (left, a) = Self::access(lhs)?;
+        let (right, b) = Self::access(rhs)?;
+        if left != right {
+            return None;
+        }
+        let (a, b, outer) = if left == self.vector {
+            (a, b, None)
+        } else {
+            let (x, a) = Self::access(a)?;
+            let (y, b) = Self::access(b)?;
+            if x != self.vector || y != self.vector {
+                return None;
+            }
+            (a, b, Some(self.vector_value(left)?.0))
+        };
+        // boolean() already validated that the only two legal indices are k-1 and k.
+        if !matches!(a, Expr::Binary { op: BinOp::Sub, .. }) || !matches!(b, Expr::Var(..)) {
+            return None;
+        }
+        let at = |x: &str| {
+            let item = format!("(select {} {x})", self.array);
+            match &outer {
+                Some(arr) => format!("(select {arr} {item})"),
+                None => item,
+            }
+        };
+        Some(format!("(forall (($first Int) ($last Int)) (=> (and (<= 0 $first) (< $first $last) (< $last {len})) ({} {} {})))", op.as_str(), at("$first"), at("$last")))
     }
 
     fn boolean(&mut self, e: &Expr) -> Option<String> {
@@ -244,6 +297,11 @@ impl SmtBuilder<'_> {
             bounds: vec![],
         };
         let test = predicate.boolean(body)?;
+        let order = if start == 1 && method == "all" && self.mode == Mode::HasRun {
+            predicate.pair_order(body, len)
+        } else {
+            None
+        };
         let Predicate {
             bounds, sources, ..
         } = predicate;
@@ -274,7 +332,12 @@ impl SmtBuilder<'_> {
                 state,
             );
         }
-        Some(self.quantify(&arr, &len, start, method == "all", test, state))
+        let result = self.quantify(&arr, &len, start, method == "all", test, state);
+        // Keep the consequence under the original predicate, including under negation.
+        if let (Some(order), SymVal::Bool(adjacent)) = (order, &result) {
+            state.assume(format!("(=> {adjacent} {order})"));
+        }
+        Some(result)
     }
 
     fn array_domain(&mut self, arr: &str, state: &mut SymState) {

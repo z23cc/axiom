@@ -33,3 +33,25 @@ fn ties_cannot_be_excluded_and_strict_order_cannot_be_reversed() {
         assert_eq!(witness.fault, "postcondition_violated");
     }
 }
+
+#[test]
+fn lifting_requires_the_same_projection_and_a_true_adjacent_premise() {
+    let (header, _) = LEMMA.split_once("// At the starting").unwrap();
+    for (premise, expected) in [
+        ("v[ids[k - 1]] <= v[ids[k]]", true),
+        ("v[ids[k - 1]] <= v[ids[k]] || k == 1", false),
+        ("v[ids[k - 1]] <= v[ids[k - 1]]", false),
+        ("v[ids[k]] <= v[ids[k]]", false),
+        ("v[ids[k]] <= v[ids[k - 1]]", false),
+    ] {
+        let text = header.replace("v[ids[k - 1]] <= v[ids[k]]", premise);
+        let source = format!("{text} v[ids[a]] <= v[ids[b]] }}");
+        let report = analyze_source(&source).unwrap();
+        assert!(!report.tier0.has_errors());
+        assert_eq!(
+            report.tier1[0].status == VerifyStatus::Proven,
+            expected,
+            "{source}"
+        );
+    }
+}
