@@ -727,3 +727,13 @@ impl<'a> Ranges<'a> {
         Some(from.then(Growth { least, most, wraps }))
     }
 }
+
+impl SsaFn {
+    /// Bounds before executing the block's first instruction, including edge facts.
+    pub(crate) fn unsigned_max_at_entry(&self, block: BlockId, value: ValueId) -> Option<u64> {
+        if self.idom.len() != self.blocks.len() {
+            return None;
+        }
+        Some(Ranges::of(self)?.at(value, (block, 0)).1)
+    }
+}

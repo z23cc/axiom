@@ -33,6 +33,7 @@ pub struct SsaArm64Code {
 }
 
 mod enc;
+mod narrow;
 mod pipeline;
 mod regalloc;
 pub(super) mod unroll;
@@ -1367,7 +1368,21 @@ fn emit_ssa_fn_arm64_inner(
                         &const_floats,
                     )
                     .filter(|_| const_lim.is_none_or(|n| n >= 8));
-                    if let Some((vec, fill)) = fill {
+                    let packed = super::narrow::plan(ssa, bid).and_then(|p| {
+                        if p.iv != plan.iv_phi || p.limit != plan.limit_val {
+                            return None;
+                        }
+                        let &PhysLoc::Gpr(acc) = loc_of.get(&p.acc)? else {
+                            return None;
+                        };
+                        Some((p, acc))
+                    });
+                    if let Some((p, acc)) = packed {
+                        let bias = mat_gpr(&mut words, p.offset, 15)?;
+                        narrow::emit(&mut words, &p, iv_reg, acc, bias);
+                        loops_vectorized += 1;
+                        loops_unrolled += 1;
+                    } else if let Some((vec, fill)) = fill {
                         let handle = mat_gpr(&mut words, vec, 15)?;
                         let limit = mat_gpr(&mut words, plan.limit_val, 16)?;
                         emit_fill(&mut words, fill, handle, iv_reg, limit);

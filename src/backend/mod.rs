@@ -11,6 +11,7 @@ pub mod inc_jit;
 pub(crate) mod integer;
 pub mod jit_rt;
 pub(crate) mod layout;
+mod narrow;
 pub mod native_obj;
 pub(crate) mod strbuf_borrow;
 mod table;
