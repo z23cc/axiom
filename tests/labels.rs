@@ -136,3 +136,118 @@ fn a_generic_struct_can_hold_keys_of_the_table_that_it_names() {
         "41",
     );
 }
+
+/// Programs with an alias, an alias of the alias and the written type for `$K` and `$S`.
+/// They leave out `DECLS`, because a generic struct makes the checker expand each alias.
+fn spellings(items: &str) -> [String; 3] {
+    [
+        ["K", "S"],
+        ["K2", "S2"],
+        ["Tainted<str>", "Secret<owner, u64>"],
+    ]
+    .map(|[tainted, secret]| {
+        let items = items.replace("$K", tainted).replace("$S", secret);
+        format!(
+            "module m
+             type K = Tainted<str>; type K2 = K; type S = Secret<owner, u64>; type S2 = S;
+             {items}"
+        )
+    })
+}
+
+#[test]
+fn an_alias_of_a_label_accepts_what_the_label_accepts() {
+    for (items, value) in [
+        (
+            "fn f(k: $K) -> u64 { Str.len(sanitize(k)) } fn main() -> u64 { f(taint(\"ab\")) }",
+            "2",
+        ),
+        (
+            "fn f(s: $S) -> u64 { audit declassify(s) } fn main() -> u64 { f(secret(7)) }",
+            "7",
+        ),
+        (
+            "struct F { k: $K, s: $S }
+             fn main() -> u64 { let f = F { k: taint(\"ab\"), s: secret(8) }; audit declassify(f.s) }",
+            "8",
+        ),
+    ] {
+        for source in spellings(items) {
+            engines::runs(&source, ENGINES, value);
+        }
+    }
+}
+
+#[test]
+fn an_alias_of_a_label_refuses_what_the_label_refuses() {
+    for (params, secret) in [
+        ("", "mk()"),
+        ("s: $S", "s"),
+        ("p: F", "p.s"),
+        ("v: Vec<$S>", "v[0]"),
+        ("v: Option<$S>", "match v { Some(x) => x, None => mk(), }"),
+        ("v: Map<str, $S>", "v.get(\"a\")"),
+        ("s: $S", "id(s)"),
+        ("g: fn(u64) -> $S", "g(1)"),
+    ] {
+        for source in spellings(&format!(
+            "struct F {{ s: $S }}
+             fn mk() -> $S {{ secret(7) }}
+             fn id<T>(x: T) -> T {{ x }}
+             fn f({params}) -> u64 uses {{ Console }} {{ let x = {secret}; Console.print(x); 1 }}
+             fn main() -> u64 {{ 1 }}"
+        )) {
+            engines::refused(&source, "INFO_FLOW_SECRET_LEAK");
+        }
+    }
+    for (items, code) in [
+        (
+            "fn f(k: $K) -> u64 uses { AuditLog } { AuditLog.record(k) } fn main() -> u64 { 1 }",
+            "INFO_FLOW_TAINTED_SINK",
+        ),
+        (
+            "fn f(x: str) -> u64 { 1 } fn main() -> u64 { let k: $K = taint(\"a\"); f(k) }",
+            "INFO_FLOW_TAINTED_SINK",
+        ),
+        (
+            "fn f(s: $S) -> u64 { 1 } fn main() -> u64 { f(7) }",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        for source in spellings(items) {
+            engines::refused(&source, code);
+        }
+    }
+}
+
+#[test]
+fn a_type_parameter_hides_an_alias_of_a_label() {
+    let alias = "type T = Secret<owner, u64>;";
+    runs(
+        &format!(
+            "{alias}
+             impl<T> P<T> {{ fn m(self) -> T {{ self.v }} }}
+             fn id<T>(x: T) -> T {{ let y: T = x; y }}
+             fn main() -> u64 {{ P<u64> {{ v: id(4) }}.m() }}"
+        ),
+        ENGINES,
+        "4",
+    );
+    let source = format!("module m\nimport std_collections;\n{alias} fn main() -> u64 {{ 1 }}");
+    support::cli(&source, &["check"], 0);
+}
+
+#[test]
+fn an_alias_of_a_label_keeps_its_condition() {
+    let program = |text: &str| {
+        format!(
+            "module m
+             type N = Tainted<str> where Str.len(self) > 1;
+             fn f(k: N) -> u64 {{ 5 }}
+             fn main() -> u64 {{ f(taint(\"{text}\")) }}"
+        )
+    };
+    engines::runs(&program("ab"), ENGINES, "5");
+    let (out, _) = support::cli(&program("a"), &["check"], 2);
+    assert!(out.contains("violated: refinement `N`"), "{out}");
+}
