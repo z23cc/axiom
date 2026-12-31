@@ -307,7 +307,78 @@ impl Checker<'_> {
                     self.note_change(info.binding_id, name);
                 }
             }
-            None => self.check_borrowed_change(part, ty, f, env, span),
+            None => match self.copied_element(part, ty, env) {
+                Some(element) => self.refuse_copy_change(part, element, f, span),
+                None => self.check_borrowed_change(part, ty, f, env, span),
+            },
         }
+    }
+
+    /// The element that `part` is or is in, if a change of `part`, which has the type `ty`, may not
+    /// reach it. A container only gives a copy of a number or a struct in it.
+    fn copied_element<'e>(
+        &self,
+        part: &'e Expr,
+        ty: &TypeExpr,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> Option<&'e Expr> {
+        let is_copied = match self.resolve_alias(ty) {
+            TypeExpr::Secret(_, ty) | TypeExpr::Tainted(ty) => {
+                return self.copied_element(part, ty, env)
+            }
+            TypeExpr::Named(name) => {
+                self.structs.contains_key(name) || self.typestates.contains_key(name)
+            }
+            _ => true,
+        };
+        self.element(part, env).filter(|_| is_copied)
+    }
+
+    /// The element of a container in a variable that `part` is or is in.
+    fn element<'e>(&self, part: &'e Expr, env: &BTreeMap<String, VarInfo>) -> Option<&'e Expr> {
+        let part = Self::peel_transparent_expr(part);
+        let (container, method) = match part {
+            Expr::TableIndex { table, .. } => return env.contains_key(table).then_some(part),
+            Expr::FieldAccess { expr, .. } => return self.element(expr, env),
+            Expr::MethodCall {
+                receiver, method, ..
+            } => (env.get(receiver)?.ty.clone(), method),
+            Expr::MethodCallExpr {
+                receiver, method, ..
+            } => (self.place_ty(receiver, env)?, method),
+            _ => return None,
+        };
+        self.gives_element(Some(&container), method).then_some(part)
+    }
+
+    fn refuse_copy_change(&mut self, part: &Expr, element: &Expr, f: &FnDef, span: Span) {
+        let place = fmt::format_expr(element);
+        let mut advice = "take the element out, change it and store it".to_string();
+        let store = match element {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "get" && args.len() == 1 => {
+                let key = fmt::format_expr(&args[0].expr);
+                Some(format!("{receiver}.set({key}, element)"))
+            }
+            Expr::TableIndex { .. } => Some(format!("{place} = element")),
+            _ => None,
+        };
+        if let Some(store) = store {
+            advice += &format!(": `let mut element = {place}; ..; {store};`");
+        }
+        self.error(
+            "CHANGE_OF_COPY",
+            &f.name,
+            span,
+            format!(
+                "this changes a copy of '{}', so the container can lose the change",
+                fmt::format_expr(part)
+            ),
+            vec![advice],
+        );
     }
 }

@@ -194,7 +194,7 @@ fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
         ("fn main() -> u64 { let mut vs = Vec<Vec>.new(); let v = [1, 2]; vs.push(take v);
           vs[0].push(3); let mut x = vs.get(0); x.push(4); for row in vs { let mut y = row; y.push(5); } vs[0].len() }", "5"),
         ("struct C { n: u64 } impl C { fn bump(mut self) { self.n += 1; } }
-          fn f(cs: Vec<C>) { cs[0].bump(); }
+          fn f(cs: Vec<C>) { let mut c = cs[0]; c.bump(); }
           fn main() -> u64 { let mut cs = Vec<C>.new(); cs.push(C { n: 1 }); f(cs); cs[0].n }", "1"),
         ("fn main() -> u64 { let c = if true { |x| x + 1 } else { |x| x + 2 }; c(1) }", "2"),
         ("fn main() -> u64 { let c = match 3 { 3 => |x| x + 1, _ => |x| x + 2 }; c(1) }", "2"),
