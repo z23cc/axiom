@@ -475,6 +475,11 @@ impl DeclaredTypes {
         self.externs.get(name)
     }
 
+    pub(crate) fn is_fn_type_param(&self, callee: &str, ty: &TypeExpr) -> bool {
+        matches!(ty, TypeExpr::Named(name)
+            if self.fns.get(callee).is_some_and(|sig| sig.type_params.contains(name)))
+    }
+
     /// The type of the parameter that takes argument `nth` of a call of `callee`, a function or a
     /// variable that holds one.
     pub(crate) fn param_ty(

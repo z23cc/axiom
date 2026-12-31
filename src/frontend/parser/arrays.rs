@@ -284,8 +284,43 @@ impl Lower<'_> {
         Ok(())
     }
     fn expr(&mut self, e: &mut Expr, want: Option<&TypeExpr>) -> Result<(), ParseError> {
+        self.expr_in_call(e, want, None)
+    }
+
+    fn literal_elem(
+        &mut self,
+        elems: &mut [Expr],
+        expected: Option<TypeExpr>,
+        span: Span,
+    ) -> Result<TypeExpr, ParseError> {
+        for x in elems.iter_mut() {
+            self.expr(x, expected.as_ref())?;
+        }
+        expected
+            .or_else(|| elems.iter().find_map(|x| self.ty(x)))
+            .ok_or_else(|| ParseError {
+                message: "annotate the fixed array element type".into(),
+                span,
+            })
+    }
+
+    fn expr_in_call(
+        &mut self,
+        e: &mut Expr,
+        want: Option<&TypeExpr>,
+        callee: Option<&str>,
+    ) -> Result<(), ParseError> {
         let span = e.span();
-        let expected = want.and_then(|t| shape(&self.types.without_aliases(t)));
+        // A callee's T isn't in scope here. Keep the declared length and
+        // infer the element type after lowering any array reads.
+        let expected = want
+            .and_then(|t| shape(&self.types.without_aliases(t)))
+            .map(|(n, t)| {
+                let infer = callee.is_some_and(|f| {
+                    !self.vars.contains_key(f) && self.types.is_fn_type_param(f, &t)
+                });
+                (n, (!infer).then_some(t))
+            });
         match e {
             Expr::Call { callee, args, .. } if callee == "$repeat" => {
                 let Expr::IntLit(count, _) = args[1].expr else {
@@ -293,15 +328,14 @@ impl Lower<'_> {
                 };
                 let n = count as usize;
                 let mut value = args.remove(0).expr;
-                self.expr(&mut value, expected.as_ref().map(|(_, t)| t))?;
-                let elem = match expected {
-                    Some((len, t)) if len == n => t,
-                    Some(_) => return Err(mismatch(span)),
-                    None => self.ty(&value).ok_or_else(|| ParseError {
-                        message: "annotate the fixed array element type".into(),
-                        span,
-                    })?,
-                };
+                if expected.as_ref().is_some_and(|(len, _)| *len != n) {
+                    return Err(mismatch(span));
+                }
+                let elem = self.literal_elem(
+                    std::slice::from_mut(&mut value),
+                    expected.and_then(|(_, t)| t),
+                    span,
+                )?;
                 let name = self.temp();
                 *e = literal(
                     &elem,
@@ -322,9 +356,7 @@ impl Lower<'_> {
                 if elems.len() != n {
                     return Err(mismatch(span));
                 }
-                for x in elems.iter_mut() {
-                    self.expr(x, Some(&t))?
-                }
+                let t = self.literal_elem(elems, t, span)?;
                 *e = literal(&t, std::mem::take(elems).into_iter(), n, span)
             }
             Expr::StructLit { name, fields, .. } => {
@@ -338,7 +370,7 @@ impl Lower<'_> {
                     let ty = self
                         .types
                         .param_ty(callee, i, &|v| self.vars.get(v).cloned());
-                    self.expr(&mut a.expr, ty.as_ref())?
+                    self.expr_in_call(&mut a.expr, ty.as_ref(), Some(callee))?
                 }
             }
             Expr::TableIndex { table, key, .. } => {
