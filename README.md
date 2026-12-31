@@ -14,6 +14,8 @@ inspect the same counterexample when a property fails.
 shared library, static archive or Wasm Component. Try the
 [Python, Rust, Go and Node.js examples](examples/embedding/README.md).
 
+[Rebuild the self-hosted subset compiler without Rust](bootstrap/README.md) on macOS arm64 or Linux x86_64.
+
 ## Check a function in a minute
 
 Use stable Rust and Cargo, Z3 on your PATH, Clang and the SQLite development

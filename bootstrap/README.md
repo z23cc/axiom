@@ -1,0 +1,52 @@
+# Build the Axiom subset compiler without Rust
+
+Run `sh bootstrap/rebuild.sh` from the repository root on macOS arm64 or
+Linux x86_64. Install Clang with opaque pointer support, a system linker,
+C headers and Z3. No Cargo build or network access is required. The script
+checks the seed digest, links it with the C runtime, then uses each compiler
+to compile the current sources again. The second and third outputs must be
+byte-identical LLVM IR. A new compiler can change the output of the old seed.
+
+After three examples run and three invalid inputs are rejected, the script
+publishes the tested executable at `target/bootstrap/axiomc`. A failed build
+leaves the last successful executable in place.
+
+```sh
+target/bootstrap/axiomc examples/bootstrap/bootstrap_target.ax target/bootstrap/example.ll
+sh bootstrap/check.sh "$PWD/target/bootstrap/axiomc"
+```
+
+The compiler entry point is `axiomc_self.ax`. The smaller five-file compiler
+starting at `axiomc.ax` is a separate test fixture. Neither supports every
+program accepted by the Rust implementation. A fixed point establishes
+reproducibility for this input. It cannot establish semantic equivalence.
+
+## Seed provenance
+
+Treat `seed/axiomc.ll` as executable input. Review its source revision before
+running it. The checksum detects accidental changes but does not authenticate
+the repository. This initial seed was emitted from revision
+`b830ffa6932952415adf2f09fbd79c02d44c4584` on macOS arm64.
+To reproduce it independently, use a clean checkout of that revision and
+run the following commands. Compare the resulting file with the seed in
+the current checkout using `cmp`.
+
+```sh
+cargo build --locked --bin axiom
+target/debug/axiom build bootstrap/axiomc_self.ax --target native --no-cache -o target/from-rust
+target/from-rust bootstrap/axiomc_self.ax target/candidate.ll
+shasum -a 256 target/candidate.ll
+```
+
+Keep the seed unchanged during normal development. Before adopting new
+syntax in the compiler itself, teach the existing compiler to accept it.
+Build a candidate from both the previous seed and an independent Rust build,
+compare their emitted IR and verify the fixed point on both platforms.
+Review the seed, checksum and source revision together in a dedicated change.
+
+## Measure coverage
+
+With a Rust reference binary available, run
+`python3 bench/selfhost/baseline.py target/debug/axiom target/bootstrap/axiomc`.
+The report checks individual example paths for regressions. It counts
+nonempty IR separately from the executable checks in `check.sh`.

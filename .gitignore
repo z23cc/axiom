@@ -8,3 +8,6 @@
 dist_*/
 .DS_Store
 /bench/performance/__pycache__/
+
+# The reviewed, source-independent bootstrap input.
+!/bootstrap/seed/axiomc.ll
