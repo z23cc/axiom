@@ -52,6 +52,18 @@ impl Mcp {
                 assert!(schema["properties"].get("op").is_none(), "{tool}");
                 match op {
                     "add_fn" => assert_eq!(schema["required"], json!(["session", "code"])),
+                    "migrate_fn" => {
+                        assert_eq!(
+                            schema["required"],
+                            json!(["session", "name", "symbol_id", "code", "callers"])
+                        );
+                        let props = &schema["properties"];
+                        assert_eq!(props["symbol_id"]["pattern"], "^[0-9a-f]{64}$");
+                        assert_eq!(props["callers"]["minItems"], 0);
+                        let caller = &props["callers"]["items"];
+                        assert_eq!(caller["required"], json!(["fn_name", "code"]));
+                        assert_eq!(caller["additionalProperties"], false);
+                    }
                     "history" => {
                         assert_eq!(schema["required"], json!([]));
                         assert_eq!(schema["properties"]["since"]["maximum"], u64::MAX);
@@ -73,7 +85,9 @@ impl Mcp {
                         assert_eq!(schema["properties"]["checkpoint"]["type"], "object");
                     }
                     "symbols" => assert_eq!(schema["required"], json!(["session"])),
-                    "symbol" => assert_eq!(schema["required"], json!(["session", "name"])),
+                    "symbol" | "dependents" => {
+                        assert_eq!(schema["required"], json!(["session", "name"]));
+                    }
                     _ => {}
                 }
                 ops.push(op);
@@ -87,9 +101,11 @@ impl Mcp {
             "changes",
             "checkpoint",
             "commit",
+            "dependents",
             "head",
             "history",
             "impact",
+            "migrate_fn",
             "observe",
             "observe_transitive",
             "open",
@@ -212,6 +228,60 @@ fn draft(mcp: &mut Mcp) {
             "session":"a","kind":"replace_body","fn_name":"amount","code":"{ 12 }"
         }),
     );
+}
+
+#[test]
+fn migrate_fn_uses_draft_dependents_and_stages_the_caller_edits_together() {
+    let mut mcp = Mcp::start(&[]);
+    let source = "module demo\nfn fee() -> u64 { 2 }\nfn subtotal() -> u64 { fee() }\nfn total() -> u64 { subtotal() }\n";
+    mcp.ok("open", json!({"source":source}));
+    mcp.ok("begin", json!({"session":"a"}));
+    let info = mcp.ok("dependents", json!({"session":"a","name":"fee"}));
+    assert_eq!(info["name"], "fee");
+    assert_eq!(info["path"], "main.ax");
+    assert_eq!(info["symbol_id"].as_str().unwrap().len(), 64);
+    assert_eq!(info["version"], 0);
+    assert_eq!(info["base_revision"], 0);
+    assert_eq!(info["direct_callers"], json!(["subtotal"]));
+    assert_eq!(info["transitive_callers"], json!(["subtotal", "total"]));
+    assert_eq!(info["conservative"], true);
+
+    let rejected = mcp.call(
+        "migrate_fn",
+        json!({
+            "session":"a", "name":"fee", "symbol_id":info["symbol_id"],
+            "code":"fn fee() -> u64 { 3 }", "callers":[]
+        }),
+    );
+    assert_eq!(decode(&rejected, false)["error"]["code"], "rejected");
+    let migrated = mcp.ok(
+        "migrate_fn",
+        json!({
+            "session":"a", "name":"fee", "symbol_id":info["symbol_id"],
+            "code":"fn amount() -> u64 { 3 }",
+            "callers":[{"fn_name":"subtotal", "code":"{ amount() }"}]
+        }),
+    );
+    assert!(migrated["cache_hits"].is_u64());
+    let draft = mcp.ok("read", json!({"session":"a"}));
+    let text = draft["source"].as_str().unwrap();
+    assert!(text.contains("fn amount()") && text.contains("{ amount() }"));
+    assert!(!text.contains("fee()"));
+    assert_eq!(mcp.ok("head", json!({}))["source"], source);
+
+    mcp.ok("begin", json!({"session":"b"}));
+    let leaf = mcp.ok("dependents", json!({"session":"b","name":"total"}));
+    assert_eq!(leaf["direct_callers"], json!([]));
+    let renamed = mcp.ok(
+        "migrate_fn",
+        json!({
+            "session":"b", "name":"total", "symbol_id":leaf["symbol_id"],
+            "code":"fn grand_total() -> u64 { subtotal() }", "callers":[]
+        }),
+    );
+    assert!(renamed["cache_hits"].is_u64());
+    let updated = mcp.ok("dependents", json!({"session":"b","name":"subtotal"}));
+    assert_eq!(updated["direct_callers"], json!(["grand_total"]));
 }
 
 #[test]

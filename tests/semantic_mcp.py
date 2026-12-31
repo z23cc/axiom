@@ -11,6 +11,12 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "semantic_mcp.py"
 SESSION = {"session": "draft"}
 FUNCTION = dict(SESSION, name="fees::sum")
+MIGRATION = dict(
+    FUNCTION,
+    symbol_id="ab" * 32,
+    code="pub fn amount() -> u64 { 42 }",
+    callers=[{"fn_name": "total", "code": "{ fees::amount() }"}],
+)
 BODY = {"fn_name": "fees::sum", "code": "{\n  42 // ✓\n}"}
 PATCH = dict(SESSION, **BODY, kind="replace_body")
 FILL = dict(SESSION, kind="fill_hole", fn_name="fees::sum", hole_id="fee", code="42")
@@ -87,6 +93,10 @@ class SemanticMcp(unittest.TestCase):
             ("read", SESSION),
             ("symbols", SESSION),
             ("symbol", FUNCTION),
+            ("dependents", FUNCTION),
+            ("migrate_fn", MIGRATION),
+            ("migrate_fn", dict(MIGRATION, callers=[])),
+            ("migrate_fn", dict(MIGRATION, symbol_id="0" * 64)),
             (
                 "restore_body",
                 dict(FUNCTION, checkpoint={"revision": 0, "files": {"fees.ax": BODY["code"]}}),
@@ -151,6 +161,23 @@ class SemanticMcp(unittest.TestCase):
         for i, (name, args) in enumerate(operations, 1):
             requests.append(call(i, name, args))
             reply = {"ok": True, "index": i, "source": BODY["code"]}
+            if name == "dependents":
+                reply = {
+                    "ok": True,
+                    "name": FUNCTION["name"],
+                    "path": "fees.ax",
+                    "symbol_id": MIGRATION["symbol_id"],
+                    "version": 0,
+                    "base_revision": 1,
+                    "direct_callers": ["total"],
+                    "transitive_callers": ["report", "total"],
+                    "conservative": True,
+                }
+            if name == "migrate_fn":
+                if args["symbol_id"] == MIGRATION["symbol_id"]:
+                    reply = {"ok": True, "cache_hits": 2}
+                else:
+                    reply = {"ok": False, "error": {"code": "rejected", "message": "wrong ID"}}
             if name == "restore_body":
                 if args["checkpoint"]:
                     reply = {"ok": True, "cache_hits": 1}
@@ -185,6 +212,14 @@ class SemanticMcp(unittest.TestCase):
             self.assertEqual(schema["type"], "object")
             self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schemas["symbol"]["required"], ["session", "name"])
+        self.assertEqual(schemas["dependents"], schemas["symbol"])
+        migration = schemas["migrate_fn"]
+        self.assertEqual(migration["required"], ["session", "name", "symbol_id", "code", "callers"])
+        self.assertEqual(migration["properties"]["symbol_id"]["pattern"], "^[0-9a-f]{64}$")
+        callers = migration["properties"]["callers"]
+        self.assertEqual(callers["minItems"], 0)
+        self.assertEqual(callers["items"]["required"], ["fn_name", "code"])
+        self.assertFalse(callers["items"]["additionalProperties"])
         restore = schemas["restore_body"]
         self.assertEqual(restore["required"], ["session", "name", "checkpoint"])
         self.assertEqual(restore["properties"]["checkpoint"], {"type": "object"})
@@ -224,6 +259,12 @@ class SemanticMcp(unittest.TestCase):
             ("read", {}),
             ("symbols", FUNCTION),
             ("symbol", SESSION),
+            ("dependents", SESSION),
+            ("dependents", dict(FUNCTION, op="head")),
+            ("migrate_fn", dict(MIGRATION, callers=None)),
+            ("migrate_fn", dict(MIGRATION, callers=[{"fn_name": "total"}])),
+            ("migrate_fn", dict(MIGRATION, callers=[dict(BODY, kind="replace_body")])),
+            ("migrate_fn", dict(MIGRATION, callers=[["total", "{ 1 }"]])),
             ("restore_body", FUNCTION),
             ("restore_body", dict(SESSION, checkpoint={})),
             ("restore_body", dict(FUNCTION, checkpoint=[])),
@@ -268,6 +309,10 @@ class SemanticMcp(unittest.TestCase):
             ("history", {"limit": None}),
             ("history", SESSION),
         ]
+        for key in MIGRATION:
+            invalid.append(("migrate_fn", {k: v for k, v in MIGRATION.items() if k != key}))
+        for bad_id in (None, "a" * 63, "a" * 65, "A" * 64, "z" * 64, "a" * 64 + "\n"):
+            invalid.append(("migrate_fn", dict(MIGRATION, symbol_id=bad_id)))
         for bad_id in (None, 1, "", "a/b", "a b", "a\n", "é", COMMIT_ID + "a"):
             invalid.append(("commit", dict(GUARDS, commit_id=bad_id)))
             invalid.append(("receipt", {"commit_id": bad_id}))

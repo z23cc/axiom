@@ -347,7 +347,11 @@ the draft or require a pending edit.
 
 ## Migrate a function and its callers together
 
-Start with an unedited draft. Use the socket helpers above with a fresh
+Start with an unedited draft. On native MCP, call `axiom_session_dependents`
+then `axiom_session_migrate_fn`. On the Python bridge, use `dependents` and
+`migrate_fn` with the same arguments. Keep both calls on one connection.
+
+The example uses the socket helpers above with a fresh
 server running with `--require-tests` and trusted code.
 
 ```python

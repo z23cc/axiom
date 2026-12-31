@@ -22,6 +22,7 @@ def fields(optional=(), **properties):
 
 
 TEXT = {"type": "string", "pattern": r"\s*\S[\s\S]*"}
+HEX64 = {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
 REVISION = {"type": "integer", "minimum": 0, "maximum": 2**64 - 1}
 SESSION = fields(session=TEXT)
 NAMED = fields(session=TEXT, name=TEXT)
@@ -65,7 +66,7 @@ COMMIT = fields(
     optional=("expected_head", "expected_digest", "commit_id"),
     session=TEXT,
     expected_head=REVISION,
-    expected_digest={"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    expected_digest=HEX64,
     commit_id=COMMIT_ID,
 )
 COMMIT["dependentRequired"] = {
@@ -78,6 +79,27 @@ TOOLS = {
     "read": ("Read the draft source, files and base revision.", SESSION),
     "symbol": ("Read a draft function and pin it as a read dependency.", NAMED),
     "symbols": ("List functions in the private draft.", SESSION),
+    "dependents": (
+        (
+            "Inspect a draft function's canonical name, identity, version and conservative "
+            "direct and transitive callers."
+        ),
+        NAMED,
+    ),
+    "migrate_fn": (
+        (
+            "In a clean draft, replace a top-level function with a differently named declaration "
+            "in the same module. Use symbol_id from dependents and supply caller body edits, "
+            "or [] if none."
+        ),
+        fields(
+            session=TEXT,
+            name=TEXT,
+            symbol_id=HEX64,
+            code=TEXT,
+            callers={"type": "array", "minItems": 0, "items": fields(fn_name=TEXT, code=TEXT)},
+        ),
+    ),
     "restore_body": (
         (
             "Stage one function body from a trusted checkpoint older than the draft base. "
@@ -149,7 +171,9 @@ def validate(value, schema, path="arguments"):
             if key in value and not all(field in value for field in dependencies):
                 raise ValueError(f"{key} requires {' and '.join(dependencies)}")
     elif kind == "array":
-        if not isinstance(value, list) or len(value) < schema["minItems"]:
+        if not isinstance(value, list):
+            raise ValueError(f"{path} must be an array")
+        if len(value) < schema["minItems"]:
             raise ValueError(f"{path} must be a nonempty array")
         for index, item in enumerate(value):
             validate(item, schema["items"], f"{path}[{index}]")

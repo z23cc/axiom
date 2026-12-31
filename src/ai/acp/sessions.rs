@@ -20,6 +20,7 @@ pub(super) fn call(sessions: &mut Sessions, op: &str, args: &json::Value) -> Str
 
 pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
+    let hex64 = json!({"type":"string","pattern":"^[0-9a-f]{64}$","maxLength":64});
     let revision = json!({"type":"integer","minimum":0,"maximum":u64::MAX});
     let commit_id = json!({"type":"string","pattern":"^[A-Za-z0-9._-]+$","maxLength":128});
     let draft = json!({"session":string});
@@ -102,6 +103,21 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         &["session", "name"],
     );
     add(
+        "dependents",
+        "Inspect a draft function's canonical name, identity, version and conservative direct and transitive callers.",
+        observation.clone(),
+        &["session", "name"],
+    );
+    add(
+        "migrate_fn",
+        "In a clean draft, replace a top-level function with a differently named declaration in the same module. Use symbol_id from dependents and supply caller body edits, or [] if none.",
+        json!({"session":string,"name":string,"symbol_id":hex64,"code":string,
+            "callers":{"type":"array","minItems":0,"items":{"type":"object",
+                "properties":{"fn_name":string,"code":string},
+                "required":["fn_name","code"],"additionalProperties":false}}}),
+        &["session", "name", "symbol_id", "code", "callers"],
+    );
+    add(
         "restore_body",
         "Stage one function body from a trusted checkpoint older than the draft base. The function identity and signature must match.",
         json!({"session":string,"name":string,"checkpoint":{"type":"object"}}),
@@ -169,7 +185,7 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         "commit",
         "Publish the draft. A commit_id requires both expected_head and expected_digest from preview or test.",
         json!({"session":string,"expected_head":revision,"commit_id":commit_id,
-            "expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$","maxLength":64}}),
+            "expected_digest":hex64}),
         &["session"],
     );
     add("abort", "Discard a private draft.", draft, &["session"]);
