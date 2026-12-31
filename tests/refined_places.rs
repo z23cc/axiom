@@ -32,6 +32,16 @@ fn two(x: u64) -> (u64, u64) { (x, 1) }
 fn wants(o: Option<Pct>) -> u64 { 0 }
 fn app(f: fn(u64) -> Pct, x: u64) -> u64 { f(x) }
 fn give(f: fn(Pct) -> u64, x: u64) -> u64 { f(x) }
+type Pcts = Vec<Pct>;
+type Plain = Vec<u64>;
+type ByKey = Map<u64, Pct>;
+type May = Option<Pct>;
+type Two = (Pct, u64);
+type BPct = B<Pct>;
+struct H { v: Pcts, o: May }
+fn wantsa(o: May) -> u64 { 0 }
+fn wantsv(v: Pcts) -> u64 { 0 }
+fn wantsb(b: BPct) -> u64 { 0 }
 ";
 
 /// Each one puts `x` into a place that takes 50 and not 1000.
@@ -134,6 +144,40 @@ const PLACES: &[(&str, &str)] = &[
     ("if value", "let a: Pct = if x > 5 { x } else { 1 };"),
     ("match value", "let a: Pct = match x { 0 => 1, _ => x };"),
     ("inside if", "if x > 5 { let v: Vec<Pct> = [x]; }"),
+    // The type of the place is another name of a type with an argument.
+    ("alias, vec lit", "let v: Pcts = [1, x];"),
+    ("alias, vec index", "let mut v: Pcts = [1]; v[0] = x;"),
+    ("alias, vec index +=", "let mut v: Pcts = [1]; v[0] += x;"),
+    (
+        "alias, map index",
+        "let mut m: ByKey = Map.new(); m[1] = x;",
+    ),
+    ("alias, some", "let o: May = Some(x);"),
+    ("alias, option converted", "let o: May = opt(x);"),
+    ("alias, tuple", "let t: Two = (x, 1);"),
+    ("alias, struct converted", "let b: BPct = box(x);"),
+    (
+        "alias, generic write",
+        "let mut b: BPct = B<Pct> { v: 1 }; b.v = x;",
+    ),
+    (
+        "alias, generic +=",
+        "let mut b: BPct = B<Pct> { v: 1 }; b.v += x;",
+    ),
+    ("alias, field lit", "let h: H = H { v: [x], o: None };"),
+    ("alias, field some", "let h: H = H { v: [1], o: Some(x) };"),
+    (
+        "alias, field push",
+        "let mut h: H = H { v: [1], o: None }; h.v.push(x);",
+    ),
+    (
+        "alias, vec in vec push",
+        "let mut v: Vec<Pcts> = [[1]]; v[0].push(x);",
+    ),
+    ("alias, arg some", "wantsa(Some(x));"),
+    ("alias, arg converted", "wantsa(opt(x));"),
+    ("alias, arg vec lit", "wantsv([x]);"),
+    ("alias, arg struct converted", "wantsb(box(x));"),
 ];
 
 fn effects(body: &str) -> &str {
@@ -145,11 +189,18 @@ fn effects(body: &str) -> &str {
 }
 
 /// The places that the interpreter runs and the other engines refuse, with or without a condition:
-/// they have no vector of an enum and no `insert` of a struct so far.
-const INTERPRETER_ONLY: &[&str] = &["vec of some", "insert row"];
+/// they have no vector of an enum, no `push` to an element and no `insert` of a struct so far.
+const INTERPRETER_ONLY: &[&str] = &["vec of some", "alias, vec in vec push", "insert row"];
 
 /// The same for Wasm, which has no tables.
-const NOT_ON_WASM: &[&str] = &["vec of some", "insert row", "insert", "column", "column +="];
+const NOT_ON_WASM: &[&str] = &[
+    "vec of some",
+    "alias, vec in vec push",
+    "insert row",
+    "insert",
+    "column",
+    "column +=",
+];
 
 type Places = Vec<(&'static str, &'static str)>;
 
@@ -318,7 +369,11 @@ fn a_proof_has_an_obligation_for_each_place() {
         let (good, wrong) = (proof(format!("good{nth}")), proof(format!("wrong{nth}")));
         let (good_status, wrong_status, fault) = match *name {
             // No proof follows these.
-            "closure result" | "closure arg" | "effect arg" | "handler result" => {
+            "closure result"
+            | "closure arg"
+            | "effect arg"
+            | "handler result"
+            | "alias, vec in vec push" => {
                 (VerifyStatus::FallbackSim, VerifyStatus::FallbackSim, "")
             }
             // `T` can have a row before the `insert`, so nothing is known about the first one.
@@ -419,6 +474,21 @@ fn an_addition_takes_the_key_then_the_value_and_then_the_place() {
             );
         }
     }
+
+    // The same without a print, for the JIT and Wasm: the key adds a 1 to `log`, the value a 2.
+    let log = "fn key(mut log: u64) -> u64 { log = log * 10 + 1; 0 }
+        fn value(mut log: u64) -> u64 { log = log * 10 + 2; 50 }";
+    let place = "let mut log = 0; let mut v: Vec<Pct> = [40]; v[key(mut log)] += value(mut log);";
+    let source = format!("{TYPES}{log} fn main() -> u64 {{ {place} log * 1000 + v[0] }}");
+    for (engine, _, end) in ends("log", &source) {
+        assert_eq!(end, "12090", "{engine}");
+    }
+    engines::wasm_gives(&source, 12090);
+    let column = "let mut log = 0; T.insert(40, 1); T[key(mut log)].c += value(mut log);";
+    let main = format!("fn main() -> u64 uses {{ T }} {{ {column} log * 1000 + T[0].c }}");
+    for (engine, _, end) in ends("log-column", &format!("{TYPES}{log} {main}")) {
+        assert_eq!(end, "12090", "{engine}");
+    }
 }
 
 /// Functions `f` with a place that a caller sees, and a call of each one.
@@ -433,6 +503,12 @@ const FUNCTIONS: &[(&str, &str)] = &[
     (
         "fn f(mut b: B<Pct>, x: u64) -> unit { b.v = x; }",
         "let mut b: B<Pct> = B<Pct> { v: 1 }; f(mut b, 1000);",
+    ),
+    ("fn f(x: u64) -> May { Some(x) }", "f(1000);"),
+    ("fn f(x: u64) -> BPct { box(x) }", "f(1000);"),
+    (
+        "fn f(mut b: BPct, x: u64) -> unit { b.v = x; }",
+        "let mut b: BPct = B<Pct> { v: 1 }; f(mut b, 1000);",
     ),
 ];
 
@@ -486,6 +562,7 @@ fn a_right_value_is_not_refused() {
             "let mut n: Nm = \"abc\"; n = \"ab\"; let o: Option<Nm> = Some(n); n.len()",
             2,
         ),
+        ("let mut v: Plain = [1]; v[0] = 1000; v[0] += 1; 3", 3),
         // The method is over before the check, so what it writes first can be wrong for a while.
         (
             "let mut p: PP = P { a: 1, b: 100 }; p.both(1000, 2000); p.a + p.b",

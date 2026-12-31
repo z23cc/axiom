@@ -877,7 +877,7 @@ fn a_mut_borrow_of_a_refined_field_without_a_contract_fails_its_proof() {
     assert_eq!(fault, "refinement_violated(Positive)");
 }
 
-/// The errors of `T.call`, where the columns of `T` are `c` of type `ty` and `d: u64`.
+/// The errors of `T.call`, where the columns of `T` are `a: u64`, `c` of type `ty` and `d: u64`.
 fn column_errors(ty: &str, call: &str) -> Vec<(String, String)> {
     let source = format!(
         "module m
@@ -886,7 +886,7 @@ fn column_errors(ty: &str, call: &str) -> Vec<(String, String)> {
          type Lower = Low;
          type Word = u64;
          struct Pair {{ a: u64, b: u64 }}
-         table T {{ c: {ty}, d: u64 }}
+         table T {{ a: u64, c: {ty}, d: u64 }}
          @gpu fn same(x: u64) -> u64 {{ x }}
          @gpu fn first(x: u64, y: u64) -> u64 {{ x }}
          fn f() uses {{ T }} {{ T.{call}; }}"
