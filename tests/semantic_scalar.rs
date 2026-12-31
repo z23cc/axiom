@@ -64,3 +64,53 @@ fn replacing_arithmetic_with_a_call_invalidates_the_caller_on_the_next_fee_edit(
     assert_eq!(impact["direct_callers"], json!(["total"]));
     assert_eq!(impact["proofs"]["total"]["inputs_changed"], true);
 }
+
+#[test]
+fn rebased_callee_edit_invalidates_nested_aliased_calls_and_their_callers() {
+    let main = "module app
+import prices as p;
+fn subtotal(x: u64) -> u64 { p::fee(x) }
+fn total(x: u64) -> u64 { subtotal(x) + 1 }
+";
+    let prices = "module rates
+fn bump(x: u64) -> u64 { x + 1 }
+pub fn fee(x: u64) -> u64 { bump(x) }
+";
+    let mut cli = Sessions::default();
+    let files = json!({"main.ax":main,"prices.ax":prices});
+    ok(
+        &mut cli,
+        json!({"op":"open","entry":"main.ax","files":files}),
+    );
+    for session in ["a", "b"] {
+        ok(&mut cli, json!({"op":"begin","session":session}));
+    }
+
+    let arity = cli.handle(&replace("a", "rates::fee", "{ bump(bump(x, x)) }"));
+    assert_eq!(arity["error"]["code"], "rejected");
+    ok(&mut cli, replace("a", "rates::fee", "{ bump(bump(x)) }"));
+    let ty = cli.handle(&replace("b", "subtotal", "{ p::fee(p::fee(true)) }"));
+    assert_eq!(ty["error"]["code"], "rejected");
+    ok(&mut cli, replace("b", "subtotal", "{ p::fee(p::fee(x)) }"));
+    ok(&mut cli, json!({"op":"commit","session":"b"}));
+
+    let merged = ok(&mut cli, json!({"op":"rebase","session":"a"}));
+    assert_eq!(merged["cache_hits"], 1); // Only bump is independent of fee.
+    let impact = ok(&mut cli, json!({"op":"impact","session":"a"}));
+    assert_eq!(impact["direct_callers"], json!(["subtotal"]));
+    assert_eq!(impact["transitive_callers"], json!(["subtotal", "total"]));
+    for name in ["rates::fee", "subtotal", "total"] {
+        assert_eq!(impact["proofs"][name]["inputs_changed"], true, "{name}");
+    }
+
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    assert_eq!(
+        head["files"]["main.ax"],
+        main.replace("p::fee(x)", "p::fee(p::fee(x))")
+    );
+    assert_eq!(
+        head["files"]["prices.ax"],
+        prices.replace("bump(x)", "bump(bump(x))")
+    );
+}
