@@ -318,14 +318,14 @@ fn parse_if() -> u64
     enter(State[0].pos);
     let tok = expect(5, "`if`");
     let cond = parse_expr();
-    let then_blk = parse_block();
+    let then_blk = parse_block(false);
     let mut else_blk: u64 = 0;
     if eat(6) {
         if peek_k() == 5 {
             let nested = State[0].pos;
             else_blk = new_node(20, nested, append_item(0, parse_if()), 0, 0);
         } else {
-            else_blk = parse_block();
+            else_blk = parse_block(false);
         }
     }
     leave();
@@ -376,7 +376,47 @@ fn parse_assignment(target: u64) -> u64
     new_node(11, name, target, 0, value)
 }
 
-fn parse_block() -> u64
+// A function-tail bool match is an if with one return in each branch.
+fn parse_tail_match() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let tok = bump();
+    let cond = parse_expr();
+    let _lb = expect(32, "`{`");
+    let mut then_blk: u64 = 0;
+    let mut else_blk: u64 = 0;
+    while peek_k() != 33 {
+        let k = peek_k();
+        if k != 9 && k != 10 {
+            refuse(tok, "`match` is not in the self-hosted subset except with `true` and `false` arms");
+        }
+        let arm = bump();
+        if (k == 9 && then_blk != 0) || (k == 10 && else_blk != 0) {
+            refuse_name(arm, "duplicate bool match arm ", "");
+        }
+        let _arrow = expect(48, "`=>`");
+        let ret = new_node(12, arm, parse_expr(), 0, 0);
+        let blk = new_node(20, arm, append_item(0, ret), 0, 0);
+        if k == 9 {
+            then_blk = blk;
+        } else {
+            else_blk = blk;
+        }
+        if peek_k() != 33 {
+            let _c = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    if then_blk == 0 || else_blk == 0 {
+        refuse(tok, "non-exhaustive bool match: expected both `true` and `false` arms");
+    }
+    if peek_k() != 33 {
+        refuse(tok, "only a function-tail `match` is in the self-hosted subset");
+    }
+    new_node(13, tok, cond, then_blk, else_blk)
+}
+
+fn parse_block(fn_body: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
     enter(State[0].pos);
@@ -400,13 +440,15 @@ fn parse_block() -> u64
             stmt = new_node(12, tok, value, 0, 0);
         } else if k == 5 {
             stmt = parse_if();
+        } else if k == 26 && fn_body {
+            stmt = parse_tail_match();
         } else if k == 7 {
             let _wk = bump();
             let cond = parse_expr();
-            stmt = new_node(14, tok, cond, parse_block(), 0);
+            stmt = new_node(14, tok, cond, parse_block(false), 0);
         } else if k == 25 {
             let _ak = bump();
-            stmt = new_node(17, tok, parse_block(), 0, 0);
+            stmt = new_node(17, tok, parse_block(false), 0, 0);
         } else {
             let e = parse_expr();
             let nk = peek_k();
@@ -601,7 +643,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
             }
         }
     }
-    let body = parse_block();
+    let body = parse_block(true);
     let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len(), 0);
 }
 
