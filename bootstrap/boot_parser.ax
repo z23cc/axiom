@@ -416,6 +416,16 @@ fn parse_tail_match() -> u64
     new_node(13, tok, cond, then_blk, else_blk)
 }
 
+fn parse_conditions() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let _lb = expect(32, "`{`");
+    State[0].pure_ctx = 1;
+    let head = parse_list(33, "`,` or `}`");
+    State[0].pure_ctx = 0;
+    head
+}
+
 fn parse_block(fn_body: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
@@ -445,7 +455,16 @@ fn parse_block(fn_body: bool) -> u64
         } else if k == 7 {
             let _wk = bump();
             let cond = parse_expr();
-            stmt = new_node(14, tok, cond, parse_block(false), 0);
+            let mut inv: u64 = 0;
+            if eat(28) {
+                inv = parse_conditions();
+                if inv == 0 {
+                    refuse(tok, "expected a nonempty `invariant`");
+                }
+            }
+            let first = AstNodes.len();
+            stmt = new_node(14, tok, cond, parse_block(false), inv);
+            AstNodes[stmt].e = first;
         } else if k == 25 {
             let _ak = bump();
             stmt = new_node(17, tok, parse_block(false), 0, 0);
@@ -623,10 +642,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
                     refuse(clause, "every `ensures` of a function must give the result the same name");
                 }
             }
-            let _lb = expect(32, "`{`");
-            State[0].pure_ctx = 1;
-            let conditions = parse_list(33, "`,` or `}`");
-            State[0].pure_ctx = 0;
+            let conditions = parse_conditions();
             if k == 14 {
                 seen_req = true;
                 req_head = conditions;

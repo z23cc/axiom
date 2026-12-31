@@ -607,6 +607,29 @@ fn check_assignment(nid: u64)
     AstNodes[nid].e = SymTab[sy].slot;
 }
 
+// The parser allocates the whole body (including both arms of branches) before the
+// while node. Slots allocated inside it are local, even when they shadow an outer name.
+fn loop_writes(nid: u64, outer_slots: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    let mut seen = Map.new();
+    let mut head: u64 = 0;
+    let mut i = AstNodes[nid].e;
+    while i < nid {
+        if AstNodes[i].kind == 11 {
+            let slot = AstNodes[i].e;
+            if slot < outer_slots && !seen.has(slot) {
+                seen.set(slot, 1);
+                let item = ListItems.len();
+                let _w = ListItems.insert(AstNodes[i].a, head);
+                head = item;
+            }
+        }
+        i += 1;
+    }
+    head
+}
+
 // Returns true if no path leaves the statement at its end.
 fn check_stmt(nid: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
@@ -647,7 +670,18 @@ fn check_stmt(nid: u64) -> bool
     }
     if k == 14 {
         check_expr_type(AstNodes[nid].a, 3);
+        let inv = AstNodes[nid].c;
+        let outer_slots = State[0].slot;
+        if inv != 0 {
+            State[0].pure_ctx = 1;
+            check_conditions(inv);
+            State[0].pure_ctx = 0;
+            Fns[State[0].fn_id].proof = 1;
+        }
         let _b = check_block(AstNodes[nid].b);
+        if inv != 0 {
+            AstNodes[nid].d = loop_writes(nid, outer_slots);
+        }
         return false;
     }
     if k == 15 {
