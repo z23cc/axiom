@@ -1128,7 +1128,7 @@ fn emit_ssa_fn_arm64_inner(
                 let rv = mat_gpr(words, *vec_val, 15)?;
                 let ri = mat_gpr(words, *idx, 16)?;
                 let rval = if val_types.get(val) == Some(&SsaType::F64) {
-                    let d = mat_fpr(words, *val, 5, 14)?;
+                    let d = mat_fpr(words, *val, 5, 0)?;
                     words.push(enc_fmov_x_from_d(0, d));
                     0
                 } else {
