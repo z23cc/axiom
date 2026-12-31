@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 /// Connections share the first successfully opened or restored workspace.
 #[derive(Clone, Default)]
 pub struct SessionHub {
+    pub(crate) allow_tests: bool,
     workspace: Arc<OnceLock<Workspace>>,
     #[cfg(unix)]
     durable: Option<Arc<Durable>>,
@@ -34,6 +35,7 @@ impl SessionHub {
             workspace.set(restored).unwrap_or_else(|_| unreachable!());
         }
         Ok(Self {
+            allow_tests: false,
             workspace: Arc::new(workspace),
             durable: Some(Arc::new(Durable {
                 store,
@@ -107,6 +109,9 @@ enum Request<'a> {
         session: &'a str,
     },
     Rebase {
+        session: &'a str,
+    },
+    Test {
         session: &'a str,
     },
     Preview {
@@ -367,6 +372,25 @@ impl Sessions {
                     "ok": true, "base_revision": tx.base_revision(), "source": tx.source(),
                     "files": tx.files(), "cache_hits": tx.cache_hits()
                 }));
+            }
+            (_, Test { .. }) if !self.hub.allow_tests => {
+                return Err(error(
+                    "tests_disabled",
+                    "start sessions with --allow-tests for trusted code",
+                ));
+            }
+            #[cfg(not(unix))]
+            (_, Test { .. }) => return Err(error("tests_disabled", "tests require Unix")),
+            #[cfg(unix)]
+            (Some(workspace), Test { session }) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                let snapshot = workspace.preview(tx).map_err(commit_error)?;
+                let mut reply =
+                    super::runner::test(&snapshot).map_err(|e| error("test_error", e))?;
+                reply["ok"] = json!(true);
+                reply["head_revision"] = json!(snapshot.revision() - 1);
+                reply["digest"] = json!(snapshot.content_digest());
+                return Ok(reply);
             }
             (Some(workspace), Preview { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;

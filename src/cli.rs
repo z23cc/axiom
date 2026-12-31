@@ -91,7 +91,7 @@ AI Agent Tools
   axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
   axiom mcp
-  axiom sessions     [--socket <path>] [--state-dir <dir>]
+  axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests]
 
 Bench & Sim
   axiom bench
@@ -183,9 +183,9 @@ pub fn run() {
 
     if matches!(cmd, "mcp" | "lsp" | "sessions" | "worker") {
         let served = match (cmd, args.get(4).map(String::as_str)) {
-            ("sessions", _) => {
-                serve_sessions(flag_val(&args, "--socket"), flag_val(&args, "--state-dir"))
-            }
+            ("sessions", _) => serve_sessions(&args[2..]),
+            #[cfg(unix)]
+            ("worker", Some("semantic-test")) => crate::ai::semantic::runner::serve(),
             ("mcp", _) => acp::run_mcp_stdio_server(),
             ("lsp", _) => lsp::run_lsp_stdio_server(),
             (_, Some("mcp")) => acp::run_mcp_worker(),
@@ -374,19 +374,36 @@ pub fn run() {
     process::exit(1);
 }
 
-fn serve_sessions(socket: Option<String>, state_dir: Option<String>) -> std::io::Result<()> {
+fn serve_sessions(options: &[String]) -> std::io::Result<()> {
     use crate::ai::semantic::protocol::SessionHub;
     use std::io::{self, BufRead, Write};
-    let hub = match state_dir {
+    // Parse the arranged options in pairs so a path named --allow-tests
+    // cannot accidentally grant execution permission.
+    let mut words = options.iter();
+    let (mut socket, mut state_dir, mut allow_tests) = (None, None, false);
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--socket" => socket = words.next(),
+            "--state-dir" => state_dir = words.next(),
+            "--allow-tests" => allow_tests = true,
+            _ => unreachable!("validated session option"),
+        }
+    }
+    #[cfg(not(unix))]
+    if allow_tests {
+        return Err(io::Error::other("--allow-tests requires Unix"));
+    }
+    let mut hub = match state_dir {
         None => SessionHub::default(),
         #[cfg(unix)]
-        Some(dir) => SessionHub::persistent(Path::new(&dir)).map_err(io::Error::other)?,
+        Some(dir) => SessionHub::persistent(Path::new(dir)).map_err(io::Error::other)?,
         #[cfg(not(unix))]
         Some(_) => return Err(io::Error::other("--state-dir requires Unix")),
     };
+    hub.allow_tests = allow_tests;
     if let Some(path) = socket {
         #[cfg(unix)]
-        return crate::daemon::run_sessions_with_hub(Path::new(&path), hub)
+        return crate::daemon::run_sessions_with_hub(Path::new(path), hub)
             .map_err(io::Error::other);
         #[cfg(not(unix))]
         return Err(io::Error::other(format!(

@@ -4,6 +4,8 @@
 
 mod checkpoint;
 pub mod protocol;
+#[cfg(unix)]
+pub(crate) mod runner;
 mod snapshot;
 #[cfg(unix)]
 mod storage;

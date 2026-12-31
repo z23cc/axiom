@@ -184,6 +184,7 @@ session ends.
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
 | `rebase` | `session` | Updated private `base_revision`, `source`, `files` and `cache_hits` |
+| `test` | `session` with server flag `--allow-tests` | Test results, candidate `digest` and `head_revision` |
 | `preview` | `session` | Candidate `revision`, `entry`, `source`, `files`, `digest` and the captured `head_revision` |
 | `commit` | `session`, optional unsigned integer `expected_head` and optional `expected_digest` | Published `revision` and `digest` |
 | `abort` | `session` | None |
@@ -306,6 +307,28 @@ Using only `expected_head` pins the shared revision and allows further
 edits to the private draft. Omitting both guards permits automatic replay.
 A digest requires a revision and exactly 64 lowercase hexadecimal digits.
 Malformed guards return `invalid_request` and leave the session available.
+
+### Test the candidate on the server
+
+Start `axiom sessions --allow-tests` on Unix, optionally with the socket
+and persistence flags. Enable this only for trusted code and clients.
+Each test request runs in a fresh worker process with a scratch working
+directory. The worker can still access host resources, including absolute
+paths and the network. This is not a security sandbox.
+
+After staging edits, send `{"op":"test","session":"review"}`. The server
+previews the combined candidate, including compatible concurrent updates.
+The request leaves the draft and head unchanged. Check **both** `ok`
+and `success`. A completed run returns `ok: true`, `total`, arrays of
+`passed`, `failures` and `empty`, and `success`. Success requires at
+least one test, no failures and no tests without checks. When successful,
+use the returned `head_revision` and `digest` as the two commit guards.
+A changed head requires testing a new candidate. The service still permits
+ordinary commits without tests.
+
+The default service rejects execution with `tests_disabled`. A worker
+error yields `test_error`. Preview errors have the same meaning as for
+`preview`.
 
 ### Test a preview from a local client
 
