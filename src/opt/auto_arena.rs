@@ -381,7 +381,7 @@ fn scan_expr_escape(e: &Expr, fn_name: &str, in_loop: bool, scan: &mut EscapeSca
                 return;
             }
             let (is_ctor, is_map_or_sb) = is_arena_ctor(receiver, method);
-            if is_ctor {
+            if is_ctor || is_str_alloc_call(receiver, method) {
                 if in_loop {
                     // Never allocate unboundedly inside a loop into a function-scoped arena.
                     scan.disqualified = true;
@@ -423,6 +423,18 @@ fn scan_expr_escape(e: &Expr, fn_name: &str, in_loop: bool, scan: &mut EscapeSca
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, v) in fields {
                 scan_expr_escape(v, fn_name, in_loop, scan);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            if in_loop {
+                scan.disqualified = true;
+                return;
+            }
+            scan.top_level_allocs += 1;
+            for part in parts {
+                if let FormatPart::Expr(expr) = part {
+                    scan_expr_escape(expr, fn_name, in_loop, scan);
+                }
             }
         }
         Expr::VecLit { elems, .. } => {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::opt::generic_types::unlabelled;
 use crate::opt::walk::each_expr;
 
 /// The functions that the condition of a type calls or passes on, each with that type.
@@ -128,11 +129,18 @@ impl<'m> Search<'m> {
         } else if self.visited.insert(&f.name) {
             self.path.push((f, called_by));
             for p in &f.params {
-                let TypeExpr::Named(ty) = &p.ty else {
+                // Match Refinements::conditions, including inherited preconditions.
+                let mut ty = unlabelled(&p.ty);
+                if matches!(&ty, TypeExpr::Named(name) if f.type_params.contains(name)) {
                     continue;
-                };
-                if let Some(&td) = self.aliases.get(ty.as_str()) {
+                }
+                for _ in 0..self.aliases.len() {
+                    let TypeExpr::Named(name) = &ty else { break };
+                    let Some(&td) = self.aliases.get(name.as_str()) else {
+                        break;
+                    };
                     self.follow(&td.predicate, Some(&td.name));
+                    ty = unlabelled(&td.base_ty);
                 }
             }
             for condition in &f.requires {

@@ -30,7 +30,6 @@ impl Checker<'_> {
                 ),
                 vec!["keep the resource outside the vector and store its index instead".into()],
             );
-            return;
         }
         self.keep_value(e, elem, f, env, in_contract);
     }
