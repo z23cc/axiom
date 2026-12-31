@@ -203,6 +203,21 @@ type, progress and whole-function checks as other relations. The
 [series benchmark](../bench/verification/series.md) compares the inferred
 source with separately supplied manual controls.
 
+### Accumulate a changing term
+
+For a zero-based counter, the three updates `sum += term; term += k; i += 1;`
+need two simultaneous facts. With initial values `base` and `first` they are
+
+```text
+term = first + i * k
+2 * (sum - base) + k * i = 2 * i * first + k * i²
+```
+
+If the term advances before the addition, the correction `k * i` moves to
+the right. The generator uses a positive integer literal step and cancels
+a factor of two for even steps. The existing proof checks still cover
+intermediate overflow and progress. See the [paired recurrence benchmark](../bench/verification/coupled.md).
+
 ### Conditional invariants from ICE samples
 
 For example, an index starts at zero, increments by one and counts only

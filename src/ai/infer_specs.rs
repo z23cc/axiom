@@ -15,6 +15,7 @@
 //! can be proved for an independent result under the same input constraints.
 
 mod affine;
+mod coupled;
 mod ice;
 mod series;
 
@@ -907,7 +908,8 @@ fn infer_while_invariants(
                 }
             }
             if single_loop && relations.len() < MAX_LOOP_RELATIONS {
-                let proposals = affine::candidates(function, index);
+                let mut proposals = affine::candidates(function, index);
+                proposals.extend(coupled::candidates(function, index));
                 // The verifier can already summarize some unannotated loops.
                 // Do not replace that proof with unnecessary explicit facts.
                 if invariants.is_empty()
