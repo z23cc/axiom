@@ -207,6 +207,64 @@ const PLACES: &[(&str, &str)] = &[
         "condition on element, +=",
         "let mut v: First = [1]; v[0] += x;",
     ),
+    // The last number that fits in the type for 50, and the next one for 1000.
+    ("u16 vec lit", "let v: Vec<u16> = [65535 + x / 1000];"),
+    (
+        "u16 vec push",
+        "let mut v = Vec<u16>.new(); v.push(65535 + x / 1000);",
+    ),
+    (
+        "u16 vec index",
+        "let mut v: Vec<u16> = [1]; v[0] = 65535 + x / 1000;",
+    ),
+    ("u32 vec lit", "let v: Vec<u32> = [4294967295 + x / 1000];"),
+    (
+        "u32 vec push",
+        "let mut v = Vec<u32>.new(); v.push(4294967295 + x / 1000);",
+    ),
+    (
+        "u32 vec set",
+        "let mut v: Vec<u32> = [1]; v.set(0, 4294967295 + x / 1000);",
+    ),
+    (
+        "u32 vec index",
+        "let mut v: Vec<u32> = [1]; v[0] = 4294967295 + x / 1000;",
+    ),
+    (
+        "u32 map set",
+        "let mut m: Map<u64, u32> = Map.new(); m.set(1, 4294967295 + x / 1000);",
+    ),
+    (
+        "u32 map index",
+        "let mut m: Map<u64, u32> = Map.new(); m[1] = 4294967295 + x / 1000;",
+    ),
+    (
+        "u32 vec in map",
+        "let mut m: Map<u64, Vec<u32>> = Map.new(); m.set(1, [4294967295 + x / 1000]);",
+    ),
+    (
+        "u32 vec in vec",
+        "let v: Vec<Vec<u32>> = [[4294967295 + x / 1000]];",
+    ),
+    (
+        "i32 vec lit",
+        "let i: i64 = if x > 100 { 2147483648 } else { 2147483647 }; let v: Vec<i32> = [i];",
+    ),
+    (
+        "i32 vec push, negative",
+        "let i: i64 = if x > 100 { -2147483649 } else { -2147483648 };
+         let mut v = Vec<i32>.new(); v.push(i);",
+    ),
+    (
+        "i32 vec index",
+        "let i: i64 = if x > 100 { 2147483648 } else { 2147483647 };
+         let mut v: Vec<i32> = [1]; v[0] = i;",
+    ),
+    (
+        "i32 map set, negative",
+        "let i: i64 = if x > 100 { -2147483649 } else { -2147483648 };
+         let mut m: Map<u64, i32> = Map.new(); m.set(1, i);",
+    ),
 ];
 
 fn effects(body: &str) -> &str {
@@ -232,6 +290,7 @@ fn refuses(engine: &str, name: &str) -> bool {
         | "vec of some"
         | "alias, vec in vec push"
         | "alias, vec in vec lit"
+        | "u32 vec in vec"
         | "a vector without a type" => engine == "Wasm",
         _ => false,
     }
@@ -1009,8 +1068,13 @@ fn a_loop_over_a_column_checks_each_row() {
 #[test]
 fn a_right_value_is_not_refused() {
     for (body, value) in [
-        // An element of a compact type is cut, as in a program without conditions.
+        // A vector keeps the low 8 bits of an `u8`. It checks the other small types, and gives back
+        // the last number that fits.
         ("let mut v: Vec<u8> = [1]; v.push(300); v[1]", 44),
+        (
+            "let v: Vec<u16> = [65535]; let w: Vec<u32> = [4294967295]; v[0] + w[0]",
+            4295032830,
+        ),
         (
             "let mut v: Vec<u8> = [1, 300]; v[0] = 301; v.set(1, 302); v[0] * 1000 + v[1]",
             45046,
