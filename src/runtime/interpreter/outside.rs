@@ -3,8 +3,8 @@
 use super::text::read_file;
 use super::*;
 use crate::backend::jit_rt::*;
+use crate::util::own_folder::Scratch;
 use std::ffi::{c_char, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A world has an empty disk and a network of its own, as the virtual HAL of the C runtime. Only
 /// `VirtualWorld::use_real_outside` gives it those of the user.
@@ -121,22 +121,24 @@ impl Outside {
         }
     }
 
-    fn with_path<R>(&mut self, path: &Text, f: impl FnOnce(*const c_char) -> R) -> R {
+    fn with_path<R>(
+        &mut self,
+        path: &Text,
+        f: impl FnOnce(*const c_char) -> Result<R, RuntimeFault>,
+    ) -> Result<R, RuntimeFault> {
         let Outside::Virtual(sim) = self else {
             return f(path.as_ptr());
         };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let nth = NEXT.fetch_add(1, Ordering::Relaxed);
-        let copy = std::env::temp_dir().join(format!("axiom-sim-{}-{nth}", std::process::id()));
-        let _ = match sim.files.get(path) {
-            Some(file) => std::fs::write(&copy, file.bytes()),
-            None => std::fs::remove_file(&copy),
-        };
+        let folder = Scratch::new().map_err(RuntimeFault::RuntimeError)?;
+        let copy = folder.path().join("file");
+        if let Some(file) = sim.files.get(path) {
+            std::fs::write(&copy, file.bytes())
+                .map_err(|e| RuntimeFault::RuntimeError(format!("{}: {e}", copy.display())))?;
+        }
         let name = CString::new(copy.as_os_str().as_encoded_bytes()).unwrap_or_default();
         let result = f(name.as_ptr());
         if let Ok(bytes) = std::fs::read(&copy) {
             sim.files.insert(path.clone(), Text::new(&bytes));
-            let _ = std::fs::remove_file(&copy);
         }
         result
     }
