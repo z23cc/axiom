@@ -197,6 +197,20 @@ fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
             "type Map = Map<I, I>; type I = u64;",
         ] {
             for command in ["check", "run"] {
+                let (out, err) = cli(&program(items), &[command], 1);
+                assert!(
+                    format!("{out}{err}").contains("built-in type"),
+                    "{command}: {items}\n{out}\n{err}"
+                );
+            }
+        }
+        for items in [
+            SELF_ALIAS,
+            BOX_ALIAS,
+            "type A = Vec<A>;",
+            "type A = Map<A, A>;",
+        ] {
+            for command in ["check", "run"] {
                 let (out, err) = cli(&program(items), &[command], 2);
                 assert!(
                     format!("{out}{err}").contains("[RECURSIVE_TYPE_ALIAS]"),

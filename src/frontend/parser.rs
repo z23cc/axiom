@@ -336,7 +336,7 @@ impl Parser {
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, span) = self.expect_binding("type parameter")?;
+                let (tp, span) = self.expect_type_binding("type parameter")?;
                 names.add(&tp, span)?;
                 type_params.push(tp);
                 if !self.eat(&TokenKind::Comma) {
@@ -416,6 +416,39 @@ impl Parser {
             });
         }
         Ok((name, span))
+    }
+
+    fn expect_type_binding(&mut self, label: &str) -> Result<(String, Span), ParseError> {
+        let (name, span) = self.expect_binding(label)?;
+        self.check_type_name(&name, span, label)?;
+        Ok((name, span))
+    }
+
+    // State tags also occupy type arguments. Built-in constructors such as
+    // Vec<u64> can reduce to the bare name internally.
+    fn check_type_name(&self, name: &str, span: Span, label: &str) -> Result<(), ParseError> {
+        let original = (self.original_name)(name);
+        if matches!(
+            original,
+            "i64"
+                | "u64"
+                | "f64"
+                | "bool"
+                | "str"
+                | "unit"
+                | "Vec"
+                | "Map"
+                | "Channel"
+                | "Key"
+                | "Tainted"
+                | "Secret"
+        ) {
+            return Err(ParseError {
+                message: format!("{label} cannot shadow built-in type `{original}`"),
+                span,
+            });
+        }
+        Ok(())
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {

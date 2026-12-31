@@ -311,14 +311,7 @@ impl Parser {
     pub(super) fn parse_type_alias(&mut self) -> Result<RefinementTypeDef, ParseError> {
         self.next_made_up = self.first_made_up;
         let start = self.bump().span; // contextual `type`
-        let (name, span) = self.expect_binding("refinement type name")?;
-        let original = (self.original_name)(&name);
-        if matches!(original, "i64" | "u64" | "f64" | "bool" | "str" | "unit") {
-            return Err(ParseError {
-                message: format!("type alias cannot shadow built-in type `{original}`"),
-                span,
-            });
-        }
+        let (name, _) = self.expect_type_binding("refinement type name")?;
         self.expect(&TokenKind::Eq, "'='")?;
         let base_ty = self.parse_type()?;
         let predicate = if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "where") {
@@ -338,7 +331,7 @@ impl Parser {
 
     pub(super) fn parse_trait(&mut self) -> Result<TraitDef, ParseError> {
         let span = self.bump().span; // contextual `trait`
-        let (name, _) = self.expect_binding("trait name")?;
+        let (name, _) = self.expect_type_binding("trait name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         let mut names = DistinctNames::new("method");
@@ -462,7 +455,7 @@ impl Parser {
 
     pub(super) fn parse_struct(&mut self) -> Result<StructDef, ParseError> {
         let span = self.expect(&TokenKind::Struct, "'struct'")?.span;
-        let (name, _) = self.expect_binding("struct name")?;
+        let (name, _) = self.expect_type_binding("struct name")?;
         self.check_type_params()?;
         let type_params = self.parse_type_params_opt()?;
         let fields = self.parse_fields()?;
@@ -481,7 +474,7 @@ impl Parser {
         durable: bool,
     ) -> Result<TableDef, ParseError> {
         let span = self.expect(&TokenKind::Table, "'table'")?.span;
-        let (name, _) = self.expect_binding("table name")?;
+        let (name, _) = self.expect_type_binding("table name")?;
         let fields = self.parse_fields()?;
         Ok(TableDef {
             tier,
@@ -499,7 +492,7 @@ impl Parser {
         } else {
             self.expect(&TokenKind::Enum, "'enum'")?.span
         };
-        let (name, _) = self.expect_binding(if is_linear {
+        let (name, _) = self.expect_type_binding(if is_linear {
             "typestate name"
         } else {
             "enum name"
@@ -511,29 +504,7 @@ impl Parser {
         let mut names = DistinctNames::new("variant");
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let (vname, vspan) = self.expect_ident("state variant name")?;
-            // State annotations occupy a type argument. Built-in constructors
-            // such as Vec<u64> can reduce to the bare name internally.
-            let tag = (self.original_name)(&vname);
-            if matches!(
-                tag,
-                "Vec"
-                    | "Map"
-                    | "Channel"
-                    | "Key"
-                    | "Tainted"
-                    | "Secret"
-                    | "i64"
-                    | "u64"
-                    | "f64"
-                    | "bool"
-                    | "str"
-                    | "unit"
-            ) {
-                return Err(ParseError {
-                    message: format!("choose a variant name other than the built-in type `{tag}`"),
-                    span: vspan,
-                });
-            }
+            self.check_type_name(&vname, vspan, "variant name")?;
             names.add(&vname, vspan)?;
             let fields = if self.check(&TokenKind::LBrace) {
                 self.parse_fields()?
@@ -708,7 +679,7 @@ impl Parser {
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, name_span) = self.expect_binding("type parameter")?;
+                let (tp, name_span) = self.expect_type_binding("type parameter")?;
                 names.add(&tp, name_span)?;
                 if self.eat(&TokenKind::Colon) {
                     loop {
