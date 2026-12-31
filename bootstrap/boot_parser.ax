@@ -129,10 +129,43 @@ fn parse_list(close: u64, what: str) -> u64
     head
 }
 
+// Keep the explicit type until checking, including the inactive payload.
+// Both spellings then share the same constructor and LLVM lowering.
+fn parse_result_literal() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let explicit = parse_result_payloads();
+    let _dot = expect(38, "`.` after the Result type");
+    let variant = expect(20, "`Ok` or `Err`");
+    let mut kind: u64 = 190;
+    if tok_is(variant, "Err") {
+        kind = 191;
+    } else if !tok_is(variant, "Ok") {
+        refuse_name(variant, "unknown Result variant ", "");
+    }
+    let _lb = expect(32, "`{`");
+    let field = expect(20, "a Result payload field");
+    if (kind == 190 && !tok_is(field, "value")) || (kind == 191 && !tok_is(field, "error")) {
+        refuse_name(field, "this variant has no field ", "");
+    }
+    let mut payload: u64 = 0;
+    if eat(35) {
+        payload = parse_expr();
+    } else {
+        payload = new_node(2, field, 0, 0, 0);
+    }
+    let _comma = eat(34);
+    let _rb = expect(33, "`}` after one Result field");
+    new_node(kind, variant, payload, explicit, 0)
+}
+
 fn parse_struct_literal() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
+    if tok_is(name, "Result") && peek_k() == 62 {
+        return parse_result_literal();
+    }
     let mut state: u64 = 0;
     if eat(38) {
         state = expect(20, "a state name");
@@ -567,10 +600,10 @@ fn result_payload(ty: u64, index: u64) -> u64 {
 fn parse_result_payloads() -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
-    let _lt = expect(62, "`<Record, Record>` after `Result`");
-    let ok = expect(20, "a struct name");
+    let _lt = expect(62, "`<T, E>` after `Result`");
+    let ok = expect(20, "a success type");
     let _comma = expect(34, "`,`");
-    let _err = expect(20, "a struct name");
+    let _err = expect(20, "an error type");
     let _gt = expect(64, "`>`");
     ok
 }
@@ -580,8 +613,10 @@ fn resolve_result(name: u64) -> u64
 {
     let ok = type_code(name);
     let err = type_code(name + 2);
-    if !is_struct_type(ok) || !is_struct_type(err) {
-        refuse(name, "Result requires two named structs in the self-hosted subset");
+    let records = is_struct_type(ok) && is_struct_type(err);
+    let enum_error = is_enum_type(err) && (is_struct_type(ok) || ok == 2 || ok == 3 || ok == 4);
+    if !records && !enum_error {
+        refuse(name, "Result requires two structs or a struct, u64, bool or str with an enum error");
     }
     4611686018427387904 + ok * 2147483648 + err
 }
@@ -1321,12 +1356,16 @@ fn has_secret_param(head: u64) -> bool
     false
 }
 
+fn contains_enum(ty: u64) -> bool {
+    is_enum_type(ty) || (is_result_type(ty) && is_enum_type(result_payload(ty, 2)))
+}
+
 fn has_enum_param(head: u64) -> bool
     uses { Params }
 {
     let mut p = head;
     while p != 0 {
-        if is_enum_type(Params[p].ty) {
+        if contains_enum(Params[p].ty) {
             return true;
         }
         p = Params[p].next;

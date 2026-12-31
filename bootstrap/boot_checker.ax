@@ -1136,8 +1136,8 @@ fn check_result_arm(arm: u64, input: u64, index: u64, want: u64) -> u64
     let mut ty = want;
     if want == 0 {
         ty = check_expr(value);
-        if ty != 2 && ty != 3 && !is_struct_type(ty) && !is_result_type(ty) {
-            refuse(AstNodes[value].tok, "a Result match must produce u64, bool, a struct or a Result");
+        if ty != 2 && ty != 3 && ty != 4 && !is_enum_type(ty) && !is_struct_type(ty) && !is_result_type(ty) {
+            refuse(AstNodes[value].tok, "a Result match must produce u64, bool, str, an enum, a struct or a Result");
         }
     } else {
         check_expr_type(value, want);
@@ -1155,7 +1155,7 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     let guard = AstNodes[nid].a;
     if kind == 193 {
         if !is_result_type(check_expr(guard)) {
-            refuse(AstNodes[guard].tok, "expected Result<Record, Record> for this match");
+            refuse(AstNodes[guard].tok, "expected Result<T, E> for this match");
         }
     } else if kind == 152 {
         let input = check_expr(guard);
@@ -1300,9 +1300,11 @@ fn expr_type(nid: u64) -> u64
         return check_operator(nid);
     }
     if k == 190 || k == 191 {
-        let ty = AstNodes[nid].ty;
-        if !is_result_type(ty) {
-            refuse_name(tok, "", " needs a Result<Record, Record> context");
+        let mut ty = AstNodes[nid].ty;
+        if AstNodes[nid].b != 0 {
+            ty = resolve_result(AstNodes[nid].b);
+        } else if !is_result_type(ty) {
+            refuse_name(tok, "", " needs a Result<T, E> context");
         }
         check_expr_type(AstNodes[nid].a, result_payload(ty, k - 189));
         return ty;
@@ -1908,12 +1910,12 @@ fn has_i64(fi: u64) -> bool
 fn has_enum(fi: u64) -> bool
     uses { Fns, Params, AstNodes }
 {
-    if is_enum_type(Fns[fi].ret) || has_enum_param(Fns[fi].param_head) {
+    if contains_enum(Fns[fi].ret) || has_enum_param(Fns[fi].param_head) {
         return true;
     }
     let mut n = Fns[fi].first_node;
     while n < Fns[fi].last_node {
-        if is_enum_type(AstNodes[n].ty) {
+        if contains_enum(AstNodes[n].ty) {
             return true;
         }
         n += 1;
@@ -2025,7 +2027,7 @@ fn check_fn(fi: u64)
     State[0].pure_ctx = 0;
     check_body(fi);
     check_state_flow(fi);
-    if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0 || Fns[fi].proof != 0) && has_enum(fi) {
+    if (Fns[fi].has_contract || Fns[fi].proof != 0) && has_enum(fi) {
         refuse(name, "contracts for functions using enums are not in the self-hosted subset");
     }
     close_scope(State[0].sym_start);
