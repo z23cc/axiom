@@ -58,8 +58,8 @@ struct Table { words: [u64; 512] }
 extern fn bare_volatile_write64(addr: u64, value: u64) -> unit uses { Ffi };
 fn _start() -> unit uses { Ffi } {
     let words: [u64; 512] = [0; 512];
-    let table = new Table { words: words };
-    bare_volatile_write64(4096, table.words[511]);
+    let root = new Table { words: words };
+    bare_volatile_write64(4096, root.words[511]);
 }
 "#,
     );
