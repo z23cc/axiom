@@ -216,6 +216,7 @@ fn build_methods()
 //   17 arena a=block                         20 block a=statements b=result|0
 //   30 table definition                      31 trait implementation
 //   40 struct definition a=fields in Params b=count c=layout check (0 fresh, 1 visiting, 2 done)
+//      d=contains str e=unsupported by prover f=next layout in SMT dependency order
 //   41 struct literal b=initializers in source order
 //   42 field initializer a=value f=field index
 //   43 field access a=name token b=next field|0 f=field index; head c=root type e=slot

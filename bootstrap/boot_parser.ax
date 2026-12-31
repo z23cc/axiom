@@ -1203,8 +1203,8 @@ fn parse_fields(is_struct: bool) -> u64
             let mut ty = type_code(tok);
             if tok_is(tok, "Option") && peek_k() == 62 {
                 ty = resolve_option(parse_option_payload());
-            } else if ty != 2 && ty != 3 && !is_struct_type(ty) {
-                refuse(tok, "only u64 and bool scalars, named structs and Option<Record> are supported as struct fields");
+            } else if ty != 2 && ty != 3 && ty != 4 && !is_struct_type(ty) {
+                refuse(tok, "only u64, bool, str, named structs and Option<Record> are supported as struct fields");
             }
             add_param(col, ty, count);
         } else {

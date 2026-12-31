@@ -795,6 +795,19 @@ fn append_record_layout(def: u64)
     AstNodes[0].e = def;
 }
 
+// A by-value copy still borrows the storage behind each string address.
+fn contains_str(ty: u64) -> bool
+    uses { AstNodes }
+{
+    if is_result_type(ty) {
+        return contains_str(result_payload(ty, 1)) || contains_str(result_payload(ty, 2));
+    }
+    if is_option_type(ty) {
+        return contains_str(option_payload(ty));
+    }
+    ty == 4 || (is_struct_type(ty) && AstNodes[struct_def(ty)].d != 0)
+}
+
 // A by-value layout must be acyclic, even if no function constructs it.
 fn check_struct_layout(def: u64)
     uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
@@ -816,7 +829,10 @@ fn check_struct_layout(def: u64)
         } else if is_struct_type(ty) {
             check_struct_layout(struct_def(ty));
         }
-        if ty == 3 || unsupported_proof_struct(ty) {
+        if contains_str(ty) {
+            AstNodes[def].d = 1;
+        }
+        if AstNodes[def].d != 0 || ty == 3 || unsupported_proof_struct(ty) {
             AstNodes[def].e = 1;
         }
         at += 1;
@@ -1694,10 +1710,10 @@ fn check_assignment(nid: u64)
     if ty == 5 || ty == 6 {
         refuse_name(tok, "", " is a container, and assigning one is not in the self-hosted subset");
     }
-    if ty == 4 && SymTab[sy].arenas < State[0].arenas {
+    let target_ty = check_expr(AstNodes[nid].a);
+    if SymTab[sy].arenas < State[0].arenas && contains_str(target_ty) {
         refuse_name(tok, "", " would keep a str from an `arena`, which is not in the self-hosted subset");
     }
-    let target_ty = check_expr(AstNodes[nid].a);
     check_expr_type(AstNodes[nid].c, target_ty);
     AstNodes[nid].e = SymTab[sy].slot;
 }
