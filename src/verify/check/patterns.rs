@@ -7,6 +7,8 @@ pub(super) struct Matched<'a> {
     pub(super) env: &'a BTreeMap<String, VarInfo>,
     /// Whether its type is only a guess.
     pub(super) guessed: bool,
+    /// Whether nobody wrote what the containers in it have.
+    pub(super) unwritten_elems: bool,
     pub(super) tainted: bool,
     pub(super) guarded: bool,
 }
@@ -123,6 +125,7 @@ impl Checker<'_> {
         };
         let mut var = self.new_part(ty);
         var.guessed = matched.guessed;
+        var.unwritten_elems = matched.unwritten_elems;
         self.note_value(&var, matched.value, f, matched.env);
         self.bind(env, name, var, f, span);
     }

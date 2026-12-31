@@ -1243,7 +1243,7 @@ impl Parser {
 }
 
 /// The names that a pattern binds. Each alternative of an or-pattern binds the same ones.
-fn pattern_binds(pat: &Pattern) -> Vec<&str> {
+pub(crate) fn pattern_binds(pat: &Pattern) -> Vec<&str> {
     match pat {
         Pattern::Bind(name) => vec![name],
         Pattern::Variant { bind, .. } => bind.iter().map(String::as_str).collect(),

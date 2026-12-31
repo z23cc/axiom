@@ -218,17 +218,18 @@ impl Desugar<'_> {
                 {
                     if let Some((index, binding)) = empty.remove(receiver) {
                         if method == "push" && args.len() == 1 {
-                            // Record both decisions so the checker can distinguish an inferred
-                            // word vector from one still relying on the default.
+                            // Any other type stays unwritten, so that the checker refuses a signed
+                            // value that comes later.
                             let signed = self
                                 .type_of(&args[0].expr, &[])
                                 .is_some_and(|ty| self.decls.types.is_i64(&ty));
-                            let ty =
-                                TypeExpr::Named(if signed { "Vec<i64>" } else { "Vec" }.into());
-                            if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
-                                *declared = Some(ty.clone());
+                            if signed {
+                                let ty = TypeExpr::Named("Vec<i64>".into());
+                                if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
+                                    *declared = Some(ty.clone());
+                                }
+                                self.env[binding].1 = Some(ty);
                             }
-                            self.env[binding].1 = Some(ty);
                         }
                     }
                 }

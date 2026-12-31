@@ -122,6 +122,89 @@ fn an_alias_or_branch_keeps_the_default_vector_element_type() {
     }
 }
 
+const NEG: &str = "fn neg(n: u64) -> i64 { let z: i64 = 0; z - n }
+    table It { n: u64 }
+    fn made() -> Vec<u64> { [1, 2] }
+    fn put(mut v: Vec<u64>) { v.push(neg(7)); }";
+
+/// It does not matter whether the vector has elements already.
+#[test]
+fn a_vector_without_a_written_type_takes_no_signed_value() {
+    for (vector, store) in [
+        ("Vec.zeroed(3)", "v.set(0, neg(7))"),
+        ("Vec.zeroed(0)", "v.push(neg(7))"),
+        ("Vec.with_capacity(3)", "v.push(neg(7))"),
+        ("Vec.with_capacity(3)", "v.push(a)"),
+        ("Vec.new(); v.push(1)", "v.set(0, neg(7))"),
+        ("Vec.new(); v.push(true)", "v.push(neg(7))"),
+        ("[1, 2]", "v.set(0, neg(7))"),
+        ("[1, 2]", "v.push(neg(7))"),
+        ("[1, 2]", "v[0] = neg(7)"),
+        ("[1, 2]", "v.push(a)"),
+        ("(0..3).collect()", "v.set(0, neg(7))"),
+        ("made().map(|x| x + 1).collect()", "v.set(0, neg(7))"),
+        ("if a < 0 { [1] } else { made() }", "v.push(neg(7))"),
+        (
+            "match Some([1]) { Some(p) => p, None => made() }",
+            "v.push(neg(7))",
+        ),
+        ("both.slice(0, 1)", "v.push(neg(7))"),
+        ("rows[0]", "v.push(neg(7))"),
+    ] {
+        let source = format!(
+            "module m {NEG}
+             fn main() -> i64 {{ let a: i32 = -7; let both = [1, 2]; let rows = [[1, 2], [3]];
+             let mut v = {vector}; {store}; v.get(0) / 2 }}"
+        );
+        engines::no_check(&source, "TYPE_MISMATCH", "a `Vec` holds u64, found i");
+    }
+}
+
+/// Only a sign gets lost in a `u64`.
+#[test]
+fn a_vector_without_a_written_type_takes_the_other_words() {
+    engines::agree_all(
+        "fn fill<T>(x: T) -> u64 { let mut v = Vec.new(); for i in 0..3 { v.push(x); } v.len() }",
+        "",
+        &[
+            ("let mut v = [1]; v.push(true); v.len()", 2),
+            (
+                "let mut v = Vec.new(); for i in 0..3 { v.push(i == 1); } v.len()",
+                3,
+            ),
+            (
+                "let a: u8 = 7; let mut v = Vec.with_capacity(3); for i in 0..3 { v.push(a); }
+                 v[0] + v[2]",
+                14,
+            ),
+            ("let a: u32 = 7; let mut v = [1]; v.set(0, a); v[0]", 7),
+            ("fill(5)", 3),
+        ],
+    );
+    // Wasm has no tables.
+    let keys = "module m
+        table It { n: u64 }
+        fn main() -> u64 uses { It } {
+            let mut v = Vec.new(); for i in 0..3 { v.push(It.insert(i)); }
+            let mut w = Vec.zeroed(2); w.set(1, It.insert(5));
+            It[v[2]].n * 10 + It[w[1]].n
+        }";
+    engines::runs(keys, engines::ALL, "25");
+}
+
+#[test]
+fn a_written_u64_keeps_the_bits_of_a_signed_value() {
+    let half = -7i64 as u64 / 2;
+    let turns = [
+        "let mut v: Vec<u64> = [1, 2]; v.push(neg(7)); v.get(2) / 2",
+        "let mut v: Vec<u64> = Vec.zeroed(3); v.set(2, neg(7)); v.get(2) / 2",
+        "let mut v = Vec<u64>.new(); v.push(neg(7)); v.get(0) / 2",
+        "let mut v = made(); v.push(neg(7)); v.get(2) / 2",
+        "let mut v = [1, 2]; put(mut v); v.get(2) / 2",
+    ];
+    engines::agree_all(NEG, "", &turns.map(|turn| (turn, half)));
+}
+
 #[test]
 fn an_alias_and_a_typed_branch_accept_unsigned_pushes() {
     let source = "module m
@@ -147,11 +230,6 @@ fn a_direct_push_or_annotation_keeps_the_chosen_integer_type() {
             ),
             (
                 "let mut v: Vec<u64> = []; for i in 0..3 { v.push(neg(7 + i)); }
-                 if v[0] > 0 { 1 } else { 0 }",
-                1,
-            ),
-            (
-                "let mut v = Vec.new(); v.push(0); v.set(0, neg(7));
                  if v[0] > 0 { 1 } else { 0 }",
                 1,
             ),

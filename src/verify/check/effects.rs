@@ -239,6 +239,8 @@ impl Checker<'_> {
         for (param, (ty, guessed)) in code.params.iter().zip(gets) {
             let mut var = self.new_var(ty.clone(), false, false, false);
             var.guessed = *guessed;
+            // A closure has no types for its parameters.
+            var.unwritten_elems = true;
             // It borrows its arguments, as each callback does.
             self.lent.insert(var.binding_id);
             env.insert(param.clone(), var);

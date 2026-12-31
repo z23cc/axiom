@@ -521,6 +521,7 @@ impl Parser {
 
 pub(crate) mod arrays;
 mod exprs;
+pub(crate) use exprs::pattern_binds;
 mod items;
 mod stmts;
 mod types;

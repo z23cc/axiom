@@ -21,6 +21,7 @@ mod races;
 mod scalar;
 mod signatures;
 mod statements;
+mod written;
 
 pub(crate) use elements::simple_vec_resource;
 pub(crate) use names::BUILT_IN;
@@ -117,7 +118,8 @@ struct VarInfo {
     /// Whether `ty` can be wrong: it comes from a parameter or the result of a closure in a
     /// variable, which are `u64` here whatever the calls pass.
     guessed: bool,
-    default_vec: bool,
+    /// Whether nobody wrote the type of the elements that it has. See `written`.
+    unwritten_elems: bool,
     match_bounds: Option<(i128, i128)>,
     mutable: bool,
     linear: bool,
@@ -1103,7 +1105,7 @@ impl Checker<'_> {
             binding_id: id,
             ty,
             guessed: false,
-            default_vec: false,
+            unwritten_elems: false,
             match_bounds: None,
             mutable,
             linear,

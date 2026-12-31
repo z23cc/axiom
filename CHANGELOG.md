@@ -6,7 +6,7 @@
 
 - Map snapshots and pair iteration preserve signed keys, signed values and booleans. Word vectors support pipelines and sorting in element order, including signed map snapshots. Signed pipelines and `wrapping_sum()` on `Vec<i64>` keep signed results. Use `any` or `filter` to search booleans and keys. Read values with a custom `drop` using `get`.
 - Read borrowed resources before replacing or removing map or vector elements. Later reads now fail with `DROP_EXPIRED_BORROW`. Final calls run before any cleanup they can observe. Independent calls retain tail recursion. Discarded block results are dropped at block exit, and the interpreter drops a `take self` receiver once.
-- When `Vec.new()` or `[]` has no annotation and its first use is outside a direct `push`, writes must fit the default `u64` element type. For signed elements, write `let mut v: Vec<i64> = Vec.new();`.
+- A vector gets `u64` elements when nothing in the program says what it holds, as in `Vec.zeroed(3)`, `Vec.with_capacity(3)`, `[1, 2]`, `(0..3).collect()` and a `Vec.new()` that a loop fills. Storing an `i64` or `i32` in it is now an error, because the sign would get lost. Write `let mut v: Vec<i64> = ...;` for signed elements, or `Vec<u64>` to keep the bits. Other values such as `Key<T>`, `bool` and `u8` go in as before.
 - The interpreter now preserves a struct passed to `insert` as the value of a table’s only column.
 - The lexer rejects a NUL byte in a string literal. Use `Vec<u8>` to store binary data.
 - A call such as `Foo.val()` is ambiguous when `Foo` names both a local binding and a type with an associated function `val`. Rename the local and update its instance calls.

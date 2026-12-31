@@ -2,40 +2,6 @@ use super::maps::KeyUse;
 use super::*;
 use crate::verify::expr_ty::{container_elem_ty, pipeline_elem_ty, vec_elem_ty};
 
-/// A name or branch result does not by itself decide the type of an empty vector.
-fn default_vec(value: &Expr, marked: &dyn Fn(&str) -> bool) -> bool {
-    let tail = |block: &Block| {
-        let Some(result) = block.tail.as_deref() else {
-            return false;
-        };
-        let mut locals = BTreeMap::<&str, bool>::new();
-        for stmt in &block.stmts {
-            if let Stmt::Let {
-                name, ty, value, ..
-            } = stmt
-            {
-                let default = ty.is_none()
-                    && default_vec(value, &|n| {
-                        locals.get(n).copied().unwrap_or_else(|| marked(n))
-                    });
-                locals.insert(name, default);
-            }
-        }
-        default_vec(result, &|n| {
-            locals.get(n).copied().unwrap_or_else(|| marked(n))
-        })
-    };
-    match value.transparent() {
-        Expr::Var(name, _) => marked(name),
-        Expr::TierRpc { body, .. } => tail(body),
-        Expr::IfExpr {
-            then_blk, else_blk, ..
-        } => tail(then_blk) || tail(else_blk),
-        Expr::Match { arms, .. } => arms.iter().any(|arm| default_vec(&arm.body, marked)),
-        value => crate::opt::shorthand::is_empty_vec(value),
-    }
-}
-
 impl Checker<'_> {
     fn check_discarded_result(&mut self, expr: &Expr, f: &FnDef) {
         match expr {
@@ -156,8 +122,7 @@ impl Checker<'_> {
                     && self.is_borrowed(value, env));
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
                 vi.guessed = guessed;
-                vi.default_vec = ty.is_none()
-                    && default_vec(value, &|n| env.get(n).is_some_and(|v| v.default_vec));
+                vi.unwritten_elems = ty.is_none() && self.has_unwritten_elems(value, env);
                 self.note_value(&vi, value, f, env);
                 self.bind(env, name, vi, f, *span);
             }
@@ -605,6 +570,7 @@ impl Checker<'_> {
                 let owned = !self.is_owned_heap_handle_ty(&elem_ty);
                 let mut vi = self.new_var(elem_ty, false, false, owned);
                 vi.guessed = Self::is_guess(iter, env);
+                vi.unwritten_elems = self.has_unwritten_elems(iter, env);
                 self.note_value(&vi, iter, f, env);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));

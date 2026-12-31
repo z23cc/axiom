@@ -503,7 +503,9 @@ Declare an `extern fn` with the number types of its C prototype: `i32` for `int`
 
 An unannotated vector of integer literals with a negative element, such as `[0, -8]`, infers `Vec<i64>`. A bare `Vec.new()` or `[]` can also infer this type when its first use is a direct `push` of an `i64` in the same block.
 
-Without an annotation or a direct first `push`, the element type defaults to `u64`. In that case `push`, `set` and indexed assignments require a value assignable to `u64`. An unannotated alias or block result keeps this restriction if any branch relies on the default, even when the branches use `Vec<u64>.new()`. For example, if a loop first pushes a negative number, declare `let mut v: Vec<i64> = Vec.new();` before the loop. To store the bits of a signed number with `push` or `set`, write `Vec<u64>` on the binding.
+Without an annotation or a direct first `push` of an `i64`, the element type defaults to `u64`. This holds for `Vec.new()`, `Vec.zeroed(n)`, `Vec.with_capacity(n)`, a literal such as `[1, 2]` and `collect()`, and for a variable, a branch or a slice that gets its vector from one of them. Storing an `i64` or `i32` in such a vector is a `TYPE_MISMATCH`, because the sign would get lost. Keys, booleans and unsigned numbers go in without an annotation.
+
+For signed elements, write the type on the binding, as in `let mut v: Vec<i64> = Vec.new();`. If the program says `Vec<u64>` in an annotation, a constructor, a parameter, a field or a result, then `push` and `set` keep the bits of a signed number.
 
 Vectors of `u64`, `i64`, `bool` and `Key<T>` use eight bytes per element. Sorting uses numeric order for integers, `false` before `true` for booleans and row number for keys. On an empty vector, `pop()` yields zero, `false` or the key for row zero. Check the length first when that value could also be an element.
 

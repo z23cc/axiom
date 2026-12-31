@@ -44,14 +44,10 @@ impl Checker<'_> {
             if Self::is_guessed_ty(&a.expr, &found, env) || Self::is_guess(vector, env) {
                 continue;
             }
-            let default_store = method != "contains"
-                && matches!(vector, Expr::Var(name, _) if env.get(name).is_some_and(|v| v.default_vec));
-            let fits = if default_store {
-                self.type_assignable(&found, elem)
-            } else {
-                self.vec_takes(&found, elem, method == "contains")
-            };
-            if !fits {
+            let compares = method == "contains";
+            if !self.vec_takes(&found, elem, compares)
+                || !compares && self.loses_sign((vector, elem), &found, env)
+            {
                 self.refuse_elem((vector, vec_ty), &found, f, a.span);
             }
         }
@@ -94,7 +90,7 @@ impl Checker<'_> {
                 };
                 match vector {
                     Expr::Var(name, _) if converts_to_elem(ty, &TypeExpr::U64) => {
-                        format!("write the element type of '{name}': `let mut {name}: Vec<{elem}> = Vec.new();`")
+                        format!("write the element type of '{name}': `let mut {name}: Vec<{elem}> = ...;`")
                     }
                     Expr::Var(name, _) => {
                         format!("make the vector with `let mut {name} = Vec<{elem}>.new();`")

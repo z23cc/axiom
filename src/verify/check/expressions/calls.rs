@@ -37,6 +37,7 @@ impl Checker<'_> {
                 value: scrutinee,
                 env: &base_env,
                 guessed: Self::is_guess(scrutinee, &base_env),
+                unwritten_elems: self.has_unwritten_elems(scrutinee, &base_env),
                 tainted: false,
                 guarded: arm.guard.is_some(),
             };
