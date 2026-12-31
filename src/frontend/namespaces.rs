@@ -480,8 +480,17 @@ impl<'p, 'a> Resolver<'p, 'a> {
         if self.program.has(self.module, name) {
             return vec![self.module];
         }
+        // Imported functions cannot capture constructor shorthand. Types still resolve normally.
+        let constructor = crate::opt::shorthand::enum_of(name).is_some();
         let imports = self.imports.iter().copied();
         imports
+            .filter(|m| {
+                !constructor
+                    || !matches!(
+                        self.program.definitions[*m].get(name),
+                        Some(Item::Fn(_) | Item::ExternFn(_))
+                    )
+            })
             .filter(|m| self.program.has(m, name) && !is_private(&self.program.files[*m].2, name))
             .collect()
     }

@@ -16,6 +16,9 @@ missing arm if the enum later gains a third state. A bare uppercase name
 such as `Shut` or `Shutt` is rejected. Use `_` only if every remaining
 case should have the same result.
 
+In expressions, qualify imported functions named `Some`, `None`, `Ok` or `Err`
+with the module prefix, for example `lib::Some(7)`. Local declarations still take precedence.
+
 The bare patterns `Some`, `None`, `Ok` and `Err` always select variants,
 even when a local variable has that name. Rename former uppercase catch-all
 bindings and their uses to lowercase. A bare lowercase pattern introduces a
