@@ -277,7 +277,14 @@ fn total() -> u64 { amount() }";
     assert!(compact["proof_rechecks"][0].is_null(), "{compact}");
     let full = mcp.report("axiom_check", json!({"source":source,"compact":false}));
     assert_eq!(full["proof_rechecks"][0]["result"], "AGREES", "{full}");
-    assert_eq!(full["symbols"].as_array().unwrap().len(), 2);
+    let functions: Vec<_> = full["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["kind"] == "fn")
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(functions, ["amount", "total"]);
     let focused = mcp.report(
         "axiom_check",
         json!({"source":source,"focus_symbols":["total"]}),
