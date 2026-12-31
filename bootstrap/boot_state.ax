@@ -81,6 +81,7 @@ table AstNodes {
     e: u64,
     f: u64,
     ty: u64,
+    mixed_signed: bool,
 }
 
 table ListItems {

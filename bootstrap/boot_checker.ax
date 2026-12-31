@@ -222,6 +222,14 @@ fn literal_magnitude(nid: u64) -> u64
     limit
 }
 
+// LLVM reinterprets a u64 in an i64 position. The integer prover can
+// share the same value only for a literal known to fit both domains.
+fn mixed_signed_operand(nid: u64) -> bool
+    uses { AstNodes }
+{
+    AstNodes[nid].ty == 2 && (AstNodes[nid].kind != 1 || AstNodes[nid].a > 9223372036854775807)
+}
+
 fn signed_context(nid: u64)
     uses { AstNodes }
 {
@@ -244,6 +252,9 @@ fn signed_context(nid: u64)
             AstNodes[nid].ty = 7;
         }
     }
+    if AstNodes[nid].ty == 7 {
+        AstNodes[nid].mixed_signed = mixed_signed_operand(l) || mixed_signed_operand(r);
+    }
 }
 
 // A u64 variable keeps its bits and its own arithmetic. Only a bare
@@ -251,12 +262,15 @@ fn signed_context(nid: u64)
 fn as_signed(nid: u64, shift_count: bool)
     uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
 {
-    if AstNodes[nid].kind == 1 && AstNodes[nid].a > 9223372036854775807 {
+    if AstNodes[nid].ty == 2 && AstNodes[nid].kind == 1 && AstNodes[nid].a > 9223372036854775807 {
         refuse(AstNodes[nid].tok, "integer literal is out of range for i64");
     }
     // A shift count is range-checked, but its calculation keeps its sign.
     if !shift_count {
         signed_context(nid);
+        if mixed_signed_operand(nid) {
+            AstNodes[nid].mixed_signed = true;
+        }
     }
 }
 
@@ -983,6 +997,9 @@ fn check_pure(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
+    if (ctx == 1 || ctx == 3) && k == 32 && AstNodes[AstNodes[nid].a].kind == 1 {
+        return;
+    }
     if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43) {
         return;
     }
@@ -1191,8 +1208,17 @@ fn expr_type(nid: u64) -> u64
         if ty != 2 && ty != 7 {
             refuse(tok, "unary `-` expects u64 or i64");
         }
-        if AstNodes[inner].kind == 1 && AstNodes[inner].a > 9223372036854775808 {
-            refuse(tok, "negative integer literal is out of range for i64");
+        if ty == 2 && AstNodes[inner].kind == 1 {
+            let magnitude = AstNodes[inner].a;
+            if magnitude > 9223372036854775808 {
+                refuse(tok, "negative integer literal is out of range for i64");
+            }
+            AstNodes[nid].kind = 1;
+            AstNodes[nid].a = 0;
+            if magnitude != 0 {
+                AstNodes[nid].a = 18446744073709551615 - magnitude + 1;
+            }
+            return 7;
         }
         signed_context(inner);
         return 7;
@@ -1348,6 +1374,18 @@ fn expr_type(nid: u64) -> u64
         refuse_kind(tok, k, " has no type");
     }
     let sy1 = sym_lookup(tok);
+    if sy1 == 0 && k == 43 && AstNodes[nid].b == 0 && tok_is(tok, "I64") {
+        let field = AstNodes[nid].a;
+        if !tok_is(field, "MIN") && !tok_is(field, "MAX") {
+            refuse(field, "expected I64.MIN or I64.MAX");
+        }
+        AstNodes[nid].kind = 1;
+        AstNodes[nid].a = 9223372036854775807;
+        if tok_is(field, "MIN") {
+            AstNodes[nid].a = 9223372036854775808;
+        }
+        return 7;
+    }
     if sy1 == 0 {
         refuse_name(tok, "undefined variable ", "");
     }
@@ -1862,9 +1900,6 @@ fn check_fn(fi: u64)
     check_state_flow(fi);
     if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0 || Fns[fi].proof != 0) && has_enum(fi) {
         refuse(name, "contracts for functions using enums are not in the self-hosted subset");
-    }
-    if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0) && has_i64(fi) {
-        refuse(name, "contracts for functions using i64 are not in the self-hosted subset");
     }
     close_scope(State[0].sym_start);
     Fns[fi].slots = State[0].slot;

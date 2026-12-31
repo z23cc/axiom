@@ -78,7 +78,7 @@ fn new_node(kind: u64, tok: u64, a: u64, b: u64, c: u64) -> u64
     uses { AstNodes }
 {
     let id = AstNodes.len();
-    let _k = AstNodes.insert(kind, tok, a, b, c, 0, 0, 0, 0);
+    let _k = AstNodes.insert(kind, tok, a, b, c, 0, 0, 0, 0, false);
     id
 }
 

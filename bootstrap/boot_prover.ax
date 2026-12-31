@@ -145,7 +145,14 @@ fn smt_term(nid: u64)
 {
     let k = AstNodes[nid].kind;
     if k == 1 {
-        Out.u64(AstNodes[nid].a);
+        let bits = AstNodes[nid].a;
+        if AstNodes[nid].ty == 7 && bits >= 9223372036854775808 {
+            Out.str("(- ");
+            Out.u64(18446744073709551615 - bits + 1);
+            Out.str(")");
+        } else {
+            Out.u64(bits);
+        }
     } else if k == 9 {
         if AstNodes[nid].a == 1 {
             Out.str("true");
@@ -263,7 +270,7 @@ fn smt_contract(call: u64, fi: u64, head: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let mut arg = AstNodes[call].b;
-    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3
+    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3 || Fns[fi].ret == 7
         || is_state_type(Fns[fi].ret) || is_struct_type(Fns[fi].ret);
     if arg != 0 || has_result {
         Out.str("(let (");
@@ -386,7 +393,11 @@ fn vc_open(nid: u64, guard: u64) -> u64
         }
         Out.str("(and ");
         smt_guard(guard);
-        if op == 40 || op == 42 {
+        if AstNodes[nid].ty == 7 {
+            Out.str("(<= (- 9223372036854775808) ");
+            smt_term(nid);
+            Out.str(" 9223372036854775807)");
+        } else if op == 40 || op == 42 {
             Out.str("(<= ");
             smt_term(nid);
             Out.str(" 18446744073709551615)");
@@ -620,6 +631,13 @@ fn declare_const(name: str, id: u64, ty: u64)
         Out.str(" 18446744073709551615))\n");
         return;
     }
+    if ty == 7 {
+        Out.str(" Int)\n(assert (<= (- 9223372036854775808) ");
+        Out.str(name);
+        Out.u64(id);
+        Out.str(" 9223372036854775807))\n");
+        return;
+    }
     Out.str(" Int)\n(assert (<= 0 ");
     Out.str(name);
     Out.u64(id);
@@ -650,7 +668,7 @@ fn prefix_loop(fi: u64) -> u64
     }
     let init = AstNodes[vec].c;
     let zero = AstNodes[counter].c;
-    if AstNodes[init].kind != 7 || AstNodes[init].d != 1 || AstNodes[init].ty != 5
+    if AstNodes[counter].ty != 2 || AstNodes[init].kind != 7 || AstNodes[init].d != 1 || AstNodes[init].ty != 5
         || !tok_is(AstNodes[init].a, "new") || AstNodes[zero].kind != 1 || AstNodes[zero].a != 0 {
         return 0;
     }
@@ -713,6 +731,34 @@ fn vc_prefix(fi: u64, loop_id: u64)
     close_parens(opened + 5);
 }
 
+fn unsupported_signed(nid: u64) -> bool
+    uses { AstNodes }
+{
+    if AstNodes[nid].mixed_signed || AstNodes[nid].ty == 19 {
+        return true;
+    }
+    if AstNodes[nid].kind == 3 && AstNodes[nid].ty == 7 {
+        return AstNodes[nid].a != 40 && AstNodes[nid].a != 41;
+    }
+    false
+}
+
+// Check before a caller can import a contract, including requires-only functions.
+fn check_signed_proof(fi: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, Io, Out, Console }
+{
+    if has_param_type(Fns[fi].param_head, 19) || Fns[fi].ret == 19 {
+        unproven(fi, ": the self-hosted prover cannot use Tainted<i64>");
+    }
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if unsupported_signed(nid) {
+            unproven(fi, ": i64 proofs support only checked addition, subtraction and comparisons without mixed signedness");
+        }
+        nid += 1;
+    }
+}
+
 // Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
 // it uses abstract call results. A proof is good only if each callee has a result, so each needs a
 // proof too, also without `ensures`.
@@ -728,8 +774,8 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if unsupported_struct_signature(fi) {
         unproven(fi, ": struct contracts require only u64 fields");
     }
-    if has_i64(fi) {
-        unproven(fi, ": the self-hosted prover cannot prove i64 arithmetic");
+    if !Fns[fi].has_contract {
+        check_signed_proof(fi);
     }
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
@@ -758,8 +804,8 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             unproven(fi, ": the self-hosted prover cannot use struct field assignments");
         }
         let vec_param = AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count;
-        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && !vec_param && !is_struct_type(AstNodes[nid].ty) {
-            unproven(fi, ": the self-hosted prover knows only u64, bool, u64 structs and borrowed Vec<u64> variables");
+        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && AstNodes[nid].ty != 7 && !vec_param && !is_struct_type(AstNodes[nid].ty) {
+            unproven(fi, ": the self-hosted prover knows only u64, i64, bool, u64 structs and borrowed Vec<u64> variables");
         }
         if k == 14 && AstNodes[nid].c == 0 && nid != prefix {
             unproven(fi, ": the self-hosted prover cannot use `while` without an `invariant`");
@@ -875,6 +921,9 @@ fn has_input(fi: u64) -> bool
 fn is_term(nid: u64, params: u64, binder: u64) -> bool
     uses { AstNodes, ListItems, Params }
 {
+    if unsupported_signed(nid) {
+        return false;
+    }
     let k = AstNodes[nid].kind;
     if k == 43 {
         return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].c);
@@ -930,7 +979,7 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
     if k == 25 {
         return is_term(AstNodes[nid].a, params, binder) && is_term(AstNodes[nid].b, params, binder) && is_term(AstNodes[nid].c, params, binder);
     }
-    k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3 || AstNodes[nid].ty == 5))
+    k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3 || AstNodes[nid].ty == 5 || AstNodes[nid].ty == 7))
 }
 
 // 0 proven, 1 a counterexample, 2 no answer.
@@ -978,6 +1027,9 @@ fn prove_all() -> u64
     let mut proven: u64 = 0;
     let mut fi: u64 = 0;
     while fi < concrete_count() {
+        if Fns[fi].has_contract {
+            check_signed_proof(fi);
+        }
         if Fns[fi].ens_head != 0 || Fns[fi].proof == 1 {
             Fns[fi].proof = 1;
             proven += 1;
