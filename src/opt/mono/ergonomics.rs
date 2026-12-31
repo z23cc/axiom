@@ -1037,14 +1037,31 @@ impl<'t> Locals<'t> {
         })
     }
 
-    /// Whether the variables that `block` declares itself are plain values, which need no `Drop` at
-    /// its end.
+    /// A marked expansion can join the surrounding statement if it owns
+    /// nothing. A scalar initializer can still borrow a temporary from a call.
     fn owns_nothing(&self, block: &Block) -> bool {
+        let marked = block
+            .stmts
+            .iter()
+            .any(|s| crate::opt::drop_pass::marker(s).is_some());
+        let plain = |value: &Expr| {
+            !marked
+                || only_reads(value, &|name| {
+                    self.vars
+                        .get(name)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|ty| self.types.is_container(ty))
+                })
+        };
         block.stmts.iter().all(|stmt| match stmt {
-            Stmt::Let { name, ty, .. } => {
+            _ if crate::opt::drop_pass::marker(stmt).is_some() => true,
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
                 let ty = (ty.as_ref()).or_else(|| self.vars.get(name)?.as_ref());
-                ty.is_some_and(|ty| self.is_scalar(ty))
+                ty.is_some_and(|ty| self.is_scalar(ty)) && plain(value)
             }
+            Stmt::ExprStmt { expr, .. } => plain(expr),
             _ => true,
         })
     }
@@ -1198,12 +1215,11 @@ fn lower_ergo_expr(
 ) {
     if let Some(block) = e.own_block() {
         lower_ergo_block(block, table_names, locals, bounds, counter, stats);
-        if locals.owns_nothing(block)
-            && !block
+        if locals.owns_nothing(block) {
+            // The enclosing hoist supplies the boundary, including for a tail.
+            block
                 .stmts
-                .iter()
-                .any(|s| crate::opt::drop_pass::marker(s).is_some())
-        {
+                .retain(|s| crate::opt::drop_pass::marker(s).is_none());
             hoist.append(&mut block.stmts);
             if let Some(tail) = block.tail.take() {
                 *e = *tail;
