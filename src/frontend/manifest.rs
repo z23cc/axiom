@@ -9,6 +9,7 @@ use toml::Table;
 pub struct Manifest {
     #[serde(default)]
     pub package: Package,
+    pub workspace: Option<Workspace>,
     #[serde(default)]
     pub capabilities: Capabilities,
     #[serde(default)]
@@ -18,7 +19,14 @@ pub struct Manifest {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Package {
+    pub version: Option<String>,
     pub name: Option<String>,
     pub entry: Option<toml::Value>,
     #[serde(flatten)]
@@ -35,13 +43,17 @@ pub struct Capabilities {
     unknown: Table,
 }
 
-/// `name = "path"` or `name = { path = "path", csg_hash = "#..." }`.
+/// A string is a local path. Tables select one source and may constrain its version.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Dependency {
     Path(String),
     Table {
         path: Option<String>,
+        git: Option<String>,
+        rev: Option<String>,
+        registry: Option<String>,
+        version: Option<String>,
         csg_hash: Option<String>,
         #[serde(flatten)]
         unknown: Table,
@@ -71,7 +83,7 @@ impl Manifest {
 
     /// The keys that nothing reads. A limit under a wrong key would limit nothing.
     pub fn unknown_keys(&self) -> Vec<String> {
-        const METADATA: [&str; 5] = ["version", "description", "authors", "license", "repository"];
+        const METADATA: [&str; 4] = ["description", "authors", "license", "repository"];
         let top = self.unknown.keys().cloned();
         let package = self.package.other.keys();
         let package = package.filter(|k| !METADATA.contains(&k.as_str()));

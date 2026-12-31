@@ -15,6 +15,7 @@ dependencies = [
  "ed25519-dalek",
  "num-bigint",
  "num-integer",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
