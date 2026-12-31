@@ -78,8 +78,8 @@ const PROOF_CACHE_HEADER: &str = concat!("axiom-proof-cache\t", env!("AXIOM_BUIL
 
 /// Second line of the cache file. A file that this user's compiler did not write, or wrote with
 /// another solver, is ignored and replaced, too.
-fn proof_cache_seal(entries: &str) -> Option<String> {
-    let sealed = cache_key::seal(format!("{PROOF_CACHE_HEADER}\n{entries}").as_bytes());
+fn proof_cache_seal(payload: &str) -> Option<String> {
+    let sealed = cache_key::seal(payload.as_bytes());
     sealed.map(|seal| to_hex(&seal))
 }
 
@@ -204,16 +204,27 @@ impl IncrementalDb {
     pub fn load_from_dir(root_dir: &Path) -> Self {
         let mut db = Self::new();
         let cache_file = root_dir.join(".axiom").join(PROOF_CACHE_FILE);
-        if let Ok(text) = fs::read_to_string(cache_file) {
-            let mut parts = text.splitn(3, '\n');
-            let (header, seal) = (parts.next(), parts.next());
-            let entries = parts.next().unwrap_or_default();
-            if header != Some(PROOF_CACHE_HEADER)
-                || seal.is_none()
-                || seal != proof_cache_seal(entries).as_deref()
-            {
+        if let Ok(mut text) = fs::read_to_string(cache_file) {
+            let Some(rest) = text
+                .strip_prefix(PROOF_CACHE_HEADER)
+                .and_then(|s| s.strip_prefix('\n'))
+            else {
+                return db;
+            };
+            let Some((seal, _)) = rest.split_once('\n') else {
+                return db;
+            };
+            let seal = seal.to_owned();
+            // Restore the signed payload in place, retaining the header newline.
+            let start = PROOF_CACHE_HEADER.len() + 1;
+            text.replace_range(start..start + seal.len() + 1, "");
+            if proof_cache_seal(&text).as_deref() != Some(seal.as_str()) {
                 return db;
             }
+            let entries = &text[start..];
+            let specs = Arc::make_mut(&mut db.last_spec_hashes);
+            let full = Arc::make_mut(&mut db.last_full_hashes);
+            let proofs = Arc::make_mut(&mut db.proof_cache);
             for line in entries.lines() {
                 let mut fields = line.split('\t');
                 let mut parts = [""; 6];
@@ -233,9 +244,9 @@ impl IncrementalDb {
                     };
                     let checked = parts[4].parse().unwrap_or(0);
                     let proven = parts[5].parse().unwrap_or(0);
-                    Arc::make_mut(&mut db.last_spec_hashes).insert(name.clone(), spec_hash.clone());
-                    Arc::make_mut(&mut db.last_full_hashes).insert(name.clone(), full_hash.clone());
-                    Arc::make_mut(&mut db.proof_cache).insert(
+                    specs.insert(name.clone(), spec_hash.clone());
+                    full.insert(name.clone(), full_hash.clone());
+                    proofs.insert(
                         Arc::new((name, full_hash.clone())),
                         Arc::new(CachedProof {
                             full_hash,
@@ -262,7 +273,8 @@ impl IncrementalDb {
     pub fn save_to_dir(&self, root_dir: &Path) -> Result<(), String> {
         let dir = root_dir.join(".axiom");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut entries = String::new();
+        let mut entries = format!("{PROOF_CACHE_HEADER}\n");
+        let start = entries.len();
         for (key, entry) in self.proof_cache.iter() {
             let name = &key.0;
             writeln!(
@@ -278,7 +290,7 @@ impl IncrementalDb {
             .expect("writing to a string is infallible");
         }
         let seal = proof_cache_seal(&entries).ok_or("no directory for the key of the cache")?;
-        let out = format!("{PROOF_CACHE_HEADER}\n{seal}\n{entries}");
+        entries.insert_str(start, &format!("{seal}\n"));
         // Atomic temp-file write + rename prevents torn reads under concurrent `axiom check`/`build`.
         let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(
@@ -286,7 +298,7 @@ impl IncrementalDb {
             std::process::id(),
             seq
         ));
-        fs::write(&tmp_path, out).map_err(|e| e.to_string())?;
+        fs::write(&tmp_path, entries).map_err(|e| e.to_string())?;
         let dst = dir.join(PROOF_CACHE_FILE);
         if let Err(e) = fs::rename(&tmp_path, &dst) {
             let _ = fs::remove_file(&tmp_path);
