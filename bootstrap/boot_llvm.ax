@@ -406,6 +406,49 @@ fn emit_store_slot(slot: u64, value: u64)
     Out.str("\n");
 }
 
+fn emit_bulk_call(tbl: u64, target: u64, args: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    if target == 3 {
+        let values = emit_args(args);
+        Out.str("  call void @ax.fill_seq(ptr ");
+        emit_table_col(tbl, 0);
+        Out.str(", ptr ");
+        emit_table_name(tbl, ".len, ptr ");
+        emit_table_name(tbl, ".cap, ");
+        emit_i64_list(values);
+        return 0;
+    }
+    // Evaluate each value once before loading the table: an argument may grow it.
+    let values = emit_args(ListItems[args].next);
+    let base = new_tmp();
+    Out.str("load ptr, ptr ");
+    emit_table_col(tbl, 0);
+    Out.str("\n");
+    let len = new_tmp();
+    Out.str("load i64, ptr ");
+    emit_table_name(tbl, ".len\n");
+    if target == 6 {
+        let total = new_tmp();
+        Out.str("call i64 @axiom_parallel_sum_u64(ptr ");
+        emit_tmp(base);
+        Out.str(", i64 ");
+        emit_tmp(len);
+        Out.str(")\n");
+        return total;
+    }
+    Out.str("  call void @ax.map(ptr ");
+    emit_tmp(base);
+    Out.str(", i64 ");
+    emit_tmp(len);
+    Out.str(", ");
+    if target == 5 {
+        Out.str("i64 1, ");
+    }
+    emit_i64_list(values);
+    0
+}
+
 fn emit_method_call(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -415,6 +458,9 @@ fn emit_method_call(nid: u64) -> u64
     if class == 5 {
         emit_print(nid);
         return 0;
+    }
+    if class == 3 && target >= 3 {
+        return emit_bulk_call(tbl, target, AstNodes[nid].b);
     }
     let args = emit_args(AstNodes[nid].b);
     if class == 1 {
@@ -919,6 +965,36 @@ fn emit_division(name: str, instruction: str, signed: bool)
     Out.str("  ret i64 %v\n}\n");
 }
 
+// The bootstrap links only the core runtime. Use CPU loops with wrapping i64
+// arithmetic for the values, and bound the row count by PTRDIFF_MAX / 8.
+fn emit_bulk_helpers()
+    uses { Out }
+{
+    Out.str("declare ptr @axiom_table_realloc_col(ptr, i64, i64, i64)\n");
+    Out.str("declare i64 @axiom_parallel_sum_u64(ptr, i64)\n");
+    Out.str("define internal void @ax.fill_seq(ptr %col, ptr %len, ptr %cap, i64 %n, i64 %start) {\nentry:\n");
+    Out.str("  %empty = icmp eq i64 %n, 0\n  br i1 %empty, label %done, label %check\ncheck:\n");
+    Out.str("  %old = load i64, ptr %len\n  %room = sub i64 1152921504606846975, %old\n");
+    Out.str("  %too_big = icmp ugt i64 %n, %room\n  br i1 %too_big, label %oom, label %reserve\noom:\n");
+    Out.str("  call void @axiom_fault(i32 5)\n  unreachable\nreserve:\n");
+    Out.str("  %end = add i64 %old, %n\n  %capacity = load i64, ptr %cap\n");
+    Out.str("  %fits = icmp ule i64 %end, %capacity\n  br i1 %fits, label %fill, label %grow\ngrow:\n");
+    Out.str("  %prev = load ptr, ptr %col\n  %new = call ptr @axiom_table_realloc_col(ptr %prev, i64 %capacity, i64 %end, i64 8)\n");
+    Out.str("  store ptr %new, ptr %col\n  store i64 %end, ptr %cap\n  br label %fill\nfill:\n");
+    Out.str("  %base = load ptr, ptr %col\n  %dst = getelementptr inbounds i64, ptr %base, i64 %old\n  br label %loop\nloop:\n");
+    Out.str("  %i = phi i64 [ 0, %fill ], [ %next, %loop ]\n  %p = getelementptr inbounds i64, ptr %dst, i64 %i\n");
+    Out.str("  %value = add i64 %start, %i\n  store i64 %value, ptr %p\n");
+    Out.str("  %next = add i64 %i, 1\n  %more = icmp ult i64 %next, %n\n  br i1 %more, label %loop, label %finish\nfinish:\n");
+    Out.str("  store i64 %end, ptr %len\n  br label %done\ndone:\n  ret void\n}\n\n");
+
+    Out.str("define internal void @ax.map(ptr %base, i64 %n, i64 %mul, i64 %add) {\nentry:\n");
+    Out.str("  %empty = icmp eq i64 %n, 0\n  br i1 %empty, label %done, label %loop\nloop:\n");
+    Out.str("  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n  %p = getelementptr inbounds i64, ptr %base, i64 %i\n");
+    Out.str("  %x = load i64, ptr %p\n  %product = mul i64 %x, %mul\n  %value = add i64 %product, %add\n");
+    Out.str("  store i64 %value, ptr %p\n  %next = add i64 %i, 1\n  %more = icmp ult i64 %next, %n\n");
+    Out.str("  br i1 %more, label %loop, label %done\ndone:\n  ret void\n}\n\n");
+}
+
 fn emit_llvm_prelude()
     uses { Methods, Out }
 {
@@ -986,6 +1062,9 @@ fn emit_llvm_module() -> u64
     StrPool.clear();
     let _c0 = CallTmps.insert(0, 0);
     emit_llvm_prelude();
+    if Tables.len() > 0 {
+        emit_bulk_helpers();
+    }
     let mut i: u64 = 0;
     while i < Tables.len() {
         emit_table(i);

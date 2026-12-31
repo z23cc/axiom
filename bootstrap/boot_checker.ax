@@ -335,6 +335,41 @@ fn check_variable_method(nid: u64, sy: u64) -> u64
     check_call(nid, AstNodes[nid].a, fi, AstNodes[nid].b, AstNodes[nid].c, Params[Fns[fi].param_head].next, Fns[fi].param_count - 1)
 }
 
+fn check_bulk_method(nid: u64, tbl: u64, target: u64, arity: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let meth = AstNodes[nid].a;
+    let col = Tables[tbl].col_head;
+    if Tables[tbl].col_count != 1 || Params[col].ty != 2 {
+        refuse_name(meth, "", " requires a table with a single u64 column in the self-hosted subset");
+    }
+    if AstNodes[nid].c != arity {
+        refuse_name(meth, "", " is called with another number of arguments than it has parameters");
+    }
+    let mut cur = AstNodes[nid].b;
+    if target != 3 {
+        // A column selector names a field even if a local has the same name.
+        let selector = ListItems[cur].node_id;
+        let tok = AstNodes[selector].tok;
+        if AstNodes[selector].kind != 2 {
+            refuse(tok, "expected a column name");
+        }
+        if !same_tok(tok, Params[col].name_tok) {
+            refuse_name(tok, "the table has no column ", "");
+        }
+        cur = ListItems[cur].next;
+    }
+    while cur != 0 {
+        check_expr_type(ListItems[cur].node_id, 2);
+        cur = ListItems[cur].next;
+    }
+    AstNodes[nid].e = target;
+    if target == 6 {
+        return 2;
+    }
+    1
+}
+
 fn check_table_method(nid: u64, tbl: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -348,6 +383,18 @@ fn check_table_method(nid: u64, tbl: u64) -> u64
         check_args(meth, args, count, Tables[tbl].col_head, Tables[tbl].col_count);
         AstNodes[nid].e = 2;
         return 100 + tbl;
+    }
+    if tok_is(meth, "fill_seq") {
+        return check_bulk_method(nid, tbl, 3, 2);
+    }
+    if tok_is(meth, "map_gpu") {
+        return check_bulk_method(nid, tbl, 4, 3);
+    }
+    if tok_is(meth, "add_all") {
+        return check_bulk_method(nid, tbl, 5, 2);
+    }
+    if tok_is(meth, "sum") {
+        return check_bulk_method(nid, tbl, 6, 1);
     }
     check_args(meth, args, count, 0, 0);
     if tok_is(meth, "len") {
