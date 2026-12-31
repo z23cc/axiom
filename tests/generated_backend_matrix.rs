@@ -4,6 +4,8 @@
 //! `AXIOM_MATRIX_SEED=9 AXIOM_MATRIX_CASES=1 cargo test --test generated_backend_matrix`.
 //! Only a missing executable or an unsupported JIT host skips its own backend.
 
+#[path = "generated_backend_matrix/compositions.rs"]
+mod compositions;
 #[path = "support/engines.rs"]
 mod engines;
 #[path = "generated_backend_matrix/generator.rs"]
@@ -26,6 +28,9 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 fn matrix(backend: &str, run: impl Fn(&str) -> String) {
+    if env::var_os("AXIOM_COMPOSITIONS").is_some() {
+        return compositions::check(backend, run);
+    }
     let first = setting("AXIOM_MATRIX_SEED", 0);
     let count = setting("AXIOM_MATRIX_CASES", 16);
     assert!(count > 0, "AXIOM_MATRIX_CASES must be positive");

@@ -77,3 +77,15 @@ individual values in a solver model.
 
 The ordinary Rust test suite checks the inventory on both CI platforms.
 The macOS job also runs the CLI matrix including the Apple Silicon JIT.
+
+## Scalar function composition
+
+Run the full product separately from random seeds with
+`AXIOM_COMPOSITIONS=1 cargo test --locked --test generated_backend_matrix -- --nocapture`.
+Look for 32 outer functions per backend and check for SKIP lines on hosts
+missing Node, clang or a supported JIT. Each module checks one outer function
+and all 32 inner functions composed with it at every input from 0 to 15.
+Expected values come from independently specified tables in compositions.json.
+A nonzero return encodes 1 + 16 * slot + input. Slots 0–31 identify composed
+calls, 32–63 standalone inner calls and 64 the standalone outer call.
+This measures 1,024 scalar call pairs in 32 modules, not arbitrary syntax trees.
