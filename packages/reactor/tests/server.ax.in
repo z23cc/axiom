@@ -1,0 +1,29 @@
+module server
+import reactor;
+
+fn main() -> u64 uses { Ffi, Net, Io, Console } {
+    let server = TlsServer.listen(0, Io.arg(1), Io.arg(2));
+    let scope = Cancellation.root();
+    if server.port() == 0 { Io.exit(1); }
+    if server.wait_for(scope, 20) != 0 || server.status() != 1 { Io.exit(2); }
+    let cancelled = scope.child();
+    cancelled.cancel();
+    if server.wait_for(cancelled, 10000) != 0 || server.status() != 2 { Io.exit(3); }
+
+    Console.print("port", server.port());
+    let mut served = 0;
+    while served < 4 {
+        let version = server.wait_for(scope, 10000);
+        if version == 0 {
+            Console.print("wait failed", server.status());
+            Io.exit(4);
+        }
+        let method = sanitize(server.method());
+        let path = sanitize(server.path());
+        let body = sanitize(server.body());
+        if !server.reply(201, f"{version} {method} {path} {body}") { Io.exit(5); }
+        served = served + 1;
+    }
+    if !server.shutdown(2000) { Io.exit(6); }
+    0
+}
