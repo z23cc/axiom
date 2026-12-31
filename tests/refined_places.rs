@@ -458,7 +458,10 @@ fn ends(name: &str, source: &str) -> Vec<(&'static str, Option<String>, String)>
     );
     let root = folder(name);
     for (engine, build) in native_engines() {
-        build(&module, &root.join(engine)).unwrap();
+        if let Err(refused) = build(&module, &root.join(engine)) {
+            found.push((engine, None, format!("refused: {refused}")));
+            continue;
+        }
         let (status, out, err) = support::process::run(Command::new(engine), &root);
         let mut lines: Vec<_> = out.lines().collect();
         let end = match status.code() {
@@ -561,6 +564,229 @@ fn a_function_checks_its_result_and_what_it_writes() {
         assert_eq!(f.status, VerifyStatus::ProofFailed, "{function}: {f:?}");
         let fault = &f.counterexample.as_ref().unwrap().fault;
         assert_eq!(fault, "refinement_violated(Pct)", "{function}");
+    }
+}
+
+/// Whole programs, where the names, the types and the contract of `f` count: the name, the
+/// declarations with `f`, what `main` does with `X`, and what it gives for a right value.
+const PROGRAMS: &[(&str, &str, &str, &str)] = &[
+    (
+        "a variable with the name of a part",
+        "struct B<T> { v: T }
+         fn box(x: u64) -> B<u64> { B<u64> { v: x } }
+         fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 999 } {
+             let b_v: u64 = 999; let b: B<Pct> = box(x); b_v
+         }",
+        "f(X)",
+        "999",
+    ),
+    (
+        "a method of a part of a result",
+        "struct P { a: u64, b: u64 }
+         type PP = P where self.a <= self.b;
+         struct Q { p: PP }
+         impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
+         fn make(mut n: u64) -> Q requires { n < 100 } ensures |r| { n == old(n) + 1 } {
+             n += 1; Q { p: P { a: 1, b: 100 } }
+         }
+         fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 1 } {
+             let mut n: u64 = 0; make(mut n).p.inc(x); n
+         }",
+        "f(X)",
+        "1",
+    ),
+    (
+        "an option in an option",
+        "fn two(x: u64) -> Option<Option<u64>> { Some(Some(x)) }
+         fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
+             let o: Option<Option<Pct>> = two(x); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        "a struct in a struct",
+        "struct B<T> { v: T }
+         fn two(x: u64) -> B<B<u64>> { B<B<u64>> { v: B<u64> { v: x } } }
+         fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
+             let b: B<B<Pct>> = two(x); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        "a tuple in a tuple",
+        "fn two(x: u64) -> (u64, (u64, u64)) { (1, (x, 2)) }
+         fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
+             let t: (u64, (Pct, u64)) = two(x); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        // The type parameter hides the table with its name.
+        "a row with a generic column",
+        "struct B<Tab> { v: Tab }
+         table Tab { b: B<Pct>, d: u64 }
+         struct Row { b: B<u64>, d: u64 }
+         fn f(x: u64) -> u64 uses { Tab } requires { x <= LIMIT } ensures |r| { r == 0 } {
+             Tab.insert(Row { b: B<u64> { v: x }, d: 1 }); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        "unwrap_or",
+        "fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
+             let o: Option<Pct> = None; let y = o.unwrap_or(x); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        "an argument of a type parameter",
+        "fn wrap<T>(witness: Option<T>, x: T) -> Option<T> { Some(x) }
+         fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
+             let o: Option<Pct> = None; let p: Option<Pct> = wrap(o, x); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        "the only column is a struct",
+        "struct P { a: u64, b: u64 }
+         type PP = P where self.a <= self.b;
+         table Tab { p: PP }
+         fn f(x: u64) -> u64 uses { Tab } requires { x <= LIMIT } ensures |r| { r == 0 } {
+             Tab.insert(P { a: x, b: 100 }); 0
+         }",
+        "f(X)",
+        "0",
+    ),
+    (
+        "the end of a body",
+        "struct B<T> { v: T }
+         fn box(x: u64) -> B<u64> { B<u64> { v: x } }
+         fn f(x: u64) -> B<Pct> requires { x <= LIMIT } ensures |r| { r.v == x } { box(x) }",
+        "f(X).v",
+        "50",
+    ),
+    (
+        "a handler and no contract",
+        "effect Ask { fn ask(x: u64) -> Pct; }
+         fn f(x: u64) -> u64 { handle Ask.ask(x) with Ask { ask(y) => y } }",
+        "f(X)",
+        "50",
+    ),
+    (
+        "`?` returns an error",
+        "fn no(x: u64) -> Result<u64, u64> { Err(x) }
+         fn f(x: u64) -> Result<u64, Pct> requires { x <= LIMIT } ensures |r| { true } {
+             let v = no(x)?; Ok(v)
+         }",
+        "match f(X) { Ok(v) => 7, Err(e) => e }",
+        "50",
+    ),
+    (
+        "`?` returns None",
+        "type Just = Option<u64> where self != None;
+         fn some(x: u64) -> Option<u64> { if x <= 100 { Some(x) } else { None } }
+         fn f(x: u64) -> Just requires { x <= LIMIT } { let v = some(x)?; Some(v + 1) }",
+        "match f(X) { Some(v) => v, None => 7 }",
+        "51",
+    ),
+    (
+        "a union",
+        "fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
+             let u: Pct | str = x; 0
+         }",
+        "f(X)",
+        "0",
+    ),
+];
+
+#[test]
+fn a_program_checks_the_places_that_its_shape_can_hide() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let mut differences = Vec::new();
+    for (nth, (name, source, main, right)) in PROGRAMS.iter().enumerate() {
+        let (right_status, wrong_status, wrong) = match *name {
+            // The call writes to a copy, which nothing reads.
+            "a method of a part of a result" => {
+                (VerifyStatus::Proven, VerifyStatus::Proven, *right)
+            }
+            // No proof follows these.
+            "the only column is a struct" | "a handler and no contract" | "`?` returns None" => (
+                VerifyStatus::FallbackSim,
+                VerifyStatus::FallbackSim,
+                "assertion failed",
+            ),
+            _ => (
+                VerifyStatus::Proven,
+                VerifyStatus::ProofFailed,
+                "assertion failed",
+            ),
+        };
+        // The other engines refuse these.
+        let interpreter_only = [
+            "a method of a part of a result",
+            "a row with a generic column",
+            "the only column is a struct",
+        ]
+        .contains(name);
+        let uses = if source.contains("table Tab") {
+            "uses { Tab }"
+        } else {
+            ""
+        };
+        for (x, status, end) in [("50", right_status, *right), ("1000", wrong_status, wrong)] {
+            let source = format!(
+                "module m type Pct = u64 where self <= 100; {} fn main() -> u64 {uses} {{ {} }}",
+                source.replace("LIMIT", x),
+                main.replace('X', x)
+            );
+            let found = verify_module(&parse_module(&source).unwrap());
+            let f = found.iter().find(|v| v.fn_name == "f").unwrap();
+            let fault = f.counterexample.as_ref().map_or("", |c| &c.fault);
+            let is_place = fault.starts_with("refinement_violated");
+            if f.status != status || is_place != (status == VerifyStatus::ProofFailed) {
+                differences.push(format!("{name}, {x}: {:?} {fault}", f.status));
+            }
+            let mut found = ends(&format!("program{nth}"), &source);
+            if interpreter_only {
+                for (engine, _, end) in found.drain(1..) {
+                    if end == "assertion failed" || end.parse::<u64>().is_ok() {
+                        differences.push(format!("{name}, {x}, {engine} runs it: {end}"));
+                    }
+                }
+            } else {
+                let code = "let end; try { end = main().toString(); } catch (e) {
+                    end = e instanceof WebAssembly.RuntimeError ? 'assertion failed' : String(e);
+                } process.stdout.write(end);";
+                found.push(("Wasm", None, engines::wasm(&source, code)));
+            }
+            for (engine, _, found) in found {
+                if found != end {
+                    differences.push(format!("{name}, {x}, {engine}: {found}"));
+                }
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn a_number_for_a_column_of_a_union_or_a_vector_is_refused() {
+    for ty in ["Pct | str", "Vec<Pct>"] {
+        let source = format!(
+            "module m type Pct = u64 where self <= 100; table T {{ c: {ty} }}
+             fn main() -> u64 uses {{ T }} {{ T.fill_seq(3, 100); 0 }}"
+        );
+        let check = axiom::check::check_module(&parse_module(&source).unwrap());
+        let errors = check.diagnostics.iter().filter(|d| d.severity == "ERROR");
+        let codes: Vec<_> = errors.map(|d| &d.code[..]).collect();
+        assert_eq!(codes, ["UNCHECKED_COLUMN_WRITE"], "{ty}");
     }
 }
 
