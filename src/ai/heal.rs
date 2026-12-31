@@ -120,17 +120,10 @@ fn autofix_actions(fixed: &AutoFixReport, target: &str) -> Vec<HealAction> {
 }
 
 fn spec_actions(inferred: &[InferredClause]) -> impl Iterator<Item = HealAction> + '_ {
-    inferred.iter().map(|c| {
-        let basis = if c.z3_proven {
-            "Z3 proven"
-        } else {
-            "assumed, every caller in these files meets it"
-        };
-        HealAction {
-            stage: "infer-specs".into(),
-            target: c.fn_name.clone(),
-            detail: format!("{} {{ {} }} ({basis})", c.kind, c.clause),
-        }
+    inferred.iter().map(|c| HealAction {
+        stage: "infer-specs".into(),
+        target: c.fn_name.clone(),
+        detail: format!("{} {{ {} }} ({})", c.kind, c.clause, c.basis()),
     })
 }
 

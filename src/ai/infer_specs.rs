@@ -35,6 +35,17 @@ pub struct InferredClause {
     pub z3_proven: bool,
 }
 
+impl InferredClause {
+    /// Why this clause may be written.
+    pub fn basis(&self) -> &'static str {
+        if self.z3_proven {
+            "Z3 proven"
+        } else {
+            "assumed: the callers in this project meet it, other projects were not searched"
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InferSpecsReport {
     pub contract_strength: Option<Vec<strength::Assessment>>,
@@ -1333,12 +1344,13 @@ pub fn render_workspace_infer_specs_json(rep: &WorkspaceInferSpecsReport) -> Str
                 .map(|s| json::esc(s))
                 .unwrap_or_else(|| "null".into());
             format!(
-                "{{\"fn\":{},\"file\":{},\"kind\":{},\"clause\":{},\"z3_proven\":{}}}",
+                "{{\"fn\":{},\"file\":{},\"kind\":{},\"clause\":{},\"z3_proven\":{},\"basis\":{}}}",
                 json::esc(&c.fn_name),
                 fpath,
                 json::esc(&c.kind),
                 json::esc(&c.clause),
-                c.z3_proven
+                c.z3_proven,
+                json::esc(c.basis())
             )
         })
         .collect();
@@ -1364,11 +1376,12 @@ pub fn render_infer_specs_json(rep: &InferSpecsReport) -> String {
         .iter()
         .map(|c| {
             format!(
-                "{{\"fn\":{},\"kind\":{},\"clause\":{},\"z3_proven\":{}}}",
+                "{{\"fn\":{},\"kind\":{},\"clause\":{},\"z3_proven\":{},\"basis\":{}}}",
                 json::esc(&c.fn_name),
                 json::esc(&c.kind),
                 json::esc(&c.clause),
-                c.z3_proven
+                c.z3_proven,
+                json::esc(c.basis())
             )
         })
         .collect();

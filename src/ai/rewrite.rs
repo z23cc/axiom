@@ -4,10 +4,11 @@
 
 use crate::ai::evidence;
 use crate::ast::*;
+use crate::check::check_module;
 use crate::fmt;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_module;
-use crate::workspace::load_workspace;
+use crate::workspace::{load_workspace, Sources};
 use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::io::Write;
@@ -715,6 +716,10 @@ pub fn write_sources(
     let known = changes.iter().map(|c| c.path);
     let known = known.chain(checked.iter().copied());
     let known: Vec<PathBuf> = known.filter_map(|p| p.canonicalize().ok()).collect();
+    let mut sources = Sources::disk();
+    for change in changes {
+        sources.insert(change.path, change.new.to_owned());
+    }
     for SourceChange { path, old, new } in changes {
         if old == new {
             continue;
@@ -731,7 +736,7 @@ pub fn write_sources(
         if staged.iter().any(|(_, _, s)| s.target == stage.target) {
             return Err(refuse("there are two changes for this file".into()));
         }
-        unchecked_callers(root, &stage.target, old, new, &known).map_err(refuse)?;
+        unmet_in_callers(root, &stage.target, old, new, &sources, &known).map_err(refuse)?;
         staged.push((path, old, stage));
     }
     let mut written: Vec<(&Path, &str)> = Vec::new();
@@ -752,12 +757,13 @@ pub fn write_sources(
 }
 
 /// An error if a function of the file `path` gets a precondition, and a file that is not `known`
-/// imports this file and uses the function.
-fn unchecked_callers(
+/// imports this file and is not proven to meet it. `sources` has the new texts.
+fn unmet_in_callers(
     root: Option<&Path>,
     path: &Path,
     old: &str,
     new: &str,
+    sources: &Sources,
     known: &[PathBuf],
 ) -> Result<(), String> {
     let stronger = evidence::strengthened(&parse(old)?, &parse(new)?);
@@ -787,16 +793,27 @@ fn unchecked_callers(
         let Some(name) = words.find(|word| stronger.contains(*word)) else {
             continue;
         };
-        // An import can come through another file. Nobody knows what a file with an error imports.
-        let imports = load_workspace(&file).map_or(true, |loaded| {
-            let mut files = loaded.files.values();
-            files.any(|(file, _, _)| file == path)
-        });
-        if imports {
-            return Err(format!(
-                "`{name}` would get a precondition, and nobody has checked the calls in '{}'",
-                file.display()
-            ));
+        let refuse = |why: &str| {
+            let file = file.display();
+            Err(format!(
+                "`{name}` would get a precondition, and {why} '{file}'"
+            ))
+        };
+        const BROKEN: &str = "nobody can check the calls in the broken file";
+        // Nobody knows what a file with an error imports.
+        let (Ok(before), Ok(after)) = (load_workspace(&file), sources.load(&file)) else {
+            return refuse(BROKEN);
+        };
+        // An import can come through another file.
+        if !before.files.values().any(|(file, _, _)| file == path) {
+            continue;
+        }
+        if check_module(&after.merged).has_errors() {
+            return refuse(BROKEN);
+        }
+        let stronger = evidence::strengthened(&before.merged, &after.merged);
+        if !evidence::unmet_preconditions(&after.merged, &stronger).is_empty() {
+            return refuse("no proof shows that it holds for the calls in");
         }
     }
     Ok(())

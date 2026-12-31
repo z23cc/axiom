@@ -31,11 +31,11 @@ fn write_source(path: &Path, old: &str, new: &str) {
 }
 
 /// What is known about a clause that is not proven.
-fn basis(clause: &crate::infer_specs::InferredClause) -> &'static str {
+fn basis(clause: &crate::infer_specs::InferredClause) -> String {
     if clause.z3_proven {
-        ""
+        String::new()
     } else {
-        " (assumed: every caller in these files meets it)"
+        format!(" ({})", clause.basis())
     }
 }
 
