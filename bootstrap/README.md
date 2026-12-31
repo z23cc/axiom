@@ -11,7 +11,7 @@ The rebuilt compiler runs `--verify-only` on its own source. This checks
 explicit contracts and rejects unproved preconditions at call sites. It does
 not prove correctness of functions without contracts.
 
-After six examples run and the rejection and contract tests pass, the script
+After seven examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -68,9 +68,11 @@ Ordinary functions can pass and return enum values. A function-tail
 `match` must list every variant exactly once. The selected arm computes
 its result before local vectors are released.
 
-Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all` and
-`sum`. The bootstrap compiler runs these operations on the CPU, including
-`map_gpu`. The ten-million-row example checks the numeric result only.
+Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all`,
+`sum` and `gpu_apply`. The bootstrap compiler runs these operations on the
+CPU. A pure `@gpu` function takes one or two `u64` arguments and returns
+a `u64`. Each row is checked against its preconditions at runtime when the
+verifier cannot prove them. The ten-million-row example checks the numeric result only.
 
 ## Seed provenance
 
