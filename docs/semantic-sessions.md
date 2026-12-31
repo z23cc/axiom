@@ -34,6 +34,11 @@ renames it over the checkpoint and syncs the directory. Reads of the head
 can wait for that write. This keeps only the latest revision. Maintain
 separate backups if you need history.
 
+An interrupted write can leave a private `.checkpoint-<pid>-<id>.tmp`
+file containing source text. Recovery ignores these files. With the
+server stopped, inspect and remove only confirmed leftovers to reclaim
+space. Keep `checkpoint.json` intact.
+
 A save failure returns `storage_error` and leaves the in-memory head
 unchanged. A failed commit still consumes its session. If the directory
 sync fails after replacement, the new file may already be visible and the
@@ -180,7 +185,7 @@ session ends.
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
 | `rebase` | `session` | Updated private `base_revision`, `source`, `files` and `cache_hits` |
 | `preview` | `session` | Candidate `revision`, `entry`, `source`, `files`, `digest` and the captured `head_revision` |
-| `commit` | `session`, optional unsigned integer `expected_head` | Published `revision` and `digest` |
+| `commit` | `session`, optional unsigned integer `expected_head` and optional `expected_digest` | Published `revision` and `digest` |
 | `abort` | `session` | None |
 | `changes` | `since` as an unsigned integer | Current `revision`, `digest` and `changes` since that revision |
 | `head` | Optional `name` | Committed `revision`, `entry`, entry `source`, `files` and content `digest`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
@@ -288,15 +293,19 @@ on failure. The returned `revision` is prospective.
 {"op":"begin","session":"review"}
 {"op":"patch","session":"review","kind":"replace_body","fn_name":"f","code":"{ 2 }"}
 {"op":"preview","session":"review"}
-{"op":"commit","session":"review","expected_head":0}
+{"op":"commit","session":"review","expected_head":0,"expected_digest":"5eb6415610775da51c202b9cb98d432e28c204367ef0aa169338381c55d554a3"}
 ```
 
-Use the preview's `head_revision` as `expected_head`. This pins the shared
-revision only. Keep the session private and preview again after changing
-the draft. If another session publishes first, even to an unrelated function,
-the guarded commit returns `stale_head` with `error.expected` and
-`error.actual`. Omitting the guard permits automatic replay. A successful
-commit returns the digest of the published contents for comparison.
+Copy the preview's `head_revision` into `expected_head` and its `digest`
+into `expected_digest`. Review or test the preview's `files` before sending
+the commit. The server compares the final candidate to that digest before
+saving or publishing it. This covers all source files, including edits
+made in the same draft after preview. It does not attest to test results.
+
+Using only `expected_head` pins the shared revision and allows further
+edits to the private draft. Omitting both guards permits automatic replay.
+A digest requires a revision and exactly 64 lowercase hexadecimal digits.
+Malformed guards return `invalid_request` and leave the session available.
 
 ## Errors and retries
 
@@ -308,6 +317,10 @@ Branch on `error.code`. The message is for people.
 
 - `invalid_request` covers malformed JSON, unknown operations or patch kinds,
   unexpected fields and missing required fields.
+- `stale_head` reports a changed shared revision in `error.actual` alongside
+  `error.expected`. The revision check takes precedence over digest comparison.
+- `digest_mismatch` reports the candidate digest in `error.actual`. No change
+  is published. Start a new session and review the candidate again.
 - `storage_error` reports a failed save in persistent mode. See [restart behavior](#keep-committed-work-across-restarts).
 - `not_open`, `invalid_source` and `already_open` concern workspace setup.
   You can retry a failed initial `open`. A second successful open would

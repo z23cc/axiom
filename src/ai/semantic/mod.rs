@@ -57,6 +57,7 @@ pub enum CommitError {
     StaleHead { expected: u64, actual: u64 },
     Rejected(String),
     Storage(String),
+    DigestMismatch { actual: String },
     Foreign,
     Empty,
 }
@@ -69,6 +70,9 @@ impl fmt::Display for CommitError {
                 write!(f, "expected head revision {expected}, found {actual}")
             }
             Self::Rejected(reason) | Self::Storage(reason) => f.write_str(reason),
+            Self::DigestMismatch { .. } => {
+                f.write_str("candidate content differs from the reviewed digest")
+            }
             Self::Foreign => f.write_str("transaction belongs to another workspace"),
             Self::Empty => f.write_str("transaction contains no edits"),
         }

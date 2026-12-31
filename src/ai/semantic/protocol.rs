@@ -116,6 +116,8 @@ enum Request<'a> {
         session: &'a str,
         #[serde(default, deserialize_with = "expected_revision")]
         expected_head: Option<u64>,
+        #[serde(default, deserialize_with = "expected_digest")]
+        expected_digest: Option<&'a str>,
     },
     Abort {
         session: &'a str,
@@ -184,6 +186,20 @@ fn expected_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u6
     u64::deserialize(d).map(Some)
 }
 
+fn expected_digest<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
+    let digest = <&str>::deserialize(d)?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(serde::de::Error::custom(
+            "expected_digest must be 64 lowercase hex digits",
+        ));
+    }
+    Ok(Some(digest))
+}
+
 fn snapshot_reply(snapshot: &Snapshot) -> Value {
     json!({
         "ok": true,
@@ -209,6 +225,11 @@ fn commit_error(err: CommitError) -> Value {
             response
         }
         CommitError::Rejected(_) => error("rejected", err),
+        CommitError::DigestMismatch { ref actual } => {
+            let mut response = error("digest_mismatch", &err);
+            response["error"]["actual"] = json!(actual);
+            response
+        }
         CommitError::Storage(_) => error("storage_error", err),
         CommitError::Foreign => error("foreign", err),
         CommitError::Empty => error("empty", err),
@@ -347,11 +368,27 @@ impl Sessions {
                 Commit {
                     session,
                     expected_head,
+                    expected_digest,
                 },
             ) => {
+                if expected_digest.is_some() && expected_head.is_none() {
+                    return Err(error(
+                        "invalid_request",
+                        "expected_digest requires expected_head",
+                    ));
+                }
                 let tx = self.active.remove(session).ok_or_else(unknown_session)?;
                 let snapshot = workspace
-                    .publish(tx, expected_head, |snapshot| self.hub.persist(snapshot))
+                    .publish(tx, expected_head, |snapshot| {
+                        if expected_digest
+                            .is_some_and(|expected| expected != snapshot.content_digest())
+                        {
+                            return Err(CommitError::DigestMismatch {
+                                actual: snapshot.content_digest().to_owned(),
+                            });
+                        }
+                        self.hub.persist(snapshot)
+                    })
                     .map_err(commit_error)?;
                 return Ok(
                     json!({"ok": true, "revision": snapshot.revision(), "digest":snapshot.content_digest()}),
