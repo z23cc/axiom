@@ -21,6 +21,25 @@ starting at `axiomc.ax` is a separate test fixture. Neither supports every
 program accepted by the Rust implementation. A fixed point establishes
 reproducibility for this input. It cannot establish semantic equivalence.
 
+## Compiler layout
+
+Start at `axiomc_self.ax` for argument handling and the order of passes.
+`boot_state` holds the compiler tables and `boot_subset` lists the supported
+language features. The loader, lexer and parser populate the tables. The
+checker and prover validate them before the LLVM, Wasm, ARM64 or x86_64
+backend runs. The direct binary emitters share `boot_binary`. Errors go
+through `boot_diagnostics`.
+
+To check the current source against an independent Rust build, run the
+following after rebuilding the bootstrap compiler. This compares the IR
+emitted by both compilers for the current source, even when the checked-in
+seed predates that source.
+
+```sh
+cargo build --locked --bin axiom
+sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/axiomc"
+```
+
 ## Seed provenance
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before

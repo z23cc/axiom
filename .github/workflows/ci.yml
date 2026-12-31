@@ -64,6 +64,11 @@ jobs:
         run: |
           cargo build --locked --bin axiom
           AXIOM="$PWD/target/debug/axiom" bash packages/example/verify.sh
+      - name: Compare the bootstrap and Rust paths and check example coverage
+        run: |
+          sh bootstrap/rebuild.sh
+          sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/axiomc"
+          python3 bench/selfhost/baseline.py target/debug/axiom target/bootstrap/axiomc
       - name: Check generated agent primer
         run: target/debug/axiom primer | diff -u docs/primer.md -
       - name: Check formatting
