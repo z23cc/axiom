@@ -40,6 +40,34 @@ pub(super) fn marker(stmt: &Stmt) -> Option<bool> {
     }
 }
 
+/// The parser evaluates tuple fields into temporaries before introducing
+/// the user's bindings. Only the field evaluations share a boundary.
+pub(super) fn mark_tuple_fields(stmts: &mut Vec<Stmt>) {
+    fn group(stmt: &Stmt) -> Option<(u64, Span)> {
+        let Stmt::Let { name, span, .. } = stmt else {
+            return None;
+        };
+        let (id, _) = name.strip_prefix("__tup_")?.rsplit_once('_')?;
+        Some((id.parse().ok()?, *span))
+    }
+    let Some(first) = stmts.iter().position(|s| group(s).is_some()) else {
+        return;
+    };
+    let mut rest = stmts.split_off(first).into_iter().peekable();
+    while let Some(stmt) = rest.next() {
+        let Some((id, span)) = group(&stmt) else {
+            stmts.push(stmt);
+            continue;
+        };
+        stmts.push(boundary(true, span));
+        stmts.push(stmt);
+        while rest.peek().and_then(group) == Some((id, span)) {
+            stmts.push(rest.next().unwrap());
+        }
+        stmts.push(boundary(false, span));
+    }
+}
+
 /// Loop snapshots own their backing storage but only borrow custom Drop elements.
 pub(super) const LOOP_SNAPSHOT: &str = "$forin_c_";
 

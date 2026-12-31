@@ -223,6 +223,9 @@ impl Names<'_> {
     }
 
     fn open_block(&mut self, b: &mut Block) {
+        // Record parser expansions before renaming their temporaries or
+        // lowering an individual field into more than one statement.
+        crate::opt::drop_pass::mark_tuple_fields(&mut b.stmts);
         for stmt in &mut b.stmts {
             self.stmt(stmt);
         }
@@ -413,6 +416,26 @@ impl Names<'_> {
                 else_blk,
                 ..
             } => {
+                // The parser gives a literal map a dummy alternative for typing.
+                // It is now an unconditional operand block, like a vector literal.
+                if let (
+                    Expr::BoolLit(true, span),
+                    Some(Stmt::Let {
+                        name, span: first, ..
+                    }),
+                    Some(Expr::Var(result, _)),
+                ) = (
+                    cond.as_ref(),
+                    then_blk.stmts.first(),
+                    then_blk.tail.as_deref(),
+                ) {
+                    if name == result && name.starts_with("__map_lit_") && first == span {
+                        then_blk
+                            .stmts
+                            .insert(0, crate::opt::drop_pass::boundary(true, *span));
+                        else_blk.tail = None;
+                    }
+                }
                 self.expr(cond);
                 self.block(then_blk);
                 self.block(else_blk);

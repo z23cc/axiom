@@ -121,8 +121,7 @@ pub(super) fn process_block(
         }
     }
     let mut groups = 0usize;
-    let mut stmts = std::mem::take(&mut blk.stmts).into_iter().peekable();
-    while let Some(stmt) = stmts.next() {
+    for stmt in std::mem::take(&mut blk.stmts) {
         if let Some(start) = marker(&stmt) {
             if start {
                 groups += 1;
@@ -134,9 +133,8 @@ pub(super) fn process_block(
             }
             continue;
         }
-        let continues = groups > 0 || stmts.peek().is_some_and(|next| same_tuple(&stmt, next));
         scope.stmt(stmt);
-        if !continues {
+        if groups == 0 {
             scope.end_temps();
         }
     }
@@ -145,19 +143,6 @@ pub(super) fn process_block(
         scope.tail(blk, is_value_branch);
     }
     blk.stmts = scope.out;
-}
-
-// Direct tuple destructuring evaluates all fields into temporaries before
-// binding the user's variables. Only the field evaluations share a lifetime.
-fn same_tuple(first: &Stmt, next: &Stmt) -> bool {
-    fn group(stmt: &Stmt) -> Option<(&str, Span)> {
-        let Stmt::Let { name, span, .. } = stmt else {
-            return None;
-        };
-        let (id, _) = name.strip_prefix("__tup_")?.rsplit_once('_')?;
-        Some((id, *span))
-    }
-    group(first).is_some_and(|id| group(next) == Some(id))
 }
 
 pub(super) fn flag_stmt(flag: String, live: bool, span: Span) -> Stmt {
