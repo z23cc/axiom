@@ -25,7 +25,7 @@ PAIR = "r.get(0) == old(v.get(1)), r.get(1) == old(v.get(0))"
 def program(body, post=PRESERVED, pre="v.len() >= 2", extra=""):
     requires = f"    requires {{ {pre} }}\n" if pre else ""
     return f"""pure module occurrences
-fn update(take v: Vec, key: u64{extra}) -> Vec
+fn update(take v: Vec<u64>, key: u64{extra}) -> Vec<u64>
 {requires}    ensures |r| {{ {post} }}
 {{
 {body}    v

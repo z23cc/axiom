@@ -16,7 +16,7 @@ records the executable SHA-256, source and Tier 1 report.
 
 ```axiom
 pure module occurrences
-fn update(take v: Vec, key: u64) -> Vec
+fn update(take v: Vec<u64>, key: u64) -> Vec<u64>
     requires { v.len() >= 2 }
     ensures |r| { r.filter(|x| x == key).count() == old(v.filter(|x| x == key).count()) }
 {

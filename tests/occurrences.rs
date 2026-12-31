@@ -1,7 +1,7 @@
 use axiom::acp::analyze_source;
 use axiom::smt::VerifyStatus;
 
-const SWAP: &str = "fn f(take v: Vec, i: u64, j: u64, key: u64) -> Vec
+const SWAP: &str = "fn f(take v: Vec<u64>, i: u64, j: u64, key: u64) -> Vec<u64>
     requires { i < v.len(), j < v.len() }
     ensures |r| { r.filter(|x| x == key).count() == old(v.filter(|x| x == key).count()) }
 {
@@ -11,7 +11,7 @@ const SWAP: &str = "fn f(take v: Vec, i: u64, j: u64, key: u64) -> Vec
     v
 }";
 
-const COUNT: &str = "fn f(v: Vec, key: u64) -> u64
+const COUNT: &str = "fn f(v: Vec<u64>, key: u64) -> u64
     ensures |r| { r <= v.len() }
 { v.filter(|x| x == key).count() }";
 
@@ -28,7 +28,7 @@ fn status(function: &str) -> VerifyStatus {
 
 #[test]
 fn fixed_swap_preserves_a_literal_count() {
-    let fixed = "fn f(take v: Vec) -> Vec
+    let fixed = "fn f(take v: Vec<u64>) -> Vec<u64>
     requires { v.len() >= 2 }
     ensures |r| { r.filter(|x| x == 18446744073709551615).count() == old(v.filter(|x| x == 18446744073709551615).count()) }
 {
@@ -43,7 +43,7 @@ fn fixed_swap_preserves_a_literal_count() {
 #[test]
 fn arbitrary_swaps_preserve_counts_even_when_indices_coincide() {
     assert_eq!(status(SWAP), VerifyStatus::Proven);
-    let twice = "fn f(take v: Vec, i: u64, j: u64, k: u64, key: u64) -> Vec
+    let twice = "fn f(take v: Vec<u64>, i: u64, j: u64, k: u64, key: u64) -> Vec<u64>
     requires { i < v.len(), j < v.len(), k < v.len() }
     ensures |r| { r.filter(|x| x == key).count() == old(v.filter(|x| x == key).count()) }
 {
@@ -61,7 +61,7 @@ fn arbitrary_swaps_preserve_counts_even_when_indices_coincide() {
 #[test]
 fn counts_are_bounded_and_zero_on_empty_vectors() {
     assert_eq!(status(COUNT), VerifyStatus::Proven);
-    let empty = "fn f(v: Vec, key: u64) -> u64
+    let empty = "fn f(v: Vec<u64>, key: u64) -> u64
     requires { v.len() == 0 }
     ensures |r| { r == 0 }
 { v.filter(|x| x == key).count() }";
@@ -100,7 +100,7 @@ fn literal_counts_ignore_popped_slots_and_detect_lost_duplicates() {
 
 #[test]
 fn unknown_counts_cannot_disappear_from_entry_conditions() {
-    let source = "fn f(v: Vec, key: u64) -> u64
+    let source = "fn f(v: Vec<u64>, key: u64) -> u64
         requires { v.filter(|x| x == key).count() > v.len() }
         ensures |r| { r == 1 } { 1 }";
     assert_ne!(status(source), VerifyStatus::Proven);
