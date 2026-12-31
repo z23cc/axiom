@@ -1,0 +1,328 @@
+//! Each fence is checked in its own linked module, never in another example's context.
+use crate::ast::{FnDef, Item, Module, TestDef};
+use crate::doc::{examples::executable_line, Example, ExampleMode, ExampleMode::*, Symbol};
+use crate::frontend::namespaces::{item_name, merge_files};
+use crate::runtime::{Interpreter, RuntimeFault};
+use crate::smt::VerifyStatus;
+use crate::workspace::LoadedWorkspace;
+use crate::{acp, parser};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::Path;
+
+#[derive(Default)]
+pub(super) struct Suite {
+    passed: usize,
+    ignored: usize,
+}
+
+impl Suite {
+    pub(super) fn summary(&self) {
+        println!(
+            "doc tests: {} passed, {} ignored",
+            self.passed, self.ignored
+        );
+    }
+
+    pub(super) fn run(
+        &mut self,
+        ws: &LoadedWorkspace,
+        library: Option<&str>,
+        modules: &[(&str, Vec<Symbol>)],
+    ) -> Result<(), String> {
+        let mut baseline_checked = false;
+        for &(name, ref symbols) in modules {
+            let (file, source, _) = &ws.files[name];
+            let lines: Vec<_> = source.lines().collect();
+            let origin = if library.is_some() {
+                &ws.entry_module
+            } else {
+                name
+            };
+            for example in symbols.iter().flat_map(|s| &s.examples) {
+                let label = format!(
+                    "{}:{}: doctest ({})",
+                    file.display(),
+                    example.line,
+                    example.mode.as_str()
+                );
+                if example.mode == Ignore {
+                    self.ignored += 1;
+                    println!("{label} ... ignored");
+                    continue;
+                }
+                // A pre-existing error must never satisfy a negative example, even a parse failure.
+                if !baseline_checked && !matches!(example.mode, Run | NoRun | ShouldPanic) {
+                    let base = acp::analyze_module(&ws.merged);
+                    if base.tier0.has_errors()
+                        || !base.tier0.holes.is_empty()
+                        || base.tier1.iter().any(|v| v.status.blocks_codegen())
+                    {
+                        return Err(format!(
+                            "{label}: invalid workspace\n{}",
+                            acp::render_check_human(&base)
+                        ));
+                    }
+                    baseline_checked = true;
+                }
+                let mut body = String::new();
+                for (raw, line) in lines[example.line - 1..].iter().zip(example.code.lines()) {
+                    let code = executable_line(line);
+                    let width = raw.chars().count() - code.chars().count();
+                    writeln!(body, "{:width$}{code}", "").unwrap();
+                }
+                check(ws, origin, file, example, &body).map_err(|e| format!("{label}: {e}"))?;
+                println!("{label} ... ok");
+                self.passed += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn matches_expected(ex: &Example, detail: &str) -> bool {
+    ex.expected.as_ref().is_none_or(|s| detail.contains(s))
+}
+
+fn family(mode: ExampleMode, code: &str) -> bool {
+    match mode {
+        CompileFail => true,
+        TypeFail => matches!(
+            code,
+            "TYPE_MISMATCH"
+                | "RETURN_TYPE_MISMATCH"
+                | "KEY_TYPE_MISMATCH"
+                | "TRY_RETURN_MISMATCH"
+                | "COND_NOT_BOOL"
+                | "CONTRACT_NOT_BOOL"
+        ),
+        EffectFail => matches!(
+            code,
+            "UNDECLARED_EFFECT" | "PURE_EFFECT_VIOLATION" | "CALLBACK_EFFECT" | "CONTRACT_EFFECT"
+        ),
+        OwnershipFail => {
+            code == "IMMUTABLE_MUTATION"
+                || ["MVS_", "AFFINE_", "LINEAR_", "DROP_"]
+                    .iter()
+                    .any(|prefix| code.starts_with(prefix))
+        }
+        _ => false,
+    }
+}
+
+fn check(
+    ws: &LoadedWorkspace,
+    origin: &str,
+    file: &Path,
+    ex: &Example,
+    body: &str,
+) -> Result<(), String> {
+    let mode = ex.mode;
+    let expectation = match &ex.expected {
+        Some(text) => format!("{} matching {text:?}", mode.as_str()),
+        None => mode.as_str().to_owned(),
+    };
+    let proof = matches!(mode, ProofPass | ProofFail | Counterexample);
+    let negative = matches!(mode, CompileFail | TypeFail | EffectFail | OwnershipFail);
+    let pad = "\n".repeat(ex.line - 2);
+    let parse_error = |e: parser::ParseError| {
+        format!(
+            "{}:{}:{}: {}",
+            file.display(),
+            e.span.line,
+            e.span.col,
+            e.message
+        )
+    };
+    // A function carries its own contract and effects. Test blocks permit all effects.
+    let function = if proof || negative || mode == NoRun {
+        match parser::parse_module(&format!("{pad}\n{body}")) {
+            Ok(mut m) if m.imports.is_empty() && matches!(m.items.as_slice(), [Item::Fn(_)]) => {
+                let Item::Fn(mut f) = m.items.pop().unwrap() else {
+                    unreachable!()
+                };
+                f.origin_module = Some(origin.to_owned());
+                Some(f)
+            }
+            Ok(_) => return Err("expected statements or one function declaration".into()),
+            Err(e) if proof => return Err(parse_error(e)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let item = if let Some(f) = function {
+        Item::Fn(f)
+    } else {
+        let block = match parser::parse_block_str(&format!("{pad}{{\n{body}}}")) {
+            Ok(block) => block,
+            Err(e) if mode == CompileFail && matches_expected(ex, &e.message) => return Ok(()),
+            Err(e) => return Err(parse_error(e)),
+        };
+        if mode == EffectFail {
+            let span = block.span;
+            Item::Fn(FnDef::of_body("doctest_effect".into(), origin, block, span))
+        } else {
+            Item::Test(TestDef {
+                name: format!("{}:{}: doctest", file.display(), ex.line),
+                origin_module: Some(origin.to_owned()),
+                span: block.span,
+                body: block,
+            })
+        }
+    };
+    let (linked, index) = link(ws, origin, item)?;
+    let report = acp::analyze_module(&linked);
+    let diagnostic = || acp::render_check_human(&report);
+    if let Some(hole) = report.tier0.holes.first() {
+        return Err(format!(
+            "{}:{}:{}: incomplete typed hole",
+            file.display(),
+            hole.line,
+            hole.col
+        ));
+    }
+    if report.tier0.has_errors() {
+        let errors: Vec<_> = report
+            .tier0
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == "ERROR")
+            .collect();
+        let range = ex.line..ex.line + ex.code.lines().count();
+        if negative
+            && errors
+                .iter()
+                .all(|d| range.contains(&d.line) && family(mode, &d.code))
+            && errors
+                .iter()
+                .any(|d| matches_expected(ex, &d.code) || matches_expected(ex, &d.message))
+        {
+            return Ok(());
+        }
+        let first = errors[0];
+        return Err(format!(
+            "{}:{}:{}: {expectation} check failed\n{}",
+            file.display(),
+            first.line,
+            first.col,
+            diagnostic()
+        ));
+    }
+    if negative {
+        return Err(format!(
+            "expected {} diagnostic, but compilation succeeded",
+            mode.as_str()
+        ));
+    }
+    if proof {
+        let Item::Fn(f) = &linked.items[index] else {
+            unreachable!()
+        };
+        let mut rows = report.tier1.iter().filter(|v| v.fn_name == f.name);
+        let row = rows
+            .next()
+            .ok_or("missing verification result for example")?;
+        if rows.next().is_some()
+            || report
+                .tier1
+                .iter()
+                .any(|v| v.fn_name != f.name && v.status.blocks_codegen())
+        {
+            return Err(diagnostic());
+        }
+        let pass = match mode {
+            ProofPass => {
+                row.status == VerifyStatus::Proven
+                    && row.obligations_checked > 0
+                    && row.obligations_proven == row.obligations_checked
+            }
+            ProofFail | Counterexample => {
+                let witness = row.counterexample.as_ref();
+                row.status == VerifyStatus::ProofFailed
+                    && (mode != Counterexample || witness.is_some_and(|c| !c.values.is_empty()))
+                    && (matches_expected(ex, row.status.as_str())
+                        || witness.is_some_and(|c| {
+                            matches_expected(ex, &c.fault)
+                                || matches_expected(ex, &c.violated_clause)
+                        })
+                        || row.note.as_ref().is_some_and(|s| matches_expected(ex, s)))
+            }
+            _ => unreachable!(),
+        };
+        if !pass {
+            return Err(format!(
+                "expected {expectation}, got {}\n{}",
+                row.status.as_str(),
+                diagnostic()
+            ));
+        }
+        return Ok(());
+    }
+    if report.tier1.iter().any(|v| v.status.blocks_codegen()) {
+        return Err(diagnostic());
+    }
+    if mode == NoRun {
+        return Ok(());
+    }
+    let Item::Test(test) = &linked.items[index] else {
+        unreachable!()
+    };
+    let mut vm = Interpreter::new(&linked, 0xA10_7E57);
+    vm.world.test_site = Some(test.span);
+    match vm.run_test(test) {
+        Ok(()) if mode == ShouldPanic => {
+            Err("expected a runtime panic but the example passed".into())
+        }
+        Ok(()) => Ok(()),
+        Err(fault) => {
+            let actual = fault.display();
+            if mode == ShouldPanic
+                && matches!(
+                    fault,
+                    RuntimeFault::AssertionFailed(_)
+                        | RuntimeFault::Overflow(_)
+                        | RuntimeFault::Underflow(_)
+                        | RuntimeFault::DivByZero(_)
+                        | RuntimeFault::RequiresViolated(_)
+                        | RuntimeFault::EnsuresViolated(_)
+                        | RuntimeFault::InvariantViolated(_)
+                        | RuntimeFault::DecreasesViolated(_)
+                )
+                && matches_expected(ex, &actual)
+            {
+                return Ok(());
+            }
+            let site = vm.world.test_site.unwrap_or(test.span);
+            Err(format!(
+                "{}:{}:{}: {expectation} failed: {actual}",
+                file.display(),
+                site.line,
+                site.col
+            ))
+        }
+    }
+}
+
+fn link(ws: &LoadedWorkspace, origin: &str, item: Item) -> Result<(Module, usize), String> {
+    let mut local = ws.files[origin].clone();
+    if let Some(name) = item_name(&item) {
+        if local.2.items.iter().any(|i| item_name(i) == Some(name)) {
+            return Err(format!("example redeclares {name}"));
+        }
+    }
+    local.2.items.push(item);
+    let mut files: BTreeMap<_, _> = ws.files.iter().map(|(name, f)| (name.clone(), f)).collect();
+    files.insert(origin.to_owned(), &local);
+    // merge_files appends the entry module last, preserving declaration order within each file.
+    let index = files
+        .iter()
+        .filter(|(name, _)| {
+            origin == ws.entry_module || (*name != &ws.entry_module && name.as_str() <= origin)
+        })
+        .map(|(_, f)| f.2.items.len())
+        .sum::<usize>()
+        - 1;
+    let (linked, _) = merge_files(&ws.entry_module, &files, &ws.aliases, None);
+    Ok((linked, index))
+}

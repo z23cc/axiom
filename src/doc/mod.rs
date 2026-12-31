@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod budget;
 pub mod collect;
+pub mod examples;
 pub mod metadata;
 pub mod query;
 mod relations;
@@ -48,6 +49,42 @@ pub struct Example {
     pub line: usize,
     pub language: String,
     pub code: String,
+    pub mode: ExampleMode,
+    pub expected: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExampleMode {
+    Run,
+    NoRun,
+    Ignore,
+    CompileFail,
+    ShouldPanic,
+    ProofPass,
+    ProofFail,
+    TypeFail,
+    EffectFail,
+    OwnershipFail,
+    Counterexample,
+}
+
+impl ExampleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::NoRun => "no_run",
+            Self::Ignore => "ignore",
+            Self::CompileFail => "compile_fail",
+            Self::ShouldPanic => "should_panic",
+            Self::ProofPass => "proof_pass",
+            Self::ProofFail => "proof_fail",
+            Self::TypeFail => "type_fail",
+            Self::EffectFail => "effect_fail",
+            Self::OwnershipFail => "ownership_fail",
+            Self::Counterexample => "counterexample",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

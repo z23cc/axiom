@@ -1,10 +1,8 @@
 //! Source documentation and executable examples for the loaded workspace.
-use crate::ast::{Item, TestDef};
+mod doctest;
 use crate::doc::collect::{self, anchor};
-use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
-use crate::runtime::Interpreter;
+use crate::doc::examples;
 use crate::workspace::{load_workspace, LoadedWorkspace};
-use crate::{acp, parser};
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
@@ -30,7 +28,7 @@ struct Reference {
     body: String,
     public: usize,
     missing: Vec<String>,
-    passed: usize,
+    tests: doctest::Suite,
 }
 
 impl Reference {
@@ -51,12 +49,12 @@ pub(super) fn run(path: &Path, out: &Path, mut options: Options) -> Result<(), S
         options.public_only = true;
         for &(name, _) in crate::stdlib::MODULES {
             // Check the same import and visibility boundary as a library consumer.
-            let mut ws =
+            let ws =
                 crate::workspace::Sources::link_text(&format!("module consumer\nimport {name};"))?;
-            reference.workspace(&mut ws, Some(name), &options)?;
+            reference.workspace(&ws, Some(name), &options)?;
         }
     } else {
-        reference.workspace(&mut load_workspace(path)?, None, &options)?;
+        reference.workspace(&load_workspace(path)?, None, &options)?;
     }
     let covered = reference.public - reference.missing.len();
     let summary = format!("{covered}/{} public symbols documented", reference.public);
@@ -65,7 +63,7 @@ pub(super) fn run(path: &Path, out: &Path, mut options: Options) -> Result<(), S
         return Err(reference.missing.join("\n"));
     }
     if options.test {
-        println!("doc tests: {} passed", reference.passed);
+        reference.tests.summary();
     }
     let html = format!(
         r#"{}<small>v{} · {summary}</small></header>
@@ -87,20 +85,18 @@ pub(super) fn run(path: &Path, out: &Path, mut options: Options) -> Result<(), S
 impl Reference {
     fn workspace(
         &mut self,
-        ws: &mut LoadedWorkspace,
+        ws: &LoadedWorkspace,
         library: Option<&str>,
         options: &Options,
     ) -> Result<(), String> {
-        let mut examples = Vec::new();
+        let modules = collect::modules(ws, library, options.public_only, options.test)?;
+        if options.test {
+            self.tests.run(ws, library, &modules)?;
+        }
         let mut html = String::new();
-        for (name, symbols) in collect::modules(ws, library, options.public_only, options.test)? {
-            let (file, source, _) = &ws.files[name];
+        for (name, symbols) in modules {
+            let (file, _, _) = &ws.files[name];
             let module_id = anchor(name);
-            let origin = if library.is_some() {
-                &ws.entry_module
-            } else {
-                name
-            };
             write!(
                 self.nav,
                 r##"<a href="#module-{module_id}">{}</a>"##,
@@ -111,7 +107,6 @@ impl Reference {
 
             let filename = file.file_name().unwrap_or_default().to_string_lossy();
             let mut article = None;
-            let lines: Vec<_> = source.lines().collect();
             for symbol in &symbols {
                 let id = &symbol.id;
                 let private = symbol.visibility == "private";
@@ -139,34 +134,6 @@ impl Reference {
                 if !symbol.docs.is_empty() {
                     render_docs(&mut html, &symbol.docs);
                 }
-                if options.test {
-                    for example in &symbol.examples {
-                        // Restore the comment prefix width to keep diagnostics at source columns.
-                        let start = example.line - 1;
-                        let mut body = String::new();
-                        for (original, line) in lines[start..].iter().zip(example.code.lines()) {
-                            let indent = original.len() - line.len();
-                            writeln!(body, "{:indent$}{line}", "").unwrap();
-                        }
-                        // Put braces on the fence lines and replace the comment marker with spaces.
-                        let block = format!("{}{{\n{body}}}", "\n".repeat(start - 1));
-                        let body = parser::parse_block_str(&block).map_err(|e| {
-                            format!(
-                                "{}:{}:{}: {}",
-                                file.display(),
-                                e.span.line,
-                                e.span.col,
-                                e.message
-                            )
-                        })?;
-                        examples.push(TestDef {
-                            name: format!("{}:{}: doctest", file.display(), start + 1),
-                            origin_module: Some(origin.to_owned()),
-                            span: body.span,
-                            body,
-                        });
-                    }
-                }
             }
             if article.is_some() {
                 html.push_str("</article>\n");
@@ -174,11 +141,6 @@ impl Reference {
             html.push_str("</section>\n");
         }
         self.body.push_str(&html);
-        for example in &examples {
-            run_example(ws, example).map_err(|e| format!("{}: {e}", example.name))?;
-            println!("{} ... ok", example.name);
-            self.passed += 1;
-        }
         Ok(())
     }
 }
@@ -201,40 +163,27 @@ fn render_docs(html: &mut String, docs: &str) {
             writeln!(html, "{}", escape(rest)).unwrap();
             continue;
         };
+        let info = text.trim()[3..].trim();
+        let axiom = examples::is_axiom(info);
+        if axiom && info != "axiom" {
+            write!(html, "<small>{}</small>", escape(info)).unwrap();
+        }
         html.push_str(r#"<pre class="example">"#);
         for line in lines.by_ref() {
             if line.trim() == "```" {
                 break;
             }
+            let line = if axiom {
+                let Some(visible) = examples::visible_line(line) else {
+                    continue;
+                };
+                visible
+            } else {
+                line
+            };
             writeln!(html, "{}", escape(line)).unwrap();
         }
         html.push_str("</pre>");
     }
     html.push_str("</div>");
-}
-
-fn run_example(ws: &mut LoadedWorkspace, example: &TestDef) -> Result<(), String> {
-    // Link in the declaring module so private names and aliases have their usual meaning.
-    let module = example.origin_module.as_ref().unwrap();
-    let items = &mut ws.files.get_mut(module).unwrap().2.items;
-    items.push(Item::Test(example.clone()));
-    let linked = merge_namespaced_modules_with_aliases(&ws.entry_module, &ws.files, &ws.aliases);
-    ws.files.get_mut(module).unwrap().2.items.pop();
-    let report = acp::analyze_module(&linked);
-    if report.tier0.has_errors() || report.tier1.iter().any(|v| v.status.blocks_codegen()) {
-        return Err(acp::render_check_human(&report));
-    }
-    let test = linked
-        .items
-        .iter()
-        .find_map(|item| match item {
-            Item::Test(t) if t.origin_module == example.origin_module && t.span == example.span => {
-                Some(t)
-            }
-            _ => None,
-        })
-        .ok_or("missing linked doctest")?;
-    Interpreter::new(&linked, 0xA10_7E57)
-        .run_test(test)
-        .map_err(|e| e.display())
 }

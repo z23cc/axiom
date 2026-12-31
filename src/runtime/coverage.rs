@@ -32,7 +32,7 @@ struct Site {
     expr: Option<Discriminant<Expr>>,
 }
 
-fn statement_span(stmt: &Stmt) -> Span {
+pub(super) fn statement_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }

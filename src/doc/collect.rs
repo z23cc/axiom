@@ -1,5 +1,5 @@
 //! Source-ordered API declarations shared by reference pages and the document index.
-use super::{metadata, Example, Metadata, Source, Symbol};
+use super::{examples, metadata, Metadata, Source, Symbol};
 use crate::ast::{Item, Span};
 use crate::frontend::namespaces::{base_type, is_private};
 use crate::workspace::LoadedWorkspace;
@@ -126,33 +126,7 @@ pub(crate) fn modules<'a>(
                         signature: String,
                         metadata: Metadata|
          -> Result<(), String> {
-            let mut examples = Vec::new();
-            let mut iter = docs.iter().copied();
-            while let Some((start, text)) = iter.next() {
-                let Some(language) = text.trim().strip_prefix("```") else {
-                    continue;
-                };
-                let mut code = String::new();
-                let mut closed = false;
-                for (_, line) in iter.by_ref() {
-                    if line.trim() == "```" {
-                        closed = true;
-                        break;
-                    }
-                    writeln!(code, "{line}").unwrap();
-                }
-                if language.trim() == "axiom" {
-                    if closed {
-                        examples.push(Example {
-                            line: start + 1,
-                            language: "axiom".into(),
-                            code,
-                        });
-                    } else if test {
-                        return Err(format!("{}:{start}: unclosed axiom fence", file.display()));
-                    }
-                }
-            }
+            let examples = examples::extract(&docs, file, test)?;
             symbols.push(Symbol {
                 id,
                 module: name.clone(),

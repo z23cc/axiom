@@ -49,11 +49,29 @@
     },
     "Example": {
       "type": "object",
-      "required": ["line", "language", "code"],
+      "required": ["line", "language", "code", "mode", "expected"],
       "properties": {
         "line": { "type": "integer", "minimum": 1 },
         "language": { "const": "axiom" },
-        "code": { "type": "string" }
+        "code": { "type": "string", "description": "Raw fence body including hidden setup lines." },
+        "mode": {
+          "enum": [
+            "run", "no_run", "ignore", "compile_fail", "should_panic", "proof_pass",
+            "proof_fail", "type_fail", "effect_fail", "ownership_fail", "counterexample"
+          ],
+          "default": "run"
+        },
+        "expected": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Case-sensitive substring of the expected diagnostic code or message."
+        }
+      },
+      "if": {
+        "properties": { "mode": { "enum": ["run", "no_run", "ignore", "proof_pass"] } }
+      },
+      "then": {
+        "properties": { "expected": { "type": "null" } }
       }
     },
     "Metadata": {

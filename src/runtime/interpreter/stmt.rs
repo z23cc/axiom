@@ -194,6 +194,9 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
             }
+            if self.depth == 1 && self.world.test_site.is_some() {
+                self.world.test_site = Some(crate::runtime::coverage::statement_span(stmt));
+            }
             self.tick()?;
             if let (Some(c), Some(module)) = (&self.coverage, self.coverage_module) {
                 c.hit(module, Node::Stmt(stmt));
@@ -420,6 +423,9 @@ impl<'a> Interpreter<'a> {
             }
         }
         if let Some(ref tail) = blk.tail {
+            if self.depth == 1 && self.world.test_site.is_some() {
+                self.world.test_site = Some(tail.span());
+            }
             let v = self.eval_expr(tail, env)?;
             Ok(ControlFlow::Normal(v))
         } else {

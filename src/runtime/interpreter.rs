@@ -280,6 +280,8 @@ pub struct VirtualWorld {
     pub max_steps: usize,
     /// How many assertions and `ensures` were evaluated.
     pub checks: u64,
+    /// Opt-in caller location for failures in executable documentation.
+    pub(crate) test_site: Option<Span>,
     pub trace_enabled: bool,
     pub trace_log: Vec<TraceEvent>,
 }
@@ -310,6 +312,7 @@ impl VirtualWorld {
             steps: 0,
             max_steps: 10_000_000,
             checks: 0,
+            test_site: None,
             trace_enabled: false,
             trace_log: Vec::new(),
         }

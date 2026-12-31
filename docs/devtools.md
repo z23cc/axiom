@@ -47,13 +47,14 @@ axiom doc examples/devtools.ax --test
 Open `target/doc/index.html` locally. Use `-o DIR` to change the destination.
 The page includes private declarations and omits tests and the embedded standard library.
 Place consecutive `///` lines immediately above a declaration, including an
-`impl` or `trait` method. Mark runnable
-examples with an `axiom` fence and write statements as you would in a test.
+`impl` or `trait` method. Use a separate fence for each example. The opening
+line takes the form `axiom[,mode][,expected=...]` after the three backticks.
 
 ````axiom
 /// Reserve seats only when the entire group fits.
 ///
 /// ```axiom
+/// # assert_eq(seats_left(0, 0), 0);
 /// assert_eq(seats_left(5, 3), 2);
 /// assert_eq(seats_left(2, 3), 2);
 /// ```
@@ -64,11 +65,59 @@ fn seats_left(available: u64, group: u64) -> u64
 }
 ````
 
-Use `--test` in CI. It checks the examples in the context of the source module
-and executes their assertions. For example, change the first expected value
-to `3` and the command should fail. Contract verification applies to the
-implementation. A successful example demonstrates only the calls it made.
-Omit `--test` to generate the page without running examples.
+In an Axiom fence, a line containing only `#` or starting with `#` followed by a space is hidden
+from readers. The test still includes the setup after the marker. Use `##`
+to display a literal leading `#`. Keep names used by readers visible when
+they need to copy the example.
+
+With `--test`, each example uses the source module's context. The summary
+reads `doc tests: N passed, M ignored`. Omit `--test` to generate the page
+without checking examples.
+
+| Mode | What passes |
+| --- | --- |
+| `run` (default) | Statements compile and run successfully. |
+| `no_run` | Statements compile. Execution is skipped. |
+| `ignore` | The example is displayed and counted as ignored. |
+| `compile_fail` | Parsing or Tier 0 checking fails. |
+| `should_panic` | An assertion, arithmetic check or contract fails at runtime. |
+| `proof_pass` | The verifier proves all obligations, with at least one required. |
+| `proof_fail` | Verification reports a proof failure. |
+| `type_fail` | The type checker reports a type error. |
+| `effect_fail` | The effect checker reports an effect violation. |
+| `ownership_fail` | The ownership checker reports an ownership violation. |
+| `counterexample` | Verification produces a concrete input that violates the claim. |
+
+Only failure modes and `should_panic` accept `expected`. For example,
+`axiom,type_fail,expected=u64` requires a type error whose diagnostic code
+or message contains `u64`. Matching is case-sensitive.
+
+For `proof_pass`, `proof_fail` and `counterexample`, write one inline `fn`
+with a proof obligation. An empty set of obligations cannot establish a
+proof. Other static modes also accept a single function. For `effect_fail`, bare
+statements are checked in a function with no declared effects.
+
+````axiom
+/// ```axiom,proof_pass
+/// fn unchanged(n: u64) -> u64
+///     ensures |result| { result == n }
+/// {
+///     n
+/// }
+/// ```
+///
+/// ```axiom,counterexample
+/// fn always_zero(n: u64) -> u64
+///     ensures |result| { result == 0 }
+/// {
+///     n
+/// }
+/// ```
+````
+
+For `always_zero`, any nonzero input witnesses the violation. A failed proof
+alone is insufficient for `counterexample`. A passing `run` example checks
+only the calls it makes.
 
 ## Maintain a reference as the API changes
 
