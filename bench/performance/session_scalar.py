@@ -11,7 +11,7 @@ from session_incremental import expect
 from session_patterns import sample
 
 
-def workload(count, edits, calls=False):
+def workload(count, edits, calls=False, mixed=False):
     surrounding = ""
     if calls:
         surrounding += "fn summary(x: u64) -> u64 { quote0(x) }\n"
@@ -28,6 +28,12 @@ def workload(count, edits, calls=False):
         cases.append((f"{{ (n + {i}) * 3 + true }}", False))
         cases.append((f"{{ (n + {i}) * 3 + n }}", True))
     prefix = "module app\n" + ("" if calls else surrounding)
+    if mixed:
+        prefix += (
+            "struct Price { cents: u64 }\n"
+            "fn keep(x: u64) -> u64 ensures |r| { r == x } { x }\n"
+            'test "keep value" { assert_eq(keep(7), 7); }\n'
+        )
     suffix = surrounding if calls else ""
     return prefix + "fn total(n: u64) -> u64 ", cases, suffix
 
@@ -70,8 +76,8 @@ def child_cpu_ms():
     return 1000 * (usage.ru_utime + usage.ru_stime)
 
 
-def compare(binaries, count, edits, rounds, cpu, calls=False):
-    prefix, cases, suffix = workload(count, edits, calls)
+def compare(binaries, count, edits, rounds, cpu, calls=False, mixed=False):
+    prefix, cases, suffix = workload(count, edits, calls, mixed)
     cold_check(binaries, prefix, cases, suffix)
     times = [{"accepted": [], "rejected": []} for _ in binaries]
     baseline = None
@@ -91,6 +97,7 @@ def compare(binaries, count, edits, rounds, cpu, calls=False):
     return {
         "functions": count,
         **({"calls": True} if calls else {}),
+        **({"mixed": True} if mixed else {}),
         "rounds": rounds,
         "edits": edits,
         "median_ms": [
@@ -109,6 +116,11 @@ if __name__ == "__main__":
         "--calls",
         action="store_true",
         help="add direct callers of the edited function and one indirect caller",
+    )
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="include an unrelated struct, function with a contract and test before total",
     )
     parser.add_argument(
         "--edits", type=int, default=4, help="rejected/accepted pairs per round"
@@ -130,6 +142,7 @@ if __name__ == "__main__":
                 args.rounds,
                 args.cpu,
                 args.calls,
+                args.mixed,
             )
         )
     )
