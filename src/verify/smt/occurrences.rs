@@ -83,25 +83,46 @@ impl SmtBuilder<'_> {
         }
         let mut array = arr.clone();
         let len = len.clone();
+        let mut prefix = len.clone();
         let mut changes = vec![];
-        // Replay writes in reverse at the queried length, even across push/pop.
+        // On the last slot, count the new word and recurse on the old prefix.
+        // Compare exact terms (including short aliases), not vector names:
+        // pop and clear may have changed the queried length since the store.
         while let Some((prev, at, word)) = self.symbols.occurrences.stores.get(&array) {
-            changes.push(format!("(ite (and (<= 0 {at}) (< {at} {len})) (- (ite (= {word} {key}) 1 0) (ite (= (select {prev} {at}) {key}) 1 0)) 0)"));
+            if prefix == "0" {
+                break;
+            }
+            let length = self
+                .symbols
+                .by_name
+                .get(&prefix)
+                .and_then(|&i| self.symbols.list[i].term.as_deref())
+                .unwrap_or(&prefix);
+            if length == format!("(+ {at} 1)") {
+                changes.push(format!("(ite (and (<= 0 {at}) (= {word} {key})) 1 0)"));
+                prefix.clone_from(at);
+            } else {
+                changes.push(format!("(ite (and (<= 0 {at}) (< {at} {prefix})) (- (ite (= {word} {key}) 1 0) (ite (= (select {prev} {at}) {key}) 1 0)) 0)"));
+            }
             array = prev.clone();
         }
-        let base = if array == ZEROS {
-            format!("(ite (= {key} 0) {len} 0)")
+        let base = if prefix == "0" {
+            "0".into()
+        } else if array == ZEROS {
+            format!("(ite (and (> {prefix} 0) (= {key} 0)) {prefix} 0)")
         } else {
             // An abstract count is enough for conservation. A SAT model for
             // this relaxation is not a concrete vector counterexample.
-            let id = (array, len.clone(), key);
-            if let Some(term) = self.symbols.occurrences.roots.get(&id) {
+            let id = (array, prefix.clone(), key);
+            let term = if let Some(term) = self.symbols.occurrences.roots.get(&id) {
                 term.clone()
             } else {
                 let term = self.untracked(|s| s.symbols.fresh("occurrences", "Int"));
                 self.symbols.occurrences.roots.insert(id, term.clone());
                 term
-            }
+            };
+            // An empty prefix contributes nothing, even for a symbolic index.
+            format!("(ite (> {prefix} 0) {term} 0)")
         };
         let count = if changes.is_empty() {
             base

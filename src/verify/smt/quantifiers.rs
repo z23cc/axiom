@@ -1,4 +1,4 @@
-//! Total predicates over a half-open range of word-vector indices.
+//! Bounded predicates over a half-open range of word-vector indices.
 //! Build the entire predicate locally: the normal evaluator can hoist
 //! intermediate terms into global definitions where the binder is not in scope.
 use super::*;
@@ -28,11 +28,48 @@ struct Predicate<'a> {
     binder: &'a str,
     start: i128,
     state: &'a SymState,
+    bounds: Vec<String>,
+    sources: BTreeSet<String>,
 }
 
 impl Predicate<'_> {
-    fn number(&self, e: &Expr) -> Option<String> {
-        let key = match e {
+    fn vector_value(&self, name: &str) -> Option<(String, String)> {
+        if name == self.binder {
+            return None;
+        }
+        let SymVal::Vec {
+            arr,
+            len,
+            ty_name,
+            elem_ty: TypeExpr::U64,
+        } = self.state.vars.get(name)?
+        else {
+            return None;
+        };
+        if arr.is_empty() || !matches!(ty_name.as_str(), "Vec" | "Vec<u64>") {
+            return None;
+        }
+        Some((arr.clone(), len.clone()))
+    }
+
+    fn access(e: &Expr) -> Option<(&str, &Expr)> {
+        match e {
+            Expr::TableIndex { table, key, .. } => Some((table, key)),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "get" => {
+                let [a] = args.as_slice() else { return None };
+                (a.mode == ParamMode::Read).then_some((receiver, &a.expr))
+            }
+            _ => None,
+        }
+    }
+
+    fn number(&mut self, e: &Expr) -> Option<String> {
+        match e {
             Expr::IntLit(n, _) => return Some(u64::try_from(*n).ok()?.to_string()),
             Expr::Var(name, _) if name == self.binder => return Some(INDEX.into()),
             Expr::Var(name, _) => {
@@ -41,21 +78,31 @@ impl Predicate<'_> {
                 };
                 return Some(term.clone());
             }
-            Expr::TableIndex { table, key, .. } if table == self.vector => key.as_ref(),
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
                 ..
-            } if receiver == self.vector && method == "get" => {
-                let [arg] = args.as_slice() else { return None };
-                if arg.mode != ParamMode::Read {
-                    return None;
-                }
-                &arg.expr
-            }
-            _ => return None,
-        };
+            } if method == "len" && args.is_empty() => return Some(self.vector_value(receiver)?.1),
+            _ => {}
+        }
+        let (name, key) = Self::access(e)?;
+        if name == self.vector {
+            return self.direct(key);
+        }
+        let (ids, position) = Self::access(key)?;
+        if ids != self.vector {
+            return None;
+        }
+        let index = self.direct(position)?;
+        let (arr, len) = self.vector_value(name)?;
+        self.sources.insert(arr.clone());
+        self.bounds
+            .push(format!("(and (<= 0 {index}) (< {index} {len}))"));
+        Some(format!("(select {arr} {index})"))
+    }
+
+    fn direct(&self, key: &Expr) -> Option<String> {
         let index = match key {
             Expr::Var(x, _) if x == self.binder => INDEX.to_owned(),
             Expr::Binary {
@@ -74,7 +121,7 @@ impl Predicate<'_> {
         Some(format!("(select {} {index})", self.array))
     }
 
-    fn boolean(&self, e: &Expr) -> Option<String> {
+    fn boolean(&mut self, e: &Expr) -> Option<String> {
         match e {
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -85,11 +132,20 @@ impl Predicate<'_> {
                 let symbol = match op {
                     BinOp::And | BinOp::Or => {
                         let logic = if *op == BinOp::And { "and" } else { "or" };
-                        return Some(format!(
-                            "({logic} {} {})",
-                            self.boolean(lhs)?,
-                            self.boolean(rhs)?
-                        ));
+                        let left = self.boolean(lhs)?;
+                        let first = self.bounds.len();
+                        let right = self.boolean(rhs)?;
+                        if self.bounds.len() > first {
+                            let reached = if *op == BinOp::And {
+                                left.clone()
+                            } else {
+                                format!("(not {left})")
+                            };
+                            let conditions = self.bounds.split_off(first).join(" ");
+                            self.bounds
+                                .push(format!("(=> {reached} (and {conditions}))"));
+                        }
+                        return Some(format!("({logic} {left} {right})"));
                     }
                     BinOp::Eq => "=",
                     BinOp::Ne => "distinct",
@@ -178,22 +234,58 @@ impl SmtBuilder<'_> {
         if arr.is_empty() || !matches!(ty_name.as_str(), "Vec" | "Vec<u64>") {
             return None;
         }
-        let test = Predicate {
+        let mut predicate = Predicate {
             vector,
             array: arr,
             binder,
             start,
             state,
+            sources: BTreeSet::new(),
+            bounds: vec![],
+        };
+        let test = predicate.boolean(body)?;
+        let Predicate {
+            bounds, sources, ..
+        } = predicate;
+        let (arr, len) = (arr.clone(), len.clone());
+        if !bounds.is_empty() {
+            if method != "all" {
+                return None;
+            }
+            for source in sources {
+                self.array_domain(&source, state);
+            }
+            self.array_domain(&arr, state);
+            // all stops at the first false result. Its predicate is evaluated
+            // at i only if every strictly earlier index passed.
+            let h = "$earlier";
+            let prior = test.replace(INDEX, h);
+            let reached =
+                format!("(forall (({h} Int)) (=> (and (<= {start} {h}) (< {h} {INDEX})) {prior}))");
+            let checks = bounds.join(" ");
+            let safe = format!("(forall (({INDEX} Int)) (=> (and (<= {start} {INDEX}) (< {INDEX} {len}) {reached}) (and {checks})))");
+            // A quantified premise must be safe before its truth is assumed.
+            // Capture the earlier facts, including any explicit index bounds.
+            self.prove(
+                format!("vec bounds safety: indirect reads via {vector}"),
+                "vec_index_out_of_bounds".into(),
+                safe,
+                vec!["bound the selected indices by the source vector length".into()],
+                state,
+            );
         }
-        .boolean(body)?;
-        Some(self.quantify(
-            &arr.clone(),
-            &len.clone(),
-            start,
-            method == "all",
-            test,
-            state,
-        ))
+        Some(self.quantify(&arr, &len, start, method == "all", test, state))
+    }
+
+    fn array_domain(&mut self, arr: &str, state: &mut SymState) {
+        // Like select(), constrain only fresh array sources, never a stored value.
+        for id in self.symbols.array_sources(arr) {
+            let Symbol { name, elems, .. } = &self.symbols.list[id];
+            if let Some(range) = elems {
+                let domain = in_range(&format!("(select {name} {INDEX})"), *range);
+                state.assume(format!("(forall (({INDEX} Int)) {domain})"));
+            }
+        }
     }
 
     fn quantify(
@@ -205,14 +297,7 @@ impl SmtBuilder<'_> {
         test: String,
         state: &mut SymState,
     ) -> SymVal {
-        // Like select(), constrain only fresh array sources, never a stored value.
-        for id in self.symbols.array_sources(arr) {
-            let Symbol { name, elems, .. } = &self.symbols.list[id];
-            if let Some(range) = elems {
-                let domain = in_range(&format!("(select {name} {INDEX})"), *range);
-                state.assume(format!("(forall (({INDEX} Int)) {domain})"));
-            }
-        }
+        self.array_domain(arr, state);
         let guard = format!("(and (<= {start} {INDEX}) (< {INDEX} {len}))");
         let (q, join) = if all {
             ("forall", "=>")

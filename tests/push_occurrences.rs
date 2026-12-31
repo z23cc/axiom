@@ -1,0 +1,99 @@
+use axiom::acp::analyze_source;
+use axiom::smt::VerifyStatus;
+
+fn check(function: &str, expected: VerifyStatus) {
+    let report = analyze_source(&format!("pure module push_counts\n{function}")).unwrap();
+    assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+    let [proof] = report.tier1.as_slice() else {
+        panic!("expected one function");
+    };
+    assert_eq!(proof.status, expected, "{function}\n{proof:?}");
+}
+
+#[test]
+fn an_arbitrary_key_appears_once_in_the_initialized_prefix() {
+    let build = "fn build(v: Vec<u64>, key: u64) -> Vec<u64>
+        ensures |r| { r.len() == v.len(),
+            r.filter(|x| x == key).count() == (if key < v.len() { 1 } else { 0 }) }
+    {
+        let mut ids: Vec<u64> = Vec.new();
+        let mut next: u64 = 0;
+        while next < v.len()
+            invariant { next <= v.len(), ids.len() == next,
+                ids.filter(|x| x == key).count() == (if key < next { 1 } else { 0 }) }
+            decreases { v.len() - next }
+        {
+            ids.push(next);
+            next += 1;
+        }
+        ids
+    }";
+    check(build, VerifyStatus::Proven);
+    check(
+        &build.replace("ids.push(next)", "ids.push(0)"),
+        VerifyStatus::FallbackSim,
+    );
+}
+
+#[test]
+fn append_reuses_the_old_count_across_shortened_lengths() {
+    // Enough pushes for Symbols::short to name the length expression.
+    let pushes = "v.push(key);\n".repeat(36);
+    let append = format!(
+        "fn append(take v: Vec<u64>, key: u64) -> Vec<u64>
+            requires {{ v.len() <= 100 }}
+            ensures |r| {{ r.filter(|x| x == key).count() ==
+                old(v.filter(|x| x == key).count()) + 36 }}
+        {{ {pushes} v }}"
+    );
+    check(&append, VerifyStatus::Proven);
+}
+
+#[test]
+fn overwriting_the_appended_slot_counts_only_its_last_value() {
+    let append = "fn append(take v: Vec<u64>, key: u64) -> Vec<u64>
+        requires { v.len() <= 100 }
+        ensures |r| { r.filter(|x| x == key).count() ==
+            old(v.filter(|x| x == key).count()) + 1 }
+    {
+        let n = v.len();
+        v.push(0);
+        v.set(n, key);
+        v
+    }";
+    check(append, VerifyStatus::Proven);
+    check(
+        &append.replace("v.set(n, key);", ""),
+        VerifyStatus::FallbackSim,
+    );
+    check(
+        &append.replace("v.set(n,", "v.set(n + 1,"),
+        VerifyStatus::ProofFailed,
+    );
+}
+
+#[test]
+fn empty_and_popped_slots_do_not_contribute() {
+    let clear = "fn count(take v: Vec<u64>) -> u64
+        ensures |r| { r == 1 }
+    {
+        v.clear();
+        v.push(0);
+        v.filter(|x| x == 0).count()
+    }";
+    check(clear, VerifyStatus::Proven);
+    let count = "fn count() -> u64
+        ensures |r| { r == 1 }
+    {
+        let mut v: Vec<u64> = Vec.new();
+        v.push(0);
+        v.push(0);
+        v.pop();
+        v.filter(|x| x == 0).count()
+    }";
+    check(count, VerifyStatus::Proven);
+    check(
+        &count.replace("r == 1", "r == 2"),
+        VerifyStatus::ProofFailed,
+    );
+}
