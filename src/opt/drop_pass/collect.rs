@@ -769,7 +769,10 @@ pub(super) fn collect_moved_in_expr(
         Expr::VecLit { elems, .. } => {
             for el in elems {
                 if let Expr::Var(name, _) = peel_transparent(el) {
-                    if var_types.get(name).is_some_and(|ty| ip.is_vec_resource(ty)) {
+                    if matches!(
+                        var_types.get(name).and_then(|ty| ip.kind_from_type(ty)),
+                        Some(OwnedKind::Custom(_))
+                    ) {
                         moved.insert(name.clone());
                     }
                 }

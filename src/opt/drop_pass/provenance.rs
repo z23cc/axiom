@@ -1,7 +1,7 @@
 //! 3-state ownership provenance analysis (`Owned` / `Borrowed` / `Mixed`) and drop-flag marking.
 
 use super::*;
-use crate::verify::expr_ty::vec_elem_ty;
+use crate::verify::check::parse_dropped_elem_ty;
 
 pub(super) fn is_container_kind(kind: OwnedKind) -> bool {
     matches!(kind, OwnedKind::Vec | OwnedKind::Map | OwnedKind::StrMap)
@@ -54,16 +54,20 @@ pub(super) fn is_container_store_arg(
 }
 
 impl InterprocInfo {
-    pub(super) fn is_vec_resource(&self, ty: &TypeExpr) -> bool {
-        matches!(self.resolve_ty(ty), TypeExpr::Named(n) if self.vec_resources.contains(n) || self.row_holders.contains(n))
-    }
-
-    pub(super) fn resource_element(&self, ty: &TypeExpr) -> Option<TypeExpr> {
+    /// Use the same drop classification for a stored value as for a local of its type.
+    pub(super) fn owned_element(&self, ty: &TypeExpr) -> Option<(TypeExpr, OwnedKind)> {
         let TypeExpr::Named(name) = self.resolve_ty(ty) else {
             return None;
         };
-        let elem = vec_elem_ty(name)?;
-        self.is_vec_resource(&elem).then_some(elem)
+        let elem = parse_dropped_elem_ty(name)?;
+        let kind = self.kind_from_type(&elem)?;
+        Some((elem, kind))
+    }
+
+    pub(super) fn has_user_drop(&self, ty: &TypeExpr) -> bool {
+        self.declared_types.has_part(ty, &|part| {
+            matches!(part, TypeExpr::Named(n) | TypeExpr::Typestate(n, _) if self.user_drops.contains(n))
+        })
     }
 }
 

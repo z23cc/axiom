@@ -2148,13 +2148,7 @@ impl Checker<'_> {
             }
             TypeExpr::Named(n) => {
                 self.impl_traits.contains(&(n.clone(), "Drop".into()))
-                    || n.starts_with("Vec<")
-                    || n.starts_with("Map<")
-                    || n.starts_with("Channel<")
-                    || matches!(
-                        n.as_str(),
-                        "Vec" | "Map" | "StrMap" | "Channel" | "Tensor" | "StrBuf"
-                    )
+                    || crate::opt::drop_pass::is_container(n)
             }
             _ => false,
         }
@@ -2268,14 +2262,7 @@ impl Checker<'_> {
                 self.is_owned_heap_handle_ty(inner)
             }
             resolved @ TypeExpr::Named(n) => {
-                n.starts_with("Vec<")
-                    || n.starts_with("Map<")
-                    || n.starts_with("Channel<")
-                    || matches!(
-                        n.as_str(),
-                        "Vec" | "Map" | "StrMap" | "Channel" | "Tensor" | "StrBuf"
-                    )
-                    || self.type_needs_drop(resolved)
+                crate::opt::drop_pass::is_container(n) || self.type_needs_drop(resolved)
             }
             resolved @ TypeExpr::Typestate(_, _) => self.type_needs_drop(resolved),
             TypeExpr::Union(alts) => alts.iter().any(|alt| self.is_owned_heap_handle_ty(alt)),

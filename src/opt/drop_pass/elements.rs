@@ -1,4 +1,4 @@
-//! A map and a channel own what is in them. The runtime knows only words, so each type of them whose
+//! Vectors, maps and channels own their elements. The runtime knows only words, so each type of them whose
 //! values need a drop gets its functions here: they drop a value when its map or channel ends, and
 //! when `set`, `remove` or `clear` takes it out of a map.
 //!
@@ -9,7 +9,7 @@
 use super::*;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::scoped::ScopedWalk;
-use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::verify::check::parse_map_kv_tys;
 
 /// `DROP` stands for the drop of a value of the element type, and `Of` for the type of a parameter.
 /// `__last` ends a share, unless it is the last one. So it is true for one owner only, also when the
@@ -74,7 +74,7 @@ fn end(of: Of) {
     }
 }";
 
-/// Lets each map and channel in `m` drop its values. `ip` is from before the drops were inserted.
+/// Lets each container in `m` drop its values. `ip` is from before the drops were inserted.
 pub(super) fn drop_elements(m: &mut Module, ip: &InterprocInfo) {
     let mut pass = Elements {
         ip,
@@ -134,25 +134,23 @@ impl Elements<'_> {
         let TypeExpr::Named(name) = of else {
             return None;
         };
-        let (key, elem, source) = match parse_map_kv_tys(name) {
-            Some((key, elem)) => (key, elem, MAP),
-            None if crate::verify::expr_ty::owns_vector_rows(of) => (
-                TypeExpr::U64,
-                crate::verify::expr_ty::vec_elem_ty(name)?,
-                VECTOR,
-            ),
-            None if name.starts_with("Vec<") => {
-                (TypeExpr::U64, self.ip.resource_element(of)?, VECTOR)
-            }
-            None => (TypeExpr::Unit, parse_channel_elem_ty(name)?, CHANNEL),
+        let (elem, kind) = self.ip.owned_element(of)?;
+        let (key, source) = match self.ip.kind_from_type(of)? {
+            OwnedKind::Map | OwnedKind::StrMap => (parse_map_kv_tys(name)?.0, MAP),
+            OwnedKind::Vec => (TypeExpr::U64, VECTOR),
+            OwnedKind::Channel => (TypeExpr::Unit, CHANNEL),
+            _ => return None,
         };
-        let kind = self.ip.kind_from_type(&elem)?;
         let action = match method {
             "__drop" => "end",
             "set" | "set_unchecked" if source == VECTOR => "set",
             // A mutating for-in loop copies the vector words. Its snapshot needs
             // a share of each row before the loop can replace any original.
-            "slice" if source == VECTOR && self.ip.row_holders.contains(&self.type_name(&elem)) => {
+            "slice"
+                if source == VECTOR
+                    && matches!(kind, OwnedKind::Custom(_))
+                    && !self.ip.has_user_drop(&elem) =>
+            {
                 "snapshot"
             }
             "set" | "remove" | "clear" if source == MAP => method,
@@ -310,8 +308,8 @@ impl Elements<'_> {
             && matches!(of, Expr::Var(name, _) if name.starts_with(LOOP_SNAPSHOT))
             && self
                 .ip
-                .resource_element(&ty)
-                .is_some_and(|elem| self.ip.vec_resources.contains(&self.type_name(&elem)))
+                .owned_element(&ty)
+                .is_some_and(|(elem, _)| self.ip.has_user_drop(&elem))
         {
             // Copied custom resources have no retain operation. Only the original
             // vector may invoke their destructors. Keep the raw buffer release.

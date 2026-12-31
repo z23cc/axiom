@@ -149,10 +149,8 @@ pub(super) struct InterprocInfo {
     pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
-    /// Element types moved into a vector that invokes their drop function or field glue.
-    pub(super) vec_resources: BTreeSet<String>,
-    /// Structs whose only owned fields are plain vector rows, shared on element reads.
-    pub(super) row_holders: BTreeSet<String>,
+    /// User destructors cannot be duplicated when a loop copies its input.
+    pub(super) user_drops: BTreeSet<String>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
     impl_method_take_params: BTreeMap<(String, String), MethodTakes>,
     pub(super) static_methods: BTreeSet<(String, String)>,
@@ -750,37 +748,6 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
     }
 
-    // A borrowed element can outlive replacement only if every owned leaf
-    // can be retained. Discover inner holders before their enclosing structs.
-    let mut row_holders = BTreeSet::new();
-    loop {
-        let before = row_holders.len();
-        for (name, fields) in &struct_drop_field_list {
-            if !explicit_drops.contains_key(name)
-                && fields.iter().all(|(_, ty, _)| {
-                    matches!(ty, TypeExpr::Named(n)
-                        if matches!(n.as_str(), "Vec" | "Vec<u64>") || row_holders.contains(n))
-                })
-            {
-                row_holders.insert(name.clone());
-            }
-        }
-        if row_holders.len() == before {
-            break;
-        }
-    }
-    let vec_resources = structs
-        .values()
-        .filter(|s| {
-            crate::verify::check::simple_vec_resource(
-                s,
-                |name| explicit_drops.get(name).copied(),
-                |name| structs.get(name),
-                |ty| resolve_alias_map(ty, &type_aliases).clone(),
-            )
-        })
-        .map(|s| s.name.clone())
-        .collect();
     let declared_types = DeclaredTypes::of(m);
     drop_fn_names.extend(custom.iter().map(|name| elements::parts_fn("free", name)));
     let mut ip = InterprocInfo {
@@ -790,8 +757,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         enum_owned_fields,
         type_aliases,
         declared_types,
-        vec_resources,
-        row_holders,
+        user_drops: explicit_drops.into_keys().collect(),
         fn_take_params,
         impl_method_take_params,
         static_methods,
@@ -852,7 +818,7 @@ impl ScopedWalk for OwnerTypes<'_> {
             if env
                 .get(base)
                 .and_then(Option::as_ref)
-                .and_then(|ty| self.ip.resource_element(ty))
+                .and_then(|ty| self.ip.owned_element(ty))
                 .is_some()
             {
                 let expr = Expr::MethodCall {

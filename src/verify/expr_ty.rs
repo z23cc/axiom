@@ -1750,7 +1750,10 @@ pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
 }
 
 pub(crate) fn owns_vector_rows(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "Vec<Vec<u64>>" | "Vec<Vec>"))
+    let TypeExpr::Named(name) = ty else {
+        return false;
+    };
+    matches!(vec_elem_ty(name), Some(TypeExpr::Named(elem)) if crate::opt::drop_pass::is_container(&elem))
 }
 
 pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {

@@ -15,7 +15,7 @@ fn plain_field(ty: &TypeExpr) -> bool {
 }
 
 /// A direct resource, or a plain struct owning direct resources. Keep this test shared
-/// by verification, move and drop insertion, and native vector lowering.
+/// by verification and native vector lowering. It limits custom destructors only.
 pub(crate) fn simple_vec_resource<'a>(
     s: &StructDef,
     drop_of: impl Fn(&str) -> Option<&'a FnDef>,
@@ -73,7 +73,7 @@ impl Checker<'_> {
         })
     }
 
-    // Fields can hide further containers. An outer vector does not release their contents.
+    // A custom destructor inside a container also needs the resource checks.
     fn contains_resource(&self, ty: &TypeExpr) -> bool {
         let mut seen = BTreeSet::new();
         let pending = std::cell::RefCell::new(vec![ty.clone()]);

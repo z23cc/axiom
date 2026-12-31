@@ -505,7 +505,7 @@ An unannotated vector of integer literals with a negative element, such as `[0, 
 
 Without an annotation or a direct first `push`, the element type defaults to `u64`. In that case `push`, `set` and indexed assignments require a value assignable to `u64`. An unannotated alias or block result keeps this restriction if any branch relies on the default, even when the branches use `Vec<u64>.new()`. For example, if a loop first pushes a negative number, declare `let mut v: Vec<i64> = Vec.new();` before the loop. To store the bits of a signed number with `push` or `set`, write `Vec<u64>` on the binding.
 
-For `Vec<Vec<u64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
+For a vector of containers such as `Vec<Vec<f64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
 
 A vector owns its elements, and a map owns its values. For supported element types, when the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
 
@@ -534,11 +534,11 @@ The interpreter, JIT and native builds also support vectors of `JsonDoc`.
 A variable that reads an element with a custom `Drop`, including a `JsonDoc` or a struct containing such a resource, borrows it from its map or vector. Finish using it before `set`, indexed assignment, `remove`, `clear`, reassignment of the container or a call that takes it as `mut`. The checker reports `DROP_EXPIRED_BORROW` on a later read, even when the write might affect a different key or index. An argument that borrows an element must stay valid while the remaining arguments are evaluated. For example, `both(m.get(1), wipe(mut m))` is rejected. A number or string copied out before the change stays valid.
 
 
-For a struct without a custom destructor whose only owned fields are `Vec<u64>` rows, saving an element from the outer vector keeps its rows alive. Replacing the element releases the outer vector's share. The saved value releases its share at the end of its scope.
+A vector releases what each element owns on replacement and final release. This applies recursively to nested containers and to fields of structs and enum variants. For example, replacing a `Some(row)` in a `Vec<Option<Vec<bool>>>` releases the vector's share of `row`. Saving an element with `let x = v[i]` or `let x = v.get(i)` keeps a share of its containers until `x` leaves scope.
 
 A `for` loop reads the sequence from the start of the loop. Its snapshot retains shared rows until iteration ends. When an element has a custom destructor, the loop borrows the resources for all iterations. If the body can replace an element, it must exit with `break` or `return` on that path before using the borrow again. Discarding the snapshot does not run the destructors a second time.
 
-A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that reads a reference-counted value such as a vector from a map keeps its own share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
+A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that reads a reference-counted value such as a vector from a map keeps its own share of the memory.
 
 ### When a parallel block finishes
 
