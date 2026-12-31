@@ -4,6 +4,7 @@ mod ai;
 mod apidoc;
 mod build;
 mod devtools;
+mod doc_packages;
 mod doc_quality;
 mod doc_query;
 mod init;
@@ -59,6 +60,12 @@ Build & Run
       doc coverage|check <file.ax|dir|--stdlib> [--json]
       doc drift <file.ax|dir|--stdlib> --baseline INDEX.json [--json]
       Report public API coverage. Check fails on lint findings, drift on changes.
+      doc deps DIR [--json]                 Read dependency docs offline.
+      doc publish DIR --registry DIR [--json]
+      doc history NAME --registry DIR [--json]
+      doc package NAME VERSION --registry DIR [--json]
+      doc diff NAME OLD NEW --registry DIR [--json]
+      Publish immutable public docs and inspect releases in a local directory only.
   axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N]
                      [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]
       Match a name substring and all [tag] markers. LCOV requires the interpreter.
@@ -196,6 +203,9 @@ pub fn run() {
     let cmd = cmd.as_str();
     if matches!(cmd, "--help" | "-h" | "help") {
         println!("{USAGE}");
+        return;
+    }
+    if cmd == "doc" && doc_packages::dispatch(&args[2..]) {
         return;
     }
     // Only the servers start the worker.

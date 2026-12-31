@@ -6,6 +6,7 @@ pub mod collect;
 pub mod diagnostics;
 pub mod examples;
 pub mod metadata;
+pub mod packages;
 pub mod quality;
 pub mod query;
 pub(crate) mod relations;

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Axiom documentation release (package.json)",
+  "description": "Stored release only. The registry loader verifies canonical serialization, digests, symbol relationships and derived deprecations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "package", "deprecated", "sha256", "html_sha256"],
+  "properties": {
+    "schema": { "const": "axiom.doc.package.v1" },
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "index"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+        "version": {
+          "type": "string",
+          "description": "Semantic version, optionally including prerelease and build identifiers.",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*))*)?(?:\\+[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*)?$"
+        },
+        "index": {
+          "$ref": "axiom.doc.v1.json",
+          "type": "object",
+          "properties": {
+            "compiler_version": { "type": "string", "pattern": "\\S" },
+            "symbols": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "$ref": "#/$defs/SymbolId" },
+                  "visibility": { "const": "public" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "deprecated": {
+      "type": "array",
+      "description": "Derived from public symbols in ascending ID order. A bare @deprecated tag has an empty reason.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "path", "reason"],
+        "properties": {
+          "id": { "$ref": "#/$defs/SymbolId" },
+          "path": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "sha256": {
+      "$ref": "#/$defs/Sha256",
+      "description": "SHA-256 of the compact serde_json serialization of package."
+    },
+    "html_sha256": {
+      "$ref": "#/$defs/Sha256",
+      "description": "SHA-256 of the published HTML bytes."
+    }
+  },
+  "$defs": {
+    "SymbolId": { "type": "string", "pattern": "^[A-Za-z0-9_~-]+$" },
+    "Sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}
