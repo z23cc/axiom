@@ -194,3 +194,63 @@ input file SHA-256 digests. Argument order and filenames do not affect output.
   passes. Zero confirmed passes give null. Missing measurements make that
   cost's total and ratio null. The single-run driver's strict `solved` flag
   and its early-stop costs are separate from these comparisons.
+
+## Suggest a stronger scalar contract from independent examples
+
+Use `strengthen.py` when [contract strength](../../docs/verification-and-execution.md#inspect-contract-strength)
+reports a surviving mutation. Supply a reviewed, self-contained function and a
+separate set of examples from the requirements owner. Never derive expected
+values from the body, a mutation witness or the benchmark's held-out tests.
+Only the caller can establish the examples' provenance.
+
+For example, save the following as `fee.json`. The result variable is always
+`r`. Use the contents of each clause and body without their outer braces.
+`requires` is optional. Parameters and result must be `u64`, `i64` or `bool`.
+Use simple scalar expressions supported by `check --strength`.
+
+```json
+{
+  "params": {"amount": "u64", "rate": "u64"},
+  "returns": "u64",
+  "requires": "amount <= 1000000000000, rate <= 10000",
+  "ensures": "r <= amount",
+  "body": "(amount * rate) / 10000"
+}
+```
+
+Save an independently supplied example as `requirements.json`. Inputs must
+name every parameter. Use JSON integers and booleans, with no expressions.
+
+```json
+[{"inputs": {"amount": 10000, "rate": 100}, "expected": 100}]
+```
+
+Run from the repository root with Z3 on PATH and a reviewed Axiom build.
+The tool invokes only `check --strength --json` in temporary directories.
+It never runs a candidate or edits the original files. Review all Axiom
+source fragments before use. The verifier runs locally without a sandbox.
+
+```sh
+python3 -B bench/ai/strengthen.py fee.json requirements.json --axiom target/debug/axiom
+AXIOM_BIN=target/debug/axiom python3 -B -m unittest discover -s bench/ai -p test_strengthen.py
+```
+
+The suggested `ensures` contents in this example are
+`r <= amount, (amount != 10000) || (rate != 100) || (r == 100)`.
+This preserves the original condition and constrains exactly one input
+pair. It rejects three previously surviving mutations, including a divisor
+of 100000, returning zero and returning the amount unchanged.
+
+The tool checks the original and strengthened implementations with SMT.
+It also proves each concrete call under the new contract, so an input
+outside the preconditions cannot satisfy the new clause vacuously.
+Conflicting examples, failed proofs, unsupported checks and timeouts stop
+the command. An implementation that disagrees with the requirements must
+be investigated separately.
+
+`original_survivors` lists positions in the generated module and outcomes
+after the change. Only transitions to `rejected_by_ensures` count toward
+`excluded`. If no survivor is excluded, `suggestion` is null. Check
+`truncated` for the mutation budget limit. Review suggestions manually.
+A finite set of examples cannot determine the general fee rule or prove
+that the specification is complete.

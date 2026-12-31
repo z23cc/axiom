@@ -32,6 +32,33 @@ def run(binary, kernel, rows, calls, mode):
     return checksum, times, traces, devices.pop()
 
 
+def crossovers(results, calls):
+    """Lowest tested size starting a suffix of at least two actual Metal wins."""
+    pairs = {}
+    for row in results:
+        if row["requested"] in ("cpu", "metal"):
+            sizes = pairs.setdefault(row["kernel"], {})
+            sizes.setdefault(row["rows"], {})[row["requested"]] = row
+
+    def threshold(sizes, count):
+        wins = []
+        for size, pair in sorted(sizes.items(), reverse=True):
+            if any(mode not in pair or pair[mode]["device"] != mode for mode in ("cpu", "metal")):
+                break
+            cpu, metal = pair["cpu"], pair["metal"]
+            def cost(row):
+                if count is None:
+                    return row["warm_us"]
+                return row["first_us"] + (count - 1) * row["warm_us"]
+            if cost(metal) >= cost(cpu):
+                break
+            wins.append(size)
+        return wins[-1] if len(wins) >= 2 else None
+
+    return {kernel: dict(first=threshold(sizes, 1), warm=threshold(sizes, None),
+                         batch=threshold(sizes, calls)) for kernel, sizes in pairs.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("axiom", type=Path)
@@ -74,7 +101,8 @@ def main():
                                 result["first_" + key[:-3] + "_us"] = median(
                                     int(s[2][0][key]) for s in group) / 1e3
                     results.append(result)
-    print(json.dumps(dict(runs=args.runs, calls=args.calls, results=results), indent=2))
+    print(json.dumps(dict(runs=args.runs, calls=args.calls, results=results,
+                          crossover_rows=crossovers(results, args.calls)), indent=2))
 
 
 if __name__ == "__main__":
