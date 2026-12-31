@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -1198,14 +1199,18 @@ static const char* ax_http_error(int error, char* text, size_t size) {
 // Waits until the socket is ready. Otherwise it returns 0, and the request is over.
 static int ax_http_wait(AxHttpCall* c, short events) {
     struct pollfd p = { .fd = c->fd, .events = events };
-    uint64_t now = ax_now_ms(), until = now + tl_http_idle_ms;
+    // Round elapsed time once. Rounding both timestamps down can end a
+    // multi-poll wait almost a millisecond before the configured timeout.
+    const uint64_t start_us = ax_platform_timer_us();
     int n = 0;
     ax_ws_enter_blocking();
-    while (!(c->ended = ax_io_ended()) && now < until) {
-        int left = (int)(until - now);
+    while (!(c->ended = ax_io_ended())) {
+        uint64_t elapsed_ms = (ax_platform_timer_us() - start_us) / 1000;
+        if (elapsed_ms >= tl_http_idle_ms) break;
+        uint64_t remaining = tl_http_idle_ms - elapsed_ms;
+        int left = remaining > INT_MAX ? INT_MAX : (int)remaining;
         n = poll(&p, 1, ax_io_can_end() && left > 50 ? 50 : left);
         if (n > 0 || (n < 0 && errno != EINTR)) break;
-        now = ax_now_ms();
     }
     ax_ws_leave_blocking();
     if (n > 0) return 1;
