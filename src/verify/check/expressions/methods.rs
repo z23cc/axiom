@@ -298,7 +298,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Net" => {
+            "Net" if op.is_some() => {
                 for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(
@@ -316,7 +316,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Fs" => {
+            "Fs" if op.is_some() => {
                 for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(
@@ -348,7 +348,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Console" | "AuditLog" => {
+            "Console" | "AuditLog" if op.is_some() => {
                 for (a, aty) in args.iter().zip(found) {
                     if aty.is_secret() {
                         self.error(

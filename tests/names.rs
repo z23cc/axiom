@@ -116,7 +116,7 @@ fn a_table_cannot_have_the_name_of_a_built_in_module_with_a_method_of_tables() {
                 }
             }
         }
-        for name in ["Clock", "Json"] {
+        for name in ["Clock", "Json", "Net", "AuditLog"] {
             for (import, value) in [("", "3"), ("import lib;", "lib::f(\"odd\")")] {
                 let main = program(name, import, value);
                 engines::runs_in(&main, &[("lib.ax", lib)], engines::ALL, "713");
