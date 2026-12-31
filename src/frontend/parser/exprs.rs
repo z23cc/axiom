@@ -61,6 +61,15 @@ impl Parser {
             let previous = chain.operand.filter(|op| op.is_bitwise());
             let next = binary_op(&self.peek().kind).filter(|op| op.is_bitwise());
             if let Some(op) = previous.or(next) {
+                if let Some(group) = self
+                    .grouping
+                    .as_mut()
+                    .filter(|g| g.at == self.tokens[start].span.start)
+                {
+                    let mut range = self.tokens[start].span;
+                    range.end = self.tokens[self.pos - 1].span.end;
+                    group.range = Some(range);
+                }
                 return Err(ParseError {
                     span: self.tokens[start].span,
                     message: format!(
@@ -71,6 +80,10 @@ impl Parser {
             }
         }
         while let Some(op) = binary_op(&self.peek().kind).filter(|op| op.level() >= min) {
+            let operator = self.peek().span.start;
+            if self.grouping.as_ref().is_some_and(|g| g.at == operator) {
+                *chain = OperatorChain::default();
+            }
             // Precedence recursion shares a chain. Parentheses start a new parse_expr.
             if matches!(op, BinOp::And | BinOp::Or) {
                 if chain.logical.is_some_and(|first| first != op) {
@@ -117,6 +130,15 @@ impl Parser {
             }
             self.bump();
             let rhs = self.parse_binary(op.level() + 1, chain)?;
+            if let Some(group) = &mut self.grouping {
+                if group.range.is_none()
+                    && (group.at == operator || group.at == self.tokens[self.pos].span.start)
+                {
+                    let mut range = self.tokens[start].span;
+                    range.end = self.tokens[self.pos - 1].span.end;
+                    group.range = Some(range);
+                }
+            }
             self.grow()?;
             let span = lhs.span();
             lhs = Expr::Binary {

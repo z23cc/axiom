@@ -103,8 +103,13 @@ pub(crate) fn pass_thread() -> std::thread::Builder {
     std::thread::Builder::new().stack_size(STACK_SIZE)
 }
 
+mod fixes;
+pub(crate) use fixes::syntax_fix;
+pub use fixes::QuickFix;
+
 struct Parser {
     arrays: BTreeMap<usize, Span>,
+    grouping: Option<fixes::Grouping>,
     /// Original source positions indexed by decoded character, including the closing quote.
     format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
@@ -218,6 +223,7 @@ impl Parser {
             statement: usize::MAX,
             depth: 0,
             height: 0,
+            grouping: None,
             split_tokens: Vec::new(),
             first_made_up,
             next_made_up: first_made_up,

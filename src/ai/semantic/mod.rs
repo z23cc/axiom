@@ -8,6 +8,8 @@ mod holes;
 mod impact;
 mod items;
 mod merge;
+mod normalize;
+pub(crate) use normalize::normalize;
 pub mod protocol;
 mod reads;
 mod recovery;
