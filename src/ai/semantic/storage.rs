@@ -12,6 +12,13 @@ pub(super) struct Store {
     uncertain: AtomicBool,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the descriptor open until exec.
+        let _ = self.lock.unlock();
+    }
+}
+
 fn private_dir(dir: &Path) -> Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !meta.is_dir() || meta.uid() != own_user() || meta.mode() & 0o7777 != 0o700 {
@@ -130,6 +137,8 @@ mod tests {
         let meta = fs::metadata(path).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
         assert_ne!(old.metadata().unwrap().ino(), meta.ino());
+        // Like a forked child before exec, keep the same open file description alive.
+        let _inherited = store.lock.try_clone().unwrap();
         drop(store);
         assert_eq!(Store::open(dir.path()).unwrap().1, Some(Value::from(2)));
     }
