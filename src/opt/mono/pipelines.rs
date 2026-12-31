@@ -347,7 +347,7 @@ pub(super) fn typed_pipeline(
         counter,
     };
     let later = LastChanges::later(init);
-    let pipeline = Pipeline::before(source, init, &later, &mut builder, &mut run)?;
+    let mut pipeline = Pipeline::before(source, init, &later, &mut builder, &mut run)?;
     if pipeline.is_vector() {
         match method {
             "sum" => return None,
@@ -363,6 +363,10 @@ pub(super) fn typed_pipeline(
         }
     }
     let span = e.span();
+    // The source is an operand of the enclosing expression. A loop made
+    // here must not turn it into a for-statement with an earlier lifetime.
+    pipeline.bind_source(true, &mut run, |_| false);
+    run.insert(0, crate::opt::drop_pass::boundary(true, span));
     let name = format!("$pipeline_{}", pipeline.id);
     let result = Expr::Var(name.clone(), span);
     let assign = |op, value| Stmt::Assign {

@@ -8,6 +8,7 @@ use super::dead_columns::{MadeHere, INDEX_CHECK};
 use super::replaced::{names_in, ReplacedParams};
 use super::walk::{expr_parts, stmt_parts, Part};
 use super::*;
+use crate::opt::drop_pass::boundary;
 use crate::opt::mono::REFUSED_CALL;
 use crate::verify::expr_ty::{closure_sig, hides_fn, vec_elem_ty, VarTy};
 
@@ -1503,17 +1504,6 @@ fn var_name(var: &Expr) -> &str {
         Expr::Var(name, _) => name,
         _ => unreachable!("not a variable"),
     }
-}
-
-// A generated binding is inert until drop insertion consumes it. An open
-// group at the end of a block includes its tail. Source spans may be copied.
-fn boundary(start: bool, span: Span) -> Stmt {
-    bind(
-        crate::opt::drop_pass::STATEMENT,
-        None,
-        Expr::BoolLit(start, span),
-        span,
-    )
 }
 
 fn in_block(e: &mut Expr, mut stmts: Vec<Stmt>) {

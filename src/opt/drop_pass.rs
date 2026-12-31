@@ -14,7 +14,31 @@ mod views;
 pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
 
-pub(super) const STATEMENT: &str = "$statement";
+const STATEMENT: &str = "$statement";
+
+/// Preserve the boundary of a source statement across lowering. A binding is
+/// inert until drop insertion consumes it, even after copying or alpha renaming.
+/// An open group at the end of a block includes its tail.
+pub(super) fn boundary(start: bool, span: Span) -> Stmt {
+    Stmt::Let {
+        mutable: false,
+        name: STATEMENT.into(),
+        ty: None,
+        value: Expr::BoolLit(start, span),
+        span,
+    }
+}
+
+fn marker(stmt: &Stmt) -> Option<bool> {
+    match stmt {
+        Stmt::Let {
+            name,
+            value: Expr::BoolLit(start, _),
+            ..
+        } if name.contains(STATEMENT) => Some(*start),
+        _ => None,
+    }
+}
 
 /// Loop snapshots own their backing storage but only borrow custom Drop elements.
 pub(super) const LOOP_SNAPSHOT: &str = "$forin_c_";

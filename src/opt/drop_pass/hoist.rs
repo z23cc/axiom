@@ -404,9 +404,34 @@ impl Scope<'_, '_> {
         count.map(|count| (count, uses))
     }
 
+    /// Only a generated, unconditional prefix can move out of its block.
+    /// Stop before the control flow of a pipeline or a nested source block.
+    fn prefix(&self, e: &mut Expr) -> Option<usize> {
+        let block = e.own_block()?;
+        if marker(block.stmts.first()?) != Some(true) {
+            return None;
+        }
+        let mut last = None;
+        for (index, stmt) in block.stmts.iter_mut().enumerate().skip(1) {
+            if marker(stmt).is_some() {
+                break;
+            }
+            let value = match stmt {
+                Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => value,
+                _ => break,
+            };
+            if self.needs_place(value) {
+                last = Some(index);
+            }
+        }
+        last
+    }
+
     /// Whether something in `e` has to run in front of `e`.
     pub(super) fn needs_place(&self, e: &mut Expr) -> bool {
-        checked_operand(e).is_some_and(|value| self.needs_place(value)) || self.to_bind(e).is_some()
+        self.prefix(e).is_some()
+            || checked_operand(e).is_some_and(|value| self.needs_place(value))
+            || self.to_bind(e).is_some()
     }
 
     /// Makes an `if` of each `&&` and `||` in `e` whose right side, which does not run every time,
@@ -452,6 +477,12 @@ impl Scope<'_, '_> {
     }
 
     fn hoist_operands(&mut self, e: &mut Expr) {
+        if let Some(last) = self.prefix(e) {
+            let block = e.own_block().unwrap();
+            for stmt in block.stmts.drain(..=last).skip(1) {
+                self.fragment(stmt);
+            }
+        }
         if let Some(value) = checked_operand(e) {
             self.hoist(value);
         }

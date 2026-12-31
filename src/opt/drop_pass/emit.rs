@@ -120,25 +120,21 @@ pub(super) fn process_block(
             scope.owned.push((name, span));
         }
     }
-    let mut grouped = false;
+    let mut groups = 0usize;
     let mut stmts = std::mem::take(&mut blk.stmts).into_iter().peekable();
     while let Some(stmt) = stmts.next() {
-        if let Stmt::Let {
-            name,
-            value: Expr::BoolLit(start, _),
-            ..
-        } = &stmt
-        {
-            // Alpha renaming may have prefixed the marker.
-            if name.ends_with(STATEMENT) {
-                grouped = *start;
-                if !grouped {
+        if let Some(start) = marker(&stmt) {
+            if start {
+                groups += 1;
+            } else {
+                groups -= 1;
+                if groups == 0 {
                     scope.end_temps();
                 }
-                continue;
             }
+            continue;
         }
-        let continues = grouped || stmts.peek().is_some_and(|next| same_tuple(&stmt, next));
+        let continues = groups > 0 || stmts.peek().is_some_and(|next| same_tuple(&stmt, next));
         scope.stmt(stmt);
         if !continues {
             scope.end_temps();
@@ -265,7 +261,7 @@ impl Scope<'_, '_> {
         }
         // Its flag tells whether a new value came after this one.
         let stays = self.pass.ip.handles.replaced.contains(name);
-        for live in [&mut self.owned, &mut self.outer] {
+        for live in [&mut self.owned, &mut self.outer, &mut self.temps] {
             let moved = live.iter().filter(|(owner, _)| owner == name).count();
             self.pass.counts.moves_tracked += moved;
             if !stays {
@@ -342,6 +338,21 @@ impl Scope<'_, '_> {
         }
         for owner in owners {
             self.drop_owner(owner);
+        }
+    }
+
+    /// Lowering an operand to a block does not shorten the life of the
+    /// temporaries in its prefix. These names belong only to the expansion.
+    pub(super) fn fragment(&mut self, stmt: Stmt) {
+        let name = match &stmt {
+            Stmt::Let { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        self.stmt(stmt);
+        if let Some(name) = name {
+            if let Some(at) = self.owned.iter().rposition(|(n, _)| n == &name) {
+                self.temps.push(self.owned.remove(at));
+            }
         }
     }
 

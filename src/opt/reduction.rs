@@ -110,7 +110,9 @@ impl Terms {
                 span: *span,
             });
         }
+        lets.insert(0, super::drop_pass::boundary(true, *span));
         lets.extend(adds);
+        lets.push(super::drop_pass::boundary(false, *span));
         Some(lets)
     }
 }

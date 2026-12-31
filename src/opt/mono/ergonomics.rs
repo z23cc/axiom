@@ -115,6 +115,7 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
             span,
         }
     };
+    use crate::opt::drop_pass::boundary;
     match range {
         Stmt::ForRange {
             var,
@@ -124,8 +125,10 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
             span,
         } => {
             let (next, stop) = (local("next"), local("stop"));
+            out.push(boundary(true, span));
             out.push(bind(true, &next, TypeExpr::I64, start));
             out.push(bind(false, &stop, TypeExpr::I64, end));
+            out.push(boundary(false, span));
             let step = Stmt::Assign {
                 target: LValue::Var(next.clone(), span),
                 op: AssignOp::Assign,
@@ -153,8 +156,10 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
         } => {
             let (first, stop) = (local("first"), local("stop"));
             let (count, nth) = (local("count"), local("nth"));
+            out.push(boundary(true, span));
             out.push(bind(false, &first, TypeExpr::I64, start));
             out.push(bind(false, &stop, TypeExpr::I64, end));
+            out.push(boundary(false, span));
             let block = |tail| Block {
                 stmts: Vec::new(),
                 tail: Some(Box::new(tail)),
