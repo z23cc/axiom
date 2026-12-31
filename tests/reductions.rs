@@ -198,7 +198,7 @@ fn a_variable_that_hides_the_sum_and_a_bound_of_the_loop_are_not_terms() {
     let hidden = format!(
         "t += 2;
          let mut t: i64 = 9223372036854775807; {ORDER}
-         if t != 9223372036854775807 {{ return 0; }}"
+         assert(t == 9223372036854775807);"
     );
     agree(&is(&sum("i64", "1", 1100, "+", &hidden), "2201"), 42);
     let bound = format!(

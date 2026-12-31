@@ -10,7 +10,6 @@ fn impl_methods_cannot_shadow_builtins_or_variants() {
         ("has", "impl Map<u64,u64>{fn has(self,k:u64)->bool{true}}"),
         ("A", "enum E{A,B} impl E{fn A()->E{E.B}}"),
         ("sum", "impl<T> Vec<T>{fn sum(self)->u64{9}}"),
-        ("new", "impl Vec<u64>{fn new()->u64{9}}"),
     ] {
         let module = parse_module(&format!("module m\n{items}")).unwrap();
         let result = check_module(&module);
@@ -24,6 +23,20 @@ fn impl_methods_cannot_shadow_builtins_or_variants() {
             result.diagnostics
         );
     }
+}
+
+#[test]
+fn a_builtin_module_reports_its_reserved_name_once() {
+    let module = parse_module("module m\nimpl Vec<u64>{fn new()->u64{9}}").unwrap();
+    let result = check_module(&module);
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == "ERROR")
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, "RESERVED_SYMBOL");
+    assert!(errors[0].message.contains("Vec.new"));
 }
 
 #[test]
