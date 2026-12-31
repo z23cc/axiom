@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{agree, refused, runs, ALL, ENGINES};
+use engines::{agree, refused, runs, wasm_main, ALL, ENGINES};
 use std::time::{Duration, Instant};
 use support::cli;
 
@@ -660,4 +660,120 @@ fn a_function_can_have_the_name_that_a_closure_had_before() {
          fn main() -> u64 { let k = 1; let f = |x| x + k; f(1) + __ax_closure_1(2) }",
         202,
     );
+}
+
+/// The calls of a closure give the types to the generic functions that it calls.
+#[test]
+fn a_closure_can_call_a_generic_function() {
+    let items = "fn id<T>(x: T) -> T { x }
+        fn half<T>(a: T) -> T { a / 2 }
+        fn ap<T, U>(x: T, f: fn(T) -> U) -> U { f(x) }
+        fn twice<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }";
+    let program = |own: &str, ty: &str, body: &str| {
+        format!("module m\n{items}\n{own}\nfn main() -> {ty} {{ {body} }}")
+    };
+    // A program with a generic struct is lowered in another way.
+    let bx = "struct Bx<T> { v: T }";
+    for (own, ty, body, value) in [
+        ("", "u64", "[1, 2, 3].map(|x| id(x)).sum()", "6"),
+        ("", "u64", "let f = |x| id(x); f(6)", "6"),
+        ("fn call(f: fn(u64) -> u64) -> u64 { f(6) }", "u64", "call(|x| id(x))", "6"),
+        (
+            "fn some(x: u64) -> Option<u64> { Option<u64>.Some { value: x } }",
+            "u64",
+            "[6].map(|z| some(z).map(|w| w + 1).unwrap_or(0)).sum()",
+            "7",
+        ),
+        (bx, "u64", "let p = Bx<u64> { v: 1 }; [1, 2, 3].map(|x| id(x) + p.v).sum()", "9"),
+        // 4 + 3 letters
+        (
+            bx,
+            "u64",
+            "let k = 1.5; let s = \"abc\";
+             let f = |x| if id(k) > 1.0 { id(x) + id(s).len() } else { 0 }; f(4)",
+            "7",
+        ),
+        (
+            bx,
+            "u64",
+            "let v = [1, 2, 3]; if v.any(|x| id(x) == 2) && v.all(|x| half(x) < 2) { 1 } else { 0 }",
+            "1",
+        ),
+        // -10 + 2 + 4 + 6
+        (bx, "i64", "[1, 2, 3].fold(-10, |a, x| a + half(id(x) * 4))", "2"),
+        (bx, "u64", "let g = |x| half(x); 7", "7"),
+        (bx, "i64", "let g = |x| half(x); g(-8) + ap(-4, g)", "-6"),
+        (bx, "i64", "let g = |x| half(x); if g(-8) < -3 { g(-6) } else { g(-2) }", "-3"),
+        // -100, -50, -25, -12, -6, -3
+        (
+            bx,
+            "i64",
+            "let g = |x| half(x); let mut t = -100; while t < -3 { t = g(t); } t",
+            "-3",
+        ),
+        // The closure is in a generic function, or in another closure.
+        (
+            "struct Bx<T> { v: T }
+             fn t<T>(x: T) -> T { let g = |y| half(y); g(x) }",
+            "i64",
+            "t(8); t(-9)",
+            "-4",
+        ),
+        (bx, "i64", "let g = |x| ap(x, |y| half(y)); g(-9)", "-4"),
+        (bx, "i64", "ap(-9, |x| ap(x, |y| half(y) + half(x)))", "-8"),
+        // -9 gives -7, and -7 gives -6.
+        (bx, "i64", "let k = -3; twice(-9, |x| half(x) + k)", "-6"),
+        // What the closure returns has a sign, because its argument has one.
+        (bx, "i64", "let g = |x, y| x + y; half(g(1, -7))", "-3"),
+        (bx, "i64", "let g = |x| -1 + x; half(g(-6))", "-3"),
+        (bx, "i64", "let g = |x| if x > 3 { x } else { -1 }; let a = id(g(2)); a / 2 - 3", "-3"),
+        // h(-2) = g(g(-2)) - 100 = g(2) - 100 = -94
+        (
+            bx,
+            "i64",
+            "let g = |x| x * (x + 1); let h = |y| g(g(y)) - 100; half(h(-2))",
+            "-47",
+        ),
+        (
+            bx,
+            "i64",
+            "let v = [1, 2, 3]; let g = |x| v.fold(0, |a, b| a + b * x); half(g(-3))",
+            "-9",
+        ),
+        // half(-4) + half(-8) + half(-12) = -12
+        (
+            bx,
+            "i64",
+            "let v = [1, 2, 3]; let g = |x| v.map(|b| half(b * x)).sum(); half(g(-4))",
+            "-6",
+        ),
+        (
+            bx,
+            "u64",
+            "let g = |x| -x; let r = ap(7.5, g); if r < -7.4 && r > -7.6 { 1 } else { 0 }",
+            "1",
+        ),
+    ] {
+        let source = program(own, ty, body);
+        runs(&source, ALL, value);
+        assert_eq!(wasm_main(&source), value, "Wasm: {source}");
+    }
+    // Two calls give two types. Native code has one type for a closure, and gives no other value.
+    for (body, value) in [
+        ("let g = |x| half(x); let a = g(8); g(-7)", "-3"),
+        ("let g = |x| half(x); let a = ap(9, g); ap(-4, g)", "-2"),
+    ] {
+        let source = program(bx, "i64", body);
+        runs(&source, &[&["run"]], value);
+        for args in &ALL[1..] {
+            let (out, err) = cli(&source, args, 1);
+            assert!(
+                err.contains("ssa lower: "),
+                "{args:?}: {source}\n{out}{err}"
+            );
+        }
+        let module = axiom::parser::parse_module(&source).unwrap();
+        let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default());
+        assert!(wasm.is_err(), "Wasm: {source}");
+    }
 }

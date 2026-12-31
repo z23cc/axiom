@@ -197,7 +197,7 @@ fn generic_argument_from_a_table_column() {
 }
 
 #[test]
-fn generic_calls_with_closures_require_a_known_argument_type() {
+fn generic_calls_with_closures_use_the_types_of_the_arguments() {
     let known = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| x + n; half(f(0)) }";
     for source in generic_variants(known) {
         check_all(&source, -3);
@@ -212,9 +212,10 @@ fn generic_calls_with_closures_require_a_known_argument_type() {
         }
     }
 
-    let unresolved = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| half(n); f(0) }";
-    run(unresolved, -3, &[Interpreter], &[]);
-    run_expect(unresolved, Err("cannot call `f` here"), &[Jit, Llvm], &[]);
+    let inside = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| half(n); f(0) }";
+    for source in generic_variants(inside) {
+        check_all(&source, -3);
+    }
 }
 
 #[test]
