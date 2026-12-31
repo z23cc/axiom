@@ -43,6 +43,7 @@ if [ -n "${AXIOM:-}" ]; then
     expect 2 'AFFINE_MISSING_TAKE' "$AXIOM" check "$out/missing.ax"
     expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/read.ax"
     expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/twice.ax"
+    expect 2 'AFFINE_USE_AFTER_MOVE' "$AXIOM" check "$out/copy.ax"
     expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/state.ax"
 fi
 
@@ -70,7 +71,7 @@ reject --llvm "$out/changed.ax" 5 "Proof FAILED .*for \`admit\`"
 reject --llvm "$out/missing.ax" 3 "requires \`take\`"
 reject --llvm "$out/read.ax" 3 'use of moved'
 reject --llvm "$out/twice.ax" 3 'use of moved'
-# Rust currently accepts the alias and consumes both tickets. Bootstrap forbids copying.
+# Bootstrap rejects the alias at its declaration. Rust rejects the second move.
 reject --llvm "$out/copy.ax" 3 'cannot copy'
 reject --llvm "$out/state.ax" 3 'expected Ticket<Issued>, found Ticket<Admitted>'
 for backend in --wasm --arm64 --x86_64; do

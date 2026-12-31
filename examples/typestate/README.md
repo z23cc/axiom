@@ -47,6 +47,10 @@ fn bad() -> u64 {
 ```
 
 The second call reuses a moved binding (`AFFINE_USE_AFTER_MOVE`).
+A second name introduced by `let copy = ticket;` shares the same ticket.
+Taking either name consumes both. A separate `new Ticket.Issued` creates
+an independent ticket even when its seat number is identical.
+
 Passing `take first` instead supplies the wrong state (`TYPE_MISMATCH`).
 Omitting `take` on the first call gives `AFFINE_MISSING_TAKE`.
 The [regression tests](../../tests/transaction_typestate.rs) also check
