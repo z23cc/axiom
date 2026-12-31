@@ -107,3 +107,13 @@ fn test_rejects_malformed_axiom_fences_at_the_opening_line() {
     let (_, err) = doc("/// ```axiom,no_run\n/// answer();\n", "--test", 1);
     assert!(err.contains("main.ax:2"), "{err}");
 }
+
+#[test]
+fn earlier_v1_examples_default_to_run() {
+    let example: axiom::doc::Example = serde_json::from_value(json!({
+        "line": 7, "language": "axiom", "code": "assert(true);"
+    }))
+    .unwrap();
+    assert_eq!(example.mode, axiom::doc::ExampleMode::Run);
+    assert_eq!(example.expected, None);
+}

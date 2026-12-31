@@ -1,6 +1,7 @@
 """Measure the standard library's executable documentation examples."""
 
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,11 +26,13 @@ def measure(axiom: str) -> dict[str, int]:
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError(f"stdlib doctests could not complete: {exc}") from exc
 
-    # The CLI exits nonzero on failure and only prints a pass count on success.
     lines = result.stdout.splitlines()
     summaries = [line for line in lines if line.startswith("doc tests:")]
-    cases = [line for line in lines if ": doctest ..." in line]
-    passed = sum(line.endswith(": doctest ... ok") for line in cases)
-    if not passed or passed != len(cases) or summaries != [f"doc tests: {passed} passed"]:
+    cases = [line for line in lines if ": doctest " in line]
+    passed = sum(bool(re.search(r": doctest \((?!ignore\))[a-z_]+\) \.\.\. ok$", line))
+                 for line in cases)
+    ignored = sum(line.endswith(": doctest (ignore) ... ignored") for line in cases)
+    if (not passed or passed + ignored != len(cases)
+            or summaries != [f"doc tests: {passed} passed, {ignored} ignored"]):
         raise ValueError("missing, empty or inconsistent stdlib doctest results")
-    return {"passed": passed, "failed": 0, "total": passed}
+    return {"passed": passed, "failed": 0, "ignored": ignored, "total": len(cases)}

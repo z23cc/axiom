@@ -75,17 +75,20 @@ class AgreementTests(unittest.TestCase):
 
 
 def output(count):
-    cases = "".join(f"example {i}: doctest ... ok\n" for i in range(count))
-    return cases + f"doc tests: {count} passed\n"
+    cases = "".join(f"example {i}: doctest (run) ... ok\n" for i in range(count))
+    return cases + f"doc tests: {count} passed, 0 ignored\n"
 
 
 class DoctestTests(unittest.TestCase):
     @patch("doctests.subprocess.run")
     def test_verified_summary(self, invoke):
         invoke.return_value.stdout = output(2)
-        self.assertEqual(doctests.measure("/axiom"), dict(passed=2, total=2, failed=0))
+        self.assertEqual(doctests.measure("/axiom"), dict(passed=2, total=2, failed=0, ignored=0))
         self.assertEqual(invoke.call_args.args[0], ["/axiom", "doc", "--stdlib", "--test"])
-        for raw in (output(0), "doc tests: 2 passed\n", output(1) * 2,
+        mixed = output(2).replace("(run) ... ok", "(ignore) ... ignored", 1)
+        invoke.return_value.stdout = mixed.replace("2 passed, 0 ignored", "1 passed, 1 ignored")
+        self.assertEqual(doctests.measure("/axiom"), dict(passed=1, total=2, failed=0, ignored=1))
+        for raw in (mixed, output(0), "doc tests: 2 passed\n", output(1) * 2,
                     output(2).replace("2 passed", "1 passed"),
                     output(1) + "bad: doctest ... failed\n"):
             invoke.return_value.stdout = raw

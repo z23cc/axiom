@@ -49,7 +49,7 @@
     },
     "Example": {
       "type": "object",
-      "required": ["line", "language", "code", "mode", "expected"],
+      "required": ["line", "language", "code"],
       "properties": {
         "line": { "type": "integer", "minimum": 1 },
         "language": { "const": "axiom" },

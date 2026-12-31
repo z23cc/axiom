@@ -49,13 +49,15 @@ pub struct Example {
     pub line: usize,
     pub language: String,
     pub code: String,
+    #[serde(default)]
     pub mode: ExampleMode,
     pub expected: Option<String>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExampleMode {
+    #[default]
     Run,
     NoRun,
     Ignore,

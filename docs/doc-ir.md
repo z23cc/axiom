@@ -36,7 +36,9 @@ must check ordering and ID uniqueness separately from schema validation.
   start at 1. `docs` contains raw Markdown, including code fences.
 - Each entry in `examples` contains the first code line number in the
   source file, the language `axiom` and the code without fences or comment
-  prefixes. Extraction does not run examples.
+  prefixes. Raw code preserves hidden setup lines. The optional `mode`
+  defaults to `run` and `expected` defaults to null. See [doctest
+  modes](devtools.md) before interpreting examples. Extraction runs no code.
 - `related` lists IDs in the same index. A declared contract alone provides
   no proof result. By default `verification` is `not_checked`. With
   `axiom doc FILE --json --verify`, inspect each compiler verdict individually
