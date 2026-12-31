@@ -331,10 +331,11 @@ the workspace and checking results are outside the measurements. The
 generated functions have no contracts, so these timings do not estimate
 the cost of solving new proof obligations.
 
-Add `--queries 8` to measure dependency index reuse. The driver checks all
-eight responses after each edit for equality. It reports the median first
-lookup as `dependents_first` and pools the other seven requests per edit
-for `dependents_warm`. The default single lookup keeps the `dependents` key.
+Add `--queries 8` to repeat both `dependents` and `impact` after each edit.
+The driver checks all eight replies for equality within each operation.
+It reports the first requests as `dependents_first` and `impact`, then pools
+the other seven per edit as `dependents_warm` and `impact_warm`. The default
+single lookup keeps the `dependents` and `impact` keys.
 
 ### Measure live session memory
 
@@ -351,6 +352,12 @@ It checks every draft and the unchanged head. The JSON lines report median
 process RSS in KiB from `ps` after opening the drafts and after editing all
 of them. RSS includes the runtime and allocator. These samples measure live
 memory at two points. Peak memory may be higher.
+
+Add `--warm-edits 384` to commit a draft with 384 successive body edits
+before opening the measured drafts. This seeds the proof cache with older
+versions. After sampling RSS, the driver restores the original body in
+each draft and checks that all functions hit the cache. The limit of 512
+edits allows room for both the edited function and its entry caller.
 
 Use `--edit-import` to edit a small imported module while the large
 `prices.ax` import and its sibling's entry caller remain unchanged. This

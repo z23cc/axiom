@@ -6,6 +6,8 @@ JSON lines report per-request medians in ms, including stdio and server
 validation but excluding setup and client-side result checks.
 With --queries N > 1, dependents_first measures the first query after each
 edit and dependents_warm pools the remaining N-1 requests per edit.
+The impact field always measures the first request. With repeated queries,
+impact_warm pools the remaining requests for that same draft.
 """
 
 import argparse
@@ -55,19 +57,21 @@ def sample(binary, files, edits, queries=1):
             deps = request(
                 server, "dependents", times, session="edit", name="rates0::fee"
             )
-            if queries > 1:
-                times["dependents_warm"] = []
-                for query in range(2, queries + 1):
-                    repeat = {}
-                    reply = request(
-                        server, "dependents", repeat, session="edit", name="rates0::fee"
-                    )
-                    if reply != deps:
-                        raise RuntimeError(
-                            f"{binary}: dependents changed at edit {step + 1}, query {query}"
-                        )
-                    times["dependents_warm"].append(repeat["dependents"])
             impact = request(server, "impact", times, session="edit")
+            if queries > 1:
+                for op, first, args in (
+                    ("dependents", deps, {"name": "rates0::fee"}),
+                    ("impact", impact, {}),
+                ):
+                    warm = times[op + "_warm"] = []
+                    for query in range(2, queries + 1):
+                        repeat = {}
+                        reply = request(server, op, repeat, session="edit", **args)
+                        if reply != first:
+                            raise RuntimeError(
+                                f"{binary}: {op} changed at edit {step + 1}, query {query}"
+                            )
+                        warm.append(repeat[op])
             expect(
                 deps,
                 direct_callers=[] if changed else ["subtotal"],
@@ -113,14 +117,12 @@ def sample(binary, files, edits, queries=1):
 
 def medians(rows, queries):
     result = {
-        op: median(row[op] for row in rows)
-        for op in ("patch", "dependents", "impact")
+        op: median(row[op] for row in rows) for op in ("patch", "dependents", "impact")
     }
     if queries > 1:
         result["dependents_first"] = result.pop("dependents")
-        result["dependents_warm"] = median(
-            elapsed for row in rows for elapsed in row["dependents_warm"]
-        )
+        for field in ("dependents_warm", "impact_warm"):
+            result[field] = median(elapsed for row in rows for elapsed in row[field])
     return result
 
 
@@ -169,7 +171,10 @@ if __name__ == "__main__":
         "--edits", type=int, default=8, help="edits per draft (default 8)"
     )
     parser.add_argument(
-        "--queries", type=int, default=1, help="dependents requests per edit (default 1)"
+        "--queries",
+        type=int,
+        default=1,
+        help="requests per operation (dependents and impact) after each edit",
     )
     args = parser.parse_args()
     if args.queries < 1:
@@ -178,6 +183,8 @@ if __name__ == "__main__":
         parser.error("rounds, edits and modules must be positive")
     for size in args.modules:
         print(
-            json.dumps(compare(args.binaries, size, args.rounds, args.edits, args.queries)),
+            json.dumps(
+                compare(args.binaries, size, args.rounds, args.edits, args.queries)
+            ),
             flush=True,
         )

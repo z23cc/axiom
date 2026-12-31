@@ -196,11 +196,11 @@ impl Transaction {
         let after = SessionProgram::load(entry, &files, Some(before))?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, true)?;
-        self.draft = Some(Draft {
+        self.draft = Some(Draft::new(
             files,
-            analysis: Analysis::shared(after, cache),
+            Analysis::shared(after, cache),
             cache_hits,
-        });
+        ));
         self.test_appends.extend(appends);
         self.declarations = declarations;
         self.writes.extend(writes);

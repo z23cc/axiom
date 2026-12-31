@@ -70,6 +70,19 @@ struct Draft {
     files: Files,
     analysis: Arc<Analysis>,
     cache_hits: usize,
+    // The base and write set change only when a successful edit or replay replaces the draft.
+    impact: std::sync::OnceLock<Arc<serde_json::Value>>,
+}
+
+impl Draft {
+    fn new(files: Files, analysis: Arc<Analysis>, cache_hits: usize) -> Self {
+        Self {
+            files,
+            analysis,
+            cache_hits,
+            impact: Default::default(),
+        }
+    }
 }
 
 pub struct Transaction {
@@ -179,11 +192,11 @@ fn validated(
         .iter()
         .any(|edit| matches!(edit.op, PatchOp::FillHole { .. }));
     let cache_hits = validate_graph(before, &after, &mut cache, fill, false)?;
-    Ok(Draft {
+    Ok(Draft::new(
         files,
-        analysis: Analysis::shared(after, cache),
+        Analysis::shared(after, cache),
         cache_hits,
-    })
+    ))
 }
 
 impl Workspace {
@@ -547,11 +560,7 @@ impl Transaction {
         let cache_hits = validate_graph(before, &after, &mut cache, false, false)?;
         Ok((
             name,
-            Draft {
-                files,
-                analysis: Analysis::shared(after, cache),
-                cache_hits,
-            },
+            Draft::new(files, Analysis::shared(after, cache), cache_hits),
         ))
     }
 

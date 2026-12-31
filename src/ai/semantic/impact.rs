@@ -28,6 +28,9 @@ impl Transaction {
     /// Conservative reverse references from the draft's write set, relative to
     /// its base. This does not observe functions or replay against a newer head.
     pub fn impact(&self) -> Result<Value, String> {
+        if let Some(cached) = self.draft.as_ref().and_then(|draft| draft.impact.get()) {
+            return Ok(cached.as_ref().clone());
+        }
         let base = &self.base.snapshot;
         let writes: Vec<_> = self
             .writes
@@ -61,6 +64,12 @@ impl Transaction {
         }
         reply["direct_callers"] = json!(direct);
         reply["transitive_callers"] = json!(callers);
+        // Inconclusive checks must be retried, even if the retry in proofs succeeded.
+        if self.base.analysis.cache.current_proofs().is_some()
+            && draft.analysis.cache.current_proofs().is_some()
+        {
+            let _ = draft.impact.set(std::sync::Arc::new(reply.clone()));
+        }
         Ok(reply)
     }
 
@@ -145,6 +154,37 @@ mod tests {
     use super::super::Workspace;
     use crate::patch::PatchOp;
     use serde_json::json;
+
+    #[test]
+    fn cached_impact_is_private_and_replaced_only_on_success() {
+        let ws = Workspace::new(
+            "module app\nfn cost() -> u64 { 1 }\nfn total() -> u64 { cost() }".into(),
+        )
+        .unwrap();
+        let mut tx = ws.begin();
+        let edit = |body: &str| PatchOp::ReplaceBody {
+            fn_name: "cost".into(),
+            body_src: body.into(),
+        };
+        tx.patch(edit("{ 2 }")).unwrap();
+        let first = tx.impact().unwrap();
+        assert_eq!(
+            tx.draft.as_ref().unwrap().impact.get().map(|v| v.as_ref()),
+            Some(&first)
+        );
+        assert_eq!(first["proofs"]["cost"]["inputs_changed"], true);
+        let mut copy = tx.impact().unwrap();
+        copy["proofs"] = json!({});
+        assert_ne!(copy, first);
+        assert!(tx.patch(edit("{ missing() }")).is_err());
+        assert_eq!(tx.impact().unwrap(), first);
+        tx.patch(edit("{ 1 }")).unwrap();
+        assert!(tx.draft.as_ref().unwrap().impact.get().is_none());
+        assert_eq!(
+            tx.impact().unwrap()["proofs"]["cost"]["inputs_changed"],
+            false
+        );
+    }
 
     #[test]
     fn clean_draft_reports_sorted_callers_across_aliases_without_observing() {
