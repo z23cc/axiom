@@ -15,11 +15,11 @@ use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::{Interpreter, TraceEvent, Value};
 use crate::smt::VerifyStatus;
 use crate::superopt::read_module;
+use crate::util::own_folder::Scratch;
 use crate::workspace::{parse_import_spec, walk_ax_files};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::Hash;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ============================================================================
 // 1. AI Performance Oracle (`axiom_perf_explain`)
@@ -302,7 +302,8 @@ pub fn run_patch_tournament(
     if candidates.is_empty() {
         return Err("tournament requires at least 1 candidate body".into());
     }
-    static TMP_SEQ: AtomicUsize = AtomicUsize::new(1);
+    let scratch = Scratch::new()?;
+    let folder = scratch.path();
 
     let mut results: Vec<Option<TournamentCandidateResult>> = vec![None; candidates.len()];
     std::thread::scope(|s| {
@@ -358,18 +359,12 @@ pub fn run_patch_tournament(
                             score -= (remaining_loops as i64) * 2_000;
 
                             // Measure exact native ARM64 instruction count via sub-ms `--fast`!
-                            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                            let tmp_bin = std::env::temp_dir().join(format!(
-                                "axiom_tourn_{}_{}",
-                                std::process::id(),
-                                seq
-                            ));
+                            let tmp_bin = folder.join(idx.to_string());
                             if let Ok(pm_raw) = parse_module(&out.patched_source) {
                                 if let Ok(built) = compile_to_arm64_fast(&pm_raw, &tmp_bin) {
                                     insn_count = Some(built.insn_count);
                                     score -= (built.insn_count as i64) * 2;
                                     score += (built.inlined_calls as i64) * 200;
-                                    let _ = std::fs::remove_file(&tmp_bin);
                                 }
                             }
                         }
