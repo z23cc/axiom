@@ -94,6 +94,7 @@ session ends.
 | `preview` | `session` | Candidate `revision`, `entry`, `source`, `files`, `digest` and the captured `head_revision` |
 | `commit` | `session`, optional unsigned integer `expected_head` | Published `revision` and `digest` |
 | `abort` | `session` | None |
+| `changes` | `since` as an unsigned integer | Current `revision`, `digest` and `changes` since that revision |
 | `head` | Optional `name` | Committed `revision`, `entry`, entry `source`, `files` and content `digest`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
 
 A `replace_body` patch supplies a complete block including braces. A
@@ -110,6 +111,28 @@ the private source does not pin every symbol. If an edit depends on the
 value of another symbol, send `{"op":"observe","session":"a","name":"g"}`
 for that symbol. A concurrent change to the observed symbol can then
 cause a conflict even if the edits target different functions.
+
+## Find affected functions without downloading source
+
+After the allocation swap above, send `{"op":"changes","since":0}`.
+The `changes` field lists the two writes in canonical symbol order.
+
+```json
+[
+  {"symbol":"local","path":"main.ax","revision":1},
+  {"symbol":"parts::other","path":"parts.ax","revision":1}
+]
+```
+
+Save the returned revision as the next `since` value for this workspace.
+The lower bound is exclusive. A query at the current head returns an empty
+array. A future revision returns `invalid_revision`. Start over when opening
+a new workspace, since revision numbers are local to a process.
+
+Each function appears at most once with its latest write revision, even
+if the original text was restored. Drafts and previews are private.
+This query does not enumerate callers, cache invalidations or intermediate
+versions of a function.
 
 ## Review before publishing
 

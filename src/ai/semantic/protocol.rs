@@ -43,6 +43,9 @@ enum Request<'a> {
     Abort {
         session: &'a str,
     },
+    Changes {
+        since: u64,
+    },
     Head {
         name: Option<&'a str>,
     },
@@ -249,6 +252,16 @@ impl Sessions {
             }
             (_, Abort { session }) => {
                 self.active.remove(session).ok_or_else(unknown_session)?;
+            }
+            (Some(workspace), Changes { since }) => {
+                let snapshot = workspace.snapshot();
+                let changes = snapshot
+                    .changes_since(since)
+                    .map_err(|e| error("invalid_revision", e))?;
+                return Ok(json!({
+                    "ok": true, "revision": snapshot.revision(),
+                    "digest": snapshot.content_digest(), "changes": changes
+                }));
             }
             (Some(workspace), Head { name }) => {
                 let snapshot = workspace.snapshot();

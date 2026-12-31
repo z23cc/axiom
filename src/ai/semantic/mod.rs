@@ -4,7 +4,7 @@
 
 pub mod protocol;
 mod snapshot;
-pub use snapshot::Snapshot;
+pub use snapshot::{Snapshot, SymbolWrite};
 
 use crate::ai::program::Program;
 use crate::incremental::IncrementalDb;

@@ -6,6 +6,14 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct Snapshot(Arc<State>);
 
+/// The last write to a canonical function in a snapshot.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SymbolWrite {
+    pub symbol: String,
+    pub path: String,
+    pub revision: u64,
+}
+
 #[derive(Debug)]
 struct State {
     files: BTreeMap<String, String>,
@@ -192,6 +200,33 @@ impl Snapshot {
     pub fn version(&self, name: &str) -> Option<u64> {
         let (_, function) = self.0.index.lookup(name)?;
         Some(self.0.versions[function.slot])
+    }
+
+    /// Return the latest write per function strictly after `since`, in canonical
+    /// symbol order. Writes count even when the source is unchanged or restored.
+    pub fn changes_since(&self, since: u64) -> Result<Vec<SymbolWrite>, String> {
+        let current = self.revision();
+        if since > current {
+            return Err(format!(
+                "revision {since} exceeds snapshot revision {current}"
+            ));
+        }
+        if since == current {
+            return Ok(Vec::new());
+        }
+
+        let mut changes = Vec::new();
+        for (symbol, function) in &self.0.index.functions {
+            let revision = self.0.versions[function.slot];
+            if revision > since {
+                changes.push(SymbolWrite {
+                    symbol: symbol.clone(),
+                    path: function.path.to_string(),
+                    revision,
+                });
+            }
+        }
+        Ok(changes)
     }
 
     /// Canonical function key and owning file path.
