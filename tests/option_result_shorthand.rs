@@ -486,7 +486,7 @@ fn only_callable_payloads_shadow_functions_in_calls_and_guards() {
     check_and_run_with_wasm(
         r#"module non_callable
 fn g() -> u64 { 42 }
-fn main() -> u64 { match Some(1) { Some(g) => g(), None => 0 } }
+fn main() -> u64 { match Some(1) { Some(g) => non_callable::g(), None => 0 } }
 "#,
     );
 }

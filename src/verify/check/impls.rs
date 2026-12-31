@@ -94,6 +94,12 @@ pub(super) fn duplicate_impls(m: &Module) -> Vec<Diagnostic> {
         };
         if im.trait_name.is_empty() || is_new(Name::Trait(&im.trait_name), im.span) {
             for f in &im.methods {
+                // reserve_builtin_module already rejects every associated function here.
+                if builtins::is_module(&im.target_ty)
+                    && f.params.first().is_none_or(|p| p.name != "self")
+                {
+                    continue;
+                }
                 is_new(Name::Method(&f.name), f.span);
             }
         }

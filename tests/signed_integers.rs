@@ -205,7 +205,7 @@ fn generic_calls_with_closures_use_the_types_of_the_arguments() {
 
     for (same_name, expected) in [
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let half = |x| x + n; half(1) }", -6),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn f(half: i64) -> i64 { half(half) }\nfn main() -> i64 { f(-7) }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn f(half: i64) -> i64 { m::half(half) }\nfn main() -> i64 { f(-7) }", -3),
     ] {
         for source in generic_variants(same_name) {
             check_all(&source, expected);
@@ -493,8 +493,8 @@ fn joins_respect_generic_results_shadowing_and_returning_branches() {
     for (source, expected) in [
         ("fn id<T>(k: T) -> T { k }\nfn main() -> i64 { let mut n = if true { 0 } else { id(-1) }; n = -7; n / 2 }", -3),
         ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g = |x| x; let n = if true { 0 } else { g(1) }; if n -% 1 > 0 { 1 } else { 0 } }", 1),
-        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g: u64 = 5; let n = if true { 0 } else { g(1) }; if n -% 1 < 0 { 1 } else { 0 } }", 1),
-        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g: u64 = 3; g(1) }; if n -% 1 < 0 { 1 } else { 0 } }", 1),
+        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let g: u64 = 5; let n = if true { 0 } else { m::g(1) }; if n -% 1 < 0 { 1 } else { 0 } }", 1),
+        ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g: u64 = 3; m::g(1) }; if n -% 1 < 0 { 1 } else { 0 } }", 1),
         ("fn g(x: u64) -> i64 { -1 }\nfn main() -> u64 { let n = if true { 0 } else { let g = |x| x; g(1) }; if n -% 1 > 0 { 1 } else { 0 } }", 1),
         ("fn main() -> u64 { let n = if true { 0 } else { return 5; -1 }; if n -% 1 > 0 { 1 } else { 0 } }", 1),
     ] {

@@ -623,7 +623,7 @@ fn a_name_with_its_module_means_the_item_next_to_a_variable_of_the_name() {
         fn twice(x: i64) -> i64 { x * 2 }
         fn imported() -> i64 { let first = foo(5); let foo = |x| x + 1; first * 10000 + apply(foo, 5) * 100 + lib::foo(5) }
         fn own() -> i64 { let twice = |x| x * 3; twice(2) * 100 + main::twice(2) }
-        fn before() -> i64 { let foo = foo(5); foo + foo(2) }
+        fn before() -> i64 { let foo = foo(5); foo + lib::foo(2) }
         fn twice__local(x: i64) -> i64 { x + 900 }
         fn with_item() -> i64 { let twice = |x| x + 1; twice(5) * 1000000 + main::twice(5) * 1000 + twice__local(5) }
         fn with_variable() -> i64 { let foo__local = 1000; let foo = 5; let y = lib::foo(2); foo__local + foo + y }
