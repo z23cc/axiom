@@ -988,29 +988,43 @@ impl Parser {
                 }
                 i += 1;
                 let first = i;
-                let mut expr_src = String::new();
-                let mut depth = 1usize;
-                while i < chars.len() && depth > 0 {
-                    if chars[i] == '{' {
-                        depth += 1;
-                        expr_src.push(chars[i]);
-                    } else if chars[i] == '}' {
-                        depth -= 1;
-                        if depth > 0 {
-                            expr_src.push(chars[i]);
+                // Only braces in code delimit the hole. Leave all characters in
+                // place for the inner lexer, including escapes and comments.
+                enum Mode {
+                    Code,
+                    Quoted,
+                    LineComment,
+                    BlockComment,
+                }
+                let mut mode = Mode::Code;
+                let mut depth = 0usize;
+                while i < chars.len() {
+                    match (&mode, chars[i], chars.get(i + 1)) {
+                        (Mode::Code, '}', _) if depth == 0 => break,
+                        (Mode::Code, '}', _) => depth -= 1,
+                        (Mode::Code, '{', _) => depth += 1,
+                        (Mode::Code, '"', _) => mode = Mode::Quoted,
+                        (Mode::Quoted, '\\', Some(_)) => i += 1,
+                        (Mode::Quoted, '"', _) => mode = Mode::Code,
+                        (Mode::Code, '/', Some('/')) => {
+                            mode = Mode::LineComment;
+                            i += 1;
                         }
-                    } else {
-                        expr_src.push(chars[i]);
+                        (Mode::LineComment, '\n', _) => mode = Mode::Code,
+                        (Mode::Code, '/', Some('*')) => {
+                            mode = Mode::BlockComment;
+                            i += 1;
+                        }
+                        (Mode::BlockComment, '*', Some('/')) => {
+                            mode = Mode::Code;
+                            i += 1;
+                        }
+                        _ => {}
                     }
                     i += 1;
                 }
+                let expr_src: String = chars[first..i].iter().collect();
                 let positions = &self.format_positions[&span.start];
-                if depth != 0 {
-                    return Err(ParseError {
-                        message: "unterminated '{...}' inside format string".into(),
-                        span: positions[first - 1],
-                    });
-                }
                 // Inner tokens use UTF-8 byte offsets, while escapes and Unicode
                 // each occupy one decoded character. EOF points at the closing brace.
                 let offsets: Vec<_> = expr_src.char_indices().map(|(n, _)| n).collect();
@@ -1023,6 +1037,13 @@ impl Parser {
                         ..start
                     }
                 })?;
+                if i == chars.len() {
+                    return Err(ParseError {
+                        message: "unterminated '{...}' inside format string".into(),
+                        span: positions[first - 1],
+                    });
+                }
+                i += 1;
                 inner.original_name = self.original_name;
                 inner.depth = self.depth;
                 inner.next_made_up = self.next_made_up;

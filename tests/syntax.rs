@@ -92,6 +92,39 @@ fn a_comment_has_an_end() {
 }
 
 #[test]
+fn only_braces_in_code_delimit_an_interpolation() {
+    use axiom::ast::FormatPart;
+
+    for (source, expected) in [
+        (r#"f"{\"}\"}""#, "}"),
+        (r#"f"{\"{\"}""#, "{"),
+        (r#"f"{\"\\\"}\"}""#, "\"}"),
+        (r#"f"{\"\\\\\"}""#, "\\"),
+    ] {
+        let Expr::FormatStr { parts, .. } = parse_expr_str(source).unwrap() else {
+            panic!("{source}");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [FormatPart::Expr(Expr::StrLit(text, _))] if text == expected
+        ));
+    }
+    for source in [
+        r#"f"{1 // }\n + 2}""#,
+        r#"f"{1 /* } \" // */ + 2}""#,
+        r#"f"{1 /* { */ + 2}""#,
+    ] {
+        let Expr::FormatStr { parts, .. } = parse_expr_str(source).unwrap() else {
+            panic!("{source}");
+        };
+        assert!(matches!(
+            parts.as_slice(),
+            [FormatPart::Expr(Expr::Binary { op: BinOp::Add, .. })]
+        ));
+    }
+}
+
+#[test]
 fn an_error_in_a_hole_points_to_the_failing_token() {
     for (hole, message) in [
         ("1 + §", "unexpected token Eof"),
@@ -100,6 +133,8 @@ fn an_error_in_a_hole_points_to_the_failing_token() {
         ("1 §€ 2", "unexpected character '€'"),
         ("Str.len(\\\"a§\\\\qb\\\")", "unknown escape `\\q`"),
         ("f\\\"{1 + §}\\\"", "unexpected token Eof"),
+        (r#"1 §/* }"#, "unterminated block comment"),
+        (r#"§\"}"#, "unterminated string literal"),
     ] {
         refused(
             &format!("module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f\"é\\n {{1}} {{{hole}}}\") }}"),
@@ -668,6 +703,10 @@ fn interpolation_errors_point_into_the_original_source() {
         r#"f"first
 second {1 + §)}""#,
         r#"f"abc §{1""#,
+        r#"f"文\n{Str.len(\"\\\"}\") + §}""#,
+        r#"f"{1 /* } 文 */ + §)}""#,
+        r#"f"{1 // }\n + §}""#,
+        r#"f"§{1 // }""#,
     ] {
         let source = marked.replace('§', "");
         let start = marked.find('§').unwrap();
