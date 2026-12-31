@@ -4,6 +4,9 @@
 
 ### Moving existing programs
 
+- Rename types and generic parameters that reuse built-in type names. Nested generic implementations must match the complete receiver type.
+- Closure result inference includes explicit returns. Typed tuple bindings retain element refinements on updates.
+- Generic specialization, contract comparisons and editor renames distinguish source bindings from compiler-generated names.
 - Evaluate complex keys and operands before indexed `*=`, `/=` or `+%=`. Separate a write to the target from a compound update of that target.
 - Match tuple arity even when ignoring elements. Reordered tuple fields bind by index.
 - Use distinct import prefixes, local callbacks and contract binders. Numeric termination measures and nested `old` references are checked in the enclosing contract.

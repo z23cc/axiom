@@ -111,6 +111,16 @@ Bind exactly one handler parameter per operation parameter, including `()`
 for a nullary operation. Give an `if` with a value in just one branch a
 terminating semicolon before starting a negative expression.
 
+Use fresh type names and generic parameters such as `T`. The names `i64`,
+`u64`, `f64`, `bool`, `str`, `unit`, `Vec`, `Map`, `Channel`, `Key`, `Tainted`
+and `Secret` are reserved in type declarations and type parameter lists.
+An implementation for `B<Vec<T>>` applies only when the argument of `B`
+is a vector. A method on that implementation cannot be called on `B<u64>`.
+
+A closure's explicit returns and reachable tail expressions determine its
+result type together. In a typed tuple binding such as
+`let (mut x, _): (u8, u64) = (255, 0);`, an update to `x` must still fit `u8`.
+
 Avoid naming methods after built-in operations or variants on the same type.
 A non-callable local cannot double as a function name at a call site.
 Use a qualified call such as `lib::total(total)` or rename the variable.
