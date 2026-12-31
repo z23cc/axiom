@@ -109,6 +109,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         &["session", "name"],
     );
     add(
+        "plan_rename",
+        "Plan a local function rename without changing a clean draft. Review the declaration and caller bodies, apply with migrate_fn, then compare the preview digest.",
+        json!({"session":string,"name":string,"new_name":string}),
+        &["session", "name", "new_name"],
+    );
+    add(
         "migrate_fn",
         "In a clean draft, replace a top-level function with a differently named declaration in the same module. Use symbol_id from dependents and supply caller body edits, or [] if none.",
         json!({"session":string,"name":string,"symbol_id":hex64,"code":string,

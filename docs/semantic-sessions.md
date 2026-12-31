@@ -348,7 +348,8 @@ the draft or require a pending edit.
 
 ## Plan a cross-module rename
 
-Use an unedited session to request a local replacement name. For example,
+Use `axiom_session_plan_rename` on native MCP or `plan_rename` on the
+Python bridge. Use an unedited session to request a local replacement name. For example,
 after opening the two files and beginning session `a` in the example below,
 run this instead of manually writing the new declaration and caller bodies.
 

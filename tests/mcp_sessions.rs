@@ -52,6 +52,10 @@ impl Mcp {
                 assert!(schema["properties"].get("op").is_none(), "{tool}");
                 match op {
                     "add_fn" => assert_eq!(schema["required"], json!(["session", "code"])),
+                    "plan_rename" => {
+                        assert_eq!(schema["required"], json!(["session", "name", "new_name"]));
+                        assert_eq!(schema["properties"]["new_name"]["type"], "string");
+                    }
                     "migrate_fn" => {
                         assert_eq!(
                             schema["required"],
@@ -110,6 +114,7 @@ impl Mcp {
             "observe_transitive",
             "open",
             "patch",
+            "plan_rename",
             "preview",
             "read",
             "rebase",
@@ -228,6 +233,52 @@ fn draft(mcp: &mut Mcp) {
             "session":"a","kind":"replace_body","fn_name":"amount","code":"{ 12 }"
         }),
     );
+}
+
+#[test]
+fn plan_rename_leaves_the_draft_clean_and_predicts_the_migration_digest() {
+    let mut mcp = Mcp::start(&[]);
+    let source = "module demo\nfn fee() -> u64 { 2 }\nfn total() -> u64 { fee() }\nfn subtotal() -> u64 { fee() }\n";
+    mcp.ok("open", json!({"source":source}));
+    let session = json!({"session":"a"});
+    mcp.ok("begin", session.clone());
+    let before = mcp.ok("read", session.clone());
+    let collision = mcp.call(
+        "plan_rename",
+        json!({"session":"a","name":"fee","new_name":"total"}),
+    );
+    assert_eq!(decode(&collision, false)["error"]["code"], "rejected");
+    let plan = mcp.ok(
+        "plan_rename",
+        json!({"session":"a","name":"fee","new_name":"amount"}),
+    );
+    assert_eq!(mcp.ok("read", session.clone()), before);
+    assert_eq!(plan["base_revision"], 0);
+    assert_eq!(plan["name"], "fee");
+    assert_eq!(plan["new_name"], "amount");
+    assert_eq!(plan["symbol_id"].as_str().unwrap().len(), 64);
+    assert!(plan["code"].as_str().unwrap().contains("fn amount()"));
+    let callers = plan["callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 2);
+    for (caller, name) in callers.iter().zip(["subtotal", "total"]) {
+        assert_eq!(caller["fn_name"], name);
+        assert!(caller["code"].as_str().unwrap().contains("amount()"));
+    }
+    mcp.ok(
+        "migrate_fn",
+        json!({
+            "session":"a","name":plan["name"],"symbol_id":plan["symbol_id"],
+            "code":plan["code"],"callers":plan["callers"]
+        }),
+    );
+    let dirty = mcp.call(
+        "plan_rename",
+        json!({"session":"a","name":"total","new_name":"sum"}),
+    );
+    assert_eq!(decode(&dirty, false)["error"]["code"], "rejected");
+    let preview = mcp.ok("preview", session);
+    assert_eq!(preview["digest"], plan["digest"]);
+    assert_eq!(mcp.ok("head", json!({}))["source"], source);
 }
 
 #[test]

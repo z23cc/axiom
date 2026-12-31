@@ -94,6 +94,8 @@ class SemanticMcp(unittest.TestCase):
             ("symbols", SESSION),
             ("symbol", FUNCTION),
             ("dependents", FUNCTION),
+            ("plan_rename", dict(FUNCTION, new_name="amount")),
+            ("plan_rename", dict(FUNCTION, new_name="sum")),
             ("migrate_fn", MIGRATION),
             ("migrate_fn", dict(MIGRATION, callers=[])),
             ("migrate_fn", dict(MIGRATION, symbol_id="0" * 64)),
@@ -173,6 +175,20 @@ class SemanticMcp(unittest.TestCase):
                     "transitive_callers": ["report", "total"],
                     "conservative": True,
                 }
+            if name == "plan_rename":
+                if args["new_name"] == "amount":
+                    reply = {
+                        "ok": True,
+                        "base_revision": 1,
+                        "name": MIGRATION["name"],
+                        "new_name": "amount",
+                        "symbol_id": MIGRATION["symbol_id"],
+                        "code": MIGRATION["code"],
+                        "callers": MIGRATION["callers"],
+                        "digest": "cd" * 32,
+                    }
+                else:
+                    reply = {"ok": False, "error": {"code": "rejected", "message": "same name"}}
             if name == "migrate_fn":
                 if args["symbol_id"] == MIGRATION["symbol_id"]:
                     reply = {"ok": True, "cache_hits": 2}
@@ -213,6 +229,9 @@ class SemanticMcp(unittest.TestCase):
             self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schemas["symbol"]["required"], ["session", "name"])
         self.assertEqual(schemas["dependents"], schemas["symbol"])
+        rename = schemas["plan_rename"]
+        self.assertEqual(rename["required"], ["session", "name", "new_name"])
+        self.assertEqual(rename["properties"]["new_name"]["type"], "string")
         migration = schemas["migrate_fn"]
         self.assertEqual(migration["required"], ["session", "name", "symbol_id", "code", "callers"])
         self.assertEqual(migration["properties"]["symbol_id"]["pattern"], "^[0-9a-f]{64}$")
@@ -261,6 +280,11 @@ class SemanticMcp(unittest.TestCase):
             ("symbol", SESSION),
             ("dependents", SESSION),
             ("dependents", dict(FUNCTION, op="head")),
+            ("plan_rename", FUNCTION),
+            ("plan_rename", dict(SESSION, new_name="amount")),
+            ("plan_rename", dict(FUNCTION, new_name=None)),
+            ("plan_rename", dict(FUNCTION, new_name="  ")),
+            ("plan_rename", dict(FUNCTION, new_name="amount", callers=[])),
             ("migrate_fn", dict(MIGRATION, callers=None)),
             ("migrate_fn", dict(MIGRATION, callers=[{"fn_name": "total"}])),
             ("migrate_fn", dict(MIGRATION, callers=[dict(BODY, kind="replace_body")])),

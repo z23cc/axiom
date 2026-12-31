@@ -86,6 +86,13 @@ TOOLS = {
         ),
         NAMED,
     ),
+    "plan_rename": (
+        (
+            "Plan a local function rename without changing a clean draft. Review the declaration "
+            "and caller bodies, apply with migrate_fn, then compare the preview digest."
+        ),
+        fields(session=TEXT, name=TEXT, new_name=TEXT),
+    ),
     "migrate_fn": (
         (
             "In a clean draft, replace a top-level function with a differently named declaration "
