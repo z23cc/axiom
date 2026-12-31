@@ -8,8 +8,8 @@
 //!      bounds, non-negativity (`res >= 0`), modulo/bitmask upper bounds.
 //!   3. **Termination Measures (`decreases`)**: structural/numeric recursion measures on `u64`
 //!      parameters (`n - 1`, `n / 2`, etc.).
-//!   4. **Inductive Loop Invariants (`invariant`)**: loop counter bounds (`i <= n`) & accumulator
-//!      sign/monotonicity invariants.
+//!   4. **Inductive Loop Invariants (`invariant`)**: loop counter bounds (`i <= n`) and
+//!      accumulator relations generalized from result equalities.
 //!
 //! Check candidate clauses with Tier 1. Discard scalar postconditions that
 //! can be proved for an independent result under the same input constraints.
@@ -712,17 +712,109 @@ fn generate_ensures_candidates(f: &FnDef, callee_ensures: &CalleeEnsuresMap) -> 
     cands
 }
 
+/// Generalize P(result, limit) to P(accumulator, counter) by simultaneous substitution.
+/// An exit equality need not hold during the loop, so these are only candidates.
+fn accumulator_relations(f: &FnDef, lhs: &Expr, rhs: &Expr, body: &Block) -> Vec<String> {
+    let returned = match (f.body.tail.as_deref(), f.body.stmts.last()) {
+        (Some(value), _)
+        | (
+            None,
+            Some(Stmt::Return {
+                value: Some(value), ..
+            }),
+        ) => value,
+        _ => return vec![],
+    };
+    let (Some(result), Expr::Var(acc, _), Expr::Var(counter, _), Expr::Var(limit, _)) =
+        (&f.ensures_bind, returned, lhs, rhs)
+    else {
+        return vec![];
+    };
+    let updated = |var: &str| {
+        body.stmts.iter().any(
+            |stmt| matches!(stmt, Stmt::Assign { target: LValue::Var(name, _), .. } if name == var),
+        )
+    };
+    if acc == counter || !updated(acc) || !updated(counter) {
+        return vec![];
+    }
+    let mut params: BTreeSet<_> = f.params.iter().map(|p| p.name.clone()).collect();
+    if !params.contains(limit) || !params.insert(result.clone()) {
+        return vec![];
+    }
+    let substitutions = BTreeMap::from([
+        (result.clone(), returned.clone()),
+        (limit.clone(), lhs.clone()),
+    ]);
+    let mut relations = Vec::new();
+    for post in &f.ensures {
+        if !matches!(post, Expr::Binary { op: BinOp::Eq, .. })
+            || !expr_uses_only_params_and_pure_ops(post, &params)
+        {
+            continue;
+        }
+        let mut used = BTreeSet::new();
+        crate::opt::concurrent::collect_free_vars_expr(post, &BTreeSet::new(), &mut used);
+        if used.contains(result) && used.contains(limit) {
+            relations.push(fmt::clause_source(&subst_expr_vars(post, &substitutions)));
+        }
+    }
+    relations
+}
+
+type LoopCandidate = (usize, Expr, String);
+
+// A stationary counter and accumulator can preserve an equality forever.
+// Check progress in a separate probe so the published contract stays unchanged.
+fn proves_progress(mut probe: Module, fn_idx: usize, relations: &[LoopCandidate]) -> bool {
+    let Item::Fn(f) = &mut probe.items[fn_idx] else {
+        unreachable!()
+    };
+    let mut added = false;
+    for (index, _, _) in relations {
+        let Stmt::While {
+            cond: Expr::Binary { op, lhs, rhs, span },
+            decreases,
+            ..
+        } = &mut f.body.stmts[*index]
+        else {
+            unreachable!()
+        };
+        if decreases.is_none() {
+            let (larger, smaller) = if *op == BinOp::Lt {
+                (rhs, lhs)
+            } else {
+                (lhs, rhs)
+            };
+            *decreases = Some(Expr::Binary {
+                op: BinOp::Sub,
+                lhs: larger.clone(),
+                rhs: smaller.clone(),
+                span: *span,
+            });
+            added = true;
+        }
+    }
+    let name = f.name.clone();
+    !added || fn_status(&probe, &name) == VerifyStatus::Proven
+}
+
 fn infer_while_invariants(
     blk: &mut Block,
     fn_name: &str,
     m_base: &Module,
     fn_idx: usize,
 ) -> Vec<InferredClause> {
+    let Item::Fn(function) = &m_base.items[fn_idx] else {
+        unreachable!()
+    };
     let mut candidates = Vec::new();
+    let mut relations = Vec::new();
     for (index, stmt) in blk.stmts.iter().enumerate() {
         let Stmt::While {
             cond: Expr::Binary { op, lhs, rhs, .. },
             invariants,
+            body,
             ..
         } = stmt
         else {
@@ -743,29 +835,39 @@ fn infer_while_invariants(
         );
         if let Some(expr) = clause(m_base, fn_idx, &text) {
             candidates.push((index, expr, text));
+            for text in accumulator_relations(function, lhs, rhs, body) {
+                if let Some(expr) = clause(m_base, fn_idx, &text) {
+                    relations.push((index, expr, text));
+                }
+            }
         }
     }
-    let try_group = |body: &mut Block, group: &[(usize, Expr, String)]| {
+    let try_group = |body: &mut Block, bounds: &[LoopCandidate], extra: &[LoopCandidate]| {
         let mut probe = m_base.clone();
         let Item::Fn(f) = &mut probe.items[fn_idx] else {
             unreachable!()
         };
         f.body.clone_from(body);
-        for (index, expr, _) in group {
+        for (index, expr, _) in bounds.iter().chain(extra) {
             let Stmt::While { invariants, .. } = &mut f.body.stmts[*index] else {
                 unreachable!()
             };
             invariants.push(expr.clone());
         }
-        if fn_status(&probe, fn_name) != VerifyStatus::Proven {
+        if fn_status(&probe, fn_name) != VerifyStatus::Proven || check_module(&probe).has_errors() {
             return Vec::new();
         }
         let Item::Fn(f) = &probe.items[fn_idx] else {
             unreachable!()
         };
-        body.clone_from(&f.body);
-        group
+        let verified = f.body.clone();
+        if !extra.is_empty() && !proves_progress(probe, fn_idx, extra) {
+            return Vec::new();
+        }
+        *body = verified;
+        bounds
             .iter()
+            .chain(extra)
             .map(|(_, _, text)| InferredClause {
                 fn_name: fn_name.to_string(),
                 kind: "invariant".into(),
@@ -779,13 +881,22 @@ fn infer_while_invariants(
     if candidates.is_empty() {
         return vec![];
     }
-    let found = try_group(blk, &candidates);
-    if !found.is_empty() || candidates.len() == 1 {
+    let found = try_group(blk, &candidates, &[]);
+    if !found.is_empty() {
         return found;
+    }
+    if !relations.is_empty() {
+        let joint = try_group(blk, &candidates, &relations);
+        if !joint.is_empty() {
+            return joint;
+        }
+    }
+    if candidates.len() == 1 {
+        return vec![];
     }
     candidates
         .chunks(1)
-        .flat_map(|group| try_group(blk, group))
+        .flat_map(|group| try_group(blk, group, &[]))
         .collect()
 }
 

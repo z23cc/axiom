@@ -94,7 +94,47 @@ The report tests one change at a time, including a tenfold change in a positive 
 
 ### Infer bounds across sequential loops
 
-For top-level loops without explicit invariants, `infer-specs` tries the non-strict form of each strict guard. For example, a counter can climb to `n` and then descend to `low` under `low <= n`. The first exit establishes `i == n`, which the second loop needs to establish `i >= low`. Inference tries `i <= n` and `i >= low` together and retains them only if the entire function verifies. If the group fails, it tries individual bounds. It preserves user-written invariants and does not search all subsets.
+For top-level loops without explicit invariants, `infer-specs` tries the non-strict form of each strict guard. For example, a counter can climb to `n` and then descend to `low` under `low <= n`. The first exit establishes `i == n`, which the second loop needs to establish `i >= low`. Inference tries `i <= n` and `i >= low` together and retains them only if the entire function verifies.
+
+### Relate the counter to an accumulator
+
+Consider scanning `count` fixed-width records from a variable byte offset.
+Save this as `offsets.ax`.
+
+```axiom
+module offsets
+fn end_offset(start: u64, count: u64) -> u64
+    requires { count <= (U64.MAX - start) / 8 }
+    ensures |end| { end == start + count * 8 }
+{
+    let mut pos: u64 = start;
+    let mut i: u64 = 0;
+    while i < count {
+        pos += 8;
+        i += 1;
+    }
+    pos
+}
+```
+
+Run `axiom infer-specs offsets.ax --json`. The bound `i <= count` alone leaves
+`pos` unconstrained at the next iteration. Inference also tries
+`pos == start + i * 8` by replacing the result and limit in the postcondition
+with the accumulator and counter. Together these facts prove that each addition
+fits and that the final position is correct. The report goes from zero to one
+proven function. Recheck `annotated_source` with `axiom check`, or run
+`cargo test --test inferred_loop_bounds` to reproduce both scan directions,
+incorrect strides, an insufficient overflow guard and repeat inference.
+
+This extra attempt uses scalar equalities mentioning both the result and the
+limit parameter in a `while counter < limit` or `while counter > limit` loop.
+The loop must assign directly to both variables, and the function must return
+the accumulator by name. An equality can hold even if neither variable moves.
+For a new relation, inference also checks a decreasing distance to the limit
+in a separate proof unless the loop already has a `decreases` clause. This
+extra measure stays out of the output. The rule leaves existing contracts and
+explicit invariants intact. If the joint proof fails, inference still tries
+individual bounds. It does not search all subsets.
 
 ### Observe an unfinished expression
 
