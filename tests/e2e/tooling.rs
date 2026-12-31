@@ -1935,6 +1935,70 @@ fn main() {{
 }
 
 #[test]
+fn migrate_keeps_the_comments_between_the_parameters() {
+    let mut faults = Vec::new();
+    for (language, source) in [
+        (
+            "rust",
+            "fn f(
+    a: u64, // first
+    // second
+    b: u64,
+) -> u64 {
+    // inside
+    a + b
+}
+fn g(c: u64 // third
+) -> u64 { c }
+",
+        ),
+        (
+            "go",
+            "package main
+func f(
+	a uint64, // first
+	// second
+	b uint64,
+) uint64 {
+	// inside
+	return a + b
+}
+func g(c uint64, // third
+) uint64 { return c }
+",
+        ),
+        (
+            "python",
+            "def f(
+    a: int,  # first
+    # second
+    b: int,
+) -> int:
+    # inside
+    return a + b
+def g(c: int  # third
+) -> int:
+    return c
+",
+        ),
+    ] {
+        let program = migrated(source, language);
+        for part in [
+            "fn f(a: u64, b: u64) -> u64 {\n    // first\n    // second\n    // inside\n",
+            "fn g(c: u64) -> u64 {\n    // third\n",
+        ] {
+            if !program.contains(part) {
+                faults.push(format!("{language}: no {part:?} in\n{program}"));
+            }
+        }
+        if program.matches("//").count() != 4 {
+            faults.push(format!("{language}: not each comment once\n{program}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn migrated_rust_stops_where_rust_stops() {
     for op in ["/", "%"] {
         let program = migrated(
