@@ -448,13 +448,13 @@ fn an_operator_cannot_follow_the_value_of_an_if_or_match() {
         ("if c { n = 1; } else { n = 2; }; -n", -1, -2),
         ("if c { n = 1; } -n", -1, -3),
         ("if c { n = 1; } else { n = 2; } -n", -1, -2),
-        ("if c { 5 } else { n = 1; } -n", -3, -1),
-        ("if c { n = 1; } else { 5 } (n)", 1, 3),
+        ("if c { 5 } else { n = 1; }; -n", -3, -1),
+        ("if c { n = 1; } else { 5 }; (n)", 1, 3),
         ("if c { return 8; } -n", 8, -3),
         ("if c { v.push(1) } -n", -3, -3),
         ("if c { v.push(1) } (n + v.len())", 4, 3),
         ("if c { v.push(1) } [1, 2].len()", 2, 2),
-        ("if c { g() } else if n < 3 { g() } -n", -3, -3),
+        ("if c { g() } else if n < 3 { g() }; -n", -3, -3),
         ("if c { 5 } else { 6 } g()", 7, 7),
     ];
     let functions: String = (cases.iter().enumerate())

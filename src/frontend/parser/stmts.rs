@@ -72,13 +72,20 @@ impl Parser {
                     stmts.push(Stmt::Arena { body, span: sp });
                 }
                 TokenKind::If => {
-                    let stmt = self.parse_if_stmt()?;
+                    let (stmt, branch_tail) = self.parse_if_stmt()?;
                     if self.check(&TokenKind::RBrace) {
                         tail = end_with_if(&mut stmts, stmt);
                         break;
                     }
+                    let has_else = matches!(
+                        stmt,
+                        Stmt::If {
+                            else_blk: Some(_),
+                            ..
+                        }
+                    );
                     if !self.eat(&TokenKind::Semi)
-                        && (has_value(&stmt) || self.check(&TokenKind::Question))
+                        && ((has_else && branch_tail) || self.check(&TokenKind::Question))
                     {
                         self.expect_no_operator_after("if")?;
                     }
@@ -379,27 +386,37 @@ impl Parser {
         })
     }
 
-    pub(super) fn parse_if_stmt(&mut self) -> Result<Stmt, ParseError> {
+    /// Track any branch tail before lowering an `else if` to a block, which can
+    /// hide a tail when another branch falls through without a value.
+    fn parse_if_stmt(&mut self) -> Result<(Stmt, bool), ParseError> {
         let span = self.expect(&TokenKind::If, "'if'")?.span;
         let cond = self.parse_expr_no_struct_lit()?;
         let then_blk = self.parse_block()?;
+        let mut branch_tail = then_blk.tail.is_some();
         let else_blk = if self.eat(&TokenKind::Else) {
             if self.check(&TokenKind::If) {
                 let mut stmts = Vec::new();
-                let tail = end_with_if(&mut stmts, self.nested(Self::parse_if_stmt)?);
+                let (nested, nested_tail) = self.nested(Self::parse_if_stmt)?;
+                branch_tail |= nested_tail;
+                let tail = end_with_if(&mut stmts, nested);
                 Some(Block { stmts, tail, span })
             } else {
-                Some(self.parse_block()?)
+                let block = self.parse_block()?;
+                branch_tail |= block.tail.is_some();
+                Some(block)
             }
         } else {
             None
         };
-        Ok(Stmt::If {
-            cond,
-            then_blk,
-            else_blk,
-            span,
-        })
+        Ok((
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                span,
+            },
+            branch_tail,
+        ))
     }
 
     pub(super) fn parse_while(&mut self) -> Result<Stmt, ParseError> {
