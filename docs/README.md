@@ -46,6 +46,8 @@ examples with the installed compiler.
 
 [Search the API from an agent](doc-queries.md), inspect contracts and
 examples, or export the [versioned documentation index](doc-ir.md).
+Run the [documentation benchmark](../bench/doc/README.md) to measure
+search accuracy, response size and consistency across API views.
 
 Start with [editor and MCP tools](ai-tools.md). Use [semantic sessions](semantic-sessions.md)
 to check a draft and inspect affected callers before publishing it.
