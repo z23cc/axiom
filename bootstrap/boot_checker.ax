@@ -10,7 +10,7 @@ import boot_parser;
 // SECTION 6: CHECKER FOR NAMES, TYPES, EFFECTS AND MVS IMMUTABILITY
 // ============================================================================
 
-fn sym_lookup(tok: u64) -> u64
+fn binding_lookup(tok: u64) -> u64
     uses { State, Tokens, SymTab }
 {
     let mut i = SymTab.len();
@@ -21,6 +21,18 @@ fn sym_lookup(tok: u64) -> u64
         }
     }
     0
+}
+
+// Only the audit node may resolve a Secret slot. Ordinary expressions,
+// including receivers and inferred locals, never acquire a Secret value.
+fn sym_lookup(tok: u64) -> u64
+    uses { State, LoadedMods, Tokens, SymTab, Io, Out, Console }
+{
+    let sy1 = binding_lookup(tok);
+    if sy1 != 0 && is_secret_type(SymTab[sy1 - 1].ty) {
+        refuse_name(tok, "Secret parameter ", " requires explicit `audit declassify`");
+    }
+    sy1
 }
 
 fn fn_lookup(tok: u64) -> u64
@@ -306,6 +318,9 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
     let mut p = params;
     while cur != 0 {
         let arg = ListItems[cur].node_id;
+        if is_secret_type(Params[p].ty) {
+            refuse(AstNodes[arg].tok, "passing Secret arguments is not in the self-hosted subset");
+        }
         if Params[p].ty == 5 && AstNodes[arg].kind != 2 && AstNodes[arg].kind != 21 {
             refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> or a vector literal in the self-hosted subset");
         }
@@ -983,6 +998,16 @@ fn expr_type(nid: u64) -> u64
 {
     let k = AstNodes[nid].kind;
     let tok = AstNodes[nid].tok;
+    if k == 127 {
+        let name = AstNodes[nid].a;
+        let sy1 = binding_lookup(name);
+        if sy1 == 0 || !is_secret_type(SymTab[sy1 - 1].ty) {
+            refuse_name(name, "`audit declassify` requires a Secret parameter, found ", "");
+        }
+        AstNodes[nid].b = SymTab[sy1 - 1].ty;
+        AstNodes[nid].e = SymTab[sy1 - 1].slot;
+        return 2;
+    }
     if k == 1 {
         return 2;
     }
@@ -1551,6 +1576,10 @@ fn check_fn(fi: u64)
     State[0].sym_start = SymTab.len();
     Fns[fi].first_sym = State[0].sym_start;
     check_new_name(name);
+    // Stage-0 reserves the Secret constructor even when a user defines it.
+    if Fns[fi].self_ty == 0 && tok_is(name, "secret") {
+        refuse_name(name, "", " is a builtin function name");
+    }
     let def = Fns[fi].generic_def;
     if def == 0 {
         if method_lookup(Fns[fi].self_ty, name) != fi + 1 {
@@ -1798,6 +1827,9 @@ fn check_backend(backend: u64)
     while fi < count {
         if backend != 0 && Fns[fi].is_gpu {
             refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
+        }
+        if backend != 0 && has_secret_param(Fns[fi].param_head) {
+            refuse_name(Fns[fi].name_tok, "", " has a Secret parameter: use --llvm");
         }
         if backend != 0 && has_param_type(Fns[fi].param_head, 9) {
             refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --llvm");

@@ -12,7 +12,8 @@ import boot_state;
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
-//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 92 typestate, 93 take, 99 the end
+//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 92 typestate, 93 take,
+//   94 audit, 95 declassify, 99 the end
 fn build_words()
     uses { Words }
 {
@@ -58,8 +59,8 @@ fn build_words()
     word("break", 98);
     word("continue", 98);
     word("fail", 98);
-    word("audit", 98);
-    word("declassify", 98);
+    word("audit", 94);
+    word("declassify", 95);
     word("sanitize", 98);
 }
 
@@ -119,7 +120,8 @@ fn build_symbols()
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
 // 2^32 + n identifies a typestate family or concrete state by declaration node.
-// `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64> or a callback.
+// 2^33 + n identifies a Secret<label, u64> parameter by its label token.
+// `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>, a callback or a Secret parameter.
 fn build_types()
     uses { Types }
 {
@@ -217,6 +219,7 @@ fn build_methods()
 //  123 state field read (resolved from 43): b=payload field|0 e=slot
 //  124 take: e=slot
 //  125,126 checked state payload literal and initializer (layout as for 41,42)
+//  127 audit declassify: a=parameter name token b=secret type e=slot
 fn build_constructs()
     uses { Constructs }
 {
@@ -270,6 +273,7 @@ fn build_constructs()
     construct(124, "`take`", true, false, false, false, true);
     construct(125, "a typestate payload", true, false, false, false, true);
     construct(126, "a typestate payload field", true, false, false, false, true);
+    construct(127, "`audit declassify`", true, false, false, false, false);
     construct(64, "a generic function", true, true, true, true, true);
 }
 

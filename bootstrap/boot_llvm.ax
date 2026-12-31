@@ -875,6 +875,14 @@ fn drop_call_literals(args: u64, values: u64)
     emit_vector_drops(live, 0);
 }
 
+fn emit_secret_type(ty: u64)
+    uses { State, Tokens, Out }
+{
+    Out.str(" : Secret<");
+    emit_tok(ty - secret_type(0));
+    Out.str(", u64>\n");
+}
+
 fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -889,6 +897,13 @@ fn emit_expr(nid: u64) -> u64
     // The state tag is static. The single field is the entire runtime value.
     if k == 122 {
         return emit_expr(AstNodes[nid].c);
+    }
+    if k == 127 {
+        Out.str("  ; audit declassify(");
+        emit_tok(AstNodes[nid].a);
+        Out.str(")");
+        emit_secret_type(AstNodes[nid].b);
+        return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
     }
     if k == 2 || k == 124 || (k == 123 && AstNodes[nid].b == 0) {
         return emit_load_slot(AstNodes[nid].e, AstNodes[nid].ty);
@@ -1236,8 +1251,16 @@ fn emit_llvm_fn(fi: u64)
     }
     i = 0;
     while i < params {
+        let sy = Fns[fi].first_sym + i;
+        if is_secret_type(SymTab[sy].ty) {
+            Out.str("  ; %arg_");
+            Out.u64(i);
+            Out.str(" ");
+            emit_tok(SymTab[sy].name_tok);
+            emit_secret_type(SymTab[sy].ty);
+        }
         Out.str("  store ");
-        emit_value_type(SymTab[Fns[fi].first_sym + i].ty);
+        emit_value_type(SymTab[sy].ty);
         Out.str(" %arg_");
         Out.u64(i);
         Out.str(", ptr %slot_");

@@ -268,6 +268,14 @@ fn parse_primary() -> u64
     if k == 20 {
         return parse_name_expr();
     }
+    if k == 94 {
+        let tok = bump();
+        let _dc = expect(95, "`declassify` after `audit`");
+        let _lp = expect(30, "`(`");
+        let name = expect(20, "a Secret parameter name");
+        let _rp = expect(31, "`)`");
+        return new_node(127, tok, name, 0, 0);
+    }
     if k == 5 {
         let tok = bump();
         let cond = parse_expr();
@@ -441,6 +449,9 @@ fn type_name(ty: u64) -> str
     if ty == 9 {
         return "fn(u64) -> u64";
     }
+    if is_secret_type(ty) {
+        return "a Secret parameter";
+    }
     if ty >= 100 {
         return "the key of a table";
     }
@@ -455,12 +466,20 @@ fn state_def(ty: u64) -> u64 {
     ty - state_type(0)
 }
 
+fn secret_type(label: u64) -> u64 {
+    8589934592 + label
+}
+
+fn is_secret_type(ty: u64) -> bool {
+    ty >= secret_type(0)
+}
+
 fn is_state_type(ty: u64) -> bool {
-    ty >= state_type(0)
+    ty >= state_type(0) && !is_secret_type(ty)
 }
 
 fn is_struct_type(ty: u64) -> bool {
-    !is_state_type(ty) && ty >= 101 && ty % 2 == 1
+    ty < state_type(0) && ty >= 101 && ty % 2 == 1
 }
 
 fn struct_def(ty: u64) -> u64 {
@@ -974,7 +993,7 @@ fn add_param(name: u64, ty: u64, count: u64)
     }
 }
 
-// Only a free function can borrow a vector. Its element type must be explicit.
+// Only free functions may accept Secret or borrowed vector parameters.
 fn parse_param_type(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
@@ -990,6 +1009,18 @@ fn parse_param_type(self_ty: u64) -> u64
         }
         return 9;
     }
+    if self_ty == 0 && peek_k() == 20 && tok_is(State[0].pos, "Secret") {
+        let _secret = bump();
+        let _lt = expect(62, "`<label, u64>` after `Secret`");
+        let label = expect(20, "a Secret owner label");
+        let _comma = expect(34, "`,`");
+        let inner = expect(20, "`u64`");
+        if !tok_is(inner, "u64") {
+            refuse(inner, "only Secret<label, u64> parameters are in the self-hosted subset");
+        }
+        let _gt = expect(64, "`>`");
+        return secret_type(label);
+    }
     if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
         return parse_signature_type(self_ty == 0);
     }
@@ -1001,6 +1032,19 @@ fn parse_param_type(self_ty: u64) -> u64
     }
     let _gt = expect(64, "`>`");
     5
+}
+
+fn has_secret_param(head: u64) -> bool
+    uses { Params }
+{
+    let mut p = head;
+    while p != 0 {
+        if is_secret_type(Params[p].ty) {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    false
 }
 
 fn has_enum_param(head: u64) -> bool
@@ -1183,6 +1227,10 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     let count = parse_params(self_ty, 0);
     let params = first_param(count);
     let ret = parse_result(self_ty, 0);
+    let secret_sig = has_secret_param(params);
+    if secret_sig && tok_is(name, "main") {
+        refuse(name, "the main function cannot have a Secret parameter");
+    }
     if tok_is(name, "main") && (is_enum_type(ret) || has_enum_param(params)) {
         refuse(name, "the main function cannot have an enum parameter or result");
     }
@@ -1207,6 +1255,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         let k = Tokens[clause].kind;
         if k != 13 && callback {
             refuse(clause, "contracts on functions with callback parameters are not in the self-hosted subset");
+        }
+        if k != 13 && secret_sig {
+            refuse(clause, "contracts on functions with Secret parameters are not in the self-hosted subset");
         }
         if k != 13 && struct_sig {
             refuse(clause, "contracts on functions with struct parameters or results are not in the self-hosted subset");
