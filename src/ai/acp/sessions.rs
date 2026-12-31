@@ -21,7 +21,7 @@ pub(super) fn call(sessions: &mut Sessions, op: &str, args: &json::Value) -> Str
 pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
     let hex64 = json!({"type":"string","pattern":"^[0-9a-f]{64}$","maxLength":64});
-    let revision = json!({"type":"integer","minimum":0,"maximum":u64::MAX});
+    let uint64 = json!({"type":"integer","minimum":0,"maximum":u64::MAX});
     let commit_id = json!({"type":"string","pattern":"^[A-Za-z0-9._-]+$","maxLength":128});
     let draft = json!({"session":string});
     let observation = json!({"session":string,"name":string});
@@ -63,13 +63,13 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     add(
         "changes",
         "List published changes since a revision.",
-        json!({"since":revision}),
+        json!({"since":uint64}),
         &["since"],
     );
     add(
         "history",
         "Read a page of published commits. Pass next_since as since for the next page.",
-        json!({"since":revision,"limit":{"type":"integer","minimum":1,"maximum":128}}),
+        json!({"since":uint64,"limit":{"type":"integer","minimum":1,"maximum":128}}),
         &[],
     );
     add(
@@ -113,6 +113,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         "Plan a local function rename without changing a clean draft. Review the declaration and caller bodies, apply with migrate_fn, then compare the preview digest.",
         json!({"session":string,"name":string,"new_name":string}),
         &["session", "name", "new_name"],
+    );
+    add(
+        "plan_add_param",
+        "On a clean draft, plan a rename with a fresh trailing u64 parameter and append default_value to direct calls. Review the plan before applying it with migrate_fn.",
+        json!({"session":string,"name":string,"new_name":string,"param":string,"default_value":uint64}),
+        &["session", "name", "new_name", "param", "default_value"],
     );
     add(
         "migrate_fn",
@@ -190,7 +196,7 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     add(
         "commit",
         "Publish the draft. A commit_id requires both expected_head and expected_digest from preview or test.",
-        json!({"session":string,"expected_head":revision,"commit_id":commit_id,
+        json!({"session":string,"expected_head":uint64,"commit_id":commit_id,
             "expected_digest":hex64}),
         &["session"],
     );

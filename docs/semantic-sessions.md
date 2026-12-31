@@ -383,7 +383,9 @@ regenerate and review the new result before committing.
 
 ## Plan a trailing parameter
 
-Use `plan_add_param` on an unedited session to evolve a function without
+Use `axiom_session_plan_add_param` on native MCP or `plan_add_param` through
+the Python bridge or sessions protocol. Start with an unedited session.
+The planner adds one parameter without
 changing the order or number of evaluations of its existing arguments.
 For the same pricing workspace, replace the `plan_rename` call above with
 

@@ -11,6 +11,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "semantic_mcp.py"
 SESSION = {"session": "draft"}
 FUNCTION = dict(SESSION, name="fees::sum")
+ADD_PARAM = dict(FUNCTION, new_name="amount", param="scale", default_value=0)
 MIGRATION = dict(
     FUNCTION,
     symbol_id="ab" * 32,
@@ -96,6 +97,9 @@ class SemanticMcp(unittest.TestCase):
             ("dependents", FUNCTION),
             ("plan_rename", dict(FUNCTION, new_name="amount")),
             ("plan_rename", dict(FUNCTION, new_name="sum")),
+            ("plan_add_param", ADD_PARAM),
+            ("plan_add_param", dict(ADD_PARAM, default_value=2**64 - 1)),
+            ("plan_add_param", dict(ADD_PARAM, new_name="sum")),
             ("migrate_fn", MIGRATION),
             ("migrate_fn", dict(MIGRATION, callers=[])),
             ("migrate_fn", dict(MIGRATION, symbol_id="0" * 64)),
@@ -175,7 +179,7 @@ class SemanticMcp(unittest.TestCase):
                     "transitive_callers": ["report", "total"],
                     "conservative": True,
                 }
-            if name == "plan_rename":
+            if name in ("plan_rename", "plan_add_param"):
                 if args["new_name"] == "amount":
                     reply = {
                         "ok": True,
@@ -187,6 +191,14 @@ class SemanticMcp(unittest.TestCase):
                         "callers": MIGRATION["callers"],
                         "digest": "cd" * 32,
                     }
+                    if name == "plan_add_param":
+                        reply["code"] = "pub fn amount(scale: u64) -> u64 { 42 }"
+                        reply["callers"] = [
+                            {
+                                "fn_name": "total",
+                                "code": f"{{ fees::amount({args['default_value']}) }}",
+                            }
+                        ]
                 else:
                     reply = {"ok": False, "error": {"code": "rejected", "message": "same name"}}
             if name == "migrate_fn":
@@ -232,6 +244,13 @@ class SemanticMcp(unittest.TestCase):
         rename = schemas["plan_rename"]
         self.assertEqual(rename["required"], ["session", "name", "new_name"])
         self.assertEqual(rename["properties"]["new_name"]["type"], "string")
+        add_param = schemas["plan_add_param"]
+        self.assertEqual(add_param["required"], [*rename["required"], "param", "default_value"])
+        self.assertEqual(add_param["properties"]["param"]["type"], "string")
+        self.assertEqual(
+            add_param["properties"]["default_value"],
+            {"type": "integer", "minimum": 0, "maximum": 2**64 - 1},
+        )
         migration = schemas["migrate_fn"]
         self.assertEqual(migration["required"], ["session", "name", "symbol_id", "code", "callers"])
         self.assertEqual(migration["properties"]["symbol_id"]["pattern"], "^[0-9a-f]{64}$")
@@ -285,6 +304,9 @@ class SemanticMcp(unittest.TestCase):
             ("plan_rename", dict(FUNCTION, new_name=None)),
             ("plan_rename", dict(FUNCTION, new_name="  ")),
             ("plan_rename", dict(FUNCTION, new_name="amount", callers=[])),
+            ("plan_add_param", dict(ADD_PARAM, param=" ")),
+            ("plan_add_param", dict(ADD_PARAM, param=1)),
+            ("plan_add_param", dict(ADD_PARAM, code="extra")),
             ("migrate_fn", dict(MIGRATION, callers=None)),
             ("migrate_fn", dict(MIGRATION, callers=[{"fn_name": "total"}])),
             ("migrate_fn", dict(MIGRATION, callers=[dict(BODY, kind="replace_body")])),
@@ -333,6 +355,10 @@ class SemanticMcp(unittest.TestCase):
             ("history", {"limit": None}),
             ("history", SESSION),
         ]
+        for key in ADD_PARAM:
+            invalid.append(("plan_add_param", {k: v for k, v in ADD_PARAM.items() if k != key}))
+        for value in (None, False, -1, 2**64, 1.0, "1"):
+            invalid.append(("plan_add_param", dict(ADD_PARAM, default_value=value)))
         for key in MIGRATION:
             invalid.append(("migrate_fn", {k: v for k, v in MIGRATION.items() if k != key}))
         for bad_id in (None, "a" * 63, "a" * 65, "A" * 64, "z" * 64, "a" * 64 + "\n"):

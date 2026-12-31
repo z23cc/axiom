@@ -23,7 +23,7 @@ def fields(optional=(), **properties):
 
 TEXT = {"type": "string", "pattern": r"\s*\S[\s\S]*"}
 HEX64 = {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
-REVISION = {"type": "integer", "minimum": 0, "maximum": 2**64 - 1}
+UINT64 = {"type": "integer", "minimum": 0, "maximum": 2**64 - 1}
 SESSION = fields(session=TEXT)
 NAMED = fields(session=TEXT, name=TEXT)
 CHECKPOINT = {"type": "object"}
@@ -65,7 +65,7 @@ COMMIT_ID = {"type": "string", "pattern": "^[A-Za-z0-9._-]+$", "maxLength": 128}
 COMMIT = fields(
     optional=("expected_head", "expected_digest", "commit_id"),
     session=TEXT,
-    expected_head=REVISION,
+    expected_head=UINT64,
     expected_digest=HEX64,
     commit_id=COMMIT_ID,
 )
@@ -92,6 +92,13 @@ TOOLS = {
             "and caller bodies, apply with migrate_fn, then compare the preview digest."
         ),
         fields(session=TEXT, name=TEXT, new_name=TEXT),
+    ),
+    "plan_add_param": (
+        (
+            "On a clean draft, plan a rename with a fresh trailing u64 parameter and append "
+            "default_value to direct calls. Review the plan before applying it with migrate_fn."
+        ),
+        fields(session=TEXT, name=TEXT, new_name=TEXT, param=TEXT, default_value=UINT64),
     ),
     "migrate_fn": (
         (
@@ -140,12 +147,12 @@ TOOLS = {
         "Read the committed workspace and optional function version.",
         fields(("name",), name=TEXT),
     ),
-    "changes": ("List functions written since the given revision.", fields(since=REVISION)),
+    "changes": ("List functions written since the given revision.", fields(since=UINT64)),
     "history": (
         "Read a page of published commits. Pass next_since as since for the next page.",
         fields(
             optional=("since", "limit"),
-            since=REVISION,
+            since=UINT64,
             limit={"type": "integer", "minimum": 1, "maximum": 128},
         ),
     ),

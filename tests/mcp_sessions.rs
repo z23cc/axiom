@@ -52,6 +52,17 @@ impl Mcp {
                 assert!(schema["properties"].get("op").is_none(), "{tool}");
                 match op {
                     "add_fn" => assert_eq!(schema["required"], json!(["session", "code"])),
+                    "plan_add_param" => {
+                        assert_eq!(
+                            schema["required"],
+                            json!(["session", "name", "new_name", "param", "default_value"])
+                        );
+                        assert_eq!(schema["properties"]["param"]["type"], "string");
+                        assert_eq!(
+                            schema["properties"]["default_value"],
+                            json!({"type":"integer","minimum":0,"maximum":u64::MAX})
+                        );
+                    }
                     "plan_rename" => {
                         assert_eq!(schema["required"], json!(["session", "name", "new_name"]));
                         assert_eq!(schema["properties"]["new_name"]["type"], "string");
@@ -114,6 +125,7 @@ impl Mcp {
             "observe_transitive",
             "open",
             "patch",
+            "plan_add_param",
             "plan_rename",
             "preview",
             "read",
@@ -277,6 +289,53 @@ fn plan_rename_leaves_the_draft_clean_and_predicts_the_migration_digest() {
     );
     assert_eq!(decode(&dirty, false)["error"]["code"], "rejected");
     let preview = mcp.ok("preview", session);
+    assert_eq!(preview["digest"], plan["digest"]);
+    assert_eq!(mcp.ok("head", json!({}))["source"], source);
+}
+
+#[test]
+fn plan_add_param_appends_a_literal_and_predicts_the_migration_digest() {
+    let mut mcp = Mcp::start(&[]);
+    let source = "module demo\nfn fee(x: u64) -> u64 { x }\nfn total() -> u64 { fee(3) }\n";
+    mcp.ok("open", json!({"source":source}));
+    let session = json!({"session":"a"});
+    mcp.ok("begin", session.clone());
+    let args = json!({
+        "session":"a","name":"fee","new_name":"amount","param":"scale","default_value":7
+    });
+    let mut invalid = args.clone();
+    invalid["default_value"] = json!(false);
+    assert_eq!(mcp.call("plan_add_param", invalid)["error"]["code"], -32602);
+    let mut collision = args.clone();
+    collision["param"] = json!("x");
+    let rejected = mcp.call("plan_add_param", collision);
+    assert_eq!(decode(&rejected, false)["error"]["code"], "rejected");
+
+    let plan = mcp.ok("plan_add_param", args);
+    assert_eq!(mcp.ok("read", session.clone())["source"], source);
+    assert_eq!(plan["name"], "fee");
+    assert_eq!(plan["new_name"], "amount");
+    let compact = |value: &Value| {
+        value
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<String>()
+    };
+    assert!(compact(&plan["code"]).contains("fnamount(x:u64,scale:u64)"));
+    let callers = plan["callers"].as_array().unwrap();
+    assert_eq!(callers.len(), 1);
+    assert_eq!(callers[0]["fn_name"], "total");
+    assert!(compact(&callers[0]["code"]).contains("amount(3,7)"));
+    mcp.ok(
+        "migrate_fn",
+        json!({
+            "session":"a","name":plan["name"],"symbol_id":plan["symbol_id"],
+            "code":plan["code"],"callers":plan["callers"]
+        }),
+    );
+    let preview = mcp.ok("preview", session);
+    assert_eq!(preview["head_revision"], plan["base_revision"]);
     assert_eq!(preview["digest"], plan["digest"]);
     assert_eq!(mcp.ok("head", json!({}))["source"], source);
 }
