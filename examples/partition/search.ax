@@ -1,0 +1,67 @@
+pure module search
+
+// Each search certifies the two neighbors of the result on any input.
+// If the comparison holds on a prefix only, the result is its length.
+fn lower(v: Vec, key: u64) -> u64
+    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) < key, r == v.len() || v.get(r) >= key }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = v.len();
+    while lo < hi decreases { hi - lo } {
+        let mid = lo + (hi - lo) / 2;
+        if v.get(mid) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn upper(v: Vec, key: u64) -> u64
+    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) <= key, r == v.len() || v.get(r) > key }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = v.len();
+    while lo < hi decreases { hi - lo } {
+        let mid = lo + (hi - lo) / 2;
+        if v.get(mid) <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn lower_desc(v: Vec, key: u64) -> u64
+    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) > key, r == v.len() || v.get(r) <= key }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = v.len();
+    while lo < hi decreases { hi - lo } {
+        let mid = lo + (hi - lo) / 2;
+        if v.get(mid) > key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn upper_desc(v: Vec, key: u64) -> u64
+    ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) >= key, r == v.len() || v.get(r) < key }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = v.len();
+    while lo < hi decreases { hi - lo } {
+        let mid = lo + (hi - lo) / 2;
+        if v.get(mid) >= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}

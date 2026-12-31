@@ -1,0 +1,42 @@
+pure module ranges
+
+import search;
+
+struct Certificate { lo: u64, hi: u64, left: u64, right: u64 }
+
+// A wrong classification exposes two out-of-order elements.
+// The two searches run independently of the observed index k.
+fn equal_range(v: Vec, key: u64, k: u64) -> Certificate
+    ensures |r| {
+        r.lo <= v.len(), r.hi <= v.len(),
+        if r.left < r.right {
+            r.right < v.len() && v.get(r.left) > v.get(r.right)
+        } else {
+            r.lo <= r.hi &&
+            (k >= v.len() ||
+                (k < r.lo && v.get(k) < key) ||
+                (k >= r.lo && k < r.hi && v.get(k) == key) ||
+                (k >= r.hi && v.get(k) > key))
+        }
+    }
+{
+    let lo = lower(v, key);
+    let hi = upper(v, key);
+    if hi < lo {
+        return Certificate { lo, hi, left: hi, right: lo - 1 };
+    }
+    if k < v.len() {
+        let x = v.get(k);
+        if k < lo && x >= key {
+            return Certificate { lo, hi, left: k, right: lo - 1 };
+        }
+        if k >= hi && x <= key {
+            return Certificate { lo, hi, left: hi, right: k };
+        }
+        if k >= lo && k < hi {
+            if x < key { return Certificate { lo, hi, left: lo, right: k }; }
+            if x > key { return Certificate { lo, hi, left: k, right: hi - 1 }; }
+        }
+    }
+    Certificate { lo, hi, left: 0, right: 0 }
+}

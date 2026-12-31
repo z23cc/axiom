@@ -1,0 +1,11 @@
+pure module demo
+
+import range;
+fn main() -> u64 {
+    let hit = equal_range([1, 3, 3, 7], 3, 2);
+    let miss = equal_range([1, 3, 3, 7], 4, 3);
+    let bad = equal_range([9, 1, 7], 5, 0);
+    if hit.lo != 1 || hit.hi != 3 || miss.lo != 3 || miss.hi != 3 { return 0; }
+    if bad.left != 0 || bad.right != 1 { return 0; }
+    42
+}
