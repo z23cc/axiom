@@ -145,6 +145,7 @@ fn build_methods()
     method("Str", "byte_at", "su", 2, "", 0, "axiom_str_byte_at");
     method("Str", "eq_slice", "suus", 3, "", 0, "axiom_str_eq_slice");
     method("Str", "slice_eq", "suuuu", 3, "", 0, "axiom_str_slice_eq");
+    method("Clock", "now", "", 2, "Clock", 0, "axiom_clock_now");
     method("Io", "argc", "", 2, "Io", 0, "axiom_io_argc");
     method("Io", "arg", "u", 4, "Io", 0, "axiom_io_arg");
     method("Io", "read_file", "s", 4, "Io", 0, "axiom_io_read_file");

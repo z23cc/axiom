@@ -236,6 +236,19 @@ fn check_expr_type(nid: u64, want: u64)
     }
 }
 
+fn is_method_effect(tok: u64) -> bool
+    uses { State, Tokens, Methods }
+{
+    let mut row: u64 = 0;
+    while row < Methods.len() {
+        if tok_is(tok, Methods[row].needs) {
+            return true;
+        }
+        row += 1;
+    }
+    false
+}
+
 // The current function must declare the builtin effect `needs`.
 fn check_effect(tok: u64, needs: str)
     uses { State, LoadedMods, Tokens, ListItems, Fns, Io, Out, Console }
@@ -1663,7 +1676,7 @@ fn check_fn(fi: u64)
     }
     while cur != 0 {
         let name = ListItems[cur].node_id;
-        if table_lookup(name) == 0 && !tok_is(name, "Io") && !tok_is(name, "Out") && !tok_is(name, "Console")
+        if table_lookup(name) == 0 && !tok_is(name, "Console") && !is_method_effect(name)
             && !tok_is(name, "Ffi") && !tok_is(name, "AuditLog") {
             refuse_name(name, "effect ", " is not in the self-hosted subset");
         }
