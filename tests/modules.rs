@@ -236,7 +236,7 @@ fn a_variable_hides_an_item() {
         pub fn i() -> u64 { let f = |total| total + 1; f(4) }
         pub fn j(n: u64) -> u64 { let k = n; if k > 0 { let n = 5; } k + n }
         pub fn k(N: u64) -> u64 uses { Task } { let mut total = 0; par_for i in 0..(N) reduce(+: total) { total = total + i; } total }
-        pub fn low(low: u64, r: u64) -> u64 requires { low > 1 && low < 9 } ensures |r| { r == low + 4 } { low + 4 }
+        pub fn low(low: u64, r: u64) -> u64 requires { low > 1 && low < 9 } ensures |result| { result == low + 4 } { low + 4 }
         pub fn m(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x } {
             let mut g = x;
             let mut e = 0;

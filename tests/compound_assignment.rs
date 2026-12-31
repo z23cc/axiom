@@ -3,6 +3,7 @@ use axiom::parser::parse_block_str;
 #[test]
 fn compound_assignment_rejects_a_mutating_index_under_a_field() {
     for source in [
+        "{ y[match 4 { let n => 0 }] *= 1; }",
         "{ T[T.insert(3)].a *= 2; }",
         "{ T[T.insert(3)].a +%= 2; }",
         "{ T[key(T.insert(3))].a *= 2; }",

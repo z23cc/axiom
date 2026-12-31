@@ -178,7 +178,7 @@ fn a_compound_assignment_reports_pattern_shadow_in_its_index_once() {
 fn main() -> u64 {
     let n = 2;
     let mut y = [1];
-    y[match 4 { let n => 0 }] *= 1;
+    y[match 4 { let n => 0 }] += 1;
     y[0]
 }";
     let report = check(source, 2);
