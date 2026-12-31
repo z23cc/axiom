@@ -949,7 +949,7 @@ fn contradictory_requires_is_unsatisfiable_even_with_untracked_conjunct() {
     let m = parse_module(
         "module m
         struct Boxed { x: u64 }
-        impl Boxed { fn flag(self: Boxed) -> bool { true } }
+        impl Boxed { fn flag(self) -> bool { true } }
         fn vacuous(b: Boxed, x: u64) -> u64
             requires { x > 10 && b.flag(), x < 5 }
             ensures |r| { r < 5 }

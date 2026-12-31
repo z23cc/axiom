@@ -199,10 +199,10 @@ b\t\"\\";
   parallel { spawn { } arena { } }
   if a { b } else { (if c { d; } else { }) }
 }
-impl<T> Show for Box<T> { priv fn a(mut self, x: u64) uses { E } { } pub fn b(self : Box<T>) { } }
+impl<T> Show for Box<T> { priv fn a(mut self, x: u64) uses { E } { } pub fn b(self) { } }
 impl (i64 | u64) { } impl (A | Vec<(B | C)>) for (u64, u64) { }
 type Nested = ((i64 | u64) | str) where true; type Inner = Vec<str | (u64, u64) | (bool | str)> where true;
-trait Show { fn a(take self) -> u64 uses { Io };  fn b(self: Self, f: fn() -> (bool | str)); }
+trait Show { fn a(take self) -> u64 uses { Io };  fn b(self, f: fn() -> (bool | str)); }
 enum Shape { Empty, Dot { priv x: u64, y: Key<T> }, A }
 durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: (T), b: Vec<(u64)> }
 extern fn puts(s: str) uses { }; extern fn quiet(); extern fn io() -> u64 uses { Io, Net };
@@ -237,7 +237,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "typestate D#<A> { A { a: $t } }",
             "effect E# { fn a(x: $g) -> $t; fn b(); }",
             "trait R# { fn a(self) -> $t; fn b(mut self, x: $g); }",
-            "impl<A> $y for $y { fn a(self, x: $g) -> $t uses { E } $b priv fn b(take self: $t) $b }",
+            "impl<A> $y for $y { fn a(self, x: $g) -> $t uses { E } $b priv fn b(take self) $b }",
             "priv type A# = $t where $e;",
             "extern fn f#(a: $g, b: $t) -> $t uses { Ffi, lib::E };",
             "pub extern fn f#(a: $t) -> $t uses { } = c_f#;",

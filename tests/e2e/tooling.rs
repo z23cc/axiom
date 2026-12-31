@@ -1767,7 +1767,7 @@ fn in_fstr() -> u64 { 3 }
 fn in_guard(y: u64) -> bool { y > 0 }
 fn in_method() -> u64 { 4 }
 impl Pt {
-    fn tag(self: Pt) -> u64 { in_method() }
+    fn tag(self) -> u64 { in_method() }
 }
 fn caller(x: u64, pts: Vec<Pt>) -> u64 {
     let cl = |y| in_closure(y);

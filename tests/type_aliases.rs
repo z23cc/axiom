@@ -544,10 +544,10 @@ fn refined_type_predicate_is_checked_in_every_place() {
         ),
         (
             "struct P { x: u64 }
-             impl P { fn m(self: P, k: Small) -> u64 { k } }
+             impl P { fn m(self, k: Small) -> u64 { k } }
              fn f(p: P) -> u64 { p.m(50) }",
             "struct P { x: u64 }
-             impl P { fn m(self: P, k: Small) -> u64 { k } }
+             impl P { fn m(self, k: Small) -> u64 { k } }
              fn f(p: P) -> u64 { p.m(5) }",
         ),
         (
@@ -649,7 +649,7 @@ fn refined_variable_keeps_predicate_only_across_proven_updates() {
         ),
         (
             "struct P { x: u64 }
-             impl P { fn bad(self: P, mut k: Small) -> u64 { k = 50; 1 } }
+             impl P { fn bad(self, mut k: Small) -> u64 { k = 50; 1 } }
              fn f(p: P) -> u64 { let mut a: Small = 1; let z = p.bad(mut a); use_small(a) }",
             VerifyStatus::ProofFailed,
         ),
@@ -802,7 +802,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
     check_statuses(
         "module m
          struct Inspector { tag: u64 }
-         impl Inspector { fn check(self: Inspector, v: Vec<u64>) -> u64 { v.len() } }
+         impl Inspector { fn check(self, v: Vec<u64>) -> u64 { v.len() } }
          fn caller(v: Vec<u64>) -> u64 requires { v.len() == 2 } ensures |r| { r == 2 } {
              let ins = new Inspector { tag: 1 };
              let ignored = ins.check(v);

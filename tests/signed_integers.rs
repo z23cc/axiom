@@ -134,7 +134,7 @@ fn generic_arguments_from_fields_and_methods() {
     for (program, expected) in [
         ("struct S { a: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let s = new S { a: -7 }; half(s.a) }", -3),
         ("struct P<A, B> { a: A, b: B }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P<i64, u64> { a: -7, b: 1 }; half(p.a) }", -3),
-        ("struct P { a: i64 }\ntrait D { fn delta(self: P) -> i64; }\nimpl D for P { fn delta(self: P) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }", -3),
+        ("struct P { a: i64 }\ntrait D { fn delta(self) -> i64; }\nimpl D for P { fn delta(self) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m.set(1, -7); half(m.get(1)) }", -3),
     ] {
         for source in generic_variants(program) {
@@ -728,8 +728,8 @@ fn smt_does_not_assume_signed_reads_are_nonnegative() {
     );
     for source in [
         "struct P { a: i64 }
-         trait D { fn delta(self: P) -> i64; }
-         impl D for P { fn delta(self: P) -> i64 { self.a } }
+         trait D { fn delta(self) -> i64; }
+         impl D for P { fn delta(self) -> i64 { self.a } }
          fn f() -> i64 ensures |r| { r >= 0 } { let p = new P { a: -5 }; p.delta() }",
         "fn f(x: i64) -> i64 ensures |r| { r >= 0 } { x }",
         "table T { v: i64 }

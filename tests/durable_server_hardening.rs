@@ -2638,9 +2638,9 @@ fn client_helper(n: u64) -> u64 { render(n) }
                 "show_pair",
                 r#"module s_trait
 struct View { n: u64 }
-trait Show { fn show(self: View) -> u64; }
+trait Show { fn show(self) -> u64; }
 @client fn render_num(n: u64) -> u64 { n +% 1 }
-impl Show for View { fn show(self: View) -> u64 { render_num(self.n) } }
+impl Show for View { fn show(self) -> u64 { render_num(self.n) } }
 fn show_pair(a: View, b: View) -> u64 { a.show() +% b.show() }
 @client fn ui() -> u64 { show_pair(new View { n: 1 }, new View { n: 2 }) }
 "#,
@@ -2694,8 +2694,8 @@ fn tag<T: Safe>(g: T) -> u64 { 7 }
                 "impl Allowed for Token",
                 r#"module s_uncalled
 struct Token { id: u64 }
-trait Allowed { fn tag(self: Token) -> u64; }
-impl Allowed for Token { fn tag(self: Token) -> u64 { self.id } }
+trait Allowed { fn tag(self) -> u64; }
+impl Allowed for Token { fn tag(self) -> u64 { self.id } }
 @server fn accept<T: Allowed>(x: T) -> u64 { 1 }
 @server fn entry() -> u64 { accept(new Token { id: 7 }) }
 @client fn ui() -> u64 uses { Net } { @server { entry() } }
@@ -2708,8 +2708,8 @@ impl Allowed for Token { fn tag(self: Token) -> u64 { self.id } }
 struct V { n: u64 }
 @client fn paint(n: u64) -> u64 { n }
 impl V {
-    fn show(self: V) -> u64 { paint(self.n) }
-    fn size(self: V) -> u64 { self.n +% 1 }
+    fn show(self) -> u64 { paint(self.n) }
+    fn size(self) -> u64 { self.n +% 1 }
 }
 @client fn g(x: u64) -> u64 uses { Net } { let v = new V { n: x }; v.show() +% @server { new V { n: x }.size() } }
 "#,
@@ -2743,8 +2743,8 @@ type Pos = u64 where match self { 0 => false, let x => x > 0 };
 struct View {{ n: u64 }}
 {item}
 trait Show {{ fn show(self) -> u64; }}
-impl Show for View {{ fn show(self: View) -> u64 {{ self.n }} }}
-impl Show for Option<{secret}> {{ fn show(self: Option<{secret}>) -> u64 {{ 0 }} }}
+impl Show for View {{ fn show(self) -> u64 {{ self.n }} }}
+impl Show for Option<{secret}> {{ fn show(self) -> u64 {{ 0 }} }}
 @client fn ui() -> u64 {{ let v = new View {{ n: 42 }}; v.show() }}
 "#
             ))
@@ -2832,20 +2832,20 @@ type Pos = u64 where ok(self);
             (
                 "alias in the target",
                 "type Id = u64;
-impl Drop for Guard<Id> { fn drop(self: Guard<Id>) uses { L } { log(self.v); } }",
+impl Drop for Guard<Id> { fn drop(self) uses { L } { log(self.v); } }",
             ),
             (
                 "type parameter with the name of a client struct",
                 "struct K { q: u64 }
 @client fn k(x: u64) -> u64 { let a = new K { q: x }; a.q }
-impl<K> Drop for Guard<K> { fn drop(self: Guard<K>) uses { L } { log(1); } }",
+impl<K> Drop for Guard<K> { fn drop(self) uses { L } { log(1); } }",
             ),
             (
                 "type parameter with the name of an alias",
                 "struct Point { q: u64 }
 type K = Point;
 @client fn k(p: K) -> u64 { p.q }
-impl<K> Drop for Guard<K> { fn drop(self: Guard<K>) uses { L } { log(1); } }",
+impl<K> Drop for Guard<K> { fn drop(self) uses { L } { log(1); } }",
             ),
         ];
         let drops = drop_targets.map(|(kind, items)| {
@@ -2855,7 +2855,7 @@ struct Guard<T> {{ v: T }}
 fn guard<T>(v: T) -> Guard<T> {{ new Guard<T> {{ v: v }} }}
 @server durable table L {{ n: u64 }}
 fn log(n: u64) uses {{ L }} {{ L.insert(n); }}
-trait Drop {{ fn drop(self: Self); }}
+trait Drop {{ fn drop(self); }}
 {items}
 @client fn f(x: u64) -> u64 uses {{ L, Net }} {{ @server {{ let g = guard(x); g.v }} }}
 @client fn n() -> u64 uses {{ L, Net }} {{ @server {{ L.len() }} }}
@@ -2878,8 +2878,8 @@ trait Drop {{ fn drop(self: Self); }}
 type Id = u64;
 struct Guard<T> { v: T }
 fn guard<T>(v: T) -> Guard<T> { new Guard<T> { v: v } }
-trait Drop { fn drop(self: Self); }
-impl Drop for Guard<Id> { fn drop(self: Guard<Id>) { let v = [1, 2]; let _x = v[self.v]; } }
+trait Drop { fn drop(self); }
+impl Drop for Guard<Id> { fn drop(self) { let v = [1, 2]; let _x = v[self.v]; } }
 @client fn f(x: u64) -> u64 { let g = guard(x); 5 }
 "#,
         )

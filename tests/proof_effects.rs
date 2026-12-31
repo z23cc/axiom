@@ -176,8 +176,8 @@ fn loop_proofs_account_for_indirect_writes() {
         ),
         (
             "struct S { a: u64 }
-             trait P { fn put(mut self: S) -> u64; }
-             impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
+             trait P { fn put(mut self) -> u64; }
+             impl P for S { fn put(mut self) -> u64 { self.a = 9; 1 } }
              fn f() -> u64 CLAIM {
                  let mut s = new S { a: 0 }; let mut i: u64 = 0;
                  while i < 3 invariant { i <= 3 } decreases { 3 - i } { let z = s.put(); i += 1; }
@@ -520,15 +520,15 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         ),
         (
             "struct Task { a: u64 }
-             trait D { fn delta(self: Task) -> i64; }
-             impl D for Task { fn delta(self: Task) -> i64 { -1 } }
+             trait D { fn delta(self) -> i64; }
+             impl D for Task { fn delta(self) -> i64 { -1 } }
              fn f(t: Task) -> i64 { t.delta() }",
             None,
         ),
         (
             "struct S { a: u64 }
-             trait D { fn now(self: S) -> u64; }
-             impl D for S { fn now(self: S) -> u64 { 1 } }
+             trait D { fn now(self) -> u64; }
+             impl D for S { fn now(self) -> u64 { 1 } }
              fn f(Clock: S) -> u64 uses { Clock } ensures |r| { r == 1 } {
                  let d = Clock.now(); if d >= 0 { 1 } else { 2 }
              }",
@@ -537,8 +537,8 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         (
             "table T { v: u64 }
              struct S { a: u64 }
-             trait P { fn put(mut self: S) -> u64; }
-             impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
+             trait P { fn put(mut self) -> u64; }
+             impl P for S { fn put(mut self) -> u64 { self.a = 9; 1 } }
              fn f() -> u64 ensures |r| { r == 1 } {
                  let mut T = new S { a: 1 }; let z = T.put(); T.a
              }",
@@ -547,8 +547,8 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         (
             "struct S { a: u64 }
              effect E { fn delta() -> u64; }
-             trait D { fn delta(self: S) -> i64; }
-             impl D for S { fn delta(self: S) -> i64 { -1 } }
+             trait D { fn delta(self) -> i64; }
+             impl D for S { fn delta(self) -> i64 { -1 } }
              fn f(E: S) -> u64 ensures |r| { r == 1 } {
                  let d = E.delta(); if d >= 0 { 1 } else { 2 }
              }",
@@ -606,9 +606,9 @@ fn parameter_named_after_a_struct_uses_its_own_receiver_type() {
         "struct S { a: u64 }
          struct R { a: u64 }
          trait A { fn get() -> i64; }
-         trait B { fn get(self: R) -> u64; }
+         trait B { fn get(self) -> u64; }
          impl A for S { fn get() -> i64 { -1 } }
-         impl B for R { fn get(self: R) -> u64 { 1 } }
+         impl B for R { fn get(self) -> u64 { 1 } }
          fn f(S: R) -> u64 CLAIM { let d = S.get(); if d >= 0 { 1 } else { 2 } }",
         "r == 1",
         Proven,
@@ -733,9 +733,9 @@ fn method_results_and_writes_depend_on_the_receiver_and_impl() {
         ),
     ] {
         let source = format!(
-            "trait P {{ fn put(self: Self) -> {ret_ty}; }}
+            "trait P {{ fn put(self) -> {ret_ty}; }}
              struct S {{ a: u64 }}
-             impl P for S {{ fn put(self: S) -> {ret_ty} {{ {body} }} }}
+             impl P for S {{ fn put(self) -> {ret_ty} {{ {body} }} }}
              fn f<X: P>(x: X) -> u64 CLAIM {{ let v = x.put(); {result} }}
              fn main() -> u64 {{ f(new S {{ a: 500 }}) }}"
         );
@@ -745,9 +745,9 @@ fn method_results_and_writes_depend_on_the_receiver_and_impl() {
     // Mismatched impl return type vs trait declaration is now rejected statically at Tier 0.
     let mismatched = axiom::parser::parse_module(
         "module m
-         trait P { fn put(self: Self) -> u64; }
+         trait P { fn put(self) -> u64; }
          struct S { a: u64 }
-         impl P for S { fn put(self: S) -> i64 { -1 } }",
+         impl P for S { fn put(self) -> i64 { -1 } }",
     )
     .unwrap();
     let chk = axiom::check::check_module(&mismatched);
@@ -761,10 +761,10 @@ fn method_results_and_writes_depend_on_the_receiver_and_impl() {
 
     let methods = "struct S { a: u64 }
         struct R { b: u64 }
-        trait P { fn put(self: S) -> u64; }
-        trait Q { fn put(mut self: R) -> u64; }
-        impl P for S { fn put(self: S) -> u64 { 1 } }
-        impl Q for R { fn put(mut self: R) -> u64 { self.b = 2; 1 } }";
+        trait P { fn put(self) -> u64; }
+        trait Q { fn put(mut self) -> u64; }
+        impl P for S { fn put(self) -> u64 { 1 } }
+        impl Q for R { fn put(mut self) -> u64 { self.b = 2; 1 } }";
     for (ty, field, status) in [("S", "a", Proven), ("R", "b", ProofFailed)] {
         let source = format!(
             "{methods}

@@ -37,8 +37,7 @@ impl Modifiers {
 }
 
 impl Parser {
-    /// Parses the parameters of a function. Only a method can have a `self` without a type, which
-    /// is then `self_ty`.
+    /// A method receiver always inherits its type from the enclosing trait or impl.
     fn parse_params(
         &mut self,
         modes: bool,
@@ -59,7 +58,15 @@ impl Parser {
             let (name, name_span) = self.expect_binding("parameter name")?;
             names.add(&name, name_span)?;
             let ty = match self_ty {
-                Some(ty) if name == "self" && !self.check(&TokenKind::Colon) => ty.clone(),
+                Some(ty) if name == "self" => {
+                    if self.check(&TokenKind::Colon) {
+                        return Err(ParseError {
+                            message: "method receiver `self` cannot have an explicit type".into(),
+                            span: self.peek().span,
+                        });
+                    }
+                    ty.clone()
+                }
                 _ => {
                     self.expect(&TokenKind::Colon, "':'")?;
                     self.parse_param_type()?
@@ -88,7 +95,13 @@ impl Parser {
             self.bump();
         }
         let name = if pure || self.check(&TokenKind::Module) {
-            self.expect(&TokenKind::Module, "module")?;
+            let keyword = self.expect(&TokenKind::Module, "module")?;
+            if self.peek().span.line != keyword.span.line {
+                return Err(ParseError {
+                    message: "expected module name on the same line as `module`".into(),
+                    span: self.peek().span,
+                });
+            }
             let (n, _) = self.expect_ident("module name")?;
             let _ = self.eat(&TokenKind::Semi);
             n
@@ -298,7 +311,14 @@ impl Parser {
     pub(super) fn parse_type_alias(&mut self) -> Result<RefinementTypeDef, ParseError> {
         self.next_made_up = self.first_made_up;
         let start = self.bump().span; // contextual `type`
-        let (name, _) = self.expect_binding("refinement type name")?;
+        let (name, span) = self.expect_binding("refinement type name")?;
+        let original = (self.original_name)(&name);
+        if matches!(original, "i64" | "u64" | "f64" | "bool" | "str" | "unit") {
+            return Err(ParseError {
+                message: format!("type alias cannot shadow built-in type `{original}`"),
+                span,
+            });
+        }
         self.expect(&TokenKind::Eq, "'='")?;
         let base_ty = self.parse_type()?;
         let predicate = if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "where") {
@@ -351,8 +371,19 @@ impl Parser {
         })
     }
 
+    fn check_type_params(&self) -> Result<(), ParseError> {
+        if self.check(&TokenKind::Lt) && self.peek_n(1).kind == TokenKind::Gt {
+            return Err(ParseError {
+                message: "expected type parameter inside `<>`".into(),
+                span: self.peek_n(1).span,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn parse_impl(&mut self) -> Result<ImplDef, ParseError> {
         let span = self.bump().span; // contextual `impl`
+        self.check_type_params()?;
         let type_params = self.parse_type_params_opt()?;
         let fspan = self.peek().span;
         let first_ty = self.parse_single_type()?.display();
@@ -432,6 +463,7 @@ impl Parser {
     pub(super) fn parse_struct(&mut self) -> Result<StructDef, ParseError> {
         let span = self.expect(&TokenKind::Struct, "'struct'")?.span;
         let (name, _) = self.expect_binding("struct name")?;
+        self.check_type_params()?;
         let type_params = self.parse_type_params_opt()?;
         let fields = self.parse_fields()?;
         Ok(StructDef {
@@ -472,6 +504,7 @@ impl Parser {
         } else {
             "enum name"
         })?;
+        self.check_type_params()?;
         let type_params = self.parse_type_params_opt()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
@@ -669,6 +702,7 @@ impl Parser {
         let mut names = DistinctNames::new("type parameter");
         let mut type_params = Vec::new();
         let mut type_bounds = Vec::new();
+        self.check_type_params()?;
         if self.eat(&TokenKind::Lt) {
             while !self.check(&TokenKind::Gt)
                 && !self.check(&TokenKind::Shr)
