@@ -36,6 +36,7 @@ fn a_builtin_module_reports_its_reserved_name_once() {
         .collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].code, "RESERVED_SYMBOL");
+    assert_eq!(errors[0].symbol, "Vec");
     assert!(errors[0].message.contains("Vec.new"));
 }
 
