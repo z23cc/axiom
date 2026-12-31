@@ -3,7 +3,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::subst_fn_types;
-use crate::verify::expr_ty::{hides_fn, vec_elem_ty, DeclaredTypes, VarTy};
+use crate::verify::expr_ty::{hides_fn, vec_elem_ty, DeclaredTypes, Takes, VarTy};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
@@ -68,6 +68,7 @@ pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> Ge
         templates,
         result_helpers,
         types: DeclaredTypes::default(),
+        closures: BTreeMap::new(),
         on_unknown,
         instances: BTreeMap::new(),
         names,
@@ -102,10 +103,21 @@ pub(crate) fn lookup(env: &Env) -> impl Fn(&str) -> VarTy + '_ {
     |name| env.get(name).cloned()
 }
 
+fn args_mut(call: &mut Expr) -> &mut [CallArg] {
+    match call {
+        Expr::Call { args, .. }
+        | Expr::MethodCall { args, .. }
+        | Expr::MethodCallExpr { args, .. } => args,
+        _ => &mut [],
+    }
+}
+
 struct GenericMonomorphizer {
     result_helpers: BTreeSet<String>,
     templates: BTreeMap<String, FnDef>,
     types: DeclaredTypes,
+    /// The closures in variables, with the types that all calls so far give to the parameters.
+    closures: BTreeMap<String, Option<Takes>>,
     on_unknown: OnUnknownType,
     /// The names of the copies, by `name<type arguments>`.
     instances: BTreeMap<String, String>,
@@ -173,12 +185,85 @@ impl GenericMonomorphizer {
     }
 
     fn rewrite_block(&mut self, blk: &mut Block, env: &mut Env) {
-        for stmt in &mut blk.stmts {
+        let mut closures = Vec::new();
+        for (at, stmt) in blk.stmts.iter_mut().enumerate() {
+            if let Stmt::Let {
+                name,
+                value: Expr::Closure { .. },
+                ..
+            } = stmt
+            {
+                let hidden = self.closures.insert(name.clone(), None);
+                closures.push((at, env.clone(), hidden));
+            }
             self.rewrite_stmt(stmt, env);
         }
         if let Some(tail) = &mut blk.tail {
             self.rewrite_expr(tail, env);
         }
+        // All calls of these closures are done. A closure can call the ones before it.
+        for (at, env, hidden) in closures.into_iter().rev() {
+            let Stmt::Let { name, value, .. } = &mut blk.stmts[at] else {
+                unreachable!("only the value of the variable changes");
+            };
+            let args = self.closures.remove(name).flatten().unwrap_or_default();
+            self.rewrite_closure(value, args, &env);
+            self.closures
+                .extend(hidden.map(|hidden| (name.clone(), hidden)));
+        }
+    }
+
+    /// Rewrites the body of `closure`, which gets arguments of types `args`.
+    fn rewrite_closure(&mut self, closure: &mut Expr, args: Takes, env: &Env) {
+        let Expr::Closure { params, body, .. } = closure else {
+            return;
+        };
+        let mut env = env.clone();
+        let args = args.into_iter().chain(std::iter::repeat(None));
+        env.extend(params.iter().cloned().zip(args));
+        self.rewrite_expr(body, &env);
+    }
+
+    /// Rewrites the arguments of `call` from number `first` on. A closure gets its types from the
+    /// call.
+    fn rewrite_args(&mut self, call: &mut Expr, first: usize, env: &Env) {
+        for arg in args_mut(call).iter_mut().skip(first) {
+            self.rewrite_expr(&mut arg.expr, env);
+        }
+        if let Expr::Call { callee, args, .. } = &*call {
+            if self.closures.contains_key(callee) {
+                let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
+                let types = args.iter().map(ty).collect();
+                self.record_call(callee, types);
+            }
+        }
+        let callbacks = self.types.callbacks(call, &lookup(env));
+        let callbacks = callbacks.into_iter().chain(std::iter::repeat(None));
+        for (arg, takes) in args_mut(call).iter_mut().zip(callbacks).skip(first) {
+            let takes = takes.unwrap_or_default();
+            match &mut arg.expr {
+                closure @ Expr::Closure { .. } => self.rewrite_closure(closure, takes, env),
+                Expr::Var(name, _) if self.closures.contains_key(name) => {
+                    self.record_call(name, takes);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Adds a call of the closure in the variable `name`. A parameter that gets two types has none
+    /// of them.
+    fn record_call(&mut self, name: &str, args: Takes) {
+        let Some(calls) = self.closures.get_mut(name) else {
+            return;
+        };
+        *calls = Some(match calls.take() {
+            None => args,
+            Some(known) => {
+                let same = |(a, b)| if a == b { a } else { None };
+                known.into_iter().zip(args).map(same).collect()
+            }
+        });
     }
 
     fn rewrite_stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
@@ -348,32 +433,21 @@ impl GenericMonomorphizer {
         if let Some(receiver) = receiver {
             args.insert(0, CallArg::read(receiver));
         }
-        let callee = self
-            .instantiate(&callee, &args, env, span)
-            .unwrap_or(callee);
         *expr = Expr::Call { callee, args, span };
     }
 
     fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env) {
         match expr {
-            Expr::Call { callee, args, span } => {
-                for a in args.iter_mut() {
-                    self.rewrite_expr(&mut a.expr, env);
-                }
-                if let Some(instance) = self.instantiate(callee, args, env, *span) {
-                    *callee = instance;
-                }
+            Expr::Call { .. } => self.rewrite_call(expr, 0, env),
+            Expr::MethodCall { .. } => {
+                self.result_method(expr, env);
+                self.rewrite_call(expr, 0, env);
             }
-            Expr::MethodCall { args, .. } => {
-                for a in args {
-                    self.rewrite_expr(&mut a.expr, env);
-                }
-            }
-            Expr::MethodCallExpr { receiver, args, .. } => {
+            Expr::MethodCallExpr { receiver, .. } => {
                 self.rewrite_expr(receiver, env);
-                for a in args {
-                    self.rewrite_expr(&mut a.expr, env);
-                }
+                self.result_method(expr, env);
+                let receivers = usize::from(matches!(expr, Expr::Call { .. }));
+                self.rewrite_call(expr, receivers, env);
             }
             Expr::Unary { expr: inner, .. }
             | Expr::FieldAccess { expr: inner, .. }
@@ -453,8 +527,7 @@ impl GenericMonomorphizer {
                     self.rewrite_expr(e, env);
                 }
             }
-            // `defunctionalize_vec_closures` picks the types of the parameters later, so a
-            // generic call in the body has no argument types yet.
+            // Its call decides the types of its parameters.
             Expr::Closure { .. } => {}
             Expr::IntLit(..)
             | Expr::FloatLit(..)
@@ -464,15 +537,26 @@ impl GenericMonomorphizer {
             | Expr::Var(..)
             | Expr::Hole { .. } => {}
         }
-        self.result_method(expr, env);
     }
 
-    /// The name of the copy of `callee` for these arguments, if `callee` is generic and the
-    /// arguments decide its types.
-    fn instantiate(
+    /// Rewrites the arguments of `call` from number `first` on, and the name of its function.
+    fn rewrite_call(&mut self, call: &mut Expr, first: usize, env: &Env) {
+        self.rewrite_args(call, first, env);
+        if let Expr::Call { callee, args, span } = call {
+            let ty = |a: &CallArg| self.types.expr_ty(&a.expr, &lookup(env));
+            let args: Vec<_> = args.iter().map(ty).collect();
+            if let Some(copy) = self.copy_for(callee, &args, env, *span) {
+                *callee = copy;
+            }
+        }
+    }
+
+    /// The name of the copy of `callee` for arguments of types `args`, if `callee` is generic and
+    /// they decide its types.
+    fn copy_for(
         &mut self,
         callee: &str,
-        args: &[CallArg],
+        args: &[Option<TypeExpr>],
         env: &Env,
         span: Span,
     ) -> Option<String> {
@@ -481,13 +565,9 @@ impl GenericMonomorphizer {
             return None;
         }
         let params: Vec<_> = template.params.iter().map(|p| p.ty.clone()).collect();
-        let arg_tys: Vec<_> = args
-            .iter()
-            .map(|a| self.types.expr_ty(&a.expr, &lookup(env)))
-            .collect();
-        let known =
-            self.types
-                .type_args(&template.type_params, (&params, &template.ret_ty), &arg_tys);
+        let known = self
+            .types
+            .type_args(&template.type_params, (&params, &template.ret_ty), args);
         let mut subst = match known {
             Ok(subst) => subst,
             Err(partial) if self.on_unknown == OnUnknownType::AssumeU64 => partial,
