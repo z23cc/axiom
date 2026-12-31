@@ -2133,6 +2133,10 @@ pub(crate) fn is_vec_new(e: &Expr) -> bool {
         if receiver == "Vec" && method == "new" && args.is_empty())
 }
 
+pub(crate) fn is_empty_vec(e: &Expr) -> bool {
+    is_vec_new(e) || matches!(e, Expr::VecLit { elems, ty: None, .. } if elems.is_empty())
+}
+
 fn block_has_shorthand(b: &mut Block) -> bool {
     let mut found = false;
     each_expr(b, &mut |e| found = found || has_shorthand(e));
@@ -2150,7 +2154,7 @@ fn has_shorthand(e: &mut Expr) -> bool {
         }
     }
     let mut found = match e {
-        _ if is_vec_new(e) => true,
+        _ if is_empty_vec(e) => true,
         Expr::Var(name, _)
         | Expr::Call { callee: name, .. }
         | Expr::MethodCall { receiver: name, .. } => enum_of(name).is_some(),

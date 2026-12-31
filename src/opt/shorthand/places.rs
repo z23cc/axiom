@@ -216,7 +216,7 @@ impl Desugar<'_> {
             } = &stmt
             {
                 empty.remove(name);
-                if self.refinements.is_none() && ty.is_none() && is_vec_new(value) {
+                if self.refinements.is_none() && ty.is_none() && is_empty_vec(value) {
                     empty.insert(name.clone(), (stmts.len(), self.env.len()));
                 }
             }

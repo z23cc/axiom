@@ -2,6 +2,17 @@
 use super::super::*;
 use crate::verify::expr_ty::{literal_ty, signed_int_vector, vec_elem_ty};
 
+fn is_integer_vector(ty: &TypeExpr) -> bool {
+    let TypeExpr::Named(name) = ty else {
+        return false;
+    };
+    match vec_elem_ty(name) {
+        Some(TypeExpr::I64 | TypeExpr::U64) => true,
+        Some(inner) => is_integer_vector(&inner),
+        None => false,
+    }
+}
+
 /// A struct or a variant that a literal makes.
 struct Made<'a> {
     /// "struct" or "variant".
@@ -211,7 +222,13 @@ impl Checker<'_> {
         let mut is_known = vec.is_some();
         for value in elems {
             let elem = vec.as_deref().and_then(vec_elem_ty);
-            let found = self.check_expr(value, f, active_tier, env, elem.as_ref(), in_contract);
+            // Infer nonempty integer rows independently. A sibling is not an annotation.
+            let expected = elem.as_ref().filter(|ty| {
+                !(inferred_from_first
+                    && matches!(value, Expr::VecLit { elems, .. } if !elems.is_empty())
+                    && is_integer_vector(ty))
+            });
+            let found = self.check_expr(value, f, active_tier, env, expected, in_contract);
             self.keep_vec_element(value, &found, f, env, in_contract);
             let is_guess = Self::is_guessed_ty(value, &found, env);
             let name = vec.get_or_insert_with(|| {

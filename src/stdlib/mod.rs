@@ -219,7 +219,7 @@ fn referenced_items(m: &Module) -> Referenced {
     let mut refs = BTreeSet::new();
     collect_module_refs(m, &mut refs);
 
-    let has_shorthand = refs.contains("Vec.new()") || refs.contains(NEEDS_DESUGAR);
+    let has_shorthand = refs.contains(NEEDS_DESUGAR);
 
     let mut defined_structs = BTreeSet::new();
     let mut defined_typestates = BTreeSet::new();
@@ -700,8 +700,8 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
     for s in &blk.stmts {
         match s {
             Stmt::Let { ty, value, .. } => {
-                if ty.is_none() && shorthand::is_vec_new(value) {
-                    out.insert("Vec.new()".into());
+                if ty.is_none() && shorthand::is_empty_vec(value) {
+                    out.insert(NEEDS_DESUGAR.into());
                 }
                 if let Some(t) = ty {
                     collect_ty_refs(t, out);

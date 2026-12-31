@@ -66,3 +66,33 @@ fn main() -> u64 { let n: i64 = neg(); let u: u64 = word();";
     );
     engines::agree(&source, 1);
 }
+
+#[test]
+fn first_negative_push_selects_i64_unless_the_empty_vector_is_typed() {
+    for empty in ["[]", "Vec.new()"] {
+        for (annotation, expected) in [("", 1), (": Vec<u64>", 0), (": Vec<i64>", 1)] {
+            let source = format!(
+                "module m fn main() -> u64 {{ let mut v{annotation} = {empty};
+                 v.push(-1); if v[0] < 0 {{ 1 }} else {{ 0 }} }}"
+            );
+            engines::agree(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
+    for rows in ["[[0], [0, -1]]", "[[0], [0, -1 + 0]]"] {
+        let source = format!("module m fn main() -> u64 {{ let v = {rows}; v.len() }}");
+        engines::no_check(&source, "TYPE_MISMATCH", "");
+
+        for (ty, expected) in [("i64", 1), ("u64", 0)] {
+            let source = format!(
+                "module m fn main() -> u64 {{ let v: Vec<Vec<{ty}>> = {rows};
+                 if v.get(1).get(1) < 0 {{ 1 }} else {{ 0 }} }}"
+            );
+            // Wasm does not support nested vectors.
+            engines::runs(&source, engines::ALL, &expected.to_string());
+        }
+    }
+}
