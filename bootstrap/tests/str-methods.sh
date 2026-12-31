@@ -94,15 +94,15 @@ reject 'fn main() -> u64 { Str.len(Str.slice("x", 0, "y")) }' TYPE_MISMATCH 3 'e
 reject 'fn main() -> u64 { Str.len(Str.slice("x", 0)) }' ARG_COUNT_MISMATCH 3 'another number of arguments'
 
 reject 'fn main() -> u64 { let mut s = ""; arena { let t = Str.slice("[42]", 1, 3); s = t; } Str.to_u64(s) }' \
-    ARENA_ESCAPE_VIOLATION 3 'would keep a str from an `arena`'
+    ARENA_ESCAPE_VIOLATION 3 "would keep a str from an \`arena\`"
 reject 'fn make() -> str { Str.concat("4", "2") }
 fn main() -> u64 { let mut s = ""; arena { s = make(); } Str.to_u64(s) }' \
-    ARENA_ESCAPE_VIOLATION 3 'would keep a str from an `arena`'
+    ARENA_ESCAPE_VIOLATION 3 "would keep a str from an \`arena\`"
 reject 'fn make() -> str { arena { return Str.concat("4", "2"); } }
-fn main() -> u64 { Str.to_u64(make()) }' ARENA_ESCAPE_VIOLATION 3 '`return` inside of `arena`'
+fn main() -> u64 { Str.to_u64(make()) }' ARENA_ESCAPE_VIOLATION 3 "\`return\` inside of \`arena\`"
 
 # The bootstrap prover has no string model, even for a true contract.
-reject 'fn main() -> u64 ensures |r| { r == 42 } { Str.to_u64("42") }' '' 5 'UNPROVEN `main`'
+reject 'fn main() -> u64 ensures |r| { r == 42 } { Str.to_u64("42") }' '' 5 "UNPROVEN \`main\`"
 reject 'fn f(s: str) -> bool ensures |r| { r == Str.eq(s, s) } { true }
 fn main() -> u64 { 0 }' '' 3 'in a contract or range query'
 
