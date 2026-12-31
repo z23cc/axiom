@@ -195,3 +195,52 @@ fn file_paths_cannot_escape_the_input_root() {
         );
     }
 }
+
+#[test]
+fn check_focus_resolves_the_same_function_across_symbols_proofs_and_rechecks() {
+    let source = "module m
+fn f() -> u64 ensures |r| { r == 1 } { 1 }
+fn g() -> u64 ensures |r| { r == 2 } { 2 }";
+    let mut state = McpState::default();
+    let mut check = |focus: &str| {
+        ok(
+            &mut state,
+            "axiom_check",
+            &json!({"source":source,"compact":false,"focus_symbols":[focus]}),
+        )
+    };
+    let bare = check("f");
+    let hash = bare["symbols"][0]["hash"].as_str().unwrap();
+    assert!(hash.starts_with('#') && hash.len() > 1, "{bare}");
+    let symbol = format!("m.f{hash}");
+    let groups = ["symbols", "tier1_verifications", "proof_rechecks"];
+    for (focus, report) in [
+        ("f", &bare),
+        ("m.f", &check("m.f")),
+        (symbol.as_str(), &check(&symbol)),
+    ] {
+        for group in groups {
+            assert_eq!(
+                report[group].as_array().unwrap().len(),
+                1,
+                "{focus}: {report}"
+            );
+        }
+        assert_eq!(report["symbols"][0]["name"], "f");
+        assert_eq!(report["symbols"][0]["hash"], hash);
+        assert_eq!(report["tier1_verifications"][0]["symbol"], symbol);
+        assert_eq!(report["tier1_verifications"][0]["status"], "PROVEN");
+        assert_eq!(report["proof_rechecks"][0]["fn"], "f");
+        assert_eq!(report["proof_rechecks"][0]["result"], "AGREES");
+    }
+
+    let mut wrong_hash = symbol.clone();
+    let last = wrong_hash.pop().unwrap();
+    wrong_hash.push(if last == '0' { '1' } else { '0' });
+    for focus in ["other.f".to_owned(), format!("other.f{hash}"), wrong_hash] {
+        let report = check(&focus);
+        for group in groups {
+            assert_eq!(report[group], json!([]), "{focus}: {report}");
+        }
+    }
+}
