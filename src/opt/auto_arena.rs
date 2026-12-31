@@ -320,23 +320,36 @@ impl EscapeScan {
     }
 }
 
-// After method lowering these builtins read or update existing storage.
-// In particular, a push keeps its argument, which is scanned independently.
-fn in_place(method: &str) -> bool {
-    matches!(
-        method,
-        "len"
-            | "get"
-            | "get_unchecked"
-            | "has"
-            | "is_empty"
-            | "push"
-            | "set"
-            | "set_unchecked"
-            | "__drop"
-            | "__last"
-            | "__retain"
-    )
+// Arguments are scanned separately. Only a scalar or an existing element can
+// come back without retaining a fresh allocation for each trip through the loop.
+fn in_place(receiver: Option<&str>, method: &str) -> bool {
+    use crate::verify::builtins::{lookup, Op, OPS};
+    use crate::verify::expr_ty::{owner_method_ty, vec_elem_ty};
+    use std::sync::LazyLock;
+
+    fn existing(op: &Op) -> bool {
+        let result = op.result(op.owner);
+        !op.params.contains(&"Fn")
+            && (is_scalar_type(&result) || vec_elem_ty(op.owner).as_ref() == Some(&result))
+    }
+
+    if let Some(op) = receiver.and_then(|name| lookup(name, method, true)) {
+        return op.effect.is_empty() && existing(op);
+    }
+    // User methods have been lowered to calls. For a value receiver the scan
+    // has no type environment, so every overload must agree.
+    static INSTANCE: LazyLock<BTreeMap<&str, bool>> = LazyLock::new(|| {
+        let mut by_name = BTreeMap::new();
+        for op in OPS.iter().filter(|op| !op.module) {
+            *by_name.entry(op.name).or_insert(true) &= existing(op);
+        }
+        by_name
+    });
+    let name = method.strip_suffix("_unchecked").unwrap_or(method);
+    INSTANCE
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| owner_method_ty(method).is_some())
 }
 
 fn scan_block_escape(blk: &Block, known: &BTreeMap<&str, u64>, trips: u64, scan: &mut EscapeScan) {
@@ -450,7 +463,7 @@ fn scan_expr_escape(e: &Expr, known: &BTreeMap<&str, u64>, trips: u64, scan: &mu
                 return;
             }
             let (is_ctor, is_map_or_sb) = is_arena_ctor(receiver, method);
-            if !in_place(method) {
+            if !in_place(Some(receiver), method) {
                 scan.allocate(trips);
             }
             if trips == 1 && (is_ctor || is_str_alloc_call(receiver, method)) {
@@ -471,7 +484,7 @@ fn scan_expr_escape(e: &Expr, known: &BTreeMap<&str, u64>, trips: u64, scan: &mu
             args,
             ..
         } => {
-            if !in_place(method) {
+            if !in_place(None, method) {
                 scan.allocate(trips);
             }
             scan_expr_escape(receiver, known, trips, scan);

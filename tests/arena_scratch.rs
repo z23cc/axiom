@@ -334,3 +334,45 @@ fn function_arenas_bound_allocations_through_calls() {
     engines::agree(&source("n", "size(i)"), 36);
     engines::agree(&source("n", "recur(3)"), 132);
 }
+
+#[test]
+fn scalar_builtins_in_a_long_loop_keep_the_function_arena() {
+    use axiom::ast::{Item, Stmt};
+    for (container, step) in [
+        (
+            "let mut v = Vec.new(); v.push(1);",
+            "if v.contains(i) { n += 1; }",
+        ),
+        ("let mut v = Vec.new();", "v.push(i); n += v.pop();"),
+        (
+            "let mut m = Map.new();",
+            "m.set(i, i); if m.remove(i) { n += 1; }",
+        ),
+        (
+            "let mut v = Vec.new(); v.push(1);",
+            "n += U64.from_bits(I64.from_bits(v.wrapping_sum()));",
+        ),
+    ] {
+        let source = format!(
+            "module scratch
+            fn step() -> u64 {{
+                {container}
+                let mut n = 0;
+                for i in 0..100 {{ {step} }}
+                n
+            }}
+            fn main() -> u64 {{
+                let mut total = 0;
+                for j in 0..20 {{ total += step(); }}
+                total
+            }}"
+        );
+        let mut module = parse_module(&source).unwrap();
+        specialize_module(&mut module);
+        assert!(
+            module.items.iter().any(|item| matches!(item, Item::Fn(f)
+            if f.name == "step" && f.body.stmts.iter().any(|s| matches!(s, Stmt::Arena { .. })))),
+            "{source}"
+        );
+    }
+}
