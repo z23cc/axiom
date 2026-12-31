@@ -74,7 +74,7 @@ fn lex_number(text: str, start: u64) -> u64
     let mut i = start;
     let mut value: u64 = 0;
     let mut b = Str.byte_at(text, i);
-    while is_digit(b) || b == 95 {
+    while is_digit_byte(b) || b == 95 {
         if b != 95 {
             let d = b - 48;
             if value > (18446744073709551615 - d) / 10 {
@@ -85,7 +85,7 @@ fn lex_number(text: str, start: u64) -> u64
         i += 1;
         b = Str.byte_at(text, i);
     }
-    if is_ident_start(b) || (b == 46 && is_digit(Str.byte_at(text, i + 1))) {
+    if is_ident_start_byte(b) || (b == 46 && is_digit_byte(Str.byte_at(text, i + 1))) {
         refuse_at(start, "only decimal integers are in the self-hosted subset");
     }
     add_token(21, start, i, value);
@@ -103,9 +103,9 @@ fn lex_source() -> u64
         let b = Str.byte_at(text, i);
         if b == 34 {
             i = lex_string(text, i);
-        } else if is_digit(b) {
+        } else if is_digit_byte(b) {
             i = lex_number(text, i);
-        } else if is_ident_start(b) {
+        } else if is_ident_start_byte(b) {
             let start = i;
             i = skip_name(text, i);
             add_token(classify_word(text, start, i - start), start, i, 0);

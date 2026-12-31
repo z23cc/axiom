@@ -277,6 +277,49 @@ fn vc_stmts(fi: u64, cur: u64, tail: u64, cont: u64)
     State[0].depth -= 1;
 }
 
+// I(entry) and, for arbitrary in-range values of all modified slots,
+// I(head) => (guard is safe and (guard ? wp(body, I) : wp(rest, post))).
+// The head symbols are free in the negated VC, so any bad iteration is a witness.
+fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
+{
+    let nid = ListItems[cur].node_id;
+    let inv = AstNodes[nid].c;
+    let cond = AstNodes[nid].a;
+    let body = AstNodes[nid].b;
+    Out.str("(and ");
+    smt_conditions(inv);
+    Out.str(" ");
+    let mut opened: u64 = 3;
+    let mut w = AstNodes[nid].d;
+    if w != 0 {
+        Out.str("(let (");
+        while w != 0 {
+            Out.str("(s");
+            Out.u64(AstNodes[ListItems[w].node_id].e);
+            Out.str(" h");
+            Out.u64(w);
+            Out.str(")");
+            w = ListItems[w].next;
+        }
+        Out.str(") ");
+        opened += 1;
+    }
+    Out.str("(=> ");
+    smt_conditions(inv);
+    Out.str(" ");
+    opened += vc_open(cond, 0);
+    Out.str("(ite ");
+    smt_term(cond);
+    Out.str(" ");
+    let back = Conts.len();
+    let _c = Conts.insert(0, 0, 0, inv);
+    vc_stmts(fi, AstNodes[body].a, AstNodes[body].b, back);
+    Out.str(" ");
+    vc_stmts(fi, ListItems[cur].next, tail, cont);
+    close_parens(opened);
+}
+
 fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -289,7 +332,11 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         if tail != 0 {
             opened = vc_open(tail, 0);
         }
-        vc_stmts(fi, Conts[cont].cur, Conts[cont].tail, Conts[cont].next);
+        if Conts[cont].inv_head != 0 {
+            smt_conditions(Conts[cont].inv_head);
+        } else {
+            vc_stmts(fi, Conts[cont].cur, Conts[cont].tail, Conts[cont].next);
+        }
         close_parens(opened);
         return;
     }
@@ -319,7 +366,7 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
         smt_term(cond);
         Out.str(" ");
         let after = Conts.len();
-        let _c = Conts.insert(next, tail, cont);
+        let _c = Conts.insert(next, tail, cont, 0);
         vc_stmts(fi, AstNodes[AstNodes[nid].b].a, AstNodes[AstNodes[nid].b].b, after);
         Out.str(" ");
         if AstNodes[nid].c != 0 {
@@ -328,6 +375,8 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
             vc_stmts(fi, next, tail, cont);
         }
         close_parens(opened + 1);
+    } else if k == 14 {
+        vc_loop(fi, cur, tail, cont);
     } else {
         refuse_node(nid);
     }
@@ -359,8 +408,11 @@ fn declare_const(name: str, id: u64, ty: u64)
 // it calls another function. A proof is good only if each callee has a result, so each needs a
 // proof too, also without `ensures`.
 fn check_provable(fi: u64) -> bool
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Params, Io, Out, Console }
 {
+    if has_i64(fi) {
+        unproven(fi, ": the self-hosted prover cannot prove i64 arithmetic");
+    }
     let mut calls = false;
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
@@ -374,6 +426,9 @@ fn check_provable(fi: u64) -> bool
         }
         if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 {
             unproven(fi, ": the self-hosted prover knows only u64 and bool variables");
+        }
+        if k == 14 && AstNodes[nid].c == 0 {
+            unproven(fi, ": the self-hosted prover cannot use `while` without an `invariant`");
         }
         if k == 4 {
             calls = true;
@@ -412,6 +467,13 @@ fn smt_header(fi: u64)
         if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
+        if AstNodes[nid].kind == 14 {
+            let mut w = AstNodes[nid].d;
+            while w != 0 {
+                declare_const("h", w, AstNodes[ListItems[w].node_id].ty);
+                w = ListItems[w].next;
+            }
+        }
         nid += 1;
     }
     Out.str("(assert ");
@@ -432,21 +494,21 @@ fn has_input(fi: u64) -> bool
     answer == 1
 }
 
-// True if the prover can read the expression.
-fn is_term(nid: u64) -> bool
+// True if the prover can read the expression with just the function parameters in scope.
+fn is_term(nid: u64, params: u64) -> bool
     uses { AstNodes }
 {
     let k = AstNodes[nid].kind;
     if k == 3 {
-        return is_term(AstNodes[nid].b) && is_term(AstNodes[nid].c);
+        return is_term(AstNodes[nid].b, params) && is_term(AstNodes[nid].c, params);
     }
     if k == 6 {
-        return is_term(AstNodes[nid].a);
+        return is_term(AstNodes[nid].a, params);
     }
     if k == 25 {
-        return is_term(AstNodes[nid].a) && is_term(AstNodes[nid].b) && is_term(AstNodes[nid].c);
+        return is_term(AstNodes[nid].a, params) && is_term(AstNodes[nid].b, params) && is_term(AstNodes[nid].c, params);
     }
-    k == 1 || k == 9 || (k == 2 && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3))
+    k == 1 || k == 9 || (k == 2 && AstNodes[nid].e < params && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3))
 }
 
 // 0 proven, 1 a counterexample, 2 no answer.
@@ -457,7 +519,7 @@ fn solve(fi: u64) -> u64
         return 2;
     }
     Conts.clear();
-    let _c0 = Conts.insert(0, 0, 0);
+    let _c0 = Conts.insert(0, 0, 0, 0);
     smt_header(fi);
     Out.str("(assert (not ");
     let body = Fns[fi].body;
@@ -480,8 +542,8 @@ fn prove(fi: u64)
     }
 }
 
-// Proves each function with `ensures` and all that it calls. Returns the number of those with
-// `ensures`. One without a proof ends the compiler. `proof` is 1 for a function that needs a
+// Proves each function with `ensures` or an invariant and all that it calls. The checker
+// already marked functions with invariants. `proof` is 1 for a function that needs a
 // proof and 2 for one that has it.
 fn prove_all() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
@@ -489,7 +551,7 @@ fn prove_all() -> u64
     let mut proven: u64 = 0;
     let mut fi: u64 = 0;
     while fi < Fns.len() {
-        if Fns[fi].ens_head != 0 {
+        if Fns[fi].ens_head != 0 || Fns[fi].proof == 1 {
             Fns[fi].proof = 1;
             proven += 1;
         }
@@ -522,7 +584,7 @@ fn check_inputs()
             let mut readable = true;
             let mut cur = Fns[fi].req_head;
             while cur != 0 {
-                if !is_term(ListItems[cur].node_id) {
+                if !is_term(ListItems[cur].node_id, Fns[fi].param_count) {
                     readable = false;
                 }
                 cur = ListItems[cur].next;
@@ -535,10 +597,29 @@ fn check_inputs()
     }
 }
 
-// A call from a function without a proof has no proof of `requires`: the program checks it when it
-// runs, and `--verify-only` has no run, so it refuses.
+// Without a caller proof there are no local bindings or path assumptions. We can
+// still prove argument safety and the precondition for all inputs of the caller.
+fn prove_call_inputs(fi: u64, call: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let mut arg = AstNodes[call].b;
+    while arg != 0 {
+        if !is_term(ListItems[arg].node_id, Fns[fi].param_count) {
+            return false;
+        }
+        arg = ListItems[arg].next;
+    }
+    smt_header(fi);
+    Out.str("(assert (not ");
+    let opened = vc_open(call, 0);
+    Out.str("true");
+    close_parens(opened);
+    Out.str("))\n(check-sat)\n");
+    Io.check_z3_buf() == 0
+}
+
 fn report_proofs(proven: u64, verify_only: bool)
-    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     let mut count: u64 = 0;
     let mut fi: u64 = 0;
@@ -551,10 +632,12 @@ fn report_proofs(proven: u64, verify_only: bool)
                 if is_method {
                     name = AstNodes[nid].a;
                 }
-                if verify_only {
-                    refuse_name(name, "UNPROVEN `requires` of ", ": the caller has no `ensures`, so only a run checks it");
+                if is_method || !prove_call_inputs(fi, nid) {
+                    if verify_only {
+                        refuse_name(name, "UNPROVEN `requires` of ", ": could not prove the precondition from the caller's inputs");
+                    }
+                    count += 1;
                 }
-                count += 1;
             }
             nid += 1;
         }

@@ -37,6 +37,34 @@ fn is_space(b: u64) -> bool
     b == 32 || b == 9 || b == 10 || b == 13
 }
 
+// The prover cannot reason about Str.byte_at or loops. Prove the byte bound
+// at each predicate call in a pure function that accepts any u64.
+fn is_digit_byte(b: u64) -> bool
+    ensures |ok| { ok == (b >= 48 && b <= 57) }
+{
+    b <= 255 && is_digit(b)
+}
+
+fn is_ident_start_byte(b: u64) -> bool
+    ensures |ok| { ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) }
+{
+    b <= 255 && is_ident_start(b)
+}
+
+fn is_ident_cont_byte(b: u64) -> bool
+    ensures |ok| {
+        ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95),
+    }
+{
+    b <= 255 && is_ident_cont(b)
+}
+
+fn is_space_byte(b: u64) -> bool
+    ensures |ok| { ok == (b == 32 || b == 9 || b == 10 || b == 13) }
+{
+    b <= 255 && is_space(b)
+}
+
 fn is_comment(text: str, pos: u64) -> bool {
     Str.byte_at(text, pos) == 47 && Str.byte_at(text, pos + 1) == 47
 }
@@ -55,7 +83,7 @@ fn skip_space(text: str, from: u64) -> u64 {
     while more {
         if is_comment(text, pos) {
             pos = skip_line(text, pos);
-        } else if pos < Str.len(text) && is_space(Str.byte_at(text, pos)) {
+        } else if pos < Str.len(text) && is_space_byte(Str.byte_at(text, pos)) {
             pos += 1;
         } else {
             more = false;
@@ -66,8 +94,8 @@ fn skip_space(text: str, from: u64) -> u64 {
 
 fn skip_name(text: str, from: u64) -> u64 {
     let mut pos = from;
-    if is_ident_start(Str.byte_at(text, pos)) {
-        while is_ident_cont(Str.byte_at(text, pos)) {
+    if is_ident_start_byte(Str.byte_at(text, pos)) {
+        while is_ident_cont_byte(Str.byte_at(text, pos)) {
             pos += 1;
         }
     }

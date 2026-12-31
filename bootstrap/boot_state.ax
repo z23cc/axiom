@@ -42,6 +42,7 @@ table Methods {
     needs: str,
     receiver: u64,
     symbol: str,
+    abi_ret: u64,
 }
 
 table Constructs {
@@ -154,6 +155,7 @@ table Conts {
     cur: u64,
     tail: u64,
     next: u64,
+    inv_head: u64,
 }
 
 table CallTmps {

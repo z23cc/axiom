@@ -239,6 +239,9 @@ fn parse_primary() -> u64
     }
     let inner = parse_expr();
     let _rp = expect(31, "`)`");
+    if AstNodes[inner].kind == 3 || AstNodes[inner].kind == 32 || AstNodes[inner].kind == 33 {
+        AstNodes[inner].d = 1;
+    }
     inner
 }
 
@@ -250,11 +253,46 @@ fn parse_unary() -> u64
     let mut out: u64 = 0;
     if eat(46) {
         out = new_node(6, tok, parse_unary(), 0, 0);
+    } else if eat(41) {
+        out = new_node(32, tok, parse_unary(), 0, 0);
     } else {
         out = parse_primary();
     }
     leave();
     out
+}
+
+fn bitwise(op: u64) -> bool {
+    op == 47 || (op >= 75 && op <= 78)
+}
+
+fn wrapping(op: u64) -> bool {
+    op >= 72 && op <= 74
+}
+
+// Parentheses end an operator chain. Stage-0 requires them for mixed bitwise
+// operators and between wrapping and checked arithmetic.
+fn check_grouping(tok: u64, child: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let k = AstNodes[child].kind;
+    let op = Tokens[tok].kind;
+    if AstNodes[child].d == 1 || op == 70 || op == 71 {
+        return;
+    }
+    if k == 32 && bitwise(op) && Tokens[AstNodes[child].tok + 1].kind != 21 {
+        refuse(tok, "use parentheses to group unary `-` with a bitwise operator");
+    }
+    if k != 3 && k != 33 {
+        return;
+    }
+    let other = AstNodes[child].a;
+    if (bitwise(op) || bitwise(other)) && op != other {
+        refuse(tok, "use parentheses to group bitwise operators");
+    }
+    if (op < 60 || op > 65) && wrapping(op) != wrapping(other) {
+        refuse(tok, "use parentheses to group wrapping and checked arithmetic");
+    }
 }
 
 fn precedence(op: u64) -> u64 {
@@ -267,10 +305,10 @@ fn precedence(op: u64) -> u64 {
     if op >= 60 && op <= 65 {
         return 3;
     }
-    if op == 40 || op == 41 {
+    if op == 40 || op == 41 || op == 72 || op == 73 || bitwise(op) {
         return 4;
     }
-    if op >= 42 && op <= 44 {
+    if (op >= 42 && op <= 44) || op == 74 {
         return 5;
     }
     0
@@ -286,7 +324,14 @@ fn parse_binary(level: u64) -> u64
     while precedence(peek_k()) == level {
         let op = bump();
         let rhs = parse_binary(level + 1);
-        lhs = new_node(3, op, Tokens[op].kind, lhs, rhs);
+        check_grouping(op, lhs);
+        check_grouping(op, rhs);
+        let code = Tokens[op].kind;
+        let mut kind: u64 = 3;
+        if bitwise(code) || wrapping(code) {
+            kind = 33;
+        }
+        lhs = new_node(kind, op, code, lhs, rhs);
     }
     lhs
 }
@@ -342,7 +387,7 @@ fn parse_signature_type() -> u64
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
             if !Types[i].in_signature {
-                refuse_name(tok, "", " may not be the type of a parameter, a result or a column in the self-hosted subset");
+                refuse_name(tok, "", " may not be the type of this parameter, result or column in the self-hosted subset");
             }
             return Types[i].ty;
         }
@@ -409,10 +454,10 @@ fn parse_assignment(target: u64) -> u64
         AstNodes[node].d = AstNodes[target].a;
         return node;
     }
-    if ok == 51 {
-        value = new_node(3, op, 40, target, value);
-    } else if ok == 52 {
-        value = new_node(3, op, 41, target, value);
+    if ok == 55 {
+        value = new_node(33, op, 72, target, value);
+    } else if ok != 50 {
+        value = new_node(3, op, ok - 11, target, value);
     }
     new_node(11, name, target, 0, value)
 }
@@ -457,6 +502,16 @@ fn parse_tail_match() -> u64
     new_node(13, tok, cond, then_blk, else_blk)
 }
 
+fn parse_conditions() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let _lb = expect(32, "`{`");
+    State[0].pure_ctx = 1;
+    let head = parse_list(33, "`,` or `}`");
+    State[0].pure_ctx = 0;
+    head
+}
+
 fn parse_block(fn_body: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
 {
@@ -486,14 +541,23 @@ fn parse_block(fn_body: bool) -> u64
         } else if k == 7 {
             let _wk = bump();
             let cond = parse_expr();
-            stmt = new_node(14, tok, cond, parse_block(false), 0);
+            let mut inv: u64 = 0;
+            if eat(28) {
+                inv = parse_conditions();
+                if inv == 0 {
+                    refuse(tok, "expected a nonempty `invariant`");
+                }
+            }
+            let first = AstNodes.len();
+            stmt = new_node(14, tok, cond, parse_block(false), inv);
+            AstNodes[stmt].e = first;
         } else if k == 25 {
             let _ak = bump();
             stmt = new_node(17, tok, parse_block(false), 0, 0);
         } else {
             let e = parse_expr();
             let nk = peek_k();
-            if nk >= 50 && nk <= 52 {
+            if nk >= 50 && nk <= 55 {
                 stmt = parse_assignment(e);
             } else if nk == 33 {
                 result = e;
@@ -579,6 +643,36 @@ fn add_param(name: u64, ty: u64, count: u64)
     }
 }
 
+// Only a free function can borrow a vector. Its element type must be explicit.
+fn parse_param_type(self_ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
+        return parse_signature_type();
+    }
+    let _vec = bump();
+    let _lt = expect(62, "`<u64>` after `Vec`");
+    let elem = expect(20, "`u64` in `Vec<u64>`");
+    if !tok_is(elem, "u64") {
+        refuse(elem, "only Vec<u64> parameters are in the self-hosted subset");
+    }
+    let _gt = expect(64, "`>`");
+    5
+}
+
+fn has_vec_param(head: u64) -> bool
+    uses { Params }
+{
+    let mut p = head;
+    while p != 0 {
+        if Params[p].ty == 5 {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    false
+}
+
 // Returns the number of parameters, which are the last rows of `Params`.
 fn parse_params(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Params, Io, Out, Console }
@@ -594,7 +688,7 @@ fn parse_params(self_ty: u64) -> u64
             add_param(name, self_ty, 0);
         } else {
             let _cl = expect(35, "`:`");
-            add_param(name, parse_signature_type(), count);
+            add_param(name, parse_param_type(self_ty), count);
         }
         count += 1;
         if peek_k() != 31 {
@@ -665,6 +759,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     while peek_k() >= 13 && peek_k() <= 15 {
         let clause = bump();
         let k = Tokens[clause].kind;
+        if k != 13 && has_vec_param(params) {
+            refuse(clause, "contracts on functions with Vec<u64> parameters are not in the self-hosted subset");
+        }
         if (k == 13 && seen_uses) || (k == 14 && seen_req) {
             refuse_name(clause, "a second ", " clause is not in the self-hosted subset");
         }
@@ -686,10 +783,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
                     refuse(clause, "every `ensures` of a function must give the result the same name");
                 }
             }
-            let _lb = expect(32, "`{`");
-            State[0].pure_ctx = 1;
-            let conditions = parse_list(33, "`,` or `}`");
-            State[0].pure_ctx = 0;
+            let conditions = parse_conditions();
             if k == 14 {
                 seen_req = true;
                 req_head = conditions;

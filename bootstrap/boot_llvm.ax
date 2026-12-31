@@ -298,7 +298,7 @@ fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
     uses { State, Methods, CallTmps, Out }
 {
     let params = Methods[row].params;
-    let ret = Methods[row].ret;
+    let ret = Methods[row].abi_ret;
     let mut cur = args;
     let mut i: u64 = 0;
     while cur != 0 {
@@ -361,8 +361,12 @@ fn emit_print(nid: u64)
         first = false;
         let ty = AstNodes[ListItems[arg].node_id].ty;
         let value = CallTmps[cur].tmp_id;
-        if ty == 2 {
-            Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_u64, i64 ");
+        if ty == 2 || ty == 7 {
+            if ty == 7 {
+                Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_i64, i64 ");
+            } else {
+                Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_u64, i64 ");
+            }
             emit_tmp(value);
             Out.str(")\n");
         } else {
@@ -476,9 +480,65 @@ fn emit_binary(call: str, l: u64, r: u64) -> u64
     t
 }
 
-fn emit_arith(op: u64, l: u64, r: u64) -> u64
+fn plain_op(op: u64, signed: bool) -> str {
+    if op == 72 {
+        return "add i64 ";
+    }
+    if op == 73 {
+        return "sub i64 ";
+    }
+    if op == 74 {
+        return "mul i64 ";
+    }
+    if op == 75 {
+        return "and i64 ";
+    }
+    if op == 47 {
+        return "or i64 ";
+    }
+    if op == 76 {
+        return "xor i64 ";
+    }
+    if op == 77 {
+        return "shl i64 ";
+    }
+    if signed {
+        return "ashr i64 ";
+    }
+    "lshr i64 "
+}
+
+fn emit_arith(op: u64, l: u64, r: u64, signed: bool) -> u64
     uses { State, Out }
 {
+    if op > 44 {
+        let mut rhs = r;
+        if op == 77 || op == 78 {
+            rhs = emit_cast("and i64 ", r, ", 63\n");
+        }
+        let t = new_tmp();
+        Out.str(plain_op(op, signed));
+        emit_tmp(l);
+        Out.str(", ");
+        emit_tmp(rhs);
+        Out.str("\n");
+        return t;
+    }
+    if signed {
+        if op == 40 {
+            return emit_binary("call i64 @ax.sadd(i64 ", l, r);
+        }
+        if op == 41 {
+            return emit_binary("call i64 @ax.ssub(i64 ", l, r);
+        }
+        if op == 42 {
+            return emit_binary("call i64 @ax.smul(i64 ", l, r);
+        }
+        if op == 43 {
+            return emit_binary("call i64 @ax.sdiv(i64 ", l, r);
+        }
+        return emit_binary("call i64 @ax.srem(i64 ", l, r);
+    }
     if op == 40 {
         return emit_binary("call i64 @ax.add(i64 ", l, r);
     }
@@ -494,12 +554,24 @@ fn emit_arith(op: u64, l: u64, r: u64) -> u64
     emit_binary("call i64 @ax.rem(i64 ", l, r)
 }
 
-fn llvm_compare(op: u64) -> str {
+fn llvm_compare(op: u64, signed: bool) -> str {
     if op == 60 {
         return "icmp eq i64 ";
     }
     if op == 61 {
         return "icmp ne i64 ";
+    }
+    if signed {
+        if op == 62 {
+            return "icmp slt i64 ";
+        }
+        if op == 63 {
+            return "icmp sle i64 ";
+        }
+        if op == 64 {
+            return "icmp sgt i64 ";
+        }
+        return "icmp sge i64 ";
     }
     if op == 62 {
         return "icmp ult i64 ";
@@ -551,11 +623,11 @@ fn emit_operator(nid: u64) -> u64
         return emit_phi(l, from, r, rhs_from);
     }
     let r = emit_expr(AstNodes[nid].c);
-    if op <= 44 {
-        return emit_arith(op, l, r);
+    if op <= 44 || AstNodes[nid].kind == 33 {
+        return emit_arith(op, l, r, AstNodes[nid].ty == 7);
     }
     let b = new_tmp();
-    Out.str(llvm_compare(op));
+    Out.str(llvm_compare(op, AstNodes[AstNodes[nid].b].ty == 7 || AstNodes[AstNodes[nid].c].ty == 7));
     emit_tmp(l);
     Out.str(", ");
     emit_tmp(r);
@@ -638,7 +710,10 @@ fn emit_expr(nid: u64) -> u64
     if k == 43 {
         return emit_cast("load i64, ptr ", emit_field_ptr(nid), "\n");
     }
-    if k == 3 {
+    if k == 32 {
+        return emit_cast("sub i64 0, ", emit_expr(AstNodes[nid].a), "\n");
+    }
+    if k == 3 || k == 33 {
         return emit_operator(nid);
     }
     if k == 25 {
@@ -803,7 +878,11 @@ fn emit_block(blk: u64) -> bool
             let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, key);
             if AstNodes[nid].a != 50 {
                 let before = emit_cast("load i64, ptr ", cell, "\n");
-                value = emit_arith(AstNodes[nid].a - 11, before, value);
+                let mut op = AstNodes[nid].a - 11;
+                if AstNodes[nid].a == 55 {
+                    op = 72;
+                }
+                value = emit_arith(op, before, value, AstNodes[nid].ty == 7);
             }
             Out.str("  store i64 ");
             emit_tmp(value);
@@ -896,14 +975,25 @@ fn emit_checked(name: str, intrinsic: str, fault: u64)
     Out.str(")\n  unreachable\nok:\n  ret i64 %v\n}\n");
 }
 
-fn emit_division(name: str, instruction: str)
+fn emit_division(name: str, instruction: str, signed: bool)
     uses { Out }
 {
     Out.str("define internal i64 @ax.");
     Out.str(name);
-    Out.str("(i64 %a, i64 %b) alwaysinline {\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %bad, label %ok\nbad:\n  call void @axiom_fault(i32 3)\n  unreachable\nok:\n  %v = ");
+    Out.str("(i64 %a, i64 %b) alwaysinline {\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %bad, label %ok\nbad:\n  call void @axiom_fault(i32 3)\n  unreachable\nok:\n");
+    // Both sdiv and srem are undefined for MIN and -1. Dividing by +1
+    // instead gives exactly the wrapped quotient and zero remainder.
+    if signed {
+        Out.str("  %min = icmp eq i64 %a, -9223372036854775808\n  %neg = icmp eq i64 %b, -1\n  %wrap = and i1 %min, %neg\n  %safe = select i1 %wrap, i64 1, i64 %b\n");
+    }
+    Out.str("  %v = ");
     Out.str(instruction);
-    Out.str(" i64 %a, %b\n  ret i64 %v\n}\n");
+    if signed {
+        Out.str(" i64 %a, %safe\n");
+    } else {
+        Out.str(" i64 %a, %b\n");
+    }
+    Out.str("  ret i64 %v\n}\n");
 }
 
 fn emit_llvm_prelude()
@@ -913,7 +1003,7 @@ fn emit_llvm_prelude()
     let mut row: u64 = 0;
     while row < Methods.len() {
         Out.str("declare ");
-        Out.str(llvm_type(Methods[row].ret));
+        Out.str(llvm_type(Methods[row].abi_ret));
         Out.str("@");
         Out.str(Methods[row].symbol);
         Out.str("(");
@@ -943,6 +1033,8 @@ fn emit_llvm_prelude()
     Out.str("declare void @axiom_arena_exit()\n");
     Out.str("declare void @axiom_fault(i32) noreturn\n");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
+    Out.str("@.s1_signed_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %lld\\0A\\00\"\n");
+    Out.str("@.s1_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
     Out.str("@.s1_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
     Out.str("@.s1_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
     Out.str("@.s1_true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
@@ -952,8 +1044,13 @@ fn emit_llvm_prelude()
     emit_checked("add", "uadd", 1);
     emit_checked("sub", "usub", 2);
     emit_checked("mul", "umul", 1);
-    emit_division("div", "udiv");
-    emit_division("rem", "urem");
+    emit_checked("sadd", "sadd", 1);
+    emit_checked("ssub", "ssub", 1);
+    emit_checked("smul", "smul", 1);
+    emit_division("div", "udiv", false);
+    emit_division("rem", "urem", false);
+    emit_division("sdiv", "sdiv", true);
+    emit_division("srem", "srem", true);
     Out.str("define internal ptr @ax.cell(ptr %col, ptr %len, i64 %i) alwaysinline {\n  %n = load i64, ptr %len\n  %in = icmp ult i64 %i, %n\n  br i1 %in, label %ok, label %bad\nbad:\n  call void @axiom_fault(i32 4)\n  unreachable\nok:\n  %b = load ptr, ptr %col\n  %g = getelementptr inbounds i64, ptr %b, i64 %i\n  ret ptr %g\n}\n\n");
 }
 
@@ -978,7 +1075,13 @@ fn emit_llvm_module() -> u64
     }
     Out.str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n  %res = call i64 ");
     emit_fn_name(main_fi);
-    Out.str("()\n  call i32 (ptr, ...) @printf(ptr @.s1_fmt, i64 %res)\n  ret i32 0\n}\n\n");
+    Out.str("()\n  call i32 (ptr, ...) @printf(ptr ");
+    if Fns[main_fi].ret == 7 {
+        Out.str("@.s1_signed_fmt");
+    } else {
+        Out.str("@.s1_fmt");
+    }
+    Out.str(", i64 %res)\n  ret i32 0\n}\n\n");
     i = 0;
     while i < StrPool.len() {
         emit_str_const(i, StrPool[i].tok_idx);
