@@ -12,7 +12,9 @@ For example, in `module main`, returning the string `"main"` does not read
 create no function edges. Calls in contracts, format-string expressions,
 function values and references through refinement types still count.
 Forward traversal pins editable functions. Reverse traversal reports
-callers without pinning them. Both traverse non-function nodes.
+callers without pinning them. Both traverse non-function nodes. A type
+also links to its `Drop` implementation, so helpers called by an implicit
+destructor participate in observations and impact analysis.
 
 The protocol keeps `conservative: true`. Receiver types are unavailable
 during namespace resolution, so a method call reaches all impl blocks

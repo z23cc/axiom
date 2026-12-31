@@ -37,6 +37,15 @@ operations accept `normalize:true`. Session operations `test` and
 `edit_and_verify` are available only with the flag. The server validates
 each operation against the same argument schema as its full-profile tool.
 
+## Resolve names across packages
+
+Draft navigation uses the import map captured when the workspace opened.
+For `axiom_impact` with a session or a workspace root and file path,
+qualify ambiguous names with the declared module. If the source says
+`import prices as p;` and the dependency declares `module rates`, query
+`rates::fee` to find tests calling `p::fee()`. A bare `fee` is accepted
+only when it identifies a single declaration.
+
 ## Choose the detail level
 
 `axiom_check`, `axiom_test` and `axiom_impact` accept the same optional
@@ -53,7 +62,9 @@ after analysis. Status, coverage and failure counts describe the whole run.
   whether it was found.
 - `focus_symbols:["amount"]` selects matching detail rows. Check accepts
   plain names or qualified proof symbols and includes matching symbol and
-  proof details even in compact mode. Test matches test names. Impact
+  proof details even in compact mode. For example, `f`, `m.f` and the
+  current `m.f#…` proof ID select the same function, including its recheck.
+  A stale hash selects no rows. Test matches test names. Impact
   matches the entries in its affected lists. An empty list disables focus.
 - `max_items` is a positive integer shared across detail arrays. Compact
   mode defaults to 50 rows. Complete results have no default row limit.

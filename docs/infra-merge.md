@@ -45,10 +45,16 @@ and `code`. Independent additions to a module can publish in either order.
 The standalone function operation retains its exclusive transaction and
 append-sequence checks.
 
+Replay rejects a new call edge between concurrent function additions.
+For example, if one draft adds a function calling an imported `fee()`
+and another adds a local `fee()`, qualify the imported call before retrying.
+
 Type replacements accept only appended members. Keep all earlier members,
 types, visibility and order. If another draft appends `z` to `Point`, its
 commit can coexist with the `y` edit. The head's members precede the
-replayed suffix. Reusing a member name conflicts. New members must leave
+replayed suffix. Replay keeps comments on appended members. Ambiguous
+comments at the old closing brace can cause a conflict when both drafts
+append members. Reusing a member name conflicts. New members must leave
 constructors and exhaustive matches valid. Type writes use the key
 `type:<path byte length>:<path>:<name>` in changes and history.
 
