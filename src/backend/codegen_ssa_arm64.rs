@@ -214,6 +214,9 @@ fn emit_map_get(words: &mut Vec<u32>, fallback: u64) {
     words.push(0x8b47_08c6); // ADD X6, X6, X7, LSR #2
     words.push(enc_and_reg(6, 6, 4));
     words.push(enc_ldr_x_uoff(5, 0, 5)); // slots
+    words.push(0x3780_0064); // TBNZ X4, #16, wide (cap - 1 >= 65536)
+    words.push(0x7866_78a6); // LDRH W6, [X5, X6, LSL #1]
+    words.push(0x1400_0002); // B loaded
     words.push(0xb866_78a6); // LDR W6, [X5, X6, LSL #2]
     words.push(enc_add_reg_lsl(3, 3, 6, 4));
     words.push(enc_ldr_x_uoff(2, 3, 0));
@@ -576,6 +579,7 @@ fn emit_ssa_fn_arm64_inner(
     // so hot Vec loops stay 100% straight-line with zero cold code polluting I-cache!
     type ColdOobTrap = (usize, &'static str, u32, u32, Option<u32>);
     let mut cold_oobs: Vec<ColdOobTrap> = Vec::new();
+    let mut cold_pushes = Vec::new();
     let emit_rt_call = |words: &mut Vec<u32>,
                         ext_call_patches: &mut Vec<(usize, String)>,
                         sym: &str|
@@ -1211,19 +1215,7 @@ fn emit_ssa_fn_arm64_inner(
                             words.push(enc_str_x_reg_lsl3(rval, 17, 16)); // data[len] = val
                             words.push(enc_add_imm(16, 16, 1)); // len + 1
                             words.push(enc_str_x_uoff(16, rv, 1)); // vec->len = len + 1
-                            let j_done = words.len();
-                            words.push(0); // B .done
-                            let slow_pos = words.len();
-                            words[j_slow] = enc_b_cond(j_slow, slow_pos, COND_CS);
-                            if rval != 1 {
-                                words.push(enc_mov_reg(1, rval));
-                            }
-                            if rv != 0 {
-                                words.push(enc_mov_reg(0, rv));
-                            }
-                            emit_rt_call(words, ext_call_patches, "axiom_vec_push")?;
-                            let done_pos = words.len();
-                            words[j_done] = enc_b(j_done, done_pos);
+                            cold_pushes.push((j_slow, words.len(), rv, rval));
                         }
                         "__set_len" if args.len() == 1 => {
                             let rv = mat_gpr(words, *v_id, 15)?;
@@ -1285,7 +1277,7 @@ fn emit_ssa_fn_arm64_inner(
     let mut cbz_patches: Vec<(usize, BlockId, u32)> = Vec::new();
     let mut cold_kernels: Vec<ColdKernel> = Vec::new();
 
-    for &bid in &rpo {
+    for (position, &bid) in rpo.iter().enumerate() {
         bb_offsets.insert(bid, words.len());
 
         if let Some(plan) = unroll_plans.get(&bid) {
@@ -1612,12 +1604,17 @@ fn emit_ssa_fn_arm64_inner(
             )?;
         }
 
+        // The final edge can fall through after its phi moves.
+        let finish_edge = |words: &mut Vec<u32>, patches: &mut Vec<_>, target| {
+            if rpo.get(position + 1) != Some(&target) {
+                patches.push((words.len(), target));
+                words.push(0);
+            }
+        };
         match bb.term {
             Terminator::Jump(target) => {
                 emit_phi_moves(&mut words, bid, target)?;
-                let site = words.len();
-                b_patches.push((site, target));
-                words.push(0);
+                finish_edge(&mut words, &mut b_patches, target);
             }
             Terminator::Branch {
                 cond,
@@ -1649,25 +1646,19 @@ fn emit_ssa_fn_arm64_inner(
                     let else_tramp = words.len();
                     words[j_else] = enc_b_cond(j_else, else_tramp, cond_code ^ 1);
                     emit_phi_moves(&mut words, bid, else_bb)?;
-                    let j_e = words.len();
-                    b_patches.push((j_e, else_bb));
-                    words.push(0);
+                    finish_edge(&mut words, &mut b_patches, else_bb);
                 } else if fused_cmps.contains(&cond) {
                     let cc = emit_fused_cmp(&mut words, cond)?;
                     let site1 = words.len();
                     bcond_patches.push((site1, then_bb, cc));
                     words.push(0);
-                    let site2 = words.len();
-                    b_patches.push((site2, else_bb));
-                    words.push(0);
+                    finish_edge(&mut words, &mut b_patches, else_bb);
                 } else {
                     let cr = mat_gpr(&mut words, cond, 15)?;
                     let site1 = words.len();
                     cbz_patches.push((site1, else_bb, cr));
                     words.push(0);
-                    let site2 = words.len();
-                    b_patches.push((site2, then_bb));
-                    words.push(0);
+                    finish_edge(&mut words, &mut b_patches, then_bb);
                 }
             }
             Terminator::Return(ret_v) => {
@@ -1760,6 +1751,19 @@ fn emit_ssa_fn_arm64_inner(
             return None;
         }
         words[site] = enc_cbz(rt, site, to);
+    }
+
+    // Only growth pays for a branch back to the continuation.
+    for (site, resume, rv, rval) in cold_pushes {
+        words[site] = try_enc_b_cond(site, words.len(), COND_CS)?;
+        if rval != 1 {
+            words.push(enc_mov_reg(1, rval));
+        }
+        if rv != 0 {
+            words.push(enc_mov_reg(0, rv));
+        }
+        emit_rt_call(&mut words, &mut ext_call_patches, "axiom_vec_push")?;
+        words.push(enc_b(words.len(), resume));
     }
 
     // Emit out-of-line cold Vec OOB trap stubs at the tail of the function (zero I-cache pollution!)

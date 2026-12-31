@@ -46,6 +46,8 @@ pub(super) enum RtHelper {
     ClockNow,
     ConsoleStr,
     VecNew,
+    VecZeroed,
+    VecU8Zeroed,
     VecWithCap,
     VecU8WithCap,
     VecGrow,
@@ -143,7 +145,10 @@ impl RtHelper {
             | RtHelper::MapDrop
             | RtHelper::SMapDrop
             | RtHelper::SMapClear => (vec![VAL_I64], vec![]),
-            RtHelper::VecWithCap | RtHelper::VecU8WithCap => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::VecZeroed
+            | RtHelper::VecU8Zeroed
+            | RtHelper::VecWithCap
+            | RtHelper::VecU8WithCap => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecPush => (vec![VAL_I64, VAL_I64], vec![]),
             RtHelper::VecSort(_) | RtHelper::VecReverse | RtHelper::MapClear => {
                 (vec![VAL_I64], vec![])
@@ -222,6 +227,7 @@ impl RtHelper {
             AllocZero | ScopeEnter | CallAlloc | StackGrow => &[Alloc],
             StrAlloc | StrTrim => &[Alloc],
             StrReplace => &[Alloc, StrCopy],
+            VecZeroed | VecU8Zeroed => &[AllocZero],
             VecNew | VecWithCap | VecU8WithCap | StrBufWithCap => &[Alloc],
             VecSlice => &[VecWithCap, CopyWords],
             Free => &[FreeLarge],
@@ -372,8 +378,10 @@ impl WasmRtHelpers {
             RtHelper::ClockNow => self.host_call(IMPORT_CLOCK_NOW, helper),
             RtHelper::ConsoleStr => self.host_call(IMPORT_CONSOLE_STR, helper),
             RtHelper::VecNew => emit_vec_new(self.idx(RtHelper::Alloc)),
-            RtHelper::VecWithCap => emit_vec_with_cap(self.idx(RtHelper::Alloc), false),
-            RtHelper::VecU8WithCap => emit_vec_with_cap(self.idx(RtHelper::Alloc), true),
+            RtHelper::VecWithCap => emit_vec_with_cap(self.idx(RtHelper::Alloc), false, false),
+            RtHelper::VecZeroed => emit_vec_with_cap(self.idx(RtHelper::AllocZero), false, true),
+            RtHelper::VecU8WithCap => emit_vec_with_cap(self.idx(RtHelper::Alloc), true, false),
+            RtHelper::VecU8Zeroed => emit_vec_with_cap(self.idx(RtHelper::AllocZero), true, true),
             RtHelper::VecGrow | RtHelper::VecU8Grow => emit_vec_grow(
                 self.idx(RtHelper::Alloc),
                 self.idx(RtHelper::CopyWords),
@@ -1047,7 +1055,7 @@ fn emit_vec_grow(alloc_idx: u32, copy_idx: u32, free_idx: u32, packed: bool) -> 
 }
 
 /// `(capacity: i64) -> (vec: i64)`: header `[data: i32, len: i32, cap: i32, pad: i32]`.
-fn emit_vec_with_cap(alloc_idx: u32, packed: bool) -> Vec<u8> {
+fn emit_vec_with_cap(alloc_idx: u32, packed: bool, zeroed: bool) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=capacity; locals: 1=hdr(i32)
     a.local_get(0);
@@ -1067,6 +1075,12 @@ fn emit_vec_with_cap(alloc_idx: u32, packed: bool) -> Vec<u8> {
     a.local_get(0);
     a.i32_wrap_i64();
     a.i32_store(8);
+    if zeroed {
+        a.local_get(1);
+        a.local_get(0);
+        a.i32_wrap_i64();
+        a.i32_store(4);
+    }
     a.end();
     a.local_get(1);
     a.i64_extend_i32_u();

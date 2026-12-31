@@ -101,6 +101,9 @@ static BY_NAME: LazyLock<HashMap<(bool, &str, &str), &Op>> = LazyLock::new(|| {
 
 /// Whether a program can call `op`, an operation of `family`, on `owner`.
 fn is_offered(op: &Op, owner: &str, family: &str) -> bool {
+    if op.module && op.owner == "Vec" && op.name == "zeroed" {
+        return matches!(owner, "Vec" | "Vec<u64>" | "Vec<u8>");
+    }
     !op.name.starts_with("__") && (!op.module || owner == family || op.ret == family)
 }
 
@@ -248,12 +251,14 @@ pub const OPS: &[Op] = &[
     op!(module "Clock", "now_ns", [], "u64", "Clock", false, "Read the clock in nanoseconds."),
     op!(module "U64", "from_bits", ["i64"], "u64", "", false, "Reinterpret signed bits as an unsigned integer."),
     op!(module "Vec", "new", [], "Vec", "", false, "Create an empty vector of unsigned integers."),
+    op!(module "Vec", "zeroed", ["u64"], "Vec", "", false, "Create a Vec with the given length and all elements set to zero."),
     op!(module "Vec", "with_capacity", ["u64"], "Vec", "", false, "Create an unsigned integer vector with the given capacity."),
     op!(module "Vec", "new_f64", [], "Vec<f64>", "", false, "Create an empty vector of double-precision values."),
     op!(module "Vec", "with_capacity_f64", ["u64"], "Vec<f64>", "", false, "Create a double-precision vector with the given capacity."),
     op!(module "Vec", "new_str", [], "Vec<str>", "", false, "Create an empty vector of strings."),
     op!(module "Vec", "with_capacity_str", ["u64"], "Vec<str>", "", false, "Create a string vector with the given capacity."),
     op!(module "Vec", "new_u8", [], "Vec<u8>", "", false, "Create an empty byte vector."),
+    op!(module "Vec", "zeroed_u8", ["u64"], "Vec<u8>", "", false, "Create a Vec<u8> with the given length and all elements set to zero."),
     op!(module "Vec", "with_capacity_u8", ["u64"], "Vec<u8>", "", false, "Create a byte vector with the given capacity."),
     op!(module "Vec", "new_f32", [], "Vec<f32>", "", false, "Create an empty vector of single-precision values."),
     op!(module "Vec", "with_capacity_f32", ["u64"], "Vec<f32>", "", false, "Create a single-precision vector with the given capacity."),

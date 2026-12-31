@@ -88,6 +88,45 @@ fn fast_links_runtime_without_external_tools() {
 }
 
 #[test]
+fn fast_linked_runtime_grows_when_json_is_used() {
+    let root = test_dir("runtime-size");
+    let app = root.join("app");
+    let build = |source: &str, expected: u64| {
+        let built = build_fast(&root, &root, source, &[]);
+        assert!(built.contains("built-in linker"), "{built}");
+        assert_eq!(run_app(&app), format!("[Axiom Native] {expected}\n"));
+        fs::metadata(&app).unwrap().len()
+    };
+
+    let small = build(
+        "module demo
+        fn main() -> u64 {
+            let mut v = Vec.new();
+            v.push(40);
+            v.get(0)
+        }",
+        40,
+    );
+    let with_json = build(
+        r#"module demo
+        fn main() -> u64 {
+            let mut v = Vec.new();
+            v.push(40);
+            let doc = Json.parse("{\"n\":2}");
+            v.get(0) + sanitize(doc.get_u64("n"))
+        }"#,
+        42,
+    );
+    fs::remove_dir_all(root).unwrap();
+
+    // ELF grows by the extra call sites and literals even with a fixed runtime.
+    assert!(
+        with_json > small + 4096,
+        "expected a smaller runtime for Vec alone: Vec={small} bytes, Vec+JSON={with_json} bytes"
+    );
+}
+
+#[test]
 fn fast_links_libc_llabs() {
     let root = test_dir("ffi");
     let source = "module demo

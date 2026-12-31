@@ -84,6 +84,7 @@ extern "C" {
         flags: u64,
     );
     pub fn axiom_vec_new() -> *mut c_void;
+    pub fn axiom_vec_zeroed(len: u64) -> *mut c_void;
     pub fn axiom_vec_with_capacity(cap: u64) -> *mut c_void;
     pub fn axiom_vec_reserve(v: *mut c_void, cap: u64);
     pub fn axiom_vec_push(v: *mut c_void, val: u64);
@@ -110,6 +111,7 @@ extern "C" {
     pub fn axiom_vec_bytes(v: *mut c_void) -> u64;
     // Truly packed Vec<u8> (1 byte/elem) and Vec<f32> (4 bytes/elem)
     pub fn axiom_vec_u8_new() -> *mut c_void;
+    pub fn axiom_vec_u8_zeroed(len: u64) -> *mut c_void;
     pub fn axiom_vec_u8_with_capacity(cap: u64) -> *mut c_void;
     pub fn axiom_vec_u8_reserve(v: *mut c_void, cap: u64);
     pub fn axiom_vec_u8_drop(v: *mut c_void);
@@ -125,6 +127,9 @@ extern "C" {
     pub fn axiom_vec_u8_freeze_utf8(v: *mut c_void) -> *const u8;
     pub fn axiom_vec_u8_copy_utf8(v: *mut c_void) -> *const u8;
     pub fn axiom_vec_u8_crc32(v: *const c_void) -> u64;
+    pub fn axiom_vec_u8_from_base64(v: *const c_char) -> *mut c_void;
+    pub fn axiom_vec_u8_to_base64(v: *const c_void) -> *const c_char;
+    pub fn axiom_vec_u8_crc32c(v: *const c_void) -> u64;
     pub fn axiom_vec_u8_sha256(v: *const c_void) -> *mut c_void;
     pub fn axiom_vec_u8_utf8_prefix(v: *const c_void, reject_nul: u64) -> u64;
     pub fn axiom_vec_f32_new() -> *mut c_void;
@@ -470,6 +475,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_checked_map" => (axiom_checked_map as *const () as usize as u64, false),
         "axiom_checked_map_range" => (axiom_checked_map_range as *const () as usize as u64, false),
         "axiom_vec_new" => (axiom_vec_new as *const () as usize as u64, false),
+        "axiom_vec_zeroed" => (axiom_vec_zeroed as *const () as usize as u64, false),
         "axiom_vec_with_capacity" => (axiom_vec_with_capacity as *const () as usize as u64, false),
         "axiom_vec_reserve" => (axiom_vec_reserve as *const () as usize as u64, false),
         "axiom_vec_push" => (axiom_vec_push as *const () as usize as u64, false),
@@ -495,6 +501,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_sum" => (axiom_vec_sum as *const () as usize as u64, false),
         "axiom_vec_bytes" => (axiom_vec_bytes as *const () as usize as u64, false),
         "axiom_vec_u8_new" => (axiom_vec_u8_new as *const () as usize as u64, false),
+        "axiom_vec_u8_zeroed" => (axiom_vec_u8_zeroed as *const () as usize as u64, false),
         "axiom_vec_u8_with_capacity" => (
             axiom_vec_u8_with_capacity as *const () as usize as u64,
             false,
@@ -520,6 +527,11 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         }
         "axiom_vec_u8_copy_utf8" => (axiom_vec_u8_copy_utf8 as *const () as usize as u64, false),
         "axiom_vec_u8_crc32" => (axiom_vec_u8_crc32 as *const () as usize as u64, false),
+        "axiom_vec_u8_from_base64" => {
+            (axiom_vec_u8_from_base64 as *const () as usize as u64, false)
+        }
+        "axiom_vec_u8_to_base64" => (axiom_vec_u8_to_base64 as *const () as usize as u64, false),
+        "axiom_vec_u8_crc32c" => (axiom_vec_u8_crc32c as *const () as usize as u64, false),
         "axiom_vec_u8_sha256" => (axiom_vec_u8_sha256 as *const () as usize as u64, false),
         "axiom_vec_u8_utf8_prefix" => {
             (axiom_vec_u8_utf8_prefix as *const () as usize as u64, false)

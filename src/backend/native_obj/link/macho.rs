@@ -2,6 +2,7 @@ use super::*;
 use crate::backend::native_obj::sign;
 use crate::sha256::sha256_bytes;
 
+const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos-small"));
 const MAC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-macos"));
 const METAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-metal"));
 const PAGE: usize = 16384;
@@ -172,11 +173,23 @@ fn move_tables(header: &mut [u8], commands: &[(u32, usize)], shift: u32) -> Resu
 
 pub(super) fn link(obj: &[u8], metal: bool) -> Result<(Vec<u8>, u64)> {
     let object = Mach::read(obj, 1)?;
-    let runtime = if metal { METAL } else { MAC };
-    if runtime.is_empty() {
+    if MAC.is_empty() {
         return Err("ARM64 runtime linking requires a macOS arm64 compiler build".into());
     }
-    let image = Mach::read(runtime, 2)?;
+    let mut image = Mach::read(SMALL, 2)?;
+    let mut exports = image.exports()?;
+    let (table, names) = object.symbols()?;
+    for sym in table.as_chunks::<16>().0 {
+        if sym[4] == 1 {
+            let name = string(names, u32_at(sym, 0)?)?;
+            if !exports.contains_key(name.strip_prefix('_').unwrap_or(name)) {
+                image = Mach::read(if metal { METAL } else { MAC }, 2)?;
+                exports = image.exports()?;
+                break;
+            }
+        }
+    }
+    let runtime = image.data;
     let text = image.segment("__TEXT")?;
     let payload = image.segment("__AXIOM")?;
     let edit = image.segment("__LINKEDIT")?;
@@ -197,7 +210,7 @@ pub(super) fn link(obj: &[u8], metal: bool) -> Result<(Vec<u8>, u64)> {
         return Err("unexpected __AXIOM or __LINKEDIT layout in runtime".into());
     }
 
-    let code = object.relocate(addr, &image.exports()?)?;
+    let code = object.relocate(addr, &exports)?;
     let size = code.len().next_multiple_of(PAGE);
     let shift = size - PAGE;
     let limit = old_sig + shift;

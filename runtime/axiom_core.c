@@ -1484,6 +1484,22 @@ void axiom_vec_reserve(void* vp, uint64_t cap) {
     v->cap = cap;
 }
 
+// Heap calloc can leave untouched pages shared. Reused arena slabs need explicit clearing.
+static void* ax_vec_zeroed_data(uint64_t count, size_t width, AxArenaFrame* arena) {
+    if (count > PTRDIFF_MAX / width) ax_fault(102, "Vec capacity overflow");
+    void* data = arena ? ax_arena_alloc_aligned((size_t)count * width, 8)
+                       : calloc((size_t)count, width);
+    if (!data) ax_vec_alloc_failed();
+    return data;
+}
+
+void* axiom_vec_zeroed(uint64_t len) {
+    AxVec* v = (AxVec*)axiom_vec_new();
+    if (len) v->data = ax_vec_zeroed_data(len, sizeof(*v->data), v->arena);
+    v->len = v->cap = len;
+    return v;
+}
+
 void* axiom_vec_with_capacity(uint64_t cap) {
     AxVec* v = (AxVec*)axiom_vec_new();
     axiom_vec_reserve(v, cap);
@@ -1584,10 +1600,51 @@ static inline void ax_isort_u64(uint64_t* a, size_t lo, size_t hi) {
     }
 }
 
+// Stable LSD passes. Count all varying bytes in one scan, including for
+// narrow keys stored in 64-bit slots. Keep the in-place fallback on OOM.
+static int ax_radix_u64(uint64_t* a, size_t n) {
+    uint64_t diff = 0;
+    for (size_t i = 1; i < n; ++i) diff |= a[i] ^ a[0];
+    if (!diff) return 1;
+    uint64_t* tmp = malloc(n * sizeof(*tmp));
+    if (!tmp) return 0;
+
+    uint32_t counts[8][256] = {{0}};
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t x = a[i];
+        for (unsigned b = 0; b < 8; ++b)
+            ++counts[b][(uint8_t)(x >> (8 * b))];
+    }
+    uint64_t *src = a, *dst = tmp;
+    for (unsigned b = 0; b < 8; ++b) {
+        unsigned shift = 8 * b;
+        if (!(uint8_t)(diff >> shift)) continue;
+        uint32_t* pos = counts[b];
+        uint32_t sum = 0;
+        for (unsigned k = 0; k < 256; ++k) {
+            uint32_t count = pos[k];
+            pos[k] = sum;
+            sum += count;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t x = src[i];
+            dst[pos[(uint8_t)(x >> shift)]++] = x;
+        }
+        uint64_t* swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != a) memcpy(a, src, n * sizeof(*a));
+    free(tmp);
+    return 1;
+}
+
 void axiom_vec_sort(void* vp) {
     AxVec* v = (AxVec*)vp;
     if (!v || !v->data || v->len < 2) return;
     uint64_t* a = v->data;
+    if (v->len >= 2048 && v->len <= UINT32_MAX && v->len <= SIZE_MAX / sizeof(*a)
+        && ax_radix_u64(a, (size_t)v->len)) return;
     size_t stack_lo[64], stack_hi[64];
     int top = 0;
     stack_lo[top] = 0;
@@ -2064,6 +2121,14 @@ const char* axiom_vec_u8_copy_utf8(void* vp) {
     return text;
 }
 
+void* axiom_vec_u8_zeroed(uint64_t len) {
+    if (len >= PTRDIFF_MAX) ax_vec_alloc_failed();
+    AxVecU8* v = (AxVecU8*)axiom_vec_u8_new();
+    if (len) v->data = ax_vec_zeroed_data(len + 1, sizeof(*v->data), v->arena);
+    v->len = v->cap = len;
+    return v;
+}
+
 void* axiom_vec_u8_with_capacity(uint64_t cap) {
     AxVecU8* v = (AxVecU8*)axiom_vec_u8_new();
     axiom_vec_u8_reserve(v, cap);
@@ -2306,7 +2371,7 @@ typedef struct {
     uint64_t len;
     uint64_t used;    // The entries with the removed ones.
     uint64_t cap;
-    uint32_t* slots;  // The entry of each control byte.
+    void* slots;      // Entry indices, 16 or 32 bits according to cap.
     AxArenaFrame* arena;
     uint32_t jit_slot;
     uint32_t shares;
@@ -2371,6 +2436,14 @@ AX_MAP_FN uint64_t* ax_map_val(const AxMap* m, uint64_t at, int text) {
     return text ? &((AxTextEntry*)m->entries)[at].val : &((AxMapEntry*)m->entries)[at].val;
 }
 
+// Entry indices are below cap. Both direct JIT probes test bit 16 of cap - 1
+// for this same boundary, since cap is always a power of two.
+static inline int ax_map_small(uint64_t cap) { return cap <= (1ULL << 16); }
+
+static inline uint32_t ax_map_index(const AxMap* m, uint64_t slot) {
+    return ax_map_small(m->cap) ? ((uint16_t*)m->slots)[slot] : ((uint32_t*)m->slots)[slot];
+}
+
 // The control byte of `key`, or AX_MAP_NONE and in `free_slot` the one that a new entry takes.
 AX_MAP_FN uint64_t ax_map_find(const AxMap* m, const AxMapKey* key, uint64_t* free_slot, int text) {
     uint8_t tag = (uint8_t)(key->hash & 0x7Fu);
@@ -2381,7 +2454,7 @@ AX_MAP_FN uint64_t ax_map_find(const AxMap* m, const AxMapKey* key, uint64_t* fr
         AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, tag);
         while (match) {
             uint64_t slot = (pos + (uint64_t)ax_swiss_first(match)) & mask;
-            uint32_t at = m->slots[slot];
+            uint32_t at = ax_map_index(m, slot);
             if (text) {
                 const AxTextEntry* e = &((AxTextEntry*)m->entries)[at];
                 if (e->len == key->len && memcmp(e->key, key->text, key->len) == 0) return slot;
@@ -2407,7 +2480,8 @@ static inline void ax_map_set_ctrl(AxMap* m, uint64_t slot, uint8_t tag) {
 
 static inline void ax_map_set_slot(AxMap* m, uint64_t slot, uint64_t hash, uint64_t at) {
     ax_map_set_ctrl(m, slot, (uint8_t)(hash & 0x7Fu));
-    m->slots[slot] = (uint32_t)at;
+    if (ax_map_small(m->cap)) ((uint16_t*)m->slots)[slot] = (uint16_t)at;
+    else ((uint32_t*)m->slots)[slot] = (uint32_t)at;
 }
 
 AX_MAP_FN int ax_map_has_entry(const AxMap* m, uint64_t at, int text) {
@@ -2416,7 +2490,7 @@ AX_MAP_FN int ax_map_has_entry(const AxMap* m, uint64_t at, int text) {
     // The table has no way to the entry of a removed key, or only to a later one.
     AxMapKey key = ax_map_key_of(m, at, 0);
     uint64_t slot = ax_map_find(m, &key, NULL, 0);
-    return slot != AX_MAP_NONE && m->slots[slot] == at;
+    return slot != AX_MAP_NONE && ax_map_index(m, slot) == at;
 }
 
 // Moves the entries together and builds the table for `cap` control bytes. With the same `cap` the
@@ -2428,11 +2502,12 @@ AX_MAP_FN void ax_map_rebuild(AxMap* m, uint64_t cap, int text) {
         // An entry has a number of 32 bits.
         if (cap > (1ULL << 32)) ax_map_alloc_failed();
         size_t entries = ax_map_room(cap) * entry;
-        size_t bytes = entries + cap * sizeof(uint32_t) + cap + 16;
+        size_t slots = cap * (ax_map_small(cap) ? sizeof(uint16_t) : sizeof(uint32_t));
+        size_t bytes = entries + slots + cap + 16;
         next.entries = m->arena ? ax_arena_alloc_in(m->arena, bytes, 16) : malloc(bytes);
         if (!next.entries) ax_map_alloc_failed();
-        next.slots = (uint32_t*)((char*)next.entries + entries);
-        next.ctrl = (uint8_t*)(next.slots + cap);
+        next.slots = (char*)next.entries + entries;
+        next.ctrl = (uint8_t*)next.slots + slots;
         next.cap = cap;
     }
     uint64_t kept = 0;
@@ -2480,7 +2555,7 @@ AX_MAP_FN void ax_map_put(AxMap* m, AxMapKey key, uint64_t val, int text) {
     uint64_t free_slot;
     uint64_t slot = ax_map_find(m, &key, &free_slot, text);
     if (slot != AX_MAP_NONE) {
-        *ax_map_val(m, m->slots[slot], text) = val;
+        *ax_map_val(m, ax_map_index(m, slot), text) = val;
         return;
     }
     uint64_t room = ax_map_room(m->cap);
@@ -2505,7 +2580,7 @@ AX_MAP_FN void ax_map_put(AxMap* m, AxMapKey key, uint64_t val, int text) {
 AX_MAP_FN uint64_t* ax_map_at(const AxMap* m, AxMapKey key, int text) {
     if (!m || m->cap == 0) return NULL;
     uint64_t slot = ax_map_find(m, &key, NULL, text);
-    return slot == AX_MAP_NONE ? NULL : ax_map_val(m, m->slots[slot], text);
+    return slot == AX_MAP_NONE ? NULL : ax_map_val(m, ax_map_index(m, slot), text);
 }
 
 // The packet of `key`, for the caller to fill. It holds the words of a value that needs more than the
@@ -2526,12 +2601,12 @@ AX_MAP_FN int ax_map_take_out(AxMap* m, AxMapKey key, int text) {
     uint64_t slot = ax_map_find(m, &key, NULL, text);
     if (slot == AX_MAP_NONE) return 0;
     if (m->owns_vals) {
-        uint64_t* val = ax_map_val(m, m->slots[slot], text);
+        uint64_t* val = ax_map_val(m, ax_map_index(m, slot), text);
         free((void*)(uintptr_t)*val);
         *val = 0;
     }
     if (text) {
-        AxTextEntry* e = &((AxTextEntry*)m->entries)[m->slots[slot]];
+        AxTextEntry* e = &((AxTextEntry*)m->entries)[ax_map_index(m, slot)];
         if (!m->arena) free(e->key);
         e->key = NULL;
     }

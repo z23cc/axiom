@@ -549,6 +549,8 @@ impl<'a> Interpreter<'a> {
                 let res = unsafe { crate::backend::jit_rt::axiom_gpu_gemv_q4_f16(rows, cols) };
                 Ok(Value::F64(res))
             }
+            ("Vec" | "Vec<u64>", "zeroed") => self.zeroed_vec(Elem::U64, &eval_args),
+            ("Vec", "zeroed_u8") | ("Vec<u8>", "zeroed") => self.zeroed_vec(Elem::U8, &eval_args),
             ("Vec", "new_f64" | "with_capacity_f64") => self.make_vec(Elem::F64, &eval_args),
             ("Vec", "new_str" | "with_capacity_str") => self.make_vec(Elem::Str, &eval_args),
             ("Vec", "new_u8" | "with_capacity_u8") => self.make_vec(Elem::U8, &eval_args),

@@ -148,7 +148,9 @@ fn normalize_constructors(m: &mut Module) {
             receiver, method, ..
         } = e
         {
-            if matches!(method.as_str(), "new" | "with_capacity") {
+            if matches!(method.as_str(), "new" | "with_capacity")
+                || (method == "zeroed" && matches!(receiver.as_str(), "Vec<u64>" | "Vec<u8>"))
+            {
                 let suffix = match receiver.as_str() {
                     "Vec<u64>" => Some(""),
                     "Vec<f64>" => Some("_f64"),

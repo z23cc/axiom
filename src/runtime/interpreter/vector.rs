@@ -387,6 +387,18 @@ impl Interpreter<'_> {
         Ok(Value::Unit)
     }
 
+    pub(super) fn zeroed_vec(&mut self, elem: Elem, args: &[Value]) -> Result<Value, RuntimeFault> {
+        let len = arg_u64(args, 0);
+        let mut vec = Vector::new(elem);
+        vec.reserve(len)?;
+        let items = vec.list()?;
+        items
+            .try_reserve_exact(len as usize)
+            .map_err(|_| RuntimeFault::RuntimeError("Vec allocation failed".into()))?;
+        items.resize(len as usize, Value::U64(0));
+        Ok(self.world.new_vec(vec))
+    }
+
     /// `Vec.new()`, or `Vec.with_capacity(n)`.
     pub(super) fn make_vec(&mut self, elem: Elem, args: &[Value]) -> Result<Value, RuntimeFault> {
         let mut vec = Vector::new(elem);

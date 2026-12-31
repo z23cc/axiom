@@ -83,7 +83,7 @@ fn main() {
             }
         }
         if target_os == "linux" {
-            cmd.arg("-fPIC");
+            cmd.args(["-fPIC", "-ffunction-sections", "-fdata-sections"]);
         }
         let status = cmd
             .args(["-O3", "-c", source, "-o"])
@@ -150,8 +150,67 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
             .expect("link runtime");
         assert!(status.success(), "building {name} failed: {status}");
     };
+    // Keep common entry points and let the platform linker retain their
+    // transitive dependencies. The object linker checks actual exports.
+    let compact = |cmd: &mut Command, apple: bool| {
+        let prefix = if apple { "_" } else { "" };
+        cmd.arg(if apple {
+            "-Wl,-dead_strip"
+        } else {
+            "-Wl,--gc-sections"
+        });
+        for suffix in [
+            "io_set_args",
+            "program_end",
+            "fault",
+            "arena_enter",
+            "arena_exit",
+            "print_ret_bool",
+            "print_ret_f64",
+            "print_ret_i64",
+            "print_ret_u64",
+            "console_bool",
+            "console_f64",
+            "console_i64",
+            "console_u64",
+            "console_str",
+            "console_end",
+            "vec_new",
+            "vec_drop",
+            "vec_with_capacity",
+            "vec_zeroed",
+            "vec_sum",
+            "vec_sort",
+            "vec_reserve",
+            "vec_u8_zeroed",
+            "vec_u8_drop",
+            "vec_u8_get",
+            "vec_u8_set",
+            "vec_u8_get_unchecked",
+            "vec_u8_set_unchecked",
+            "vec_u8_push",
+            "vec_u8_len",
+            "vec_push",
+            "vec_get",
+            "vec_set",
+            "vec_get_unchecked",
+            "vec_set_unchecked",
+            "vec_len",
+            "map_new",
+            "map_drop",
+            "map_set",
+            "map_get",
+            "map_has",
+            "map_len",
+        ] {
+            cmd.arg(format!("-Wl,-u,{prefix}axiom_{suffix}"));
+        }
+    };
     for (name, metal) in [("fast-macos", false), ("fast-metal", true)] {
         if !mac {
+            if !metal {
+                fs::write(out.join("fast-macos-small"), []).unwrap();
+            }
             fs::write(out.join(name), []).unwrap();
             continue;
         }
@@ -169,6 +228,12 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         }
         if metal {
             cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        }
+        if !metal {
+            let mut small = Command::new(cc);
+            small.args(cmd.get_args());
+            compact(&mut small, true);
+            link(&mut small, "fast-macos-small");
         }
         link(&mut cmd, name);
     }
@@ -196,16 +261,24 @@ fn bundle_fast_runtime(out: &Path, os: &str, cc: &str, sources: &[(&str, PathBuf
         }
         cmd
     } else {
+        fs::write(out.join("fast-linux-small"), []).unwrap();
         fs::write(out.join("fast-linux"), []).unwrap();
         return;
     };
     cmd.args([
         "runtime/fast_linux.S",
         "-Wl,-T,runtime/fast_linux.ld",
-        "-Wl,--no-gc-sections",
         "-Wl,--build-id=none",
         "-lm",
         "-lpthread",
     ]);
+    let mut small = Command::new(cmd.get_program());
+    small.args(cmd.get_args());
+    if !linux {
+        small.args(["-ffunction-sections", "-fdata-sections"]);
+    }
+    compact(&mut small, false);
+    link(&mut small, "fast-linux-small");
+    cmd.arg("-Wl,--no-gc-sections");
     link(&mut cmd, "fast-linux");
 }

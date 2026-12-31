@@ -456,7 +456,26 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     span,
                 ))
             }
-            ("Bytes__crc32" | "Bytes__sha256", [(_, SsaType::Agg(_), receiver)]) => {
+            ("Bytes__from_base64", [(_, _, input)]) => {
+                let data = self.emit_rt(
+                    "axiom_vec_u8_from_base64",
+                    &[*input],
+                    TypeExpr::Named("Vec<u8>".into()),
+                    span,
+                );
+                Some(self.emit_ty(
+                    f.ret_ty.clone(),
+                    SsaOp::StructInit {
+                        name: "Bytes".into(),
+                        fields: vec![data],
+                    },
+                    span,
+                ))
+            }
+            (
+                "Bytes__crc32" | "Bytes__crc32c" | "Bytes__to_base64" | "Bytes__sha256",
+                [(_, SsaType::Agg(_), receiver)],
+            ) => {
                 let vec_ty = TypeExpr::Named("Vec<u8>".into());
                 let data = self.emit_ty(
                     vec_ty.clone(),
@@ -467,10 +486,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     },
                     span,
                 );
-                if f.name == "Bytes__crc32" {
-                    return Some(self.emit_rt("axiom_vec_u8_crc32", &[data], TypeExpr::U64, span));
+                let symbol = match f.name.as_str() {
+                    "Bytes__crc32" => "axiom_vec_u8_crc32",
+                    "Bytes__crc32c" => "axiom_vec_u8_crc32c",
+                    "Bytes__to_base64" => "axiom_vec_u8_to_base64",
+                    _ => "axiom_vec_u8_sha256",
+                };
+                if f.name != "Bytes__sha256" {
+                    return Some(self.emit_rt(symbol, &[data], f.ret_ty.clone(), span));
                 }
-                let digest = self.emit_rt("axiom_vec_u8_sha256", &[data], vec_ty, span);
+                let digest = self.emit_rt(symbol, &[data], vec_ty, span);
                 Some(self.emit_ty(
                     f.ret_ty.clone(),
                     SsaOp::StructInit {

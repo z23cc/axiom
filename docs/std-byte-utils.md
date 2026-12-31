@@ -7,6 +7,7 @@ They are written in Axiom and require no host library.
 | --- | --- |
 | `is_valid_utf8()` | `bool` indicating whether the entire buffer is well-formed UTF-8. Empty input and embedded NUL are valid. Truncated sequences, stray continuation bytes, overlong encodings, surrogates and values above U+10FFFF are invalid. |
 | `crc32()` | CRC-32/ISO-HDLC (IEEE) in the low 32 bits of a `u64`. The reflected polynomial is `0xEDB88320`, with initial value and final XOR both `0xFFFFFFFF`. |
+| `crc32c()` | CRC-32C (Castagnoli), with reflected polynomial `0x82F63B78` and the same initialization and final XOR as `crc32()`. |
 | `sha256()` | A new packed `Bytes` containing the 32 raw SHA-256 digest bytes in standard big-endian order. Call `to_hex()` for text. |
 
 ```axiom
@@ -24,7 +25,7 @@ fn main() -> u64 {
 }
 ```
 
-All three methods take linear time and constant extra space. SHA-256 generates
+All four methods take linear time and constant extra space. SHA-256 generates
 padding while reading each block and reuses a 64-word schedule.
 
 ## Converting bytes to text
@@ -51,3 +52,9 @@ The zero-based error offset points to the start of the first invalid
 sequence, including a truncated one. An embedded NUL is valid UTF-8 but
 cannot be represented by the native string ABI. Both conversions reject
 it at its byte offset on every backend.
+
+## Zero-filled buffers
+
+Use `Vec<u8>.zeroed(n)` for a writable buffer of `n` bytes or `Vec.zeroed(n)` for `n` unsigned 64-bit elements. Both start at length `n`. A subsequent `push` appends at index `n`. Use `with_capacity(n)` when the initial length should be zero.
+
+Native heap vectors use `calloc`, so the OS can defer backing untouched pages. Arena allocations explicitly clear reused storage. Reading or writing every page can still cost time proportional to the buffer size.

@@ -22,6 +22,19 @@ fn pattern(n: u64, crc: u64, sha: str) -> bool {
     check(b, crc, sha)
 }
 
+fn binary_pattern(n: u64) -> Bytes {
+    let mut b = Bytes.with_capacity(n);
+    for i in 0..n { b.push((251 + i * 37) % 256); }
+    b
+}
+
+fn check_base64(n: u64, expected: str) -> bool {
+    let b = binary_pattern(n);
+    let encoded = b.to_base64();
+    let decoded = Bytes.from_base64(expected);
+    Str.eq(encoded, expected) && decoded.eq(b)
+}
+
 // is_valid_utf8 permits NUL. String conversion must reject it, reporting
 // the lead byte of the first offending sequence, even across a scan boundary.
 fn rejected(prefix: u64, tail: str, valid: bool) -> bool {
@@ -42,6 +55,14 @@ fn cases() -> u64 {
     if !check(Bytes.from_str("abc"), 0x352441c2, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") { return 1; }
     if !check(Bytes.from_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), 0x171a3f5f, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") { return 2; }
     if !check(Bytes.from_str("123456789"), 0xcbf43926, "15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225") { return 3; }
+
+    // CRC-32C (Castagnoli) check string and 32-byte iSCSI vectors.
+    if Bytes.new().crc32c() != 0 { return 4; }
+    if Bytes.from_str("123456789").crc32c() != 0xe3069283 { return 5; }
+    if Bytes.from_hex("0000000000000000000000000000000000000000000000000000000000000000").crc32c() != 0x8a9136aa { return 6; }
+    if Bytes.from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff").crc32c() != 0x62a8ab43 { return 7; }
+    if Bytes.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").crc32c() != 0x46dd794e { return 8; }
+    if Bytes.from_hex("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100").crc32c() != 0x113fdb5c { return 9; }
 
     if !pattern(0, 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") { return 10; }
     if !pattern(1, 0x9e6bffd3, "bb7208bc9b5d7c04f1236a82a0093a5e33f40423d5ba8d4266f7092c3ba43b62") { return 11; }
@@ -76,6 +97,28 @@ fn cases() -> u64 {
     if !rejected(61, "f09f98", false) { return 40; }
     if !rejected(15, "0042", true) { return 41; }
     if !rejected(31, "00", true) { return 42; }
+
+    // Python base64.b64encode vectors around the 48-byte block and its tails.
+    if !check_base64(0, "") { return 50; }
+    if !check_base64(1, "+w==") { return 51; }
+    if !check_base64(2, "+yA=") { return 52; }
+    if !check_base64(3, "+yBF") { return 53; }
+    if !check_base64(47, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKE=") { return 54; }
+    if !check_base64(48, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG") { return 55; }
+    if !check_base64(49, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6w==") { return 56; }
+    if !check_base64(50, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA=") { return 57; }
+    if !check_base64(51, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1") { return 58; }
+    if !check_base64(96, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG2") { return 59; }
+    if !check_base64(97, "+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG22w==") { return 60; }
+
+    // Skip noise even within a block, accept missing padding and stop at the first '='.
+    let noisy = Bytes.from_base64("+yBFao+02f4jSG2St9wBJktwlbrfBCl !Oc5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA");
+    if !noisy.eq(binary_pattern(50)) { return 61; }
+    let padded = Bytes.from_base64("+yBFao+02f4jSG2St9wBJktwlbrfBClOc5i94gcsUXabwOUKL1R5nsPoDTJXfKHGQUJ=QUJD");
+    let mut prefix = binary_pattern(48);
+    prefix.push(65);
+    prefix.push(66);
+    if !padded.eq(prefix) { return 62; }
     0
 }
 "#;
@@ -131,7 +174,14 @@ fn llvm_native() {
 fn llvm_calls_byte_runtime() {
     let module = parse_module(&[CASES, NATIVE_MAIN].concat()).unwrap();
     let (ir, ..) = axiom::codegen_llvm::emit_llvm_ir(&module, &Default::default()).unwrap();
-    for (ty, name) in [("i64", "crc32"), ("ptr", "sha256"), ("i64", "utf8_prefix")] {
+    for (ty, name) in [
+        ("i64", "crc32"),
+        ("i64", "crc32c"),
+        ("ptr", "to_base64"),
+        ("ptr", "from_base64"),
+        ("ptr", "sha256"),
+        ("i64", "utf8_prefix"),
+    ] {
         let call = format!("call {ty} @axiom_vec_u8_{name}(");
         assert!(ir.contains(&call), "missing LLVM instruction: {call}");
     }

@@ -543,7 +543,8 @@ impl SsaFn {
             }
             // A length can only leave the loop if nothing in the loop changes it.
             let mut fixed_vecs: HashSet<ValueId> = HashSet::new();
-            if !self.is_full_ssa {
+            let direct_entry = self.blocks[preheader].succs == [header];
+            if !self.is_full_ssa || direct_entry {
                 let insts = || loop_blocks.iter().flat_map(|&lb| &self.blocks[lb].insts);
                 fixed_vecs.extend(insts().filter_map(|i| match i.op {
                     SsaOp::VecLen { vec_val, .. } => Some(vec_val),
@@ -568,14 +569,18 @@ impl SsaFn {
 
                 let mut hoisted_any = false;
                 for &lb in loop_blocks {
-                    if lb == header {
-                        continue; // Keep header compare/cond in header!
+                    if lb == header && !direct_entry {
+                        continue;
                     }
                     let mut keep = Vec::with_capacity(self.blocks[lb].insts.len());
                     let old = std::mem::take(&mut self.blocks[lb].insts);
                     for inst in old {
                         let safe_op = match &inst.op {
-                            SsaOp::VecLen { vec_val, .. } => fixed_vecs.contains(vec_val),
+                            // A full-SSA handle may only be valid on the path that uses it.
+                            SsaOp::VecLen { vec_val, .. } => {
+                                (!self.is_full_ssa || lb == header) && fixed_vecs.contains(vec_val)
+                            }
+                            _ if lb == header => false,
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
                             other => other.is_hoistable_pure() && !inst.may_overflow(),
                         };
@@ -695,26 +700,15 @@ impl SsaFn {
             else {
                 continue;
             };
-            // Verify `iv_id` is a header phi initialized to 0 and incremented by 1
+            // The true edge proves the unsigned index in range on each
+            // iteration, regardless of the initial value, stride or wrap.
             let iv_id = *iv_id;
-            let is_one = |v: &ValueId| matches!(definition(v), Some(SsaOp::ConstInt(1)));
-            let is_zero_to_len_iv = self.blocks[header].phis.iter().any(|phi| {
-                phi.id == iv_id
-                    && phi.incoming.iter().all(|(pred, v)| match definition(v) {
-                        Some(SsaOp::ConstInt(0)) => !loop_blocks.contains(pred),
-                        Some(SsaOp::BinOp {
-                            op: BinOp::Add | BinOp::WrapAdd,
-                            lhs,
-                            rhs,
-                        }) => {
-                            loop_blocks.contains(pred)
-                                && ((*lhs == iv_id && is_one(rhs))
-                                    || (*rhs == iv_id && is_one(lhs)))
-                        }
-                        _ => false,
-                    })
-            });
-            if !is_zero_to_len_iv {
+            if !self.blocks[header]
+                .phis
+                .iter()
+                .any(|phi| phi.id == iv_id && phi.ty == SsaType::U64)
+                || then_bb == header
+            {
                 continue;
             }
 
@@ -741,6 +735,9 @@ impl SsaFn {
             }
 
             for &lb in loop_blocks.iter().filter(|&&lb| lb != header) {
+                if !self.dominates(then_bb, lb) {
+                    continue;
+                }
                 for inst in &mut self.blocks[lb].insts {
                     match &mut inst.op {
                         SsaOp::VecGet {

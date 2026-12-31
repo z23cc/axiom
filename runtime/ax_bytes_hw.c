@@ -1,5 +1,6 @@
 // Native implementations of the corresponding pure std_bytes functions.
-#include <stdint.h>
+#include "axiom_core.h"
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__aarch64__)
@@ -29,21 +30,27 @@ static inline ByteView bytes(const void* vec) {
 #if !defined(__ARM_FEATURE_CRC32) || !defined(__aarch64__)
 #include <pthread.h>
 
-static uint32_t slices[8][256];
+static uint32_t tables[2][8][256];
 static pthread_once_t slices_once = PTHREAD_ONCE_INIT;
 
-static void init_slices(void) {
+static void fill_slices(uint32_t slices[8][256], uint32_t poly) {
     for (unsigned b = 0; b < 256; b++) {
         uint32_t x = b;
         for (unsigned i = 0; i < 8; i++) {
             for (unsigned j = 0; j < 8; j++)
-                x = (x >> 1) ^ ((x & 1) ? 0xedb88320u : 0);
+                x = (x >> 1) ^ ((x & 1) ? poly : 0);
             slices[i][b] = x;
         }
     }
 }
 
-static uint32_t crc_portable(const uint8_t* p, uint64_t n) {
+static void init_slices(void) {
+    fill_slices(tables[0], 0xedb88320u);
+    fill_slices(tables[1], 0x82f63b78u);
+}
+
+static uint32_t crc_portable(const uint8_t* p, uint64_t n, int castagnoli) {
+    const uint32_t (*slices)[256] = tables[castagnoli];
     pthread_once(&slices_once, init_slices);
     uint32_t c = UINT32_MAX;
     while (n >= 8) {
@@ -61,7 +68,7 @@ static uint32_t crc_portable(const uint8_t* p, uint64_t n) {
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__linux__))
 // CRC32D/B are IEEE. CRC32CD/CB use the Castagnoli polynomial.
 __attribute__((target("+crc")))
-static uint32_t crc_arm(const uint8_t* p, uint64_t n) {
+static uint32_t crc_arm(const uint8_t* p, uint64_t n, int castagnoli) {
     uint32_t c = UINT32_MAX;
     while (n >= 8) {
         uint64_t word;
@@ -69,25 +76,53 @@ static uint32_t crc_arm(const uint8_t* p, uint64_t n) {
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         word = __builtin_bswap64(word);
 #endif
-        c = __crc32d(c, word);
+        c = castagnoli ? __crc32cd(c, word) : __crc32d(c, word);
         p += 8;
         n -= 8;
     }
-    while (n--) c = __crc32b(c, *p++);
+    while (n--) c = castagnoli ? __crc32cb(c, *p++) : __crc32b(c, *p++);
     return ~c;
 }
 #endif
 
-uint64_t axiom_vec_u8_crc32(const void* vec) {
+#if defined(__x86_64__)
+#include <nmmintrin.h>
+__attribute__((target("sse4.2")))
+static uint32_t crc32c_x86(const uint8_t* p, uint64_t n) {
+    uint32_t c = UINT32_MAX;
+    while (n >= 8) {
+        uint64_t word;
+        memcpy(&word, p, 8);
+        c = (uint32_t)_mm_crc32_u64(c, word);
+        p += 8;
+        n -= 8;
+    }
+    while (n--) c = _mm_crc32_u8(c, *p++);
+    return ~c;
+}
+#endif
+
+static inline uint32_t checksum(const void* vec, int castagnoli) {
     ByteView v = bytes(vec);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
-    return crc_arm(v.data, v.len);
+    return crc_arm(v.data, v.len, castagnoli);
 #else
 #if defined(__aarch64__) && defined(__linux__)
-    if (getauxval(AT_HWCAP) & HWCAP_CRC32) return crc_arm(v.data, v.len);
+    if (getauxval(AT_HWCAP) & HWCAP_CRC32) return crc_arm(v.data, v.len, castagnoli);
 #endif
-    return crc_portable(v.data, v.len);
+#if defined(__x86_64__)
+    if (castagnoli && __builtin_cpu_supports("sse4.2")) return crc32c_x86(v.data, v.len);
 #endif
+    return crc_portable(v.data, v.len, castagnoli);
+#endif
+}
+
+uint64_t axiom_vec_u8_crc32(const void* vec) {
+    return checksum(vec, 0);
+}
+
+uint64_t axiom_vec_u8_crc32c(const void* vec) {
+    return checksum(vec, 1);
 }
 
 static const uint32_t k[64] = {
@@ -249,4 +284,105 @@ uint64_t axiom_vec_u8_utf8_prefix(const void* vec, uint64_t reject_nul) {
         i += width;
     }
     return i;
+}
+
+static const uint8_t alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+const char* axiom_vec_u8_to_base64(const void* vec) {
+    ByteView v = bytes(vec);
+    size_t len = (v.len + 2) / 3 * 4;
+    char* out = ax_alloc_str_buf(len);
+    if (!out) abort();
+    uint8_t* dst = (uint8_t*)out;
+    const uint8_t* p = v.data;
+    uint64_t n = v.len;
+#if defined(__aarch64__)
+    uint8x16x4_t table = vld1q_u8_x4(alphabet);
+    while (n >= 48) {
+        uint8x16x3_t in = vld3q_u8(p);
+        uint8x16_t a = in.val[0], b = in.val[1], c = in.val[2];
+        uint8x16x4_t encoded;
+        encoded.val[0] = vqtbl4q_u8(table, vshrq_n_u8(a, 2));
+        encoded.val[1] = vqtbl4q_u8(table, vorrq_u8(vshlq_n_u8(vandq_u8(a, vdupq_n_u8(3)), 4), vshrq_n_u8(b, 4)));
+        encoded.val[2] = vqtbl4q_u8(table, vorrq_u8(vshlq_n_u8(vandq_u8(b, vdupq_n_u8(15)), 2), vshrq_n_u8(c, 6)));
+        encoded.val[3] = vqtbl4q_u8(table, vandq_u8(c, vdupq_n_u8(63)));
+        vst4q_u8(dst, encoded);
+        dst += 64;
+        p += 48;
+        n -= 48;
+    }
+#endif
+    while (n) {
+        uint32_t x = (uint32_t)p[0] << 16;
+        if (n > 1) x |= (uint32_t)p[1] << 8;
+        if (n > 2) x |= p[2];
+        *dst++ = alphabet[x >> 18];
+        *dst++ = alphabet[(x >> 12) & 63];
+        *dst++ = n > 1 ? alphabet[(x >> 6) & 63] : '=';
+        *dst++ = n > 2 ? alphabet[x & 63] : '=';
+        if (n <= 3) break;
+        p += 3;
+        n -= 3;
+    }
+    out[len] = 0;
+    ax_str_len_remember(out, len);
+    return out;
+}
+
+extern uint64_t axiom_str_len(const char* s);
+
+static const uint8_t sextet[128] = {
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 62, 64, 64, 64, 63,
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 64, 64, 64, 64, 64, 64,
+    64,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 64, 64, 64, 64, 64,
+    64, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+    41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 64, 64, 64, 64, 64,
+};
+
+void* axiom_vec_u8_from_base64(const char* text) {
+    uint64_t n = axiom_str_len(text);
+    const uint8_t* p = (const uint8_t*)text;
+    void* out = axiom_vec_u8_with_capacity(n / 4 * 3 + 2);
+    ByteView v = bytes(out);
+#if defined(__aarch64__)
+    uint8x16x4_t low = vld1q_u8_x4(sextet), high = vld1q_u8_x4(sextet + 64);
+    while (n >= 64) {
+        uint8x16x4_t in = vld4q_u8(p);
+        uint8x16_t invalid = vdupq_n_u8(64), largest = vdupq_n_u8(0);
+        for (unsigned i = 0; i < 4; i++) {
+            uint8x16_t ch = in.val[i];
+            uint8x16_t val = vqtbx4q_u8(invalid, low, ch);
+            in.val[i] = vqtbx4q_u8(val, high, vsubq_u8(ch, vdupq_n_u8(64)));
+            largest = vmaxq_u8(largest, in.val[i]);
+        }
+        // Restart this block in the scalar loop on padding or skipped bytes.
+        if (vmaxvq_u8(largest) >= 64) break;
+        uint8x16x3_t decoded;
+        decoded.val[0] = vorrq_u8(vshlq_n_u8(in.val[0], 2), vshrq_n_u8(in.val[1], 4));
+        decoded.val[1] = vorrq_u8(vshlq_n_u8(in.val[1], 4), vshrq_n_u8(in.val[2], 2));
+        decoded.val[2] = vorrq_u8(vshlq_n_u8(in.val[2], 6), in.val[3]);
+        vst3q_u8(v.data + v.len, decoded);
+        v.len += 48;
+        p += 64;
+        n -= 64;
+    }
+#endif
+    unsigned buf = 0, bits = 0;
+    while (n--) {
+        uint8_t ch = *p++;
+        if (ch == '=') break;
+        if (ch >= 128 || sextet[ch] == 64) continue;
+        buf = (buf << 6) | sextet[ch];
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            v.data[v.len++] = (uint8_t)(buf >> bits);
+        }
+    }
+    memcpy(out, &v, sizeof(v));
+    return out;
 }

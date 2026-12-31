@@ -68,7 +68,10 @@ fn is_new_vec(op: &SsaOp) -> bool {
                 )
         }
         SsaOp::RuntimeCall { callee, .. } => {
-            matches!(runtime_method(callee), Some("new" | "with_capacity"))
+            matches!(
+                runtime_method(callee),
+                Some("new" | "with_capacity" | "zeroed")
+            )
         }
         _ => false,
     }
@@ -94,6 +97,12 @@ impl VecAliases {
             handles,
             full_ssa: ssa.is_full_ssa,
         };
+        // Two incoming handles can refer to the same allocation.
+        for &(_, _, id) in &ssa.params {
+            if aliases.handles[id] {
+                aliases.join(id, shared);
+            }
+        }
         for bb in &ssa.blocks {
             for phi in &bb.phis {
                 for &(_, v) in &phi.incoming {

@@ -1,5 +1,6 @@
 use super::*;
 
+const SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux-small"));
 const LINUX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fast-linux"));
 const SECTION: usize = 64;
 const SYMBOL: usize = 24;
@@ -161,12 +162,21 @@ pub(super) fn link(obj: &[u8]) -> Result<(Vec<u8>, u64)> {
     if LINUX.is_empty() {
         return Err("missing Linux x86-64 runtime: build Axiom on Linux x86-64 or package with AXIOM_BUNDLE_LINUX_X86_64=1".into());
     }
-    let runtime = Elf::read(LINUX)?;
+    let mut runtime = Elf::read(SMALL)?;
+    let mut exports = runtime.exports()?;
+    let (table, names) = object.symbols()?;
+    for sym in table.as_chunks::<SYMBOL>().0.iter().skip(1) {
+        if u16_at(sym, 6)? == 0 && !exports.contains_key(string(names, u32_at(sym, 0)?)?) {
+            runtime = Elf::read(LINUX)?;
+            exports = runtime.exports()?;
+            break;
+        }
+    }
+    let image = runtime.data;
     let id = runtime.find(".axiom")?;
     let sec = runtime.section(id)?;
     let ph = runtime.payload_segment(sec)?;
     let addr = u64_at(sec, 16)?;
-    let exports = runtime.exports()?;
     if resolve(&exports, "main")? != addr {
         return Err("ELF main is not at the payload start".into());
     }
@@ -174,14 +184,14 @@ pub(super) fn link(obj: &[u8]) -> Result<(Vec<u8>, u64)> {
 
     // Keep the CRT and all section tables in place. Only the payload's file
     // mapping moves. PT_LOAD requires p_offset == p_vaddr (mod p_align).
-    let align = offset(LINUX, ph + 48)?;
+    let align = offset(image, ph + 48)?;
     if !align.is_power_of_two() || !(4096..=2 * 1024 * 1024).contains(&align) {
         return Err("bad ELF segment alignment".into());
     }
-    let pos = LINUX.len().next_multiple_of(align) + addr as usize % align;
-    let sh = offset(LINUX, 40)? + id * SECTION;
+    let pos = image.len().next_multiple_of(align) + addr as usize % align;
+    let sh = offset(image, 40)? + id * SECTION;
     let mut out = Vec::with_capacity(pos + code.len());
-    out.extend_from_slice(LINUX);
+    out.extend_from_slice(image);
     out.resize(pos, 0);
     out.extend_from_slice(&code);
     write64(&mut out, ph + 8, pos as u64);

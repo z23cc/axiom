@@ -594,6 +594,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 TypeExpr::Named("Vec<f32>".into()),
                 span,
             )),
+            ("Vec", "zeroed" | "zeroed_u8") => {
+                let len = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                let (callee, ty) = if method == "zeroed_u8" {
+                    ("axiom_vec_u8_zeroed", "Vec<u8>")
+                } else {
+                    ("axiom_vec_zeroed", "Vec")
+                };
+                Some(self.emit_rt(callee, &[len], TypeExpr::Named(ty.into()), span))
+            }
             ("Vec" | "Vec<i64>" | "Vec<bool>", "with_capacity") => {
                 let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                 Some(self.emit_rt(

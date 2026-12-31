@@ -394,22 +394,11 @@ impl Bytes {
     }
 
     pub fn crc32(self) -> u64 {
-        let mut crc: u64 = 0xFFFFFFFF;
-        let mut i: u64 = 0;
-        while i < self.data.len() {
-            crc = crc ^ self.data.get(i);
-            let mut bit: u64 = 0;
-            while bit < 8 {
-                if (crc & 1) == 1 {
-                    crc = (crc >> 1) ^ 0xEDB88320;
-                } else {
-                    crc = crc >> 1;
-                }
-                bit = bit + 1;
-            }
-            i = i + 1;
-        }
-        crc ^ 0xFFFFFFFF
+        __bytes_crc(self.data, 0xEDB88320)
+    }
+
+    pub fn crc32c(self) -> u64 {
+        __bytes_crc(self.data, 0x82F63B78)
     }
 
     pub fn sha256(self) -> Bytes {
@@ -431,12 +420,7 @@ impl Bytes {
             0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
             0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
         ];
-        let mut w = Vec<u64>.with_capacity(64);
-        let mut j: u64 = 0;
-        while j < 64 {
-            w.push(0);
-            j = j + 1;
-        }
+        let mut w = Vec<u64>.zeroed(64);
         let mut h0: u64 = 0x6a09e667;
         let mut h1: u64 = 0xbb67ae85;
         let mut h2: u64 = 0x3c6ef372;
@@ -599,4 +583,23 @@ fn __bytes_b64_val(b: u64) -> u64 {
         return 63;
     }
     64
+}
+
+fn __bytes_crc(data: Vec<u8>, polynomial: u64) -> u64 {
+    let mut crc: u64 = 0xFFFFFFFF;
+    let mut i: u64 = 0;
+    while i < data.len() {
+        crc = crc ^ data.get(i);
+        let mut bit: u64 = 0;
+        while bit < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ polynomial;
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    crc ^ 0xFFFFFFFF
 }

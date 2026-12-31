@@ -154,7 +154,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_vec_new" | "axiom_vec_u8_new" | "axiom_map_new" | "axiom_smap_new"
                     | "axiom_strbuf_new"
                         if args.is_empty() => {}
-                    "axiom_vec_with_capacity"
+                    "axiom_vec_zeroed"
+                    | "axiom_vec_u8_zeroed"
+                    | "axiom_vec_with_capacity"
                     | "axiom_vec_u8_with_capacity"
                     | "axiom_map_with_capacity"
                     | "axiom_smap_with_capacity"

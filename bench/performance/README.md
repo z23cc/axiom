@@ -30,6 +30,9 @@ The last four CSV columns are wall time in milliseconds, peak resident memory in
 - `arena` creates 32 vectors of 250,000 entries each. The compiler can reserve once for simple fixed-count fills. `reserve` grows one vector in 157 steps. Arena tail growth only works in place while no other allocation intervenes and the slab has enough room.
 - `multi_fill` fills two vectors together over a range with a nonzero starting index. The two allocations alternate during growth unless the compiler reserves their final capacities.
 - `reduction` adds 256 different vector prefixes into a checksum. Each checked unsigned reduction starts at 7. The lengths include all tails of the eight-element SIMD kernel.
+- `sort_keys` sorts two million pseudorandom 32-bit keys stored in unsigned 64-bit slots and reads the upper median.
+- `stride_sum` sums every third element with 1,500 different starting offsets and a live vector length guard.
+- `conditional_push` appends three of every four integers to a growing vector and sums its elements.
 - `affine` filters 200,003 elements and sums a wrapping affine map with a different seed each pass.
 - `channel` uses four producers and one consumer. The sum checks the result, but does not verify delivery of each individual message.
 - `map_reads` alternates hits and misses over 50,000 keys. `scan` searches a buffer for delimiters and parses 400,000 decimal fields.

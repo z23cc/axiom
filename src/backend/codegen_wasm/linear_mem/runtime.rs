@@ -637,14 +637,18 @@ pub(super) fn emit_wasm_runtime_call(
         SsaOp::RuntimeCall { callee, args }
             if matches!(
                 callee.as_str(),
-                "axiom_vec_with_capacity" | "axiom_vec_u8_with_capacity"
+                "axiom_vec_with_capacity"
+                    | "axiom_vec_u8_with_capacity"
+                    | "axiom_vec_zeroed"
+                    | "axiom_vec_u8_zeroed"
             ) =>
         {
             get(&args[0].1, code)?;
-            let helper = if callee == "axiom_vec_u8_with_capacity" {
-                RtHelper::VecU8WithCap
-            } else {
-                RtHelper::VecWithCap
+            let helper = match callee.as_str() {
+                "axiom_vec_u8_with_capacity" => RtHelper::VecU8WithCap,
+                "axiom_vec_zeroed" => RtHelper::VecZeroed,
+                "axiom_vec_u8_zeroed" => RtHelper::VecU8Zeroed,
+                _ => RtHelper::VecWithCap,
             };
             code.push(0x10);
             write_u32_leb(code, rt_helpers.require(helper, mem_pool));

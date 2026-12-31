@@ -362,6 +362,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
     header.push_str("declare noalias ptr @axiom_vec_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_zeroed(i64)\n");
     header.push_str("declare noalias ptr @axiom_vec_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_push(ptr, i64) cold\n");
@@ -389,6 +390,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_vec_sum(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_bytes(ptr) readonly nounwind willreturn\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_u8_zeroed(i64)\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_u8_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_u8_push(ptr, i64) cold\n");
@@ -403,6 +405,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_vec_u8_freeze_utf8(ptr)\n");
     header.push_str("declare ptr @axiom_vec_u8_copy_utf8(ptr)\n");
     header.push_str("declare i64 @axiom_vec_u8_crc32(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_u8_crc32c(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_u8_to_base64(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_u8_from_base64(ptr)\n");
     header.push_str("declare ptr @axiom_vec_u8_sha256(ptr)\n");
     header.push_str("declare i64 @axiom_vec_u8_utf8_prefix(ptr, i64)\n");
     header.push_str("declare noalias ptr @axiom_vec_f32_new()\n");

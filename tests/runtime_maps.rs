@@ -44,12 +44,52 @@ fn bytes_at_threshold(cap: u64, update: bool) -> u64 {
     }
 }
 
+const COMPACT_SLOTS: u64 = 1 << 16;
+const COMPACT_LIMIT: u64 = COMPACT_SLOTS * 7 / 8;
+
 #[test]
 fn load_limit_does_not_grow_on_reserve_update_or_reuse() {
     let first = bytes_at_threshold(0, false);
     assert_eq!(bytes_at_threshold(14, true), first);
     assert!(bytes_at_threshold(15, false) > first);
     compare_with_reference(true);
+
+    // SAFETY: the map stays in this arena. Measure only the initial allocation.
+    let bytes = unsafe {
+        let before = axiom_arena_freed_bytes();
+        axiom_arena_enter();
+        axiom_map_with_capacity(COMPACT_LIMIT);
+        axiom_arena_exit();
+        axiom_arena_freed_bytes() - before
+    };
+    // 14 bytes of entries, 2 of index and 1 control byte per slot, plus fixed overhead.
+    assert!(bytes > 0 && bytes < 18 * COMPACT_SLOTS, "{bytes} bytes");
+}
+
+#[test]
+fn integer_map_preserves_full_words_when_indices_widen() {
+    let key = |i: u64| !(i << 40);
+    // SAFETY: the heap map is live through the last lookup.
+    unsafe {
+        let map = axiom_map_with_capacity(COMPACT_LIMIT);
+        for i in 0..COMPACT_LIMIT - 1 {
+            axiom_map_set(map, key(i), !i);
+        }
+        assert_eq!(axiom_map_remove(map, key(1)), 1);
+        assert_eq!(axiom_map_has(map, key(1)), 0);
+        axiom_map_set(map, key(1), 1 << 63);
+        assert_eq!(axiom_map_get(map, key(1)), 1 << 63);
+
+        for i in COMPACT_LIMIT - 1..=COMPACT_SLOTS {
+            axiom_map_set(map, key(i), !i);
+        }
+        assert_eq!(axiom_map_len(map), COMPACT_SLOTS + 1);
+        for i in 0..=COMPACT_SLOTS {
+            let expected = if i == 1 { 1 << 63 } else { !i };
+            assert_eq!(axiom_map_get(map, key(i)), expected, "entry {i}");
+        }
+        axiom_map_drop(map);
+    }
 }
 
 #[test]
@@ -150,4 +190,25 @@ fn excessive_capacity_is_rejected_before_allocation() {
         let (_, err) = support::cli(&src, &["run", "--jit"], 1);
         assert!(err.contains("Map allocation failed"), "{err}");
     }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn jit_probes_before_and_after_map_indices_widen() {
+    let src = format!(
+        "module widths
+        fn main() -> u64 {{
+            let mut m = Map.with_capacity({COMPACT_LIMIT});
+            for i in 0..{COMPACT_LIMIT} {{ m.set(i, i + 1); }}
+            for i in 0..{COMPACT_LIMIT} {{ if m.get(i) != i + 1 {{ return 1; }} }}
+            for i in {COMPACT_LIMIT}..66000 {{ m.set(i, i + 1); }}
+            for i in 0..66000 {{ if m.get(i) != i + 1 {{ return 2; }} }}
+            m.len()
+        }}"
+    );
+    let (out, _) = support::cli(&src, &["run", "--jit"], 0);
+    assert!(out.trim_end().ends_with("=> 66000"), "{out}");
 }
