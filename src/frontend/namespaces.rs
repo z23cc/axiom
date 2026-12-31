@@ -456,7 +456,58 @@ fn leading_columns(method: &str) -> usize {
         .count()
 }
 
+#[derive(Default)]
+struct ItemIndex<'a> {
+    ids: BTreeMap<(&'a str, &'a str), usize>,
+    methods: BTreeMap<&'a str, Vec<usize>>,
+}
+
+/// Resolve references lazily, in exactly the item order used by merge_files.
+/// Source identities survive any renaming caused by collisions during linking.
+pub(crate) fn resolved_edges(ws: &crate::frontend::workspace::SharedWorkspace) -> Vec<Vec<usize>> {
+    let entry = &ws.merged.name;
+    let program = Program::new(entry, &ws.files, &ws.aliases);
+    let modules = ws
+        .files
+        .iter()
+        .filter(|(name, _)| *name != entry)
+        .chain(ws.files.get_key_value(entry));
+    let mut index = ItemIndex::default();
+    let mut next = 0;
+    for (module, file) in modules.clone() {
+        for item in &file.2.items {
+            if let Some(name) = item_name(item) {
+                index.ids.insert((module, name), next);
+            }
+            if let Item::Impl(im) = item {
+                for method in &im.methods {
+                    index.methods.entry(&method.name).or_default().push(next);
+                }
+            }
+            next += 1;
+        }
+    }
+    let mut edges = Vec::with_capacity(next);
+    for (module, file) in modules {
+        let mut resolver = Resolver::new(&program, module, &ws.aliases);
+        resolver.index = Some(&index);
+        for item in &file.2.items {
+            resolver.collect_references(item);
+            edges.push(std::mem::take(&mut resolver.edges).into_iter().collect());
+        }
+    }
+    edges
+}
+
+struct Local {
+    source: String,
+    linked: String,
+    callable: bool,
+}
+
 struct Resolver<'p, 'a> {
+    index: Option<&'p ItemIndex<'a>>,
+    edges: BTreeSet<usize>,
     program: &'p Program<'a>,
     module: &'a str,
     /// What can stand before `::`, and the module that it means.
@@ -466,7 +517,7 @@ struct Resolver<'p, 'a> {
     /// The type parameters in scope.
     types: Vec<String>,
     /// The variables in scope, with their names in the joined module.
-    locals: Vec<(String, String)>,
+    locals: Vec<Local>,
     /// The names that the current item calls.
     called: BTreeSet<String>,
     /// The items that the current item refers to with a prefix, by their names in the joined module.
@@ -510,6 +561,8 @@ impl<'p, 'a> Resolver<'p, 'a> {
             prefixes.entry(target).or_insert(target);
         }
         Self {
+            index: None,
+            edges: BTreeSet::new(),
             program,
             module,
             prefixes,
@@ -525,7 +578,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
         }
     }
 
-    fn resolved(&mut self, item: &Item) -> Item {
+    fn collect_references(&mut self, item: &Item) {
         // The names of variables depend on what the item refers to.
         self.called.clear();
         self.qualified.clear();
@@ -533,6 +586,10 @@ impl<'p, 'a> Resolver<'p, 'a> {
         let reported = self.violations.len();
         self.item(&mut item.clone());
         self.violations.truncate(reported);
+    }
+
+    fn resolved(&mut self, item: &Item) -> Item {
+        self.collect_references(item);
         let mut item = item.clone();
         self.item(&mut item);
         item
@@ -604,6 +661,9 @@ impl<'p, 'a> Resolver<'p, 'a> {
     /// The name in the joined module of the item that `raw` refers to.
     fn reference(&mut self, raw: &str) -> String {
         if let Some((module, name)) = self.find(raw) {
+            if let Some(index) = self.index {
+                self.edges.insert(index.ids[&(module, name.as_str())]);
+            }
             let text = self.program.text(module, &name);
             if raw.contains("::") {
                 self.qualified.insert(text.clone());
@@ -640,8 +700,11 @@ impl<'p, 'a> Resolver<'p, 'a> {
     }
 
     fn local(&self, name: &str) -> Option<String> {
-        let (_, text) = self.locals.iter().rev().find(|(local, _)| local == name)?;
-        Some(text.clone())
+        self.binding(name).map(|local| local.linked.clone())
+    }
+
+    fn binding(&self, name: &str) -> Option<&Local> {
+        self.locals.iter().rev().find(|local| local.source == name)
     }
 
     /// A call by the name of a variable runs the variable if it is a closure, and otherwise the
@@ -649,6 +712,10 @@ impl<'p, 'a> Resolver<'p, 'a> {
     /// if the item with the variable also refers to the function with a prefix, that has to stay
     /// the function, and a call without a prefix is one of the variable.
     fn bind(&mut self, name: &mut String) {
+        self.bind_value(name, false);
+    }
+
+    fn bind_value(&mut self, name: &mut String, callable: bool) {
         let item = match self.candidates(name)[..] {
             [module] => Some(self.program.text(module, name)),
             _ => None,
@@ -671,8 +738,11 @@ impl<'p, 'a> Resolver<'p, 'a> {
             }
         };
         self.bound.insert(text.clone(), name.clone());
-        self.locals
-            .push((std::mem::replace(name, text.clone()), text));
+        self.locals.push(Local {
+            source: std::mem::replace(name, text.clone()),
+            linked: text,
+            callable,
+        });
     }
 
     /// A variable, or else an item.
@@ -886,7 +956,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 }
                 r.signature(&mut f.params, &mut f.ret_ty);
                 for param in &mut f.params {
-                    r.bind(&mut param.name);
+                    r.bind_value(&mut param.name, matches!(param.ty, TypeExpr::Fn { .. }));
                 }
                 r.uses(&mut f.uses);
                 r.exprs(&mut f.requires);
@@ -927,7 +997,9 @@ impl<'p, 'a> Resolver<'p, 'a> {
                     self.ty(ty);
                 }
                 self.expr(value);
-                self.bind(name);
+                let callable = matches!(ty, Some(TypeExpr::Fn { .. }))
+                    || matches!(value, Expr::Closure { .. });
+                self.bind_value(name, callable);
             }
             Stmt::Assign {
                 target,
@@ -1057,6 +1129,15 @@ impl<'p, 'a> Resolver<'p, 'a> {
 
     fn expr(&mut self, expr: &mut Expr) {
         self.span = expr.span();
+        // Receiver types are unavailable here. Keep all implementations of the
+        // invoked method, without treating a free function as a method.
+        if let Some(index) = self.index {
+            if let Expr::MethodCall { method, .. } | Expr::MethodCallExpr { method, .. } = expr {
+                if let Some(ids) = index.methods.get(method.as_str()) {
+                    self.edges.extend(ids);
+                }
+            }
+        }
         match expr {
             Expr::IntLit(..)
             | Expr::FloatLit(..)
@@ -1090,6 +1171,14 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 self.exprs(fields.iter_mut().map(|(_, value)| value));
             }
             Expr::Call { callee, args, .. } => {
+                // A non-callable local can share a name with a callable item (see bind).
+                if let Some(index) = self.index {
+                    if self.binding(callee).is_some_and(|local| !local.callable) {
+                        if let Some(key) = self.item_of(callee) {
+                            self.edges.insert(index.ids[&key]);
+                        }
+                    }
+                }
                 self.called.insert(callee.clone());
                 self.place(callee);
                 self.exprs(args.iter_mut().map(|arg| &mut arg.expr));

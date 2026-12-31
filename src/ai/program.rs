@@ -295,6 +295,10 @@ impl SessionProgram {
         &self.ws.merged
     }
 
+    pub(super) fn resolved_edges(&self) -> Vec<Vec<usize>> {
+        crate::frontend::namespaces::resolved_edges(&self.ws)
+    }
+
     fn owned_files(&self) -> BTreeMap<String, SourceFile> {
         self.ws
             .files

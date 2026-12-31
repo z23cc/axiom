@@ -1,7 +1,6 @@
 use super::Transaction;
 use crate::ai::program::SessionProgram;
 use crate::ast::Item;
-use crate::frontend::fn_key::item_mentions;
 
 pub(super) struct Dependencies {
     pub(super) symbols: Vec<Option<String>>,
@@ -28,7 +27,7 @@ impl Transaction {
                     _ => None,
                 })
                 .collect();
-            let forward = item_mentions(module);
+            let forward = loaded.resolved_edges();
             let mut reverse = vec![Vec::new(); forward.len()];
             for (i, edges) in forward.iter().enumerate() {
                 for &target in edges {
@@ -44,7 +43,7 @@ impl Transaction {
     }
 
     /// Pin the root and all workspace functions reachable in the current draft.
-    /// The compiler's conservative graph includes mentions in contracts and types.
+    /// The resolver includes references in contracts and types.
     /// Returns the canonical names for this observation in sorted order.
     pub fn observe_transitive(&mut self, name: &str) -> Result<Vec<String>, String> {
         let (root, _) = self.require_function(name)?;

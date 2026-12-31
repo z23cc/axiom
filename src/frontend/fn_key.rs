@@ -145,11 +145,6 @@ fn item_summaries(m: &Module) -> Vec<Summary> {
     m.items.iter().zip(&symbols.ranks).map(summarize).collect()
 }
 
-/// Same edges as item_keys, without computing transitive digests.
-pub(crate) fn item_mentions(m: &Module) -> Vec<Vec<usize>> {
-    item_summaries(m).into_iter().map(|s| s.mentions).collect()
-}
-
 /// One key per item in module order.
 pub(crate) fn item_keys(m: &Module) -> Vec<ItemKey> {
     let summaries = item_summaries(m);
