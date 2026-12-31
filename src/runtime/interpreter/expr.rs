@@ -6,7 +6,10 @@ impl<'a> Interpreter<'a> {
         expr: &Expr,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
-        self.tick()?;
+        let glue = self.glue_call(expr);
+        if !glue && self.fuel == Fuel::User {
+            self.tick()?;
+        }
         if let (Some(c), Some(module)) = (&self.coverage, self.coverage_module) {
             c.hit(module, Node::Expr(expr));
         }
@@ -90,6 +93,12 @@ impl<'a> Interpreter<'a> {
                     map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
                 }
                 Ok(Value::Variant(typestate.clone(), variant.clone(), map))
+            }
+            Expr::Call { callee, args, .. } if glue => {
+                let caller = std::mem::replace(&mut self.fuel, Fuel::GlueArguments);
+                let result = self.eval_call(callee, args, env);
+                self.fuel = caller;
+                result
             }
             Expr::Call { callee, args, .. } => self.eval_call(callee, args, env),
             Expr::MethodCall {

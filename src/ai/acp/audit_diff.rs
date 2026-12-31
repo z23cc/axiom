@@ -881,6 +881,7 @@ impl<'v> Comparison<'v> {
             reactive,
             memo,
             fast_math,
+            is_drop_glue: _,
             is_priv: _,       // `File::private`
             origin_module: _, // the file
             name: _,

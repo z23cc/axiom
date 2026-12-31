@@ -327,6 +327,7 @@ fn loop_module(m: &Module, f: &FnDef, inputs: &Inputs, first: u64, count: u64) -
         reactive: false,
         memo: false,
         fast_math: false,
+        is_drop_glue: false,
         name: name.into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),

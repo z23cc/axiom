@@ -60,6 +60,7 @@ fn eval(program: &mut Module, e: &Expr, span: Span) -> Option<Expr> {
         reactive: false,
         memo: false,
         fast_math: false,
+        is_drop_glue: false,
         is_priv: false,
         origin_module: None,
         name: THUNK.into(),

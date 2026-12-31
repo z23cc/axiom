@@ -331,6 +331,7 @@ impl<'a> Interpreter<'a> {
             probe: None,
             refused: self.refused.clone(),
             in_measure: false,
+            fuel: Fuel::User,
             steps_of_checks: 0,
         };
         let work = ThreadWork::of_this_thread().without_arena();

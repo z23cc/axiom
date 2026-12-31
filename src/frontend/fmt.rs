@@ -410,6 +410,7 @@ pub(crate) fn format_fn(f: &FnDef, this: Option<&str>, level: usize, include_bod
         reactive,
         memo,
         fast_math,
+        is_drop_glue: _,
         is_priv: _,
         origin_module: _,
         name,

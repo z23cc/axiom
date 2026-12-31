@@ -199,7 +199,9 @@ impl<'a> Interpreter<'a> {
             if self.depth == 1 && self.world.test_site.is_some() {
                 self.world.test_site = Some(crate::runtime::coverage::statement_span(stmt));
             }
-            self.tick()?;
+            if !matches!(stmt, Stmt::ExprStmt { expr, .. } if self.glue_call(expr)) {
+                self.tick()?;
+            }
             if let (Some(c), Some(module)) = (&self.coverage, self.coverage_module) {
                 c.hit(module, Node::Stmt(stmt));
             }

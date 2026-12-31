@@ -104,6 +104,7 @@ pub(super) fn drop_elements(m: &mut Module, ip: &mut InterprocInfo) {
         .flat_map(|f| f.uses.iter().cloned())
         .collect();
     for mut f in pass.fns.into_values() {
+        f.is_drop_glue = true;
         f.uses = effects.iter().cloned().collect();
         m.items.push(Item::Fn(f));
     }

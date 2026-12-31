@@ -422,6 +422,7 @@ pub struct Interpreter<'a> {
     refused: Option<Arc<BTreeMap<String, String>>>,
     /// Whether it evaluates a `decreases`.
     in_measure: bool,
+    fuel: Fuel,
     /// The steps of all calls of `admits`.
     pub(crate) steps_of_checks: usize,
 }
@@ -508,6 +509,7 @@ impl<'a> Interpreter<'a> {
             probe: None,
             refused: None,
             in_measure: false,
+            fuel: Fuel::User,
             steps_of_checks: 0,
         }
     }
@@ -604,11 +606,19 @@ impl<'a> Interpreter<'a> {
         let caller_module = self.enter_module(f.origin_module.as_deref());
         let on_entry = (self.with_old.contains(name)).then(|| self.state_on_entry(&f, &env));
         let of_caller = std::mem::replace(&mut self.on_entry, on_entry);
+        // Glue walks existing owners. A user destructor it reaches can loop.
+        let fuel = if f.is_drop_glue {
+            Fuel::Glue
+        } else {
+            Fuel::User
+        };
+        let caller = std::mem::replace(&mut self.fuel, fuel);
         let result = match self.check_requires(&f, &env) {
             Ok(()) => self.run_body(&f, name, &mut env),
             Err(fault) => Err(fault),
         };
         self.coverage_module = caller_module;
+        self.fuel = caller;
         self.on_entry = of_caller;
         let ret_val = result?;
 
@@ -779,14 +789,31 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn glue_call(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Call { callee, .. } if self.fns.get(callee).is_some_and(|f| f.is_drop_glue))
+    }
+
     fn tick(&mut self) -> Result<(), RuntimeFault> {
-        self.spend(1)
+        if self.fuel == Fuel::Glue {
+            Ok(())
+        } else {
+            self.spend(1)
+        }
     }
 
     /// Pays for `count` elements before a builtin makes them.
     fn spend(&mut self, count: usize) -> Result<(), RuntimeFault> {
         self.world.spend(count)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fuel {
+    User,
+    // A rewritten operation can contain source loops in its arguments.
+    // Their iteration ticks still count, even when expression ticks do not.
+    GlueArguments,
+    Glue,
 }
 
 /// What `a == b` says. `lower_struct_eq` makes compiled code compare aggregates in the same way.

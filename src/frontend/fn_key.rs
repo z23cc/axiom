@@ -177,6 +177,7 @@ pub(crate) fn hash_without_body(f: &FnDef, h: &mut impl std::hash::Hasher) {
         reactive,
         memo,
         fast_math,
+        is_drop_glue: _,
         is_priv,
         origin_module,
         name,

@@ -717,6 +717,7 @@ fn build_harness_module(base_mod: &Module, target_fn: &FnDef, args: &[i64]) -> M
             reactive: false,
             memo: false,
             fast_math: false,
+            is_drop_glue: false,
             is_priv: false,
             origin_module: None,
             name: "main".into(),

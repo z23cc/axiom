@@ -563,6 +563,7 @@ fn effectful(name: String, uses: Vec<String>, test: &TestDef) -> FnDef {
         reactive: false,
         memo: false,
         fast_math: false,
+        is_drop_glue: false,
         is_priv: false,
         origin_module: None,
         name,

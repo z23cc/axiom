@@ -173,6 +173,7 @@ fn with_refinement_checks(m: &Module) -> Module {
             reactive: false,
             memo: false,
             fast_math: false,
+            is_drop_glue: false,
             is_priv: false,
             origin_module: None,
             name: refinement_fn(&alias.name),

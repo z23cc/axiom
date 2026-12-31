@@ -164,6 +164,7 @@ fn run_with_jit(
         reactive: false,
         memo: false,
         fast_math: false,
+        is_drop_glue: false,
         name: ENTRY.into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),

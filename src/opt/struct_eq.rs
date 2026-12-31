@@ -97,6 +97,7 @@ fn compare_fn(ty: &str, same: Expr) -> FnDef {
         reactive: false,
         memo: false,
         fast_math: false,
+        is_drop_glue: false,
         is_priv: false,
         origin_module: None,
         name: format!("{PREFIX}{ty}"),
