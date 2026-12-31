@@ -252,11 +252,14 @@ pub(super) fn allocate_arm64_regs<'a>(
                 loc_of.insert(vid, PhysLoc::Gpr(reg));
                 active.push((end, reg, vid));
             } else {
-                // Evict the active interval with the furthest end point (Poletto-Sarkar!)
+                // Among longer intervals, prefer spilling a single-use value over
+                // repeatedly reloading a shared operand such as a vector base.
                 let spill_idx = active
                     .iter()
                     .enumerate()
-                    .max_by_key(|(_, &(aend, _, _))| aend)
+                    .max_by_key(|(_, &(aend, _, id))| {
+                        (aend > end && use_count.get(&id) == Some(&1), aend)
+                    })
                     .map(|(i, _)| i);
                 if let Some(si) = spill_idx {
                     if active[si].0 > end {

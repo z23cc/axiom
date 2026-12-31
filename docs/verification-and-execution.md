@@ -233,7 +233,7 @@ For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and 
 
 An integer literal in an `i64` context must be in the range `-9223372036854775808` through `9223372036854775807`. Assigning an existing `u64` variable to an `i64` preserves all 64 bits. To interpret a larger positive literal as a signed bit pattern, write `I64.from_bits(18446744073709551615)`, which gives `-1`.
 
-Integer vector and pipeline `sum()` keep the low 64 bits. For a checked total, use a loop with ordinary `+`.
+On a vector of words, `v.sum()` keeps the low 64 bits. A pipeline such as `v.map(|x| x).sum()` checks for overflow, as does a loop with ordinary `+`.
 
 ### Runtime faults
 
