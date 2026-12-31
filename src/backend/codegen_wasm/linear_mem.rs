@@ -1101,6 +1101,11 @@ pub(super) fn emit_wasm_body_from_full_ssa(
 /// Why a program that uses `op` is refused.
 fn unsupported(op: &SsaOp) -> String {
     let what = match op {
+        SsaOp::RuntimeCall { callee, .. }
+            if callee.starts_with("axiom_vec_") && callee.ends_with("_wide") =>
+        {
+            "a vector of structs, enums or containers".into()
+        }
         SsaOp::RuntimeCall { callee, .. } => format!("the runtime function `{callee}`"),
         SsaOp::MethodCall { method, .. } => format!("the method `{method}`"),
         SsaOp::Call { callee, .. } => format!("the function `{callee}`"),

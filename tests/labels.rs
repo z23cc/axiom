@@ -91,7 +91,7 @@ fn a_labelled_vector_runs_like_a_plain_one() {
             "2",
         ),
         (
-            "fn f<A, B>(a: A, b: B, n: u64) -> i64 { if n == 0 { 1 } else { f(taint([b]), a, n - 1) } }
+            "fn f<A, B>(a: A, b: B, n: u64) -> i64 { if n == 0 { 1 } else { f(taint([n]), a, n - 1) } }
              fn main() -> i64 { f(1, true, 3) }",
             "1",
         ),

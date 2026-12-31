@@ -1517,6 +1517,39 @@ uint64_t axiom_vec_pop(void* vp) {
     return v->data[--v->len];
 }
 
+// A vector of structs, enums or containers keeps the `words` words of each element side by side.
+// These give the address of an element, which is good until the vector changes its length.
+void* axiom_vec_get_wide(void* vp, uint64_t idx, uint64_t words) {
+    AxVec* v = (AxVec*)vp;
+    uint64_t len = v ? v->len / words : 0;
+    if (idx >= len) ax_index_fault("Vec", idx, len);
+    return v->data + idx * words;
+}
+
+void* axiom_vec_set_wide(void* vp, uint64_t idx, uint64_t words) {
+    AxVec* v = (AxVec*)vp;
+    uint64_t len = v ? v->len / words : 0;
+    if (idx >= len) ax_index_fault("Vec set", idx, len);
+    return v->data + idx * words;
+}
+
+void axiom_vec_reserve_wide(void* vp, uint64_t count, uint64_t words) {
+    uint64_t cap;
+    if (__builtin_mul_overflow(count, words, &cap)) cap = UINT64_MAX;
+    axiom_vec_reserve(vp, cap);
+}
+
+void* axiom_vec_push_wide(void* vp, uint64_t words) {
+    AxVec* v = (AxVec*)vp;
+    if (v->cap - v->len < words) {
+        uint64_t cap = v->cap == 0 ? 16 : v->cap * 2;
+        axiom_vec_reserve(v, cap - v->len < words ? v->len + words : cap);
+    }
+    void* at = v->data + v->len;
+    v->len += words;
+    return at;
+}
+
 // Fast iterative in-place introsort/quicksort + insertion sort for Vec<u64>, Vec<f64>, Vec<str>
 static inline void ax_isort_u64(uint64_t* a, size_t lo, size_t hi) {
     for (size_t i = lo + 1; i <= hi; i++) {

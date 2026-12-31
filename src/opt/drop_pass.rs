@@ -59,6 +59,11 @@ pub(super) fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
     }
 }
 
+/// Whether a value of the built-in type `name` owns memory.
+pub(crate) fn is_container(name: &str) -> bool {
+    kind_from_type_name(name).is_some()
+}
+
 pub(super) fn peel_transparent(e: &Expr) -> &Expr {
     e.transparent()
 }
@@ -104,6 +109,8 @@ pub(super) struct InterprocInfo {
     pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
+    /// The types with an `impl Drop`.
+    pub(super) user_drops: BTreeSet<String>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
     /// `(type_name, method_name)` -> `take` flags for arguments AFTER optional `self`.
     pub(super) impl_method_take_params: BTreeMap<(String, String), Vec<bool>>,
@@ -241,7 +248,7 @@ pub(super) fn infer_expr_type(
         Some(TypeExpr::Typestate(ts, _)) if matches!(peeled, Expr::VariantLit { .. }) => {
             Some(TypeExpr::Named(ts))
         }
-        // As in `veclit_ctor`, where the type of the elements is not known.
+        // As in `veclit_new`, where the type of the elements is not known.
         None if matches!(peeled, Expr::VecLit { .. }) => Some(TypeExpr::Named("Vec".into())),
         other => other,
     }
@@ -738,6 +745,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         enum_owned_fields,
         type_aliases,
         declared_types,
+        user_drops: explicit_drop_uses.into_keys().collect(),
         fn_take_params,
         impl_method_take_params,
         static_methods,

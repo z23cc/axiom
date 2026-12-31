@@ -3,6 +3,7 @@ mod comparisons;
 mod concurrency;
 mod conditions;
 mod contracts;
+mod elements;
 mod expressions;
 mod impls;
 mod maps;
@@ -370,6 +371,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         loop_depth: 0,
         next_binding_id: 1,
         moves: Moves::default(),
+        borrowers: BTreeSet::new(),
         changes: Vec::new(),
         loop_exits: LoopExits::default(),
         closure_code: BTreeMap::new(),
@@ -736,6 +738,8 @@ struct Checker<'m> {
     loop_depth: usize,
     next_binding_id: usize,
     moves: Moves,
+    /// The variables that an assignment gave a borrowed value.
+    borrowers: BTreeSet<usize>,
     /// The variables that the code so far changed or moved, in this order.
     changes: Vec<usize>,
     loop_exits: LoopExits,
@@ -1129,7 +1133,9 @@ impl Checker<'_> {
 
     pub(super) fn expr_may_borrow_handle(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
         match Self::peel_transparent_expr(e) {
-            Expr::Var(vn, _) => env.get(vn).is_some_and(|v| !v.owned),
+            Expr::Var(vn, _) => env
+                .get(vn)
+                .is_some_and(|v| !v.owned || self.borrowers.contains(&v.binding_id)),
             Expr::FieldAccess { .. } => true,
             // The parser gives `v[i]` and a row of a table the same form.
             Expr::TableIndex { table, .. } => env.contains_key(table),
@@ -1368,6 +1374,7 @@ impl Checker<'_> {
                 .push(tr.clone());
         }
         self.moves = Moves::default();
+        self.borrowers.clear();
         self.closure_code.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {

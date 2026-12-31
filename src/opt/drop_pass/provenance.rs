@@ -1,6 +1,7 @@
 //! 3-state ownership provenance analysis (`Owned` / `Borrowed` / `Mixed`) and drop-flag marking.
 
 use super::*;
+use crate::verify::expr_ty::vec_elem_ty;
 
 pub(super) fn is_container_kind(kind: OwnedKind) -> bool {
     matches!(kind, OwnedKind::Vec | OwnedKind::Map | OwnedKind::StrMap)
@@ -37,6 +38,27 @@ pub(super) fn is_container_store_arg(
         "set" | "set_unchecked" => arg_idx == 1,
         _ => false,
     }
+}
+
+/// Whether the call moves a variable that is this argument. A vector does not run the `drop` of its
+/// elements so far. So the variable keeps an element with a `drop`, on every engine: the native ones
+/// split a vector of such structs into one vector for each field, which has no value to move.
+pub(super) fn moves_into_container(
+    receiver: Option<&TypeExpr>,
+    method: &str,
+    arg_idx: usize,
+    ip: &InterprocInfo,
+) -> bool {
+    let elem = receiver.and_then(|ty| match ip.resolve_ty(ty) {
+        TypeExpr::Named(name) => vec_elem_ty(name),
+        _ => None,
+    });
+    let has_drop = |ty: &TypeExpr| match ty {
+        TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => ip.user_drops.contains(name),
+        _ => false,
+    };
+    is_container_store_arg(receiver, method, arg_idx, ip)
+        && !elem.is_some_and(|elem| ip.declared_types.has_part(&elem, &has_drop))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

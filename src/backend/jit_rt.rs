@@ -93,6 +93,10 @@ extern "C" {
     pub fn axiom_vec_set_unchecked(v: *mut c_void, idx: u64, val: u64);
     pub fn axiom_vec_len(v: *mut c_void) -> u64;
     pub fn axiom_vec_pop(v: *mut c_void) -> u64;
+    pub fn axiom_vec_get_wide(v: *mut c_void, idx: u64, words: u64) -> *mut c_void;
+    pub fn axiom_vec_set_wide(v: *mut c_void, idx: u64, words: u64) -> *mut c_void;
+    pub fn axiom_vec_push_wide(v: *mut c_void, words: u64) -> *mut c_void;
+    pub fn axiom_vec_reserve_wide(v: *mut c_void, count: u64, words: u64);
     pub fn axiom_vec_sort(v: *mut c_void);
     pub fn axiom_vec_sort_f64(v: *mut c_void);
     pub fn axiom_vec_sort_str(v: *mut c_void);
@@ -456,6 +460,10 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_set_unchecked" => (axiom_vec_set_unchecked as *const () as usize as u64, false),
         "axiom_vec_len" => (axiom_vec_len as *const () as usize as u64, false),
         "axiom_vec_pop" => (axiom_vec_pop as *const () as usize as u64, false),
+        "axiom_vec_get_wide" => (axiom_vec_get_wide as *const () as usize as u64, false),
+        "axiom_vec_set_wide" => (axiom_vec_set_wide as *const () as usize as u64, false),
+        "axiom_vec_push_wide" => (axiom_vec_push_wide as *const () as usize as u64, false),
+        "axiom_vec_reserve_wide" => (axiom_vec_reserve_wide as *const () as usize as u64, false),
         "axiom_vec_sort" => (axiom_vec_sort as *const () as usize as u64, false),
         "axiom_vec_sort_f64" => (axiom_vec_sort_f64 as *const () as usize as u64, false),
         "axiom_vec_sort_str" => (axiom_vec_sort_str as *const () as usize as u64, false),

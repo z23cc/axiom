@@ -369,6 +369,10 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_vec_set_unchecked(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_vec_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_pop(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_get_wide(ptr, i64, i64)\n");
+    header.push_str("declare ptr @axiom_vec_set_wide(ptr, i64, i64)\n");
+    header.push_str("declare ptr @axiom_vec_push_wide(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_reserve_wide(ptr, i64, i64)\n");
     header.push_str("declare void @axiom_vec_sort(ptr)\n");
     header.push_str("declare void @axiom_vec_sort_f64(ptr)\n");
     header.push_str("declare void @axiom_vec_sort_str(ptr)\n");
@@ -1032,14 +1036,10 @@ impl LlvmCodegen<'_> {
             TypeExpr::Named(n) => {
                 if n.starts_with("Channel<")
                     || n.starts_with("Map<")
+                    || n.starts_with("Vec<")
                     || matches!(
                         n.as_str(),
                         "Vec"
-                            | "Vec<i64>"
-                            | "Vec<f64>"
-                            | "Vec<str>"
-                            | "Vec<u8>"
-                            | "Vec<f32>"
                             | "Map"
                             | "Map<str,u64>"
                             | "StrMap"

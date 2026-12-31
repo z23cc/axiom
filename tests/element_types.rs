@@ -3,7 +3,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ENGINES};
+use engines::{refused, runs, ALL, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -72,41 +72,28 @@ fn an_untyped_vector_holds_only_words() {
     }
 }
 
-/// The native engines gave the wrong variant for `v[0]`.
-#[test]
-fn only_the_interpreter_runs_a_vector_of_an_enum() {
-    let source = main_of(
-        r#"let v = [E.A { s: "abc" }, E.B]; match v[0] { E.A(a) => Str.len(a.s), E.B => 9 }"#,
-    );
-    runs(&source, &[ENGINES[0]], "3");
-    for args in ENGINES[1..].iter().copied().chain([LLVM]) {
-        let (_, err) = cli(&source, args, 1);
-        assert!(
-            err.contains("only the interpreter runs a vector of `E`"),
-            "{err}"
-        );
-    }
-}
-
 #[test]
 fn an_element_equals_a_value_of_its_type() {
-    // So far only the interpreter runs a vector of these types.
+    for body in [
+        "let c = Color.Red; if [Color.Red].get(0) == c { 1 } else { 0 }",
+        "let v = [Color.Red, Color.Green]; let c = Color.Red; if v[1] != c { 1 } else { 0 }",
+    ] {
+        let source = format!("enum Color {{ Red, Green }}\nfn main() -> u64 {{ {body} }}");
+        runs(&source, ALL, "1");
+    }
+    // So far only the interpreter runs a vector of `bool`.
     for body in [
         "let v = flags(); if v[0] == true && v[1] != true { 1 } else { 0 }",
         "let v: Vec<bool> = [true, false]; if v[0] && !v[1] && v.get(0) { 1 } else { 0 }",
         "let v: Vec<bool> = [false, true, false]; let mut n = 0; for x in v { if x { n += 1; } } n",
-        "let c = Color.Red; if [Color.Red].get(0) == c { 1 } else { 0 }",
-        "let v = [Color.Red, Color.Green]; let c = Color.Red; if v[1] != c { 1 } else { 0 }",
     ] {
         let source = format!(
-            "module m
-             enum Color {{ Red, Green }}
-             fn flags() -> Vec<bool> {{
-                 let mut v = Vec<bool>.new(); v.push(true); v.push(false); v
-             }}
-             fn main() -> u64 {{ {body} }}"
+            "fn flags() -> Vec<bool> {{
+    let mut v = Vec<bool>.new(); v.push(true); v.push(false); v
+}}
+fn main() -> u64 {{ {body} }}"
         );
-        runs(&source, &[&["run"]], "1");
+        runs(&source, &ALL[..1], "1");
     }
 }
 

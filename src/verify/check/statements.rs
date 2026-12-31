@@ -280,6 +280,9 @@ impl Checker<'_> {
                     }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
+                if matches!(target, LValue::Index { .. }) {
+                    self.keep_value(value, &target_ty, f, env, false);
+                }
                 if closure_sig(self.resolve_alias(&target_ty)).is_some() {
                     // What a call runs must be known at the call.
                     self.error(
@@ -330,6 +333,11 @@ impl Checker<'_> {
                 }
                 if let LValue::Var(name, _) = target {
                     if let Some(info) = env.get(name).cloned() {
+                        if self.is_owned_heap_handle_ty(&info.ty)
+                            && self.expr_may_borrow_handle(value, env)
+                        {
+                            self.borrowers.insert(info.binding_id);
+                        }
                         self.note_value(&info, value, env);
                         self.check_contract_alias(&info, value, f, env);
                         if !self.moves.moved.contains_key(&info.binding_id) {
@@ -546,7 +554,8 @@ impl Checker<'_> {
                 });
                 let before = self.moves.clone();
                 let mut body_env = env.clone();
-                let mut vi = self.new_var(elem_ty, false, false, true);
+                let owned = !self.is_owned_heap_handle_ty(&elem_ty);
+                let mut vi = self.new_var(elem_ty, false, false, owned);
                 vi.guessed = Self::is_guess(iter, env);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));

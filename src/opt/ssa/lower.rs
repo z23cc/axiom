@@ -13,6 +13,7 @@ mod promote;
 mod reduce;
 mod stmt;
 mod text;
+mod wide_vec;
 
 use self::promote::optimize_full_ssa;
 use self::reduce::Reduction;

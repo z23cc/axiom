@@ -402,12 +402,16 @@ impl DeclaredTypes {
 
     /// The type of a vector literal with a first element of type `elem`.
     fn literal_ty(&self, elem: &TypeExpr) -> TypeExpr {
-        let name = elem.display();
+        let name = match elem {
+            TypeExpr::Typestate(name, _) => name.clone(),
+            elem => elem.display(),
+        };
         TypeExpr::Named(match self.resolve(elem) {
             TypeExpr::F64 => "Vec<f64>".into(),
             TypeExpr::Str => "Vec<str>".into(),
             TypeExpr::Named(_) | TypeExpr::Typestate(..)
                 if is_closure_param(elem)
+                    || instance(&self.variants, &name).is_some()
                     || instance(&self.fields, &name).is_some() && !self.tables.contains(&name) =>
             {
                 format!("Vec<{name}>")

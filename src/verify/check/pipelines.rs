@@ -206,7 +206,8 @@ impl Checker<'_> {
             Some((names, body)) => {
                 let mut env = self.captured_env(env);
                 for (name, ty) in names.iter().zip(params) {
-                    let param = self.new_var(ty, false, false, true);
+                    let owned = !self.is_owned_heap_handle_ty(&ty);
+                    let param = self.new_var(ty, false, false, owned);
                     self.bind(&mut env, name, param, f, span);
                 }
                 self.check_closure_body(&body, f, active_tier, env, None, in_contract)

@@ -36,6 +36,9 @@ impl Checker<'_> {
             let expected = elem.or(index);
             let found = self.check_expr(&a.expr, f, active_tier, env, expected, in_contract);
             let Some(elem) = elem else { continue };
+            if elements::keeps_value(method) {
+                self.keep_value(&a.expr, elem, f, env, in_contract);
+            }
             // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
             // interpreter refuse the wrong values among these.
             let found_guess = matches!(found, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Named(_))
@@ -83,18 +86,11 @@ impl Checker<'_> {
                     TypeExpr::Typestate(name, _) => name.clone(),
                     ty => ty.display(),
                 };
-                let is_native =
-                    matches!(ty, TypeExpr::Str | TypeExpr::F64) || self.structs.contains_key(&elem);
-                let limit = if is_native {
-                    ""
-                } else {
-                    " (only the interpreter runs this vector so far)"
-                };
                 match vector {
                     Expr::Var(name, _) => {
-                        format!("make the vector with `let mut {name} = Vec<{elem}>.new();`{limit}")
+                        format!("make the vector with `let mut {name} = Vec<{elem}>.new();`")
                     }
-                    _ => format!("make the vector with `Vec<{elem}>.new()`{limit}"),
+                    _ => format!("make the vector with `Vec<{elem}>.new()`"),
                 }
             }
             _ => "convert the value, or make a vector of its type".into(),

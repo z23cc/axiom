@@ -1,0 +1,50 @@
+//! Who owns the elements of a vector and the values of a map: the container, and nothing else.
+use super::*;
+
+/// Whether `method` of a vector or a map keeps the value that it gets.
+pub(super) fn keeps_value(method: &str) -> bool {
+    matches!(method, "push" | "set" | "set_unchecked")
+}
+
+impl Checker<'_> {
+    /// Moves the value of `e` into a container of `elem`. Refuses it if another value still owns
+    /// this one.
+    pub(super) fn keep_value(
+        &mut self,
+        e: &Expr,
+        elem: &TypeExpr,
+        f: &FnDef,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        if in_contract || !self.is_owned_heap_handle_ty(elem) {
+            return;
+        }
+        let ty = elem.display();
+        let var = match Self::peel_transparent_expr(e) {
+            Expr::Var(name, _) => Some(name),
+            _ => None,
+        };
+        if self.expr_may_borrow_handle(e, env) {
+            let (what, advice) = match var {
+                Some(name) => (
+                    format!("'{name}' ({ty}), which is only borrowed here"),
+                    format!("if '{name}' is a parameter, change it to `take {name}: {ty}`"),
+                ),
+                None => (
+                    format!("a {ty} that another value owns"),
+                    "make a new value for the container".into(),
+                ),
+            };
+            self.error(
+                "MVS_MOVE_FROM_BORROW",
+                &f.name,
+                e.span(),
+                format!("a container owns its elements, so it cannot keep {what}"),
+                vec![advice],
+            );
+        } else if let Some(name) = var {
+            self.mark_var_moved(env, name, e.span().line);
+        }
+    }
+}

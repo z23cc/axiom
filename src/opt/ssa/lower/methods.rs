@@ -387,6 +387,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         }
 
         // Static runtime methods
+        if let (Some(elem), "new" | "with_capacity") = (self.wide_elem(receiver), method) {
+            return self.lower_wide_vec_new(receiver, &elem, eval_args.first().copied(), span);
+        }
         let static_res = match (receiver, method) {
             ("Clock", "elapsed_us") => {
                 Some(self.emit_rt("axiom_timer_us", &[], TypeExpr::U64, span))
@@ -789,6 +792,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         }
 
         if let TypeExpr::Named(ref n) = recv_ty {
+            if let Some(elem) = self.wide_elem(n) {
+                return self.lower_wide_vec_method((h, n, &elem), method, eval_args, span);
+            }
             // The checker does not know the types of all values that a closure gets or returns, or
             // that a generic function gets.
             if let (
@@ -803,14 +809,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let found = unwrap_ty(&self.val_ty(v));
                 let only_counts = n == "Vec" && only_counts(&found);
                 if found != elem && !only_counts && !converts_to_elem(&found, &elem) {
-                    let wrong = match &found {
-                        TypeExpr::Named(name) | TypeExpr::Typestate(name, _)
-                            if self.module.typestates.contains_key(name.as_str()) =>
-                        {
-                            format!("only the interpreter runs a vector of `{name}` so far")
-                        }
-                        _ => wrong_elem_in_closure(n, &found.display()),
-                    };
+                    let wrong = wrong_elem_in_closure(n, &found.display());
                     return Err(format!("[TYPE_MISMATCH] line {}: {wrong}", span.line));
                 }
             }

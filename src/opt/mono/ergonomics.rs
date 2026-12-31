@@ -1033,21 +1033,30 @@ impl<'t> Locals<'t> {
     }
 }
 
-/// The constructor and the type of a vector literal, from the first of `types` that says that the
-/// elements are not plain words.
-fn veclit_ctor<const N: usize>(types: [Option<&TypeExpr>; N]) -> (&'static str, &'static str) {
-    let ctor = |ty: &TypeExpr| match ty {
-        TypeExpr::Named(name) => match name.as_str() {
-            "Vec<f64>" => Some(("new_f64", "Vec<f64>")),
-            "Vec<str>" => Some(("new_str", "Vec<str>")),
-            "Vec<u8>" => Some(("new_u8", "Vec<u8>")),
-            "Vec<f32>" => Some(("new_f32", "Vec<f32>")),
-            _ => None,
-        },
+/// The call that makes the vector of a literal and the type of the vector, from the first of
+/// `types` that says that the elements are not plain words.
+fn veclit_new<const N: usize>(types: [Option<&TypeExpr>; N], span: Span) -> (Expr, TypeExpr) {
+    let mut names = types.into_iter().flatten().filter_map(|ty| match ty {
+        TypeExpr::Named(name) => Some(name.as_str()),
         _ => None,
+    });
+    let is_typed =
+        |name: &&str| name.starts_with("Vec<") && !matches!(*name, "Vec<u64>" | "Vec<i64>");
+    let ty = names.find(is_typed).unwrap_or("Vec");
+    let (receiver, method) = match ty {
+        "Vec<f64>" => ("Vec", "new_f64"),
+        "Vec<str>" => ("Vec", "new_str"),
+        "Vec<u8>" => ("Vec", "new_u8"),
+        "Vec<f32>" => ("Vec", "new_f32"),
+        ty => (ty, "new"),
     };
-    let mut known = types.into_iter().flatten();
-    known.find_map(ctor).unwrap_or(("new", "Vec"))
+    let new = Expr::MethodCall {
+        receiver: receiver.into(),
+        method: method.into(),
+        args: Vec::new(),
+        span,
+    };
+    (new, TypeExpr::Named(ty.into()))
 }
 
 /// `name.push(e)` for each `e` of a vector literal.
@@ -1149,21 +1158,16 @@ fn lower_ergo_expr(
                 counter,
                 stats,
             );
-            let (ctor, vty) = veclit_ctor([ty.as_ref()]);
+            let (new, vty) = veclit_new([ty.as_ref()], s);
             *counter += 1;
             let tmp = format!("$veclit_{}", *counter);
-            let vty = Some(TypeExpr::Named(vty.to_string()));
+            let vty = Some(vty);
             locals.vars.insert(tmp.clone(), vty.clone());
             hoist.push(Stmt::Let {
                 mutable: true,
                 name: tmp.clone(),
                 ty: vty,
-                value: Expr::MethodCall {
-                    receiver: "Vec".into(),
-                    method: ctor.into(),
-                    args: Vec::new(),
-                    span: s,
-                },
+                value: new,
                 span: s,
             });
             hoist.extend(veclit_pushes(&tmp, elems, s));
@@ -1603,14 +1607,14 @@ fn lower_ergo_block(
                         counter,
                         stats,
                     );
-                    let (ctor, vty) = veclit_ctor([ty.as_ref(), known.as_ref()]);
+                    let (new, vty) = veclit_new([ty.as_ref(), known.as_ref()], s);
                     let pushes = veclit_pushes(name, elems, s);
                     let made = ty.clone().or_else(|| known.clone());
                     if ty.is_none() {
-                        *ty = Some(TypeExpr::Named(vty.to_string()));
+                        *ty = Some(vty);
                     }
                     (locals.vars).insert(name.clone(), made.or_else(|| ty.clone()));
-                    *value = method_call("Vec", ctor, [], s);
+                    *value = new;
                     out.extend(hoist);
                     out.push(stmt);
                     out.extend(pushes);

@@ -1447,6 +1447,7 @@ impl Checker<'_> {
                 let mut elem_ty: Option<TypeExpr> = None;
                 for el in elems {
                     let t = self.check_expr(el, f, active_tier, env, None, in_contract);
+                    self.keep_value(el, &t, f, env, in_contract);
                     if elem_ty.is_none() {
                         elem_ty = Some(t);
                     }

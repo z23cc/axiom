@@ -147,6 +147,9 @@ impl Checker<'_> {
         }
         for a in args.iter().skip(1) {
             let found = self.check_expr(&a.expr, f, active_tier, env, Some(value_ty), in_contract);
+            if elements::keeps_value(method) {
+                self.keep_value(&a.expr, value_ty, f, env, in_contract);
+            }
             if (key_use == KeyUse::Stored || method == "get_or")
                 && !self.type_assignable(&found, value_ty)
             {
