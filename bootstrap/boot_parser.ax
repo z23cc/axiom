@@ -507,12 +507,65 @@ fn parse_expr() -> u64
     parse_binary(1)
 }
 
+fn exportable_item(kind: u64) -> bool {
+    kind == 2 || kind == 29 || kind == 80
+}
+
+// Signatures can refer to modules parsed later. Index exports before resolving
+// any type, keeping pub contextual (also a valid module or import name).
+fn index_exports()
+    uses { State, LoadedMods, Tokens }
+{
+    let mut mi: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut i: u64 = 0;
+    while i < Tokens.len() {
+        if mi + 1 < LoadedMods.len() && Tokens[i].start >= LoadedMods[mi + 1].start {
+            mi += 1;
+        }
+        Tokens[i].module_id = mi;
+        if Tokens[i].kind == 32 {
+            depth += 1;
+        } else if Tokens[i].kind == 33 && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 && i > 0 && i + 2 < Tokens.len()
+            && Tokens[i].kind == 20 && tok_is(i, "pub") && exportable_item(Tokens[i + 1].kind)
+            && Tokens[i - 1].kind != 1 && Tokens[i - 1].kind != 11 {
+            LoadedMods[mi].has_exports = true;
+            Tokens[i + 2].exported = true;
+        }
+        i += 1;
+    }
+}
+
+fn check_export(tok: u64, decl: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let owner = Tokens[decl].module_id;
+    if owner != Tokens[tok].module_id && LoadedMods[owner].has_exports && !Tokens[decl].exported {
+        refuse_name(tok, "cannot access private symbol ", " outside its defining module");
+    }
+}
+
+fn check_type_export(tok: u64, ty: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    if is_struct_type(ty) {
+        check_export(tok, AstNodes[struct_def(ty)].tok);
+    } else if is_enum_type(ty) {
+        check_export(tok, AstNodes[enum_def(ty)].tok);
+    } else if is_state_type(ty) {
+        check_export(tok, AstNodes[state_def(ty)].tok);
+    }
+}
+
 fn type_code(tok: u64) -> u64
-    uses { State, Tokens, Types }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let mut i: u64 = 0;
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
+            check_type_export(tok, Types[i].ty);
             return Types[i].ty;
         }
         i += 1;
@@ -609,7 +662,7 @@ fn parse_result_payloads() -> u64
 }
 
 fn resolve_result(name: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let ok = type_code(name);
     let err = type_code(name + 2);
@@ -622,7 +675,7 @@ fn resolve_result(name: u64) -> u64
 }
 
 fn resolve_option(name: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let ty = type_code(name);
     if !is_struct_type(ty) {
@@ -704,6 +757,7 @@ fn parse_signature_type(free_fn: bool) -> u64
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
             let ty = Types[i].ty;
+            check_type_export(tok, ty);
             if free_fn && is_state_type(ty) {
                 return parse_state_type(tok);
             }
@@ -1165,7 +1219,7 @@ fn register_typestates()
                     i += 1;
                 }
                 let head = Params.len();
-                let count = parse_fields(true);
+                let count = parse_fields(true, false);
                 if count == 0 {
                     refuse(state, "a state requires at least one field");
                 }
@@ -1225,12 +1279,16 @@ fn parse_enum()
     AstNodes[def].b = count;
 }
 
-fn parse_fields(is_struct: bool) -> u64
+fn parse_fields(is_struct: bool, visibility: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
 {
     let _lb = expect(32, "`{`");
     let mut count: u64 = 0;
     while peek_k() != 33 {
+        let private_field = visibility && peek_k() == 20 && tok_is(State[0].pos, "priv");
+        if private_field || (visibility && peek_k() == 20 && tok_is(State[0].pos, "pub")) {
+            let _visibility = bump();
+        }
         let col = expect(20, "the name of a column or field");
         let _cl = expect(35, "`:`");
         if is_struct {
@@ -1242,6 +1300,7 @@ fn parse_fields(is_struct: bool) -> u64
                 refuse(tok, "only u64, bool, str, named structs and Option<Record> are supported as struct fields");
             }
             add_param(col, ty, count);
+            Params[Params.len() - 1].is_private = private_field;
         } else {
             add_param(col, parse_signature_type(false), count);
         }
@@ -1261,7 +1320,7 @@ fn parse_record(is_durable: bool)
     let is_struct = Tokens[tk].kind == 29;
     let name = expect(20, "the name of a table or struct");
     let head = Params.len();
-    let count = parse_fields(is_struct);
+    let count = parse_fields(is_struct, is_struct);
     if is_struct {
         if count == 0 {
             refuse(name, "a struct without fields is not in the self-hosted subset");
@@ -1289,7 +1348,7 @@ fn add_param(name: u64, ty: u64, count: u64)
     uses { State, LoadedMods, Tokens, Params, Io, Out, Console }
 {
     let id = Params.len();
-    let _p = Params.insert(name, ty, 0);
+    let _p = Params.insert(name, false, ty, 0);
     if count > 0 {
         Params[id - 1].next = id;
     }
@@ -1721,12 +1780,19 @@ fn parse_all()
     // Row 0 of a list or of nodes means "none".
     let _n0 = new_node(0, 0, 0, 0, 0);
     let _l0 = ListItems.insert(0, 0);
-    let _p0 = Params.insert(0, 0, 0);
+    let _p0 = Params.insert(0, false, 0, 0);
+    index_exports();
     register_nominal_types(80);
     register_nominal_types(29);
     register_typestates();
     let mut mi: u64 = 0;
     while peek_k() != 99 {
+        if peek_k() == 20 && tok_is(State[0].pos, "pub") {
+            let _pub = bump();
+            if !exportable_item(peek_k()) {
+                refuse_expected("`struct`, `enum` or `fn` after `pub`");
+            }
+        }
         let k = peek_k();
         if k == 1 || (k == 20 && tok_is(State[0].pos, "pure")) {
             mi = parse_module_head();

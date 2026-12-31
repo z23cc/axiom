@@ -62,6 +62,7 @@ table LoadedMods {
     head: u64,
     is_pure: bool,
     path: str,
+    has_exports: bool,
 }
 
 table Tokens {
@@ -69,6 +70,8 @@ table Tokens {
     start: u64,
     len: u64,
     int_val: u64,
+    module_id: u64,
+    exported: bool,
 }
 
 table AstNodes {
@@ -91,6 +94,7 @@ table ListItems {
 
 table Params {
     name_tok: u64,
+    is_private: bool,
     ty: u64,
     next: u64,
 }

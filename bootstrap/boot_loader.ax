@@ -310,7 +310,7 @@ fn try_module(path: str, name: str, child: u64) -> bool
     let start = Out.len();
     Out.str(file);
     State[0].text = Out.snapshot();
-    let _m = LoadedMods.insert(child, Str.len(name), start, 0, false, path);
+    let _m = LoadedMods.insert(child, Str.len(name), start, 0, false, path, false);
     true
 }
 
@@ -399,7 +399,7 @@ fn load_workspace(entry_path: str)
     uses { State, Words, LoadedMods, Io, Out, Console }
 {
     LoadedMods.clear();
-    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path);
+    let _m = LoadedMods.insert(0, 0, 0, 0, false, entry_path, false);
     let file = Io.read_file(entry_path);
     if Str.len(file) == 0 {
         Console.print("[axiomc-self] error: cannot read input", entry_path);

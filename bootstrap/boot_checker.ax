@@ -36,11 +36,12 @@ fn sym_lookup(tok: u64) -> u64
 }
 
 fn fn_lookup(tok: u64) -> u64
-    uses { State, Tokens, Fns }
+    uses { State, LoadedMods, Tokens, Fns, Io, Out, Console }
 {
     let mut i: u64 = 0;
     while i < Fns.len() {
         if Fns[i].self_ty == 0 && same_tok(tok, Fns[i].name_tok) {
+            check_export(tok, Fns[i].name_tok);
             return i + 1;
         }
         i += 1;
@@ -75,11 +76,12 @@ fn method_lookup(ty: u64, tok: u64) -> u64
 }
 
 fn table_lookup(tok: u64) -> u64
-    uses { State, Tokens, Tables }
+    uses { State, LoadedMods, Tokens, Tables, Io, Out, Console }
 {
     let mut i: u64 = 0;
     while i < Tables.len() {
         if same_tok(tok, Tables[i].name_tok) {
+            check_export(tok, Tables[i].name_tok);
             return i + 1;
         }
         i += 1;
@@ -122,7 +124,7 @@ fn trait_lookup(tok: u64) -> u64
 }
 
 fn is_builtin_name(tok: u64) -> bool
-    uses { State, Tokens, Types, Methods }
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Io, Out, Console }
 {
     let mut i: u64 = 0;
     while i < Methods.len() {
@@ -848,7 +850,11 @@ fn struct_field(def: u64, name: u64) -> u64
 {
     let mut at: u64 = 0;
     while at < AstNodes[def].b {
-        if same_tok(name, Params[AstNodes[def].a + at].name_tok) {
+        let field = AstNodes[def].a + at;
+        if same_tok(name, Params[field].name_tok) {
+            if Params[field].is_private && Tokens[name].module_id != Tokens[AstNodes[def].tok].module_id {
+                refuse_name(name, "cannot access private field ", " outside its defining module");
+            }
             return at;
         }
         at += 1;
@@ -866,6 +872,16 @@ fn check_fields(nid: u64, def: u64)
     let tok = AstNodes[nid].tok;
     let state = AstNodes[def].kind == 121;
     let head = AstNodes[def].a;
+    // Construction is private even when the caller omits the private field.
+    if Tokens[tok].module_id != Tokens[AstNodes[def].tok].module_id {
+        let mut i: u64 = 0;
+        while i < AstNodes[def].b {
+            if Params[head + i].is_private {
+                refuse_name(tok, "cannot construct struct ", " with a private field outside its defining module");
+            }
+            i += 1;
+        }
+    }
     let mut seen = Map.new();
     let mut cur = AstNodes[nid].b;
     while cur != 0 {
@@ -1399,6 +1415,7 @@ fn expr_type(nid: u64) -> u64
         }
         let ext = extern_lookup(tok);
         if ext != 0 {
+            check_export(tok, AstNodes[ext].tok);
             check_effect(tok, "Ffi");
             let _arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[ext].a, 1);
             AstNodes[nid].kind = 171;
@@ -1407,6 +1424,7 @@ fn expr_type(nid: u64) -> u64
         }
         let def = generic_lookup(tok);
         if def != 0 {
+            check_export(tok, AstNodes[def].tok);
             let arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[def].c, AstNodes[def].d);
             if Fns[State[0].fn_id].type_arg == 8 {
                 return concrete_type(AstNodes[def].ty, arg);
@@ -2049,6 +2067,7 @@ fn check_impl(id: u64)
     if trait1 == 0 {
         refuse_name(trait_tok, "undefined trait ", "");
     }
+    check_export(trait_tok, Traits[trait1 - 1].name_tok);
     let mut wanted: u64 = 0;
     let mut i: u64 = 0;
     while i < TraitFns.len() {
