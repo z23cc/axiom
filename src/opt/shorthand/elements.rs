@@ -49,12 +49,14 @@ impl Desugar<'_> {
     pub(super) fn taken_elements(&self, owner: &TypeExpr, method: &str) -> Option<TypeExpr> {
         self.refinements?;
         let (base, args) = elements(self.decls.types.resolve(owner))?;
-        let nth = match (base.as_str(), method) {
-            ("Vec", "slice" | "filter") | ("Map", "keys") => 0,
-            ("Map", "values") => 1,
-            _ => return None,
-        };
-        Some(TypeExpr::Named(format!("Vec<{}>", args[nth].display())))
+        match (base.as_str(), method) {
+            ("Vec", "slice" | "filter") => {
+                Some(TypeExpr::Named(format!("Vec<{}>", args[0].display())))
+            }
+            ("Map", "keys") => Some(crate::verify::expr_ty::map_elem_vec_ty(&args[0])),
+            ("Map", "values") => Some(crate::verify::expr_ty::map_elem_vec_ty(&args[1])),
+            _ => None,
+        }
     }
 
     fn keeps_elements(&self, found: &TypeExpr, ty: &TypeExpr) -> bool {

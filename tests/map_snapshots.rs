@@ -160,3 +160,55 @@ fn a_snapshot_cannot_share_a_value_with_custom_drop() {
         }";
     refused(source, "DROP_IN_VEC");
 }
+
+#[test]
+fn narrow_snapshots_have_a_writable_type() {
+    engines::agree(
+        "module m
+         fn main() -> u64 {
+             let mut a = Map<u8, u16>.new();
+             a.set(255, 65535);
+             let k: Vec<u64> = a.keys();
+             let v: Vec<u16> = a.values();
+             let mut b = Map<u32, i32>.new();
+             b.set(4294967295, -14);
+             let keys: Vec<u32> = b.keys();
+             let mut values: Vec<i32> = b.values();
+             values.push(-7);
+             let mut c = Map<u64, u8>.new();
+             c.set(1, 200);
+             let bytes: Vec<u64> = c.values();
+             let mut d = Map<u64, f32>.new();
+             d.set(1, 1.5);
+             let floats: Vec<f64> = d.values();
+             if k[0] == 255 && v[0] == 65535 && keys[0] == 4294967295
+                 && values[0] / 2 == values[1] && bytes[0] == 200 && floats[0] == 1.5 {
+                 1
+             } else { 0 }
+         }",
+        1,
+    );
+}
+
+#[test]
+fn narrow_snapshot_writes_check_the_original_range() {
+    for (ty, wide, too_big) in [
+        ("i32", "i64", "2147483648"),
+        ("u16", "u64", "65536"),
+        ("u32", "u64", "4294967296"),
+    ] {
+        let source = format!(
+            "module m fn main() -> u64 {{
+            let m = Map<u64, {ty}>.new();
+            let mut v: Vec<{ty}> = m.values();
+            v.push({too_big}); v.len()
+        }}"
+        );
+        let (out, _) = support::cli(&source, &["check"], 2);
+        assert!(out.contains(&format!("refinement_violated({ty})")), "{out}");
+        refused(
+            &source.replace(&format!("Vec<{ty}>"), &format!("Vec<{wide}>")),
+            "ELEMENT_CONDITION_MISMATCH",
+        );
+    }
+}

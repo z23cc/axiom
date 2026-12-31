@@ -1870,8 +1870,10 @@ pub(crate) fn table_method_ty(table: &str, method: &str) -> Option<TypeExpr> {
     super::builtins::lookup(super::builtins::TABLE, method, false).map(|op| op.result(table))
 }
 
+/// Snapshots store full words. Only packed elements change their spelling:
+/// a different alias can carry a condition that later writes must still check.
 pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
-    generic_instance("Vec", &ty.display())
+    generic_instance("Vec", &loaded_ty(ty.clone()).display())
 }
 
 pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {

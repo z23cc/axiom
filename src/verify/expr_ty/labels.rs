@@ -84,8 +84,6 @@ impl DeclaredTypes {
     ) -> TypeExpr {
         let elem = match (parse_map_kv_tys(container), method) {
             (Some((key, _)), "get" | "get_or" | "has" | "remove") => Some(key),
-            (Some((key, _)), "keys") => return self.vec_of(&key),
-            (Some((_, value)), "values") => return self.vec_of(&value),
             (None, "contains") => vec_elem_ty(container),
             _ => return ret,
         };
@@ -163,12 +161,6 @@ impl DeclaredTypes {
         } else {
             ret
         }
-    }
-
-    /// Map snapshots hold full words. Expand aliases before constructing the vector type
-    /// so that e.g. a map of u8 yields word elements, never the packed Vec<u8> layout.
-    fn vec_of(&self, elem: &TypeExpr) -> TypeExpr {
-        map_elem_vec_ty(&self.without_aliases(elem))
     }
 
     fn labels<'t>(&self, types: impl IntoIterator<Item = &'t TypeExpr>) -> Labels {

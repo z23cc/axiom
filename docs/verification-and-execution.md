@@ -511,7 +511,7 @@ The callbacks of `map`, `filter`, `fold`, `any`, `all` and `find` receive the el
 
 The prover tracks lengths and byte counts for these vectors. Sorting and reversing preserve the length and discard information about the order. The prover does not model signed, boolean or key elements as unsigned values. A proof that needs their contents, such as a signed wrapping total, can fall back to simulation. This can also occur for a condition on an element type.
 
-Map snapshots keep insertion order. For `Map<K, V>`, `keys()` returns a vector of keys and `values()` returns a vector of values. The loop `for (k, v) in m` reads these snapshots. Signed numbers stay signed and booleans stay booleans. Snapshots use full words, so `u8`, `u16` and `u32` yield `Vec<u64>`, `i32` yields `Vec<i64>`, and `f32` yields `Vec<f64>`. To get packed storage, copy the elements into a new `Vec<u8>` or `Vec<f32>`.
+Map snapshots keep insertion order. For `Map<K, V>`, `keys()` returns a vector of keys and `values()` returns a vector of values. The loop `for (k, v) in m` reads these snapshots. Signed numbers stay signed and booleans stay booleans. Snapshots use full words and retain the range checks of `Vec<u16>`, `Vec<u32>` and `Vec<i32>`, while `u8` and `f32` yield `Vec<u64>` and `Vec<f64>` respectively. To get packed storage, copy the elements into a new `Vec<u8>` or `Vec<f32>`.
 
 Each snapshot keeps a share of any container it holds, even if the map is cleared. A value with a custom `drop` cannot be shared this way. Read it with `get`. Use `get` in compiled programs for structs and enums stored in map entries as well.
 
