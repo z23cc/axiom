@@ -297,9 +297,13 @@ impl Scope<'_, '_> {
         self.temps.iter().rev().chain(owners).cloned().collect()
     }
 
-    /// Whether the argument, once evaluated, can outlive the `owners`. Text can when no drop of
-    /// them frees text, whatever expression it comes from.
-    fn independent_arg(&self, value: &Expr, owners: &[Owner]) -> bool {
+    /// Whether the argument, once evaluated, can outlive this function's owners.
+    ///
+    /// Text can, wherever it comes from. The text that a program holds never lies in the storage
+    /// of a container: each method that gives text out of a `StrBuf` or a map key copies it, a
+    /// vector or a map value only points to its text, and `axiom_strbuf_borrow_str` stays inside
+    /// one call. A new method that gives out text has to keep this.
+    fn independent_arg(&self, value: &Expr) -> bool {
         let ip = self.pass.ip;
         if is_constant(value) {
             return true;
@@ -317,32 +321,12 @@ impl Scope<'_, '_> {
                 return true;
             }
         }
-        let independent = |e: &Expr| self.independent_arg(e, owners);
-        let gives_independent = |blk: &Block| blk.tail.as_deref().is_some_and(independent);
-        let chosen_or_new = match peel_transparent(value) {
-            Expr::IfExpr {
-                then_blk, else_blk, ..
-            } => gives_independent(then_blk) && gives_independent(else_blk),
-            Expr::Match { arms, .. } => arms.iter().all(|arm| independent(&arm.body)),
-            // With one part it can be the text of that part. With more it is new text.
-            Expr::FormatStr { parts, .. } => match parts.as_slice() {
-                [FormatPart::Expr(part)] => independent(part),
-                _ => true,
-            },
-            _ => false,
-        };
-        if chosen_or_new {
-            return true;
-        }
         let types = &ip.declared_types;
-        let ends_text = |(name, _): &Owner| {
-            (self.vars.types.get(name)).is_none_or(|ty| types.drop_frees_text(ty))
-        };
         self.ty(value).is_some_and(|ty| {
-            !types.has_part(&ty, &|part| match part {
-                TypeExpr::Str => owners.iter().any(ends_text),
-                TypeExpr::Fn { .. } => true,
-                _ => types.is_container(part) || ip.kind_from_type(part).is_some(),
+            !types.has_part(&ty, &|part| {
+                matches!(part, TypeExpr::Fn { .. })
+                    || types.is_container(part)
+                    || ip.kind_from_type(part).is_some()
             })
         })
     }
@@ -362,7 +346,7 @@ impl Scope<'_, '_> {
         let ip = self.pass.ip;
         let independent = |arg: &CallArg| {
             (arg.mode != ParamMode::Mut || matches!(arg.expr, Expr::Var(..)))
-                && self.independent_arg(&arg.expr, owners)
+                && self.independent_arg(&arg.expr)
         };
         let invisible = |(name, _): &Owner| {
             self.vars

@@ -471,34 +471,6 @@ impl DeclaredTypes {
         }
     }
 
-    /// Whether the drop of a value of type `ty` can free text, also in the elements of nested
-    /// containers. A vector or a struct only points to its text, but a map has copies of its
-    /// keys. A container that is not known here counts as one that frees text.
-    pub(crate) fn drop_frees_text(&self, ty: &TypeExpr) -> bool {
-        let (types, mut seen) = (RefCell::new(vec![ty.clone()]), BTreeSet::new());
-        loop {
-            let Some(ty) = types.borrow_mut().pop() else {
-                return false;
-            };
-            let frees = |part: &TypeExpr| match part {
-                TypeExpr::Fn { .. } => true,
-                TypeExpr::Named(name) if self.is_container(part) => {
-                    let (text_keys, elem) = match parse_map_kv_tys(name) {
-                        Some((key, value)) => (*self.resolve(&key) == TypeExpr::Str, Some(value)),
-                        None => (false, vec_elem_ty(name)),
-                    };
-                    let unknown = elem.is_none();
-                    types.borrow_mut().extend(elem);
-                    text_keys || unknown
-                }
-                _ => false,
-            };
-            if seen.insert(ty.display()) && self.has_part(&ty, &frees) {
-                return true;
-            }
-        }
-    }
-
     pub(crate) fn extern_fn(&self, name: &str) -> Option<&ExternFnDef> {
         self.externs.get(name)
     }
