@@ -1,5 +1,5 @@
-//! A fresh vector in every iteration of an explicit arena may reuse memory
-//! only if no value referring to it can survive the end of the iteration.
+//! Scratch allocations in loops and their callees can use a shorter arena
+//! scope when no reference survives it and no counters observe it.
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
@@ -9,6 +9,48 @@ use axiom::{fmt::format_module, mono::specialize_module, parser::parse_module};
 fn promotions(source: &str) -> usize {
     let mut m = parse_module(source).unwrap();
     specialize_module(&mut m).auto_arenas_promoted
+}
+
+#[test]
+fn a_function_called_in_a_loop_gets_its_own_arena_for_temporary_strings() {
+    use axiom::ast::{Item, Stmt};
+
+    for text in [
+        r#"Str.concat("x", if i < 10 { "a" } else { "ab" })"#,
+        r#"f"x{i}""#,
+    ] {
+        let program = |result: &str| {
+            format!(
+                "module scratch
+                fn step(i: u64) -> u64 {{
+                    let s = {text};
+                    Str.len(s)
+                }}
+                fn main() -> u64 {{
+                    let mut total = 0;
+                    for i in 0..12 {{ total += step(i); }}
+                    {result}
+                }}"
+            )
+        };
+        let source = program("total");
+        let mut module = parse_module(&source).unwrap();
+        let stats = specialize_module(&mut module);
+        assert_eq!(stats.auto_arenas_promoted, 1, "{text}");
+        let step_has_arena = module.items.iter().any(|item| match item {
+            Item::Fn(f) if f.name == "step" => {
+                f.body.stmts.iter().any(|s| matches!(s, Stmt::Arena { .. }))
+            }
+            _ => false,
+        });
+        assert!(step_has_arena, "{}", format_module(&module));
+        engines::runs(&source, engines::ENGINES, "26");
+        assert_eq!(
+            promotions(&program("total + Mem.live_allocs()")),
+            0,
+            "{text}"
+        );
+    }
 }
 
 #[test]
