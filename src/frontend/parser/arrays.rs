@@ -119,6 +119,8 @@ pub(crate) fn lower(
 fn slot(i: usize) -> String {
     format!("element{i}")
 }
+type ExpectedArray = (usize, Option<TypeExpr>);
+
 struct Lower<'a> {
     types: &'a DeclaredTypes,
     vars: BTreeMap<String, Option<TypeExpr>>,
@@ -149,7 +151,8 @@ impl Lower<'_> {
         {
             self.expr(e, None)?
         }
-        self.block(&mut f.body, Some(&f.ret_ty))
+        let expected = self.expected_array(Some(&f.ret_ty), None);
+        self.block(&mut f.body, expected)
     }
     fn part(&mut self, p: Part) -> Result<(), ParseError> {
         match p {
@@ -169,7 +172,7 @@ impl Lower<'_> {
         self.vars = saved;
         Ok(())
     }
-    fn block(&mut self, b: &mut Block, want: Option<&TypeExpr>) -> Result<(), ParseError> {
+    fn block(&mut self, b: &mut Block, expected: Option<ExpectedArray>) -> Result<(), ParseError> {
         let saved = self.vars.clone();
         let mut out = Vec::new();
         for mut s in std::mem::take(&mut b.stmts) {
@@ -312,13 +315,13 @@ impl Lower<'_> {
         }
         b.stmts = out;
         if let Some(e) = &mut b.tail {
-            self.expr(e, want)?
+            self.expr_expected(e, expected)?
         }
         self.vars = saved;
         Ok(())
     }
     fn expr(&mut self, e: &mut Expr, want: Option<&TypeExpr>) -> Result<(), ParseError> {
-        self.expr_in_call(e, want, None)
+        self.expr_expected(e, self.expected_array(want, None))
     }
 
     fn literal_elem(
@@ -341,23 +344,29 @@ impl Lower<'_> {
         Ok(elem)
     }
 
-    fn expr_in_call(
-        &mut self,
-        e: &mut Expr,
+    fn expected_array(
+        &self,
         want: Option<&TypeExpr>,
         callee: Option<&str>,
-    ) -> Result<(), ParseError> {
-        let span = e.span();
+    ) -> Option<ExpectedArray> {
+        // Resolve at the call site before branch locals can shadow the callee.
         // A callee's T isn't in scope here. Keep the declared length and
         // infer the element type after lowering any array reads.
-        let expected = want
-            .and_then(|t| shape(&self.types.without_aliases(t)))
+        want.and_then(|t| shape(&self.types.without_aliases(t)))
             .map(|(n, t)| {
                 let infer = callee.is_some_and(|f| {
                     !self.vars.contains_key(f) && self.types.is_fn_type_param(f, &t)
                 });
                 (n, (!infer).then_some(t))
-            });
+            })
+    }
+
+    fn expr_expected(
+        &mut self,
+        e: &mut Expr,
+        expected: Option<ExpectedArray>,
+    ) -> Result<(), ParseError> {
+        let span = e.span();
         match e {
             Expr::Call { callee, args, .. } if callee == "$repeat" => {
                 let Expr::IntLit(count, _) = args[1].expr else {
@@ -412,7 +421,8 @@ impl Lower<'_> {
                     let ty = self
                         .types
                         .param_ty(callee, i, &|v| self.vars.get(v).cloned());
-                    self.expr_in_call(&mut a.expr, ty.as_ref(), Some(callee))?
+                    let expected = self.expected_array(ty.as_ref(), Some(callee));
+                    self.expr_expected(&mut a.expr, expected)?
                 }
             }
             Expr::TableIndex { table, key, .. } => {
@@ -511,12 +521,12 @@ impl Lower<'_> {
                 self.vars = saved;
             }
             Expr::Handle { body, arms, .. } => {
-                self.expr(body, want)?;
+                self.expr_expected(body, expected.clone())?;
                 for arm in arms {
                     let saved = self.vars.clone();
                     self.vars
                         .extend(arm.params.iter().map(|v| (v.clone(), None)));
-                    self.expr(&mut arm.body, want)?;
+                    self.expr_expected(&mut arm.body, expected.clone())?;
                     self.vars = saved;
                 }
             }
@@ -534,7 +544,7 @@ impl Lower<'_> {
                     if let Some(g) = &mut arm.guard {
                         self.expr(g, None)?;
                     }
-                    self.expr(&mut arm.body, want)?;
+                    self.expr_expected(&mut arm.body, expected.clone())?;
                     self.vars = saved;
                 }
             }
@@ -545,8 +555,8 @@ impl Lower<'_> {
                 ..
             } => {
                 self.expr(cond, None)?;
-                self.block(then_blk, want)?;
-                self.block(else_blk, want)?
+                self.block(then_blk, expected.clone())?;
+                self.block(else_blk, expected)?
             }
             _ => {
                 let mut result = Ok(());
