@@ -55,25 +55,48 @@ fn lex_string(text: str, open: u64) -> u64
     i + 1
 }
 
+fn integer_digit(b: u64) -> u64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 65 + 10; }
+    if b >= 97 && b <= 102 { return b - 97 + 10; }
+    16
+}
+
 fn lex_number(text: str, start: u64) -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let mut i = start;
+    let mut radix: u64 = 10;
+    if Str.byte_at(text, start) == 48 {
+        let prefix = Str.byte_at(text, start + 1);
+        if prefix == 120 || prefix == 88 { radix = 16; }
+        if prefix == 111 || prefix == 79 { radix = 8; }
+        if prefix == 98 || prefix == 66 { radix = 2; }
+        if radix != 10 { i += 2; }
+    }
     let mut value: u64 = 0;
     let mut b = Str.byte_at(text, i);
-    while is_digit_byte(b) || b == 95 {
-        if b != 95 {
-            let d = b - 48;
-            if value > (18446744073709551615 - d) / 10 {
-                refuse_at(start, "the integer does not fit in u64");
-            }
-            value = value * 10 + d;
+    if integer_digit(b) >= radix {
+        refuse_at(start, "expected a digit after the integer prefix");
+    }
+    while integer_digit(b) < radix {
+        let d = integer_digit(b);
+        if value > (18446744073709551615 - d) / radix {
+            refuse_at(start, "the integer does not fit in u64");
         }
+        value = value * radix + d;
         i += 1;
         b = Str.byte_at(text, i);
+        if b == 95 {
+            i += 1;
+            b = Str.byte_at(text, i);
+            if integer_digit(b) >= radix {
+                refuse_at(start, "place an underscore between two digits");
+            }
+        }
     }
-    if is_ident_start_byte(b) || (b == 46 && is_digit_byte(Str.byte_at(text, i + 1))) {
-        refuse_at(start, "only decimal integers are in the self-hosted subset");
+    if is_ident_cont_byte(b) || (b == 46 && is_digit_byte(Str.byte_at(text, i + 1))) {
+        refuse_at(start, "invalid integer literal");
     }
     add_token(21, start, i, value);
     i

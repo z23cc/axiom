@@ -31,6 +31,8 @@ struct Bounds { MAX: u64, MIN: u64 }
 fn main() -> u64 ensures |r| { r == 18446744073709551615 } {
     let b = new Bounds { MAX: 48, MIN: 6 };
     if b.MAX - b.MIN != 42 || U64.MIN != 0 { return 0; }
+    if 0xFFFF_ffff_FFFF_ffff != U64.MAX || 0X5C != 92 { return 0; }
+    if 0o52 != 42 || 0B10_1010 != 42 || 0b101010 != 0O52 { return 0; }
     let full = credit(U64.MAX - 1, 1);
     if full != U64.MAX { return 0; }
     credit(comptime(U64.MIN), full)
@@ -92,5 +94,13 @@ for name in overflow underflow; do
 done
 for name in local param result; do
     reject "$name" 3 "\`U64\` is a builtin module name"
+done
+for literal in 0x 0X_1 0xff_ 0x1__a 0x1g 0o8 0b12 1__0 0x10000000000000000; do
+    printf 'module malformed\nfn main() -> u64 { %s }\n' "$literal" > "$out/$literal.ax"
+    reject "$literal" 2 'malformed:2:20:'
+    # Stage 0 can represent wider literals before conversion to u64.
+    if [ -n "${AXIOM:-}" ] && [ "$literal" != 0x10000000000000000 ]; then
+        expect 1 'parse error' "$AXIOM" check "$out/$literal.ax"
+    fi
 done
 echo 'PASS unsigned limits, ledger credit and reserved bindings'

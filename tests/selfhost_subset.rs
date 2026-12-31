@@ -421,8 +421,8 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
     let rows = [
         // Tokens.
         (2, p("", "/* x */ 1"), "t:4:3: `/*` is not in"),
-        (2, p("", "0x10"), "t:4:3: only decimal integers"),
-        (2, p("", "let x = 1.5; 1"), "t:4:11: only decimal integers"),
+        (2, p("", "0x"), "t:4:3: expected a digit after the integer prefix"),
+        (2, p("", "let x = 1.5; 1"), "t:4:11: invalid integer literal"),
         (2, p("", "18446744073709551616"), "t:4:3: the integer does not fit in u64"),
         (2, p("", "let x = 'a'; 1"), "t:4:11: unknown character"),
         (2, p("", "let é = 1; 1"), "t:4:7: unknown character"),
