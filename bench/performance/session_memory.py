@@ -4,6 +4,7 @@ import argparse
 import json
 import subprocess
 from statistics import median
+from time import perf_counter_ns
 
 from session_incremental import expect, request
 
@@ -40,6 +41,7 @@ def sample(binary, count, drafts, location):
         for i in range(drafts):
             request(server, "begin", session=str(i))
         clean = rss()
+        start = perf_counter_ns()
         for i in range(drafts):
             reply = request(
                 server,
@@ -50,6 +52,7 @@ def sample(binary, count, drafts, location):
                 code=f"{{ {i + 1} }}",
             )
             expect(reply, ok=True)
+        patch_batch_ms = (perf_counter_ns() - start) / 1_000_000
         edited = rss()
         for i in range(drafts):
             expected = prefix + f"fn subtotal() -> u64 {{ {i + 1} }}\n"
@@ -61,7 +64,7 @@ def sample(binary, count, drafts, location):
         server.communicate(timeout=10)
         if server.returncode:
             raise RuntimeError("session process failed")
-    return clean, edited
+    return clean, edited, patch_batch_ms
 
 
 if __name__ == "__main__":
@@ -75,6 +78,11 @@ if __name__ == "__main__":
         action="store_true",
         help="only edit a small imported module alongside a large unchanged import",
     )
+    parser.add_argument(
+        "--timings",
+        action="store_true",
+        help="include median wall time for one sequential patch per draft, including stdio and validation, excluding setup, RSS and reads",
+    )
     args = parser.parse_args()
     if min(args.functions, args.drafts, args.rounds) < 1:
         parser.error("functions, drafts and rounds must be positive")
@@ -86,7 +94,8 @@ if __name__ == "__main__":
                     sample(args.binaries[index], args.functions, args.drafts, location)
                 )
         for binary, samples in zip(args.binaries, rows):
-            clean, edited = zip(*samples)
+            clean, edited, times = zip(*samples)
+            timing = {"patch_batch_ms": median(times)} if args.timings else {}
             print(
                 json.dumps(
                     {
@@ -97,6 +106,7 @@ if __name__ == "__main__":
                         "location": location,
                         "clean_kib": median(clean),
                         "edited_kib": median(edited),
+                        **timing,
                     }
                 )
             )
