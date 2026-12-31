@@ -23,6 +23,7 @@ pub(super) struct Counts {
 /// One run of the pass over a function.
 pub(super) struct Pass<'a> {
     pub(super) ip: &'a InterprocInfo,
+    pub(super) params: &'a [Param],
     pub(super) counts: &'a mut Counts,
 }
 
@@ -287,44 +288,87 @@ impl Scope<'_, '_> {
         self.temps.iter().rev().chain(owners).cloned().collect()
     }
 
-    // A call may stay in tail position across cleanup only when none of its
-    // arguments can reach an owner and no destructor can observe the reordering.
-    fn independent_call(&self, value: &Expr, owners: &[Owner]) -> bool {
+    /// Whether the argument, once evaluated, can outlive this function's owners.
+    fn independent_arg(&self, value: &Expr) -> bool {
+        let ip = self.pass.ip;
+        if is_constant(value) {
+            return true;
+        }
+        // Parameter names are unique after alpha renaming. A borrowed parameter
+        // still belongs to the caller unless its binding has been replaced.
+        if let Expr::Var(name, _) = peel_transparent(value) {
+            if !ip.handles.replaced.contains(name)
+                && self
+                    .pass
+                    .params
+                    .iter()
+                    .any(|p| p.name == *name && p.mode != ParamMode::Take)
+            {
+                return true;
+            }
+        }
+        let types = &ip.declared_types;
+        self.ty(value).is_some_and(|ty| {
+            !types.has_part(&ty, &|part| {
+                matches!(part, TypeExpr::Str | TypeExpr::Fn { .. })
+                    || types.is_container(part)
+                    || ip.kind_from_type(part).is_some()
+            })
+        })
+    }
+
+    fn save_before_drop(&mut self, value: &mut Expr, prefix: &str, span: Span) {
+        let name = self.new_name(prefix);
+        let expr = std::mem::replace(value, Expr::Var(name.clone(), span));
+        self.define(&name, None, expr, span);
+    }
+
+    /// Only the call itself can wait, and only when it cannot see a released
+    /// value or a user destructor. A mutable place must stay a place.
+    fn prepare_tail_call(&mut self, value: &mut Expr, owners: &[Owner], prefix: &str) -> bool {
         let Expr::Call { callee, args, .. } = value else {
             return false;
         };
         let ip = self.pass.ip;
-        let scalar = |e: &Expr| {
-            self.ty(e).is_some_and(|ty| {
-                let ty = ip.resolve_ty(&ty);
-                ty.is_numeric() || *ty == TypeExpr::Bool
-            })
+        let independent = |arg: &CallArg| {
+            (arg.mode != ParamMode::Mut || matches!(arg.expr, Expr::Var(..)))
+                && self.independent_arg(&arg.expr)
         };
-        ip.fn_names.contains(callee)
-            && args
-                .iter()
-                .all(|arg| scalar(&arg.expr) && scalar_expr(&arg.expr, &scalar))
-            && owners.iter().all(|(name, _)| {
-                self.vars
-                    .types
-                    .get(name)
-                    .is_some_and(|ty| !ip.declared_types.has_custom_drop(ty))
-            })
+        let invisible = |(name, _): &Owner| {
+            self.vars
+                .types
+                .get(name)
+                .is_some_and(|ty| !ip.declared_types.has_custom_drop(ty))
+        };
+        if !ip.fn_names.contains(callee)
+            || !args.iter().all(independent)
+            || !owners.iter().all(invisible)
+        {
+            return false;
+        }
+        // Read arguments left to right, including a variable that a later
+        // argument can reassign. The blocks inside them were processed by eval.
+        for arg in args {
+            let ready = match &arg.expr {
+                Expr::Var(name, _) => {
+                    arg.mode == ParamMode::Mut || !ip.handles.replaced.contains(name)
+                }
+                expr => is_constant(expr),
+            };
+            if !ready {
+                self.save_before_drop(&mut arg.expr, prefix, arg.span);
+            }
+        }
+        true
     }
 
-    /// Drops these owners after the value was calculated that leaves the block.
     fn leave(&mut self, value: Option<&mut Expr>, owners: &[Owner], prefix: &str, span: Span) {
         if let Some(value) = value {
-            if !owners.is_empty() && !is_constant(value) && !self.independent_call(value, owners) {
-                let name = self.new_name(prefix);
-                let result = Expr::Var(name.clone(), span);
-                self.out.push(Stmt::Let {
-                    mutable: false,
-                    name,
-                    ty: None,
-                    value: std::mem::replace(value, result),
-                    span,
-                });
+            if !owners.is_empty()
+                && !is_constant(value)
+                && !self.prepare_tail_call(value, owners, prefix)
+            {
+                self.save_before_drop(value, prefix, span);
             }
         }
         for owner in owners {

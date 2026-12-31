@@ -873,18 +873,6 @@ impl ScopedWalk for OwnerTypes<'_> {
     }
 }
 
-fn scalar_expr(expr: &Expr, scalar_var: &impl Fn(&Expr) -> bool) -> bool {
-    match expr {
-        Expr::Var(..) => scalar_var(expr),
-        Expr::IntLit(..) | Expr::BoolLit(..) | Expr::FloatLit(..) | Expr::UnitLit(_) => true,
-        Expr::Unary { expr, .. } => scalar_expr(expr, scalar_var),
-        Expr::Binary { lhs, rhs, .. } => {
-            scalar_expr(lhs, scalar_var) && scalar_expr(rhs, scalar_var)
-        }
-        _ => false,
-    }
-}
-
 // A closed scalar expression cannot create, move, or borrow a handle.
 // Keep this a whitelist: calls, indexing and new expression forms need the full pass.
 fn scalar_body(body: &Block, params: &[Param]) -> bool {
@@ -894,7 +882,18 @@ fn scalar_body(body: &Block, params: &[Param]) -> bool {
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Unit
         )
     }
-    let value = |expr: &Expr| scalar_expr(expr, &|_| true);
+    fn value(expr: &Expr) -> bool {
+        match expr {
+            Expr::Var(..)
+            | Expr::IntLit(..)
+            | Expr::BoolLit(..)
+            | Expr::FloatLit(..)
+            | Expr::UnitLit(_) => true,
+            Expr::Unary { expr, .. } => value(expr),
+            Expr::Binary { lhs, rhs, .. } => value(lhs) && value(rhs),
+            _ => false,
+        }
+    }
     params.iter().all(|p| scalar(&p.ty))
         && body.stmts.iter().all(|stmt| match stmt {
             Stmt::Let {
@@ -952,7 +951,7 @@ fn insert_drops(ip: &mut InterprocInfo, counts: &mut Counts, body: &mut Block, p
     ip.handles.types = owners.found;
 
     let mut vars = Vars::default();
-    let pass = &mut Pass { ip, counts };
+    let pass = &mut Pass { ip, counts, params };
     let mut owned = Vec::new();
     for p in params {
         vars.types.insert(p.name.clone(), p.ty.clone());

@@ -37,20 +37,73 @@ fn trace(items: &str, body: &str, events: &[&str], result: u64) {
 const MAP: &str = "let mut m = Map<u64, R>.new(); m.set(1, make(1));";
 const VEC: &str = "let mut v = Vec<R>.new(); v.push(make(1));";
 
-#[test]
-fn scalar_recursion_with_a_plain_vector_stays_a_native_tail_call() {
-    let source = "fn go(n: u64, acc: u64) -> u64 {
-        if n == 0 { return acc; }
+fn native_recursion(decl: &str, tail: &str, start: &str, expected: &str) {
+    let source = format!(
+        "{decl} -> u64 {{
+        if n == 0 {{ return acc; }}
         let v = [n, n + 1];
         let s = v.get(0) & 1;
-        go(n - 1, acc + s)
-    }
-    fn main() -> u64 { go(1000000, 0) }";
+        {tail}
+    }}
+    fn main() -> u64 {{ {start} }}"
+    );
     for &args in ALL {
         if args != ["run"] {
-            engines::runs(source, &[args], "500000");
+            engines::runs(&source, &[args], expected);
         }
     }
+}
+
+#[test]
+fn scalar_recursion_with_a_plain_vector_stays_a_native_tail_call() {
+    native_recursion(
+        "fn go(n: u64, acc: u64)",
+        "go(n - 1, acc + s)",
+        "go(1000000, 0)",
+        "500000",
+    );
+}
+
+#[test]
+fn native_recursion_with_a_nested_call_argument() {
+    native_recursion(
+        "fn step(a: u64) -> u64 { a + 1 }
+         fn go(n: u64, acc: u64)",
+        "go(n - 1, step(acc))",
+        "go(1000000, 0)",
+        "1000000",
+    );
+}
+
+#[test]
+fn native_recursion_with_a_string_parameter() {
+    native_recursion(
+        "fn go(t: str, n: u64, acc: u64)",
+        "go(t, n - 1, acc + s)",
+        r#"go("abc", 1000000, 0)"#,
+        "500000",
+    );
+}
+
+#[test]
+fn native_recursion_with_a_plain_struct_parameter() {
+    native_recursion(
+        "struct C { a: u64, b: u64 }
+         fn go(c: C, n: u64, acc: u64)",
+        "go(c, n - 1, acc + s)",
+        "go(new C { a: 1, b: 2 }, 1000000, 0)",
+        "500000",
+    );
+}
+
+#[test]
+fn native_recursion_with_a_conditional_argument() {
+    native_recursion(
+        "fn go(n: u64, acc: u64)",
+        "go(n - 1, if s == 1 { acc + 1 } else { acc })",
+        "go(1000000, 0)",
+        "500000",
+    );
 }
 
 #[test]
