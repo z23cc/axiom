@@ -130,3 +130,25 @@ fn main() -> u64 { pick(true, 42) + pick(false, 7) }";
     let (out, _) = support::cli(source, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 42"), "{out}");
 }
+
+#[test]
+fn pattern_shadow_is_reported_once_in_decreases_unused_generics_and_or_patterns() {
+    let generic = "fn f<T>(v: T, x: u64, n: u64) -> u64 { match x { n => 1 } }";
+    let with_option = format!("{generic}\nfn g() -> Option<u64> {{ Some(1) }}");
+    for item in [
+        "fn f(x: u64, n: u64) -> u64 decreases { match x { n => 1 } } { x }",
+        generic,
+        &with_option,
+        "fn f<T>(x: Option<T>, n: u64) -> u64 { match x { n => 1 } }",
+        "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (n, 0) | (n, 1) => n, _ => 0 } }",
+    ] {
+        let report = check(&format!("module m\n{item}"), 2);
+        let count = report["tier0_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "PATTERN_SHADOW")
+            .count();
+        assert_eq!(count, 1, "{item}\n{report}");
+    }
+}

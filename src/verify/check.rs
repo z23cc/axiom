@@ -130,6 +130,7 @@ struct ClosureCode {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
+    let shadows = patterns::shadowed_bindings(m);
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     let mut res = check_module_linked(&linked);
     // A wrong shorthand goes on as a value of some type, so an error at the same place repeats it.
@@ -139,6 +140,7 @@ pub fn check_module(m: &Module) -> CheckResult {
         |d: &Diagnostic| d.code.ends_with("TYPE_MISMATCH") && wrong.contains(&place(d));
     res.diagnostics.retain(|d| !is_repeated(d));
     res.diagnostics.splice(0..0, shorthand);
+    res.diagnostics.splice(0..0, shadows);
     check_effect_names(&linked, &mut res.diagnostics);
     // Not in `linked`: a program can have its own `Option`. First, because more errors follow from
     // the wrong one of the two.

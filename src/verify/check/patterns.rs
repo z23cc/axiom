@@ -38,27 +38,7 @@ impl Checker<'_> {
         let is_only = |only: TypeExpr| types.iter().all(|ty| **ty == only);
         let (kind, fits) = match pattern {
             Pattern::Wildcard => return,
-            Pattern::Bind(name) => {
-                // Compare with the scope before the arm, not bindings from another alternative.
-                if matched.env.contains_key(name) {
-                    self.error(
-                        "PATTERN_SHADOW",
-                        &f.name,
-                        span,
-                        format!(
-                            "bare pattern `{name}` hides an existing binding and matches any value"
-                        ),
-                        vec![
-                            format!(
-                                "use a fresh binding and compare it with `{name}` in an `if` guard"
-                            ),
-                            "to bind the value, choose a fresh name, or use `_` to ignore it"
-                                .into(),
-                        ],
-                    );
-                }
-                return self.bind_part(name, ty.clone(), matched, f, span, env);
-            }
+            Pattern::Bind(name) => return self.bind_part(name, ty.clone(), matched, f, span, env),
             Pattern::Tuple(parts) => {
                 return self.check_tuple_pattern(parts, ty, matched, f, span, env)
             }
@@ -251,4 +231,90 @@ impl Checker<'_> {
             | Pattern::Str(_) => {}
         }
     }
+}
+
+/// Binding roles are lexical. Check the source before specialization can
+/// discard an unused template or make several copies of the same arm.
+pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
+    use crate::opt::generic_fns::Env;
+    use crate::opt::scoped::ScopedWalk;
+
+    #[derive(Default)]
+    struct Shadows {
+        types: DeclaredTypes,
+        symbol: String,
+        errors: Vec<Diagnostic>,
+    }
+
+    fn conflicts<'a>(pattern: &'a Pattern, env: &Env, names: &mut BTreeSet<&'a str>) {
+        match pattern {
+            Pattern::Bind(name) if env.contains_key(name) => {
+                names.insert(name);
+            }
+            Pattern::Or(parts) | Pattern::Tuple(parts) => {
+                for part in parts {
+                    conflicts(part, env, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    impl ScopedWalk for Shadows {
+        fn types(&self) -> &DeclaredTypes {
+            &self.types
+        }
+
+        fn expr(&mut self, e: &mut Expr, env: &Env) {
+            if let Expr::Match { arms, .. } = e {
+                for arm in arms {
+                    let mut names = BTreeSet::new();
+                    conflicts(&arm.pattern, env, &mut names);
+                    for name in names {
+                        self.errors.push(Diagnostic {
+                            code: "PATTERN_SHADOW".into(),
+                            severity: "ERROR".into(),
+                            symbol: self.symbol.clone(),
+                            line: arm.span.line,
+                            col: arm.span.col,
+                            message: format!("bare pattern `{name}` hides an existing binding and matches any value"),
+                            suggestions: vec![
+                                format!("use a fresh binding and compare it with `{name}` in an `if` guard"),
+                                "to bind the value, choose a fresh name, or use `_` to ignore it".into(),
+                            ],
+                            auto_patches: vec![],
+                        });
+                    }
+                }
+            }
+            self.walk_expr(e, env);
+        }
+    }
+
+    let mut pass = Shadows::default();
+    for item in &m.items {
+        let functions = match item {
+            Item::Fn(f) => std::slice::from_ref(f),
+            Item::Impl(i) => i.methods.as_slice(),
+            Item::Test(t) => {
+                pass.symbol = format!("test::{}", t.name);
+                pass.block(&mut t.body.clone(), &Env::new());
+                continue;
+            }
+            Item::TypeAlias(t) => {
+                pass.symbol.clone_from(&t.name);
+                pass.expr(
+                    &mut t.predicate.clone(),
+                    &Env::from([("self".into(), None)]),
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        for f in functions {
+            pass.symbol.clone_from(&f.name);
+            pass.function(&mut f.clone());
+        }
+    }
+    pass.errors
 }
