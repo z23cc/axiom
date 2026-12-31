@@ -230,7 +230,7 @@ fn a_proven_function_keeps_its_runtime_checks() {
         fn main() -> u64 { apply(proven, BAD) }";
     // The refined parameter proves the precondition of `small`.
     let refined_caller = "
-        type Digit = u64 where self < 10
+        type Digit = u64 where self < 10;
         fn small(n: u64) -> u64 requires { n < 10 } { n * 2 }
         fn proven(n: Digit) -> u64 ensures |r| { r == r } { small(n) }
         fn apply(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
@@ -2256,8 +2256,8 @@ fn a_refined_parameter_type_is_a_precondition() {
     checks_at_entry(&[
         // The first condition guards the division in the second one.
         (
-            "type Port = u64 where self > 0
-             type Low = Port where 100 / self > 5
+            "type Port = u64 where self > 0;
+             type Low = Port where 100 / self > 5;
              fn open(p: Low) -> u64 { p +% 1 }
              fn main() -> u64 { apply(open, K) }",
             "4",
@@ -2266,8 +2266,8 @@ fn a_refined_parameter_type_is_a_precondition() {
             "(p > 0)",
         ),
         (
-            "type Port = u64 where self > 0
-             type Low = Port where 100 / self > 5
+            "type Port = u64 where self > 0;
+             type Low = Port where 100 / self > 5;
              fn open(p: Low) -> u64 { p +% 1 }
              fn main() -> u64 { apply(open, K) }",
             "4",
@@ -2276,7 +2276,7 @@ fn a_refined_parameter_type_is_a_precondition() {
             "((100 / p) > 5)",
         ),
         (
-            "type Port = u64 where self > 0
+            "type Port = u64 where self > 0;
              fn open(p: Port) -> u64 requires { 10 / p > 1 } { p }
              fn main() -> u64 { apply(open, K) }",
             "1",
@@ -2286,7 +2286,7 @@ fn a_refined_parameter_type_is_a_precondition() {
         ),
         // The condition binds the name of the parameter.
         (
-            "type Few = u64 where match self % 4 { 0 => true, let n => self < 50 }
+            "type Few = u64 where match self % 4 { 0 => true, let n => self < 50 };
              fn hold(n: Few) -> u64 { n +% 1 }
              fn main() -> u64 { apply(hold, K) }",
             "49",
@@ -2295,7 +2295,7 @@ fn a_refined_parameter_type_is_a_precondition() {
             "match (n % 4)",
         ),
         (
-            "type Port = u64 where self > 0
+            "type Port = u64 where self > 0;
              fn open(p: Tainted<Port>) -> u64 ensures |r| { r > 10 } {
                  let clean = sanitize(p);
                  if clean < 1000 { clean + 10 } else { 20 }
@@ -2308,14 +2308,14 @@ fn a_refined_parameter_type_is_a_precondition() {
         ),
     ]);
     a_direct_call_checks_at_entry(
-        "type Two = u64 where self < 2
+        "type Two = u64 where self < 2;
          fn pick<T>(a: T, i: Two) -> T { a }",
         ("", "pick(5, K)"),
         ("1", 5),
         ("2", "(i < 2)"),
     );
     a_direct_call_checks_at_entry(
-        "type Two = u64 where self < 2
+        "type Two = u64 where self < 2;
          struct Pair<T> { a: T }
          impl<T> Pair<T> { fn pick(self, i: Two) -> T { self.a } }",
         ("let pair = new Pair<u64> { a: 3 };", "pair.pick(K)"),
@@ -2353,16 +2353,16 @@ fn a_direct_call_checks_at_entry(
 fn a_type_parameter_hides_only_the_alias_with_its_name() {
     // `A` hides the alias in the parameter list, but not in the definition of `B`.
     a_direct_call_checks_at_entry(
-        "type A = u64 where self > 0
-         type B = A where self < 10
+        "type A = u64 where self > 0;
+         type B = A where self < 10;
          fn pick<A>(x: B, _tag: A) -> u64 ensures |r| { r > 100 } { x + 100 }",
         ("", "pick(K, 999)"),
         ("3", 103),
         ("0", "(x > 0)"),
     );
     a_direct_call_checks_at_entry(
-        "type A = u64 where self > 0
-         type B = A where self < 10
+        "type A = u64 where self > 0;
+         type B = A where self < 10;
          struct S<A> { base: A }
          impl<A> S<A> { fn pick(self, x: B, _tag: A) -> u64 { x +% 100 } }",
         ("let s = new S<u64> { base: 0 };", "s.pick(K, 0)"),
@@ -2379,7 +2379,7 @@ fn a_type_parameter_hides_only_the_alias_with_its_name() {
          fn main() -> u64 { let host = new Host { n: 20 }; host.go() }",
     ] {
         agree(
-            &format!("module entry\ntype T = u64 where self < 3\n{program}"),
+            &format!("module entry\ntype T = u64 where self < 3;\n{program}"),
             20,
         );
     }
@@ -2395,7 +2395,7 @@ fn a_wasm_export_checks_the_values_from_javascript() {
             20,
         ),
         (
-            "type Port = u64 where self > 0
+            "type Port = u64 where self > 0;
              fn price(port: Port) -> u64 { port +% 1 }",
             4,
             5,

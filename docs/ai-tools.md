@@ -42,6 +42,11 @@ Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
 
+## Type aliases
+
+End a type alias with a semicolon. Write `type Count = u64;` or
+`type Digit = u64 where self < 10;`. A newline does not end the alias.
+
 ## Function signatures and handlers
 
 End each function signature in a `trait` or `effect` with `;`, including

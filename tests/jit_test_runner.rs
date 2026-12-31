@@ -119,7 +119,7 @@ fn a_fault_that_only_jit_code_has_fails_the_test() {
 #[test]
 fn a_broken_precondition_fails_the_test_and_names_the_clause() {
     let source = r#"module entry
-        type Port = u64 where self > 0
+        type Port = u64 where self > 0;
         fn small(x: u64) -> u64 requires { x < 10 } { x * 2 }
         fn open(p: Port) -> u64 { p +% 1 }
         fn apply(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }

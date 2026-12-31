@@ -42,7 +42,7 @@ const FORMS: &[(&str, u64)] = &[
 ];
 
 const ITEMS: &str = "
-type Num = u64
+type Num = u64;
 struct P { a: T, n: u64 }
 struct D { a: T, b: T }
 struct Q { p: P, m: u64 }

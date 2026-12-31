@@ -54,7 +54,7 @@ fn verifier_rejects_undefined_return_values() {
 #[test]
 fn expanded_inliner_handles_early_return_plain_struct_methods_and_while_predicates() {
     let src = r#"module inl_expand
-type Port = u64 where self >= 1 && self <= 65535
+type Port = u64 where self >= 1 && self <= 65535;
 struct Vec2 { x: u64, y: u64 }
 fn is_small(n: u64) -> bool { n < 10 }
 fn safe_next_port(p: Port) -> Port {

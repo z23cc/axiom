@@ -201,13 +201,13 @@ b\t\"\\";
 }
 impl<T> Show for Box<T> { priv fn a(mut self, x: u64) uses { E } { } pub fn b(self : Box<T>) { } }
 impl (i64 | u64) { } impl (A | Vec<(B | C)>) for (u64, u64) { }
-type Nested = ((i64 | u64) | str) where true type Inner = Vec<str | (u64, u64) | (bool | str)> where true
+type Nested = ((i64 | u64) | str) where true; type Inner = Vec<str | (u64, u64) | (bool | str)> where true;
 trait Show { fn a(take self) -> u64 uses { Io };  fn b(self: Self, f: fn() -> (bool | str)); }
 enum Shape { Empty, Dot { priv x: u64, y: Key<T> }, A }
 durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: (T), b: Vec<(u64)> }
 extern fn puts(s: str) uses { }; extern fn quiet(); extern fn io() -> u64 uses { Io, Net };
 extern fn lib__labs(x: i64) -> i64 uses { } = labs; extern fn same() = same; extern fn other()=quiet;
-type Small = u64 where self < 10 type Alias = (u64, u64);
+type Small = u64 where self < 10; type Alias = (u64, u64);
 effect E { fn op(a: u64) -> u64; fn stop(); }
 test "the \"low\" \\ case" { } test ident { ?; }
 priv fn last() { } /* the end */ // of it"##;

@@ -307,7 +307,7 @@ impl Parser {
         } else {
             Expr::BoolLit(true, start)
         };
-        let _ = self.eat(&TokenKind::Semi);
+        self.expect(&TokenKind::Semi, "';' after type alias")?;
         Ok(RefinementTypeDef {
             name,
             base_ty,

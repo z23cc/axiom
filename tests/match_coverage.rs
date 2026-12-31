@@ -91,7 +91,7 @@ enum Valve { Shut, Open }
 enum Q { A { x: u64 }, S { s: str }, B }
 struct P { x: u64 }
 type Small = u64 where self < 10;
-type Name = str";
+type Name = str;";
 
 #[test]
 fn a_pattern_has_the_type_of_the_value() {

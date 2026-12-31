@@ -67,7 +67,7 @@ fn cached_calls_follow_body_edits_and_function_reordering() {
 fn a_cached_call_is_checked_against_the_edited_limit() {
     for callee in [
         "fn small(x: u64) -> u64 requires { x < LIMIT } { x * 2 }",
-        "type Small = u64 where self < LIMIT
+        "type Small = u64 where self < LIMIT;
          fn small(x: Small) -> u64 { x * 2 }",
     ] {
         let mut daemon = AxiomDaemonEngine::new();

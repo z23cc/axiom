@@ -1015,3 +1015,13 @@ fn main() -> u64 { handle E.read() with E { read() => 42 } }";
     ));
     agree(&printed, 42);
 }
+
+#[test]
+fn aliases_have_an_explicit_end() {
+    refused("module m\ntype A = u64\n§fn f() {}", "after type alias");
+    refused(
+        "module m\ntype A = u64 where self < 10 §type B = A;",
+        "after type alias",
+    );
+    parse_module("module m\ntype A = u64; type B = A where self < 10;").unwrap();
+}

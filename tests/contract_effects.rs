@@ -189,7 +189,7 @@ fn contracts_allow_reads_pure_calls_local_mutation_and_local_handlers() {
 }
 
 const FAILS: &str = "table T { n: u64 }
-type Flag = bool
+type Flag = bool;
 fn div(a: u64, b: u64) -> u64 fails { Zero } { if b == 0 { fail Zero; } a / b }
 fn half(x: u64) -> u64 { x / 2 }
 fn ok(x: u64) -> Flag { x > 1 }

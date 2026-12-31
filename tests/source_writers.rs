@@ -626,7 +626,7 @@ fn main() -> u64 { low(lib::half(9)) }
 fn a_patch_cannot_change_what_a_contract_calls() {
     let main = "module main
 import lib;
-type Small = u64 where is_small(self)
+type Small = u64 where is_small(self);
 struct S { limit: u64 }
 impl S { fn cap(self) -> u64 { under(9) } }
 fn is_small(x: u64) -> bool { x < 10 }
@@ -1160,7 +1160,7 @@ fn low() -> u64 ensures |res| { near(res), far(res) } { 100 }
 fn a_new_function_cannot_take_the_place_of_one_that_a_contract_calls() {
     let main = "module main
 import std_math;
-type T = i64 where max(self, 100) == self
+type T = i64 where max(self, 100) == self;
 fn low() -> T { 100 }
 ";
     for (function, is_allowed) in [

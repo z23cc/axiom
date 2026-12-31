@@ -13,8 +13,8 @@ struct P { s: str, n: u64, f: f64, i: i64 }
 struct Names { all: Vec<str>, n: u64 }
 struct Shop { prices: Vec<Price> }
 enum E { A { s: str }, B }
-type Name = str
-type Price = f64
+type Name = str;
+type Price = f64;
 fn p() -> P { new P { s: "six", n: 6, f: 1.5, i: -3 } }
 fn id(s: str) -> str { s }
 fn name() -> Name { "nine" }

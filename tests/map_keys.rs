@@ -312,7 +312,7 @@ fn a_row_is_read_with_a_key_of_its_table() {
 fn a_table_works_with_values_of_its_columns() {
     let items = format!(
         "{TABLES}
-         type Row = Key<U>
+         type Row = Key<U>;
          fn own(k: Key<U>) -> u64 uses {{ U }} {{ U[k].n }}
          fn row(k: Row) -> u64 uses {{ U }} {{ U[k].n }}
          fn any<K>(k: K) -> u64 uses {{ U }} {{ U[k].n }}"

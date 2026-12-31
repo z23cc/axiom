@@ -12,8 +12,8 @@ const TYPES: &str = "module m
 struct P { n: u64, m: u64 }
 struct H { v: Vec<u64>, w: Vec<str> }
 enum E { A { s: str }, B }
-type Name = str
-type Word = u64
+type Name = str;
+type Word = u64;
 type Small = u64 where self < 10;
 ";
 
@@ -103,7 +103,7 @@ struct Q { y: str }
 struct H { w: Vec<str>, f: Vec<f64> }
 enum E { A { w: Vec<str> }, B }
 impl P { fn first(self, v: Vec<str>) -> u64 { v[0].len() } }
-type Name = str
+type Name = str;
 fn texts(v: Vec<str>) -> u64 { v[0].len() }
 fn points(v: Vec<P>) -> u64 { v[0].x }
 fn total(v: Vec<f64>) -> u64 { if v[0] + v[1] == 3.0 { 1 } else { 0 } }
