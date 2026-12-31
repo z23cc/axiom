@@ -267,9 +267,9 @@ impl Checker<'_> {
             Expr::Var(name, span) => {
                 if let Some(info) = env.get(name).cloned() {
                     self.note_whole((name, &info), How::Reads, *span);
-                    if info.moved
+                    if !self.refuse_expired_element(name, info.binding_id, f, *span)
+                        && info.moved
                         && !in_contract
-                        && !self.refuse_expired_element(name, info.binding_id, f, *span)
                     {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
@@ -465,7 +465,10 @@ impl Checker<'_> {
             Expr::TableIndex { table, key, span } => {
                 let is_table = self.tables.contains_key(table);
                 if let Some(vinfo) = env.get(table).filter(|_| !is_table).cloned() {
-                    if vinfo.moved && !in_contract {
+                    if !self.refuse_expired_element(table, vinfo.binding_id, f, *span)
+                        && vinfo.moved
+                        && !in_contract
+                    {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
                             &f.name,
@@ -745,9 +748,10 @@ impl Checker<'_> {
                             operands.push(self.lend_operand(a, &ty, f, env));
                             gets.push((ty, Self::is_guess(e, env)));
                         }
-                        self.check_operands_stay(&operands, f);
-                        self.refuse_moved_closure(cinfo.binding_id, f, *span);
+                        let closure = (callee.as_str(), cinfo.binding_id);
+                        self.refuse_moved_closure(closure, f, *span);
                         if gets.len() != takes.len() {
+                            self.check_operands_stay(&operands, f);
                             self.error(
                                 "ARG_COUNT_MISMATCH",
                                 &f.name,
@@ -761,10 +765,10 @@ impl Checker<'_> {
                             );
                             return ret;
                         }
-                        let closure = (callee.as_str(), cinfo.binding_id);
-                        return self
-                            .call_closure(closure, &gets, f, active_tier, *span)
-                            .unwrap_or(ret);
+                        let found = self.call_closure(closure, &gets, f, active_tier, *span);
+                        // The closure can still read them after what it changes.
+                        self.check_operands_stay(&operands, f);
+                        return found.unwrap_or(ret);
                     }
                     self.error(
                         "UNKNOWN_FUNCTION",

@@ -15,7 +15,13 @@ impl Checker<'_> {
         self.check_handled_ops(effect, arms, span, f);
         let used = self.variables_in(body, &[], env);
         let handler = self.add_handler(effect, f);
+        let is_expired = |checker: &Self, var: usize| checker.moves.loans.is_expired(var);
+        let gone: BTreeSet<usize> = (env.values().map(|info| info.binding_id))
+            .filter(|var| is_expired(self, *var))
+            .collect();
+        let mut checked_arms = Vec::new();
         for arm in arms {
+            let reported = self.diagnostics.len();
             let ops = self.effects.get(effect).map(|def| &def.ops);
             let op = ops.and_then(|ops| ops.iter().find(|op| op.name == arm.op_name).cloned());
             if let Some(op) = op {
@@ -38,6 +44,7 @@ impl Checker<'_> {
                 let facts =
                     self.check_handler_arm(checked, &used, f, active_tier, env, in_contract);
                 self.add_arm(handler, &arm.op_name, &facts, arm.span);
+                checked_arms.push((arm, facts, self.diagnostics.len() == reported));
             }
         }
         let changes = self.changes.len();
@@ -47,6 +54,19 @@ impl Checker<'_> {
             checker.check_expr(body, f, active_tier, env, expected, in_contract)
         });
         self.handled_effects.pop();
+        for (arm, facts, _) in &checked_arms {
+            let name = format!("the handler of {effect}.{}", arm.op_name);
+            self.run_closure(&name, facts, f, arm.span);
+        }
+        // Each arm can run again after the body or an arm changed something.
+        for (arm, ..) in checked_arms.iter().filter(|(_, _, is_right)| *is_right) {
+            let used = self.variables_in(&arm.body, &arm.params, env);
+            let mut used = used.into_iter();
+            let expired = used.find(|(var, _)| is_expired(self, *var) && !gone.contains(var));
+            if let Some((var, name)) = expired {
+                self.refuse_expired_element(&name, var, f, arm.span);
+            }
+        }
         for arm in arms {
             let is_moved = |var: &usize| {
                 self.changes[changes..].contains(&(*var, true))
@@ -201,7 +221,6 @@ impl Checker<'_> {
                 )],
             );
         }
-        self.run_closure(&format!("the handler of {name}"), &facts, f, arm.span);
         facts
     }
 }

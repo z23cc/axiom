@@ -29,9 +29,10 @@ pub(super) struct Operand {
     name: Option<String>,
     mode: ParamMode,
     span: Span,
-    /// The variables that it shares its storage with, and whether each of them was moved.
+    /// The variables that it shares its storage with, and whether each of them was gone.
     roots: Vec<(Root, bool)>,
-    temporary: Option<usize>,
+    /// The variable that borrows an element without a name for the call, and how to call it.
+    temporary: Option<(usize, String)>,
 }
 
 impl Checker<'_> {
@@ -96,15 +97,23 @@ impl Checker<'_> {
         var.owned && !self.moves.borrowed.contains(&var.binding_id)
     }
 
-    /// Notes whether the value of a block or of an arm is only borrowed. Its variables are gone
-    /// when the expression around it asks.
-    pub(super) fn note_tail(&mut self, tail: &Expr, is_borrowed: bool) {
-        (self.borrowing_tails).insert(tail.span().place(), is_borrowed);
+    /// Notes what the value of a block or of an arm is, and whether it `is_borrowed`. Its variables,
+    /// those from `first` on, are gone when the expression around it asks.
+    pub(super) fn note_tail(
+        &mut self,
+        tail: &Expr,
+        is_borrowed: bool,
+        first: usize,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let held = self.held_after(tail, first, env);
+        let noted = Tail { is_borrowed, held };
+        self.tails.insert(tail.span().place(), noted);
     }
 
     fn tail_may_borrow(&self, tail: &Expr) -> bool {
-        let noted = self.borrowing_tails.get(&tail.span().place());
-        !Self::expr_always_terminates(tail) && noted.is_none_or(|borrows| *borrows)
+        let noted = self.tails.get(&tail.span().place());
+        !Self::expr_always_terminates(tail) && noted.is_none_or(|tail| tail.is_borrowed)
     }
 
     fn block_may_borrow(&self, block: &Block) -> bool {
@@ -347,16 +356,16 @@ impl Checker<'_> {
         let mut operand = self.operand_roots(value, ty, mode, env);
         // An unnamed element needs the same loan as a let binding until the
         // remaining operands have been evaluated.
-        if !operand.roots.is_empty()
-            && !matches!(value, Expr::Var(..))
-            && self.borrows_resource(ty)
+        if !matches!(value, Expr::Var(..))
             && self.is_borrowed(value, env)
+            && self.borrows_resource(ty)
         {
-            let id = self.new_var(ty.clone(), false, false, false).binding_id;
-            let sources = operand.roots.iter().map(|(root, _)| root.var);
-            self.moves.set_value(id, self.moves.aliases(sources));
-            self.element_borrows.insert(id);
-            operand.temporary = Some(id);
+            let held = self.held(value, env);
+            if !held.is_empty() {
+                let id = self.new_var(ty.clone(), false, false, false).binding_id;
+                self.lend_temporary(id, held);
+                operand.temporary = Some((id, fmt::format_expr(value)));
+            }
         }
         operand
     }
@@ -372,15 +381,15 @@ impl Checker<'_> {
             true => self.roots(value, env),
             false => Vec::new(),
         };
-        let was_moved = |root: Root| {
-            let moved = self.moves.moved.contains_key(&root.var);
-            (root, moved)
+        let was_gone = |root: Root| {
+            let gone = self.is_gone(root.var);
+            (root, gone)
         };
         Operand {
             name: expr_root_var(value),
             mode,
             span: value.span(),
-            roots: roots.into_iter().map(was_moved).collect(),
+            roots: roots.into_iter().map(was_gone).collect(),
             temporary: None,
         }
     }
@@ -413,22 +422,23 @@ impl Checker<'_> {
         self.operand(&arg.expr, ty, arg.mode, env)
     }
 
+    /// Whether the value of the variable `var` was moved, or can have ended with its container.
+    fn is_gone(&self, var: usize) -> bool {
+        self.moves.moved.contains_key(&var) || self.moves.loans.is_expired(var)
+    }
+
     /// Refuses a call whose `operands` lose what they hold while the call gets its other operands.
     pub(super) fn check_operands_stay(&mut self, operands: &[Operand], f: &FnDef) {
         for operand in operands {
-            if let Some(id) = operand.temporary {
-                let name = &operand.roots[0].0.name;
-                let expired = self.refuse_expired_element(name, id, f, operand.span);
-                self.moves.shared.remove_all_of(id);
-                self.moves.moved.remove(&id);
-                self.element_borrows.remove(&id);
+            if let Some((id, name)) = &operand.temporary {
+                let expired = self.refuse_expired_element(name, *id, f, operand.span);
+                self.moves.loans.remove(*id);
                 if expired {
                     continue;
                 }
             }
             let mut roots = operand.roots.iter();
-            let lost = roots
-                .find(|(root, was_moved)| !was_moved && self.moves.moved.contains_key(&root.var));
+            let lost = roots.find(|(root, was_gone)| !was_gone && self.is_gone(root.var));
             if let Some((root, _)) = lost {
                 let name = &root.name;
                 if self.refuse_expired_element(name, root.var, f, operand.span) {

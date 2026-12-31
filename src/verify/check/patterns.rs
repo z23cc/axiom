@@ -126,7 +126,7 @@ impl Checker<'_> {
         let mut var = self.new_part(ty);
         var.guessed = matched.guessed;
         var.unwritten_elems = matched.unwritten_elems;
-        self.note_value(&var, matched.value, f, matched.env);
+        self.note_value(&var, matched.value, Gets::Part, f, matched.env);
         self.bind(env, name, var, f, span);
     }
 

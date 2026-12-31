@@ -83,7 +83,7 @@ impl Checker<'_> {
             }
             let is_borrowed =
                 !Self::moves_out_of_variant(arm) && self.is_borrowed(&arm.body, &arm_env);
-            self.note_tail(&arm.body, is_borrowed);
+            self.note_tail(&arm.body, is_borrowed, first_bound, &arm_env);
             if !expr_always_leaves(&arm.body) {
                 paths.push(std::mem::take(&mut self.moves));
             }
@@ -238,9 +238,6 @@ impl Checker<'_> {
                                 vec![],
                             );
                         }
-                        let closure = self.new_var(param.ty.clone(), false, false, false);
-                        self.note_value(&closure, &arg.expr, f, env);
-                        closures.push((closure.binding_id, *cspan));
                         let mut cenv = self.captured_env(env);
                         for (pn, pty) in params.iter().zip(gets) {
                             let vi = self.new_var(pty, false, false, false);
@@ -257,6 +254,9 @@ impl Checker<'_> {
                             is_known.then_some(&expected),
                             in_contract,
                         );
+                        let closure = self.new_var(param.ty.clone(), false, false, false);
+                        self.note_value(&closure, &arg.expr, Gets::Value, f, env);
+                        closures.push(("closure".to_string(), closure.binding_id, *cspan));
                         self.check_callback(("this closure", &facts), place, f, *cspan);
                         operands.push(Self::callback_operand(&facts, *cspan));
                         if !self.takes(fret, &bty, type_params, &mut generic_subst) {
@@ -276,7 +276,7 @@ impl Checker<'_> {
                     }
                     Expr::Var(vn, vspan) => {
                         if let Some(vinfo) = env.get(vn).cloned() {
-                            closures.push((vinfo.binding_id, *vspan));
+                            closures.push((vn.clone(), vinfo.binding_id, *vspan));
                             if let TypeExpr::Fn {
                                 params: vp,
                                 ret: vr,
@@ -541,18 +541,12 @@ impl Checker<'_> {
         self.check_operands_stay(&operands, f);
         self.check_lent_unchanged(call_name, args, &changed, f, env);
         for arg in args.iter().filter(|arg| arg.mode == ParamMode::Mut) {
-            if let Some(name) = expr_root_var(&arg.expr) {
-                self.end_element_borrows(
-                    &name,
-                    &format!("{call_name}(mut {})", fmt::format_expr(&arg.expr)),
-                    arg.span,
-                    env,
-                );
-            }
+            let what = format!("{call_name}(mut {})", fmt::format_expr(&arg.expr));
+            self.change_container(&arg.expr, true, &what, arg.span, env);
         }
         // The function runs the closures after all arguments have their values.
-        for (closure, span) in closures {
-            self.refuse_moved_closure(closure, f, span);
+        for (name, closure, span) in closures {
+            self.refuse_moved_closure((&name, closure), f, span);
         }
         // Verify trait bounds on generic function calls!
         for (tp, req_trait) in &target_fn.type_bounds {

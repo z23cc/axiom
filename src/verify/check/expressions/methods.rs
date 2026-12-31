@@ -420,9 +420,9 @@ impl Checker<'_> {
                         );
                         return TypeExpr::Unit;
                     }
-                    if vinfo.moved
+                    if !self.refuse_expired_element(other, vinfo.binding_id, f, *span)
+                        && vinfo.moved
                         && !in_contract
-                        && !self.refuse_expired_element(other, vinfo.binding_id, f, *span)
                     {
                         self.error(
                                     "AFFINE_USE_AFTER_MOVE",
@@ -1011,14 +1011,8 @@ impl Checker<'_> {
             in_contract,
         );
         if mode == ParamMode::Mut {
-            if let Some(root) = root {
-                self.end_element_borrows(
-                    &root,
-                    &format!("{}.{method}", fmt::format_expr(receiver)),
-                    span,
-                    env,
-                );
-            }
+            let what = format!("{}.{method}", fmt::format_expr(receiver));
+            self.change_container(receiver, true, &what, span, env);
         }
         result
     }

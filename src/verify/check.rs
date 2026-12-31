@@ -9,6 +9,7 @@ mod expressions;
 mod impls;
 mod jumps;
 mod lending;
+mod loans;
 mod maps;
 mod match_coverage;
 mod names;
@@ -44,6 +45,7 @@ use crate::verify::{
 pub(crate) use arenas::unsafe_arenas;
 use effects::{ClosureFacts, ClosureFrame, ClosureRun, RunKey};
 use jumps::Body;
+use loans::{Gets, Held, Loans};
 use ownership::{Goes, Operand, Owner};
 use patterns::Matched;
 use races::How;
@@ -502,7 +504,6 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         kept: BTreeSet::new(),
         replacements: Default::default(),
         lent: BTreeSet::new(),
-        element_borrows: BTreeSet::new(),
         params: BTreeSet::new(),
         in_contract: false,
         contract_from: 0,
@@ -514,7 +515,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         loop_depth: 0,
         next_binding_id: 1,
         moves: Moves::default(),
-        borrowing_tails: BTreeMap::new(),
+        tails: BTreeMap::new(),
         changes: Vec::new(),
         parallel: 0,
         tasks: 0,
@@ -525,6 +526,8 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         handlers: Vec::new(),
         loop_exits: LoopExits::default(),
         closure_code: BTreeMap::new(),
+        closure_changes: BTreeMap::new(),
+        closures_made: BTreeMap::new(),
         spawned_closures: BTreeSet::new(),
         diagnostics: Vec::new(),
         holes: Vec::new(),
@@ -891,8 +894,6 @@ struct Checker<'m> {
     replacements: lending::Replacements,
     /// The variables that hold what the caller of the function only lent to it.
     lent: BTreeSet<usize>,
-    /// Named and temporary bindings whose resource stays with its container.
-    element_borrows: BTreeSet<usize>,
     /// The parameters of the function.
     params: BTreeSet<usize>,
     /// Whether the code is a part of a contract, also inside of its blocks and closures.
@@ -911,8 +912,8 @@ struct Checker<'m> {
     loop_depth: usize,
     next_binding_id: usize,
     moves: Moves,
-    /// By the place of the value of a block or an arm: whether it is only borrowed.
-    borrowing_tails: BTreeMap<(usize, usize, usize, usize), bool>,
+    /// By the place of the value of a block or an arm.
+    tails: BTreeMap<(usize, usize, usize, usize), Tail>,
     /// The variables that the code so far changed or moved, in this order, and whether it moved them.
     changes: Vec<(usize, bool)>,
     /// How many blocks around the code run at the same time as other code, and how many of these are
@@ -931,6 +932,10 @@ struct Checker<'m> {
     loop_exits: LoopExits,
     /// By the binding id of the variable that holds the closure.
     closure_code: BTreeMap<usize, Rc<ClosureCode>>,
+    /// What each of these closures can change when it runs.
+    closure_changes: BTreeMap<usize, BTreeSet<loans::Change>>,
+    /// By the place of its body: what a closure borrows and changes.
+    closures_made: BTreeMap<(usize, usize, usize, usize), Held>,
     /// The closures already looked into for one use of a closure in a `spawn` block.
     spawned_closures: BTreeSet<usize>,
     diagnostics: Vec<Diagnostic>,
@@ -938,10 +943,16 @@ struct Checker<'m> {
     hole_counter: usize,
 }
 
+/// What a block or an arm gives to the code around it.
+struct Tail {
+    /// Whether something else owns it.
+    is_borrowed: bool,
+    held: Held,
+}
+
 #[derive(Clone, PartialEq)]
 struct Move {
     line: usize,
-    invalidated_by: Option<Rc<str>>,
     /// The value was moved by its name in this variable, not by the name in another one.
     direct: bool,
 }
@@ -956,6 +967,7 @@ struct Moves {
     shared: Pairs,
     /// The variables that an assignment gave a value which another one owns.
     borrowed: BTreeSet<usize>,
+    loans: Loans,
 }
 
 /// Pairs of variables. `b` is a bit at `(a, b / 64)` and `a` is one at `(b, a / 64)`, because the
@@ -1008,6 +1020,13 @@ impl Pairs {
     }
 }
 
+/// The code of a `while` that runs before each turn, and once more after the last one.
+struct LoopHead<'a, C> {
+    cond: &'a Expr,
+    /// Checks the condition and the contract of the loop.
+    check: &'a dyn Fn(&mut C, &mut BTreeMap<String, VarInfo>),
+}
+
 /// The moves on each path that jumps out of the body of the current loop.
 #[derive(Default)]
 struct LoopExits {
@@ -1037,19 +1056,11 @@ impl Moves {
 
     /// Moves the value of `var` away from all variables that share it.
     fn move_value(&mut self, var: usize, line: usize) {
-        let direct = Move {
-            line,
-            direct: true,
-            invalidated_by: None,
-        };
+        let direct = Move { line, direct: true };
         self.moved.entry(var).or_insert(direct).direct = true;
         for other in self.shared.others(var) {
             let direct = false;
-            self.moved.entry(other).or_insert(Move {
-                line,
-                direct,
-                invalidated_by: None,
-            });
+            (self.moved.entry(other)).or_insert(Move { line, direct });
         }
     }
 
@@ -1068,6 +1079,7 @@ impl Moves {
         }
         self.shared.join(&other.shared);
         self.borrowed.extend(&other.borrowed);
+        self.loans.join(&other.loans);
     }
 
     /// What the next turn of a loop starts with after this one, for the variables `outer` from
@@ -1079,6 +1091,7 @@ impl Moves {
             moved: moved.map(|(var, m)| (*var, m.clone())).collect(),
             shared: self.shared.among(outer),
             borrowed: self.borrowed.intersection(outer).copied().collect(),
+            loans: self.loans.among(outer),
         }
     }
 }
@@ -1168,6 +1181,7 @@ impl Checker<'_> {
         &mut self,
         var: &VarInfo,
         value: &Expr,
+        gets: Gets,
         f: &FnDef,
         env: &BTreeMap<String, VarInfo>,
     ) {
@@ -1177,6 +1191,7 @@ impl Checker<'_> {
         } else {
             self.note_borrow(var.binding_id..var.binding_id + 1, value, env);
         }
+        self.note_loans(var, value, gets, env);
         let borrows = |ty| self.is_owned_heap_handle_ty(ty) || closure_sig(ty).is_some();
         if !borrows(&var.ty) {
             return;
@@ -1191,17 +1206,9 @@ impl Checker<'_> {
             let captured = captured.filter(|source| borrows(&source.ty));
             sources.extend(captured.map(|source| source.binding_id));
         }
-        let closure = closure_sig(&var.ty).is_some();
-        // Only direct captures carry a loan. Capturing the container itself
-        // lets the closure read a fresh element when it runs.
-        if (!var.owned && self.borrows_resource(&var.ty))
-            || (closure && sources.iter().any(|id| self.element_borrows.contains(id)))
-        {
-            self.element_borrows.insert(var.binding_id);
-        }
         let mut others = self.moves.aliases(sources);
         // Nothing moves a closure, so two of them do not have to know each other.
-        if closure {
+        if closure_sig(&var.ty).is_some() {
             others.retain(|other| !self.closure_code.contains_key(other));
         }
         self.moves.set_value(var.binding_id, others);
@@ -1253,8 +1260,13 @@ impl Checker<'_> {
     }
 
     /// Refuses to run a closure when a value that it borrows is gone. `closure` is its binding id.
-    pub(super) fn refuse_moved_closure(&mut self, closure: usize, f: &FnDef, span: Span) {
-        if self.refuse_expired_element("closure", closure, f, span) {
+    pub(super) fn refuse_moved_closure(
+        &mut self,
+        (name, closure): (&str, usize),
+        f: &FnDef,
+        span: Span,
+    ) {
+        if self.refuse_expired_element(name, closure, f, span) {
             return;
         }
         if let Some(Move { line, .. }) = self.moves.moved.get(&closure) {
@@ -1328,6 +1340,7 @@ impl Checker<'_> {
     ) -> (TypeExpr, ClosureFacts) {
         let before = self.diagnostics.len();
         let moves = self.moves.clone();
+        let loans = self.captured_loans(body, &env);
         self.keep(body);
         let (ty, facts) = self.in_closure(|checker| {
             checker.in_value_body(("a closure", expected), body, f, |checker| {
@@ -1337,6 +1350,7 @@ impl Checker<'_> {
         });
         // What it assigns to a variable that it captures changes only its own copy.
         self.moves = moves;
+        self.note_closure(body, loans, &facts);
         let in_body = self.diagnostics.len();
         self.check_gives(body, &ty, Goes::Out("from this closure"), f, &env);
         for (nth, d) in self.diagnostics.iter_mut().enumerate().skip(before) {
@@ -1518,11 +1532,12 @@ impl Checker<'_> {
                 .push(tr.clone());
         }
         self.moves = Moves::default();
-        self.borrowing_tails.clear();
+        self.tails.clear();
         self.closure_code.clear();
         self.closure_runs.clear();
+        self.closure_changes.clear();
+        self.closures_made.clear();
         self.lent.clear();
-        self.element_borrows.clear();
         self.kept.clear();
         self.params.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
@@ -1648,12 +1663,33 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks the `body` of a loop, which sees the variables of `body_env`. A `while` has a `cond`,
-    /// which is checked already. Before the loop there were the variables of `outer`, with the
-    /// values of `before`.
+    /// Checks the `head` of a loop again, after a turn that ends with `moves`. Reports nothing, but
+    /// gives what is refused only now, and the moves after the head.
+    fn check_next_head(
+        &mut self,
+        head: &LoopHead<'_, Self>,
+        moves: Moves,
+        outer: &BTreeMap<String, VarInfo>,
+    ) -> (Vec<Diagnostic>, Moves) {
+        if moves.loans.is_empty() {
+            return (Vec::new(), moves);
+        }
+        let before = std::mem::replace(&mut self.moves, moves);
+        let (used, holes) = (self.used.len(), self.hole_counter);
+        let mut env = outer.clone();
+        let ((), mut found) = self.quietly(|checker| (head.check)(checker, &mut env));
+        found.retain(|d| d.code == "DROP_EXPIRED_BORROW");
+        self.used.truncate(used);
+        self.hole_counter = holes;
+        (found, std::mem::replace(&mut self.moves, before))
+    }
+
+    /// Checks the `body` of a loop, which sees the variables of `body_env`. A `while` has a `head`,
+    /// which is checked already for the first turn. Before the loop there were the variables of
+    /// `outer`, with the values of `before`.
     fn check_loop_body(
         &mut self,
-        cond: Option<&Expr>,
+        head: Option<LoopHead<'_, Self>>,
         body: &Block,
         f: &FnDef,
         active_tier: Tier,
@@ -1671,6 +1707,8 @@ impl Checker<'_> {
         let used = self.used.len();
         self.loop_depth += 1;
         let outer_vars = outer.values().map(|var| var.binding_id).collect();
+        // The last time that the head runs, no turn follows.
+        let mut last_head = None;
         let (next_turn, breaks) = loop {
             let start = self.moves.clone();
             let mut env = body_env.clone();
@@ -1681,7 +1719,13 @@ impl Checker<'_> {
             let next_turn = Moves::after_paths(exits.continues.into_iter().chain(end));
             let mut next = start.clone();
             if let Some(moves) = &next_turn {
-                next.join(&moves.for_next_turn(&outer_vars));
+                let mut moves = moves.for_next_turn(&outer_vars);
+                if let Some(head) = &head {
+                    let (found, after) = self.check_next_head(head, moves.clone(), outer);
+                    moves.join(&after.for_next_turn(&outer_vars));
+                    last_head = Some((found, after));
+                }
+                next.join(&moves);
             }
             if next == start {
                 break (next_turn, exits.breaks);
@@ -1705,21 +1749,32 @@ impl Checker<'_> {
                     vec!["make a new value for the next turn".into()],
                 );
             }
+            let cond = head.as_ref().map(|head| head.cond);
             self.check_loop_moves(cond, body, f, outer, &moves);
             self.moves.join(&moves);
             // A for-in snapshot still needs its borrowed elements on the next turn.
             // Paths ending in break or return do not reach this point.
             for (name, var) in body_env {
-                if !outer_vars.contains(&var.binding_id)
-                    && self.element_borrows.contains(&var.binding_id)
-                {
-                    self.refuse_expired_element(name, var.binding_id, f, body.span);
+                if !outer_vars.contains(&var.binding_id) {
+                    self.refuse_next_element(name, var.binding_id, f, body.span);
                 }
             }
+        }
+        if let Some((found, after)) = last_head {
+            for d in found {
+                let is_same =
+                    |old: &Diagnostic| (&old.code, old.line, old.col) == (&d.code, d.line, d.col);
+                if !self.diagnostics.iter().any(is_same) {
+                    self.diagnostics.push(d);
+                }
+            }
+            self.moves.loans.join(&after.loans);
         }
         for path in breaks.iter().chain([&no_turn]) {
             self.moves.join(path);
         }
+        // The variables of the last turn are gone.
+        self.moves.loans = self.moves.loans.among(&outer_vars);
     }
 
     /// Refuses the `moves` in the `body` of a loop that are not possible in the next turn, too. The
@@ -1777,6 +1832,7 @@ impl Checker<'_> {
         expected_tail: Option<&TypeExpr>,
         prefix: usize,
     ) -> TypeExpr {
+        let first = self.next_binding_id;
         // Replay binding identities and borrow facts at their current spans.
         // Only identical, explicitly typed immutable scalar lets reach here.
         for stmt in &blk.stmts[..prefix] {
@@ -1791,19 +1847,21 @@ impl Checker<'_> {
                 unreachable!("invalid scalar prefix");
             };
             let vi = self.new_var(ty.clone(), false, false, true);
-            self.note_value(&vi, value, f, env);
+            self.note_value(&vi, value, Gets::Value, f, env);
             self.bind(env, name, vi, f, *span);
         }
         for stmt in &blk.stmts[prefix..] {
             self.check_stmt(stmt, f, active_tier, env);
         }
-        if let Some(ref tail) = blk.tail {
+        let ty = if let Some(ref tail) = blk.tail {
             let ty = self.check_expr(tail, f, active_tier, env, expected_tail, false);
-            self.note_tail(tail, self.is_borrowed(tail, env));
+            self.note_tail(tail, self.is_borrowed(tail, env), first, env);
             ty
         } else {
             TypeExpr::Unit
-        }
+        };
+        self.moves.loans.end(&|var| var >= first);
+        ty
     }
 
     fn check_effect_and_tier_for_table(

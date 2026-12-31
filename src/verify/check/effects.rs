@@ -11,6 +11,8 @@ pub(super) struct ClosureFacts {
     pub(super) changes: BTreeMap<usize, String>,
     /// The containers that it captures and the tables that it uses.
     pub(super) used: BTreeSet<races::Use>,
+    /// The changes of outer containers that can drop their elements.
+    pub(super) drops: BTreeSet<loans::Change>,
     pub(super) performs: performed::Performs,
 }
 
@@ -33,12 +35,16 @@ pub(super) struct ClosureFrame {
     first_id: usize,
     /// The names in the closure for parts of these variables.
     borrows: BTreeSet<usize>,
-    facts: ClosureFacts,
+    pub(super) facts: ClosureFacts,
 }
 
 impl ClosureFrame {
     pub(super) fn is_captured(&self, var: usize) -> bool {
-        var < self.first_id || self.borrows.contains(&var)
+        self.is_outside(var) || self.borrows.contains(&var)
+    }
+
+    pub(super) fn is_outside(&self, var: usize) -> bool {
+        var < self.first_id
     }
 }
 
@@ -194,6 +200,7 @@ impl Checker<'_> {
         for (var, name) in &facts.changes {
             self.note_change(*var, name);
         }
+        self.change_places(facts.drops.clone());
         self.note_facts(facts, span);
     }
 
@@ -212,6 +219,9 @@ impl Checker<'_> {
             if gets.iter().any(|(ty, _)| self.shares_storage(ty)) {
                 self.refuse_one_of_several(name, "what it does with this value", f, span);
             }
+            // Something can borrow from a container after the closures were made.
+            let changes = self.closure_changes.get(&closure).cloned();
+            self.change_places(changes.unwrap_or_default());
             return None;
         };
         let run = self.check_run((name, closure), &code, gets, f, active_tier, span);
@@ -260,9 +270,12 @@ impl Checker<'_> {
             }
         }
         let in_contract = self.in_contract;
+        // The call checks what the closure borrows.
+        let expired = self.moves.loans.set_expired(Default::default());
         let ((ret, facts), found) = self.quietly(|checker| {
             checker.check_closure_body(&code.body, f, active_tier, env, None, in_contract)
         });
+        self.moves.loans.set_expired(expired);
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         for d in found {
             if !self.diagnostics.iter().any(|old| place(old) == place(&d)) {

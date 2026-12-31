@@ -123,7 +123,7 @@ impl Checker<'_> {
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
                 vi.guessed = guessed;
                 vi.unwritten_elems = ty.is_none() && self.has_unwritten_elems(value, env);
-                self.note_value(&vi, value, f, env);
+                self.note_value(&vi, value, Gets::Value, f, env);
                 self.bind(env, name, vi, f, *span);
             }
             Stmt::Assign {
@@ -200,7 +200,9 @@ impl Checker<'_> {
                         span: fspan,
                     } => {
                         if let Some(info) = env.get(base).cloned() {
-                            if info.moved {
+                            if !self.refuse_expired_element(base, info.binding_id, f, *fspan)
+                                && info.moved
+                            {
                                 self.error(
                                     "AFFINE_USE_AFTER_MOVE",
                                     &f.name,
@@ -276,7 +278,9 @@ impl Checker<'_> {
                         let key = (index.as_ref(), KeyUse::Stored);
                         self.check_index(key, container.as_ref(), f, active_tier, env, false);
                         if let Some(vinfo) = env.get(base).cloned() {
-                            if vinfo.moved {
+                            if !self.refuse_expired_element(base, vinfo.binding_id, f, *ispan)
+                                && vinfo.moved
+                            {
                                 self.error(
                                     "AFFINE_USE_AFTER_MOVE",
                                     &f.name,
@@ -354,13 +358,14 @@ impl Checker<'_> {
                 }
                 self.check_operands_stay(base.as_slice(), f);
                 match target {
-                    LValue::Var(name, _) if self.is_container_ty(&target_ty) => {
-                        self.end_element_borrows(name, &format!("{name} = ..."), *span, env)
-                    }
+                    LValue::Var(name, _) => self.replace_value(name, *span, env),
                     LValue::Index { base, .. } => {
-                        self.end_element_borrows(base, &format!("{base}[...] = ..."), *span, env)
+                        let what = format!("{base}[...] = ...");
+                        let base = Expr::Var(base.clone(), *span);
+                        self.change_container(&base, false, &what, *span, env);
                     }
-                    _ => {}
+                    // An owned field cannot get another value.
+                    LValue::Field { .. } | LValue::TableField { .. } => {}
                 }
                 if closure_sig(self.resolve_alias(&target_ty)).is_some() {
                     // What a call runs must be known at the call.
@@ -417,7 +422,7 @@ impl Checker<'_> {
                 if let LValue::Var(name, _) = target {
                     if let Some(info) = env.get(name).cloned() {
                         let borrows = self.is_borrowed(value, env);
-                        self.note_value(&info, value, f, env);
+                        self.note_value(&info, value, Gets::Value, f, env);
                         if borrows && self.is_owned_heap_handle_ty(&info.ty) {
                             self.moves.borrowed.insert(info.binding_id);
                         }
@@ -520,24 +525,28 @@ impl Checker<'_> {
             } => {
                 let outer = env.clone();
                 let before = self.moves.clone();
-                let cty = self.check_expr(cond, f, active_tier, env, Some(&TypeExpr::Bool), false);
-                if cty != TypeExpr::Bool {
-                    self.error(
-                        "COND_NOT_BOOL",
-                        &f.name,
-                        cond.span(),
-                        format!("while condition must be bool, found {}", cty.display()),
-                        self.unlabel_advice(&cty),
-                    );
-                }
-                for inv in invariants {
-                    self.check_condition("invariant", inv, f, active_tier, env);
-                }
-                if let Some(dec) = decreases {
-                    self.check_decreases("loop", dec, f, active_tier, env);
-                }
-                let cond = Some(cond);
-                self.check_loop_body(cond, body, f, active_tier, env, (&outer, &before));
+                let head = |checker: &mut Self, env: &mut BTreeMap<String, VarInfo>| {
+                    let bool = Some(&TypeExpr::Bool);
+                    let cty = checker.check_expr(cond, f, active_tier, env, bool, false);
+                    if cty != TypeExpr::Bool {
+                        checker.error(
+                            "COND_NOT_BOOL",
+                            &f.name,
+                            cond.span(),
+                            format!("while condition must be bool, found {}", cty.display()),
+                            checker.unlabel_advice(&cty),
+                        );
+                    }
+                    for inv in invariants {
+                        checker.check_condition("invariant", inv, f, active_tier, env);
+                    }
+                    if let Some(dec) = decreases {
+                        checker.check_decreases("loop", dec, f, active_tier, env);
+                    }
+                };
+                head(self, env);
+                let head = LoopHead { cond, check: &head };
+                self.check_loop_body(Some(head), body, f, active_tier, env, (&outer, &before));
                 self.sync_env_moved(env);
             }
             Stmt::ForIn {
@@ -571,7 +580,7 @@ impl Checker<'_> {
                 let mut vi = self.new_var(elem_ty, false, false, owned);
                 vi.guessed = Self::is_guess(iter, env);
                 vi.unwritten_elems = self.has_unwritten_elems(iter, env);
-                self.note_value(&vi, iter, f, env);
+                self.note_value(&vi, iter, Gets::Element, f, env);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));
                 self.sync_env_moved(env);
@@ -670,6 +679,9 @@ impl Checker<'_> {
                         );
                     }
                 }
+                // Each turn can change a container, but that moves nothing.
+                let outer = |var| env.values().any(|info| info.binding_id == var);
+                self.moves.loans.join_expired(&after.loans, outer);
             }
             Stmt::Parallel { body, span } => {
                 self.check_branches(body, f, active_tier, env, *span);
