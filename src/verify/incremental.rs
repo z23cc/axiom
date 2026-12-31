@@ -173,6 +173,9 @@ pub struct IncrementalDb {
     last_full_hashes: Arc<BTreeMap<String, String>>,
     // Disk entries alone never describe a checked snapshot.
     last_complete: bool,
+    // A source AST is a valid comparison base only if checking it required
+    // neither stdlib injection nor constructor desugaring.
+    checked_as_written: bool,
 }
 
 const CACHED_NOTE: &str = "CACHED: proof certificate reused in 0ms";
@@ -382,7 +385,8 @@ impl IncrementalDb {
         m: &Module,
         previous: Option<&Module>,
     ) -> Result<CheckOutcome, Box<CheckResult>> {
-        let (tier0, linked) = crate::check::check_edit(m, previous);
+        let (tier0, linked) =
+            crate::check::check_edit(m, previous.filter(|_| self.checked_as_written));
         if tier0.has_errors() {
             return Err(Box::new(tier0));
         }
@@ -395,6 +399,8 @@ impl IncrementalDb {
         linked: std::borrow::Cow<'_, Module>,
     ) -> CheckOutcome {
         self.source = None;
+        self.checked_as_written =
+            !tier0.has_errors() && matches!(linked, std::borrow::Cow::Borrowed(_));
         let m = &*concrete_from_linked(linked);
         let keys = proof_keys(m);
         let hex_by_name = |pick: fn(&crate::frontend::fn_key::FnKey) -> Digest| {
@@ -530,6 +536,25 @@ mod current_proofs {
             assert_eq!(report.tier0.has_errors(), invalid);
             assert_eq!(report.verifications.is_empty(), invalid);
         }
+    }
+
+    #[test]
+    fn only_untransformed_successful_predecessors_allow_scalar_reuse() {
+        let mut db = IncrementalDb::new();
+        let source = |body| {
+            crate::parser::parse_module(&format!("module app\nfn f() -> u64 {{ {body} }}")).unwrap()
+        };
+        let old = source("1");
+        db.check_candidate(&old, None).unwrap();
+        assert!(db.checked_as_written);
+        assert!(db.check_candidate(&source("true"), Some(&old)).is_err());
+        assert!(db.checked_as_written);
+        let linked =
+            crate::parser::parse_module("module app\nfn f() -> Option<u64> { Some(1) }").unwrap();
+        db.check_candidate(&linked, None).unwrap();
+        assert!(!db.checked_as_written);
+        db.check_candidate(&old, None).unwrap();
+        assert!(db.checked_as_written);
     }
 
     #[test]

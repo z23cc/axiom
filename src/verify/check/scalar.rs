@@ -21,7 +21,7 @@ fn plain(f: &FnDef) -> bool {
 }
 
 // Binding checks depend on declarations such as tables, effects and refinements.
-// With only scalar signatures, a direct call observes its target's interface,
+// A scalar call observes its target's interface,
 // not the implementation. Proof dependencies are still checked separately.
 fn same_interface(a: &FnDef, b: &FnDef) -> bool {
     a.name == b.name
@@ -44,8 +44,12 @@ fn same_interface(a: &FnDef, b: &FnDef) -> bool {
 pub(super) fn compatible(old: &Module, new: &Module) -> bool {
     old.items.len() == new.items.len()
         && old.items.iter().zip(&new.items).all(|(a, b)| match (a, b) {
-            (Item::Fn(x), Item::Fn(y)) => same_interface(x, y),
-            _ => false,
+            (Item::Fn(x), Item::Fn(y)) => {
+                // Non-scalar declarations still reserve names, but neither they
+                // nor their direct callers can skip checking.
+                same_interface(x, y) || (x.name == y.name && !plain(x) && !plain(y))
+            }
+            _ => a == b,
         })
 }
 
@@ -86,8 +90,8 @@ fn same_expr(a: &Expr, b: &Expr, params: &[Param], functions: &Functions<'_>) ->
             },
         ) => {
             callee == target
-                && !matches!(callee.as_str(), "assert" | "assert_eq" | "secret" | "taint")
-                && functions.contains_key(callee)
+                && !names::BUILT_IN.contains(&callee.as_str())
+                && functions.get(callee).is_some_and(|target| plain(target))
                 && args.len() == other.len()
                 && args.iter().zip(other).all(|(x, y)| {
                     x.mode == ParamMode::Read && y.mode == ParamMode::Read && same(&x.expr, &y.expr)
@@ -101,7 +105,8 @@ pub(super) fn reusable(old: &Module, index: usize, f: &FnDef, functions: &Functi
     let Some(Item::Fn(previous)) = old.items.get(index) else {
         return false;
     };
-    previous.body.stmts.is_empty()
+    plain(f)
+        && previous.body.stmts.is_empty()
         && f.body.stmts.is_empty()
         && previous
             .body
@@ -124,16 +129,16 @@ mod tests {
         let functions: Functions<'_> = new
             .items
             .iter()
-            .map(|item| {
-                let Item::Fn(f) = item else { unreachable!() };
-                (f.name.clone(), f)
+            .filter_map(|item| {
+                let Item::Fn(f) = item else { return None };
+                Some((f.name.clone(), f))
             })
             .collect();
         new.items
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                let Item::Fn(f) = item else { unreachable!() };
+                let Item::Fn(f) = item else { return None };
                 reusable(old, i, f, &functions).then(|| f.name.clone())
             })
             .collect()
@@ -212,7 +217,53 @@ fn other() -> u64 { 1 }",
         new.items.swap(0, 1);
         assert!(!compatible(&old, &new));
         let contract = module("fn test_value() -> u64 ensures |r| { r == 1 } { 1 }");
-        assert!(!compatible(&contract, &contract));
+        assert!(hits(&contract, &contract).is_empty());
+    }
+
+    #[test]
+    fn mixed_modules_recheck_non_scalar_targets_even_in_nested_arguments() {
+        let graph = |value: &str| {
+            module(&format!(
+                r#"struct Price {{ amount: u64 }}
+test "keep" {{ assert_eq(keep(1), 1); }}
+fn fee(x: u64) -> u64 {{ {value} }}
+fn keep(x: u64) -> u64 ensures |r| {{ r == x }} {{ x }}
+fn id<T>(x: T) -> T {{ x }}
+fn quote(x: u64) -> u64 {{ fee(fee(x)) }}
+fn constrained(x: u64) -> u64 {{ fee(keep(x)) }}
+fn generic(x: u64) -> u64 {{ id(x) }}
+fn pending() -> u64 {{ ?todo }}"#
+            ))
+        };
+        let old = graph("x");
+        assert!(!check_module(&old).has_errors());
+        for value in ["x + 100", "true", "keep(false)"] {
+            let new = graph(value);
+            assert_eq!(hits(&old, &new), ["quote"]);
+            let warm = check_edit(&new, Some(&old)).0;
+            assert_eq!(format!("{warm:?}"), format!("{:?}", check_module(&new)));
+        }
+    }
+
+    #[test]
+    fn refinement_changes_can_reserve_an_unchanged_parameter() {
+        let graph = |predicate: &str| {
+            module(&format!(
+                "type A = u64 where {predicate};
+fn g(x: u64) -> bool {{ x > 0 }}
+fn f(g: u64) -> u64 {{ g }}"
+            ))
+        };
+        let old = graph("true");
+        let new = graph("g(self)");
+        assert!(!check_module(&old).has_errors());
+        assert!(!compatible(&old, &new));
+        let warm = check_edit(&new, Some(&old)).0;
+        assert!(warm
+            .diagnostics
+            .iter()
+            .any(|d| d.code.ends_with("RESERVED_SYMBOL")));
+        assert_eq!(format!("{warm:?}"), format!("{:?}", check_module(&new)));
     }
 
     #[test]

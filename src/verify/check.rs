@@ -305,7 +305,9 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
     if !diagnostics.is_empty() {
         return CheckResult::stopped(diagnostics);
     }
-    let m = &*with_labels_in_view(m);
+    let labels = with_labels_in_view(m);
+    let previous = previous.filter(|_| matches!(labels, Cow::Borrowed(_)));
+    let m = &*labels;
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
         let GenericFns {
