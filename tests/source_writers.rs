@@ -316,6 +316,12 @@ fn only_a_caller_that_does_not_meet_the_new_precondition_stops_the_write() {
         ("fn g(b: u64) -> u64 requires { b > 3 } { div(8, b) }", true),
         ("fn g(b: u64) -> u64 { div(8, b) }", false),
         ("fn g() -> u64 { div(8, 2) + }", false),
+        ("test \"t\" { assert(div(8, 2) == 4); }", true),
+        // It passes with most random numbers, not with all of them.
+        (
+            "test \"t\" { assert(div(8, Rand.range(0, 1000000)) <= 8); }",
+            false,
+        ),
     ] {
         for command in ["infer-specs", "heal"] {
             let top = format!("module top\nimport lib;\n{caller}\n");

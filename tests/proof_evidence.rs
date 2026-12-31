@@ -167,6 +167,12 @@ fn a_test_counts_only_if_it_checks_something() {
             0,
         ),
         (
+            "assert in a loop with 0 rounds",
+            format!("{id}test \"t\" {{ for i in 0..0 {{ assert_eq(id(i), 1); }} }}"),
+            false,
+            0,
+        ),
+        (
             "assert",
             format!("{id}test \"t\" {{ assert(id(1) == 1); }}"),
             true,

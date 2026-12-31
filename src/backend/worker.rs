@@ -493,6 +493,13 @@ mod tests {
     /// What a worker sends, each word after a pause in milliseconds.
     type Words = &'static [(u64, u8)];
 
+    /// Starts for 4 s without a pause as long as `TICK`, and then the answer.
+    const DENSE: [(u64, u8); 201] = {
+        let mut words = [(20, STARTED); 201];
+        words[200].1 = ANSWER;
+        words
+    };
+
     /// How a request ends when the worker sends `words`.
     fn outcome(words: Words) -> Result<String, String> {
         let mut process = Command::new("sleep");
@@ -521,7 +528,7 @@ mod tests {
     #[test]
     fn each_program_of_a_request_has_a_time_limit_of_its_own() {
         // Every request ends with an answer, so a limit that is missing or too long shows as `Ok`.
-        let cases: [(_, _, Words); 6] = [
+        let cases: [(_, _, Words); 7] = [
             (
                 "two programs that take 4 s together",
                 true,
@@ -553,6 +560,7 @@ mod tests {
                 false,
                 &[(0, STARTED), (1500, STARTED), (2500, ANSWER)],
             ),
+            ("messages without a pause", false, &DENSE),
             (
                 "the end of the inner one",
                 false,
