@@ -38,6 +38,9 @@ pub(super) fn i64_domain(term: &str) -> String {
 }
 
 pub(super) struct SmtBuilder<'a> {
+    pub(super) sources: &'a BTreeMap<String, Block>,
+    pub(super) source: Option<&'a Block>,
+    pub(super) model_labels: BTreeMap<String, (String, Span)>,
     pub(super) structs: &'a BTreeMap<String, StructDef>,
     pub(super) tables: &'a BTreeMap<String, TableDef>,
     pub(super) typestates: &'a BTreeMap<String, TypestateDef>,
@@ -615,7 +618,7 @@ impl<'a> SmtBuilder<'a> {
         table: &str,
         field: &str,
         key: &str,
-        human_key: &str,
+        key_expr: &Expr,
         state: &mut SymState,
     ) -> Option<SymVal> {
         let ty = self.column_ty(table, field)?;
@@ -635,8 +638,17 @@ impl<'a> SmtBuilder<'a> {
             }
         }
         if ty != TypeExpr::I64 {
-            let label = format!("old({table}[{human_key}].{field})");
+            // Model selection and deduplication use the lowered key, as before.
+            let raw = fmt::format_expr(key_expr);
+            let label = format!("old({table}[{raw}].{field})");
             if !state.inspect_exprs.iter().any(|(l, _)| l == &label) {
+                let human = self.label(key_expr);
+                if human != raw || raw.contains("$local_") {
+                    self.model_labels.insert(
+                        label.clone(),
+                        (format!("old({table}[{human}].{field})"), key_expr.span()),
+                    );
+                }
                 state.inspect_exprs.push((label, initial_cell));
             }
         }
@@ -1148,7 +1160,7 @@ impl<'a> SmtBuilder<'a> {
             if current_place(state, &a.expr) != lent.as_ref() {
                 self.unsupported_reason = Some(format!(
                     "a later argument changes `{}`, which is an argument of the same call",
-                    fmt::format_expr(&a.expr)
+                    self.label(&a.expr)
                 ));
                 return None;
             }
@@ -1367,6 +1379,8 @@ impl<'a> SmtBuilder<'a> {
         if self.inline_depth < 4 {
             let base_pc_len = state.path_conds.len();
             let saved_ret_ty = std::mem::replace(&mut self.cur_fn_ret_ty, callee_fn.ret_ty.clone());
+            let previous_source = self.source;
+            self.source = self.sources.get(drops::display_callee(callee_fn).as_ref());
             self.inline_depth += 1;
             let sub_state = state.enter_fn(&callee_fn.params, entry_vars.clone());
             let sub_init = sub_state.clone();
@@ -1379,6 +1393,7 @@ impl<'a> SmtBuilder<'a> {
                 &mut sub_paths,
             );
             self.inline_depth -= 1;
+            self.source = previous_source;
             self.cur_fn_ret_ty = saved_ret_ty;
             complete?;
 
@@ -1494,7 +1509,7 @@ impl<'a> SmtBuilder<'a> {
 
         self.unsupported_reason = Some(format!(
             "multi-path uncontracted call `{}` requires contract or Tier 2 simulation",
-            callee
+            drops::display_callee(callee_fn)
         ));
         None
     }
@@ -1545,7 +1560,7 @@ impl<'a> SmtBuilder<'a> {
                 }
                 self.unsupported_reason = Some(format!(
                     "`mut {}` is not a variable or a field of one",
-                    fmt::format_expr(&arg.expr)
+                    self.label(&arg.expr)
                 ));
                 return None;
             };
@@ -1679,6 +1694,15 @@ impl<'a> SmtBuilder<'a> {
             })
     }
 
+    pub(super) fn label(&self, expr: &Expr) -> String {
+        let text = fmt::format_expr(expr);
+        let Some(body) = self.source else { return text };
+        if !text.contains("__ax_") && !text.contains("__drop") {
+            return text;
+        }
+        drops::original_expr(body, expr).map_or(text, fmt::format_expr)
+    }
+
     // A missing translation must invalidate the whole proof, even if other
     // clauses on the same path generated valid obligations.
     pub(super) fn eval_scalar(
@@ -1689,10 +1713,8 @@ impl<'a> SmtBuilder<'a> {
     ) -> Option<String> {
         let term = self.eval_expr(expr, state, initial)?.smt_expr();
         if term.is_none() {
-            self.unsupported_reason = Some(format!(
-                "expected an SMT scalar for `{}`",
-                fmt::format_expr(expr)
-            ));
+            self.unsupported_reason =
+                Some(format!("expected an SMT scalar for `{}`", self.label(expr)));
         }
         term
     }
@@ -1706,10 +1728,8 @@ impl<'a> SmtBuilder<'a> {
         let value = self.try_eval_expr(expr, state, initial);
         let Some(value) = value else {
             if self.unsupported_reason.is_none() {
-                self.unsupported_reason = Some(format!(
-                    "cannot translate `{}` to SMT",
-                    fmt::format_expr(expr)
-                ));
+                self.unsupported_reason =
+                    Some(format!("cannot translate `{}` to SMT", self.label(expr)));
             }
             return None;
         };
@@ -1868,8 +1888,8 @@ impl<'a> SmtBuilder<'a> {
                     return self.fresh_val_of("opaque", expr, state);
                 }
                 if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
-                    let sides = (&*fmt::format_expr(lhs), &*fmt::format_expr(rhs));
-                    let label = fmt::format_expr(expr);
+                    let sides = (&*self.label(lhs), &*self.label(rhs));
+                    let label = self.label(expr);
                     return self.arithmetic(*op, (lv, rv), sides, &label, state);
                 }
                 let (lv, rv) = SymVal::same_int_ty(lv, rv);
@@ -1898,12 +1918,12 @@ impl<'a> SmtBuilder<'a> {
                             BinOp::Div => ("division", "div_by_zero"),
                             _ => ("modulo", "mod_by_zero"),
                         };
-                        let label = fmt::format_expr(expr);
+                        let label = self.label(expr);
                         self.require(
                             format!("{name} safety: {label}"),
                             format!("{fault} on {label}"),
                             format!("(not (= {rs} 0))"),
-                            vec![format!("add precondition: {} != 0", fmt::format_expr(rhs))],
+                            vec![format!("add precondition: {} != 0", self.label(rhs))],
                             state,
                         );
                         Some(if *op == BinOp::Div {
@@ -1983,9 +2003,9 @@ impl<'a> SmtBuilder<'a> {
                     if self.tables.contains_key(table) {
                         let kval = self.eval_expr(key, state, initial)?;
                         let ksmt = kval.smt_expr()?;
-                        let human_key = fmt::format_expr(key);
+                        let human_key = self.label(key);
                         self.require_row(table, &ksmt, &human_key, state)?;
-                        return self.select_cell(table, field, &ksmt, &human_key, state);
+                        return self.select_cell(table, field, &ksmt, key, state);
                     }
                 }
                 let base = self.eval_expr(inner, state, initial)?;
@@ -2132,7 +2152,10 @@ impl<'a> SmtBuilder<'a> {
                 let recv_val = self.eval_expr(receiver, state, initial)?;
                 let values = self.eval_args(args, state, initial)?;
                 if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
-                    let label = fmt::format_expr(receiver);
+                    let label = match method.as_str() {
+                        "get" | "get_unchecked" | "set" | "set_unchecked" => self.label(receiver),
+                        _ => fmt::format_expr(receiver),
+                    };
                     if let Some((ret_val, updated)) = self.container_method(
                         current_place(state, receiver).unwrap_or(&recv_val).clone(),
                         &label,
@@ -2241,7 +2264,7 @@ impl<'a> SmtBuilder<'a> {
             _ => {
                 self.unsupported_reason = Some(format!(
                     "expression '{}' requires Tier 2 simulation",
-                    fmt::format_expr(expr)
+                    self.label(expr)
                 ));
                 None
             }
@@ -2294,6 +2317,8 @@ impl<'a> SmtBuilder<'a> {
                         let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
                         let saved_ret_ty =
                             std::mem::replace(&mut self.cur_fn_ret_ty, callee_fn.ret_ty.clone());
+                        let previous_source = self.source;
+                        self.source = self.sources.get(drops::display_callee(&callee_fn).as_ref());
                         self.inline_depth += 1;
                         let sub_state = cur.enter_fn(&callee_fn.params, entry_vars);
                         let sub_init = sub_state.clone();
@@ -2306,6 +2331,7 @@ impl<'a> SmtBuilder<'a> {
                             &mut sub_paths,
                         );
                         self.inline_depth -= 1;
+                        self.source = previous_source;
                         self.cur_fn_ret_ty = saved_ret_ty;
                         complete?;
                         if (1..=MAX_PATHS).contains(&sub_paths.len())

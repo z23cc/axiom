@@ -141,6 +141,31 @@ impl Checker<'_> {
         }
     }
 
+    // A signed peer can supply context after we have checked the other operand.
+    // Only literals flowing directly to the join inherit it, not operands of a
+    // completed calculation or values already stored as u64.
+    fn check_signed_result(&mut self, expr: &Expr, f: &FnDef) {
+        match expr {
+            Expr::IntLit(v, span) => self.check_signed_literal_range(*v, *span, f),
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => {
+                for block in [then_blk, else_blk] {
+                    self.check_signed_tail(block, f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_signed_tail(&mut self, block: &Block, f: &FnDef) {
+        if !block_always_terminates(block) {
+            if let Some(tail) = &block.tail {
+                self.check_signed_result(tail, f);
+            }
+        }
+    }
+
     pub(super) fn check_expr_or_pipeline(
         &mut self,
         expr: &Expr,
@@ -305,10 +330,8 @@ impl Checker<'_> {
                 let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
                 let rty = self.resolve_alias(&raw_rty).clone();
                 // Only the right operand received the other operand's type as context.
-                if rty == TypeExpr::I64 {
-                    if let Expr::IntLit(v, at) = lhs.as_ref() {
-                        self.check_signed_literal_range(*v, *at, f);
-                    }
+                if lty == TypeExpr::U64 && rty == TypeExpr::I64 {
+                    self.check_signed_result(lhs, f);
                 }
                 let lhs_tp =
                     matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
@@ -877,7 +900,14 @@ impl Checker<'_> {
                 self.sync_env_moved(env);
                 match (then_term, else_term) {
                     (true, false) => t2,
-                    (false, false) => self.join_branch_types(t1, t2),
+                    (false, false) => {
+                        match (self.resolve_alias(&t1), self.resolve_alias(&t2)) {
+                            (TypeExpr::U64, TypeExpr::I64) => self.check_signed_tail(then_blk, f),
+                            (TypeExpr::I64, TypeExpr::U64) => self.check_signed_tail(else_blk, f),
+                            _ => {}
+                        }
+                        self.join_branch_types(t1, t2)
+                    }
                     _ => t1,
                 }
             }

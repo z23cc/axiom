@@ -128,7 +128,7 @@ struct Paused {
 /// The state of the program, on its way to the task that runs next.
 struct Turn {
     world: VirtualWorld,
-    memo_cache: BTreeMap<(String, i128), Value>,
+    memo_cache: MemoCache,
     resources: crate::stdlib::Resources,
     tasks: Tasks,
     fault: Option<RuntimeFault>,

@@ -438,7 +438,8 @@ impl IncrementalDb {
         self.source = None;
         self.checked_as_written =
             !tier0.has_errors() && matches!(linked, std::borrow::Cow::Borrowed(_));
-        let m = &*concrete_from_linked(linked);
+        let (concrete, sources) = concrete_from_linked(linked);
+        let m = &*concrete;
         let functions = || {
             m.items.iter().filter_map(|it| match it {
                 Item::Fn(f) => Some(f),
@@ -511,7 +512,7 @@ impl IncrementalDb {
                 }
             }
 
-            z3_invocations = verify_pending(m, &misses, &mut slots);
+            z3_invocations = verify_pending(m, sources, &misses, &mut slots);
             for (idx, f) in misses {
                 let v = slots[idx].as_ref().expect("missing verification result");
                 // `FallbackSim` may only mean that the solver ran out of time or did not start.
@@ -571,7 +572,7 @@ mod current_proofs {
             let (result, linked) = check_and_link(&m);
             assert_eq!(result.has_errors(), invalid, "{source}");
             assert_eq!(
-                concrete_from_linked(linked),
+                concrete_from_linked(linked).0,
                 crate::smt::with_concrete_types(&m)
             );
             let report = IncrementalDb::new().check_incremental(&m);

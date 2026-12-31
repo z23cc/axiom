@@ -655,3 +655,201 @@ fn main() -> u64 { left(4) + right(5) + value() }
         30,
     );
 }
+
+#[test]
+fn smt_fallback_shows_the_take_call_without_the_generated_live_flag() {
+    let source = "module m
+struct D { n: u64 }
+impl Drop for D { fn drop(self) { 1 / 1; } }
+fn eat(take v: Vec<u64>) -> u64 { 1 }
+fn f(b: bool) -> u64 ensures |r| { r <= 1 } {
+    let d = new D { n: 1 };
+    let v = [1];
+    let n = if b { eat(take v) } else { 0 };
+    n
+}
+fn main() -> u64 { f(true) }";
+    let text = cli(source, &["check", "--no-cache"], 2).0;
+    let json = cli(source, &["check", "--json", "--no-cache"], 2).0;
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let verification = report["tier1_verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["symbol"].as_str().unwrap().starts_with("m.f#"))
+        .unwrap();
+    assert_eq!(verification["status"], "FALLBACK_SIM", "{json}");
+    for output in [text.as_str(), verification["note"].as_str().unwrap()] {
+        assert!(output.contains("eat(take v)"), "{output}");
+        assert!(!output.contains("__ax_live_"), "{output}");
+    }
+}
+
+#[test]
+fn counterexample_preserves_a_temporary_looking_parameter_with_user_drop() {
+    let source = "module names
+        struct D { n: u64 }
+        impl Drop for D { fn drop(self) { 1 / 1; } }
+        fn f(__ax_tmp_3: u64) -> u64 ensures |r| { r != 7 } {
+            let d = new D { n: __ax_tmp_3 };
+            d.n
+        }
+        fn main() -> u64 { f(7) }";
+    let (out, _) = cli(source, &["check", "--json"], 2);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "PROOF_FAILED", "{out}");
+    let failed = report["tier1_verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["status"] == "PROOF_FAILED")
+        .expect("expected a failed proof for f");
+    let counterexample = &failed["counterexample"];
+    assert_eq!(counterexample["fault"], "postcondition_violated");
+    assert_eq!(
+        counterexample["minimal_counterexample"],
+        serde_json::json!({"__ax_tmp_3": "7"})
+    );
+}
+
+#[test]
+fn drop_fault_preserves_shadowed_self_in_text_and_json() {
+    let source = "module m
+        struct D { n: u64 }
+        impl Drop for D { fn drop(self) { let self = self.n; 1 / self; } }
+        fn mk(n: u64) -> D { new D { n: n } }
+        fn f() ensures { true } { mk(0); }
+        fn main() { f() }";
+    let expected = "div_by_zero on (1 / self)";
+    let (text, _) = cli(source, &["check"], 2);
+    let fault = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("fault:"))
+        .map(str::trim);
+    assert_eq!(fault, Some(expected), "{text}");
+    assert!(!text.contains("$local_"), "{text}");
+
+    let (out, _) = cli(source, &["check", "--json"], 2);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let failed = report["tier1_verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["status"] == "PROOF_FAILED")
+        .expect("expected a failed proof for f");
+    assert_eq!(failed["counterexample"]["fault"], expected, "{out}");
+    assert!(!out.contains("$local_"), "{out}");
+}
+
+#[test]
+fn smt_fallback_shows_the_source_call_without_generated_drop_names() {
+    let source = "module m
+struct D { n: u64 }
+impl Drop for D { fn drop(self) { 1 / self.n; } }
+fn mk(n: u64) -> D { new D { n: n } }
+fn f() -> bool ensures { true } {
+    let z = true || mk(0).n == 0;
+    let y = false || mk(0).n == 0;
+    y
+}
+fn main() -> bool { f() }";
+    let text = cli(source, &["check", "--no-cache"], 2).0;
+    let json = cli(source, &["check", "--json", "--no-cache"], 2).0;
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let verification = report["tier1_verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["symbol"].as_str().unwrap().starts_with("m.f#"))
+        .unwrap();
+    assert_eq!(verification["status"], "FALLBACK_SIM", "{json}");
+    for output in [text.as_str(), verification["note"].as_str().unwrap()] {
+        assert!(output.contains("mk(0)"), "{output}");
+        assert!(
+            !output.contains("__ax_") && !output.contains("D__drop"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn uncontracted_call_names_the_drop_method_at_the_inlining_limit() {
+    let source = "module m
+struct D { n: u64 }
+impl Drop for D { fn drop(self) { 1 / self.n; } }
+fn a() { let d = new D { n: 1 }; }
+fn b() { a(); }
+fn c() { b(); }
+fn d() { c(); }
+fn f() ensures { true } { d(); }
+fn main() { f(); }";
+    for output in [
+        cli(source, &["check", "--no-cache"], 2).0,
+        cli(source, &["check", "--json", "--no-cache"], 2).0,
+    ] {
+        assert!(
+            output.contains("multi-path uncontracted call `D.drop`"),
+            "{output}"
+        );
+        assert!(!output.contains("D__drop"), "{output}");
+    }
+}
+
+#[test]
+fn subtraction_hint_preserves_a_temporary_looking_parameter_with_user_drop() {
+    let source = "module m
+struct D { n: u64 }
+impl Drop for D { fn drop(self) { 1 / 1; } }
+fn f(__ax_tmp_3: u64) -> u64 ensures { true } { let d = new D { n: 1 }; __ax_tmp_3 - 1 }";
+    let expected = "ensure __ax_tmp_3 >= 1 before subtracting";
+    let text = cli(source, &["check", "--no-cache"], 2).0;
+    assert!(text.contains(expected), "{text}");
+
+    let out = cli(source, &["check", "--json", "--no-cache"], 2).0;
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let failed = report["tier1_verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["status"] == "PROOF_FAILED")
+        .expect("expected a failed proof for f");
+    let hints = failed["counterexample"]["suggested_constraints"]
+        .as_array()
+        .unwrap();
+    assert!(hints.iter().any(|hint| hint == expected), "{out}");
+}
+
+#[test]
+fn counterexample_distinguishes_table_reads_across_key_reassignment() {
+    let source = "module m
+table T { v: u64 }
+struct D { k: Key<T> }
+impl Drop for D { fn drop(self) { 1 / 1; } }
+fn mk(k: Key<T>) -> D { new D { k: k } }
+fn f(a: Key<T>, b: Key<T>) -> bool uses { T }
+    requires { a < T.len(), b < T.len() } ensures |r| { r } {
+    let mut x = a;
+    let v = T[mk(x).k].v;
+    x = b;
+    v == T[mk(x).k].v
+}";
+    let (out, _) = cli(source, &["check", "--json", "--no-cache"], 2);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let failed = report["tier1_verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["status"] == "PROOF_FAILED")
+        .expect("expected a failed proof for f");
+    let inputs = failed["counterexample"]["minimal_counterexample"]
+        .as_object()
+        .unwrap();
+    assert!(inputs.keys().all(|key| !key.contains("__ax_")), "{out}");
+    let values: Vec<_> = inputs
+        .iter()
+        .filter(|(key, _)| key.contains("old(T[mk(x).k].v)"))
+        .map(|(_, value)| value.as_str().unwrap())
+        .collect();
+    assert_eq!(values.len(), 2, "{out}");
+    assert_ne!(values[0], values[1], "{out}");
+}

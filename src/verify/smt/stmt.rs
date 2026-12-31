@@ -792,10 +792,10 @@ impl<'a> SmtBuilder<'a> {
             } => {
                 let at = self.eval_scalar(key, state, initial)?;
                 let rhs = self.eval_binding(value, state, initial)?;
-                let human_key = fmt::format_expr(key);
+                let human_key = self.label(key);
                 let place = format!("{table}[{human_key}].{field}");
                 self.require_row(table, &at, &human_key, state)?;
-                let old = self.select_cell(table, field, &at, &human_key, state)?;
+                let old = self.select_cell(table, field, &at, key, state)?;
                 let new = self.compound_assign(&place, old, op, rhs, value, state)?;
                 let types = self.types;
                 self.refine(None, &place, &new, types.field(table, field)?, state)?;
@@ -806,7 +806,7 @@ impl<'a> SmtBuilder<'a> {
                 let mut new = self.eval_binding(value, state, initial)?;
                 let container = state.vars.get(base)?.clone();
                 if op != AssignOp::Assign {
-                    let place = format!("{base}[{}]", fmt::format_expr(index));
+                    let place = format!("{base}[{}]", self.label(index));
                     let old = self.read_elem(&container, base, index, at.clone(), state)?;
                     new = self.compound_assign(&place, old, op, new, value, state)?;
                 }
@@ -1068,7 +1068,7 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
     ) -> Option<SymVal> {
         let ty = old.ty();
-        let rhs_label = fmt::format_expr(rhs_expr);
+        let rhs_label = self.label(rhs_expr);
         let label = format!("{place} {} {rhs_label}", op.as_str());
         let binary = match op {
             AssignOp::Assign => return Some(self.conform(rhs, &ty)),

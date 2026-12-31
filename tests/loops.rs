@@ -135,6 +135,23 @@ fn an_index_from_a_range_can_be_out_of_bounds() {
 }
 
 #[test]
+fn a_loop_measure_can_have_a_negative_intermediate_value() {
+    let source = "module m
+        fn f() -> u64 ensures |r| { r == 2 } {
+            let mut i = 0;
+            while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i = i + 1; }
+            i
+        }
+        fn main() -> u64 { f() }";
+    engines::runs(source, &[&["run"]], "2");
+    let source = source.replace(
+        "0 - i + 2",
+        "(if i <= 2 { 0 - i } else { 0 }) + old(0 - 3) + 5",
+    );
+    engines::runs(&source, &[&["run"]], "2");
+}
+
+#[test]
 fn the_interpreter_takes_the_measure_before_the_condition_changes_it() {
     let source = "module m
         fn reset(mut n: u64) -> bool ensures |r| { n == 0, r == (old(n) > 0) } {
@@ -147,6 +164,52 @@ fn the_interpreter_takes_the_measure_before_the_condition_changes_it() {
         }
         fn main() { f() }";
     engines::runs(source, &[&["run"]], "()");
+}
+
+#[test]
+fn the_interpreter_checks_a_wide_measure_and_still_detects_u64_underflow() {
+    let source = "module m
+        fn main() -> u64 {
+            let big: u64 = 18446744073709551615;
+            let mut n: u64 = 3;
+            while n > 0 decreases { big * big * n } { n -= 1; }
+            n
+        }";
+    engines::runs(source, &[&["run"]], "0");
+
+    let source = "module m
+        @memo fn rem(x: u64) -> u64 { 0 - x + 2 }
+        fn f() -> u64 ensures |r| { r == 2 } {
+            let mut i = 0;
+            while i < 2 invariant { i <= 2 } decreases { rem(i) } { i = i + 1; }
+            i
+        }
+        fn main() -> u64 { f(); rem(1) }";
+    let (out, err) = cli(source, &["run"], 1);
+    assert!(
+        format!("{out}{err}").contains("u64_underflow"),
+        "{out}{err}"
+    );
+}
+
+#[test]
+fn multiplying_wide_loop_measures_costs_extra_steps() {
+    use axiom::runtime::{Interpreter, RuntimeFault, Value};
+
+    let source = "module m
+        fn f(mut x: u64) {
+            while x > 0 decreases { (x * x) * (x * x) } { x = 0; }
+        }";
+    let module = axiom::parser::parse_module(source).unwrap();
+    let mut small = Interpreter::new(&module, 0);
+    small.call_fn("f", &mut [Value::U64(1)]).unwrap();
+
+    let mut wide = Interpreter::new(&module, 0);
+    wide.world.max_steps = small.world.steps;
+    assert!(matches!(
+        wide.call_fn("f", &mut [Value::U64(u64::MAX)]),
+        Err(RuntimeFault::StepLimitExceeded)
+    ));
 }
 
 /// The proof does not follow `Str.trim(s)` and `w[i]`, so only the run can check these conditions.

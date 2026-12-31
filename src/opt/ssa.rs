@@ -22,6 +22,7 @@
 
 use crate::ast::*;
 use crate::backend::integer::Fault;
+use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod affine;
@@ -853,6 +854,7 @@ pub fn optimize_module_ssa(m: &mut Module) -> SsaOptStats {
 /// Lookup tables over one module. Building them costs O(module), so build one value per
 /// compile and share it between all functions (and threads).
 pub(crate) struct SsaLowering<'a> {
+    types: DeclaredTypes,
     structs: HashMap<&'a str, &'a StructDef>,
     typestates: HashMap<&'a str, &'a TypestateDef>,
     tables: HashMap<&'a str, &'a TableDef>,
@@ -878,6 +880,7 @@ impl<'a> SsaLowering<'a> {
             fns: HashMap::new(),
             extern_fns: HashMap::new(),
             sigs: collect_fn_sigs(module),
+            types: DeclaredTypes::of(module),
             one_thread: false,
         };
         for item in &module.items {

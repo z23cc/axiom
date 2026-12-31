@@ -1,13 +1,5 @@
 use super::*;
 
-/// Whether the number `a` is less than `b`.
-fn below(a: &Value, b: &Value) -> bool {
-    match (a.as_i128(), b.as_i128()) {
-        (Some(a), Some(b)) => a < b,
-        _ => a.as_f64() < b.as_f64(),
-    }
-}
-
 /// The variables of a block, with what their names meant before.
 #[derive(Default)]
 struct Hidden<'a> {
@@ -175,25 +167,6 @@ impl<'a> Interpreter<'a> {
         value
     }
 
-    /// The value of a `decreases`. A proof takes it in unbounded integers and does not ask whether
-    /// it has a fault, so a measure without a value here is no fault of the program.
-    fn eval_measure(
-        &mut self,
-        measure: &Expr,
-        env: &BTreeMap<String, Value>,
-    ) -> Result<Value, RuntimeFault> {
-        let outer = std::mem::replace(&mut self.in_measure, true);
-        let value = self.eval_contract(measure, env);
-        self.in_measure = outer;
-        value.map_err(|fault| match fault {
-            RuntimeFault::Overflow(_) | RuntimeFault::Underflow(_) => {
-                RuntimeFault::NotSimulated("unbounded integers for `decreases`")
-            }
-            fault if fault.is_inconclusive() => fault,
-            _ => RuntimeFault::NotSimulated("value for a `decreases` that has a fault"),
-        })
-    }
-
     fn exec_stmts<'b>(
         &mut self,
         blk: &'b Block,
@@ -329,10 +302,7 @@ impl<'a> Interpreter<'a> {
                         }
                         if let (Some(decreases), Some(now)) = (decreases, now) {
                             let now = now?;
-                            let least = Value::U64(0);
-                            if below(&now, &least)
-                                || measure.is_some_and(|before| !below(&now, &before))
-                            {
+                            if now.negative() || measure.is_some_and(|before| !now.below(&before)) {
                                 let clause = fmt::format_expr(decreases);
                                 return Err(RuntimeFault::DecreasesViolated(clause));
                             }

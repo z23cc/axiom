@@ -5,7 +5,7 @@ use super::*;
 #[derive(Clone)]
 enum Binding {
     Struct(Vec<String>),
-    Enum(String, Option<String>),
+    Enum(String),
     Payload(String, String),
     Map,
 }
@@ -54,7 +54,7 @@ pub(super) fn prepare(f: &FnDef, module: &SsaLowering) -> Option<FnDef> {
                     ..p.clone()
                 });
             }
-            env.insert(p.name, Binding::Enum(n.clone(), None));
+            env.insert(p.name, Binding::Enum(n.clone()));
         } else {
             if is_map(n) {
                 env.insert(p.name.clone(), Binding::Map);
@@ -68,7 +68,7 @@ pub(super) fn prepare(f: &FnDef, module: &SsaLowering) -> Option<FnDef> {
         .iter()
         .map(|p| (p.name.clone(), p.ty.clone()))
         .collect();
-    desugar_if_exprs_block(&mut f.body, &f.ret_ty, &mut param_tys, &mut 0);
+    desugar_if_exprs_block(&mut f.body, &module.types, &mut param_tys, &mut 0);
     alpha_rename_fn_body(&mut f);
     eligible_with_params(&f, |ty| {
         is_scalar_or_vec_ty(ty) || matches!(ty,TypeExpr::Named(n) if is_map(n))
@@ -187,11 +187,15 @@ impl Normalize<'_> {
                             ..
                         } => {
                             let ts = self.enumeration(typestate)?;
-                            let v = ts.variants.iter().find(|v| v.name == *variant)?;
-                            if fields.len() != v.fields.len() {
+                            let tag = ts.variants.iter().position(|v| v.name == *variant)?;
+                            if fields.len() != ts.variants[tag].fields.len() {
                                 return None;
                             }
-                            if let Some((_, mut val)) = fields.pop() {
+                            // Use the parameter layout even for a known variant. SCCP may
+                            // discard arms only after their result types have been joined.
+                            if ts.variants.iter().any(|v| !v.fields.is_empty()) {
+                                let mut val =
+                                    fields.pop().map_or(Expr::IntLit(0, *span), |(_, v)| v);
                                 self.expr(&mut val, &env)?;
                                 b.stmts.push(Stmt::Let {
                                     name: format!("{name}.payload"),
@@ -201,10 +205,14 @@ impl Normalize<'_> {
                                     span: *span,
                                 });
                             }
-                            env.insert(
-                                name.clone(),
-                                Binding::Enum(typestate.clone(), Some(variant.clone())),
-                            );
+                            b.stmts.push(Stmt::Let {
+                                name: format!("{name}.tag"),
+                                ty: Some(TypeExpr::U64),
+                                mutable: false,
+                                value: Expr::IntLit(tag as i128, *span),
+                                span: *span,
+                            });
+                            env.insert(name.clone(), Binding::Enum(typestate.clone()));
                             continue;
                         }
                         Expr::MethodCall {
@@ -305,7 +313,7 @@ impl Normalize<'_> {
                 let Expr::Var(n, _) = scrutinee.as_ref() else {
                     return None;
                 };
-                let Binding::Enum(typ, known) = env.get(n)? else {
+                let Binding::Enum(typ) = env.get(n)? else {
                     return None;
                 };
                 let variants = self.enumeration(typ)?.variants.clone();
@@ -323,9 +331,6 @@ impl Normalize<'_> {
                             bind,
                             ..
                         } if typestate == typ => {
-                            if known.as_ref().is_some_and(|v| v != variant) {
-                                continue;
-                            }
                             let idx = variants.iter().position(|v| v.name == *variant)?;
                             if let Some(b) = bind {
                                 local.insert(
@@ -344,12 +349,12 @@ impl Normalize<'_> {
                     };
                     self.expr(&mut arm.body, &local)?;
                     choices.push((tag, arm.body.clone()));
-                    if tag.is_none() || known.is_some() || covered.len() == variants.len() {
+                    if tag.is_none() || covered.len() == variants.len() {
                         break;
                     }
                 }
                 let (last, mut result) = choices.pop()?;
-                if known.is_none() && last.is_some() && covered.len() != variants.len() {
+                if last.is_some() && covered.len() != variants.len() {
                     return None;
                 }
                 let block = |v| Block {
@@ -412,23 +417,11 @@ impl Normalize<'_> {
                                 }
                                 continue;
                             }
-                            Some(Binding::Enum(typ, known)) => {
+                            Some(Binding::Enum(typ)) => {
                                 let ts = self.enumeration(typ)?;
-                                let mut has_value = true;
-                                if let Some(variant) = known {
-                                    let idx =
-                                        ts.variants.iter().position(|v| v.name == *variant)?;
-                                    add(Expr::IntLit(idx as i128, *span));
-                                    has_value = !ts.variants[idx].fields.is_empty();
-                                } else {
-                                    add(Expr::Var(format!("{n}.tag"), *span));
-                                }
+                                add(Expr::Var(format!("{n}.tag"), *span));
                                 if ts.variants.iter().any(|v| !v.fields.is_empty()) {
-                                    add(if has_value {
-                                        Expr::Var(format!("{n}.payload"), *span)
-                                    } else {
-                                        Expr::IntLit(0, *span)
-                                    });
+                                    add(Expr::Var(format!("{n}.payload"), *span));
                                 }
                                 continue;
                             }

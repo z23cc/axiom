@@ -174,10 +174,10 @@ fn alpha_rename_block(
     scopes.pop();
 }
 
-fn default_zero_for_ty(ty: Option<&TypeExpr>, span: Span) -> Expr {
+fn default_zero_for_ty(ty: &TypeExpr, span: Span) -> Expr {
     match ty {
-        Some(TypeExpr::F64) => Expr::FloatLit(0.0f64.to_bits(), span),
-        Some(TypeExpr::Bool) => Expr::BoolLit(false, span),
+        TypeExpr::F64 => Expr::FloatLit(0.0f64.to_bits(), span),
+        TypeExpr::Bool => Expr::BoolLit(false, span),
         _ => Expr::IntLit(0, span),
     }
 }
@@ -199,76 +199,46 @@ fn block_has_early_exit(blk: &Block) -> bool {
     })
 }
 
-fn infer_simple_if_expr_ty(
+fn expr_ty(
     e: &Expr,
     var_tys: &BTreeMap<String, TypeExpr>,
-    fallback: Option<&TypeExpr>,
+    types: &DeclaredTypes,
 ) -> Option<TypeExpr> {
-    match e {
-        Expr::FloatLit(_, _) => Some(TypeExpr::F64),
-        Expr::BoolLit(_, _) => Some(TypeExpr::Bool),
-        Expr::Var(n, _) => var_tys.get(n).cloned().or_else(|| fallback.cloned()),
-        Expr::Unary {
-            op: UnaryOp::Not, ..
-        } => Some(TypeExpr::Bool),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-            ..
-        } => infer_simple_if_expr_ty(expr, var_tys, fallback).or(Some(TypeExpr::I64)),
-        Expr::Binary { op, lhs, rhs, .. } => match op {
-            BinOp::Eq
-            | BinOp::Ne
-            | BinOp::Lt
-            | BinOp::Le
-            | BinOp::Gt
-            | BinOp::Ge
-            | BinOp::And
-            | BinOp::Or => Some(TypeExpr::Bool),
-            _ => infer_simple_if_expr_ty(lhs, var_tys, None)
-                .or_else(|| infer_simple_if_expr_ty(rhs, var_tys, None))
-                .or_else(|| fallback.cloned()),
-        },
-        Expr::IfExpr {
-            then_blk, else_blk, ..
-        } => then_blk
-            .tail
-            .as_deref()
-            .and_then(|t| infer_simple_if_expr_ty(t, var_tys, None))
-            .or_else(|| {
-                else_blk
-                    .tail
-                    .as_deref()
-                    .and_then(|t| infer_simple_if_expr_ty(t, var_tys, None))
-            })
-            .or_else(|| fallback.cloned()),
-        _ => fallback.cloned(),
-    }
+    types.expr_ty(e, &|name| var_tys.get(name).cloned().map(Some))
 }
 
 fn has_if_operand(e: &mut Expr) -> bool {
     matches!(e, Expr::IfExpr { .. }) || operands(e).into_iter().any(|(e, _)| has_if_operand(e))
 }
 
-/// `hoist_if_exprs_in_expr` for each of `operands`, which run in this order. Each has the type to
-/// take for an `if` that does not show its own.
-fn hoist_if_exprs_in_operands<'e>(
-    operands: impl IntoIterator<Item = ((&'e mut Expr, Role), Option<TypeExpr>)>,
+fn hoist_if_exprs_in_operands(
+    parent: &mut Expr,
+    types: &DeclaredTypes,
     out_stmts: &mut Vec<Stmt>,
     var_tys: &mut BTreeMap<String, TypeExpr>,
     counter: &mut usize,
 ) {
+    // Only a direct operand supplies signed context, never the enclosing
+    // expression's destination or a sibling of an enclosing operation.
+    let signed_peer = match parent {
+        Expr::Binary { lhs, rhs, .. } => {
+            let signed = |e| expr_ty(e, var_tys, types).is_some_and(|ty| types.is_i64(&ty));
+            (matches!(**lhs, Expr::IfExpr { .. }) && signed(&**rhs))
+                || (matches!(**rhs, Expr::IfExpr { .. }) && signed(&**lhs))
+        }
+        _ => false,
+    };
     let mut order = InOrder::default();
-    for ((e, role), hint) in operands {
+    for (e, role) in operands(parent) {
         let mut moved = Vec::new();
         if role != Role::InPlace {
-            hoist_if_exprs_in_expr(e, &mut moved, var_tys, hint.as_ref(), counter);
+            hoist_if_exprs_in_expr(e, &mut moved, var_tys, types, counter, signed_peer);
         }
         order.add((e, role), moved, out_stmts, |e, out| {
             if !is_constant(e) {
                 *counter += 1;
                 let name = format!("$if_operand_{counter}");
-                let ty = infer_simple_if_expr_ty(e, var_tys, None);
+                let ty = expr_ty(e, var_tys, types);
                 var_tys.extend(ty.map(|ty| (name.clone(), ty)));
                 move_out(e, name, None, out);
             }
@@ -280,12 +250,13 @@ fn hoist_if_exprs_in_expr(
     e: &mut Expr,
     out_stmts: &mut Vec<Stmt>,
     var_tys: &mut BTreeMap<String, TypeExpr>,
-    fallback_ty: Option<&TypeExpr>,
+    types: &DeclaredTypes,
     counter: &mut usize,
+    signed_peer: bool,
 ) {
     match e {
         Expr::Unary { expr, .. } | Expr::Sanitize { expr, .. } | Expr::Declassify { expr, .. } => {
-            hoist_if_exprs_in_expr(expr, out_stmts, var_tys, fallback_ty, counter);
+            hoist_if_exprs_in_expr(expr, out_stmts, var_tys, types, counter, false);
         }
         Expr::Binary {
             op: op @ (BinOp::And | BinOp::Or),
@@ -295,7 +266,7 @@ fn hoist_if_exprs_in_expr(
         } => {
             // The right side runs only for one value of the left side, and so do its branches.
             if !has_if_operand(rhs) {
-                hoist_if_exprs_in_expr(lhs, out_stmts, var_tys, Some(&TypeExpr::Bool), counter);
+                hoist_if_exprs_in_expr(lhs, out_stmts, var_tys, types, counter, false);
                 return;
             }
             let span = *span;
@@ -317,25 +288,13 @@ fn hoist_if_exprs_in_expr(
                 else_blk: block(else_tail),
                 span,
             };
-            hoist_if_exprs_in_expr(e, out_stmts, var_tys, Some(&TypeExpr::Bool), counter);
+            hoist_if_exprs_in_expr(e, out_stmts, var_tys, types, counter, false);
         }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let hints = match op {
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    [None, None]
-                }
-                _ => [&*rhs, &*lhs].map(|e| infer_simple_if_expr_ty(e, var_tys, fallback_ty)),
-            };
-            hoist_if_exprs_in_operands(
-                operands(e).into_iter().zip(hints),
-                out_stmts,
-                var_tys,
-                counter,
-            );
-        }
-        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
-            let operands = operands(e).into_iter().map(|operand| (operand, None));
-            hoist_if_exprs_in_operands(operands, out_stmts, var_tys, counter);
+        Expr::Binary { .. }
+        | Expr::Call { .. }
+        | Expr::MethodCall { .. }
+        | Expr::MethodCallExpr { .. } => {
+            hoist_if_exprs_in_operands(e, types, out_stmts, var_tys, counter);
         }
         Expr::IfExpr { .. } => {
             if let Expr::IfExpr {
@@ -346,7 +305,13 @@ fn hoist_if_exprs_in_expr(
                     return;
                 }
             }
-            let inferred = infer_simple_if_expr_ty(e, var_tys, fallback_ty);
+            // Leave unknown joins to full SSA instead of guessing a word type.
+            let Some(mut inferred) = expr_ty(e, var_tys, types) else {
+                return;
+            };
+            if signed_peer && inferred == TypeExpr::U64 {
+                inferred = TypeExpr::I64;
+            }
             let taken = std::mem::replace(
                 e,
                 Expr::IntLit(
@@ -366,26 +331,20 @@ fn hoist_if_exprs_in_expr(
                 span: ispan,
             } = taken
             {
-                hoist_if_exprs_in_expr(
-                    &mut cond,
-                    out_stmts,
-                    var_tys,
-                    Some(&TypeExpr::Bool),
-                    counter,
-                );
-                let branch_ty = inferred.clone().unwrap_or(TypeExpr::U64);
+                hoist_if_exprs_in_expr(&mut cond, out_stmts, var_tys, types, counter, false);
                 let mut then_tys = var_tys.clone();
                 let mut else_tys = var_tys.clone();
-                desugar_if_exprs_block(&mut then_blk, &branch_ty, &mut then_tys, counter);
-                desugar_if_exprs_block(&mut else_blk, &branch_ty, &mut else_tys, counter);
+                desugar_if_exprs_block(&mut then_blk, types, &mut then_tys, counter);
+                desugar_if_exprs_block(&mut else_blk, types, &mut else_tys, counter);
                 if let (Some(tt), Some(et)) = (then_blk.tail.take(), else_blk.tail.take()) {
                     *counter += 1;
                     let tmp = format!("$if_expr_{}", *counter);
-                    let init_v = default_zero_for_ty(inferred.as_ref(), ispan);
+                    let init_v = default_zero_for_ty(&inferred, ispan);
+                    var_tys.insert(tmp.clone(), inferred.clone());
                     out_stmts.push(Stmt::Let {
                         mutable: true,
                         name: tmp.clone(),
-                        ty: inferred,
+                        ty: Some(inferred),
                         value: init_v,
                         span: ispan,
                     });
@@ -424,7 +383,7 @@ fn hoist_if_exprs_in_expr(
 
 pub(super) fn desugar_if_exprs_block(
     blk: &mut Block,
-    tail_ty: &TypeExpr,
+    types: &DeclaredTypes,
     var_tys: &mut BTreeMap<String, TypeExpr>,
     counter: &mut usize,
 ) {
@@ -438,16 +397,8 @@ pub(super) fn desugar_if_exprs_block(
                 mut value,
                 span,
             } => {
-                let effective_ty = ty
-                    .clone()
-                    .or_else(|| infer_simple_if_expr_ty(&value, var_tys, None));
-                hoist_if_exprs_in_expr(
-                    &mut value,
-                    &mut new_stmts,
-                    var_tys,
-                    effective_ty.as_ref(),
-                    counter,
-                );
+                let effective_ty = ty.clone().or_else(|| expr_ty(&value, var_tys, types));
+                hoist_if_exprs_in_expr(&mut value, &mut new_stmts, var_tys, types, counter, false);
                 if let Some(ref et) = effective_ty {
                     var_tys.insert(name.clone(), et.clone());
                 }
@@ -465,17 +416,7 @@ pub(super) fn desugar_if_exprs_block(
                 mut value,
                 span,
             } => {
-                let target_ty = match &target {
-                    LValue::Var(v, _) => var_tys.get(v).cloned(),
-                    _ => None,
-                };
-                hoist_if_exprs_in_expr(
-                    &mut value,
-                    &mut new_stmts,
-                    var_tys,
-                    target_ty.as_ref(),
-                    counter,
-                );
+                hoist_if_exprs_in_expr(&mut value, &mut new_stmts, var_tys, types, counter, false);
                 new_stmts.push(Stmt::Assign {
                     target,
                     op,
@@ -485,12 +426,12 @@ pub(super) fn desugar_if_exprs_block(
             }
             Stmt::Return { mut value, span } => {
                 if let Some(ref mut v) = value {
-                    hoist_if_exprs_in_expr(v, &mut new_stmts, var_tys, Some(tail_ty), counter);
+                    hoist_if_exprs_in_expr(v, &mut new_stmts, var_tys, types, counter, false);
                 }
                 new_stmts.push(Stmt::Return { value, span });
             }
             Stmt::ExprStmt { mut expr, span } => {
-                hoist_if_exprs_in_expr(&mut expr, &mut new_stmts, var_tys, None, counter);
+                hoist_if_exprs_in_expr(&mut expr, &mut new_stmts, var_tys, types, counter, false);
                 new_stmts.push(Stmt::ExprStmt { expr, span });
             }
             Stmt::If {
@@ -499,18 +440,12 @@ pub(super) fn desugar_if_exprs_block(
                 mut else_blk,
                 span,
             } => {
-                hoist_if_exprs_in_expr(
-                    &mut cond,
-                    &mut new_stmts,
-                    var_tys,
-                    Some(&TypeExpr::Bool),
-                    counter,
-                );
+                hoist_if_exprs_in_expr(&mut cond, &mut new_stmts, var_tys, types, counter, false);
                 let mut then_tys = var_tys.clone();
-                desugar_if_exprs_block(&mut then_blk, &TypeExpr::Unit, &mut then_tys, counter);
+                desugar_if_exprs_block(&mut then_blk, types, &mut then_tys, counter);
                 if let Some(ref mut eb) = else_blk {
                     let mut else_tys = var_tys.clone();
-                    desugar_if_exprs_block(eb, &TypeExpr::Unit, &mut else_tys, counter);
+                    desugar_if_exprs_block(eb, types, &mut else_tys, counter);
                 }
                 new_stmts.push(Stmt::If {
                     cond,
@@ -521,7 +456,7 @@ pub(super) fn desugar_if_exprs_block(
             }
             Stmt::While { ref mut body, .. } | Stmt::ForRange { ref mut body, .. } => {
                 let mut body_tys = var_tys.clone();
-                desugar_if_exprs_block(body, &TypeExpr::Unit, &mut body_tys, counter);
+                desugar_if_exprs_block(body, types, &mut body_tys, counter);
                 new_stmts.push(s);
             }
             other => new_stmts.push(other),
@@ -532,8 +467,9 @@ pub(super) fn desugar_if_exprs_block(
             &mut tail_box,
             &mut new_stmts,
             var_tys,
-            Some(tail_ty),
+            types,
             counter,
+            false,
         );
         blk.tail = Some(tail_box);
     }

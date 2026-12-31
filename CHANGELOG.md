@@ -57,6 +57,10 @@
 
 ### Verification and development tools
 
+- Integer operations on `if` expressions keep the signedness of their operands when compiled. A signed return type no longer changes an unsigned right shift.
+- Verification keeps unused generic contracts and checks trait bounds across implementations, including in modules with specialized types or custom destructors.
+- The interpreter evaluates loop `decreases` arithmetic beyond 64 bits within the step budget. Calls in a measure and ordinary calls use separate `@memo` entries.
+- Proof and recheck diagnostics for implicit drops show the source expressions that triggered them.
 - `axiom check` now runs each `PROVEN` function in the interpreter on up to 1,000 inputs. A run that breaks the proof turns the function into `PROOF_FAILED`. JSON results list the runs under `proof_rechecks`. See [Runs that check the proofs](docs/verification-and-execution.md#runs-that-check-the-proofs).
 - Tier 1 no longer proves some wrong contracts. A proof now follows the body of a method and of a `drop`, sees what a callee does to a `take` parameter, and keeps track of a container with two names. It also needs a `decreases` for each loop and each recursive function that an `ensures` or an invariant calls. A function that was `PROVEN` can become `PROOF_FAILED` or `FALLBACK_SIM`, which blocks `build`: read its counterexample or its note. Give a method an `invariant` in each loop if a function with a contract calls it.
 - Review the [verification policy](docs/verification-and-execution.md) per function. A successful check can include `UNCHECKED` functions. A `FALLBACK_SIM` function can run in the interpreter but blocks native compilation.

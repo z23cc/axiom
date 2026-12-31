@@ -437,8 +437,21 @@ impl<'a> Interpreter<'a> {
             }
             return self.eval_expr(rhs, env);
         }
+        if self.in_measure {
+            return self.measure_binary(op, lhs, rhs, expr, env)?.into_value();
+        }
         let l = self.eval_expr(lhs, env)?;
         let r = self.eval_expr(rhs, env)?;
+        self.apply_binary(op, l, r, expr)
+    }
+
+    pub(super) fn apply_binary(
+        &self,
+        op: BinOp,
+        l: Value,
+        r: Value,
+        expr: &Expr,
+    ) -> Result<Value, RuntimeFault> {
         let is_float = matches!(l, Value::F64(_)) || matches!(r, Value::F64(_));
         if is_float {
             let lf = l.as_f64().unwrap_or(0.0);

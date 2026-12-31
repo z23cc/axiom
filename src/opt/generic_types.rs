@@ -39,6 +39,15 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
 
 /// Also writes each of `types` as the module names it afterwards.
 pub(crate) fn monomorphize_with(m: &mut Module, types: &mut [TypeExpr]) -> usize {
+    monomorphize_including(m, types, &mut [])
+}
+
+/// Proof templates share the concrete module's type names and may request more instances.
+pub(crate) fn monomorphize_including(
+    m: &mut Module,
+    types: &mut [TypeExpr],
+    templates: &mut [FnDef],
+) -> usize {
     if !has_generic_adts(m) {
         return 0;
     }
@@ -91,6 +100,10 @@ pub(crate) fn monomorphize_with(m: &mut Module, types: &mut [TypeExpr]) -> usize
 
     for ty in types {
         ctx.rewrite_type(ty);
+    }
+
+    for f in templates {
+        ctx.rewrite_fn_types(f);
     }
 
     // Drain newly instantiated items to a fixed point (handles nested generics & generic impl methods!)
@@ -817,9 +830,12 @@ impl GenericMonoCtx {
     }
 
     fn rewrite_fn(&mut self, f: &mut FnDef) {
-        if !f.type_params.is_empty() {
-            return;
+        if f.type_params.is_empty() {
+            self.rewrite_fn_types(f);
         }
+    }
+
+    fn rewrite_fn_types(&mut self, f: &mut FnDef) {
         for p in &mut f.params {
             self.rewrite_type(&mut p.ty);
         }

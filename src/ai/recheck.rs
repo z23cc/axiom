@@ -206,6 +206,54 @@ fn breaks_a_proof(fault: &RuntimeFault) -> bool {
     }
 }
 
+/// Shrinking compares the interpreter's exact faults. Recover the expression only
+/// after it finishes, using the body of the function as it ran and as written.
+fn source_fault(m: &Module, vm: &Interpreter, entry: &str, text: String) -> String {
+    use crate::smt::index::{walk_block, Node};
+    if !text.contains("__ax_") && !text.contains("__drop") {
+        return crate::smt::with_source_names(&text);
+    }
+    let mut result = None;
+    let mut find = |f: &FnDef, name: &str| {
+        let name = if source_callee(entry) == name {
+            entry
+        } else {
+            name
+        };
+        let Some(ran) = vm.function(name) else { return };
+        walk_block(&ran.body, &mut |node| {
+            let Node::Expr(e) = node else { return };
+            let rendered = crate::fmt::format_expr(e);
+            let Some(prefix) = text.strip_suffix(&rendered) else {
+                return;
+            };
+            if !prefix.ends_with(" on ") && !prefix.ends_with(": ") {
+                return;
+            }
+            if let Some(source) = crate::smt::original_expr(&f.body, e) {
+                let shown = format!("{prefix}{}", crate::fmt::format_expr(source));
+                if result.as_ref().is_some_and(|prior| *prior != shown) {
+                    result = Some(text.clone());
+                } else {
+                    result = Some(shown);
+                }
+            }
+        });
+    };
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => find(f, &f.name),
+            Item::Impl(i) => {
+                for f in &i.methods {
+                    find(f, &format!("{}__{}", i.target_ty, f.name));
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::smt::with_source_names(&result.unwrap_or(text))
+}
+
 fn recheck_row<'m>(
     m: &'m Module,
     vm: Interpreter<'m>,
@@ -246,6 +294,8 @@ fn recheck_row<'m>(
             Outcome::Rejected(_) => {}
             Outcome::Fault(fault) if breaks_a_proof(&fault) => {
                 let (case, fault) = subject.shrink(&case, seed, fault.display());
+                let vm = subject.into_vm();
+                let fault = source_fault(m, &vm, &f.name, fault);
                 // A test can call neither a method nor the copy of a generic function by this name.
                 let has_name = f.name == row.fn_name && source_callee(&f.name) == f.name;
                 let test = case.regression_test(f).filter(|_| has_name);
@@ -261,11 +311,7 @@ fn recheck_row<'m>(
                     values: case.describe(&f.params),
                     suggested_constraints: Vec::new(),
                 });
-                return (
-                    subject.into_vm(),
-                    runs + 1,
-                    RecheckResult::Contradicts(test),
-                );
+                return (vm, runs + 1, RecheckResult::Contradicts(test));
             }
             Outcome::Fault(fault) | Outcome::Inconclusive(fault) => {
                 reason = Some(match fault {
@@ -276,14 +322,15 @@ fn recheck_row<'m>(
             }
         }
     }
+    let vm = subject.into_vm();
     let result = match runs {
         0 => {
             let none = || "no generated input satisfied `requires`".into();
-            RecheckResult::NotRun(reason.unwrap_or_else(none))
+            RecheckResult::NotRun(source_fault(m, &vm, &f.name, reason.unwrap_or_else(none)))
         }
         _ => RecheckResult::Agrees,
     };
-    (subject.into_vm(), runs, result)
+    (vm, runs, result)
 }
 
 impl Recheck {
@@ -394,6 +441,23 @@ mod tests {
     }
 
     #[test]
+    fn recheck_reports_the_source_field_access_for_a_dropped_temporary() {
+        let source = "module m
+            struct D { n: u64 }
+            impl Drop for D { fn drop(self) { 1 / self.n; } }
+            fn mk(n: u64) -> D { new D { n: n } }
+            fn f() -> u64 ensures { true } { 1 / mk(0).n }
+            fn main() -> u64 { f() }";
+        let (row, run) = check(source, true);
+        assert_eq!(row.status, ProofFailed, "{run:?}");
+        assert!(matches!(run.result, Contradicts(_)), "{run:?}");
+        let ce = row.counterexample.unwrap();
+        assert_eq!(ce.fault, "proof_contradicted_by_run");
+        assert!(ce.violated_clause.contains("mk(0).n"), "{ce:?}");
+        assert!(!ce.violated_clause.contains("__ax_"), "{ce:?}");
+    }
+
+    #[test]
     fn rechecking_a_proof_is_repeatable() {
         let source = "module m
             fn f(n: u64) -> u64 requires { n < 50 } ensures |r| { r == n + 1 } { n + 1 }";
@@ -431,6 +495,13 @@ mod tests {
     #[test]
     fn faults_in_a_loop_measure_do_not_refute_the_proof() {
         for source in [
+            "module m
+             fn f() -> u64 ensures |r| { r == 2 } {
+                 let mut i = 0;
+                 while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i = i + 1; }
+                 i
+             }
+             fn main() -> u64 { f() }",
             "module m
              fn f(x0: i64) -> i64 requires { x0 <= 0 } ensures |r| { r == 0 } {
                  let mut x = x0;
@@ -510,16 +581,6 @@ mod tests {
                 "module m
              fn f(n: u64) requires { n / 2 == 123456789 } ensures { true } { }",
                 "no generated input satisfied `requires`",
-            ),
-            (
-                "module m
-             fn f() -> u64 ensures |r| { r == 2 } {
-                 let mut i = 0;
-                 while i < 2 invariant { i <= 2 } decreases { 0 - i + 2 } { i = i + 1; }
-                 i
-             }
-             fn main() -> u64 { f() }",
-                "a simulation has no unbounded integers for `decreases`",
             ),
         ] {
             let (row, run) = check(

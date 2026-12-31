@@ -45,6 +45,33 @@ fn constant_folding_preserves_the_value_returned() {
 }
 
 #[test]
+fn i64_return_preserves_unsigned_if_shift() {
+    let module = parse_module(
+        "module m fn f() -> i64 ensures |r| { r == 1 } {
+            (if false { 0 } else { 18446744073709551615 }) >> 63
+        }",
+    )
+    .unwrap();
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected function")
+    };
+    let mut ssa = SsaLowering::new(&module).promoted(f).unwrap();
+    let join = ssa.blocks.iter().find(|bb| !bb.phis.is_empty()).unwrap();
+    let phi = &join.phis[0];
+    assert_eq!(phi.ty, SsaType::U64);
+    assert!(join.insts.iter().any(|i| i.ty == SsaType::U64
+        && matches!(i.op, SsaOp::BinOp { op: BinOp::Shr, lhs, .. } if lhs == phi.id)));
+
+    ssa.run_pipeline();
+    ssa.verify_ssa().unwrap();
+    let result = ssa.blocks.iter().find_map(|bb| match bb.term {
+        Terminator::Return(id) => id,
+        _ => None,
+    });
+    assert!(instructions(&ssa).any(|i| Some(i.id) == result && matches!(i.op, SsaOp::ConstInt(1))));
+}
+
+#[test]
 fn verifier_rejects_undefined_return_values() {
     let mut ssa = lower("module invalid fn answer() -> u64 { 42 }");
     ssa.blocks[ssa.entry].term = Terminator::Return(Some(ssa.next_val));

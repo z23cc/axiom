@@ -16,7 +16,7 @@ mod tables;
 mod variants;
 mod z3;
 
-pub(crate) use drops::{is_generated, with_own_drop};
+pub(crate) use drops::{is_generated, original_expr, with_own_drop, with_source_names};
 use eval::*;
 use index::ObligationIndex;
 use symbols::*;
@@ -25,7 +25,7 @@ use z3::*;
 use crate::ast::*;
 use crate::fmt;
 use crate::frontend::fn_key::visit_strings;
-use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_fns::{monomorphize_generic_fns, source_callee, OnUnknownType};
 use crate::opt::generic_types::subst_fn_types;
 use crate::verify::builtins;
 use crate::verify::effects::{
@@ -100,11 +100,8 @@ impl FnVerification {
         self.note.iter_mut().for_each(fix);
         if let Some(ce) = &mut self.counterexample {
             fix(&mut ce.violated_clause);
+            fix(&mut ce.fault);
             ce.suggested_constraints.iter_mut().for_each(fix);
-            for (name, value) in std::mem::take(&mut ce.values) {
-                let name = drops::with_source_names(&name);
-                ce.values.entry(name).or_insert(value);
-            }
         }
     }
 }
@@ -154,10 +151,13 @@ pub(crate) fn invariant_failure(v: &FnVerification) -> Option<InvariantFailure> 
 /// `m` with stdlib types linked and every generic struct and enum replaced by its instances.
 /// A proof needs the declared type of each field.
 pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
-    concrete_from_linked(crate::stdlib::with_referenced_stdlib(m))
+    concrete_from_linked(crate::stdlib::with_referenced_stdlib(m)).0
 }
 
-pub(crate) fn concrete_from_linked(mut concrete: Cow<'_, Module>) -> Cow<'_, Module> {
+/// Keep the original bodies alongside the proof input, outside the AST and its cache keys.
+pub(crate) fn concrete_from_linked(
+    mut concrete: Cow<'_, Module>,
+) -> (Cow<'_, Module>, BTreeMap<String, Block>) {
     let is_extern = |item: &Item| matches!(item, Item::ExternFn(_));
     if concrete.items.iter().any(is_extern) {
         crate::opt::c_abi::resolve_c_signatures(concrete.to_mut());
@@ -165,36 +165,86 @@ pub(crate) fn concrete_from_linked(mut concrete: Cow<'_, Module>) -> Cow<'_, Mod
     if let Some(with_places) = crate::opt::contracts::with_places_for_proof(&concrete) {
         concrete = Cow::Owned(with_places);
     }
+    rename_hiding_type_params(&mut concrete);
     // What a generic function drops depends on its types, too.
     let has_drops = drops::has_drops(&concrete);
-    let has_generic_types = crate::opt::generic_types::has_generic_adts(&concrete);
-    if has_drops || has_generic_types {
-        let is_generic = |item: &&Item| matches!(item, Item::Fn(f) if !f.type_params.is_empty());
-        let mut generic: Vec<_> = concrete.items.iter().filter(is_generic).cloned().collect();
-        monomorphize_generic_fns(concrete.to_mut(), OnUnknownType::KeepCall);
-        crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());
-        if !has_generic_types {
-            // A function without a copy still gets its own proof.
-            let has_name =
-                |item: &Item, is: &dyn Fn(&str) -> bool| matches!(item, Item::Fn(f) if is(&f.name));
-            generic.retain(|item| {
-                let Item::Fn(f) = item else { return false };
-                let copy = format!("{}__", f.name);
-                let is_known = |name: &str| *name == f.name || name.starts_with(&copy);
-                !concrete.items.iter().any(|item| has_name(item, &is_known))
-            });
-            concrete.to_mut().items.extend(generic);
-        }
-    }
-    rename_hiding_type_params(&mut concrete);
-    if has_drops {
-        drops::write_drops(concrete.to_mut());
+    let open_impls = if has_drops || crate::opt::generic_types::has_generic_adts(&concrete) {
+        specialize_for_proof(concrete.to_mut())
+    } else {
+        Vec::new()
+    };
+    let sources = if has_drops {
+        drops::write_drops(concrete.to_mut())
+    } else {
+        BTreeMap::new()
+    };
+    if !open_impls.is_empty() {
+        concrete.to_mut().items.extend(open_impls);
     }
     let methods = methods_as_functions(&concrete);
     if !methods.is_empty() {
         concrete.to_mut().items.extend(methods);
     }
-    concrete
+    (concrete, sources)
+}
+
+fn specialize_for_proof(m: &mut Module) -> Vec<Item> {
+    let mut templates: Vec<_> = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) if !f.type_params.is_empty() => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+    let calls = (templates.len() > 1).then(|| CallGraph::build(m));
+    monomorphize_generic_fns(m, OnUnknownType::KeepCall);
+
+    // Type specialization discards open impls. Keep bound candidates in the proof
+    // index and cache key. Without a concrete body, prove_impls must decline.
+    let bounds: BTreeSet<_> = templates
+        .iter()
+        .flat_map(|f| &f.type_bounds)
+        .map(|(_, name)| name)
+        .collect();
+    let open_impls = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Impl(i) if !i.type_params.is_empty() && bounds.contains(&i.trait_name) => {
+                Some(item.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    // A concrete proof covers the drops of that instance. Only the template checks a
+    // bounded method against every implementation, including ones no caller selects.
+    // Without any instance, the template is the sole proof target.
+    let copies: BTreeSet<_> = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) => Some(source_callee(&f.name)),
+            _ => None,
+        })
+        .collect();
+    let roots: BTreeSet<_> = templates
+        .iter()
+        .filter(|f| !f.type_bounds.is_empty() || !copies.contains(f.name.as_str()))
+        .map(|f| f.name.clone())
+        .collect();
+    // Calls in a template still use source names, even when a concrete caller also
+    // produced a specialized copy of the same helper.
+    templates.retain(|f| {
+        roots.contains(&f.name)
+            || calls
+                .as_ref()
+                .is_some_and(|graph| roots.iter().any(|root| graph.fn_can_reach(root, &f.name)))
+    });
+    crate::opt::generic_types::monomorphize_including(m, &mut [], &mut templates);
+    m.items.extend(templates.into_iter().map(Item::Fn));
+    open_impls
 }
 
 /// A method is proven like a function with the name `Type.method`, which no function can have.
@@ -264,7 +314,8 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
 }
 
 pub(crate) fn verify_linked(linked: Cow<'_, Module>) -> Vec<FnVerification> {
-    let m = &*concrete_from_linked(linked);
+    let (concrete, sources) = concrete_from_linked(linked);
+    let m = &*concrete;
     let functions: Vec<_> = m
         .items
         .iter()
@@ -275,7 +326,7 @@ pub(crate) fn verify_linked(linked: Cow<'_, Module>) -> Vec<FnVerification> {
         .enumerate()
         .collect();
     let mut results = vec![None; functions.len()];
-    verify_pending(m, &functions, &mut results);
+    verify_pending(m, sources, &functions, &mut results);
     results
         .into_iter()
         .map(|v| v.expect("missing verification result"))
@@ -297,6 +348,7 @@ pub(super) fn functions_to_prove(m: &Module) -> Vec<&str> {
 /// that need a proof. The caller supplies the source order, including cache hits.
 pub(super) fn verify_pending(
     m: &Module,
+    sources: BTreeMap<String, Block>,
     functions: &[(usize, &FnDef)],
     results: &mut [Option<FnVerification>],
 ) -> usize {
@@ -315,7 +367,8 @@ pub(super) fn verify_pending(
     if pending.is_empty() {
         return 0;
     }
-    let defs = Definitions::new(m);
+    let mut defs = Definitions::new(m);
+    defs.sources = sources;
     let workers = z3_pool::recommended_parallelism().min(pending.len());
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
@@ -370,12 +423,13 @@ pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
         _ => None,
     })?;
     let mut result = [None];
-    verify_pending(m, &[(0, f)], &mut result);
+    verify_pending(m, BTreeMap::new(), &[(0, f)], &mut result);
     result[0].take()
 }
 
 /// The definitions a proof can use.
 struct Definitions {
+    sources: BTreeMap<String, Block>,
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
@@ -396,6 +450,7 @@ struct Definitions {
 impl Definitions {
     fn new(m: &Module) -> Self {
         let mut defs = Self {
+            sources: BTreeMap::new(),
             structs: BTreeMap::new(),
             tables: BTreeMap::new(),
             typestates: BTreeMap::new(),
@@ -454,6 +509,7 @@ fn verify_fn(
     export: Option<&mut Vec<proof::Query>>,
 ) -> FnVerification {
     let Definitions {
+        sources,
         structs,
         tables,
         typestates,
@@ -472,6 +528,9 @@ fn verify_fn(
         unwritten_drops.extend(dropped.iter().chain(&f.type_params).cloned());
     }
     let mut builder = SmtBuilder {
+        sources,
+        source: sources.get(&f.name),
+        model_labels: BTreeMap::new(),
         structs,
         tables,
         typestates,
@@ -751,7 +810,11 @@ fn verify_fn(
                     counterexample: Some(Counterexample {
                         violated_clause: ob.clause_label.clone(),
                         fault: ob.fault_kind.clone(),
-                        values: model,
+                        values: if dropped.is_empty() {
+                            model
+                        } else {
+                            drops::source_values(model, &builder.model_labels)
+                        },
                         suggested_constraints: ob.suggestions.clone(),
                     }),
                     note: None,

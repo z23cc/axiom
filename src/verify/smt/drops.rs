@@ -6,7 +6,7 @@ use crate::ast::*;
 use crate::opt::walk::{expr_parts, stmt_parts, Part};
 use crate::verify::effects::collect_block_calls;
 use crate::verify::expr_ty::base_name;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The `origin_module` of the functions that `write_drops` adds. No module has this name.
 const ORIGIN: &str = "<drops>";
@@ -16,6 +16,17 @@ const GLUE: &str = "__ax_drop_glue_";
 /// Whether the source has no such function, so that a report must not name it.
 pub(crate) fn is_generated(f: &FnDef) -> bool {
     f.origin_module.as_deref() == Some(ORIGIN)
+}
+
+/// Only a function with the drop pass origin is an implicit call.
+pub(super) fn display_callee(f: &FnDef) -> std::borrow::Cow<'_, str> {
+    if !is_generated(f) {
+        return f.name.as_str().into();
+    }
+    match f.name.strip_suffix("__drop") {
+        Some(owner) => format!("{owner}.drop").into(),
+        None => "implicit drop".into(),
+    }
 }
 
 /// Whether the method `f` of the type `owner` only gives a handle back to foreign code. That has no
@@ -115,7 +126,7 @@ pub(super) fn dropped_types(m: &Module) -> BTreeSet<String> {
     types
 }
 
-pub(super) fn write_drops(m: &mut Module) {
+pub(super) fn write_drops(m: &mut Module) -> BTreeMap<String, Block> {
     let own_drop = with_own_drop(m);
     // The passes must not write the drops that nobody sees.
     let hide = |m: &mut Module, from: &str, to: &str| {
@@ -155,7 +166,8 @@ pub(super) fn write_drops(m: &mut Module) {
     let seen = seen_drops(m, &bodies);
     // The pass appends glue functions. Keep the source body when all its inserted
     // cleanups are invisible, including any move flags and assignment temporaries.
-    let restore = |f: &mut FnDef, source: FnDef| {
+    let mut sources = BTreeMap::new();
+    let mut restore = |name: String, f: &mut FnDef, source: FnDef| {
         let mut calls = BTreeSet::new();
         collect_block_calls(&f.body, &mut calls);
         if !calls
@@ -164,14 +176,16 @@ pub(super) fn write_drops(m: &mut Module) {
             .any(|c| seen.contains(c))
         {
             f.body = source.body;
+        } else {
+            sources.insert(name, source.body);
         }
     };
     for (item, source) in m.items.iter_mut().zip(original) {
         match (item, source) {
-            (Item::Fn(f), Item::Fn(old)) => restore(f, old),
+            (Item::Fn(f), Item::Fn(old)) => restore(f.name.clone(), f, old),
             (Item::Impl(i), Item::Impl(old)) => {
                 for (f, old) in i.methods.iter_mut().zip(old.methods) {
-                    restore(f, old);
+                    restore(format!("{}.{}", i.target_ty, f.name), f, old);
                 }
             }
             _ => {}
@@ -196,6 +210,7 @@ pub(super) fn write_drops(m: &mut Module) {
             _ => {}
         }
     }
+    sources
 }
 
 fn functions(m: &Module) -> impl Iterator<Item = &FnDef> {
@@ -323,16 +338,107 @@ fn hide_in_part(part: Part<'_>, seen: &BTreeSet<String>) {
 }
 
 /// `text` with the names that the variables have in the source.
-pub(super) fn with_source_names(text: &str) -> String {
+pub(crate) fn with_source_names(text: &str) -> String {
     let is_part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("$local_") {
-        let name = &rest[at..];
-        let end = name.find(|c| !is_part_of_name(c)).unwrap_or(name.len());
-        out.push_str(&rest[..at]);
-        out.push_str(crate::opt::unique_names::source_name(&name[..end]));
-        rest = &name[end..];
+    if !text.contains("$local_") {
+        return text.into();
     }
-    out + rest
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if !quoted && rest.starts_with("$local_") {
+            let end = rest.find(|c| !is_part_of_name(c)).unwrap_or(rest.len());
+            let name = &rest[..end];
+            out.push_str(crate::opt::unique_names::source_name(name));
+            rest = &rest[end..];
+            continue;
+        }
+        if !escaped && c == '"' {
+            quoted = !quoted;
+        }
+        escaped = quoted && !escaped && c == '\\';
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// The drop pass keeps the span of an operand it hoists and of a short circuit it
+/// turns into an if. Several subexpressions can start at the same token.
+pub(crate) fn original_expr<'a>(body: &'a Block, lowered: &Expr) -> Option<&'a Expr> {
+    use super::index::{walk_block, Node};
+    let mut exact = None;
+    let mut matching = None;
+    let mut hoisted = None;
+    walk_block(body, &mut |node| {
+        let Node::Expr(e) = node else { return };
+        if e.span() != lowered.span() || exact.is_some() {
+            return;
+        }
+        if e == lowered {
+            exact = Some(e);
+            return;
+        }
+        // A left-associative chain shares the first token. The right operand
+        // identifies the operation, even if a temporary replaced the left one.
+        let same = match (lowered, e) {
+            (
+                Expr::Binary { op, rhs, .. },
+                Expr::Binary {
+                    op: source_op,
+                    rhs: source_rhs,
+                    ..
+                },
+            ) => op == source_op && rhs.span() == source_rhs.span(),
+            (Expr::FieldAccess { field, .. }, Expr::FieldAccess { field: source, .. }) => {
+                field == source
+            }
+            (
+                Expr::IfExpr { .. },
+                Expr::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    ..
+                },
+            ) => true,
+            (Expr::Var(..), _) => {
+                hoisted = Some(e);
+                false
+            }
+            _ => std::mem::discriminant(e) == std::mem::discriminant(lowered),
+        };
+        if same && matching.is_none() {
+            matching = Some(e);
+        }
+    });
+    exact.or(matching).or(hoisted)
+}
+
+/// Distinct reads can have the same source spelling after a reassignment.
+/// Keep every model value, qualifying repeated expressions by source location.
+pub(super) fn source_values(
+    model: BTreeMap<String, String>,
+    labels: &BTreeMap<String, (String, Span)>,
+) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for (key, value) in model {
+        let mapped = labels.get(&key);
+        let name = with_source_names(mapped.map_or(&key, |(text, _)| text));
+        let count = counts.entry(name.clone()).or_insert(0);
+        *count += 1;
+        let mut shown = name.clone();
+        if *count > 1 {
+            shown = match mapped {
+                Some((_, span)) => format!("{name} at {}:{}", span.line, span.col),
+                None => format!("{name} [{count}]"),
+            };
+            if values.contains_key(&shown) {
+                shown = format!("{name} [{count}]");
+            }
+        }
+        values.insert(shown, value);
+    }
+    values
 }

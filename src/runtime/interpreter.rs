@@ -14,6 +14,7 @@ mod gpu;
 mod input;
 mod int_ty;
 pub(crate) mod live;
+mod measure;
 mod memory;
 mod methods;
 mod olds;
@@ -376,6 +377,10 @@ struct Handler {
     scope: Scope,
 }
 
+/// A memoized call in a measure can succeed where machine arithmetic would fault.
+/// Keep the arithmetic mode in the key, including when tasks exchange the cache.
+type MemoCache = BTreeMap<(String, i128, bool), Value>;
+
 pub struct Interpreter<'a> {
     module: Program<'a>,
     tables_def: Arc<BTreeMap<String, Arc<TableDef>>>,
@@ -387,7 +392,7 @@ pub struct Interpreter<'a> {
     /// The state for the `old(..)` of the current call, if its function has one.
     on_entry: Option<Arc<OnEntry>>,
     handlers: Vec<Handler>,
-    memo_cache: BTreeMap<(String, i128), Value>,
+    memo_cache: MemoCache,
     resources: crate::stdlib::Resources,
     pub world: VirtualWorld,
     tasks: Tasks,
@@ -560,7 +565,9 @@ impl<'a> Interpreter<'a> {
         }
 
         let memo_key = if f.memo && args.len() == 1 {
-            args[0].as_i128().map(|k| (name.to_string(), k))
+            args[0]
+                .as_i128()
+                .map(|k| (name.to_string(), k, self.in_measure))
         } else {
             None
         };
@@ -630,6 +637,15 @@ impl<'a> Interpreter<'a> {
         let Some(on_entry) = self.on_entry.clone() else {
             return self.eval_expr(inner, env);
         };
+        self.at_entry(&on_entry, env, |vm, env| vm.eval_own_body(inner, env))
+    }
+
+    fn at_entry<T>(
+        &mut self,
+        on_entry: &OnEntry,
+        env: &BTreeMap<String, Value>,
+        eval: impl FnOnce(&mut Self, &mut BTreeMap<String, Value>) -> T,
+    ) -> T {
         let mut env = env.clone();
         env.extend(on_entry.args.clone());
         let mut now = BTreeMap::new();
@@ -637,7 +653,7 @@ impl<'a> Interpreter<'a> {
             let rows = self.world.tables.insert(table.clone(), rows.clone());
             now.insert(table.clone(), rows.unwrap_or_default());
         }
-        let value = self.eval_own_body(inner, &mut env);
+        let value = eval(self, &mut env);
         self.world.tables.extend(now);
         value
     }

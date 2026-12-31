@@ -232,7 +232,7 @@ impl SmtBuilder<'_> {
         word: &str,
         state: &mut SymState,
     ) {
-        let index = fmt::format_expr(index);
+        let index = self.label(index);
         self.require(
             format!("vec bounds safety: {label}[{index}]"),
             "vec_index_out_of_bounds".into(),
@@ -275,7 +275,7 @@ impl SmtBuilder<'_> {
                 let at = Self::word(at)?;
                 let present = self.has_key(has, len, &at, state);
                 if !has_zero(val_ty) {
-                    let key = fmt::format_expr(index);
+                    let key = self.label(index);
                     self.require(
                         format!("map key safety: {label}.get({key})"),
                         "map_key_missing".into(),
