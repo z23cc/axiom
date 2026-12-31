@@ -17,6 +17,7 @@ cat > "$out/reuse.ax" <<AX
 module reuse
 $id
 $choose
+fn unused<T>(x: T) -> T { x }
 
 fn main() -> u64 uses { Console } {
     let big = id(4294967338);
@@ -44,6 +45,10 @@ if [ -n "${AXIOM:-}" ]; then
 fi
 
 "$compiler" --llvm "$out/reuse.ax" "$out/reuse.ll"
+if grep -q 'generic_.*_unused(' "$out/reuse.ll"; then
+    echo "unused template produced an instance" >&2
+    exit 1
+fi
 # Distinct per-call clones can produce the same trace. Check shared call targets too.
 for instance in u64_id bool_id u64_choose bool_choose; do
     if ! awk -v target="@s1_generic_${instance}(" '
@@ -88,6 +93,12 @@ reject() {
         exit 1
     fi
 }
+
+# Type-check templates before specialization, even if there are no calls.
+reject unbound 3 'undefined variable' UNKNOWN_VAR 'fn f<T>(x: T) -> T { unknown }
+fn main() -> u64 { 0 }'
+reject concrete 3 'expected a generic type parameter' RETURN_TYPE_MISMATCH 'fn f<T>(x: T) -> T { 42 }
+fn main() -> u64 { f(7) }'
 
 reject mixed 3 'expected u64, found bool' TYPE_MISMATCH "$choose
 fn main() -> u64 { choose(true, 42, false) }"

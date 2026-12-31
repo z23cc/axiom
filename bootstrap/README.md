@@ -79,6 +79,12 @@ CPU. A pure `@gpu` function takes one or two `u64` arguments and returns
 a `u64`. Each row is checked against its preconditions at runtime when the
 verifier cannot prove them. The ten-million-row example checks the numeric result only.
 
+Top-level generic functions support one type parameter used directly
+as an argument or result type. The compiler checks the template even
+when unused and generates one instance per requested type (`u64` or
+`bool`). Generic methods, nested type arguments, effects and contracts
+are outside this subset.
+
 ## Seed provenance
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
