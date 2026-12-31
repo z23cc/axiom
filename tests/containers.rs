@@ -471,7 +471,7 @@ fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
             r#"let mut v: Vec<str> = ["b", "a"]; size(v); v.sort(); if Str.eq(v[0], "a") { 1 } else { 0 }"#,
             "1",
         ),
-        ("let v = [1, [2, 3]]; v.len()", "2"),
+        ("let v = [[1], [2, 3]]; v.len()", "2"),
     ] {
         runs(
             &format!(

@@ -1253,12 +1253,9 @@ fn a_gpu_map_reads_and_writes_the_bits_of_a_column() {
             "gpu_apply(c, three)",
             "D[0].c > 0.0 && D[0].c < 1.0",
         ),
-        // The value for all rows is converted.
-        ("1, 2, 2.5", "gpu_apply(a, add, 5.75)", "D[0].a == 6"),
-        // A column without a value has 0.
-        ("5", "gpu_apply(b, keep)", "D[0].b == 0 && D[0].a == 5"),
-        ("5", "gpu_apply2(a, b, add)", "D[0].a == 5"),
-        ("5", "gpu_apply(c, next)", "D[0].c == 1.0"),
+        ("1, 2, 2.5", "gpu_apply(a, add, 5)", "D[0].a == 6"),
+        ("5, 0, 0.0", "gpu_apply2(a, b, add)", "D[0].a == 5"),
+        ("5, 0, 0.0", "gpu_apply(c, next)", "D[0].c == 1.0"),
     ] {
         let source = format!(
             "module g
@@ -1934,14 +1931,9 @@ fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for
 
 #[test]
 fn alternatives_of_a_pattern_bind_values_of_one_type() {
-    let message = "every alternative of a pattern with `|` has to bind the same names to values of the same type; write one arm for each";
-    let wasm: &[&str] = &["build", "--target", "wasm", "-o", "./m.wasm"];
-    let refused = |source: &str, value: &str, engines: &[&[&str]]| {
-        runs(source, &ALL[..1], value);
-        for args in engines.iter().chain([&wasm]) {
-            let (_, err) = support::cli(source, args, 1);
-            assert!(err.contains(message), "{args:?}: {source}\n{err}");
-        }
+    let refused = |source: &str, name: &str| {
+        let words = format!("`{name}` names a value that not every alternative of `|` has");
+        engines::no_check(source, "PATTERN_BINDING", &words);
     };
     let program = |a: &str, b: &str, arm: &str, main: &str| {
         [
@@ -1964,7 +1956,7 @@ fn main() -> u64 {{ {main} }}"
         "if v.x > 2 { 1 } else { 2 }",
         "f(E.A { x: 1 }, 1) * 100 + f(E.B { x: 0.5 }, 2)",
     ) {
-        refused(&source, "202", &ALL[1..]);
+        refused(&source, "v");
     }
     for source in program(
         "n: u64",
@@ -1972,16 +1964,15 @@ fn main() -> u64 {{ {main} }}"
         "which(v)",
         "f(E.A { n: 4 }, 1) * 100 + f(E.B { m: 5 }, 2)",
     ) {
-        refused(&source, "102", &ALL[1..]);
+        refused(&source, "v");
     }
-    // The direct engines refuse a variant with two fields before they look at the pattern.
     for source in program(
         "x: u64, y: u64",
         "y: u64, x: u64",
         "v.x",
         "f(E.A { x: 1, y: 2 }, 1) * 100 + f(E.B { x: 3, y: 4 }, 2)",
     ) {
-        refused(&source, "103", &ALL[ALL.len() - 1..]);
+        refused(&source, "v");
     }
     for (ty, tuple) in [("i64, f64", "5, 2.5"), ("str, u64", "\"abc\", 7")] {
         let source = format!(
@@ -1989,7 +1980,7 @@ fn main() -> u64 {{ {main} }}"
 fn f(t: (u64, {ty})) -> bool {{ match t {{ (1, x, _) | (_, _, x) => x == x }} }}
 fn main() -> u64 {{ if f((2, {tuple})) {{ 42 }} else {{ 1 }} }}"
         );
-        refused(&source, "42", &ALL[1..]);
+        refused(&source, "x");
     }
 
     for source in program(
@@ -3159,7 +3150,6 @@ fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
         "let mut w = v; for i in 0..v.len() { w.clear(); v[i] = 7; }",
         "for i in 0..v.len() { s += v[i]; cut(mut v); }",
         "for i in 0..v.len() { v[i] = 7; cut(mut v); }",
-        "let mut w = v; s = sum(v, mut w);",
         "let mut w = v; let f = |x| if true { w.clear(); x } else { 0 };
          for i in 0..v.len() { s += f(1) + v[i]; }",
         // Another vector with the name.
@@ -3168,9 +3158,6 @@ fn an_index_is_checked_when_the_vector_gets_shorter_under_another_name() {
         let source = format!(
             "module m
              fn cut(mut v: Vec<u64>) {{ v.pop(); }}
-             fn sum(v: Vec<u64>, mut w: Vec<u64>) -> u64 {{
-                 let mut s = 0; for i in 0..v.len() {{ w.clear(); s += v[i]; }} s
-             }}
              fn main() -> u64 {{ let mut v = [1, 2, 3, 4]; let mut s = 0; {body} s }}"
         );
         stops(&source, "out of bounds", 102);

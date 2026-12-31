@@ -3,7 +3,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{agree, refused, runs, wasm_gives, ENGINES};
+use engines::{agree, agree_all, no_check, refused, runs, wasm_gives, ALL, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -699,11 +699,12 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
         "let g = |x| if x > 0 { v.push(x); v } else { [x] }; g(1);",
         "let g = |x| match x { 0 => v, _ => [x] }; g(1);",
         "let h = H { v: [1] }; let g = |x| h; g(1);",
-        "let h = H { v: [1] }; let g = |x| h.v; g(1);",
         "made(|x| v);",
     ];
-    for code in returned {
-        let report = refused(&program(code), "MVS_BORROW_ESCAPE_RETURN");
+    let field = "let h = H { v: [1] }; let g = |x| h.v; g(1);";
+    let returned = returned.map(|code| (code, "MVS_BORROW_ESCAPE_RETURN"));
+    for (code, error) in returned.into_iter().chain([(field, "DROP_ALIAS")]) {
+        let report = refused(&program(code), error);
         assert!(report.contains("a closure can run many times"), "{report}");
     }
     let moved = [
@@ -764,6 +765,159 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
         runs(&program(code), ENGINES, "3");
         runs(&program(code), &[LLVM], "3");
     }
+}
+
+const VARIANTS: &str = "enum E { A { v: Vec<u64> }, P { x: u64 }, B }
+typestate Pay { Pending { amount: u64 }, Settled { receipt: u64 } }
+fn f(e: E) -> u64 { match e { E.A(a) => a.v.len(), E.P(p) => p.x, E.B => 0 } }";
+
+#[test]
+fn a_variant_literal_gives_each_field_once() {
+    let missing = [
+        ("'v' in variant literal 'E.A'", "f(E.A { w: 3 })"),
+        ("'v' in variant literal 'E.A'", "f(E.A)"),
+        ("'v' in variant literal 'E.A'", "f(E.A {})"),
+        (
+            "'y' in variant literal 'Two.P'",
+            "let t = Two.P { x: 1 }; 1",
+        ),
+        (
+            "'value' in variant literal 'Option<u64>.Some'",
+            "let o = Option<u64>.Some { val: 41 }; o.unwrap_or(9) + 1",
+        ),
+        (
+            "'value' in variant literal 'Result<u64,str>.Ok'",
+            "let r = Result<u64, str>.Ok { error: \"a\" }; r.unwrap_or(9)",
+        ),
+    ];
+    let unknown = [
+        ("'E.A' has no field 'w'", "f(E.A { w: 3 })"),
+        ("'E.B' has no field 'x'", "f(E.B { x: 1 })"),
+        (
+            "'Two.P' has no field 'z'",
+            "let t = Two.P { x: 1, y: 2, z: 3 }; 1",
+        ),
+        (
+            "'Option<u64>.Some' has no field 'val'",
+            "let o = Option<u64>.Some { val: 41 }; o.unwrap_or(9) + 1",
+        ),
+    ];
+    // The value of a field that is not there is checked, too.
+    let others = [
+        (
+            "DUPLICATE_FIELD",
+            "duplicate field 'x' in variant literal 'E.P'",
+            "f(E.P { x: 1, x: 2 })",
+        ),
+        ("UNKNOWN_VAR", "'nope'", "f(E.P { x: 1, z: nope })"),
+        (
+            "UNDECLARED_EFFECT",
+            "'Clock'",
+            "f(E.P { x: 1, z: Clock.now() })",
+        ),
+        (
+            "INFO_FLOW_SECRET_LEAK",
+            "Console.print",
+            "f(E.P { x: 1, z: Console.print(\"leak\", secret(5)) })",
+        ),
+    ];
+    let missing = missing.map(|(words, body)| ("MISSING_FIELD", words, body));
+    let unknown = unknown.map(|(words, body)| ("UNKNOWN_FIELD", words, body));
+    for (code, words, body) in missing.into_iter().chain(unknown).chain(others) {
+        let two = "enum Two { P { x: u64, y: u64 }, N }";
+        let source = format!("module m\n{VARIANTS}\n{two}\nfn main() -> u64 {{ {body} }}");
+        no_check(&source, code, words);
+    }
+}
+
+#[test]
+fn a_new_value_of_an_enum_moves_no_other_value() {
+    for body in [
+        "let other = Pay.Settled { receipt: 9 }; 1",
+        "let other = Pay.Settled { receipt: 9 }; other.receipt",
+        "let one = Pay.Settled { receipt: 9 }; let two = Pay.Settled { receipt: 8 }; one.receipt",
+    ] {
+        let source = format!(
+            "module m\n{VARIANTS}\nfn lose(take p: Pay<Pending>) -> u64 {{ {body} }}
+             fn main() -> u64 {{ lose(take Pay.Pending {{ amount: 50 }}) }}"
+        );
+        no_check(&source, "LINEAR_UNCONSUMED_STATE", "'p'");
+    }
+    let two = "module m
+         typestate Conn { Open { fd: u64 }, Closed }
+         fn f(take a: Conn<Open>, take b: Conn<Open>) -> u64 { let done = Conn.Closed; 0 }";
+    no_check(two, "LINEAR_UNCONSUMED_STATE", "'a'");
+    let items = format!(
+        "{VARIANTS}
+         typestate Conn {{ Open {{ fd: u64 }}, Closed }}
+         fn finish(take c: Conn<Open>) -> u64 {{ let done = Conn.Closed; 3 }}
+         fn settle(take p: Pay<Pending>) -> Pay<Settled> {{ Pay.Settled {{ receipt: p.amount + 1 }} }}
+         fn close(take p: Pay<Pending>) -> Pay<Settled> {{ Pay.Settled {{ receipt: 7 }} }}"
+    );
+    agree_all(
+        &items,
+        "",
+        &[
+            ("let a = Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)", 4),
+            ("let a = Option<u64>.Some { value: 4 }; let b = Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)", 4),
+            ("let a = Result<u64, str>.Ok { value: 4 }; let b = Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)", 43),
+            ("let a = E.P { x: 7 }; let b = E.B; let c = E.A { v: [1, 2, 3] }; f(a) * 100 + f(b) * 10 + f(c)", 703),
+            ("let a = E.P { x: 7 }; match a { E.P(p) => f(E.B) + p.x, _ => 9 }", 7),
+            ("let a = E.P { x: 7 }; let b = E.P { x: f(a) + 1 }; f(b) * 10 + f(a)", 87),
+            ("let s = settle(take Pay.Pending { amount: 50 }); s.receipt", 51),
+            ("let s = close(take Pay.Pending { amount: 50 }); s.receipt", 7),
+            ("let c = Conn.Open { fd: 1 }; finish(take c)", 3),
+        ],
+    );
+}
+
+const SUMS: &str = "struct P { n: u64, s: str }
+type Small = u64 where self < 100;
+fn add<T>(a: T, b: T) -> T { let mut s = a; s += b; s }";
+
+#[test]
+fn only_numbers_are_added_to_a_variable() {
+    for (op, body) in [
+        ("+=", "let mut s = \"abc\"; s += \"de\"; s.len()"),
+        ("-=", "let mut s = \"abc\"; s -= \"c\"; s.len()"),
+        ("+=", "let mut s = \"\"; for i in 0..3 { s += \"a\"; } s.len()"),
+        ("+=", "let g = |x| if x > 0 { let mut s = \"a\"; s += \"b\"; s.len() } else { 0 }; g(1)"),
+        ("+=", "let mut v = [1]; v += [2]; v.len()"),
+        ("-=", "let mut v = [1, 2]; v -= [2]; v.len()"),
+        ("+=", "let mut b = true; b += true; if b { 1 } else { 0 }"),
+        ("+=", "let mut p = P { n: 1, s: \"a\" }; p += P { n: 2, s: \"b\" }; p.n"),
+        ("+=", "let mut p = P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()"),
+        ("+=", "let mut o = Option<u64>.Some { value: 1 }; o += Option<u64>.Some { value: 2 }; o.unwrap_or(0)"),
+        ("+=", "let mut v = [\"a\"]; v[0] += \"z\"; v[0].len()"),
+        ("+=", "let mut m = Map<u64, str>.new(); m.set(1, \"a\"); m[1] += \"b\"; m.len()"),
+        ("+=", "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [1]); m[1] += [2]; m.len()"),
+        ("+=", "let k = T.insert(\"a\"); T[k].s += \"b\"; T[k].s.len()"),
+    ] {
+        let source = format!(
+            "module m\n{SUMS}\ntable T {{ s: str }}\nfn main() -> u64 uses {{ T }} {{ {body} }}"
+        );
+        let words = format!("arithmetic '{op}' requires numeric operands");
+        no_check(&source, "TYPE_MISMATCH", &words);
+    }
+    agree_all(
+        SUMS,
+        "",
+        &[
+            (
+                "let mut n = 5; n += 3; n -= 1; let mut p = P { n: 1, s: \"a\" }; p.n += n; let mut v = [1, 2]; v[1] += p.n;
+                 let mut m = Map<u64, u64>.new(); m.set(1, 5); m[1] -= 2; v[1] * 10 + m[1]",
+                103,
+            ),
+            ("let mut f = 1.5; f += 2.0; f -= 0.5; let mut i: i64 = 3; i -= 5; if f == 3.0 && i == -2 { 1 } else { 0 }", 1),
+            ("if add(1.5, 2.5) == 4.0 { add(3, 4) } else { 0 }", 7),
+            ("let s: Small = 7; let mut n: u64 = 1; n += s; n", 8),
+            ("let mut s = \"abc\"; s = Str.concat(s, \"de\"); s.len()", 5),
+        ],
+    );
+    let column = "module m
+         table T { n: u64 }
+         fn main() -> u64 uses { T } { let k = T.insert(4); T[k].n += 3; T[k].n -= 1; T[k].n }";
+    runs(column, ALL, "6");
 }
 
 #[test]

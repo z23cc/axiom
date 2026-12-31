@@ -776,7 +776,7 @@ fn handlers_and_server_blocks_preserve_borrows() {
         ),
         (
             "fn f(v: Vec) uses { Net } { let mut w = @server { v }; w.push(1); }",
-            "MVS_IMMUTABLE_BORROW_AS_MUT",
+            "MVS_BORROW_ESCAPE_RETURN",
         ),
     ] {
         rejects(&format!("{effect} {function}"), code, "f");

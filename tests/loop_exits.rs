@@ -4,7 +4,7 @@
 mod engines;
 mod support;
 use axiom::{parser::parse_module, runtime::Interpreter};
-use engines::{runs, ALL, ENGINES};
+use engines::{agree_all, all_cases, no_check, runs, ALL, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -157,6 +157,7 @@ fn a_view_outlives_the_block_of_its_owner() {
         "let mut o = Vec.new_str(); FOR { add(mut o, b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
         "let mut o = Name { s: \"\" }; FOR { o = Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
         "let mut o = Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
         "let mut o = mk(0); for i in 0..3 { let p = P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
     ];
     let cases: Vec<String> = (text.iter())
@@ -351,6 +352,118 @@ fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
          for k in 0..2 { let q = G { id: 60 + k }; par_for i in 0..4 { return 9; } }",
         &["50", "60", "61", "3"],
     );
+}
+
+const HALF: &str = "effect E { fn op(x: u64) -> u64; }
+fn half(n: u64) -> Option<u64> { if n % 2 == 1 { None } else { Some(n / 2) } }
+fn low(n: u64) -> Result<u64, str> { if n > 9 { Err(\"big\") } else { Ok(n) } }";
+
+/// Each item is a function that a jump cannot leave from where it stands.
+fn no_jump(code: &str, cases: &[(&str, &str)]) {
+    for (item, place) in cases {
+        let source = format!("module m\n{HALF}\n{item}\nfn main() -> u64 {{ 1 }}");
+        no_check(&source, code, &format!("cannot leave {place}"));
+    }
+}
+
+#[test]
+fn a_question_mark_ends_only_a_function() {
+    no_jump(
+        "TRY_RETURN_MISMATCH",
+        &[
+            ("fn f(v: Vec<u64>) -> Option<u64> { let s = v.map(|x| half(x)?).sum(); Some(s) }", "a closure"),
+            ("fn f(n: u64) -> Option<u64> { let g = |x| half(x)?; let s = g(n); Some(s) }", "a closure"),
+            ("fn f() -> Option<u64> { let g = |x| if x > 1 { let h = |y| half(y)?; h(x) } else { 1 }; Some(g(4)) }", "a closure"),
+            ("fn f(v: Vec<u64>) -> Result<u64, str> { let s = v.map(|x| low(x)? + 1).sum(); Ok(s) }", "a closure"),
+            ("fn f(n: u64) -> Option<u64> uses { Task } { for i in 0..n { spawn { let k = half(i)?; } } Some(1) }", "a task"),
+            ("fn f(n: u64) -> Option<u64> { let r = handle E.op(n) with E { op(x) => half(x)? }; Some(r) }", "a handler"),
+            ("fn f(n: u64) -> Option<u64> uses { Net } { let r = @server { half(n)? }; Some(r) }", "a block of another tier"),
+            ("fn f(n: u64) -> Option<u64> requires { half(n)? > 0 } { Some(n) }", "a contract"),
+        ],
+    );
+}
+
+#[test]
+fn a_return_gives_a_value_of_the_code_it_ends() {
+    for (item, place) in [
+        ("fn f() -> str { let g = |x| if x == 2 { return \"abc\"; } else { x }; f\"{g(2)}\" }", "a closure"),
+        ("fn f(v: Vec<u64>) -> str { let s = v.map(|x| if x == 2 { return \"abc\"; } else { x }).sum(); f\"{s}\" }", "a closure"),
+        ("fn f() -> u64 { let g = |x| if x == 2 { return 5; } else { \"a\" }; g(2).len() }", "a closure"),
+        ("fn f() -> str { let r = handle E.op(3) with E { op(x) => if x == 3 { return \"abc\"; } else { 1 } }; f\"{r}\" }", "a handler"),
+    ] {
+        let source = format!("module m\n{HALF}\n{item}\nfn main() -> u64 {{ 1 }}");
+        no_check(&source, "RETURN_TYPE_MISMATCH", &format!("this `return` gives {place}"));
+    }
+    no_jump(
+        "RETURN_OUT_OF_BLOCK",
+        &[
+            ("fn f() -> u64 uses { Net } { let x = @server { if 1 == 1 { return 4; } 5 }; x + 10 }", "a block of another tier"),
+            ("fn f(x: u64) -> u64 requires { if x > 3 { return 1; } else { false } } { x }", "a contract"),
+            ("fn f() -> u64 { let mut i = 0; while i < 3 invariant { if i > 5 { return 7; } else { true } } { i += 1; } i }", "a contract"),
+        ],
+    );
+}
+
+#[test]
+fn an_exit_stays_in_the_code_of_its_loop() {
+    no_jump(
+        "BREAK_OUTSIDE_LOOP",
+        &[
+            ("fn f() -> u64 { let mut t = 0; for k in 0..3 { let g = |x| if x > 5 { 0 } else { if x == 1 { break; } x }; t += g(k); } t }", "a closure"),
+            ("fn f() -> u64 { let mut t = 0; for k in 0..3 { t += handle E.op(k) with E { op(x) => if x > 5 { 0 } else { if x == 1 { break; } x } }; } t }", "a handler"),
+            ("fn f() -> u64 uses { Net } { let mut t = 0; for k in 0..3 { t += @server { if k == 1 { break; } k }; } t }", "a block of another tier"),
+            ("fn f() -> u64 uses { Task } { let mut t = 0; for k in 0..3 { par_for i in 0..5 reduce(+: t) { if i == 2 { break; } t += i; } } t }", "a turn of `par_for`"),
+        ],
+    );
+    no_jump(
+        "CONTINUE_OUTSIDE_LOOP",
+        &[
+            ("fn f() -> u64 { let mut t = 0; for k in 0..3 { let g = |x| if x > 5 { 0 } else { if x == 1 { continue; } x }; t += g(k); } t }", "a closure"),
+            ("fn f() -> u64 uses { Net } { let mut t = 0; for k in 0..3 { t += @server { if k == 1 { continue; } k }; } t }", "a block of another tier"),
+            ("fn f() -> u64 uses { Task } { let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { continue; } c.send(k); } } Task.join_all(); c.len() }", "a task"),
+        ],
+    );
+}
+
+#[test]
+fn a_jump_inside_of_its_code_runs() {
+    let items = format!(
+        "{HALF}
+         fn sum(v: Vec<u64>) -> Option<u64> {{ let mut s = 0; for x in v {{ s += half(x)?; }} Some(s) }}
+         fn next(n: u64) -> Option<u64> {{ let a = half(n)?; let r = handle E.op(a) with E {{ op(x) => x + 1 }}; Some(r) }}
+         fn call(g: fn(u64) -> u64) -> u64 {{ g(1) + g(2) }}"
+    );
+    agree_all(
+        &items,
+        "",
+        &[
+            ("let v = [10, 20, 30]; let g = |x| if x == 20 { return 1; } else { x }; v.map(g).sum()", 41),
+            ("let v = [10, 20, 30]; let g = |x| if x == 20 { return true; } else { x > 25 }; v.filter(g).sum()", 50),
+            ("let mut t = 0; for k in 0..5 { let g = |x| if x == 1 { return 50; } else { x }; t += g(k); } t", 59),
+            ("call(|x| if x == 2 { return 50; } else { x })", 51),
+            ("let r = handle E.op(3) + 100 with E { op(x) => if x == 3 { return 7; } else { 1 } }; r + 1000", 1107),
+            ("let r = comptime(if 1 == 1 { return 7; } else { 5 }); r + 1", 8),
+            ("let g = |n| if n > 0 { let mut s = 0; for i in 0..n { if i == 1 { continue; } if i == 4 { break; } s += i; } s } else { 0 }; g(9)", 5),
+            ("sum([2, 4]).unwrap_or(100) + sum([2, 3]).unwrap_or(100)", 103),
+            ("next(4).unwrap_or(50) * 100 + next(3).unwrap_or(50)", 350),
+            ("let v = [2, 3, 4]; v.map(|x| half(x).unwrap_or(50)).sum()", 53),
+        ],
+    );
+    // Wasm does not make a text of a number.
+    let text = "module m
+         fn f() -> str { let g = |x| if x == 2 { return 7; } else { x }; f\"{g(2)}{g(3)}\" }
+         fn main() -> u64 { f().len() }";
+    runs(text, ALL, "2");
+    let tasks = [
+        ("let mut t = 0; par_for i in 0..5 reduce(+: t) { for k in 0..9 { if k == 2 { break; } t += i; } } t", 20),
+        ("let c = Channel<u64>.new(9); for k in 0..3 { spawn { if k == 1 { return; } c.send(k); } } Task.join_all(); c.len()", 2),
+    ];
+    runs(&all_cases(&items, "Task", &tasks), ALL, "2");
+    let tiers = [(
+        "let x = @server { let mut s = 0; for i in 0..4 { if i == 2 { break; } s += 5; } s }; x",
+        10,
+    )];
+    runs(&all_cases(&items, "Net", &tiers), ALL, "1");
 }
 
 #[test]

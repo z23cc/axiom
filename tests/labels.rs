@@ -46,12 +46,170 @@ fn a_secret_cannot_be_printed_through_another_type() {
     );
 }
 
+const SECRETS: &str = "struct U { k: Secret<owner, u64>, n: u64 }
+    enum E { A { k: Secret<owner, u64> }, B }
+    type Pin = Secret<owner, u64>;
+    fn show<T>(x: T) uses { Console } { Console.print(x); }
+    fn same<T>(a: T, b: T) -> bool { a == b }
+    fn note<T>(a: T, b: T, mut out: Map<u64, bool>) { out.set(1, a == b); }
+    fn id<T>(a: T) -> T { a }";
+
+fn with_secrets(body: &str) -> String {
+    format!(
+        "{SECRETS} fn main() -> u64 uses {{ AuditLog, Console }} {{
+           let s: Secret<owner, u64> = secret(42); let q: Tainted<str> = taint(\"xy\"); {body} }}"
+    )
+}
+
+#[test]
+fn a_result_has_the_labels_of_what_it_depends_on() {
+    const LEAK: &str = "INFO_FLOW_SECRET_LEAK";
+    const TAINTED: &str = "INFO_FLOW_TAINTED_SINK";
+    for (body, code) in [
+        ("Console.print(s == 42); 1", LEAK),
+        ("if s == 42 { 1 } else { 0 }", "COND_NOT_BOOL"),
+        ("if [s] == [s] { 1 } else { 0 }", "COND_NOT_BOOL"),
+        ("assert_eq(s, secret(1)); 1", LEAK),
+        ("if [1, 42].contains(s) { 1 } else { 0 }", "COND_NOT_BOOL"),
+        (
+            "let m = Map<u64, u64>.new(); if m.has(s) { 1 } else { 0 }",
+            "COND_NOT_BOOL",
+        ),
+        (
+            "let m = Map<u64, u64>.new(); Console.print(m.get_or(s, 0)); 1",
+            LEAK,
+        ),
+        (
+            "let mut m = Map<u64, u64>.new(); m.set(42, 7); Console.print(m[s]); 1",
+            LEAK,
+        ),
+        (
+            "let mut m = Map<u64, u64>.new(); m.remove(s); m.len()",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "let mut m = Map<u64, Pin>.new(); m.set(1, s); let v = m.values(); Console.print(v[0]); 1",
+            LEAK,
+        ),
+        (
+            "let mut m = Map<Pin, u64>.new(); m.set(s, 1); let k = m.keys(); Console.print(k[0]); 1",
+            LEAK,
+        ),
+        ("Console.print(U { k: s, n: 1 }); 1", LEAK),
+        ("Console.print(E.A { k: s }); 1", LEAK),
+        ("let t = (s, 1); Console.print(f\"{t}\"); 1", LEAK),
+        ("Console.print(taint(s)); 1", LEAK),
+        ("let x: Pin = s; Console.print(x); 1", LEAK),
+        ("show(s); 1", LEAK),
+        (
+            "let f = |x| x == 42; if f(s) { 1 } else { 0 }",
+            "COND_NOT_BOOL",
+        ),
+        ("(0..50).filter(|x| x == s).count()", "TYPE_MISMATCH"),
+        ("AuditLog.record(Str.concat(q, \"a\")); 1", TAINTED),
+        ("AuditLog.record(Str.to_u64(q)); 1", TAINTED),
+        ("AuditLog.record(f\"{(q, 1)}\"); 1", TAINTED),
+    ] {
+        for header in ["module m", DECLS] {
+            engines::refused(&format!("{header}\n{}", with_secrets(body)), code);
+        }
+    }
+    // Only a module with a generic type has the copies of its generic functions checked.
+    for (body, of_call, of_copy) in [
+        (
+            "if same(s, secret(42)) { 1 } else { 0 }",
+            "COND_NOT_BOOL",
+            "RETURN_TYPE_MISMATCH",
+        ),
+        (
+            "let mut out = Map<u64, bool>.new(); note(s, secret(42), mut out); 1",
+            LEAK,
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        for (header, code) in [("module m", of_call), (DECLS, of_copy)] {
+            engines::refused(&format!("{header}\n{}", with_secrets(body)), code);
+        }
+    }
+}
+
+#[test]
+fn a_match_on_a_tainted_value_gives_tainted_parts() {
+    let items = "enum E { A { v: str }, B { n: u64 }, C }
+        struct P { s: str, n: u64 }
+        fn kind(e: Tainted<E>) -> u64 { match e { E.A(a) => 1, E.B(b) => sanitize(b.n), E.C => 3 } }";
+    for body in [
+        "match taint(E.A { v: \"x\" }) { E.A(a) => trust(a.v), _ => 0 }",
+        "match (taint(\"x\"), 1) { (t, _) => trust(t) }",
+        "match taint((\"x\", 1)) { (t, _) => trust(t) }",
+        "match taint(\"x\") { t => trust(t) }",
+        "let p = taint(P { s: \"x\", n: 1 }); trust(p.s)",
+    ] {
+        let source = format!(
+            "module m\n{items}\nfn trust(s: str) -> u64 {{ 1 }}\nfn main() -> u64 {{ {body} }}"
+        );
+        engines::refused(&source, "INFO_FLOW_TAINTED_SINK");
+    }
+    let secret = "module m\nfn main() -> u64 { match secret(1) { 1 => 10, _ => 20 } }";
+    engines::refused(secret, "TYPE_MISMATCH");
+    engines::agree_all(
+        items,
+        "",
+        &[
+            ("match taint(1) { 1 => 10, 2..=5 => 20, _ => 30 }", 10),
+            ("match taint(\"ab\") { \"ab\" => 1, _ => 2 }", 1),
+            ("match taint(true) { true => 1, false => 2 }", 1),
+            (
+                "match taint((3, \"a\")) { (n, \"a\") => sanitize(n), _ => 9 }",
+                3,
+            ),
+            (
+                "kind(E.A { v: \"x\" }) * 100 + kind(E.B { n: 2 }) * 10 + kind(E.C)",
+                123,
+            ),
+            ("let p = taint(P { s: \"x\", n: 4 }); sanitize(p.n)", 4),
+        ],
+    );
+}
+
+#[test]
+fn a_declassified_result_runs_like_a_plain_one() {
+    for (body, value) in [
+        ("if audit declassify(s == 42) { 1 } else { 0 }", "1"),
+        (
+            "let u = U { k: s, n: 3 }; Console.print(\"n\", u.n); if audit declassify(u.k == 41) { 1 } else { 0 }",
+            "0",
+        ),
+        (
+            "let mut m = Map<Pin, u64>.new(); m.set(secret(5), 7); let k = m.keys();
+             audit declassify(m.get(secret(5))) * 100 + m.len() * 10 + audit declassify(k[0])",
+            "715",
+        ),
+        (
+            "let b = audit declassify(id(s) == 42); if b { audit declassify(id(s)) } else { 0 }",
+            "42",
+        ),
+        (
+            "let n = sanitize(Str.len(q)); if Str.contains(q, \"x\") { n + 10 } else { n }",
+            "12",
+        ),
+    ] {
+        runs(&with_secrets(body), ENGINES, value);
+    }
+    runs(
+        "fn f(a: Secret<owner, u64>) -> u64 requires { a == a } { 5 }
+         fn main() -> u64 { f(secret(1)) }",
+        ENGINES,
+        "5",
+    );
+}
+
 #[test]
 fn containers_of_labelled_values_run_like_plain_ones() {
-    for (ty, label) in [
-        ("str", ""),
-        ("Tainted<str>", "taint"),
-        ("Secret<owner, str>", "secret"),
+    for (ty, label, open) in [
+        ("str", "", ""),
+        ("Tainted<str>", "taint", ""),
+        ("Secret<owner, str>", "secret", "audit declassify"),
     ] {
         runs(
             &format!(
@@ -59,8 +217,8 @@ fn containers_of_labelled_values_run_like_plain_ones() {
                    let mut v = Map<{ty}, u64>.new();
                    v.set({label}(Str.concat(\"a\", \"b\")), 7);
                    v.set({label}(\"cd\"), 9);
-                   let absent = if v.has({label}(\"zz\")) {{ 1 }} else {{ 0 }};
-                   v.get({label}(\"ab\")) * 100 + v.len() * 10 + absent
+                   let absent = if {open}(v.has({label}(\"zz\"))) {{ 1 }} else {{ 0 }};
+                   {open}(v.get({label}(\"ab\"))) * 100 + v.len() * 10 + absent
                  }}"
             ),
             ENGINES,

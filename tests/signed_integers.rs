@@ -580,13 +580,16 @@ fn return_exits_the_enclosing_function_or_closure() {
 }
 
 #[test]
-fn return_inside_a_contract_only_exits_the_contract() {
+fn a_contract_has_no_return() {
     for clause in ["requires", "ensures |r|"] {
         let source = format!(
-            "fn g() -> bool {clause} {{ if true {{ return true; true }} else {{ true }} }} {{ true }}
-             fn main() -> u64 {{ let b = g(); 10 }}"
+            "module m
+             fn g() -> bool {clause} {{ if true {{ return true; true }} else {{ true }} }} {{ true }}"
         );
-        run(&source, 10, &[Interpreter], &[]);
+        let module = axiom::parser::parse_module(&source).unwrap();
+        let found = axiom::check::check_module(&module).diagnostics;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, "RETURN_OUT_OF_BLOCK");
     }
 }
 

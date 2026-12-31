@@ -545,12 +545,7 @@ fn a_proof_follows_the_elements_of_an_aliased_type() {
 }
 
 #[test]
-fn nested_vector_sum_and_generic_push_fall_back() {
-    verify(
-        "module m
-         fn f() -> u64 ensures |r| { r == 0 } { let v = [[1, 2], [3]]; v.sum() }",
-        &[("f", FallbackSim)],
-    );
+fn a_generic_push_falls_back() {
     verify(
         "module m
          fn bad<T>(x: T) -> u64 ensures |r| { r == 0 } { let mut v = Vec.new(); v.push(x); 0 }",

@@ -150,7 +150,7 @@ fn every_engine_finds_the_same_keys() {
     }
     engines::runs(
         "module m
-         table User { id: Key<User>, n: u64 }
+         table User { n: u64 }
          fn main() -> u64 uses { User } {
            let a = User.insert(5); let b = User.insert(6);
            let mut v = Map<Key<User>, u64>.new(); v.set(a, 3); v.set(b, 4);
@@ -159,6 +159,176 @@ fn every_engine_finds_the_same_keys() {
         &[&["run"]],
         "234",
     );
+}
+
+const TABLES: &str = "table U { n: u64, s: str }
+table V { i: i64, f: f64, b: bool }
+struct R { n: u64, s: str }
+@gpu fn one(x: u64) -> u64 { x + 1 }
+@gpu fn two(x: u64, y: u64) -> u64 { x * 10 + y }
+@gpu fn mixed(x: u64, y: f64) -> u64 { x }";
+
+/// `W` is only for the checker and the interpreter: not every engine has a column of vectors.
+fn no_row(code: &str, words: &str, body: &str) {
+    let source = format!(
+        "module m\n{TABLES}\ntable W {{ k: Key<U>, v: Vec<str> }}
+         fn main() -> u64 uses {{ U, V, W, Gpu }} {{ {body} }}"
+    );
+    engines::no_check(&source, code, words);
+}
+
+#[test]
+fn insert_takes_a_value_for_each_column() {
+    for (column, body) in [
+        ("column 'U.n'", "let k = U.insert(\"abc\", \"b\"); U.len()"),
+        ("column 'U.s'", "let k = U.insert(1, 2); U.len()"),
+        (
+            "column 'U.n'",
+            "let k = U.insert(secret(5), \"b\"); U.len()",
+        ),
+        ("column 'V.i'", "let k = V.insert(1.5, 1.5, true); V.len()"),
+        ("column 'V.f'", "let k = V.insert(1, 2, true); V.len()"),
+        ("column 'V.b'", "let k = V.insert(1, 1.5, 1); V.len()"),
+        (
+            "column 'W.k'",
+            "let j = V.insert(1, 1.5, true); let k = W.insert(j, [\"a\"]); W.len()",
+        ),
+        (
+            "a `Vec<str>` holds str",
+            "let u = U.insert(1, \"a\"); let k = W.insert(u, [5]); W.len()",
+        ),
+    ] {
+        no_row("TYPE_MISMATCH", column, body);
+    }
+    for body in [
+        "let k = U.insert(R { n: 1, s: \"a\" }); U.len()",
+        "let k = U.insert(1); U.len()",
+    ] {
+        no_row("ARG_COUNT_MISMATCH", "but got 1 arguments", body);
+    }
+}
+
+#[test]
+fn an_operation_on_a_column_takes_only_columns_it_can_compute() {
+    for (words, body) in [
+        ("`sum` cannot take column 'U.s'", "U.sum(s)"),
+        ("`sum` cannot take column 'V.f'", "V.sum(f)"),
+        ("`sum` cannot take column 'V.b'", "V.sum(b)"),
+        ("takes the name of a column", "U.sum(1)"),
+        (
+            "`add_all` cannot take column 'U.s'",
+            "U.add_all(s, 1); U.len()",
+        ),
+        (
+            "`add_all` cannot take column 'V.f'",
+            "V.add_all(f, 1); V.len()",
+        ),
+        (
+            "`add_all` of Table takes u64 here",
+            "U.add_all(n, \"a\"); U.len()",
+        ),
+        (
+            "`map_gpu` cannot take column 'U.s'",
+            "U.map_gpu(s, 2, 0); U.len()",
+        ),
+        (
+            "`map_reduce_sum_gpu` cannot take column 'V.f'",
+            "V.map_reduce_sum_gpu(f, 2, 0)",
+        ),
+        (
+            "`gpu_apply` cannot take column 'U.s'",
+            "U.gpu_apply(s, one); U.len()",
+        ),
+        (
+            "'y' of 'two' expects u64",
+            "U.gpu_apply(n, two, \"a\"); U.len()",
+        ),
+        (
+            "'y' of 'mixed' expects f64",
+            "U.gpu_apply(n, mixed, \"a\"); U.len()",
+        ),
+    ] {
+        no_row("TYPE_MISMATCH", words, body);
+    }
+    for (words, body) in [
+        ("'two' takes 2 arguments", "U.gpu_apply(n, two); U.len()"),
+        ("'one' takes 1 arguments", "U.gpu_apply(n, one, 5); U.len()"),
+        (
+            "'one' takes 1 arguments",
+            "U.gpu_apply2(n, n, one); U.len()",
+        ),
+    ] {
+        no_row("ARG_COUNT_MISMATCH", words, body);
+    }
+}
+
+#[test]
+fn a_row_is_read_with_a_key_of_its_table() {
+    let rows = "let k = U.insert(5, \"a\"); let j = V.insert(1, 1.5, true);";
+    for (found, body) in [
+        ("str", "U[\"a\"].n"),
+        ("f64", "U[0.0].n"),
+        ("bool", "U[true].n"),
+        ("i64", "U[-1].n"),
+        ("i64", "let i: i64 = 0; U[i].n"),
+        ("Secret<owner, u64>", "U[secret(0)].n"),
+        ("Tainted<u64>", "U[taint(0)].n"),
+        ("Key<V>", "U[j].n"),
+        ("Key<V>", "let r = U[j]; r.n"),
+        ("str", "let g = |x| U[\"a\"].n + x; g(1)"),
+        (
+            "Key<U>",
+            "let w = W.insert(k, [\"a\"]); if V[W[w].k].b { 1 } else { 0 }",
+        ),
+    ] {
+        let words = format!("found {found}");
+        no_row("KEY_TYPE_MISMATCH", &words, &format!("{rows} {body}"));
+    }
+    for item in [
+        "fn f(j: Key<V>) -> u64 uses { U } { U[j].n }",
+        "fn f(j: Key<V>) -> u64 uses { U } requires { U[j].n > 0 } { 1 }",
+    ] {
+        let source = format!("module m\n{TABLES}\n{item}\nfn main() -> u64 {{ 1 }}");
+        engines::no_check(
+            &source,
+            "KEY_TYPE_MISMATCH",
+            "expected Key<U>, found Key<V>",
+        );
+    }
+}
+
+#[test]
+fn a_table_works_with_values_of_its_columns() {
+    let items = format!(
+        "{TABLES}
+         type Row = Key<U>
+         fn own(k: Key<U>) -> u64 uses {{ U }} {{ U[k].n }}
+         fn row(k: Row) -> u64 uses {{ U }} {{ U[k].n }}
+         fn any<K>(k: K) -> u64 uses {{ U }} {{ U[k].n }}"
+    );
+    // Wasm has no tables.
+    let columns = [
+        ("U.clear(); let k = U.insert(5, \"ab\"); U[k].n * 10 + U[k].s.len()", 52),
+        ("let k = V.insert(-3, 1.5, true); if V[k].i == -3 && V[k].f == 1.5 && V[k].b { 1 } else { 0 }", 1),
+        ("let n: u64 = 7; let k = V.insert(n, 1.5, false); if V[k].i == 7 { 1 } else { 0 }", 1),
+        ("V.clear(); let a = V.insert(5, 1.5, true); let b = V.insert(-6, 1.5, true); if V.sum(i) == -1 { 1 } else { 0 }", 1),
+        ("U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"b\"); U.add_all(n, 2); U.sum(n)", 15),
+        ("U.clear(); V.clear(); U.fill_seq(3, 5); V.fill_seq(4, 5); U.len() * 10 + V.len()", 34),
+        ("U.clear(); let k = U.insert(5, \"a\"); own(k) * 1000 + row(k) * 100 + any(k) * 10 + any(0)", 5555),
+        ("U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"a\"); let mut t = 0; for i in 0..U.len() { t = t * 10 + U[i].n; } t", 56),
+    ];
+    let source = engines::all_cases(&items, "U, V", &columns);
+    engines::runs(&source, engines::ALL, "8");
+
+    // Only the interpreter and the LLVM backend have the operations of the GPU.
+    let gpu = [
+        ("U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply(n, one); U.gpu_apply(n, two, 3); U.sum(n)", 63),
+        ("U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply2(n, n, two); U.sum(n)", 55),
+        ("U.clear(); let a = U.insert(5, \"a\"); U.map_gpu(n, 2, 1); U.map_reduce_sum_gpu(n, 2, 0)", 22),
+    ];
+    let source = engines::all_cases(&items, "U, V, Gpu", &gpu);
+    let llvm: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+    engines::runs(&source, &[&["run"], llvm], "3");
 }
 
 #[test]

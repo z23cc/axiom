@@ -4,6 +4,7 @@ mod support;
 
 use axiom::check::{check_module, CheckResult};
 use axiom::parser::parse_module;
+use engines::{no_check, runs, ALL};
 use std::{fs, process::Command};
 
 const PRELUDE: &str = r#"module demo
@@ -187,6 +188,89 @@ fn contracts_allow_reads_pure_calls_local_mutation_and_local_handlers() {
     assert!(!result.has_errors(), "{result:?}");
 }
 
+const FAILS: &str = "table T { n: u64 }
+type Flag = bool
+fn div(a: u64, b: u64) -> u64 fails { Zero } { if b == 0 { fail Zero; } a / b }
+fn half(x: u64) -> u64 { x / 2 }
+fn ok(x: u64) -> Flag { x > 1 }
+fn ap(g: fn(u64, u64) -> u64) -> u64 { g(6, 2) }
+fn half_by(x: u64, g: fn(u64, u64) -> u64) -> u64 { g(x, 2) }";
+
+fn with_item(item: &str) -> String {
+    format!("module m\n{FAILS}\n{item}\nfn main() -> u64 {{ 1 }}")
+}
+
+#[test]
+fn a_contract_runs_nothing_that_can_fail() {
+    for item in [
+        "fn f(x: u64) -> u64 fails { Zero } requires { div(10, x) > 1 } { x }",
+        "fn f(x: u64) -> u64 fails { Zero } ensures |r| { div(10, x) > 1 } { x }",
+        "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 invariant { div(10, i) >= 0 } { i += 1; } i }",
+        "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 decreases div(10, i) { i += 1; } i }",
+        "fn f(x: u64) -> u64 fails { Zero } requires { Range.new(1, 3).all(|k| div(10, k) > 1) } { x }",
+        "fn f(x: u64) -> u64 fails { Zero } requires { half_by(x, div) > 0 } { x }",
+        "fn f(x: u64) -> u64 fails { Zero } requires { if x == 0 { fail Zero; true } else { x > 1 } } { x }",
+    ] {
+        no_check(&with_item(item), "CONTRACT_EFFECT", "`Zero`");
+    }
+    let value = with_item("fn f() -> u64 { ap(div) }");
+    no_check(
+        &value,
+        "UNDECLARED_FAILURE",
+        "calling 'div' may fail with 'Zero'",
+    );
+}
+
+#[test]
+fn an_invariant_holds_or_does_not() {
+    for (ty, clause) in [
+        ("u64", "i"),
+        ("str", "\"a\""),
+        ("Option", "i < 9, Option<u64>.None"),
+    ] {
+        let item =
+            format!("fn f() -> u64 {{ let mut i = 0; while i < 3 invariant {{ {clause} }} {{ i += 1; }} i }}");
+        let words = format!("invariant clause must evaluate to bool, found {ty}");
+        no_check(&with_item(&item), "CONTRACT_NOT_BOOL", &words);
+    }
+}
+
+#[test]
+fn old_asks_only_for_what_was_there_at_the_start() {
+    for (name, body) in [
+        ("n", "let mut n = 5; let mut i = 0; while i < 3 invariant { old(n) == 5 } { i += 1; n = 6; } i"),
+        ("n", "let n = 5; let mut i = 0; while i < 3 decreases old(n) - i { i += 1; } i"),
+        ("i", "let mut i = 0; while i < 3 invariant { old(i) <= i } { i += 1; } i"),
+        ("x", "let x = \"abc\"; let mut i = 0; while i < 3 invariant { Str.len(old(x)) == 3 } { i += 1; } i"),
+        ("k", "let k = x + 1; let mut i = 0; while i < 3 invariant { old(x + k) > 0 } { i += 1; } i"),
+        ("k", "let mut t = 0; for k in 0..2 { let mut i = 0; while i < 3 invariant { old(k) < 2 } { i += 1; } t += i; } t"),
+    ] {
+        let source = with_item(&format!("fn f(x: u64) -> u64 {{ {body} }}"));
+        no_check(&source, "OLD_OF_LOCAL", &format!("'{name}' did not exist then"));
+    }
+}
+
+#[test]
+fn a_contract_that_only_observes_is_accepted() {
+    for (item, value) in [
+        ("fn f(x: u64) -> u64 requires { half(x) > 1 } ensures |r| { r == half(x) } { x / 2 } fn main() -> u64 { f(8) }", "4"),
+        ("fn f(x: u64) -> u64 requires { ok(x) } { x } fn main() -> u64 { f(3) }", "3"),
+        ("fn f(mut x: u64) -> u64 requires { x < 100 } ensures |r| { r == old(x) + 1 } { x += 1; x } fn main() -> u64 { let mut v = 1; f(mut v) * 10 + v }", "22"),
+        ("fn main() -> u64 { let mut i = 0; while i < 3 invariant { i <= 3 } { i += 1; } i }", "3"),
+        ("fn main() -> u64 fails { Zero } { div(10, 5) + ap(div) }", "5"),
+    ] {
+        runs(&format!("module m\n{FAILS}\n{item}"), ALL, value);
+    }
+    // The proof of these is left to a run, which only the interpreter does.
+    for (item, value) in [
+        ("fn f(mut v: Vec<u64>) ensures { Range.new(0, v.len()).all(|i| v[i] == old(v[i])) } { } fn main() -> u64 { let mut v = [1]; f(mut v); 1 }", "1"),
+        ("fn f() uses { T } ensures { T.len() == old(T.len()) + 1 } { let k = T.insert(1); } fn main() -> u64 uses { T } { f(); T.len() }", "1"),
+        ("fn f(x: u64) -> u64 { let mut i = 0; while i < 3 invariant { i <= 3, old(x) == x } { i += 1; } i } fn main() -> u64 { f(4) }", "3"),
+    ] {
+        runs(&format!("module m\n{FAILS}\n{item}"), &[&["run"]], value);
+    }
+}
+
 #[test]
 fn the_predicate_of_a_type_is_checked_like_a_contract() {
     for predicate in [
@@ -221,7 +305,7 @@ fn the_predicate_of_a_type_is_checked_like_a_contract() {
 #[test]
 fn an_effect_cannot_have_the_name_of_a_built_in_one() {
     let hidden = r#"effect Fs { }
-        fn main() -> u64 { handle Str.len(Fs.read_text("/etc/hosts")) with Fs { } }"#;
+        fn main() -> u64 { handle Str.len(sanitize(Fs.read_text("/etc/hosts"))) with Fs { } }"#;
     let mut cases = vec![("Fs", hidden.to_owned())];
     for name in [
         "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand",

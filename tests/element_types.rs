@@ -3,7 +3,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ALL, ENGINES};
+use engines::{agree_all, no_check, refused, runs, ALL, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -96,6 +96,151 @@ fn main() -> u64 {{ {body} }}"
         );
         runs(&source, &ALL[..1], "1");
     }
+}
+
+const PLACES: &str = "struct P { x: u64 }
+struct Q { y: str }
+struct H { w: Vec<str>, f: Vec<f64> }
+enum E { A { w: Vec<str> }, B }
+impl P { fn first(self, v: Vec<str>) -> u64 { v[0].len() } }
+type Name = str
+fn texts(v: Vec<str>) -> u64 { v[0].len() }
+fn points(v: Vec<P>) -> u64 { v[0].x }
+fn total(v: Vec<f64>) -> u64 { if v[0] + v[1] == 3.0 { 1 } else { 0 } }
+fn signed(v: Vec<i64>) -> i64 { v[0] + v[1] }
+fn halves() -> Vec<f64> { [1, 2] }
+fn names() -> Vec<str> { [\"ab\", \"cde\"] }";
+
+#[test]
+fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
+    for (vec, body) in [
+        ("Vec<str>", "texts([5, 6])"),
+        (
+            "Vec<str>",
+            "let n = 2; texts(if n > 1 { [5] } else { [\"a\"] })",
+        ),
+        (
+            "Vec<str>",
+            "let n = 2; texts(match n { 2 => [5], _ => [\"a\"] })",
+        ),
+        ("Vec<str>", "let p = P { x: 1 }; p.first([5])"),
+        ("Vec<str>", "let mut v = [\"a\"]; v = [5]; v[0].len()"),
+        ("Vec<str>", "let v: Vec<str> = [5, 6]; v[1].len()"),
+        ("Vec<str>", "let v = [\"abc\", 5]; v[1].len()"),
+        (
+            "Vec<str>",
+            "let h = H { w: [5], f: [1.5] }; h.w.get(0).len()",
+        ),
+        (
+            "Vec<str>",
+            "match E.A { w: [5] } { E.A(a) => a.w.get(0).len(), _ => 0 }",
+        ),
+        (
+            "Vec<str>",
+            "let mut v = Vec<Vec<str>>.new(); v.push([5]); v.len()",
+        ),
+        (
+            "Vec<str>",
+            "let mut m = Map<u64, Vec<str>>.new(); m.set(1, [5]); m.len()",
+        ),
+        (
+            "Vec<str>",
+            "let c = Channel<Vec<str>>.new(2); c.send([5]); c.len()",
+        ),
+        ("Vec", "let v = [5, \"abc\"]; v[0]"),
+        ("Vec", "let v = [2, 1.5]; v.len()"),
+        (
+            "Vec",
+            "let s: Secret<owner, u64> = secret(5); let v = [1, s]; v.len()",
+        ),
+        ("Vec<P>", "points([5])"),
+        ("Vec<P>", "let v = [P { x: 1 }, Q { y: \"a\" }]; v[1].x"),
+        (
+            "Vec<Q>",
+            "let v = [Q { y: \"a\" }, P { x: 1 }]; v[1].y.len()",
+        ),
+        ("Vec<bool>", "let v = [true, 5]; v.len()"),
+        ("Vec<bool>", "let v = [true, \"a\"]; v.len()"),
+    ] {
+        let source = format!("module m\n{PLACES}\nfn main() -> u64 uses {{ Task }} {{ {body} }}");
+        no_check(&source, "TYPE_MISMATCH", &format!("a `{vec}` holds "));
+    }
+    for item in [
+        "fn f() -> Vec<str> { [5, 6] }",
+        "fn f(n: u64) -> Vec<str> { if n > 1 { return [5, 6]; } [\"a\"] }",
+        "fn f(v: Vec<Vec<str>>) -> u64 { v.len() } fn g() -> u64 { f([[5]]) }",
+    ] {
+        let source = format!("module m\n{item}\nfn main() -> u64 {{ 1 }}");
+        no_check(
+            &source,
+            "TYPE_MISMATCH",
+            "a `Vec<str>` holds str, found u64",
+        );
+    }
+}
+
+#[test]
+fn a_literal_has_the_type_of_its_place_on_every_engine() {
+    agree_all(
+        PLACES,
+        "",
+        &[
+            ("total([1, 2]) * 10 + total([0.5, 2.5])", 11),
+            ("let v = halves(); let mut w = [0.5]; w = [3]; if v[1] + w[0] == 5.0 { 1 } else { 0 }", 1),
+            ("let v = [1.5, 2]; if v[0] + v[1] == 3.5 { 1 } else { 0 }", 1),
+            ("let v = names(); v[1].len()", 3),
+            ("let mut v = [\"a\"]; v = [\"bcd\", \"e\"]; v[0].len() * 10 + v.len()", 32),
+            ("let n: Name = \"ab\"; let v = [n, \"c\"]; v[0].len() * 10 + v[1].len()", 21),
+            ("let n: u64 = 7; if signed([n, -2]) == 5 { 1 } else { 0 }", 1),
+            ("let n: u64 = 7; let v: Vec<i64> = [n, -2]; if v[0] + v[1] == 5 { 1 } else { 0 }", 1),
+            ("let v = [P { x: 1 }, P { x: 7 }]; v[1].x", 7),
+            ("let h = H { w: [\"ab\"], f: [1, 2] }; if h.f.get(1) == 2.0 { h.w.get(0).len() } else { 0 }", 2),
+        ],
+    );
+    // Only the interpreter runs a vector of vectors.
+    let nested = "module m
+         fn f(v: Vec<Vec<str>>) -> u64 { v.get(1).get(0).len() }
+         fn g(v: Vec<Vec<f64>>) -> u64 { if v.get(1).get(0) == 2.0 { 1 } else { 0 } }
+         fn main() -> u64 { f([[\"a\"], [\"bcd\"]]) * 10 + g([[1], [2, 3]]) }";
+    runs(nested, &[&["run"]], "31");
+}
+
+#[test]
+fn a_literal_that_a_closure_returns_has_the_type_of_its_result() {
+    let items = "effect E { fn get(x: u64) -> Vec<f64>; }
+         fn texts(g: fn(u64) -> Vec<str>) -> u64 { g(0).len() * 10 + g(1).len() }
+         fn floats(g: fn(u64) -> Vec<f64>) -> u64 { let v = g(0); if v[1] == 6.0 { v.len() } else { 9 } }";
+    agree_all(
+        items,
+        "",
+        &[
+            ("texts(|x| if x == 0 { return []; [\"b\"] } else { [\"a\"] })", 1),
+            ("floats(|x| if x == 0 { return [5, 6]; [1.5] } else { [2.5] })", 2),
+            ("let v = handle E.get(0) with E { get(x) => if x == 0 { return [5, 6]; [1.5] } else { [2.5] } }; if v[1] == 6.0 { v.len() } else { 9 }", 2),
+        ],
+    );
+    let source = format!(
+        "module m\n{items}\nfn main() -> u64 {{ texts(|x| if x == 0 {{ return [5]; [\"b\"] }} else {{ [\"a\"] }}) }}"
+    );
+    no_check(&source, "TYPE_MISMATCH", "a `Vec<str>` holds str");
+}
+
+#[test]
+fn a_vector_of_bools_holds_bools_on_every_engine() {
+    agree_all(
+        "enum E { F { f: Vec<bool> }, B }
+         fn second(v: Vec<bool>) -> bool { v[1] }",
+        "",
+        &[
+            ("let v = [true, false]; if v[0] && !v[1] { 1 } else { 0 }", 1),
+            ("let mut v = Vec<bool>.new(); v.push(true); if v[0] { 1 } else { 0 }", 1),
+            ("let mut v = Vec<bool>.new(); v.push(true); let x: bool = v[0]; if x { 1 } else { 0 }", 1),
+            ("if second([false, true]) { 1 } else { 0 }", 1),
+            ("let mut v = [true, false]; v[1] = v[0]; v.set(0, 1 > 2); if v[1] == true && v[0] == false { v.len() } else { 0 }", 2),
+            ("let mut n = 0; for b in [true, false, true] { if b { n += 1; } } n", 2),
+            ("let e = E.F { f: [true] }; match e { E.F(a) => if a.f.get(0) { 5 } else { 6 }, _ => 0 }", 5),
+        ],
+    );
 }
 
 #[test]
@@ -433,13 +578,6 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
             "Vec<f32>",
             r#"let mut v = Vec<f32>.new(); let g = |x| v.push(x); g("abc"); v.len()"#,
         ),
-    ] {
-        // The checker knows what the closure gets at each call.
-        let report = refused(&main_of(body), "TYPE_MISMATCH");
-        assert!(report.contains(&format!("a `{vec}` holds ")), "{report}");
-    }
-    // The checker does not look at the elements of a vector literal.
-    for (vec, body) in [
         (
             "Vec",
             r#"let g = |x| if 1 == 1 { let v = [5, x]; v[1] } else { 0 }; g("abc")"#,
@@ -449,6 +587,8 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
             r#"let g = |x| if 1 == 1 { let v = [x, 5]; v.len() } else { 0 }; g("abc")"#,
         ),
     ] {
-        stops(&main_of(body), vec);
+        // The checker knows what the closure gets at each call.
+        let report = refused(&main_of(body), "TYPE_MISMATCH");
+        assert!(report.contains(&format!("a `{vec}` holds ")), "{report}");
     }
 }

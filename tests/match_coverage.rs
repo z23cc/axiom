@@ -1,5 +1,9 @@
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
 use axiom::check::check_module;
 use axiom::parser::parse_module;
+use engines::no_check;
 
 #[track_caller]
 fn assert_match_codes(items: &str, expected: &[&str]) {
@@ -79,6 +83,89 @@ fn shared_inclusive_endpoint_is_a_partial_overlap() {
     assert_match_codes(
         "fn f(x: u64) -> u64 { match x { 1..=3 => 1, 3..=5 => 2, _ => 0 } }",
         &["MATCH_OVERLAP"],
+    );
+}
+
+const KINDS: &str = "enum Door { Open, Shut }
+enum Valve { Shut, Open }
+enum Q { A { x: u64 }, S { s: str }, B }
+struct P { x: u64 }
+type Small = u64 where self < 10;
+type Name = str";
+
+#[test]
+fn a_pattern_has_the_type_of_the_value() {
+    for (words, items) in [
+        ("integer pattern", "fn f(s: str) -> u64 { match s { 0 => 1, 1 => 9, _ => 4 } }"),
+        ("integer pattern", "fn f(s: str) -> u64 { match s { \"a\" | 0 => 1, _ => 4 } }"),
+        ("integer pattern", "fn f(s: str) -> u64 { match (s, 1) { (0, _) => 1, _ => 4 } }"),
+        ("integer pattern", "fn f(d: Door) -> u64 { match d { 0 => 1, 1 => 9, _ => 4 } }"),
+        ("integer pattern", "fn f(o: Option<u64>) -> u64 { match o { 0 => 1, _ => 4 } }"),
+        ("integer pattern", "fn f(x: bool) -> u64 { match x { 1 => 1, _ => 4 } }"),
+        ("integer pattern", "fn f(x: f64) -> u64 { match x { 1 => 1, _ => 4 } }"),
+        ("integer pattern", "fn f(v: Vec<u64>) -> u64 { match v { 0 => 1, _ => 4 } }"),
+        ("bool pattern", "fn f(x: u64) -> u64 { match x { true => 1, _ => 4 } }"),
+        ("bool pattern", "fn f(x: str) -> u64 { match x { true => 1, _ => 4 } }"),
+        ("string pattern", "fn f(x: u64 | str) -> u64 { match x { \"a\" => 1, _ => 4 } }"),
+        ("integer pattern", "fn f(x: u64 | str) -> u64 { match x { 5 => 1, _ => 4 } }"),
+        ("bool pattern", "fn f(x: u64 | bool) -> u64 { match x { true => 1, _ => 4 } }"),
+        ("pattern Valve.Shut", "fn f() -> u64 { let d = Door.Shut; match d { Valve.Shut => 1, Valve.Open => 9 } }"),
+        ("pattern Valve.Shut", "fn f(d: Door) -> u64 { match d { Valve.Shut => 1, _ => 9 } }"),
+        ("pattern Q.A", "fn f(p: P) -> u64 { match p { Q.A(a) => a.x, _ => 4 } }"),
+        ("pattern Option<u64>.Some","fn f() -> u64 { let v = [1, 2]; match v.find(|x| x > 1) { Option<u64>.Some(s) => s.value, Option<u64>.None => 9 } }"),
+        ("pattern Option<u64>.Some","fn f(o: Option<str>) -> u64 { match o { Option<u64>.Some(s) => s.value, _ => 4 } }"),
+    ] {
+        let source = format!("module m\n{KINDS}\n{items}");
+        no_check(&source, "TYPE_MISMATCH", &format!("{words} cannot match a value of type "));
+    }
+    for (code, words, items) in [
+        (
+            "UNKNOWN_VARIANT",
+            "has no variant 'Ajar'",
+            "fn f(d: Door) -> u64 { match d { Door.Ajar => 1, _ => 4 } }",
+        ),
+        (
+            "PATTERN_BINDING",
+            "`a` names a value",
+            "fn f(q: Q) -> u64 { match q { Q.A(a) | Q.S(a) => 1, _ => 4 } }",
+        ),
+        (
+            "PATTERN_BINDING",
+            "`x` names a value",
+            "fn f() -> u64 { match (3, \"a\") { (1, x) | (x, \"a\") => 1, _ => 4 } }",
+        ),
+    ] {
+        no_check(&format!("module m\n{KINDS}\n{items}"), code, words);
+    }
+}
+
+#[test]
+fn a_pattern_of_the_right_type_matches_on_every_engine() {
+    let items = format!(
+        "{KINDS}
+         fn int(x: i64) -> u64 {{ match x {{ -1 => 1, 0..=5 => 2, _ => 4 }} }}
+         fn max(x: u64) -> u64 {{ match x {{ 18446744073709551615 => 1, 0 => 2, _ => 4 }} }}
+         fn opt(o: Option<str>) -> u64 {{ match o {{ Option<str>.Some(s) => s.value.len(), Option<str>.None => 9 }} }}
+         fn short(o: Option<str>) -> u64 {{ match o {{ Some(s) => s.len(), None => 9 }} }}
+         fn door(d: Door) -> u64 {{ match (d, 3) {{ (Door.Shut, n) => n, _ => 4 }} }}
+         fn small(x: Small) -> u64 {{ match x {{ 1 => 1, _ => 2 }} }}
+         fn name(s: Name) -> u64 {{ match s {{ \"a\" => 2, _ => 3 }} }}"
+    );
+    engines::agree_all(
+        &items,
+        "",
+        &[
+            ("int(-1) * 100 + int(3) * 10 + int(9)", 124),
+            ("max(0) * 10 + max(18446744073709551615)", 21),
+            ("opt(Some(\"ab\")) * 10 + opt(None)", 29),
+            ("short(Some(\"ab\")) * 10 + short(None)", 29),
+            ("door(Door.Shut) * 10 + door(Door.Open)", 34),
+            ("small(1) * 10 + small(2)", 12),
+            ("name(\"a\") * 10 + name(\"b\")", 23),
+            ("let v = [1, 2, 3]; match v.find(|x| x > 1) { -1 => 9, n => 4 }", 4),
+            ("let d = Door.Shut; let v = Valve.Shut; let a = match d { Door.Shut => 1, Door.Open => 9 }; let b = match v { Valve.Shut => 2, Valve.Open => 8 }; a * 10 + b", 12),
+            ("match (1, \"x\", true) { (1, \"x\", true) => 1, _ => 4 }", 1),
+        ],
     );
 }
 

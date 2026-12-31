@@ -614,18 +614,6 @@ fn main() -> u64 {
             ("line 11: a compiled program cannot hold a value", ENUM),
         ),
         (
-            r#"module number_pattern
-fn f(
-    x: u64 | str,
-) -> u64 {
-    match x { 5 => 42, _ => 0 }
-}
-fn main() -> u64 { f(5) }
-"#,
-            ("line 5: a compiled program does not know which type", ENUM),
-            ("`main`", "a union of different types is not available"),
-        ),
-        (
             r#"module passed_on
 struct P { n: u64 }
 fn f(x: u64 | P) -> u64 { 42 }

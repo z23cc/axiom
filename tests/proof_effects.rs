@@ -326,12 +326,6 @@ fn an_insert_adds_one_row_with_its_values() {
             "T[r].v == 4",
             "T[r].v == 3 && T[r].w == -4",
         ),
-        // The fields of a struct go to the columns with their names.
-        (
-            "T.insert(Row { w: -4, v: 3 })",
-            "T[r].w == 3",
-            "T[r].v == 3 && T[r].w == -4",
-        ),
         (
             "T.insert(3, -4)",
             "T[k].v == 3",
@@ -345,8 +339,7 @@ fn an_insert_adds_one_row_with_its_values() {
         ),
     ] {
         let source = format!(
-            "struct Row {{ w: i64, v: u64 }}
-             table T {{ v: u64, w: i64 }}
+            "table T {{ v: u64, w: i64 }}
              fn f(k: Key<T>) -> Key<T> uses {{ T }} requires {{ k < T.len() }} CLAIM {{ {insert} }}"
         );
         check_pairs(&[(&source, wrong, right)]);
@@ -1323,7 +1316,7 @@ fn a_change_in_a_struct_that_a_vector_holds_falls_back() {
 }
 
 #[test]
-fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
+fn tier_blocks_prove_values_and_table_writes() {
     assert_statuses(
         "table T { n: u64 }
          @client fn a(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 100 } {
@@ -1335,9 +1328,6 @@ fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
          @client fn c(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 99 } {
              @server { 100 - x }
          }
-         @client fn d(x: u64) -> u64 uses { Net } requires { x <= 100 } ensures |r| { r <= 100 } {
-             let x2 = @server { if x > 5 { return 1; } x }; x2
-         }
          @client fn put(k: Key<T>, x: u64) -> u64 uses { Net, T } requires { k < T.len() }
              ensures |r| { T[k].n == x && r == x } {
              @server { T[k].n = x; }; T[k].n
@@ -1346,7 +1336,6 @@ fn tier_blocks_prove_values_table_writes_and_fall_back_on_return() {
             ("a", Proven),
             ("b", Proven),
             ("c", ProofFailed),
-            ("d", FallbackSim),
             ("put", Proven),
         ],
     );
@@ -1377,32 +1366,14 @@ fn user_and_effect_len_or_eq_are_not_treated_as_string_methods() {
 }
 
 #[test]
-fn container_aliased_through_tier_block_or_effect_falls_back() {
-    for (source, name) in [
-        (
-            "@server
-             fn victim(mut v: Vec) -> u64 uses { Net } requires { v.len() == 0 } ensures |r| { r == 0 } {
-                 let mut w = @server { v }; w.push(3); v.len()
-             }",
-            "victim",
-        ),
-        (
-            "struct H { v: Vec }
-             fn f() -> u64 uses { Net } ensures |r| { r == 0 } {
-                 let h = H { v: Vec.new() }; let mut w = @server { h.v }; w.push(3); h.v.len()
-             }",
-            "f",
-        ),
-        (
-            "effect Sink { fn put(v: Vec<u64>) -> u64; }
-             fn f() -> u64 uses { Sink } ensures |r| { r == 0 } {
-                 let mut v: Vec<u64> = Vec.new(); Sink.put(v); v.len()
-             }",
-            "f",
-        ),
-    ] {
-        assert_statuses(source, &[(name, FallbackSim)]);
-    }
+fn container_lent_to_an_effect_falls_back() {
+    assert_statuses(
+        "effect Sink { fn put(v: Vec<u64>) -> u64; }
+         fn f() -> u64 uses { Sink } ensures |r| { r == 0 } {
+             let mut v: Vec<u64> = Vec.new(); Sink.put(v); v.len()
+         }",
+        &[("f", FallbackSim)],
+    );
 }
 
 #[test]

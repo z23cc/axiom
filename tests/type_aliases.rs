@@ -579,13 +579,10 @@ fn an_insert_checks_the_refined_columns() {
             ("x, 2", Some("refinement_violated(Small)")),
             ("if x < 10 { x } else { 9 }, 2", None),
             ("5, 1", Some("refinement_violated(Even)")),
-            ("Row { d: 2, c: 50 }", Some("refinement_violated(Small)")),
-            ("Row { d: 2, c: 5 }", None),
         ] {
             let source = program(&format!(
                 "type Small = u64 where self < 10;
                  type Even = u64 where self % 2 == 0;
-                 struct Row {{ d: u64, c: u64 }}
                  table T {{ c: Small, d: Even }}
                  fn f(x: u64) -> u64 uses {{ T }} {contract} {{ T.insert({value}); 1 }}"
             ));

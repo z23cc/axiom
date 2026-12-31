@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ALL, ENGINES};
+use engines::{agree_all, all_cases, no_check, refused, runs, ALL, ENGINES};
 use std::time::{Duration, Instant};
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -303,4 +303,262 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
             }
         }
     }
+}
+
+/// Owners and the functions that take them.
+const OWNERS: &str = r#"
+struct H { v: Vec }
+enum Q { A { v: Vec }, B }
+struct W { q: Q }
+effect E { fn op(v: Vec) -> u64; fn two(w: Vec, v: Vec) -> u64; }
+impl H {
+    fn plus(self, n: u64) -> u64 { self.v.get(0) + n }
+    fn join(self, take h: H) -> u64 { self.v.get(0) + eath(take h) }
+    fn end(take self) -> u64 { self.v.len() }
+}
+fn mk(n: u64) -> Vec { [n, n + 1] }
+fn mkq(n: u64) -> Q { Q.A { v: mk(n) } }
+fn eat(take v: Vec) -> u64 { v.len() }
+fn eatq(take q: Q) -> u64 { match q { Q.A(p) => p.v.len(), Q.B => 0 } }
+fn eath(take h: H) -> u64 { h.v.len() }
+fn both(w: Vec, take v: Vec) -> u64 { let n = eat(take v); n + w[0] }
+fn field(w: Vec, take h: H) -> u64 { let n = eath(take h); n + w[0] }
+"#;
+
+fn not_owned(code: &str, words: &str, bodies: &[&str]) {
+    for body in bodies {
+        let uses = "Net, Task";
+        let source = format!("module m{OWNERS}fn main() -> u64 uses {{ {uses} }} {{ {body} }}");
+        no_check(&source, code, words);
+    }
+}
+
+#[test]
+fn a_call_does_not_move_what_it_also_reads() {
+    not_owned(
+        "MVS_ALIASING_VIOLATION",
+        "a later part of the same call moves it",
+        &[
+            "let v = mk(40); both(v, take v)",
+            "let h = H { v: mk(40) }; field(h.v, take h)",
+            "let v = mk(40); let w = v; both(w, take v)",
+            "let v = mk(40); both(v, take mk(eat(take v)))",
+            "let h = H { v: mk(40) }; h.join(take h)",
+            "let h = H { v: mk(40) }; h.plus(eath(take h))",
+            "let mut v = mk(40); v.push(eat(take v)); 1",
+            "let v = mk(40); v.get(eat(take v))",
+            "let v = mk(40); handle E.two(v, take v) with E { op(v) => 1, two(w, v) => w[0] }",
+        ],
+    );
+}
+
+#[test]
+fn a_field_has_no_second_owner() {
+    not_owned(
+        "MVS_MOVE_FROM_BORROW",
+        "cannot move borrowed value 'o'",
+        &[
+            "let h = H { v: mk(1) }; let mut o = mk(5); o = h.v; eat(take o)",
+            "let h = H { v: mk(1) }; let mut o = mk(5); if o[0] == 5 { o = h.v; } eat(take o)",
+        ],
+    );
+    not_owned(
+        "MVS_MOVE_FROM_BORROW",
+        "a container owns its elements",
+        &[
+            "let h = H { v: mk(1) }; let mut a = Vec<Vec<u64>>.new(); a.push(h.v); a.len()",
+            "let h = H { v: mk(1) }; let mut m = Map<u64, Vec<u64>>.new(); m.set(1, h.v); m.len()",
+            "let h = H { v: mk(1) }; let a = [h.v]; a.len()",
+        ],
+    );
+}
+
+#[test]
+fn a_matched_variant_only_borrows_the_value() {
+    not_owned(
+        "MVS_MOVE_FROM_BORROW",
+        "cannot move borrowed value 'd'",
+        &[
+            "let q = mkq(1); match q { Q.A(d) => eatq(take d), Q.B => 9 }",
+            "match mkq(1) { Q.A(d) => eatq(take d), Q.B => 9 }",
+            "let q = mkq(1); match q { Q.A(d) => if 1 == 1 { let w = W { q: d }; 1 } else { 0 }, Q.B => 9 }",
+            "let c = Channel<Q>.new(2); let q = mkq(1); match q { Q.A(d) => if 1 == 1 { c.send(take d); 1 } else { 0 }, Q.B => 9 }",
+        ],
+    );
+    not_owned(
+        "MVS_BORROW_ESCAPE_RETURN",
+        "cannot return borrowed value 'd'",
+        &["let q = mkq(1); let r = match q { Q.A(d) => d, Q.B => mkq(5) }; eatq(take r)"],
+    );
+    let param = "fn f(q: Q) -> u64 { match q { Q.A(d) => eatq(take d), Q.B => 9 } }";
+    let source = format!("module m{OWNERS}{param}\nfn main() -> u64 {{ f(mkq(1)) }}");
+    no_check(
+        &source,
+        "MVS_MOVE_FROM_BORROW",
+        "cannot move borrowed value 'd'",
+    );
+}
+
+#[test]
+fn a_move_in_another_tier_or_an_unknown_function_counts() {
+    not_owned(
+        "AFFINE_USE_AFTER_MOVE",
+        "'v'",
+        &[
+            "let v = mk(1); let n = @server { eat(take v) }; n + v[0]",
+            "let v = mk(1); let n = @server { eat(take v) }; n + eat(take v)",
+            "let v = mk(1); let n = @server { if v[0] == 1 { eat(take v) } else { 0 } }; n + v[0]",
+            "let v = mk(1); handle E.op(take v) + v[0] with E { op(v) => 1, two(w, v) => 1 }",
+        ],
+    );
+    let apply = "fn ap(g: fn(Vec) -> u64) -> u64 { let v = mk(1); let n = g(take v); n + v[0] }";
+    let source = format!("module m{OWNERS}{apply}\nfn main() -> u64 {{ ap(|x| x.len()) }}");
+    no_check(&source, "AFFINE_USE_AFTER_MOVE", "'v'");
+}
+
+const LOG: &str = "effect Log { fn note(x: u64) -> u64; }
+struct S { n: u64 }
+table T { n: u64 }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
+fn grow(mut v: Vec<u64>) -> u64 { v.push(1); v.len() }
+fn work(v: Vec<u64>) -> u64 uses { Log } { let n = Log.note(1); v.len() + n }
+fn pops(mut v: Vec<u64>) -> u64 uses { Log } { let n = v.len(); Log.note(1); n - v.len() }
+fn read(v: Vec<u64>) -> u64 uses { Log } requires { v.len() == 2000 } ensures |r| { r >= 0 } { Log.note(1); v.get(1500) }
+fn keep(x: u64) -> u64 uses { T } { let k = T.insert(x); T.len() }";
+
+#[test]
+fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away() {
+    let refuse = |words: &str, bodies: &[&str]| {
+        for body in bodies {
+            let source = format!("module m\n{LOG}\nfn main() -> u64 {{ {body} }}");
+            no_check(&source, "MVS_ALIASING_VIOLATION", words);
+        }
+    };
+    refuse(
+        "changes 'v', which the handled expression uses",
+        &[
+            "let mut v = Vec.new(); for i in 0..2000 { v.push(i); } handle read(v) with Log { note(x) => if x > 0 { v.clear(); 1 } else { 0 } }",
+            "let mut v = [1, 2]; handle pops(mut v) with Log { note(x) => v.pop() }",
+            "let mut v = [1, 2]; handle work(v) with Log { note(x) => grow(mut v) }",
+            "let mut v = [1, 2]; handle work(v) with Log { note(x) => if x == 1 { v[0] = 9; 1 } else { 0 } }",
+            "let mut v = [1, 2]; let w = v; handle work(w) with Log { note(x) => grow(mut v) }",
+        ],
+    );
+    refuse(
+        "but the handled expression moves it",
+        &[
+            "let v = [1, 2]; handle eat(take v) + Log.note(1) with Log { note(x) => v.len() }",
+            "let v = [1, 2]; let w = v; handle eat(take v) + Log.note(1) with Log { note(x) => w.len() }",
+            "let mut v = [1, 2]; handle if true { let n = eat(take v); v = [3]; Log.note(n) } else { 0 } with Log { note(x) => v.len() }",
+        ],
+    );
+}
+
+#[test]
+fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
+    let cases = [
+        ("let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m.set(x, 1); 1 } else { 0 } }; r + m.len()", 2),
+        ("let mut s = S { n: 1 }; let r = handle Log.note(4) with Log { note(x) => if x > 0 { s.n = 9; 1 } else { 0 } }; r * 10 + s.n", 11),
+        ("let mut n = 0; let r = handle Log.note(4) with Log { note(x) => if x > 0 { n += x; n } else { 0 } }; r * 10 + n", 40),
+        ("let mut v = [1, 2]; handle grow(mut v) + Log.note(1) with Log { note(x) => v.len() }", 6),
+        ("let mut v = [1, 2]; let w = v; handle grow(mut v) + Log.note(1) with Log { note(x) => w.len() }", 6),
+        ("let mut v = [1, 2]; let g = |x| v.len() + x; handle grow(mut v) + Log.note(1) with Log { note(x) => g(x) }", 7),
+        ("let mut n = 1; handle if n == 1 { n = 5; Log.note(1) } else { 0 } with Log { note(x) => n + x }", 2),
+        ("let v = [1, 2]; let k = 5; handle work(v) with Log { note(x) => v[0] + k + x }", 9),
+        ("let v = [1, 2]; handle work(v) with Log { note(x) => if x > 0 { let mut n = 3; n += x; let mut w = [n]; w.push(v[1]); w[0] + w[1] } else { 0 } }", 8),
+        ("let mut v = [1, 2]; let r = handle work(v) with Log { note(x) => v.len() + x }; v.push(5); r * 10 + v.len()", 53),
+        ("let v = [1, 2]; let r = handle work(v) with Log { note(x) => v.len() }; r * 10 + eat(take v)", 42),
+        ("let mut v = [1, 2]; let n = v.len(); handle grow(mut v) + Log.note(1) with Log { note(x) => n + x }", 6),
+        ("let mut v = [1, 2]; let w = [7]; handle grow(mut v) + Log.note(1) with Log { note(x) => w[0] + x }", 11),
+    ];
+    runs(&all_cases(LOG, "", &cases), ALL, "13");
+    // Wasm has no tables.
+    let tables = [
+        ("let r = handle Log.note(4) + Log.note(5) with Log { note(x) => if x > 0 { let k = T.insert(x); T[k].n } else { 0 } }; r * 10 + T.len()", 92),
+        ("T.clear(); let r = handle Log.note(4) + Log.note(5) with Log { note(x) => keep(x) }; r * 10 + T.sum(n)", 39),
+    ];
+    runs(&all_cases(LOG, "T", &tables), ALL, "2");
+    let own = "handle Log.note(1) * 10 + Log.note(2) with Log { note(x) => if x > 1 { let mut n = 3; n += x; n } else { x + 1 } }";
+    agree_all("effect Log { fn note(x: u64) -> u64; }", "", &[(own, 25)]);
+}
+
+#[test]
+fn an_element_does_not_leave_its_container() {
+    let lists = "fn lists() -> Map<u64, Vec<u64>> { let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [7, 8]); m }";
+    for body in [
+        "if true { let m = p; m.get_or(1, [0]) } else { [0] }",
+        "if true { let m: Map<u64, Vec<u64>> = p; m.get_or(1, [0]) } else { [0] }",
+        "if true { [0] } else { let m = p; if true { m.get_or(1, [0]) } else { [0] } }",
+        "match p { m => m.get_or(1, [0]) }",
+        "match 1 { 1 => if true { let m = p; m.get_or(1, [0]) } else { [0] }, _ => [0] }",
+        "if true { let m = p; return m.get_or(1, [0]); } else { [0] }",
+    ] {
+        let source = format!(
+            "module m\n{lists}\nfn f(p: Map<u64, Vec<u64>>) -> Vec<u64> {{ {body} }}
+             fn main() -> u64 {{ let l = lists(); let v = f(l); v.len() }}"
+        );
+        no_check(
+            &source,
+            "MVS_BORROW_ESCAPE_RETURN",
+            "borrowed container element",
+        );
+    }
+    let ends = "let v = if true { let m = lists(); m.get_or(1, [0]) } else { [0] }; v.len()";
+    let source = format!("module m\n{lists}\nfn main() -> u64 {{ {ends} }}");
+    no_check(&source, "MVS_BORROW_ESCAPE_RETURN", "where 'm' ends");
+    agree_all(
+        lists,
+        "",
+        &[
+            ("let l = lists(); let d = [0]; let v = if true { let m = l; m.get_or(1, d) } else { l.get_or(2, d) }; v[1] * 10 + l.len()", 81),
+            ("let l = lists(); let d = [0]; let n = if true { let m = lists(); m.get_or(1, d).len() } else { 0 }; n + l.len()", 3),
+        ],
+    );
+}
+
+#[test]
+fn a_closure_does_not_keep_what_it_borrows() {
+    not_owned(
+        "MVS_MOVE_FROM_BORROW",
+        "'v'",
+        &[
+            "let v = mk(1); let c = || [v]; let a = c(); let b = c(); a.len() + b.len()",
+            "let v = mk(1); let c = |x| if x > 0 { let mut m = Map<u64, Vec<u64>>.new(); m.set(x, v); m.len() } else { 0 }; c(1) + c(2)",
+        ],
+    );
+}
+
+#[test]
+fn a_value_with_one_owner_at_a_time_runs() {
+    let items = format!(
+        "{OWNERS}fn ap(g: fn(Vec) -> u64) -> u64 {{ let v = mk(1); g(v) + v[0] }}
+         fn apt(g: fn(Vec) -> u64) -> u64 {{ let v = mk(1); g(take v) }}"
+    );
+    agree_all(
+        &items,
+        "",
+        &[
+            ("let v = mk(40); let w = mk(7); both(w, take v)", 9),
+            ("let v = mk(40); both(v, take mk(v[0])) + v.len()", 44),
+            ("let h = H { v: mk(40) }; h.join(take H { v: mk(3) }) + h.end()", 44),
+            ("let h = H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)", 4),
+            ("let h = H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)", 4),
+            ("let q = mkq(1); let n = match q { Q.A(d) => d.v.get(1), Q.B => 9 }; n + eatq(take q)", 4),
+            ("let q = mkq(1); match q { Q.A(d) => d.v.len() + eatq(take q), Q.B => 9 }", 4),
+            ("let q = mkq(1); let w = match q { Q.A(d) => d.v, Q.B => mk(5) }; eat(take w)", 2),
+            ("let v = mk(1); let w = if v[0] == 1 { v } else { mk(5) }; eat(take w)", 2),
+            ("let v = mk(1); let w = mk(6); handle E.two(w, take v) with E { op(v) => 1, two(w, v) => w[0] + v.len() }", 8),
+            ("ap(|x| x.len()) * 10 + apt(|x| x.len())", 32),
+        ],
+    );
+    let tiers = [
+        ("let v = mk(1); let n = @server { eat(take v) }; n + 1", 3),
+        (
+            "let v = mk(1); let n = @server { v.len() }; n + eat(take v)",
+            4,
+        ),
+    ];
+    runs(&all_cases(&items, "Net", &tiers), ALL, "2");
+    let tasks = [("let q = mkq(1); let c = Channel<Q>.new(2); c.send(take q); let r = c.recv(); match r { Q.A(d) => d.v.get(1), Q.B => 9 }", 2)];
+    runs(&all_cases(&items, "Task", &tasks), ALL, "1");
 }

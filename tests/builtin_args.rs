@@ -93,8 +93,8 @@ fn suggestions_distinguish_float_literals_secrets_and_tainted_values() {
 #[test]
 fn builtins_accept_literals_conversions_and_inferred_text() {
     for (body, value) in [
-        (r#"let s = taint("abc"); Str.len(s)"#, "3"),
-        (r#"Str.len(Str.slice(taint("abcd"), 1, 3))"#, "2"),
+        (r#"let s = taint("abc"); sanitize(Str.len(s))"#, "3"),
+        (r#"sanitize(Str.len(Str.slice(taint("abcd"), 1, 3)))"#, "2"),
         (r#"let f = |s| Str.len(s); f("ab")"#, "2"),
         ("let mut v = Vec.with_capacity(2); v.push(4); v.set(0, 5); let w = v.slice(0, 1); v[0] + w.get(0)", "10"),
         ("let i: i64 = 1; let v = [5, 6]; v[U64.from_bits(i)] + v.get(U64.from_bits(i))", "12"),

@@ -141,9 +141,6 @@ fn columns_belong_to_one_vector_and_one_field() {
           fn next(mut c: u64) -> u64 { c = c + 1; c }
           fn main() -> u64 { let mut c = 0; let mut v = Vec<P>.new(); v.push(P { b: next(mut c), a: next(mut c) }); v[0].a * 10 + v[0].b }", "21"),
         ("struct P { a: u64, b: u64 }
-          fn both(mut v: Vec<P>, w: Vec<P>) -> u64 { let mut s = 0; for p in w { v[1] = P { a: 9, b: 9 }; s = s * 10 + p.a; } s }
-          fn main() -> u64 { let mut v = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]; let w = v; both(mut v, w) * 10 + w[1].a }", "139"),
-        ("struct P { a: u64, b: u64 }
           fn made(mut p: P) -> Vec<P> { p.a = 7; [P { a: 1, b: 2 }] }
           fn tens(p: P, v: Vec<P>) -> u64 { p.a * 10 + v[0].b }
           fn main() -> u64 { let mut p = P { a: 1, b: 2 }; tens(p, made(mut p)) * 10 + p.a }", "127"),

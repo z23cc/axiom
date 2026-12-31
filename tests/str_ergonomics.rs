@@ -497,7 +497,7 @@ fn a_text_keeps_bytes_that_are_not_utf_8() {
         engines::agree(&on_bytes(body), value);
     }
     for body in [
-        "let s = Fs.read_text(\"bytes.txt\");
+        "let s = sanitize(Fs.read_text(\"bytes.txt\"));
          s.len() * 1000000 + Str.byte_at(s, 0) * 1000 + Str.byte_at(s, 1)",
         "bytes(Io.read_file(\"bytes.txt\")) + 2000000",
     ] {

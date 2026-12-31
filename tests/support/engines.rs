@@ -132,6 +132,42 @@ pub fn runs_in(source: &str, files: &[(&str, &str)], engines: &[&[&str]], value:
     }
 }
 
+/// Each body gives its value on every engine. All of them are functions of one program, which has
+/// the `items` and declares `uses`, such as `Task`.
+#[allow(dead_code)]
+pub fn agree_all(items: &str, uses: &str, cases: &[(&str, u64)]) {
+    agree(&all_cases(items, uses, cases), cases.len() as u64);
+}
+
+/// A program that returns the number of `cases` when each body gives its value.
+#[allow(dead_code)]
+pub fn all_cases(items: &str, uses: &str, cases: &[(&str, u64)]) -> String {
+    let mut fns = String::new();
+    let mut checks = String::new();
+    for (nth, (body, value)) in cases.iter().enumerate() {
+        fns += &format!("fn case_{nth}() -> u64 uses {{ {uses} }} {{ {body} }}\n");
+        checks += &format!(
+            "let got_{nth} = case_{nth}(); if got_{nth} != {value} {{ return {nth}000000 + got_{nth}; }}\n"
+        );
+    }
+    let count = cases.len();
+    format!("module m\n{items}\n{fns}fn main() -> u64 uses {{ {uses} }} {{ {checks} {count} }}")
+}
+
+/// The checker refuses `source` with an error `code` whose message has the `words`.
+#[allow(dead_code)]
+pub fn no_check(source: &str, code: &str, words: &str) {
+    let module = axiom::parser::parse_module(source).unwrap_or_else(|e| panic!("{e:?}: {source}"));
+    let found = axiom::check::check_module(&module).diagnostics;
+    let is_it = |d: &axiom::check::Diagnostic| {
+        d.severity == "ERROR" && d.code == code && d.message.contains(words)
+    };
+    assert!(
+        found.iter().any(is_it),
+        "{code}, {words}: {source}\n{found:?}"
+    );
+}
+
 /// The report of `axiom check`, which has an error `code`.
 #[allow(dead_code)] // Not every test file has a program that is refused.
 pub fn refused(source: &str, code: &str) -> String {
