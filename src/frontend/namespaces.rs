@@ -807,15 +807,17 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 ty.display()
             })
             .collect();
-        let base = if self.program.definitions[self.module]
-            .get(base)
-            .is_some_and(|item| arrays::generated(item))
-        {
+        *text = format!("{}<{}>", self.type_base(base), args.join(","));
+    }
+
+    /// The name of a type with arguments. All modules share the type of the arrays of one length.
+    fn type_base(&mut self, base: &str) -> String {
+        let item = self.program.definitions[self.module].get(base);
+        if item.is_some_and(|item| arrays::generated(item)) {
             base.to_owned()
         } else {
             self.reference(base)
-        };
-        *text = format!("{base}<{}>", args.join(","));
+        }
     }
 
     /// Whether `Base<arg>` is the enum `Base` in the state `arg`.
@@ -838,7 +840,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 if !self.is_state(base, arg) {
                     self.type_text(arg);
                 }
-                *base = self.reference(base);
+                *base = self.type_base(base);
             }
             TypeExpr::Union(alternatives) => {
                 for alternative in alternatives {

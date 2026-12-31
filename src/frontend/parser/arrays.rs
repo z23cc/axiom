@@ -9,20 +9,16 @@ use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes};
 const MAX_LEN: usize = 4096;
 const PREFIX: &str = "AxiomFixedArray";
 pub(super) fn array_type(elem: &TypeExpr, n: usize) -> TypeExpr {
-    TypeExpr::Named(format!("{PREFIX}{n}<{}>", elem.display()))
+    super::types::generic_type(format!("{PREFIX}{n}"), std::slice::from_ref(elem))
 }
-pub(super) fn generated_length(name: &str) -> Option<usize> {
-    let n = name.strip_prefix(PREFIX)?.parse().ok()?;
-    (1..=MAX_LEN).contains(&n).then_some(n)
-}
-
 fn shape(ty: &TypeExpr) -> Option<(usize, TypeExpr)> {
-    let TypeExpr::Named(name) = ty else {
+    if !matches!(ty, TypeExpr::Named(_) | TypeExpr::Typestate(..)) {
         return None;
-    };
-    let (base, mut args) = parse_generic_inst_str(name)?;
-    let n = generated_length(&base)?;
-    if args.len() != 1 {
+    }
+    let name = ty.display();
+    let (base, mut args) = parse_generic_inst_str(&name)?;
+    let n = base.strip_prefix(PREFIX)?.parse().ok()?;
+    if !(1..=MAX_LEN).contains(&n) || args.len() != 1 {
         return None;
     }
     Some((n, args.pop()?))

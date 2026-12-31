@@ -3,6 +3,24 @@ use super::*;
 mod function_types;
 
 #[test]
+fn a_fixed_array_of_any_element_type_survives_printing() {
+    for elem in [
+        "T", "P", "u64", "Vec<u64>", "Map<str, u64>", "Boxed<T>", "(u64, T)", "[T; 3]",
+    ] {
+        let source = format!(
+            "module arrays
+             struct P {{ v: u64 }}
+             struct Boxed<T> {{ v: T }}
+             fn pick<T>(a: [{elem}; 2], i: u64) -> {elem} {{ let b: [{elem}; 2] = a; b[i] }}"
+        );
+        let module = parse_module(&source).unwrap();
+        let printed = crate::fmt::format_module(&module);
+        let reparsed = parse_module(&printed).unwrap();
+        assert!(crate::fmt::same_program(&module, &reparsed), "{printed}");
+    }
+}
+
+#[test]
 fn vector_types_require_an_element_and_print_it_even_inside_generic_arguments() {
     let source = "fn bad(x: Map<u64, Vec>) {}";
     let error = parse_module(source).unwrap_err();

@@ -191,24 +191,23 @@ impl Parser {
                         }
                     }
                     self.expect_gt()?;
-                    // Printed fixed arrays are generic records even for a bare parameter T.
-                    if args.len() == 1 && super::arrays::generated_length(&name).is_none() {
-                        if let TypeExpr::Named(ref single) = args[0] {
-                            if !single.contains('<') && !single.contains("::") {
-                                return Ok(TypeExpr::Typestate(name, single.clone()));
-                            }
-                        }
-                    }
-                    let joined = args
-                        .iter()
-                        .map(|t| t.display())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    Ok(TypeExpr::Named(format!("{}<{}>", name, joined)))
+                    Ok(generic_type(name, &args))
                 } else {
                     Ok(TypeExpr::Named(name))
                 }
             }
         }
     }
+}
+
+/// The type `name<args>`. Every such type of the parser comes from here: a type has to be the same
+/// when its printed text is parsed again.
+pub(super) fn generic_type(name: String, args: &[TypeExpr]) -> TypeExpr {
+    if let [TypeExpr::Named(single)] = args {
+        if !single.contains('<') && !single.contains("::") {
+            return TypeExpr::Typestate(name, single.clone());
+        }
+    }
+    let args: Vec<_> = args.iter().map(TypeExpr::display).collect();
+    TypeExpr::Named(format!("{name}<{}>", args.join(",")))
 }

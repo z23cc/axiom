@@ -1,6 +1,7 @@
 mod support;
 
 use axiom::ai::semantic::protocol::Sessions;
+use axiom::autofix::auto_fix_source;
 use serde_json::{json, Value};
 
 fn diagnostic(source: &str, exit: i32, code: &str) -> Value {
@@ -77,6 +78,12 @@ fn main() -> u64 { let m: Map<str, Vec<u64>> = Map.new(); m.len() }
     assert_eq!(
         apply_fix(source, 2, "UNSUPPORTED_MAP_KEY"),
         source.replace("Map.new()", "Map<str, Vec<u64>>.new()")
+    );
+    let report = auto_fix_source(source).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert_eq!(
+        report.fixed_source,
+        source.replace("Map.new()", "Map<str,Vec<u64>>.new()")
     );
 }
 
