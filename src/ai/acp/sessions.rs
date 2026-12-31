@@ -107,6 +107,12 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         json!({"session":string,"name":string,"checkpoint":{"type":"object"}}),
         &["session", "name", "checkpoint"],
     );
+    add(
+        "add_fn",
+        "Append one entry function as the only edit. Independent add_fn drafts can replay over each other.",
+        json!({"session":string,"code":string}),
+        &["session","code"],
+    );
     let declarations = ["add_fn", "remove_fn", "add_test", "remove_test"];
     let mut kinds = vec!["replace_body", "fill_hole"];
     kinds.extend(declarations);

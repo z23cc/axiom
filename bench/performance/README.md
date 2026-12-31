@@ -189,7 +189,19 @@ or measure agent token cost.
 
 On Unix, run `python3 bench/performance/mcp_collaboration.py target/debug/axiom --clients 10`.
 Use 2 to 32 clients. Each starts a separate stdio bridge to a temporary
-persistent server with mandatory tests. Entry functions are added serially.
+persistent server with mandatory tests. By default the driver adds entry functions serially.
+
+Pass `--parallel-functions` to stage one independent `add_fn` per client on
+revision zero and publish them once each without a parent guard. Each
+function must get a unique revision, and the driver checks that version
+against `changes`, `history` and the subsequent symbol read. The driver
+times only concurrent publication for `function_publish_ms`. The selected
+`--mode`, `publish_ms` and `stale_retries` refer to the following test phase.
+
+```sh
+python3 bench/performance/mcp_collaboration.py target/debug/axiom --clients 32 --parallel-functions --declarations --mode automatic
+```
+
 Each client observes its own function and prepares a unique test.
 The timed interval includes publishing, stale retries and mandatory tests.
 

@@ -51,6 +51,7 @@ impl Mcp {
                 assert_eq!(schema["type"], "object", "{tool}");
                 assert!(schema["properties"].get("op").is_none(), "{tool}");
                 match op {
+                    "add_fn" => assert_eq!(schema["required"], json!(["session", "code"])),
                     "history" => {
                         assert_eq!(schema["required"], json!([]));
                         assert_eq!(schema["properties"]["since"]["maximum"], u64::MAX);
@@ -80,6 +81,7 @@ impl Mcp {
         }
         let mut expected = vec![
             "abort",
+            "add_fn",
             "batch",
             "begin",
             "changes",
@@ -323,4 +325,34 @@ fn declaration_edits_round_trip_through_mcp() {
     let last = mcp.ok("head", json!({}));
     let source = last["source"].as_str().unwrap();
     assert!(source.contains("fn keep()") && !source.contains("extra") && !source.contains("added"));
+}
+
+#[test]
+fn independent_entry_additions_can_share_an_mcp_base() {
+    let mut mcp = Mcp::start(&[]);
+    mcp.ok("open", json!({"source":"module app"}));
+    for name in ["alpha", "beta", "guarded"] {
+        let base = mcp.ok("begin", json!({"session":name}));
+        assert_eq!(base["base_revision"], 0);
+        mcp.ok(
+            "add_fn",
+            json!({"session":name,"code":format!("fn {name}() -> u64 {{ 42 }}")}),
+        );
+    }
+    mcp.ok("commit", json!({"session":"alpha"}));
+    let stale = mcp.call("commit", json!({"session":"guarded","expected_head":0}));
+    assert_eq!(decode(&stale, false)["error"]["code"], "stale_head");
+    let preview = mcp.ok("preview", json!({"session":"beta"}));
+    assert_eq!(preview["head_revision"], 1);
+    let committed=mcp.ok("commit",json!({"session":"beta","expected_head":1,"expected_digest":preview["digest"],"commit_id":"pair"}));
+    assert_eq!(committed["revision"], 2);
+    let head = mcp.ok("head", json!({}));
+    assert_eq!(head["source"], preview["source"]);
+    assert_eq!(head["digest"], committed["digest"]);
+    let source = head["source"].as_str().unwrap();
+    assert!(
+        source.contains("fn alpha(")
+            && source.contains("fn beta(")
+            && !source.contains("fn guarded(")
+    );
 }

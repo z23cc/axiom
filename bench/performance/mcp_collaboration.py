@@ -69,7 +69,24 @@ def connect(stack, path):
     return call
 
 
-def measure(axiom, count, mode="guarded", declarations=False):
+def check_additions(call, since, expected):
+    changes = call("changes", since=since)["changes"]
+    check(
+        len(changes) == len(expected)
+        and {c["symbol"]: c["revision"] for c in changes} == expected,
+        changes,
+    )
+    page = call("history", since=since, limit=len(expected))
+    check(len(page["entries"]) == len(expected) and not page["has_more"], page)
+    recorded = {}
+    for entry in page["entries"]:
+        (write,) = entry["writes"]
+        check(write["action"] == "add", entry)
+        recorded[write["symbol"]] = entry["revision"]
+    check(recorded == expected, page)
+
+
+def measure(axiom, count, mode="guarded", declarations=False, parallel_functions=False):
     with tempfile.TemporaryDirectory(dir="/tmp") as root, ExitStack() as stack:
         path = str(Path(root) / "s")
         server = launch(
@@ -99,19 +116,42 @@ def measure(axiom, count, mode="guarded", declarations=False):
             with admin.makefile("rb") as stream:
                 check(json.loads(stream.readline())["ok"], "open failed")
         clients = [connect(stack, path) for _ in range(count)]
-        for i, call in enumerate(clients):
-            call("begin", session="a")
-            call(
-                "add_fn", session="a", code=f"fn double{i}(x: u64) -> u64 {{ x +% x }}"
-            )
-            reply = call("commit", session="a")
-            check(reply.get("revision") == i + 1, reply)
+        names = [f"double{i}" for i in range(count)]
+        functions = {name: f"fn {name}(x: u64) -> u64 {{ x +% x }}" for name in names}
+
+        def stage_function(i):
+            call = clients[i]
+            base = call("begin", session="a")["base_revision"]
+            check(base == (0 if parallel_functions else i), "unexpected function base")
+            call("add_fn", session="a", code=functions[names[i]])
+
+        def publish_function(i):
+            reply = clients[i]("commit", session="a")
+            check(reply["ok"], reply)
+            return reply["revision"]
+
+        versions = {}
+        if parallel_functions:
+            with ThreadPoolExecutor(count) as pool:
+                # Finish every draft at revision zero before any commit can advance it.
+                list(pool.map(stage_function, range(count)))
+                start = time.perf_counter()
+                revisions = list(pool.map(publish_function, range(count)))
+                function_ms = (time.perf_counter() - start) * 1000
+            check(sorted(revisions) == list(range(1, count + 1)), revisions)
+            versions = dict(zip(names, revisions))
+            check_additions(clients[0], 0, versions)
+        else:
+            for i, name in enumerate(names):
+                stage_function(i)
+                versions[name] = publish_function(i)
+                check(versions[name] == i + 1, versions)
 
         def stage(i):
             call = clients[i]
             base = call("begin", session="a")["base_revision"]
-            symbol = call("symbol", session="a", name=f"double{i}")
-            check(symbol["version"] == i + 1, symbol)
+            symbol = call("symbol", session="a", name=names[i])
+            check(symbol["version"] == versions[names[i]], symbol)
             code = f'test "check{i}" {{ assert(double{i}(5) == 10); }}'
             if declarations:
                 call(
@@ -176,6 +216,11 @@ def measure(axiom, count, mode="guarded", declarations=False):
             results,
         )
         head = clients[0]("head")
+        if parallel_functions:
+            check(
+                all(head["source"].count(code) == 1 for code in functions.values()),
+                "missing or duplicate function in final source",
+            )
         check(
             head["revision"] == 2 * count
             and head["source"].count('test "') == count + 1
@@ -189,22 +234,8 @@ def measure(axiom, count, mode="guarded", declarations=False):
             expected = {
                 f"test:7:main.ax:check{i}": r for i, (r, _) in enumerate(results)
             }
-            changes = clients[0]("changes", since=count)["changes"]
-            check(
-                len(changes) == count
-                and {c["symbol"]: c["revision"] for c in changes} == expected,
-                changes,
-            )
-            page = clients[0]("history", since=count, limit=count)
-            check(len(page["entries"]) == count and not page["has_more"], page)
-            for entry in page["entries"]:
-                (write,) = entry["writes"]
-                check(
-                    write["action"] == "add"
-                    and expected[write["symbol"]] == entry["revision"],
-                    entry,
-                )
-        return {
+            check_additions(clients[0], count, expected)
+        report = {
             "declarations": declarations,
             "mode": mode,
             "clients": count,
@@ -213,6 +244,9 @@ def measure(axiom, count, mode="guarded", declarations=False):
             "stale_retries": sum(a for _, a in results),
             "publish_ms": elapsed * 1000,
         }
+        if parallel_functions:
+            report.update(parallel_functions=True, function_publish_ms=function_ms)
+        return report
 
 
 if __name__ == "__main__":
@@ -227,5 +261,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Stage versioned test declarations and check history after timing",
     )
+    parser.add_argument(
+        "--parallel-functions",
+        action="store_true",
+        help="Time concurrent unguarded add_fn commits from revision zero without retries",
+    )
     args = parser.parse_args()
-    print(json.dumps(measure(args.axiom, args.clients, args.mode, args.declarations)))
+    result = measure(
+        args.axiom, args.clients, args.mode, args.declarations, args.parallel_functions
+    )
+    print(json.dumps(result))

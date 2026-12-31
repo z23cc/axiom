@@ -276,6 +276,10 @@ a new ID. The ID hashes its path, canonical key and creation revision
 (initial and legacy functions use zero). Separate workspaces can share
 IDs. Use versions to detect writes.
 
+Use `axiom_session_add_fn` on the native MCP server or `add_fn` on the
+Python bridge. Both accept `session` and `code`. Use `patch` with
+`kind: "add_fn"` for a declaration within a larger edit.
+
 Multiple standalone `add_fn` drafts can start on the same revision.
 If all intervening commits are standalone entry additions, the server
 checks each new name against the identifiers in the other declarations
