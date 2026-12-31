@@ -87,7 +87,11 @@ pub(super) fn drop_elements(m: &mut Module, ip: &mut InterprocInfo) {
     let mut pass = Elements {
         ip,
         fns: BTreeMap::new(),
+        glue: BTreeMap::new(),
+        releases: BTreeMap::new(),
+        work_types: Vec::new(),
     };
+    pass.release_recursive(m);
     for item in &mut m.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() => pass.function(f),
@@ -111,6 +115,7 @@ pub(super) fn drop_elements(m: &mut Module, ip: &mut InterprocInfo) {
         f.uses = effects.iter().cloned().collect();
         m.items.push(Item::Fn(f));
     }
+    m.items.extend(pass.work_types);
 }
 
 /// The name of the function that keeps or frees the containers in a value of the type `name`. No
@@ -129,16 +134,52 @@ pub(crate) fn is_element_drop(callee: &str) -> bool {
 /// Other passes know the drop of a value by the start of this prefix.
 const PARTS: &str = "__ax_drop_glue_0";
 
-struct Elements<'a> {
-    ip: &'a mut InterprocInfo,
+pub(super) struct Elements<'a> {
+    pub(super) ip: &'a mut InterprocInfo,
     /// The function for each type and action.
-    fns: BTreeMap<(String, String), FnDef>,
+    pub(super) fns: BTreeMap<(String, String), FnDef>,
+    /// The drops of the structs and enums that can contain themselves, as nested calls.
+    pub(super) glue: BTreeMap<String, Block>,
+    /// The function with the work list for each type that can contain itself, and the variant of the
+    /// values on the list that holds one.
+    pub(super) releases: BTreeMap<String, (String, String)>,
+    pub(super) work_types: Vec<Item>,
 }
 
 impl Elements<'_> {
+    /// Gives the drop of each struct and enum that can contain itself a work list.
+    fn release_recursive(&mut self, m: &mut Module) {
+        let named = |name: &String| TypeExpr::Named(name.clone());
+        let mut found = Vec::new();
+        for item in &mut m.items {
+            let Item::Fn(f) = item else { continue };
+            let nth = self.ip.drop_fn_names.iter().position(|it| *it == f.name);
+            let Some(name) = nth.and_then(|nth| self.ip.custom.get(nth)) else {
+                continue;
+            };
+            if !self.ip.cycle_of(&named(name)).is_empty() {
+                self.glue.insert(name.clone(), f.body.clone());
+                found.push((name.clone(), f));
+            }
+        }
+        for (name, f) in found {
+            if let Some(release) = self.release_of(&named(&name), "self") {
+                f.body = template(&format!("fn drop(it: u64) {{ {release} }}"), "drop").body;
+            }
+        }
+    }
+
+    /// The function that drops a value of type `ty`, or nothing if the container does it.
+    pub(super) fn drop_fn(&mut self, ty: &TypeExpr) -> String {
+        match self.ip.kind_from_type(ty) {
+            Some(OwnedKind::Custom(nth)) => self.ip.drop_fn_names[nth].clone(),
+            _ => self.function_for(ty, "__drop").unwrap_or_default(),
+        }
+    }
+
     /// The function that does what `method` of a value of type `of` does, and drops what it takes
     /// out. `None` if nothing in such a value needs a drop.
-    fn function_for(&mut self, of: &TypeExpr, method: &str) -> Option<String> {
+    pub(super) fn function_for(&mut self, of: &TypeExpr, method: &str) -> Option<String> {
         let of = self.ip.resolve_ty(of);
         let TypeExpr::Named(name) = of else {
             return None;
@@ -161,7 +202,17 @@ impl Elements<'_> {
         };
         let at = (name.clone(), action.to_string());
         if !self.fns.contains_key(&at) {
-            let mut f = template(source, action);
+            let of = of.clone();
+            let release = (action == "end")
+                .then(|| self.release_of(&of, "of"))
+                .flatten();
+            let mut f = match &release {
+                Some(release) => {
+                    let source = format!("fn end(of: Of) {{ if of.__last() {{ {release} }} }}");
+                    template(&source, action)
+                }
+                None => template(source, action),
+            };
             for param in &mut f.params {
                 param.ty = match param.name.as_str() {
                     "of" => of.clone(),
@@ -171,6 +222,7 @@ impl Elements<'_> {
             }
             // The map that a value of the map has in itself drops its values, too.
             let dropped = match kind {
+                _ if release.is_some() => String::new(),
                 _ if matches!(action, "snapshot" | "values") => {
                     f.ret_ty = if action == "snapshot" {
                         of.clone()
@@ -183,8 +235,7 @@ impl Elements<'_> {
                         String::new()
                     }
                 }
-                OwnedKind::Custom(nth) => self.ip.drop_fn_names[nth].clone(),
-                _ => self.function_for(&elem, "__drop").unwrap_or_default(),
+                _ => self.drop_fn(&elem),
             };
             set_drops(&mut f.body, &elem, &dropped);
             f.name = format!("__ax_drop_glue_{}_{action}", self.fns.len() + 1);
@@ -222,22 +273,7 @@ impl Elements<'_> {
                 .collect();
             for (variant, fields) in variants {
                 let stmts = self.each_part(name, Some(&variant), &fields, action, span);
-                arms.push(MatchArm {
-                    pattern: Pattern::Variant {
-                        typestate: name.into(),
-                        variant,
-                        bind: Some("one".into()),
-                        payload: false,
-                    },
-                    guard: None,
-                    body: Expr::IfExpr {
-                        cond: Box::new(Expr::BoolLit(true, span)),
-                        then_blk: unit_block(stmts, span),
-                        else_blk: unit_block(Vec::new(), span),
-                        span,
-                    },
-                    span,
-                });
+                arms.push(variant_arm(name, &variant, unit_block(stmts, span), span));
             }
             arms.push(MatchArm {
                 pattern: Pattern::Wildcard,
@@ -317,7 +353,7 @@ impl Elements<'_> {
         self.types().has_custom_drop_outside_containers(elem)
     }
 
-    fn type_name(&self, ty: &TypeExpr) -> String {
+    pub(super) fn type_name(&self, ty: &TypeExpr) -> String {
         match self.ip.resolve_ty(ty) {
             TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name.clone(),
             ty => ty.display(),
@@ -411,7 +447,27 @@ impl ScopedWalk for Elements<'_> {
     }
 }
 
-fn unit_block(stmts: Vec<Stmt>, span: Span) -> Block {
+/// `owner.variant as one => { .. }`
+pub(super) fn variant_arm(owner: &str, variant: &str, body: Block, span: Span) -> MatchArm {
+    MatchArm {
+        pattern: Pattern::Variant {
+            typestate: owner.into(),
+            variant: variant.into(),
+            bind: Some("one".into()),
+            payload: false,
+        },
+        guard: None,
+        body: Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: body,
+            else_blk: unit_block(Vec::new(), span),
+            span,
+        },
+        span,
+    }
+}
+
+pub(super) fn unit_block(stmts: Vec<Stmt>, span: Span) -> Block {
     Block {
         stmts,
         tail: Some(Box::new(Expr::UnitLit(span))),
@@ -419,7 +475,7 @@ fn unit_block(stmts: Vec<Stmt>, span: Span) -> Block {
     }
 }
 
-fn template(source: &str, name: &str) -> FnDef {
+pub(super) fn template(source: &str, name: &str) -> FnDef {
     let fns = crate::parser::parse_module(source).expect("the source is part of the compiler");
     let mut fns = fns.items.into_iter().filter_map(|item| match item {
         Item::Fn(f) if f.name == name => Some(f),
@@ -431,7 +487,7 @@ fn template(source: &str, name: &str) -> FnDef {
 
 /// Fills in the drop of each `was`, which has the type `elem`. It is a container if no function
 /// drops it.
-fn set_drops(blk: &mut Block, elem: &TypeExpr, dropped: &str) {
+pub(super) fn set_drops(blk: &mut Block, elem: &TypeExpr, dropped: &str) {
     for stmt in &mut blk.stmts {
         match stmt {
             Stmt::Let { name, ty, .. } if name == "was" => *ty = Some(elem.clone()),

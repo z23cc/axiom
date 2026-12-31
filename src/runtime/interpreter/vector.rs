@@ -372,7 +372,7 @@ impl Interpreter<'_> {
             }
             "set" | "set_unchecked" => vec.set(arg_u64(args, 0), arg(1))?,
             "len" => return Ok(Value::U64(vec.len() as u64)),
-            "pop" => {
+            "pop" | "__pop" => {
                 let zero = match vec.elem {
                     Elem::F64 | Elem::F32 => Some(Value::F64(0.0)),
                     Elem::I64 => Some(Value::I64(0)),

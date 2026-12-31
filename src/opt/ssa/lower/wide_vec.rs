@@ -80,6 +80,22 @@ impl FullLowerCtx<'_, '_> {
                 let op = BinOp::Div;
                 Ok(self.emit_ty(TypeExpr::U64, SsaOp::BinOp { op, lhs, rhs }, span))
             }
+            // The drop pass takes the last value off a work list, which is not empty.
+            ("__pop", []) => {
+                let len = self.lower_wide_vec_method((h, vec, elem), "len", &[], span)?;
+                let one = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(1), span);
+                let last = SsaOp::BinOp {
+                    op: BinOp::WrapSub,
+                    lhs: len,
+                    rhs: one,
+                };
+                let last = self.emit_ty(TypeExpr::U64, last, span);
+                let value = self.lower_wide_vec_method((h, vec, elem), "get", &[last], span)?;
+                for _ in 0..self.packet_words(elem).unwrap_or(1).max(1) {
+                    self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span);
+                }
+                Ok(value)
+            }
             ("reserve", &[count]) => {
                 let count = self.coerce(count, &TypeExpr::U64, span);
                 let words = self.elem_words(elem, span);
@@ -144,6 +160,9 @@ impl FullLowerCtx<'_, '_> {
             return Ok(());
         }
         if let TypeExpr::Named(name) = elem {
+            if crate::opt::drop_pass::is_release_work(name) {
+                return Ok(());
+            }
             let def = |name: &str| self.module.structs.get(name).copied();
             let drop = |name: &str| {
                 self.module

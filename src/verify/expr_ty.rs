@@ -1884,7 +1884,7 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
 /// `container_method_ty`, so the checker knows none of them.
 pub(crate) fn lowered_method_ty(container: &str, method: &str) -> Option<TypeExpr> {
     match method {
-        "get_unchecked" => vec_elem_ty(container),
+        "get_unchecked" | "__pop" => vec_elem_ty(container),
         "set_unchecked" => vec_elem_ty(container).map(|_| TypeExpr::Unit),
         _ => owner_method_ty(method).or_else(|| container_method_ty(container, method)),
     }

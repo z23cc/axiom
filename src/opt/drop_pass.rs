@@ -9,11 +9,13 @@ mod emit;
 mod endings;
 mod hoist;
 mod provenance;
+mod release;
 mod shares;
 mod views;
 
 pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
+pub(crate) use release::is_release_work;
 
 const STATEMENT: &str = "$statement";
 /// The part of a statement that is the expansion of a `for`.
