@@ -116,6 +116,7 @@ fn desugar_fn(decls: &Decls, f: &mut FnDef, this: Option<&TypeExpr>, out: &mut V
         .collect();
     let ret = subst_type_expr(&f.ret_ty, &this);
     let mut pass = Desugar::new(decls, f.name.clone(), Some(ret.clone()));
+    pass.type_params.clone_from(&f.type_params);
     for p in &f.params {
         pass.declare(&p.name, Some(subst_type_expr(&p.ty, &this)));
     }
