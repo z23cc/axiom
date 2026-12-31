@@ -2,6 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
+use axiom::{check::check_module, parser::parse_module};
 use engines::ENGINES;
 
 const DECLS: &str = "module m
@@ -1020,5 +1021,157 @@ fn a_struct_can_have_a_method_with_the_name_of_an_internal_one() {
              s.get_unchecked(3) + s.__drop() * 100 + s.__retain() * 1000 + push_unchecked(5) * 10000
          }",
         106543,
+    );
+}
+
+const ELEMENTS: &str = "struct P { a: u64, b: u64 }
+    struct S { a: u64, p: P }
+    struct L { l: Vec<u64> }
+    struct O { v: Vec<S> }
+    enum C { Red, Blue }
+    table T { c: u64 }
+    impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } fn see(self) -> u64 { self.a } }
+    impl S { fn put(mut self, x: u64) -> unit { self.a = x; } }
+    fn bump(mut n: u64, x: u64) -> unit { n = x; }
+    fn puts(mut s: S, x: u64) -> unit { s.a = x; }
+    fn pair(mut t: (u64, u64)) -> unit { t = (7, 7); }
+    fn some(mut o: Option<u64>) -> unit { o = Some(7); }
+    fn vo() -> Vec<Option<u64>> { [None] }
+    fn pushl(mut l: L) -> unit { l.l.push(7); }
+    fn red(c: C) -> u64 { match c { C.Red => 1, C.Blue => 7 } }
+    fn blue(mut c: C) -> unit { c = C.Blue; }
+    fn name(mut s: str) -> unit { s = \"seven77\"; }
+    fn add(mut l: Vec<u64>, x: u64) -> unit { l.push(x); }
+    fn mk() -> S { S { a: 1, p: P { a: 1, b: 1 } } }
+    fn vs() -> Vec<S> { [mk()] }
+    fn ms() -> Map<u64, S> { let mut m: Map<u64, S> = Map.new(); m.set(1, mk()); m }
+    fn mn() -> Map<u64, u64> { let mut m: Map<u64, u64> = Map.new(); m.set(1, 1); m }
+    fn ls() -> Vec<L> { [L { l: [1] }] }
+    fn ml() -> Map<u64, L> { let mut m: Map<u64, L> = Map.new(); m.set(1, L { l: [1] }); m }";
+
+/// A container gives a copy of a number or a struct. Every engine lost a change of the copy.
+#[test]
+fn a_change_of_a_copy_of_an_element_is_refused() {
+    let mut wrong = Vec::new();
+    let mut hints = Vec::new();
+    let errors = |function: &str| {
+        let source = format!("module m\n{ELEMENTS}\n{function}");
+        let found = check_module(&parse_module(&source).expect(function)).diagnostics;
+        let errors = found.into_iter().filter(|d| d.severity == "ERROR");
+        errors.collect::<Vec<_>>()
+    };
+    // What makes the container, the element, the change of it, and what gives 7 afterwards.
+    for (make, element, change, read) in [
+        ("vs()", "v[0]", "IT.put(7)", "v[0].a"),
+        ("vs()", "v[0]", "puts(mut IT, 7)", "v[0].a"),
+        ("vs()", "v[0]", "bump(mut IT.a, 7)", "v[0].a"),
+        ("vs()", "v[0]", "IT.p.inc(7)", "v[0].p.a"),
+        ("vs()", "v[0]", "bump(mut IT.p.a, 7)", "v[0].p.a"),
+        ("vs()", "v.get(0)", "IT.put(7)", "v[0].a"),
+        ("vs()", "v.get(0)", "puts(mut IT, 7)", "v[0].a"),
+        ("vs()", "v.get(0)", "bump(mut IT.a, 7)", "v[0].a"),
+        ("vs()", "v.get(0)", "IT.p.inc(7)", "v[0].p.a"),
+        ("ms()", "v[1]", "IT.put(7)", "v[1].a"),
+        ("ms()", "v[1]", "puts(mut IT, 7)", "v[1].a"),
+        ("ms()", "v[1]", "bump(mut IT.a, 7)", "v[1].a"),
+        ("ms()", "v[1]", "IT.p.inc(7)", "v[1].p.a"),
+        ("ms()", "v.get(1)", "IT.put(7)", "v[1].a"),
+        ("[1]", "v[0]", "bump(mut IT, 7)", "v[0]"),
+        ("mn()", "v[1]", "bump(mut IT, 7)", "v[1]"),
+        ("mn()", "v.get(1)", "bump(mut IT, 7)", "v[1]"),
+        ("[\"a\"]", "v[0]", "name(mut IT)", "v[0].len()"),
+        ("[(1, 1)]", "v[0]", "pair(mut IT)", "v[0].1"),
+        ("vo()", "v[0]", "some(mut IT)", "v[0].unwrap_or(1)"),
+        ("[C.Red]", "v[0]", "blue(mut IT)", "red(v[0])"),
+    ] {
+        let of_copy = change.replace("IT", element);
+        let function = format!("fn f() -> u64 {{ let mut v = {make}; {of_copy}; {read} }}");
+        let found = errors(&function);
+        let hint = found.first().and_then(|d| d.suggestions.first());
+        let code = hint.and_then(|hint| hint.split('`').nth(1)).unwrap_or("");
+        if found.len() != 1 || found[0].code != "CHANGE_OF_COPY" || !code.contains("..;") {
+            wrong.push(format!("{function}: {found:?}"));
+        }
+        let code = code.replace("..", &change.replace("IT", "element"));
+        hints.push((format!("let mut v = {make}; {code} {read}"), 7));
+    }
+    for function in [
+        "fn f(v: Vec<S>) -> unit { v[0].put(7); }",
+        "fn f(mut v: Vec<S>) -> unit { v[0].put(7); }",
+        "fn f(mut o: O) -> unit { o.v.get(0).put(7); }",
+        "fn f(mut v: Vec<Vec<S>>) -> unit { v.get(0).get(0).put(7); }",
+        "fn f(m: Map<u64, S>) -> unit { m.get_or(1, mk()).put(7); }",
+        // The vector in the element would take the push, but `pushl` could also change a number.
+        "fn f(mut v: Vec<L>) -> unit { pushl(mut v[0]); }",
+    ] {
+        let found = errors(function);
+        if found.len() != 1 || found[0].code != "CHANGE_OF_COPY" {
+            wrong.push(format!("{function}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // What the suggestion says keeps the change.
+    let hints: Vec<_> = hints
+        .iter()
+        .map(|(body, value)| (&body[..], *value))
+        .collect();
+    engines::runs(
+        &engines::all_cases(ELEMENTS, "T", &hints),
+        engines::ALL,
+        &hints.len().to_string(),
+    );
+}
+
+#[test]
+fn a_change_that_reaches_its_place_is_kept() {
+    let cases = [
+        // An element that is a container, or that has one.
+        (
+            "let mut v: Vec<Vec<u64>> = [[1]]; v[0].push(7); v[0].get(1)",
+            7,
+        ),
+        (
+            "let mut v: Vec<Vec<u64>> = [[1]]; v.get(0).push(7); v[0].get(1)",
+            7,
+        ),
+        (
+            "let mut v: Vec<Vec<u64>> = [[1]]; add(mut v[0], 7); v[0].get(1)",
+            7,
+        ),
+        ("let mut v = ls(); v[0].l.push(7); v[0].l.get(1)", 7),
+        ("let mut v = ls(); v.get(0).l.push(7); v[0].l.get(1)", 7),
+        ("let mut v = ls(); add(mut v[0].l, 7); v[0].l.get(1)", 7),
+        ("let mut m = ml(); m[1].l.push(7); m[1].l.get(1)", 7),
+        ("let mut m = ml(); add(mut m[1].l, 7); m[1].l.get(1)", 7),
+        (
+            "let mut m: Map<u64, Map<u64, u64>> = Map.new(); m.set(1, mn()); m[1].set(1, 7);
+             m[1].get(1)",
+            7,
+        ),
+        // A method that only reads.
+        ("let v = vs(); v[0].p.see() + v.get(0).p.see()", 2),
+        ("let m = ms(); m[1].p.see() + m.get(1).p.see()", 2),
+        // A variable, its fields and a tuple.
+        ("let mut s = mk(); s.put(5); s.p.inc(7); s.a + s.p.a", 12),
+        (
+            "let mut s = mk(); puts(mut s, 5); bump(mut s.p.a, 7); s.a + s.p.a",
+            12,
+        ),
+        (
+            "let mut t = (mk(), 2); t.0.put(5); t.0.p.inc(7); t.0.a + t.0.p.a",
+            12,
+        ),
+        (
+            "let mut t = (mk(), 2); bump(mut t.0.a, 5); bump(mut t.1, 7); t.0.a + t.1",
+            12,
+        ),
+        // A row of a table.
+        ("let k = T.insert(1); T[k].c = 5; T[k].c += 2; T[k].c", 7),
+    ];
+    engines::runs(
+        &engines::all_cases(ELEMENTS, "T", &cases),
+        engines::ALL,
+        &cases.len().to_string(),
     );
 }
