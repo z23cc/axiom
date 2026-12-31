@@ -146,8 +146,10 @@ Homebrew curl when the system TLS backend lacks TLS 1.3 support.
 axiom build /path/to/project -o example
 ```
 
-The offline checks require Python 3.9+, the openssl CLI
-and Node.js. They use loopback servers and temporary certificates.
+The checks require Python 3.9+, the openssl CLI and Node.js. The cancellation
+example also builds the [reactor adapter](../reactor/README.md), which needs
+OpenSSL 3+, llhttp 9+ and nghttp2 1.52+. All connections use loopback servers
+and temporary certificates.
 
 ```sh
 AXIOM="$(command -v axiom)" bash verify.sh

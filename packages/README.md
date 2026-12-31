@@ -10,7 +10,7 @@ the built-in standard library can still build without these dependencies.
 | [proc](proc/README.md) | Environment, CLI options, spawn, standard streams, child signals and exit status | POSIX libc |
 | [temporal](temporal/README.md) | Monotonic and Unix clocks, checked nanosecond durations, IANA zone offsets | ICU (icu-i18n) |
 | [crypto](crypto/README.md) | OS randomness, AES-256-GCM, HMAC-SHA256, Ed25519, HS256 JWT | Cargo, ring and jsonwebtoken |
-| [https](https/README.md) | HTTPS GET, strict TLS 1.3 and HTTP/2 modes, persistent WSS connections | libcurl 8.14.1+ with TLS 1.3, HTTP/2 and WSS |
+| [https](https/README.md) | Nonblocking HTTPS GET, strict TLS 1.3 and HTTP/2 modes, persistent WSS connections | libcurl 8.14.1+ with TLS 1.3, HTTP/2 and WSS |
 | [postgres](postgres/README.md) | Pooled parameterized queries, multi-row results, prepared statements and explicit transactions | libpq |
 | [sqlite](sqlite/README.md) | Pooled queries, multi-row results, prepared statements and explicit transactions | sqlite3 |
 | [redis](redis/README.md) | TLS, typed RESP2 replies, reusable commands and MULTI/EXEC/DISCARD | hiredis with TLS and matching OpenSSL |
@@ -78,14 +78,14 @@ certified with `--cert`.
 
 Populate the Cargo cache once for the offline Rust tests. The checks also
 need Python 3, Node.js, the openssl CLI and a TLS-enabled redis-server.
-They use temporary files, loopback servers, real SQLite, and stand-ins for
-libpq and hiredis. To check a subset, shorten the package list.
+They use temporary files, loopback servers, SQLite, a disposable Redis TLS
+instance and test doubles for libpq and hiredis. To check a subset, shorten the package list.
 
 ```sh
 cargo fetch --locked --manifest-path packages/crypto/Cargo.toml
 cargo fetch --locked --manifest-path packages/textobs/Cargo.toml
 export AXIOM="$PWD/target/debug/axiom"
-for pkg in proc osio temporal crypto https postgres sqlite redis textobs example; do
+for pkg in proc osio temporal crypto https reactor postgres sqlite redis textobs example; do
     bash "packages/$pkg/verify.sh" || exit 1
 done
 ```
@@ -96,7 +96,7 @@ PostgreSQL uses libpq connection defaults. Run the Redis example only against
 a disposable local server because it writes and deletes a fixed key.
 See the individual READMEs for pool limits, timeouts and result lifetimes.
 
-### Check all adapters in one binary
+### Check the nine client and utility adapters in one binary
 
 When all development libraries are present, the [combined consumer](all_native/src/main.ax)
 exercises the nine client and utility adapters together. It opens an in-memory SQLite database,
