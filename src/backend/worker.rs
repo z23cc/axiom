@@ -586,3 +586,43 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
+
+/// Only called in disposable workers, after loading and checking the program.
+pub(crate) fn sandbox_limits() -> Result<(), String> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err("sandbox resource accounting unavailable".into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if memory_of_group(std::process::id()) == 0 {
+            return Err("sandbox memory accounting unavailable".into());
+        }
+        // CPU accounting starts at process creation. Exclude completed compiler work.
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: getrusage initializes the supplied record on success.
+        let usage = unsafe {
+            if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            usage.assume_init()
+        };
+        let seconds = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec + 4) as libc::rlim_t;
+        let limit = |kind, value| {
+            let bounds = libc::rlimit {
+                rlim_cur: value,
+                rlim_max: value,
+            };
+            // SAFETY: the record lives throughout this call on the current process.
+            if unsafe { libc::setrlimit(kind, &bounds) } != 0 {
+                return Err(format!(
+                    "sandbox quota unavailable: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        };
+        limit(libc::RLIMIT_CPU, seconds)?;
+        #[cfg(target_os = "linux")]
+        limit(libc::RLIMIT_AS, MEMORY as libc::rlim_t)?;
+        Ok(())
+    }
+}

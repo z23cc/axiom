@@ -123,21 +123,29 @@ impl TestRun {
 }
 
 pub(crate) fn run_tests(module: &Module) -> TestRun {
+    run_tests_in(module, false)
+}
+
+pub(crate) fn run_tests_in(module: &Module, sandbox: bool) -> TestRun {
     let mut run = TestRun::default();
     for item in &module.items {
         let Item::Test(test) = item else { continue };
         run.total += 1;
         let name = test.name.clone();
         let mut vm = Interpreter::new(module, 0xA10_7E57);
-        match vm.run_test(test) {
+        let result = if sandbox {
+            vm.run_sandbox_test(test)
+        } else {
+            vm.run_test(test).map_err(|fault| fault.display())
+        };
+        match result {
             Ok(()) if vm.world.checks > 0 => {
                 run.passed.push(name);
                 run.order.push(true);
                 continue;
             }
             Ok(()) => run.empty.push(name),
-            Err(fault) => {
-                let why = fault.display();
+            Err(why) => {
                 run.failures.push(format!("test `{name}` failed: {why}"));
             }
         }

@@ -32,6 +32,7 @@ pub struct SessionHub {
     pub(crate) allow_tests: bool,
     pub(crate) require_tests: bool,
     pub(crate) policy: super::policy::CommitPolicy,
+    pub(crate) sandbox: bool,
     workspace: Arc<OnceLock<Workspace>>,
     pending: Arc<Pending>,
     unguarded_tests: Arc<Mutex<()>>,
@@ -60,6 +61,7 @@ impl SessionHub {
             allow_tests: false,
             require_tests: false,
             policy: Default::default(),
+            sandbox: false,
             workspace: Arc::new(workspace),
             pending: Default::default(),
             unguarded_tests: Default::default(),
@@ -119,11 +121,16 @@ impl SessionHub {
         self.policy
             .check(&current, &candidate)
             .map_err(|e| error("policy_violation", e))?;
-        if self.require_tests && run_tests(&candidate.snapshot)?["success"] != true {
-            return Err(error(
-                "tests_failed",
-                "expected a nonempty suite of passing tests",
-            ));
+        if self.require_tests {
+            let report = run_tests(&candidate.snapshot, self.sandbox)?;
+            if report["success"] != true {
+                let mut failure =
+                    error("tests_failed", "expected a nonempty suite of passing tests");
+                if self.sandbox {
+                    failure["report"] = report;
+                }
+                return Err(failure);
+            }
         }
 
         // A guarded writer can win during testing. Never replay a tested candidate.
@@ -398,12 +405,12 @@ fn check_digest(snapshot: &Snapshot, expected: Option<&str>) -> Result<(), Commi
 }
 
 #[cfg(unix)]
-fn run_tests(snapshot: &Snapshot) -> Result<Value, Value> {
-    super::runner::test(snapshot).map_err(|e| error("test_error", e))
+fn run_tests(snapshot: &Snapshot, sandbox: bool) -> Result<Value, Value> {
+    super::runner::test(snapshot, sandbox).map_err(|e| error("test_error", e))
 }
 
 #[cfg(not(unix))]
-fn run_tests(_: &Snapshot) -> Result<Value, Value> {
+fn run_tests(_: &Snapshot, _: bool) -> Result<Value, Value> {
     Err(error("tests_disabled", "tests require Unix"))
 }
 
@@ -765,12 +772,12 @@ impl Sessions {
             }
             (Some(workspace), EditAndVerify { session, edits }) => {
                 let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
-                return edit_and_verify(workspace, tx, edits);
+                return edit_and_verify(workspace, tx, edits, self.hub.sandbox);
             }
             (Some(workspace), Test { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
                 let snapshot = workspace.preview(tx).map_err(commit_error)?;
-                let mut reply = run_tests(&snapshot)?;
+                let mut reply = run_tests(&snapshot, self.hub.sandbox)?;
                 reply["ok"] = json!(true);
                 reply["head_revision"] = json!(snapshot.revision() - 1);
                 reply["digest"] = json!(snapshot.content_digest());
@@ -852,6 +859,7 @@ fn edit_and_verify(
     _: &Workspace,
     _: &mut Transaction,
     _: Vec<Replacement>,
+    _: bool,
 ) -> Result<Value, Value> {
     Err(error("tests_disabled", "tests require Unix"))
 }
@@ -861,6 +869,7 @@ fn edit_and_verify(
     workspace: &Workspace,
     tx: &mut Transaction,
     mut edits: Vec<Replacement>,
+    sandbox: bool,
 ) -> Result<Value, Value> {
     let rejected =
         |message: String| error("rejected", message.chars().take(1024).collect::<String>());
@@ -873,8 +882,8 @@ fn edit_and_verify(
         .prepare(&candidate.base, None)
         .map_err(commit_error)?
         .snapshot;
-    let tests =
-        super::runner::affected(&candidate, &snapshot).map_err(|e| error("test_error", e))?;
+    let tests = super::runner::affected(&candidate, &snapshot, sandbox)
+        .map_err(|e| error("test_error", e))?;
     if tests["total"] != tests["passed"] {
         let mut reply = error(
             "test_failed",

@@ -23,6 +23,7 @@ mod olds;
 mod ordered_map;
 mod outside;
 mod pipeline;
+mod sandbox;
 mod stmt;
 mod tasks;
 mod tensor;
@@ -282,6 +283,7 @@ pub struct VirtualWorld {
     pub checks: u64,
     /// Opt-in caller location for failures in executable documentation.
     pub(crate) test_site: Option<Span>,
+    sandbox: Option<Vec<String>>,
     pub trace_enabled: bool,
     pub trace_log: Vec<TraceEvent>,
 }
@@ -313,6 +315,7 @@ impl VirtualWorld {
             max_steps: 10_000_000,
             checks: 0,
             test_site: None,
+            sandbox: None,
             trace_enabled: false,
             trace_log: Vec::new(),
         }
@@ -587,6 +590,11 @@ impl<'a> Interpreter<'a> {
         let mut env: BTreeMap<String, Value> = BTreeMap::new();
         for (p, val) in f.params.iter().zip(args.iter()) {
             env.insert(p.name.clone(), self.conform_in(&f, val.clone(), &p.ty));
+        }
+        if let Some(events) = &mut self.world.sandbox {
+            if events.len() < 128 {
+                events.push(format!("{}:call {:.96}", self.world.steps, name));
+            }
         }
         if self.world.trace_enabled {
             self.world

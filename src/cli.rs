@@ -69,7 +69,7 @@ Build & Run
       doc package NAME VERSION --registry DIR [--json]
       doc diff NAME OLD NEW --registry DIR [--json]
       Publish immutable public docs and inspect releases in a local directory only.
-  axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N]
+  axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N] [--sandbox]
                      [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]
       Match a name substring and all [tag] markers. LCOV requires the interpreter.
   axiom fmt          <file.ax>
@@ -131,7 +131,7 @@ AI Agent Tools
   axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
   axiom mcp          [--profile core|full] [--allow-tests]
-  axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests] [--require-tests]
+  axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests] [--require-tests] [--sandbox]
                      [--forbid-proof-regression] [--forbid-spec-weakening]
                      [--forbid-capability-escalation] [--forbid-test-deletion]
 
@@ -256,7 +256,11 @@ pub fn run() {
         let served = match (cmd, args.get(4).map(String::as_str)) {
             ("sessions", _) => serve_sessions(&args[2..]),
             #[cfg(unix)]
-            ("worker", Some("semantic-test")) => crate::ai::semantic::runner::serve(),
+            ("worker", Some("semantic-test")) => crate::ai::semantic::runner::serve(false),
+            #[cfg(unix)]
+            ("worker", Some("semantic-sandbox")) => crate::ai::semantic::runner::serve(true),
+            #[cfg(unix)]
+            ("worker", Some("sandbox-test")) => runner::serve_sandbox(),
             ("mcp", _) => acp::run_mcp_stdio_server(
                 args[2..].iter().any(|a| a == "--allow-tests"),
                 args[2..]
@@ -459,6 +463,7 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
     let (mut socket, mut state_dir, mut allow_tests) = (None, None, false);
     let mut require_tests = false;
     let mut policy = crate::ai::semantic::policy::CommitPolicy::default();
+    let mut sandbox = false;
     while let Some(flag) = words.next() {
         match flag.as_str() {
             "--socket" => socket = words.next(),
@@ -469,6 +474,7 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
             "--forbid-spec-weakening" => policy.spec_weakening = true,
             "--forbid-capability-escalation" => policy.capability_escalation = true,
             "--forbid-test-deletion" => policy.test_deletion = true,
+            "--sandbox" => sandbox = true,
             _ => unreachable!("validated session option"),
         }
     }
@@ -486,6 +492,12 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
     hub.allow_tests = allow_tests || require_tests;
     hub.require_tests = require_tests;
     hub.policy = policy;
+    if sandbox && !hub.allow_tests {
+        return Err(io::Error::other(
+            "--sandbox requires --allow-tests or --require-tests",
+        ));
+    }
+    hub.sandbox = sandbox;
     if let Some(path) = socket {
         #[cfg(unix)]
         return crate::daemon::run_sessions_with_hub(Path::new(path), hub)

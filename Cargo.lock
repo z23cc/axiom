@@ -13,6 +13,7 @@ name = "axiom"
 version = "3.2.0"
 dependencies = [
  "ed25519-dalek",
+ "libc",
  "num-bigint",
  "num-integer",
  "semver",

@@ -210,6 +210,7 @@ fn run_batch<'a>(
     module: &Module,
     tests: &[&'a TestDef],
     jit: bool,
+    sandbox: bool,
     coverage: Option<&Coverage>,
 ) -> Vec<TestResult<'a>> {
     let mut engine = jit.then(IncrementalJitEngine::new);
@@ -221,7 +222,15 @@ fn run_batch<'a>(
             .map(|engine| run_with_jit(engine, module, test));
         let mut console = Vec::new();
         let native_passed = matches!(native, Some(Ok(())));
-        let verdict = if native_passed {
+        let verdict = if sandbox {
+            let mut interp = Interpreter::new(module, 0xA10_7E57);
+            if let Some(c) = coverage {
+                interp.set_coverage(c);
+            }
+            let result = interp.run_sandbox_test(test);
+            console = std::mem::take(&mut interp.world.console_out);
+            result.map_or_else(Verdict::Failed, |_| Verdict::Passed)
+        } else if native_passed {
             Verdict::Passed
         } else {
             let mut interp = Interpreter::new(module, 0xA10_7E57);
@@ -245,7 +254,11 @@ fn run_batch<'a>(
             verdict,
             console,
             jit: native_passed,
-            duration_ms: start.elapsed().as_secs_f64() * 1000.0,
+            duration_ms: if sandbox {
+                0.0
+            } else {
+                start.elapsed().as_secs_f64() * 1000.0
+            },
         });
     }
     results
@@ -300,14 +313,16 @@ fn run_selected<'a>(
         eprintln!("using the interpreter to capture Console.print per test");
     }
     if workers <= 1 {
-        return Ok(run_batch(module, &tests, jit, coverage));
+        return Ok(run_batch(module, &tests, jit, options.sandbox, coverage));
     }
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for chunk in tests.chunks(tests.len().div_ceil(workers)) {
             handles.push(
                 crate::parser::pass_thread()
-                    .spawn_scoped(scope, move || run_batch(module, chunk, jit, coverage))
+                    .spawn_scoped(scope, move || {
+                        run_batch(module, chunk, jit, options.sandbox, coverage)
+                    })
                     .map_err(|e| format!("cannot start test worker: {e}"))?,
             );
         }
@@ -378,6 +393,13 @@ pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), 
         inc_note
     );
     let coverage = options.lcov.as_ref().map(|_| Coverage::new(&ws));
+    #[cfg(unix)]
+    let _running = if options.sandbox {
+        crate::backend::worker::sandbox_limits()?;
+        Some(crate::backend::worker::Running::start())
+    } else {
+        None
+    };
     let tests = run_selected(&ws.merged, options, coverage.as_ref())?;
     let mut passed = 0;
     let mut failed = 0;
@@ -411,7 +433,11 @@ pub(super) fn run_axiom_tests(path: &Path, options: &TestOptions) -> Result<(), 
         0 => String::new(),
         n => format!("; {n} inconclusive"),
     };
-    let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let duration_ms = if options.sandbox {
+        0.0
+    } else {
+        t0.elapsed().as_secs_f64() * 1000.0
+    };
     println!(
         "test result: {passed} passed; {failed} failed{undecided} (total {duration_ms:.2} ms)"
     );
@@ -494,4 +520,41 @@ fn junit(
     }
     out.push_str("</testsuite>\n");
     out
+}
+
+#[cfg(not(unix))]
+pub(super) fn sandbox_tests(_: &Path, _: &TestOptions) -> Result<(), String> {
+    Err("--sandbox requires Unix workers".into())
+}
+
+#[cfg(unix)]
+pub(super) fn sandbox_tests(path: &Path, options: &TestOptions) -> Result<(), String> {
+    use crate::backend::worker::{Worker, REQUEST};
+    if options.jit || options.incremental || options.jobs != 1 {
+        return Err(
+            "--sandbox requires the serial interpreter without --jit or --incremental".into(),
+        );
+    }
+    let request = serde_json::to_string(&(path, options)).map_err(|e| e.to_string())?;
+    let outcome = Worker::new(vec!["sandbox-test".into()]).ask(&request, Some(REQUEST));
+    print!("{}", outcome.output);
+    let reply = outcome
+        .result
+        .map_err(|e| format!("sandbox trace: worker stopped: {e}"))?;
+    serde_json::from_str(&reply).map_err(|e| format!("invalid sandbox report: {e}"))?
+}
+
+#[cfg(unix)]
+pub(super) fn serve_sandbox() -> std::io::Result<()> {
+    crate::backend::worker::serve(|request| {
+        let result = serde_json::from_str::<(std::path::PathBuf, TestOptions)>(request)
+            .map_err(|e| e.to_string())
+            .and_then(|(path, opts)| {
+                if !opts.sandbox || opts.jit || opts.incremental || opts.jobs != 1 {
+                    return Err("invalid sandbox options".into());
+                }
+                run_axiom_tests(&path, &opts)
+            });
+        serde_json::to_string(&result).expect("JSON test result")
+    })
 }

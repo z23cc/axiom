@@ -6,8 +6,8 @@ use crate::frontend::fn_key::{item_keys, Digest};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub(super) fn test(snapshot: &Snapshot) -> Result<Value, String> {
-    request_tests(snapshot, None)
+pub(super) fn test(snapshot: &Snapshot, sandbox: bool) -> Result<Value, String> {
+    request_tests(snapshot, None, sandbox)
 }
 
 fn test_keys(module: &Module) -> impl Iterator<Item = (usize, Digest)> + '_ {
@@ -19,7 +19,11 @@ fn test_keys(module: &Module) -> impl Iterator<Item = (usize, Digest)> + '_ {
         .filter_map(|(i, (item, key))| matches!(item, Item::Test(_)).then_some((i, key.digest)))
 }
 
-pub(super) fn affected(tx: &Transaction, snapshot: &Snapshot) -> Result<Value, String> {
+pub(super) fn affected(
+    tx: &Transaction,
+    snapshot: &Snapshot,
+    sandbox: bool,
+) -> Result<Value, String> {
     // Keys include transitive dependencies but ignore source offsets. Count
     // occurrences because separate modules can contain identical tests.
     let mut baseline = BTreeMap::<Digest, usize>::new();
@@ -36,16 +40,32 @@ pub(super) fn affected(tx: &Transaction, snapshot: &Snapshot) -> Result<Value, S
     if selected.is_empty() {
         return Ok(json!({"total":0,"passed":0}));
     }
-    request_tests(snapshot, Some(&selected))
+    request_tests(snapshot, Some(&selected), sandbox)
 }
 
-fn request_tests(snapshot: &Snapshot, selected: Option<&[usize]>) -> Result<Value, String> {
+fn request_tests(
+    snapshot: &Snapshot,
+    selected: Option<&[usize]>,
+    sandbox: bool,
+) -> Result<Value, String> {
     // Drop the worker and its process group after this snapshot, even on success.
-    let outcome = Worker::new(vec!["semantic-test".into()]).ask(
+    let mode = if sandbox {
+        "semantic-sandbox"
+    } else {
+        "semantic-test"
+    };
+    let outcome = Worker::new(vec![mode.into()]).ask(
         &json!([snapshot.checkpoint(), selected]).to_string(),
         Some(worker::REQUEST),
     );
-    let mut report = serde_json::from_str::<Result<Value, String>>(&outcome.result?)
+    let mut report =
+        serde_json::from_str::<Result<Value, String>>(&outcome.result.map_err(|e| {
+            if sandbox {
+                format!("sandbox trace: worker stopped: {e}")
+            } else {
+                e
+            }
+        })?)
         .map_err(|e| format!("invalid test worker response: {e}"))??;
     if selected.is_none() && !outcome.output.is_empty() {
         report["output"] = Value::String(outcome.output);
@@ -53,11 +73,13 @@ fn request_tests(snapshot: &Snapshot, selected: Option<&[usize]>) -> Result<Valu
     Ok(report)
 }
 
-pub(crate) fn serve() -> std::io::Result<()> {
-    worker::serve(|request| serde_json::to_string(&run(request)).expect("JSON test result"))
+pub(crate) fn serve(sandbox: bool) -> std::io::Result<()> {
+    worker::serve(|request| {
+        serde_json::to_string(&run(request, sandbox)).expect("JSON test result")
+    })
 }
 
-fn run(request: &str) -> Result<Value, String> {
+fn run(request: &str, sandbox: bool) -> Result<Value, String> {
     let dir = worker::files().ok_or("missing test worker directory")?;
     std::env::set_current_dir(dir)
         .map_err(|e| format!("cannot enter test worker directory: {e}"))?;
@@ -65,6 +87,13 @@ fn run(request: &str) -> Result<Value, String> {
         serde_json::from_str(request).map_err(|e| format!("invalid checkpoint: {e}"))?;
     let snapshot = Workspace::restore(checkpoint)?.snapshot();
     let program = Program::load_virtual(snapshot.entry(), snapshot.files())?;
+    let _running = worker::Running::start();
+    if sandbox {
+        if crate::check::check_module(program.whole()).has_errors() {
+            return Err("sandbox trace: Tier 0 check failed".into());
+        }
+        worker::sandbox_limits()?;
+    }
     if let Some(selected) = selected {
         let mut module = program.whole().clone();
         let mut index = 0;
@@ -73,8 +102,7 @@ fn run(request: &str) -> Result<Value, String> {
             index += 1;
             keep
         });
-        let _running = worker::Running::start();
-        let tests = evidence::run_tests(&module);
+        let tests = evidence::run_tests_in(&module, sandbox);
         if tests.total != selected.len() {
             return Err("test selection mismatch".into());
         }
@@ -95,10 +123,7 @@ fn run(request: &str) -> Result<Value, String> {
         }
         return Ok(report);
     }
-    let tests = {
-        let _running = worker::Running::start();
-        evidence::run_tests(program.whole())
-    };
+    let tests = evidence::run_tests_in(program.whole(), sandbox);
     Ok(json!({
         "total": tests.total,
         "passed": tests.passed,

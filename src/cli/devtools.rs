@@ -1,9 +1,10 @@
 use super::{apidoc, microbench, runner};
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct TestOptions {
     pub jit: bool,
+    pub sandbox: bool,
     pub incremental: bool,
     pub filter: Option<String>,
     pub tags: Vec<String>,
@@ -40,6 +41,7 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
         let mut value = || words.next().expect("validated by options::arrange");
         match flag {
             "--jit" => opts.jit = true,
+            "--sandbox" => opts.sandbox = true,
             "--incremental" => opts.incremental = true,
             "--filter" => opts.filter = Some(value().into()),
             "--tag" => opts.tags.push(value().into()),
@@ -71,6 +73,7 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
             iterations,
             json,
         ),
+        "test" if opts.sandbox => runner::sandbox_tests(path, &opts),
         "test" => runner::run_axiom_tests(path, &opts),
         _ => unreachable!(),
     }

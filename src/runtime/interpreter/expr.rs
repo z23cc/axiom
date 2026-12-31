@@ -622,6 +622,11 @@ impl<'a> Interpreter<'a> {
             .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
             .cloned();
         if let Some(external) = external {
+            if self.world.sandbox.is_some() {
+                return Err(RuntimeFault::RuntimeError(format!(
+                    "sandbox denied extern {callee}"
+                )));
+            }
             if self.probe.is_some() {
                 return Err(live::unsupported("extern calls"));
             }

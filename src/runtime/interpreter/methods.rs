@@ -62,6 +62,14 @@ impl<'a> Interpreter<'a> {
         if self.probe.is_some() {
             return Err(live::unsupported("method calls"));
         }
+        if self.world.sandbox.is_some()
+            && matches!(
+                method,
+                "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" | "gpu_apply2"
+            )
+        {
+            return Err(RuntimeFault::RuntimeError("sandbox denied GPU".into()));
+        }
         if let Some(value) = self.eval_stage(receiver, method, args, env)? {
             return Ok(value);
         }
@@ -142,6 +150,7 @@ impl<'a> Interpreter<'a> {
         for a in args {
             eval_args.push(self.eval_expr(&a.expr, env)?);
         }
+        self.world.sandbox_method(receiver, method, &eval_args)?;
         if place.as_ref().is_some_and(|v| self.is_place(v, method)) {
             place = env.get(receiver).cloned();
         }

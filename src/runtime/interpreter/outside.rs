@@ -43,6 +43,11 @@ impl VirtualWorld {
         path: &Text,
         f: impl FnOnce(*const c_char) -> Result<R, RuntimeFault>,
     ) -> Result<R, RuntimeFault> {
+        if self.sandbox.is_some() {
+            return Err(RuntimeFault::RuntimeError(
+                "sandbox denied native file access".into(),
+            ));
+        }
         let before = self.outside.file_size(path);
         self.spend(before / BYTES_OF_A_STEP)?;
         let result = self.outside.with_path(path, f)?;

@@ -295,6 +295,19 @@ impl<'a> Interpreter<'a> {
         sets: Option<BTreeSet<String>>,
     ) -> Result<usize, RuntimeFault> {
         let nth = self.tasks.parents.len() + 1;
+        if let Some(events) = &mut self.world.sandbox {
+            if nth > 128 {
+                return Err(RuntimeFault::RuntimeError(
+                    "sandbox task quota exceeded".into(),
+                ));
+            }
+            if events.len() < 128 {
+                events.push(format!(
+                    "{}:task {} starts {nth}",
+                    self.world.steps, self.task
+                ));
+            }
+        }
         let mut task = Interpreter {
             module: self.module.share(),
             coverage: self.coverage.clone(),
