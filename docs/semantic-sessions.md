@@ -97,6 +97,23 @@ connections, closes excess connections and limits input lines to 64 MiB.
 A blocked write times out after 10 seconds. This service is separate from
 the execution daemon.
 
+## Connect an MCP client
+
+Run one [stdio bridge](../examples/semantic_mcp.py) per trusted agent on
+Unix. Start the socket service and initialize the workspace separately.
+Set the MCP command to `python3` and pass two arguments, the absolute path
+to `examples/semantic_mcp.py` and the socket path. The bridge connects once.
+It exposes the session operations below as tools with the same names and
+arguments except for `op`. Initialization, checkpoint and restore stay with
+the operator. The bridge is separate from the compiler's `axiom mcp`.
+
+Start with `begin`, discover names with `symbols`, then read and pin a
+function with `symbol`. After a `patch`, use `preview` or `test` and pass
+the two guards plus a fresh `commit_id` to `commit`. Check `success` on test
+results even if the tool call succeeded. On `connection_lost`, restart
+the bridge and check `receipt` before retrying. The bridge never silently
+reconnects or repeats a write.
+
 ## Try two edits
 
 ```sh
