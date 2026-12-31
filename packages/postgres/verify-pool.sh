@@ -5,18 +5,21 @@ pkg=$1
 ax=${AXIOM:-axiom}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-example=example
+examples=example
 set -- "$pkg.c"
 if [ "$pkg" = postgres ]; then
-    example=pooled_example
+    examples="pooled_example typed_example"
     set -- "$@" pg_scalar.c
 else
+    if [ "$pkg" = sqlite ]; then examples="example typed_example"; fi
     "$ax" bindgen "$pkg.h" -o "$tmp/$pkg.ax"
     cmp "src/$pkg.ax" "$tmp/$pkg.ax"
     "$ax" pkg .
     "$ax" check .
 fi
-"$ax" check "$example"
+for example in $examples; do
+    "$ax" check "$example"
+done
 compile() {
     cc -std=c11 -Wall -Wextra -Werror -pedantic -pthread -Itests -I. "$@"
 }
@@ -43,7 +46,9 @@ else
     if [ "$pkg" = redis ]; then set -- "$@" --link-lib ssl --link-lib crypto; fi
 fi
 "$tmp/test"
-"$ax" build "$example" "$@" -o "$tmp/consumer"
-result=$("$tmp/consumer")
-printf '%s\n' "$result"
-test "$result" = '[Axiom Native] true'
+for example in $examples; do
+    "$ax" build "$example" "$@" -o "$tmp/$example"
+    result=$("$tmp/$example")
+    printf '%s\n' "$result"
+    test "$result" = '[Axiom Native] true'
+done
