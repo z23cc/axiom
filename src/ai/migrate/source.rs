@@ -51,6 +51,7 @@ enum Tok {
     End,
 }
 
+#[derive(Clone)]
 struct Token {
     tok: Tok,
     line: usize,
@@ -604,6 +605,8 @@ impl Parser {
 
     fn collect_signatures(&mut self) -> Parsed<()> {
         let keyword = self.keyword();
+        // `bump` moves the comments of the headers.
+        let tokens = self.tokens.clone();
         while *self.peek() != Tok::End {
             if self.is_word(keyword) {
                 self.bump();
@@ -618,7 +621,7 @@ impl Parser {
             }
         }
         self.at = 0;
-        // `bump` has moved the comments of the headers.
+        self.tokens = tokens;
         self.comments.clear();
         Ok(())
     }
