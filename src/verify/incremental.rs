@@ -114,6 +114,7 @@ pub struct IncrementalCheckReport {
     pub elapsed_us: u128,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct CheckOutcome {
     pub tier0: CheckResult,
     pub verifications: Vec<FnVerification>,
@@ -123,9 +124,16 @@ pub(crate) struct CheckOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ResidentReport {
+    pub module_name: String,
+    pub outcome: CheckOutcome,
+    pub elapsed_us: u128,
+}
+
+#[derive(Debug, Clone)]
 struct VerifiedSource {
     source: Arc<str>,
-    report: Arc<IncrementalCheckReport>,
+    report: Arc<ResidentReport>,
     warm: bool,
 }
 
@@ -313,15 +321,15 @@ impl IncrementalDb {
     pub(crate) fn check_source(
         &mut self,
         source: &str,
-    ) -> Result<(ModuleInput<'static>, Arc<IncrementalCheckReport>), String> {
+    ) -> Result<(ModuleInput<'static>, Arc<ResidentReport>), String> {
         let start = Instant::now();
         if let Some(hit) = self.source.as_mut().filter(|s| &*s.source == source) {
             let report = Arc::make_mut(&mut hit.report);
             if !hit.warm {
-                report.cache_hits = report.verifications.len();
-                report.early_cutoffs = 0;
-                report.z3_invocations = 0;
-                for v in &mut report.verifications {
+                report.outcome.cache_hits = report.outcome.verifications.len();
+                report.outcome.early_cutoffs = 0;
+                report.outcome.z3_invocations = 0;
+                for v in &mut report.outcome.verifications {
                     v.note = Some(CACHED_NOTE.into());
                 }
                 hit.warm = true;
@@ -336,9 +344,15 @@ impl IncrementalDb {
             ));
         }
         let module = crate::frontend::parser::parse_module(source).map_err(|e| e.message)?;
-        let report = Arc::new(self.check_incremental(&module));
+        let report = Arc::new(self.check_resident(&module));
         // Inconclusive results (including missing solvers) must be retried.
-        if !report.tier0.has_errors() && report.verifications.iter().all(|v| cacheable(&v.status)) {
+        if !report.outcome.tier0.has_errors()
+            && report
+                .outcome
+                .verifications
+                .iter()
+                .all(|v| cacheable(&v.status))
+        {
             let source = Arc::<str>::from(source);
             self.source = Some(VerifiedSource {
                 source: source.clone(),
@@ -358,10 +372,32 @@ impl IncrementalDb {
     }
 
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {
+        let report = self.check_resident(m);
+        self.export_report(report)
+    }
+
+    pub(crate) fn check_resident(&mut self, m: &Module) -> ResidentReport {
         let t0 = Instant::now();
-        let outcome = self.check_in_place(m);
-        IncrementalCheckReport {
+        ResidentReport {
             module_name: m.name.clone(),
+            outcome: self.check_in_place(m),
+            elapsed_us: t0.elapsed().as_micros(),
+        }
+    }
+
+    pub(crate) fn check_source_report(
+        &mut self,
+        source: &str,
+    ) -> Result<IncrementalCheckReport, String> {
+        let (_, report) = self.check_source(source)?;
+        Ok(self.export_report(Arc::unwrap_or_clone(report)))
+    }
+
+    fn export_report(&self, report: ResidentReport) -> IncrementalCheckReport {
+        let t0 = Instant::now();
+        let outcome = report.outcome;
+        IncrementalCheckReport {
+            module_name: report.module_name,
             tier0: outcome.tier0,
             verifications: outcome.verifications,
             spec_hashes: (*self.last_spec_hashes).clone(),
@@ -369,7 +405,7 @@ impl IncrementalDb {
             z3_invocations: outcome.z3_invocations,
             cache_hits: outcome.cache_hits,
             early_cutoffs: outcome.early_cutoffs,
-            elapsed_us: t0.elapsed().as_micros(),
+            elapsed_us: report.elapsed_us + t0.elapsed().as_micros(),
         }
     }
 

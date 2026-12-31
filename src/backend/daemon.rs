@@ -7,7 +7,9 @@ use crate::json::{self, esc, Value};
 use crate::smt::VerifyStatus;
 use crate::util::own_folder::own_user;
 use crate::util::rpc;
-use crate::verify::incremental::{IncrementalCheckReport, IncrementalDb, ModuleInput};
+use crate::verify::incremental::{
+    CheckOutcome, IncrementalCheckReport, IncrementalDb, ModuleInput, ResidentReport,
+};
 use std::io::{self, BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -28,7 +30,7 @@ impl Default for AxiomDaemonEngine {
     }
 }
 
-fn blocked_function(report: &IncrementalCheckReport) -> Result<(), String> {
+fn blocked_function(report: &CheckOutcome) -> Result<(), String> {
     if report.tier0.has_errors() {
         return Err(format!("Tier 0 errors: {:?}", report.tier0.diagnostics));
     }
@@ -66,7 +68,7 @@ impl AxiomDaemonEngine {
 
     pub fn run_source(&mut self, source: &str) -> Result<IncrementalRunResult, String> {
         let (m, report) = self.verify_db.check_source(source)?;
-        blocked_function(&report)?;
+        blocked_function(&report.outcome)?;
         Ok(self.jit.run_impl(m, "main")?)
     }
 
@@ -74,19 +76,18 @@ impl AxiomDaemonEngine {
         &mut self,
         source: &str,
     ) -> Result<IncrementalCheckReport, String> {
-        let (_, report) = self.verify_db.check_source(source)?;
-        Ok(Arc::unwrap_or_clone(report))
+        self.verify_db.check_source_report(source)
     }
 
     fn check_request(
         &mut self,
         request: &Value,
-    ) -> Result<(ModuleInput<'static>, Arc<IncrementalCheckReport>), String> {
+    ) -> Result<(ModuleInput<'static>, Arc<ResidentReport>), String> {
         match (request.get("path"), request.get("source")) {
             (Some(Value::String(path)), None) => {
-                let ws = crate::workspace::load_workspace(Path::new(path))?;
-                let report = self.verify_db.check_incremental(&ws.merged);
-                Ok((ModuleInput::Loaded(ws.merged), Arc::new(report)))
+                let merged = crate::workspace::load_workspace(Path::new(path))?.merged;
+                let report = self.verify_db.check_resident(&merged);
+                Ok((ModuleInput::Loaded(merged), Arc::new(report)))
             }
             (None, Some(Value::String(source))) => self.verify_db.check_source(source),
             _ => Err("a request needs either 'path' or 'source' as a string".into()),
@@ -128,7 +129,7 @@ impl AxiomDaemonEngine {
 
     fn run(&mut self, request: &Value) -> Result<String, String> {
         let (m, report) = self.check_request(request)?;
-        blocked_function(&report)?;
+        blocked_function(&report.outcome)?;
         worker::program_starts();
         let r = self.jit.run_impl(m, "main")?;
         Ok(format!(
@@ -139,13 +140,14 @@ impl AxiomDaemonEngine {
             r.cache_hits,
             r.recompiled_fns,
             r.parallel_threads,
-            report.cache_hits,
-            report.z3_invocations
+            report.outcome.cache_hits,
+            report.outcome.z3_invocations
         ))
     }
 
     fn check(&mut self, request: &Value) -> Result<String, String> {
-        let (_, rep) = self.check_request(request)?;
+        let (_, report) = self.check_request(request)?;
+        let rep = &report.outcome;
         let count = |wanted: fn(&VerifyStatus) -> bool| {
             rep.verifications
                 .iter()
@@ -156,19 +158,20 @@ impl AxiomDaemonEngine {
         Ok(format!(
             "{{\"ok\":{},\"module\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
             !rep.tier0.has_errors() && failed == 0,
-            esc(&rep.module_name),
+            esc(&report.module_name),
             rep.tier0.diagnostics.len(),
             count(|s| *s == VerifyStatus::Proven),
             failed,
             rep.cache_hits,
             rep.z3_invocations,
             rep.early_cutoffs,
-            rep.elapsed_us
+            report.elapsed_us
         ))
     }
 
     fn test(&mut self, request: &Value) -> Result<String, String> {
-        let (mut input, rep) = self.check_request(request)?;
+        let (mut input, report) = self.check_request(request)?;
+        let rep = &report.outcome;
         let t0 = Instant::now();
         let z3_failed = rep
             .verifications
@@ -182,7 +185,7 @@ impl AxiomDaemonEngine {
                 z3_failed,
                 rep.cache_hits,
                 rep.z3_invocations,
-                rep.elapsed_us + t0.elapsed().as_micros()
+                report.elapsed_us + t0.elapsed().as_micros()
             ));
         }
         let m = input.module()?;
@@ -197,7 +200,7 @@ impl AxiomDaemonEngine {
             rep.cache_hits,
             rep.z3_invocations,
             rep.early_cutoffs,
-            rep.elapsed_us + t0.elapsed().as_micros()
+            report.elapsed_us + t0.elapsed().as_micros()
         ))
     }
 
