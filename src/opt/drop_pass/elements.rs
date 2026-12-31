@@ -1,10 +1,13 @@
-//! Vectors, maps and channels own their elements. The runtime knows only words, so each type of them whose
-//! values need a drop gets its functions here: they drop a value when its map or channel ends, and
-//! when `set`, `remove` or `clear` takes it out of a map.
+//! Vectors, maps and channels own their elements. The runtime knows only words, so each type of
+//! container whose elements need a drop gets its functions here. They drop an element when its
+//! container ends, and when `set`, `remove` or `clear` takes it out of a vector or a map. What
+//! `recv` takes out of a channel belongs to the receiver.
 //!
-//! A value that was read from a map can outlive it there, so whoever has it owns a share of each
-//! container in it. A struct or an enum gets the functions `keep` and `free` for that. They do not
-//! run the `drop` of a type: only the map does.
+//! An element that was read can stay in use after its container has dropped it, so whoever has it
+//! owns a share of each container in it, and so does each copy of the elements: the `values` of a
+//! map, and a `slice` of a vector or the copy that a loop goes through. A struct or an enum gets the
+//! functions `keep` and `free` for that. They do not run the `drop` of a type: only the container
+//! does. So an element with a `drop` of the program is borrowed, and its copies have no share.
 
 use super::*;
 use crate::opt::generic_fns::{lookup, Env};
@@ -152,7 +155,7 @@ impl Elements<'_> {
             "set" | "set_unchecked" if source == VECTOR => "set",
             // A mutating for-in loop copies the vector words. Its snapshot needs
             // a share of each row before the loop can replace any original.
-            "slice" if source == VECTOR && !self.ip.has_user_drop(&elem) => "snapshot",
+            "slice" if source == VECTOR && !self.has_one_owner(&elem) => "snapshot",
             "values" | "set" | "remove" | "clear" if source == MAP => method,
             _ => return None,
         };
@@ -309,6 +312,11 @@ impl Elements<'_> {
         stmts
     }
 
+    /// Whether a copy of an element of this type cannot have a share of its own.
+    fn has_one_owner(&self, elem: &TypeExpr) -> bool {
+        self.types().has_custom_drop_outside_containers(elem)
+    }
+
     fn type_name(&self, ty: &TypeExpr) -> String {
         match self.ip.resolve_ty(ty) {
             TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name.clone(),
@@ -323,7 +331,7 @@ impl Elements<'_> {
             && self
                 .ip
                 .owned_element(&ty)
-                .is_some_and(|(elem, _)| self.ip.has_user_drop(&elem))
+                .is_some_and(|(elem, _)| self.has_one_owner(&elem))
         {
             // Copied custom resources have no retain operation. Only the original
             // vector may invoke their destructors. Keep the raw buffer release.

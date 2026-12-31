@@ -306,8 +306,7 @@ impl Loans {
 impl Checker<'_> {
     /// Whether an element of type `ty` ends with its container, because it has one owner.
     pub(super) fn borrows_resource(&self, ty: &TypeExpr) -> bool {
-        self.types
-            .has_part(ty, &|part| self.custom_drop(part).is_some())
+        self.types.has_custom_drop_outside_containers(ty)
     }
 
     /// Whether a value of type `ty`, or something in a container in it, has one owner.

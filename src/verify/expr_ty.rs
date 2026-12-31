@@ -438,11 +438,24 @@ impl DeclaredTypes {
         effects
     }
 
-    /// Even a destructor with no declared effects may release a borrowed resource.
+    /// Whether the end of a value of type `ty` can run a `drop` of the program, also one of an
+    /// element in a container. Even a destructor with no declared effects may release a borrowed
+    /// resource.
     pub(crate) fn has_custom_drop(&self, ty: &TypeExpr) -> bool {
         let mut found = false;
         self.each_owned_type(ty, |_, uses| found |= uses.is_some());
         found
+    }
+
+    /// Whether a value of type `ty` has a part with a `drop` of the program outside of its
+    /// containers. Such a value has one owner. A container counts its owners, whatever is in it.
+    pub(crate) fn has_custom_drop_outside_containers(&self, ty: &TypeExpr) -> bool {
+        self.has_part(ty, &|part| match part {
+            TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => {
+                self.drops.contains_key(base_name(name))
+            }
+            _ => false,
+        })
     }
 
     /// Visit the named parts of a value, including elements of nested containers.
@@ -1961,4 +1974,38 @@ pub(super) fn container_elem_ty(container: &TypeExpr) -> Option<TypeExpr> {
         return None;
     };
     vec_elem_ty(name).or_else(|| Some(parse_map_kv_tys(name)?.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_container_of_a_type_with_a_drop_can_still_have_many_owners() {
+        let source = "module m
+            struct Res { n: u64 }
+            struct Plain { v: Vec<u64> }
+            struct Own { r: Res }
+            struct Shares { rows: Vec<Res> }
+            enum Slot { Free, Full { r: Res } }
+            impl Drop for Res { fn drop(self) { } }
+            fn main() -> u64 { 0 }";
+        let types = DeclaredTypes::of(&crate::parser::parse_module(source).unwrap());
+        for (ty, anywhere, outside) in [
+            ("Res", true, true),
+            ("Own", true, true),
+            ("Slot", true, true),
+            ("Plain", false, false),
+            ("Shares", true, false),
+            ("Vec<Res>", true, false),
+            ("Map<u64, Vec<Slot>>", true, false),
+            ("Channel<Own>", true, false),
+            ("Vec<Plain>", false, false),
+        ] {
+            let ty = TypeExpr::parse(ty);
+            assert_eq!(types.has_custom_drop(&ty), anywhere, "{ty:?}");
+            let found = types.has_custom_drop_outside_containers(&ty);
+            assert_eq!(found, outside, "{ty:?}");
+        }
+    }
 }

@@ -63,12 +63,6 @@ impl InterprocInfo {
         let kind = self.kind_from_type(&elem)?;
         Some((elem, kind))
     }
-
-    pub(super) fn has_user_drop(&self, ty: &TypeExpr) -> bool {
-        self.declared_types.has_part(ty, &|part| {
-            matches!(part, TypeExpr::Named(n) | TypeExpr::Typestate(n, _) if self.user_drops.contains(n))
-        })
-    }
 }
 
 /// A stored container gets a share. A stored resource changes owners.

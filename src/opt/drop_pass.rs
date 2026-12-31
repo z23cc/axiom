@@ -211,8 +211,6 @@ pub(super) struct InterprocInfo {
     pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
-    /// User destructors cannot be duplicated when a loop copies its input.
-    pub(super) user_drops: BTreeSet<String>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
     impl_method_take_params: BTreeMap<(String, String), MethodTakes>,
     pub(super) static_methods: BTreeSet<(String, String)>,
@@ -837,7 +835,6 @@ fn insert(m: &mut Module, copies_loop_vecs: bool) -> (usize, usize) {
         enum_owned_fields,
         type_aliases,
         declared_types,
-        user_drops: explicit_drops.into_keys().collect(),
         fn_take_params,
         impl_method_take_params,
         static_methods,

@@ -140,7 +140,7 @@ impl FullLowerCtx<'_, '_> {
     }
 
     fn check_element_drop(&self, vec: &str, elem: &TypeExpr, span: Span) -> Result<(), String> {
-        if !self.has_user_drop(elem, &mut BTreeSet::new()) {
+        if !self.module.types.has_custom_drop(elem) {
             return Ok(());
         }
         if let TypeExpr::Named(name) = elem {
@@ -161,38 +161,5 @@ impl FullLowerCtx<'_, '_> {
             "[DROP_IN_VEC] line {}: `{vec}` cannot own this resource type",
             span.line
         ))
-    }
-
-    fn has_user_drop(&self, ty: &TypeExpr, seen: &mut BTreeSet<String>) -> bool {
-        let ty = unwrap_ty(ty);
-        let name = match &ty {
-            TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name,
-            _ => return false,
-        };
-        if !seen.insert(name.clone()) {
-            return false;
-        }
-        if let Some(elem) = vec_elem_ty(name) {
-            return self.has_user_drop(&elem, seen);
-        }
-        if let Some((key, value)) = crate::verify::check::parse_map_kv_tys(name) {
-            return self.has_user_drop(&key, seen) || self.has_user_drop(&value, seen);
-        }
-        if let Some(elem) = crate::verify::check::parse_channel_elem_ty(name) {
-            return self.has_user_drop(&elem, seen);
-        }
-        let mut owns = |fields: &[FieldDef]| fields.iter().any(|f| self.has_user_drop(&f.ty, seen));
-        if self
-            .module
-            .fns
-            .contains_key(format!("{name}__drop").as_str())
-        {
-            return true;
-        }
-        if let Some(def) = self.module.structs.get(name.as_str()) {
-            return owns(&def.fields);
-        }
-        let def = self.module.typestates.get(name.as_str());
-        def.is_some_and(|def| def.variants.iter().any(|v| owns(&v.fields)))
     }
 }
