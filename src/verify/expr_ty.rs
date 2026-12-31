@@ -1385,6 +1385,10 @@ impl<'e> Typer<'_, 'e> {
 
     fn call(&mut self, callee: &str, args: &'e [CallArg]) -> Option<TypeExpr> {
         match (callee, args) {
+            // Array lowering asks for types before shorthand constructors are expanded.
+            ("Some", [arg]) => {
+                return Some(generic_instance("Option", &self.expr(&arg.expr)?.display()))
+            }
             ("secret", [arg]) => {
                 let inner = Box::new(self.expr(&arg.expr)?);
                 return Some(TypeExpr::Secret("owner".into(), inner));
@@ -1663,6 +1667,30 @@ impl<'e> Typer<'_, 'e> {
                 }
             }
             Pattern::Bind(name) => self.locals.push((name, pat_ty)),
+            Pattern::Variant {
+                variant,
+                bind: Some(name),
+                payload: true,
+                ..
+            } => {
+                // Parenthesized bindings project the payload. Only `as` binds the variant.
+                let payload = pat_ty.and_then(|ty| {
+                    let owner = self.types.without_aliases(&ty);
+                    let (base, args) = match &owner {
+                        TypeExpr::Typestate(ts, tag) if tag == variant => {
+                            parse_generic_inst_str(ts)?
+                        }
+                        _ => parse_generic_inst_str(&owner.display())?,
+                    };
+                    match (base.as_str(), variant.as_str(), args.as_slice()) {
+                        ("Option", "Some", [t])
+                        | ("Result", "Ok", [t, _])
+                        | ("Result", "Err", [_, t]) => Some(t.clone()),
+                        _ => None,
+                    }
+                });
+                self.locals.push((name, payload));
+            }
             _ => {
                 if let Some((name, ty)) = self.bound(pattern, scrutinee) {
                     let ty = match (&pat_ty, ty) {
