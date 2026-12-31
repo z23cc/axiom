@@ -57,13 +57,13 @@ type Functions<'a> = BTreeMap<String, &'a FnDef>;
 
 // A preceding edit can shift every span. Compare the supported syntax directly
 // and leave anything else, including a changed argument, to the full checker.
-fn same_expr(a: &Expr, b: &Expr, params: &[Param], functions: &Functions<'_>) -> bool {
+fn same_expr(a: &Expr, b: &Expr, bound: &dyn Fn(&str) -> bool, functions: &Functions<'_>) -> bool {
     use Expr::*;
-    let same = |x: &Expr, y: &Expr| same_expr(x, y, params, functions);
+    let same = |x: &Expr, y: &Expr| same_expr(x, y, bound, functions);
     match (a, b) {
         (IntLit(x, _), IntLit(y, _)) => x == y,
         (BoolLit(x, _), BoolLit(y, _)) => x == y,
-        (Var(x, _), Var(y, _)) => x == y && params.iter().any(|p| &p.name == x),
+        (Var(x, _), Var(y, _)) => x == y && bound(x),
         (
             Unary { op, expr, .. },
             Unary {
@@ -81,6 +81,24 @@ fn same_expr(a: &Expr, b: &Expr, params: &[Param], functions: &Functions<'_>) ->
                 ..
             },
         ) => op == next && same(lhs, l) && same(rhs, r),
+        (
+            IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            },
+            IfExpr {
+                cond: next,
+                then_blk: yes,
+                else_blk: no,
+                ..
+            },
+        ) => {
+            same(cond, next)
+                && same_block(then_blk, yes, bound, functions)
+                && same_block(else_blk, no, bound, functions)
+        }
         (
             Call { callee, args, .. },
             Call {
@@ -101,19 +119,60 @@ fn same_expr(a: &Expr, b: &Expr, params: &[Param], functions: &Functions<'_>) ->
     }
 }
 
+fn binding(stmt: &Stmt) -> Option<(&str, Option<&TypeExpr>, &Expr)> {
+    match stmt {
+        Stmt::Let {
+            mutable: false,
+            name,
+            ty,
+            value,
+            ..
+        } if ty.as_ref().is_none_or(scalar) => Some((name, ty.as_ref(), value)),
+        _ => None,
+    }
+}
+
+fn same_block(
+    a: &Block,
+    b: &Block,
+    outer: &dyn Fn(&str) -> bool,
+    functions: &Functions<'_>,
+) -> bool {
+    if a.stmts.len() != b.stmts.len() {
+        return false;
+    }
+    let mut locals = BTreeSet::new();
+    for (left, right) in a.stmts.iter().zip(&b.stmts) {
+        let (Some((name, ty, value)), Some((other, annotation, init))) =
+            (binding(left), binding(right))
+        else {
+            return false;
+        };
+        // A binding enters scope only after its initializer. Each branch
+        // inherits the enclosing names without sharing its own declarations.
+        let bound = |key: &str| locals.contains(key) || outer(key);
+        if name != other || ty != annotation || !same_expr(value, init, &bound, functions) {
+            return false;
+        }
+        locals.insert(name);
+    }
+    a.tail
+        .as_deref()
+        .zip(b.tail.as_deref())
+        .is_some_and(|(x, y)| same_expr(x, y, &|key| locals.contains(key) || outer(key), functions))
+}
+
 pub(super) fn reusable(old: &Module, index: usize, f: &FnDef, functions: &Functions<'_>) -> bool {
     let Some(Item::Fn(previous)) = old.items.get(index) else {
         return false;
     };
     plain(f)
-        && previous.body.stmts.is_empty()
-        && f.body.stmts.is_empty()
-        && previous
-            .body
-            .tail
-            .as_deref()
-            .zip(f.body.tail.as_deref())
-            .is_some_and(|(x, y)| same_expr(x, y, &f.params, functions))
+        && same_block(
+            &previous.body,
+            &f.body,
+            &|name| f.params.iter().any(|p| p.name == name),
+            functions,
+        )
 }
 
 #[cfg(test)]
@@ -264,6 +323,60 @@ fn f(g: u64) -> u64 {{ g }}"
             .iter()
             .any(|d| d.code.ends_with("RESERVED_SYMBOL")));
         assert_eq!(format!("{warm:?}"), format!("{:?}", check_module(&new)));
+    }
+
+    #[test]
+    fn shifted_blocks_reuse_only_identical_scoped_bindings_and_branches() {
+        let graph = |fee: &str, body: &str| {
+            module(&format!(
+                "fn fee(x: u64) -> u64 {{ {fee} }}
+fn quote(x: u64) -> u64 {{ {body} }}
+fn pending() -> u64 {{ ? }}"
+            ))
+        };
+        let body="let a: u64 = fee(x); let b = if a > 1 { let c = a + 1; c } else { let c = x; c }; if b > x { fee(b) } else { x }";
+        let old = graph("x", body);
+        assert!(!check_module(&old).has_errors());
+        let shifted = graph("x + 1234", body);
+        assert_eq!(hits(&old, &shifted), ["quote"]);
+        for (from, to) in [
+            ("a: u64", "a: bool"),
+            ("a: u64", "a"),
+            ("fee(x)", "fee(true)"),
+            ("a > 1", "a"),
+            ("a + 1", "a + 2"),
+            ("let c = x; c", "c"),
+            ("let c = x; c", "let d = x; d"),
+            ("fee(b)", "false"),
+            ("else { x }", "else { ? }"),
+        ] {
+            let new = graph("x + 1234", &body.replace(from, to));
+            assert!(hits(&old, &new).is_empty(), "{to}");
+            let warm = check_edit(&new, Some(&old)).0;
+            assert_eq!(
+                format!("{warm:?}"),
+                format!("{:?}", check_module(&new)),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_subtrees_never_qualify_even_when_unchanged() {
+        for body in [
+            "let mut a = x; a",
+            "let a = ?named; x",
+            "let a = keep(x); a",
+            "if x > 0 { x } else { keep(x) }",
+            "if keep(x) > 0 { x } else { x }",
+            "if x > 0 { let a = ?named; x } else { x }",
+        ] {
+            let m = module(&format!(
+                "fn keep(x: u64) -> u64 ensures |r| {{ r == x }} {{ x }}
+fn quote(x: u64) -> u64 {{ {body} }}"
+            ));
+            assert!(hits(&m, &m).is_empty(), "{body}");
+        }
     }
 
     #[test]
