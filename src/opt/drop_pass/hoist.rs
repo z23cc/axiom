@@ -414,7 +414,7 @@ impl Scope<'_, '_> {
         let mut last = None;
         for (index, stmt) in block.stmts.iter_mut().enumerate().skip(1) {
             if marker(stmt).is_some() {
-                break;
+                continue;
             }
             let value = match stmt {
                 Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => value,
@@ -479,9 +479,17 @@ impl Scope<'_, '_> {
     fn hoist_operands(&mut self, e: &mut Expr) {
         if let Some(last) = self.prefix(e) {
             let block = e.own_block().unwrap();
-            for stmt in block.stmts.drain(..=last).skip(1) {
-                self.fragment(stmt);
+            // A lowered literal inside a pipeline has its own markers. Keep
+            // them paired even when only part of the literal needs to move.
+            let mut markers = Vec::new();
+            for stmt in block.stmts.drain(1..=last) {
+                if marker(&stmt).is_some() {
+                    markers.push(stmt);
+                } else {
+                    self.fragment(stmt);
+                }
             }
+            block.stmts.splice(1..1, markers);
         }
         if let Some(value) = checked_operand(e) {
             self.hoist(value);
