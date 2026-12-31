@@ -1715,27 +1715,47 @@ fn hoist_pure_calls_in_block(
 }
 
 fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
+    // The only hoisting sites are range loops. Avoid constructing a module-wide
+    // purity graph until the first eligible function actually needs it.
+    let mut loops = Vec::new();
+    for (idx, item) in m.items.iter().enumerate() {
+        let Item::Fn(f) = item else { continue };
+        if !f.type_params.is_empty() || f.tier == Tier::Gpu {
+            continue;
+        }
+        let mut found = false;
+        crate::verify::smt::index::walk_block(&f.body, &mut |node| {
+            found |= matches!(
+                node,
+                crate::verify::smt::index::Node::Stmt(Stmt::ForRange { .. })
+            );
+        });
+        if found {
+            loops.push(idx);
+        }
+    }
+    if loops.is_empty() {
+        return 0;
+    }
     let pure_fns = collect_pure_scalar_fns(m);
     let any_reads_container = pure_fns.values().any(|f| f.reads_container.contains(&true));
     let (mut counter, mut total) = (0, 0);
-    for item in &mut m.items {
-        if let Item::Fn(f) = item {
-            if f.type_params.is_empty() && f.tier != Tier::Gpu {
-                let single_names = if any_reads_container {
-                    VectorNames::of(f, &pure_fns)
-                } else {
-                    BTreeSet::new()
-                };
-                // Protect preheader temporaries from source-level shadowing.
-                let mut names = BTreeSet::new();
-                collect_loop_mutated_vars(&f.body, &mut names);
-                names.extend(f.params.iter().map(|p| p.name.clone()));
-                if names.iter().any(|name| name.starts_with("__licm_")) {
-                    continue;
-                }
-                let (counter, total) = (&mut counter, &mut total);
-                hoist_pure_calls_in_block(&mut f.body, &pure_fns, &single_names, counter, total);
+    for idx in loops {
+        if let Item::Fn(f) = &mut m.items[idx] {
+            let single_names = if any_reads_container {
+                VectorNames::of(f, &pure_fns)
+            } else {
+                BTreeSet::new()
+            };
+            // Protect preheader temporaries from source-level shadowing.
+            let mut names = BTreeSet::new();
+            collect_loop_mutated_vars(&f.body, &mut names);
+            names.extend(f.params.iter().map(|p| p.name.clone()));
+            if names.iter().any(|name| name.starts_with("__licm_")) {
+                continue;
             }
+            let (counter, total) = (&mut counter, &mut total);
+            hoist_pure_calls_in_block(&mut f.body, &pure_fns, &single_names, counter, total);
         }
     }
     total

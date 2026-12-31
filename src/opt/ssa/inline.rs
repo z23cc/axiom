@@ -102,17 +102,38 @@ impl InlineContext {
 }
 
 pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
-    let ctx = build_inline_context(m);
+    use crate::verify::smt::index::{walk_block, Node};
+    // Inlining only rewrites direct calls. Discover them before cloning candidate
+    // bodies, and preserve module order when visiting their callers.
+    let mut called = std::collections::HashSet::new();
+    let mut callers = Vec::new();
+    for (index, item) in m.items.iter().enumerate() {
+        let Item::Fn(f) = item else { continue };
+        if !f.type_params.is_empty() || f.tier == Tier::Gpu {
+            continue;
+        }
+        let mut has_call = false;
+        walk_block(&f.body, &mut |node| {
+            if let Node::Expr(Expr::Call { callee, .. }) = node {
+                called.insert(callee.as_str());
+                has_call = true;
+            }
+        });
+        if has_call {
+            callers.push(index);
+        }
+    }
+    if callers.is_empty() {
+        return 0;
+    }
+    let ctx = build_inline_context(m, &called);
     if ctx.candidates.is_empty() {
         return 0;
     }
 
     let mut total_inlined = 0usize;
-    for item in &mut m.items {
-        if let Item::Fn(f) = item {
-            if !f.type_params.is_empty() || f.tier == Tier::Gpu {
-                continue;
-            }
+    for index in callers {
+        if let Item::Fn(f) = &mut m.items[index] {
             // Numbered per function: an edit must not rename temporaries in other functions,
             // or their cached code would no longer match.
             let mut counter = 0usize;
@@ -127,7 +148,7 @@ pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
     total_inlined
 }
 
-fn build_inline_context(m: &Module) -> InlineContext {
+fn build_inline_context(m: &Module, called: &std::collections::HashSet<&str>) -> InlineContext {
     let mut aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut drop_structs: BTreeSet<String> = BTreeSet::new();
     let mut fields: BTreeMap<String, Vec<(String, TypeExpr)>> = BTreeMap::new();
@@ -171,7 +192,7 @@ fn build_inline_context(m: &Module) -> InlineContext {
     }
 
     let result = |item: &Item| match item {
-        Item::Fn(f) if f.type_params.is_empty() => {
+        Item::Fn(f) if f.type_params.is_empty() && called.contains(f.name.as_str()) => {
             Some((f.name.clone(), resolve_type(&f.ret_ty, &aliases).clone()))
         }
         _ => None,
@@ -184,6 +205,9 @@ fn build_inline_context(m: &Module) -> InlineContext {
     };
     for item in &m.items {
         if let Item::Fn(f) = item {
+            if !called.contains(f.name.as_str()) {
+                continue;
+            }
             if let Some(cand) = extract_inline_candidate(f, &ctx, &plain_structs) {
                 ctx.candidates.insert(f.name.clone(), cand);
             }
@@ -1029,4 +1053,21 @@ fn inline_calls_in_expr(
         }
         _ => {}
     }
+}
+
+#[test]
+fn only_called_bodies_enter_the_inline_context() {
+    let mut module = crate::parser::parse_module(
+        "module m
+    fn unused(x:u64) -> u64 { x +% 1 }
+    fn bump(x:u64) -> u64 { x +% 2 }
+    fn main() -> u64 { if true { return bump(4); } 3 }",
+    )
+    .unwrap();
+    let ctx = build_inline_context(&module, &std::collections::HashSet::from(["bump"]));
+    assert_eq!(ctx.candidates.len(), 1);
+    assert_eq!(ctx.returns.len(), 1);
+    let untouched = module.items[0].clone();
+    assert_eq!(inline_small_pure_fns(&mut module), 1);
+    assert_eq!(module.items[0], untouched);
 }
