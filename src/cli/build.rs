@@ -124,22 +124,22 @@ fn timed<T>(enabled: bool, stage: &str, f: impl FnOnce() -> T) -> T {
 }
 
 fn fast_build<T>(
-    source: &Module,
+    source: Module,
     path: &Path,
     timings: bool,
     direct: fn(&FastModule, &Path) -> Result<T, String>,
     linked: fn(&FastModule, &Path) -> Result<T, String>,
 ) -> (Result<T, String>, bool) {
-    let (prepared, result) = timed(timings, "direct", || {
-        let prepared = FastModule::direct(source);
+    let (prepared, fallback, result) = timed(timings, "direct", || {
+        let (prepared, fallback) = FastModule::build(source);
         let result = direct(&prepared, path);
-        (prepared, result)
+        (prepared, fallback, result)
     });
     match result {
         Ok(result) => (Ok(result), false),
         Err(_) => (
             timed(timings, "linked", || {
-                linked(&prepared.into_object(source), path)
+                linked(&prepared.into_object(fallback), path)
             }),
             true,
         ),
@@ -360,11 +360,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 .map(|v| v.fn_name.clone())
                 .collect();
             let certificate = cert_flag.then(|| checks.into_report(&ws.merged));
-            let certify = |binary: &Path| {
+            let certify = |binary: &Path, source: Option<&Module>| {
                 if let Some(report) = &certificate {
                     let c = crate::ai::cert::embed_with_key(
                         binary,
-                        &ws.merged,
+                        source.expect("certificate requires the original module"),
                         report,
                         &target,
                         signing_key.as_ref(),
@@ -382,14 +382,17 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     );
                 }
             };
+            let embed_debug = args.iter().any(|a| a == "--debug");
+            let metadata = (matches!(target.as_str(), "x86_64-fast" | "arm64-fast")
+                && (embed_debug || cert_flag))
+                .then(|| ws.merged.clone());
             if target == "x86_64-fast" {
                 let out_bin = flag_val(args, "-o")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
-                let embed_debug = args.iter().any(|a| a == "--debug");
                 let (built_res, used_obj_link) = fast_build(
-                    &ws.merged,
+                    ws.merged,
                     &out_bin,
                     timings,
                     crate::codegen_x86_64::emit_direct,
@@ -399,7 +402,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
-                                &ws.merged,
+                                metadata.as_ref().expect("debug map requires source"),
                                 &path.display().to_string(),
                                 "x86_64",
                                 &res.fn_pc_ranges,
@@ -430,7 +433,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                             res.opt_stats.matrix_fast_pow_synthesized,
                             res.simd_loops_vectorized
                         );
-                        certify(&res.bin_path);
+                        certify(&res.bin_path, metadata.as_ref());
                         if run_after {
                             println!("--- Running direct x86_64 binary ---");
                             run_built_binary(&res.bin_path);
@@ -448,9 +451,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
-                let embed_debug = args.iter().any(|a| a == "--debug");
                 let (built_res, used_obj_link) = fast_build(
-                    &ws.merged,
+                    ws.merged,
                     &out_bin,
                     timings,
                     crate::codegen_arm64::emit_direct,
@@ -460,7 +462,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
-                                &ws.merged,
+                                metadata.as_ref().expect("debug map requires source"),
                                 &path.display().to_string(),
                                 "arm64",
                                 &res.fn_pc_ranges,
@@ -494,7 +496,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                             res.simd_loops_vectorized,
                             res.fn_cache_hits
                         );
-                        certify(&res.bin_path);
+                        certify(&res.bin_path, metadata.as_ref());
                         if run_after {
                             println!("--- Running direct ARM64 binary ---");
                             run_built_binary(&res.bin_path);
@@ -598,7 +600,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     if emit_ll {
                         println!("  LLVM IR written to: {}", res.ll_path.display());
                     }
-                    certify(&res.bin_path);
+                    certify(&res.bin_path, Some(&ws.merged));
                     if run_after {
                         println!("--- Running native binary ---");
                         run_built_binary(&res.bin_path);

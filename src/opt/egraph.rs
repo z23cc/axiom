@@ -772,6 +772,18 @@ struct Target {
     gpu_kernels: bool,
 }
 
+pub(crate) fn auto_memo_candidate(f: &FnDef) -> bool {
+    !f.memo
+        && f.type_params.is_empty()
+        && f.uses.is_empty()
+        && f.fails.is_empty()
+        && f.params.len() == 1
+        && f.params[0].mode == ParamMode::Read
+        && matches!(f.params[0].ty, TypeExpr::U64 | TypeExpr::I64)
+        && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
+        && count_self_calls_in_block(&f.body, &f.name) >= 2
+}
+
 fn optimize_module_inner(m: &mut Module, target: Target) -> OptStats {
     let mut stats = OptStats::default();
     let table_names: BTreeSet<String> = m
@@ -791,17 +803,7 @@ fn optimize_module_inner(m: &mut Module, target: Target) -> OptStats {
             {
                 stats.matrix_fast_pow_synthesized += 1;
                 stats.translation_validations_proven += 1;
-            } else if target.auto_memo
-                && !f.memo
-                && f.type_params.is_empty()
-                && f.uses.is_empty()
-                && f.fails.is_empty()
-                && f.params.len() == 1
-                && f.params[0].mode == ParamMode::Read
-                && matches!(f.params[0].ty, TypeExpr::U64 | TypeExpr::I64)
-                && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
-                && count_self_calls_in_block(&f.body, &f.name) >= 2
-            {
+            } else if target.auto_memo && auto_memo_candidate(f) {
                 f.memo = true;
                 stats.auto_memoized_fns += 1;
             }

@@ -15,11 +15,23 @@ pub(crate) struct FastModule {
 }
 
 impl FastModule {
+    fn specialize(module: &mut Module) {
+        crate::mono::specialize_module(module);
+        crate::stdlib::prune_unused_stdlib_fns(module);
+    }
+
     fn prepare(source: Cow<'_, Module>, optimize: fn(&mut Module) -> OptStats) -> Self {
         let started = Instant::now();
         let mut module = source.into_owned();
-        crate::mono::specialize_module(&mut module);
-        crate::stdlib::prune_unused_stdlib_fns(&mut module);
+        Self::specialize(&mut module);
+        Self::optimize(module, started, optimize)
+    }
+
+    fn optimize(
+        mut module: Module,
+        started: Instant,
+        optimize: fn(&mut Module) -> OptStats,
+    ) -> Self {
         let stats = optimize(&mut module);
         Self {
             module,
@@ -65,18 +77,33 @@ impl FastModule {
         Self::prepare(Cow::Borrowed(source), optimize_module_for_object)
     }
 
-    pub(crate) fn into_object(self, source: &Module) -> Self {
-        // Auto-memoization is the only difference between these two targets.
-        // It precedes inlining, so clearing the flags afterwards is insufficient.
+    pub(crate) fn build(mut module: Module) -> (Self, Option<Module>) {
+        let started = Instant::now();
+        Self::specialize(&mut module);
+        // Only automatic memoization can force a second optimization policy.
+        // Inspect specialized functions before inlining changes the call graph.
+        let fallback = module
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Fn(f) if crate::egraph::auto_memo_candidate(f)))
+            .then(|| module.clone());
+        (
+            Self::optimize(module, started, optimize_module_for_direct),
+            fallback,
+        )
+    }
+
+    pub(crate) fn into_object(self, fallback: Option<Module>) -> Self {
         if self.stats.auto_memoized_fns == 0 {
             return self;
         }
         let started = self.started;
         drop(self);
-        Self {
+        Self::optimize(
+            fallback.expect("auto-memoized module needs a snapshot"),
             started,
-            ..Self::object(source)
-        }
+            optimize_module_for_object,
+        )
     }
 }
 
@@ -91,10 +118,11 @@ mod tests {
             fn main() -> u64 { let a = Vec.zeroed(3); a.len() }",
         )
         .unwrap();
-        let direct = FastModule::direct(&module);
+        let (direct, fallback) = FastModule::build(module);
+        assert!(fallback.is_none());
         let items = direct.module.items.as_ptr();
         let key = direct.functions().1[0].1 as *const Digest;
-        let object = direct.into_object(&module);
+        let object = direct.into_object(fallback);
         assert_eq!(items, object.module.items.as_ptr());
         assert_eq!(key, object.functions().1[0].1 as *const Digest);
     }
@@ -110,10 +138,10 @@ mod tests {
             fn main() -> u64 { let a = Vec.zeroed(3); tree(a.len()) }",
         )
         .unwrap();
-        let direct = FastModule::direct(&module);
+        let (direct, fallback) = FastModule::build(module);
         assert_eq!(direct.stats.auto_memoized_fns, 1);
         assert_eq!(direct.functions().1.len(), 2);
-        let linked = direct.into_object(&module);
+        let linked = direct.into_object(fallback);
         assert!(linked.keys.get().is_none());
         assert_eq!(linked.stats.auto_memoized_fns, 0);
         assert!(linked
