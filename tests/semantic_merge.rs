@@ -411,3 +411,95 @@ fn direct_struct_and_function_additions_merge_in_both_orders() {
         }
     }
 }
+
+#[test]
+fn concurrent_local_function_cannot_retarget_an_imported_call_in_either_order() {
+    for (first, second) in [("local", "caller"), ("caller", "local")] {
+        let mut cli = Sessions::default();
+        ok(
+            &mut cli,
+            json!({"op":"open","entry":"main.ax","files":{
+                "main.ax":"module app\nimport prices;\nfn keep() -> u64 { 0 }\n",
+                "prices.ax":"module prices\npub fn fee() -> u64 { 1 }\n"
+            }}),
+        );
+        for (session, name, code) in [
+            ("caller", "newfee", "fn newfee() -> u64 { fee() }"),
+            ("local", "fee", "fn fee() -> u64 { 22 }"),
+        ] {
+            ok(&mut cli, json!({"op":"begin","session":session}));
+            ok(
+                &mut cli,
+                json!({"op":"patch","session":session,"kind":"add_fn","fn_name":name,"code":code}),
+            );
+        }
+        ok(&mut cli, json!({"op":"commit","session":first}));
+        let head = ok(&mut cli, json!({"op":"head"}));
+        let reply = cli.handle(&json!({"op":"commit","session":second}));
+        assert_eq!(reply["error"]["code"], "conflict", "{first} first: {reply}");
+        assert_eq!(ok(&mut cli, json!({"op":"head"})), head);
+    }
+}
+
+#[test]
+fn replay_after_an_unrelated_body_edit_preserves_the_entire_type_declaration() {
+    for (kind, name, original, replacement) in [
+        (
+            "replace_struct",
+            "Position",
+            "struct Position { x: u64 }",
+            "struct Position { x: u64, // in meters\n    y: u64, // from GPS\n}",
+        ),
+        (
+            "replace_enum",
+            "Fix",
+            "enum Fix { Unknown }",
+            "enum Fix { Unknown, // precise fix\n    Exact, // from GPS\n}",
+        ),
+    ] {
+        let mut cli = open(&format!(
+            "module app\n{original}\nfn keep() -> u64 {{ 1 }}\n"
+        ));
+        ok(&mut cli, json!({"op":"begin","session":"a"}));
+        ok(
+            &mut cli,
+            json!({"op":"patch","session":"a","kind":kind,"name":name,"code":replacement}),
+        );
+        draft(&mut cli, "b", "keep", "{ 2 }");
+        ok(&mut cli, json!({"op":"commit","session":"b"}));
+        ok(&mut cli, json!({"op":"commit","session":"a"}));
+        let head = ok(&mut cli, json!({"op":"head"}));
+        assert_eq!(
+            head["source"],
+            format!("module app\n{replacement}\nfn keep() -> u64 {{ 2 }}\n")
+        );
+    }
+}
+
+#[test]
+fn concurrent_member_appends_keep_both_sets_of_comments_with_their_members() {
+    for (kind, name, prefix, left, right) in [
+        (
+            "replace_struct",
+            "Position",
+            "struct Position { x: u64",
+            "// in meters\n    y: u64, // from GPS\n",
+            "// altitude\n    z: u64, // from radar\n",
+        ),
+        (
+            "replace_enum",
+            "Fix",
+            "enum Fix { Unknown",
+            "// precise fix\n    Exact, // from GPS\n",
+            "// estimate\n    Approximate, // from radar\n",
+        ),
+    ] {
+        assert_pair_merges(
+            &format!("module app\n{prefix} }}\nfn keep() -> u64 {{ 1 }}\n"),
+            [left, right].map(
+                |member| json!({"kind":kind,"name":name,"code":format!("{prefix}, {member}}}")}),
+            ),
+            &[prefix, left, right],
+        );
+    }
+}
