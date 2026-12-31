@@ -1,0 +1,7 @@
+module pg_example
+import postgres as pg;
+
+fn main() -> bool uses { Ffi } {
+    let rows = sanitize(pg::axpg_query("", "SELECT $1::text", "O'Reilly $1; sample"));
+    rows == 1
+}

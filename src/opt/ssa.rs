@@ -985,25 +985,34 @@ pub fn lower_and_optimize_module(m: &Module) -> SsaModule {
         ..Default::default()
     };
 
+    let mut par_counter = 0;
     for item in &m_copy.items {
-        if let Item::Fn(f) = item {
-            if let Some(mut ssa_fn) = lowering.promoted(f) {
-                stats.functions_lowered += 1;
-                stats.basic_blocks_built += ssa_fn.blocks.len();
-                ssa_fn.run_pipeline();
-                if ssa_fn.verify_ssa().is_ok() {
-                    stats.verified_fns += 1;
-                }
-                stats.phis_inserted += ssa_fn.stats.phis_inserted;
-                stats.constants_folded += ssa_fn.stats.constants_folded;
-                stats.branches_pruned += ssa_fn.stats.branches_pruned;
-                stats.gvn_eliminated += ssa_fn.stats.gvn_eliminated;
-                stats.licm_hoisted += ssa_fn.stats.licm_hoisted;
-                stats.bounds_elided += ssa_fn.stats.bounds_elided;
-                stats.dce_removed += ssa_fn.stats.dce_removed;
-                functions.push(ssa_fn);
-            }
+        let Item::Fn(f) = item else { continue };
+        if !f.type_params.is_empty() || f.tier == Tier::Gpu || f.memo {
+            continue;
         }
+        if let Some(mut body) = lowering.promoted(f) {
+            body.run_pipeline();
+            functions.push(body);
+        } else if let Ok((body, workers)) = lowering.lower_full(f, &mut par_counter) {
+            // Full lowering already ran its own pipeline, including slot promotion.
+            functions.push(body);
+            functions.extend(workers);
+        }
+    }
+    for ssa_fn in &functions {
+        stats.functions_lowered += 1;
+        stats.basic_blocks_built += ssa_fn.blocks.len();
+        if ssa_fn.verify_ssa().is_ok() {
+            stats.verified_fns += 1;
+        }
+        stats.phis_inserted += ssa_fn.stats.phis_inserted;
+        stats.constants_folded += ssa_fn.stats.constants_folded;
+        stats.branches_pruned += ssa_fn.stats.branches_pruned;
+        stats.gvn_eliminated += ssa_fn.stats.gvn_eliminated;
+        stats.licm_hoisted += ssa_fn.stats.licm_hoisted;
+        stats.bounds_elided += ssa_fn.stats.bounds_elided;
+        stats.dce_removed += ssa_fn.stats.dce_removed;
     }
 
     SsaModule {

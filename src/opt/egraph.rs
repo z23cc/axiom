@@ -1506,6 +1506,80 @@ fn hoist_pure_calls_in_expr(
     }
 }
 
+/// Move only a leading reduction: its first evaluation cannot pass a fault or effect.
+/// Keep the original local binding so later writes to it still reset each iteration.
+fn take_fixed_reduction(
+    body: &mut Block,
+    changes: &LoopChanges,
+    counter: &mut usize,
+) -> Option<Vec<Stmt>> {
+    let [Stmt::Let {
+        mutable: true,
+        name,
+        ty,
+        value: seed,
+        span,
+    }, Stmt::ForRange {
+        var,
+        start,
+        end,
+        body: inner,
+        ..
+    }, ..] = body.stmts.as_mut_slice()
+    else {
+        return None;
+    };
+    let [Stmt::Assign {
+        target: LValue::Var(target, _),
+        op: AssignOp::AddAssign | AssignOp::SubAssign,
+        value:
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            },
+        ..
+    }] = inner.stmts.as_mut_slice()
+    else {
+        return None;
+    };
+    let fixed = |e: &Expr| {
+        matches!(e, Expr::IntLit(..)) || matches!(e, Expr::Var(v, _) if !changes.vars.contains(v))
+    };
+    if inner.tail.is_some()
+        || name != target
+        || name == var
+        || !matches!(
+            ty,
+            None | Some(TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64)
+        )
+        || !matches!(seed, Expr::IntLit(..) | Expr::FloatLit(..))
+        || !fixed(start)
+        || !fixed(end)
+        || changes.vars.contains(receiver)
+        || (changes.in_place && !changes.single_names.contains(receiver))
+        || !matches!(method.as_str(), "get" | "get_unchecked")
+        || !matches!(args.as_slice(), [arg] if arg.mode == ParamMode::Read
+            && matches!(&arg.expr, Expr::Var(index, _) if index == &*var))
+    {
+        return None;
+    }
+
+    *counter += 1;
+    let tmp = format!("__licm_reduce_{}", *counter);
+    *target = tmp.clone();
+    let value = std::mem::replace(seed, Expr::Var(tmp.clone(), *span));
+    let init = Stmt::Let {
+        name: tmp,
+        mutable: true,
+        ty: ty.clone(),
+        value,
+        span: *span,
+    };
+    Some(vec![init, body.stmts.remove(1)])
+}
+
 fn hoist_pure_calls_in_block(
     blk: &mut Block,
     pure_fns: &BTreeMap<String, PureFn>,
@@ -1532,31 +1606,40 @@ fn hoist_pure_calls_in_block(
                 };
                 collect_loop_mutated_vars(body, &mut changes);
                 let mut hoisted = Vec::new();
-                let mut walk = |e: &mut Expr| {
-                    hoist_pure_calls_in_expr(e, &changes, pure_fns, &mut hoisted, counter)
-                };
-                for bs in &mut body.stmts {
-                    let next_always_runs = match bs {
-                        Stmt::Assign {
-                            target:
-                                LValue::Index { index: at, .. } | LValue::TableField { key: at, .. },
-                            value,
-                            ..
-                        } => {
-                            let _ = walk(at) && walk(value);
-                            false
-                        }
-                        // `+=` and `-=` can overflow.
-                        Stmt::Assign { op, value, .. } => walk(value) && *op == AssignOp::Assign,
-                        Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => walk(value),
-                        _ => false,
+                if let Some(reduction) = take_fixed_reduction(body, &changes, counter) {
+                    hoisted = reduction;
+                    *total_hoisted += 1;
+                } else {
+                    let mut walk = |e: &mut Expr| {
+                        hoist_pure_calls_in_expr(e, &changes, pure_fns, &mut hoisted, counter)
                     };
-                    if !next_always_runs {
-                        break;
+                    for bs in &mut body.stmts {
+                        let next_always_runs = match bs {
+                            Stmt::Assign {
+                                target:
+                                    LValue::Index { index: at, .. } | LValue::TableField { key: at, .. },
+                                value,
+                                ..
+                            } => {
+                                let _ = walk(at) && walk(value);
+                                false
+                            }
+                            // `+=` and `-=` can overflow.
+                            Stmt::Assign { op, value, .. } => {
+                                walk(value) && *op == AssignOp::Assign
+                            }
+                            Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                                walk(value)
+                            }
+                            _ => false,
+                        };
+                        if !next_always_runs {
+                            break;
+                        }
                     }
+                    *total_hoisted += hoisted.len();
                 }
                 if !hoisted.is_empty() {
-                    *total_hoisted += hoisted.len();
                     let sp = *span;
                     let statically_non_empty = matches!(
                         (&*start, &*end),
@@ -1630,9 +1713,6 @@ fn hoist_pure_calls_in_block(
 
 fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
     let pure_fns = collect_pure_scalar_fns(m);
-    if pure_fns.is_empty() {
-        return 0;
-    }
     let any_reads_container = pure_fns.values().any(|f| f.reads_container.contains(&true));
     let (mut counter, mut total) = (0, 0);
     for item in &mut m.items {
@@ -1643,6 +1723,13 @@ fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
                 } else {
                     BTreeSet::new()
                 };
+                // Protect preheader temporaries from source-level shadowing.
+                let mut names = BTreeSet::new();
+                collect_loop_mutated_vars(&f.body, &mut names);
+                names.extend(f.params.iter().map(|p| p.name.clone()));
+                if names.iter().any(|name| name.starts_with("__licm_")) {
+                    continue;
+                }
                 let (counter, total) = (&mut counter, &mut total);
                 hoist_pure_calls_in_block(&mut f.body, &pure_fns, &single_names, counter, total);
             }
@@ -1654,6 +1741,66 @@ fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
 #[cfg(test)]
 mod purity_tests {
     use super::*;
+
+    #[test]
+    fn only_invariant_vector_sums_move_under_the_nonempty_rounds_guard() {
+        for (before, index, after, expected) in [
+            ("", "j", "", 1),
+            ("", "j + k", "", 0),
+            ("", "j", "v.set(0, k);", 0),
+            ("let first = 1 / k;", "j", "", 0),
+        ] {
+            let source = format!(
+                "module m
+                 fn f(v: Vec<u64>, n: u64, rounds: u64) -> u64 {{
+                     let mut total: u64 = 0;
+                     for k in 0..rounds {{
+                         {before}
+                         let mut s: u64 = 0;
+                         for j in 0..n {{ s += v.get({index}); }}
+                         total += s;
+                         {after}
+                     }}
+                     total
+                 }}"
+            );
+            let mut module = crate::parser::parse_module(&source).unwrap();
+            assert_eq!(
+                hoist_pure_loop_invariant_calls(&mut module),
+                expected,
+                "{source}"
+            );
+            if expected == 0 {
+                continue;
+            }
+            let Item::Fn(f) = &module.items[0] else {
+                panic!("expected function f");
+            };
+            let Some(Stmt::If {
+                cond:
+                    Expr::Binary {
+                        op: BinOp::Lt,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                then_blk,
+                else_blk: None,
+                ..
+            }) = f.body.stmts.last()
+            else {
+                panic!("expected a nonempty range guard");
+            };
+            assert!(matches!(
+                then_blk.stmts.as_slice(),
+                [.., Stmt::ForRange { var: inner, .. }, Stmt::ForRange {
+                    var: outer, start: Expr::Var(lo, _), end: Expr::Var(hi, _), ..
+                }] if inner == "j" && outer == "k"
+                    && matches!(&**lhs, Expr::Var(name, _) if name == lo)
+                    && matches!(&**rhs, Expr::Var(name, _) if name == hi)
+            ));
+        }
+    }
 
     #[test]
     fn exclusions_propagate_through_cycles_and_nested_arguments() {

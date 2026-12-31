@@ -1,0 +1,13 @@
+module repeat_sum
+fn main() -> u64 {
+    let n = 1000000;
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n { v.push(i); }
+    let mut total = 0;
+    for k in 0..500 {
+        let mut sum = 0;
+        for j in 0..n { sum += v.get(j); }
+        total += sum;
+    }
+    total
+}

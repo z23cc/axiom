@@ -115,6 +115,51 @@ fn instructions(f: &SsaFn) -> impl Iterator<Item = &SsaInst> {
 }
 
 #[test]
+fn reentered_fill_requires_a_clear_on_every_entry_for_direct_stores() {
+    for (reset, direct) in [
+        ("", false),
+        ("if r == 0 { v.clear(); }", false),
+        ("v.clear();", true),
+    ] {
+        let module = parse_module(&format!(
+            "module reenter
+            fn fill() -> u64 {{
+                let mut v = Vec.with_capacity(64);
+                let mut total = 0;
+                for r in 0..4 {{
+                    {reset}
+                    for i in 0..64 {{ v.push(i +% r); }}
+                    total +%= v.sum();
+                }}
+                total
+            }}"
+        ))
+        .unwrap();
+        let Item::Fn(f) = &module.items[0] else {
+            panic!("expected function")
+        };
+        let (ssa, _) = SsaLowering::new(&module).lower_full(f, &mut 0).unwrap();
+        ssa.verify_ssa().unwrap();
+        let has_method = |name: &str| {
+            instructions(&ssa)
+                .any(|i| matches!(&i.op, SsaOp::MethodCall { method, .. } if method == name))
+        };
+        let stored = instructions(&ssa).any(|i| {
+            matches!(
+                i.op,
+                SsaOp::VecSet {
+                    unchecked: true,
+                    ..
+                }
+            )
+        });
+        assert_eq!(stored, direct, "{reset:?}\n{}", ssa.dump());
+        assert_eq!(has_method("__set_len"), direct, "{}", ssa.dump());
+        assert_eq!(has_method("push"), !direct, "{}", ssa.dump());
+    }
+}
+
+#[test]
 fn gvn_shares_permutations_without_materializing_another_tree() {
     for ty in ["i64", "u64"] {
         for op in ["+%", "*%", "|", "&", "^"] {

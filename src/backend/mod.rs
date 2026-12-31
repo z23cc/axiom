@@ -15,6 +15,7 @@ pub mod native_obj;
 pub(crate) mod strbuf_borrow;
 mod table;
 pub mod tier_split;
+mod vec_stream;
 pub mod worker;
 
 /// The runtime function that adds a value of type `ty` to the line of `Console.print`.

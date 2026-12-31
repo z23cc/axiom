@@ -1600,12 +1600,59 @@ static inline void ax_isort_u64(uint64_t* a, size_t lo, size_t hi) {
     }
 }
 
-// Stable LSD passes. Count all varying bytes in one scan, including for
-// narrow keys stored in 64-bit slots. Keep the in-place fallback on OOM.
+static void ax_radix_offsets(uint32_t* pos) {
+    uint32_t sum = 0;
+    for (unsigned k = 0; k < 256; ++k) {
+        uint32_t count = pos[k];
+        pos[k] = sum;
+        sum += count;
+    }
+}
+
+// When all high halves match, only the low halves need scratch space.
+// Alternate stable passes between packed scratch and the original slots.
+static int ax_radix_low32(uint64_t* a, size_t n, uint32_t diff) {
+    uint32_t* tmp = malloc(n * sizeof(*tmp));
+    if (!tmp) return 0;
+    uint64_t high = a[0] & UINT64_C(0xffffffff00000000);
+    uint32_t counts[4][256] = {{0}};
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t x = (uint32_t)a[i];
+        for (unsigned b = 0; b < 4; ++b)
+            ++counts[b][(uint8_t)(x >> (8 * b))];
+    }
+    int packed = 0;
+    for (unsigned b = 0; b < 4; ++b) {
+        unsigned shift = 8 * b;
+        if (!(uint8_t)(diff >> shift)) continue;
+        uint32_t* pos = counts[b];
+        ax_radix_offsets(pos);
+        if (packed) {
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t x = tmp[i];
+                a[pos[(uint8_t)(x >> shift)]++] = high | x;
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t x = (uint32_t)a[i];
+                tmp[pos[(uint8_t)(x >> shift)]++] = x;
+            }
+        }
+        packed = !packed;
+    }
+    if (packed) {
+        for (size_t i = 0; i < n; ++i) a[i] = high | tmp[i];
+    }
+    free(tmp);
+    return 1;
+}
+
+// Keep the in-place fallback on OOM.
 static int ax_radix_u64(uint64_t* a, size_t n) {
     uint64_t diff = 0;
     for (size_t i = 1; i < n; ++i) diff |= a[i] ^ a[0];
     if (!diff) return 1;
+    if (diff <= UINT32_MAX) return ax_radix_low32(a, n, (uint32_t)diff);
     uint64_t* tmp = malloc(n * sizeof(*tmp));
     if (!tmp) return 0;
 
@@ -1620,12 +1667,7 @@ static int ax_radix_u64(uint64_t* a, size_t n) {
         unsigned shift = 8 * b;
         if (!(uint8_t)(diff >> shift)) continue;
         uint32_t* pos = counts[b];
-        uint32_t sum = 0;
-        for (unsigned k = 0; k < 256; ++k) {
-            uint32_t count = pos[k];
-            pos[k] = sum;
-            sum += count;
-        }
+        ax_radix_offsets(pos);
         for (size_t i = 0; i < n; ++i) {
             uint64_t x = src[i];
             dst[pos[(uint8_t)(x >> shift)]++] = x;

@@ -792,7 +792,7 @@ pub fn link_llvm_ir_with_runtime_level(
     debug_info: bool,
 ) -> Result<(), String> {
     ensure_output_dir(out_bin)?;
-    link_llvm_file(ll_path, out_bin, opt_level, debug_info, None)
+    link_llvm_file(ll_path, out_bin, opt_level, debug_info, None, &[])
 }
 
 fn ensure_output_dir(out_bin: &Path) -> Result<(), String> {
@@ -821,6 +821,7 @@ fn link_llvm_file(
     opt_level: &str,
     debug_info: bool,
     emitted_ir: Option<&str>,
+    inputs: &[std::ffi::OsString],
 ) -> Result<(), String> {
     let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
         "/opt/homebrew/opt/llvm/bin/clang"
@@ -838,7 +839,7 @@ fn link_llvm_file(
         cmd.arg("-mcpu=native");
     }
     cmd.arg("-Wno-override-module").arg(ll_path);
-    cmd.arg(&archive);
+    cmd.args(inputs).arg(&archive);
     if cfg!(target_os = "macos") {
         // Native builds still own the IR. Only standalone links read it back.
         let link_metal = match emitted_ir {
@@ -894,7 +895,7 @@ pub fn compile_to_native_with_opt_level(
     keep_ll: bool,
     opt_level: &str,
 ) -> Result<NativeBuildResult, String> {
-    compile_native(m, proven_fns, out_bin, keep_ll, opt_level, None)
+    compile_native(m, proven_fns, out_bin, keep_ll, opt_level, None, &[])
 }
 
 pub fn compile_to_native_with_debug(
@@ -904,8 +905,27 @@ pub fn compile_to_native_with_debug(
     keep_ll: bool,
     debug_source: Option<&Path>,
 ) -> Result<NativeBuildResult, String> {
+    compile_with_inputs(m, proven_fns, out_bin, keep_ll, debug_source, &[])
+}
+
+pub(crate) fn compile_with_inputs(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+    keep_ll: bool,
+    debug_source: Option<&Path>,
+    inputs: &[std::ffi::OsString],
+) -> Result<NativeBuildResult, String> {
     let opt_level = if debug_source.is_some() { "-O2" } else { "-O3" };
-    compile_native(m, proven_fns, out_bin, keep_ll, opt_level, debug_source)
+    compile_native(
+        m,
+        proven_fns,
+        out_bin,
+        keep_ll,
+        opt_level,
+        debug_source,
+        inputs,
+    )
 }
 
 fn compile_native(
@@ -915,6 +935,7 @@ fn compile_native(
     keep_ll: bool,
     opt_level: &str,
     debug_source: Option<&Path>,
+    inputs: &[std::ffi::OsString],
 ) -> Result<NativeBuildResult, String> {
     let t0 = Instant::now();
     let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
@@ -929,6 +950,7 @@ fn compile_native(
         opt_level,
         debug_source.is_some(),
         Some(&llvm_ir),
+        inputs,
     )?;
 
     if !keep_ll {

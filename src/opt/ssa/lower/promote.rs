@@ -79,6 +79,7 @@ pub(super) fn optimize_full_ssa(
     }
     promote_multi_store_scalar_allocas(ssa, &simd_protected);
     if simd_loops.is_empty() {
+        cache_stable_vec_handle(ssa);
         ssa.run_full_ssa_pipeline();
         ssa.merge_linear_blocks();
     } else {
@@ -87,6 +88,76 @@ pub(super) fn optimize_full_ssa(
         ssa.run_proven_capacity_push_elision();
         ssa.run_value_range_propagation();
     }
+}
+
+/// A mut parameter points to the caller's slot. Only cache its handle, never the
+/// data pointer or length. A second mutable parameter could alias the slot.
+fn cache_stable_vec_handle(ssa: &mut SsaFn) {
+    let mut mutable = ssa
+        .param_modes
+        .iter()
+        .enumerate()
+        .filter(|(_, mode)| **mode == ParamMode::Mut);
+    let Some((index, _)) = mutable.next() else {
+        return;
+    };
+    if mutable.next().is_some() {
+        return;
+    }
+    let slot = ssa.params[index].2;
+    let mut loads = Vec::new();
+    for bb in &ssa.blocks {
+        if bb
+            .phis
+            .iter()
+            .any(|phi| phi.incoming.iter().any(|&(_, v)| v == slot))
+            || matches!(bb.term, Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == slot)
+        {
+            return;
+        }
+        for (pos, inst) in bb.insts.iter().enumerate() {
+            match &inst.op {
+                SsaOp::Load {
+                    ptr,
+                    ty: TypeExpr::Named(n),
+                } if *ptr == slot && matches!(n.as_str(), "Vec" | "Vec<u8>") => {
+                    loads.push((bb.id, pos));
+                }
+                // Passing the slot unchanged to this same body preserves the invariant.
+                SsaOp::Call { callee, args, .. }
+                    if callee == &ssa.name
+                        && args.iter().enumerate().all(|(i, &(mode, v))| {
+                            v != slot || (i == index && mode == ParamMode::Mut)
+                        }) => {}
+                op => {
+                    let mut escapes = false;
+                    op.visit_operands(|v| escapes |= v == slot);
+                    if escapes {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let Some(&(block, pos)) = loads.first() else {
+        return;
+    };
+    if loads.len() == 1 && block == ssa.entry {
+        return;
+    }
+    let mut handle = ssa.blocks[block].insts[pos].clone();
+    handle.id = ssa.next_val;
+    ssa.next_val += 1;
+    for (block, pos) in loads {
+        ssa.blocks[block].insts[pos].op = SsaOp::Copy(handle.id);
+    }
+    let entry = &mut ssa.blocks[ssa.entry].insts;
+    let after_params = entry
+        .iter()
+        .rposition(|i| matches!(i.op, SsaOp::Param(..) | SsaOp::ParamPtr(..)))
+        .unwrap()
+        + 1;
+    entry.insert(after_params, handle);
 }
 
 /// Scalar Replacement of Aggregates (SROA) for non-escaping local structs whose fields are all

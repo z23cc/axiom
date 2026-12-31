@@ -20,6 +20,7 @@ pub struct SsaX86Code {
     pub call_patches: Vec<(usize, String)>, // rel32 offset inside `bytes`
     pub ext_call_patches: Vec<(usize, String)>,
     pub loops_unrolled: usize,
+    pub loops_data_hoisted: usize,
     pub loops_vectorized: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
@@ -34,7 +35,7 @@ mod reduction;
 #[cfg(test)]
 mod reductions_tests;
 mod regalloc;
-mod unroll;
+pub(super) mod unroll;
 
 use enc::*;
 use regalloc::{allocate_x86_regs, X86RegAlloc};
@@ -209,6 +210,7 @@ fn emit_ssa_fn_x86_64_inner(
     let mut call_patches: Vec<(usize, String)> = Vec::new();
     let mut ext_call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
+    let mut loops_data_hoisted = 0usize;
     let mut loops_vectorized = 0usize;
     let mut f64_ops = 0usize;
 
@@ -686,12 +688,40 @@ fn emit_ssa_fn_x86_64_inner(
                         store_gpr(code, dst, rd);
                         return Some(());
                     }
-                    if *op == BinOp::Div && !is_signed && c > 0 && (c as u64).is_power_of_two() {
+                    if matches!(op, BinOp::Div | BinOp::Mod) && !is_signed {
+                        let d = c as u64;
                         let rn = mat_gpr(code, *lhs, RAX)?;
-                        let sh = (c as u64).trailing_zeros() as u8;
-                        emit_mov_rr(code, rd, rn);
-                        if sh > 0 {
-                            emit_sh_imm(code, 5, rd, sh);
+                        if d.is_power_of_two() {
+                            emit_mov_rr(code, rd, rn);
+                            if *op == BinOp::Mod {
+                                emit_mov_ri64(code, RCX, d - 1);
+                                emit_alu_rr(code, 0x21, rd, RCX);
+                            } else if d != 1 {
+                                emit_sh_imm(code, 5, rd, d.trailing_zeros() as u8);
+                            }
+                        } else {
+                            let magic = super::integer::Reciprocal::new(d);
+                            emit_mov_rr(code, RAX, rn);
+                            if magic.correct || *op == BinOp::Mod {
+                                emit_mov_rr(code, RCX, RAX);
+                            }
+                            emit_mov_ri64(code, RDX, magic.multiplier);
+                            code.extend_from_slice(&[0x48, 0xf7, 0xe2]); // MUL RDX
+                            if magic.correct {
+                                emit_mov_rr(code, RAX, RCX);
+                                emit_alu_rr(code, 0x29, RAX, RDX);
+                                emit_sh_imm(code, 5, RAX, 1);
+                                emit_alu_rr(code, 0x01, RDX, RAX);
+                            }
+                            emit_sh_imm(code, 5, RDX, magic.shift as u8);
+                            if *op == BinOp::Mod {
+                                emit_mov_ri64(code, RAX, d);
+                                emit_imul_rr(code, RDX, RAX);
+                                emit_alu_rr(code, 0x29, RCX, RDX);
+                                emit_mov_rr(code, rd, RCX);
+                            } else {
+                                emit_mov_rr(code, rd, RDX);
+                            }
                         }
                         store_gpr(code, dst, rd);
                         return Some(());
@@ -1191,7 +1221,22 @@ fn emit_ssa_fn_x86_64_inner(
                         Some(c) => c >= 4,
                         None => lim_reg_opt.is_some(),
                     };
-                    if can_unroll {
+                    let fill = super::vec_stream::pure_fill(
+                        ssa,
+                        plan.header,
+                        &plan.body_chain,
+                        &const_ints,
+                        &const_floats,
+                    )
+                    .filter(|_| const_lim.is_none_or(|n| n >= 8));
+                    if let Some((vec, fill)) = fill {
+                        let handle = mat_gpr(&mut code, vec, RAX)?;
+                        let limit = mat_gpr(&mut code, plan.limit_val, RDX)?;
+                        emit_fill(&mut code, fill, handle, iv_reg, limit);
+                        loops_data_hoisted += 1;
+                        loops_unrolled += 1;
+                        loops_vectorized += 1;
+                    } else if can_unroll {
                         let mut j_skip1 = None;
                         if let Some(c) = const_lim {
                             emit_mov_ri64(&mut code, RDX, (c - 4) as u64);
@@ -1207,10 +1252,56 @@ fn emit_ssa_fn_x86_64_inner(
                         code.extend_from_slice(&[0x0f, 0x80 | CC_A, 0, 0, 0, 0]);
                         let j_skip2 = code.len() - 4;
 
+                        let stream = super::vec_stream::stable_data(
+                            ssa,
+                            plan.header,
+                            &plan.body_chain,
+                            plan.iv_phi,
+                        );
+                        if let Some(vec) = stream {
+                            loops_data_hoisted += 1;
+                            let handle = mat_gpr(&mut code, vec, RAX)?;
+                            emit_load_mem_off(&mut code, RSI, handle, 0);
+                            // LEA RSI, [RSI + iv*8]. R12 as index requires REX.X.
+                            code.extend_from_slice(&[
+                                rex(true, RSI, iv_reg, RSI),
+                                0x8d,
+                                modrm(0, RSI, 4),
+                                modrm(3, iv_reg, RSI),
+                            ]);
+                        }
                         let unroll_top = code.len();
-                        for _copy in 0..4 {
+                        for lane in 0..4 {
                             for &lb in &plan.body_chain {
                                 for inst in &ssa.blocks[lb].insts {
+                                    if stream.is_some() {
+                                        match inst.op {
+                                            SsaOp::VecGet { .. } => {
+                                                if let Some(&dst) = loc_of.get(&inst.id) {
+                                                    let rd = if let PhysLoc::Gpr(r) = dst {
+                                                        r
+                                                    } else {
+                                                        RAX
+                                                    };
+                                                    emit_load_mem_off(&mut code, rd, RSI, lane * 8);
+                                                    store_gpr(&mut code, dst, rd);
+                                                }
+                                                continue;
+                                            }
+                                            SsaOp::VecSet { val, .. } => {
+                                                let src =
+                                                    if let Some(&bits) = const_floats.get(&val) {
+                                                        emit_mov_ri64(&mut code, RAX, bits);
+                                                        RAX
+                                                    } else {
+                                                        mat_gpr(&mut code, val, RAX)?
+                                                    };
+                                                emit_store_mem_off(&mut code, RSI, lane * 8, src);
+                                                continue;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                     emit_inst(
                                         &mut code,
                                         &mut call_patches,
@@ -1220,6 +1311,9 @@ fn emit_ssa_fn_x86_64_inner(
                                 }
                             }
                             emit_phi_moves(&mut code, plan.latch, plan.header)?;
+                        }
+                        if stream.is_some() {
+                            emit_alu_ri32(&mut code, 0, RSI, 32);
                         }
                         if let Some(c) = const_lim {
                             emit_mov_ri64(&mut code, RDX, (c - 4) as u64);
@@ -1357,6 +1451,7 @@ fn emit_ssa_fn_x86_64_inner(
         call_patches,
         ext_call_patches,
         loops_unrolled,
+        loops_data_hoisted,
         loops_vectorized,
         regs_allocated: loc_of.len(),
         reused_regs,

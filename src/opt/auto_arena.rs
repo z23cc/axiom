@@ -47,7 +47,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
         })
         .collect();
     let sharing = graph.calls_that_share_memory();
-    let promote_loops = |f: &mut FnDef| {
+    let process_loops = |f: &mut FnDef, pass| {
         if f.tier == Tier::Gpu
             || !f.type_params.is_empty()
             || f.memo
@@ -60,7 +60,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
         let mut outer_tys = params
             .map(|p| (p.name.clone(), Some(p.ty.clone())))
             .collect();
-        promote_loop_arenas_in_block(&mut f.body, &mut outer_tys, &sharing, false)
+        process_loop_block(&mut f.body, &mut outer_tys, pass, false)
     };
     let mut promoted = 0usize;
     // The functions with one arena for everything, as they were without it.
@@ -77,7 +77,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             wrap_fn_in_auto_arena(f);
             1
         } else {
-            promote_loops(f)
+            process_loops(f, LoopPass::Promote(&sharing))
         };
         if added > 0 {
             changed.insert(f.name.clone());
@@ -93,7 +93,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             if bodies.contains_key(&f.name) && is_unsafe(f.body.span) {
                 f.body = bodies.remove(&f.name).expect("just found");
                 removed += 1;
-                promoted += promote_loops(f);
+                promoted += process_loops(f, LoopPass::Promote(&sharing));
             } else {
                 removed += remove_loop_arenas(&mut f.body, &is_unsafe);
             }
@@ -102,6 +102,16 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             break;
         }
         promoted -= removed;
+    }
+    // Only widen the lifetime of an iteration arena after escape verification.
+    if promoted > 0 {
+        for item in &mut m.items {
+            if let Item::Fn(f) = item {
+                if changed.contains(&f.name) {
+                    process_loops(f, LoopPass::Reuse);
+                }
+            }
+        }
     }
     promoted
 }
@@ -863,10 +873,16 @@ fn scan_loop_iter_expr(
     }
 }
 
-fn promote_loop_arenas_in_block(
+#[derive(Clone, Copy)]
+enum LoopPass<'a> {
+    Promote(&'a BTreeSet<String>),
+    Reuse,
+}
+
+fn process_loop_block(
     blk: &mut Block,
     outer_tys: &mut BTreeMap<String, Option<TypeExpr>>,
-    sharing: &BTreeSet<String>,
+    pass: LoopPass<'_>,
     in_arena: bool,
 ) -> usize {
     // Straight-line code needs no local type map. Declarations after the
@@ -893,18 +909,12 @@ fn promote_loop_arenas_in_block(
                 then_blk, else_blk, ..
             } => {
                 for branch in std::iter::once(then_blk).chain(else_blk) {
-                    promoted += promote_loop_arenas_in_block(
-                        branch,
-                        &mut outer_tys.clone(),
-                        sharing,
-                        in_arena,
-                    );
+                    promoted += process_loop_block(branch, &mut outer_tys.clone(), pass, in_arena);
                 }
                 continue;
             }
             Stmt::Arena { body, .. } => {
-                promoted +=
-                    promote_loop_arenas_in_block(body, &mut outer_tys.clone(), sharing, true);
+                promoted += process_loop_block(body, &mut outer_tys.clone(), pass, true);
                 continue;
             }
             Stmt::ForRange {
@@ -919,7 +929,11 @@ fn promote_loop_arenas_in_block(
         if let Some(var) = index {
             inner.insert(var.into(), Some(TypeExpr::U64));
         }
-        promoted += promote_loop_arenas_in_block(body, &mut inner, sharing, in_arena);
+        promoted += process_loop_block(body, &mut inner, pass, in_arena);
+        let LoopPass::Promote(sharing) = pass else {
+            scratch::reuse_vector(stmt, outer_tys, true);
+            continue;
+        };
         if body.tail.is_some() {
             continue;
         }
@@ -942,12 +956,16 @@ fn promote_loop_arenas_in_block(
                 span,
             });
             promoted += 1;
+        } else if !in_arena {
+            // Nested numeric fills can pass the scratch proof even when
+            // the general arena scan rejects the inner loop.
+            scratch::reuse_vector(stmt, outer_tys, false);
         }
     }
     promoted
 }
 
-/// Takes away what `promote_loop_arenas_in_block` added to the loops at the places that `is_unsafe`.
+/// Takes away what `process_loop_block` added to the loops at the places that `is_unsafe`.
 /// Returns how many these were.
 fn remove_loop_arenas(blk: &mut Block, is_unsafe: &impl Fn(Span) -> bool) -> usize {
     let mut removed = 0usize;

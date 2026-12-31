@@ -15,6 +15,10 @@ impl Bytes {
         Bytes { data: Vec<u8>.new() }
     }
 
+    pub fn zeroed(n: u64) -> Bytes {
+        Bytes { data: Vec<u8>.zeroed(n) }
+    }
+
     pub fn with_capacity(n: u64) -> Bytes {
         Bytes { data: Vec<u8>.with_capacity(n) }
     }

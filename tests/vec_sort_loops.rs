@@ -40,6 +40,24 @@ fn unsigned_sort_across_the_radix_threshold() {
 }
 
 #[test]
+fn unsigned_sort_with_a_shared_high_word() {
+    // Repeated keys with three or four varying bytes exercise both pass parities.
+    for high in [0, 0xdead_beef_0000_0000] {
+        for mask in [0xff00_ffff, 0xffff_ffff] {
+            check_sort(
+                (0..2048u64)
+                    .map(|i| high | (((i % 997) * 0x9e37_79b9) & mask))
+                    .collect(),
+            );
+        }
+    }
+    // Only the last key differs in the high word and must sort first.
+    let mut values = vec![1 << 63; 2048];
+    values.push(u32::MAX as u64);
+    check_sort(values);
+}
+
+#[test]
 fn repeated_and_narrow_unsigned_keys() {
     check_sort(vec![u64::MAX; 2048]);
     check_sort((0..4097).rev().map(|i| i % 17).collect());

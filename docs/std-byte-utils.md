@@ -55,6 +55,8 @@ it at its byte offset on every backend.
 
 ## Zero-filled buffers
 
+Use `Bytes.zeroed(n)` for a buffer ready for `crc32c()`, `to_base64()` or `sha256()`. It wraps a zero-filled byte vector without a copy.
+
 Use `Vec<u8>.zeroed(n)` for a writable buffer of `n` bytes or `Vec.zeroed(n)` for `n` unsigned 64-bit elements. Both start at length `n`. A subsequent `push` appends at index `n`. Use `with_capacity(n)` when the initial length should be zero.
 
 Native heap vectors use `calloc`, so the OS can defer backing untouched pages. Arena allocations explicitly clear reused storage. Reading or writing every page can still cost time proportional to the buffer size.

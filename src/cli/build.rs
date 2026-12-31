@@ -8,7 +8,7 @@ use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
 use crate::codegen_arm64::compile_to_arm64_fast;
-use crate::codegen_llvm::compile_to_native_with_debug;
+use crate::codegen_llvm::compile_with_inputs;
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_input};
 use crate::durable_sqlite::SqliteStore;
@@ -255,6 +255,44 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             } else {
                 target.unwrap_or_else(|| "native".into())
             };
+            let mut inputs = Vec::new();
+            if let Some(object) = flag_val(args, "--link-object") {
+                let path = Path::new(&object);
+                if !matches!(path.extension().and_then(|s| s.to_str()), Some("o" | "a"))
+                    || !path.is_file()
+                {
+                    eprintln!("--link-object requires an existing .o or .a file");
+                    process::exit(2);
+                }
+                // Absolute paths cannot be interpreted as Clang options or response files.
+                inputs.push(
+                    std::path::absolute(path)
+                        .unwrap_or_else(|e| {
+                            eprintln!("--link-object: {e}");
+                            process::exit(2);
+                        })
+                        .into_os_string(),
+                );
+            }
+            if let Some(lib) = flag_val(args, "--link-lib") {
+                if lib.is_empty()
+                    || !lib
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-+.".contains(&b))
+                {
+                    eprintln!("--link-lib requires a library name");
+                    process::exit(2);
+                }
+                inputs.push(format!("-l{lib}").into());
+            }
+            if !inputs.is_empty()
+                && (target != "native" || cert_flag || args.iter().any(|a| a == "--emit-ssa"))
+            {
+                eprintln!(
+                    "extra linker inputs require a native build without --cert or --emit-ssa"
+                );
+                process::exit(2);
+            }
             let signing_key = key_arg(args, "--sign-key")
                 .map(|bytes| ed25519_dalek::SigningKey::from_bytes(&bytes));
             if signing_key.is_some() && !cert_flag {
@@ -477,12 +515,13 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let embed_debug = args.iter().any(|a| a == "--debug");
             let run_after = args.iter().any(|a| a == "--run");
 
-            match compile_to_native_with_debug(
+            match compile_with_inputs(
                 &ws.merged,
                 &proven,
                 &out_bin,
                 emit_ll,
                 embed_debug.then_some(path),
+                &inputs,
             ) {
                 Ok(res) => {
                     println!(

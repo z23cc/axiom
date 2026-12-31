@@ -32,6 +32,7 @@ struct State {
     revision: u64,
     index: Arc<Index>,
     versions: Vec<u64>,
+    other: Arc<BTreeMap<String, (String, u64)>>,
 }
 
 // Body edits preserve module names, function locations and version slots.
@@ -50,13 +51,16 @@ struct Function {
 }
 
 impl Index {
-    fn lookup(&self, name: &str) -> Option<(&str, &Function)> {
-        let key = match name.rsplit_once("::") {
+    fn canonical<'a>(&self, name: &'a str) -> &'a str {
+        match name.rsplit_once("::") {
             Some((owner, function)) if owner == self.entry_module => function,
             _ => name,
-        };
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<(&str, &Function)> {
         self.functions
-            .get_key_value(key)
+            .get_key_value(self.canonical(name))
             .map(|(k, f)| (k.as_str(), f))
     }
 
@@ -154,6 +158,10 @@ impl Snapshot {
             .collect()
     }
 
+    pub(super) fn other_writes(&self) -> &BTreeMap<String, (String, u64)> {
+        &self.0.other
+    }
+
     pub(super) fn from_checkpoint(
         entry: String,
         files: BTreeMap<String, String>,
@@ -161,11 +169,22 @@ impl Snapshot {
         revision: u64,
         test_revision: Option<u64>,
         versions: BTreeMap<String, u64>,
+        other: BTreeMap<String, (String, u64)>,
     ) -> Result<Self, String> {
         if inline && (entry != INLINE_ENTRY || files.len() != 1) {
             return Err("invalid inline checkpoint file set".into());
         }
-        let last_write = versions.values().copied().max().unwrap_or(0);
+        if other.iter().any(|(key, (path, rev))| {
+            versions.contains_key(key) || !files.contains_key(path) || *rev == 0 || *rev > revision
+        }) {
+            return Err("invalid declaration history".into());
+        }
+        let last_write = versions
+            .values()
+            .chain(other.values().map(|(_, rev)| rev))
+            .copied()
+            .max()
+            .unwrap_or(0);
         if last_write > revision || test_revision != (revision > last_write).then_some(revision) {
             return Err("checkpoint versions do not match revision".into());
         }
@@ -189,6 +208,7 @@ impl Snapshot {
                 .ok_or("invalid function slot")? = version;
         }
         state.revision = revision;
+        state.other = Arc::new(other);
         Ok(snapshot)
     }
 
@@ -246,6 +266,7 @@ impl Snapshot {
             digest: index.digest(&files),
             files,
             revision: 0,
+            other: Default::default(),
             versions: vec![0; index.functions.len()],
             index: Arc::new(index),
         };
@@ -270,27 +291,36 @@ impl Snapshot {
         files: BTreeMap<String, String>,
         writes: &BTreeSet<String>,
         adds_function: bool,
+
+        declarations: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
         if !self.files().keys().eq(files.keys()) {
             return Err("edits cannot change the workspace file set".into());
         }
         let revision = self.revision().checked_add(1).ok_or("revision overflow")?;
-        if adds_function {
-            // Appending in the entry shifts the slots of files ordered after it.
-            let mut versions = self.canonical_versions();
-            for name in writes {
-                versions.insert(name.clone(), revision);
+        if adds_function || !declarations.is_empty() {
+            let mut next = Self::build(self.entry().into(), files, self.is_inline())?;
+            let state = Arc::get_mut(&mut next.0).expect("fresh snapshot");
+            state.revision = revision;
+            let mut other = self.other_writes().clone();
+            other.retain(|key, _| !state.index.functions.contains_key(key));
+            for (key, path) in declarations {
+                if state.index.functions.contains_key(key) {
+                    other.remove(key);
+                } else {
+                    other.insert(key.clone(), (path.clone(), revision));
+                }
             }
-            let mut expanded = Self::from_checkpoint(
-                self.entry().to_owned(),
-                files,
-                self.is_inline(),
-                revision,
-                None,
-                versions,
-            )?;
-            expanded.1 = Arc::clone(&self.1);
-            return Ok(expanded);
+            for (key, function) in &state.index.functions {
+                state.versions[function.slot] = if writes.contains(key) {
+                    revision
+                } else {
+                    self.version(key).ok_or("unexpected new function")?
+                };
+            }
+            state.other = Arc::new(other);
+            next.1 = Arc::clone(&self.1);
+            return Ok(next);
         }
         let mut versions = self.0.versions.clone();
         // A write counts even if it restores earlier source bytes.
@@ -307,6 +337,7 @@ impl Snapshot {
             files,
             revision,
             index: Arc::clone(&self.0.index),
+            other: self.0.other.clone(),
             versions,
         };
         Ok(Self(Arc::new(state), Arc::clone(&self.1)))
@@ -368,7 +399,21 @@ impl Snapshot {
                 });
             }
         }
+        for (symbol, (path, revision)) in self.other_writes() {
+            if *revision > since {
+                changes.push(SymbolWrite {
+                    symbol: symbol.clone(),
+                    path: path.clone(),
+                    revision: *revision,
+                });
+            }
+        }
+        changes.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         Ok(changes)
+    }
+
+    pub(super) fn canonical<'a>(&self, name: &'a str) -> &'a str {
+        self.0.index.canonical(name)
     }
 
     /// Canonical function key and owning file path.

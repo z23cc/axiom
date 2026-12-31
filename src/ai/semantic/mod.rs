@@ -5,6 +5,7 @@
 mod checkpoint;
 mod holes;
 mod impact;
+mod items;
 pub mod protocol;
 mod reads;
 #[cfg(unix)]
@@ -34,6 +35,7 @@ struct Head {
     snapshot: Snapshot,
     cache: Arc<IncrementalDb>,
     barriers: holes::Barriers,
+    last_structure: u64,
 }
 
 type Files = BTreeMap<String, String>;
@@ -56,6 +58,7 @@ pub struct Transaction {
     reads: BTreeSet<String>,
     writes: BTreeSet<String>,
     fills: BTreeMap<String, BTreeSet<String>>,
+    declarations: BTreeMap<String, String>,
     operations: Vec<Edit>,
     draft: Option<Draft>,
 }
@@ -124,7 +127,7 @@ fn validated(
     let fill = edits
         .iter()
         .any(|edit| matches!(edit.op, PatchOp::FillHole { .. }));
-    let cache_hits = validate_graph(&before, &after, &mut cache, fill)?;
+    let cache_hits = validate_graph(&before, &after, &mut cache, fill, false)?;
     Ok(Draft {
         files,
         cache: Arc::new(cache),
@@ -156,6 +159,7 @@ impl Workspace {
                 snapshot,
                 cache: Arc::new(cache),
                 barriers: Default::default(),
+                last_structure: 0,
             }),
         })
     }
@@ -175,6 +179,7 @@ impl Workspace {
             reads: BTreeSet::new(),
             writes: BTreeSet::new(),
             fills: BTreeMap::new(),
+            declarations: BTreeMap::new(),
             operations: Vec::new(),
             draft: None,
         }
@@ -271,6 +276,18 @@ impl Transaction {
         if current.snapshot.revision() == self.base_revision() {
             return Ok(None);
         }
+        // A declaration can change name resolution even for untouched bodies.
+        if !self.declarations.is_empty() || current.last_structure > self.base_revision() {
+            return Err(CommitError::Conflict {
+                symbol: self
+                    .declarations
+                    .keys()
+                    .next()
+                    .or_else(|| self.writes.first())
+                    .cloned()
+                    .unwrap_or_default(),
+            });
+        }
         // New declarations can change name resolution even for untouched callers.
         if self.adds_function() || !self.base.snapshot.same_namespace(&current.snapshot) {
             return Err(CommitError::StaleHead {
@@ -308,9 +325,19 @@ impl Transaction {
             .ok_or(CommitError::Empty)?;
         let snapshot = current
             .snapshot
-            .next(draft.files, &self.writes, self.adds_function())
+            .next(
+                draft.files,
+                &self.writes,
+                self.adds_function(),
+                &self.declarations,
+            )
             .map_err(CommitError::Rejected)?;
         Ok(Head {
+            last_structure: if self.declarations.is_empty() {
+                current.last_structure
+            } else {
+                snapshot.revision()
+            },
             snapshot,
             cache: draft.cache,
             barriers: self.next_barriers(current),
@@ -344,9 +371,15 @@ impl Transaction {
                 return Ok((key.as_str(), snapshot.entry()));
             }
         }
-        snapshot
-            .resolve(name)
-            .ok_or_else(|| format!("unknown function '{name}'"))
+        let key = snapshot.canonical(name);
+        // A declaration can change only once per draft, so its presence
+        // toggles whether the base function exists.
+        let base = snapshot.resolve(key);
+        match (base, self.declarations.get_key_value(key)) {
+            (None, Some((key, path))) if !key.starts_with("test:") => Ok((key, path)),
+            (Some(found), None) => Ok(found),
+            _ => Err(format!("unknown function '{name}'")),
+        }
     }
 
     /// Pin the named implementation, including edits that restore its original text.
@@ -373,7 +406,7 @@ impl Transaction {
         files.insert(path.clone(), source);
         let after = Program::load_virtual(base.entry(), &files)?;
         let mut cache = IncrementalDb::new();
-        let cache_hits = validate_graph(&before, &after, &mut cache, false)?;
+        let cache_hits = validate_graph(&before, &after, &mut cache, false, false)?;
         self.draft = Some(Draft {
             files,
             cache: Arc::new(cache),
@@ -389,7 +422,8 @@ impl Transaction {
     /// Failed operations leave the draft, write set and replay log unchanged.
     pub fn patch(&mut self, op: PatchOp) -> Result<(), String> {
         if self.adds_function()
-            || matches!(op, PatchOp::AddFn { .. }) && !self.operations.is_empty()
+            || matches!(op, PatchOp::AddFn { .. })
+                && (!self.operations.is_empty() || !self.declarations.is_empty())
         {
             return Err("AddFn must be the only edit in a transaction".into());
         }

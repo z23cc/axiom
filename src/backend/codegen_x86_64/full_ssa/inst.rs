@@ -836,44 +836,61 @@ impl X86Emitter {
                 idx,
                 unchecked,
                 ..
-            } => {
-                if *unchecked {
-                    self.emit_load_val_word_r11(layout, *vec_val, 0);
-                    self.emit_load_val_word_rcx(layout, *idx, 0);
-                    self.emit(&[0x4d, 0x8b, 0x1b]); // MOV R11, [R11] (AxVec.data)
-                    self.emit(&[0x49, 0x8b, 0x04, 0xcb]); // MOV RAX, [R11 + RCX*8]
-                } else {
-                    self.emit_x86_c_runtime_call(
-                        "axiom_vec_get",
-                        &[*vec_val, *idx],
-                        layout,
-                        false,
-                        None,
-                    )?;
-                }
-                self.emit_store_val_word_rax(layout, inst.id, 0);
             }
-            SsaOp::VecSet {
+            | SsaOp::VecSet {
                 vec_val,
                 idx,
-                val,
                 unchecked,
                 ..
             } => {
-                if *unchecked {
-                    self.emit_load_val_word_r11(layout, *vec_val, 0);
-                    self.emit_load_val_word_rcx(layout, *idx, 0);
-                    self.emit_load_val_word_rax(layout, *val, 0);
-                    self.emit(&[0x4d, 0x8b, 0x1b]); // MOV R11, [R11]
-                    self.emit(&[0x49, 0x89, 0x04, 0xcb]); // MOV [R11 + RCX*8], RAX
-                } else {
-                    self.emit_x86_c_runtime_call(
-                        "axiom_vec_set",
-                        &[*vec_val, *idx, *val],
-                        layout,
-                        false,
-                        None,
-                    )?;
+                let value = match &inst.op {
+                    SsaOp::VecSet { val, .. } => Some(*val),
+                    _ => None,
+                };
+                self.emit_load_val_word_r11(layout, *vec_val, 0);
+                self.emit_load_val_word_rcx(layout, *idx, 0);
+                let guard = (!*unchecked).then(|| {
+                    self.emit(&[0x4d, 0x85, 0xdb, 0x0f, 0x84]); // TEST R11, R11 / JZ
+                    let null = self.code.len();
+                    self.emit_i32(0);
+                    self.emit(&[0x49, 0x3b, 0x4b, 0x08, 0x0f, 0x83]); // CMP RCX, [R11 + 8] / JAE
+                    let bounds = self.code.len();
+                    self.emit_i32(0);
+                    (null, bounds)
+                });
+                if let Some(val) = value {
+                    self.emit_load_val_word_rax(layout, val, 0);
+                }
+                self.emit(&[0x4d, 0x8b, 0x1b]); // MOV R11, [R11] (data)
+                let op = if value.is_some() { 0x89 } else { 0x8b };
+                self.emit(&[0x49, op, 0x04, 0xcb]); // MOV between RAX and [R11 + RCX*8]
+                if let Some((null, bounds)) = guard {
+                    let done = self.emit_jmp_placeholder();
+                    let slow = self.code.len();
+                    self.patch_rel32(null, slow);
+                    self.patch_rel32(bounds, slow);
+                    // Keep the runtime's index and length diagnostics on failure.
+                    if let Some(val) = value {
+                        self.emit_x86_c_runtime_call(
+                            "axiom_vec_set",
+                            &[*vec_val, *idx, val],
+                            layout,
+                            false,
+                            None,
+                        )?;
+                    } else {
+                        self.emit_x86_c_runtime_call(
+                            "axiom_vec_get",
+                            &[*vec_val, *idx],
+                            layout,
+                            false,
+                            None,
+                        )?;
+                    }
+                    self.patch_rel32(done, self.code.len());
+                }
+                if value.is_none() {
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
                 }
             }
             SsaOp::VecLen { vec_val, .. } => {

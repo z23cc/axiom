@@ -3,11 +3,14 @@ use crate::ast::Item;
 use crate::ssa::{SsaLowering, SsaOp};
 
 // The mandatory SSE2 prefix precedes an optional REX byte for extended registers.
-fn has_sse2(bytes: &[u8], prefix: u8, opcode: u8) -> bool {
-    bytes.windows(3).any(|w| w == [prefix, 0x0f, opcode])
-        || bytes
-            .windows(4)
-            .any(|w| w[0] == prefix && w[1] & 0xf0 == 0x40 && w[2..] == [0x0f, opcode])
+fn has_reduction_op(bytes: &[u8], prefix: u8, opcode: u8, has_fill: bool) -> bool {
+    bytes.windows(4).any(|w| {
+        // IV fills advance XMM0..3 by XMM4. Those PADDQs do not accumulate a sum.
+        w[..3] == [prefix, 0x0f, opcode]
+            && !(has_fill && opcode == 0xd4 && matches!(w[3], 0xc4 | 0xcc | 0xd4 | 0xdc))
+    }) || bytes
+        .windows(4)
+        .any(|w| w[0] == prefix && w[1] & 0xf0 == 0x40 && w[2..] == [0x0f, opcode])
 }
 
 fn check_kernel(source: &str, vectorized: bool) {
@@ -33,11 +36,17 @@ fn check_kernel(source: &str, vectorized: bool) {
             "missing unchecked load in {path}: {source}"
         );
         let code = emit_ssa_fn_x86_64_obj(&ssa).unwrap_or_else(|| panic!("{path}: {source}"));
-        let paddq = has_sse2(&code.bytes, 0x66, 0xd4);
-        let movdqu = has_sse2(&code.bytes, 0xf3, 0x6f);
+        // Only the first store in each fill loop is MOVDQU [RSI], XMM0.
+        let fills = code
+            .bytes
+            .windows(4)
+            .filter(|w| *w == [0xf3, 0x0f, 0x7f, 0x06])
+            .count();
+        let paddq = has_reduction_op(&code.bytes, 0x66, 0xd4, fills != 0);
+        let movdqu = has_reduction_op(&code.bytes, 0xf3, 0x6f, fills != 0);
         assert_eq!(
             (code.loops_vectorized, paddq, movdqu),
-            (usize::from(vectorized), vectorized, vectorized),
+            (fills + usize::from(vectorized), vectorized, vectorized),
             "(vectorized loops, PADDQ, MOVDQU) for {path}: {source}"
         );
     }

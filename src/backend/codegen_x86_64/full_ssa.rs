@@ -150,6 +150,27 @@ impl X86Emitter {
                 continue;
             }
 
+            if let Some((base, iv, limit, fill)) = crate::backend::vec_stream::full_fill(
+                ssa,
+                bb.id,
+                &layout.const_ints,
+                &layout.val_types,
+            ) {
+                self.emit_load_val_word_r11(&layout, base, 0);
+                self.emit_load_val_word_rcx(&layout, iv, 0);
+                self.emit_load_val_word_rax(&layout, limit, 0);
+                crate::backend::codegen_ssa_x86_64::unroll::emit_fill(
+                    &mut self.code,
+                    fill,
+                    11,
+                    1,
+                    0,
+                );
+                self.emit_mov_rr(0, 1);
+                self.emit_store_val_word_rax(&layout, iv, 0);
+                self.simd_loops_vectorized += 1;
+            }
+
             // Detect direct self-recursive tail call (TCO)
             let tco_call_args: Option<Vec<(ParamMode, ValueId)>> =
                 if memo_ptr.is_none() && total_param_words <= 6 {

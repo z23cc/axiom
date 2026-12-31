@@ -172,7 +172,7 @@ pub fn check_arguments(schema: &Value, args: &Value) -> Result<(), String> {
     if let Some(key) = missing {
         return Err(format!("the argument '{key}' is missing"));
     }
-    let places = ["source", "file", "root"];
+    let places = ["source", "file", "root", "entry"];
     let places: Vec<&str> = places
         .into_iter()
         .filter(|p| known.contains_key(*p))

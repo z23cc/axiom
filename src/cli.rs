@@ -36,6 +36,7 @@ Build & Run
                      [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi]
                      [--cert [--sign-key seed.bin]] [-o out]
                      [--emit-ssa] [--emit-llvm] [--run]
+                     [--link-object file.o|file.a] [--link-lib name] (native only)
   axiom test         <file.ax|dir> [--jit] [--incremental]
   axiom fmt          <file.ax>
   axiom pkg          <dir> [--json]
@@ -90,7 +91,7 @@ AI Agent Tools
                      [--iters 50000] [--fast] [--write] [--json]
   axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
-  axiom mcp
+  axiom mcp          [--allow-tests]
   axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests] [--require-tests]
 
 Bench & Sim
@@ -186,9 +187,11 @@ pub fn run() {
             ("sessions", _) => serve_sessions(&args[2..]),
             #[cfg(unix)]
             ("worker", Some("semantic-test")) => crate::ai::semantic::runner::serve(),
-            ("mcp", _) => acp::run_mcp_stdio_server(),
+            ("mcp", _) => acp::run_mcp_stdio_server(args[2..].iter().any(|a| a == "--allow-tests")),
             ("lsp", _) => lsp::run_lsp_stdio_server(),
-            (_, Some("mcp")) => acp::run_mcp_worker(),
+            (_, Some("mcp")) => {
+                acp::run_mcp_worker(args.get(5).is_some_and(|a| a == "--allow-tests"))
+            }
             (_, Some("audit-diff")) => acp::run_audit_diff_worker(),
             (_, Some("daemon")) => crate::daemon::run_worker(args.get(5).map(Path::new)),
             (_, Some("studio")) => studio::run_worker(),

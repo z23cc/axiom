@@ -280,7 +280,7 @@ impl Worker {
             channel.set_write_timeout(Some(Duration::from_secs(10)))?;
             let mut command = Command::new(std::env::current_exe()?);
             let server = std::process::id().to_string();
-            let files = Scratch::new().map_err(io::Error::other)?;
+            let files = Scratch::for_worker().map_err(io::Error::other)?;
             command.args(["worker", &server]).arg(files.path());
             command.args(&self.args);
             let group = Group::start(command, OwnedFd::from(theirs).into(), files)?;

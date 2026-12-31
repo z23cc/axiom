@@ -380,6 +380,7 @@ fn function_or_method(used: String) -> (bool, String) {
 pub(super) enum EditScope {
     Entry,
     Graph,
+    Declarations,
 }
 
 /// Find a changed promise across the joined graph. Body edits keep item order, and
@@ -392,16 +393,36 @@ pub(super) fn changed_promise(before: &Loaded, after: &Loaded, scope: EditScope)
     // Only fixed-declaration graph edits can directly modify imported bodies.
     let (old, new) = match scope {
         EditScope::Entry => (before.own_items(), after.own_items()),
-        EditScope::Graph => (whole, after.whole().items.as_slice()),
+        EditScope::Graph | EditScope::Declarations => (whole, after.whole().items.as_slice()),
     };
-    let same_types =
-        |(a, b): &(&Item, &Item)| !matches!(a, Item::TypeAlias(_)) || fmt::same_meaning(*a, *b);
-    let mut items = old.iter().zip(new);
-    if let Some((item, _)) = items.find(|pair| !same_types(pair)) {
-        return item_name(item).map(str::to_owned);
+    let aliases = |item: &&Item| matches!(item, Item::TypeAlias(_));
+    for (a, b) in old.iter().filter(aliases).zip(new.iter().filter(aliases)) {
+        if !fmt::same_meaning(a, b) {
+            return item_name(a).map(str::to_owned);
+        }
     }
     let mut changed = BTreeSet::new();
-    for ((method, f), (_, now)) in functions(old).zip(functions(new)) {
+    // Declarations can shift the linked item order. Compare surviving functions
+    // by name, and keep deleted helpers in the contract dependency check.
+    let mut ordered = functions(new);
+    let declarations = matches!(scope, EditScope::Declarations);
+    let by_name: std::collections::BTreeMap<_, _> = functions(new)
+        .filter(|(method, _)| declarations && !method)
+        .map(|(_, f)| (&f.name, f))
+        .collect();
+    let mut methods = functions(new).filter(|(method, _)| *method);
+    for (method, f) in functions(old) {
+        let now = if !declarations {
+            ordered.next().map(|(_, now)| now)
+        } else if method {
+            methods.next().map(|(_, now)| now)
+        } else {
+            by_name.get(&f.name).copied()
+        };
+        let Some(now) = now else {
+            changed.insert((method, f.name.clone()));
+            continue;
+        };
         let mut same_body = now.clone();
         same_body.body = f.body.clone();
         if !fmt::same_meaning(f, &same_body) {

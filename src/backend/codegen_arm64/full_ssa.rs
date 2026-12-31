@@ -148,6 +148,26 @@ impl Arm64Emitter {
                 continue;
             }
 
+            if let Some((base, iv, limit, fill)) = crate::backend::vec_stream::full_fill(
+                ssa,
+                bb.id,
+                &layout.const_ints,
+                &layout.val_types,
+            ) {
+                self.emit_load_val_word(&layout, base, 0, 9);
+                self.emit_load_val_word(&layout, iv, 0, 10);
+                self.emit_load_val_word(&layout, limit, 0, 11);
+                crate::backend::codegen_ssa_arm64::unroll::emit_fill(
+                    &mut self.words,
+                    fill,
+                    9,
+                    10,
+                    11,
+                );
+                self.emit_store_val_word(&layout, iv, 0, 10);
+                self.simd_loops_vectorized += 1;
+            }
+
             // Detect direct self-recursive tail call (TCO):
             //   `%rv = Call(self, args)` immediately followed by `Return(Some(%rv))`
             let tco_call_args: Option<Vec<(ParamMode, ValueId)>> =

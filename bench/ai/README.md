@@ -254,3 +254,80 @@ after the change. Only transitions to `rejected_by_ensures` count toward
 `truncated` for the mutation budget limit. Review suggestions manually.
 A finite set of examples cannot determine the general fee rule or prove
 that the specification is complete.
+
+
+## Compare two model revisions on Axiom
+
+Use `captures.py` for a fixed, single-response protocol. It wraps the same
+driver, tasks and oracles. All commands are offline. No provider client or
+credentials are needed. From the root, at a recorded Git commit, run
+
+```sh
+python3 -B bench/ai/captures.py prompts > prompts.json
+```
+
+For each model revision, collect exactly one response per task outside this
+tool. Use a fresh conversation with the corresponding decoded `prompts`
+string as the only user message. Cases are public but omitted from the
+prompts. Fix the system message, sampling settings, seed policy, output
+limit and tool policy before collection. Disable tools, feedback, retries
+and selection. Record refusals, empty replies and Markdown verbatim. An
+absent response makes a capture incomplete. Never substitute a fixture.
+
+Create one UTF-8 JSON file per revision. This is a **partial schema example**
+with placeholders, not a run. Include all 18 output IDs exactly once.
+
+```json
+{
+  "model": "<provider and immutable model revision>",
+  "context": "<shared system message and settings or immutable protocol reference>",
+  "prompts_sha256": "<copy from prompts.json>",
+  "outputs": {
+    "reserve": {"body": "<entire decoded assistant response>"}
+  }
+}
+```
+
+Optional `tokens` beside `body` uses the driver's definition. Keep provider
+records and collection dates separately. The prompt digest covers the sorted
+prompt map in compact Python JSON with ASCII escapes. Validation checks the
+declared digest, not what was sent. The following only validates and converts
+the captures to driver manifests for inspection.
+
+```sh
+python3 -B bench/ai/captures.py prepare left.json > left.manifest.json
+python3 -B bench/ai/captures.py prepare right.json > right.manifest.json
+```
+
+**Replay executes code.** Inspect all responses for safety and containment
+inside solve, including attempts to change the harness. Stop on unsafe
+inputs. Do not edit or drop responses. Use a disposable, isolated environment
+without network or secrets. After review, build as above and run
+
+```sh
+python3 -B bench/ai/captures.py replay left.json right.json --axiom target/debug/axiom > comparison.json
+```
+
+Both runs must declare identical context and distinct revisions. Replay
+recomputes observations from the original captures, ignoring no tasks.
+Archive the commit, build command, host/architecture, Python, Rust and Z3
+versions, prompts, captures, protocol and report together. Check permissions
+and remove sensitive metadata before sharing anything. The report fingerprints
+capture bytes, tasks and executable. Reproduction means replaying fixed
+responses. Regeneration may differ. Hashes cannot authenticate provider origin.
+
+The primary endpoint is strict first-response success. Each side's `strict`
+map requires all four driver flags and zero purity violations. A known
+failure dominates missing observations. Otherwise missing evidence yields
+null. Unlike `solved`, this distinguishes inconclusive runs. `paired_strict`
+counts both successes, neither, left-only and right-only successes and
+pairs with any unknown. Divide (left-only minus right-only) by the number
+of known pairs for the paired success-rate difference, undefined at zero.
+Inspect unknowns and per-task evidence before drawing conclusions.
+
+`p_exact` is the two-sided exact McNemar test on discordant known pairs,
+twice the smaller inclusive binomial tail under equal win probabilities,
+capped at one. It is one for known pairs with no discordance and null for
+no known pairs. Treat it as exploratory. Related tasks may violate independence,
+missingness may bias estimates, and one response cannot measure sampling
+variation. These 18 public tasks support no general ranking.

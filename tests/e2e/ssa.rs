@@ -1,4 +1,129 @@
 use super::*;
+use axiom::ast::ParamMode;
+use axiom::ssa::{SsaFn, SsaOp};
+
+fn verified_vec_ssa(src: &str, name: &str, expected: u64) -> SsaFn {
+    let mut module = parse_module(src).expect("parse vector program");
+    let check = axiom::check::check_module(&module);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let mut interp = Interpreter::new(&module, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(i128::from(expected))
+    );
+    let jit = jit_run_native(&module).expect("native JIT");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let _ = specialize_module(&mut module);
+    let ssa = axiom::ssa::lower_and_optimize_module(&module);
+    let f = ssa
+        .functions
+        .into_iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} missing from optimized SSA"));
+    f.verify_ssa().unwrap();
+    f
+}
+
+#[test]
+fn vec_ssa_recursive_quicksort_reuses_the_entry_load() {
+    let src = r#"module recursive_sort
+fn quicksort(mut v: Vec<u64>, lo: u64, hi: u64) {
+    if hi > lo + 1 {
+        let last = hi - 1;
+        let pivot = v.get(last);
+        let mut split = lo;
+        for i in lo..last {
+            let x = v.get(i);
+            if x < pivot {
+                let tmp = v.get(split);
+                v.set(i, tmp);
+                v.set(split, x);
+                split = split + 1;
+            }
+        }
+        let tmp = v.get(split);
+        v.set(last, tmp);
+        v.set(split, pivot);
+        quicksort(mut v, lo, split);
+        quicksort(mut v, split + 1, hi);
+    }
+}
+fn main() -> u64 {
+    let mut v: Vec<u64> = [6, 3, 5, 1, 3, 7, 2, 4];
+    quicksort(mut v, 0, 8);
+    let mut digits: u64 = 0;
+    for i in 0..8 { digits = digits * 10 + v.get(i); }
+    digits
+}
+"#;
+    let f = verified_vec_ssa(src, "quicksort", 12_334_567);
+    let slot = f.params[0].2;
+    let mut loads = Vec::new();
+    let mut recursive = false;
+    for block in &f.blocks {
+        for inst in &block.insts {
+            match &inst.op {
+                SsaOp::Load { ptr, .. } if *ptr == slot => loads.push(block.id),
+                SsaOp::Call { callee, args, .. } if callee == "quicksort" => {
+                    assert_eq!(args[0], (ParamMode::Mut, slot));
+                    recursive = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(recursive, "{}", f.dump());
+    assert_eq!(loads, [f.entry], "{}", f.dump());
+}
+
+#[test]
+fn vec_ssa_reloads_after_mut_helper_rebinds_the_vector() {
+    let src = r#"module rebind
+fn replace(mut v: Vec<u64>) { v = [9]; }
+fn observe(mut v: Vec<u64>) -> u64 {
+    let before = v.get(0);
+    if before > 0 { replace(mut v); }
+    before * 10 + v.get(0)
+}
+fn main() -> u64 {
+    let mut v: Vec<u64> = [2];
+    let observed = observe(mut v);
+    observed * 10 + v.get(0)
+}
+"#;
+    verified_vec_ssa(src, "observe", 299);
+}
+
+#[test]
+fn vec_ssa_packed_u8_uses_byte_runtime_calls() {
+    let src = r#"module packed_bytes
+fn main() -> u64 {
+    let mut v = Vec<u8>.new();
+    v.push(300);
+    v.push(0);
+    v.set(1, 511);
+    v.len() * 1000000 + v.get(0) * 1000 + v.get(1)
+}
+"#;
+    let f = verified_vec_ssa(src, "main", 2_044_255);
+    let calls: BTreeSet<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|inst| match &inst.op {
+            SsaOp::RuntimeCall { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
+    for op in ["new", "push", "set", "len", "get"] {
+        let symbol = format!("axiom_vec_u8_{op}");
+        assert!(
+            calls.contains(symbol.as_str()),
+            "missing {symbol}: {calls:?}"
+        );
+    }
+}
 
 #[test]
 fn v20_linear_scan_register_allocator_copy_prop_and_full_v20_showcase() {

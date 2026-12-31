@@ -1,0 +1,172 @@
+use super::*;
+use crate::ast::Item;
+use crate::parser::{parse_module, parse_with_ranges};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Replacement {
+    Body { fn_name: String, code: String },
+    Declaration(Declaration),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Declaration {
+    AddFn {
+        fn_name: String,
+        code: String,
+    },
+    RemoveFn {
+        fn_name: String,
+    },
+    AddTest {
+        test_name: String,
+        path: Option<String>,
+        code: String,
+    },
+    RemoveTest {
+        test_name: String,
+        path: Option<String>,
+    },
+}
+
+impl Transaction {
+    pub(super) fn edit_items(&mut self, edits: Vec<Replacement>) -> Result<(), String> {
+        if self.adds_function() {
+            return Err("AddFn must be the only edit in a transaction".into());
+        }
+        if self.declarations.is_empty()
+            && edits.iter().all(|e| matches!(e, Replacement::Body { .. }))
+        {
+            return self.patch(PatchOp::Batch(
+                edits
+                    .into_iter()
+                    .map(|e| {
+                        let Replacement::Body { fn_name, code } = e else {
+                            unreachable!()
+                        };
+                        PatchOp::ReplaceBody {
+                            fn_name,
+                            body_src: code,
+                        }
+                    })
+                    .collect(),
+            ));
+        }
+        if edits.is_empty() {
+            return Err("empty batch".into());
+        }
+        let entry = self.base.snapshot.entry();
+        let mut files = self.files().clone();
+        let mut writes = BTreeSet::new();
+        let mut declarations = self.declarations.clone();
+        for edit in edits {
+            use Declaration::*;
+            let (name, test_path, add, body) = match edit {
+                Replacement::Body { fn_name, code } => (fn_name, None, None, Some(code)),
+                Replacement::Declaration(d) => match d {
+                    AddFn { fn_name, code } => (fn_name, None, Some(code), None),
+                    RemoveFn { fn_name } => (fn_name, None, None, None),
+                    AddTest {
+                        test_name,
+                        path,
+                        code,
+                    } => (
+                        test_name,
+                        Some(path.unwrap_or_else(|| entry.into())),
+                        Some(code),
+                        None,
+                    ),
+                    RemoveTest { test_name, path } => (
+                        test_name,
+                        Some(path.unwrap_or_else(|| entry.into())),
+                        None,
+                        None,
+                    ),
+                },
+            };
+            let test = test_path.is_some();
+            let (path, local) = if let Some(path) = test_path {
+                (path, name.as_str())
+            } else if let Some((owner, local)) = name.rsplit_once("::") {
+                let path = files
+                    .iter()
+                    .find(|(_, text)| parse_module(text).is_ok_and(|m| m.name == owner))
+                    .ok_or_else(|| format!("unknown module '{owner}'"))?
+                    .0
+                    .clone();
+                (path, local)
+            } else {
+                (entry.to_owned(), name.as_str())
+            };
+            let text = files.get_mut(&path).ok_or("unknown file")?;
+            let key = if test {
+                format!("test:{}:{path}:{local}", path.len())
+            } else if path == entry {
+                local.to_string()
+            } else {
+                name.clone()
+            };
+            if !writes.insert(key.clone()) {
+                return Err(format!("duplicate batch target '{key}'"));
+            }
+            if let Some(body_src) = body {
+                *text = apply_patch_op(
+                    text,
+                    &PatchOp::ReplaceBody {
+                        fn_name: local.into(),
+                        body_src,
+                    },
+                )?
+                .0;
+                continue;
+            }
+            if declarations.insert(key.clone(), path).is_some() {
+                return Err(format!("duplicate declaration edit '{key}'"));
+            }
+            let (module, ranges) = parse_with_ranges(text).map_err(|e| e.message)?;
+            let mut found = module.items.iter().zip(ranges).filter(|(it, _)| match it {
+                Item::Fn(f) => !test && f.name == local,
+                Item::Test(t) => test && t.name == local,
+                _ => false,
+            });
+            if let Some(code) = add {
+                if found.next().is_some() {
+                    return Err(format!("duplicate declaration '{key}'"));
+                }
+                let op = if test {
+                    PatchOp::AddTest { test_src: code }
+                } else {
+                    PatchOp::AddFn { fn_src: code }
+                };
+                let (updated, actual, _) = apply_patch_op(text, &op)?;
+                if actual != local {
+                    return Err("declaration name mismatch".into());
+                }
+                *text = updated;
+            } else {
+                let (_, range) = found
+                    .next()
+                    .ok_or_else(|| format!("unknown declaration '{key}'"))?;
+                if found.next().is_some() {
+                    return Err("ambiguous declaration".into());
+                }
+                text.replace_range(range, "");
+            }
+        }
+        let before = Program::load_virtual(entry, self.files())?;
+        let after = Program::load_virtual(entry, &files)?;
+        let mut cache = IncrementalDb::new();
+        let cache_hits = validate_graph(&before, &after, &mut cache, false, true)?;
+        self.draft = Some(Draft {
+            files,
+            cache: Arc::new(cache),
+            cache_hits,
+        });
+        self.declarations = declarations;
+        self.writes.extend(writes);
+        self.fills.clear();
+        Ok(())
+    }
+}

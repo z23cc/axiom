@@ -134,3 +134,71 @@ pub(super) fn detect_unrollable_loops_x86(
     }
     plans
 }
+
+/// Keep four pairs in XMM0..3 and their common stride in XMM4.
+pub(in crate::backend) fn emit_fill(
+    code: &mut Vec<u8>,
+    fill: super::super::vec_stream::Fill,
+    handle: u8,
+    iv: u8,
+    limit: u8,
+) {
+    use super::super::vec_stream::Fill;
+    emit_mov_rr(code, RDX, limit);
+    emit_alu_ri32(code, 5, RDX, 8);
+    code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]);
+    let short = code.len() - 4;
+    emit_cmp_rr(code, iv, RDX);
+    code.extend_from_slice(&[0x0f, 0x80 | CC_A, 0, 0, 0, 0]);
+    let empty = code.len() - 4;
+    emit_load_mem_off(code, RSI, handle, 0);
+    code.extend_from_slice(&[
+        rex(true, RSI, iv, RSI),
+        0x8d,
+        modrm(0, RSI, 4),
+        modrm(3, iv, RSI),
+    ]);
+    match fill {
+        Fill::Index => {
+            emit_movq_xmm_gpr(code, 0, iv);
+            emit_mov_rr(code, RAX, iv);
+            emit_alu_ri32(code, 0, RAX, 1);
+            emit_movq_xmm_gpr(code, 1, RAX);
+            code.extend_from_slice(&[0x66, 0x0f, 0x6c, 0xc1]); // PUNPCKLQDQ XMM0, XMM1
+            emit_mov_ri64(code, RAX, 2);
+            emit_movq_xmm_gpr(code, 4, RAX);
+            code.extend_from_slice(&[0x66, 0x0f, 0x6c, 0xe4]); // PUNPCKLQDQ XMM4, XMM4
+            for r in 1..4 {
+                code.extend_from_slice(&[0x66, 0x0f, 0x6f, modrm(3, r, r - 1)]); // MOVDQA
+                code.extend_from_slice(&[0x66, 0x0f, 0xd4, modrm(3, r, 4)]); // PADDQ
+            }
+            code.extend_from_slice(&[0x66, 0x0f, 0x73, 0xf4, 2]); // PSLLQ XMM4, 2
+        }
+        Fill::Constant(bits) => {
+            emit_mov_ri64(code, RAX, bits);
+            emit_movq_xmm_gpr(code, 0, RAX);
+            code.extend_from_slice(&[0x66, 0x0f, 0x6c, 0xc0]); // PUNPCKLQDQ XMM0, XMM0
+        }
+    }
+    let top = code.len();
+    code.extend_from_slice(&[0xf3, 0x0f, 0x7f, 0x06]); // MOVDQU [RSI], XMM0
+    for pair in 1..4 {
+        let src = if matches!(fill, Fill::Index) { pair } else { 0 };
+        code.extend_from_slice(&[0xf3, 0x0f, 0x7f, modrm(1, src, RSI), pair * 16]);
+    }
+    if matches!(fill, Fill::Index) {
+        for r in 0..4 {
+            code.extend_from_slice(&[0x66, 0x0f, 0xd4, modrm(3, r, 4)]); // PADDQ
+        }
+    }
+    emit_alu_ri32(code, 0, RSI, 64);
+    emit_alu_ri32(code, 0, iv, 8);
+    emit_cmp_rr(code, iv, RDX);
+    code.extend_from_slice(&[0x0f, 0x80 | CC_BE]);
+    let back = top as i32 - code.len() as i32 - 4;
+    code.extend_from_slice(&back.to_le_bytes());
+    for site in [short, empty] {
+        let skip = (code.len() - site - 4) as i32;
+        code[site..site + 4].copy_from_slice(&skip.to_le_bytes());
+    }
+}

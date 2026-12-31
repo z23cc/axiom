@@ -1,7 +1,7 @@
 //! A vector allocated in an explicit arena normally lives until the whole
 //! arena exits. Reuse the runtime's cached slab after each iteration when
-//! only numbers can leave the iteration. Keep the original constructor in
-//! place, including when a loop runs zero times or changes size each time.
+//! only numbers can leave the iteration. When a single buffer can survive across
+//! iterations, guard its allocation with the original entry condition.
 
 use super::*;
 
@@ -151,4 +151,163 @@ fn check_block<'a>(body: &'a Block, vars: &mut Vars<'a>) -> bool {
         }
         _ => false,
     })
+}
+
+// Move a single allocation and its matching drop around the loop, keeping
+// the original allocation domain. Repeating the entry test is safe only for plain
+// scalar reads. In particular, never evaluate a capacity on an empty range.
+pub(super) fn reuse_vector(
+    stmt: &mut Stmt,
+    outer: &BTreeMap<String, Option<TypeExpr>>,
+    promoted: bool,
+) {
+    let plain = |e: &Expr| match e {
+        Expr::IntLit(..) | Expr::BoolLit(..) => true,
+        Expr::Var(v, _) => outer
+            .get(v)
+            .and_then(Option::as_ref)
+            .is_some_and(is_scalar_type),
+        _ => false,
+    };
+    let (body, span, index, cond) = match stmt {
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+            span,
+        } if plain(start) && plain(end) => (
+            body,
+            *span,
+            Some(var.as_str()),
+            Expr::Binary {
+                op: BinOp::Lt,
+                lhs: Box::new(start.clone()),
+                rhs: Box::new(end.clone()),
+                span: *span,
+            },
+        ),
+        Stmt::While {
+            cond,
+            body,
+            span,
+            invariants,
+            decreases,
+        } if invariants.is_empty()
+            && decreases.is_none()
+            && matches!(&*cond, Expr::Binary { op: BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, lhs, rhs, .. } if plain(lhs) && plain(rhs)) =>
+        {
+            (body, *span, None, cond.clone())
+        }
+        _ => return,
+    };
+    let inner = if promoted {
+        match &mut body.stmts[..] {
+            [Stmt::Arena { body, span: at }] if *at == span => body,
+            _ => return,
+        }
+    } else {
+        &mut *body
+    };
+    if !is_scratch_iteration(inner, outer, index) {
+        return;
+    }
+    let [Stmt::Let {
+        name,
+        value:
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            },
+        ..
+    }, .., Stmt::ExprStmt {
+        expr:
+            Expr::MethodCall {
+                receiver: dropped,
+                method: drop_method,
+                ..
+            },
+        ..
+    }] = &inner.stmts[..]
+    else {
+        return;
+    };
+    if receiver != "Vec"
+        || name != dropped
+        || drop_method != "__drop"
+        || !matches!(
+            (method.as_str(), args.as_slice()),
+            ("new", [])
+                | (
+                    "with_capacity",
+                    [CallArg {
+                        expr: Expr::IntLit(..),
+                        ..
+                    }]
+                )
+        )
+    {
+        return;
+    }
+    let name = name.clone();
+    // Extra constructors would retain storage across iterations. Unchecked
+    // accesses could read stale slots beyond the reset length.
+    let mut constructors = 0;
+    let mut drops = 0;
+    let mut unsupported = false;
+    crate::opt::walk::each_expr(inner, &mut |e| {
+        constructors += usize::from(vector_ctor(e));
+        if let Expr::MethodCall { method, .. } = e {
+            drops += usize::from(method == "__drop");
+            // Repeated exact reserves can retain quadratic space in one arena.
+            unsupported |= matches!(
+                method.as_str(),
+                "get_unchecked" | "set_unchecked" | "reserve"
+            );
+        }
+        true
+    });
+    if constructors != 1 || drops != 1 || unsupported {
+        return;
+    }
+    let mut iteration = std::mem::take(&mut inner.stmts);
+    let drop = iteration.pop().unwrap();
+    let clear = Stmt::ExprStmt {
+        expr: Expr::MethodCall {
+            receiver: name,
+            method: "clear".into(),
+            args: vec![],
+            span,
+        },
+        span,
+    };
+    let init = std::mem::replace(&mut iteration[0], clear);
+    body.stmts = iteration;
+    let block = |stmts| Block {
+        stmts,
+        tail: None,
+        span,
+    };
+    let original = std::mem::replace(
+        stmt,
+        Stmt::If {
+            cond,
+            then_blk: block(vec![]),
+            else_blk: None,
+            span,
+        },
+    );
+    if let Stmt::If { then_blk, .. } = stmt {
+        let stmts = vec![init, original, drop];
+        if promoted {
+            then_blk.stmts.push(Stmt::Arena {
+                body: block(stmts),
+                span,
+            });
+        } else {
+            then_blk.stmts = stmts;
+        }
+    }
 }

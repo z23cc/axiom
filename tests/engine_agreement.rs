@@ -3682,3 +3682,34 @@ fn a_loop_without_overflow_checks_still_overflows() {
         stops(&source, fault, 101);
     }
 }
+
+#[test]
+fn checked_access_through_mut_vec_retains_index_faults() {
+    for body in ["v.get(i)", "v.set(i, 99); 0"] {
+        let source = format!(
+            "module m
+            fn access(mut v: Vec, i: u64) -> u64 {{ {body} }}
+            fn main() -> u64 {{
+                let mut v = Vec.new();
+                v.push(7);
+                access(mut v, 1)
+            }}"
+        );
+        for args in ALL {
+            let jit = args.contains(&"--jit");
+            if args[0] == "run" && !jit {
+                continue;
+            }
+            let (out, err) = support::cli(&source, args, if jit { 1 } else { 102 });
+            let fault = if jit || args.contains(&"--fast") {
+                "index 1 out of bounds (len=1)"
+            } else {
+                "Vec index out of bounds"
+            };
+            assert!(
+                format!("{out}{err}").contains(fault),
+                "{args:?}: {out}{err}"
+            );
+        }
+    }
+}

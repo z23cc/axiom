@@ -929,44 +929,61 @@ impl Arm64Emitter {
                 idx,
                 unchecked,
                 ..
-            } => {
-                if *unchecked {
-                    self.emit_load_val_word(layout, *vec_val, 0, 9);
-                    self.emit_load_val_word(layout, *idx, 0, 10);
-                    self.emit(0xf940_0129); // LDR X9, [X9] (AxVec.data)
-                    self.emit(0xf86a_7920); // LDR X0, [X9, X10, LSL #3]
-                } else {
-                    self.emit_arm64_c_runtime_call(
-                        "axiom_vec_get",
-                        &[*vec_val, *idx],
-                        layout,
-                        false,
-                        None,
-                    )?;
-                }
-                self.emit_store_val_word(layout, inst.id, 0, 0);
             }
-            SsaOp::VecSet {
+            | SsaOp::VecSet {
                 vec_val,
                 idx,
-                val,
                 unchecked,
                 ..
             } => {
-                if *unchecked {
-                    self.emit_load_val_word(layout, *vec_val, 0, 9);
-                    self.emit_load_val_word(layout, *idx, 0, 10);
-                    self.emit_load_val_word(layout, *val, 0, 0);
-                    self.emit(0xf940_0129); // LDR X9, [X9]
-                    self.emit(0xf82a_7920); // STR X0, [X9, X10, LSL #3]
+                let value = match &inst.op {
+                    SsaOp::VecSet { val, .. } => Some(*val),
+                    _ => None,
+                };
+                self.emit_load_val_word(layout, *vec_val, 0, 9);
+                self.emit_load_val_word(layout, *idx, 0, 10);
+                let guard = (!*unchecked).then(|| {
+                    let null = self.emit(0);
+                    self.emit(0xf940_052b); // LDR X11, [X9, #8] (len)
+                    self.emit(0xeb0b_015f); // CMP X10, X11
+                    (null, self.emit(0))
+                });
+                if let Some(val) = value {
+                    self.emit_load_val_word(layout, val, 0, 0);
+                }
+                self.emit(0xf940_0129); // LDR X9, [X9] (data)
+                self.emit(if value.is_some() {
+                    0xf82a_7920
                 } else {
-                    self.emit_arm64_c_runtime_call(
-                        "axiom_vec_set",
-                        &[*vec_val, *idx, *val],
-                        layout,
-                        false,
-                        None,
-                    )?;
+                    0xf86a_7920
+                }); // STR/LDR X0, [X9, X10, LSL #3]
+                if let Some((null, bounds)) = guard {
+                    let done = self.emit(0);
+                    let slow = self.words.len();
+                    self.words[null] = enc_cbz(9, null, slow);
+                    self.words[bounds] = enc_b_cond(bounds, slow, COND_HS);
+                    // Keep the runtime's index and length diagnostics on failure.
+                    if let Some(val) = value {
+                        self.emit_arm64_c_runtime_call(
+                            "axiom_vec_set",
+                            &[*vec_val, *idx, val],
+                            layout,
+                            false,
+                            None,
+                        )?;
+                    } else {
+                        self.emit_arm64_c_runtime_call(
+                            "axiom_vec_get",
+                            &[*vec_val, *idx],
+                            layout,
+                            false,
+                            None,
+                        )?;
+                    }
+                    self.words[done] = enc_b(done, self.words.len());
+                }
+                if value.is_none() {
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
                 }
             }
             SsaOp::VecLen { vec_val, .. } => {

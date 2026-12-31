@@ -19,6 +19,8 @@ from gate import Gate, add_arguments
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RUNTIME_CASES = {
+    "mod_fill": 248999187750,
+    "repeat_sum": 249999750000000,
     "sort_keys": 2148657166,
     "stride_sum": 9999763249250,
     "conditional_push": 54000000000000,

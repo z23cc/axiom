@@ -2,6 +2,7 @@ mod audit_diff;
 pub(crate) mod holes;
 mod nav;
 mod proof;
+mod sessions;
 pub(crate) mod tools;
 
 pub use audit_diff::{
@@ -599,6 +600,7 @@ fn sim_to_json(r: &FnSimReport) -> String {
 /// and IncrementalDb Z3 early-cutoff proof cache across repeated AI agent tool calls).
 #[derive(Default)]
 pub struct McpState {
+    pub sessions: crate::ai::semantic::protocol::Sessions,
     pub jit: crate::backend::inc_jit::IncrementalJitEngine,
     pub proof_db: crate::incremental::IncrementalDb,
 }
@@ -629,14 +631,22 @@ fn linked(source: &str) -> Result<Module, LoadError> {
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
 ///
 /// A tool can run a program of the user, so every tool runs in the worker.
-pub fn run_mcp_stdio_server() -> io::Result<()> {
+pub fn run_mcp_stdio_server(allow_tests: bool) -> io::Result<()> {
+    if allow_tests && !cfg!(unix) {
+        return Err(io::Error::other("--allow-tests requires Unix"));
+    }
+    let mut args = vec!["mcp".into()];
+    if allow_tests {
+        args.push("--allow-tests".into());
+    }
+    let tools = catalog(allow_tests);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout();
-    let mut worker = Worker::new(vec!["mcp".into()]);
+    let mut worker = Worker::new(args);
 
     while let Some(line) = rpc::read_line(&mut stdin, rpc::LIMIT)? {
         let reply = rpc::answer(&line, |call| {
-            answer_mcp(call, |params| call_in_worker(&mut worker, params))
+            answer_mcp(call, &tools, |params| call_in_worker(&mut worker, params))
         });
         if let Some(reply) = reply {
             writeln!(stdout, "{reply}")?;
@@ -649,7 +659,12 @@ pub fn run_mcp_stdio_server() -> io::Result<()> {
 fn call_in_worker(worker: &mut Worker, params: &json::Value) -> String {
     let writes = params.get("arguments").and_then(|args| args.get("write"));
     // Never stop a tool in the middle of the files that it writes.
-    let limit = (writes != Some(&json::Value::Bool(true))).then_some(worker::REQUEST);
+    let limit = if params.get("name").and_then(json::Value::as_str) == Some("axiom_session_test") {
+        // Allow the nested test worker to time out and return its report before killing the draft.
+        Some(worker::REQUEST * 2)
+    } else {
+        (writes != Some(&json::Value::Bool(true))).then_some(worker::REQUEST)
+    };
     let outcome = worker.ask(&params.to_string(), limit);
     let mut reply = outcome.result.unwrap_or_else(|e| tool_result(Err(e)));
     if !outcome.output.is_empty() {
@@ -677,12 +692,20 @@ fn tool_result(result: Result<String, String>) -> String {
 fn call_tool(state: &mut McpState, params: &json::Value) -> String {
     let name = params.get("name").and_then(json::Value::as_str);
     let args = params.get("arguments").unwrap_or(&json::Value::Null);
-    tool_result(tools::run(state, name.unwrap_or_default(), args))
+    match name.unwrap_or_default().strip_prefix("axiom_session_") {
+        Some(op) => sessions::call(&mut state.sessions, op, args),
+        None => tool_result(tools::run(state, name.unwrap_or_default(), args)),
+    }
 }
 
 /// The process that `run_mcp_stdio_server` starts for the tools.
-pub fn run_mcp_worker() -> io::Result<()> {
-    let mut state = McpState::default();
+pub fn run_mcp_worker(allow_tests: bool) -> io::Result<()> {
+    let mut hub = crate::ai::semantic::protocol::SessionHub::default();
+    hub.allow_tests = allow_tests;
+    let mut state = McpState {
+        sessions: hub.connect(),
+        ..Default::default()
+    };
     worker::serve(|params| {
         let params = json::parse(params).unwrap_or(json::Value::Null);
         call_tool(&mut state, &params)
@@ -692,19 +715,23 @@ pub fn run_mcp_worker() -> io::Result<()> {
 /// Process one JSON-RPC 2.0 MCP line against `state` and return an optional JSON response line.
 pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
     rpc::answer(line.as_bytes(), |call| {
-        answer_mcp(call, |params| call_tool(state, params))
+        answer_mcp(call, &TOOLS, |params| call_tool(state, params))
     })
 }
 
-fn answer_mcp(call: &rpc::Call, run: impl FnOnce(&json::Value) -> String) -> rpc::Answer {
+fn answer_mcp(
+    call: &rpc::Call,
+    catalog: &(String, json::Value),
+    run: impl FnOnce(&json::Value) -> String,
+) -> rpc::Answer {
     match call.method {
         "initialize" => Ok("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomd\",\"version\":\"3.2.0\"}}".into()),
         "ping" => Ok("{}".into()),
-        "tools/list" => Ok(TOOLS.0.clone()),
+        "tools/list" => Ok(catalog.0.clone()),
         // Nobody would read the result.
         "tools/call" if call.id.is_some() => {
             let name = call.params.get("name").and_then(json::Value::as_str);
-            let tools = TOOLS.1.get("tools").and_then(json::Value::as_array);
+            let tools = catalog.1.get("tools").and_then(json::Value::as_array);
             let mut tools = tools.into_iter().flatten();
             let tool = tools.find(|t| t.get("name").and_then(json::Value::as_str) == name);
             let schema = tool.and_then(|tool| tool.get("inputSchema"));
@@ -723,11 +750,18 @@ fn answer_mcp(call: &rpc::Call, run: impl FnOnce(&json::Value) -> String) -> rpc
 }
 
 /// The tools with the schemas of their arguments, as the client gets them and parsed.
-static TOOLS: LazyLock<(String, json::Value)> = LazyLock::new(|| {
-    let list = tool_list();
+static TOOLS: LazyLock<(String, json::Value)> = LazyLock::new(|| catalog(false));
+
+fn catalog(allow_tests: bool) -> (String, json::Value) {
+    let mut list: serde_json::Value = serde_json::from_str(&tool_list()).expect("valid MCP tools");
+    list["tools"]
+        .as_array_mut()
+        .unwrap()
+        .extend(sessions::tools(allow_tests));
+    let list = list.to_string();
     let parsed = json::parse(&list).expect("the list of tools is JSON");
     (list, parsed)
-});
+}
 
 #[rustfmt::skip]
 fn tool_list() -> String {

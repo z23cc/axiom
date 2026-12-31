@@ -55,3 +55,23 @@ fn zeroed_checks_the_explicit_vector_element_type() {
     let report = axiom::check::check_module(&module);
     assert!(!report.has_errors(), "{:?}", report.diagnostics);
 }
+
+#[test]
+fn zeroed_bytes_are_independent_and_grow_from_empty() {
+    engines::agree_all(
+        "",
+        "",
+        &[(
+            "let mut empty = Bytes.zeroed(0);
+             if empty.len() != 0 { return 0; }
+             empty.push(42);
+             let mut a = Bytes.zeroed(9);
+             let b = Bytes.zeroed(9);
+             if a.len() != 9 || b.len() != 9 { return 0; }
+             a.set(8, 7);
+             for i in 0..9 { if b.get(i) != 0 { return 0; } }
+             a.get(8) + empty.get(0)",
+            49,
+        )],
+    );
+}

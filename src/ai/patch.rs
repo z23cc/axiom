@@ -106,11 +106,22 @@ pub(super) fn validate_graph(
     after: &Loaded,
     cache: &mut IncrementalDb,
     fill: bool,
+    declarations: bool,
 ) -> Result<usize, String> {
     let (report, hits, _, _) = acp::analyze_module_incremental(cache, after.whole());
-    validate(before, after, &report, fill, EditScope::Graph)
-        .rejection
-        .map_or(Ok(hits), Err)
+    validate(
+        before,
+        after,
+        &report,
+        fill,
+        if declarations {
+            EditScope::Declarations
+        } else {
+            EditScope::Graph
+        },
+    )
+    .rejection
+    .map_or(Ok(hits), Err)
 }
 
 struct Validation {

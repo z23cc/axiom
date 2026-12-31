@@ -51,6 +51,8 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("-o", Text),
                 ("--emit-ssa", Switch),
                 ("--emit-llvm", Switch),
+                ("--link-object", Text),
+                ("--link-lib", Text),
                 ("--run", Switch),
                 ("--debug", Switch),
                 ("--str-abi", Switch),
@@ -192,7 +194,8 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--require-tests", Switch),
             ],
         ),
-        "mcp" | "bench" => (0..=0, &[]),
+        "mcp" => (0..=0, &[("--allow-tests", Switch)]),
+        "bench" => (0..=0, &[]),
         "compare" => (
             0..=0,
             &[("--arena", Switch), ("--quick", Switch), ("--json", Switch)],

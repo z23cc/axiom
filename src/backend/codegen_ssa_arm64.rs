@@ -22,6 +22,7 @@ pub struct SsaArm64Code {
     pub call_patches: Vec<(usize, String)>,
     pub ext_call_patches: Vec<(usize, String)>,
     pub loops_unrolled: usize,
+    pub loops_data_hoisted: usize,
     pub loops_vectorized: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
@@ -34,7 +35,7 @@ pub struct SsaArm64Code {
 mod enc;
 mod pipeline;
 mod regalloc;
-mod unroll;
+pub(super) mod unroll;
 
 use enc::*;
 use pipeline::{
@@ -259,7 +260,7 @@ fn emit_ssa_fn_arm64_inner(
         inst_by_id,
         fused_cmps,
         loc_of,
-        used_callee_gpr,
+        mut used_callee_gpr,
         used_callee_fpr,
         spill_frame,
         next_spill_slot,
@@ -271,8 +272,47 @@ fn emit_ssa_fn_arm64_inner(
     let mut call_patches: Vec<(usize, String)> = Vec::new();
     let mut ext_call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
+    let mut loops_data_hoisted = 0usize;
     let mut loops_vectorized = 0usize;
     let mut f64_ops = 0usize;
+
+    // Use only registers left free after allocation. Rebuilding a reciprocal
+    // can otherwise take four MOV instructions per unrolled lane.
+    let mut division_constants = BTreeMap::new();
+    for &header in &rpo {
+        let Some(plan) = unroll_plans.get(&header) else {
+            continue;
+        };
+        for inst in plan.body_chain.iter().flat_map(|&bb| &ssa.blocks[bb].insts) {
+            let SsaOp::BinOp {
+                op: op @ (BinOp::Div | BinOp::Mod),
+                rhs,
+                ..
+            } = inst.op
+            else {
+                continue;
+            };
+            let Some(&c) = const_ints.get(&rhs) else {
+                continue;
+            };
+            let d = c as u64;
+            if inst.ty != SsaType::U64 || d == 0 || d.is_power_of_two() {
+                continue;
+            }
+            let magic = super::integer::Reciprocal::new(d);
+            for value in [Some(magic.multiplier), (op == BinOp::Mod).then_some(d)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(reg) = (19..=28).find(|r| !used_callee_gpr.contains(r)) {
+                    division_constants.entry(value).or_insert_with(|| {
+                        used_callee_gpr.insert(reg);
+                        reg
+                    });
+                }
+            }
+        }
+    }
 
     // Save frame pointer (whenever calls OR spills exist!) + callee-saved GPR & FPR pairs!
     let save_gpr_pairs: Vec<(u32, u32)> = {
@@ -302,6 +342,16 @@ fn emit_ssa_fn_arm64_inner(
         words.push(enc_sub_imm(31, 31, spill_frame as u32)); // SUB SP, SP, #spill_frame
         words.push(enc_add_imm(29, 31, 0)); // MOV X29, SP (stable frame base for spills!)
     }
+
+    for (&value, &reg) in &division_constants {
+        emit_imm64_reg(&mut words, reg, value);
+    }
+    let division_operand = |words: &mut Vec<u32>, value| {
+        division_constants.get(&value).copied().unwrap_or_else(|| {
+            emit_imm64_reg(words, 16, value);
+            16
+        })
+    };
 
     // Copy parameters (Axiom JIT ABI passes u64/i64/bool AND raw f64 bits in X0..X7!)
     for &(_, ref pty, pid) in &ssa.params {
@@ -747,26 +797,43 @@ fn emit_ssa_fn_arm64_inner(
                         store_gpr(words, dst, rd);
                         return Some(());
                     }
-                    if matches!(op, BinOp::Mul | BinOp::WrapMul) && matches!(c, 3 | 5 | 9) {
+                    if *op == BinOp::WrapMul && (c as u64).wrapping_sub(1).is_power_of_two() {
                         let rn = mat_gpr(words, *lhs, 15)?;
-                        let sh = match c {
-                            3 => 1,
-                            5 => 2,
-                            _ => 3,
-                        };
+                        let sh = (c as u64 - 1).trailing_zeros();
                         words.push(enc_add_reg_lsl(rd, rn, rn, sh));
                         store_gpr(words, dst, rd);
                         return Some(());
                     }
-                    if *op == BinOp::Div && !is_signed && c > 0 && (c as u64).is_power_of_two() {
+                    if matches!(op, BinOp::Div | BinOp::Mod) && !is_signed {
+                        let d = c as u64;
                         let rn = mat_gpr(words, *lhs, 15)?;
-                        let sh = (c as u64).trailing_zeros();
-                        if sh == 0 {
-                            if rd != rn {
+                        if d.is_power_of_two() {
+                            let bits = d.trailing_zeros();
+                            if *op == BinOp::Mod && bits != 0 {
+                                // UBFX Xd, Xn, #0, #bits
+                                words.push(0xd340_0000 | ((bits - 1) << 10) | (rn << 5) | rd);
+                            } else if *op == BinOp::Mod {
+                                words.push(enc_mov_reg(rd, 31));
+                            } else if bits != 0 {
+                                words.push(enc_lsr_imm(rd, rn, bits));
+                            } else if rd != rn {
                                 words.push(enc_mov_reg(rd, rn));
                             }
                         } else {
-                            words.push(enc_lsr_imm(rd, rn, sh));
+                            let magic = super::integer::Reciprocal::new(d);
+                            let rm = division_operand(words, magic.multiplier);
+                            words.push(0x9bc0_7c11 | (rm << 16) | (rn << 5)); // UMULH X17, Xn, Xm
+                            if magic.correct {
+                                words.push(enc_sub_reg(16, rn, 17));
+                                words.push(0x8b50_0631); // ADD X17, X17, X16, LSR #1
+                            }
+                            if *op == BinOp::Mod {
+                                words.push(enc_lsr_imm(17, 17, magic.shift));
+                                let divisor = division_operand(words, d);
+                                words.push(enc_msub(rd, 17, divisor, rn));
+                            } else {
+                                words.push(enc_lsr_imm(rd, 17, magic.shift));
+                            }
                         }
                         store_gpr(words, dst, rd);
                         return Some(());
@@ -1292,7 +1359,22 @@ fn emit_ssa_fn_arm64_inner(
                         Some(c) => c >= 4,
                         None => lim_reg_opt.is_some(),
                     };
-                    if can_unroll {
+                    let fill = super::vec_stream::pure_fill(
+                        ssa,
+                        plan.header,
+                        &plan.body_chain,
+                        &const_ints,
+                        &const_floats,
+                    )
+                    .filter(|_| const_lim.is_none_or(|n| n >= 8));
+                    if let Some((vec, fill)) = fill {
+                        let handle = mat_gpr(&mut words, vec, 15)?;
+                        let limit = mat_gpr(&mut words, plan.limit_val, 16)?;
+                        emit_fill(&mut words, fill, handle, iv_reg, limit);
+                        loops_data_hoisted += 1;
+                        loops_unrolled += 1;
+                        loops_vectorized += 1;
+                    } else if can_unroll {
                         // Detect 4-way split-accumulator + `LDP` hoisted-pointer Vec reduction loop:
                         // single body block, 2 header phis (iv + integer Add/WrapAdd/BitXor acc),
                         // single `VecGet(unchecked, inv_vec, iv_phi)` whose element drives an
@@ -1545,10 +1627,51 @@ fn emit_ssa_fn_arm64_inner(
                                 words.push(enc_add_reg(acc_reg, acc_reg, 0));
                             }
                         } else {
+                            let stream = super::vec_stream::stable_data(
+                                ssa,
+                                plan.header,
+                                &plan.body_chain,
+                                plan.iv_phi,
+                            );
+                            if let Some(vec) = stream {
+                                loops_data_hoisted += 1;
+                                let handle = mat_gpr(&mut words, vec, 15)?;
+                                words.push(enc_ldr_x_uoff(3, handle, 0));
+                                words.push(enc_add_reg_lsl(3, 3, iv_reg, 3));
+                            }
                             let unroll_top = words.len();
-                            for _copy in 0..4 {
+                            for lane in 0..4 {
                                 for &lb in &plan.body_chain {
                                     for inst in &ssa.blocks[lb].insts {
+                                        if stream.is_some() {
+                                            match inst.op {
+                                                SsaOp::VecGet { .. } => {
+                                                    if let Some(&dst) = loc_of.get(&inst.id) {
+                                                        let rd = if let PhysLoc::Gpr(r) = dst {
+                                                            r
+                                                        } else {
+                                                            15
+                                                        };
+                                                        words.push(enc_ldr_x_uoff(rd, 3, lane));
+                                                        store_gpr(&mut words, dst, rd);
+                                                    }
+                                                    continue;
+                                                }
+                                                SsaOp::VecSet { val, .. } => {
+                                                    let src = if let Some(&bits) =
+                                                        const_floats.get(&val)
+                                                    {
+                                                        emit_imm64_reg(&mut words, 15, bits);
+                                                        15
+                                                    } else {
+                                                        mat_gpr(&mut words, val, 15)?
+                                                    };
+                                                    words.push(enc_str_x_uoff(src, 3, lane));
+                                                    continue;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                         emit_inst(
                                             &mut words,
                                             &mut call_patches,
@@ -1559,6 +1682,9 @@ fn emit_ssa_fn_arm64_inner(
                                     }
                                 }
                                 emit_phi_moves(&mut words, plan.latch, plan.header)?;
+                            }
+                            if stream.is_some() {
+                                words.push(enc_add_imm(3, 3, 32));
                             }
                             if let Some(c) = const_lim {
                                 emit_imm64_reg(&mut words, 17, (c - 4) as u64);
@@ -1799,6 +1925,7 @@ fn emit_ssa_fn_arm64_inner(
         call_patches,
         ext_call_patches,
         loops_unrolled,
+        loops_data_hoisted,
         loops_vectorized,
         regs_allocated: loc_of.len(),
         reused_regs,

@@ -43,6 +43,15 @@ impl Transaction {
                 names.insert(key.clone(), 0);
             }
         }
+        for key in self
+            .declarations
+            .keys()
+            .filter(|key| !key.starts_with("test:"))
+        {
+            if names.remove(key).is_none() {
+                names.insert(key.clone(), 0);
+            }
+        }
         names.into_keys().collect()
     }
 

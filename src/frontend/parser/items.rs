@@ -79,7 +79,10 @@ impl Parser {
         Ok(params)
     }
 
-    pub(super) fn parse_module(&mut self) -> Result<Module, ParseError> {
+    pub(super) fn parse_module(
+        &mut self,
+        mut ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+    ) -> Result<Module, ParseError> {
         let pure = matches!(&self.peek().kind, TokenKind::Ident(word) if word == "pure");
         if pure {
             self.bump();
@@ -113,7 +116,11 @@ impl Parser {
         let mut public_symbols = std::collections::BTreeSet::new();
         let mut private_symbols = std::collections::BTreeSet::new();
         while !self.check(&TokenKind::Eof) {
+            let start = self.peek().span.start;
             let (vis, mut item) = self.parse_item_with_visibility()?;
+            if let Some(ranges) = &mut ranges {
+                ranges.push(start..self.tokens[self.pos - 1].span.end);
+            }
             if let Some(sym) = item_top_symbol_name(&item) {
                 match vis {
                     1 => {

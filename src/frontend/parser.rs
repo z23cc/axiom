@@ -10,7 +10,15 @@ pub struct ParseError {
 }
 
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    Parser::new(src)?.parse_module()
+    Parser::new(src)?.parse_module(None)
+}
+
+pub(crate) fn parse_with_ranges(
+    src: &str,
+) -> Result<(Module, Vec<std::ops::Range<usize>>), ParseError> {
+    let mut ranges = Vec::new();
+    let module = Parser::new(src)?.parse_module(Some(&mut ranges))?;
+    Ok((module, ranges))
 }
 
 pub fn parse_expr_str(src: &str) -> Result<Expr, ParseError> {

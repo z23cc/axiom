@@ -1,5 +1,6 @@
 //! Request handler for the line-oriented `axiom sessions` protocol.
 
+use super::items::{Declaration, Replacement};
 use super::{CommitError, Snapshot, Transaction, Workspace};
 use crate::patch::PatchOp;
 use serde::Deserialize;
@@ -228,17 +229,6 @@ enum Request<'a> {
     },
 }
 
-// An untagged struct variant requires an object, excluding positional arrays.
-#[derive(Deserialize)]
-#[serde(
-    untagged,
-    deny_unknown_fields,
-    expecting = "a batch edit object containing only fn_name and code strings"
-)]
-enum Replacement {
-    Body { fn_name: String, code: String },
-}
-
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Input {
@@ -252,15 +242,27 @@ enum Input {
 }
 
 #[derive(Deserialize)]
+struct Edit<'a> {
+    session: &'a str,
+    #[serde(flatten)]
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Action {
+    Body(BodyEdit),
+    Declaration(Declaration),
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Edit<'a> {
+enum BodyEdit {
     ReplaceBody {
-        session: &'a str,
         fn_name: String,
         code: String,
     },
     FillHole {
-        session: &'a str,
         fn_name: String,
         hole_id: String,
         code: String,
@@ -381,9 +383,15 @@ impl Sessions {
         }
     }
 
-    fn patch(&mut self, session: &str, op: PatchOp) -> Result<Value, Value> {
+    fn patch_single(&mut self, session: &str, op: PatchOp) -> Result<Value, Value> {
         let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
         tx.patch(op).map_err(|e| error("rejected", e))?;
+        Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}))
+    }
+
+    fn patch(&mut self, session: &str, edits: Vec<Replacement>) -> Result<Value, Value> {
+        let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+        tx.edit_items(edits).map_err(|e| error("rejected", e))?;
         Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}))
     }
 
@@ -457,51 +465,36 @@ impl Sessions {
                 let tx = slot.insert(workspace.begin());
                 return Ok(json!({"ok": true, "base_revision": tx.base_revision()}));
             }
-            (_, Patch(edit)) => {
-                let (session, op) = match edit {
-                    Edit::ReplaceBody {
-                        session,
-                        fn_name,
-                        code,
-                    } => (
-                        session,
-                        PatchOp::ReplaceBody {
-                            fn_name,
-                            body_src: code,
-                        },
-                    ),
-                    Edit::FillHole {
-                        session,
+            (_, Patch(Edit { session, action })) => {
+                let edit = match action {
+                    Action::Body(BodyEdit::ReplaceBody { fn_name, code }) => {
+                        Replacement::Body { fn_name, code }
+                    }
+                    Action::Body(BodyEdit::FillHole {
                         fn_name,
                         hole_id,
                         code,
-                    } => (
-                        session,
-                        PatchOp::FillHole {
+                    }) => {
+                        let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                        tx.patch(PatchOp::FillHole {
                             fn_name,
                             hole_id,
                             expr_src: code,
-                        },
-                    ),
+                        })
+                        .map_err(|e| error("rejected", e))?;
+                        return Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}));
+                    }
+                    Action::Declaration(d) => Replacement::Declaration(d),
                 };
-                return self.patch(session, op);
+                return self.patch(session, vec![edit]);
             }
             (_, AddFn { session, code }) => {
-                return self.patch(session, PatchOp::AddFn { fn_src: code });
+                return self.patch_single(session, PatchOp::AddFn { fn_src: code });
             }
             (_, AddTest { session, code }) => {
-                return self.patch(session, PatchOp::AddTest { test_src: code });
+                return self.patch_single(session, PatchOp::AddTest { test_src: code });
             }
-            (_, Batch { session, edits }) => {
-                let ops = edits
-                    .into_iter()
-                    .map(|Replacement::Body { fn_name, code }| PatchOp::ReplaceBody {
-                        fn_name,
-                        body_src: code,
-                    })
-                    .collect();
-                return self.patch(session, PatchOp::Batch(ops));
-            }
+            (_, Batch { session, edits }) => return self.patch(session, edits),
             (_, Symbols { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
                 return Ok(

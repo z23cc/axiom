@@ -73,3 +73,36 @@ pub(crate) fn needs_check(op: BinOp, rhs: Option<i128>) -> bool {
 
 #[cfg(test)]
 mod rules;
+
+/// Unsigned invariant division for a non-power-of-two divisor.
+/// The quotient is mulhi(n, multiplier) shifted right by shift, with
+/// an optional half-difference correction for a 65-bit reciprocal.
+pub(super) struct Reciprocal {
+    pub multiplier: u64,
+    pub shift: u32,
+    pub correct: bool,
+}
+
+impl Reciprocal {
+    pub fn new(divisor: u64) -> Self {
+        debug_assert!(divisor > 1 && !divisor.is_power_of_two());
+        let shift = divisor.ilog2();
+        let scale = 1u128 << (64 + shift);
+        let d = u128::from(divisor);
+        let q = scale / d;
+        let r = scale % d;
+        // Rounding up is exact for every 64-bit numerator if the error
+        // is below 2^shift. Otherwise double the scale for one extra bit.
+        let correct = d - r >= 1 << shift;
+        let multiplier = if correct {
+            2 * q + u128::from(2 * r >= d) + 1
+        } else {
+            q + 1
+        };
+        Self {
+            multiplier: multiplier as u64,
+            shift,
+            correct,
+        }
+    }
+}

@@ -20,3 +20,32 @@ Parse the JSON text in `result.content[0].text`. Check for `error` before using 
 ## Editor behavior
 
 Hover over a top-level function or request code actions at its line. Functions with typed holes show live sampling guidance. Other functions show analysis commands and proof prerequisites. Replace `FILE` and `NEW_DIR` manually. These hints do not certify eligibility or run the commands. The corresponding `source.axiom.guidance` actions are disabled and contain neither edits nor executable commands. Clients that hide disabled actions can use hover. Existing synthesis, inference and repair actions remain separate.
+
+## Semantic sessions over MCP
+
+Keep one `axiom mcp` process open. Each [session operation](semantic-sessions.md#requests)
+has an `axiom_session_<op>` tool. Use the same request fields in `arguments`,
+omitting `op`. For example, send these JSON-RPC lines in order.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"axiom_session_open","arguments":{"source":"module demo\nfn f() -> u64 { 1 }"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"axiom_session_begin","arguments":{"session":"a"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"axiom_session_patch","arguments":{"session":"a","kind":"replace_body","fn_name":"f","code":"{ 2 }"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"axiom_session_preview","arguments":{"session":"a"}}}
+```
+
+Parse `result.content[0].text` as the session JSON reply. Pass the preview's
+`head_revision` and `digest` as `expected_head` and `expected_digest` to
+`axiom_session_commit` with the same session name. Session errors retain
+their error codes and set `isError`. Invalid MCP arguments can instead return
+JSON-RPC error -32602. The MCP worker owns one in-memory workspace.
+Stopping or losing the worker loses its drafts and head. Save committed
+work with `axiom_session_checkpoint` and use `axiom_session_restore` on a
+fresh worker. Commits do not write source files.
+
+Only `axiom mcp --allow-tests` on Unix exposes `axiom_session_test`.
+Enable it only for trusted clients and code. Tests run in a fresh worker
+with access to host resources. A completed but unsuccessful test run sets
+`isError` and returns `ok: true` with `success: false`. See
+[candidate tests](semantic-sessions.md#test-the-candidate-on-the-server)
+for the commit guards and isolation limits.

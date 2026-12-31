@@ -177,11 +177,43 @@ one batch so the verifier sees the final combination.
 {"op":"head"}
 ```
 
-A batch contains one or more body replacements. Each target may occur
+A batch contains one or more body replacements or declaration edits. Each target may occur
 once, including through different spellings of the entry function.
 A failed batch leaves prior draft edits and observations intact.
 Accepted edits remain private until commit. If another session writes
 any target first, the entire commit conflicts.
+
+## Add or remove functions and tests
+
+Use a complete declaration for an addition. The declared name must match
+the request. A removal has no `code` field. This example adds a helper
+and a test, then removes both in one checked batch.
+
+```jsonl
+{"op":"open","source":"module app\nfn keep() -> u64 { 1 }\n"}
+{"op":"begin","session":"a"}
+{"op":"patch","session":"a","kind":"add_fn","fn_name":"two","code":"fn two() -> u64 { 2 }"}
+{"op":"patch","session":"a","kind":"add_test","test_name":"pair","code":"test \"pair\" { assert(two() == 2); }"}
+{"op":"commit","session":"a"}
+{"op":"begin","session":"b"}
+{"op":"batch","session":"b","edits":[{"kind":"remove_fn","fn_name":"two"},{"kind":"remove_test","test_name":"pair"}]}
+{"op":"commit","session":"b"}
+```
+
+Use `fn_name:"rates::fee"` for a function in module `rates`. Tests use
+`test_name` and an optional workspace-relative `path` (default entry).
+Removal requires a unique match and deletes the declaration from its first
+token through its last, including any internal comments. A draft allows
+one declaration edit per target. Batch elements for declarations have the
+same fields as a patch with `op` and `session` omitted. Mix them with
+`{"fn_name":"keep","code":"{ two() }"}` to update callers atomically.
+
+Declaration edits can affect name resolution across the graph. A draft
+that includes one must commit against its starting revision. Older drafts
+also conflict after a declaration commit. Begin again on the new head.
+The `changes` feed includes removed function names and uses
+`test:<path byte length>:<path>:<test name>` for test edits. Read `head` to
+check which declarations still exist. Adding a test does not execute it.
 
 ## Requests
 
@@ -197,10 +229,10 @@ session ends.
 | `checkpoint` | None | `checkpoint` object for the published revision |
 | `restore` | `checkpoint` object, before opening a workspace | Restored `revision` and content `digest` |
 | `begin` | `session` | `base_revision` of this session's snapshot |
-| `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
+| `patch` | `session`, `kind`, and the fields for that edit (see declaration and body examples) | `cache_hits` for this draft check |
+| `batch` | `session` and `edits` containing body replacements or declaration edits | `cache_hits` for the combined draft |
 | `add_fn` | `session`, `code` containing one new function | `cache_hits` for the checked entry addition |
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
-| `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
 | `impact` | `session` | `base_revision`, `writes`, `direct_callers`, `transitive_callers`, `proofs` and `conservative` |
 | `symbol` | `session`, `name` | Draft declaration `code`, canonical `name`, source `path`, base `version` and `base_revision` |
@@ -555,6 +587,33 @@ before checking. Receipts survive later commits and travel with the
 checkpoint. They are retained for the lifetime of that history, so the
 checkpoint grows with the number of distinct successful IDs. Restoring
 an older backup loses subsequent receipts. Use trusted checkpoints.
+
+
+### Write the formatted head to the worktree
+
+After reviewing the changes, run the same client with a trailing `--write`.
+Use Python 3.9+ and put the matching trusted `axiom` executable on PATH.
+
+```sh
+python3 "$client" "$socket" "$base" "$revision" "$digest" --write
+```
+
+This mode requires HEAD at the selected base, the normal index and clean
+tracked sources for the entire session. Unrelated changes are left alone.
+It runs `axiom fmt` on changed files, then opens the formatted project in
+a fresh local sessions process for verification. Formatting can change
+the reviewed bytes. Inspect `git diff` afterward. This command never
+stages or commits changes.
+
+Use a local filesystem supporting hard links between the worktree and
+Git directory. Pause other writers during publication. The client prints
+a private backup directory under the Git directory and retains original
+files under `old/` there, including changes made through open handles.
+It moves originals aside and checks them again before installing any new
+file. A concurrent save at a vacated path prevents installation there.
+Publication across multiple files is not atomic. After interruption or a
+race, compare the worktree with `old/` and any pending `new/` files before
+retrying. Remove backups only after confirming no edits need recovery.
 
 ## Errors and retries
 

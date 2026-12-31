@@ -1000,15 +1000,35 @@ impl SsaFn {
                     .copied()
                     .filter(|p| !loop_blocks.contains(p))
                     .collect();
+                // A direct clear in the sole entry block resets length on
+                // every fill. Still walk back to the allocation for aliases,
+                // other mutations and capacity changes across outer iterations.
+                let clears = |op: &SsaOp| {
+                    matches!(op,
+                    SsaOp::RuntimeCall { callee, args }
+                        if callee == "axiom_vec_clear" && matches!(args.as_slice(), [(_, v)] if *v == vec_v))
+                };
+                let reset = match work.as_slice() {
+                    [entry]
+                        if self.blocks[*entry]
+                            .insts
+                            .iter()
+                            .any(|inst| clears(&inst.op)) =>
+                    {
+                        Some(*entry)
+                    }
+                    _ => None,
+                };
                 while let Some(cur) = work.pop() {
                     if !pre_blocks.insert(cur) || cur == def_bb {
                         continue;
                     }
                     for &p in &self.blocks[cur].preds {
-                        // A path back from a previous fill without visiting
-                        // the constructor means the vector may already be full.
                         if loop_blocks.contains(&p) {
-                            continue 'vector;
+                            if reset.is_none() {
+                                continue 'vector;
+                            }
+                            continue;
                         }
                         work.push(p);
                     }
@@ -1016,9 +1036,10 @@ impl SsaFn {
                 let bad_before_loop = pre_blocks.iter().any(|&pb| {
                     let start = if pb == def_bb { def_idx + 1 } else { 0 };
                     aliases_phi(pb)
-                        || self.blocks[pb].insts[start..]
-                            .iter()
-                            .any(|inst| is_mutating_or_escaping_use(&inst.op, vec_v))
+                        || self.blocks[pb].insts[start..].iter().any(|inst| {
+                            !(reset == Some(pb) && clears(&inst.op))
+                                && is_mutating_or_escaping_use(&inst.op, vec_v)
+                        })
                 });
                 if bad_before_loop {
                     continue;
@@ -1051,16 +1072,18 @@ impl SsaFn {
                         (lb == push_bb && ii == push_idx) || !inst.op.operands().contains(&vec_v)
                     })
                 });
-                let zero_uses_before_loop = pre_blocks.iter().all(|&pb| {
+                let safe_before_loop = pre_blocks.iter().all(|&pb| {
                     let start = if pb == def_bb { def_idx + 1 } else { 0 };
                     self.blocks[pb].insts[start..]
                         .iter()
-                        .all(|inst| !inst.op.operands().contains(&vec_v))
+                        .all(|inst| !inst.op.operands().contains(&vec_v)
+                            || (reset == Some(pb) && clears(&inst.op))
+                            || (reset.is_some() && matches!(vec_use(&inst.op), Some((v, VecUse::Read)) if v == vec_v)))
                 });
                 if push_bb == then_bb
                     && single_exit_loop
                     && zero_other_uses_in_loop
-                    && zero_uses_before_loop
+                    && safe_before_loop
                 {
                     to_scalarize.push((push_bb, push_idx, vec_v, *lhs, else_bb, limit));
                 } else {

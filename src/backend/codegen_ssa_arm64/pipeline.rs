@@ -463,6 +463,14 @@ mod tests {
     use crate::codegen_ssa_arm64::emit_ssa_fn_arm64_obj;
     use crate::ssa::SsaLowering;
 
+    fn vectorized_fills(words: &[u32]) -> usize {
+        // One post-indexed STP Q0,Q1 or STP Q0,Q0 per fill loop.
+        words
+            .iter()
+            .filter(|&&w| matches!(w, 0xac82_0460 | 0xac82_0060))
+            .count()
+    }
+
     fn check_kernel(source: &str, expected: bool) {
         let mut module = crate::parser::parse_module(source).unwrap();
         crate::mono::specialize_module(&mut module);
@@ -485,7 +493,7 @@ mod tests {
             assert_eq!(found, expected, "{path}: {source}");
             assert_eq!(
                 code.loops_vectorized,
-                usize::from(expected),
+                vectorized_fills(&code.words) + usize::from(expected),
                 "{path}: {source}"
             );
         }
@@ -577,7 +585,7 @@ mod tests {
             let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
             assert_eq!(
                 code.loops_vectorized,
-                usize::from(expected != Scalar),
+                vectorized_fills(&code.words) + usize::from(expected != Scalar),
                 "{path}: {source}"
             );
 
