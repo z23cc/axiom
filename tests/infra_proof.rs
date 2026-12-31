@@ -115,3 +115,30 @@ fn guarding_the_divisor_proves_the_function_without_failure_advice() {
         "{row}"
     );
 }
+
+#[test]
+fn a_loop_missing_an_invariant_suggests_the_counter_bound() {
+    // A direct i += 1 would let the verifier infer the invariant.
+    let report = check(
+        "module entry
+         fn count(n: u64) -> u64 ensures |r| { r == n } {
+             let mut i: u64 = 0;
+             while i < n { let next = i + 1; i = next; }
+             i
+         }",
+        2,
+    );
+    let row = &report["tier1_verifications"][0];
+    assert_eq!(row["status"], "FALLBACK_SIM", "{report}");
+    assert_eq!(row["root_cause"], "missing_invariant", "{row}");
+    assert!(
+        row["contract_patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|patch| patch["kind"] == "invariant"
+                && patch["replacement"].as_str().unwrap().contains("i <= n")
+                && patch["machine_applicable"] == false),
+        "{row}"
+    );
+}
