@@ -1,0 +1,802 @@
+[
+  {
+    "name": "struct_named_order",
+    "source": "pure module struct_named_order\nstruct Pair { first: u64, second: u64 }\nfn main() -> u64 {\n    let p = new Pair { second: 3, first: 8, };\n    p.first * 10 + p.second\n}\n",
+    "expected": 83,
+    "note": "Named initializers in reverse declaration order bind by field name."
+  },
+  {
+    "name": "struct_shorthand_update",
+    "source": "pure module struct_shorthand_update\nstruct Counter { value: u64 }\nfn main() -> u64 {\n    let value: u64 = 9;\n    let mut c = new Counter { value };\n    c.value = c.value + 5;\n    c.value\n}\n",
+    "expected": 14,
+    "note": "A shorthand initializer captures the local value before a field assignment."
+  },
+  {
+    "name": "struct_nested_branch",
+    "source": "pure module struct_nested_branch\nstruct Point { x: u64, y: u64 }\nstruct Sample { point: Point, use_y: bool }\nfn main() -> u64 {\n    let s = new Sample { point: new Point { x: 4, y: 17 }, use_y: true };\n    if s.use_y { s.point.y } else { s.point.x }\n}\n",
+    "expected": 17,
+    "note": "A Boolean field selects a branch that reads through a nested struct."
+  },
+  {
+    "name": "struct_field_type_error",
+    "source": "pure module struct_field_type_error\nstruct Cell { value: u64 }\nfn main() -> u64 {\n    let c = new Cell { value: false };\n    c.value\n}\n",
+    "expected": null,
+    "note": "A Boolean initializer cannot populate a u64 field.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "typed_row_write",
+    "source": "module typed_row_write\n\ntable Bins { qty: u64 }\n\nfn main() -> u64 uses { Bins } {\n    let k: Key<Bins> = Bins.insert(2);\n    Bins[k].qty = 17;\n    Bins[k].qty\n}\n",
+    "expected": 17,
+    "note": "An explicitly typed insert key addresses a writable row."
+  },
+  {
+    "name": "separate_row_update",
+    "source": "module separate_row_update\n\ntable Boxes { qty: u64 }\n\nfn main() -> u64 uses { Boxes } {\n    let a = Boxes.insert(5);\n    let b = Boxes.insert(12);\n    Boxes[b].qty += Boxes[a].qty;\n    Boxes[a].qty * 100 + Boxes[b].qty\n}\n",
+    "expected": 517,
+    "note": "A compound write reads another row and leaves that row unchanged."
+  },
+  {
+    "name": "foreign_key_write",
+    "source": "module foreign_key_write\n\ntable Jobs { done: bool, cost: u64 }\ntable Links { job: Key<Jobs> }\n\nfn main() -> u64 uses { Jobs, Links } {\n    let j = Jobs.insert(false, 31);\n    let link = Links.insert(j);\n    Jobs[Links[link].job].done = true;\n    if Jobs[j].done { Jobs[j].cost } else { 0 }\n}\n",
+    "expected": 31,
+    "note": "A foreign key read from a second table selects the Boolean field to update."
+  },
+  {
+    "name": "wrong_table_key",
+    "source": "module wrong_table_key\n\ntable East { qty: u64 }\ntable West { qty: u64 }\n\nfn main() -> u64 uses { East, West } {\n    let e = East.insert(3);\n    let w = West.insert(4);\n    West[e].qty = 9;\n    West[w].qty\n}\n",
+    "expected": null,
+    "note": "A key for East cannot select a row of West even with identical schemas.",
+    "reject": "KEY_TYPE_MISMATCH"
+  },
+  {
+    "name": "typestate_payload_transfer",
+    "source": "pure module seal_job\ntypestate Job { Draft { id: u64 }, Sealed { code: u64 } }\nfn seal(take job: Job<Draft>) -> Job<Sealed>\n    ensures |s| { s.code == job.id }\n{ new Job.Sealed { code: job.id } }\nfn main() -> u64 ensures |r| { r == 37 } {\n    let draft = new Job.Draft { id: 37 };\n    let sealed = seal(take draft);\n    sealed.code\n}\n",
+    "expected": 37,
+    "note": "A consuming transition transfers a payload to a differently named field under a postcondition."
+  },
+  {
+    "name": "typestate_empty_cycle",
+    "source": "pure module refill\ntypestate Cup { Empty, Full { units: u64 } }\nfn fill(take cup: Cup<Empty>, units: u64) -> Cup<Full> {\n    new Cup.Full { units }\n}\nfn drain(take cup: Cup<Full>) -> Cup<Empty> { Cup.Empty }\nfn main() -> u64 {\n    let start = Cup.Empty;\n    let first = fill(take start, 4);\n    let empty = drain(take first);\n    let second = fill(take empty, 9);\n    second.units\n}\n",
+    "expected": 9,
+    "note": "A cycle consumes successive handles and constructs a fieldless state between two fills."
+  },
+  {
+    "name": "typestate_union_match",
+    "source": "pure module dispatch\ntypestate Parcel { Waiting { id: u64 }, Sent { id: u64 }, Held }\ntype Outcome = Parcel<Sent> | Parcel<Held>;\nfn route(take parcel: Parcel<Waiting>, ready: bool) -> Outcome {\n    if ready { return new Parcel.Sent { id: parcel.id }; }\n    Parcel.Held\n}\nfn score(ready: bool) -> u64 {\n    let parcel = new Parcel.Waiting { id: 20 };\n    let outcome = route(take parcel, ready);\n    match outcome { Parcel.Sent as sent => sent.id, Parcel.Held => 3 }\n}\nfn main() -> u64 { score(true) + score(false) }\n",
+    "expected": 23,
+    "note": "A transition returns a union of two states. Pattern matching extracts a payload or selects the fieldless alternative."
+  },
+  {
+    "name": "typestate_wrong_source_state",
+    "source": "pure module bad_release\ntypestate Lock { Open { id: u64 }, Closed { id: u64 } }\nfn release(take lock: Lock<Closed>) -> Lock<Open> {\n    new Lock.Open { id: lock.id }\n}\nfn main() -> u64 {\n    let open = new Lock.Open { id: 5 };\n    let result = release(take open);\n    result.id\n}\n",
+    "expected": null,
+    "note": "The transition requires Closed. An Open value with the same payload layout must be rejected.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "effect_handle_pair",
+    "source": "module effect_handle_pair\neffect Price { fn unit() -> u64; fn fee(n: u64) -> u64; }\nfn total() -> u64 uses { Price } { Price.unit() + Price.fee(3) }\nfn main() -> u64 {\n    handle total() with Price { unit() => 12, fee(x) => x * 2, }\n}\n",
+    "expected": 18,
+    "note": "A two-arm handler discharges both operations, including a nullary one."
+  },
+  {
+    "name": "fail_payload_propagation",
+    "source": "module fail_payload_propagation\nfn portion(n: u64, d: u64) -> u64 fails { Empty } {\n    if d == 0 { fail Empty(\"no slots\"); }\n    n / d\n}\nfn main() -> u64 fails { Empty } {\n    let share = portion(45, 5)?;\n    share + 1\n}\n",
+    "expected": 10,
+    "note": "The payload-bearing failure propagates through ? but the selected divisor is nonzero."
+  },
+  {
+    "name": "handled_fallible_loop",
+    "source": "module handled_fallible_loop\neffect Scale { fn apply(x: u64) -> u64; }\nfn sum(n: u64) -> u64 uses { Scale } fails { TooLarge } {\n    if n > 4 { fail TooLarge; }\n    let mut acc: u64 = 0;\n    for i in 0..n { acc += Scale.apply(i); }\n    acc\n}\nfn main() -> u64 fails { TooLarge } {\n    let bias = 2;\n    handle sum(4) with Scale { apply(x) => x + bias, }\n}\n",
+    "expected": 14,
+    "note": "A handler captures an outer value while a fallible bounded loop invokes the effect four times."
+  },
+  {
+    "name": "handler_result_type_error",
+    "source": "module handler_result_type_error\neffect Measure { fn width(n: u64) -> u64; }\nfn main() -> u64 {\n    handle Measure.width(4) with Measure { width(x) => x == 4, }\n}\n",
+    "expected": null,
+    "note": "The handler returns bool where the operation requires u64.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "extern_byte_status",
+    "source": "module extern_byte_status\n\nextern fn byte_status(code: i32) -> u8;\n\nfn main() -> u64 { 255 }\n",
+    "expected": 255,
+    "note": "Signed C int parameter and unsigned byte result."
+  },
+  {
+    "name": "extern_buffer_release",
+    "source": "module extern_buffer_release\n\nextern fn release_buffer(data: Ptr, size: u64) -> unit;\n\nfn main() -> u64 { 8 }\n",
+    "expected": 8,
+    "note": "Opaque pointer and size with explicit void return."
+  },
+  {
+    "name": "extern_net_visibility",
+    "source": "module extern_net_visibility\n\npub extern fn net_read(socket: Ptr, port: u16) -> i32 uses { Net };\n\nfn main() -> u64 { 6 * 7 }\n",
+    "expected": 42,
+    "note": "Public C declaration with a network effect alongside pure arithmetic."
+  },
+  {
+    "name": "extern_missing_terminator",
+    "source": "module extern_missing_terminator\n\nextern fn byte_status(code: i32) -> u8\n\nfn main() -> u64 { 255 }\n",
+    "expected": null,
+    "note": "Missing required semicolon before main.",
+    "reject": "PARSE_ERROR"
+  },
+  {
+    "name": "quoted_test_equality",
+    "source": "module quoted_test_equality\nfn main() -> u64 { 6 * 7 }\ntest \"product is exact\" { assert_eq(main(), 42); }\n",
+    "expected": 42,
+    "note": "Quoted test name and integer equality."
+  },
+  {
+    "name": "named_test_predicate",
+    "source": "module named_test_predicate\nfn main() -> u64 { 17 }\ntest in_range { let n = main(); assert(n > 10 && n < 20); }\n",
+    "expected": 17,
+    "note": "Identifier test name and boolean assertion on a local."
+  },
+  {
+    "name": "test_option_match",
+    "source": "module test_option_match\nfn value(x: Option<u64>) -> u64 { match x { Some(n) => n, None => 0 } }\nfn main() -> u64 { value(Some(9)) }\ntest \"both variants\" { assert_eq(main(), 9); assert_eq(value(None), 0); }\n",
+    "expected": 9,
+    "note": "Test both branches of an Option match."
+  },
+  {
+    "name": "test_numeric_predicate",
+    "source": "module test_numeric_predicate\nfn main() -> u64 { 1 }\ntest bad_predicate { assert(main()); }\n",
+    "expected": null,
+    "note": "A u64 cannot serve as a boolean assertion.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "bounded_local",
+    "source": "pure module sample\ntype Digit = u64 where self < 10;\nfn main() -> u64 { let d: Digit = 9; d }\n",
+    "expected": 9,
+    "note": "A local binding uses the largest decimal digit."
+  },
+  {
+    "name": "refined_return",
+    "source": "pure module sample\ntype Port = u64 where self >= 1 && self <= 65535;\nfn port() -> Port { 65535 }\nfn main() -> u64 { port() }\n",
+    "expected": 65535,
+    "note": "A return type has two inclusive bounds."
+  },
+  {
+    "name": "refined_divisor",
+    "source": "pure module sample\ntype Positive = u64 where self > 0;\nfn quotient(d: Positive) -> u64 { 84 / d }\nfn main() -> u64 { quotient(2) }\n",
+    "expected": 42,
+    "note": "The refined parameter establishes a nonzero divisor."
+  },
+  {
+    "name": "missing_alias_terminator",
+    "source": "pure module sample\ntype Digit = u64 where self < 10\nfn main() -> u64 { 3 }\n",
+    "expected": null,
+    "note": "A newline cannot replace the required alias semicolon.",
+    "reject": "PARSE_ERROR"
+  },
+  {
+    "name": "trait_method",
+    "source": "pure module direct\ntrait Read { fn read(self) -> u64; }\nstruct Meter { value: u64 }\nimpl Read for Meter { fn read(self) -> u64 { self.value } }\nfn main() -> u64 { let m = new Meter { value: 17 }; m.read() }\n",
+    "expected": 17,
+    "note": "Concrete receiver dispatches to its trait implementation."
+  },
+  {
+    "name": "generic_identity",
+    "source": "pure module identity\nfn same<T>(x: T) -> T { x }\nfn main() -> u64 { let n: u64 = 23; same(n) }\n",
+    "expected": 23,
+    "note": "Identity infers u64 from a typed argument."
+  },
+  {
+    "name": "bounded_branch",
+    "source": "pure module bounded\ntrait Read { fn read(self) -> u64; }\nstruct Meter { value: u64 }\nimpl Read for Meter { fn read(self) -> u64 { self.value } }\nfn choose<T: Read>(x: T, flag: bool) -> u64 { if flag { x.read() } else { 0 } }\nfn main() -> u64 { let m = new Meter { value: 31 }; choose(m, true) }\n",
+    "expected": 31,
+    "note": "True branch calls a trait method through a generic bound."
+  },
+  {
+    "name": "trait_return_mismatch",
+    "source": "pure module bad\ntrait Read { fn read(self) -> u64; }\nstruct Meter { value: u64 }\nimpl Read for Meter { fn read(self) -> bool { true } }\nfn main() -> u64 { 0 }\n",
+    "expected": null,
+    "note": "Implementation returns bool where the trait requires u64.",
+    "reject": "TRAIT_SIGNATURE_MISMATCH"
+  },
+  {
+    "name": "signed_minimum",
+    "source": "pure module sample\nfn main() -> u64 {\n    let x: i64 = -9223372036854775808;\n    if x < -9223372036854775807 { return 11; }\n    return 0;\n}\n",
+    "expected": 11,
+    "note": "Compare the minimum signed literal with its successor."
+  },
+  {
+    "name": "signed_double_negation",
+    "source": "pure module sample\nfn main() -> u64 {\n    let x: i64 = -17;\n    let y: i64 = -x;\n    if y == 17 { return 17; }\n    return 0;\n}\n",
+    "expected": 17,
+    "note": "Negate a negative local without overflow."
+  },
+  {
+    "name": "signed_helper_branch",
+    "source": "pure module sample\nfn adjust(x: i64) -> i64 {\n    return x + 4;\n}\nfn main() -> u64 {\n    if adjust(-9) == -5 { return 23; }\n    return 0;\n}\n",
+    "expected": 23,
+    "note": "Pass a negative literal through a signed helper and branch on its result."
+  },
+  {
+    "name": "negative_unsigned_return",
+    "source": "pure module sample\nfn main() -> u64 {\n    return -1;\n}\n",
+    "expected": null,
+    "note": "A negative literal cannot be returned as u64.",
+    "reject": "RETURN_TYPE_MISMATCH"
+  },
+  {
+    "name": "f64_exact_add",
+    "source": "pure module sample\nfn main() -> u64 { if 1.5 + 2.25 == 3.75 { 7 } else { 0 } }\n",
+    "expected": 7,
+    "note": "Addition and equality on exactly representable fractions."
+  },
+  {
+    "name": "f64_negative_product",
+    "source": "pure module sample\nfn main() -> u64 {\n    let x: f64 = -2.5;\n    if x * 0.5 < -1.0 { 11 } else { 0 }\n}\n",
+    "expected": 11,
+    "note": "Unary negation and signed ordering after multiplication."
+  },
+  {
+    "name": "f64_struct_range",
+    "source": "pure module sample\nstruct Range { low: f64, high: f64 }\nfn width(r: Range) -> f64 { r.high - r.low }\nfn main() -> u64 {\n    let r = new Range { low: 0.25, high: 2.75 };\n    if width(r) == 2.5 { 13 } else { 0 }\n}\n",
+    "expected": 13,
+    "note": "Pass a struct with f64 fields to a function returning their difference."
+  },
+  {
+    "name": "f64_wrong_return",
+    "source": "pure module sample\nfn main() -> u64 { 1.5 }\n",
+    "expected": null,
+    "note": "A fractional f64 value cannot satisfy a u64 return type.",
+    "reject": "RETURN_TYPE_MISMATCH"
+  },
+  {
+    "name": "quoted_escapes",
+    "source": "pure module sample\nfn main() -> u64 {\n    let s = \"a\\n\\t\\\"\\\\\";\n    Str.len(s)\n}\n",
+    "expected": 5,
+    "note": "Count decoded newline, tab, quote and backslash."
+  },
+  {
+    "name": "literal_braces",
+    "source": "pure module sample\nfn main() -> u64 {\n    let n: u64 = 42;\n    let s = f\"{{{n}}}\";\n    if Str.eq(s, \"{42}\") { 1 } else { 0 }\n}\n",
+    "expected": 1,
+    "note": "Doubled braces surround a numeric substitution."
+  },
+  {
+    "name": "branch_interpolation",
+    "source": "pure module sample\nfn main() -> u64 {\n    let n: u64 = 7;\n    let s = f\"x={if n > 3 { n + 2 } else { 0 }}\";\n    if Str.eq(s, \"x=9\") { 9 } else { 0 }\n}\n",
+    "expected": 9,
+    "note": "Nested branch braces must stay inside the substitution."
+  },
+  {
+    "name": "unpaired_close",
+    "source": "pure module sample\nfn main() -> u64 {\n    let s = f\"bad }\";\n    Str.len(s)\n}\n",
+    "expected": null,
+    "note": "A single closing brace is invalid in a format string.",
+    "reject": "PARSE_ERROR"
+  },
+  {
+    "name": "unit_value",
+    "source": "pure module sample\nfn empty() -> () { () }\nfn main() -> u64 { let x = empty(); 7 }\n",
+    "expected": 7,
+    "note": "Return and bind an explicit unit value."
+  },
+  {
+    "name": "tuple_fields",
+    "source": "pure module sample\nfn main() -> u64 { let p = (12, 5); p.0 - p.1 }\n",
+    "expected": 7,
+    "note": "Project both fields of a numeric pair."
+  },
+  {
+    "name": "branch_pair",
+    "source": "pure module sample\nfn choose(b: bool) -> (u64, bool) { if b { (17, true) } else { (9, false) } }\nfn main() -> u64 { let p = choose(true); if p.1 { p.0 } else { 0 } }\n",
+    "expected": 17,
+    "note": "Return a heterogeneous tuple from a conditional and branch on its flag."
+  },
+  {
+    "name": "tuple_wrong_type",
+    "source": "pure module sample\nfn main() -> u64 { let p = (3, true); p.1 }\n",
+    "expected": null,
+    "note": "A boolean tuple field cannot satisfy a numeric return type.",
+    "reject": "RETURN_TYPE_MISMATCH"
+  },
+  {
+    "name": "union_unit_variant",
+    "source": "pure module union_unit_variant\nenum Light { On, Off }\nfn read(x: u64 | Light) -> u64 { match x { Light.On => 9, _ => 0 } }\nfn main() -> u64 { read(Light.On) }\n",
+    "expected": 9,
+    "note": "Inject a unit variant into the second union member."
+  },
+  {
+    "name": "union_named_payload",
+    "source": "pure module union_named_payload\nenum Item { Pair { left: u64, right: u64 }, Empty }\nfn make() -> Item | bool { new Item.Pair { right: 3, left: 8 } }\nfn main() -> u64 { match make() { Item.Pair as p => p.left, _ => 0 } }\n",
+    "expected": 8,
+    "note": "Construct a union return value with named fields in reverse order."
+  },
+  {
+    "name": "union_option_inference",
+    "source": "pure module union_option_inference\nfn pick(x: Option<bool> | Option<u64>) -> u64 { match x { Option<u64>.Some as n => n.value, _ => 0 } }\nfn main() -> u64 { pick(Some(27)) }\n",
+    "expected": 27,
+    "note": "Infer the generic union member from the Some payload."
+  },
+  {
+    "name": "union_ambiguous_none",
+    "source": "pure module union_ambiguous_none\nfn pick(x: Option<bool> | Option<u64>) -> u64 { match x { Option<u64>.Some as n => n.value, _ => 0 } }\nfn main() -> u64 { pick(None) }\n",
+    "expected": null,
+    "note": "None supplies no payload to distinguish the two Option types.",
+    "reject": "CANNOT_INFER_TYPE"
+  },
+  {
+    "name": "secret_roundtrip",
+    "source": "pure module secret_roundtrip\nfn main() -> u64 { let s: Secret<owner, u64> = secret(37); audit declassify(s) }\n",
+    "expected": 37,
+    "note": "Explicit release restores the original number."
+  },
+  {
+    "name": "secret_predicate",
+    "source": "pure module secret_predicate\nfn main() -> u64 { let s: Secret<owner, u64> = secret(12); if audit declassify(s == 11) { 5 } else { 8 } }\n",
+    "expected": 8,
+    "note": "Only the equality result is released before branching."
+  },
+  {
+    "name": "secret_record",
+    "source": "pure module secret_record\nstruct Parcel { code: Secret<owner, u64>, offset: u64 }\nfn main() -> u64 { let p = new Parcel { code: secret(21), offset: 4 }; let n = audit declassify(p.code); n + p.offset }\n",
+    "expected": 25,
+    "note": "Release a secret struct field and add its public sibling."
+  },
+  {
+    "name": "secret_branch",
+    "source": "pure module secret_branch\nfn main() -> u64 { let s: Secret<owner, u64> = secret(12); if s == 11 { 5 } else { 8 } }\n",
+    "expected": null,
+    "note": "A secret predicate cannot control a branch without release.",
+    "reject": "COND_NOT_BOOL"
+  },
+  {
+    "name": "tainted_scalar",
+    "source": "pure module sample\nfn main() -> u64 { let x: Tainted<u64> = taint(37); sanitize(x) }\n",
+    "expected": 37,
+    "note": "Sanitize an explicitly labeled integer."
+  },
+  {
+    "name": "tainted_comparison",
+    "source": "pure module sample\nfn main() -> u64 { let x = taint(8); if sanitize(x) > 5 { 13 } else { 0 } }\n",
+    "expected": 13,
+    "note": "Sanitize before using an ordered comparison to select a branch."
+  },
+  {
+    "name": "tainted_variant",
+    "source": "pure module sample\nenum Item { Some { n: u64 }, Empty }\nfn main() -> u64 { match taint(new Item.Some { n: 24 }) { Item.Some as p => sanitize(p.n), Item.Empty => 0 } }\n",
+    "expected": 24,
+    "note": "Match a labeled enum and sanitize its payload."
+  },
+  {
+    "name": "tainted_argument",
+    "source": "pure module sample\nfn plain(n: u64) -> u64 { n }\nfn main() -> u64 { plain(taint(9)) }\n",
+    "expected": null,
+    "note": "A plain parameter cannot receive a tainted integer.",
+    "reject": "INFO_FLOW_TAINTED_SINK"
+  },
+  {
+    "name": "tier_local",
+    "source": "module tier_local\n@server\nfn choose(x: u64) -> u64 { if x > 7 { 9 } else { 2 } }\n@server\nfn main() -> u64 { choose(8) }\n",
+    "expected": 9,
+    "note": "Same-tier server calls need no Net effect."
+  },
+  {
+    "name": "rpc_capture",
+    "source": "module rpc_capture\n@server\nfn score(x: u64) -> u64 { x +% 5 }\n@client\nfn main() -> u64 uses { Net } {\n    let x = 37;\n    @server { score(x) }\n}\n",
+    "expected": 42,
+    "note": "A server block captures a client scalar and calls a server helper."
+  },
+  {
+    "name": "rpc_option",
+    "source": "module rpc_option\n@client\nfn main() -> u64 uses { Net } {\n    let x = 11;\n    let answer = @server { if x > 10 { Some(x) } else { None } };\n    match answer { Some(v) => v +% 1, None => 0 }\n}\n",
+    "expected": 12,
+    "note": "Match an Option returned by a server block on the client."
+  },
+  {
+    "name": "tier_direct",
+    "source": "module tier_direct\n@server\nfn score(x: u64) -> u64 { x +% 5 }\n@client\nfn main() -> u64 uses { Net } { score(37) }\n",
+    "expected": null,
+    "note": "Net alone cannot authorize a direct client-to-server call.",
+    "reject": "TIER_BOUNDARY_VIOLATION"
+  },
+  {
+    "name": "read_after_mut",
+    "source": "module read_after_mut\nfn append(mut xs: Vec<u64>) { xs.push(9); }\nfn count(xs: Vec<u64>) -> u64 { xs.len() }\nfn main() -> u64 {\n    let mut xs = Vec.new();\n    xs.push(3);\n    append(mut xs);\n    count(xs)\n}\n",
+    "expected": 2,
+    "note": "A mutable borrow ends before the owner is read again."
+  },
+  {
+    "name": "take_return_owner",
+    "source": "module take_return_owner\nfn extend(take xs: Vec<u64>) -> Vec<u64> {\n    xs.push(7);\n    xs\n}\nfn main() -> u64 {\n    let mut xs = Vec.new();\n    xs.push(5);\n    let ys = extend(take xs);\n    ys.wrapping_sum()\n}\n",
+    "expected": 12,
+    "note": "Move a vector into a function and return ownership to a new binding."
+  },
+  {
+    "name": "loop_borrow_take",
+    "source": "module loop_borrow_take\nfn add_item(mut xs: Vec<u64>, n: u64) { xs.push(n); }\nfn total(take xs: Vec<u64>) -> u64 { xs.wrapping_sum() }\nfn main() -> u64 {\n    let mut xs = Vec.new();\n    for i in 1..5 {\n        add_item(mut xs, i);\n    }\n    total(take xs)\n}\n",
+    "expected": 10,
+    "note": "Repeated mutable borrows in a bounded loop precede a consuming call."
+  },
+  {
+    "name": "take_from_read",
+    "source": "module take_from_read\nfn consume(take xs: Vec<u64>) -> u64 { xs.len() }\nfn bad(xs: Vec<u64>) -> u64 { consume(take xs) }\nfn main() -> u64 {\n    let mut xs = Vec.new();\n    xs.push(1);\n    bad(xs)\n}\n",
+    "expected": null,
+    "note": "A read-only parameter cannot transfer ownership.",
+    "reject": "MVS_MOVE_FROM_BORROW"
+  },
+  {
+    "name": "tuple_mutable_slot",
+    "source": "module tuple_mutable_slot\nfn main() -> u64 {\n    let (a, mut b) = (6, 9);\n    b = a + b;\n    b\n}\n",
+    "expected": 15,
+    "note": "Reassign only the mutable slot of an inferred pair."
+  },
+  {
+    "name": "typed_tuple_discard",
+    "source": "module typed_tuple_discard\nfn main() -> u64 {\n    let (mut x, _, y): (u64, bool, u64) = (8, false, 3);\n    x = y;\n    x\n}\n",
+    "expected": 3,
+    "note": "Skip a boolean between two explicitly typed numeric slots."
+  },
+  {
+    "name": "tuple_branch_update",
+    "source": "module tuple_branch_update\nfn main() -> u64 {\n    let (flag, mut n) = (true, 7);\n    if flag { n = 21; } else { n = 4; }\n    n\n}\n",
+    "expected": 21,
+    "note": "A destructured flag selects the assignment visible after a branch."
+  },
+  {
+    "name": "tuple_immutable_write",
+    "source": "module tuple_immutable_write\nfn main() -> u64 {\n    let (a, mut b) = (6, 9);\n    a = a + b;\n    a\n}\n",
+    "expected": null,
+    "note": "Mutability of the second slot cannot authorize writing the first.",
+    "reject": "MVS_IMMUTABLE_WRITE"
+  },
+  {
+    "name": "if_tail_value",
+    "source": "module if_tail_value\n\nfn main() -> u64 {\n    if false { 11 } else { 23 }\n}\n",
+    "expected": 23,
+    "note": "A tail if supplies the function result."
+  },
+  {
+    "name": "if_guard_return",
+    "source": "module if_guard_return\n\nfn main() -> u64 {\n    if true { return 17; }\n    29\n}\n",
+    "expected": 17,
+    "note": "A statement guard returns early before the tail value."
+  },
+  {
+    "name": "if_match_binding",
+    "source": "module if_match_binding\n\nfn main() -> u64 {\n    let n: u64 = if true { 4 } else { 9 };\n    match n { 4 => 31, _ => 42 }\n}\n",
+    "expected": 31,
+    "note": "Match consumes a typed binding initialized by an if expression."
+  },
+  {
+    "name": "if_arm_type_mismatch",
+    "source": "module if_arm_type_mismatch\n\nfn main() -> u64 {\n    if true { 5 } else { false }\n}\n",
+    "expected": null,
+    "note": "The else arm has type bool where u64 is required.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "while_break_threshold",
+    "source": "module while_break_threshold\n\nfn main() -> u64 {\n    let mut i: u64 = 0;\n    while i < 8 {\n        i += 1;\n        if i == 3 { break; }\n    }\n    i\n}\n",
+    "expected": 3,
+    "note": "Break exits at three before the loop bound."
+  },
+  {
+    "name": "while_continue_skip",
+    "source": "module while_continue_skip\n\nfn main() -> u64 {\n    let mut i: u64 = 0;\n    let mut sum: u64 = 0;\n    while i < 5 {\n        i += 1;\n        if i == 2 { continue; }\n        sum += i;\n    }\n    sum\n}\n",
+    "expected": 13,
+    "note": "Continue skips only the second addend."
+  },
+  {
+    "name": "while_bitwise_control",
+    "source": "module while_bitwise_control\n\nfn main() -> u64 {\n    let mut i: u64 = 0;\n    let mut sum: u64 = 0;\n    while i < 10 {\n        i += 1;\n        if (i & 1) == 0 { continue; }\n        if i == 7 { break; }\n        sum += i;\n    }\n    sum\n}\n",
+    "expected": 9,
+    "note": "Bitwise parity filtering leaves one, three and five before break."
+  },
+  {
+    "name": "while_non_boolean_guard",
+    "source": "module while_non_boolean_guard\n\nfn main() -> u64 {\n    let mut i: u64 = 1;\n    while i {\n        break;\n    }\n    i\n}\n",
+    "expected": null,
+    "note": "The loop guard has type u64 instead of bool.",
+    "reject": "COND_NOT_BOOL"
+  },
+  {
+    "name": "exclusive_sum",
+    "source": "module exclusive_sum\nfn main() -> u64 {\n    let mut total = 0;\n    for i in 2..6 { total +%= i; }\n    total\n}\n",
+    "expected": 14,
+    "note": "Exclude the upper endpoint."
+  },
+  {
+    "name": "empty_range",
+    "source": "module empty_range\nfn main() -> u64 {\n    let mut total = 9;\n    for i in 7..7 { total +%= i; }\n    total\n}\n",
+    "expected": 9,
+    "note": "Equal exclusive bounds preserve the initial accumulator."
+  },
+  {
+    "name": "nested_triangle",
+    "source": "module nested_triangle\nfn main() -> u64 {\n    let mut total = 0;\n    for i in 1..4 { for j in 0..i { total +%= j; } }\n    total\n}\n",
+    "expected": 4,
+    "note": "Nested ranges use the outer index as an exclusive bound."
+  },
+  {
+    "name": "inclusive_singleton",
+    "source": "module inclusive_singleton\nfn main() -> u64 {\n    let mut total = 0;\n    for i in 7..=7 { total +%= i; }\n    total\n}\n",
+    "expected": null,
+    "note": "Inclusive for syntax is rejected at DotDotEq.",
+    "reject": "PARSE_ERROR"
+  },
+  {
+    "name": "collection_digits",
+    "source": "module collection_digits\n\nfn main() -> u64 {\n    let digits = [3, 0, 7];\n    let mut n: u64 = 0;\n    for d in digits { n = n * 10 + d; }\n    n\n}\n",
+    "expected": 307,
+    "note": "Decimal fold checks iteration order and an interior zero."
+  },
+  {
+    "name": "collection_float_count",
+    "source": "module collection_float_count\n\nfn main() -> u64 {\n    let weights = [0.5, 1.5, 2.0, 1.5];\n    let mut count: u64 = 0;\n    for w in weights { if w >= 1.5 { count += 1; } }\n    count\n}\n",
+    "expected": 3,
+    "note": "Count f64 elements at or above an inclusive threshold."
+  },
+  {
+    "name": "collection_index_update",
+    "source": "module collection_index_update\n\nfn main() -> u64 {\n    let mut values = [2, 4, 6];\n    values[1] += 3;\n    let mut total: u64 = 0;\n    for v in values { total += v; }\n    total\n}\n",
+    "expected": 15,
+    "note": "Iteration observes a prior compound indexed assignment."
+  },
+  {
+    "name": "collection_wrong_element",
+    "source": "module collection_wrong_element\n\nfn main() -> u64 {\n    let weights = [0.5, 1.5];\n    let mut total: u64 = 0;\n    for w in weights { total = w; }\n    total\n}\n",
+    "expected": null,
+    "note": "An f64 loop element cannot be assigned to a u64 accumulator.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "parallel_shadow",
+    "source": "module parallel_shadow\nfn main() -> u64 uses { Task } {\n    let x = 10;\n    parallel { let x = 99; let y = 7; }\n    x\n}\n",
+    "expected": 10,
+    "note": "Parallel branch bindings leave the outer x unchanged."
+  },
+  {
+    "name": "par_for_sum",
+    "source": "module par_for_sum\nfn main() -> u64 uses { Task } {\n    let mut s: u64 = 0;\n    par_for i in 0..8 reduce(+: s) { s += i; }\n    s\n}\n",
+    "expected": 28,
+    "note": "Additive reduction sums indices zero through seven."
+  },
+  {
+    "name": "par_for_match",
+    "source": "module par_for_match\nfn main() -> u64 uses { Task } {\n    let mut s: u64 = 0;\n    par_for i in 0..6 reduce(+: s) { s += match i { 2 => 10, _ => i }; }\n    s\n}\n",
+    "expected": 23,
+    "note": "A match expression replaces 2 with 10 in the reduction."
+  },
+  {
+    "name": "par_for_split_keyword",
+    "source": "module par_for_split_keyword\nfn main() -> u64 uses { Task } {\n    let mut s: u64 = 0;\n    par for i in 0..8 reduce(+: s) { s += i; }\n    s\n}\n",
+    "expected": null,
+    "note": "The parser requires par_for as one token and rejects par for.",
+    "reject": "PARSE_ERROR"
+  },
+  {
+    "name": "arena_scalar_out",
+    "source": "module arena_scalar_out\nfn main() -> u64 {\n    let mut n: u64 = 0;\n    arena { let v = [6, 9]; n = v.get(1); }\n    n\n}\n",
+    "expected": 9,
+    "note": "Only a scalar leaves the arena."
+  },
+  {
+    "name": "spawn_capture",
+    "source": "module spawn_capture\nfn main() -> u64 uses { Task } {\n    let x: u64 = 17;\n    spawn { let copy = x; }\n    Task.join_all();\n    x\n}\n",
+    "expected": 17,
+    "note": "Spawn captures a scalar and joins before return."
+  },
+  {
+    "name": "spawn_local_arena",
+    "source": "module spawn_local_arena\nfn main() -> u64 uses { Task } {\n    let ch = Channel<u64>.new();\n    spawn { arena { let v = [5, 8]; ch.send(v.get(0)); } }\n    let result = ch.recv();\n    Task.join_all();\n    result\n}\n",
+    "expected": 5,
+    "note": "A worker sends a scalar from an arena over a channel."
+  },
+  {
+    "name": "spawn_wrong_type",
+    "source": "module spawn_wrong_type\nfn main() -> u64 uses { Task } {\n    spawn { let n: u64 = false; }\n    Task.join_all();\n    0\n}\n",
+    "expected": null,
+    "note": "A boolean cannot initialize a u64 inside spawn.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "variant_payload",
+    "source": "module variant_payload\nenum Packet { Data { n: u64 }, Stop, Idle }\nfn main() -> u64 {\n    let p = new Packet.Data { n: 17 };\n    match p {\n        Packet.Data as d => d.n, Packet.Stop => 1, Packet.Idle => 2,\n    }\n}\n",
+    "expected": 17,
+    "note": "An exhaustive match reads the bound payload."
+  },
+  {
+    "name": "variant_wildcard",
+    "source": "module variant_wildcard\nenum Packet { Data { n: u64 }, Stop, Idle }\nfn main() -> u64 {\n    let p = new Packet.Idle {};\n    match p {\n        Packet.Stop => 3, _ => 29,\n    }\n}\n",
+    "expected": 29,
+    "note": "The wildcard handles an unlisted unit variant."
+  },
+  {
+    "name": "variant_conditional",
+    "source": "module variant_conditional\nenum Packet { Data { n: u64 }, Stop, Idle }\nfn main() -> u64 {\n    let p = new Packet.Data { n: 8 };\n    match p {\n        Packet.Data as d => if d.n > 5 { 41 } else { 7 }, _ => 0,\n    }\n}\n",
+    "expected": 41,
+    "note": "A conditional in a match arm uses the payload binding."
+  },
+  {
+    "name": "variant_wrong_type",
+    "source": "module variant_wrong_type\nenum Packet { Data { n: u64 }, Stop, Idle }\nfn main() -> u64 {\n    let p = new Packet.Data { n: 9 };\n    match p {\n        Packet.Data as d => d.n, _ => false,\n    }\n}\n",
+    "expected": null,
+    "note": "The wildcard returns bool where u64 is required.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "or_last_literal",
+    "source": "module or_last_literal\nfn main() -> u64 {\n    match 11 { 2 | 5 | 11 => 37, _ => 0 }\n}\n",
+    "expected": 37,
+    "note": "Only the final alternative matches."
+  },
+  {
+    "name": "range_shared_boundary",
+    "source": "module range_shared_boundary\nfn main() -> u64 {\n    match 6 { 1..6 => 9, 6..=8 => 23, _ => 0 }\n}\n",
+    "expected": 23,
+    "note": "The exclusive end belongs to the next interval."
+  },
+  {
+    "name": "tuple_range_guard",
+    "source": "module tuple_range_guard\nfn main() -> u64 {\n    match (8, 13) { (4..=8, let y) if y > 10 => y + 2, _ => 0 }\n}\n",
+    "expected": 15,
+    "note": "The inclusive endpoint matches and the guard reads the tuple binding."
+  },
+  {
+    "name": "tuple_range_bool",
+    "source": "module tuple_range_bool\nfn main() -> u64 {\n    match (true, 13) { (4..=8, let y) => y, _ => 0 }\n}\n",
+    "expected": null,
+    "note": "An integer range cannot match a boolean tuple field.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "closure_capture",
+    "source": "module closure_capture\nfn main() -> u64 { let offset = 7; let add = |x| x + offset; add(5) }\n",
+    "expected": 12,
+    "note": "A local closure captures an outer integer."
+  },
+  {
+    "name": "named_callback",
+    "source": "module named_callback\nfn double(x: u64) -> u64 { x * 2 }\nfn apply(f: fn(u64) -> u64) -> u64 { f(9) }\nfn main() -> u64 { apply(double) }\n",
+    "expected": 18,
+    "note": "A named function satisfies a callback parameter."
+  },
+  {
+    "name": "generic_closure_twice",
+    "source": "module generic_closure_twice\nfn twice<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }\nfn main() -> u64 { twice(3, |x| x + 4) }\n",
+    "expected": 11,
+    "note": "Generic inference binds the closure input and output to u64."
+  },
+  {
+    "name": "closure_wrong_result",
+    "source": "module closure_wrong_result\nfn apply(f: fn(u64) -> u64) -> u64 { f(9) }\nfn main() -> u64 { apply(|x| x == 3) }\n",
+    "expected": null,
+    "note": "The closure returns bool where the callback requires u64.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "comptime_product",
+    "source": "module comptime_product\n\nfn main() -> u64 { comptime(7 * 6) }\n",
+    "expected": 42,
+    "note": "Constant multiplication yields 42."
+  },
+  {
+    "name": "comptime_named_hole",
+    "source": "module comptime_named_hole\n\nfn main() -> u64 { comptime(?missing) }\n",
+    "expected": null,
+    "note": "The return type propagates to the named hole through comptime. Tier0 accepts the incomplete program."
+  },
+  {
+    "name": "comptime_branch",
+    "source": "module comptime_branch\n\nfn main() -> u64 { if comptime(8 > 3) { 17 } else { 9 } }\n",
+    "expected": 17,
+    "note": "A compile-time comparison selects the first branch."
+  },
+  {
+    "name": "comptime_wrong_return",
+    "source": "module comptime_wrong_return\n\nfn main() -> u64 { comptime(true) }\n",
+    "expected": null,
+    "note": "A compile-time bool cannot satisfy a u64 return type.",
+    "reject": "RETURN_TYPE_MISMATCH"
+  },
+  {
+    "name": "option_chain",
+    "source": "module option_chain\n\nfn pick(x: u64) -> Option<u64> {\n    if x == 0 { return Option<u64>.None; }\n    new Option<u64>.Some { value: x }\n}\n\nfn chain(x: u64) -> Option<u64> {\n    let a = pick(x)?;\n    let b = pick(a)?;\n    new Option<u64>.Some { value: b + 3 }\n}\n\nfn main() -> u64 {\n    match chain(8) {\n        Option<u64>.Some as s => s.value,\n        Option<u64>.None => 0,\n    }\n}\n",
+    "expected": 11,
+    "note": "Two consecutive successful unwraps feed the final Some."
+  },
+  {
+    "name": "result_error_forward",
+    "source": "module result_error_forward\n\nfn make_error() -> Result<u64, u64> {\n    new Result<u64, u64>.Err { error: 37 }\n}\n\nfn forward() -> Result<u64, u64> {\n    let x = make_error()?;\n    new Result<u64, u64>.Ok { value: x }\n}\n\nfn main() -> u64 {\n    match forward() {\n        Result<u64, u64>.Ok as v => v.value,\n        Result<u64, u64>.Err as e => e.error,\n    }\n}\n",
+    "expected": 37,
+    "note": "Early return preserves the original error payload."
+  },
+  {
+    "name": "option_loop_exit",
+    "source": "module option_loop_exit\n\nfn pick(x: u64) -> Option<u64> {\n    if x == 0 { return Option<u64>.None; }\n    new Option<u64>.Some { value: x }\n}\n\nfn walk() -> Option<u64> {\n    let mut i: u64 = 2;\n    while i > 0 {\n        i = i - 1;\n        let x = pick(i)?;\n    }\n    new Option<u64>.Some { value: 99 }\n}\n\nfn main() -> u64 {\n    match walk() {\n        Option<u64>.Some as s => s.value,\n        Option<u64>.None => 17,\n    }\n}\n",
+    "expected": 17,
+    "note": "None on the second iteration exits the enclosing function."
+  },
+  {
+    "name": "option_scalar_return",
+    "source": "module option_scalar_return\n\nfn pick(x: u64) -> Option<u64> {\n    if x == 0 { return Option<u64>.None; }\n    new Option<u64>.Some { value: x }\n}\n\nfn main() -> u64 {\n    let x = pick(5)?;\n    x\n}\n",
+    "expected": null,
+    "note": "A scalar return type cannot propagate None.",
+    "reject": "TRY_RETURN_MISMATCH"
+  },
+  {
+    "name": "literal_len",
+    "source": "module literal_len\nfn main() -> u64 {\n    [8, 5, 3].len()\n}\n",
+    "expected": 3,
+    "note": "Call len directly on a vector literal."
+  },
+  {
+    "name": "nested_get",
+    "source": "module nested_get\nfn main() -> u64 {\n    [[2, 4], [6, 8]].get(1).get(0)\n}\n",
+    "expected": 6,
+    "note": "Chain get calls to select the first element of the second row."
+  },
+  {
+    "name": "branch_index",
+    "source": "module branch_index\nfn main() -> u64 {\n    let v = [8, 13];\n    if v.len() == 2 { v[1] } else { 0 }\n}\n",
+    "expected": 13,
+    "note": "Use len in an if expression guarding bracket indexing."
+  },
+  {
+    "name": "bad_index",
+    "source": "module bad_index\nfn main() -> u64 {\n    [9, 12].get(false)\n}\n",
+    "expected": null,
+    "note": "A boolean index violates the u64 parameter type of get.",
+    "reject": "TYPE_MISMATCH"
+  },
+  {
+    "name": "entry_value",
+    "source": "pure module entry_value\n\nfn successor(n: u64) -> u64\n    requires { n < 100 }\n    ensures |r| { r == old(n) + 1 }\n{ n + 1 }\n\nfn main() -> u64 { successor(41) }\n",
+    "expected": 42,
+    "note": "Compare the result to the parameter at entry."
+  },
+  {
+    "name": "loop_variant",
+    "source": "pure module loop_variant\n\nfn main() -> u64 {\n    let mut i: u64 = 0;\n    while i < 7\n        invariant { i <= 7 }\n        decreases { 7 - i }\n    { i += 1; }\n    i\n}\n",
+    "expected": 7,
+    "note": "The bounded counter decreases the distance to seven."
+  },
+  {
+    "name": "recursive_contract",
+    "source": "pure module recursive_contract\n\nfn count(n: u64) -> u64\n    requires { n <= 10 }\n    ensures |r| { r == old(n) }\n    decreases { n }\n{\n    if n == 0 { return 0; }\n    count(n - 1) + 1\n}\n\nfn main() -> u64 { count(5) }\n",
+    "expected": 5,
+    "note": "Recursion combines an entry-value postcondition and a decreasing argument."
+  },
+  {
+    "name": "numeric_requirement",
+    "source": "pure module numeric_requirement\n\nfn main() -> u64\n    requires { 9 }\n{ 1 }\n",
+    "expected": null,
+    "note": "A precondition must be boolean.",
+    "reject": "CONTRACT_NOT_BOOL"
+  },
+  {
+    "name": "wrap_product_precedence",
+    "source": "module wrap_product_precedence\nfn main() -> u64 {\n    0 -% 1 +% 3 *% 5\n}\n",
+    "expected": 14,
+    "note": "Wrapping multiplication binds first and the left-associated subtraction underflows before addition wraps."
+  },
+  {
+    "name": "shift_mask_grouping",
+    "source": "module shift_mask_grouping\nfn main() -> u64 {\n    ((13 << 3) >> 1) & 31\n}\n",
+    "expected": 20,
+    "note": "Explicit grouping combines opposite shifts with a low-bit mask."
+  },
+  {
+    "name": "wrap_shift_branch",
+    "source": "module wrap_shift_branch\nfn main() -> u64 {\n    let x: u64 = 1 << 63;\n    if (x >> 63) == 1 { x *% 2 +% 7 } else { 0 }\n}\n",
+    "expected": 7,
+    "note": "A high-bit test selects a branch where doubling wraps to zero."
+  },
+  {
+    "name": "ungrouped_shift_wrap",
+    "source": "module ungrouped_shift_wrap\nfn main() -> u64 {\n    1 << 2 +% 3\n}\n",
+    "expected": null,
+    "note": "Mixing a shift and wrapping addition requires explicit grouping.",
+    "reject": "PARSE_ERROR"
+  }
+]
