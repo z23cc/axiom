@@ -62,13 +62,19 @@ fn fast_links_runtime_without_external_tools() {
         );
         let built = build_fast(&root, &tmp, &source, &[]);
         assert!(built.contains("built-in linker"), "{built}");
-        for entry in fs::read_dir(tmp).unwrap() {
-            let path = entry.unwrap().path();
-            let file = path.file_name().unwrap().to_string_lossy();
-            assert!(
-                !file.ends_with(".o") && !file.starts_with("axiom_fast_link_cache"),
-                "unexpected linker artifact: {path:?}"
-            );
+        let mut folders = vec![tmp];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let file = path.file_name().unwrap().to_string_lossy();
+                assert!(
+                    !file.ends_with(".o") && !file.starts_with("axiom_fast_link_cache"),
+                    "unexpected linker artifact: {path:?}"
+                );
+                if path.is_dir() {
+                    folders.push(path);
+                }
+            }
         }
         assert_eq!(run_app(&app), format!("[Axiom Native] {expected}\n"));
         fs::read(&app).unwrap()

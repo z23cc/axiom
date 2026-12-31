@@ -7,6 +7,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -40,6 +41,12 @@ impl Server {
             .spawn()
             .unwrap();
         Server { child, folder }
+    }
+
+    /// The folder in the folder for temporary files that only this user can open.
+    fn private_folder(&self) -> PathBuf {
+        let user = std::fs::metadata(&self.folder).unwrap().uid();
+        self.folder.join(format!("axiom-{user}"))
     }
 }
 
@@ -208,9 +215,12 @@ impl Studio {
 
     /// The names of the folders for the files of a request.
     fn folders(&self) -> Vec<String> {
-        let entries = std::fs::read_dir(&self.server.folder).unwrap();
-        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
-        names.filter(|n| n.starts_with("axiom_studio_")).collect()
+        let entries = std::fs::read_dir(self.server.private_folder());
+        let entries = entries.into_iter().flatten().map(Result::unwrap);
+        let folders = entries.filter(|entry| entry.file_type().unwrap().is_dir());
+        folders
+            .map(|folder| folder.file_name().into_string().unwrap())
+            .collect()
     }
 }
 
@@ -633,12 +643,16 @@ fn mcp_gives_each_request_one_reply_and_a_wrong_one_an_error() {
 
 /// Starts a daemon at `socket`. Returns the first line that it says, too.
 fn daemon_at(socket: &std::path::Path) -> (Daemon, String) {
-    let mut server = Server::start(&["daemon", "--socket", socket.to_str().unwrap()]);
+    let server = Server::start(&["daemon", "--socket", socket.to_str().unwrap()]);
+    daemon_of(server, socket.to_owned())
+}
+
+fn daemon_of(mut server: Server, socket: PathBuf) -> (Daemon, String) {
     let mut log = BufReader::new(server.child.stderr.take().unwrap());
     let mut line = String::new();
     log.read_line(&mut line).unwrap();
     let daemon = Daemon {
-        socket: socket.to_owned(),
+        socket,
         _log: log,
         _server: server,
     };
@@ -726,6 +740,32 @@ fn a_daemon_removes_only_its_own_socket() {
     second.send(&shutdown).unwrap();
     second._server.child.wait().unwrap();
     assert!(!place.exists());
+}
+
+#[test]
+fn a_daemon_without_a_given_socket_listens_in_the_private_folder() {
+    let server = Server::start(&["daemon"]);
+    let socket = server.private_folder().join("axiomd.sock");
+    let (mut daemon, said) = daemon_of(server, socket.clone());
+    let place = format!("listening on {}\n", socket.display());
+    assert!(said.ends_with(&place), "{said}");
+
+    let folder = &daemon._server.folder;
+    std::fs::write(folder.join("main.ax"), ORDINARY).unwrap();
+    let check = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["check", "main.ax", "--daemon"])
+        .arg(&socket)
+        .current_dir(folder)
+        .env("TMPDIR", folder)
+        .output()
+        .unwrap();
+    // Without an answer of the daemon the command prints a text and no JSON.
+    let answer: Value = serde_json::from_slice(&check.stdout).unwrap_or_default();
+    assert_eq!(answer["ok"], true, "{check:?}");
+
+    daemon.send(&json!({"cmd":"shutdown"})).unwrap();
+    let code = daemon._server.child.wait().unwrap().code();
+    assert_eq!((code, socket.exists()), (Some(0), false));
 }
 
 #[test]
