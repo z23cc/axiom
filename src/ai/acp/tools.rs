@@ -1,6 +1,7 @@
 //! What each tool of the MCP server does. The arguments already fit the schema of the tool.
 
 use super::*;
+use crate::ai::evidence::run_tests;
 use crate::ai::{
     bindgen, cert, diff_fuzz, fuzzer, heal, infer_specs, mem_profile, ship, superopt, synth,
 };
@@ -68,21 +69,6 @@ fn checked_jit_run(module: &Module) -> Result<crate::codegen_arm64::Arm64JitResu
     }
     worker::program_starts();
     Ok(jit_run_native(module)?)
-}
-
-/// The number of tests that pass, and what is wrong with each other one.
-pub(crate) fn run_tests(module: &Module) -> (usize, Vec<String>) {
-    let mut passed = 0;
-    let mut failures = Vec::new();
-    for item in &module.items {
-        if let Item::Test(t) = item {
-            match Interpreter::new(module, 0xA10_7E57).run_test(t) {
-                Ok(()) => passed += 1,
-                Err(f) => failures.push(format!("{}: {}", t.name, f.display())),
-            }
-        }
-    }
-    (passed, failures)
 }
 
 pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<String, String> {
@@ -213,11 +199,13 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             if !report.allows_codegen() {
                 return Err(render_check_human(&report));
             }
-            let (passed, failures) = run_tests(&m);
+            let tests = run_tests(&m);
             format!(
-                "{{\"passed\": {passed}, \"failed\": {}, \"failures\": {}}}",
-                failures.len(),
-                json::str_array(&failures)
+                "{{\"passed\": {}, \"failed\": {}, \"failures\": {}, \"without_a_check\": {}}}",
+                tests.passed.len(),
+                tests.failures.len(),
+                json::str_array(&tests.failures),
+                json::str_array(&tests.empty)
             )
         }
         "axiom_slice" => {

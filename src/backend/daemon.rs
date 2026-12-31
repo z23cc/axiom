@@ -1,6 +1,6 @@
 //! Resident Axiom daemon: JSON-line requests over a local Unix socket.
 
-use crate::acp::tools::run_tests;
+use crate::ai::evidence::run_tests;
 use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
 use crate::backend::worker::{self, Worker};
 use crate::json::{self, esc, Value};
@@ -186,13 +186,14 @@ impl AxiomDaemonEngine {
             ));
         }
         let m = input.module()?;
-        let (passed, failures) = run_tests(m);
-        let failed = failures.len();
+        let tests = run_tests(m);
+        let failed = tests.failures.len();
         Ok(format!(
-            "{{\"ok\":{},\"passed\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
+            "{{\"ok\":{},\"passed\":{},\"failed\":{},\"without_a_check\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
             failed == 0,
-            passed,
+            tests.passed.len(),
             failed,
+            json::str_array(&tests.empty),
             rep.cache_hits,
             rep.z3_invocations,
             rep.early_cutoffs,

@@ -29,7 +29,6 @@ use crate::oracle::{
 };
 use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
-use crate::runtime::Interpreter;
 use crate::sim::FnSimReport;
 use crate::smt::{verify_module, FnVerification, VerifyStatus};
 use crate::synth::strength;

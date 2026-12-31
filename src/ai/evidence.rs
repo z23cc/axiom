@@ -112,7 +112,7 @@ impl TestRun {
         }
         let mut text = format!("tests: {}/{} passed", self.passed.len(), self.total);
         if !self.empty.is_empty() {
-            text += &format!("; without a check: {}", self.empty.join(", "));
+            text += &format!("; without a check: `{}`", self.empty.join("`, `"));
         }
         text
     }
@@ -123,7 +123,7 @@ pub(crate) fn run_tests(module: &Module) -> TestRun {
     for item in &module.items {
         let Item::Test(test) = item else { continue };
         run.total += 1;
-        let name = format!("`{}`", test.name);
+        let name = test.name.clone();
         let mut vm = Interpreter::new(module, 0xA10_7E57);
         match vm.run_test(test) {
             Ok(()) if vm.world.checks > 0 => {
@@ -134,7 +134,7 @@ pub(crate) fn run_tests(module: &Module) -> TestRun {
             Ok(()) => run.empty.push(name),
             Err(fault) => {
                 let why = fault.display();
-                run.failures.push(format!("test {name} failed: {why}"));
+                run.failures.push(format!("test `{name}` failed: {why}"));
             }
         }
         run.order.push(false);
