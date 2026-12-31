@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_types::written_types;
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -88,14 +89,14 @@ impl Value {
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, v.display()))
                     .collect();
-                format!("{} {{ {} }}", n, parts.join(", "))
+                format!("{} {{ {} }}", written_types(n), parts.join(", "))
             }
             Value::Variant(ts, v, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
                     .map(|(k, val)| format!("{}: {}", k, val.display()))
                     .collect();
-                format!("{}.{} {{ {} }}", ts, v, parts.join(", "))
+                format!("{}.{} {{ {} }}", written_types(ts), v, parts.join(", "))
             }
             Value::ClosureVal(f) => format!("|{}| <closure>", f.params.join(", ")),
         }
