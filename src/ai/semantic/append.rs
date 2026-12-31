@@ -1,5 +1,5 @@
-//! Replay recipes for additive declaration edits. A member recipe owns only
-//! the suffix, so rebasing twice never reintroduces a competing member.
+//! Replay recipes for additive declaration edits. Keep both source versions
+//! so replay can distinguish draft comments from pre-existing trivia.
 use super::*;
 use crate::ast::Item;
 use crate::fmt::item_name;
@@ -13,6 +13,7 @@ pub(super) struct Append {
     pub name: String,
     pub code: String,
     pub members: Vec<String>,
+    pub original: Option<String>,
 }
 
 fn members(item: &Item, enumeration: bool) -> Option<Vec<String>> {
@@ -66,6 +67,7 @@ impl Append {
             name,
             code,
             members: vec![],
+            original: None,
         };
         match (found, replace) {
             (None, false) => Arc::make_mut(text).push_str(&format!("\n{}\n", recipe.code)),
@@ -83,17 +85,14 @@ impl Append {
                 {
                     return Err("only member appends are supported".into());
                 }
-                let index = original.len() + usize::from(!before.is_empty());
                 if !before.is_empty()
                     && new.get(original.len()).map(|t| &t.kind) != Some(&TokenKind::Comma)
                 {
                     return Err("existing member changed".into());
                 }
-                let start = new.get(index).ok_or("missing appended member")?.span.start;
-                let end = new.last().ok_or("empty declaration")?.span.end;
+                recipe.original = Some(text[span.clone()].to_owned());
                 Arc::make_mut(text).replace_range(span, &recipe.code);
                 recipe.members = names[before.len()..].to_vec();
-                recipe.code = recipe.code[start..end].to_owned();
             }
             (Some(_), false) => return Err("duplicate declaration".into()),
             (None, true) => return Err("unknown type declaration".into()),
@@ -122,13 +121,62 @@ impl Append {
             if self.members.iter().any(|n| names.contains(n)) {
                 return Err(conflict());
             }
-            let tokens = content(&text[range.clone()]).map_err(|_| conflict())?;
-            let offset = range.start + tokens.last().ok_or_else(conflict)?.span.end;
-            let separator = if names.is_empty() { "" } else { ", " };
-            Arc::make_mut(text).insert_str(offset, &format!("{separator}{}", self.code));
+            let original = self.original.as_deref().ok_or_else(conflict)?;
+            let head = &text[range.clone()];
+            if head == original {
+                Arc::make_mut(text).replace_range(range, &self.code);
+            } else {
+                let combined =
+                    append_suffix(original, head, self.code.trim()).ok_or_else(conflict)?;
+                Arc::make_mut(text).replace_range(range, &combined);
+            }
         }
         Ok(())
     }
+}
+
+// Split after the old final token, never at the new member's name.
+// Comments on either side of the separator belong to the submitted edit.
+fn append_suffix(original: &str, head: &str, draft: &str) -> Option<String> {
+    let old = content(original).ok()?;
+    let last = old.last()?;
+    let prefix = original.get(..last.span.end)?;
+    let suffix = draft.strip_prefix(prefix)?.strip_suffix('}')?;
+    // A comment in the old closing trivia cannot be attributed to either
+    // writer unambiguously. Do not duplicate or discard it on a stale replay.
+    if !original[last.span.end..]
+        .trim_end_matches('}')
+        .trim()
+        .trim_matches(',')
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let mut out = head.strip_suffix('}')?.to_owned();
+    let tokens = tokenize(&out).ok()?;
+    let end = tokens.iter().rev().find(|t| t.kind != TokenKind::Eof)?;
+    let separator = if last.kind == TokenKind::LBrace {
+        None
+    } else {
+        let tokens = tokenize(suffix).ok()?;
+        let comma = tokens.first()?;
+        if comma.kind != TokenKind::Comma {
+            return None;
+        }
+        Some(comma.span)
+    };
+    if end.kind != TokenKind::Comma {
+        out.insert(end.span.end, ',');
+    }
+    if let Some(span) = separator {
+        out.push_str(&suffix[..span.start]);
+        out.push_str(&suffix[span.end..]);
+    } else {
+        out.push_str(suffix);
+    }
+    out.push('}');
+    Some(out)
 }
 
 impl Transaction {
@@ -137,6 +185,51 @@ impl Transaction {
             && self.operations.is_empty()
             && self.appends.len() == self.declarations.len()
             && self.writes.iter().eq(self.declarations.keys())
+    }
+
+    // Neither independently validated side could have referenced a function
+    // introduced only by its peer. A new cross-edge means name capture.
+    fn check_append_bindings(
+        &self,
+        head: &Snapshot,
+        merged: &SessionProgram,
+    ) -> Result<(), CommitError> {
+        if !self.appends.iter().any(|a| !a.key.starts_with("type:")) {
+            return Ok(());
+        }
+        let keys: Vec<_> = merged
+            .whole()
+            .items
+            .iter()
+            .map(|item| {
+                let Item::Fn(f) = item else { return None };
+                let qualified = merged.qualified_name(&f.name)?;
+                Some(head.entry_key(&qualified).to_owned())
+            })
+            .collect();
+        for (i, edges) in merged.resolved_edges().iter().enumerate() {
+            let Some(caller) = &keys[i] else { continue };
+            for &target in edges {
+                let Some(callee) = &keys[target] else {
+                    continue;
+                };
+                let ours = self.declarations.contains_key(caller);
+                let captured = if ours {
+                    head.version(callee).is_some() && self.base.snapshot.version(callee).is_none()
+                } else {
+                    self.declarations.contains_key(callee)
+                        && head
+                            .version(caller)
+                            .is_some_and(|v| v > self.base_revision())
+                };
+                if captured {
+                    return Err(CommitError::Conflict {
+                        symbol: if ours { callee.clone() } else { caller.clone() },
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn replay_appends(&self, current: &Head) -> Result<Draft, CommitError> {
@@ -148,6 +241,7 @@ impl Transaction {
         let after = files
             .link(current.snapshot.entry(), Some(before), &[])
             .map_err(CommitError::Rejected)?;
+        self.check_append_bindings(&current.snapshot, &after)?;
         let mut cache = IncrementalDb::new();
         let hits = validate_graph(before, &after, &mut cache, false, true)
             .map_err(CommitError::Rejected)?;

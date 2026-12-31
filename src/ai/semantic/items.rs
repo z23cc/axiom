@@ -227,6 +227,7 @@ impl Transaction {
                         name: local.into(),
                         code: fn_src,
                         members: vec![],
+                        original: None,
                     });
                 }
                 *text = Arc::new(updated);
