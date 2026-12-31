@@ -314,24 +314,16 @@ impl<'a> Interpreter<'a> {
             }
             (tbl, "insert") if self.tables_def.contains_key(tbl) => {
                 let tdef = self.tables_def[tbl].clone();
-                let row = if eval_args.len() == 1 {
-                    if let Value::Struct(_, fs) = &eval_args[0] {
-                        fs.clone()
-                    } else {
-                        let mut m = BTreeMap::new();
-                        if let Some(f0) = tdef.fields.first() {
-                            m.insert(f0.name.clone(), eval_args[0].clone());
-                        }
-                        m
-                    }
-                } else {
-                    let mut m = BTreeMap::new();
-                    for (fdef, val) in tdef.fields.iter().zip(eval_args) {
-                        m.insert(fdef.name.clone(), val);
-                    }
-                    m
+                let mut row: BTreeMap<_, _> = match eval_args.as_slice() {
+                    // One argument per column takes precedence over unpacking a whole row.
+                    [Value::Struct(_, fields)] if tdef.fields.len() != 1 => fields.clone(),
+                    _ => tdef
+                        .fields
+                        .iter()
+                        .map(|col| col.name.clone())
+                        .zip(eval_args)
+                        .collect(),
                 };
-                let mut row = row;
                 for col in &tdef.fields {
                     if let Some(v) = row.remove(&col.name) {
                         let v = self.conform(v, &col.ty);
