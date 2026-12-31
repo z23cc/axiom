@@ -180,3 +180,15 @@ introduces a fee assertion while another changes the fee to zero. The
 assertion must publish, then the combined test must fail and the incorrect
 fee must stay unpublished. These deterministic tasks do not invoke a model
 or measure agent token cost.
+
+### Concurrent MCP publication
+
+On Unix, run `python3 bench/performance/mcp_collaboration.py target/debug/axiom --clients 10`.
+Use 2 to 32 clients. Each starts a separate stdio bridge to a temporary
+persistent server with mandatory tests. Entry functions are added serially.
+Every client then observes its own function and previews a unique test on
+the same revision. The timed interval covers concurrent guarded commits,
+rebuilding stale drafts, automatic suite execution and checking receipts.
+The output reports elapsed milliseconds, total stale retries and the final
+revision and digest. Publication order can change the digest. This measures
+contention among scripted clients without model calls or external services.
