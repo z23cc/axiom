@@ -87,7 +87,8 @@ static uint32_t crc_arm(const uint8_t* p, uint64_t n, int castagnoli) {
 
 #if defined(__x86_64__)
 #include <nmmintrin.h>
-__attribute__((target("sse4.2")))
+// `zig cc` turns `crc32` off for its default CPU, and then `sse4.2` alone does not turn it on.
+__attribute__((target("sse4.2,crc32")))
 static uint32_t crc32c_x86(const uint8_t* p, uint64_t n) {
     uint32_t c = UINT32_MAX;
     while (n >= 8) {
