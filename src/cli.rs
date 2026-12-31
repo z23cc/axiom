@@ -180,11 +180,11 @@ pub fn run() {
     let json_flag = args.iter().any(|a| a == "--json");
 
     if matches!(cmd, "mcp" | "lsp" | "worker") {
-        let served = match (cmd, args.get(3).map(String::as_str)) {
+        let served = match (cmd, args.get(4).map(String::as_str)) {
             ("mcp", _) => acp::run_mcp_stdio_server(),
             ("lsp", _) => lsp::run_lsp_stdio_server(),
             (_, Some("mcp")) => acp::run_mcp_worker(),
-            (_, Some("daemon")) => crate::daemon::run_worker(args.get(4).map(Path::new)),
+            (_, Some("daemon")) => crate::daemon::run_worker(args.get(5).map(Path::new)),
             (_, Some("studio")) => studio::run_worker(),
             _ => Err(std::io::Error::other("only a server starts a worker")),
         };

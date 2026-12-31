@@ -43,7 +43,10 @@ pub(crate) struct Scratch(PathBuf);
 impl Scratch {
     pub(crate) fn new() -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let own = own_folder()?;
+        let own = match crate::backend::worker::files() {
+            Some(files) => files.to_path_buf(),
+            None => own_folder()?,
+        };
         loop {
             let next = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = own.join(format!("{}-{next}", std::process::id()));

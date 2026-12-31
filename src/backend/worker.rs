@@ -5,14 +5,16 @@
 //! random name that the worker repeats, so a program that opens the channel cannot answer.
 
 use crate::json::esc;
+use crate::util::own_folder::{own_folder, Scratch};
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{parent_id, CommandExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -115,9 +117,11 @@ enum Turn {
     Quiet,
 }
 
-/// A process with everything that it starts. All of it ends with this value.
+/// A process with everything that it starts and its files. All of it ends with this value.
 struct Group {
     child: Child,
+    /// Removed after the processes that write to it have ended.
+    _files: Scratch,
     output: UnixStream,
     printed: Vec<u8>,
     cut: bool,
@@ -133,7 +137,7 @@ impl Drop for Group {
 }
 
 impl Group {
-    fn start(mut command: Command, stdin: Stdio) -> io::Result<Group> {
+    fn start(mut command: Command, stdin: Stdio, files: Scratch) -> io::Result<Group> {
         let (output, theirs) = UnixStream::pair()?;
         // Other threads of the server have connections open.
         crate::verify::z3_pool::close_inherited_descriptors(&mut command);
@@ -145,6 +149,7 @@ impl Group {
             .spawn()?;
         Ok(Group {
             child,
+            _files: files,
             output,
             printed: Vec::new(),
             cut: false,
@@ -254,7 +259,8 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `args` are the arguments after `axiom worker` and the process id of the server.
+    /// `args` are the arguments after `axiom worker`, the process id of the server and the folder
+    /// for the files of the worker.
     pub fn new(args: Vec<String>) -> Self {
         Worker {
             args,
@@ -273,8 +279,10 @@ impl Worker {
             channel.set_write_timeout(Some(Duration::from_secs(10)))?;
             let mut command = Command::new(std::env::current_exe()?);
             let server = std::process::id().to_string();
-            command.args(["worker", &server]).args(&self.args);
-            let group = Group::start(command, OwnedFd::from(theirs).into())?;
+            let files = Scratch::new().map_err(io::Error::other)?;
+            command.args(["worker", &server]).arg(files.path());
+            command.args(&self.args);
+            let group = Group::start(command, OwnedFd::from(theirs).into(), files)?;
             self.running = Some((group, channel));
         }
         self.running
@@ -409,6 +417,14 @@ impl Drop for Running {
     }
 }
 
+static FILES: OnceLock<PathBuf> = OnceLock::new();
+
+/// The folder for the files of this process, when it is a worker. It is removed when the worker is
+/// stopped, too.
+pub(crate) fn files() -> Option<&'static Path> {
+    FILES.get().map(PathBuf::as_path)
+}
+
 /// The main loop of a worker: answers requests until the server is gone.
 pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -416,13 +432,21 @@ pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
     if unsafe { dup2(File::open("/dev/null")?.as_raw_fd(), 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the group holds this worker and what it started.
-    let end = || unsafe { kill(0, SIGKILL) };
+    let end = || {
+        if let Some(files) = files() {
+            let _ = fs::remove_dir_all(files);
+        }
+        // SAFETY: the group holds this worker and what it started.
+        unsafe { kill(0, SIGKILL) }
+    };
     let server = std::env::args().nth(2);
     let served = move || server.as_ref() == Some(&parent_id().to_string());
-    if !served() {
+    let own = own_folder().map_err(io::Error::other)?;
+    let given = std::env::args_os().nth(3).map(PathBuf::from);
+    let Some(given) = given.filter(|given| served() && given.parent() == Some(&own)) else {
         return Err(io::Error::other("only a server starts a worker"));
-    }
+    };
+    FILES.get_or_init(|| given);
     thread::spawn(move || {
         while served() {
             thread::sleep(TICK);

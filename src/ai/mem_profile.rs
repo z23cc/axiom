@@ -23,13 +23,12 @@ use crate::opt::soa_vec::{name_in_columns, vector_of_column};
 use crate::opt::unique_names::source_name;
 use crate::parser::parse_module;
 use crate::smt::{verify_module, VerifyStatus};
+use crate::util::own_folder::Scratch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-static PROFILE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct FnMemProfile {
@@ -796,7 +795,11 @@ fn parse_time_metrics(stderr: &str) -> (Option<u64>, Option<u64>) {
     (rss, footprint)
 }
 
-fn measure_live_memory(m: &Module, proven_fns: &BTreeSet<String>) -> Option<LiveMemSample> {
+fn measure_live_memory(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    folder: &Path,
+) -> Option<LiveMemSample> {
     let has_zero_arg_main = m
         .items
         .iter()
@@ -806,9 +809,7 @@ fn measure_live_memory(m: &Module, proven_fns: &BTreeSet<String>) -> Option<Live
     }
 
     // 1. Compile to a temporary native binary. Only the program counts for its time limit.
-    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let bin_path =
-        std::env::temp_dir().join(format!("axiom_mem_prof_{}_{}", std::process::id(), seq));
+    let bin_path = folder.join("profile");
     let compiled = compile_to_native(m, proven_fns, &bin_path, false);
 
     // 2. Measure native JIT tracked heap leak delta (`Mem.live_allocs()` / `Mem.freed_allocs()`).
@@ -831,7 +832,6 @@ fn measure_live_memory(m: &Module, proven_fns: &BTreeSet<String>) -> Option<Live
 
     // 3. Run the binary under OS `/usr/bin/time`.
     if compiled.is_err() {
-        let _ = fs::remove_file(&bin_path);
         return Some(LiveMemSample {
             binary_bytes: 0,
             max_rss_bytes: None,
@@ -856,7 +856,6 @@ fn measure_live_memory(m: &Module, proven_fns: &BTreeSet<String>) -> Option<Live
         .output();
     drop(running);
     let exec_us = t0.elapsed().as_micros() as u64;
-    let _ = fs::remove_file(&bin_path);
 
     match run_out {
         Ok(out) => {
@@ -987,7 +986,7 @@ pub fn profile_memory_module(m: &Module, measure_live: bool) -> Result<MemProfil
     }
 
     let live = if measure_live {
-        measure_live_memory(m, &proven_fns)
+        measure_live_memory(m, &proven_fns, Scratch::new()?.path())
     } else {
         None
     };
