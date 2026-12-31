@@ -94,11 +94,13 @@ pub(crate) fn fuzz_executed(report: &FuzzReport) -> u64 {
 #[derive(Default)]
 pub(crate) struct TestRun {
     pub total: usize,
-    /// The tests that ran to their end and check something.
+    /// The tests that ran to their end and evaluated an assertion or an `ensures`.
     pub passed: Vec<String>,
-    /// The tests that ran to their end and check nothing. They show nothing.
+    /// The tests that ran to their end and evaluated none. They show nothing.
     pub empty: Vec<String>,
     pub failures: Vec<String>,
+    /// For each test in the order of the module, whether it is one of `passed`.
+    pub order: Vec<bool>,
 }
 
 impl TestRun {
@@ -120,47 +122,22 @@ pub(crate) fn run_tests(module: &Module) -> TestRun {
         let Item::Test(test) = item else { continue };
         run.total += 1;
         let name = format!("`{}`", test.name);
-        match Interpreter::new(module, 0xA10_7E57).run_test(test) {
-            Ok(()) if checks_something(module, &test.body) => run.passed.push(name),
+        let mut vm = Interpreter::new(module, 0xA10_7E57);
+        match vm.run_test(test) {
+            Ok(()) if vm.world.checks > 0 => {
+                run.passed.push(name);
+                run.order.push(true);
+                continue;
+            }
             Ok(()) => run.empty.push(name),
             Err(fault) => {
                 let why = fault.display();
                 run.failures.push(format!("test {name} failed: {why}"));
             }
         }
+        run.order.push(false);
     }
     run
-}
-
-/// Whether `body` can reach an assertion, or a function with an `ensures`, which a call checks.
-pub(crate) fn checks_something(module: &Module, body: &Block) -> bool {
-    let mut calls = BTreeSet::new();
-    collect_block_calls(body, &mut calls);
-    let mut seen = BTreeSet::new();
-    while let Some(call) = calls.pop_first() {
-        if call == "fn:assert" || call == "fn:assert_eq" {
-            return true;
-        }
-        if !seen.insert(call.clone()) {
-            continue;
-        }
-        let called = module.items.iter().flat_map(|item| match item {
-            Item::Fn(f) if call.strip_prefix("fn:") == Some(&f.name) => vec![f],
-            Item::Impl(im) => {
-                let name = call.strip_prefix("method:");
-                let methods = im.methods.iter();
-                methods.filter(|f| name == Some(&f.name)).collect()
-            }
-            _ => Vec::new(),
-        });
-        for f in called {
-            if !f.ensures.is_empty() {
-                return true;
-            }
-            collect_block_calls(&f.body, &mut calls);
-        }
-    }
-    false
 }
 
 /// The proof of `fn_name`, also of the operations and calls in a function without a contract.

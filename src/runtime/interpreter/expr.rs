@@ -549,6 +549,7 @@ impl<'a> Interpreter<'a> {
         };
         let callee = target.as_deref().unwrap_or(callee);
         if callee == "assert" && args.len() == 1 {
+            self.world.checks += 1;
             let v = self.eval_expr(&args[0].expr, env)?;
             if v.as_bool() != Some(true) {
                 return Err(RuntimeFault::AssertionFailed(fmt::format_expr(
@@ -558,6 +559,7 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::Unit);
         }
         if callee == "assert_eq" && args.len() == 2 {
+            self.world.checks += 1;
             let a = self.eval_expr(&args[0].expr, env)?;
             let b = self.eval_expr(&args[1].expr, env)?;
             if !values_eq(&a, &b) {

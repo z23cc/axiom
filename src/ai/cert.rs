@@ -634,7 +634,7 @@ pub fn verify_loop(
     // Phase 7: Proof-Carrying Certificate Metadata
     let csg_merkle_root = compute_csg_merkle_root(&report);
     let capabilities_allowed = collect_module_capabilities(module);
-    let evidence = loaded.has_own_proof(&report) || loaded.has_own_test();
+    let evidence = loaded.has_own_proof(&report) || loaded.has_own_test(&tests);
     let failed = tier0_errors > 0
         || !report.tier0.holes.is_empty()
         || !z3_failed_fns.is_empty()

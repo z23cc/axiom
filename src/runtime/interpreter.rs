@@ -267,6 +267,8 @@ pub struct VirtualWorld {
     pub cli_args: Vec<String>,
     pub steps: usize,
     pub max_steps: usize,
+    /// How many assertions and `ensures` were evaluated.
+    pub checks: u64,
     pub trace_enabled: bool,
     pub trace_log: Vec<TraceEvent>,
 }
@@ -296,6 +298,7 @@ impl VirtualWorld {
             cli_args: Vec::new(),
             steps: 0,
             max_steps: 10_000_000,
+            checks: 0,
             trace_enabled: false,
             trace_log: Vec::new(),
         }
@@ -619,6 +622,7 @@ impl<'a> Interpreter<'a> {
                 ens_env.insert(bind.clone(), ret_val.clone());
             }
             for ens in &f.ensures {
+                self.world.checks += 1;
                 let ev = self.eval_contract(ens, &ens_env)?;
                 if ev.as_bool() != Some(true) {
                     let es = fmt::format_expr(ens);

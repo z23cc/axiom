@@ -1,5 +1,5 @@
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence::{checks_something, functions, proven_in};
+use crate::ai::evidence::{functions, proven_in, TestRun};
 use crate::ast::*;
 use crate::check::Diagnostic;
 use crate::frontend::fn_key::visit_strings;
@@ -161,10 +161,11 @@ impl Loaded {
         pairs.filter(|(joined, own)| joined != own).collect()
     }
 
-    /// Whether the file itself has a test that checks something.
-    pub fn has_own_test(&self) -> bool {
-        let mut items = self.own_items().iter();
-        items.any(|i| matches!(i, Item::Test(t) if checks_something(self.whole(), &t.body)))
+    /// Whether a test of the file itself has passed in `run`, the tests of the joined module.
+    pub(crate) fn has_own_test(&self, run: &TestRun) -> bool {
+        let own = self.own_items().iter();
+        let own = own.filter(|item| matches!(item, Item::Test(_))).count();
+        run.order.iter().rev().take(own).any(|passed| *passed)
     }
 
     /// The function that a call of `callee` in the file runs.

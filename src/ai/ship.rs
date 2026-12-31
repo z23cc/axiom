@@ -289,7 +289,7 @@ pub fn ship(
             tests_total,
         ));
     }
-    if !loaded.has_own_test() && !loaded.has_own_proof(&report) {
+    if !loaded.has_own_test(&tests) && !loaded.has_own_proof(&report) {
         return Ok(failed_early(
             "nothing shows that the program is right: it has no contract with a proof and no test that checks something"
                 .into(),
