@@ -650,8 +650,15 @@ impl Parser {
                     name = format!("{}::{}", name, sub);
                 }
                 let is_upper_head = is_type_name(&name);
+                let mut receiver_span = tok.span;
                 if is_upper_head {
+                    let before_args = self.pos;
                     name = self.constructor_type(name);
+                    // Explicit defaults such as Map<u64,u64> collapse to Map.
+                    // Keep the complete written receiver for method-call edits.
+                    if self.pos > before_args {
+                        receiver_span.end = self.tokens[self.pos - 1].span.end;
+                    }
                 }
                 if name == "comptime" && self.check(&TokenKind::LParen) {
                     self.bump();
@@ -687,7 +694,7 @@ impl Parser {
                 if is_upper_head {
                     self.reject_implicit_constructor(tok.span)?;
                 }
-                Ok(Expr::Var(name, tok.span))
+                Ok(Expr::Var(name, receiver_span))
             }
             _ => Err(ParseError {
                 message: format!("unexpected token {:?} in expression", tok.kind),

@@ -81,6 +81,23 @@ fn main() -> u64 { let m: Map<str, Vec<u64>> = Map.new(); m.len() }
 }
 
 #[test]
+fn map_fix_replaces_the_entire_explicit_receiver_and_preserves_call_arguments() {
+    for (receiver, call) in [
+        ("Map<u64,u64>", "new()"),
+        ("Map<u64,u64>", "with_capacity(8)"),
+        ("Map< u64,\n u64 >", "with_capacity(1 + 2)"),
+    ] {
+        let source = format!(
+            "module app\nfn main() -> u64 {{ let m: Map<str,u64> = {receiver}.{call}; m.len() }}\n"
+        );
+        assert_eq!(
+            apply_fix(&source, 2, "UNSUPPORTED_MAP_KEY"),
+            source.replace(receiver, "Map<str, u64>")
+        );
+    }
+}
+
+#[test]
 fn missing_mut_marks_only_the_call_argument() {
     let source = "module app\nfn reset(mut n: u64) { n = 0; }\nfn main() -> u64 { let mut x = 1; reset(x); x }\n";
     assert_eq!(
