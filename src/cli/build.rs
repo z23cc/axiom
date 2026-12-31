@@ -344,6 +344,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         );
                         certify(&res.bin_path);
                         if run_after {
+                            println!("--- Running direct x86_64 binary ---");
                             run_built_binary(&res.bin_path);
                         }
                     }
