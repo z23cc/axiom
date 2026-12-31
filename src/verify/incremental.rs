@@ -139,12 +139,16 @@ impl ModuleInput<'_> {
     }
 }
 
+// Drafts fork the database before validation. Share immutable entries even when
+// a miss requires a private index, and keep tuple lookups allocation-compatible.
+type ProofIndex = BTreeMap<Arc<(String, String)>, Arc<CachedProof>>;
+
 #[derive(Debug, Default, Clone)]
 pub struct IncrementalDb {
     /// Only the most recent successful inline request. Never serialized.
     source: Option<VerifiedSource>,
     /// Keyed by `(fn_name, full_hash)` -> verified proof certificate
-    proof_cache: BTreeMap<(String, String), CachedProof>,
+    proof_cache: Arc<ProofIndex>,
     proof_cache_changed: bool,
     /// Tracks previous `spec_hash` per symbol to count genuine Early Cutoff events
     last_spec_hashes: BTreeMap<String, String>,
@@ -168,8 +172,10 @@ impl IncrementalDb {
     /// The last checked module only, excluding historical versions kept for undo.
     pub(crate) fn current_proofs(&self) -> Option<impl Iterator<Item = (&str, &CachedProof)>> {
         self.last_complete.then(|| {
-            self.proof_cache.iter().filter_map(|((name, hash), proof)| {
-                (self.last_full_hashes.get(name) == Some(hash)).then_some((name.as_str(), proof))
+            self.proof_cache.iter().filter_map(|(key, proof)| {
+                let (name, hash) = key.as_ref();
+                (self.last_full_hashes.get(name) == Some(hash))
+                    .then_some((name.as_str(), proof.as_ref()))
             })
         })
     }
@@ -212,15 +218,15 @@ impl IncrementalDb {
                     let proven = parts[5].parse().unwrap_or(0);
                     db.last_spec_hashes.insert(name.clone(), spec_hash.clone());
                     db.last_full_hashes.insert(name.clone(), full_hash.clone());
-                    db.proof_cache.insert(
-                        (name, full_hash.clone()),
-                        CachedProof {
+                    Arc::make_mut(&mut db.proof_cache).insert(
+                        Arc::new((name, full_hash.clone())),
+                        Arc::new(CachedProof {
                             full_hash,
                             spec_hash,
                             status,
                             obligations_checked: checked,
                             obligations_proven: proven,
-                        },
+                        }),
                     );
                 }
             }
@@ -240,7 +246,8 @@ impl IncrementalDb {
         let dir = root_dir.join(".axiom");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut entries = String::new();
-        for ((name, _), entry) in &self.proof_cache {
+        for (key, entry) in self.proof_cache.iter() {
+            let name = &key.0;
             writeln!(
                 entries,
                 "{}\t{}\t{}\t{}\t{}\t{}",
@@ -397,15 +404,15 @@ impl IncrementalDb {
                 if cacheable(&v.status) {
                     let fh = &full_hashes[&f.name];
                     self.proof_cache_changed = true;
-                    self.proof_cache.insert(
-                        (f.name.clone(), fh.clone()),
-                        CachedProof {
+                    Arc::make_mut(&mut self.proof_cache).insert(
+                        Arc::new((f.name.clone(), fh.clone())),
+                        Arc::new(CachedProof {
                             full_hash: fh.clone(),
                             spec_hash: spec_hashes[&f.name].clone(),
                             status: v.status.clone(),
                             obligations_checked: v.obligations_checked,
                             obligations_proven: v.obligations_proven,
-                        },
+                        }),
                     );
                 }
             }
@@ -419,8 +426,8 @@ impl IncrementalDb {
         // Older versions stay cached for undo and branch switches, but not without bound.
         if self.proof_cache.len() > 2 * keys.len() + SPARE_PROOFS {
             self.proof_cache_changed = true;
-            self.proof_cache
-                .retain(|(name, hash), _| full_hashes.get(name) == Some(hash));
+            Arc::make_mut(&mut self.proof_cache)
+                .retain(|key, _| full_hashes.get(&key.0) == Some(&key.1));
         }
         self.last_complete = !tier0.has_errors()
             && verifications.len() == full_hashes.len()
@@ -445,6 +452,32 @@ impl IncrementalDb {
 #[cfg(test)]
 mod current_proofs {
     use super::*;
+
+    #[test]
+    fn forks_share_certificates_but_not_new_proof_entries() {
+        let program = |n| {
+            crate::parser::parse_module(&format!(
+                "module app\nfn fixed() -> u64 {{ 0 }}\nfn changed() -> u64 {{ {n} }}"
+            ))
+            .unwrap()
+        };
+        let mut base = IncrementalDb::new();
+        let first = base.check_incremental(&program(1));
+        let mut draft = base.clone();
+        assert_eq!(draft.check_incremental(&program(1)).cache_hits, 2);
+        assert!(Arc::ptr_eq(&base.proof_cache, &draft.proof_cache));
+        let edited = draft.check_incremental(&program(2));
+        assert_eq!(edited.cache_hits, 1);
+        let fixed = ("fixed".to_owned(), first.full_hashes["fixed"].clone());
+        assert!(Arc::ptr_eq(
+            &base.proof_cache[&fixed],
+            &draft.proof_cache[&fixed]
+        ));
+        assert_eq!(base.cache_len(), 2);
+        assert_eq!(draft.cache_len(), 3);
+        assert_eq!(base.check_incremental(&program(2)).cache_hits, 1);
+        assert_eq!(draft.check_incremental(&program(1)).cache_hits, 2);
+    }
 
     #[test]
     fn only_the_last_successful_inputs_are_visible() {

@@ -9,7 +9,7 @@ from time import perf_counter_ns
 from session_incremental import expect, request
 
 
-def sample(binary, count, drafts, location):
+def sample(binary, count, drafts, location, warm_edits=0):
     functions = "".join(
         f"fn quote{i}(v: u64) -> u64 {{ v + {i} }}\n" for i in range(count)
     )
@@ -38,29 +38,51 @@ def sample(binary, count, drafts, location):
             )
 
         expect(request(server, "open", entry="app.ax", files=files), revision=0)
+
+        def patch(session, value):
+            return request(
+                server,
+                "patch",
+                session=session,
+                kind="replace_body",
+                fn_name=name,
+                code=f"{{ {value} }}",
+            )
+
+        unchanged = count
+        revision = int(warm_edits > 0)
+        if warm_edits:
+            request(server, "begin", session="warm")
+            for value in range(1, warm_edits + 1):
+                reply = patch("warm", value)
+                expect(reply, cache_hits=unchanged)
+            expect(request(server, "commit", session="warm"), revision=revision)
+            files[target] = prefix + f"fn subtotal() -> u64 {{ {warm_edits} }}\n"
         for i in range(drafts):
-            request(server, "begin", session=str(i))
+            expect(request(server, "begin", session=str(i)), base_revision=revision)
         clean = rss()
         start = perf_counter_ns()
         for i in range(drafts):
-            reply = request(
-                server,
-                "patch",
-                session=str(i),
-                kind="replace_body",
-                fn_name=name,
-                code=f"{{ {i + 1} }}",
-            )
+            reply = patch(str(i), warm_edits + i + 1)
             expect(reply, ok=True)
+            if warm_edits:
+                expect(reply, cache_hits=unchanged)
         patch_batch_ms = (perf_counter_ns() - start) / 1_000_000
         edited = rss()
         for i in range(drafts):
-            expected = prefix + f"fn subtotal() -> u64 {{ {i + 1} }}\n"
+            expected = prefix + f"fn subtotal() -> u64 {{ {warm_edits + i + 1} }}\n"
             expect(
                 request(server, "read", session=str(i)),
                 files={**files, target: expected},
             )
-        expect(request(server, "head"), files=files, revision=0)
+        if warm_edits:
+            # The original version should still be cached in every private fork.
+            for i in range(drafts):
+                expect(
+                    patch(str(i), 0),
+                    cache_hits=count + 1 + int(location == "edit_import"),
+                )
+        expect(request(server, "head"), files=files, revision=revision)
         server.communicate(timeout=10)
         if server.returncode:
             raise RuntimeError("session process failed")
@@ -83,7 +105,15 @@ if __name__ == "__main__":
         action="store_true",
         help="include median wall time for one sequential patch per draft, including stdio and validation, excluding setup, RSS and reads",
     )
+    parser.add_argument(
+        "--warm-edits",
+        type=int,
+        default=0,
+        help="seed the proof cache with prior bodies before forking, then check undo hits",
+    )
     args = parser.parse_args()
+    if not 0 <= args.warm_edits <= 512:
+        parser.error("warm-edits must be 0..512 (up to two proof entries per edit)")
     if min(args.functions, args.drafts, args.rounds) < 1:
         parser.error("functions, drafts and rounds must be positive")
     for location in ("edit_import",) if args.edit_import else ("entry", "import"):
@@ -91,11 +121,19 @@ if __name__ == "__main__":
         for turn in range(args.rounds):
             for index in (0, 1) if turn % 2 == 0 else (1, 0):
                 rows[index].append(
-                    sample(args.binaries[index], args.functions, args.drafts, location)
+                    sample(
+                        args.binaries[index],
+                        args.functions,
+                        args.drafts,
+                        location,
+                        args.warm_edits,
+                    )
                 )
         for binary, samples in zip(args.binaries, rows):
             clean, edited, times = zip(*samples)
             timing = {"patch_batch_ms": median(times)} if args.timings else {}
+            if args.warm_edits:
+                timing["warm_edits"] = args.warm_edits
             print(
                 json.dumps(
                     {
