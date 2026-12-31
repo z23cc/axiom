@@ -46,6 +46,16 @@ Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
 
+## Literals and guarded patterns
+
+Use underscores only between digits of the same radix. Float literals must be finite.
+End line comments with LF or CRLF. When comparing with an `i64`, use
+`I64.from_bits(U64.MAX)` for the bit pattern of −1, in either operand order.
+
+Split guarded alternatives into separate arms if a binding comes from different
+tuple positions. Write `(let x, 2) if x == 2 => 1, (1, let x) if x == 2 => 1`
+so each alternative gets its own guard.
+
 ## Integer vectors
 
 When a vector has only integer literals and no expected type, a negative

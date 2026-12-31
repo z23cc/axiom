@@ -88,6 +88,18 @@ impl Checker<'_> {
         false
     }
 
+    fn check_signed_literal_range(&mut self, v: i128, span: Span, f: &FnDef) {
+        if v > i64::MAX as i128 {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                span,
+                format!("integer literal {v} is out of range for i64"),
+                vec![format!("use I64.from_bits({v}) to reinterpret the bits")],
+            );
+        }
+    }
+
     pub(super) fn check_expr_or_pipeline(
         &mut self,
         expr: &Expr,
@@ -103,15 +115,7 @@ impl Checker<'_> {
                     expected.map(|ty| self.resolve_alias(ty)),
                     Some(TypeExpr::I64)
                 ) {
-                    if *v > i64::MAX as i128 {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            *span,
-                            format!("integer literal {v} is out of range for i64"),
-                            vec![format!("use I64.from_bits({v}) to reinterpret the bits")],
-                        );
-                    }
+                    self.check_signed_literal_range(*v, *span, f);
                     TypeExpr::I64
                 } else if *v < 0 {
                     TypeExpr::I64
@@ -257,6 +261,12 @@ impl Checker<'_> {
                 let changes = self.changes.len();
                 let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
                 let rty = self.resolve_alias(&raw_rty).clone();
+                // Only the right operand received the other operand's type as context.
+                if rty == TypeExpr::I64 {
+                    if let Expr::IntLit(v, at) = lhs.as_ref() {
+                        self.check_signed_literal_range(*v, *at, f);
+                    }
+                }
                 let lhs_tp =
                     matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 match op {

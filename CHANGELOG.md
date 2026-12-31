@@ -4,6 +4,9 @@
 
 ### Moving existing programs
 
+- Write numeric separators only between valid digits. Use finite floats and LF or CRLF for line comments.
+- Large positive literals must fit an `i64` operand on either side of a binary operation. Use `I64.from_bits` for bit patterns.
+- Split guarded `|` patterns into separate arms when the same binding comes from different tuple positions.
 - Give vector literals an explicit type when combining `i64` and `u64` values. An inferred element type no longer authorizes an implicit change of sign.
 - An unannotated vector of integer literals such as `[0, -1]` now infers `Vec<i64>` regardless of element order. Give an explicit type for unsigned arithmetic.
 - Use fresh names for payload and `as` bindings. Rename a local variable that makes a unit variant access ambiguous. Imports cannot take the current module's name for a different module.
