@@ -11,7 +11,7 @@ The rebuilt compiler runs `--verify-only` on its own source. This checks
 explicit contracts and rejects unproved preconditions at call sites. It does
 not prove correctness of functions without contracts.
 
-After four examples run and the rejection and contract tests pass, the script
+After five examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -48,6 +48,16 @@ The subset supports pure modules, multiple `ensures` clauses sharing one
 result binding, boolean `if` expressions in contracts and exhaustive two-arm
 boolean `match` at the end of a function. The rebuild runs
 `examples/pure_core.ax` and checks that it returns 42.
+
+For annotated loops the verifier checks the invariant on entry, after a
+loop iteration and at exit against the remaining proof obligations.
+This establishes partial correctness. It does not prove termination.
+The inductive sum example must return 5050.
+
+The LLVM backend accepts named `Vec<u64>` arguments as read-only borrows
+in ordinary functions without contracts. It supports `contains` and permits
+the caller to mutate the vector again after the call. Temporary arguments,
+escaping borrows and mutation through a borrowed parameter are rejected.
 
 ## Seed provenance
 
