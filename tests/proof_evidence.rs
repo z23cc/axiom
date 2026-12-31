@@ -147,6 +147,90 @@ fn verify_loop_passes_only_with_a_proof_or_a_test() {
 }
 
 #[test]
+fn a_test_counts_only_if_it_checks_something() {
+    let id = "fn id(x: u64) -> u64 { x }\nfn main() -> u64 { 1 }\n";
+    let empty = "test \"t\" { }";
+    // Neither the prover nor the fuzzer can check `s`, but a call of it can.
+    let promises = "fn s(x: str) -> str ensures |r| { r == x } { x }
+        fn through(x: str) -> str { s(x) }
+        fn main() -> u64 { 1 }";
+    // The fuzzer has no value for `g`.
+    let not_run = "fn one(g: fn(u64) -> u64) -> u64 ensures |r| { r == 1 } { 1 }
+        fn main() -> u64 { 0 }";
+    let mut faults = Vec::new();
+    for (case, body, good, counted) in [
+        ("empty", format!("{id}{empty}"), false, 0),
+        (
+            "no check",
+            format!("{id}test \"t\" {{ let a = id(1); }}"),
+            false,
+            0,
+        ),
+        (
+            "assert",
+            format!("{id}test \"t\" {{ assert(id(1) == 1); }}"),
+            true,
+            1,
+        ),
+        (
+            "assert in a helper",
+            format!("{id}fn look(x: u64) -> () {{ assert_eq(id(x), x); }}\ntest \"t\" {{ look(1); }}"),
+            true,
+            1,
+        ),
+        (
+            "assert in a method",
+            format!(
+                "{id}struct P {{ x: u64 }}\nimpl P {{ fn look(self) -> () {{ assert(self.x == 1); }} }}
+                test \"t\" {{ let p = P {{ x: 1 }}; p.look(); }}"
+            ),
+            true,
+            1,
+        ),
+        (
+            "ensures behind a helper",
+            format!("{promises}\ntest \"t\" {{ let a = through(\"a\"); }}"),
+            true,
+            1,
+        ),
+        ("a proof and an empty test", format!("{PROVEN}\n{empty}"), true, 0),
+        ("a proof that nothing ran", format!("{not_run}\n{empty}"), true, 0),
+        (
+            "a proof and a failing test",
+            format!("{PROVEN}\ntest \"t\" {{ assert(half(2) == 3); }}"),
+            false,
+            0,
+        ),
+    ] {
+        let source = format!("module m\n{body}\n");
+        let exit = Some(if good { 0 } else { 2 });
+        let args = ["verify-loop", "--iters", "64", "--json"];
+        let (status, out, err) = support::outcome(&source, &[], &args);
+        let report: Value = serde_json::from_str(&out).unwrap_or_default();
+        let ran = report["fuzz_total_execs"].as_u64().is_some_and(|n| n > 0);
+        // No function here fails in the fuzzer, so it passes whenever it runs.
+        if status.code() != exit
+            || report["passed"] != good
+            || report["tests_total"] != 1
+            || report["tests_passed"] != counted
+            || report["fuzz_passed"] != ran
+        {
+            faults.push(format!("{case}: {status}\n{out}{err}"));
+        }
+        // Without a run, `fuzz_passed` is false, and the program can pass nevertheless.
+        if ran && ["assert", "a proof that nothing ran"].contains(&case) {
+            faults.push(format!("{case}: the fuzzer ran\n{out}"));
+        }
+        let args = ["ship", "--iters", "64", "-o", "./prog"];
+        let (status, out, err) = support::outcome(&source, &[], &args);
+        if status.code() != exit {
+            faults.push(format!("{case}: {status}\n{out}{err}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn replay_rejects_empty_or_mismatched_evidence_before_starting_a_checker() {
     let empty = r#"{"format":"axiom-alethe-1","compiler":"a","module":"m","function":"f","property":"tier1","sources":{"m":"s"},"cvc5":"c","carcara":"r","obligations":[]}"#;
     let digest = axiom::sha256::sha256_hex(empty.as_bytes());
