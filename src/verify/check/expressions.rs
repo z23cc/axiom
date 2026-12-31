@@ -79,6 +79,22 @@ impl Checker<'_> {
         sym: &str,
         span: Span,
     ) -> TypeExpr {
+        if method == "values" {
+            if let Some((_, elem)) = parse_map_kv_tys(container) {
+                if self.contains_resource(&elem) {
+                    self.error(
+                        "DROP_IN_VEC",
+                        sym,
+                        span,
+                        format!(
+                            "a snapshot cannot share a {} with a custom drop",
+                            elem.display()
+                        ),
+                        vec!["read the values with `get`".into()],
+                    );
+                }
+            }
+        }
         match container_method_ty(container, method) {
             None => self.unknown_method(container, method, sym, span),
             // What a contract says does not get into the program.

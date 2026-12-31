@@ -74,7 +74,7 @@ impl Checker<'_> {
     }
 
     // A custom destructor inside a container also needs the resource checks.
-    fn contains_resource(&self, ty: &TypeExpr) -> bool {
+    pub(super) fn contains_resource(&self, ty: &TypeExpr) -> bool {
         let mut seen = BTreeSet::new();
         let pending = std::cell::RefCell::new(vec![ty.clone()]);
         loop {

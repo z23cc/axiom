@@ -1742,11 +1742,7 @@ pub(crate) fn table_method_ty(table: &str, method: &str) -> Option<TypeExpr> {
 }
 
 pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
-    match ty {
-        TypeExpr::F64 => TypeExpr::Named("Vec<f64>".into()),
-        TypeExpr::Str => TypeExpr::Named("Vec<str>".into()),
-        _ => TypeExpr::Named("Vec".into()),
-    }
+    generic_instance("Vec", &ty.display())
 }
 
 pub(crate) fn owns_vector_rows(ty: &TypeExpr) -> bool {

@@ -7,9 +7,17 @@ pub struct OrderedMap {
     places: BTreeMap<MapKey, u64>,
     entries: BTreeMap<u64, (MapKey, Value)>,
     next: u64,
+    pub(super) key_ty: Option<super::TypeExpr>,
 }
 
 impl OrderedMap {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            key_ty: self.key_ty.take(),
+            ..Self::default()
+        };
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

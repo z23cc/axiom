@@ -800,24 +800,24 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             // The checker does not know the types of all values that a closure gets or returns, or
             // that a generic function gets.
-            if let (
-                "Vec" | "Vec<i64>" | "Vec<bool>" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>",
-                Some(elem),
-                Some(&v),
-            ) = (
-                n.as_str(),
-                vec_elem_ty(n),
+            let element = vec_elem_ty(n);
+            if let (Some(elem), Some(&v)) = (
+                element.as_ref(),
                 vec_elem_arg(method).and_then(|nth| eval_args.get(nth)),
             ) {
                 let found = unwrap_ty(&self.val_ty(v));
                 let only_counts = n == "Vec" && only_counts(&found);
-                if found != elem && !only_counts && !converts_to_elem(&found, &elem) {
+                if &found != elem && !only_counts && !converts_to_elem(&found, elem) {
                     let wrong = wrong_elem_in_closure(n, &written(&found));
                     return Err(format!("[TYPE_MISMATCH] line {}: {wrong}", span.line));
                 }
             }
             match n.as_str() {
-                "Vec" | "Vec<i64>" | "Vec<bool>" => {
+                _ if matches!(
+                    element,
+                    Some(TypeExpr::I64 | TypeExpr::U64 | TypeExpr::Bool | TypeExpr::Key(_))
+                ) && n != "Vec<u8>" =>
+                {
                     return match method {
                         "push" => {
                             let val =
@@ -841,10 +841,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "get" | "get_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             let word = self.emit_ty(
-                                if n == "Vec<i64>" {
-                                    TypeExpr::I64
-                                } else {
-                                    TypeExpr::U64
+                                match element {
+                                    Some(ty @ (TypeExpr::I64 | TypeExpr::Key(_))) => ty,
+                                    _ => TypeExpr::U64,
                                 },
                                 SsaOp::VecGet {
                                     vec_name: receiver.into(),

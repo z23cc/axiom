@@ -505,6 +505,10 @@ An unannotated vector of integer literals with a negative element, such as `[0, 
 
 Without an annotation or a direct first `push`, the element type defaults to `u64`. In that case `push`, `set` and indexed assignments require a value assignable to `u64`. An unannotated alias or block result keeps this restriction if any branch relies on the default, even when the branches use `Vec<u64>.new()`. For example, if a loop first pushes a negative number, declare `let mut v: Vec<i64> = Vec.new();` before the loop. To store the bits of a signed number with `push` or `set`, write `Vec<u64>` on the binding.
 
+Map snapshots keep insertion order. For `Map<K, V>`, `keys()` returns a vector of keys and `values()` returns a vector of values. The loop `for (k, v) in m` reads these snapshots. Signed numbers stay signed and booleans stay booleans. Snapshots use full words, so `u8`, `u16` and `u32` yield `Vec<u64>`, `i32` yields `Vec<i64>`, and `f32` yields `Vec<f64>`. To get packed storage, copy the elements into a new `Vec<u8>` or `Vec<f32>`.
+
+Each snapshot keeps a share of any container it holds, even if the map is cleared. A value with a custom `drop` cannot be shared this way. Read it with `get`. Use `get` in compiled programs for structs and enums stored in map entries as well.
+
 For a vector of containers such as `Vec<Vec<f64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
 
 A vector owns its elements, and a map owns its values. For supported element types, when the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.

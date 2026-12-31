@@ -589,11 +589,19 @@ impl<'a> Interpreter<'a> {
                 }
                 if let Some(Value::MapHandle(mid)) = place {
                     if method == "keys" {
-                        let keys = self.world.maps[mid].iter().map(|(key, _)| match key {
-                            MapKey::Int(n) => Value::U64(*n),
+                        let map = &self.world.maps[mid];
+                        let ty = map.key_ty.as_ref().unwrap_or(&TypeExpr::U64);
+                        let keys = map.iter().map(|(key, _)| match key {
+                            MapKey::Int(n) => match ty {
+                                TypeExpr::Bool => Value::Bool(*n != 0),
+                                TypeExpr::Key(table) => Value::Key(table.clone(), *n),
+                                _ => Value::U64(*n),
+                            },
                             MapKey::Str(s) => Value::Str(s.clone()),
                         });
-                        let keys = Vector::literal(&keys.collect::<Vec<_>>())?;
+                        let vec_ty = crate::verify::expr_ty::map_elem_vec_ty(ty);
+                        let elem = Elem::of(&self.types, &vec_ty.display()).unwrap_or(Elem::Other);
+                        let keys = Vector::holding(elem, &keys.collect::<Vec<_>>())?;
                         return Ok(self.world.new_vec(keys));
                     }
                     if method == "values" {
@@ -601,10 +609,11 @@ impl<'a> Interpreter<'a> {
                         let vals: Vec<_> = vals.collect();
                         let vals = self.world.new_vec(Vector::literal(&vals)?);
                         let ty = self.world.elem_tys.get(&Container::Map(mid));
-                        let Some(ty) = ty.map(|ty| ty.display()) else {
+                        let Some(ty) = ty.map(|ty| self.types.resolve(ty)) else {
                             return Ok(vals);
                         };
-                        return Ok(self.conform(vals, &TypeExpr::Named(format!("Vec<{ty}>"))));
+                        let vec_ty = crate::verify::expr_ty::map_elem_vec_ty(ty);
+                        return Ok(self.conform(vals, &vec_ty));
                     }
                     if method == "reserve" {
                         return check_map_capacity(&eval_args).map(|()| Value::Unit);
@@ -632,7 +641,7 @@ impl<'a> Interpreter<'a> {
                             Ok(self.element(Container::Map(mid), Some(stored)))
                         }
                         "clear" => {
-                            *map = OrderedMap::default();
+                            map.clear();
                             Ok(Value::Unit)
                         }
                         "has" => Ok(Value::Bool(map.get(&key()?).is_some())),

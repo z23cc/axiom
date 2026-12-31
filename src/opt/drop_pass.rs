@@ -782,7 +782,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
     }
     m.items.extend(synthesized_glues);
-    elements::drop_elements(m, &ip);
+    elements::drop_elements(m, &mut ip);
     (counts.inserted, counts.moves_tracked)
 }
 

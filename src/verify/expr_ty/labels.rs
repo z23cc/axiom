@@ -165,21 +165,10 @@ impl DeclaredTypes {
         }
     }
 
-    /// The vector of the keys or the values of a map.
+    /// Map snapshots hold full words. Expand aliases before constructing the vector type
+    /// so that e.g. a map of u8 yields word elements, never the packed Vec<u8> layout.
     fn vec_of(&self, elem: &TypeExpr) -> TypeExpr {
-        let mut ty = elem;
-        while let TypeExpr::Named(name) = ty {
-            match self.aliases.target(name) {
-                Some(target) => ty = target,
-                None => break,
-            }
-        }
-        match ty {
-            TypeExpr::Secret(..) | TypeExpr::Tainted(_) => {
-                TypeExpr::Named(format!("Vec<{}>", ty.display()))
-            }
-            _ => map_elem_vec_ty(elem),
-        }
+        map_elem_vec_ty(&self.without_aliases(elem))
     }
 
     fn labels<'t>(&self, types: impl IntoIterator<Item = &'t TypeExpr>) -> Labels {

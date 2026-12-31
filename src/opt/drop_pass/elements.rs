@@ -15,6 +15,11 @@ use crate::verify::check::parse_map_kv_tys;
 /// `__last` ends a share, unless it is the last one. So it is true for one owner only, also when the
 /// owners are in different tasks.
 const MAP: &str = "
+fn values(of: Of) -> Of {
+    let copy = of.values();
+    for i in 0..copy.len() { let was = copy.get(i); KEEP(was); }
+    copy
+}
 fn end(of: Of) {
     if of.__last() {
         let keys = of.keys();
@@ -75,7 +80,7 @@ fn end(of: Of) {
 }";
 
 /// Lets each container in `m` drop its values. `ip` is from before the drops were inserted.
-pub(super) fn drop_elements(m: &mut Module, ip: &InterprocInfo) {
+pub(super) fn drop_elements(m: &mut Module, ip: &mut InterprocInfo) {
     let mut pass = Elements {
         ip,
         fns: BTreeMap::new(),
@@ -121,7 +126,7 @@ pub(crate) fn is_element_drop(callee: &str) -> bool {
 const PARTS: &str = "__ax_drop_glue_0";
 
 struct Elements<'a> {
-    ip: &'a InterprocInfo,
+    ip: &'a mut InterprocInfo,
     /// The function for each type and action.
     fns: BTreeMap<(String, String), FnDef>,
 }
@@ -153,7 +158,7 @@ impl Elements<'_> {
             {
                 "snapshot"
             }
-            "set" | "remove" | "clear" if source == MAP => method,
+            "values" | "set" | "remove" | "clear" if source == MAP => method,
             _ => return None,
         };
         let at = (name.clone(), action.to_string());
@@ -168,15 +173,26 @@ impl Elements<'_> {
             }
             // The map that a value of the map has in itself drops its values, too.
             let dropped = match kind {
-                _ if action == "snapshot" => {
-                    f.ret_ty = of.clone();
-                    self.parts_of(&self.type_name(&elem), "keep")
+                _ if matches!(action, "snapshot" | "values") => {
+                    f.ret_ty = if action == "snapshot" {
+                        of.clone()
+                    } else {
+                        crate::verify::expr_ty::map_elem_vec_ty(&elem)
+                    };
+                    if matches!(kind, OwnedKind::Custom(_)) {
+                        self.parts_of(&self.type_name(&elem), "keep")
+                    } else {
+                        String::new()
+                    }
                 }
                 OwnedKind::Custom(nth) => self.ip.drop_fn_names[nth].clone(),
                 _ => self.function_for(&elem, "__drop").unwrap_or_default(),
             };
             set_drops(&mut f.body, &elem, &dropped);
             f.name = format!("__ax_drop_glue_{}_{action}", self.fns.len() + 1);
+            // The walk infers the type of a let after rewriting its initializer. Without
+            // the snapshot signature it would release only the outer vector.
+            self.ip.declared_types.record_fn(&f);
             self.fns.insert(at.clone(), f);
         }
         Some(self.fns[&at].name.clone())
@@ -184,7 +200,6 @@ impl Elements<'_> {
 
     /// The function that does `action` with each container in a struct or an enum.
     fn parts_of(&mut self, name: &str, action: &str) -> String {
-        let ip = self.ip;
         let fn_name = parts_fn(action, name);
         let at = (name.to_string(), action.to_string());
         if self.fns.contains_key(&at) {
@@ -196,19 +211,23 @@ impl Elements<'_> {
         // A type can have itself in a part.
         self.fns.insert(at.clone(), f.clone());
         let span = f.span;
-        if let Some(fields) = ip.struct_owned_fields.get(name) {
-            f.body.stmts = self.each_part(name, None, fields, action, span);
+        if let Some(fields) = self.ip.struct_owned_fields.get(name).cloned() {
+            f.body.stmts = self.each_part(name, None, &fields, action, span);
         } else {
             let mut arms = Vec::new();
-            for ((owner, variant), fields) in &ip.enum_owned_fields {
-                if owner != name {
-                    continue;
-                }
-                let stmts = self.each_part(name, Some(variant), fields, action, span);
+            let variants: Vec<_> = self
+                .ip
+                .enum_owned_fields
+                .iter()
+                .filter(|((owner, _), _)| owner == name)
+                .map(|((_, variant), fields)| (variant.clone(), fields.clone()))
+                .collect();
+            for (variant, fields) in variants {
+                let stmts = self.each_part(name, Some(&variant), &fields, action, span);
                 arms.push(MatchArm {
                     pattern: Pattern::Variant {
                         typestate: name.into(),
-                        variant: variant.clone(),
+                        variant,
                         bind: Some("one".into()),
                         payload: false,
                     },
@@ -249,9 +268,9 @@ impl Elements<'_> {
         action: &str,
         span: Span,
     ) -> Vec<Stmt> {
-        let ip = self.ip;
         let mut stmts = Vec::new();
         for field in fields {
+            let ip = &self.ip;
             let ty = match variant {
                 Some(variant) => ip.declared_types.variant_field(owner, variant, field),
                 None => ip.declared_types.field(owner, field),
@@ -421,10 +440,15 @@ fn set_drops(blk: &mut Block, elem: &TypeExpr, dropped: &str) {
                     {
                         *callee = dropped.to_string();
                     }
-                    Expr::Call { callee, .. } if callee == "DROP" => {
+                    Expr::Call { callee, .. } if matches!(callee.as_str(), "DROP" | "KEEP") => {
+                        let method = if callee == "KEEP" {
+                            "__retain"
+                        } else {
+                            "__drop"
+                        };
                         *expr = Expr::MethodCall {
                             receiver: "was".into(),
-                            method: "__drop".into(),
+                            method: method.into(),
                             args: Vec::new(),
                             span,
                         };

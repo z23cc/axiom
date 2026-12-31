@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- Map snapshots and pair iteration preserve signed keys, signed values and booleans. Sorting a signed snapshot now reports an unsupported method. Read values with a custom `drop` using `get`.
 - Read borrowed resources before replacing or removing map or vector elements. Later reads now fail with `DROP_EXPIRED_BORROW`. Final calls run before cleanup, discarded block results are dropped at block exit, and the interpreter drops a `take self` receiver once.
 - When `Vec.new()` or `[]` has no annotation and its first use is outside a direct `push`, writes must fit the default `u64` element type. For signed elements, write `let mut v: Vec<i64> = Vec.new();`.
 - The interpreter now preserves a struct passed to `insert` as the value of a table’s only column.

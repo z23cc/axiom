@@ -164,6 +164,11 @@ impl Interpreter<'_> {
                 let Some(container) = v.container() else {
                     return v;
                 };
+                if let Value::MapHandle(id) = v {
+                    if let Some((key, _)) = parse_map_kv_tys(name) {
+                        self.world.maps[id].key_ty = Some(self.types.resolve(&key).clone());
+                    }
+                }
                 if let Value::VecHandle(id) = v {
                     let vec = &mut self.world.vecs[id];
                     if let Some(elem) = Elem::of(&self.types, name) {
