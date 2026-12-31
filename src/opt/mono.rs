@@ -74,8 +74,6 @@ pub(crate) fn lower_with_drops(m: &mut Module, target: Target<'_>) -> MonoStats 
     }
     crate::opt::unique_names::give_unique_names(m);
     let mut stats = MonoStats::default();
-    let mut written = HashSet::new();
-    let mut ranges = RangeLowering::default();
     let mut open_impls = Vec::new();
     if !scalar {
         if proof {
@@ -100,17 +98,26 @@ pub(crate) fn lower_with_drops(m: &mut Module, target: Target<'_>) -> MonoStats 
         if code {
             stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
             lower_refinement_types(m, &mut stats);
-            written = fn_names(m);
         }
         crate::opt::unions::join_states(m);
         match target {
-            Target::Code { .. } => lower_closures(m, &mut stats),
-            Target::Interpreter { closures } => closures(m),
+            Target::Code { .. } => {
+                let written = fn_names(m);
+                lower_closures(m, &mut stats);
+                // Loop snapshots, element shares and consuming methods must be
+                // visible to ownership analysis. Splits retain source boundaries.
+                lower_ergonomics_and_bounds(m, &mut stats);
+                monomorphize_traits_and_impls(m, &mut stats);
+                helper_uses::infer(m, |f| !written.contains(&f.name));
+                eval_comptime_exprs(m, &mut stats);
+                crate::opt::struct_eq::lower_struct_eq(m);
+            }
+            Target::Interpreter { closures } => {
+                closures(m);
+                lower_tries_and_ranges(m);
+            }
             // The prover follows source calls, loops and both exits of `?` itself.
             Target::Proof { .. } => {}
-        }
-        if !proof {
-            ranges = lower_tries_and_ranges(m);
         }
         if !matches!(target, Target::Code { native: false }) {
             crate::opt::unions::tag_unions(m);
@@ -126,11 +133,6 @@ pub(crate) fn lower_with_drops(m: &mut Module, target: Target<'_>) -> MonoStats 
     }
 
     if code && !scalar {
-        lower_ergonomics_and_bounds(m, ranges, &mut stats);
-        monomorphize_traits_and_impls(m, &mut stats);
-        helper_uses::infer(m, |f| !written.contains(&f.name));
-        eval_comptime_exprs(m, &mut stats);
-        crate::opt::struct_eq::lower_struct_eq(m);
         stats.auto_arenas_promoted = crate::opt::auto_arena::promote_non_escaping_arenas(m);
         stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
     }
@@ -264,5 +266,5 @@ mod traits;
 
 pub(crate) use closures::{lower_closures, REFUSED_CALL};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
-use ergonomics::{lower_ergonomics_and_bounds, lower_tries_and_ranges, RangeLowering};
+use ergonomics::{lower_ergonomics_and_bounds, lower_tries_and_ranges};
 use traits::monomorphize_traits_and_impls;

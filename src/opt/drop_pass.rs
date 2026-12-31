@@ -29,7 +29,7 @@ pub(super) fn boundary(start: bool, span: Span) -> Stmt {
     }
 }
 
-fn marker(stmt: &Stmt) -> Option<bool> {
+pub(super) fn marker(stmt: &Stmt) -> Option<bool> {
     match stmt {
         Stmt::Let {
             name,

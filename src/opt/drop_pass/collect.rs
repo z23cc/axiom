@@ -881,9 +881,12 @@ pub(super) fn collect_all_vars_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
             collect_all_vars_in_expr(lhs, out);
             collect_all_vars_in_expr(rhs, out);
         }
+        Expr::TableIndex { table, key, .. } => {
+            out.insert(table.clone());
+            collect_all_vars_in_expr(key, out);
+        }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
-        | Expr::TableIndex { key: x, .. }
         | Expr::Old(x, _)
         | Expr::Declassify { expr: x, .. }
         | Expr::Sanitize { expr: x, .. }

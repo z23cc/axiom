@@ -521,8 +521,8 @@ impl Scope<'_, '_> {
                         let bind = bind_loop_input(bound, &mut self.pass.counts.names);
                         self.stmt(bind);
                     }
-                    self.end_temps();
                 }
+                self.end_temps();
                 self.eval(start, true, *span);
                 self.eval(end, true, *span);
                 self.inner(body, self.vars.clone(), Some((loop_mark.into(), *span)));

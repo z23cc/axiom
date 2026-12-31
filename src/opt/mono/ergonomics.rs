@@ -2,6 +2,7 @@ use super::loop_vectors::{gives_new_value, LoopBody, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
+use crate::opt::drop_pass::boundary;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
@@ -115,7 +116,6 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
             span,
         }
     };
-    use crate::opt::drop_pass::boundary;
     match range {
         Stmt::ForRange {
             var,
@@ -929,11 +929,8 @@ pub(super) fn dropped_types(m: &Module) -> BTreeSet<String> {
         .collect()
 }
 
-pub(super) fn lower_ergonomics_and_bounds(
-    m: &mut Module,
-    lowered: RangeLowering,
-    stats: &mut MonoStats,
-) {
+pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
+    let lowered = lower_tries_and_ranges(m);
     stats.iterator_chains_fused = lowered.pipelines;
     // Fill preallocation must be both useful and unobservable in this module.
     let presize = lowered.has_push && !lowered.observes_allocations;
@@ -1160,6 +1157,7 @@ fn lower_ergo_in_place(
         stats,
     );
     if !literals.is_empty() {
+        literals.insert(0, boundary(true, e.span()));
         let unit = Expr::UnitLit(e.span());
         *e = std::mem::replace(e, unit).in_block(literals);
     }
@@ -1200,7 +1198,12 @@ fn lower_ergo_expr(
 ) {
     if let Some(block) = e.own_block() {
         lower_ergo_block(block, table_names, locals, bounds, counter, stats);
-        if locals.owns_nothing(block) {
+        if locals.owns_nothing(block)
+            && !block
+                .stmts
+                .iter()
+                .any(|s| crate::opt::drop_pass::marker(s).is_some())
+        {
             hoist.append(&mut block.stmts);
             if let Some(tail) = block.tail.take() {
                 *e = *tail;
@@ -1634,6 +1637,8 @@ fn lower_ergo_block(
     let orig = std::mem::take(&mut blk.stmts);
     let mut out = Vec::with_capacity(orig.len());
     for mut stmt in orig {
+        let span = *stmt.span_mut();
+        let from = out.len();
         let mut hoist = Vec::new();
         match &mut stmt {
             Stmt::Let {
@@ -1677,9 +1682,11 @@ fn lower_ergo_block(
                     }
                     (locals.vars).insert(name.clone(), made.or_else(|| ty.clone()));
                     *value = new;
+                    out.push(boundary(true, s));
                     out.extend(hoist);
                     out.push(stmt);
                     out.extend(pushes);
+                    out.push(boundary(false, s));
                     continue;
                 }
                 let known = ty.clone().or_else(|| locals.ty_of(value));
@@ -1747,11 +1754,13 @@ fn lower_ergo_block(
                             span: s,
                         },
                     };
+                    out.push(boundary(true, s));
                     out.extend(hoist);
                     out.push(Stmt::ExprStmt {
                         expr: method_call(base, "set", [idx_expr, new_val], s),
                         span: s,
                     });
+                    out.push(boundary(false, s));
                     continue;
                 }
                 out.extend(hoist);
@@ -1951,6 +1960,10 @@ fn lower_ergo_block(
             | Stmt::Break(_)
             | Stmt::Continue(_) => out.push(stmt),
         }
+        if out.len() > from + 1 {
+            out.insert(from, boundary(true, span));
+            out.push(boundary(false, span));
+        }
     }
     if let Some(tail) = &mut blk.tail {
         let mut hoist = Vec::new();
@@ -1967,6 +1980,9 @@ fn lower_ergo_block(
         // In a `parallel` block they are one branch.
         for made in &mut hoist {
             *made.span_mut() = span;
+        }
+        if !hoist.is_empty() {
+            out.push(boundary(true, span));
         }
         out.extend(hoist);
     }
