@@ -14,15 +14,29 @@ fn check(function: &str, expected: VerifyStatus) -> FnVerification {
 #[test]
 fn z3_proves_the_mask_law_for_every_word_and_shift_count() {
     // Independent of the compiler's integer and bit-vector encoders.
-    let query = "(set-logic QF_BV)
+    // Some Z3 versions exhaust the budget on a variable divisor. Prove
+    // coverage of the masked count and all constant cases in one query.
+    let mut query = String::from(
+        "(set-logic QF_BV)
         (set-option :rlimit 5000000)
         (declare-const x (_ BitVec 64))
         (declare-const k (_ BitVec 64))
-        (define-fun d () (_ BitVec 64) (bvshl (_ bv1 64) (bvand k (_ bv63 64))))
-        (assert (or (= d (_ bv0 64))
-                    (distinct (bvurem x d) (bvand x (bvsub d (_ bv1 64))))))
-        (check-sat)\n";
-    let reply = axiom::z3_pool::query_z3(query, None).unwrap();
+        (define-fun n () (_ BitVec 64) (bvand k (_ bv63 64)))
+        (assert (or (not (or",
+    );
+    for i in 0..64 {
+        query.push_str(&format!(" (= n (_ bv{i} 64))"));
+    }
+    query.push_str("))");
+    for i in 0..64 {
+        query.push_str(&format!(
+            " (let ((d (bvshl (_ bv1 64) (_ bv{i} 64))))
+                (or (= d (_ bv0 64))
+                    (distinct (bvurem x d) (bvand x (bvsub d (_ bv1 64))))))"
+        ));
+    }
+    query.push_str("))\n(check-sat)\n");
+    let reply = axiom::z3_pool::query_z3(&query, None).unwrap();
     assert_eq!(reply.status, "unsat");
 }
 
