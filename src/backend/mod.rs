@@ -14,6 +14,7 @@ pub mod jit_rt;
 pub(crate) mod layout;
 mod narrow;
 pub mod native_obj;
+mod record_index;
 pub(crate) mod strbuf_borrow;
 mod table;
 pub mod tier_split;

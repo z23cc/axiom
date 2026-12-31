@@ -3,12 +3,11 @@
 //! The log lives in memory and in a file with the same bytes. A record is
 //! `body length | key | code | checksum`; the checksum rejects a torn write.
 
+use crate::backend::record_index::{RecordIndex, KEY_LEN, SUM_LEN};
 use crate::frontend::fn_key::Digest;
 use crate::util::own_folder::own_folder;
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
@@ -121,47 +120,30 @@ fn log() -> &'static RwLock<Log> {
         let saved = fn_cache_disk_path().and_then(|path| fs::read(path).ok());
         let mut log = Log {
             bytes: saved.unwrap_or_default(),
-            index: HashMap::new(),
+            index: RecordIndex::default(),
         };
-        log.index_from(0);
+        log.index.extend(&log.bytes, 0);
         RwLock::new(log)
     })
 }
-
-const KEY_LEN: usize = 33;
-const SUM_LEN: usize = 8;
 
 #[derive(Default)]
 struct Log {
     bytes: Vec<u8>,
     /// Code and checksum of each key.
-    index: HashMap<[u8; KEY_LEN], Range<usize>>,
+    index: RecordIndex,
 }
 
 impl Log {
     fn append(&mut self, records: &[u8]) {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(records);
-        self.index_from(start);
-    }
-
-    fn index_from(&mut self, mut at: usize) {
-        while let Some(len) = self.bytes.get(at..at + 4) {
-            let start = at + 4;
-            let end = start + u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
-            if end > self.bytes.len() || end - start < KEY_LEN + SUM_LEN {
-                break;
-            }
-            let code = start + KEY_LEN;
-            let key = self.bytes[start..code].try_into().expect("key length");
-            self.index.insert(key, code..end);
-            at = end;
-        }
+        self.index.extend(&self.bytes, start);
     }
 
     fn get(&self, digest: &Digest, mode: Mode) -> Option<CachedFnCode> {
         let key = record_key(digest, mode);
-        let body = &self.bytes[self.index.get(&key)?.clone()];
+        let body = self.index.find(&self.bytes, &key)?;
         let (code, sum) = body.split_at(body.len() - SUM_LEN);
         if checksum(&key, code).to_le_bytes() != sum {
             return None;
