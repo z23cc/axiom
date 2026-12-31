@@ -10,7 +10,6 @@ use crate::json;
 use crate::oracle::{explain_module_perf, PerfExplainReport};
 use crate::parser::parse_module;
 use source::Lang;
-use std::collections::BTreeSet;
 
 // ============================================================================
 // 1. Cross-Language Migrator (`axiom migrate`: Python / Go / Rust -> Axiom)

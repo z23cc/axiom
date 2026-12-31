@@ -303,8 +303,15 @@ fn the_package_hash_changes_with_the_meaning_and_only_with_it() {
         "comments and space"
     );
 
+    assert_eq!(original.len(), 1 + 64, "a whole SHA-256: {original}");
+    let mut renamed = base.to_vec();
+    renamed[3].0 = "src/other.ax";
+    assert_ne!(hash(&renamed), original, "a file with another name");
+
     let more = base[5].1;
     let changes = [
+        ("axiom.toml", toml.replace("main.ax", "safe.ax")),
+        ("axiom.toml", format!("{toml}{CONSOLE}\n")),
         ("src/main.ax", main.replace("safe;", "evil as safe;")),
         ("src/safe.ax", format!("pure {safe}")),
         ("src/more.ax", more.replace("priv x", "x")),

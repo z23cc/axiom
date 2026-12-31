@@ -4,7 +4,7 @@
 //! package on a path from the root keeps to the limits of all packages before it.
 
 use crate::ast::*;
-use crate::check::{check_module, Diagnostic};
+use crate::check::{check_module, Diagnostic, BUILT_IN_EFFECTS};
 use crate::frontend::fn_key::module_digest;
 use crate::frontend::manifest::{Capabilities, Manifest};
 use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
@@ -15,13 +15,6 @@ use crate::workspace::{canonical, dependency_path, load_workspace, LoadedWorkspa
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// The effects of the language that reach the world outside of the program. A table or an effect
-/// of a package does not hide one of them.
-const CAPABILITIES: [&str; 13] = [
-    "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand", "Task",
-    "Time",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PkgViolation {
@@ -294,7 +287,8 @@ impl Audit {
             let mut check = |kind: &str, symbol: String, uses: &[String]| {
                 for effect in uses {
                     let own = effect.rsplit("::").next().unwrap_or(effect);
-                    let is_table = tables.contains(own) && !CAPABILITIES.contains(&own);
+                    // A table does not hide the effect that has its name.
+                    let is_table = tables.contains(own) && !BUILT_IN_EFFECTS.contains(&own);
                     if !is_table && !package.limits.permit(own) {
                         let message = format!(
                             "package `{}` {kind} `{symbol}` requests unauthorized capability `{effect}` (blocked by axiom.toml sandbox!)",
@@ -337,13 +331,13 @@ impl Audit {
         if !has_test(&ws.merged) {
             return;
         }
-        let names = tables(ws).filter(|t| !CAPABILITIES.contains(t));
+        let names = tables(ws).filter(|t| !BUILT_IN_EFFECTS.contains(t));
         let names: Vec<String> = names.map(String::from).collect();
         let effects = ws.merged.items.iter().filter_map(|item| match item {
             Item::Effect(e) => Some(e.name.as_str()),
             _ => None,
         });
-        let effects: Vec<&str> = effects.chain(CAPABILITIES).collect();
+        let effects: Vec<&str> = effects.chain(BUILT_IN_EFFECTS).collect();
         let mut files = ws.files.clone();
         for (path, _, module) in files.values_mut() {
             let limits = &self.owner(root, path).limits;
@@ -405,10 +399,10 @@ impl Audit {
         let mut wrong = Vec::new();
         for package in self.packages.values() {
             for name in &package.manifest.capabilities.deny {
-                if !CAPABILITIES.contains(&name.as_str()) {
+                if !BUILT_IN_EFFECTS.contains(&name.as_str()) {
                     let message = format!(
                         "`deny` names `{name}`, which is not one of {}",
-                        CAPABILITIES.join(", ")
+                        BUILT_IN_EFFECTS.join(", ")
                     );
                     wrong.push((package.name.clone(), name.clone(), message));
                 }
@@ -420,7 +414,8 @@ impl Audit {
     }
 
     /// Changes with the meaning of each file, with its path, and with the manifests and files of
-    /// the dependencies. Not with comments and white space.
+    /// the dependencies. Not with comments and white space. The digest is whole: two packages with
+    /// the same first 48 bits take a minute to find.
     fn hash(&self, root: &Path, open: &mut Vec<PathBuf>) -> String {
         let Some(package) = self.packages.get(root) else {
             return String::new();
@@ -443,7 +438,7 @@ impl Audit {
             "{:?}",
             (files, entry, &limits.allow, &limits.deny, dependencies)
         );
-        format!("#{}", &sha256_hex(content.as_bytes())[..12])
+        format!("#{}", sha256_hex(content.as_bytes()))
     }
 }
 
