@@ -77,8 +77,17 @@ fn read_request(socket: &mut TcpStream) -> String {
     String::from_utf8(request).unwrap()
 }
 
-fn go_on(mut gate: TcpStream) {
-    if let Err(e) = gate.write_all(b"HTTP/1.1 200 OK\r\n\r\nok") {
+fn go_on(gate: TcpStream) {
+    answer(gate, "ok");
+}
+
+/// `main` of `program` divides by zero after an empty answer.
+fn end_main(gate: TcpStream, fault: bool) {
+    answer(gate, if fault { "" } else { "ok" });
+}
+
+fn answer(mut gate: TcpStream, body: &str) {
+    if let Err(e) = gate.write_all(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes()) {
         // A fault in another thread of the program ends its wait early.
         use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
         assert!(matches!(e.kind(), BrokenPipe | ConnectionReset), "{e}");
@@ -150,7 +159,7 @@ fn program(functions: &str, start: &str, gate: u16) -> String {
         fn main() -> u64 uses {{ Net, Task }} {{
             {start}
             let go = sanitize(Net.http_get("127.0.0.1", {gate}, f"/{{port}}"));
-            port + Str.len(go) - 2
+            port / (Str.len(go) / 2)
         }}"#
     )
 }
@@ -248,15 +257,20 @@ fn jit(source: &str) -> Result<u64, String> {
     }
 }
 
+/// Runs `main` like `axiom run`.
 fn interpret(source: &str) -> Result<u64, String> {
     let module = parse_module(source).unwrap();
-    let mut interpreter = Interpreter::new(&module, 1);
-    interpreter.world.use_real_outside();
-    match interpreter.call_fn("main", &mut []) {
+    let mut interp = Interpreter::new(&module, 1);
+    interp.world.use_real_outside();
+    match interp.call_fn("main", &mut []) {
         Ok(Value::U64(value)) => Ok(value),
-        other => Err(format!("{other:?}")),
+        Ok(other) => panic!("{other:?}"),
+        Err(fault) => Err(fault.display()),
     }
 }
+
+type Run = fn(&str) -> Result<u64, String>;
+const RUNS: [(&str, Run); 2] = [("jit", jit), ("interpreter", interpret)];
 
 #[test]
 fn a_request_gives_a_whole_reply_or_one_line_that_says_why() {
@@ -413,6 +427,12 @@ const HANDLERS: &str = r#"
         for i in 0..19 { s = f"{s}{s}"; }
         s
     }
+    fn nested(mode: str, _body: str) -> str uses { Net } {
+        let r = HttpRouter.new();
+        r.route_fn("GET", "/hi/:n", hello);
+        let port = if mode == "serve" { r.serve(0) } else { r.serve_async(0) };
+        f"{port}"
+    }
     fn later(param: str, _body: str) -> str uses { Task } {
         let ch = Channel.new();
         spawn { ch.send(Str.len(param)); }
@@ -425,6 +445,7 @@ fn router(serve: &str) -> String {
         r.route_fn("GET", "/hi/:n", hello);
         r.route_fn("GET", "/less/:n", less);
         r.route_fn("GET", "/later/:n", later);
+        r.route_fn("GET", "/nested/:mode", nested);
         r.route_fn("GET", "/dump", dump);
         {serve}"#
     )
@@ -444,16 +465,25 @@ fn assert_closed(port: u16) {
     }
 }
 
-/// Runs a program in this process, calls `during` while it serves, and checks that nothing is left.
 fn jit_server<T>(start: &str, during: impl FnOnce(u16) -> T) -> Result<u64, String> {
+    server_here(jit, false, start, during)
+}
+
+/// Runs a program in this process, calls `during` while it serves, and checks that nothing is left.
+fn server_here<T>(
+    run: Run,
+    fault: bool,
+    start: &str,
+    during: impl FnOnce(u16) -> T,
+) -> Result<u64, String> {
     let gate = Gate::new();
     let source = program(HANDLERS, start, gate.port());
-    let run = std::thread::spawn(move || jit(&source));
+    let run = std::thread::spawn(move || run(&source));
     let (port, waiting) = gate.told();
     // The clients stay connected until the run has ended.
     let clients = during(port);
     let start = Instant::now();
-    go_on(waiting);
+    end_main(waiting, fault);
     let result = run.join().unwrap();
     assert!(start.elapsed() < Duration::from_secs(5), "{result:?}");
     drop(clients);
@@ -465,56 +495,92 @@ fn jit_server<T>(start: &str, during: impl FnOnce(u16) -> T) -> Result<u64, Stri
 }
 
 #[test]
-fn a_jit_server_ends_with_its_program() {
-    for mode in MODES {
-        let start = router(&format!("let port = r.{mode}(0);"));
-        for request in ["/hi/x", "/later/abc"] {
-            let run = jit_server(&start, |port| {
-                ask(port, format!("GET {request} HTTP/1.1\r\n\r\n").as_bytes())
-            });
-            assert!(run.is_ok(), "{run:?}");
+fn a_server_ends_with_its_program() {
+    for ((engine, run), fault) in RUNS.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+        let ends = |result: Result<u64, String>| {
+            let expected = match (fault, engine) {
+                (false, _) => "",
+                (true, "jit") => "division by zero",
+                (true, _) => "div_by_zero",
+            };
+            let text = result.err().unwrap_or_default();
+            assert!(text.starts_with(expected), "{engine}: {text}");
+            assert_eq!(text.is_empty(), !fault, "{engine}: {text}");
+        };
+        for mode in MODES {
+            let start = router(&format!("let port = r.{mode}(0);"));
+            for (request, body) in [("/hi/x", "hi x"), ("/later/abc", "3")] {
+                ends(server_here(run, fault, &start, |port| {
+                    let reply = ask(port, format!("GET {request} HTTP/1.1\r\n\r\n").as_bytes());
+                    assert_eq!(reply, (200, body.into()), "{engine} {mode}");
+                }));
+            }
+            // Clients that send nothing, half a request, or do not read their reply.
+            ends(server_here(run, fault, &start, |port| {
+                let mut partial = connect(port);
+                partial.write_all(b"GET /hi/x HT").unwrap();
+                let mut stalled = connect(port);
+                stalled.write_all(b"GET /dump HTTP/1.1\r\n\r\n").unwrap();
+                let mut head = [0; 12];
+                stalled.read_exact(&mut head).unwrap();
+                assert_eq!(&head, b"HTTP/1.1 200", "{engine} {mode}");
+                [connect(port), partial, stalled]
+            }));
         }
-        // Clients that send nothing, half a request, or do not read their reply.
-        let run = jit_server(&start, |port| {
-            let mut partial = connect(port);
-            partial.write_all(b"GET /hi/x HT").unwrap();
-            let mut stalled = connect(port);
-            stalled.write_all(b"GET /dump HTTP/1.1\r\n\r\n").unwrap();
-            stalled.read_exact(&mut [0]).unwrap();
-            [connect(port), partial, stalled]
-        });
-        assert!(run.is_ok(), "{run:?}");
-    }
-    let run = jit_server("let port: u64 = Net.http_serve(0, \"fixed\");", |port| {
-        assert_eq!(
-            ask(port, b"GET /any HTTP/1.1\r\n\r\n"),
-            (200, "fixed".into())
-        );
-        connect(port)
-    });
-    assert!(run.is_ok(), "{run:?}");
-    let run = jit_server(
-        r#"let ch = Channel.new();
-        spawn {
-            let r = HttpRouter.new();
-            r.route_fn("GET", "/hi/:n", hello);
-            ch.send(r.serve(0));
-        }
-        let port: u64 = ch.recv();"#,
-        |port| {
+        let fixed = "let port: u64 = Net.http_serve(0, \"fixed\");";
+        ends(server_here(run, fault, fixed, |port| {
+            assert_eq!(
+                ask(port, b"GET /any HTTP/1.1\r\n\r\n"),
+                (200, "fixed".into())
+            );
+            connect(port)
+        }));
+        let in_a_task = r#"let ch = Channel.new();
+            spawn {
+                let r = HttpRouter.new();
+                r.route_fn("GET", "/hi/:n", hello);
+                ch.send(r.serve(0));
+            }
+            let port: u64 = ch.recv();"#;
+        ends(server_here(run, fault, in_a_task, |port| {
             assert_eq!(
                 ask(port, b"GET /hi/x HTTP/1.1\r\n\r\n"),
                 (200, "hi x".into())
             );
             connect(port)
-        },
-    );
-    assert!(run.is_ok(), "{run:?}");
+        }));
+    }
 }
 
 #[test]
-fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
-    for mode in MODES {
+fn a_server_that_a_handler_starts_ends_with_the_program_and_not_with_the_handler() {
+    for ((engine, run), fault) in RUNS.into_iter().flat_map(|r| [(r, false), (r, true)]) {
+        for mode in MODES {
+            let mut second = 0;
+            let start = router(&format!("let port = r.{mode}(0);"));
+            let result = server_here(run, fault, &start, |port| {
+                let request = format!("GET /nested/{mode} HTTP/1.1\r\n\r\n");
+                let (status, body) = ask(port, request.as_bytes());
+                assert_eq!(status, 200, "{engine} {mode}");
+                second = body.parse().unwrap();
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let reply = ask(second, b"GET /hi/x HTTP/1.1\r\n\r\n");
+                    assert_eq!(reply, (200, "hi x".into()), "{engine} {mode}");
+                }
+            });
+            assert_eq!(result.is_err(), fault, "{engine} {mode}: {result:?}");
+            assert_closed(second);
+        }
+    }
+}
+
+/// The handler works when `main` ends. The program waits for it, and its client gets the reply.
+#[test]
+fn a_server_that_a_handler_starts_while_main_ends_is_stopped_too() {
+    // A fault ends the handlers of the JIT.
+    let runs = [(jit as Run, false), (interpret, false), (interpret, true)];
+    for ((run, fault), mode) in runs.into_iter().flat_map(|r| MODES.map(|m| (r, m))) {
         let gate = Gate::new();
         let inner = Gate::new();
         let source = program(
@@ -535,17 +601,17 @@ fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
             ),
             gate.port(),
         );
-        let run = std::thread::spawn(move || jit(&source));
+        let run = std::thread::spawn(move || run(&source));
         let (port, waiting) = gate.told();
         let mut client = connect(port);
         client.write_all(b"GET /nested HTTP/1.1\r\n\r\n").unwrap();
         let (_, handler) = inner.told();
-        go_on(waiting);
+        end_main(waiting, fault);
         // `main` ends now, and the run waits for the handler, which only then starts its server.
         std::thread::sleep(Duration::from_millis(200));
         assert!(!run.is_finished());
         go_on(handler);
-        assert_eq!(run.join().unwrap(), Ok(u64::from(port)));
+        assert_eq!(run.join().unwrap().ok(), (!fault).then_some(port.into()));
         let (status, second) = read_reply(&mut client);
         assert_eq!(status, 200);
         let second: u16 = second.parse().unwrap();
@@ -558,13 +624,14 @@ fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
 fn a_program_ends_although_a_handler_waits_for_a_silent_peer() {
     const JIT: &[&str] = &["run", "--jit"];
     const FAST: &[&str] = &["build", "--fast", "-o", "./prog", "--run"];
+    let runs = [(JIT, 0), (FAST, 0), (&["run"], 0), (&["run"], 1)];
     for handler in [
         "quiet(1);",
         "spawn { quiet(1); } Task.join_all();",
         "parallel { quiet(1); quiet(2); quiet(3); }",
         "let c = Channel<u64>.new(); spawn { quiet(1); c.send(1); } let _v = c.recv();",
     ] {
-        for (mode, args) in MODES.into_iter().flat_map(|m| [(m, JIT), (m, FAST)]) {
+        for (mode, (args, exit)) in MODES.into_iter().flat_map(|m| runs.map(|r| (m, r))) {
             let gate = Gate::new();
             let silent = Gate::new();
             let source = program(
@@ -584,17 +651,25 @@ fn a_program_ends_although_a_handler_waits_for_a_silent_peer() {
                 ),
                 gate.port(),
             );
-            let run = std::thread::spawn(move || support::cli(&source, args, 0));
+            let run = std::thread::spawn(move || support::cli(&source, args, exit));
             let (port, waiting) = gate.told();
             let mut client = connect(port);
             client.write_all(b"GET /slow HTTP/1.1\r\n\r\n").unwrap();
             let _peer = silent.accept();
             let start = Instant::now();
-            go_on(waiting);
-            let (out, _) = run.join().unwrap();
-            let case = format!("{mode} {args:?} {handler}: {out}");
+            end_main(waiting, exit != 0);
+            let (out, err) = run.join().unwrap();
+            let case = format!("{mode} {args:?} {handler}: {out}{err}");
             assert!(start.elapsed() < TIMEOUT, "{case}");
-            assert!(out.trim_end().ends_with(&format!(" {port}")), "{case}");
+            if exit == 0 {
+                assert!(out.trim_end().ends_with(&format!(" {port}")), "{case}");
+            } else {
+                assert!(err.contains("div_by_zero"), "{case}");
+            }
+            // A native program does not wait for its handlers, and the JIT can also end their waits.
+            if args == ["run"] {
+                assert_eq!(read_reply(&mut client), (200, "x".into()), "{case}");
+            }
         }
     }
 }
