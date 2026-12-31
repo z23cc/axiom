@@ -1,0 +1,16 @@
+pure module insertion
+
+fn sort(take v: Vec) -> Vec {
+    let mut i: u64 = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j > 0 && v.get(j - 1) > v.get(j) {
+            let t = v.get(j - 1);
+            v.set(j - 1, v.get(j));
+            v.set(j, t);
+            j -= 1;
+        }
+        i += 1;
+    }
+    v
+}
