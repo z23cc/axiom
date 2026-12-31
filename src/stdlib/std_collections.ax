@@ -7,21 +7,43 @@ pub struct U64Set {
 
 impl U64Set {
     /// Creates an empty integer set.
+        /// ```axiom
+        /// let seen = U64Set.new();
+        /// assert_eq(seen.len(), 0);
+        /// ```
     pub fn new() -> U64Set {
         new U64Set { keys: Map<u64, u64>.new() }
     }
 
     /// Counts the distinct keys currently in the set.
+        /// ```axiom
+        /// let mut seen = U64Set.new();
+        /// seen.insert(7);
+        /// seen.insert(7);
+        /// seen.insert(9);
+        /// assert_eq(seen.len(), 2);
+        /// ```
     pub fn len(self) -> u64 {
         self.keys.len()
     }
 
     /// Tests whether the set contains `key`.
+        /// ```axiom
+        /// let mut seen = U64Set.new();
+        /// seen.insert(42);
+        /// assert(seen.contains(42));
+        /// assert(!seen.contains(43));
+        /// ```
     pub fn contains(self, key: u64) -> bool {
         self.keys.has(key)
     }
 
     /// Adds `key` and returns true only if it was absent.
+        /// ```axiom
+        /// let mut seen = U64Set.new();
+        /// assert(seen.insert(7));
+        /// assert(!seen.insert(7));
+        /// ```
     pub fn insert(mut self, key: u64) -> bool {
         if self.keys.has(key) { return false; }
         self.keys.set(key, 1);
@@ -29,6 +51,12 @@ impl U64Set {
     }
 
     /// Deletes `key` and returns true only if it was present.
+        /// ```axiom
+        /// let mut seen = U64Set.new();
+        /// seen.insert(7);
+        /// assert(seen.remove(7));
+        /// assert(!seen.contains(7));
+        /// ```
     pub fn remove(mut self, key: u64) -> bool {
         self.keys.remove(key)
     }
@@ -41,21 +69,43 @@ pub struct StrSet {
 
 impl StrSet {
     /// Creates an empty string set.
+        /// ```axiom
+        /// let tags = StrSet.new();
+        /// assert_eq(tags.len(), 0);
+        /// ```
     pub fn new() -> StrSet {
         new StrSet { keys: Map<str, u64>.new() }
     }
 
     /// Counts the distinct strings currently in the set.
+        /// ```axiom
+        /// let mut tags = StrSet.new();
+        /// tags.insert("red");
+        /// tags.insert("blue");
+        /// tags.insert("red");
+        /// assert_eq(tags.len(), 2);
+        /// ```
     pub fn len(self) -> u64 {
         self.keys.len()
     }
 
     /// Tests whether the set contains `key`.
+        /// ```axiom
+        /// let mut tags = StrSet.new();
+        /// tags.insert("rust");
+        /// assert(tags.contains("rust"));
+        /// assert(!tags.contains("ru"));
+        /// ```
     pub fn contains(self, key: str) -> bool {
         self.keys.has(key)
     }
 
     /// Adds `key` and returns false for a duplicate.
+        /// ```axiom
+        /// let mut tags = StrSet.new();
+        /// assert(tags.insert("draft"));
+        /// assert(!tags.insert("draft"));
+        /// ```
     pub fn insert(mut self, key: str) -> bool {
         if self.keys.has(key) { return false; }
         self.keys.set(key, 1);
@@ -63,6 +113,12 @@ impl StrSet {
     }
 
     /// Deletes `key` and returns false if it was absent.
+        /// ```axiom
+        /// let mut tags = StrSet.new();
+        /// tags.insert("draft");
+        /// assert(tags.remove("draft"));
+        /// assert(!tags.remove("draft"));
+        /// ```
     pub fn remove(mut self, key: str) -> bool {
         self.keys.remove(key)
     }
@@ -84,16 +140,36 @@ pub struct Deque {
 
 impl Deque {
     /// Creates an empty queue with room for four elements.
+        /// ```axiom
+        /// let queue = Deque.new();
+        /// assert_eq(queue.len(), 0);
+        /// ```
     pub fn new() -> Deque {
         new Deque { slots: [0, 0, 0, 0], head: 0, count: 0 }
     }
 
     /// Counts the elements between the two ends of the queue.
+        /// ```axiom
+        /// let mut queue = Deque.new();
+        /// queue.push_front(1);
+        /// queue.push_back(2);
+        /// assert_eq(queue.len(), 2);
+        /// ```
     pub fn len(self) -> u64 {
         self.count
     }
 
     /// Doubles the backing storage when full, preserving the order of wrapped elements.
+    /// ```axiom
+    /// let mut queue = Deque.new();
+    /// queue.push_front(1);
+    /// queue.push_back(2);
+    /// queue.push_back(3);
+    /// queue.push_back(4);
+    /// queue.make_room();
+    /// assert_eq(queue.pop_front().unwrap_or(0), 1);
+    /// assert_eq(queue.pop_back().unwrap_or(0), 4);
+    /// ```
     fn make_room(mut self) -> unit {
         if self.count == self.slots.len() {
             // Move the wrapped prefix to the new half, keeping head fixed.
@@ -107,6 +183,13 @@ impl Deque {
     }
 
     /// Appends `x` after the current last element.
+        /// ```axiom
+        /// let mut queue = Deque.new();
+        /// queue.push_back(2);
+        /// queue.push_back(5);
+        /// assert_eq(queue.pop_front().unwrap_or(0), 2);
+        /// assert_eq(queue.pop_front().unwrap_or(0), 5);
+        /// ```
     pub fn push_back(mut self, x: u64) -> unit {
         self.make_room();
         let i = (self.head + self.count) % self.slots.len();
@@ -115,6 +198,12 @@ impl Deque {
     }
 
     /// Prepends `x` before the current first element.
+        /// ```axiom
+        /// let mut queue = Deque.new();
+        /// queue.push_back(5);
+        /// queue.push_front(2);
+        /// assert_eq(queue.pop_front().unwrap_or(0), 2);
+        /// ```
     pub fn push_front(mut self, x: u64) -> unit {
         self.make_room();
         let n = self.slots.len();
@@ -124,6 +213,12 @@ impl Deque {
     }
 
     /// Removes and returns the first element, or returns `None` if empty.
+        /// ```axiom
+        /// let mut queue = Deque.new();
+        /// queue.push_back(7);
+        /// assert_eq(queue.pop_front().unwrap_or(0), 7);
+        /// assert(queue.pop_front().is_none());
+        /// ```
     pub fn pop_front(mut self) -> Option<u64> {
         if self.count == 0 { return Option<u64>.None; }
         let x = self.slots.get(self.head);
@@ -133,6 +228,14 @@ impl Deque {
     }
 
     /// Removes and returns the last element, or returns `None` if empty.
+        /// ```axiom
+        /// let mut queue = Deque.new();
+        /// queue.push_back(3);
+        /// queue.push_back(8);
+        /// assert_eq(queue.pop_back().unwrap_or(0), 8);
+        /// assert_eq(queue.pop_back().unwrap_or(0), 3);
+        /// assert(queue.pop_back().is_none());
+        /// ```
     pub fn pop_back(mut self) -> Option<u64> {
         if self.count == 0 { return Option<u64>.None; }
         self.count = self.count - 1;
@@ -148,22 +251,46 @@ pub struct MinHeap {
 
 impl MinHeap {
     /// Creates an empty minimum heap.
+        /// ```axiom
+        /// let heap = MinHeap.new();
+        /// assert(heap.peek().is_none());
+        /// ```
     pub fn new() -> MinHeap {
         new MinHeap { data: Vec<u64>.new() }
     }
 
     /// Counts all entries, including duplicates.
+        /// ```axiom
+        /// let mut heap = MinHeap.new();
+        /// heap.push(4);
+        /// heap.push(4);
+        /// assert_eq(heap.len(), 2);
+        /// ```
     pub fn len(self) -> u64 {
         self.data.len()
     }
 
     /// Returns the minimum without removing it, or `None` if empty.
+        /// ```axiom
+        /// let mut heap = MinHeap.new();
+        /// heap.push(8);
+        /// heap.push(3);
+        /// assert_eq(heap.peek().unwrap_or(0), 3);
+        /// assert_eq(heap.len(), 2);
+        /// ```
     pub fn peek(self) -> Option<u64> {
         if self.data.len() == 0 { return Option<u64>.None; }
         new Option<u64>.Some { value: self.data.get(0) }
     }
 
     /// Inserts one occurrence of `x` and restores heap order.
+        /// ```axiom
+        /// let mut heap = MinHeap.new();
+        /// heap.push(6);
+        /// heap.push(2);
+        /// heap.push(4);
+        /// assert_eq(heap.pop().unwrap_or(0), 2);
+        /// ```
     pub fn push(mut self, x: u64) -> unit {
         let mut i = self.data.len();
         self.data.push(x);
@@ -178,6 +305,14 @@ impl MinHeap {
     }
 
     /// Removes one occurrence of the minimum and returns it, or returns `None` if empty.
+        /// ```axiom
+        /// let mut heap = MinHeap.new();
+        /// heap.push(9);
+        /// heap.push(3);
+        /// assert_eq(heap.pop().unwrap_or(0), 3);
+        /// assert_eq(heap.pop().unwrap_or(0), 9);
+        /// assert(heap.pop().is_none());
+        /// ```
     pub fn pop(mut self) -> Option<u64> {
         if self.data.len() == 0 { return Option<u64>.None; }
         let root = self.data.get(0);
@@ -203,6 +338,11 @@ impl MinHeap {
 
 /// Searches a vector sorted in nondecreasing order for `key`.
 /// Returns the first matching zero-based index or `None` if the key is absent.
+/// ```axiom
+/// let sorted = [1, 3, 3, 7];
+/// assert_eq(std_collections::binary_search(sorted, 3).unwrap_or(99), 1);
+/// assert(std_collections::binary_search(sorted, 4).is_none());
+/// ```
 pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
     ensures |r| {
         match r {

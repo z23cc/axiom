@@ -33,7 +33,9 @@ standard library. It makes no model calls.
   corpus. A miss scores zero. The rate measures consistency across views.
   It cannot establish correctness of shared facts or prove a contract.
 * **Doctests.** Run `axiom doc --stdlib --test` in a temporary directory.
-  Count passing executable examples across the whole library. An incomplete
+  Count passing checks across the whole library. The report breaks out ordinary
+  `run` examples and checked-only `no_run` examples. Ignored examples never
+  count toward the pass threshold. An incomplete
   or unsuccessful invocation aborts the check.
 
 The JSON report identifies the corpus and binary by SHA-256. Exit 0 means

@@ -25,6 +25,11 @@ fn __json_is_hex(b: u64) -> bool {
 }
 
 /// Advances from pos over whitespace up to the exclusive byte limit n.
+///
+/// ```axiom
+/// let text = "[ \n 42]";
+/// assert_eq(__json_skip_ws(text, 1, Str.len(text)), 4);
+/// ```
 pub fn __json_skip_ws(s: str, pos: u64, n: u64) -> u64 {
     let mut i: u64 = pos;
     while i < n && __json_is_ws(Str.byte_at(s, i)) {
@@ -51,6 +56,11 @@ fn __json_match_lit(s: str, pos: u64, n: u64, lit: str) -> bool {
 
 /// Scans a quoted string and its escapes. Returns the byte after the closing quote or n +
 /// 1 on malformed input.
+///
+/// ```axiom
+/// let text = "\"a\\\"b\",42";
+/// assert_eq(__json_skip_string(text, 0, Str.len(text)), 6);
+/// ```
 pub fn __json_skip_string(s: str, pos: u64, n: u64) -> u64 {
     if pos >= n || Str.byte_at(s, pos) != 0x22 {
         return n + 1;
@@ -152,6 +162,11 @@ fn __json_skip_number(s: str, pos: u64, n: u64) -> u64 {
 
 /// Skips leading whitespace and one value. Returns its exclusive byte end or n + 1 for
 /// invalid syntax or recursion depth above 64.
+///
+/// ```axiom
+/// let text = " [1,2],3";
+/// assert_eq(__json_skip_value(text, 0, Str.len(text), 0), 6);
+/// ```
 pub fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
     if depth > 64 {
         return n + 1;
@@ -244,6 +259,11 @@ pub fn __json_skip_value(s: str, pos: u64, n: u64, depth: u64) -> u64 {
 }
 
 /// Formats an unsigned integer as a decimal JSON number.
+///
+/// ```axiom
+/// assert(Str.eq(__json_u64_to_str(105), "105"));
+/// assert(Str.eq(__json_u64_to_str(0), "0"));
+/// ```
 pub fn __json_u64_to_str(v: u64) -> str {
     if v == 0 {
         return "0";
@@ -320,6 +340,11 @@ fn __json_escape_str(s: str) -> str {
 // Whether the text of a JSON number is an integer from 0 to 2^64-1.
 /// Checks that one to twenty decimal digits fit in a u64. Number syntax is checked
 /// separately.
+///
+/// ```axiom
+/// assert(__json_is_u64_text("18446744073709551615"));
+/// assert(!__json_is_u64_text("18446744073709551616"));
+/// ```
 pub fn __json_is_u64_text(s: str) -> bool {
     let n: u64 = Str.len(s);
     if n == 0 || n > 20 {
@@ -395,6 +420,11 @@ fn __json_hex4(s: str, pos: u64) -> u64 {
 /// Decodes a complete quoted token in the half-open byte range from start to end,
 /// retaining both quotes. Returns empty text on invalid input, NUL or an unpaired
 /// surrogate.
+///
+/// ```axiom
+/// let token = "\"a\\nb\"";
+/// assert(Str.eq(__json_decode_str(token, 0, Str.len(token)), "\"a\nb\""));
+/// ```
 pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
     let n: u64 = Str.len(s);
     if end > n || __json_skip_string(s, start, n) != end {
@@ -462,6 +492,12 @@ pub struct JsonObj {
 
 impl JsonObj {
     /// Creates an empty, valid object.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.new();
+    /// assert(obj.is_valid());
+    /// assert_eq(obj.len(), 0);
+    /// ```
     pub fn new() -> JsonObj {
         let mut spans = Vec.new();
         spans.push(1);
@@ -475,6 +511,12 @@ impl JsonObj {
 
     /// Parses one complete object. The last value wins for duplicate keys. Check is_valid
     /// before reading because a failed parse can retain earlier fields.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"id\":1,\"id\":2}");
+    /// assert(obj.is_valid());
+    /// assert_eq(obj.get_u64("id"), 2);
+    /// ```
     pub fn parse(json: str) -> JsonObj {
         let mut spans = Vec.new();
         spans.push(0);
@@ -575,22 +617,47 @@ impl JsonObj {
 
     /// Reports whether construction or parsing succeeded. Updating fields does not repair a
     /// failed parse.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"id\":1,}");
+    /// assert(!obj.is_valid());
+    /// ```
     pub fn is_valid(self) -> bool {
         self.key_spans.len() > 0 && self.key_spans.get(0) != 0
     }
 
     /// Counts distinct stored keys.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.new();
+    /// obj.set_u64("id", 7);
+    /// obj.set_str("id", "A7");
+    /// assert_eq(obj.len(), 1);
+    /// ```
     pub fn len(self) -> u64 {
         self.kinds.len()
     }
 
     /// Tests for a key, including a field whose value is null.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"email\":null}");
+    /// assert(obj.has("email"));
+    /// assert(!obj.has("phone"));
+    /// ```
     pub fn has(self, key: str) -> bool {
         self.kinds.has(key)
     }
 
     /// Returns 0 for absent, 1 for u64, 2 for string, 3 for boolean, 4 for null and 5 for
     /// other numbers or nested values.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"tags\":[],\"name\":null}");
+    /// assert_eq(obj.kind("tags"), 5);
+    /// assert_eq(obj.kind("name"), 4);
+    /// assert_eq(obj.kind("missing"), 0);
+    /// ```
     pub fn kind(self, key: str) -> u64 {
         if self.kinds.has(key) {
             self.kinds.get(key)
@@ -600,6 +667,12 @@ impl JsonObj {
     }
 
     /// Reads a u64 field, falling back to zero for a missing key or another kind.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"count\":8,\"label\":\"8\"}");
+    /// assert_eq(obj.get_u64("count"), 8);
+    /// assert_eq(obj.get_u64("label"), 0);
+    /// ```
     pub fn get_u64(self, key: str) -> u64 {
         if self.kind(key) == 1 {
             Str.to_u64(self.vals.get(key))
@@ -610,6 +683,11 @@ impl JsonObj {
 
     /// Returns decoded strings, numeric or nested source text, 1 or 0 for booleans, and empty
     /// text for null or a missing key.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"text\":\"a\\nb\"}");
+    /// assert(Str.eq(obj.get_str("text"), "a\nb"));
+    /// ```
     pub fn get_str(self, key: str) -> str {
         if self.kinds.has(key) {
             self.vals.get(key)
@@ -619,6 +697,12 @@ impl JsonObj {
     }
 
     /// Returns true only for a boolean field set to true.
+    ///
+    /// ```axiom
+    /// let obj = JsonObj.parse("{\"ready\":true,\"retry\":1}");
+    /// assert(obj.get_bool("ready"));
+    /// assert(!obj.get_bool("retry"));
+    /// ```
     pub fn get_bool(self, key: str) -> bool {
         self.kind(key) == 3 && Str.eq(self.vals.get(key), "1")
     }
@@ -626,6 +710,13 @@ impl JsonObj {
     // `kind` is 1 for an integer of a u64, 2 for a text, 3 for a bool, 4 for null, and 5 for every
     // other value. A number of kind 1 or 5 and what is nested keep their source text.
     /// Stores a kind and payload, recording the key position only on first insertion.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.new();
+    /// // Kind 5 stores a nested value as raw JSON.
+    /// obj.put("ids", 5, "[1,2]");
+    /// assert(Str.eq(obj.to_json(), "{\"ids\":[1,2]}"));
+    /// ```
     fn put(mut self, key: str, kind: u64, val: str) -> unit {
         if !self.kinds.has(key) {
             let ks: u64 = Str.len(self.keys_blob);
@@ -638,28 +729,60 @@ impl JsonObj {
     }
 
     /// Sets an unsigned number field, replacing any previous kind.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.new();
+    /// obj.set_null("count");
+    /// obj.set_u64("count", 12);
+    /// assert_eq(obj.get_u64("count"), 12);
+    /// ```
     pub fn set_u64(mut self, key: str, val: u64) -> unit {
         self.put(key, 1, __json_u64_to_str(val));
     }
 
     /// Sets a string field from unescaped text.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.new();
+    /// obj.set_str("text", "a\nb");
+    /// assert(Str.eq(obj.to_json(), "{\"text\":\"a\\nb\"}"));
+    /// ```
     pub fn set_str(mut self, key: str, val: str) -> unit {
         self.put(key, 2, val);
     }
 
     /// Sets a JSON boolean field.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.new();
+    /// obj.set_bool("ready", false);
+    /// assert(Str.eq(obj.to_json(), "{\"ready\":false}"));
+    /// ```
     pub fn set_bool(mut self, key: str, val: bool) -> unit {
         let bs: str = if val { "1" } else { "0" };
         self.put(key, 3, bs);
     }
 
     /// Stores explicit null while keeping the key present.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.new();
+    /// obj.set_null("owner");
+    /// assert(obj.has("owner"));
+    /// assert_eq(obj.kind("owner"), 4);
+    /// ```
     pub fn set_null(mut self, key: str) -> unit {
         self.put(key, 4, "");
     }
 
     /// Serializes stored fields in insertion order, preserving the original text of nested
     /// values.
+    ///
+    /// ```axiom
+    /// let mut obj = JsonObj.parse("{\"ids\":[1,2],\"page\":1}");
+    /// obj.set_u64("page", 2);
+    /// assert(Str.eq(obj.to_json(), "{\"ids\":[1,2],\"page\":2}"));
+    /// ```
     pub fn to_json(self) -> str {
         let mut out: str = "{";
         let n: u64 = self.key_spans.len();
@@ -775,6 +898,12 @@ pub struct JsonDoc {
 
 impl Drop for JsonDoc {
     /// Releases the runtime document.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"id\":7}");
+    /// assert(doc.is_valid());
+    /// // Leaving this scope calls drop automatically.
+    /// ```
     fn drop(self) {
         axiom_json_doc_drop(self.raw);
     }
@@ -782,27 +911,63 @@ impl Drop for JsonDoc {
 
 impl JsonDoc {
     /// Reports whether the runtime parser accepted the document.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{");
+    /// assert(!doc.is_valid());
+    /// ```
     pub fn is_valid(self) -> bool {
         sanitize(axiom_json_doc_is_valid(self.raw)) != 0
     }
     /// Counts fields in the parsed document, returning zero for invalid input.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"id\":7,\"name\":\"Ada\"}");
+    /// assert(doc.is_valid());
+    /// assert_eq(doc.len(), 2);
+    /// ```
     pub fn len(self) -> u64 {
         sanitize(axiom_json_doc_len(self.raw))
     }
     /// Reports whether the runtime found a field with the given key.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"count\":0}");
+    /// assert(doc.is_valid());
+    /// assert(doc.has("count"));
+    /// assert(!doc.has("limit"));
+    /// ```
     pub fn has(self, key: str) -> bool {
         sanitize(axiom_json_doc_has(self.raw, key)) != 0
     }
     /// Returns a tainted unsigned value or zero for a missing or mismatched field.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"count\":12}");
+    /// assert(doc.is_valid());
+    /// assert_eq(sanitize(doc.get_u64("count")), 12);
+    /// ```
     pub fn get_u64(self, key: str) -> Tainted<u64> {
         axiom_json_doc_get_u64(self.raw, key)
     }
     /// Returns a tainted copy of the string field or empty text for a missing or mismatched
     /// field.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"name\":\"Ada\"}");
+    /// assert(doc.is_valid());
+    /// assert(Str.eq(sanitize(doc.get_str("name")), "Ada"));
+    /// ```
     pub fn get_str(self, key: str) -> Tainted<str> {
         axiom_json_doc_get_str(self.raw, key)
     }
     /// Returns true only for a matching boolean field whose value is true.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"enabled\":true}");
+    /// assert(doc.is_valid());
+    /// assert(doc.get_bool("enabled"));
+    /// ```
     pub fn get_bool(self, key: str) -> bool {
         sanitize(axiom_json_doc_get_bool(self.raw, key)) != 0
     }
@@ -816,15 +981,34 @@ pub struct Json {
 
 impl Json {
     /// Parses through the runtime and returns a document with an is_valid flag.
+    ///
+    /// ```axiom,no_run
+    /// let doc = Json.parse("{\"id\":7}");
+    /// assert(doc.is_valid());
+    /// assert(doc.has("id"));
+    /// ```
     pub fn parse(json: str) -> JsonDoc {
         new JsonDoc { raw: sanitize(axiom_json_parse(json)) }
     }
     /// Parses a mutable object using JsonObj.parse.
+    ///
+    /// ```axiom
+    /// let mut obj = Json.parse_obj("{\"count\":1}");
+    /// assert(obj.is_valid());
+    /// let next = obj.get_u64("count") + 1;
+    /// obj.set_u64("count", next);
+    /// assert_eq(obj.get_u64("count"), 2);
+    /// ```
     pub fn parse_obj(json: str) -> JsonObj {
         JsonObj.parse(json)
     }
     /// Checks for exactly one JSON value surrounded only by optional whitespace, starting at
     /// depth zero.
+    ///
+    /// ```axiom
+    /// assert(Json.is_valid(" [1, true, null] "));
+    /// assert(!Json.is_valid("{} []"));
+    /// ```
     pub fn is_valid(json: str) -> bool {
         let n: u64 = Str.len(json);
         let end_v: u64 = __json_skip_value(json, 0, n, 0);
@@ -832,16 +1016,31 @@ impl Json {
     }
     /// Escapes a JSON string by replacing quotes, backslashes and control characters.
     /// The result excludes enclosing quotes.
+    ///
+    /// ```axiom
+    /// assert(Str.eq(Json.escape("a\nb"), "a\\nb"));
+    /// ```
     pub fn escape(s: str) -> str {
         __json_escape_str(s)
     }
     /// Looks for a nonempty, unescaped key followed by a colon and a value position at any
     /// depth.
+    ///
+    /// ```axiom
+    /// let text = "{\"user\":{\"id\":7}}";
+    /// assert(Json.has_key(text, "id"));
+    /// assert(!Json.has_key(text, "name"));
+    /// ```
     pub fn has_key(json: str, key: str) -> bool {
         __json_find_val_idx(json, key) < Str.len(json)
     }
     /// Reads an unsigned integer from the first matching JSON field. The value must be
     /// followed by a comma or closing brace. Returns tainted zero on failure.
+    ///
+    /// ```axiom
+    /// let count = Json.get_u64("{\"count\":42}", "count");
+    /// assert_eq(sanitize(count), 42);
+    /// ```
     pub fn get_u64(json: str, key: str) -> Tainted<u64> {
         let n: u64 = Str.len(json);
         let start: u64 = __json_find_val_idx(json, key);
@@ -858,6 +1057,11 @@ impl Json {
     }
     /// Returns the first matching string as tainted text with escapes intact and outer quotes
     /// removed. Returns empty text on failure.
+    ///
+    /// ```axiom
+    /// let text = Json.get_str("{\"text\":\"a\\nb\"}", "text");
+    /// assert(Str.eq(sanitize(text), "a\\nb"));
+    /// ```
     pub fn get_str(json: str, key: str) -> Tainted<str> {
         let n: u64 = Str.len(json);
         let start: u64 = __json_find_val_idx(json, key);

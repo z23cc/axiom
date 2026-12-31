@@ -25,6 +25,14 @@ pub struct Gguf {
 
 impl Drop for Gguf {
     /// Releases the collection and its tensor storage.
+    ///
+    /// ```axiom
+    /// for layer in 0..2 {
+    ///     let mut model = Gguf.new();
+    ///     model.set_meta_u64("layer", layer);
+    ///     assert_eq(model.get_meta_u64("layer"), layer);
+    /// } // Each iteration drops its model automatically.
+    /// ```
     fn drop(self) {
         axiom_gguf_drop(self.raw);
     }
@@ -32,38 +40,103 @@ impl Drop for Gguf {
 
 impl Gguf {
     /// Creates an empty collection in memory.
+    ///
+    /// ```axiom
+    /// let model = Gguf.new();
+    /// assert_eq(model.count(), 0);
+    /// ```
     pub fn new() -> Gguf {
         new Gguf { raw: sanitize(axiom_gguf_new()) }
     }
     /// Loads a GGUF file. A failed open or parse yields an empty collection.
+    ///
+    /// ```axiom,no_run
+    /// // Read the file produced by the save example.
+    /// let model = Gguf.open("weights.gguf");
+    /// let weights = model.get_tensor("projection");
+    /// assert_eq(weights.cols(), 32);
+    /// ```
     pub fn open(path: str) -> Gguf uses { Fs } {
         new Gguf { raw: sanitize(axiom_gguf_open(path)) }
     }
-    /// Stores a copy of the tensor under name, replacing any previous entry.
+    /// Appends a copy of the tensor. If names repeat, get_tensor returns the first match.
+    ///
+    /// ```axiom
+    /// let mut model = Gguf.new();
+    /// model.add_tensor("bias", Tensor.zeros(1, 4));
+    /// model.add_tensor("bias", Tensor.fill(1, 4, 0.5));
+    /// assert_eq(model.count(), 2);
+    /// assert(model.get_tensor("bias").get(0, 0) == 0.0);
+    /// ```
     pub fn add_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_tensor(self.raw, name, t);
     }
     /// Stores a Q4 copy under name, quantizing the input if necessary.
+    ///
+    /// ```axiom
+    /// let mut model = Gguf.new();
+    /// let weights = Tensor.fill(2, 32, 0.25);
+    /// model.add_q4_tensor("projection", weights);
+    /// let stored = model.get_tensor("projection");
+    /// assert_eq(stored.rows(), 2);
+    /// assert_eq(stored.cols(), 32);
+    /// ```
     pub fn add_q4_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_q4_tensor(self.raw, name, t);
     }
     /// Inserts or replaces an unsigned metadata value.
+    ///
+    /// ```axiom
+    /// let mut model = Gguf.new();
+    /// model.set_meta_u64("layers", 8);
+    /// model.set_meta_u64("layers", 16);
+    /// assert_eq(model.get_meta_u64("layers"), 16);
+    /// ```
     pub fn set_meta_u64(mut self, key: str, val: u64) -> unit {
         axiom_gguf_set_meta_u64(self.raw, key, val);
     }
     /// Returns the metadata value or zero if the key is absent.
+    ///
+    /// ```axiom
+    /// let mut model = Gguf.new();
+    /// model.set_meta_u64("vocab_size", 32000);
+    /// assert_eq(model.get_meta_u64("vocab_size"), 32000);
+    /// assert_eq(model.get_meta_u64("missing"), 0);
+    /// ```
     pub fn get_meta_u64(self, key: str) -> u64 {
         sanitize(axiom_gguf_get_meta_u64(self.raw, key))
     }
     /// Writes the collection to path and reports whether the write succeeded.
+    ///
+    /// ```axiom,no_run
+    /// let mut model = Gguf.new();
+    /// model.add_tensor("projection", Tensor.fill(2, 32, 0.25));
+    /// assert(model.save("weights.gguf"));
+    /// ```
     pub fn save(self, path: str) -> bool uses { Fs } {
         sanitize(axiom_gguf_save(self.raw, path)) != 0
     }
     /// Counts named tensors, excluding metadata entries.
+    ///
+    /// ```axiom
+    /// let mut model = Gguf.new();
+    /// model.set_meta_u64("layers", 1);
+    /// model.add_tensor("weight", Tensor.zeros(4, 4));
+    /// model.add_tensor("bias", Tensor.zeros(1, 4));
+    /// assert_eq(model.count(), 2);
+    /// ```
     pub fn count(self) -> u64 {
         sanitize(axiom_gguf_count(self.raw))
     }
     /// Returns a copy of the named tensor or a 0-by-0 tensor if absent.
+    ///
+    /// ```axiom
+    /// let mut model = Gguf.new();
+    /// model.add_tensor("bias", Tensor.fill(1, 4, 0.5));
+    /// let bias = model.get_tensor("bias");
+    /// assert_eq(bias.cols(), 4);
+    /// assert_eq(model.get_tensor("missing").rows(), 0);
+    /// ```
     pub fn get_tensor(self, name: str) -> Tensor {
         sanitize(axiom_gguf_get_tensor(self.raw, name))
     }

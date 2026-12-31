@@ -26,6 +26,11 @@ impl Codec {
 
     /// Decodes exactly one minimally encoded unsigned varint. Rejects overflow, redundant
     /// groups and trailing bytes. An unfinished value reports the input length as its error offset.
+    /// ```axiom
+    /// let decoded = Codec.varint_decode(Bytes.from_hex("ac02"));
+    /// assert_eq(decoded.unwrap_or(0), 300);
+    /// assert(Codec.varint_decode(Bytes.from_hex("ac")).is_err());
+    /// ```
     pub fn varint_decode(input: Bytes) -> Result<u64, BytesError> {
         let n = input.len();
         let mut value: u64 = 0;
@@ -49,16 +54,28 @@ impl Codec {
     }
 
     /// Maps 0, −1, 1, −2 and so on to consecutive unsigned integers starting at zero.
+    /// ```axiom
+    /// assert_eq(Codec.zigzag_encode(-2), 3);
+    /// assert_eq(Codec.zigzag_encode(2), 4);
+    /// ```
     pub fn zigzag_encode(value: i64) -> u64 {
         U64.from_bits((value << 1) ^ (value >> 63))
     }
 
     /// Reverses ZigZag encoding. Even inputs decode to nonnegative integers and odd inputs to negative ones.
+    /// ```axiom
+    /// assert_eq(Codec.zigzag_decode(3), -2);
+    /// assert_eq(Codec.zigzag_decode(4), 2);
+    /// ```
     pub fn zigzag_decode(value: u64) -> i64 {
         I64.from_bits((value >> 1) ^ (0 -% (value & 1)))
     }
 
     /// Percent-encodes bytes with uppercase hex digits, leaving ASCII letters, digits and `-._~` unchanged.
+    /// ```axiom
+    /// let encoded = Codec.url_encode(Bytes.from_str("a/b c"));
+    /// assert(encoded.eq(Bytes.from_str("a%2Fb%20c")));
+    /// ```
     pub fn url_encode(input: Bytes) -> Bytes {
         let mut out = Bytes.with_capacity(input.len());
         let mut i: u64 = 0;
@@ -78,6 +95,14 @@ impl Codec {
 
     /// Decodes percent escapes in either hex case and preserves literal `+` bytes.
     /// Reports the invalid digit offset or the input length for an incomplete escape.
+    /// ```axiom
+    /// let decoded = Codec.url_decode(Bytes.from_str("a+b%20c"));
+    /// assert(match decoded {
+    ///     Result<Bytes, BytesError>.Ok as data => data.value.eq(Bytes.from_str("a+b c")),
+    ///     Result<Bytes, BytesError>.Err(_) => false,
+    /// });
+    /// assert(Codec.url_decode(Bytes.from_str("%G0")).is_err());
+    /// ```
     pub fn url_decode(input: Bytes) -> Result<Bytes, BytesError> {
         let n = input.len();
         let mut out = Bytes.with_capacity(n);
@@ -106,6 +131,10 @@ impl Codec {
 
     /// Encodes one field without a delimiter. Fields containing commas, quotes, CR or LF
     /// are enclosed in double quotes, with each internal double quote doubled.
+    /// ```axiom
+    /// let field = Codec.csv_encode_field(Bytes.from_str("a,b"));
+    /// assert(field.eq(Bytes.from_str("\"a,b\"")));
+    /// ```
     pub fn csv_encode_field(input: Bytes) -> Bytes {
         let mut quote = false;
         let mut i: u64 = 0;
@@ -133,6 +162,10 @@ impl Codec {
     /// Parses comma-separated fields with LF or CRLF row endings and doubled quotes in quoted fields.
     /// Empty input has no rows. A final comma adds an empty field. Malformed quoting or
     /// a bare CR outside quotes produces a byte offset.
+    /// ```axiom
+    /// assert(Codec.csv_decode(Bytes.from_str("1,\"tea, hot\"")).is_ok());
+    /// assert(Codec.csv_decode(Bytes.from_str("1,\"tea")).is_err());
+    /// ```
     pub fn csv_decode(input: Bytes) -> Result<Csv, BytesError> {
         let n = input.len();
         let mut data = Bytes.with_capacity(n);
@@ -210,17 +243,39 @@ pub struct Csv {
 
 impl Csv {
     /// Returns the number of records, excluding any extra row after a final line ending.
+    /// ```axiom
+    /// let records = Codec.csv_decode(Bytes.from_str("red\nblue\n"));
+    /// assert(match records {
+    ///     Result<Csv, BytesError>.Ok as csv => csv.value.rows() == 2,
+    ///     Result<Csv, BytesError>.Err(_) => false,
+    /// });
+    /// ```
     pub fn rows(self) -> u64 {
         self.row_offsets.len() - 1
     }
 
     /// Returns the number of fields in `row`, or zero if the row is out of range.
+    /// ```axiom
+    /// let records = Codec.csv_decode(Bytes.from_str("red,blue\ngreen"));
+    /// assert(match records {
+    ///     Result<Csv, BytesError>.Ok as csv => csv.value.cols(0) == 2 && csv.value.cols(1) == 1,
+    ///     Result<Csv, BytesError>.Err(_) => false,
+    /// });
+    /// ```
     pub fn cols(self, row: u64) -> u64 {
         if row >= self.rows() { return 0; }
         self.row_offsets.get(row + 1) - self.row_offsets.get(row)
     }
 
     /// Copies the decoded field bytes. Missing coordinates give `None`, while an empty field gives `Some` with zero bytes.
+    /// ```axiom
+    /// let records = Codec.csv_decode(Bytes.from_str("red,"));
+    /// assert(match records {
+    ///     Result<Csv, BytesError>.Ok as csv =>
+    ///         csv.value.field(0, 1).is_some() && csv.value.field(0, 2).is_none(),
+    ///     Result<Csv, BytesError>.Err(_) => false,
+    /// });
+    /// ```
     pub fn field(self, row: u64, col: u64) -> Option<Bytes> {
         if col >= self.cols(row) { return Option<Bytes>.None; }
         let i = self.row_offsets.get(row) + col;

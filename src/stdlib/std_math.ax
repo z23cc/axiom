@@ -1,6 +1,9 @@
 pure module std_math
 
 /// Returns the smaller of two signed integers.
+/// ```axiom
+/// assert_eq(min(-3, 5), -3);
+/// ```
 pub fn min(a: i64, b: i64) -> i64
     ensures |r| { r <= a && r <= b && (r == a || r == b) }
 {
@@ -8,6 +11,9 @@ pub fn min(a: i64, b: i64) -> i64
 }
 
 /// Returns the larger of two signed integers.
+/// ```axiom
+/// assert_eq(max(-3, 5), 5);
+/// ```
 pub fn max(a: i64, b: i64) -> i64
     ensures |r| { r >= a && r >= b && (r == a || r == b) }
 {
@@ -35,6 +41,10 @@ pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
 
 /// Returns the magnitude of the signed integer `x`. The minimum i64 yields `None`
 /// because its magnitude exceeds the maximum i64.
+/// ```axiom
+/// assert_eq(abs(-42).unwrap_or(-1), 42);
+/// assert(abs(-9223372036854775808).is_none());
+/// ```
 pub fn abs(x: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -51,6 +61,10 @@ pub fn abs(x: i64) -> Option<i64>
 
 /// Returns the nonnegative greatest common divisor, counting two zeros as zero.
 /// Returns `None` when the divisor is 2^63.
+/// ```axiom
+/// assert_eq(gcd(-54, 24).unwrap_or(-1), 6);
+/// assert_eq(gcd(0, 0).unwrap_or(-1), 0);
+/// ```
 pub fn gcd(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -84,6 +98,10 @@ pub fn gcd(a: i64, b: i64) -> Option<i64>
 }
 
 /// Returns the square root rounded down to an integer, or `None` for negative input.
+/// ```axiom
+/// assert_eq(isqrt(15).unwrap_or(-1), 3);
+/// assert(isqrt(-1).is_none());
+/// ```
 pub fn isqrt(n: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -151,6 +169,10 @@ fn math_mul_mod(a: i64, b: i64, m: i64) -> i64
 
 /// Returns the least nonnegative residue of `base` raised to `exp` modulo `m`.
 /// A negative exponent or nonpositive modulus gives `None`. Exponent zero gives `1 % m`.
+/// ```axiom
+/// assert_eq(pow_mod(-2, 3, 5).unwrap_or(-1), 2);
+/// assert(pow_mod(2, 3, 0).is_none());
+/// ```
 pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -190,6 +212,10 @@ fn math_add_overflows(a: i64, b: i64) -> bool
 }
 
 /// Returns the exact sum, or `None` on signed overflow.
+/// ```axiom
+/// assert_eq(checked_add(35, 7).unwrap_or(0), 42);
+/// assert(checked_add(9223372036854775807, 1).is_none());
+/// ```
 pub fn checked_add(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -205,6 +231,10 @@ pub fn checked_add(a: i64, b: i64) -> Option<i64>
 }
 
 /// Adds the operands and clamps the sum to the nearest i64 bound on overflow.
+/// ```axiom
+/// let upper: i64 = 9223372036854775807;
+/// assert_eq(saturating_add(upper, 1), upper);
+/// ```
 pub fn saturating_add(a: i64, b: i64) -> i64
     ensures |r| {
         if math_add_overflows(a, b) {
@@ -225,6 +255,10 @@ fn math_sub_overflows(a: i64, b: i64) -> bool
 }
 
 /// Returns `a - b`, or `None` on signed overflow.
+/// ```axiom
+/// assert_eq(checked_sub(7, 12).unwrap_or(0), -5);
+/// assert(checked_sub(-9223372036854775808, 1).is_none());
+/// ```
 pub fn checked_sub(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -240,6 +274,10 @@ pub fn checked_sub(a: i64, b: i64) -> Option<i64>
 }
 
 /// Subtracts two signed integers (`a - b`) and clamps the difference to the i64 range.
+/// ```axiom
+/// let lower: i64 = -9223372036854775808;
+/// assert_eq(saturating_sub(lower, 1), lower);
+/// ```
 pub fn saturating_sub(a: i64, b: i64) -> i64
     ensures |r| {
         if math_sub_overflows(a, b) {
@@ -276,6 +314,10 @@ fn math_mul_overflows(a: i64, b: i64) -> bool
 }
 
 /// Returns the exact product, or `None` on signed overflow.
+/// ```axiom
+/// assert_eq(checked_mul(6, 7).unwrap_or(0), 42);
+/// assert(checked_mul(9223372036854775807, 2).is_none());
+/// ```
 pub fn checked_mul(a: i64, b: i64) -> Option<i64>
     ensures |r| {
         match r {
@@ -291,6 +333,10 @@ pub fn checked_mul(a: i64, b: i64) -> Option<i64>
 }
 
 /// Multiplies the operands and clamps the product to the i64 range.
+/// ```axiom
+/// let lower: i64 = -9223372036854775808;
+/// assert_eq(saturating_mul(lower, -1), 9223372036854775807);
+/// ```
 pub fn saturating_mul(a: i64, b: i64) -> i64
     ensures |r| {
         if math_mul_overflows(a, b) {

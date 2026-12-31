@@ -79,6 +79,11 @@ pub struct Http {
 impl Http {
     /// Checks for a method token, visible ASCII target and HTTP/1.0 or HTTP/1.1 separated by
     /// single spaces and terminated by CRLF. Ignores subsequent lines.
+    ///
+    /// ```axiom
+    /// assert_eq(Http.valid_request_line("GET / HTTP/1.1\r\n"), true);
+    /// assert_eq(Http.valid_request_line("GET / HTTP/1.1\n"), false);
+    /// ```
     pub fn valid_request_line(raw_req: str) -> bool {
         let sp: u64 = __http_find_byte(raw_req, 32, 0);
         if sp == 0 || sp == Str.len(raw_req) {
@@ -112,6 +117,11 @@ impl Http {
 
     /// Returns text before the first space on the request line, or an empty string if there
     /// is no space.
+    ///
+    /// ```axiom
+    /// let req = "POST /orders HTTP/1.1\r\n\r\n";
+    /// assert_eq(Str.eq(Http.parse_method(req), "POST"), true);
+    /// ```
     pub fn parse_method(raw_req: str) -> str {
         let line_end: u64 = __http_first_line_end(raw_req);
         let sp: u64 = __http_find_byte(raw_req, 32, 0);
@@ -124,6 +134,11 @@ impl Http {
 
     /// Extracts the second space-delimited field, including any query. A missing field yields
     /// an empty string.
+    ///
+    /// ```axiom
+    /// let req = "GET /items?page=2 HTTP/1.1\r\n\r\n";
+    /// assert_eq(Str.eq(Http.parse_target(req), "/items?page=2"), true);
+    /// ```
     pub fn parse_target(raw_req: str) -> str {
         let line_end: u64 = __http_first_line_end(raw_req);
         let sp1: u64 = __http_find_byte(raw_req, 32, 0);
@@ -139,6 +154,11 @@ impl Http {
     }
 
     /// Returns the target up to the first question mark without URL decoding.
+    ///
+    /// ```axiom
+    /// let req = "GET /a%20b?page=2 HTTP/1.1\r\n\r\n";
+    /// assert_eq(Str.eq(Http.parse_path(req), "/a%20b"), true);
+    /// ```
     pub fn parse_path(raw_req: str) -> str {
         let target: str = Http.parse_target(raw_req);
         let q: u64 = __http_find_byte(target, 63, 0);
@@ -147,6 +167,12 @@ impl Http {
 
     /// Reads the first matching key=value pair from a request or target. Keys are
     /// case-sensitive and values stay encoded. Empty or absent keys yield an empty string.
+    ///
+    /// ```axiom
+    /// let target = "/search?q=red%20fox&q=wolf";
+    /// assert_eq(Str.eq(Http.parse_query(target, "q"), "red%20fox"), true);
+    /// assert_eq(Str.eq(Http.parse_query(target, "Q"), ""), true);
+    /// ```
     pub fn parse_query(raw_or_target: str, key: str) -> str {
         let klen: u64 = Str.len(key);
         if klen == 0 {
@@ -181,6 +207,11 @@ impl Http {
 
     /// Finds the first header by ASCII case-insensitive name and trims its value. Returns an
     /// empty string on a miss.
+    ///
+    /// ```axiom
+    /// let req = "GET / HTTP/1.1\r\nHost: example.org  \r\n\r\n";
+    /// assert_eq(Str.eq(Http.parse_header(req, "host"), "example.org"), true);
+    /// ```
     pub fn parse_header(raw_req: str, name: str) -> str {
         let n: u64 = Str.len(raw_req);
         let mut pos: u64 = __http_first_line_end(raw_req);
@@ -218,6 +249,11 @@ impl Http {
 
     /// Returns everything after the first double LF or double CRLF, or an empty string if
     /// absent. Ignores Content-Length and transfer coding.
+    ///
+    /// ```axiom
+    /// let req = "POST /notes HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+    /// assert_eq(Str.eq(Http.parse_body(req), "hello"), true);
+    /// ```
     pub fn parse_body(raw_req: str) -> str {
         let n: u64 = Str.len(raw_req);
         let mut lf: u64 = __http_find_byte(raw_req, 10, 0);
@@ -236,6 +272,12 @@ impl Http {
 
     /// Matches nonempty path segments, ignoring repeated slashes and the path query. A
     /// pattern segment starting with a colon matches one segment.
+    ///
+    /// ```axiom
+    /// let pattern = "/items/:id";
+    /// assert_eq(Http.match_route(pattern, "/items/42?full=1"), true);
+    /// assert_eq(Http.match_route(pattern, "/items/42/edit"), false);
+    /// ```
     pub fn match_route(pattern: str, path: str) -> bool {
         let pn: u64 = Str.len(pattern);
         let plen: u64 = __http_find_byte(path, 63, 0);
@@ -279,6 +321,11 @@ impl Http {
 
     /// Returns the last capture for name without its colon. A missing name or incomplete
     /// route match yields an empty string.
+    ///
+    /// ```axiom
+    /// let pattern = "/users/:user/posts/:post";
+    /// assert_eq(Str.eq(Http.route_param(pattern, "/users/7/posts/42", "post"), "42"), true);
+    /// ```
     pub fn route_param(pattern: str, path: str, name: str) -> str {
         let pn: u64 = Str.len(pattern);
         let plen: u64 = __http_find_byte(path, 63, 0);
@@ -327,6 +374,12 @@ impl Http {
 
     /// Builds an HTTP/1.1 response with byte length and Connection set to close. Supply a
     /// status such as 200 OK and a media type without line breaks.
+    ///
+    /// ```axiom
+    /// let reply = Http.response("200 OK", "text/plain", "hello");
+    /// assert_eq(Str.eq(Http.parse_header(reply, "Content-Length"), "5"), true);
+    /// assert_eq(Str.eq(Http.parse_body(reply), "hello"), true);
+    /// ```
     pub fn response(status: str, content_type: str, body: str) -> str {
         let mut out = StrBuf.with_capacity(96 + Str.len(status) + Str.len(content_type) + Str.len(body));
         out.push_str("HTTP/1.1 ");
@@ -357,6 +410,13 @@ pub struct HttpRouter {
 
 impl Drop for HttpRouter {
     /// Releases the router handle.
+    ///
+    /// ```axiom,no_run
+    /// fn configure_preview() uses { Net } {
+    ///     let mut router = HttpRouter.new();
+    ///     router.route("/preview", "ready");
+    /// } // The router drops automatically when the function returns.
+    /// ```
     fn drop(self) uses { Net } {
         axiom_http_router_drop(self.raw);
     }
@@ -364,26 +424,65 @@ impl Drop for HttpRouter {
 
 impl HttpRouter {
     /// Creates an empty routing table.
+    ///
+    /// ```axiom,no_run
+    /// let mut router = HttpRouter.new();
+    /// router.route("/health", "ok");
+    /// ```
     pub fn new() -> HttpRouter uses { Net } {
         new HttpRouter { raw: sanitize(axiom_http_router_new()) }
     }
     /// Registers a fixed response body for any method at path.
+    ///
+    /// ```axiom,no_run
+    /// let mut router = HttpRouter.new();
+    /// router.route("/", "Welcome");
+    /// router.route("/health", "ok");
+    /// ```
     pub fn route(self, path: str, body: str) -> unit uses { Net } {
         axiom_http_router_route(self.raw, path, body);
     }
     /// Registers a fixed response body for the given method and path.
+    ///
+    /// ```axiom,no_run
+    /// let mut router = HttpRouter.new();
+    /// router.route_method("GET", "/status", "ready");
+    /// router.route_method("POST", "/status", "read only");
+    /// ```
     pub fn route_method(self, method: str, path: str, body: str) -> unit uses { Net } {
         axiom_http_router_route_method(self.raw, method, path, body);
     }
     /// Registers a handler to compute the response for matching requests.
+    ///
+    /// ```axiom,no_run
+    /// fn preview_router(handler: HttpHandler) -> HttpRouter uses { Net } {
+    ///     let mut router = HttpRouter.new();
+    ///     router.route_fn("POST", "/preview", handler);
+    ///     router
+    /// }
+    /// ```
     pub fn route_fn(self, method: str, path: str, handler: HttpHandler) -> unit uses { Net } {
         axiom_http_router_route_fn(self.raw, method, path, handler);
     }
     /// Starts a concurrent server and returns the bound port, or zero on startup failure.
+    ///
+    /// ```axiom,no_run
+    /// let mut router = HttpRouter.new();
+    /// router.route("/health", "ok");
+    /// let port = router.serve(0);
+    /// assert_eq(port > 0, true);
+    /// ```
     pub fn serve(self, port: u64) -> u64 uses { Net } {
         sanitize(axiom_http_router_serve(self.raw, port))
     }
     /// Starts the event-loop server and returns the bound port, or zero on startup failure.
+    ///
+    /// ```axiom,no_run
+    /// let mut router = HttpRouter.new();
+    /// router.route_method("GET", "/health", "ok");
+    /// let port = router.serve_async(0);
+    /// assert_eq(port > 0, true);
+    /// ```
     pub fn serve_async(self, port: u64) -> u64 uses { Net } {
         sanitize(axiom_http_router_serve_async(self.raw, port))
     }

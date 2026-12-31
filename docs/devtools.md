@@ -6,8 +6,13 @@ Try these commands from the repository root with [one module](../examples/devtoo
 ## Browse the built-in API
 
 ```sh
+axiom doc check --stdlib --json
 axiom doc --stdlib --test --deny-missing-docs -o target/stdlib
 ```
+
+The first command checks that each public callable has an example. The second
+checks the code according to the mode on each fence. Examples that would
+start services or access files use `no_run` and are checked without execution.
 
 Open `target/stdlib/index.html` in a browser. The page works offline. Search
 matches all words across a declaration, its module, signature and comments.
@@ -38,7 +43,7 @@ top-level declarations are private. Otherwise only `priv` hides a declaration.
 The default source view includes entire files. Public builds and the
 standard library show only public signatures at their original line numbers.
 Use a fresh output directory for a public build to avoid carrying over private
-pages. Review the remaining prose and signatures before publishing.
+pages. Older unmarked output files also require a fresh directory. Review the remaining prose and signatures before publishing.
 
 The summary counts named public declarations and methods, including trait
 methods. Each needs its own nonblank `///` comment for `--deny-missing-docs`.

@@ -12,6 +12,14 @@ pub struct OwnedBuffer {
 
 impl Drop for OwnedBuffer {
     /// Releases the allocation with C free.
+    /// The compiler calls `drop` when the buffer leaves scope.
+    ///
+    /// ```axiom,no_run
+    /// for size in 1..4 {
+    ///     let buffer = alloc_buffer(size);
+    ///     assert_eq(buffer.size, size);
+    /// } // Each iteration releases its own buffer.
+    /// ```
     fn drop(self) uses { Ffi } {
         free(self.raw);
     }

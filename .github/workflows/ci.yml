@@ -44,6 +44,7 @@ jobs:
       - name: Check runnable API documentation
         run: |
           cargo run --locked --bin axiom -- doc examples/devtools.ax --test --deny-missing-docs
+          target/debug/axiom doc check --stdlib --json
           target/debug/axiom doc --stdlib --test --deny-missing-docs -o target/stdlib
       - name: Check Book, Language Reference and Cookbook
         run: |

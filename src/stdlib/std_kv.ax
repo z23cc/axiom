@@ -30,6 +30,14 @@ pub struct KvCache {
 
 impl Drop for KvCache {
     /// Releases the runtime cache and both row buffers.
+    ///
+    /// ```axiom,no_run
+    /// for batch in 0..2 {
+    ///     let cache = KvCache.new(8, 4);
+    ///     assert_eq(cache.len(), 0);
+    ///     // The cache drops automatically at the end of each iteration.
+    /// }
+    /// ```
     fn drop(self) {
         axiom_kv_drop(self.raw);
     }
@@ -37,6 +45,12 @@ impl Drop for KvCache {
 
 impl KvCache {
     /// Creates an empty cache. Each zero dimension is raised to one.
+    ///
+    /// ```axiom,no_run
+    /// let cache = KvCache.new(0, 0);
+    /// assert_eq(cache.capacity(), 1);
+    /// assert_eq(cache.head_dim(), 1);
+    /// ```
     pub fn new(max_seq: u64, head_dim: u64) -> KvCache {
         let cap: u64 = if max_seq > 0 { max_seq } else { 1 };
         let dim: u64 = if head_dim > 0 { head_dim } else { 1 };
@@ -48,26 +62,66 @@ impl KvCache {
     }
     /// Copies paired rows up to the remaining capacity. A width mismatch leaves the cache
     /// unchanged.
+    ///
+    /// ```axiom,no_run
+    /// let mut cache = KvCache.new(2, 4);
+    /// let keys = Tensor.fill(3, 4, 1.0);
+    /// let values = Tensor.fill(3, 4, 2.0);
+    /// cache.append(keys, values);
+    /// assert_eq(cache.len(), 2);
+    /// ```
     pub fn append(mut self, k: Tensor, v: Tensor) -> unit {
         axiom_kv_append(self.raw, k, v);
     }
     /// Counts stored key-value pairs.
+    ///
+    /// ```axiom,no_run
+    /// let mut cache = KvCache.new(8, 4);
+    /// assert_eq(cache.len(), 0);
+    /// cache.append(Tensor.arange(2, 4), Tensor.fill(2, 4, 1.0));
+    /// assert_eq(cache.len(), 2);
+    /// ```
     pub fn len(self) -> u64 {
         sanitize(axiom_kv_len(self.raw))
     }
     /// Returns the maximum number of row pairs.
+    ///
+    /// ```axiom,no_run
+    /// let cache = KvCache.new(32, 4);
+    /// assert_eq(cache.capacity(), 32);
+    /// assert_eq(cache.len(), 0);
+    /// ```
     pub fn capacity(self) -> u64 {
         self.max_seq
     }
     /// Returns the required column count for keys, values and queries.
+    ///
+    /// ```axiom,no_run
+    /// let cache = KvCache.new(16, 8);
+    /// let query = Tensor.fill(1, cache.head_dim(), 1.0);
+    /// assert_eq(query.cols(), 8);
+    /// ```
     pub fn head_dim(self) -> u64 {
         self.head_dim
     }
     /// Reports whether the cache has no room for another pair.
+    ///
+    /// ```axiom,no_run
+    /// let mut cache = KvCache.new(1, 2);
+    /// assert_eq(cache.is_full(), false);
+    /// cache.append(Tensor.arange(1, 2), Tensor.fill(1, 2, 1.0));
+    /// assert_eq(cache.is_full(), true);
+    /// ```
     pub fn is_full(self) -> bool {
         sanitize(axiom_kv_len(self.raw)) >= self.max_seq
     }
     /// Returns the number of free row pairs, clamped at zero.
+    ///
+    /// ```axiom,no_run
+    /// let mut cache = KvCache.new(8, 2);
+    /// cache.append(Tensor.arange(3, 2), Tensor.fill(3, 2, 1.0));
+    /// assert_eq(cache.remaining(), 5);
+    /// ```
     pub fn remaining(self) -> u64 {
         let used: u64 = sanitize(axiom_kv_len(self.raw));
         if used >= self.max_seq {
@@ -78,6 +132,13 @@ impl KvCache {
     }
     /// Computes scaled dot-product attention over cached rows. An empty cache or wrong query
     /// width yields a 0-by-0 tensor.
+    ///
+    /// ```axiom,no_run
+    /// let mut cache = KvCache.new(2, 2);
+    /// cache.append(Tensor.fill(1, 2, 1.0), Tensor.fill(1, 2, 3.0));
+    /// let result = cache.attend(Tensor.fill(1, 2, 1.0));
+    /// assert_eq(result.get(0, 0), 3.0);
+    /// ```
     pub fn attend(self, q: Tensor) -> Tensor {
         sanitize(axiom_kv_attend(self.raw, q))
     }
@@ -99,18 +160,43 @@ pub struct KvStore {
 
 impl KvStore {
     /// Creates an empty store.
+    ///
+    /// ```axiom
+    /// let settings = KvStore.new();
+    /// assert_eq(settings.len(), 0);
+    /// ```
     pub fn new() -> KvStore {
         new KvStore { store: Map<str, str>.new() }
     }
     /// Inserts a string or replaces the previous value for key.
+    ///
+    /// ```axiom
+    /// let mut settings = KvStore.new();
+    /// settings.set("theme", "light");
+    /// settings.set("theme", "dark");
+    /// assert_eq(Str.eq(settings.get("theme"), "dark"), true);
+    /// ```
     pub fn set(mut self, key: str, value: str) -> unit {
         self.store.set(key, value);
     }
     /// Reads the stored string. Use get_or to specify a fallback for absent keys.
+    ///
+    /// ```axiom
+    /// let mut profile = KvStore.new();
+    /// profile.set("name", "Ada");
+    /// assert_eq(Str.eq(profile.get("name"), "Ada"), true);
+    /// ```
     pub fn get(self, key: str) -> str {
         self.store.get(key)
     }
     /// Returns default_val only when key is absent. An empty stored string is preserved.
+    ///
+    /// ```axiom
+    /// let mut profile = KvStore.new();
+    /// assert_eq(Str.eq(profile.get_or("bio", "unknown"), "unknown"), true);
+    /// profile.set("bio", "");
+    /// assert_eq(Str.eq(profile.get_or("bio", "unknown"), ""), true);
+    /// ```
     pub fn get_or(self, key: str, default_val: str) -> str {
         if self.store.has(key) {
             self.store.get(key)
@@ -119,10 +205,23 @@ impl KvStore {
         }
     }
     /// Stores value as an unsigned decimal string.
+    ///
+    /// ```axiom
+    /// let mut settings = KvStore.new();
+    /// settings.set_u64("port", 8080);
+    /// assert_eq(Str.eq(settings.get("port"), "8080"), true);
+    /// ```
     pub fn set_u64(mut self, key: str, value: u64) -> unit {
         self.store.set(key, __kv_u64_to_str(value));
     }
     /// Parses the stored text with Str.to_u64 or returns zero for a missing key.
+    ///
+    /// ```axiom
+    /// let mut counts = KvStore.new();
+    /// assert_eq(counts.get_u64("visits"), 0);
+    /// counts.set("visits", "42");
+    /// assert_eq(counts.get_u64("visits"), 42);
+    /// ```
     pub fn get_u64(self, key: str) -> u64 {
         if self.store.has(key) {
             Str.to_u64(self.store.get(key))
@@ -132,6 +231,13 @@ impl KvStore {
     }
     /// Adds delta to the counter, stores the decimal result and returns it. Missing counters
     /// start at zero.
+    ///
+    /// ```axiom
+    /// let mut cart = KvStore.new();
+    /// assert_eq(cart.incr("apples", 3), 3);
+    /// assert_eq(cart.incr("apples", 2), 5);
+    /// assert_eq(cart.get_u64("apples"), 5);
+    /// ```
     pub fn incr(mut self, key: str, delta: u64) -> u64 {
         let cur: u64 = if self.store.has(key) {
             Str.to_u64(self.store.get(key))
@@ -143,14 +249,36 @@ impl KvStore {
         next
     }
     /// Reports whether key exists, including keys with empty values.
+    ///
+    /// ```axiom
+    /// let mut profile = KvStore.new();
+    /// assert_eq(profile.has("bio"), false);
+    /// profile.set("bio", "");
+    /// assert_eq(profile.has("bio"), true);
+    /// ```
     pub fn has(self, key: str) -> bool {
         self.store.has(key)
     }
     /// Deletes key and reports whether it was present.
+    ///
+    /// ```axiom
+    /// let mut settings = KvStore.new();
+    /// settings.set("theme", "dark");
+    /// assert_eq(settings.remove("theme"), true);
+    /// assert_eq(settings.remove("theme"), false);
+    /// ```
     pub fn remove(mut self, key: str) -> bool {
         self.store.remove(key)
     }
     /// Counts distinct keys currently stored.
+    ///
+    /// ```axiom
+    /// let mut stock = KvStore.new();
+    /// stock.set_u64("apples", 5);
+    /// stock.set_u64("pears", 3);
+    /// stock.incr("apples", 2);
+    /// assert_eq(stock.len(), 2);
+    /// ```
     pub fn len(self) -> u64 {
         self.store.len()
     }

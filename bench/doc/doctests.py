@@ -35,4 +35,7 @@ def measure(axiom: str) -> dict[str, int]:
     if (not passed or passed + ignored != len(cases)
             or summaries != [f"doc tests: {passed} passed, {ignored} ignored"]):
         raise ValueError("missing, empty or inconsistent stdlib doctest results")
-    return {"passed": passed, "failed": 0, "ignored": ignored, "total": len(cases)}
+    run = sum(line.endswith(": doctest (run) ... ok") for line in cases)
+    no_run = sum(line.endswith(": doctest (no_run) ... ok") for line in cases)
+    return {"passed": passed, "failed": 0, "ignored": ignored, "total": len(cases),
+            "run": run, "no_run": no_run}

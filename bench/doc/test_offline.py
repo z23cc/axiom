@@ -83,11 +83,13 @@ class DoctestTests(unittest.TestCase):
     @patch("doctests.subprocess.run")
     def test_verified_summary(self, invoke):
         invoke.return_value.stdout = output(2)
-        self.assertEqual(doctests.measure("/axiom"), dict(passed=2, total=2, failed=0, ignored=0))
+        self.assertEqual(doctests.measure("/axiom"), dict(passed=2, total=2, failed=0, ignored=0, run=2, no_run=0))
         self.assertEqual(invoke.call_args.args[0], ["/axiom", "doc", "--stdlib", "--test"])
         mixed = output(2).replace("(run) ... ok", "(ignore) ... ignored", 1)
         invoke.return_value.stdout = mixed.replace("2 passed, 0 ignored", "1 passed, 1 ignored")
-        self.assertEqual(doctests.measure("/axiom"), dict(passed=1, total=2, failed=0, ignored=1))
+        self.assertEqual(doctests.measure("/axiom"), dict(passed=1, total=2, failed=0, ignored=1, run=1, no_run=0))
+        invoke.return_value.stdout = output(2).replace("(run)", "(no_run)", 1)
+        self.assertEqual(doctests.measure("/axiom")["no_run"], 1)
         for raw in (mixed, output(0), "doc tests: 2 passed\n", output(1) * 2,
                     output(2).replace("2 passed", "1 passed"),
                     output(1) + "bad: doctest ... failed\n"):

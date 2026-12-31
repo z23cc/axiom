@@ -18,11 +18,24 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     /// Creates an empty vocabulary.
+    ///
+    /// ```axiom
+    /// let tok = Tokenizer.new();
+    /// assert_eq(tok.vocab_size(), 0);
+    /// ```
     pub fn new() -> Tokenizer {
         new Tokenizer { vocab: Vec.new_str() }
     }
 
     /// Appends a piece and returns its zero-based ID, even for duplicate pieces.
+    ///
+    /// ```axiom
+    /// let mut tok = Tokenizer.new();
+    /// let first = tok.add_token("cat");
+    /// let second = tok.add_token("cat");
+    /// assert_eq(first, 0);
+    /// assert_eq(second, 1);
+    /// ```
     pub fn add_token(mut self, piece: str) -> u64 {
         let id: u64 = self.vocab.len();
         self.vocab.push(piece);
@@ -30,12 +43,31 @@ impl Tokenizer {
     }
 
     /// Counts all registered pieces, including duplicates.
+    ///
+    /// ```axiom
+    /// let mut tok = Tokenizer.new();
+    /// tok.add_token("sun");
+    /// tok.add_token("moon");
+    /// tok.add_token("sun");
+    /// assert_eq(tok.vocab_size(), 3);
+    /// ```
     pub fn vocab_size(self) -> u64 {
         self.vocab.len()
     }
 
     /// Takes the longest nonempty match at each byte position. Ties favor the first
     /// registered ID. Unmatched bytes are skipped.
+    ///
+    /// ```axiom
+    /// let mut tok = Tokenizer.new();
+    /// let sun = tok.add_token("sun");
+    /// let sunrise = tok.add_token("sunrise");
+    /// tok.add_token("sunrise");
+    /// let ids = tok.encode("sunrise!sun");
+    /// assert_eq(ids.len(), 2);
+    /// assert_eq(ids.get(0), sunrise);
+    /// assert_eq(ids.get(1), sun);
+    /// ```
     pub fn encode(self, text: str) -> Vec<u64> {
         let vlen: u64 = self.vocab.len();
         let tlen: u64 = Str.len(text);
@@ -68,6 +100,14 @@ impl Tokenizer {
     }
 
     /// Concatenates the pieces in order, skipping IDs outside the vocabulary.
+    ///
+    /// ```axiom
+    /// let mut tok = Tokenizer.new();
+    /// let blue = tok.add_token("blue");
+    /// let sky = tok.add_token(" sky");
+    /// let ids = [blue, 99, sky];
+    /// assert(Str.eq(tok.decode(ids), "blue sky"));
+    /// ```
     pub fn decode(self, ids: Vec<u64>) -> str {
         let vlen: u64 = self.vocab.len();
         let n: u64 = ids.len();
