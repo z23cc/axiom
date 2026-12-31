@@ -18,8 +18,6 @@ pub struct Program {
 
 /// A program with one text for the file that the tool writes.
 pub(crate) struct Loaded {
-    /// The module of the file, with the names of its source.
-    pub own: Module,
     pub ws: LoadedWorkspace,
     origins: Origins,
     /// The module and the name in the source of each item, by its name in the joined module.
@@ -96,12 +94,12 @@ impl Loaded {
             };
             names.insert(joined.to_owned(), (module.clone(), name.to_owned()));
         }
-        Loaded {
-            own: ws.entry().2.clone(),
-            origins,
-            names,
-            ws,
-        }
+        Loaded { origins, names, ws }
+    }
+
+    /// The entry before linking, with names as written in the source.
+    pub(crate) fn own(&self) -> &Module {
+        &self.ws.entry().2
     }
 
     /// The program, which is what a check, a proof, a test and a run need.
@@ -161,7 +159,7 @@ impl Loaded {
     /// The items of the file in the joined module, which has them last.
     pub fn own_items(&self) -> &[Item] {
         let items = &self.whole().items;
-        &items[items.len() - self.own.items.len()..]
+        &items[items.len() - self.own().items.len()..]
     }
 
     /// Whether the file itself has a function with a complete proof. A proof in an import says
@@ -174,7 +172,7 @@ impl Loaded {
     /// The names in the joined module that `f`, a function or method of the file, does not have in
     /// the file, each with the one in the file. A name can have a module there.
     pub fn renamed_in(&self, f: &FnDef) -> BTreeMap<String, String> {
-        let mut pairs = functions(self.own_items()).zip(functions(&self.own.items));
+        let mut pairs = functions(self.own_items()).zip(functions(&self.own().items));
         let Some(((_, joined), (_, own))) = pairs.find(|(_, (_, own))| own.span == f.span) else {
             return BTreeMap::new();
         };
@@ -216,7 +214,7 @@ impl Loaded {
         if module == entry {
             return Some(name.clone());
         }
-        let prefixes = self.own.imports.iter().map(|spec| {
+        let prefixes = self.own().imports.iter().map(|spec| {
             let (path, alias) = parse_import_spec(spec);
             alias.or(path.rsplit("::").next()).unwrap_or(path)
         });

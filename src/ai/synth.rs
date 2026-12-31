@@ -381,7 +381,7 @@ pub struct SynthReport {
 /// Whether every function of the file has a complete proof, and nothing is wrong in its imports.
 fn module_proven(loaded: &Loaded, reports: &[FnVerification]) -> bool {
     let mut names = loaded
-        .own
+        .own()
         .items
         .iter()
         .filter_map(|item| match item {

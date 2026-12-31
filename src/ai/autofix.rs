@@ -212,7 +212,7 @@ fn repair_round(
     settled: &BTreeSet<String>,
 ) -> Result<Option<Round>, String> {
     let loaded = program.load(cur_src)?;
-    let mut m = loaded.own.clone();
+    let mut m = loaded.own().clone();
     let report = loaded.analyze();
     let mut refuse = |why: String| {
         if !refused.contains(&why) {
