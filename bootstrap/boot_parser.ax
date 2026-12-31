@@ -1022,7 +1022,7 @@ fn register_typestates()
                 // A single field is unwrapped. Otherwise the state declaration
                 // itself supplies the record layout, without a public struct name.
                 if count == 1 {
-                    if Params[head].ty == 3 {
+                    if Params[head].ty != 2 && !is_struct_type(Params[head].ty) {
                         refuse(Params[head].name_tok, "a state requires one u64 or struct field");
                     }
                     AstNodes[def].d = Params[head].ty;

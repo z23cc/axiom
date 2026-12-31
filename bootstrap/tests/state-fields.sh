@@ -138,4 +138,20 @@ for name in pre caller; do
     reject "$name" 5 "UNPROVEN \`main\`: the contracts of the functions that it calls do not imply it"
 done
 
+# An Option tag must never be read or proved as a scalar state field.
+cat > "$out/optional.ax" <<'AX'
+module statepf
+struct P { n: u64 }
+typestate T { S { item: Option<P> }, Done { n: u64 } }
+fn unwrap(take s: T<S>) -> T<Done> ensures |out| { out.n == s.item } {
+    new T.Done { n: s.item }
+}
+fn main() -> u64 { let s = new T.S { item: Some(new P { n: 42 }) }; let d = unwrap(take s); d.n }
+AX
+if [ -n "${AXIOM:-}" ]; then
+    expect 2 'TYPE_MISMATCH' "$AXIOM" check "$out/optional.ax"
+fi
+expect 2 'a state requires one u64 or struct field' "$compiler" --verify-only "$out/optional.ax"
+reject optional 2 'a state requires one u64 or struct field'
+
 echo 'PASS multi-field typestate contracts, moves and LLVM execution'
