@@ -77,10 +77,20 @@ pub(crate) fn modules<'a>(
         }
         let module_id = anchor(name);
 
-        let relative = file
-            .strip_prefix(&root)
-            .or_else(|_| file.strip_prefix(&ws.root_dir))
-            .unwrap_or(file);
+        let relative = if file.is_absolute() {
+            root.ancestors()
+                .find_map(|base| {
+                    let suffix = file.strip_prefix(base).ok()?;
+                    let mut path = std::path::PathBuf::new();
+                    for _ in root.strip_prefix(base).ok()?.components() {
+                        path.push("..");
+                    }
+                    Some(path.join(suffix))
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from(file.file_name().unwrap_or_default()))
+        } else {
+            file.strip_prefix(&ws.root_dir).unwrap_or(file).to_owned()
+        };
         let mut symbols = Vec::new();
         // Ranges include visibility and modifiers, even on separate lines.
         let (_, ranges) = parser::parse_with_ranges(source).map_err(|e| e.message)?;
@@ -271,7 +281,12 @@ pub(crate) fn modules<'a>(
                             base_type(&i.target_ty),
                             m.is_priv,
                             fmt::format_fn_signature(m),
-                            metadata::method(m),
+                            {
+                                let mut meta = metadata::method(m);
+                                meta.type_parameters
+                                    .splice(0..0, i.type_params.iter().cloned());
+                                meta
+                            },
                         )?;
                     }
                 }

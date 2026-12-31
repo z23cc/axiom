@@ -29,10 +29,16 @@ axiom doc show devtools::seats_left --path examples/devtools.ax --public-only --
   `--public-only` when writing code outside the defining module.
 - Start with `search` and a quoted phrase. Narrow by `--module`, `--kind`,
   `--input`, `--returns`, `--effect` or `--pure`. Search returns up to 20 full
-  records by default. Check `total` and `truncated` before inferring absence.
+  records by default. Type and effect filters use exact names. A user
+  `extern fn` always requires `Ffi` for a call, including when `uses` is
+  omitted. The filter reflects that requirement and the metadata preserves
+  the declaration. Check `total` and `truncated` before inferring absence.
 - Use the returned `id` for exact lookup within the same index. A path uses
   `module::name` for a declaration and `module::Type.method` for a method.
-  A short name may identify more than one declaration.
+  A short name may identify more than one declaration. When an inherent
+  implementation and a type share a path, use the path for the type and
+  the implementation ID for the block. `related` follows the project’s
+  import aliases and returns public targets within the index.
 - `contracts` returns the declared clauses. `examples` returns example code
   and its original line number. Neither runs the example. Use
   [the doctest command](devtools.md) for execution.

@@ -76,7 +76,10 @@ impl Index {
         ws: &crate::workspace::LoadedWorkspace,
         public_only: bool,
     ) -> Result<Self, String> {
-        Self::from_symbols(collect::workspace(ws, None, public_only)?)
+        Self::from_symbols(
+            collect::workspace(ws, None, public_only)?,
+            Some(&ws.names()),
+        )
     }
 
     pub fn standard_library() -> Result<Self, String> {
@@ -86,15 +89,18 @@ impl Index {
                 crate::workspace::Sources::link_text(&format!("module consumer\nimport {name};"))?;
             symbols.extend(collect::workspace(&ws, Some(name), true)?);
         }
-        Self::from_symbols(symbols)
+        Self::from_symbols(symbols, None)
     }
 
-    fn from_symbols(mut symbols: Vec<Symbol>) -> Result<Self, String> {
+    fn from_symbols(
+        mut symbols: Vec<Symbol>,
+        names: Option<&crate::frontend::namespaces::Names<'_>>,
+    ) -> Result<Self, String> {
         symbols.sort_by(|a, b| a.id.cmp(&b.id));
         if let Some(pair) = symbols.windows(2).find(|p| p[0].id == p[1].id) {
             return Err(format!("duplicate documentation id: {}", pair[0].id));
         }
-        relations::link(&mut symbols);
+        relations::link(&mut symbols, names);
         Ok(Self {
             schema: SCHEMA.to_owned(),
             compiler_version: env!("CARGO_PKG_VERSION").to_owned(),

@@ -15,13 +15,16 @@ pub struct Filter {
 impl Filter {
     fn matches(&self, symbol: &Symbol) -> bool {
         let m = &symbol.metadata;
+        // User extern calls require Ffi even when the declaration omits uses.
+        let user_extern = symbol.kind == "extern"
+            && !std::path::Path::new(&symbol.source.file).starts_with("<stdlib>");
         self.kind.as_ref().is_none_or(|k| k == &symbol.kind)
             && self.module.as_ref().is_none_or(|name| name == &symbol.module)
             && self.returns.as_ref().is_none_or(|ty| m.returns.as_ref() == Some(ty))
             && self.input.as_ref().is_none_or(|ty| m.parameters.iter().any(|p| &p.ty == ty))
-            && self.effect.as_ref().is_none_or(|effect| m.effects.contains(effect))
+            && self.effect.as_ref().is_none_or(|effect| if user_extern {effect=="Ffi"} else {m.effects.contains(effect)})
             // Only callable declarations have a return type.
-            && (!self.pure || (m.returns.is_some() && m.effects.is_empty()))
+            && (!self.pure || (m.returns.is_some() && !user_extern && m.effects.is_empty()))
     }
 }
 
@@ -75,7 +78,7 @@ pub fn search<'a>(symbols: &'a [Symbol], query: &str, filter: &Filter) -> Vec<&'
             hits.push((Reverse(rank), s));
         }
     }
-    hits.sort_unstable_by_key(|(rank, s)| (*rank, &s.path, &s.id));
+    hits.sort_unstable_by_key(|(rank, s)| (*rank, &s.path, s.kind == "impl", &s.id));
     hits.into_iter().map(|(_, s)| s).collect()
 }
 

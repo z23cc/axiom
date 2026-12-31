@@ -299,3 +299,62 @@ fn proof_verdicts_follow_linked_names_across_modules() {
         assert_eq!(row["verification"], status, "{path}");
     }
 }
+
+#[test]
+fn related_uses_aliases_even_when_a_real_module_shares_the_alias() {
+    let root =
+        project("module main\nimport a as alt;\npub fn id(x: alt::Widget) -> u64 { x.val }\n");
+    fs::write(
+        root.join("a.ax"),
+        "module a\npub struct Widget { val: u64 }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("alt.ax"),
+        "module alt\npub struct Widget { z: bool }",
+    )
+    .unwrap();
+    for entry in ["main.ax", "."] {
+        let (v, _) = doc(
+            &root,
+            &["related", "id", "--path", entry, "--verify", "--json"],
+            true,
+        );
+        assert_eq!(v["results"].as_array().unwrap().len(), 1);
+        assert_eq!(v["results"][0]["path"], "a::Widget");
+    }
+}
+
+#[test]
+fn related_excludes_generic_bindings_and_state_labels() {
+    let root = project("module a\nstruct T { i:u64 } struct Wrap<T> { v:T } impl<T> Wrap<T> { fn inner(self) -> T { self.v } }\nstruct State { i:u64 } typestate Data { State { f:u64 }, Other { g:u64 } } fn id(x:Data<State>) -> Data<State> {x}");
+    for (name, owner) in [("inner", "a::Wrap"), ("id", "a::Data")] {
+        let related = query(&root, &["related", name]);
+        assert_eq!(related["results"].as_array().unwrap().len(), 1, "{related}");
+        assert_eq!(related["results"][0]["path"], owner);
+    }
+}
+
+#[test]
+fn extern_queries_require_ffi_even_without_a_uses_clause() {
+    let root = project("module guide\nextern fn labs(x: i64) -> i64;");
+    assert_eq!(query(&root, &["search", "--pure"])["total"], 0);
+    assert_eq!(
+        query(&root, &["search", "--effect", "Ffi"])["results"][0]["name"],
+        "labs"
+    );
+}
+
+#[test]
+fn directory_export_survives_query_verb_collisions() {
+    let root = temp::temp_folder();
+    fs::create_dir(root.join("examples")).unwrap();
+    fs::write(root.join("examples/main.ax"), IDENTITY).unwrap();
+    let (v, _) = doc(&root, &["examples", "--json"], true);
+    assert_eq!(v["schema"], "axiom.doc.v1");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    cmd.args(["doc", "examples", "-o", "out"]);
+    let (status, _, err) = process::run(cmd, &root);
+    assert!(status.success(), "{err}");
+    assert!(root.join("out/index.html").is_file());
+}

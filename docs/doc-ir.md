@@ -31,7 +31,8 @@ must check ordering and ID uniqueness separately from schema validation.
   `parent` is `Rect` and `name` is `width`. Other symbols have a null parent.
 - `kind` identifies the declaration, such as `fn` or `method`.
   `visibility` is `public` or `private`. Use `signature` for display.
-- `source.file` is workspace-relative. Declaration lines and columns
+- `source.file` is workspace-relative and can include `..` for sibling
+  dependencies. Embedded sources use the virtual `<stdlib>` root. Declaration lines and columns
   start at 1. `docs` contains raw Markdown, including code fences.
 - Each entry in `examples` contains the first code line number in the
   source file, the language `axiom` and the code without fences or comment

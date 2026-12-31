@@ -340,6 +340,16 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
                 "search" | "show" | "contracts" | "examples" | "related" | "context"
             )
         });
+    // Existing paths named like verbs still accept all original export forms.
+    let query = query
+        && !(std::path::Path::new(&words[0]).exists()
+            && (words[1..]
+                .iter()
+                .all(|w| matches!(w.as_str(), "--json" | "--public-only" | "--verify"))
+                || words[1..].iter().any(|w| {
+                    matches!(w.as_str(), "-o" | "--test" | "--deny-missing-docs")
+                        || w.starts_with("-o=")
+                })));
     let spec = if query {
         Some((1..=2, QUERY))
     } else {

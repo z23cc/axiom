@@ -18,6 +18,8 @@ def validate(validator, binary, *args):
     if not ids or ids != sorted(known):
         raise ValueError(f"{args}: expected unique sorted IDs in a nonempty index")
     for symbol in symbols:
+        if Path(symbol["source"]["file"]).is_absolute():
+            raise ValueError(f"{symbol['id']}: absolute path in index")
         related = symbol["related"]
         if related != sorted(set(related)) or not known.issuperset(related):
             raise ValueError(f"{symbol['id']}: invalid related IDs")
@@ -30,6 +32,7 @@ if __name__ == "__main__":
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
     validate(validator, sys.argv[1], "--stdlib")
+    validate(validator, sys.argv[1], "examples/reactor", "--public-only")
     project = validate(validator, sys.argv[1], "examples/devtools.ax", "--verify")
     seats = [item for item in project if item["path"] == "devtools::seats_left"]
     if len(seats) != 1 or seats[0]["verification"] != "proven":

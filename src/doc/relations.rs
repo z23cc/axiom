@@ -1,38 +1,42 @@
 //! Resolve references only against declarations in this index.
 use super::Symbol;
 use crate::ast::{split_top_level, TypeExpr};
+use crate::frontend::namespaces::Names;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn visit_types(ty: &TypeExpr, visit: &mut impl FnMut(&str)) {
+fn visit_types(ty: &TypeExpr, state: &impl Fn(&str, &str) -> bool, visit: &mut impl FnMut(&str)) {
     match ty {
         TypeExpr::Named(name) => {
             if let Some((base, args)) = name.strip_suffix('>').and_then(|s| s.split_once('<')) {
                 visit(base);
+                if state(base, args.trim()) {
+                    return;
+                }
                 for arg in split_top_level(args, ',') {
-                    visit_types(&TypeExpr::parse(arg), visit);
+                    visit_types(&TypeExpr::parse(arg), state, visit);
                 }
             } else {
                 visit(name);
             }
         }
         TypeExpr::Key(table) | TypeExpr::Typestate(table, _) => visit(table),
-        TypeExpr::Tainted(inner) | TypeExpr::Secret(_, inner) => visit_types(inner, visit),
+        TypeExpr::Tainted(inner) | TypeExpr::Secret(_, inner) => visit_types(inner, state, visit),
         TypeExpr::Union(types) => {
             for ty in types {
-                visit_types(ty, visit);
+                visit_types(ty, state, visit);
             }
         }
         TypeExpr::Fn { params, ret, .. } => {
             for param in params {
-                visit_types(param, visit);
+                visit_types(param, state, visit);
             }
-            visit_types(ret, visit);
+            visit_types(ret, state, visit);
         }
         _ => {}
     }
 }
 
-pub fn link(symbols: &mut [Symbol]) {
+pub fn link(symbols: &mut [Symbol], names: Option<&Names<'_>>) {
     let mut declarations = BTreeMap::<&str, Vec<usize>>::new();
     for (i, symbol) in symbols.iter().enumerate() {
         if matches!(
@@ -50,14 +54,16 @@ pub fn link(symbols: &mut [Symbol]) {
                 .rsplit_once("::")
                 .map_or((None, text), |(m, n)| (Some(m), n));
             let candidates = declarations.get(name)?;
-            // The index has no imports. Prefer a local declaration and never
-            // break ties by iteration order or by filtering out private items.
-            let scope = module.or_else(|| {
-                candidates
-                    .iter()
-                    .any(|&j| symbols[j].module == source.module)
-                    .then_some(source.module.as_str())
-            });
+            // Project ownership must follow the compiler's imports, including aliases.
+            let scope = match names {
+                Some(names) => Some(names.owner(&source.module, text)?),
+                None => module.or_else(|| {
+                    candidates
+                        .iter()
+                        .any(|&j| symbols[j].module == source.module)
+                        .then_some(source.module.as_str())
+                }),
+            };
             let mut matches = candidates.iter().copied().filter(|&j| {
                 let target = &symbols[j];
                 scope.is_none_or(|m| target.module == m)
@@ -102,13 +108,17 @@ pub fn link(symbols: &mut [Symbol]) {
             .map(|p| &p.ty)
             .chain(&meta.returns)
         {
-            visit_types(&TypeExpr::parse(ty), &mut |name| {
-                if !meta.type_parameters.iter().any(|p| p == name) {
-                    if let Some(j) = resolve(name, Some(false)) {
-                        links[i].insert(symbols[j].id.clone());
+            visit_types(
+                &TypeExpr::parse(ty),
+                &|base, state| names.is_some_and(|n| n.has_state(&source.module, base, state)),
+                &mut |name| {
+                    if !meta.type_parameters.iter().any(|p| p == name) {
+                        if let Some(j) = resolve(name, Some(false)) {
+                            links[i].insert(symbols[j].id.clone());
+                        }
                     }
-                }
-            });
+                },
+            );
         }
     }
     for (symbol, ids) in symbols.iter_mut().zip(links) {
