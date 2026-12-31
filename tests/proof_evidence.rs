@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/temp.rs"]
+mod temp;
 
 use serde_json::Value;
 use std::{fs, process::Command};
@@ -262,10 +264,178 @@ fn replay_rejects_empty_or_mismatched_evidence_before_starting_a_checker() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+mod source_replay {
+    use super::*;
+    use axiom::sha256::sha256_hex;
+    use serde_json::json;
+    use std::path::Path;
+
+    const SOURCE: &str = "module m
+fn f(a: bool, b: bool) -> bool requires { a, b } ensures |r| { r, b } { a }
+fn g(x: bool, s: Secret<owner, bool>) -> bool { x }";
+
+    // Small hand-written refutations keep the full CLI path testable without cvc5 or Carcara.
+    fn bundle(dir: &Path, function: &str, property: &str, pairs: &[(&str, &str, &str)]) -> Value {
+        fs::write(dir.join("main.ax"), SOURCE).unwrap();
+        let mut obligations = vec![];
+        for (id, (clause, problem, proof)) in pairs.iter().enumerate() {
+            fs::write(dir.join(format!("{id}.smt2")), problem).unwrap();
+            fs::write(dir.join(format!("{id}.alethe")), proof).unwrap();
+            obligations.push(json!({
+                "clause": clause, "problem_sha256": sha256_hex(problem.as_bytes()),
+                "proof_sha256": sha256_hex(proof.as_bytes())
+            }));
+        }
+        json!({
+            "format": "axiom-alethe-1", "compiler": "fixture", "module": "m",
+            "function": function, "property": property,
+            "sources": {"m": sha256_hex(SOURCE.as_bytes())},
+            "cvc5": "handwritten", "obligations": obligations
+        })
+    }
+
+    fn tier1(dir: &Path) -> Value {
+        let prefix = "(set-logic QF_LIA)\n(declare-const a!0 Bool)\n(declare-const b!1 Bool)\n(assert a!0)\n(assert b!1)\n";
+        let problem = |v: &str| format!("{prefix}(assert (not {v}))\n(check-sat)\n");
+        let proof = |v: &str| {
+            format!("((assume p {v})(assume q (not {v}))(step t (cl) :rule resolution :premises (p q)))")
+        };
+        bundle(
+            dir,
+            "f",
+            "tier1",
+            &[
+                ("ensures[0]: r", &problem("a!0"), &proof("a!0")),
+                ("ensures[1]: b", &problem("b!1"), &proof("b!1")),
+            ],
+        )
+    }
+
+    fn replay(dir: &Path, manifest: &Value, source: bool, error: Option<&str>) -> Value {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        fs::write(dir.join("manifest.json"), &bytes).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));
+        cmd.current_dir(dir).args([
+            "replay-proof",
+            ".",
+            "--json",
+            "--digest",
+            &sha256_hex(&bytes),
+        ]);
+        if source {
+            cmd.args(["--source", "main.ax"]);
+        } else {
+            cmd.env("PATH", "");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if error.is_some() { 2 } else { 0 }),
+            "{out:?}"
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if let Some(message) = error {
+            assert_eq!(report["status"], "ERROR");
+            assert!(
+                report["error"].as_str().unwrap().contains(message),
+                "{report}"
+            );
+        } else {
+            assert_eq!(report["status"], "VALID");
+            assert_eq!(report.get("source_checked"), source.then_some(&json!(true)));
+        }
+        report
+    }
+
+    #[test]
+    fn regenerates_both_properties_and_checks_archived_proofs() {
+        let dir = temp::temp_folder();
+        let mut manifest = tier1(&dir);
+        let report = replay(&dir, &manifest, true, None);
+        assert_eq!(report["module"], "m");
+        assert_eq!(report["manifest_compiler"], "fixture");
+        assert_eq!(report["replay_compiler"], env!("AXIOM_BUILD_ID"));
+        assert_eq!(report["obligations"], 2);
+        fs::write(dir.join("1.alethe"), "changed").unwrap();
+        replay(&dir, &manifest, true, Some("digest mismatch for 1.alethe"));
+        manifest["obligations"][1]["proof_sha256"] = json!(sha256_hex(b"changed"));
+        replay(
+            &dir,
+            &manifest,
+            true,
+            Some("obligation 1: built-in checker"),
+        );
+
+        let problem = "(set-logic QF_LIA)\n(declare-const x!0 Bool)\n(assert (not (= x!0 x!0)))\n(check-sat)\n";
+        let proof = "((assume p (not (= x!0 x!0)))
+                      (step q (cl (= x!0 x!0)) :rule refl)
+                      (step t (cl) :rule resolution :premises (p q)))";
+        let manifest = bundle(
+            &dir,
+            "g",
+            "public_return_independence",
+            &[("ensures[0]: $same", problem, proof)],
+        );
+        replay(&dir, &manifest, true, None);
+    }
+
+    #[test]
+    fn offline_validity_does_not_imply_complete_source_coverage() {
+        let dir = temp::temp_folder();
+        let manifest = tier1(&dir);
+        let mut incomplete = manifest.clone();
+        incomplete["obligations"].as_array_mut().unwrap().pop();
+        replay(&dir, &incomplete, false, None);
+        replay(&dir, &incomplete, true, Some("obligation count mismatch"));
+
+        // Replace the second problem and proof with a valid copy of the first, keeping its label.
+        let mut repeated = manifest.clone();
+        for (ext, key) in [("smt2", "problem_sha256"), ("alethe", "proof_sha256")] {
+            fs::copy(dir.join(format!("0.{ext}")), dir.join(format!("1.{ext}"))).unwrap();
+            repeated["obligations"][1][key] = manifest["obligations"][0][key].clone();
+        }
+        replay(&dir, &repeated, false, None);
+        replay(
+            &dir,
+            &repeated,
+            true,
+            Some("obligation 1: source SMT problem mismatch"),
+        );
+    }
+
+    #[test]
+    fn checks_workspace_target_and_order_even_with_a_new_digest() {
+        let dir = temp::temp_folder();
+        let manifest = tier1(&dir);
+        for (key, value, reason) in [
+            ("module", "different", "entry module mismatch"),
+            ("property", "unknown", "unsupported proof property"),
+            ("function", "missing", "unknown function"),
+        ] {
+            let mut changed = manifest.clone();
+            changed[key] = json!(value);
+            replay(&dir, &changed, true, Some(reason));
+        }
+        let mut changed = manifest.clone();
+        changed["obligations"].as_array_mut().unwrap().reverse();
+        replay(
+            &dir,
+            &changed,
+            true,
+            Some("obligation 0: source clause mismatch"),
+        );
+        let mut extra = manifest.clone();
+        extra["sources"]["extra"] = json!("unexpected");
+        replay(&dir, &extra, true, Some("source digest set mismatch"));
+        fs::write(dir.join("main.ax"), format!("{SOURCE}\n")).unwrap();
+        replay(&dir, &manifest, true, Some("source digest set mismatch"));
+    }
+}
+
 #[test]
 #[ignore = "requires cvc5 and carcara on PATH"]
 fn external_proof_round_trip_and_tamper_rejection() {
-    let root = std::env::temp_dir().join(format!("axiom-alethe-{}", std::process::id()));
+    let root = temp::temp_path("round_trip");
     fs::create_dir(&root).unwrap();
     let src = root.join("test.ax");
     fs::write(
@@ -288,6 +458,17 @@ fn external_proof_round_trip_and_tamper_rejection() {
     let digest = info["manifest_sha256"].as_str().unwrap();
     let args = ["replay-proof", "bundle", "--digest", digest];
     assert!(run(&args).status.success());
+    let bound = run(&[
+        "replay-proof",
+        "bundle",
+        "--digest",
+        digest,
+        "--source",
+        "test.ax",
+    ]);
+    assert!(bound.status.success(), "{bound:?}");
+    let report: Value = serde_json::from_slice(&bound.stdout).unwrap();
+    assert_eq!(report["source_checked"], true);
     assert!(
         !run(&["prove", "test.ax", "--fn", "f", "--alethe", "bundle"])
             .status
@@ -297,7 +478,6 @@ fn external_proof_round_trip_and_tamper_rejection() {
     let tampered = run(&args);
     assert!(!tampered.status.success());
     assert!(String::from_utf8_lossy(&tampered.stdout).contains("digest mismatch"));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

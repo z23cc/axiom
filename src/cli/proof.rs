@@ -5,6 +5,7 @@ use super::flag_val;
 use crate::alethe;
 use crate::sha256::sha256_hex;
 use crate::smt::{proof, VerifyStatus};
+use crate::workspace::LoadedWorkspace;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, process::Command};
@@ -190,7 +191,47 @@ fn write_bundle(
     Ok(sha256_hex(&bytes))
 }
 
-fn replay(dir: &Path, digest: &str, checker: Checker) -> Result<Value, String> {
+fn source_digests(ws: &LoadedWorkspace) -> BTreeMap<String, String> {
+    ws.files
+        .iter()
+        .map(|(name, (_, src, _))| (name.clone(), sha256_hex(src.as_bytes())))
+        .collect()
+}
+
+fn check_source(path: &Path, manifest: &Manifest) -> Result<(), String> {
+    let ws = checked_workspace(path)?;
+    if ws.entry_module != manifest.module {
+        return Err("entry module mismatch".into());
+    }
+    if source_digests(&ws) != manifest.sources {
+        return Err("source digest set mismatch".into());
+    }
+    let (count, queries) = prove(&ws, &manifest.function, &manifest.property, true)?;
+    if count != manifest.obligations.len() {
+        return Err(format!(
+            "obligation count mismatch: source generated {count}, manifest lists {}",
+            manifest.obligations.len()
+        ));
+    }
+    // Bind the entire ordered list before any checker runs. Replay also checks
+    // the archived bytes against these same digests.
+    for (id, (query, ob)) in queries.iter().zip(&manifest.obligations).enumerate() {
+        if query.clause != ob.clause {
+            return Err(format!("obligation {id}: source clause mismatch"));
+        }
+        if sha256_hex(query.problem.as_bytes()) != ob.problem_sha256 {
+            return Err(format!("obligation {id}: source SMT problem mismatch"));
+        }
+    }
+    Ok(())
+}
+
+fn replay(
+    dir: &Path,
+    digest: &str,
+    checker: Checker,
+    source: Option<&Path>,
+) -> Result<Value, String> {
     let bytes = fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())?;
     if sha256_hex(&bytes) != digest {
         return Err("manifest digest mismatch".into());
@@ -198,6 +239,9 @@ fn replay(dir: &Path, digest: &str, checker: Checker) -> Result<Value, String> {
     let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if m.format != FORMAT || m.obligations.is_empty() || m.sources.is_empty() {
         return Err("unsupported or empty evidence manifest".into());
+    }
+    if let Some(path) = source {
+        check_source(path, &m)?;
     }
     for (id, ob) in m.obligations.iter().enumerate() {
         let read = |ext: &str, expected: &str| {
@@ -218,26 +262,19 @@ fn replay(dir: &Path, digest: &str, checker: Checker) -> Result<Value, String> {
             &proof,
         )?;
     }
-    Ok(
-        json!({"status":"VALID", "function":m.function, "property":m.property,
+    let mut report = json!({"status":"VALID", "function":m.function, "property":m.property,
         "manifest_sha256":digest, "obligations":m.obligations.len(),
-        "checker":checker.name()}),
-    )
+        "checker":checker.name()});
+    if source.is_some() {
+        report["source_checked"] = json!(true);
+        report["module"] = json!(m.module);
+        report["manifest_compiler"] = json!(m.compiler);
+        report["replay_compiler"] = json!(env!("AXIOM_BUILD_ID"));
+    }
+    Ok(report)
 }
 
-pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, String> {
-    let checker = flag_val(args, "--checker").map(|c| Checker::parse(&c));
-    let checker = checker.transpose()?;
-    if cmd == "replay-proof" {
-        let digest = flag_val(args, "--digest").ok_or("missing --digest")?;
-        return replay(path, &digest, checker.unwrap_or(Checker::Builtin));
-    }
-    let dir = flag_val(args, "--alethe");
-    if checker.is_some() && dir.is_none() {
-        return Err("--checker needs --alethe".into());
-    }
-    // A new bundle gets an independent audit by default.
-    let checker = checker.unwrap_or(Checker::Carcara);
+fn checked_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
     let ws = crate::workspace::load_workspace(path)?;
     let tier0 = crate::check::check_module(&ws.merged);
     if let Some(d) = tier0.diagnostics.iter().find(|d| d.severity == "ERROR") {
@@ -246,18 +283,21 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
     if tier0.stopped || !tier0.holes.is_empty() {
         return Err("expected a complete, well-typed module".into());
     }
-    if cmd == "captures" {
-        return serde_json::to_value(crate::check::capture_report(&ws.merged))
-            .map_err(|e| e.to_string());
-    }
-    let name = &*flag_val(args, "--fn").ok_or("missing --fn")?;
-    let ni = args.iter().any(|a| a == "--noninterference");
-    let property = if ni {
-        "public_return_independence"
-    } else {
-        "tier1"
+    Ok(ws)
+}
+
+fn prove(
+    ws: &LoadedWorkspace,
+    name: &str,
+    property: &str,
+    export: bool,
+) -> Result<(usize, Vec<proof::Query>), String> {
+    let ni = match property {
+        "tier1" => false,
+        "public_return_independence" => true,
+        _ => return Err(format!("unsupported proof property: {property}")),
     };
-    let (result, queries) = proof::run(&ws.merged, name, ni, dir.is_some())?;
+    let (result, queries) = proof::run(&ws.merged, name, ni, export)?;
     if result.status != VerifyStatus::Proven || result.obligations_checked == 0 {
         let reason = result
             .counterexample
@@ -269,23 +309,53 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
             result.status.as_str()
         ));
     }
+    if export && queries.len() != result.obligations_checked {
+        return Err("incomplete list of proof obligations".into());
+    }
+    Ok((result.obligations_checked, queries))
+}
+
+pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, String> {
+    let checker = flag_val(args, "--checker").map(|c| Checker::parse(&c));
+    let checker = checker.transpose()?;
+    if cmd == "replay-proof" {
+        let digest = flag_val(args, "--digest").ok_or("missing --digest")?;
+        let source = flag_val(args, "--source");
+        return replay(
+            path,
+            &digest,
+            checker.unwrap_or(Checker::Builtin),
+            source.as_deref().map(Path::new),
+        );
+    }
+    let dir = flag_val(args, "--alethe");
+    if checker.is_some() && dir.is_none() {
+        return Err("--checker needs --alethe".into());
+    }
+    // A new bundle gets an independent audit by default.
+    let checker = checker.unwrap_or(Checker::Carcara);
+    let ws = checked_workspace(path)?;
+    if cmd == "captures" {
+        return serde_json::to_value(crate::check::capture_report(&ws.merged))
+            .map_err(|e| e.to_string());
+    }
+    let name = &*flag_val(args, "--fn").ok_or("missing --fn")?;
+    let property = if args.iter().any(|a| a == "--noninterference") {
+        "public_return_independence"
+    } else {
+        "tier1"
+    };
+    let (count, queries) = prove(&ws, name, property, dir.is_some())?;
     let mut report = json!({"function":name,"property":property,"status":"PROVEN",
-        "obligations":result.obligations_checked});
+        "obligations":count});
     if let Some(dir) = dir {
-        if queries.len() != result.obligations_checked {
-            return Err("incomplete list of proof obligations".into());
-        }
         let manifest = Manifest {
             format: FORMAT.into(),
             compiler: env!("AXIOM_BUILD_ID").into(),
+            sources: source_digests(&ws),
             module: ws.entry_module,
             function: name.into(),
             property: property.into(),
-            sources: ws
-                .files
-                .iter()
-                .map(|(name, (_, src, _))| (name.clone(), sha256_hex(src.as_bytes())))
-                .collect(),
             cvc5: version("cvc5")?,
             carcara: match checker {
                 Checker::Builtin => None,

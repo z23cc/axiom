@@ -36,7 +36,7 @@ The CLI exits with 0 for a successful requested mode, 2 for a failed verificatio
 
 ## Per-function Alethe evidence
 
-Use this optional path for small scalar contracts. It produces a separate directory and leaves the AXCERT02 binary format unchanged. Generation needs Z3, cvc5 and Carcara on PATH. The example has been tested with cvc5 1.5.0 and Carcara 1.2.0.
+Use this optional path for small scalar contracts. It produces a separate directory and leaves the AXCERT02 binary format unchanged. Generation needs Z3 and cvc5. By default it also runs Carcara. Select `--checker builtin` to generate without Carcara or `--checker both` to require both checkers. The example has been tested with cvc5 1.5.0 and Carcara 1.2.0.
 
 ```sh
 axiom prove examples/proof_views.ax --fn choose --alethe choose-evidence --json
@@ -75,12 +75,29 @@ That checks one obligation. Replay the whole directory to check all of them.
 If a step is unsupported, the CLI keeps the generated SMT inputs for
 diagnosis and publishes no manifest.
 
-With only Carcara on PATH, pass the independently pinned digest to recheck all the stored refutations.
+### Offline replay
+
+Pass the independently pinned digest to recheck every listed problem and refutation. The default built-in checker needs no source files or external tools. Select `--checker carcara` or `--checker both` to require Carcara on PATH.
 
 ```sh
 axiom replay-proof choose-evidence --digest "$TRUSTED_MANIFEST_SHA256" --json
 ```
 
-A successful replay covers the stored formulas. It trusts the manifest for their provenance and completeness. Translation from source, satisfiability of entry assumptions (checked with Z3 during generation), correspondence to a binary and machine-code correctness remain separate trust obligations. Ordinary `check`, JIT and native builds do not launch these additional tools.
+An offline `VALID` covers the formulas listed in the manifest. It relies on the manifest for their provenance and completeness. For example, a list missing one branch can contain valid proofs for all the remaining branches.
+
+### Replay against source
+
+Supply the entry file or project directory independently of the evidence. This mode needs Z3. It reuses the stored proofs and requires no cvc5.
+
+```sh
+axiom replay-proof choose-evidence --digest "$TRUSTED_MANIFEST_SHA256" \
+    --source examples/proof_views.ax --json
+```
+
+The CLI loads and type-checks the workspace, checks the entry module and the complete map of loaded module names to source digests, then runs the same export path as `prove --alethe`. The pinned manifest selects the function and property (`tier1` or `public_return_independence`). Verify that these match your intended claim. The local prover must establish a nonempty set of obligations, including its usual checks on entry assumptions. The regenerated count, order, clause labels and SHA-256 digests of the exact SMT-LIB bytes must match the manifest. Replay then checks the archived file digests and each proof as in offline mode. Any failure stops the command without falling back to offline replay.
+
+Require both `status: "VALID"` and `source_checked: true` when source correspondence matters. This report also names the entry `module`, the recorded `manifest_compiler` and the local `replay_compiler`. The build identifiers are diagnostic. Different compiler builds can agree on every obligation, and even a change to SMT variable names can prevent an exact match. Keep the original toolchain if exact reproduction is required.
+
+This check establishes agreement with the local compiler's translation for the selected function and property. It still trusts the workspace loader, type checker, SMT translation, Z3's entry checks, and the chosen proof checker and its rules. Neither mode verifies the translator itself, coverage of other functions, correspondence to a binary or machine-code correctness.
 
 Run the external integration test with `cargo test --release --test proof_evidence -- --include-ignored`.

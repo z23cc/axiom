@@ -98,7 +98,15 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--json", Switch),
             ],
         ),
-        "replay-proof" => (1..=1, &[("--digest", Text), CHECKER, ("--json", Switch)]),
+        "replay-proof" => (
+            1..=1,
+            &[
+                ("--digest", Text),
+                ("--source", Text),
+                CHECKER,
+                ("--json", Switch),
+            ],
+        ),
         "verify-bin" => (
             1..=1,
             &[

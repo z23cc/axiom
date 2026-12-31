@@ -58,9 +58,10 @@ Verify & Proof
                      [--checker carcara|builtin|both] [--json]
       --noninterference checks public return independence from secrets.
       --alethe writes proof evidence to a new directory for replay.
-  axiom replay-proof <dir> --digest MANIFEST_SHA256
+  axiom replay-proof <dir> --digest MANIFEST_SHA256 [--source <file.ax|dir>]
                      [--checker builtin|carcara|both] [--json]
-      Replay needs no external tools unless --checker selects Carcara.
+      Built-in replay is offline. --source regenerates all obligations
+      with the local compiler and Z3 before checking stored proofs.
   axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only)
                      [--json]
   axiom audit        <file.ax|dir> [--json]
