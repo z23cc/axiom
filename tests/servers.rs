@@ -325,13 +325,36 @@ fn main() -> u64 { r(5) }";
 fn a_program_that_is_measured_has_the_time_limit_of_programs() {
     let mut mcp = Mcp::start();
     let [stopped, next] = [ENDLESS_LOOP, ORDINARY].map(|source| {
-        mcp.send(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
-            "params":{"name":"axiom_profile_mem", "arguments":{"source":source, "live":true}}}));
+        mcp.send(&measured_run(source));
         answer(&mcp.line())
     });
     assert_eq!(stopped["error"], STOPPED, "{stopped}");
     assert_eq!(next["live"]["exit_ok"], true, "{next}");
     assert_eq!(next["functions"][0]["fn_name"], "main", "{next}");
+}
+
+fn measured_run(source: &str) -> Value {
+    json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"axiom_profile_mem", "arguments":{"source":source, "live":true}}})
+}
+
+#[test]
+fn each_of_the_two_measured_runs_has_a_time_limit_of_its_own() {
+    // `profile_mem` runs it once in the worker and once as a process. Both take 3.4 s together.
+    let slow = "module m
+fn main() -> u64 uses { Clock } {
+    let start = Clock.elapsed_us();
+    let mut i: u64 = 0;
+    while Clock.elapsed_us() - start < 1700000 { i = i +% 1; }
+    7
+}";
+    let mut mcp = Mcp::start();
+    mcp.send(&measured_run(slow));
+    let report = answer(&mcp.line());
+    let live = &report["live"];
+    assert_eq!(live["exit_ok"], true, "{report}");
+    assert!(live["exec_us"].as_u64() >= Some(1_700_000), "{report}");
+    assert!(live["jit_live_allocs_delta"].is_number(), "{report}");
 }
 
 #[test]

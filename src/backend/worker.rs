@@ -485,3 +485,96 @@ pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
         send(&mut channel, &nonce, ANSWER, text.as_bytes())?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a worker sends, each word after a pause in milliseconds.
+    type Words = &'static [(u64, u8)];
+
+    /// How a request ends when the worker sends `words`.
+    fn outcome(words: Words) -> Result<String, String> {
+        let mut process = Command::new("sleep");
+        process.arg("30");
+        let mut group = Group::start(process, Stdio::null(), Scratch::new().unwrap()).unwrap();
+        let (mut channel, mut worker) = UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut bytes = [0; HEAD];
+                worker.read_exact(&mut bytes).unwrap();
+                let (nonce, ..) = head(&bytes);
+                for (pause, word) in words {
+                    thread::sleep(Duration::from_millis(*pause));
+                    // The server has gone when it has stopped the program.
+                    let _ = send(&mut worker, &nonce, *word, b"");
+                }
+                // A closed channel would be another way to end.
+                let _ = worker.read(&mut bytes);
+            });
+            let result = exchange(&mut group, &mut channel, "", None);
+            drop(channel);
+            result
+        })
+    }
+
+    #[test]
+    fn each_program_of_a_request_has_a_time_limit_of_its_own() {
+        // Every request ends with an answer, so a limit that is missing or too long shows as `Ok`.
+        let cases: [(_, _, Words); 6] = [
+            (
+                "two programs that take 4 s together",
+                true,
+                &[
+                    (0, STARTED),
+                    (2000, ENDED),
+                    (0, STARTED),
+                    (2000, ENDED),
+                    (0, ANSWER),
+                ],
+            ),
+            (
+                "work after the end of a program",
+                true,
+                &[(0, STARTED), (0, ENDED), (3500, ANSWER)],
+            ),
+            (
+                "a program without an end",
+                false,
+                &[(0, STARTED), (4000, ANSWER)],
+            ),
+            (
+                "an end without a start",
+                false,
+                &[(0, ENDED), (0, STARTED), (4000, ANSWER)],
+            ),
+            (
+                "a start inside a start",
+                false,
+                &[(0, STARTED), (1500, STARTED), (2500, ANSWER)],
+            ),
+            (
+                "the end of the inner one",
+                false,
+                &[(0, STARTED), (0, STARTED), (0, ENDED), (4000, ANSWER)],
+            ),
+        ];
+        let stopped = || Err("the program was stopped after 3 s".to_string());
+        let wrong: Vec<_> = thread::scope(|scope| {
+            let runs = cases.map(|(name, answered, words)| {
+                let wanted = if answered {
+                    Ok(String::new())
+                } else {
+                    stopped()
+                };
+                (name, wanted, scope.spawn(move || outcome(words)))
+            });
+            let ends = runs.into_iter().map(|(name, wanted, run)| {
+                let found = run.join().unwrap();
+                (found != wanted).then_some((name, found))
+            });
+            ends.flatten().collect()
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
