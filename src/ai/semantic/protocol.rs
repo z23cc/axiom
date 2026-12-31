@@ -1,6 +1,6 @@
 //! In-memory request handler for the line-oriented `axiom sessions` protocol.
 
-use super::{CommitError, Transaction, Workspace};
+use super::{CommitError, Snapshot, Transaction, Workspace};
 use crate::patch::PatchOp;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -32,8 +32,13 @@ enum Request<'a> {
     Read {
         session: &'a str,
     },
+    Preview {
+        session: &'a str,
+    },
     Commit {
         session: &'a str,
+        #[serde(default, deserialize_with = "expected_revision")]
+        expected_head: Option<u64>,
     },
     Abort {
         session: &'a str,
@@ -90,11 +95,33 @@ fn unknown_session() -> Value {
     error("unknown_session", "no active session with this name")
 }
 
+// An explicit null must never turn a guarded commit into an unconditional one.
+fn expected_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
+fn snapshot_reply(snapshot: &Snapshot) -> Value {
+    json!({
+        "ok": true,
+        "revision": snapshot.revision(),
+        "source": snapshot.source(),
+        "files": snapshot.files(),
+        "entry": snapshot.entry(),
+        "digest": snapshot.content_digest()
+    })
+}
+
 fn commit_error(err: CommitError) -> Value {
     match err {
         CommitError::Conflict { ref symbol } => {
             let mut response = error("conflict", &err);
             response["error"]["symbol"] = json!(symbol);
+            response
+        }
+        CommitError::StaleHead { expected, actual } => {
+            let mut response = error("stale_head", &err);
+            response["error"]["expected"] = json!(expected);
+            response["error"]["actual"] = json!(actual);
             response
         }
         CommitError::Rejected(_) => error("rejected", err),
@@ -195,19 +222,37 @@ impl Sessions {
                     "ok": true, "base_revision": tx.base_revision(), "source": tx.source(), "files": tx.files()
                 }));
             }
-            (Some(workspace), Commit { session }) => {
+            (Some(workspace), Preview { session }) => {
+                let tx = self.active.get(session).ok_or_else(unknown_session)?;
+                let snapshot = workspace.preview(tx).map_err(commit_error)?;
+                let mut response = snapshot_reply(&snapshot);
+                // A candidate is exactly one revision ahead of its captured parent.
+                response["head_revision"] = json!(snapshot.revision() - 1);
+                return Ok(response);
+            }
+            (
+                Some(workspace),
+                Commit {
+                    session,
+                    expected_head,
+                },
+            ) => {
                 let tx = self.active.remove(session).ok_or_else(unknown_session)?;
-                let snapshot = workspace.commit(tx).map_err(commit_error)?;
-                return Ok(json!({"ok": true, "revision": snapshot.revision()}));
+                let snapshot = match expected_head {
+                    Some(expected) => workspace.commit_if_head(tx, expected),
+                    None => workspace.commit(tx),
+                }
+                .map_err(commit_error)?;
+                return Ok(
+                    json!({"ok": true, "revision": snapshot.revision(), "digest":snapshot.content_digest()}),
+                );
             }
             (_, Abort { session }) => {
                 self.active.remove(session).ok_or_else(unknown_session)?;
             }
             (Some(workspace), Head { name }) => {
                 let snapshot = workspace.snapshot();
-                let mut response = json!({
-                    "ok": true, "revision": snapshot.revision(), "source": snapshot.source(), "files": snapshot.files(), "entry": snapshot.entry(), "digest":snapshot.content_digest()
-                });
+                let mut response = snapshot_reply(&snapshot);
                 if let Some(name) = name {
                     response["version"] = json!(snapshot.version(name));
                 }

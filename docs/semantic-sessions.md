@@ -91,7 +91,8 @@ session ends.
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
-| `commit` | `session` | Published `revision` |
+| `preview` | `session` | Candidate `revision`, `entry`, `source`, `files`, `digest` and the captured `head_revision` |
+| `commit` | `session`, optional unsigned integer `expected_head` | Published `revision` and `digest` |
 | `abort` | `session` | None |
 | `head` | Optional `name` | Committed `revision`, `entry`, entry `source`, `files` and content `digest`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
 
@@ -109,6 +110,28 @@ the private source does not pin every symbol. If an edit depends on the
 value of another symbol, send `{"op":"observe","session":"a","name":"g"}`
 for that symbol. A concurrent change to the observed symbol can then
 cause a conflict even if the edits target different functions.
+
+## Review before publishing
+
+`read` shows the private draft on its starting revision. `preview` checks
+the edits against the latest head it captures, including compatible changes
+from other sessions. It leaves both the draft and the head untouched, even
+on failure. The returned `revision` is prospective.
+
+```jsonl
+{"op":"open","source":"module demo\nfn f() -> u64 { 1 }"}
+{"op":"begin","session":"review"}
+{"op":"patch","session":"review","kind":"replace_body","fn_name":"f","code":"{ 2 }"}
+{"op":"preview","session":"review"}
+{"op":"commit","session":"review","expected_head":0}
+```
+
+Use the preview's `head_revision` as `expected_head`. This pins the shared
+revision only. Keep the session private and preview again after changing
+the draft. If another session publishes first, even to an unrelated function,
+the guarded commit returns `stale_head` with `error.expected` and
+`error.actual`. Omitting the guard permits automatic replay. A successful
+commit returns the digest of the published contents for comparison.
 
 ## Errors and retries
 

@@ -31,9 +31,10 @@ struct Edit {
     op: PatchOp,
 }
 
+#[derive(Clone)]
 struct Draft {
     files: Files,
-    cache: IncrementalDb,
+    cache: Arc<IncrementalDb>,
     cache_hits: usize,
 }
 
@@ -49,6 +50,7 @@ pub struct Transaction {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommitError {
     Conflict { symbol: String },
+    StaleHead { expected: u64, actual: u64 },
     Rejected(String),
     Foreign,
     Empty,
@@ -58,6 +60,9 @@ impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Conflict { symbol } => write!(f, "function '{symbol}' changed since begin"),
+            Self::StaleHead { expected, actual } => {
+                write!(f, "expected head revision {expected}, found {actual}")
+            }
             Self::Rejected(reason) => f.write_str(reason),
             Self::Foreign => f.write_str("transaction belongs to another workspace"),
             Self::Empty => f.write_str("transaction contains no edits"),
@@ -92,7 +97,7 @@ fn validated(
     let cache_hits = validate_graph(&before, &after, &mut cache, fill)?;
     Ok(Draft {
         files,
-        cache,
+        cache: Arc::new(cache),
         cache_hits,
     })
 }
@@ -142,33 +147,69 @@ impl Workspace {
         }
     }
 
-    /// Consume a transaction. Only the final revision comparison and publish
-    /// hold the head lock. A racing publication invalidates the candidate.
+    /// Prepare the next revision on a captured head without publishing or consuming the draft.
+    /// Pass the returned revision minus one to commit_if_head to pin that head.
+    pub fn preview(&self, tx: &Transaction) -> Result<Snapshot, CommitError> {
+        let current = self.capture(tx, None)?;
+        Ok(tx.prepare(&current, None)?.snapshot)
+    }
+
+    /// Replay against newer heads until publication succeeds or an edit conflicts.
     pub fn commit(&self, tx: Transaction) -> Result<Snapshot, CommitError> {
+        self.publish(tx, None)
+    }
+
+    /// Publish only if the workspace is still at the expected revision.
+    pub fn commit_if_head(&self, tx: Transaction, expected: u64) -> Result<Snapshot, CommitError> {
+        self.publish(tx, Some(expected))
+    }
+
+    fn capture(&self, tx: &Transaction, expected: Option<u64>) -> Result<Head, CommitError> {
         if !Arc::ptr_eq(&self.identity, &tx.owner) {
             return Err(CommitError::Foreign);
         }
-        let mut draft = tx.draft.ok_or(CommitError::Empty)?;
-        let mut current = tx.base.clone();
+        let current = self.head.lock().expect("workspace lock poisoned").clone();
+        if let Some(expected) = expected {
+            let actual = current.snapshot.revision();
+            if expected != actual {
+                return Err(CommitError::StaleHead { expected, actual });
+            }
+        }
+        if tx.draft.is_none() {
+            return Err(CommitError::Empty);
+        }
+        Ok(current)
+    }
+
+    fn publish(&self, mut tx: Transaction, expected: Option<u64>) -> Result<Snapshot, CommitError> {
+        let mut current = self.capture(&tx, expected)?;
         loop {
-            let next = current
-                .snapshot
-                .next(draft.files, &tx.writes)
-                .map_err(CommitError::Rejected)?;
-            let candidate = Head {
-                snapshot: next.clone(),
-                cache: Arc::new(draft.cache),
-            };
-            current = {
-                let mut head = self.head.lock().expect("workspace lock poisoned");
-                if head.snapshot.revision() == current.snapshot.revision() {
-                    *head = candidate;
-                    return Ok(next);
-                }
-                head.clone()
-            };
-            for symbol in tx.writes.union(&tx.reads) {
-                if current.snapshot.version(symbol) != tx.base.snapshot.version(symbol) {
+            let draft = tx.draft.take();
+            let candidate = tx.prepare(&current, draft)?;
+            let mut head = self.head.lock().expect("workspace lock poisoned");
+            let actual = head.snapshot.revision();
+            if actual == current.snapshot.revision() {
+                *head = candidate;
+                return Ok(head.snapshot.clone());
+            }
+            if let Some(expected) = expected {
+                return Err(CommitError::StaleHead { expected, actual });
+            }
+            current = head.clone();
+        }
+    }
+}
+
+impl Transaction {
+    fn prepare(&self, current: &Head, draft: Option<Draft>) -> Result<Head, CommitError> {
+        let draft = if current.snapshot.revision() == self.base_revision() {
+            // Publication moves the draft. Only a preview needs its own copy of the files.
+            draft
+                .or_else(|| self.draft.clone())
+                .ok_or(CommitError::Empty)?
+        } else {
+            for symbol in self.writes.union(&self.reads) {
+                if current.snapshot.version(symbol) != self.base.snapshot.version(symbol) {
                     return Err(CommitError::Conflict {
                         symbol: symbol.clone(),
                     });
@@ -176,18 +217,24 @@ impl Workspace {
             }
             // Re-resolve ranges against the new text and check the combination,
             // including callers outside the explicitly observed set.
-            draft = validated(
+            validated(
                 current.snapshot.entry(),
                 current.snapshot.files(),
                 &current.cache,
-                &tx.operations,
+                &self.operations,
             )
+            .map_err(CommitError::Rejected)?
+        };
+        let snapshot = current
+            .snapshot
+            .next(draft.files, &self.writes)
             .map_err(CommitError::Rejected)?;
-        }
+        Ok(Head {
+            snapshot,
+            cache: draft.cache,
+        })
     }
-}
 
-impl Transaction {
     pub fn base_revision(&self) -> u64 {
         self.base.snapshot.revision()
     }
