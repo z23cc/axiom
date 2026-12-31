@@ -82,6 +82,14 @@ fn smt_term(nid: u64)
         Out.str(" ");
         smt_term(AstNodes[nid].c);
         Out.str(")");
+    } else if k == 25 {
+        Out.str("(ite ");
+        smt_term(AstNodes[nid].a);
+        Out.str(" ");
+        smt_term(AstNodes[nid].b);
+        Out.str(" ");
+        smt_term(AstNodes[nid].c);
+        Out.str(")");
     } else {
         refuse_node(nid);
     }
@@ -164,6 +172,16 @@ fn vc_open(nid: u64, guard: u64) -> u64
     let k = AstNodes[nid].kind;
     if k == 6 {
         return vc_open(AstNodes[nid].a, guard);
+    }
+    if k == 25 {
+        let cond = AstNodes[nid].a;
+        let mut opened = vc_open(cond, guard);
+        let yes = Guards.len();
+        let _y = Guards.insert(cond, true, guard);
+        opened += vc_open(AstNodes[nid].b, yes);
+        let no = Guards.len();
+        let _n = Guards.insert(cond, false, guard);
+        return opened + vc_open(AstNodes[nid].c, no);
     }
     if k == 3 {
         let op = AstNodes[nid].a;
@@ -424,6 +442,9 @@ fn is_term(nid: u64) -> bool
     }
     if k == 6 {
         return is_term(AstNodes[nid].a);
+    }
+    if k == 25 {
+        return is_term(AstNodes[nid].a) && is_term(AstNodes[nid].b) && is_term(AstNodes[nid].c);
     }
     k == 1 || k == 9 || (k == 2 && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3))
 }

@@ -176,6 +176,7 @@ fn build_methods()
 //      e=row of Methods|function|0 clear,1 len,2 insert f=slot|table
 //    8 column a=name token b=key e=table f=position of the column
 //   21 vector b=items c=count                22 index b=index e=slot
+//   25 contract if a=condition b=then value c=else value
 //   10 let a=mut b=type c=value e=slot       11 assignment a=variable c=value e=slot
 //   12 return a=value|0                      13 if a=condition b=then c=else|0
 //   14 while a=condition b=body              15 expression a=value
@@ -193,6 +194,7 @@ fn build_constructs()
     construct(5, "a string", true, false, false, false, false);
     construct(6, "`!`", true, true, true, true, true);
     construct(24, "`comptime`", true, true, true, true, true);
+    construct(25, "a contract `if` expression", true, true, true, true, true);
     construct(7, "a method call", true, false, false, false, false);
     construct(8, "a table column", true, false, false, false, false);
     construct(21, "a vector", true, false, false, false, false);

@@ -496,6 +496,22 @@ fn llvm_compare(op: u64) -> str {
     "icmp uge i64 "
 }
 
+fn emit_phi(l: u64, from: u64, r: u64, rhs_from: u64) -> u64
+    uses { State, Out }
+{
+    let t = new_tmp();
+    Out.str("phi i64 [ ");
+    emit_tmp(l);
+    Out.str(", %L");
+    Out.u64(from);
+    Out.str(" ], [ ");
+    emit_tmp(r);
+    Out.str(", %L");
+    Out.u64(rhs_from);
+    Out.str(" ]\n");
+    t
+}
+
 fn emit_operator(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -515,17 +531,7 @@ fn emit_operator(nid: u64) -> u64
         let rhs_from = State[0].cur_lbl;
         emit_br(l_end);
         emit_label(l_end);
-        let t = new_tmp();
-        Out.str("phi i64 [ ");
-        emit_tmp(l);
-        Out.str(", %L");
-        Out.u64(from);
-        Out.str(" ], [ ");
-        emit_tmp(r);
-        Out.str(", %L");
-        Out.u64(rhs_from);
-        Out.str(" ]\n");
-        return t;
+        return emit_phi(l, from, r, rhs_from);
     }
     let r = emit_expr(AstNodes[nid].c);
     if op <= 44 {
@@ -570,6 +576,23 @@ fn emit_expr(nid: u64) -> u64
     }
     if k == 3 {
         return emit_operator(nid);
+    }
+    if k == 25 {
+        let cond = emit_expr(AstNodes[nid].a);
+        let l_then = new_label();
+        let l_else = new_label();
+        let l_end = new_label();
+        emit_br_if(cond, l_then, l_else);
+        emit_label(l_then);
+        let yes = emit_expr(AstNodes[nid].b);
+        let yes_from = State[0].cur_lbl;
+        emit_br(l_end);
+        emit_label(l_else);
+        let no = emit_expr(AstNodes[nid].c);
+        let no_from = State[0].cur_lbl;
+        emit_br(l_end);
+        emit_label(l_end);
+        return emit_phi(yes, yes_from, no, no_from);
     }
     if k == 4 {
         let args = emit_args(AstNodes[nid].b);

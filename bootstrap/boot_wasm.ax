@@ -113,6 +113,13 @@ fn wasm_expr(nid: u64)
     } else if k == 6 {
         wasm_expr(AstNodes[nid].a);
         put2(80, 173);
+    } else if k == 25 {
+        wasm_expr(AstNodes[nid].a);
+        put3(167, 4, 126); // i32.wrap_i64; if (result i64)
+        wasm_expr(AstNodes[nid].b);
+        put(5);
+        wasm_expr(AstNodes[nid].c);
+        put(11);
     } else if k == 3 {
         let op = AstNodes[nid].a;
         wasm_expr(AstNodes[nid].b);

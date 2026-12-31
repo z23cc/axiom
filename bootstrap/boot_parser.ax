@@ -150,12 +150,34 @@ fn parse_name_expr() -> u64
     new_node(2, name, 0, 0, 0)
 }
 
+fn parse_contract_arm() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let _lb = expect(32, "`{`");
+    let value = parse_expr();
+    let _rb = expect(33, "`}`");
+    value
+}
+
 fn parse_primary() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let k = peek_k();
     if k == 20 {
         return parse_name_expr();
+    }
+    if k == 5 && State[0].pure_ctx == 1 {
+        let tok = bump();
+        let cond = parse_expr();
+        let yes = parse_contract_arm();
+        let _else = expect(6, "`else`");
+        let mut no: u64 = 0;
+        if peek_k() == 5 {
+            no = parse_unary();
+        } else {
+            no = parse_contract_arm();
+        }
+        return new_node(25, tok, cond, yes, no);
     }
     if k != 9 && k != 10 && k != 19 && k != 21 && k != 22 && k != 30 && k != 39 {
         refuse_expected("an expression");
@@ -560,7 +582,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
                 }
             }
             let _lb = expect(32, "`{`");
+            State[0].pure_ctx = 1;
             let conditions = parse_list(33, "`,` or `}`");
+            State[0].pure_ctx = 0;
             if k == 14 {
                 seen_req = true;
                 req_head = conditions;

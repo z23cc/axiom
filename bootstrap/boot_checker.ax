@@ -389,7 +389,7 @@ fn check_pure(nid: u64)
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
-    if ctx == 1 && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 9 || k == 24) {
+    if ctx == 1 && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 9 || k == 24 || k == 25) {
         refuse_kind(AstNodes[nid].tok, k, " in a contract is not in the self-hosted subset");
     }
     if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {
@@ -424,6 +424,12 @@ fn expr_type(nid: u64) -> u64
     }
     if k == 3 {
         return check_operator(nid);
+    }
+    if k == 25 {
+        check_expr_type(AstNodes[nid].a, 3);
+        check_expr_type(AstNodes[nid].b, 3);
+        check_expr_type(AstNodes[nid].c, 3);
+        return 3;
     }
     if k == 6 {
         check_expr_type(AstNodes[nid].a, 3);

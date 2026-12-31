@@ -191,6 +191,15 @@ fn x64_expr(nid: u64)
         x64_expr(AstNodes[nid].a);
         put2(72, 131); // XOR RAX, 1
         put2(240, 1);
+    } else if k == 25 {
+        x64_expr(AstNodes[nid].a);
+        let to_else = x64_jump_if(132);
+        x64_expr(AstNodes[nid].b);
+        put(233);
+        let to_end = x64_hole();
+        x64_patch_here(to_else);
+        x64_expr(AstNodes[nid].c);
+        x64_patch_here(to_end);
     } else if k == 3 {
         let op = AstNodes[nid].a;
         x64_expr(AstNodes[nid].b);

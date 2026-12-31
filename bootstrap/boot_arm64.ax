@@ -256,6 +256,13 @@ fn a64_expr(nid: u64)
         // EOR X0, X0, #1
         a64_expr(AstNodes[nid].a);
         let _e = a64(3527409664);
+    } else if k == 25 {
+        let to_else = a64_branch_false(AstNodes[nid].a);
+        a64_expr(AstNodes[nid].b);
+        let to_end = a64(335544320);
+        a64_patch(to_else);
+        a64_expr(AstNodes[nid].c);
+        A64Words[to_end].insn += A64Words.len() - to_end;
     } else if k == 3 {
         let op = AstNodes[nid].a;
         if op == 70 || op == 71 {
