@@ -55,7 +55,7 @@ pub(super) fn is_container_store_arg(
 
 impl InterprocInfo {
     pub(super) fn is_vec_resource(&self, ty: &TypeExpr) -> bool {
-        matches!(self.resolve_ty(ty), TypeExpr::Named(n) if self.vec_resources.contains(n))
+        matches!(self.resolve_ty(ty), TypeExpr::Named(n) if self.vec_resources.contains(n) || self.row_holders.contains(n))
     }
 
     pub(super) fn resource_element(&self, ty: &TypeExpr) -> Option<TypeExpr> {

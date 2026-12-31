@@ -109,17 +109,20 @@ impl InterprocInfo {
     /// Whether a map or row vector can drop the value of `e` while
     /// somebody still uses `e`.
     pub(super) fn reads_owned_element(&self, e: &Expr, types: &BTreeMap<String, TypeExpr>) -> bool {
+        let owns_rows = |ty: &TypeExpr| {
+            crate::verify::expr_ty::owns_vector_rows(ty)
+                || self.resource_element(ty).is_some_and(|elem| {
+                    matches!(self.resolve_ty(&elem), TypeExpr::Named(n) if self.row_holders.contains(n))
+                })
+        };
         let drops_elements = |ty: Option<&TypeExpr>| {
             let kind = ty.and_then(|ty| self.kind_from_type(ty));
-            matches!(kind, Some(OwnedKind::Map | OwnedKind::StrMap))
-                || ty.is_some_and(crate::verify::expr_ty::owns_vector_rows)
+            matches!(kind, Some(OwnedKind::Map | OwnedKind::StrMap)) || ty.is_some_and(owns_rows)
         };
         let tail =
             |blk: &Block| (blk.tail.as_deref()).is_some_and(|e| self.reads_owned_element(e, types));
         match peel_transparent(e) {
-            Expr::TableIndex { table, .. } => types
-                .get(table)
-                .is_some_and(crate::verify::expr_ty::owns_vector_rows),
+            Expr::TableIndex { table, .. } => types.get(table).is_some_and(owns_rows),
             Expr::MethodCall {
                 receiver, method, ..
             } => reads_element(method) && drops_elements(types.get(receiver)),
@@ -243,15 +246,18 @@ impl Scope<'_, '_> {
         types.any(|ty| self.has_container(ty))
     }
 
-    /// Whether `e` reads a container that belongs to one of `names`.
+    /// Whether changing one of `names` could invalidate a container read by `e`.
     fn reads_any(&self, e: &Expr, names: &BTreeSet<String>) -> bool {
+        if names.is_empty() {
+            return false;
+        }
         let reads_owner =
             || is_place(peel_transparent(e)) || self.provenance(e) == Provenance::Borrowed;
         let mut used = BTreeSet::new();
-        if !names.is_empty() {
-            collect_all_vars_in_expr(e, &mut used);
-        }
-        !used.is_disjoint(names)
+        collect_all_vars_in_expr(e, &mut used);
+        // A later argument can replace the slot through another name for
+        // the same container. The element needs its own share across the call.
+        (!used.is_disjoint(names) || self.pass.ip.reads_owned_element(e, &self.vars.types))
             && reads_owner()
             && self.ty(e).is_some_and(|ty| self.has_container(&ty))
     }

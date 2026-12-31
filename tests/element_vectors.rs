@@ -201,6 +201,80 @@ fn main() -> u64 {{ 1 }}",
     }
 }
 
+const BAGS: &str = "module bags
+struct Bag { tag: u64, row: Vec<u64>, tail: u64 }
+fn bag(x: u64) -> Bag { new Bag { row: [x, x + 1], tail: x + 2, tag: x } }
+fn digits(b: Bag) -> u64 { b.tag * 100 + b.row.get(1) * 10 + b.tail }
+";
+
+#[test]
+fn vector_row_ownership_after_replacement() {
+    let source = BAGS.to_owned()
+        + "fn turns(n: u64) -> u64 {
+    let mut s = 0;
+    for i in 0..n {
+        let mut v = Vec<Bag>.with_capacity(1);
+        v.push(bag(i));
+        v.push(bag(2));
+        v.push(bag(i + 1));
+        v.set(0, bag(4));
+        v[2] = bag(6);
+        s += digits(v[0]) * 1000000 + digits(v.get(1)) * 1000 + digits(v[2]);
+    }
+    s
+}
+fn main() -> u64 uses { Mem } {
+    let before = Mem.live_allocs();
+    let value = turns(20);
+    value * 1000 + Mem.live_allocs() - before
+}";
+    // Each turn reads 456, 234 and 678 and releases all five rows.
+    runs(&source, ALL, "9124693560000");
+}
+
+#[test]
+fn vector_row_ownership_through_aliases() {
+    let source = BAGS.to_owned()
+        + "struct Outer { inner: Bag }
+fn outer(x: u64) -> Outer { new Outer { inner: bag(x) } }
+fn snapshot_and_alias() -> u64 {
+    let mut v = [outer(1), outer(2)];
+    let w = v;
+    let mut s = 0;
+    for b in v {
+        if s == 0 { v[1] = outer(4); }
+        s = s * 10 + b.inner.row.get(1);
+    }
+    v.set(0, outer(6));
+    s * 100 + w[0].inner.row.get(1) * 10 + w[1].inner.row.get(1)
+}
+fn main() -> u64 uses { Mem } {
+    let before = Mem.live_allocs();
+    let value = snapshot_and_alias();
+    value * 100 + Mem.live_allocs() - before
+}";
+    // The loop sees the original rows (2, 3), while w sees both replacements (7, 5).
+    runs(&source, ALL, "237500");
+}
+
+#[test]
+fn vector_row_ownership_when_a_later_argument_replaces_an_aliased_element() {
+    let source = BAGS.to_owned()
+        + "fn replace(mut v: Vec<Bag>) -> u64 { v.set(0, bag(4)); 2 }
+fn read(b: Bag, t: u64) -> u64 { b.row.get(1) * 10 + t }
+fn run() -> u64 {
+    let mut v = [bag(1)];
+    let w = v;
+    read(w[0], replace(mut v))
+}
+fn main() -> u64 uses { Mem } {
+    let before = Mem.live_allocs();
+    let value = run();
+    value * 1000 + Mem.live_allocs() - before
+}";
+    runs(&source, ALL, "22000");
+}
+
 const ROWS: &str = "
 effect Ask { fn ask(x: Vec<u64>) -> Vec<u64>; }
 struct Bag { row: Vec<u64> }

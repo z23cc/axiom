@@ -117,6 +117,8 @@ pub(super) struct InterprocInfo {
     pub(super) declared_types: DeclaredTypes,
     /// Element types moved into a vector that invokes their drop function or field glue.
     pub(super) vec_resources: BTreeSet<String>,
+    /// Structs whose only owned fields are plain vector rows, shared on element reads.
+    pub(super) row_holders: BTreeSet<String>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
     /// `(type_name, method_name)` -> `take` flags for arguments AFTER optional `self`.
     pub(super) impl_method_take_params: BTreeMap<(String, String), Vec<bool>>,
@@ -714,6 +716,25 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         }
     }
 
+    // A borrowed element can outlive replacement only if every owned leaf
+    // can be retained. Discover inner holders before their enclosing structs.
+    let mut row_holders = BTreeSet::new();
+    loop {
+        let before = row_holders.len();
+        for (name, fields) in &struct_drop_field_list {
+            if !explicit_drops.contains_key(name)
+                && fields.iter().all(|(_, ty, _)| {
+                    matches!(ty, TypeExpr::Named(n)
+                        if matches!(n.as_str(), "Vec" | "Vec<u64>") || row_holders.contains(n))
+                })
+            {
+                row_holders.insert(name.clone());
+            }
+        }
+        if row_holders.len() == before {
+            break;
+        }
+    }
     let vec_resources = structs
         .values()
         .filter(|s| {
@@ -736,6 +757,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         type_aliases,
         declared_types,
         vec_resources,
+        row_holders,
         fn_take_params,
         impl_method_take_params,
         static_methods,

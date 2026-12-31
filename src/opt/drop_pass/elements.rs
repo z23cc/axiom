@@ -59,6 +59,11 @@ fn set(of: Of, key: Of, new: Of) {
     let was = of.get(key);
     of.set(key, new);
     DROP(was);
+}
+fn snapshot(of: Of, key: Of, limit: Of) -> Of {
+    let copy = of.slice(key, limit);
+    for i in 0..copy.len() { let was = copy.get(i); KEEP(was); }
+    copy
 }";
 
 const CHANNEL: &str = "
@@ -145,6 +150,11 @@ impl Elements<'_> {
         let action = match method {
             "__drop" => "end",
             "set" | "set_unchecked" if source == VECTOR => "set",
+            // A mutating for-in loop copies the vector words. Its snapshot needs
+            // a share of each row before the loop can replace any original.
+            "slice" if source == VECTOR && self.ip.row_holders.contains(&self.type_name(&elem)) => {
+                "snapshot"
+            }
             "set" | "remove" | "clear" if source == MAP => method,
             _ => return None,
         };
@@ -154,12 +164,16 @@ impl Elements<'_> {
             for param in &mut f.params {
                 param.ty = match param.name.as_str() {
                     "of" => of.clone(),
-                    "key" => key.clone(),
+                    "key" | "limit" => key.clone(),
                     _ => elem.clone(),
                 };
             }
             // The map that a value of the map has in itself drops its values, too.
             let dropped = match kind {
+                _ if action == "snapshot" => {
+                    f.ret_ty = of.clone();
+                    self.parts_of(&self.type_name(&elem), "keep")
+                }
                 OwnedKind::Custom(nth) => self.ip.drop_fn_names[nth].clone(),
                 _ => self.function_for(&elem, "__drop").unwrap_or_default(),
             };
@@ -393,7 +407,9 @@ fn set_drops(blk: &mut Block, elem: &TypeExpr, dropped: &str) {
             Stmt::ExprStmt { expr, .. } => {
                 let span = expr.span();
                 match expr {
-                    Expr::Call { callee, .. } if callee == "DROP" && !dropped.is_empty() => {
+                    Expr::Call { callee, .. }
+                        if matches!(callee.as_str(), "DROP" | "KEEP") && !dropped.is_empty() =>
+                    {
                         *callee = dropped.to_string();
                     }
                     Expr::Call { callee, .. } if callee == "DROP" => {
