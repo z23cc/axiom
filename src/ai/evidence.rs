@@ -4,6 +4,7 @@
 use crate::acp::FullCheckReport;
 use crate::ast::*;
 use crate::fmt;
+use crate::fuzzer::FuzzReport;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_expr_str;
 use crate::runtime::Interpreter;
@@ -70,6 +71,84 @@ pub(crate) fn module_verified(report: &FullCheckReport) -> bool {
     report.allows_codegen()
         && report.tier0.holes.is_empty()
         && report.tier1.iter().any(proof_complete)
+}
+
+/// The number of inputs that a function ran on, without the ones that `requires` rejects.
+pub(crate) fn fuzz_executed(report: &FuzzReport) -> u64 {
+    report.functions.iter().map(|f| f.executed).sum()
+}
+
+/// What the `test` blocks of a module show.
+#[derive(Default)]
+pub(crate) struct TestRun {
+    pub total: usize,
+    /// The tests that ran to their end and check something.
+    pub passed: Vec<String>,
+    /// The tests that ran to their end and check nothing. They show nothing.
+    pub empty: Vec<String>,
+    pub failures: Vec<String>,
+}
+
+impl TestRun {
+    pub fn summary(&self) -> String {
+        if self.total == 0 {
+            return "tests: there is none".into();
+        }
+        let mut text = format!("tests: {}/{} passed", self.passed.len(), self.total);
+        if !self.empty.is_empty() {
+            text += &format!("; without a check: {}", self.empty.join(", "));
+        }
+        text
+    }
+}
+
+pub(crate) fn run_tests(module: &Module) -> TestRun {
+    let mut run = TestRun::default();
+    for item in &module.items {
+        let Item::Test(test) = item else { continue };
+        run.total += 1;
+        let name = format!("`{}`", test.name);
+        match Interpreter::new(module, 0xA10_7E57).run_test(test) {
+            Ok(()) if checks_something(module, &test.body) => run.passed.push(name),
+            Ok(()) => run.empty.push(name),
+            Err(fault) => {
+                let why = fault.display();
+                run.failures.push(format!("test {name} failed: {why}"));
+            }
+        }
+    }
+    run
+}
+
+/// Whether `body` can reach an assertion, or a function with an `ensures`, which a call checks.
+fn checks_something(module: &Module, body: &Block) -> bool {
+    let mut calls = BTreeSet::new();
+    collect_block_calls(body, &mut calls);
+    let mut seen = BTreeSet::new();
+    while let Some(call) = calls.pop_first() {
+        if call == "fn:assert" || call == "fn:assert_eq" {
+            return true;
+        }
+        if !seen.insert(call.clone()) {
+            continue;
+        }
+        let called = module.items.iter().flat_map(|item| match item {
+            Item::Fn(f) if call.strip_prefix("fn:") == Some(&f.name) => vec![f],
+            Item::Impl(im) => {
+                let name = call.strip_prefix("method:");
+                let methods = im.methods.iter();
+                methods.filter(|f| name == Some(&f.name)).collect()
+            }
+            _ => Vec::new(),
+        });
+        for f in called {
+            if !f.ensures.is_empty() {
+                return true;
+            }
+            collect_block_calls(&f.body, &mut calls);
+        }
+    }
+    false
 }
 
 /// The proof of `fn_name`, also of the operations and calls in a function without a contract.

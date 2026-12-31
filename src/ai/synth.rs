@@ -7,7 +7,7 @@
 //!      synthesizes a Z3-proven, test-passing implementation automatically.
 
 use crate::acp;
-use crate::ai::evidence::proof_complete;
+use crate::ai::evidence::{proof_complete, run_tests};
 use crate::ast::*;
 use crate::autofix::auto_fix_source;
 use crate::fmt;
@@ -518,28 +518,18 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
     }
 
     // Final full verification & test execution
-    let mut tests_total = 0usize;
-    let mut tests_passed = 0usize;
-    for it in &module.items {
-        if let Item::Test(t) = it {
-            tests_total += 1;
-            let mut interp = Interpreter::new(&module, 42);
-            if interp.run_test(t).is_ok() {
-                tests_passed += 1;
-            }
-        }
-    }
+    let tests = run_tests(&module);
     let final_rep = acp::analyze_source(&current_src)?;
     let fully_proven = !final_rep.tier0.has_errors()
         && final_rep.tier0.holes.is_empty()
-        && tests_passed == tests_total
+        && tests.failures.is_empty()
         && module_proven(&module, &final_rep.tier1);
 
     Ok(SynthReport {
         synthesized_source: current_src,
         synthesized_fns,
-        tests_passed,
-        tests_total,
+        tests_passed: tests.passed.len(),
+        tests_total: tests.total,
         fully_proven,
         notes,
     })

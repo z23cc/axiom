@@ -9,14 +9,13 @@
 //! Certificate Metadata in a single closed-loop call.
 
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence::{error_count, proof_complete};
+use crate::ai::evidence::{error_count, fuzz_executed, proof_complete, run_tests, TestRun};
 use crate::ast::{Item, Module};
 use crate::autofix::auto_fix_source;
 use crate::fuzzer::{fuzz_module, FuzzStatus};
 use crate::json;
 use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
-use crate::runtime::Interpreter;
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
@@ -488,6 +487,7 @@ pub struct VerifyLoopReport {
     pub z3_failed_fns: Vec<String>,
     pub tests_passed: usize,
     pub tests_total: usize,
+    /// The fuzzer ran at least one function, and every one of them passed.
     pub fuzz_passed: bool,
     pub fuzz_total_execs: u64,
     pub fuzz_failures: usize,
@@ -572,49 +572,45 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     ));
 
     // Phase 4: Embedded `test "..."` execution
-    let mut tests_passed = 0usize;
-    let mut tests_total = 0usize;
-    if tier0_errors == 0 {
-        for item in &module.items {
-            if let Item::Test(t) = item {
-                tests_total += 1;
-                let mut interp = Interpreter::new(&module, 0xA10_7E57);
-                if interp.run_test(t).is_ok() {
-                    tests_passed += 1;
-                }
-            }
-        }
-    }
-    phases.push(format!("tests: {}/{} passed", tests_passed, tests_total));
+    let tests = if tier0_errors == 0 {
+        let tests = run_tests(&module);
+        phases.push(tests.summary());
+        phases.extend(tests.failures.iter().cloned());
+        tests
+    } else {
+        phases.push("tests: skipped".into());
+        TestRun::default()
+    };
 
     // Phase 5: In-process `--jit` Concolic Fuzzer on all contract-bearing functions
-    let (fuzz_passed, fuzz_total_execs, fuzz_failures) =
-        if tier0_errors == 0 && z3_failed_fns.is_empty() && fuzz_iters > 0 {
-            let frep = fuzz_module(&module, None, fuzz_iters);
-            let fails = frep
-                .functions
-                .iter()
-                .filter(|f| f.finding.is_some())
-                .count();
-            phases.push(format!(
-                "concolic_fuzz: {} execs across {} fn(s), {} failure(s)",
-                frep.total_iterations,
-                frep.functions.len(),
-                fails
-            ));
-            for f in frep.with_status(FuzzStatus::Inconclusive) {
-                let reason = f.reason.as_deref().unwrap_or_default();
-                phases.push(format!(
-                    "concolic_fuzz: `{}` INCONCLUSIVE: {reason}",
-                    f.fn_name
-                ));
-            }
-            let passed = !frep.found_bug() && frep.unchecked(&report.tier1).is_empty();
-            (passed, frep.total_iterations, fails)
+    let mut fuzz_passed = false;
+    let mut fuzz_refutes = false;
+    let mut fuzz_total_execs = 0;
+    let mut fuzz_failures = 0;
+    if tier0_errors == 0 && z3_failed_fns.is_empty() && fuzz_iters > 0 {
+        let frep = fuzz_module(&module, None, fuzz_iters);
+        fuzz_failures = frep.with_status(FuzzStatus::Failed).count();
+        fuzz_total_execs = fuzz_executed(&frep);
+        if frep.functions.is_empty() {
+            phases.push("concolic_fuzz: nothing to check, no function has an `ensures`".into());
         } else {
-            phases.push("concolic_fuzz: skipped".into());
-            (tier0_errors == 0 && z3_failed_fns.is_empty(), 0, 0)
-        };
+            phases.push(format!(
+                "concolic_fuzz: {fuzz_total_execs} execs across {} fn(s), {fuzz_failures} failure(s)",
+                frep.functions.len()
+            ));
+        }
+        for f in frep.with_status(FuzzStatus::Inconclusive) {
+            let reason = f.reason.as_deref().unwrap_or_default();
+            phases.push(format!(
+                "concolic_fuzz: `{}` INCONCLUSIVE: {reason}",
+                f.fn_name
+            ));
+        }
+        fuzz_passed = frep.all_passed;
+        fuzz_refutes = frep.found_bug() || !frep.unchecked(&report.tier1).is_empty();
+    } else {
+        phases.push("concolic_fuzz: skipped".into());
+    }
 
     // Phase 6: AI Performance Oracle
     let perf = explain_module_perf(&module);
@@ -632,12 +628,12 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     // Phase 7: Proof-Carrying Certificate Metadata
     let csg_merkle_root = compute_csg_merkle_root(&report);
     let capabilities_allowed = collect_module_capabilities(&module);
-    let evidence = report.tier1.iter().any(proof_complete) || tests_passed > 0;
+    let evidence = report.tier1.iter().any(proof_complete) || !tests.passed.is_empty();
     let failed = tier0_errors > 0
         || !report.tier0.holes.is_empty()
         || !z3_failed_fns.is_empty()
-        || tests_passed < tests_total
-        || !fuzz_passed;
+        || !tests.failures.is_empty()
+        || fuzz_refutes;
 
     Ok(VerifyLoopReport {
         module_name: module.name,
@@ -650,8 +646,8 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
         tier0_errors,
         z3_proven_fns,
         z3_failed_fns,
-        tests_passed,
-        tests_total,
+        tests_passed: tests.passed.len(),
+        tests_total: tests.total,
         fuzz_passed,
         fuzz_total_execs,
         fuzz_failures,
@@ -696,7 +692,7 @@ pub fn render_verify_loop_human(rep: &VerifyLoopReport) -> String {
         if rep.passed {
             "✓ ALL VERIFIED & PROOF-READY"
         } else if !rep.failed {
-            "○ NOTHING VERIFIED: no function has a proof and no test ran"
+            "○ NOTHING VERIFIED: no function has a proof and no test checks anything"
         } else {
             "✗ VERIFICATION FAILED"
         }

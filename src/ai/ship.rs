@@ -14,7 +14,7 @@
 //!    capabilities, and exact AI token savings vs scanning the whole repo.
 
 use crate::acp;
-use crate::ai::evidence::{error_count, module_verified};
+use crate::ai::evidence::{error_count, fuzz_executed, module_verified, run_tests};
 use crate::ast::*;
 use crate::autofix::auto_fix_source;
 use crate::cert::{embed_proof_certificate, verify_proof_binary};
@@ -25,9 +25,9 @@ use crate::fuzzer::{fuzz_module, FuzzStatus};
 use crate::json;
 use crate::parser::parse_module;
 use crate::rewrite::files_that_can_call;
-use crate::runtime::Interpreter;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -61,27 +61,6 @@ pub struct ShipReport {
 
 fn module_has_holes(m: &Module) -> bool {
     !acp::analyze_module(m).tier0.holes.is_empty()
-}
-
-fn run_module_tests(m: &Module) -> (usize, usize, Option<String>) {
-    let mut passed = 0usize;
-    let mut total = 0usize;
-    let mut first_err = None;
-    for item in &m.items {
-        if let Item::Test(t) = item {
-            total += 1;
-            let mut interp = Interpreter::new(m, 0xA10_0001);
-            match interp.run_test(t) {
-                Ok(()) => passed += 1,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(format!("test `{}` failed: {}", t.name, e.display()));
-                    }
-                }
-            }
-        }
-    }
-    (passed, total, first_err)
 }
 
 fn compile_native_target(
@@ -153,6 +132,7 @@ pub fn ship_project(
     })?;
     let mut report = acp::analyze_module(&cur_mod);
 
+    let fuzz_executions = Cell::new(0);
     let failed_early = |err: String,
                         cur_mod: &Module,
                         cur_src: String,
@@ -179,7 +159,7 @@ pub fn ship_project(
             obligations_checked: report.tier1.iter().map(|v| v.obligations_checked).sum(),
             tests_passed,
             tests_total,
-            fuzz_iters,
+            fuzz_iters: fuzz_executions.get(),
             cert_valid: false,
             binary_sha256: String::new(),
             cert_sha256: String::new(),
@@ -229,7 +209,7 @@ pub fn ship_project(
 
     // Stage 3: Concolic `--jit` Fuzzer. Only the author knows the right value for a counterexample.
     let frep = fuzz_module(&cur_mod, None, fuzz_iters);
-    let total_fuzz_iters = frep.total_iterations;
+    fuzz_executions.set(fuzz_executed(&frep));
     if frep.found_bug() {
         let findings: Vec<String> = frep
             .functions
@@ -252,10 +232,15 @@ pub fn ship_project(
             0,
         ));
     }
-    stages.push(format!(
-        "fuzz: {} iters clean ({:.0} exec/s)",
-        frep.total_iterations, frep.overall_execs_per_sec
-    ));
+    stages.push(if frep.functions.is_empty() {
+        "fuzz: nothing to check, no function has an `ensures`".into()
+    } else {
+        let speed = frep.overall_execs_per_sec;
+        format!(
+            "fuzz: {} iters clean ({speed:.0} exec/s)",
+            fuzz_executions.get()
+        )
+    });
     for f in frep.with_status(FuzzStatus::Inconclusive) {
         let reason = f.reason.as_deref().unwrap_or_default();
         stages.push(format!("fuzz: `{}` INCONCLUSIVE: {reason}", f.fn_name));
@@ -290,11 +275,12 @@ pub fn ship_project(
             0,
         ));
     }
-    let (tests_passed, tests_total, test_err) = run_module_tests(&cur_mod);
-    if let Some(te) = test_err {
-        stages.push(format!("tests: FAILED ({}/{})", tests_passed, tests_total));
+    let tests = run_tests(&cur_mod);
+    let (tests_passed, tests_total) = (tests.passed.len(), tests.total);
+    stages.push(tests.summary());
+    if let Some(failure) = tests.failures.first() {
         return Ok(failed_early(
-            te,
+            failure.clone(),
             &cur_mod,
             cur_src,
             &report,
@@ -303,10 +289,9 @@ pub fn ship_project(
             tests_total,
         ));
     }
-    stages.push(format!("tests: {}/{} passed", tests_passed, tests_total));
     if tests_passed == 0 && !module_verified(&report) {
         return Ok(failed_early(
-            "nothing shows that the program is right: it has no contract with a proof and no test"
+            "nothing shows that the program is right: it has no contract with a proof and no test that checks something"
                 .into(),
             &cur_mod,
             cur_src,
@@ -353,7 +338,7 @@ pub fn ship_project(
         obligations_checked: cert.obligations_checked,
         tests_passed,
         tests_total,
-        fuzz_iters: total_fuzz_iters,
+        fuzz_iters: fuzz_executions.get(),
         cert_valid: verify.valid,
         binary_sha256: cert.binary_sha256,
         cert_sha256: cert.cert_sha256,

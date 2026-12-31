@@ -100,8 +100,9 @@ pub struct DiffFuzzReport {
 }
 
 impl DiffFuzzReport {
+    /// Whether at least one program ran, and all of them passed.
     pub fn all_clean(&self) -> bool {
-        self.divergences.is_empty() && self.programs_tested == self.programs_passed
+        self.programs_tested > 0 && self.programs_tested == self.programs_passed
     }
 }
 
