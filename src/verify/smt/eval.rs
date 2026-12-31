@@ -3,6 +3,29 @@
 use super::*;
 use crate::verify::expr_ty::{vec_elem_ty, view_receiver, TryKind};
 
+// Fold only closed expressions whose every intermediate is identical in the
+// signed and unsigned word domains. Never evaluate calls in the verifier.
+fn comptime_word(expr: &Expr) -> Option<i64> {
+    let n = match expr {
+        Expr::IntLit(n, _) => i64::try_from(*n).ok()?,
+        Expr::Comptime { expr, .. } => return comptime_word(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let a = comptime_word(lhs)?;
+            let b = comptime_word(rhs)?;
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                BinOp::Mod => a.checked_rem(b),
+                _ => None,
+            }?
+        }
+        _ => return None,
+    };
+    (n >= 0).then_some(n)
+}
+
 pub(super) fn u64_domain(term: &str) -> String {
     format!("(and (>= {term} 0) (<= {term} {U64_MAX_STR}))")
 }
@@ -1517,6 +1540,15 @@ impl<'a> SmtBuilder<'a> {
         initial: &SymState,
     ) -> Option<SymVal> {
         match expr {
+            Expr::Comptime { expr: inner, span } => {
+                let Some(n) = comptime_word(inner) else {
+                    self.unsupported_reason = Some(
+                        "comptime outside closed word arithmetic requires Tier 2 simulation".into(),
+                    );
+                    return None;
+                };
+                self.eval_expr(&Expr::IntLit(n.into(), *span), state, initial)
+            }
             Expr::IntLit(v, _) => {
                 // Out-of-word literals have different interpretations across
                 // execution engines. This does not bound arithmetic in contracts.
