@@ -20,7 +20,9 @@ use crate::fmt;
 use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
-use crate::opt::generic_types::{alias_cycles, subst_type_expr, unify_type_params};
+use crate::opt::generic_types::{
+    alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view,
+};
 use crate::verify::effects::CallGraph;
 use crate::verify::expr_ty::{builtin_method_ty, closure_sig};
 pub(crate) use arenas::unsafe_arenas;
@@ -193,6 +195,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
     if !diagnostics.is_empty() {
         return CheckResult::stopped(diagnostics);
     }
+    let m = &*with_labels_in_view(m);
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
         let GenericFns {

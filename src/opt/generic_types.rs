@@ -21,6 +21,7 @@
 use crate::ast::*;
 use crate::opt::generic_growth::endless_growth;
 use crate::opt::walk::each_enum;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn has_generic_adts(m: &Module) -> bool {
@@ -1076,6 +1077,22 @@ pub(crate) fn unlabelled(ty: &TypeExpr) -> TypeExpr {
     }
 }
 
+/// `m` with `Secret<owner, str>` in the place of each alias of it, and the same for every other
+/// type that holds a label. The rules for labels look at the type and not behind its name.
+pub(crate) fn with_labels_in_view(m: &Module) -> Cow<'_, Module> {
+    let mut aliases = Aliases::of(m);
+    aliases.targets.retain(|_, ty| {
+        let text = ty.display();
+        text.contains("Secret<") || text.contains("Tainted<")
+    });
+    if aliases.len() == 0 {
+        return Cow::Borrowed(m);
+    }
+    let mut m = m.clone();
+    map_module_types(&mut m, &aliases);
+    Cow::Owned(m)
+}
+
 /// Takes `Secret` and `Tainted` out of every type written in `m`, and `taint(e)` and the like out
 /// of every expression. Only the checker uses them. A value holds no trace of them, so that
 /// `Map<Tainted<str>, u64>` must run as `Map<str, u64>` does, and `taint(v)` must move `v`.
@@ -1127,7 +1144,7 @@ pub(crate) fn alias_cycles(m: &Module) -> Vec<Vec<&RefinementTypeDef>> {
 
 /// Tells the types in `Base<..>` from the other names there. A variant or an owner may have the
 /// name of an alias, as in `type Open = Conn<Open>`, and does not stand for it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Brackets {
     generic_types: BTreeSet<String>,
     /// The enums without type parameters. `Conn` is one if `type Open = Conn<Open>` is in the
@@ -1278,7 +1295,7 @@ impl<'m> AliasSearch<'m> {
 
 /// The type behind every alias of a module. An alias may name another one. One that is defined
 /// by itself has no such type, so it is left out.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Aliases {
     targets: BTreeMap<String, TypeExpr>,
     brackets: Brackets,
@@ -1337,6 +1354,10 @@ impl Aliases {
                 if let Some(target) = self.target(n) {
                     return target.clone();
                 }
+                if let Some((params, ret)) = ty.parse_fn_type() {
+                    let params: Vec<_> = params.iter().map(|p| self.expand(p)).collect();
+                    return TypeExpr::fn_type(&params, &self.expand(&ret));
+                }
                 let Some((base, args)) = parse_generic_inst_str(n) else {
                     return ty.clone();
                 };
@@ -1371,6 +1392,29 @@ pub(super) trait Rewrite {
 
     /// Called before the types in `e`.
     fn expr(&self, _e: &mut Expr) {}
+
+    /// What to use instead in a definition with these type parameters.
+    fn inside(&self, _type_params: &[String]) -> Option<Box<dyn Rewrite>> {
+        None
+    }
+}
+
+/// A type parameter hides the alias with its name.
+impl Rewrite for Aliases {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr {
+        self.expand(ty)
+    }
+
+    fn inside(&self, type_params: &[String]) -> Option<Box<dyn Rewrite>> {
+        if !type_params.iter().any(|p| self.targets.contains_key(p)) {
+            return None;
+        }
+        let mut visible = self.clone();
+        visible
+            .targets
+            .retain(|name, _| !type_params.contains(name));
+        Some(Box::new(visible))
+    }
 }
 
 impl<F: Fn(&TypeExpr) -> TypeExpr> Rewrite for F {
@@ -1385,17 +1429,27 @@ type TypeMap<'a> = &'a dyn Rewrite;
 pub(super) fn map_module_types(m: &mut Module, subst: TypeMap<'_>) {
     let map = |ty: &mut TypeExpr| *ty = subst.ty(ty);
     let map_params = |params: &mut Vec<Param>| params.iter_mut().for_each(|p| map(&mut p.ty));
-    let map_fields = |fs: &mut Vec<FieldDef>| fs.iter_mut().for_each(|f| map(&mut f.ty));
+    let map_fields = |fs: &mut Vec<FieldDef>, subst: TypeMap<'_>| {
+        fs.iter_mut().for_each(|f| f.ty = subst.ty(&f.ty));
+    };
     for item in &mut m.items {
         match item {
             Item::Fn(f) => map_fn_types(f, subst),
-            Item::Impl(im) => im.methods.iter_mut().for_each(|f| map_fn_types(f, subst)),
+            Item::Impl(im) => {
+                let own = subst.inside(&im.type_params);
+                let subst = own.as_deref().unwrap_or(subst);
+                im.methods.iter_mut().for_each(|f| map_fn_types(f, subst));
+            }
             Item::Test(t) => subst_block_types(&mut t.body, subst),
-            Item::Struct(s) => map_fields(&mut s.fields),
-            Item::Table(t) => map_fields(&mut t.fields),
+            Item::Struct(s) => {
+                let own = subst.inside(&s.type_params);
+                map_fields(&mut s.fields, own.as_deref().unwrap_or(subst));
+            }
+            Item::Table(t) => map_fields(&mut t.fields, subst),
             Item::Typestate(ts) => {
+                let own = subst.inside(&ts.type_params);
                 for v in &mut ts.variants {
-                    map_fields(&mut v.fields);
+                    map_fields(&mut v.fields, own.as_deref().unwrap_or(subst));
                 }
             }
             Item::ExternFn(f) => {
@@ -1421,6 +1475,8 @@ pub(super) fn map_module_types(m: &mut Module, subst: TypeMap<'_>) {
 
 /// Replaces every type written in `f`.
 pub(super) fn map_fn_types(f: &mut FnDef, subst: TypeMap<'_>) {
+    let own = subst.inside(&f.type_params);
+    let subst = own.as_deref().unwrap_or(subst);
     for p in &mut f.params {
         p.ty = subst.ty(&p.ty);
     }
