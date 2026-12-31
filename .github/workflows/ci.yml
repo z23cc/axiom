@@ -42,7 +42,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Check runnable API documentation
-        run: cargo run --locked --bin axiom -- doc examples/devtools.ax --test
+        run: |
+          cargo run --locked --bin axiom -- doc examples/devtools.ax --test --deny-missing-docs
+          target/debug/axiom doc --stdlib --test --deny-missing-docs -o target/stdlib
       - name: Check offline evaluation and evidence reporting
         run: |
           python3 -B -m unittest discover -s bench/ai

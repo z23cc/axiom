@@ -1,7 +1,16 @@
 module std_compact;
 
+/// An unsigned byte represented by a u64 constrained to 0 through 255.
+/// ```axiom
+/// let channel: u8 = 255;
+/// assert_eq(channel, 255);
+/// ```
 type u8 = u64 where self <= 255;
+/// An unsigned integer restricted to the inclusive range 0 through 65,535.
 type u16 = u64 where self <= 65535;
+/// An unsigned integer restricted to the inclusive range 0 through 4,294,967,295.
 type u32 = u64 where self <= 4294967295;
+/// A signed integer restricted to the inclusive range −2,147,483,648 through 2,147,483,647.
 type i32 = i64 where self >= -2147483648 && self <= 2147483647;
+/// An alias for f64 with no additional range constraint.
 type f32 = f64;

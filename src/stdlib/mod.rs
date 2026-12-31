@@ -18,24 +18,27 @@ use std::{
     },
 };
 
+pub(crate) const MODULES: &[(&str, &str)] = &[
+    ("std_bytes", include_str!("std_bytes.ax")),
+    ("std_codec", include_str!("std_codec.ax")),
+    ("std_collections", include_str!("std_collections.ax")),
+    ("std_compact", include_str!("std_compact.ax")),
+    ("std_ffi", include_str!("std_ffi.ax")),
+    ("std_gguf", include_str!("std_gguf.ax")),
+    ("std_http", include_str!("std_http.ax")),
+    ("std_json", include_str!("std_json.ax")),
+    ("std_json_value", include_str!("std_json_value.ax")),
+    ("std_kv", include_str!("std_kv.ax")),
+    ("std_math", include_str!("std_math.ax")),
+    ("std_result", include_str!("std_result.ax")),
+    ("std_tokenizer", include_str!("std_tokenizer.ax")),
+    ("std_tuple", include_str!("std_tuple.ax")),
+];
+
 pub(crate) fn module_source(name: &str) -> Option<&'static str> {
-    match name {
-        "std_ffi" => Some(include_str!("std_ffi.ax")),
-        "std_math" => Some(include_str!("std_math.ax")),
-        "std_collections" => Some(include_str!("std_collections.ax")),
-        "std_codec" => Some(include_str!("std_codec.ax")),
-        "std_bytes" => Some(include_str!("std_bytes.ax")),
-        "std_json_value" => Some(include_str!("std_json_value.ax")),
-        "std_json" => Some(include_str!("std_json.ax")),
-        "std_http" => Some(include_str!("std_http.ax")),
-        "std_gguf" => Some(include_str!("std_gguf.ax")),
-        "std_kv" => Some(include_str!("std_kv.ax")),
-        "std_tokenizer" => Some(include_str!("std_tokenizer.ax")),
-        "std_result" => Some(include_str!("std_result.ax")),
-        "std_compact" => Some(include_str!("std_compact.ax")),
-        "std_tuple" => Some(include_str!("std_tuple.ax")),
-        _ => None,
-    }
+    MODULES
+        .iter()
+        .find_map(|&(key, source)| (key == name).then_some(source))
 }
 
 pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_externs: bool) {

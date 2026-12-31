@@ -3,6 +3,41 @@
 Build the CLI and put it on your PATH as in the [quick start](../README.md).
 Try these commands from the repository root with [one module](../examples/devtools.ax).
 
+## Browse the built-in API
+
+```sh
+axiom doc --stdlib --test --deny-missing-docs -o target/stdlib
+```
+
+Open `target/stdlib/index.html` in a browser. The page works offline. Search
+matches all words across a declaration, its module, signature and comments.
+Press `/` for search or `Esc` to clear it. Select the declaration or method
+name to copy a permanent fragment from the address bar. With scripting turned
+off, the full reference and module navigation remain available.
+
+`--stdlib` uses the compiler's embedded modules, always shows the public API,
+and tests examples as a caller importing each module. It takes the place of
+the input path. When developing the library, rebuild the CLI after editing
+`src/stdlib/*.ax` before checking the reference.
+
+## Publish a project reference
+
+```sh
+axiom doc examples/devtools.ax --public-only --test --deny-missing-docs -o target/api
+```
+
+The generator follows the entry point's imports. The default project view
+includes private declarations. Use `--public-only` to omit private symbols,
+fields and methods. In a module with at least one explicit `pub`, unmarked
+top-level declarations are private. Otherwise only `priv` hides a declaration.
+Review the remaining prose and signatures before publishing.
+
+The summary counts named public declarations and methods, including trait
+methods. Each needs its own nonblank `///` comment for `--deny-missing-docs`.
+Tests, fields, variants and the enclosing `impl` block do not count separately.
+Failure lists missing names and locations and leaves the last generated page
+in place. Keep different versions in separate output directories.
+
 ## Check the examples in API docs
 
 ```sh
@@ -34,6 +69,32 @@ and executes their assertions. For example, change the first expected value
 to `3` and the command should fail. Contract verification applies to the
 implementation. A successful example demonstrates only the calls it made.
 Omit `--test` to generate the page without running examples.
+
+## Maintain a reference as the API changes
+
+Write the first sentence for someone choosing between similar calls. Describe
+units, inclusive or exclusive bounds, ownership changes and observable effects
+where relevant. State whether invalid input returns a sentinel, fails an
+assertion or needs a precondition. A signature alone rarely tells the reader
+what to do next.
+
+- Put each documented declaration on its own line. A comment on a trait or
+  implementation does not cover the methods inside it.
+- Use backticks for names and fenced `axiom` blocks for executable statements.
+  Other fence labels display code without running it. Use a separate block
+  for each independent example. The renderer escapes HTML and supports
+  inline code and fences, not the full Markdown language.
+- Include a normal case and a boundary case when the distinction matters.
+  The [clamp examples](../src/stdlib/std_math.ax) show how an inverted interval
+  differs from a value outside a valid interval.
+- Run both `--test` and `--deny-missing-docs` before publishing. The first checks
+  the examples present. The second checks that public declarations have text.
+  Neither measures the accuracy of prose or requires an example for every
+  symbol. Review those points alongside the implementation.
+- For a new embedded module, add it to `MODULES` in
+  [the library registry](../src/stdlib/mod.rs). Include at least one example
+  that works from an importing program. The Linux CI job builds this reference
+  from the same sources that ship in the CLI.
 
 ## Select tests and collect reports
 
