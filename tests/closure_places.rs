@@ -649,6 +649,70 @@ fn a_call_with_a_closure_runs_its_arguments_from_left_to_right() {
     }
 }
 
+/// Also on a path with `return`. Wasm cannot print, and does not count what is live.
+#[test]
+fn a_closure_and_an_arm_of_handle_drop_what_they_make() {
+    const MADE: &str = "effect Ask { fn get() -> u64; }
+        struct Track { id: u64 }
+        impl Drop for Track {
+            fn drop(self) uses { Console } { Console.print(2000 + self.id); }
+        }
+        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); Track { id: id } }
+        fn eat(take t: Track) -> u64 uses { Console } { Console.print(4000 + t.id); 0 }
+        fn two(a: u64, b: u64) -> u64 { a + b }
+        fn sum(v: Vec<u64>) -> u64 { let mut s: u64 = 0; for x in v { s += x; } s }";
+    for (body, lines, value) in [
+        // The last two digits are the vectors that are left.
+        (
+            "let live = Mem.live_allocs();
+             let f = |x| sum([x, 1]);
+             let r = f(4) + f(5);
+             r * 100 + Mem.live_allocs() - live",
+            &[][..],
+            "1100",
+        ),
+        (
+            "let live = Mem.live_allocs();
+             let r = handle two(Ask.get(), Ask.get()) with Ask { get() => sum([3, 1]), };
+             r * 100 + Mem.live_allocs() - live",
+            &[],
+            "800",
+        ),
+        (
+            "let f = |x| if x == 1 { let t = mk(x); return 7; } else { let t = mk(x); t.id + 1 };
+             let a = f(1); Console.print(a);
+             let b = f(2); Console.print(b);
+             a + b",
+            &["1001", "2001", "7", "1002", "2002", "3"],
+            "10",
+        ),
+        // The arm returns 9 to `two`.
+        (
+            "let c = true; let t = mk(1);
+             let r = handle two(Ask.get(), eat(take t)) with Ask {
+                 get() => (if c { return 9; } else { 1 }),
+             };
+             r",
+            &["1001", "4001", "2001"],
+            "9",
+        ),
+    ] {
+        let source =
+            format!("module m\n{MADE}\nfn main() -> u64 uses {{ Console, Mem }} {{ {body} }}");
+        for args in ALL {
+            let (out, _) = cli(&source, args, 0);
+            let printed: Vec<&str> = (out.lines())
+                .filter(|line| line.parse::<u64>().is_ok())
+                .collect();
+            assert_eq!(printed, lines, "{args:?}: {body}\n{out}");
+            assert!(
+                out.trim_end().ends_with(&format!(" {value}")),
+                "{args:?}: {body}\n{out}"
+            );
+        }
+    }
+}
+
 /// The compiler makes a function of each closure, which is not this one.
 #[test]
 fn a_function_can_have_the_name_that_a_closure_had_before() {
