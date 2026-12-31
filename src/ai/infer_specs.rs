@@ -869,25 +869,31 @@ pub(crate) fn project_inferred_specs_to_files(
     inferred: &mut [InferredClause],
 ) -> Result<BTreeMap<String, String>, String> {
     let mut updated_files = BTreeMap::new();
-    let pairs: Vec<(&FnDef, &FnDef)> = before
-        .items
-        .iter()
-        .zip(&after.items)
-        .filter_map(|pair| match pair {
-            (Item::Fn(old), Item::Fn(new)) if !same_meaning(old, new) => Some((old, new)),
-            _ => None,
-        })
-        .collect();
     for (mname, (path, src, module)) in files {
-        let prefix = format!("{mname}__");
+        let merged = before.items.iter().zip(&after.items);
+        // The merge keeps the order of the functions of a file.
+        let merged: Vec<(&FnDef, &FnDef)> = merged
+            .filter_map(|pair| match pair {
+                (Item::Fn(old), Item::Fn(new)) if old.origin_module.as_ref() == Some(mname) => {
+                    Some((old, new))
+                }
+                _ => None,
+            })
+            .collect();
         let mut wanted = module.clone();
-        for item in &mut wanted.items {
-            let Item::Fn(f) = item else { continue };
-            let merged = pairs.iter().find(|(old, _)| {
-                old.origin_module.as_deref() == Some(mname)
-                    && old.name.strip_prefix(&prefix).unwrap_or(&old.name) == f.name
-            });
-            let Some((old, new)) = merged else { continue };
+        let own = wanted.items.iter_mut().filter_map(|item| match item {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        });
+        let pairs: Vec<_> = own.zip(&merged).collect();
+        let functions: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(f, (old, _))| (old.name.clone(), f.name.clone()))
+            .collect();
+        for (f, (old, new)) in pairs {
+            if same_meaning(*old, *new) {
+                continue;
+            }
             if f.ensures_bind.is_none() {
                 f.ensures_bind.clone_from(&new.ensures_bind);
             }
@@ -897,7 +903,7 @@ pub(crate) fn project_inferred_specs_to_files(
                 let Ok(joined) = parse_expr_str(&shown.clause) else {
                     continue;
                 };
-                let own = in_own_module(joined.clone(), &prefix, &in_source);
+                let own = in_own_module(joined.clone(), &functions, &in_source);
                 if own != joined {
                     shown.clause = fmt::clause_source(&own);
                 }
@@ -905,14 +911,14 @@ pub(crate) fn project_inferred_specs_to_files(
             let added = |old: &[Expr], new: &[Expr]| -> Vec<Expr> {
                 let added = new.iter().skip(old.len()).cloned();
                 added
-                    .map(|e| in_own_module(e, &prefix, &in_source))
+                    .map(|e| in_own_module(e, &functions, &in_source))
                     .collect()
             };
             f.requires.extend(added(&old.requires, &new.requires));
             f.ensures.extend(added(&old.ensures, &new.ensures));
             if old.decreases.is_none() {
                 let measure = new.decreases.clone();
-                f.decreases = measure.map(|e| in_own_module(e, &prefix, &in_source));
+                f.decreases = measure.map(|e| in_own_module(e, &functions, &in_source));
             }
             for (at, stmt) in f.body.stmts.iter_mut().enumerate() {
                 if let (
@@ -946,9 +952,12 @@ fn variables(f: &FnDef) -> impl Iterator<Item = &String> {
     f.ensures_bind.iter().chain(params).chain(locals)
 }
 
-/// `e` with the names that its module has given to its own functions, and `variables` from the names
-/// in the joined module to those of the source.
-fn in_own_module(mut e: Expr, prefix: &str, variables: &BTreeMap<String, String>) -> Expr {
+/// `e` with the names of the source. Both maps go from the names in the joined module to these.
+fn in_own_module(
+    mut e: Expr,
+    functions: &BTreeMap<String, String>,
+    variables: &BTreeMap<String, String>,
+) -> Expr {
     let in_source = |name: &mut String| {
         if let Some(own) = variables.get(name) {
             name.clone_from(own);
@@ -957,25 +966,25 @@ fn in_own_module(mut e: Expr, prefix: &str, variables: &BTreeMap<String, String>
     match &mut e {
         Expr::Var(name, _) => in_source(name),
         Expr::Call { callee, args, .. } => {
-            if let Some(name) = callee.strip_prefix(prefix) {
-                *callee = name.to_string();
+            if let Some(own) = functions.get(callee) {
+                callee.clone_from(own);
             }
             for arg in args {
-                arg.expr = in_own_module(arg.expr.clone(), prefix, variables);
+                arg.expr = in_own_module(arg.expr.clone(), functions, variables);
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
             in_source(receiver);
             for arg in args {
-                arg.expr = in_own_module(arg.expr.clone(), prefix, variables);
+                arg.expr = in_own_module(arg.expr.clone(), functions, variables);
             }
         }
         Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
-            **expr = in_own_module((**expr).clone(), prefix, variables);
+            **expr = in_own_module((**expr).clone(), functions, variables);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            **lhs = in_own_module((**lhs).clone(), prefix, variables);
-            **rhs = in_own_module((**rhs).clone(), prefix, variables);
+            **lhs = in_own_module((**lhs).clone(), functions, variables);
+            **rhs = in_own_module((**rhs).clone(), functions, variables);
         }
         _ => {}
     }

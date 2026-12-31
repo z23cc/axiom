@@ -9,10 +9,11 @@ use crate::fmt;
 use crate::frontend::namespaces::item_name;
 use crate::fuzzer::FuzzReport;
 use crate::lexer::{tokenize, Token, TokenKind};
+use crate::opt::concurrent::{collect_free_vars_block, collect_free_vars_expr};
 use crate::parser::parse_expr_str;
 use crate::runtime::Interpreter;
 use crate::smt::{verify_single_fn, with_concrete_types, FnVerification, VerifyStatus};
-use crate::verify::effects::collect_block_calls;
+use crate::verify::effects::{collect_block_calls, collect_expr_calls};
 use std::collections::BTreeSet;
 
 /// Whether a program can use `name` for a function, a type or a field.
@@ -55,6 +56,19 @@ pub(crate) fn proof_complete(report: &FnVerification) -> bool {
     report.status == VerifyStatus::Proven
         && report.obligations_checked > 0
         && report.obligations_checked == report.obligations_proven
+}
+
+/// Whether a function or method of one of the `modules` has a complete proof in `report`, which is
+/// about `m`. The report has the names of the copies of a generic function.
+pub(crate) fn proven_in(m: &Module, report: &FullCheckReport, modules: &BTreeSet<String>) -> bool {
+    let concrete = with_concrete_types(m);
+    let mut proofs = report.tier1.iter().filter(|v| proof_complete(v));
+    proofs.any(|v| {
+        concrete.items.iter().any(|item| {
+            matches!(item, Item::Fn(f) if f.name == v.fn_name
+                && f.origin_module.as_ref().is_some_and(|module| modules.contains(module)))
+        })
+    })
 }
 
 /// The errors of Tier 0, without the warnings.
@@ -325,7 +339,7 @@ fn function_values(body: &Block, names: &BTreeSet<String>, params: &[Param]) -> 
 }
 
 /// The functions and the methods of `items`, each with whether it is a method.
-fn functions(items: &[Item]) -> impl Iterator<Item = (bool, &FnDef)> {
+pub(crate) fn functions(items: &[Item]) -> impl Iterator<Item = (bool, &FnDef)> {
     items.iter().flat_map(|item| {
         let (method, functions) = match item {
             Item::Fn(f) => (false, std::slice::from_ref(f)),
@@ -336,18 +350,31 @@ fn functions(items: &[Item]) -> impl Iterator<Item = (bool, &FnDef)> {
     })
 }
 
-/// The functions of `names` in the code `text`, and the names of the methods that it calls.
-fn called(text: &str, names: &BTreeSet<String>, params: &[Param]) -> BTreeSet<(bool, String)> {
-    let tokens = code_tokens(text);
-    let functions = (0..tokens.len()).filter_map(|at| functions_at(&tokens, at, names, params));
-    let methods = tokens.windows(3).filter_map(|t| match &t[1].kind {
-        TokenKind::Ident(name) if t[0].kind == TokenKind::Dot => {
-            (t[2].kind == TokenKind::LParen).then(|| name.clone())
-        }
-        _ => None,
-    });
-    let functions = functions.map(|name| (false, name));
-    functions.chain(methods.map(|name| (true, name))).collect()
+/// What a clause runs or uses as a value: the names of functions, and of methods with `true`.
+/// `variables` hide the functions with their names, but not a call of these.
+fn used_by_expr(e: &Expr, variables: &BTreeSet<String>) -> impl Iterator<Item = (bool, String)> {
+    let mut used = BTreeSet::new();
+    collect_expr_calls(e, &mut used);
+    collect_free_vars_expr(e, variables, &mut used);
+    used.into_iter().map(function_or_method)
+}
+
+/// `used_by_expr` for a body.
+fn used_by_block(
+    body: &Block,
+    variables: &BTreeSet<String>,
+) -> impl Iterator<Item = (bool, String)> {
+    let mut used = BTreeSet::new();
+    collect_block_calls(body, &mut used);
+    collect_free_vars_block(body, variables, &mut used);
+    used.into_iter().map(function_or_method)
+}
+
+fn function_or_method(used: String) -> (bool, String) {
+    match used.strip_prefix("method:") {
+        Some(name) => (true, name.to_owned()),
+        None => (false, used.strip_prefix("fn:").unwrap_or(&used).to_owned()),
+    }
 }
 
 /// The item of the file that makes a promise of `before` mean something else in `after`, whose file
@@ -374,26 +401,24 @@ pub(crate) fn changed_promise(before: &Loaded, after: &Loaded) -> Option<String>
     }
 
     let whole = &before.whole().items;
-    let names = functions(whole).map(|(_, f)| f.name.clone()).collect();
+    let params = |f: &FnDef| -> BTreeSet<String> {
+        let names = f.params.iter().map(|p| p.name.clone());
+        names.collect()
+    };
     let mut promised = Vec::new();
     for item in whole {
-        if let Item::TypeAlias(_) = item {
-            promised.extend(called(&fmt::format_item(item), &names, &[]));
+        if let Item::TypeAlias(alias) = item {
+            promised.extend(used_by_expr(&alias.predicate, &BTreeSet::new()));
         }
     }
     for (_, f) in functions(whole) {
+        let mut variables = params(f);
         for clause in &f.requires {
-            promised.extend(called(&fmt::format_expr(clause), &names, &f.params));
+            promised.extend(used_by_expr(clause, &variables));
         }
-        let mut variables = f.params.clone();
-        variables.extend(f.ensures_bind.iter().map(|name| Param {
-            mode: ParamMode::Read,
-            name: name.clone(),
-            ty: f.ret_ty.clone(),
-            span: f.span,
-        }));
+        variables.extend(f.ensures_bind.clone());
         for clause in &f.ensures {
-            promised.extend(called(&fmt::format_expr(clause), &names, &variables));
+            promised.extend(used_by_expr(clause, &variables));
         }
     }
     let mut seen = BTreeSet::new();
@@ -406,7 +431,7 @@ pub(crate) fn changed_promise(before: &Loaded, after: &Loaded) -> Option<String>
         }
         for (_, f) in functions(whole).filter(|(method, f)| (*method, &f.name) == (next.0, &next.1))
         {
-            promised.extend(called(&fmt::format_block(&f.body, 0), &names, &f.params));
+            promised.extend(used_by_block(&f.body, &params(f)));
         }
     }
     None

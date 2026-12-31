@@ -14,7 +14,6 @@ use crate::fmt;
 use crate::json;
 use crate::parser::parse_module;
 use crate::rewrite::rewrite;
-use crate::runtime::Interpreter;
 use crate::smt::{FnVerification, VerifyStatus};
 use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet};

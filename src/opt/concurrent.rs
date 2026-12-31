@@ -526,7 +526,11 @@ fn lookup(vars: &Vars, name: &str) -> VarTy {
     vars.get(name).cloned()
 }
 
-fn collect_free_vars_block(blk: &Block, bound: &BTreeSet<String>, free: &mut BTreeSet<String>) {
+pub(crate) fn collect_free_vars_block(
+    blk: &Block,
+    bound: &BTreeSet<String>,
+    free: &mut BTreeSet<String>,
+) {
     let mut local_bound = bound.clone();
     for s in &blk.stmts {
         collect_free_vars_stmt(s, &mut local_bound, free);

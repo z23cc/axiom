@@ -80,13 +80,6 @@ impl Health {
     /// `own` are the modules that belong to the user.
     fn of(m: &Module, own: &BTreeSet<String>) -> Self {
         let report = acp::analyze_module(m);
-        let is_own = |v: &FnVerification| {
-            m.items.iter().any(|item| {
-                matches!(item, Item::Fn(f) if f.name == v.fn_name
-                    && f.origin_module.as_ref().is_some_and(|module| own.contains(module)))
-            })
-        };
-        let mut proofs = report.tier1.iter().filter(|v| evidence::proof_complete(v));
         let named = |test: fn(&FnVerification) -> bool| {
             let reports = report.tier1.iter().filter(|v| test(v));
             reports.map(|v| v.fn_name.clone()).collect()
@@ -96,7 +89,7 @@ impl Health {
             proven: named(|v| v.status == VerifyStatus::Proven),
             blocked: named(|v| v.status.blocks_codegen()),
             sound: report.allows_codegen() && report.tier0.holes.is_empty(),
-            verified: evidence::module_verified(&report) && proofs.any(is_own),
+            verified: evidence::module_verified(&report) && evidence::proven_in(m, &report, own),
             memory: profile_memory_module(m, false).ok(),
         }
     }

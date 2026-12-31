@@ -1,11 +1,12 @@
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence::{checks_something, proof_complete};
+use crate::ai::evidence::{checks_something, functions, proven_in};
 use crate::ast::*;
 use crate::check::Diagnostic;
+use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::item_name;
 use crate::frontend::workspace::{parse_import_spec, LoadedWorkspace, Origins, Sources, SOURCE};
 use crate::smt::{FnVerification, VerifyStatus};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The program around a file that a tool writes again. The tool changes the text of this file only,
@@ -138,8 +139,26 @@ impl Loaded {
     /// Whether the file itself has a function with a complete proof. A proof in an import says
     /// nothing about the file.
     pub fn has_own_proof(&self, report: &FullCheckReport) -> bool {
-        let mut proofs = report.tier1.iter().filter(|v| proof_complete(v));
-        proofs.any(|v| self.own_name(&v.fn_name).is_some())
+        let own = BTreeSet::from([self.ws.entry_module.clone()]);
+        proven_in(self.whole(), report, &own)
+    }
+
+    /// The names in the joined module that `f`, a function or method of the file, does not have in
+    /// the file, each with the one in the file. A name can have a module there.
+    pub fn renamed_in(&self, f: &FnDef) -> BTreeMap<String, String> {
+        let mut pairs = functions(self.own_items()).zip(functions(&self.own.items));
+        let Some(((_, joined), (_, own))) = pairs.find(|(_, (_, own))| own.span == f.span) else {
+            return BTreeMap::new();
+        };
+        let names = |f: &FnDef| {
+            let mut names = Vec::new();
+            visit_strings(f, |name| names.push(name.to_owned()));
+            names
+        };
+        let (joined, own) = (names(joined), names(own));
+        debug_assert_eq!(joined.len(), own.len());
+        let pairs = joined.into_iter().zip(own);
+        pairs.filter(|(joined, own)| joined != own).collect()
     }
 
     /// Whether the file itself has a test that checks something.

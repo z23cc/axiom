@@ -256,6 +256,13 @@ fn repair_round(
     // Without a postcondition every value would be as good as any other.
     let first_hole = first_hole.filter(|(_, f)| !f.ensures.is_empty());
     if let Some((hole, f)) = first_hole {
+        let mut hole = hole.clone();
+        let renamed = loaded.renamed_in(f);
+        for (name, _, _) in &mut hole.in_scope {
+            if let Some(own) = renamed.get(name) {
+                name.clone_from(own);
+            }
+        }
         let (contract_consts, contract_preds) = extract_contract_hints(f);
 
         // Stage B1: Fast single-expression candidates (verified by Z3 + all module `test` blocks!)
@@ -281,7 +288,7 @@ fn repair_round(
             cur_src,
             &loaded,
             f,
-            hole,
+            &hole,
             &contract_consts,
             &contract_preds,
         ) {
@@ -397,6 +404,7 @@ fn repair_diagnostic(m: &mut Module, loaded: &Loaded, diag: &Diagnostic) -> Opti
         }
         "IMMUTABLE_MUTATION" | "MVS_IMMUTABLE_WRITE" => {
             let var_name = extract_immutable_var_name(&diag.message)?;
+            let var_name = loaded.renamed_in(f).remove(&var_name).unwrap_or(var_name);
             if promote_let_to_mut_in_block(&mut f.body, &var_name) {
                 return Some(format!(
                     "[Tier 0] Upgraded `let {}` to `let mut {}` in `fn {}`",
