@@ -189,3 +189,30 @@ fn leading_hyphen_package_is_queryable_after_the_option_separator() {
     assert_eq!(diff["compatible"], true);
     assert_eq!(diff["changes"], json!([]));
 }
+
+#[test]
+fn trait_order_is_cosmetic_but_new_requirements_break_implementors() {
+    let root = temp::temp_folder();
+    for (version, methods) in [
+        ("1.0.0", "fn width(self) -> u64; fn height(self) -> u64;"),
+        ("1.0.1", "fn height(self) -> u64; fn width(self) -> u64;"),
+        (
+            "2.0.0",
+            "fn height(self) -> u64; fn width(self) -> u64; fn depth(self) -> u64;",
+        ),
+    ] {
+        write(
+            &root,
+            "guide/src/lib.ax",
+            &format!("module guide\npub trait Rect {{ {methods} }}\n"),
+        );
+        publish(&root, "guide", version);
+    }
+    let reordered = doc(&root, "diff", &["guide", "1.0.0", "1.0.1"]);
+    assert_eq!(reordered["compatible"], true);
+    assert_eq!(reordered["changes"], json!([]));
+    let added = doc(&root, "diff", &["guide", "1.0.1", "2.0.0"]);
+    assert_eq!(added["compatible"], false);
+    assert_eq!(added["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(added["changes"][0]["path"], "guide::Rect.depth");
+}

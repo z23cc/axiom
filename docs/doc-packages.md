@@ -65,12 +65,20 @@ independent modules even when the library does not import them. For example,
 `guide::main` remains discoverable alongside `guide` when both `src/main.ax`
 and `src/lib.ax` exist. Nested packages, hidden directories and conventional
 test, example, benchmark, binary and build directories are excluded.
+A release has one module namespace. Give files distinct module declarations
+such as `module guide` and `module cli`. Two files without declarations
+both default to `main` and cannot share an index.
 
 Diff matches public symbols by `(path, id)`. It compares individual methods
 and skips the enclosing `impl` record, whose generated name depends on
-method order. Adding or reordering methods alone is compatible. A removal
-or change to kind, parent, signature or metadata sets `compatible` to false. Additions and
-deprecation changes alone keep it true. The first standalone
+method order. Reordering methods is compatible. Adding a required method
+to an existing trait breaks implementors. Other additions are compatible.
+A removal or change to kind, parent, signature or metadata sets
+`compatible` to false. The comparison covers public symbols only.
+Moving `src/lib.ax` to `src/api.ax` can break `import guide;` while
+preserving every symbol. Check consumer imports separately after moves.
+
+Deprecation changes alone are compatible. The first standalone
 `@deprecated` tag at the start of a trimmed doc line outside code fences
 supplies the reason, as in `/// @deprecated Use current`. A new or edited
 reason produces `deprecated`, removal produces `undeprecated`. Other prose
