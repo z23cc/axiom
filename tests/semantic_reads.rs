@@ -104,6 +104,55 @@ fn text_and_shadowed_calls_do_not_pin_the_global_function() {
 }
 
 #[test]
+fn implicit_drop_pins_its_helper_only_for_the_resolved_guard_type() {
+    let files = BTreeMap::from([
+        (
+            "main.ax".into(),
+            "module app
+            import backup as b;
+            struct Guard { id: u64 }
+            fn fee() -> u64 { 1 }
+            impl Drop for Guard { fn drop(self) { let _v = fee(); } }
+            fn use_it() -> u64 { let g = new Guard { id: 7 }; g.id }
+            fn spare() -> u64 { b::unrelated() }"
+                .into(),
+        ),
+        (
+            "backup.ax".into(),
+            "module other
+            struct Guard { id: u64 }
+            pub fn unrelated() -> u64 { let g = new Guard { id: 8 }; g.id }"
+                .into(),
+        ),
+    ]);
+    let ws = Workspace::from_files("main.ax".into(), files).unwrap();
+    let mut reader = edit(&ws, "spare", "{ 9 }");
+    assert_eq!(
+        reader.observe_transitive("use_it").unwrap(),
+        ["fee", "use_it"]
+    );
+    let mut unrelated = edit(&ws, "spare", "{ 10 }");
+    assert_eq!(
+        unrelated.observe_transitive("other::unrelated").unwrap(),
+        ["other::unrelated"]
+    );
+
+    let writer = edit(&ws, "fee", "{ 2 }");
+    for report in [writer.dependents("fee").unwrap(), writer.impact().unwrap()] {
+        assert_eq!(report["direct_callers"], json!([]));
+        assert_eq!(report["transitive_callers"], json!(["use_it"]));
+    }
+    ws.commit(writer).unwrap();
+    assert_eq!(
+        ws.commit(reader).unwrap_err(),
+        CommitError::Conflict {
+            symbol: "fee".into()
+        }
+    );
+    assert_eq!(ws.commit(unrelated).unwrap().revision(), 2);
+}
+
+#[test]
 fn a_helper_aba_conflicts_with_transitive_but_not_exact_observation() {
     let workspace = workspace();
     let mut transitive = workspace.begin();
