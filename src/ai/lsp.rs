@@ -43,13 +43,20 @@ pub struct LspState {
     roots: Vec<PathBuf>,
     /// No file is read, because the request gives the whole text.
     pub(crate) only_docs: bool,
+    /// Virtual source template with package imports in the draft URI namespace.
+    pub(crate) draft_sources: Option<Sources>,
     /// The last diagnostics of each document, with the files behind them if it could be loaded.
     published: BTreeMap<String, (Option<BTreeSet<PathBuf>>, String)>,
 }
 
 impl LspState {
     fn path_of(&self, uri: &str) -> PathBuf {
-        canonical(&file_uri_to_path(uri).unwrap_or_else(|| PathBuf::from(uri)))
+        let path = file_uri_to_path(uri).unwrap_or_else(|| PathBuf::from(uri));
+        if self.draft_sources.is_some() {
+            path
+        } else {
+            canonical(&path)
+        }
     }
 
     /// The URI of a file as the client writes it, which can go through a symbolic link.
@@ -72,7 +79,9 @@ impl LspState {
     }
 
     fn sources_except(&self, entry: Option<&str>) -> Sources {
-        let mut sources = if self.only_docs {
+        let mut sources = if let Some(draft) = &self.draft_sources {
+            draft.clone()
+        } else if self.only_docs {
             Sources::default()
         } else {
             Sources::disk()

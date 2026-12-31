@@ -12,7 +12,7 @@ use crate::ai::lsp::navigation::{
     find_top_level_def_in_module, path_to_file_uri,
 };
 use crate::ai::lsp::LspState;
-use crate::frontend::workspace::walk_ax_files;
+use crate::frontend::workspace::{walk_ax_files, Sources};
 use crate::json::{self, esc, Value};
 use crate::parser::parse_module;
 use std::path::Path;
@@ -28,7 +28,15 @@ fn build_nav_state(
     if let Some(location) = location {
         let active = match location {
             Location::Draft { tx, path } => {
-                lsp.only_docs = true;
+                // The LSP indexes virtual files as file:///..., while sessions store
+                // relative import targets. Rebase both sides of every lookup together.
+                let mut imports = tx.files().imports().cloned();
+                if let Some(map) = &mut imports {
+                    for target in map.values_mut().flat_map(|paths| paths.values_mut()) {
+                        target.insert(0, '/');
+                    }
+                }
+                lsp.draft_sources = Some(Sources::virtual_files(imports.as_ref()));
                 let uri = |name: &str| path_to_file_uri(&Path::new("/").join(name));
                 for (name, text) in tx.files().iter() {
                     lsp.docs.insert(uri(name), text.as_ref().clone());
