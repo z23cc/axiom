@@ -441,7 +441,7 @@ fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
         struct D { n: u64 } impl Drop for D { fn drop(self) { } } struct W { n: u64, d: D }";
     // LLVM keeps a whole struct or enum, if a row that owns nothing can have it.
     for (ty, value, get, llvm) in [
-        ("Vec<u64>", "[42]", "v.get(0)", false),
+        ("Vec", "[42]", "v.get(0)", false),
         ("Map", "one()", "v.get(1)", false),
         ("P", "new P { a: 42, b: 1 }", "v.a", true),
         (
@@ -454,7 +454,11 @@ fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
         ("D", "new D { n: 42 }", "v.n", false),
         ("W", "new W { n: 42, d: new D { n: 1 } }", "v.n", false),
     ] {
-        let column = if ty == "Map" { "Map<u64, u64>" } else { ty };
+        let column = match ty {
+            "Map" => "Map<u64, u64>",
+            "Vec" => "Vec<u64>",
+            _ => ty,
+        };
         let source = format!(
             "module m
 {types}
