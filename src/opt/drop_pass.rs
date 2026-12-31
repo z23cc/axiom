@@ -14,6 +14,9 @@ mod views;
 pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
 
+/// Loop snapshots own their backing storage but only borrow custom Drop elements.
+pub(super) const LOOP_SNAPSHOT: &str = "$forin_c_";
+
 use collect::*;
 use desugar::*;
 use emit::*;

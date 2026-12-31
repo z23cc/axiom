@@ -306,6 +306,17 @@ impl Elements<'_> {
 
     fn call(&mut self, of: &Expr, method: &str, args: &[CallArg], env: &Env) -> Option<Expr> {
         let ty = self.types().expr_ty(of, &lookup(env))?;
+        if method == "__drop"
+            && matches!(of, Expr::Var(name, _) if name.starts_with(LOOP_SNAPSHOT))
+            && self
+                .ip
+                .resource_element(&ty)
+                .is_some_and(|elem| self.ip.vec_resources.contains(&self.type_name(&elem)))
+        {
+            // Copied custom resources have no retain operation. Only the original
+            // vector may invoke their destructors. Keep the raw buffer release.
+            return None;
+        }
         let callee = self.function_for(&ty, method)?;
         let span = of.span();
         let of = CallArg {

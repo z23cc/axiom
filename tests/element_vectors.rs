@@ -535,6 +535,41 @@ fn replacing_a_holder_drops_its_resource_before_vector_exit() {
 }
 
 #[test]
+fn iteration_does_not_drop_a_second_copy_of_holder_resources() {
+    resource_drops(
+        "struct Holder { r: Res }
+        fn make(n: u64) -> Holder { new Holder { r: new Res { id: n } } }",
+        "let mut v = [make(1), make(2)];
+        for x in v {
+            if x.r.id == 1 { v.set(1, make(3)); }
+        }
+        Log.insert(9);",
+        "2913",
+    );
+}
+
+#[test]
+fn iteration_reads_the_original_rows_across_replacement_and_releases_them() {
+    let source = "module snapshot
+struct Row { a: Vec<u64> }
+fn work() -> u64 {
+    let mut v = [new Row { a: [1] }, new Row { a: [2] }];
+    let mut sum = 0;
+    for x in v {
+        v[1] = new Row { a: [3] };
+        sum += x.a.get(0);
+    }
+    sum + v[1].a.get(0)
+}
+fn main() -> u64 uses { Mem } {
+    let live = Mem.live_allocs();
+    let n = work();
+    n + (Mem.live_allocs() - live) * 100
+}";
+    runs(source, ALL, "6");
+}
+
+#[test]
 fn a_vector_literal_drops_holder_fields_in_declaration_order() {
     resource_drops(
         "struct Holder { z: Res, a: Res }",

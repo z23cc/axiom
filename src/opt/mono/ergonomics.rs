@@ -1799,7 +1799,7 @@ fn lower_ergo_block(
                     calls_change: bounds.calls_change,
                 };
                 if in_loop.changes_vector(body) {
-                    let copy = format!("$forin_c_{}", *counter);
+                    let copy = format!("{}{}", crate::opt::drop_pass::LOOP_SNAPSHOT, *counter);
                     copy_vector(&recv_name, &copy, ty.as_ref(), s, &mut hoist);
                     recv_name = copy;
                 }
