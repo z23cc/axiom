@@ -121,6 +121,42 @@ fn is_compact(ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "u8" | "u16" | "u32" | "i32" | "f32"))
 }
 
+/// A constant store into a narrow container need not turn an otherwise unchecked
+/// function into a proof of every subsequent access. Use the declared bounds.
+fn within_bounds(e: &Expr, bounds: &[Expr], signed: bool) -> bool {
+    fn number(e: &Expr) -> Option<i128> {
+        match e {
+            Expr::IntLit(n, _) => Some(*n),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } => match **expr {
+                Expr::IntLit(n, _) => n.checked_neg(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn holds(n: i128, bound: &Expr) -> bool {
+        let Expr::Binary { op, lhs, rhs, .. } = bound else {
+            return false;
+        };
+        if *op == BinOp::And {
+            return holds(n, lhs) && holds(n, rhs);
+        }
+        if !matches!(&**lhs, Expr::Var(name, _) if name == VALUE) {
+            return false;
+        }
+        match (op, number(rhs)) {
+            (BinOp::Le, Some(max)) => n <= max,
+            (BinOp::Ge, Some(min)) => n >= min,
+            _ => false,
+        }
+    }
+    number(e).is_some_and(|n| (n >= 0 || signed) && bounds.iter().all(|bound| holds(n, bound)))
+}
+
 /// A container keeps an element of these types in its own format, without a check.
 fn is_packed(ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "u8" | "f32"))
@@ -138,9 +174,6 @@ pub(super) enum Callee<'a> {
     Extern,
     /// It keeps the arguments.
     Container,
-    /// It can return an argument. The place of the result checks its type, but not a type inside of
-    /// it.
-    GetOr,
     /// It is built in, and only looks at the arguments.
     Reader,
 }
@@ -148,8 +181,7 @@ pub(super) enum Callee<'a> {
 impl Callee<'_> {
     pub(super) fn of_built_in(method: &str) -> Self {
         match method {
-            "push" | "set" | "set_unchecked" | "send" => Callee::Container,
-            "get_or" => Callee::GetOr,
+            "push" | "set" | "set_unchecked" | "send" | "get_or" => Callee::Container,
             _ => Callee::Reader,
         }
     }
@@ -412,7 +444,14 @@ impl Desugar<'_> {
             return checks;
         }
         let ty = self.known(ty);
-        if !self.is_checked(e, &ty) {
+        let fits = known == Known::ToRunOnly
+            && is_compact(&ty)
+            && within_bounds(
+                e,
+                &self.conditions(&ty, VALUE),
+                self.decls.types.resolve(&ty) == &TypeExpr::I64,
+            );
+        if !fits && !self.is_checked(e, &ty) {
             self.assert_conditions(&ty, name, known, &mut checks);
         }
         self.assert_parts_of(&ty, found, name, e.span(), &mut checks);
@@ -635,7 +674,7 @@ impl Desugar<'_> {
                 Callee::Function(declared) if declared[nth] != *param => {
                     self.check_value(&mut arg.expr, param, found, Known::ToRunOnly);
                 }
-                Callee::Function(_) | Callee::GetOr => {
+                Callee::Function(_) => {
                     let param = &self.known(param);
                     self.check_elements(param, found, arg.expr.span());
                     let name = self.value_name(&arg.expr);
@@ -650,10 +689,12 @@ impl Desugar<'_> {
                 Callee::Extern if !is_compact(param) => {
                     self.check_value(&mut arg.expr, param, found, Known::ToProof);
                 }
-                Callee::Container if !is_packed(param) => {
+                // Packed vectors already take the loaded type (u64 or f64).
+                // A word container that names u8 still needs its range check.
+                Callee::Container => {
                     self.check_value(&mut arg.expr, param, found, Known::ToRunOnly);
                 }
-                Callee::Extern | Callee::Container | Callee::Reader => {}
+                Callee::Extern | Callee::Reader => {}
             }
         }
     }
@@ -765,7 +806,6 @@ impl Desugar<'_> {
             // The checker refuses such a write. If it does not, a missing check must not go unseen.
             assert_parts(Expr::BoolLit(false, span), &mut self.after);
         }
-        let place = place.filter(|ty| !(matches!(target, LValue::Index { .. }) && is_packed(ty)));
         if let Some(ty) = &place {
             if let LValue::Var(name, _) = target {
                 if *op == AssignOp::Assign {

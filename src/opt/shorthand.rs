@@ -689,7 +689,13 @@ impl<'a> Desugar<'a> {
                         self.decls.types.field(table, field).cloned()
                     }
                     LValue::Index { base, index, span } => {
-                        self.expr(index, None);
+                        let key = self.in_scope(base).flatten().and_then(|ty| {
+                            let TypeExpr::Named(n) = self.decls.types.resolve(&ty) else {
+                                return None;
+                            };
+                            Some(parse_map_kv_tys(n)?.0)
+                        });
+                        self.place(index, key.as_ref(), Known::ToRunOnly);
                         let place = Expr::TableIndex {
                             table: base.clone(),
                             key: Box::new(Expr::UnitLit(*span)),

@@ -346,3 +346,23 @@ fn main() -> u64 {
         assert!(err.contains(message), "Wasm: {source}\n{err}");
     });
 }
+
+#[test]
+fn a_word_container_checks_bytes_before_storing_them() {
+    for body in [
+        "let mut m = Map<u64,u8>.new(); m.set(1, 256); m.len()",
+        "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
+        "let mut m = Map<u64,u8>.new(); m.set(1, 255); m[1] += 1; m.len()",
+        "let m = Map<u64,u8>.new(); m.get_or(1, 256)",
+        "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
+        "let mut m = Map<u8,u64>.new(); m.set(256, 1); m.len()",
+        "let c = Channel<u8>.new(); c.send(256); c.recv()",
+    ] {
+        let source = format!("module m fn main() -> u64 uses {{ Task }} {{ {body} }}");
+        let (out, _) = support::cli(&source, &["check"], 2);
+        assert!(out.contains("refinement_violated(u8)"), "{body}\n{out}");
+    }
+    let literal = "module m fn main() -> u64 { let m = new Map<u64,u8> { 1: 256 }; m.len() }";
+    let (out, err) = support::cli(literal, &["run"], 1);
+    assert!(format!("{out}{err}").contains("self <= 255"), "{out}{err}");
+}
