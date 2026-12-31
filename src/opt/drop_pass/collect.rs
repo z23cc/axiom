@@ -449,7 +449,7 @@ pub(super) fn collect_escaped_in_expr(
             }
         }
         Expr::Call { callee, args, .. } => {
-            if callee.ends_with("__drop") || callee.starts_with("__ax_drop_glue_") {
+            if ip.drop_fn_names.contains(callee) {
                 if let Some(CallArg { expr, .. }) = args.first() {
                     if let Expr::Var(n, _) = peel_transparent(expr) {
                         escaped.insert(n.clone());
