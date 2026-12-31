@@ -530,6 +530,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     let mut uses_head: u64 = 0;
     let mut req_head: u64 = 0;
     let mut ens_head: u64 = 0;
+    let mut ens_tail: u64 = 0;
     let mut ens_tok: u64 = 0;
     let mut seen_uses = false;
     let mut seen_req = false;
@@ -537,25 +538,42 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     while peek_k() >= 13 && peek_k() <= 15 {
         let clause = bump();
         let k = Tokens[clause].kind;
-        if (k == 13 && seen_uses) || (k == 14 && seen_req) || (k == 15 && seen_ens) {
+        if (k == 13 && seen_uses) || (k == 14 && seen_req) {
             refuse_name(clause, "a second ", " clause is not in the self-hosted subset");
         }
         if k == 13 {
             seen_uses = true;
             uses_head = parse_uses();
         } else {
-            if k == 15 && eat(47) {
-                ens_tok = expect(20, "a name for the result");
-                let _p = expect(47, "`|`");
+            if k == 15 {
+                let mut binder: u64 = 0;
+                if eat(47) {
+                    binder = expect(20, "a name for the result");
+                    let _p = expect(47, "`|`");
+                }
+                // Even an empty clause fixes the result binding for the whole function.
+                if !seen_ens {
+                    seen_ens = true;
+                    ens_tok = binder;
+                } else if (binder == 0) != (ens_tok == 0) || (binder != 0 && !same_tok(binder, ens_tok)) {
+                    refuse(clause, "every `ensures` of a function must give the result the same name");
+                }
             }
             let _lb = expect(32, "`{`");
             let conditions = parse_list(33, "`,` or `}`");
             if k == 14 {
                 seen_req = true;
                 req_head = conditions;
-            } else {
-                seen_ens = true;
-                ens_head = conditions;
+            } else if conditions != 0 {
+                if ens_tail == 0 {
+                    ens_head = conditions;
+                } else {
+                    ListItems[ens_tail].next = conditions;
+                }
+                ens_tail = conditions;
+                while ListItems[ens_tail].next != 0 {
+                    ens_tail = ListItems[ens_tail].next;
+                }
             }
         }
     }
