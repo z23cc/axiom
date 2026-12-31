@@ -473,8 +473,9 @@ impl<'p, 'a> Resolver<'p, 'a> {
             prefixes.insert(path, target);
             prefixes.insert(alias.unwrap_or(leaf), target);
         }
-        // The name that a module declares gives way to the names that an import binds.
-        for target in imports.iter().copied().chain([module]) {
+        // Direct merges can bypass the loader's import conflict checks.
+        prefixes.insert(module, module);
+        for target in imports.iter().copied() {
             prefixes.entry(target).or_insert(target);
         }
         Self {

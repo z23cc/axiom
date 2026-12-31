@@ -578,6 +578,12 @@ impl<'a> Loader<'a> {
         // `a::util`, and `util` or the name after `as`.
         let short = alias.unwrap_or(segs[segs.len() - 1]);
         for name in [path, short] {
+            if name == module && target != module {
+                return Err(format!(
+                    "module '{module}' cannot import '{path}' as '{name}': '{name}' is the module's own name"
+                )
+                .into());
+            }
             let key = (module.to_owned(), name.to_owned());
             match self.aliases.get(&key) {
                 Some(other) if *other != target => {
