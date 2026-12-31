@@ -240,24 +240,24 @@ fn declaration_patches_remain_structural_in_both_directions() {
 }
 
 #[test]
-fn a_new_name_cannot_capture_a_constructor_in_either_order() {
-    for (first, second) in [("make", "some"), ("some", "make")] {
-        let mut cli = open();
-        for (session, code) in [
-            ("some", "fn Some(x: u64) -> Option<u64> { None }"),
-            ("make", "fn make() -> Option<u64> { Some(1) }"),
-        ] {
-            ok(&mut cli, json!({"op":"begin","session":session}));
-            ok(
-                &mut cli,
-                json!({"op":"add_fn","session":session,"code":code}),
-            );
-        }
-        add(&mut cli, "between", "middle", 3);
-        commit(&mut cli, first);
-        commit(&mut cli, "between");
-        assert_blocked(&mut cli, second, "stale_head");
-    }
+fn a_constructor_collision_is_rejected_before_commit() {
+    let mut cli = open();
+    ok(&mut cli, json!({"op":"begin","session":"draft"}));
+    let reply = cli.handle(
+        &json!({"op":"add_fn","session":"draft","code":"fn Some(x: u64) -> Option<u64> { None }"}),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply
+            .to_string()
+            .contains("reserved for the Option constructor"),
+        "{reply}"
+    );
+    ok(
+        &mut cli,
+        json!({"op":"add_fn","session":"draft","code":"fn make() -> Option<u64> { Some(1) }"}),
+    );
+    assert_eq!(commit(&mut cli, "draft")["revision"], 1);
 }
 
 #[test]

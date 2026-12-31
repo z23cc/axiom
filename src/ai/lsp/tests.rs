@@ -1279,14 +1279,12 @@ fn embedded_library_completions_and_reserved_names() {
 }
 
 #[test]
-fn none_parameter_and_variant_have_distinct_meanings() {
-    use names::Meaning::{Local, Other};
-    let src = "module m\nfn f(None: u64) -> u64 { None }\nfn g(x: Option<u64>) -> u64 { match x { None => 0, _ => 1 } }";
-    let uses = names::uses(src, "None", None).unwrap();
-    assert_eq!(uses.len(), 3);
-    assert_eq!(uses[0].meaning, Some(Local(uses[0].start)));
-    assert_eq!(uses[1].meaning, uses[0].meaning);
-    assert_eq!(uses[2].meaning, Some(Other("a variant")));
+fn constructors_cannot_be_rename_targets() {
+    for name in ["Some", "None", "Ok", "Err"] {
+        assert!(super::intellisense::is_reserved_or_builtin(name));
+        let src = "module m\nfn f(@x: u64) -> Option<u64> { Some(@x) }";
+        assert!(rename_marked("reserved", &[], &[("m.ax", src)], name).is_err());
+    }
 }
 
 #[test]

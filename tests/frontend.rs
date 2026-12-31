@@ -28,9 +28,9 @@ fn main() -> u64 {{
 }
 
 #[test]
-fn a_local_none_does_not_make_an_option_match_exhaustive() {
+fn a_none_pattern_does_not_make_an_option_match_exhaustive() {
     let source = "module m
-fn main() -> u64 { let None=2; match Some(5){None=>0} }";
+fn main() -> u64 { match Some(5){None=>0} }";
     let report = check(source, 2);
     assert!(
         report["tier0_diagnostics"]
@@ -272,4 +272,34 @@ fn main() -> u64 { score(new Maybe.Some { value: 21 }, Some(21)) }";
     assert!(printed.contains("Option<u64>.Some(b)"), "{printed}");
     let (out, _) = support::cli(&printed, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 42"), "{out}");
+}
+
+#[test]
+fn constructors_cannot_be_redeclared_or_captured() {
+    for (name, owner) in [
+        ("Some", "Option"),
+        ("None", "Option"),
+        ("Ok", "Result"),
+        ("Err", "Result"),
+    ] {
+        for item in [
+            "fn NAME(x: u64) -> u64 { x }",
+            "fn f(NAME: u64) -> u64 { 0 }",
+            "fn f() -> u64 { let NAME = 2; 0 }",
+            "fn f() -> u64 { match Some(1) { Some(NAME) => 0, None => 1 } }",
+        ] {
+            let report = check(&format!("module m\n{}", item.replace("NAME", name)), 1);
+            let error = &report["tier0_diagnostics"][0];
+            assert_eq!(error["code"], "PARSE_ERROR", "{report}");
+            assert_eq!(error["line"], 2);
+            assert_eq!(error["col"], item.find("NAME").unwrap() + 1);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("reserved for the {owner} constructor")),
+                "{report}"
+            );
+        }
+    }
 }

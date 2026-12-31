@@ -16,11 +16,12 @@ missing arm if the enum later gains a third state. A bare name
 such as `Shut` or `Shutt` is rejected. Use `_` only if every remaining
 case should have the same result.
 
-In expressions, qualify imported functions named `Some`, `None`, `Ok` or `Err`
-with the module prefix, for example `lib::Some(7)`. Local declarations still take precedence.
+The names `Some`, `None`, `Ok` and `Err` are reserved for constructors.
+Use distinct names for functions, types and bindings, including in imported
+modules. For example, rename a factory to `make_some`. Qualified member
+names such as `Maybe.Some` remain available.
 
-The bare patterns `Some`, `None`, `Ok` and `Err` always select variants,
-even when a local variable has that name. Write `let x` to bind a whole
+The bare patterns `Some`, `None`, `Ok` and `Err` always select variants. Write `let x` to bind a whole
 value or `(let x, _)` to bind one tuple element. Other bare identifiers
 are rejected regardless of case. During migration check whether the old
 name meant a variant before adding `let` to an intentional binding. Reusing a visible local or parameter here is a

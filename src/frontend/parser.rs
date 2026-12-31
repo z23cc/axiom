@@ -329,7 +329,7 @@ impl Parser {
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, span) = self.expect_ident("type parameter")?;
+                let (tp, span) = self.expect_binding("type parameter")?;
                 names.add(&tp, span)?;
                 type_params.push(tp);
                 if !self.eat(&TokenKind::Comma) {
@@ -395,6 +395,20 @@ impl Parser {
             }
         }
         true
+    }
+
+    /// Unqualified declarations share a namespace with constructors. Member
+    /// names (fields, methods and variant tags) are always selected by a path.
+    fn expect_binding(&mut self, label: &str) -> Result<(String, Span), ParseError> {
+        let (name, span) = self.expect_ident(label)?;
+        let original = (self.original_name)(&name);
+        if let Some(owner) = crate::opt::shorthand::enum_of(original) {
+            return Err(ParseError {
+                message: format!("`{original}` is reserved for the {owner} constructor. Choose a different {label}"),
+                span,
+            });
+        }
+        Ok((name, span))
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {

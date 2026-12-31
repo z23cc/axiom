@@ -221,7 +221,7 @@ impl Parser {
                     bindings.push((false, None, bspan));
                 } else {
                     let is_mut = self.eat(&TokenKind::Mut);
-                    let (bname, nspan) = self.expect_ident("tuple binding name")?;
+                    let (bname, nspan) = self.expect_binding("tuple binding name")?;
                     names.add(&bname, nspan)?;
                     bindings.push((is_mut, Some(bname), nspan));
                 }
@@ -319,7 +319,7 @@ impl Parser {
         }
 
         let mutable = self.eat(&TokenKind::Mut);
-        let (name, _) = self.expect_ident("variable name")?;
+        let (name, _) = self.expect_binding("variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
@@ -429,14 +429,14 @@ impl Parser {
             let k_bind = if self.eat(&TokenKind::Underscore) {
                 None
             } else {
-                let (k, ks) = self.expect_ident("map key variable")?;
+                let (k, ks) = self.expect_binding("map key variable")?;
                 Some((k, ks))
             };
             self.expect(&TokenKind::Comma, "','")?;
             let v_bind = if self.eat(&TokenKind::Underscore) {
                 None
             } else {
-                let (v, vs) = self.expect_ident("map value variable")?;
+                let (v, vs) = self.expect_binding("map value variable")?;
                 Some((v, vs))
             };
             let mut names = DistinctNames::new("loop variable");
@@ -635,7 +635,7 @@ impl Parser {
                 span,
             });
         }
-        let (var, _) = self.expect_ident("loop variable")?;
+        let (var, _) = self.expect_binding("loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
         let start = self.parse_expr_no_struct_lit()?;
         if self.eat(&TokenKind::DotDot) {
@@ -661,7 +661,7 @@ impl Parser {
 
     pub(super) fn parse_par_for(&mut self) -> Result<Stmt, ParseError> {
         let span = self.bump().span; // consume contextual `par_for`
-        let (var, _) = self.expect_ident("parallel loop variable")?;
+        let (var, _) = self.expect_binding("parallel loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
         let start = self.parse_expr_no_struct_lit()?;
         self.expect(&TokenKind::DotDot, "'..'")?;
@@ -691,7 +691,7 @@ impl Parser {
                 }
             };
             self.expect(&TokenKind::Colon, "':'")?;
-            let (acc, _) = self.expect_ident("reduction accumulator variable")?;
+            let (acc, _) = self.expect_binding("reduction accumulator variable")?;
             self.expect(&TokenKind::RParen, "')'")?;
             Some((acc, op))
         } else {

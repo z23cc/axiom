@@ -542,26 +542,17 @@ fn aliases_remain_local_to_importers_of_shared_modules() {
 }
 
 #[test]
-fn imported_functions_do_not_shadow_constructor_shorthand() {
-    let lib = "module lib
-        pub fn Some(x: u64) -> Option<u64> { Option<u64>.None }
-        pub fn None() -> u64 { 0 }
-        pub fn Ok(x: u64) -> u64 { x }
-        pub fn Err(x: u64) -> u64 { x }
-        pub fn local() -> Option<u64> { Some(5) }";
-    let main = "module main
-        import lib;
-        fn value(o: Option<u64>) -> u64 { match o { Some(v) => v, None => 0, } }
-        fn score(r: Result<u64, u64>) -> u64 { match r { Ok(v) => v, Err(e) => e, } }
-        fn main() -> u64 {
-            if value(lib::Some(4)) != 0 { return 1; }
-            if value(lib::local()) != 0 { return 2; }
-            if value(None) != 0 { return 3; }
-            if score(Ok(8)) != 8 { return 4; }
-            if score(Err(9)) != 9 { return 5; }
-            value(Some(7))
-        }";
-    engines::runs_in(main, &[("lib.ax", lib)], ENGINES, "7");
+fn imports_cannot_declare_constructors_even_with_a_module_prefix() {
+    let lib = "module lib\npub fn Some(x: u64) -> u64 { x }";
+    let main = "module main\nimport lib;\nfn main() -> u64 { lib::Some(7) }";
+    let (_, err) = workspace(main, &[("lib.ax", lib)], &["check"], 1);
+    assert!(
+        err.contains("lib.ax") && err.contains("reserved for the Option constructor"),
+        "{err}"
+    );
+    let lib = lib.replace("Some", "some");
+    let main = "module main\nimport lib;\nfn main() -> u64 { match Some(lib::some(7)) { Some(x) => x, None => 0 } }";
+    engines::runs_in(main, &[("lib.ax", &lib)], ENGINES, "7");
 }
 
 #[test]

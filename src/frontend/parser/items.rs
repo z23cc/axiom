@@ -56,7 +56,7 @@ impl Parser {
             } else {
                 ParamMode::Read
             };
-            let (name, name_span) = self.expect_ident("parameter name")?;
+            let (name, name_span) = self.expect_binding("parameter name")?;
             names.add(&name, name_span)?;
             let ty = match self_ty {
                 Some(ty) if name == "self" && !self.check(&TokenKind::Colon) => ty.clone(),
@@ -298,7 +298,7 @@ impl Parser {
     pub(super) fn parse_type_alias(&mut self) -> Result<RefinementTypeDef, ParseError> {
         self.next_made_up = self.first_made_up;
         let start = self.bump().span; // contextual `type`
-        let (name, _) = self.expect_ident("refinement type name")?;
+        let (name, _) = self.expect_binding("refinement type name")?;
         self.expect(&TokenKind::Eq, "'='")?;
         let base_ty = self.parse_type()?;
         let predicate = if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "where") {
@@ -318,7 +318,7 @@ impl Parser {
 
     pub(super) fn parse_trait(&mut self) -> Result<TraitDef, ParseError> {
         let span = self.bump().span; // contextual `trait`
-        let (name, _) = self.expect_ident("trait name")?;
+        let (name, _) = self.expect_binding("trait name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         let mut names = DistinctNames::new("method");
@@ -431,7 +431,7 @@ impl Parser {
 
     pub(super) fn parse_struct(&mut self) -> Result<StructDef, ParseError> {
         let span = self.expect(&TokenKind::Struct, "'struct'")?.span;
-        let (name, _) = self.expect_ident("struct name")?;
+        let (name, _) = self.expect_binding("struct name")?;
         let type_params = self.parse_type_params_opt()?;
         let fields = self.parse_fields()?;
         Ok(StructDef {
@@ -449,7 +449,7 @@ impl Parser {
         durable: bool,
     ) -> Result<TableDef, ParseError> {
         let span = self.expect(&TokenKind::Table, "'table'")?.span;
-        let (name, _) = self.expect_ident("table name")?;
+        let (name, _) = self.expect_binding("table name")?;
         let fields = self.parse_fields()?;
         Ok(TableDef {
             tier,
@@ -467,7 +467,7 @@ impl Parser {
         } else {
             self.expect(&TokenKind::Enum, "'enum'")?.span
         };
-        let (name, _) = self.expect_ident(if is_linear {
+        let (name, _) = self.expect_binding(if is_linear {
             "typestate name"
         } else {
             "enum name"
@@ -503,7 +503,7 @@ impl Parser {
 
     pub(super) fn parse_effect(&mut self) -> Result<EffectDef, ParseError> {
         let span = self.expect(&TokenKind::Effect, "'effect'")?.span;
-        let (name, _) = self.expect_ident("effect name")?;
+        let (name, _) = self.expect_binding("effect name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut ops = Vec::new();
         let mut names = DistinctNames::new("operation");
@@ -611,7 +611,7 @@ impl Parser {
     pub(super) fn parse_extern_fn(&mut self) -> Result<ExternFnDef, ParseError> {
         let span = self.expect(&TokenKind::Extern, "'extern'")?.span;
         self.expect(&TokenKind::Fn, "'fn'")?;
-        let (name, _) = self.expect_ident("extern function name")?;
+        let (name, _) = self.expect_binding("extern function name")?;
         let params = self.parse_params(false, None)?;
         let ret_ty = if self.eat(&TokenKind::Arrow) {
             self.parse_type()?
@@ -646,7 +646,7 @@ impl Parser {
     fn parse_fn(&mut self) -> Result<FnDef, ParseError> {
         self.next_made_up = self.first_made_up;
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
-        let (name, _) = self.expect_ident("function name")?;
+        let (name, _) = self.expect_binding("function name")?;
         let mut names = DistinctNames::new("type parameter");
         let mut type_params = Vec::new();
         let mut type_bounds = Vec::new();
@@ -655,7 +655,7 @@ impl Parser {
                 && !self.check(&TokenKind::Shr)
                 && !self.check(&TokenKind::Eof)
             {
-                let (tp, name_span) = self.expect_ident("type parameter")?;
+                let (tp, name_span) = self.expect_binding("type parameter")?;
                 names.add(&tp, name_span)?;
                 if self.eat(&TokenKind::Colon) {
                     loop {
@@ -698,7 +698,7 @@ impl Parser {
             } else if self.check(&TokenKind::Ensures) {
                 let clause_span = self.bump().span;
                 let bind = if self.eat(&TokenKind::Pipe) {
-                    let (b, _) = self.expect_ident("ensures result binding")?;
+                    let (b, _) = self.expect_binding("ensures result binding")?;
                     self.expect(&TokenKind::Pipe, "'|'")?;
                     Some(b)
                 } else {

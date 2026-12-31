@@ -268,31 +268,38 @@ fn bare_constructors_do_not_bind_numbers() {
 }
 
 #[test]
-fn a_function_named_some_shadows_the_constructor_but_not_the_pattern() {
+fn qualified_members_and_lowercase_names_are_distinct_from_constructors() {
     check_and_run(
         r#"module item
-fn Some(x: u64) -> u64 { x + 2 }
+enum Maybe { Some { value: u64 }, None }
+fn some(x: u64) -> u64 { x + 2 }
 fn main() -> u64 {
-    let o = new Option<u64>.Some { value: 40 };
-    match o { Some(v) => Some(v), None => 0, }
+    let m = new Maybe.Some { value: 40 };
+    let o = match m { Maybe.Some as s => Some(s.value), Maybe.None => None };
+    match o { Some(v) => some(v), None => 0 }
 }
 "#,
     );
 }
 
 #[test]
-fn local_bindings_and_parameters_shadow_constructors() {
-    check_and_run(
-        r#"module shadow
-fn apply(Ok: fn(u64) -> u64) -> u64 { Ok(40) }
-fn main() -> u64 {
-    let None = 42;
-    let Some = |x| x + 2;
-    if Some(40) != None { return 1; }
-    apply(|Err| Err + 2)
-}
-"#,
-    );
+fn nested_bindings_cannot_hide_constructors() {
+    for item in [
+        "struct None { x: u64 }",
+        "enum Some { A, B }",
+        "fn f<Ok>(x: Ok) {}",
+        "fn f() { let (Err, n) = (1, 2); }",
+        "fn f() { let f = |Some| 1; }",
+        "fn f() { for None in 0..3 {} }",
+        "fn f() { match 1 { let Ok => 1 } }",
+        "fn f() { match 1 { E.A as Err => 1 } }",
+        "fn f() -> u64 ensures |Some| { true } { 1 }",
+        "fn f() { handle 1 with E { op(None) => 1 } }",
+        "fn f() { match 1 { Option<u64>.Some(Ok) => 1 } }",
+    ] {
+        let err = axiom::parser::parse_module(&format!("module m\n{item}")).unwrap_err();
+        assert!(err.message.contains("reserved for"), "{item}: {err:?}");
+    }
 }
 
 #[test]

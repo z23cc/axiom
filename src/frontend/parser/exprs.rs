@@ -383,7 +383,7 @@ impl Parser {
                 let mut params = Vec::new();
                 let mut names = DistinctNames::new("closure parameter");
                 while !self.check(&TokenKind::Pipe) && !self.check(&TokenKind::Eof) {
-                    let (pname, span) = self.expect_ident("closure parameter")?;
+                    let (pname, span) = self.expect_binding("closure parameter")?;
                     names.add(&pname, span)?;
                     params.push(pname);
                     if !self.eat(&TokenKind::Comma) {
@@ -712,7 +712,7 @@ impl Parser {
             let mut names = DistinctNames::new("handler parameter");
             if self.eat(&TokenKind::LParen) {
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                    let (p, span) = self.expect_ident("handler param")?;
+                    let (p, span) = self.expect_binding("handler param")?;
                     names.add(&p, span)?;
                     params.push(p);
                     if !self.eat(&TokenKind::Comma) {
@@ -825,7 +825,7 @@ impl Parser {
         match tok.kind {
             TokenKind::Let => {
                 self.bump();
-                let (name, _) = self.expect_ident("pattern binding after 'let'")?;
+                let (name, _) = self.expect_binding("pattern binding after 'let'")?;
                 Ok(Pattern::Bind(name))
             }
             TokenKind::Underscore => {
@@ -906,7 +906,7 @@ impl Parser {
                     let bind = if self.eat(&TokenKind::Underscore) {
                         None
                     } else {
-                        Some(self.expect_ident("name or `_`")?.0)
+                        Some(self.expect_binding("name or `_`")?.0)
                     };
                     self.expect(&TokenKind::RParen, "')'")?;
                     return Ok(shorthand::pattern(kind, ts, bind));
@@ -971,13 +971,13 @@ impl Parser {
                     v
                 };
                 let (bind, payload) = if self.eat_contextual("as") {
-                    (Some(self.expect_ident("whole variant binding")?.0), false)
+                    (Some(self.expect_binding("whole variant binding")?.0), false)
                 } else if self.check(&TokenKind::LParen) {
                     let span = self.bump().span;
                     let bind = if self.eat(&TokenKind::Underscore) {
                         None
                     } else {
-                        Some(self.expect_ident("pattern binding")?.0)
+                        Some(self.expect_binding("pattern binding")?.0)
                     };
                     self.expect(&TokenKind::RParen, "')'")?;
                     let owner = (self.original_name)(
