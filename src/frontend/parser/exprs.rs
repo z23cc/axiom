@@ -752,6 +752,11 @@ impl Parser {
                 _ => "u64",
             };
             let vt = match v0 {
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr,
+                    ..
+                } if matches!(**expr, Expr::FloatLit(..)) => "f64",
                 Expr::FloatLit(_, _) => "f64",
                 Expr::StrLit(_, _) | Expr::FormatStr { .. } => "str",
                 Expr::BoolLit(_, _) => "bool",

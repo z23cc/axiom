@@ -27,6 +27,8 @@ fn explicit_and_inferred_map_literals_keep_their_types() {
         ("u64,u64", "new Map<u64,u64>{}"),
         ("str,bool", r#"new Map<str,bool>{"k":true}"#),
         ("str,bool", r#"new Map{"k":true}"#),
+        ("u64,f64", "new Map { 1: -1.5 }"),
+        ("u64,i64", "new Map { 1: -1 }"),
     ] {
         let source = format!("module maps\nfn f() -> Map<{ty}> {{ {body} }}");
         let result = check(&source);
