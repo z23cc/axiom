@@ -131,6 +131,15 @@ fn vec_slot(nid: u64) -> u64
     AstNodes[nid].f
 }
 
+// Neither operation changes a modeled slot. Each occurrence has its own
+// arbitrary u64 result, even when two audit records have identical arguments.
+fn opaque_effect(nid: u64) -> bool
+    uses { State, Tokens, AstNodes }
+{
+    AstNodes[nid].kind == 173 || (AstNodes[nid].kind == 7 && AstNodes[nid].d == 1
+        && tok_is(AstNodes[nid].tok, "Clock") && tok_is(AstNodes[nid].a, "now"))
+}
+
 fn smt_term(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Io, Out, Console }
 {
@@ -201,7 +210,7 @@ fn smt_term(nid: u64)
             smt_term(ListItems[AstNodes[nid].b].node_id);
             Out.str(")))");
         }
-    } else if k == 4 {
+    } else if k == 4 || opaque_effect(nid) {
         Out.str("c");
         Out.u64(nid);
     } else if k == 6 {
@@ -390,7 +399,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
         Out.str(") ");
         return opened + 1;
     }
-    if k != 4 {
+    if k != 4 && !opaque_effect(nid) {
         return 0;
     }
     let mut opened: u64 = 0;
@@ -398,6 +407,9 @@ fn vc_open(nid: u64, guard: u64) -> u64
     while arg != 0 {
         opened += vc_open(ListItems[arg].node_id, guard);
         arg = ListItems[arg].next;
+    }
+    if k != 4 {
+        return opened;
     }
     let fi = AstNodes[nid].e;
     Out.str("(and ");
@@ -495,6 +507,19 @@ fn vc_loop(fi: u64, cur: u64, tail: u64, cont: u64)
     close_parens(opened);
 }
 
+fn vc_bind(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let value = AstNodes[nid].c;
+    let opened = vc_open(value, 0);
+    Out.str("(let ((s");
+    Out.u64(AstNodes[nid].e);
+    Out.str(" ");
+    smt_term(value);
+    Out.str(")) ");
+    opened + 1
+}
+
 fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -521,15 +546,9 @@ fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
     if k == 12 {
         vc_result(fi, AstNodes[nid].a);
     } else if k == 10 || k == 11 {
-        let value = AstNodes[nid].c;
-        let opened = vc_open(value, 0);
-        Out.str("(let ((s");
-        Out.u64(AstNodes[nid].e);
-        Out.str(" ");
-        smt_term(value);
-        Out.str(")) ");
+        let opened = vc_bind(nid);
         vc_stmts(fi, next, tail, cont);
-        close_parens(opened + 1);
+        close_parens(opened);
     } else if k == 15 {
         let opened = vc_open(AstNodes[nid].a, 0);
         vc_stmts(fi, next, tail, cont);
@@ -692,7 +711,7 @@ fn vc_prefix(fi: u64, loop_id: u64)
 }
 
 // Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
-// it calls another function. A proof is good only if each callee has a result, so each needs a
+// it uses abstract call results. A proof is good only if each callee has a result, so each needs a
 // proof too, also without `ensures`.
 fn check_provable(fi: u64, prefix: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Params, Io, Out, Console }
@@ -714,8 +733,10 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     while nid < Fns[fi].last_node {
         let k = AstNodes[nid].kind;
         let row = construct_of(k);
-        let mut modeled = false;
-        if k == 7 && prefix != 0 {
+        let mut modeled = opaque_effect(nid);
+        if modeled {
+            calls = true;
+        } else if k == 7 && prefix != 0 {
             let body = Fns[fi].body;
             let vec = ListItems[AstNodes[body].a].node_id;
             let stmt = ListItems[AstNodes[AstNodes[prefix].b].a].node_id;
@@ -778,7 +799,7 @@ fn smt_declarations(fi: u64)
     }
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 {
+        if (AstNodes[nid].kind == 4 || opaque_effect(nid)) && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
         if AstNodes[nid].kind == 14 {
@@ -861,6 +882,19 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
             cur = ListItems[cur].next;
         }
         return !unsupported_proof_struct(AstNodes[nid].ty);
+    }
+    if k == 122 {
+        return is_term(AstNodes[nid].c, params, binder);
+    }
+    if k == 125 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            if !is_term(AstNodes[ListItems[cur].node_id].a, params, binder) {
+                return false;
+            }
+            cur = ListItems[cur].next;
+        }
+        return true;
     }
     if k == 123 || k == 124 {
         return AstNodes[nid].e < params;
@@ -981,24 +1015,52 @@ fn check_inputs()
     }
 }
 
-// Without a caller proof there are no local bindings or path assumptions. We can
-// still prove argument safety and the precondition for all inputs of the caller.
+// Typestate slots are immutable and unique. A constructor using only inputs
+// can be replayed at a take without assuming anything about the caller's path.
+fn taken_constructor(fi: u64, slot: u64) -> u64
+    uses { AstNodes, ListItems, Fns }
+{
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 10 && AstNodes[nid].e == slot {
+            let value = AstNodes[nid].c;
+            if (AstNodes[value].kind == 122 || AstNodes[value].kind == 125)
+                && is_term(value, Fns[fi].param_count, 0) {
+                return nid;
+            }
+            return 0;
+        }
+        nid += 1;
+    }
+    0
+}
+
+// Prove argument safety and the precondition for all inputs of the caller.
 fn prove_call_inputs(fi: u64, call: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
     if has_enum(fi) {
         return false;
     }
+    smt_header(fi);
+    Out.str("(assert (not ");
+    let mut opened: u64 = 0;
     let mut arg = AstNodes[call].b;
     while arg != 0 {
-        if !is_term(ListItems[arg].node_id, Fns[fi].param_count, 0) {
-            return false;
+        let value = ListItems[arg].node_id;
+        if !is_term(value, Fns[fi].param_count, 0) {
+            if AstNodes[value].kind != 124 {
+                return false;
+            }
+            let init = taken_constructor(fi, AstNodes[value].e);
+            if init == 0 {
+                return false;
+            }
+            opened += vc_bind(init);
         }
         arg = ListItems[arg].next;
     }
-    smt_header(fi);
-    Out.str("(assert (not ");
-    let opened = vc_open(call, 0);
+    opened += vc_open(call, 0);
     Out.str("true");
     close_parens(opened);
     Out.str("))\n(check-sat)\n");
