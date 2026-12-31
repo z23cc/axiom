@@ -38,9 +38,9 @@ fn partition_keeps_both_sides_of_the_branch_and_the_exit_index() {
              i
          }
          fn main() -> u64 {
-             let mut v = [91, 92, 8, 2, 11, 4, 1, 7, u64.MAX, 0, 7, 99];
+             let mut v = [91, 92, 8, 2, 11, 4, 1, 7, U64.MAX, 0, 7, 99];
              let cut = split(mut v, 2, 11);
-             let expected = [91, 92, 2, 4, 1, 0, 7, 7, u64.MAX, 8, 11, 99];
+             let expected = [91, 92, 2, 4, 1, 0, 7, 7, U64.MAX, 8, 11, 99];
              for k in 0..12 { assert(v.get(k) == expected.get(k)); }
              cut
          }",
@@ -68,7 +68,7 @@ fn rotated_loop_swaps_once_per_trip_and_never_on_empty_ranges() {
          fn main() -> u64 {
              let mut v = [11, 22, 33, 44, 55, 66, 77];
              let empty = paint(mut v, 7, 7);
-             let reversed = paint(mut v, u64.MAX, 2);
+             let reversed = paint(mut v, U64.MAX, 2);
              let one = paint(mut v, 1, 2);
              let two = paint(mut v, 2, 4);
              let three = paint(mut v, 4, 7);
@@ -115,7 +115,7 @@ fn inner_break_and_normal_exit_both_resume_the_outer_loop() {
 #[test]
 fn loop_header_rechecks_fallible_operations_after_the_backedge() {
     for (last, fault, status) in [
-        ("u64.MAX", "arithmetic overflow", 101),
+        ("U64.MAX", "arithmetic overflow", 101),
         ("2", "Vec index 3 out of bounds (len=3)", 102),
     ] {
         let source = format!(

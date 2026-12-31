@@ -165,7 +165,7 @@ fn from_bits_llvm_uses_scalar_shifts_without_heap_or_runtime_calls() {
 #[test]
 fn vec_add_preserves_overflow_and_wrap() {
     let body = r#"
-fn plus(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+fn plus(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
         out.set(i, a.get(i) + b.get(i));
@@ -174,9 +174,9 @@ fn plus(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
     out.get(0)
 }
 fn main() -> u64 {
-    let mut a: Vec = Vec.new();
-    let mut b: Vec = Vec.new();
-    let mut out: Vec = Vec.new();
+    let mut a: Vec<u64> = Vec.new();
+    let mut b: Vec<u64> = Vec.new();
+    let mut out: Vec<u64> = Vec.new();
     let mut i: u64 = 0;
     while i < 8 {
         a.push(18446744073709551615);
@@ -194,7 +194,7 @@ fn main() -> u64 {
 #[test]
 fn checked_reductions_include_the_start_value_and_tail() {
     let body = r#"
-fn sum(v: Vec, n: u64) -> u64 {
+fn sum(v: Vec<u64>, n: u64) -> u64 {
     let mut acc: u64 = 1;
     for i in 0..n { acc += v.get(i); }
     acc
@@ -256,7 +256,7 @@ fn cached_jit_arithmetic_fault_returns_to_the_same_host() {
 #[test]
 fn vector_stream_preserves_final_index_and_skips_empty_ranges() {
     let body = r#"
-fn sum(v: Vec, n: u64) -> u64 {
+fn sum(v: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 1;
     let mut acc: u64 = 0;
     while i < n { acc = acc + v.get(i); i = i + 1; }

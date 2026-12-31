@@ -16,7 +16,7 @@ module v30_apex_singularity
 //     - Compiler-emitted executable AutoPatches, Spec-First Repo Map, and
 //       Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament.
 //   Plus Concurrent Ownership & Zero-Leak Telemetry:
-//     - Real OS pthread `spawn` + `Channel<Vec>` zero-copy `take` ownership
+//     - Real OS pthread `spawn` + `Channel<Vec<u64>>` zero-copy `take` ownership
 //       transfer + generic `Map<str, u64>` — ZERO data races, ZERO leaks!
 // ============================================================================
 
@@ -50,7 +50,7 @@ fn tri_sum(n: u64) -> u64
     s
 }
 
-fn vec_sum(v: Vec) -> u64 {
+fn vec_sum(v: Vec<u64>) -> u64 {
     let mut i: u64 = 0;
     let mut s: u64 = 0;
     while i < v.len() {
@@ -61,7 +61,7 @@ fn vec_sum(v: Vec) -> u64 {
 }
 
 fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
-    let ch_in = Channel<Vec>.new();
+    let ch_in = Channel<Vec<u64>>.new();
     let ch_out = Channel<u64>.new();
 
     spawn {

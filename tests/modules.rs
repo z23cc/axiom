@@ -226,7 +226,7 @@ fn a_variable_hides_an_item() {
         pub fn twice(x: u64) -> u64 { x * 2 }
         pub fn n(x: u64) -> u64 { 1000 }
         priv fn hidden(x: u64) -> u64 { 1000 }
-        pub fn a(v: Vec<u64>) -> u64 { let total = v.sum(); total(total) }
+        pub fn a(v: Vec<u64>) -> u64 { let total = v.wrapping_sum(); total(total) }
         pub fn b(total: fn(u64) -> u64) -> u64 { total(1) }
         pub fn c(x: u64) -> u64 { let n = |y| y * 2; n(x) + x }
         pub fn d(v: Vec<u64>) -> u64 { let mut n = 0; for (i, helper) in v.enumerate() { n = n + helper * i; } n }

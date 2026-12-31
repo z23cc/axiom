@@ -58,7 +58,7 @@ canonical varint. It rejects overflow, redundant groups and trailing bytes.
 For sint64, apply `Codec.zigzag_encode(value: i64) -> u64` before encoding
 and `Codec.zigzag_decode(value: u64) -> i64` after decoding. The signed
 values 0, -1, 1 and -2 map to 0, 1, 2 and 3. The endpoints
-`i64.MIN` and `i64.MAX` map to `u64.MAX` and `u64.MAX - 1`, respectively.
+`I64.MIN` and `I64.MAX` map to `U64.MAX` and `U64.MAX - 1`, respectively.
 
 Both functions use allocation-free word reinterpretation. `U64.from_bits(i64)`
 and `I64.from_bits(u64)` preserve all 64 bits. Right shifts and comparisons

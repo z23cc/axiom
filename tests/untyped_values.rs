@@ -25,9 +25,9 @@ fn odd(n: u64) -> f64 { if n % 2 == 1 { 1.5 } else { 2.5 } }
 fn half(x: f64) -> f64 { x / 2.0 }
 fn more(mut p: P) { p.n += 1; }
 fn total(v: Vec<f64>) -> f64 { let mut sum = 0.0; for x in v { sum += x; } sum }
-fn size(v: Vec) -> u64 { v.len() }
+fn size(v: Vec<u64>) -> u64 { v.len() }
 fn size_of(v: Vec<str>) -> u64 { v.len() }
-fn grow(mut v: Vec) -> u64 { v.push(7); 1 }
+fn grow(mut v: Vec<u64>) -> u64 { v.push(7); 1 }
 fn words() -> Vec<str> { let mut v = Vec.new_str(); v.push("ab"); v.push("cd"); v }
 fn text(f: fn(u64) -> str) -> str { f(1) }
 fn of_text(f: fn(str) -> str) -> str { f("7") }
@@ -652,7 +652,7 @@ fn a_closure_returns_only_new_containers() {
             "module m
              struct Names {{ all: Vec<str>, n: u64 }}
              fn words() -> Vec<str> {{ let mut v = Vec.new_str(); v.push(\"ab\"); v }}
-             fn ap(v: Vec, h: fn(Vec) -> Vec) {{ let mut c = h(v); c.push(1); }}
+             fn ap(v: Vec<u64>, h: fn(Vec<u64>) -> Vec<u64>) {{ let mut c = h(v); c.push(1); }}
              fn main() {{ let v = [1, 5]; {body} }}"
         );
         let report = refused(&source, "MVS_BORROW_ESCAPE_RETURN");
@@ -679,15 +679,15 @@ fn a_closure_returns_only_new_containers() {
 #[test]
 fn a_closure_only_borrows_the_containers_that_it_captures() {
     let fns = r#"
-struct H { v: Vec }
+struct H { v: Vec<u64> }
 struct K { h: H }
-enum E { A { v: Vec }, B }
-fn keep(take v: Vec) -> Vec { v }
-fn eat(take v: Vec) -> u64 { v.len() }
+enum E { A { v: Vec<u64> }, B }
+fn keep(take v: Vec<u64>) -> Vec<u64> { v }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn some() -> E { new E.A { v: [1, 2] } }
-fn made(f: fn(u64) -> Vec) -> u64 { let v = f(1); v.len() }
-fn both(f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(1) }
-impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(1) } }
+fn made(f: fn(u64) -> Vec<u64>) -> u64 { let v = f(1); v.len() }
+fn both(f: fn(u64) -> u64, take v: Vec<u64>) -> u64 { eat(take v) + f(1) }
+impl H { fn both(self, f: fn(u64) -> u64, take v: Vec<u64>) -> u64 { eat(take v) + f(1) } }
 "#;
     let program = |code: &str| {
         format!("module m\n{fns}fn main() -> u64 {{ let mut v = [1, 2]; {code} v.len() }}")

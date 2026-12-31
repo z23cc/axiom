@@ -211,7 +211,7 @@ fn settle(
     "fault": "u64_overflow on Accounts[p.to].balance += p.amount"
   },
   "suggested_constraints": [
-    "add guard: Accounts[p.to].balance <= u64.MAX - p.amount",
+    "add guard: Accounts[p.to].balance <= U64.MAX - p.amount",
     "or switch balance type to u128 / CheckedU64"
   ]
 }

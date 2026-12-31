@@ -68,7 +68,7 @@ fn sum_range(n: u64) -> u64 {
     acc
 }
 fn check_max(x: u64) -> bool {
-    x <= u64.MAX - 10
+    x <= U64.MAX - 10
 }
 fn rounds(lo: i64, hi: u64) -> u64 {
     let mut n: u64 = 0;

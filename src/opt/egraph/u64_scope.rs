@@ -105,7 +105,7 @@ impl<'m> U64Scope<'m> {
                 self.vars.get(receiver) == Some(&Known::Vec)
                     && matches!(
                         method.as_str(),
-                        "get" | "get_unchecked" | "len" | "pop" | "sum"
+                        "get" | "get_unchecked" | "len" | "pop" | "wrapping_sum"
                     )
             }
             _ => false,

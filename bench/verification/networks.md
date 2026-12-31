@@ -21,7 +21,7 @@ Any validation failure produces a nonzero benchmark exit.
 ## Inputs and independent oracle
 
 Each file contains a pure `network` module and a single
-`fn sort(take v: Vec) -> Vec` requiring `v.len() == n`. The function returns
+`fn sort(take v: Vec<u64>) -> Vec<u64>` requiring `v.len() == n`. The function returns
 the owned vector. For each pair i < j the generator emits this exchange,
 shown for (0, 1).
 

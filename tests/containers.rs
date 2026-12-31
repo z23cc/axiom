@@ -6,20 +6,20 @@ use axiom::{check::check_module, parser::parse_module};
 use engines::ENGINES;
 
 const DECLS: &str = "module m
-enum Holder { Full { v: Vec }, Empty }
+enum Holder { Full { v: Vec<u64> }, Empty }
 struct Post { id: u64 }
-impl Post { fn send(self, v: Vec) -> u64 { v.len() } }
-fn mk(k: u64) -> Vec { let mut v: Vec = Vec.new(); v.push(k); v }
-struct Pair { v: Vec, n: u64 }
+impl Post { fn send(self, v: Vec<u64>) -> u64 { v.len() } }
+fn mk(k: u64) -> Vec<u64> { let mut v: Vec<u64> = Vec.new(); v.push(k); v }
+struct Pair { v: Vec<u64>, n: u64 }
 struct Nest { p: Pair }
-struct Port { c: Channel<Vec> }
-struct Hub { p: Port, m: Map<u64, Vec> }
+struct Port { c: Channel<Vec<u64>> }
+struct Hub { p: Port, m: Map<u64, Vec<u64>> }
 fn pair(k: u64) -> Pair { new Pair { v: [k, 1], n: k } }
 fn nest(k: u64) -> Nest { new Nest { p: pair(k) } }
 fn open(b: Holder) -> u64 { match b { Holder.Full as f => f.v.len(), Holder.Empty => 0, } }
-fn len(v: Vec) -> u64 { v.len() }
+fn len(v: Vec<u64>) -> u64 { v.len() }
 fn floats(v: Vec<f64>) -> u64 { v.len() }
-fn eat(take v: Vec) -> u64 { v.len() }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn note(c: Channel<u64>) -> u64 uses { Task } { c.send(1); 1 }";
 
 fn runs(items: &str, value: &str) {
@@ -32,7 +32,7 @@ fn frees(bodies: &[(String, u64)]) {
     let mut items = String::new();
     let mut calls = String::new();
     for (i, (body, made)) in bodies.iter().enumerate() {
-        items += &format!("fn f{i}(k: u64, w: Vec) -> u64 uses {{ Task }} {{ {body} }}\n");
+        items += &format!("fn f{i}(k: u64, w: Vec<u64>) -> u64 uses {{ Task }} {{ {body} }}\n");
         calls += &format!(
             "let l{i} = Mem.live_allocs(); let d{i} = Mem.freed_allocs();
              let r{i} = f{i}(1, w) + f{i}(2, w);
@@ -45,7 +45,7 @@ fn frees(bodies: &[(String, u64)]) {
     // A failure is the number of the body, 50 plus what is still live, and what was freed.
     runs(
         &format!(
-            "{items}fn main() -> u64 uses {{ Mem, Task }} {{ let mut w: Vec = Vec.new(); w.push(7); w.push(8);\n{calls} 77777777 }}"
+            "{items}fn main() -> u64 uses {{ Mem, Task }} {{ let mut w: Vec<u64> = Vec.new(); w.push(7); w.push(8);\n{calls} 77777777 }}"
         ),
         "77777777",
     );
@@ -63,7 +63,7 @@ fn every_engine_frees_what_an_expression_makes() {
         // A loop over a pipeline makes no vector.
         let in_loop = u64::from(!made.starts_with("w."));
         let bodies = [
-            ("let v: Vec = @; v.len()", 1),
+            ("let v: Vec<u64> = @; v.len()", 1),
             ("let v = @; if v.len() > 0 { return 3; } 4", 1),
             ("len(@) + len(@)", 2),
             ("eat(take @)", 1),
@@ -86,17 +86,17 @@ fn every_engine_frees_what_an_expression_makes() {
             ),
             // Whoever receives a message owns it.
             (
-                "let c: Channel<Vec> = Channel.new(); c.send(@); let v: Vec = c.recv(); v.len()",
+                "let c: Channel<Vec<u64>> = Channel.new(); c.send(@); let v: Vec<u64> = c.recv(); v.len()",
                 2,
             ),
             (
-                "let c: Channel<Vec> = Channel.new(); let mut a = 0;
+                "let c: Channel<Vec<u64>> = Channel.new(); let mut a = 0;
                  for i in 0..3 { c.send(@); }
-                 for i in 0..3 { let v: Vec = c.recv(); a = a + v.len(); } a",
+                 for i in 0..3 { let v: Vec<u64> = c.recv(); a = a + v.len(); } a",
                 4,
             ),
             (
-                "let p = new Port { c: Channel.new() }; p.c.send(@); let v: Vec = p.c.recv(); v.len()",
+                "let p = new Port { c: Channel.new() }; p.c.send(@); let v: Vec<u64> = p.c.recv(); v.len()",
                 2,
             ),
         ];
@@ -114,8 +114,8 @@ fn every_engine_frees_what_an_expression_makes() {
             3,
         ),
         (
-            "let mut v: Vec = Vec.with_capacity(len(mk(k)));
-             v.reserve(len([k, 2, 3])); v.push(k); v.sum()",
+            "let mut v: Vec<u64> = Vec.with_capacity(len(mk(k)));
+             v.reserve(len([k, 2, 3])); v.push(k); v.wrapping_sum()",
             3,
         ),
         ("len(Vec.with_capacity(k))", 1),
@@ -141,8 +141,8 @@ fn every_engine_frees_what_an_expression_makes() {
         ("floats([])", 1),
         ("floats([1.5])", 1),
         (
-            "let c: Channel<Vec> = Channel.new();
-             spawn { c.send([k, 2]); } let v: Vec = c.recv(); Task.join_all(); v.len()",
+            "let c: Channel<Vec<u64>> = Channel.new();
+             spawn { c.send([k, 2]); } let v: Vec<u64> = c.recv(); Task.join_all(); v.len()",
             2,
         ),
         // The loop reads the vector after the statement that made its owner.
@@ -206,8 +206,8 @@ fn a_loop_reads_the_elements_of_a_result() {
 fn a_message_can_be_a_literal() {
     for (body, value) in [
         (
-            "let c: Channel<Vec> = Channel.new(); c.send([4, 2]); c.send([]); c.send([5]);
-             let u: Vec = c.recv(); let v: Vec = c.recv(); let w: Vec = c.recv();
+            "let c: Channel<Vec<u64>> = Channel.new(); c.send([4, 2]); c.send([]); c.send([5]);
+             let u: Vec<u64> = c.recv(); let v: Vec<u64> = c.recv(); let w: Vec<u64> = c.recv();
              u.get(0) * 1000 + u.len() * 100 + v.len() * 10 + w.get(0)",
             "4205",
         ),
@@ -232,20 +232,20 @@ fn a_message_can_be_a_literal() {
             "let c: Channel<Vec<u8>> = Channel.new(); let n = Channel.new().len(); c.send([1, 300]);
              c.send(if n > 0 { [9] } else { [2, 300] }); c.send(match n { 0 => [3, 300], _ => [9] });
              let u: Vec<u8> = c.recv(); let v: Vec<u8> = c.recv(); let w: Vec<u8> = c.recv();
-             u.sum() * 10000 + v.sum() * 100 + w.sum()",
+             u.wrapping_sum() * 10000 + v.wrapping_sum() * 100 + w.wrapping_sum()",
             "454647",
         ),
         // The channel and the map are fields.
         (
             "let mut hub = new Hub { p: new Port { c: Channel.new() }, m: Map.new() };
              hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m.set(1, [7, 3]); hub.m.set(2, mk(5));
-             let u: Vec = hub.p.c.recv(); let v: Vec = hub.p.c.recv();
+             let u: Vec<u64> = hub.p.c.recv(); let v: Vec<u64> = hub.p.c.recv();
              u.get(1) * 1000 + v.get(0) * 100 + hub.m.get(1).get(0) * 10 + hub.m.get(2).get(0)",
             "2675",
         ),
         (
             "let b = new Bytes { c: Channel.new() }; b.c.send([1, 300]);
-             let v: Vec<u8> = b.c.recv(); v.sum()",
+             let v: Vec<u8> = b.c.recv(); v.wrapping_sum()",
             "45",
         ),
         // The arguments are still made from left to right.
@@ -260,7 +260,7 @@ fn a_message_can_be_a_literal() {
             &format!(
                 "struct Bytes {{ c: Channel<Vec<u8>> }}
                  fn tell(c: Channel, x: u64) -> u64 uses {{ Task }} {{ c.send(x); x }}
-                 fn second(a: u64, v: Vec) -> u64 {{ v.len() }}
+                 fn second(a: u64, v: Vec<u64>) -> u64 {{ v.len() }}
                  fn main() -> u64 uses {{ Task }} {{ {body} }}"
             ),
             value,
@@ -274,25 +274,25 @@ fn a_message_can_be_a_literal() {
 fn a_message_outlives_the_function_that_sends_it() {
     for (elem, items, read) in [
         (
-            "Vec",
-            "fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 uses { Task } { c.send([i, i + 1]); i }",
-            "x.sum()",
+            "Vec<u64>",
+            "fn put(c: Channel<Vec<u64>>, gate: Channel, i: u64) -> u64 uses { Task } { c.send([i, i + 1]); i }",
+            "x.wrapping_sum()",
         ),
         (
-            "Vec",
-            "fn give(c: Channel<Vec>, i: u64) -> u64 uses { Task } { let v = [i, i + 1]; c.send(take v); i }
-             fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, 1]; give(c, i) + w.len() }",
-            "x.sum()",
+            "Vec<u64>",
+            "fn give(c: Channel<Vec<u64>>, i: u64) -> u64 uses { Task } { let v = [i, i + 1]; c.send(take v); i }
+             fn put(c: Channel<Vec<u64>>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, 1]; give(c, i) + w.len() }",
+            "x.wrapping_sum()",
         ),
         (
             "str",
-            "fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; c.send(f\"{w.sum()}\"); i }",
+            "fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; c.send(f\"{w.wrapping_sum()}\"); i }",
             "Str.to_u64(x)",
         ),
         (
             "str",
             "fn start(c: Channel<str>, gate: Channel, t: str) -> u64 uses { Task } { spawn { let go = gate.recv(); c.send(t); } 1 }
-             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; start(c, gate, f\"{w.sum()}\") }",
+             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let w = [i, i + 1]; start(c, gate, f\"{w.wrapping_sum()}\") }",
             "Str.to_u64(x)",
         ),
         (
@@ -321,7 +321,7 @@ fn a_message_outlives_the_function_that_sends_it() {
     engines::runs(
         "module m
          table Names { id: u64, name: str }
-         fn put(i: u64) -> u64 uses { Names } { let w = [i, i + 1]; let k = Names.insert(i, f\"{w.sum()}\"); w.len() }
+         fn put(i: u64) -> u64 uses { Names } { let w = [i, i + 1]; let k = Names.insert(i, f\"{w.wrapping_sum()}\"); w.len() }
          fn main() -> u64 uses { Names } {
              let mut n = 0; for i in 0..4 { n = n + put(i); }
              let mut s = 0; for i in 0..4 { s = s * 10 + Str.to_u64(Names[i].name); }
@@ -349,7 +349,7 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
     ] {
         runs(
             &format!(
-                "struct Room {{ names: Vec<str>, m: Map<u64, str>, c: Channel<str>, v: Vec }}
+                "struct Room {{ names: Vec<str>, m: Map<u64, str>, c: Channel<str>, v: Vec<u64> }}
                  fn main() -> u64 uses {{ Task }} {{
                      let names: Vec<str> = Vec.new_str();
                      let mut p = new Room {{ names: names, m: Map<u64, str>.new(), c: Channel.new(), v: Vec.new() }};
@@ -404,12 +404,12 @@ fn a_method_of_a_field_takes_every_kind_of_argument() {
             "p.v.push(t[1]); p.v.push([5, 7].len()); p.v.get(2) * 10 + p.v.get(3)",
             "42",
         ),
-        ("p.v.set(0, len([1, 2, 3])); p.v.sum()", "5"),
+        ("p.v.set(0, len([1, 2, 3])); p.v.wrapping_sum()", "5"),
     ] {
         runs(
             &format!(
                 "fn main() -> u64 {{
-                     let t: Vec = [3, 4]; let mut p = new Pair {{ v: [1, 2], n: 0 }}; {body}
+                     let t: Vec<u64> = [3, 4]; let mut p = new Pair {{ v: [1, 2], n: 0 }}; {body}
                  }}"
             ),
             value,
@@ -758,7 +758,7 @@ fn a_literal_is_made_each_time_that_it_is_reached() {
         ),
     ] {
         runs(
-            &format!("fn sum(v: Vec) -> u64 {{ v.sum() }}\nfn main() -> u64 uses {{ Task }} {{ {body} }}"),
+            &format!("fn sum(v: Vec<u64>) -> u64 {{ v.wrapping_sum() }}\nfn main() -> u64 uses {{ Task }} {{ {body} }}"),
             value,
         );
     }
@@ -770,11 +770,11 @@ fn a_compact_vector_is_packed_in_every_place() {
     for (items, value) in [
         (
             "fn new() -> Vec<u8> { Vec.new() }
-             fn main() -> u64 { let mut v = new(); v.push(300); v.sum() + v.bytes() * 1000 }",
+             fn main() -> u64 { let mut v = new(); v.push(300); v.wrapping_sum() + v.bytes() * 1000 }",
             "1044",
         ),
         (
-            "fn main() -> u64 { let v: Vec<u8> = [1, 2, 300]; v.sum() + v.bytes() * 1000 }",
+            "fn main() -> u64 { let v: Vec<u8> = [1, 2, 300]; v.wrapping_sum() + v.bytes() * 1000 }",
             "3047",
         ),
         (
@@ -789,7 +789,7 @@ fn a_compact_vector_is_packed_in_every_place() {
         (
             "fn main() -> u64 {
                  let mut v: Vec<u8> = Vec<u8>.new(); v.push(300);
-                 v = Vec.new(); v.push(299); v.sum()
+                 v = Vec.new(); v.push(299); v.wrapping_sum()
              }",
             "43",
         ),

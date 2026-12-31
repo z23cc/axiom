@@ -92,7 +92,7 @@ fn task_and_pipeline_callbacks_are_distinct_from_declarations() {
         fn higher(f: fn(u64) -> u64) -> u64 { run(f) }
         fn tick(x: u64) -> u64 uses { Clock } { x + Clock.now() }
         fn client() -> u64 { higher(tick) }
-        fn pipeline(v: Vec) -> u64 { v.map(tick).sum() }",
+        fn pipeline(v: Vec<u64>) -> u64 { v.map(tick).sum() }",
     );
     for name in ["run", "higher"] {
         let cb = &function(&r, name).callbacks[0];

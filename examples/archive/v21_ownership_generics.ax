@@ -91,7 +91,7 @@ fn pick_opt<T>(o: Option<T>, fallback: T) -> T {
 }
 
 // Cross-function zero-copy MVS `take` ownership pipeline for `Vec`!
-fn make_vec(n: u64) -> Vec {
+fn make_vec(n: u64) -> Vec<u64> {
     let mut v = Vec.new();
     for i in 0..n {
         v.push(i + 1);
@@ -99,17 +99,17 @@ fn make_vec(n: u64) -> Vec {
     v
 }
 
-fn append_bonus(mut v: Vec, bonus: u64) {
+fn append_bonus(mut v: Vec<u64>, bonus: u64) {
     v.push(bonus);
 }
 
-fn transform_owned(take v: Vec, extra: u64) -> Vec {
+fn transform_owned(take v: Vec<u64>, extra: u64) -> Vec<u64> {
     v.push(extra);
     v
 }
 
-fn consume_vec(take v: Vec) -> u64 {
-    v.sum()
+fn consume_vec(take v: Vec<u64>) -> u64 {
+    v.wrapping_sum()
 }
 
 // Nested-Struct Data-Oriented SoA `Vec<Particle>` across function boundaries!

@@ -25,13 +25,13 @@ fn assert_error(result: &CheckResult, code: &str, symbol: &str) {
 #[test]
 fn formatting_preserves_purity_and_explicit_mutation_is_allowed() {
     let source = "module demo
-        struct Buffer { values: Vec }
+        struct Buffer { values: Vec<u64> }
         impl Buffer {
             fn push(mut self, n: u64) { self.values.push(n); }
             fn twice(mut self, n: u64) { self.push(n); self.push(n); }
         }
         fn fill(mut b: Buffer) { let mut n = 20; n += 1; b.twice(n); }
-        fn main() -> u64 { let mut b = new Buffer { values: Vec.new() }; fill(mut b); b.values.sum() }";
+        fn main() -> u64 { let mut b = new Buffer { values: Vec.new() }; fill(mut b); b.values.wrapping_sum() }";
     for prefix in ["", "pure "] {
         let source = format!("{prefix}{source}");
         let formatted = format_module(&parse_module(&source).unwrap());
@@ -113,7 +113,7 @@ fn trusted_standard_library_externs_can_have_no_effects() {
 #[test]
 fn pure_importers_can_use_ordinary_helpers_without_effects() {
     let helpers = "module helpers
-        pub fn answer(mut v: Vec) { v.push(42); }
+        pub fn answer(mut v: Vec<u64>) { v.push(42); }
         pub fn timestamp() -> u64 uses { Clock } { Clock.now_ns() }";
     let files = [("helpers.ax", helpers)];
     let source = "pure module demo
@@ -162,7 +162,7 @@ fn incremental_checks_revisit_unchanged_functions_when_only_purity_changes() {
 #[test]
 fn vector_writes_require_a_mutable_receiver_in_all_modules() {
     for prefix in ["", "pure "] {
-        let source = format!("{prefix}module demo\nfn touch(v: Vec) {{ v.set(0, 41); }}");
+        let source = format!("{prefix}module demo\nfn touch(v: Vec<u64>) {{ v.set(0, 41); }}");
         assert_error(&check(&source), "IMMUTABLE_MUTATION", "touch");
     }
 }

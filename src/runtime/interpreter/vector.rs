@@ -29,8 +29,6 @@ enum Items {
 pub struct Vector {
     elem: Elem,
     items: Items,
-    /// Whether it is a value between two stages of a pipeline, which native code never stores.
-    stage: bool,
 }
 
 /// `AxVec` of `runtime/axiom_core.c`.
@@ -136,7 +134,6 @@ impl Vector {
         Vector {
             elem,
             items: Items::List(Vec::new()),
-            stage: false,
         }
     }
 
@@ -145,7 +142,6 @@ impl Vector {
         Ok(Vector {
             elem,
             items: Items::List(items?),
-            stage: false,
         })
     }
 
@@ -163,7 +159,6 @@ impl Vector {
         Vector {
             elem: Elem::U64,
             items: Items::Range(lo, hi.max(lo)),
-            stage: true,
         }
     }
 
@@ -298,7 +293,7 @@ impl Vector {
         Ok(())
     }
 
-    fn sum(&self) -> Result<Value, RuntimeFault> {
+    fn sum(&self, wrapping: bool) -> Result<Value, RuntimeFault> {
         if matches!(self.elem, Elem::F64 | Elem::F32) {
             let floats = self.iter().filter_map(|item| item.as_f64());
             return Ok(Value::F64(floats.fold(0.0, |sum, n| sum + n)));
@@ -307,7 +302,7 @@ impl Vector {
         for item in self.iter() {
             let (next, wrapped) = sum.overflowing_add(word(&item).unwrap_or(0));
             // A pipeline adds with `+`.
-            if wrapped && self.stage {
+            if wrapped && !wrapping {
                 return Err(RuntimeFault::Overflow("u64_overflow on sum".into()));
             }
             sum = next;
@@ -369,11 +364,14 @@ impl Interpreter<'_> {
                 let slice = self.world.new_vec(slice);
                 return Ok(self.world.reassign(Some(&Value::VecHandle(id)), slice));
             }
-            "sum" => {
+            "sum" | "wrapping_sum"
+                if method == "sum" || matches!(vec.elem, Elem::U64 | Elem::U8) =>
+            {
+                let wrapping = method == "wrapping_sum";
                 if let Items::Range(lo, hi) = vec.items {
-                    return self.sum_range(lo, hi);
+                    return self.sum_range(lo, hi, wrapping);
                 }
-                return vec.sum();
+                return vec.sum(wrapping);
             }
             "bytes" => return Ok(Value::U64(vec.len() as u64 * vec.elem.size())),
             "reserve" => vec.reserve(arg_u64(args, 0))?,
@@ -406,13 +404,15 @@ impl Interpreter<'_> {
         Ok(self.world.new_vec(vec))
     }
 
-    fn sum_range(&mut self, lo: u64, hi: u64) -> Result<Value, RuntimeFault> {
+    fn sum_range(&mut self, lo: u64, hi: u64, wrapping: bool) -> Result<Value, RuntimeFault> {
         let mut sum = 0u64;
         for n in lo..hi {
             self.tick()?;
-            sum = sum
-                .checked_add(n)
-                .ok_or_else(|| RuntimeFault::Overflow("u64_overflow on sum".into()))?;
+            let (next, wrapped) = sum.overflowing_add(n);
+            if wrapped && !wrapping {
+                return Err(RuntimeFault::Overflow("u64_overflow on sum".into()));
+            }
+            sum = next;
         }
         Ok(Value::U64(sum))
     }

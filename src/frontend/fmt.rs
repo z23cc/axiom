@@ -111,20 +111,38 @@ pub(crate) fn type_source(ty: &TypeExpr) -> String {
         }
         TypeExpr::Secret(owner, inner) => format!("Secret<{}, {}>", owner, type_source(inner)),
         TypeExpr::Tainted(inner) => format!("Tainted<{}>", type_source(inner)),
+        TypeExpr::Named(name) if name == "Vec" => "Vec<u64>".into(),
+        TypeExpr::Named(name) => generic_source(name),
+        TypeExpr::Typestate(..) => generic_source(&ty.display()),
         TypeExpr::I64
         | TypeExpr::U64
         | TypeExpr::F64
         | TypeExpr::Bool
         | TypeExpr::Str
         | TypeExpr::Unit
-        | TypeExpr::Named(_)
-        | TypeExpr::Key(_)
-        | TypeExpr::Typestate(..) => ty.display(),
+        | TypeExpr::Key(_) => ty.display(),
     }
+}
+
+// Generic arguments are stored as internal type text, where Vec means Vec<u64>.
+// Only expand arguments here: Vec itself can be a method namespace.
+fn generic_source(name: &str) -> String {
+    let Some((base, args)) = name.strip_suffix('>').and_then(|s| s.split_once('<')) else {
+        return name.into();
+    };
+    if !args.contains("Vec") {
+        return name.into();
+    }
+    let args = split_top_level(args, ',')
+        .into_iter()
+        .map(|arg| type_source(&TypeExpr::parse(arg)))
+        .collect::<Vec<_>>();
+    format!("{base}<{}>", args.join(","))
 }
 
 /// The name of a type where the parser does not go on after a `|`.
 fn single_type_source(name: &str) -> String {
+    let name = type_source(&TypeExpr::parse(name));
     let mut depth = 0usize;
     let mut before = ' ';
     let union = name.chars().any(|ch| {
@@ -140,7 +158,7 @@ fn single_type_source(name: &str) -> String {
     if union {
         format!("({name})")
     } else {
-        name.into()
+        name
     }
 }
 
@@ -694,7 +712,7 @@ fn without_brackets(text: String) -> String {
 
 fn expr_at(e: &Expr, level: usize) -> String {
     match e {
-        Expr::IntLit(v, _) if *v == i64::MIN as i128 => "i64.MIN".into(),
+        Expr::IntLit(v, _) if *v == i64::MIN as i128 => "I64.MIN".into(),
         Expr::IntLit(v, _) => v.to_string(),
         Expr::FloatLit(bits, _) => {
             let f = f64::from_bits(*bits);
@@ -708,7 +726,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::StrLit(s, _) => quote(s),
         Expr::UnitLit(_) => "()".into(),
-        Expr::Var(n, _) => n.clone(),
+        Expr::Var(n, _) => generic_source(n),
         Expr::Old(inner, _) => format!("old({})", expr_at(inner, level)),
         Expr::Hole { name, .. } => match name {
             Some(n) => format!("?{}", n),
@@ -743,6 +761,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
         Expr::FieldAccess { expr, field, .. } => format!("{}.{}", receiver_at(expr, level), field),
         Expr::TableIndex { table, key, .. } => format!("{}[{}]", table, expr_at(key, level)),
         Expr::StructLit { name, fields, .. } => {
+            let name = generic_source(name);
             let fs: Vec<String> = fields
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
@@ -759,12 +778,13 @@ fn expr_at(e: &Expr, level: usize) -> String {
             fields,
             ..
         } => {
+            let typestate = generic_source(typestate);
             let fs: Vec<String> = fields
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
             if !fs.is_empty()
-                || !is_type_name(typestate)
+                || !is_type_name(&typestate)
                 || !variant.starts_with(char::is_uppercase)
                 || matches!(
                     (typestate.as_str(), variant.as_str()),
@@ -793,7 +813,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|x| format!("{}{}", x.mode.prefix(), expr_at(&x.expr, level)))
                 .collect();
-            format!("{}.{}({})", receiver, method, a.join(", "))
+            format!("{}.{}({})", generic_source(receiver), method, a.join(", "))
         }
         Expr::MethodCallExpr {
             receiver,
@@ -939,12 +959,7 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             bind,
             payload,
         } => {
-            let word = |c: char| c.is_alphanumeric() || c == '_';
-            let state = if variant.chars().all(word) {
-                format!("{typestate}.{variant}")
-            } else {
-                format!("{typestate}<{variant}>")
-            };
+            let state = format!("{}.{variant}", generic_source(typestate));
             match bind {
                 Some(b) if *payload => format!("{state}({b})"),
                 Some(b) => format!("{state} as {b}"),

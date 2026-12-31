@@ -1,6 +1,6 @@
 pure module network
 
-fn sort(take v: Vec) -> Vec requires { v.len() == 4 } {
+fn sort(take v: Vec<u64>) -> Vec<u64> requires { v.len() == 4 } {
     if v.get(0) > v.get(1) {
         let t = v.get(0);
         v.set(0, v.get(1));

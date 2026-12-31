@@ -98,6 +98,7 @@ impl Parser {
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(first);
         }
+        let name_span = self.peek().span;
         let name = self.parse_path("type name")?;
         match name.as_str() {
             "i64" => Ok(TypeExpr::I64),
@@ -127,16 +128,19 @@ impl Parser {
                 Ok(TypeExpr::Tainted(Box::new(inner)))
             }
             "Vec" => {
-                if self.eat(&TokenKind::Lt) {
-                    let inner = self.parse_type()?;
-                    self.expect_gt()?;
-                    if inner == TypeExpr::U64 {
-                        Ok(TypeExpr::Named("Vec".into()))
-                    } else {
-                        Ok(TypeExpr::Named(format!("Vec<{}>", inner.display())))
-                    }
-                } else {
+                if !self.eat(&TokenKind::Lt) {
+                    return Err(ParseError {
+                        message: "Vec requires an element type: write Vec<u64> for a vector of u64"
+                            .into(),
+                        span: name_span,
+                    });
+                }
+                let inner = self.parse_type()?;
+                self.expect_gt()?;
+                if inner == TypeExpr::U64 {
                     Ok(TypeExpr::Named("Vec".into()))
+                } else {
+                    Ok(TypeExpr::Named(format!("Vec<{}>", inner.display())))
                 }
             }
             "Map" => {

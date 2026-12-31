@@ -260,7 +260,7 @@ impl<'a> ObligationIndex<'a> {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
-                let only_reads = matches!(method.as_str(), "len" | "sum");
+                let only_reads = matches!(method.as_str(), "len" | "sum" | "wrapping_sum");
                 self.callees.contains(method.as_str())
                     || (!only_reads && self.owners.contains(receiver.as_str()))
             }

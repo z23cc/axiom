@@ -44,6 +44,43 @@ fn unknown_methods_suggest_an_operation_on_the_receiver() {
 }
 
 #[test]
+fn only_integer_vectors_offer_wrapping_sum() {
+    for ty in ["u64", "u8"] {
+        accepts(&format!("fn f(v: Vec<{ty}>) -> u64 {{ v.wrapping_sum() }}"));
+        let d = rejects(
+            &format!("fn f(v: Vec<{ty}>) {{ v.sum(); }}"),
+            "UNKNOWN_METHOD",
+        );
+        assert!(d.suggestions.iter().any(|s| s.contains("wrapping_sum()")));
+    }
+    for ty in ["f32", "f64"] {
+        accepts(&format!("fn f(v: Vec<{ty}>) -> f64 {{ v.sum() }}"));
+        rejects(
+            &format!("fn f(v: Vec<{ty}>) {{ v.wrapping_sum(); }}"),
+            "UNKNOWN_METHOD",
+        );
+    }
+    for body in [
+        "[1, 2].sum()",
+        "v.slice(0, 1).sum()",
+        "v.map(|x| x).collect().sum()",
+        "let w = v.filter(|x| x > 0); w.sum()",
+    ] {
+        rejects(
+            &format!("fn f(v: Vec<u64>) {{ {body}; }}"),
+            "UNKNOWN_METHOD",
+        );
+    }
+    rejects(
+        "struct S { a: u64 }
+         impl S { fn map(self, x: u64) -> Vec<u64> { [self.a, x] } }
+         fn f(s: S) -> u64 { s.map(3).sum() }",
+        "UNKNOWN_METHOD",
+    );
+    accepts("fn f(v: Vec<u64>) -> u64 { v.map(|x| x).sum() + (1..4).sum() }");
+}
+
+#[test]
 fn incorrect_argument_counts_are_rejected() {
     for items in [
         "fn f() uses { Clock } { Clock.now_ms(1); }",

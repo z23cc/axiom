@@ -3,6 +3,33 @@ use super::*;
 mod function_types;
 
 #[test]
+fn vector_types_require_an_element_and_print_it_even_inside_generic_arguments() {
+    let source = "fn bad(x: Map<u64, Vec>) {}";
+    let error = parse_module(source).unwrap_err();
+    assert_eq!(&source[error.span.start..error.span.end], "Vec");
+    assert!(error.message.contains("Vec<u64>"));
+
+    let module = parse_module(
+        "module vectors
+         fn f(v: Vec<u64>, x: Boxed<Vec<u64>>) -> Vec<Vec<u64>> {
+             let a: Vec<i64> = Vec.new();
+             let b = new Boxed<Vec<u64>>.Some { item: v };
+             let c = match x { Boxed<Vec<u64>>.Empty => 1, _ => 0 };
+             Vec<Vec<u64>>.new()
+         }",
+    )
+    .unwrap();
+    let Item::Fn(f) = &module.items[0] else {
+        panic!("expected f");
+    };
+    assert_eq!(f.params[0].ty, TypeExpr::Named("Vec".into()));
+    let printed = crate::fmt::format_module(&module);
+    assert!(printed.contains("Vec<i64> = Vec.new()"), "{printed}");
+    let reparsed = parse_module(&printed).unwrap();
+    assert!(crate::fmt::same_program(&module, &reparsed));
+}
+
+#[test]
 fn wrapping_operators_share_arithmetic_precedence_and_associativity() {
     let expr = parse_expr_str("a - b +% c *% d").unwrap();
     let Expr::Binary {

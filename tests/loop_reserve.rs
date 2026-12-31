@@ -61,7 +61,7 @@ fn fill(n: u64) -> u64 {
     let mut v = Vec.new();
     let mut i: u64 = 7;
     while i < n { v.push(i); i += 3; }
-    v.sum() + v.len()
+    v.wrapping_sum() + v.len()
 }";
 
 #[test]
@@ -194,7 +194,7 @@ fn reject_uncertain_bounds_shadowing_effects_and_observation() {
         STRIDE.replace("let mut v", "let n = n + 1; let mut v"),
         STRIDE
             .replace("let mut v", "for n in 0..10 { let mut v")
-            .replace("v.sum() + v.len()", "} 0"),
+            .replace("v.wrapping_sum() + v.len()", "} 0"),
         format!("{STRIDE}\nfn observer() -> u64 {{ Arena.freed_bytes() }}"),
         format!("{STRIDE}\ntest \"observer\" {{ let x = Mem.live_allocs(); }}"),
     ] {
@@ -212,7 +212,7 @@ fn guarded_preallocation_keeps_per_iteration_arena_reclamation() {
                     let mut v = Vec.new();
                     let mut i: u64 = 7;
                     while i < n { v.push(i); i += 3; }
-                    sum += v.sum() + v.len();
+                    sum += v.wrapping_sum() + v.len();
                 }
             }
             sum

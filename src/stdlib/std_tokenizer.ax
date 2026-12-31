@@ -20,7 +20,7 @@ impl Tokenizer {
         self.vocab.len()
     }
 
-    pub fn encode(self, text: str) -> Vec {
+    pub fn encode(self, text: str) -> Vec<u64> {
         let vlen: u64 = self.vocab.len();
         let tlen: u64 = Str.len(text);
         let mut ids = Vec.new();
@@ -51,7 +51,7 @@ impl Tokenizer {
         ids
     }
 
-    pub fn decode(self, ids: Vec) -> str {
+    pub fn decode(self, ids: Vec<u64>) -> str {
         let vlen: u64 = self.vocab.len();
         let n: u64 = ids.len();
         let mut out: str = "";

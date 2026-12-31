@@ -60,7 +60,7 @@ fn template(module: &Module) -> Option<(BinOp, String)> {
     let comparison = op.as_str();
     let expected = format!(
         "pure module insertion
-         fn sort(take {v}: Vec) -> Vec {{
+         fn sort(take {v}: Vec<u64>) -> Vec<u64> {{
              let mut {i}: u64 = 0;
              while {i} < {v}.len(){outer_measure} {{
                  let mut {j} = {i};
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn follows_renamed_bindings_even_when_original_names_are_reused() {
         let renamed = "pure module insertion
-fn sort(take j: Vec) -> Vec {
+fn sort(take j: Vec<u64>) -> Vec<u64> {
     let mut v: u64 = 0;
     while v < j.len() decreases { j.len() - v } {
         let mut cursor = v;
@@ -166,8 +166,8 @@ fn sort(take j: Vec) -> Vec {
             ("pure module insertion", "module insertion"),
             ("fn sort", "pub fn sort"),
             ("take v", "mut v"),
-            ("-> Vec {", "-> Vec requires {} {"),
-            ("-> Vec {", "-> Vec ensures { true } {"),
+            ("-> Vec<u64> {", "-> Vec<u64> requires {} {"),
+            ("-> Vec<u64> {", "-> Vec<u64> ensures { true } {"),
             ("i: u64 = 0", "i: u64 = 1"),
             ("i < v.len()", "i <= v.len()"),
             ("v.len() {", "v.len() decreases { i } {"),

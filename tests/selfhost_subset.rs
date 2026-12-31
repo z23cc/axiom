@@ -265,7 +265,7 @@ fn main() -> u64 {
     let mut m = Map.new();
     m.set(9, 90); m.set(9, 91); m.set(1, 2);
     m.remove(1);
-    let mut r = v.sum() + m.get(9);
+    let mut r = v.wrapping_sum() + m.get(9);
     if m.has(1) { r += 100000; }
     if m.has(9) { r += 1000; }
     let p = v.pop();

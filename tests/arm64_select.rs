@@ -40,7 +40,7 @@ fn order(mut v: Vec<u64>, pivot: u64) {
 }
 
 fn main() -> u64 {
-    let mut v: Vec<u64> = [0, 9223372036854775807, 9223372036854775808, u64.MAX];
+    let mut v: Vec<u64> = [0, 9223372036854775807, 9223372036854775808, U64.MAX];
     cap(mut v, 9223372036854775808);
     assert(v.get(0) == 0 && v.get(1) == 9223372036854775807);
     assert(v.get(2) == 9223372036854775808 && v.get(3) == 9223372036854775808);
@@ -50,11 +50,11 @@ fn main() -> u64 {
     assert(w.get(0) == -7 && w.get(1) == -7 && w.get(2) == -1);
     assert(w.get(3) == 0 && w.get(4) == 23);
 
-    order(mut v, u64.MAX);
-    assert(v.get(0) == 0 && v.get(1) == u64.MAX);
-    v.set(0, u64.MAX);
+    order(mut v, U64.MAX);
+    assert(v.get(0) == 0 && v.get(1) == U64.MAX);
+    v.set(0, U64.MAX);
     order(mut v, 5);
-    assert(v.get(0) == 5 && v.get(1) == u64.MAX);
+    assert(v.get(0) == 5 && v.get(1) == U64.MAX);
     1
 }
 "#;

@@ -21,7 +21,7 @@ fn demo_collections() -> u64 {
     }
     v.set(0, 1000);
     let last = v.pop();
-    let vsum = v.sum();
+    let vsum = v.wrapping_sum();
 
     let mut m = Map.new();
     for i in 0..64 {

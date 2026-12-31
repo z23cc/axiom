@@ -1,6 +1,6 @@
 pure module pair
 
-fn exchange(take v: Vec, i: u64, j: u64, k: u64) -> Vec
+fn exchange(take v: Vec<u64>, i: u64, j: u64, k: u64) -> Vec<u64>
     requires { i < j, j < v.len() }
     ensures |r| {
         r.len() == old(v.len()),

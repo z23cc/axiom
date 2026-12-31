@@ -629,6 +629,36 @@ impl DeclaredTypes {
         self.typer(outer).expr(e)
     }
 
+    /// A word pipeline and a materialized vector both have type Vec. A checked
+    /// sum needs a range or a pipeline step, even if a user method is named map.
+    pub(crate) fn pipeline_method_elem(
+        &self,
+        ty: &TypeExpr,
+        receiver: Option<&Expr>,
+        method: &str,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Option<TypeExpr> {
+        let elem = pipeline_elem_ty(ty)?;
+        if method == "sum" {
+            let source = match receiver? {
+                Expr::MethodCall {
+                    receiver, method, ..
+                } if receiver == "Range" && method == "new" => return Some(elem),
+                Expr::MethodCall {
+                    receiver, method, ..
+                } if matches!(method.as_str(), "map" | "filter") => outer(receiver)??,
+                Expr::MethodCallExpr {
+                    receiver, method, ..
+                } if matches!(method.as_str(), "map" | "filter") => {
+                    self.expr_ty(receiver, outer)?
+                }
+                _ => return None,
+            };
+            pipeline_elem_ty(self.resolve(&source))?;
+        }
+        is_pipeline_method(method).then_some(elem)
+    }
+
     /// The type of the variable of `for v in start..end`.
     pub(crate) fn range_ty(
         &self,
@@ -1128,7 +1158,7 @@ impl<'e> Typer<'_, 'e> {
                 ..
             } => {
                 let rty = self.expr(receiver)?;
-                self.method_call_on_ty(rty, method, args)?
+                self.method_call_on_ty(rty, Some(receiver), method, args)?
             }
             Expr::TierRpc { body, .. } => self.block(body)?,
             Expr::Match {
@@ -1296,16 +1326,17 @@ impl<'e> Typer<'_, 'e> {
     fn method_call_on_ty(
         &mut self,
         ty: TypeExpr,
+        receiver: Option<&Expr>,
         method: &str,
         args: &'e [CallArg],
     ) -> Option<TypeExpr> {
         let types = self.types;
-        if let Some(elem) = pipeline_elem_ty(types.resolve(&ty)) {
-            if is_pipeline_method(method) {
-                return self.pipeline_method(elem, method, args);
-            }
-        }
         let resolved = types.resolve(&ty);
+        if let Some(elem) =
+            types.pipeline_method_elem(resolved, receiver, method, &|name| self.var(name))
+        {
+            return self.pipeline_method(elem, method, args);
+        }
         if let TypeExpr::Named(owner) = resolved {
             if let Some(ret) = lowered_method_ty(owner, method) {
                 let gets: Vec<_> = args
@@ -1405,7 +1436,7 @@ impl<'e> Typer<'_, 'e> {
             return Some(types.text_result(ty, &gets));
         }
         if let Some(ty) = self.var(receiver) {
-            return self.method_call_on_ty(ty?, method, args);
+            return self.method_call_on_ty(ty?, None, method, args);
         }
         if types.tables.contains(receiver) {
             let ret = table_method_ty(receiver, method)?;

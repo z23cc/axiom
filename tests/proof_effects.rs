@@ -560,7 +560,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         ),
         (
             "table T { v: u64 }
-             fn b(x: Vec) -> u64 { let mut s: u64 = 0; for T in x { s = s + T; } s }",
+             fn b(x: Vec<u64>) -> u64 { let mut s: u64 = 0; for T in x { s = s + T; } s }",
             Some("RESERVED_SYMBOL"),
         ),
         (
@@ -994,7 +994,7 @@ fn a_get_of_a_value_without_a_zero_needs_the_key() {
 fn generated_names_do_not_alias_parameters() {
     for (source, status) in [
         (
-            "fn f(v: Vec, len_1: u64) -> u64 CLAIM {
+            "fn f(v: Vec<u64>, len_1: u64) -> u64 CLAIM {
                  let n = v.len(); if n == len_1 { 1 } else { 2 }
              }",
             ProofFailed,
@@ -1045,7 +1045,7 @@ fn proof_failed_is_not_masked_by_earlier_untracked_fallback() {
     // `v.len() + 1` triggers an untracked overflow obligation (FallbackSim),
     // but the postcondition `r == 0` is deterministically false (ProofFailed).
     assert_claim(
-        "fn f(v: Vec) -> u64 CLAIM {
+        "fn f(v: Vec<u64>) -> u64 CLAIM {
              let tmp = v.len() + 1;
              1
          }",
@@ -1057,12 +1057,12 @@ fn proof_failed_is_not_masked_by_earlier_untracked_fallback() {
 #[test]
 fn generic_copies_enforce_concurrent_and_arena_ownership() {
     let send_src = "module m
-        fn forward<T>(x: T, ch: Channel<Vec>) uses { Task } {
+        fn forward<T>(x: T, ch: Channel<Vec<u64>>) uses { Task } {
             ch.send(x);
         }
         fn main() -> u64 uses { Task } {
             let v = Vec.new();
-            let ch = Channel<Vec>.new();
+            let ch = Channel<Vec<u64>>.new();
             forward(v, ch);
             0
         }";

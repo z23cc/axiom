@@ -110,12 +110,12 @@ impl Checker<'_> {
         if in_contract || !self.is_owned_heap_handle_ty(elem) {
             return;
         }
-        let ty = elem.display();
         let var = match Self::peel_transparent_expr(e) {
             Expr::Var(name, _) => Some(name),
             _ => None,
         };
         if self.is_borrowed(e, env) {
+            let ty = fmt::type_source(elem);
             let what = match var {
                 Some(name) => format!("'{name}' ({ty}), which is only borrowed here"),
                 None => format!("a {ty} that another value owns"),
@@ -125,7 +125,7 @@ impl Checker<'_> {
                 format!("take it over: change parameter '{name}' to `take {name}: {ty}`")
             });
             // Only these vectors have a `slice`, and it needs a value with a name.
-            let has_slice = matches!(ty.as_str(), "Vec" | "Vec<f64>" | "Vec<str>")
+            let has_slice = matches!(elem, TypeExpr::Named(n) if matches!(n.as_str(), "Vec" | "Vec<f64>" | "Vec<str>"))
                 && matches!(e, Expr::Var(..) | Expr::FieldAccess { .. });
             let slice = has_slice.then(|| {
                 let value = fmt::format_expr(e);

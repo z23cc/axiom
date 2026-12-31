@@ -23,7 +23,7 @@ postconditions. For example, the membership case uses
 
 ```axiom
 pure module quantifiers
-fn query(v: Vec, x: u64) -> bool
+fn query(v: Vec<u64>, x: u64) -> bool
     ensures |r| { r == Range.new(0, v.len()).any(|i| v[i] == x) }
 {
     v.contains(x)
@@ -39,7 +39,7 @@ The adjacency case instantiates an orderedness assumption at k.
 
 ```axiom
 pure module quantifiers
-fn query(v: Vec, k: u64) -> bool
+fn query(v: Vec<u64>, k: u64) -> bool
     requires { k > 0, k < v.len(), Range.new(1, v.len()).all(|i| v[i - 1] <= v[i]) }
     ensures |r| { r == true }
 {

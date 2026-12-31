@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A `Vec` has three elements or more, and so the indexes 0 to 2 are always in bounds.
 const HEAD: &str = r#"module ownership_moves
-struct H { v: Vec, k: u64 }
-enum Q { A { v: Vec }, N { n: u64 }, B }
-fn mk(n: u64) -> Vec { [n, n + 1, n + 2] }
+struct H { v: Vec<u64>, k: u64 }
+enum Q { A { v: Vec<u64> }, N { n: u64 }, B }
+fn mk(n: u64) -> Vec<u64> { [n, n + 1, n + 2] }
 fn mks(n: u64) -> Vec<str> { [f"a{n}", "bc"] }
 fn mkh(n: u64) -> H { new H { v: mk(n), k: n } }
 fn mkq(n: u64) -> Q { if n % 3 == 0 { Q.B } else if n % 3 == 1 { new Q.N { n: n } } else { new Q.A { v: mk(n) } } }
 fn ofq(q: Q) -> u64 { match q { Q.A as p => p.v.len() + p.v.get(0), Q.N as p => p.n, Q.B => 5 } }
-fn eat(take v: Vec) -> u64 { v.len() + v[0] }
+fn eat(take v: Vec<u64>) -> u64 { v.len() + v[0] }
 fn eath(take h: H) -> u64 { h.v.len() + h.k }
 "#;
 

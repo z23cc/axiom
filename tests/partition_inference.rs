@@ -4,7 +4,7 @@ use serde_json::Value;
 use support::cli;
 
 const LOWER_BOUND: &str = "pure module partition
-fn lower_bound(v: Vec, key: u64) -> u64
+fn lower_bound(v: Vec<u64>, key: u64) -> u64
     ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) < key, r == v.len() || v.get(r) >= key }
 {
     let mut lo: u64 = 0;

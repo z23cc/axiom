@@ -1,6 +1,6 @@
 pure module insertion
 
-fn sort(take v: Vec) -> Vec {
+fn sort(take v: Vec<u64>) -> Vec<u64> {
     let mut i: u64 = 0;
     while i < v.len() {
         let mut j = i;

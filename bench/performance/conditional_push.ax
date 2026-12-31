@@ -4,5 +4,5 @@ fn main() -> u64 {
     for i in 0..12000000 {
         if (i & 3) != 0 { v.push(i); }
     }
-    v.sum()
+    v.wrapping_sum()
 }

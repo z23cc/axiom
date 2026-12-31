@@ -1,14 +1,14 @@
 pure module induction
 
 // k is the right endpoint of an adjacent pair. The prefix [0,i) is sorted.
-fn initial(v: Vec, k: u64) -> u64
+fn initial(v: Vec<u64>, k: u64) -> u64
     ensures |i| { i <= v.len(), k == 0 || k >= i || v.get(k - 1) <= v.get(k) }
 {
     0
 }
 
 // Extend the prefix by one element. Only the edge ending at j may be unordered.
-fn enter(v: Vec, i: u64, k: u64) -> u64
+fn enter(v: Vec<u64>, i: u64, k: u64) -> u64
     requires { i < v.len(), k == 0 || k >= i || v.get(k - 1) <= v.get(k) }
     ensures |j| {
         j <= i,
@@ -21,7 +21,7 @@ fn enter(v: Vec, i: u64, k: u64) -> u64
 
 // Instantiate the old prefix at k and at j - 1. The bridge over j
 // repairs the edge to its right when the smaller element moves left.
-fn shift(take v: Vec, i: u64, j: u64, k: u64, key: u64) -> Vec
+fn shift(take v: Vec<u64>, i: u64, j: u64, k: u64, key: u64) -> Vec<u64>
     requires {
         i < v.len(), j <= i, j > 0,
         k == 0 || k > i || k == j || v.get(k - 1) <= v.get(k),
@@ -46,7 +46,7 @@ fn shift(take v: Vec, i: u64, j: u64, k: u64, key: u64) -> Vec
     v
 }
 
-fn advance(v: Vec, i: u64, j: u64, k: u64) -> u64
+fn advance(v: Vec<u64>, i: u64, j: u64, k: u64) -> u64
     requires {
         i < v.len(), j <= i,
         k == 0 || k > i || k == j || v.get(k - 1) <= v.get(k),
@@ -60,7 +60,7 @@ fn advance(v: Vec, i: u64, j: u64, k: u64) -> u64
     i + 1
 }
 
-fn finish(v: Vec, i: u64, k: u64) -> bool
+fn finish(v: Vec<u64>, i: u64, k: u64) -> bool
     requires {
         i <= v.len(), i >= v.len(),
         k == 0 || k >= i || v.get(k - 1) <= v.get(k)

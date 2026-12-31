@@ -91,7 +91,7 @@ fn a_later_check_on_b_cannot_prove_a_is_still_in_bounds() {
 fn wrapping_products_keep_both_bounds_and_scalar_tails() {
     let mut src = String::from(
         "module products
-        fn dot(mut a: Vec, b: Vec, start: u64, end: u64) -> u64 {
+        fn dot(mut a: Vec<u64>, b: Vec<u64>, start: u64, end: u64) -> u64 {
             let mut total = a.get(end) +% b.get(end);
             let mut i = start;
             while i < end {
@@ -139,7 +139,7 @@ fn pairwise_neon_sums_keep_operand_order_seed_and_tail() {
     for op in ["+%", "-%", "^", "&", "|"] {
         let mut src = format!(
             "module pairs
-        fn reduce(mut a: Vec, b: Vec, start: u64, end: u64) -> u64 {{
+        fn reduce(mut a: Vec<u64>, b: Vec<u64>, start: u64, end: u64) -> u64 {{
             let mut total = a.get(end) +% b.get(end);
             let mut i = start;
             while i < end {{

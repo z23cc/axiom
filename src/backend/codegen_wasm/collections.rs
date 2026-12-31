@@ -2028,7 +2028,7 @@ fn emit_str_slice_eq() -> Vec<u8> {
     a.finish(&[VAL_I32, VAL_I64, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
 }
 
-/// WebAssembly SIMD128 (`v128`) 2-lane `i64x2.add` reduction for `Vec.sum` (`(vec: i64) -> i64`).
+/// WebAssembly SIMD128 (`v128`) 2-lane `i64x2.add` reduction for `Vec.wrapping_sum` (`(vec: i64) -> i64`).
 fn emit_vec_sum_simd() -> Vec<u8> {
     let mut a = WasmAsm::new();
     // param: 0=vec(i64)

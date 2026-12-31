@@ -273,7 +273,7 @@ fn test_str_and_json() -> u64 {
 }
 
 fn test_vec_growth_and_ops(n: u64) -> u64 {
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     let mut i: u64 = 1;
     while i <= n {
         v.push(i * 10);
@@ -281,7 +281,7 @@ fn test_vec_growth_and_ops(n: u64) -> u64 {
     }
     v.set(0, 100);
     let popped: u64 = v.pop();
-    v.sum() + v.len() + v.get(1) + popped
+    v.wrapping_sum() + v.len() + v.get(1) + popped
 }
 
 fn test_enum_match_and_mut_method(x: u64) -> u64 {

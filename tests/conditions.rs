@@ -164,7 +164,7 @@ fn old_reads_a_container_as_it_was_on_entry() {
 fn a_condition_reads_the_program_and_changes_nothing() {
     for (items, value) in [
         (
-            "fn f(r: Vec, s: str) -> u64 ensures |n| { n + Str.len(Str.trim(s)) == old(r).len() + Str.len(Str.trim(s)) } { r.len() }
+            "fn f(r: Vec<u64>, s: str) -> u64 ensures |n| { n + Str.len(Str.trim(s)) == old(r).len() + Str.len(Str.trim(s)) } { r.len() }
              fn main() -> u64 { f(Range.new(0, 5), \"ab\") }",
             "5",
         ),

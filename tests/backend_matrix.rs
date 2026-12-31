@@ -514,7 +514,7 @@ case!(
     u64::MAX - 2,
     r#"module wrapping
 fn wrap(n: u64) -> u64 { ((n +% 4) *% 7) -% 24 }
-fn main() -> u64 { wrap(u64.MAX) }
+fn main() -> u64 { wrap(U64.MAX) }
 "#
 );
 

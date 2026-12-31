@@ -53,7 +53,7 @@ def cases():
     yield "renamed_both", variant(source, "<=", "both", True), "descending"
 
     for name, old, new in (
-        ("precondition", "-> Vec {", "-> Vec requires { v.len() > 0 } {"),
+        ("precondition", "-> Vec<u64> {", "-> Vec<u64> requires { v.len() > 0 } {"),
         ("wrong_start", "i: u64 = 0", "i: u64 = 1"),
         ("past_end", "i < v.len()", "i <= v.len()"),
         ("wrong_cursor", "mut j = i", "mut j = 0"),

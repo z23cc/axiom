@@ -161,7 +161,7 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                     (None, "Vec", "new" | "new_f64", 0)
                     | (None, "Vec", "with_capacity" | "with_capacity_f64", 1) => {}
                     (Some(rv), _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
-                    | (Some(rv), _, "pop" | "sum" | "__drop", 0)
+                    | (Some(rv), _, "pop" | "sum" | "wrapping_sum" | "__drop", 0)
                         if is_vec64(rv) => {}
                     _ => return false,
                 },
@@ -1307,11 +1307,11 @@ fn emit_ssa_fn_arm64_inner(
                             words.push(enc_add_imm(16, 16, 1)); // len + 1
                             words.push(enc_str_x_uoff(16, rv, 1)); // vec->len = len + 1
                         }
-                        "pop" | "sum" | "__drop" => {
+                        "pop" | "sum" | "wrapping_sum" | "__drop" => {
                             let sym = match (method.as_str(), &inst.ty) {
                                 ("pop", _) => "axiom_vec_pop",
                                 ("sum", SsaType::F64) => "axiom_vec_sum_f64",
-                                ("sum", _) => "axiom_vec_sum",
+                                ("wrapping_sum", SsaType::U64) => "axiom_vec_sum",
                                 ("__drop", _) => "axiom_vec_drop",
                                 _ => return None,
                             };

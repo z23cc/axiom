@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 
 const HEAD: &str = r#"module m
-struct H { v: Vec }
-enum Q { A { v: Vec }, B }
-fn mk(n: u64) -> Vec { [n, n + 1] }
+struct H { v: Vec<u64> }
+enum Q { A { v: Vec<u64> }, B }
+fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
 fn mkq(n: u64) -> Q { new Q.A { v: mk(n) } }
-fn eat(take v: Vec) -> u64 { v.len() }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn eatq(take q: Q) -> u64 { 1 }
 "#;
 
@@ -252,10 +252,10 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
     ];
     let fresh = ["mk(1)", "if n == 1 { mk(1) } else { mk(5) }"];
 
-    for (ty, new) in [("Vec", "[n, n + 1]"), ("V", "new V { v: [n, n + 1] }")] {
+    for (ty, new) in [("Vec<u64>", "[n, n + 1]"), ("V", "new V { v: [n, n + 1] }")] {
         for (out, code) in places {
             // Only a struct has methods of its own.
-            if ty == "Vec" && code.contains("done()") {
+            if ty == "Vec<u64>" && code.contains("done()") {
                 continue;
             }
             let program = |src: &str| {
@@ -265,10 +265,14 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
                     "" => String::new(),
                     code => format!("fn out() -> T {{ {setup} {code} }}"),
                 };
-                let first = if ty == "Vec" { "get(0)" } else { "v.get(0)" };
+                let first = if ty == "Vec<u64>" {
+                    "get(0)"
+                } else {
+                    "v.get(0)"
+                };
                 format!(
                     "module m
-                     struct V {{ v: Vec }}
+                     struct V {{ v: Vec<u64> }}
                      struct H {{ f: T }}
                      enum E {{ A {{ f: T }}, B }}
                      impl V {{ fn done(take self) -> u64 {{ self.v.get(0) }} }}
@@ -307,22 +311,22 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
 
 /// Owners and the functions that take them.
 const OWNERS: &str = r#"
-struct H { v: Vec }
-enum Q { A { v: Vec }, B }
+struct H { v: Vec<u64> }
+enum Q { A { v: Vec<u64> }, B }
 struct W { q: Q }
-effect E { fn op(v: Vec) -> u64; fn two(w: Vec, v: Vec) -> u64; }
+effect E { fn op(v: Vec<u64>) -> u64; fn two(w: Vec<u64>, v: Vec<u64>) -> u64; }
 impl H {
     fn plus(self, n: u64) -> u64 { self.v.get(0) + n }
     fn join(self, take h: H) -> u64 { self.v.get(0) + eath(take h) }
     fn end(take self) -> u64 { self.v.len() }
 }
-fn mk(n: u64) -> Vec { [n, n + 1] }
+fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
 fn mkq(n: u64) -> Q { new Q.A { v: mk(n) } }
-fn eat(take v: Vec) -> u64 { v.len() }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn eatq(take q: Q) -> u64 { match q { Q.A as p => p.v.len(), Q.B => 0 } }
 fn eath(take h: H) -> u64 { h.v.len() }
-fn both(w: Vec, take v: Vec) -> u64 { let n = eat(take v); n + w[0] }
-fn field(w: Vec, take h: H) -> u64 { let n = eath(take h); n + w[0] }
+fn both(w: Vec<u64>, take v: Vec<u64>) -> u64 { let n = eat(take v); n + w[0] }
+fn field(w: Vec<u64>, take h: H) -> u64 { let n = eath(take h); n + w[0] }
 "#;
 
 fn not_owned(code: &str, words: &str, bodies: &[&str]) {
@@ -411,7 +415,8 @@ fn a_move_in_another_tier_or_an_unknown_function_counts() {
             "let v = mk(1); handle E.op(take v) + v[0] with E { op(v) => 1, two(w, v) => 1 }",
         ],
     );
-    let apply = "fn ap(g: fn(Vec) -> u64) -> u64 { let v = mk(1); let n = g(take v); n + v[0] }";
+    let apply =
+        "fn ap(g: fn(Vec<u64>) -> u64) -> u64 { let v = mk(1); let n = g(take v); n + v[0] }";
     let source = format!("module m{OWNERS}{apply}\nfn main() -> u64 {{ ap(|x| x.len()) }}");
     no_check(&source, "AFFINE_USE_AFTER_MOVE", "'v'");
 }
@@ -531,8 +536,8 @@ fn a_closure_does_not_keep_what_it_borrows() {
 #[test]
 fn a_value_with_one_owner_at_a_time_runs() {
     let items = format!(
-        "{OWNERS}fn ap(g: fn(Vec) -> u64) -> u64 {{ let v = mk(1); g(v) + v[0] }}
-         fn apt(g: fn(Vec) -> u64) -> u64 {{ let v = mk(1); g(take v) }}"
+        "{OWNERS}fn ap(g: fn(Vec<u64>) -> u64) -> u64 {{ let v = mk(1); g(v) + v[0] }}
+         fn apt(g: fn(Vec<u64>) -> u64) -> u64 {{ let v = mk(1); g(take v) }}"
     );
     agree_all(
         &items,

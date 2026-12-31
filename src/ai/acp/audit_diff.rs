@@ -1031,7 +1031,7 @@ fn canonical_sig(f: &FnDef) -> String {
     let params: Vec<String> = f
         .params
         .iter()
-        .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
+        .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, fmt::type_source(&p.ty)))
         .collect();
     let tps = if f.type_params.is_empty() {
         String::new()
@@ -1043,7 +1043,7 @@ fn canonical_sig(f: &FnDef) -> String {
         f.name,
         tps,
         params.join(", "),
-        f.ret_ty.display()
+        fmt::type_source(&f.ret_ty)
     )
 }
 

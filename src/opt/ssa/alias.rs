@@ -34,8 +34,8 @@ pub(super) fn vec_use(op: &SsaOp) -> Option<(ValueId, VecUse)> {
     };
     let action = match (method, args) {
         (
-            "get" | "get_unchecked" | "len" | "sum" | "sum_f64" | "bytes" | "contains"
-            | "contains_f64" | "contains_str",
+            "get" | "get_unchecked" | "len" | "sum" | "wrapping_sum" | "sum_f64" | "bytes"
+            | "contains" | "contains_f64" | "contains_str",
             _,
         ) => VecUse::Read,
         ("set" | "set_unchecked", [_, (_, val)]) => VecUse::Write(*val),

@@ -1398,18 +1398,18 @@ fn v30_compiler_emitted_executable_auto_patches_single_round_repair() {
     // 3 simultaneous Tier 0 ownership/mutability bugs that an AI agent commonly writes:
     let broken = r#"module v30_broken_ownership
 
-fn pass_through(v: Vec) -> Vec {
+fn pass_through(v: Vec<u64>) -> Vec<u64> {
     v
 }
 
 fn send_batch() -> u64 uses { Task } {
-    let ch = Channel<Vec>.new();
+    let ch = Channel<Vec<u64>>.new();
     let batch = Vec.new();
     batch.push(42);
     ch.send(batch);
     let out = ch.recv();
     let out2 = pass_through(take out);
-    out2.sum()
+    out2.wrapping_sum()
 }
 "#;
     // 1. Tier 0 emits structured machine-executable `AutoPatch`es for every diagnostic!

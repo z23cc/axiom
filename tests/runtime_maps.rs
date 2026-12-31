@@ -185,7 +185,7 @@ fn compare_with_reference(arena: bool) {
 fn excessive_capacity_is_rejected_before_allocation() {
     for ty in ["Map", "StrMap"] {
         let src = format!(
-            "module huge\nfn main() -> u64 {{ let m = {ty}.with_capacity(u64.MAX); m.len() }}"
+            "module huge\nfn main() -> u64 {{ let m = {ty}.with_capacity(U64.MAX); m.len() }}"
         );
         let (_, err) = support::cli(&src, &["run", "--jit"], 1);
         assert!(err.contains("Map allocation failed"), "{err}");

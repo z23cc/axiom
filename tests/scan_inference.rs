@@ -4,7 +4,7 @@ use serde_json::Value;
 use support::cli;
 
 const MAXIMUM: &str = "pure module scans
-fn maximum(v: Vec, k: u64) -> u64
+fn maximum(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
     ensures |r| { r >= v.get(k) }
 {
@@ -19,7 +19,7 @@ fn maximum(v: Vec, k: u64) -> u64
 ";
 
 const LOCATE: &str = "pure module scans
-fn locate(v: Vec, x: u64, k: u64) -> u64
+fn locate(v: Vec<u64>, x: u64, k: u64) -> u64
     requires { k < v.len() }
     ensures |r| { r <= v.len(), r == v.len() || v.get(r) == x, k >= r || v.get(k) != x }
 {
@@ -33,7 +33,7 @@ fn locate(v: Vec, x: u64, k: u64) -> u64
 ";
 
 const COPY: &str = "pure module scans
-fn copy(v: Vec, k: u64) -> Vec
+fn copy(v: Vec<u64>, k: u64) -> Vec<u64>
     requires { k < v.len() }
     ensures |r| { r.len() == v.len(), r.get(k) == v.get(k) }
 {

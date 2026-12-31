@@ -2,7 +2,7 @@ pure module four
 
 // key is arbitrary and only appears in the postcondition.
 
-fn sort(take v: Vec, key: u64) -> Vec requires { v.len() == 4 }
+fn sort(take v: Vec<u64>, key: u64) -> Vec<u64> requires { v.len() == 4 }
     ensures |r| {
         r.len() == 4,
         r.get(0) <= r.get(1), r.get(1) <= r.get(2), r.get(2) <= r.get(3),

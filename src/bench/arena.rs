@@ -293,7 +293,7 @@ print(f"ARENA {{res}} {{us}}")
         title: "Z3-Proven Vec Sum",
         axiom_kernel: format!(
             r#"module arena_proven_sum
-fn sum_proven(v: Vec, n: u64) -> u64
+fn sum_proven(v: Vec<u64>, n: u64) -> u64
     requires {{ n <= v.len() && n <= 10000000 }}
 {{
     let mut i = 0;

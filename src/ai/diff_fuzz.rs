@@ -505,7 +505,7 @@ fn gen_vec_cond_take_drop(rng: &mut Rng, idx: usize) -> String {
     let seed_mul = rng.range(3, 19);
     format!(
         "module fuzz_f7_{idx}\n\
-         fn consume_vec(take v: Vec) -> u64 {{\n\
+         fn consume_vec(take v: Vec<u64>) -> u64 {{\n\
              let mut s: u64 = 0;\n\
              let mut i: u64 = 0;\n\
              let len: u64 = v.len();\n\

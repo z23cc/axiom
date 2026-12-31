@@ -470,12 +470,12 @@ fn main() -> u64 { let a = new P { x: 0.0 / 0.0 }; if a == a { 11 } else { 22 } 
         ),
         // Containers compare by identity.
         (
-            r#"struct H { v: Vec }
+            r#"struct H { v: Vec<u64> }
 fn main() -> u64 { let a = new H { v: [1] }; let b = new H { v: [1] }; if a == b { 11 } else { 22 } }"#,
             22,
         ),
         (
-            r#"struct H { v: Vec }
+            r#"struct H { v: Vec<u64> }
 fn main() -> u64 { let a = new H { v: [1] }; if a == a { 11 } else { 22 } }"#,
             11,
         ),
@@ -594,7 +594,7 @@ fn a_generic_result_and_a_closure_can_be_compared() {
             &format!(
                 "module m
                  fn all<T>(x: T) -> Vec<T> {{ let mut v = Vec<T>.new(); v.push(x); v.push(x); v }}
-                 fn ap(f: fn(u64) -> u64) -> Vec {{ [f(5), 2] }}
+                 fn ap(f: fn(u64) -> u64) -> Vec<u64> {{ [f(5), 2] }}
                  fn main() -> u64 {{ {body} }}"
             ),
             value,
@@ -630,7 +630,7 @@ fn numbers_of_mixed_sign_have_one_meaning() {
                      fn signed() -> Vec<i64> {{
                          let mut v = Vec<i64>.new(); for i in 0..5 {{ v.push(-1); }} v
                      }}
-                     fn words() -> Vec {{
+                     fn words() -> Vec<u64> {{
                          let mut v = Vec.new(); for i in 0..5 {{ v.push(18446744073709551615); }} v
                      }}
                      fn f(c: i64, d: u64) -> u64 {{ {code} }}
@@ -724,7 +724,7 @@ fn main() -> u64 {
             "MVS_ALIASING_VIOLATION",
         ),
         (
-            r#"struct P { v: Vec, y: u64 }
+            r#"struct P { v: Vec<u64>, y: u64 }
 fn inc(mut a: P) -> P {
     a.y = a.y + 1;
     let mut v = Vec.new();
@@ -983,7 +983,7 @@ fn a_value_used_after_a_loop_with_continue_is_kept() {
                  while k < n {
                      k = k + 1;
                      if k % 3 == 0 { continue; }
-                     s = s +% (k *% p) ^ k;
+                     s = (s +% (k *% p)) ^ k;
                  }
                  s +% p
              }
@@ -1002,7 +1002,7 @@ fn a_value_used_after_a_loop_with_continue_is_kept() {
         ),
         (
             "module kept
-             fn sum(v: Vec, bias: u64) -> u64 {
+             fn sum(v: Vec<u64>, bias: u64) -> u64 {
                  let mut i = 0;
                  let mut t = 0;
                  while i < v.len() {
@@ -2541,7 +2541,7 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
             12345,
         ),
         (
-            "struct P { a: u64, v: Vec, b: u64 }",
+            "struct P { a: u64, v: Vec<u64>, b: u64 }",
             "let p = new P { a: lg(mut c, 1), v: [lg(mut c, 2), 5], b: lg(mut c, 3) };
              c * 1000 + p.a * 100 + p.v.get(0) * 10 + p.b",
             123123,
@@ -2647,7 +2647,7 @@ fn an_operand_keeps_its_value_when_a_later_literal_changes_the_variable() {
         ),
         (
             "u64",
-            "Vec",
+            "Vec<u64>",
             "[1, 2]",
             "x[1]",
             "x[1] = 9",
@@ -2789,7 +2789,7 @@ fn the_right_side_of_and_and_or_runs_only_if_needed() {
 #[test]
 fn an_indexed_assignment_runs_its_index_once_and_first() {
     let items = "fn next(mut c: u64) -> u64 { let r = c; c = c + 1; r }
-         fn five(mut v: Vec) -> u64 { v[0] = 5; 3 }
+         fn five(mut v: Vec<u64>) -> u64 { v[0] = 5; 3 }
          fn five_in(mut m: Map<u64, u64>) -> u64 { m.set(0, 5); 3 }";
     let vector = "c * 1000 + v[0] * 100 + v[1] * 10 + v[2]";
     let map = "let mut m = Map<u64, u64>.new(); m.set(0, 2); m.set(1, 6);";
@@ -3141,7 +3141,7 @@ fn a_vector_in_comptime_is_not_made_at_run_time() {
         "module m
          fn main() -> u64 uses { Mem } {
              let live = Mem.live_allocs(); let freed = Mem.freed_allocs(); let mut s: u64 = 0;
-             for i in 0..5 { s += comptime([10, 20, 30].sum()); }
+             for i in 0..5 { s += comptime([10, 20, 30].wrapping_sum()); }
              (Mem.live_allocs() - live + Mem.freed_allocs() - freed) * 1000 + s
          }",
         &ALL[1..],
@@ -3695,7 +3695,7 @@ fn checked_access_through_mut_vec_retains_index_faults() {
     for body in ["v.get(i)", "v.set(i, 99); 0"] {
         let source = format!(
             "module m
-            fn access(mut v: Vec, i: u64) -> u64 {{ {body} }}
+            fn access(mut v: Vec<u64>, i: u64) -> u64 {{ {body} }}
             fn main() -> u64 {{
                 let mut v = Vec.new();
                 v.push(7);

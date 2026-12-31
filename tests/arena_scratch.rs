@@ -125,7 +125,7 @@ fn external_references_and_control_flow_keep_the_original_scope() {
     ] {
         let source = format!(
             "module scratch
-            fn read(v: Vec) -> u64 {{ v.get(0) }}
+            fn read(v: Vec<u64>) -> u64 {{ v.get(0) }}
             fn main() -> u64 {{
                 let mut total = 0;
                 arena {{

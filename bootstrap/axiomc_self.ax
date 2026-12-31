@@ -352,7 +352,7 @@ fn build_methods()
     method("Vec", "set", "uu", 1, "", 2, "axiom_vec_set");
     method("Vec", "len", "", 2, "", 1, "axiom_vec_len");
     method("Vec", "pop", "", 2, "", 2, "axiom_vec_pop");
-    method("Vec", "sum", "", 2, "", 1, "axiom_vec_sum");
+    method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
     method("Map", "new", "", 6, "", 0, "axiom_map_new");
     method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
     method("Map", "get", "u", 2, "", 1, "axiom_map_get");

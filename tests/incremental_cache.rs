@@ -512,8 +512,8 @@ fn fast_output_is_independent_of_a_warm_jit_cache() {
     fs::write(
         root.join("main.ax"),
         "module demo
-        fn empty(v: Vec) -> u64 { 9 }
-        fn read(v: Vec) -> u64 { v.len() }
+        fn empty(v: Vec<u64>) -> u64 { 9 }
+        fn read(v: Vec<u64>) -> u64 { v.len() }
         fn main() -> u64 { 5 }",
     )
     .unwrap();
@@ -749,7 +749,7 @@ fn full_ssa_jit_fn_cache_persists_strings_and_runtime_calls_across_engines() {
     let m = module(
         r#"module full_ssa_disk_cache
 fn score_payload(n: u64) -> u64 {
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     let mut i: u64 = 0;
     while i < n {
         v.push(i + 1);
@@ -757,7 +757,7 @@ fn score_payload(n: u64) -> u64 {
     }
     let label: str = "axiom-disk-cached";
     let mut mp: Map<str, u64> = Map<str, u64>.new();
-    mp.set(label, v.sum());
+    mp.set(label, v.wrapping_sum());
     mp.get(label) + Str.len(label)
 }
 fn main() -> u64 {

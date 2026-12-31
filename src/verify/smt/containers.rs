@@ -483,7 +483,9 @@ impl SmtBuilder<'_> {
                         };
                         Some((self.membership(&arr, &len, &key, state), None))
                     }
-                    ("sum", []) if !arr.is_empty() => Some((self.vec_sum(&arr, &len, state), None)),
+                    ("wrapping_sum", []) if !arr.is_empty() => {
+                        Some((self.vec_sum(&arr, &len, state), None))
+                    }
                     ("sort" | "reverse", []) => {
                         let moved = self.untracked(|this| this.any_vec(label, &ty_name, len));
                         Some((SymVal::Unit, moved))

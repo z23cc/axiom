@@ -21,7 +21,7 @@ fn a_range_can_start_or_end_below_zero() {
             "let v = [7, 8, 9]; let mut n = 0; for i in -1..v.len() { n = n + 1; } n",
             "4",
         ),
-        // No rounds, not `u64.MAX` ones.
+        // No rounds, not `U64.MAX` ones.
         ("let mut s: i64 = 9; for i in 0..lo { s = s + i; } s", "9"),
         ("let mut n = 9; for i in -1..-4 { n = n + 1; } n", "9"),
         // The variable is an `i64`.

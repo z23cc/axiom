@@ -78,7 +78,7 @@ fn a_loop_with_a_step_counts_right_up_to_the_largest_limit() {
 #[test]
 fn a_loop_over_signed_numbers_stays_a_loop() {
     const BIG: &str = "4611686018427387904";
-    let min = "i64.MIN";
+    let min = "I64.MIN";
     let items = format!(
         "fn count(start: i64) -> i64 {{ let mut s: i64 = start; for i in 0..3 {{ s += {BIG}; }} s }}
          fn steps(start: i64) -> i64 {{ let mut s: i64 = start; let mut i = 0; while i < 5 {{ s += {BIG}; i += 2; }} s }}

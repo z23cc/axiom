@@ -851,6 +851,7 @@ fn is_readonly_method(method: &str) -> bool {
             | "get"
             | "get_unchecked"
             | "sum"
+            | "wrapping_sum"
             | "has"
             | "bytes"
             | "find_byte"

@@ -395,19 +395,19 @@ fn collect_safety_requires_in_expr(
                 },
                 BinOp::Add => match (lhs.as_ref(), rhs.as_ref()) {
                     (Expr::Var(ln, _), Expr::Var(rn, _)) if is_u64(ln) && is_u64(rn) => {
-                        out.push(format!("{ln} <= u64.MAX - {rn}"));
+                        out.push(format!("{ln} <= U64.MAX - {rn}"));
                     }
                     (Expr::Var(ln, _), Expr::IntLit(k, _)) if is_u64(ln) && *k > 0 => {
-                        out.push(format!("{ln} <= u64.MAX - {k}"));
+                        out.push(format!("{ln} <= U64.MAX - {k}"));
                     }
                     _ => {}
                 },
                 BinOp::Mul => match (lhs.as_ref(), rhs.as_ref()) {
                     (Expr::Var(ln, _), Expr::Var(rn, _)) if is_u64(ln) && is_u64(rn) => {
-                        out.push(format!("{rn} == 0 || {ln} <= u64.MAX / {rn}"));
+                        out.push(format!("{rn} == 0 || {ln} <= U64.MAX / {rn}"));
                     }
                     (Expr::Var(ln, _), Expr::IntLit(k, _)) if is_u64(ln) && *k > 1 => {
-                        out.push(format!("{ln} <= u64.MAX / {k}"));
+                        out.push(format!("{ln} <= U64.MAX / {k}"));
                     }
                     _ => {}
                 },

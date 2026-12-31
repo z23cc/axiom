@@ -252,7 +252,7 @@ fn compute_opt(n: u64, a: u64, b: u64) -> u64 {
     acc
 }
 
-fn while_vec_sum(v: Vec) -> u64 {
+fn while_vec_sum(v: Vec<u64>) -> u64 {
     let mut i: u64 = 0;
     let mut acc: u64 = 0;
     while i < v.len() {

@@ -1,7 +1,7 @@
 use super::super::*;
 use crate::opt::generic_types::unlabelled;
 use crate::verify::expr_ty::{
-    converts_to_elem, is_pipeline_method, pipeline_elem_ty, pipeline_ty, vec_elem_arg, vec_elem_ty,
+    converts_to_elem, is_pipeline_method, pipeline_ty, vec_elem_arg, vec_elem_ty,
     view_projection_ty, view_receiver, wrong_elem,
 };
 
@@ -403,9 +403,12 @@ impl Checker<'_> {
                     }
 
                     if let TypeExpr::Named(n) = &vinfo.ty {
-                        if vinfo.ty == TypeExpr::Named("Vec".into()) {
+                        if let Some(elem) =
+                            self.types
+                                .pipeline_method_elem(&vinfo.ty, None, method, &|_| None)
+                        {
                             if let Some(ty) = self.check_pipeline_method(
-                                &TypeExpr::U64,
+                                &elem,
                                 method,
                                 args,
                                 *span,
@@ -779,7 +782,12 @@ impl Checker<'_> {
             return self.check_str_method(&rty, method, args, f, *span);
         }
         let resolved_rty = self.resolve_alias(&rty).clone();
-        if let Some(elem) = pipeline_elem_ty(&resolved_rty) {
+        if let Some(elem) =
+            self.types
+                .pipeline_method_elem(&resolved_rty, Some(receiver), method, &|name| {
+                    env.get(name).map(|v| Some(v.ty.clone()))
+                })
+        {
             if let Some(ty) = self.check_pipeline_method(
                 &elem,
                 method,

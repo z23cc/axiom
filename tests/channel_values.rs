@@ -11,12 +11,12 @@ const TYPES: &str = r#"
 enum Num { Some { n: u64 }, Nil }
 enum Unit { X, Y, Z }
 enum Any { S { s: str }, F { f: f64 }, I { i: i64 }, B { b: bool }, N }
-enum List { V { v: Vec }, E }
+enum List { V { v: Vec<u64> }, E }
 enum Opt<T> { Some { val: T }, None }
 enum Res<T, E> { Ok { val: T }, Err { err: E } }
 enum Conn { Open { n: u64 }, Closed { c: str } }
 struct P { n: u64, b: bool, s: str, f: f64, i: i64, last: u64 }
-struct W { v: Vec, k: u64 }
+struct W { v: Vec<u64>, k: u64 }
 struct Mixed { a: u64, e: Num, u: Unit, b: u64 }
 struct Lists { c: Channel<List> }
 struct Hub { nums: Channel<Num>, ps: Channel<P> }
@@ -27,7 +27,7 @@ fn of_p(p: P) -> u64 {
 }
 fn of_num(e: Num) -> u64 { match e { Num.Some as q => q.n, Num.Nil => 3 } }
 fn of_unit(e: Unit) -> u64 { match e { Unit.X => 1, Unit.Y => 2, Unit.Z => 3 } }
-fn of_list(e: List) -> u64 { match e { List.V as q => q.v.sum(), List.E => 3 } }
+fn of_list(e: List) -> u64 { match e { List.V as q => q.v.wrapping_sum(), List.E => 3 } }
 fn list(n: u64) -> List { new List.V { v: [n, 1] } }
 fn of_mixed(m: Mixed) -> u64 { m.a * 1000 + of_num(m.e) * 100 + of_unit(m.u) * 10 + m.b }
 fn mixed() -> Mixed { new Mixed { a: 1, e: new Num.Some { n: 5 }, u: Unit.Z, b: 2 } }
@@ -41,7 +41,7 @@ fn of_any(e: Any) -> u64 {
     }
 }
 fn of_wide(e: Wide) -> u64 {
-    match e { Wide.A as q => of_p(q.p), Wide.B as q => q.w.v.sum() + q.w.k, Wide.C as q => of_num(q.e), Wide.D => 9 }
+    match e { Wide.A as q => of_p(q.p), Wide.B as q => q.w.v.wrapping_sum() + q.w.k, Wide.C as q => of_num(q.e), Wide.D => 9 }
 }
 fn conn(n: u64) -> Conn<Open> | Conn<Closed> {
     if n > 0 { return new Conn.Open { n: n }; }
@@ -173,7 +173,7 @@ fn a_message_that_owns_memory_has_one_owner() {
         ("let h = new Lists { c: Channel<List>.new() }; let e = list(6); h.c.send(take e); h.c.send(list(7)); let z = [9, 9];
           of_list(h.c.recv()) * 10 + of_list(h.c.recv())", 78),
         ("let c = Channel<List>.new(); c.send(list(6)); let v = match c.recv() { List.V as q => q.v, List.E => [0] };
-          let z = [9, 9]; v.sum()", 7),
+          let z = [9, 9]; v.wrapping_sum()", 7),
         ("let before = Mem.live_allocs();
           if true { let c = Channel<List>.new();
           for i in 0..100 { c.send(list(i)); of_list(c.recv()); c.send(list(i)); c.recv(); } }
@@ -234,17 +234,17 @@ fn many_tasks_send_enums_at_once() {
 fn a_message_that_owns_memory_needs_take() {
     let program = |body: &str| {
         format!(
-            "module m\nstruct H {{ c: Channel<Vec> }}
-             fn main() -> u64 uses {{ Task }} {{ let h = new H {{ c: Channel<Vec>.new() }}; {body} }}"
+            "module m\nstruct H {{ c: Channel<Vec<u64>> }}
+             fn main() -> u64 uses {{ Task }} {{ let h = new H {{ c: Channel<Vec<u64>>.new() }}; {body} }}"
         )
     };
     let field = refused(
-        &program("let v = [1, 2]; h.c.send(v); h.c.recv().sum()"),
+        &program("let v = [1, 2]; h.c.send(v); h.c.recv().wrapping_sum()"),
         "CONCURRENT_SEND_REQUIRES_TAKE",
     );
     assert!(field.contains("h.c.send(take v)"), "{field}");
     refused(
-        &program("let v = [1, 2]; h.c.send(take v); v.sum()"),
+        &program("let v = [1, 2]; h.c.send(take v); v.wrapping_sum()"),
         "AFFINE_USE_AFTER_MOVE",
     );
     refused(

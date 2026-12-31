@@ -1705,7 +1705,7 @@ fn main() -> i64 {
         let sr_src = r#"module full_ssa_sr_fp
 struct Scale { mul: u64, bias: f64, tag: str }
 fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     v.push(x * 8);
     v.push((x + 15) / 4);
     v.push((x + 7) % 16);
@@ -1811,7 +1811,7 @@ fn sroa_two_loops(n: u64) -> u64 {
 
 // 2. Full-SSA self-tail-recursive function (takes `Vec` so it stays in Full-SSA):
 //    Middle-end TCO eliminates `SsaOp::Call` into an O(1)-stack SSA loop!
-fn sum_vec_tail(v: Vec, idx: u64, acc: u64) -> u64 {
+fn sum_vec_tail(v: Vec<u64>, idx: u64, acc: u64) -> u64 {
     if idx >= v.len() {
         return acc;
     }
@@ -1819,7 +1819,7 @@ fn sum_vec_tail(v: Vec, idx: u64, acc: u64) -> u64 {
 }
 
 fn main() -> u64 {
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     let mut k: u64 = 1;
     while k <= 50 {
         v.push(k);

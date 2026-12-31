@@ -276,12 +276,19 @@ impl LlvmCodegen<'_> {
                             (Some(v), "__set_len", [(_, n)]) => {
                                 self.emit_inline_vec_set_len(reg(v)?, reg(n)?, body)
                             }
-                            (Some(v), "sum" | "pop", []) if ty == TypeExpr::U64 => writeln!(
-                                body,
-                                "  {dst} = call i64 @axiom_vec_{method}(ptr {})",
-                                reg(v)?
-                            )
-                            .ok()?,
+                            (Some(v), "wrapping_sum" | "pop", []) if ty == TypeExpr::U64 => {
+                                let op = if method == "wrapping_sum" {
+                                    "sum"
+                                } else {
+                                    "pop"
+                                };
+                                writeln!(
+                                    body,
+                                    "  {dst} = call i64 @axiom_vec_{op}(ptr {})",
+                                    reg(v)?
+                                )
+                                .ok()?
+                            }
                             (Some(v), "__drop", []) => {
                                 writeln!(body, "  call void @axiom_vec_drop(ptr {})", reg(v)?)
                                     .ok()?

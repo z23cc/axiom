@@ -55,8 +55,8 @@ def fixtures(folder):
     copies = ["module vector_loops"]
     for i in range(100):
         copies.append(
-            f"fn copy{i}(v: Vec) -> u64 {{ let n = v.len(); let mut out = Vec.with_capacity(n); "
-            f"for j in 0..n {{ out.push(v.get(j) +% {i}); }} out.sum() }}"
+            f"fn copy{i}(v: Vec<u64>) -> u64 {{ let n = v.len(); let mut out = Vec.with_capacity(n); "
+            f"for j in 0..n {{ out.push(v.get(j) +% {i}); }} out.wrapping_sum() }}"
         )
     copies.append("fn main() -> u64 { let mut v = Vec.new(); for j in 0..64 { v.push(j); }")
     copies.append(" +% ".join(f"copy{i}(v)" for i in range(100)) + " }")

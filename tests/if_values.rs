@@ -88,10 +88,10 @@ fn an_else_if_chain_is_the_value_of_its_block() {
             112233,
         ),
         (
-            "fn list(n: u64) -> Vec {
-                 if n == 1 { [1, 2] } else if n == 2 { [3, 4, 5] } else { let mut v: Vec = Vec.new(); v.push(n); v }
+            "fn list(n: u64) -> Vec<u64> {
+                 if n == 1 { [1, 2] } else if n == 2 { [3, 4, 5] } else { let mut v: Vec<u64> = Vec.new(); v.push(n); v }
              }
-             fn h(n: u64) -> u64 { let v = list(n); return v.sum() * 10 + v.len(); }",
+             fn h(n: u64) -> u64 { let v = list(n); return v.wrapping_sum() * 10 + v.len(); }",
             "(h(1) * 1000 + h(2)) * 1000 + h(9)",
             32123091,
         ),
@@ -168,7 +168,7 @@ fn a_function_that_can_end_without_its_value_is_refused() {
         "for i in 0..n { return i; }",
         "arena { n + 1 }",
     ] {
-        for ret in ["u64", "str", "Vec"] {
+        for ret in ["u64", "str", "Vec<u64>"] {
             if ret == "u64" || !body.contains(char::is_numeric) {
                 let source = format!("fn f(n: u64) -> {ret} {{ {body} }}\nfn main() {{ f(1); }}");
                 refused(&source, "MISSING_RETURN");

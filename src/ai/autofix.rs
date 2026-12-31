@@ -1285,13 +1285,13 @@ fn synthesize_overflow_guard(
                 None => None,
             };
             let Some((value, shown)) = refusal else {
-                let (req, text) = known(format!("{lhs} <= u64.MAX - {rhs}"))?;
+                let (req, text) = known(format!("{lhs} <= U64.MAX - {rhs}"))?;
                 f.requires.push(req);
                 return Some(format!(
                     "[Tier 1 Z3 Auto-Spec] Added overflow-free precondition `{text}` to `fn {fn_name}`"
                 ));
             };
-            let (cond, text) = known(format!("{lhs} > u64.MAX - {rhs}"))?;
+            let (cond, text) = known(format!("{lhs} > U64.MAX - {rhs}"))?;
             let guard = Stmt::If {
                 cond,
                 then_blk: Block {

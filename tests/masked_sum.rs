@@ -33,7 +33,7 @@ fn check(rhs: &str, yes: &str, no: &str, require_simd: bool, pick: impl Fn(u64, 
         .fold(0u64, |a, (j, &x)| a.wrapping_add(pick(x, a, j as u64)));
     let source = format!(
         r#"module masked
-fn sum(mut v: Vec, pivot: u64, high: u64, low: u64) -> u64 {{
+fn sum(mut v: Vec<u64>, pivot: u64, high: u64, low: u64) -> u64 {{
     let mut a = 0;
     let mut j = 0;
     while j < v.len() {{

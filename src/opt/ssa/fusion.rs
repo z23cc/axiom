@@ -33,7 +33,15 @@ fn vector_call(op: &SsaOp) -> Option<(ValueId, &str)> {
             let [(ParamMode::Read, v)] = args.as_slice() else {
                 return None;
             };
-            Some((*v, callee.strip_prefix("axiom_vec_")?))
+            let method = callee.strip_prefix("axiom_vec_")?;
+            Some((
+                *v,
+                if method == "sum" {
+                    "wrapping_sum"
+                } else {
+                    method
+                },
+            ))
         }
         _ => None,
     }
@@ -54,7 +62,7 @@ impl SsaFn {
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .any(|i| matches!(vector_call(&i.op), Some((_, "sum"))))
+            .any(|i| matches!(vector_call(&i.op), Some((_, "wrapping_sum"))))
         {
             return 0;
         }
@@ -182,7 +190,7 @@ impl SsaFn {
         {
             return None;
         }
-        if vector_call(&sum.op) != Some((*v, "sum")) {
+        if vector_call(&sum.op) != Some((*v, "wrapping_sum")) {
             return None;
         }
         // Exactly the store, set_len and sum. Copies, aliases, calls,

@@ -29,7 +29,7 @@ const PUSH: &str = "
 
 // Include the index so this exercises generic unrolling, not a SIMD sum.
 const REDUCE: &str = "
-    fn reduce(v: Vec) -> u64 {
+    fn reduce(v: Vec<u64>) -> u64 {
         let mut acc: u64 = 18446744073709551612;
         for i in 0..v.len() { acc +%= v.get(i) +% i; }
         acc

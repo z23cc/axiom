@@ -102,6 +102,7 @@ fn keeps_elements(method: &str) -> bool {
             | "keys"
             | "values"
             | "sum"
+            | "wrapping_sum"
             | "bytes"
             | "push"
             | "send"

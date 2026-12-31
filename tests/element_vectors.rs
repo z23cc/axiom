@@ -253,11 +253,18 @@ fn the_error_says_how_a_container_can_keep_the_value() {
     let source = "fn add(mut g: Vec<Vec<u64>>, x: Vec<u64>) { g.push(x); }\nfn main() -> u64 { 1 }";
     let (out, _) = cli(source, &["check"], 2);
     for advice in [
-        "change parameter 'x' to `take x: Vec`",
+        "change parameter 'x' to `take x: Vec<u64>`",
         "keep a copy: `x.slice(0, x.len())`",
     ] {
         assert!(out.contains(advice), "{out}");
     }
+
+    let source = "fn give(x: Vec<Vec<u64>>) -> Vec<Vec<u64>> { x }\nfn main() -> u64 { 1 }";
+    let (out, _) = cli(source, &["check"], 2);
+    let replacement = "take x: Vec<Vec<u64>>";
+    assert!(out.contains(&format!("to `{replacement}`")), "{out}");
+    let fixed = source.replacen("x: Vec<Vec<u64>>", replacement, 1);
+    cli(&fixed, &["check"], 0);
 }
 
 #[test]

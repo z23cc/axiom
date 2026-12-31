@@ -38,7 +38,7 @@ fn nested_fill_allocates_once_and_clears_before_each_inner_loop() {
             for r in 0..500 {
                 let mut v = Vec.with_capacity(1000000);
                 for i in 0..1000000 { v.push((i *% 17 +% r) % 997); }
-                result +%= v.sum();
+                result +%= v.wrapping_sum();
             }
             result
         }";

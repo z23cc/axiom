@@ -923,7 +923,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 span,
                             ))
                         }
-                        "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
+                        "wrapping_sum" => {
+                            Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span))
+                        }
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
@@ -1051,7 +1053,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         }
                         "len" => Ok(self.emit_rt("axiom_vec_u8_len", &[h], TypeExpr::U64, span)),
                         "pop" => Ok(self.emit_rt("axiom_vec_u8_pop", &[h], TypeExpr::U64, span)),
-                        "sum" => Ok(self.emit_rt("axiom_vec_u8_sum", &[h], TypeExpr::U64, span)),
+                        "wrapping_sum" => {
+                            Ok(self.emit_rt("axiom_vec_u8_sum", &[h], TypeExpr::U64, span))
+                        }
                         "__freeze_utf8" => {
                             Ok(self.emit_rt("axiom_vec_u8_freeze_utf8", &[h], TypeExpr::Str, span))
                         }

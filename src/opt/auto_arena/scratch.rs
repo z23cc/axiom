@@ -70,7 +70,10 @@ fn scalar(e: &Expr, vars: &Vars<'_>) -> bool {
             ..
         } => {
             vars.get(receiver.as_str()) == Some(&Kind::Vector)
-                && matches!(method.as_str(), "get" | "get_unchecked" | "len" | "sum")
+                && matches!(
+                    method.as_str(),
+                    "get" | "get_unchecked" | "len" | "sum" | "wrapping_sum"
+                )
                 && scalar_args(args, vars)
         }
         _ => false,

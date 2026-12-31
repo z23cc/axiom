@@ -74,11 +74,11 @@ fn recursive_partition_exercises_unchecked_access_and_parallel_phi_moves() {
 fn partition_preserves_the_prefix_and_sorts_through_the_last_element() {
     let source = format!("{SORT}
         fn main() -> u64 {{
-            let mut v: Vec<u64> = [99, 98, u64.MAX, 0, 9223372036854775808, 7, 7, 0, 1, u64.MAX, 7];
+            let mut v: Vec<u64> = [99, 98, U64.MAX, 0, 9223372036854775808, 7, 7, 0, 1, U64.MAX, 7];
             sort(mut v, 11, 11);
             sort(mut v, 10, 11);
             sort(mut v, 2, 11);
-            let expected: Vec<u64> = [99, 98, 0, 0, 1, 7, 7, 7, 9223372036854775808, u64.MAX, u64.MAX];
+            let expected: Vec<u64> = [99, 98, 0, 0, 1, 7, 7, 7, 9223372036854775808, U64.MAX, U64.MAX];
             for i in 0..11 {{ if v.get(i) != expected.get(i) {{ return i + 1; }} }}
             0
         }}");
@@ -106,7 +106,7 @@ fn partition_keeps_unproven_bounds_and_checked_addition() {
             "Vec set index 4 out of bounds (len=4)",
             102,
         ),
-        (SORT.to_owned(), "u64.MAX, 4", "arithmetic overflow", 101),
+        (SORT.to_owned(), "U64.MAX, 4", "arithmetic overflow", 101),
     ] {
         let source = format!(
             "{sort}

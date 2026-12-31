@@ -10,7 +10,7 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 
 const TYPES: &str = "module m
 struct P { n: u64, m: u64 }
-struct H { v: Vec, w: Vec<str> }
+struct H { v: Vec<u64>, w: Vec<str> }
 enum E { A { s: str }, B }
 type Name = str
 type Word = u64
@@ -60,7 +60,7 @@ fn an_untyped_vector_holds_only_words() {
         }
     }
     for body in [
-        r#"let mut v: Vec = Vec.new(); v.push("abc"); v.len()"#,
+        r#"let mut v: Vec<u64> = Vec.new(); v.push("abc"); v.len()"#,
         r#"let mut v = Vec.new(); let s: Name = "a"; v.push(s); v.len()"#,
         r#"let mut v = [1, 2]; v.set(0, "a"); v[0]"#,
         r#"let mut v = [1, 2]; v[0] = "a"; v[0]"#,

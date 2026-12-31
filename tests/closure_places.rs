@@ -10,11 +10,11 @@ const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
 
 const ITEMS: &str = r#"
 struct P { s: str, n: u64, f: f64 }
-struct H { v: Vec }
+struct H { v: Vec<u64> }
 enum E { A { s: str }, B }
 enum F { A { f: f64 }, B }
-fn size(v: Vec) -> u64 { v.len() }
-fn eat(take v: Vec) -> u64 { v.len() }
+fn size(v: Vec<u64>) -> u64 { v.len() }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn ap(f: fn(u64) -> u64) -> u64 { f(1) }
 "#;
 

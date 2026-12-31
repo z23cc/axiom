@@ -966,7 +966,7 @@ fn a_task_recurses_as_deep_as_the_main_program() {
                  fn spread(b: Channel<u64>, k: u64) -> u64 uses {{ Task }} {{
                      let v = [k, k + 1, k + 2]; let x = k * 7 + 1; let y = k * 11 + 2;
                      par_for i in 0..4096 {{ b.send(rec(50)); }}
-                     x * 10000 + y * 100 + v.sum()
+                     x * 10000 + y * 100 + v.wrapping_sum()
                  }}
                  fn main() -> u64 uses {{ Task }} {{ let b = Channel<u64>.new(); {body} }}"
             ),
@@ -1034,7 +1034,7 @@ fn a_task_joins_only_the_tasks_that_it_has_started() {
 
 const PARALLEL: &str = "module m
 struct P { x: u64, y: u64 }
-struct D { p: P, t: (u64, u64), v: Vec }
+struct D { p: P, t: (u64, u64), v: Vec<u64> }
 enum E { A { n: u64 }, B }
 impl P { fn add(mut self, n: u64) { self.x += n; } fn sum(self) -> u64 { self.x + self.y } }
 fn inc(mut x: u64) { x += 5; }
@@ -1123,7 +1123,7 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
                  let mut a = [1]; let mut b = [2];
                  parallel { if a.len() == 1 { a = [r, 2, 3]; } if b.len() == 1 { b = [1, r]; } }
                  let other = [9, 9, 9, 9];
-                 n += a.sum() + b.sum() + other.len();
+                 n += a.wrapping_sum() + b.wrapping_sum() + other.len();
              } }
              n",
             2950,
@@ -1765,12 +1765,12 @@ fn a_task_does_not_use_the_arena_of_the_thread_that_waits() {
                  fn finish() -> u64 uses {{ Task }} {{ let v = [1, 2]; wait() + v.len() }}
                  fn fill() -> u64 {{ let v = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]; v.len() }}
                  fn main() -> u64 uses {{ Task }} {{
-                     let c: Channel<Vec> = Channel.new(); let mut n = 0;
+                     let c: Channel<Vec<u64>> = Channel.new(); let mut n = 0;
                      for r in 0..5 {{
                          for i in 0..100 {{ spawn {{ c.send([i, i + 1, i + 2]); }} }}
                          {wait} {junk}
                      }}
-                     let mut s = 0; for i in 0..500 {{ let v: Vec = c.recv(); s = s + v.sum(); }}
+                     let mut s = 0; for i in 0..500 {{ let v: Vec<u64> = c.recv(); s = s + v.wrapping_sum(); }}
                      s
                  }}"
             ),
@@ -1809,7 +1809,7 @@ fn the_memory_counters_agree() {
             "53",
         ),
         (
-            "struct S { v: Vec, m: Map<u64, u64> }
+            "struct S { v: Vec<u64>, m: Map<u64, u64> }
              fn mk(n: u64) -> S { let mut s = new S { v: Vec.new(), m: Map.new() }; s.v.push(n); s }
              fn main() -> u64 uses { Mem } {
                let l0 = Mem.live_allocs(); let a = mk(3); let b = mk(4);
@@ -1825,7 +1825,7 @@ fn the_memory_counters_agree() {
             "0",
         ),
         (
-            "fn f(take v: Vec) -> u64 { v.len() }
+            "fn f(take v: Vec<u64>) -> u64 { v.len() }
              fn main() -> u64 uses { Mem } {
                let l0 = Mem.live_allocs(); let mut v = Vec.new(); v.push(3); let a = f(take v);
                (Mem.live_allocs() - l0) * 100 + Mem.freed_allocs() * 10 + a

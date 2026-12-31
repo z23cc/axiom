@@ -49,7 +49,7 @@ def cases():
 
 def render(width, pairs, bad_swap):
     source = f"""pure module network
-fn sort(take v: Vec) -> Vec requires {{ v.len() == {width} }} {{
+fn sort(take v: Vec<u64>) -> Vec<u64> requires {{ v.len() == {width} }} {{
 """
     for index, (i, j) in enumerate(pairs):
         saved = j if bad_swap and index == 0 else i

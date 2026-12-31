@@ -6,7 +6,7 @@ use engines::{agree, traps, ALL};
 use support::outcome;
 
 const DECLS: &str = "struct P { x: u64, d: i64 }
-fn eat(take v: Vec) -> u64 { v.len() }";
+fn eat(take v: Vec<u64>) -> u64 { v.len() }";
 
 /// `sum()` starts with `start`, and the body can add to `t`.
 fn sum(ty: &str, start: &str, turns: u64, op: &str, body: &str) -> String {

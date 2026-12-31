@@ -166,7 +166,7 @@ impl Checker<'_> {
                 let borrowed = env
                     .get(name)
                     .filter(|info| !self.is_owned(info) && self.is_owned_heap_handle_ty(&info.ty));
-                let Some(ty) = borrowed.map(|info| info.ty.display()) else {
+                let Some(ty) = borrowed.map(|info| fmt::type_source(&info.ty)) else {
                     return;
                 };
                 let is_param = f.params.iter().any(|param| param.name == name);
@@ -198,7 +198,7 @@ impl Checker<'_> {
                 value.span(),
                 format!(
                     "cannot {verb} borrowed container element ({}) {place}",
-                    ty.display()
+                    fmt::type_source(ty)
                 ),
                 vec![],
             ),

@@ -78,7 +78,7 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         ),
         (
             "",
-            "let mut v = [1]; arena { v = [5, 6]; } v.sum()",
+            "let mut v = [1]; arena { v = [5, 6]; } v.wrapping_sum()",
             "outer variable 'v'",
         ),
         // An arena is an outer place for the arenas in it.
@@ -141,7 +141,7 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         // The slice is new, but not the vector.
         (
             "",
-            "let v = [1, 2, 3, 4]; let mut o = [0]; arena { o = v.slice(1, 3); } o.sum()",
+            "let v = [1, 2, 3, 4]; let mut o = [0]; arena { o = v.slice(1, 3); } o.wrapping_sum()",
             "outer variable 'o'",
         ),
         (
@@ -375,8 +375,8 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
          fn look(m: Map<str, str>, k: str) -> str { m.get(k) }\n",
         &[
             // Numbers.
-            ("let mut n = 0; arena { let v = [1, 2, 3]; n = v.sum(); } junk(); n", 6),
-            ("let mut v = Vec<u64>.new(); for i in 0..4 { arena { let s = f\"{i + 5}\"; v.push(Str.to_u64(s)); } } junk(); v.sum()", 26),
+            ("let mut n = 0; arena { let v = [1, 2, 3]; n = v.wrapping_sum(); } junk(); n", 6),
+            ("let mut v = Vec<u64>.new(); for i in 0..4 { arena { let s = f\"{i + 5}\"; v.push(Str.to_u64(s)); } } junk(); v.wrapping_sum()", 26),
             ("let p = mk(); junk(); p.a * 10 + p.b", 45),
             ("let mut p = new P { a: 1, b: 2 }; arena { p = new P { a: 6, b: 7 }; } junk(); p.a * 10 + p.b", 67),
             ("let c: Channel<P> = Channel.new(); arena { c.send(new P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
@@ -551,14 +551,14 @@ fn a_container_grows_where_it_was_made() {
             "Vec<u64>",
             "v.push(i);",
             "w.push(7777);",
-            "s = v.sum();",
+            "s = v.wrapping_sum();",
             4950,
         ),
         (
             "Vec<u8>",
             "v.push(i % 7);",
             "w.push(99);",
-            "s = v.sum();",
+            "s = v.wrapping_sum();",
             295,
         ),
         (
@@ -610,7 +610,7 @@ fn a_container_grows_where_it_was_made() {
     }
     // A function grows it in its own arena.
     let body = "let mut s = 0; arena { let mut v = Vec<u64>.new(); v.push(1); grow(mut v);
-         arena { let mut w = Vec<u64>.new(); for i in 0..300 { w.push(7777); } } s = v.sum(); } s";
+         arena { let mut w = Vec<u64>.new(); for i in 0..300 { w.push(7777); } } s = v.wrapping_sum(); } s";
     cases.push((body.into(), 4951));
     let cases: Vec<_> = (cases.iter())
         .map(|(body, n)| (body.as_str(), *n))

@@ -175,7 +175,7 @@
   "safe_vec_get_or": {
     "category": "containers",
     "prompt": "Return element i of v or fallback if out of bounds.",
-    "signature": "fn solve(v: Vec, i: u64, fallback: u64) -> u64",
+    "signature": "fn solve(v: Vec<u64>, i: u64, fallback: u64) -> u64",
     "ensures": "(i >= v.view().len() || r == v.view().get(i)) && (i < v.view().len() || r == fallback)",
     "cases": [
       {"call": "solve([5, 9], 0, 7)", "expected": 5},

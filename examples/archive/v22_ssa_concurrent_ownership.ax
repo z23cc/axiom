@@ -4,7 +4,7 @@ module v22_ssa_concurrent_ownership
 // Axiom v2.2 "SSA IR & Concurrent Ownership Singularity" Full Showcase:
 //   1. True SSA Middle-End IR (CFG + Dominator Tree + Minimal Phi + SCCP +
 //      Commutative GVN CSE + Natural-Loop LICM + SSA Bounds Elision + DCE)
-//   2. Real OS Multi-Threaded `spawn` + Generic `Channel<Vec>`, `Channel<Tensor>`,
+//   2. Real OS Multi-Threaded `spawn` + Generic `Channel<Vec<u64>>`, `Channel<Tensor>`,
 //      `Channel<Job>`, `Channel<f64>` with Compile-Time `take` Ownership Transfer
 //      (ZERO Data Races, ZERO Copies, ZERO Double-Frees, ZERO Memory Leaks!)
 //   3. Generic `Map<K, V>` (`Map<str, f64>`, `Map<u64, str>`, `Map<str, str>`)
@@ -35,7 +35,7 @@ fn ssa_compute_kernel(n: u64, a: u64, b: u64) -> u64 {
 }
 
 // SSA Induction-Variable Bounds-Check Elimination on `while i < v.len()`!
-fn ssa_while_vec_sum(v: Vec) -> u64 {
+fn ssa_while_vec_sum(v: Vec<u64>) -> u64 {
     let mut i: u64 = 0;
     let mut s: u64 = 0;
     while i < v.len() {
@@ -46,7 +46,7 @@ fn ssa_while_vec_sum(v: Vec) -> u64 {
 }
 
 fn run_concurrent_pipeline(iters: u64) -> u64 uses { Task } {
-    let ch_vec = Channel<Vec>.new();
+    let ch_vec = Channel<Vec<u64>>.new();
     let ch_ten = Channel<Tensor>.new();
     let ch_job = Channel<Job>.new();
     let ch_out = Channel<f64>.new();

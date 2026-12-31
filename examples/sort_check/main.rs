@@ -9,9 +9,9 @@ use std::{env, fs, process::ExitCode};
 // Run the actual Axiom statements, independently of the bit-parallel evaluator.
 fn execute(source: &str, input: &[u64]) -> Result<Vec<u64>, String> {
     let program = format!(
-        "{source}\nfn sample() -> Vec {{ {input:?} }}
-        fn read(v: Vec, i: u64) -> u64 {{ v.get(i) }}
-        fn size(v: Vec) -> u64 {{ v.len() }}"
+        "{source}\nfn sample() -> Vec<u64> {{ {input:?} }}
+        fn read(v: Vec<u64>, i: u64) -> u64 {{ v.get(i) }}
+        fn size(v: Vec<u64>) -> u64 {{ v.len() }}"
     );
     let module = axiom::parser::parse_module(&program).map_err(|e| e.message)?;
     let mut vm = Interpreter::new(&module, 0);

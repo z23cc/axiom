@@ -3,7 +3,7 @@ use serde_json::Value;
 use support::cli;
 
 const ARGMAX: &str = "pure module scans
-fn argmax(v: Vec, k: u64) -> u64
+fn argmax(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
     ensures |r| { r < v.len(), v.get(r) >= v.get(k) }
 {
@@ -18,7 +18,7 @@ fn argmax(v: Vec, k: u64) -> u64
 ";
 
 const INVERSION: &str = "pure module scans
-fn inversion(v: Vec, k: u64) -> u64
+fn inversion(v: Vec<u64>, k: u64) -> u64
     requires { k < v.len() }
     ensures |r| { r > 0, r <= v.len(), r == v.len() || v.get(r - 1) > v.get(r), k == 0 || k >= r || v.get(k - 1) <= v.get(k) }
 {

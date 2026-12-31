@@ -34,16 +34,33 @@ fn binary_op(token: &TokenKind) -> Option<BinOp> {
 
 impl Parser {
     pub(super) fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.nested(|p| p.parse_binary(0))
+        self.nested(|p| p.parse_binary(0, &mut None))
     }
 
     /// Parses an expression of the operators that bind at least as tightly as `min`.
-    fn parse_binary(&mut self, min: u8) -> Result<Expr, ParseError> {
+    fn parse_binary(&mut self, min: u8, previous: &mut Option<BinOp>) -> Result<Expr, ParseError> {
         let outer = std::mem::take(&mut self.height);
         let mut lhs = self.parse_unary()?;
         while let Some(op) = binary_op(&self.peek().kind).filter(|op| op.level() >= min) {
+            // Precedence recursion shares a chain. Parentheses start a new parse_expr.
+            if matches!(op, BinOp::And | BinOp::Or) {
+                *previous = None;
+            } else if let Some(first) = previous.replace(op) {
+                let bitwise = |op| {
+                    matches!(
+                        op,
+                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                    )
+                };
+                if bitwise(first) != bitwise(op) {
+                    return Err(ParseError {
+                        span: self.peek().span,
+                        message: format!("use parentheses to group '{}' and '{}' when mixing bitwise and arithmetic or comparison operators", first.as_str(), op.as_str()),
+                    });
+                }
+            }
             self.bump();
-            let rhs = self.parse_binary(op.level() + 1)?;
+            let rhs = self.parse_binary(op.level() + 1, previous)?;
             self.grow()?;
             let span = lhs.span();
             lhs = Expr::Binary {
@@ -103,22 +120,30 @@ impl Parser {
                     }
                 }
                 let (field, fspan) = self.expect_ident("field or method name")?;
-                // Built-in numeric type constants: u64/U64.MAX, u64/U64.MIN, i64/I64.MAX, i64/I64.MIN
                 if let Expr::Var(ref base_name, bspan) = expr {
                     match (base_name.as_str(), field.as_str()) {
-                        ("u64" | "U64", "MAX") => {
+                        ("u64" | "i64", "MAX" | "MIN") => {
+                            return Err(ParseError {
+                                span: bspan,
+                                message: format!(
+                                    "use {}.{field} for the numeric limit",
+                                    base_name.to_ascii_uppercase()
+                                ),
+                            })
+                        }
+                        ("U64", "MAX") => {
                             expr = Expr::IntLit(u64::MAX as i128, bspan);
                             continue;
                         }
-                        ("u64" | "U64", "MIN") => {
+                        ("U64", "MIN") => {
                             expr = Expr::IntLit(0, bspan);
                             continue;
                         }
-                        ("i64" | "I64", "MAX") => {
+                        ("I64", "MAX") => {
                             expr = Expr::IntLit(i64::MAX as i128, bspan);
                             continue;
                         }
-                        ("i64" | "I64", "MIN") => {
+                        ("I64", "MIN") => {
                             expr = Expr::IntLit(i64::MIN as i128, bspan);
                             continue;
                         }
@@ -937,7 +962,7 @@ impl Parser {
                         span: tok.span,
                     });
                 }
-                let variant = if self.eat(&TokenKind::Lt) {
+                if self.eat(&TokenKind::Lt) {
                     let mut targs = Vec::new();
                     loop {
                         targs.push(self.parse_type()?);
@@ -946,30 +971,21 @@ impl Parser {
                         }
                     }
                     self.expect_gt()?;
-                    if self.eat(&TokenKind::Dot) {
-                        let joined = targs
-                            .iter()
-                            .map(|t| t.display())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        ts = format!("{}<{}>", ts, joined);
-                        let (v, _) = self.expect_ident("enum variant")?;
-                        v
-                    } else {
-                        if targs.len() != 1 {
-                            return Err(ParseError {
-                                message: "expected '.' after generic type arguments in pattern"
-                                    .into(),
-                                span: self.peek().span,
-                            });
-                        }
-                        targs[0].display()
+                    if !self.check(&TokenKind::Dot) {
+                        return Err(ParseError {
+                            message: format!("expected '.Variant' after type arguments in pattern; use '{ts}.Variant' to select a variant"),
+                            span: self.peek().span,
+                        });
                     }
-                } else {
-                    self.expect(&TokenKind::Dot, "'<' or '.'")?;
-                    let (v, _) = self.expect_ident("enum variant")?;
-                    v
-                };
+                    let joined = targs
+                        .iter()
+                        .map(TypeExpr::display)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    ts = format!("{ts}<{joined}>");
+                }
+                self.expect(&TokenKind::Dot, "'.' before the variant name")?;
+                let (variant, _) = self.expect_ident("enum variant")?;
                 let (bind, payload) = if self.eat_contextual("as") {
                     (Some(self.expect_binding("whole variant binding")?.0), false)
                 } else if self.check(&TokenKind::LParen) {

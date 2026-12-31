@@ -4,7 +4,7 @@ fn main() -> u64 {
     for r in 0..500 {
         let mut v = Vec.with_capacity(1000000);
         for i in 0..1000000 { v.push((i *% 17 +% r) % 997); }
-        result +%= v.sum();
+        result +%= v.wrapping_sum();
     }
     result
 }

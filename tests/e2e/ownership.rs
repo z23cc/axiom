@@ -66,7 +66,7 @@ fn bad() uses { Shared } {
 fn v18_escape_proven_arena_allocator_rejects_escape_and_reclaims_o1() {
     // 1. Returning an arena-allocated Vec MUST fail Tier 0 with `ARENA_ESCAPE_VIOLATION`!
     let bad_ret = r#"module bad_arena_ret
-fn leak() -> Vec {
+fn leak() -> Vec<u64> {
     arena {
         let mut v = Vec.new();
         v.push(42);
@@ -120,7 +120,7 @@ fn main() -> u64 uses { Mem } {
             let t = Tensor.fill(16, 16, 1.0);
             let s = t.sum();
             if s > 255.0 {
-                total += v.sum();
+                total += v.wrapping_sum();
             }
         }
         iter += 1;
@@ -245,7 +245,7 @@ fn main() -> u64 uses { Mem } {
 fn v21_cross_fn_mvs_take_move_use_after_move_rejection_and_zero_leak_pipeline() {
     // 1. Use-after-move on `Vec` method call MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
     let uaf_meth = r#"module v21_uaf_meth
-fn consume(take v: Vec) -> u64 { v.len() }
+fn consume(take v: Vec<u64>) -> u64 { v.len() }
 fn main() -> u64 {
     let mut v = Vec.new();
     v.push(1);
@@ -265,7 +265,7 @@ fn main() -> u64 {
 
     // 2. Use-after-move on `Vec` indexing MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
     let uaf_idx = r#"module v21_uaf_idx
-fn consume(take v: Vec) -> u64 { v.len() }
+fn consume(take v: Vec<u64>) -> u64 { v.len() }
 fn main() -> u64 {
     let mut v = Vec.new();
     v.push(42);
@@ -285,8 +285,8 @@ fn main() -> u64 {
 
     // 3. Moving from a read borrow MUST be rejected (`MVS_MOVE_FROM_BORROW`)!
     let bad_steal = r#"module v21_bad_steal
-fn consume(take v: Vec) -> u64 { v.len() }
-fn steal(v: Vec) -> u64 { consume(take v) }
+fn consume(take v: Vec<u64>) -> u64 { v.len() }
+fn steal(v: Vec<u64>) -> u64 { consume(take v) }
 "#;
     let r3 = acp::analyze_source(bad_steal).expect("analyze bad_steal");
     assert!(
@@ -300,7 +300,7 @@ fn steal(v: Vec) -> u64 { consume(take v) }
 
     // 4. Returning a borrowed handle without `take` MUST be rejected (`MVS_BORROW_ESCAPE_RETURN`)!
     let bad_ret = r#"module v21_bad_ret
-fn escape_borrow(v: Vec) -> Vec { v }
+fn escape_borrow(v: Vec<u64>) -> Vec<u64> { v }
 "#;
     let r4 = acp::analyze_source(bad_ret).expect("analyze bad_ret");
     assert!(
@@ -316,7 +316,7 @@ fn escape_borrow(v: Vec) -> Vec { v }
     //    make -> read-borrow -> mut-borrow -> take-transform -> take-consume:
     //    ZERO LEAKS, ZERO DOUBLE-FREE, ZERO COPIES!
     let src = r#"module v21_take_pipeline
-fn make_vec(n: u64) -> Vec {
+fn make_vec(n: u64) -> Vec<u64> {
     let mut v = Vec.new();
     for i in 0..n {
         v.push(i + 1);
@@ -324,21 +324,21 @@ fn make_vec(n: u64) -> Vec {
     v
 }
 
-fn read_borrow_sum(v: Vec) -> u64 {
-    v.sum()
+fn read_borrow_sum(v: Vec<u64>) -> u64 {
+    v.wrapping_sum()
 }
 
-fn mut_borrow_push(mut v: Vec, x: u64) {
+fn mut_borrow_push(mut v: Vec<u64>, x: u64) {
     v.push(x);
 }
 
-fn transform_owned(take v: Vec, x: u64) -> Vec {
+fn transform_owned(take v: Vec<u64>, x: u64) -> Vec<u64> {
     v.push(x);
     v
 }
 
-fn consume_owned(take v: Vec) -> u64 {
-    v.sum()
+fn consume_owned(take v: Vec<u64>) -> u64 {
+    v.wrapping_sum()
 }
 
 fn make_tensor() -> Tensor {
@@ -567,10 +567,10 @@ fn v21_full_ownership_generics_showcase_end_to_end() {
 
 #[test]
 fn v22_concurrent_ownership_static_rejection_channel_send_take_and_spawn_move() {
-    // 1. Sending an owned `Vec` over `Channel<Vec>` WITHOUT `take` MUST be rejected!
+    // 1. Sending an owned `Vec` over `Channel<Vec<u64>>` WITHOUT `take` MUST be rejected!
     let no_take_send = r#"module v22_no_take_send
 fn main() -> u64 uses { Task } {
-    let ch = Channel<Vec>.new();
+    let ch = Channel<Vec<u64>>.new();
     let mut v = Vec.new();
     v.push(1);
     ch.send(v);
@@ -590,7 +590,7 @@ fn main() -> u64 uses { Task } {
     // 2. Using `v` AFTER `ch.send(take v)` MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
     let uaf_after_send = r#"module v22_uaf_after_send
 fn main() -> u64 uses { Task } {
-    let ch = Channel<Vec>.new();
+    let ch = Channel<Vec<u64>>.new();
     let mut v = Vec.new();
     v.push(42);
     ch.send(take v);
@@ -609,7 +609,7 @@ fn main() -> u64 uses { Task } {
 
     // 3. Sending a borrowed param via `ch.send(take v)` MUST be rejected (`MVS_MOVE_FROM_BORROW`)!
     let steal_to_chan = r#"module v22_steal_to_chan
-fn forward(v: Vec, ch: Channel<Vec>) uses { Task } {
+fn forward(v: Vec<u64>, ch: Channel<Vec<u64>>) uses { Task } {
     ch.send(take v);
 }
 "#;
@@ -630,7 +630,7 @@ fn main() -> u64 uses { Task } {
     v.push(10);
     let ch = Channel.new();
     spawn {
-        ch.send(v.sum());
+        ch.send(v.wrapping_sum());
     }
     ch.recv()
 }
@@ -647,7 +647,7 @@ fn main() -> u64 uses { Task } {
 
     // 5. Using `v` in parent AFTER moving `take v` into `spawn` MUST be rejected!
     let uaf_after_spawn = r#"module v22_uaf_after_spawn
-fn consume(take v: Vec) -> u64 { v.sum() }
+fn consume(take v: Vec<u64>) -> u64 { v.wrapping_sum() }
 fn main() -> u64 uses { Task } {
     let mut v = Vec.new();
     v.push(99);
@@ -670,7 +670,7 @@ fn main() -> u64 uses { Task } {
 
     // 6. Valid direct `take v` into `spawn` runs concurrently with ZERO leaks across LLVM & JIT!
     let ok_spawn_move = r#"module v22_ok_spawn_move
-fn consume(take v: Vec) -> u64 { v.sum() }
+fn consume(take v: Vec<u64>) -> u64 { v.wrapping_sum() }
 fn run_once() -> u64 uses { Task } {
     let mut v = Vec.new();
     v.push(10);
@@ -731,7 +731,7 @@ fn main() -> u64 uses { Mem, Task } {
     let live0: u64 = Mem.live_allocs();
     let freed0: u64 = Mem.freed_allocs();
 
-    let ch_vec = Channel<Vec>.new();
+    let ch_vec = Channel<Vec<u64>>.new();
     let ch_ten = Channel<Tensor>.new();
     let ch_pkt = Channel<Packet>.new();
     let ch_str = Channel<str>.new();
@@ -744,7 +744,7 @@ fn main() -> u64 uses { Mem, Task } {
             let t = ch_ten.recv();
             let p = ch_pkt.recv();
             let tag = ch_str.recv();
-            let ok: f64 = if v.sum() == 15 && Str.eq(tag, "ok") && p.id > 0 {
+            let ok: f64 = if v.wrapping_sum() == 15 && Str.eq(tag, "ok") && p.id > 0 {
                 t.sum() * p.scale
             } else {
                 0.0

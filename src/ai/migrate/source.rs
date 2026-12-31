@@ -370,7 +370,7 @@ impl Value {
 
     fn constant(value: i128) -> Self {
         let text = match value {
-            v if v == i64::MIN as i128 => "i64.MIN".into(),
+            v if v == i64::MIN as i128 => "I64.MIN".into(),
             v if v < 0 => format!("({v})"),
             v => v.to_string(),
         };

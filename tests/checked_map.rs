@@ -10,9 +10,9 @@ use axiom::codegen_x86_64::{compile_to_x86_64_jit_bytes, compile_to_x86_64_obj_b
 use axiom::parser::parse_module;
 
 const SOURCE: &str = r#"module map_batch
-fn update(mut dst: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+fn update(mut dst: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     for i in 1..n { dst.set(i, a.get(i) + b.get(i)); }
-    dst.sum()
+    dst.wrapping_sum()
 }
 fn main() -> u64 {
     let mut a = Vec.new();

@@ -23,21 +23,21 @@ fn exact_sums_use_the_current_length() {
     verify(
         r#"module sums
         fn one(x: u64) -> u64 ensures |r| { r == x } {
-            let mut v = Vec.new(); v.push(x); v.sum()
+            let mut v = Vec.new(); v.push(x); v.wrapping_sum()
         }
-        fn input(v: Vec) -> u64 requires { v.len() == 1 } ensures |r| { r == v.get(0) } { v.sum() }
-        fn reversed(v: Vec) -> u64 requires { 2 == v.len() }
-            ensures |r| { r == v.get(0) +% v.get(1) } { v.sum() }
-        fn bad(v: Vec) -> u64 requires { v.len() == 1 }
-            ensures |r| { r == 42 } { v.sum() }
-        fn may_have_one(v: Vec) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r == 0 } { v.sum() }
-        fn changed(mut v: Vec) -> u64 requires { v.len() == 0 }
-            ensures |r| { r == 0 } { v.push(7); v.sum() }
+        fn input(v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == v.get(0) } { v.wrapping_sum() }
+        fn reversed(v: Vec<u64>) -> u64 requires { 2 == v.len() }
+            ensures |r| { r == v.get(0) +% v.get(1) } { v.wrapping_sum() }
+        fn bad(v: Vec<u64>) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == 42 } { v.wrapping_sum() }
+        fn may_have_one(v: Vec<u64>) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 0 } { v.wrapping_sum() }
+        fn changed(mut v: Vec<u64>) -> u64 requires { v.len() == 0 }
+            ensures |r| { r == 0 } { v.push(7); v.wrapping_sum() }
         fn bounded(v: Vec<u8>) -> u64 requires { v.len() == 16 }
-            ensures |r| { r <= 4080 } { v.sum() }
+            ensures |r| { r <= 4080 } { v.wrapping_sum() }
         fn too_big(v: Vec<u8>) -> u64 requires { v.len() == 17 }
-            ensures |r| { r <= 4335 } { v.sum() }
+            ensures |r| { r <= 4335 } { v.wrapping_sum() }
         "#,
         &[
             ("one", Proven),
@@ -56,22 +56,22 @@ fn exact_sums_use_the_current_length() {
 fn exact_input_length_follows_push_and_pop_without_reusing_stale_facts() {
     verify(
         r#"module mutations
-        fn append(mut v: Vec, x: u64) -> u64 requires { v.len() == 0 }
-            ensures |r| { r == x } { v.push(x); v.sum() }
+        fn append(mut v: Vec<u64>, x: u64) -> u64 requires { v.len() == 0 }
+            ensures |r| { r == x } { v.push(x); v.wrapping_sum() }
         fn truncate(mut v: Vec<u8>) -> u64 requires { 0 == v.len() }
-            ensures |r| { r == 1 } { v.push(257); v.sum() }
-        fn remove(mut v: Vec) -> u64 requires { v.len() == 1 }
-            ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
-        fn empty(mut v: Vec) -> u64 requires { v.len() == 0 }
-            ensures |r| { r == 42 } { let x = v.pop(); v.push(42); v.sum() }
-        fn replace(mut v: Vec) -> u64 requires { v.len() == 1 }
-            ensures |r| { r == 0 } { let x = v.pop(); v.push(42); v.sum() }
-        fn append_to_maybe_nonempty(mut v: Vec) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r == 42 } { v.push(42); v.sum() }
+            ensures |r| { r == 1 } { v.push(257); v.wrapping_sum() }
+        fn remove(mut v: Vec<u64>) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
+        fn empty(mut v: Vec<u64>) -> u64 requires { v.len() == 0 }
+            ensures |r| { r == 42 } { let x = v.pop(); v.push(42); v.wrapping_sum() }
+        fn replace(mut v: Vec<u64>) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.push(42); v.wrapping_sum() }
+        fn append_to_maybe_nonempty(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 42 } { v.push(42); v.wrapping_sum() }
         fn limit(mut v: Vec<u8>) -> u64 requires { v.len() == 15 }
-            ensures |r| { r <= 4080 } { v.push(255); v.sum() }
+            ensures |r| { r <= 4080 } { v.push(255); v.wrapping_sum() }
         fn over(mut v: Vec<u8>) -> u64 requires { v.len() == 16 }
-            ensures |r| { r <= 4335 } { v.push(255); v.sum() }
+            ensures |r| { r <= 4335 } { v.push(255); v.wrapping_sum() }
         "#,
         &[
             ("append", Proven),
@@ -93,7 +93,7 @@ fn bounded_byte_sums_respect_each_supported_upper_bound() {
             &format!(
                 "module bytes
                 fn capped(v: Vec<u8>) -> u64 requires {{ v.len() <= {max} }}
-                    ensures |r| {{ r <= {} }} {{ v.sum() }}",
+                    ensures |r| {{ r <= {} }} {{ v.wrapping_sum() }}",
                 max * 255
             ),
             &[("capped", Proven)],
@@ -105,16 +105,16 @@ fn bounded_byte_sums_respect_each_supported_upper_bound() {
 fn guarded_sums_count_only_present_elements_and_wrap() {
     verify(
         r#"module guarded
-        fn prefix(v: Vec) -> u64 requires { v.len() < 3 }
+        fn prefix(v: Vec<u64>) -> u64 requires { v.len() < 3 }
             ensures |r| { v.len() != 0 || r == 0,
                           v.len() != 1 || r == v.get(0),
-                          v.len() != 2 || r == v.get(0) +% v.get(1) } { v.sum() }
+                          v.len() != 2 || r == v.get(0) +% v.get(1) } { v.wrapping_sum() }
         fn reversed(v: Vec<u8>) -> u64 requires { 16 >= v.len() }
-            ensures |r| { r <= 4080 } { v.sum() }
+            ensures |r| { r <= 4080 } { v.wrapping_sum() }
         fn strict(v: Vec<u8>) -> u64 requires { 17 > v.len() }
-            ensures |r| { r <= 4080 } { v.sum() }
+            ensures |r| { r <= 4080 } { v.wrapping_sum() }
         fn too_low(v: Vec<u8>) -> u64 requires { v.len() <= 16 }
-            ensures |r| { r < 4080 } { v.sum() }
+            ensures |r| { r < 4080 } { v.wrapping_sum() }
         "#,
         &[
             ("prefix", Proven),
@@ -130,15 +130,15 @@ fn guarded_sums_follow_push_and_saturating_pop() {
     verify(
         r#"module updates
         fn append(mut v: Vec<u8>) -> u64 requires { v.len() <= 15 }
-            ensures |r| { r >= 1, r <= 3826 } { v.push(257); v.sum() }
-        fn remove(mut v: Vec) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
+            ensures |r| { r >= 1, r <= 3826 } { v.push(257); v.wrapping_sum() }
+        fn remove(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
         fn back_in_range(mut v: Vec<u8>) -> u64 requires { v.len() <= 17 }
-            ensures |r| { r <= 4080 } { let x = v.pop(); v.sum() }
-        fn may_remain(mut v: Vec) -> u64 requires { v.len() <= 2 }
-            ensures |r| { r == 0 } { let x = v.pop(); v.sum() }
+            ensures |r| { r <= 4080 } { let x = v.pop(); v.wrapping_sum() }
+        fn may_remain(mut v: Vec<u64>) -> u64 requires { v.len() <= 2 }
+            ensures |r| { r == 0 } { let x = v.pop(); v.wrapping_sum() }
         fn over(mut v: Vec<u8>) -> u64 requires { v.len() <= 16 }
-            ensures |r| { r <= 4335 } { v.push(255); v.sum() }
+            ensures |r| { r <= 4335 } { v.push(255); v.wrapping_sum() }
         "#,
         &[
             ("append", Proven),
@@ -155,10 +155,10 @@ fn sums_without_a_supported_upper_bound_fall_back() {
     verify(
         r#"module unsupported
         fn large(v: Vec<u8>) -> u64 requires { v.len() <= 17 }
-            ensures |r| { r <= 4335 } { v.sum() }
-        fn unbounded(v: Vec) -> u64 ensures |r| { r == 0 } { v.sum() }
-        fn lower(v: Vec) -> u64 requires { v.len() >= 1 }
-            ensures |r| { r == 0 } { v.sum() }
+            ensures |r| { r <= 4335 } { v.wrapping_sum() }
+        fn unbounded(v: Vec<u64>) -> u64 ensures |r| { r == 0 } { v.wrapping_sum() }
+        fn lower(v: Vec<u64>) -> u64 requires { v.len() >= 1 }
+            ensures |r| { r == 0 } { v.wrapping_sum() }
         "#,
         &[
             ("large", FallbackSim),
@@ -172,8 +172,8 @@ fn sums_without_a_supported_upper_bound_fall_back() {
 fn guarded_sum_does_not_hide_an_earlier_bounds_fault() {
     let module = parse_module(
         r#"module faults
-        fn first(v: Vec) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r == 0 } { let x = v.get(0); v.sum() }"#,
+        fn first(v: Vec<u64>) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 0 } { let x = v.get(0); v.wrapping_sum() }"#,
     )
     .unwrap();
     let check = check_module(&module);
@@ -190,8 +190,8 @@ fn guarded_sum_does_not_hide_an_earlier_bounds_fault() {
 fn push_of_pop_does_not_force_an_even_sum() {
     verify(
         r#"module parity
-        fn even(mut v: Vec) -> u64 requires { v.len() <= 1 }
-            ensures |r| { r % 2 == 0 } { v.push(v.pop()); v.sum() }"#,
+        fn even(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r % 2 == 0 } { v.push(v.pop()); v.wrapping_sum() }"#,
         &[("even", ProofFailed)],
     );
 }
@@ -200,7 +200,7 @@ fn push_of_pop_does_not_force_an_even_sum() {
 fn push_of_pop_restores_a_single_element() {
     let source = r#"module restore
         fn main() -> u64 ensures |r| { r == 5 } {
-            let mut v = Vec.new(); v.push(5); v.push(v.pop()); v.sum()
+            let mut v = Vec.new(); v.push(5); v.push(v.pop()); v.wrapping_sum()
         }"#;
     let module = parse_module(source).unwrap();
     let mut interp = Interpreter::new(&module, 1);
@@ -212,7 +212,7 @@ fn push_of_pop_restores_a_single_element() {
 fn get_checks_bounds_after_popping_its_index() {
     let module = parse_module(
         r#"module popped_index
-        fn read(mut v: Vec) -> u64 requires { v.len() == 1, v.get(0) == 0 }
+        fn read(mut v: Vec<u64>) -> u64 requires { v.len() == 1, v.get(0) == 0 }
             ensures |r| { r == 0 } { v.get(v.pop()) }"#,
     )
     .unwrap();
@@ -230,17 +230,17 @@ fn get_checks_bounds_after_popping_its_index() {
 fn bounded_sums_require_a_current_unaliased_receiver() {
     verify(
         r#"module current
-        fn alias(mut v: Vec) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
-            let mut w = v; w.push(3); let p = v.pop(); v.sum()
+        fn alias(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
+            let mut w = v; w.push(3); let p = v.pop(); v.wrapping_sum()
         }
-        fn cleared(mut v: Vec) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
-            v.clear(); v.sum()
+        fn cleared(mut v: Vec<u64>) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
+            v.clear(); v.wrapping_sum()
         }
-        fn write(mut v: Vec) -> u64 requires { v.len() == 1 } ensures |r| { r == 0 } {
+        fn write(mut v: Vec<u64>) -> u64 requires { v.len() == 1 } ensures |r| { r == 0 } {
             v.set(0, v.pop()); 0
         }
-        fn order(mut v: Vec) -> u64 requires { v.len() == 3, v.get(2) == 0, v.get(1) == 5 }
-            ensures |r| { r == 5 } { v.set(v.pop(), v.pop()); v.sum() }
+        fn order(mut v: Vec<u64>) -> u64 requires { v.len() == 3, v.get(2) == 0, v.get(1) == 5 }
+            ensures |r| { r == 5 } { v.set(v.pop(), v.pop()); v.wrapping_sum() }
         "#,
         &[
             ("alias", FallbackSim),
@@ -255,7 +255,7 @@ fn bounded_sums_require_a_current_unaliased_receiver() {
 fn sum_matches_wrapping_runtime_arithmetic() {
     let source = r#"module wrapping
         fn main() -> u64 ensures |r| { r == 0 } {
-            let mut v = Vec.new(); v.push(18446744073709551615); v.push(1); v.sum()
+            let mut v = Vec.new(); v.push(18446744073709551615); v.push(1); v.wrapping_sum()
         }"#;
     verify(source, &[("main", Proven)]);
     let module = parse_module(source).unwrap();
@@ -288,9 +288,9 @@ fn induction_proves_only_the_requested_identity_fill() {
 #[test]
 fn integer_views_are_read_only_array_projections() {
     let source = r#"module projections
-        fn make(x: u64) -> Vec ensures |r| { r.view().len() == 1, r.view().get(0) == x }
+        fn make(x: u64) -> Vec<u64> ensures |r| { r.view().len() == 1, r.view().get(0) == x }
         { let mut v = Vec.new(); v.push(x); v }
-        fn first(v: Vec) -> u64 requires { v.view().len() > 0 }
+        fn first(v: Vec<u64>) -> u64 requires { v.view().len() > 0 }
             ensures |r| { r == v.view().get(0) } { v.get(0) }
         fn lookup(m: Map, k: u64) -> u64 requires { m.view().has(k) }
             ensures |r| { m.view().len() > 0, r == m.view().get(k) } { m.get(k) }
@@ -327,11 +327,11 @@ fn byte_and_signed_map_views_preserve_the_element_type() {
 fn view_get_must_have_a_valid_index_on_each_reachable_path() {
     verify(
         r#"module checked
-        fn guarded(v: Vec) -> u64
+        fn guarded(v: Vec<u64>) -> u64
             ensures |r| { v.view().len() == 0 || r == v.view().get(0) }
             { if v.len() == 0 { 0 } else { v.get(0) } }
-        fn bad(v: Vec) -> u64 ensures |r| { v.view().get(0) >= 0 } { 0 }
-        fn wrong(v: Vec) -> u64 requires { v.view().len() == 1 }
+        fn bad(v: Vec<u64>) -> u64 ensures |r| { v.view().get(0) >= 0 } { 0 }
+        fn wrong(v: Vec<u64>) -> u64 requires { v.view().len() == 1 }
             ensures |r| { r != v.view().get(0) } { v.get(0) }
         "#,
         &[
@@ -345,15 +345,15 @@ fn view_get_must_have_a_valid_index_on_each_reachable_path() {
 #[test]
 fn views_never_escape_into_executable_code_or_mutation() {
     for item in [
-        "fn f(v: Vec) -> u64 { v.view().get(0) }",
-        "fn f(v: Vec) -> Vec { v.view() }",
-        "fn f(v: Vec) -> u64 ensures |r| { v.view().push(7) == r } { 0 }",
-        "fn f(v: Vec) -> u64 ensures |r| { v.view(0).len() == r } { 0 }",
-        "fn f(v: Vec) -> u64 ensures |r| { v.view().get(true) == r } { 0 }",
-        "fn f(v: Vec) -> u64 ensures |r| { v.view().get() == r } { 0 }",
+        "fn f(v: Vec<u64>) -> u64 { v.view().get(0) }",
+        "fn f(v: Vec<u64>) -> Vec<u64> { v.view() }",
+        "fn f(v: Vec<u64>) -> u64 ensures |r| { v.view().push(7) == r } { 0 }",
+        "fn f(v: Vec<u64>) -> u64 ensures |r| { v.view(0).len() == r } { 0 }",
+        "fn f(v: Vec<u64>) -> u64 ensures |r| { v.view().get(true) == r } { 0 }",
+        "fn f(v: Vec<u64>) -> u64 ensures |r| { v.view().get() == r } { 0 }",
         "fn f(v: Vec<str>) -> u64 ensures |r| { v.view().len() == r } { 0 }",
         "fn f(m: Map<str,u64>) -> u64 ensures |r| { m.view().len() == r } { 0 }",
-        "fn f(mut v: Vec) -> u64 ensures |r| { v.view().len() == r } { 0 }",
+        "fn f(mut v: Vec<u64>) -> u64 ensures |r| { v.view().len() == r } { 0 }",
     ] {
         let m = parse_module(&format!("module reject\n{item}")).unwrap();
         assert!(check_module(&m).has_errors(), "{item}");

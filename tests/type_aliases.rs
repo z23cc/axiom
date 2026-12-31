@@ -182,18 +182,18 @@ fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
             "type I = u64;
              type Vec = Vec<I>;
              fn id<T>(n: T) -> T { n }
-             fn f(x: Vec) -> u64 { id(x.len()) }",
+             fn f(x: Vec<u64>) -> u64 { id(x.len()) }",
             "type I = u64; type Vec = Vec<I>;
              fn id<T>(n:T)->T { n }
-             fn f(x: Vec) -> u64 { id(x.len()) }",
+             fn f(x: Vec<u64>) -> u64 { id(x.len()) }",
             "type Vec = Vec<I>;
              type I = u64;
              struct Box<T> { v: T }
-             fn f(x: Vec) -> u64 { x.len() }",
+             fn f(x: Vec<u64>) -> u64 { x.len() }",
             "type I = u64;
              type Vec = Vec<I>;
-             fn f(x: Vec) -> u64 { x.len() }
-             fn g() -> u64 { let v: Vec = Vec.new(); f(v) }",
+             fn f(x: Vec<u64>) -> u64 { x.len() }
+             fn g() -> u64 { let v: Vec<u64> = Vec.new(); f(v) }",
             "type Map = Map<I, I>; type I = u64;",
         ] {
             for command in ["check", "run"] {
@@ -740,9 +740,9 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
         "module m
          struct Pair { a: u64 }
          type ValidPair = Pair where self.a > 0;
-         struct Holder { v: Vec }
+         struct Holder { v: Vec<u64> }
          type NonEmptyHolder = Holder where self.v.len() > 0;
-         type FirstPos = Vec where self.len() > 0 && self[0] > 0;
+         type FirstPos = Vec<u64> where self.len() > 0 && self[0] > 0;
          struct G { v: FirstPos }
          fn victim() -> u64 ensures |r| { r > 0 } {
              let mut p: ValidPair = new Pair { a: 1 };
@@ -802,8 +802,8 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
     check_statuses(
         "module m
          struct Inspector { tag: u64 }
-         impl Inspector { fn check(self: Inspector, v: Vec) -> u64 { v.len() } }
-         fn caller(v: Vec) -> u64 requires { v.len() == 2 } ensures |r| { r == 2 } {
+         impl Inspector { fn check(self: Inspector, v: Vec<u64>) -> u64 { v.len() } }
+         fn caller(v: Vec<u64>) -> u64 requires { v.len() == 2 } ensures |r| { r == 2 } {
              let ins = new Inspector { tag: 1 };
              let ignored = ins.check(v);
              v.len()

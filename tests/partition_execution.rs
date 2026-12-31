@@ -4,7 +4,7 @@ use axiom::runtime::{Interpreter, Value::U64};
 
 const EXAMPLE: &str = include_str!("../examples/partition/search.ax");
 const MAKE: &str = "
-fn make(n: u64, a: u64, b: u64, c: u64, d: u64) -> Vec {
+fn make(n: u64, a: u64, b: u64, c: u64, d: u64) -> Vec<u64> {
     let mut v = Vec.new();
     if n > 0 { v.push(a); }
     if n > 1 { v.push(b); }

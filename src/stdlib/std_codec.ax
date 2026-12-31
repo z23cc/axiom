@@ -183,8 +183,8 @@ impl Codec {
 // Each index includes a final sentinel so empty fields need no special storage.
 pub struct Csv {
     priv data: Bytes,
-    priv fields: Vec,
-    priv row_offsets: Vec,
+    priv fields: Vec<u64>,
+    priv row_offsets: Vec<u64>,
 }
 
 impl Csv {

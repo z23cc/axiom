@@ -57,7 +57,7 @@ axiom captures examples/proof_views.ax --json
 axiom prove examples/proof_views.ax --fn public_value --noninterference --json
 ```
 
-- In specifications, use `v.view().len()`, `v.view().get(i)` and `m.view().has(k)` on named read-only inputs, locals and results. The supported containers are `Vec` of u64, `Vec<u8>` and maps with u64 keys and u64 or i64 values. Use a u64 variable or literal for the index. A vector read adds a bounds obligation. A map read follows the existing missing-key semantics. Guards and interpreter contracts lower views to ordinary reads without materializing snapshots. Executable code cannot store a view.
+- In specifications, use `v.view().len()`, `v.view().get(i)` and `m.view().has(k)` on named read-only inputs, locals and results. The supported containers are `Vec<u64>`, `Vec<u8>` and maps with u64 keys and u64 or i64 values. Use a u64 variable or literal for the index. A vector read adds a bounds obligation. A map read follows the existing missing-key semantics. Guards and interpreter contracts lower views to ordinary reads without materializing snapshots. Executable code cannot store a view.
 - Tier 1 can expand a vector sum with a known length or a direct upper bound through 16 elements in `requires`. The verifier tracks length bounds through `push` and `pop` and applies the limit to the length at the sum. It tries an inductive element relationship for a zero-based identity fill followed by an indexed read. Z3 must prove the base and step before the relationship can be used.
 - `captures` summarizes declared effects, possible callback invocations in tasks or arenas, named callback effects and parameter memory that may be returned, shared or stored. Check `limitations` for unresolved generic code and merged origin bits. These are conservative summaries. An empty list does not establish purity.
 - `prove --noninterference` compares two runs with the same public inputs and independent `Secret` arguments. It checks the actual implementations, including explicit declassification, without assuming their postconditions. It requires an unrestricted, loop-free scalar function with no effects, calls or failure clauses. Only public return values and arithmetic safety are checked. Timing, resource use, I/O and concurrent observations remain outside this check.
@@ -350,11 +350,11 @@ A batch accepts up to 16 samples. Each uses an independent deterministic world w
 
 ### Integer behavior and proof scope
 
-For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Unary negation wraps, so negating `i64.MIN` gives `i64.MIN`. Signed division truncates toward zero, with `i64.MIN / -1` returning `i64.MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
+For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Unary negation wraps, so negating `I64.MIN` gives `I64.MIN`. Signed division truncates toward zero, with `I64.MIN / -1` returning `I64.MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
 
 An integer literal in an `i64` context must be in the range `-9223372036854775808` through `9223372036854775807`. Assigning an existing `u64` variable to an `i64` preserves all 64 bits. To interpret a larger positive literal as a signed bit pattern, write `I64.from_bits(18446744073709551615)`, which gives `-1`.
 
-On a vector of words, `v.sum()` keeps the low 64 bits. A pipeline such as `v.map(|x| x).sum()` checks for overflow, as does a loop with ordinary `+`.
+On `Vec<u64>` and `Vec<u8>`, `v.wrapping_sum()` returns the low 64 bits of the total. Floating-point vectors use `v.sum()` and return an `f64`. A pipeline such as `v.map(|x| x).sum()` checks for overflow, as does a loop with ordinary `+`.
 
 ### Runtime faults
 

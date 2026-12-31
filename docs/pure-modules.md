@@ -7,9 +7,9 @@ in every module, so a signature is enough to tell what a call can do.
 ```axiom
 module demo
 
-fn count(log: Vec) -> u64 { log.len() }
+fn count(log: Vec<u64>) -> u64 { log.len() }
 
-fn append(mut log: Vec, x: u64) { log.push(x); }
+fn append(mut log: Vec<u64>, x: u64) { log.push(x); }
 
 fn stamp() -> u64 uses { Clock } { Clock.now_ms() }
 

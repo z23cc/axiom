@@ -21,7 +21,7 @@ the original input is
 
 ```axiom
 pure module scans
-fn partition(v: Vec, key: u64) -> u64
+fn partition(v: Vec<u64>, key: u64) -> u64
     ensures |r| { r <= v.len(), r == 0 || v.get(r - 1) < key, r == v.len() || v.get(r) >= key }
 {
     let mut lo: u64 = 0;

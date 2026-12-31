@@ -378,6 +378,7 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                     | "set_unchecked"
                     | "len"
                     | "sum"
+                    | "wrapping_sum"
                     | "__drop"
             ) {
                 return false;
@@ -964,7 +965,7 @@ impl<'a> CfgBuilder<'a> {
                             lowered_args.push((a.mode, v));
                         }
                         let ret_ty = match method.as_str() {
-                            "sum" => elem_ty,
+                            "sum" | "wrapping_sum" => elem_ty,
                             "pop" => elem_ty,
                             _ => SsaType::Unit,
                         };

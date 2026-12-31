@@ -19,7 +19,7 @@ PY
 ```
 
 The example checks one source pattern for arbitrary vector lengths.
-It accepts the [sort.ax](sort.ax) structure with a consumed Vec, distinct
+It accepts the [sort.ax](sort.ax) structure with a consumed `Vec<u64>`, distinct
 renamings of its bindings, comments, spacing and optional measures
 `decreases { v.len() - i }` and `decreases { j }`. The comparison of
 the two elements can be > or >= for ascending, < or <= for descending.

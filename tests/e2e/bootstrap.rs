@@ -595,7 +595,7 @@ fn main() -> u64 {
     v.push(10);
     v.push(20);
     v.push(30);
-    let vs = v.sum() + v.len();
+    let vs = v.wrapping_sum() + v.len();
     let mut mp = Map.new();
     mp.set(7, 500);
     let mv = mp.get(7) + mp.len();

@@ -478,7 +478,7 @@ impl Inner {
         self.count
     }
 }
-struct Outer { inner: Inner, items: Vec }
+struct Outer { inner: Inner, items: Vec<u64> }
 impl Outer {
     fn new() -> Outer {
         new Outer { inner: new Inner { count: 0x10 }, items: Vec.new() }
@@ -544,7 +544,7 @@ fn main() -> u64 uses { Console, Mem } {
     let bad = cli(
         "immut-field-method",
         r#"module bad
-struct BoxVec { data: Vec }
+struct BoxVec { data: Vec<u64> }
 impl BoxVec {
     fn bad_push(self, x: u64) -> unit {
         self.data.push(x);

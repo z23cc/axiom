@@ -129,7 +129,7 @@ fn reentered_fill_requires_a_clear_on_every_entry_for_direct_stores() {
                 for r in 0..4 {{
                     {reset}
                     for i in 0..64 {{ v.push(i +% r); }}
-                    total +%= v.sum();
+                    total +%= v.wrapping_sum();
                 }}
                 total
             }}"
@@ -196,7 +196,7 @@ fn fuse_vec_sum_accumulates_the_stored_value_from_zero_on_each_fill() {
             for r in 0..4 {
                 v.clear();
                 for i in 0..n { v.push((i +% r) / (i -% d)); }
-                total +%= v.sum();
+                total +%= v.wrapping_sum();
             }
             total
         }";
@@ -279,7 +279,7 @@ fn fuse_vec_sum_runs_in_direct_codegen() {
         fn fill() -> u64 {
             let mut v = Vec.with_capacity(64);
             for i in 0..64 { v.push(18446744073709551615 -% i); }
-            v.sum()
+            v.wrapping_sum()
         }",
     )
     .unwrap();
@@ -311,16 +311,16 @@ fn fuse_vec_sum_runs_in_direct_codegen() {
 #[test]
 fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
     for (capacity, push, tail) in [
-        (7, "v.push(i);", "v.sum()"),
-        (8, "if i != 3 { v.push(i); }", "v.sum()"),
-        (8, "v.push(i);", "v.set(0, 42); v.sum()"),
-        (8, "v.push(i);", "v.sum() +% v.get(0)"),
-        (8, "v.push(i);", "v.sum() +% v.len()"),
-        (8, "v.push(i);", "v.sum() +% v.sum()"),
+        (7, "v.push(i);", "v.wrapping_sum()"),
+        (8, "if i != 3 { v.push(i); }", "v.wrapping_sum()"),
+        (8, "v.push(i);", "v.set(0, 42); v.wrapping_sum()"),
+        (8, "v.push(i);", "v.wrapping_sum() +% v.get(0)"),
+        (8, "v.push(i);", "v.wrapping_sum() +% v.len()"),
+        (8, "v.push(i);", "v.wrapping_sum() +% v.wrapping_sum()"),
         (
             8,
             "v.push(i);",
-            "let s = v.sum(); let alias = v; s +% observe(alias)",
+            "let s = v.wrapping_sum(); let alias = v; s +% observe(alias)",
         ),
     ] {
         let mut ssa = lower_vec_sum(&format!(
@@ -330,7 +330,7 @@ fn fuse_vec_sum_rejects_unproven_fills_and_other_vector_uses() {
                 for i in 0..8 {{ {push} }}
                 {tail}
             }}
-            fn observe(x: Vec) -> u64 {{ x.get(0) }}"
+            fn observe(x: Vec<u64>) -> u64 {{ x.get(0) }}"
         ));
         let before = ssa.dump();
         assert_eq!(ssa.fuse_vec_sum(), 0, "{before}");
@@ -455,7 +455,7 @@ fn gvn_respects_branch_scopes_vector_mutations_and_traps() {
     );
     let f = optimized(
         "module traps
-        fn f(x: u64, v: Vec) -> u64 {
+        fn f(x: u64, v: Vec<u64>) -> u64 {
             let a = (x + 1) & 0;
             let b = (1 / x) & 0;
             let c = v.get(10) & 0;

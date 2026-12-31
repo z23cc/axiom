@@ -1,5 +1,5 @@
 module checked_map
-fn add(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+fn add(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     for i in 0..n { out.set(i, a.get(i) + b.get(i)); }
     out.get(n - 1)
 }
@@ -15,5 +15,5 @@ fn main() -> u64 {
     }
     let mut checksum: u64 = 0;
     for k in 0..1024 { checksum += add(mut out, a, b, n - k); }
-    checksum + out.sum()
+    checksum + out.wrapping_sum()
 }

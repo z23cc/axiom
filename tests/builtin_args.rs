@@ -31,7 +31,7 @@ fn vector_indices_bounds_and_capacity_require_unsigned_integers() {
             ("v.slice(0, i)", "slice"),
             ("Vec.with_capacity(i)", "with_capacity"),
         ] {
-            let items = format!("fn f(mut v: Vec, i: {ty}) {{ {expr}; }}");
+            let items = format!("fn f(mut v: Vec<u64>, i: {ty}) {{ {expr}; }}");
             let message = format!("`{method}` of Vec takes u64 here, found {ty}");
             rejects(&items, "TYPE_MISMATCH", "f", &message);
         }
@@ -71,12 +71,12 @@ fn suggestions_distinguish_float_literals_secrets_and_tainted_values() {
             "write `5.0`",
         ),
         (
-            "fn f(v: Vec, i: Secret<owner, u64>) { v.get(i); }",
+            "fn f(v: Vec<u64>, i: Secret<owner, u64>) { v.get(i); }",
             "`get` of Vec takes u64 here, found Secret<owner, u64>",
             "declassify",
         ),
         (
-            "fn f(v: Vec, i: Tainted<u64>) { v.get(i); }",
+            "fn f(v: Vec<u64>, i: Tainted<u64>) { v.get(i); }",
             "`get` of Vec takes u64 here, found Tainted<u64>",
             "sanitize",
         ),
@@ -109,7 +109,7 @@ fn builtins_accept_literals_conversions_and_inferred_text() {
 fn a_template_must_supply_the_concrete_type_a_builtin_requires() {
     for (items, symbol, message) in [
         (
-            "fn at<T>(v: Vec, i: T) -> u64 { v.get(i) }",
+            "fn at<T>(v: Vec<u64>, i: T) -> u64 { v.get(i) }",
             "at",
             "`get` of Vec takes u64 here, found T",
         ),

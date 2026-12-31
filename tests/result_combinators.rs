@@ -192,7 +192,7 @@ fn result_map_cannot_alias_an_owned_error() {
     engines::refused(
         r#"module owned_error
 fn main() -> u64 {
-    let failed = new Result<u64, Vec>.Err { error: Vec.new() };
+    let failed = new Result<u64, Vec<u64>>.Err { error: Vec.new() };
     let _mapped = failed.map(|x| x);
     0
 }

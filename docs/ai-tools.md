@@ -8,6 +8,22 @@ Use MCP `tools/list` for argument schemas. The following example calls the in-pr
 
 Parse the JSON text in `result.content[0].text`. Check for `error` before using the report. Both `axiom_prove` and `axiom_captures` require complete, well-typed source. They reject extra arguments, including paths, and never run a supplied command.
 
+## Numeric expressions
+
+Group bitwise operations and shifts explicitly when combining them with
+arithmetic or comparisons. Write `(flags & mask) == 0`. Choose between
+`(a + b) << 1` and `a + (b << 1)` according to the intended result.
+Wrapping operators such as `+%` count as arithmetic. The two sides of
+`&&` and `||` are independent expressions.
+
+Use `U64.MAX`, `U64.MIN`, `I64.MAX` and `I64.MIN`. Spell out the element
+type in annotations, including `Vec<u64>`. A call to `Vec.new()` can
+still infer its element type.
+
+Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
+For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
+or a loop with `+`. Floating-point vectors use `v.sum()`.
+
 ## Generating match arms
 
 Qualify user-defined variants, including unit variants. For example,

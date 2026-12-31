@@ -21,19 +21,19 @@ fn rejects(items: &str, code: &str, symbol: &str) -> String {
 #[test]
 fn a_borrow_stays_read_only_through_other_names_and_elements() {
     for items in [
-        "fn f(v: Vec) { let mut w = v; w.push(1); }",
-        "fn f(v: Vec) { let mut w = Vec.new(); w = v; w.push(1); }",
-        "fn f(v: Vec<Vec>) { v[0].push(1); }",
-        "fn f(v: Vec<Vec>) { v.get(0).push(1); }",
-        "fn grow(mut x: Vec) { x.push(1); } fn f(v: Vec<Vec>) { grow(mut v[0]); }",
-        "fn f(v: Vec<Vec>) { for row in v { let mut w = row; w.push(1); } }",
-        "fn f(v: Option<Vec>) { v.map(|row| if true { let mut w = row; w.push(1); 1 } else { 0 }); }",
-        "fn f(v: Result<Vec, u64>) { v.map(|row| if true { let mut w = row; w.push(1); 1 } else { 0 }); }",
-        "fn f(v: Vec) { v.map(|n| if true { let mut w = v; w.push(n); n } else { 0 }); }",
-        "fn f(v: Vec) { v.filter(|n| if true { let mut w = v; w.push(n); true } else { false }); }",
-        "fn f(m: Map<u64, Vec>) { let mut w = m.get(1); w.push(1); }",
-        "fn f(m: Map<u64, Vec>, d: Vec) { let mut w = m.get_or(1, d); w.push(1); }",
-        "fn f(d: Vec) { let m = Map<u64, Vec>.new(); let mut w = m.get_or(1, d); w.push(1); }",
+        "fn f(v: Vec<u64>) { let mut w = v; w.push(1); }",
+        "fn f(v: Vec<u64>) { let mut w = Vec.new(); w = v; w.push(1); }",
+        "fn f(v: Vec<Vec<u64>>) { v[0].push(1); }",
+        "fn f(v: Vec<Vec<u64>>) { v.get(0).push(1); }",
+        "fn grow(mut x: Vec<u64>) { x.push(1); } fn f(v: Vec<Vec<u64>>) { grow(mut v[0]); }",
+        "fn f(v: Vec<Vec<u64>>) { for row in v { let mut w = row; w.push(1); } }",
+        "fn f(v: Option<Vec<u64>>) { v.map(|row| if true { let mut w = row; w.push(1); 1 } else { 0 }); }",
+        "fn f(v: Result<Vec<u64>, u64>) { v.map(|row| if true { let mut w = row; w.push(1); 1 } else { 0 }); }",
+        "fn f(v: Vec<u64>) { v.map(|n| if true { let mut w = v; w.push(n); n } else { 0 }); }",
+        "fn f(v: Vec<u64>) { v.filter(|n| if true { let mut w = v; w.push(n); true } else { false }); }",
+        "fn f(m: Map<u64, Vec<u64>>) { let mut w = m.get(1); w.push(1); }",
+        "fn f(m: Map<u64, Vec<u64>>, d: Vec<u64>) { let mut w = m.get_or(1, d); w.push(1); }",
+        "fn f(d: Vec<u64>) { let m = Map<u64, Vec<u64>>.new(); let mut w = m.get_or(1, d); w.push(1); }",
         "fn f(t: Tensor) { let mut w = t; w.set(0, 0, 5.0); }",
         r#"fn f(b: StrBuf) { let mut w = b; w.push_str("x"); }"#,
     ] {
@@ -44,13 +44,13 @@ fn a_borrow_stays_read_only_through_other_names_and_elements() {
 #[test]
 fn containers_cannot_keep_borrowed_storage() {
     for items in [
-        "fn f(v: Vec) { let mut rows = Vec<Vec>.new(); rows.push(v); }",
-        "fn f(v: Vec) { let mut m = Map<u64, Vec>.new(); m.set(1, v); }",
-        "table T { values: Vec } fn f(v: Vec) uses { T } { T.insert(v); }",
-        "table T { values: Vec } fn f(v: Vec, k: Key<T>) uses { T } { T[k].values = v; }",
-        "struct B { values: Vec } fn f(v: Vec) { let b = new B { values: v }; }",
-        "fn f(v: Vec) { let rows: Vec<Vec> = [v]; }",
-        "struct B { values: Vec } fn f(b: B) { let rows = [b]; }",
+        "fn f(v: Vec<u64>) { let mut rows = Vec<Vec<u64>>.new(); rows.push(v); }",
+        "fn f(v: Vec<u64>) { let mut m = Map<u64, Vec<u64>>.new(); m.set(1, v); }",
+        "table T { values: Vec<u64> } fn f(v: Vec<u64>) uses { T } { T.insert(v); }",
+        "table T { values: Vec<u64> } fn f(v: Vec<u64>, k: Key<T>) uses { T } { T[k].values = v; }",
+        "struct B { values: Vec<u64> } fn f(v: Vec<u64>) { let b = new B { values: v }; }",
+        "fn f(v: Vec<u64>) { let rows: Vec<Vec<u64>> = [v]; }",
+        "struct B { values: Vec<u64> } fn f(b: B) { let rows = [b]; }",
     ] {
         rejects(items, "MVS_MOVE_FROM_BORROW", "f");
     }
@@ -59,14 +59,14 @@ fn containers_cannot_keep_borrowed_storage() {
 /// The default of `get_or` belongs to the caller, like an element of the map.
 #[test]
 fn a_function_cannot_give_away_the_default_of_a_map() {
-    let map = "m: Map<u64, Vec>, d: Vec";
+    let map = "m: Map<u64, Vec<u64>>, d: Vec<u64>";
     for (items, code) in [
         (
-            format!("fn f({map}) -> Vec {{ m.get_or(1, d) }}"),
+            format!("fn f({map}) -> Vec<u64> {{ m.get_or(1, d) }}"),
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
-            format!("fn f({map}) -> Vec {{ let c = m.get_or(1, d); c }}"),
+            format!("fn f({map}) -> Vec<u64> {{ let c = m.get_or(1, d); c }}"),
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
@@ -74,12 +74,12 @@ fn a_function_cannot_give_away_the_default_of_a_map() {
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
-            format!("fn eat(take v: Vec) {{ }} fn f({map}) {{ eat(take m.get_or(1, d)); }}"),
+            format!("fn eat(take v: Vec<u64>) {{ }} fn f({map}) {{ eat(take m.get_or(1, d)); }}"),
             "MVS_MOVE_FROM_BORROW",
         ),
         (
             format!(
-                "struct B {{ v: Vec }} fn f({map}) {{ let b = new B {{ v: m.get_or(1, d) }}; }}"
+                "struct B {{ v: Vec<u64> }} fn f({map}) {{ let b = new B {{ v: m.get_or(1, d) }}; }}"
             ),
             "MVS_MOVE_FROM_BORROW",
         ),
@@ -97,9 +97,9 @@ fn a_function_cannot_give_away_the_default_of_a_map() {
 
 #[test]
 fn a_mutable_receiver_cannot_share_storage_with_an_argument() {
-    let buffer = "struct B { v: Vec }
+    let buffer = "struct B { v: Vec<u64> }
         impl B {
-            fn add(mut self, v: Vec) { self.v.push(v.len()); }
+            fn add(mut self, v: Vec<u64>) { self.v.push(v.len()); }
             fn merge(mut self, b: B) { self.v.push(b.v.len()); }
         }";
     for call in ["b.add(b.v)", "b.merge(b)"] {
@@ -120,8 +120,8 @@ const CHANGES: &str = "module demo
     fn inc(mut n: u64) -> u64 { n += 1; n }
     fn id(n: u64) -> u64 { n }
     fn keep<T>(mut n: u64, x: T) -> T { n += 1; x }
-    fn push(mut v: Vec, x: u64) -> u64 { v.push(x); v.len() }
-    fn len(v: Vec) -> u64 { v.len() }
+    fn push(mut v: Vec<u64>, x: u64) -> u64 { v.push(x); v.len() }
+    fn len(v: Vec<u64>) -> u64 { v.len() }
     fn put(mut p: P, x: u64) -> u64 { p.a += x; p.a }";
 
 #[test]
@@ -175,25 +175,25 @@ fn arguments_can_read_what_a_call_changes_and_change_it_one_after_the_other() {
 #[test]
 fn a_function_can_change_copies_owned_values_and_mutable_arguments() {
     for (items, value) in [
-        ("fn f(v: Vec) { let mut w = v.slice(0, v.len()); w.push(1); w.set(0, 9); }
+        ("fn f(v: Vec<u64>) { let mut w = v.slice(0, v.len()); w.push(1); w.set(0, 9); }
           fn main() -> u64 { let v = [1, 2]; f(v); v.len() * 10 + v[0] }", "21"),
         ("struct C { n: u64 } impl C { fn bump(mut self) { self.n += 1; } }
           fn f(c: C) -> u64 { let mut d = c; d.bump(); d.n }
           fn main() -> u64 { let c = new C { n: 1 }; let r = f(c); c.n * 10 + r }", "12"),
-        ("fn grow(mut v: Vec) { let mut w = v; w.push(1); }
+        ("fn grow(mut v: Vec<u64>) { let mut w = v; w.push(1); }
           fn main() -> u64 { let mut v = [1]; grow(mut v); v.len() }", "2"),
-        ("struct B { v: Vec } fn own(take v: Vec) -> u64 { let mut b = new B { v: v }; b.v.push(3); b.v.len() }
+        ("struct B { v: Vec<u64> } fn own(take v: Vec<u64>) -> u64 { let mut b = new B { v: v }; b.v.push(3); b.v.len() }
           fn main() -> u64 { let v = [1, 2]; own(take v) }", "3"),
     ] {
         runs(&format!("module demo\n{items}"), ENGINES, value);
     }
 }
 
-// The JIT cannot lower Vec<Vec>.new, cs.get, or closures produced by if and match.
+// The JIT cannot lower Vec<Vec<u64>>.new, cs.get, or closures produced by if and match.
 #[test]
 fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
     for (items, value) in [
-        ("fn main() -> u64 { let mut vs = Vec<Vec>.new(); let v = [1, 2]; vs.push(take v);
+        ("fn main() -> u64 { let mut vs = Vec<Vec<u64>>.new(); let v = [1, 2]; vs.push(take v);
           vs[0].push(3); let mut x = vs.get(0); x.push(4); for row in vs { let mut y = row; y.push(5); } vs[0].len() }", "5"),
         ("struct C { n: u64 } impl C { fn bump(mut self) { self.n += 1; } }
           fn f(cs: Vec<C>) { let mut c = cs[0]; c.bump(); }
@@ -245,9 +245,9 @@ fn callbacks_cannot_use_the_callers_effects_or_change_captures() {
     }
     for mode in ["mut", "take"] {
         let items = format!(
-            "fn size({mode} v: Vec) -> u64 {{ v.len() }}
-             fn apply(v: Vec, step: fn(Vec) -> u64) -> u64 {{ step(v) }}
-             fn f(v: Vec) -> u64 {{ apply(v, size) }}"
+            "fn size({mode} v: Vec<u64>) -> u64 {{ v.len() }}
+             fn apply(v: Vec<u64>, step: fn(Vec<u64>) -> u64) -> u64 {{ step(v) }}
+             fn f(v: Vec<u64>) -> u64 {{ apply(v, size) }}"
         );
         let error = rejects(&items, "CALLBACK_EFFECT", "f");
         assert!(error.contains(mode), "{error}");
@@ -536,9 +536,9 @@ fn user_table_methods_keep_their_own_signatures() {
 fn linking_preserves_calls_and_bindings_with_the_same_name() {
     let root = "module demo
         import other;
-        fn size(v: Vec) -> u64 { 999 }
+        fn size(v: Vec<u64>) -> u64 { 999 }
         fn main() -> u64 { other::go([1, 2]) }";
-    let size = "fn size(v: Vec) -> u64 { v.len() }";
+    let size = "fn size(v: Vec<u64>) -> u64 { v.len() }";
     let scalar = "fn size(x: u64) -> u64 { x + 100 }";
     for (helpers, body) in [
         (size, "let size = size(v); size * 10 + size(v)"),
@@ -555,7 +555,7 @@ fn linking_preserves_calls_and_bindings_with_the_same_name() {
         ),
         (size, "match 2 { let size => size * 10 + size(v) }"),
     ] {
-        let other = format!("module other\n{helpers}\npub fn go(v: Vec) -> u64 {{ {body} }}");
+        let other = format!("module other\n{helpers}\npub fn go(v: Vec<u64>) -> u64 {{ {body} }}");
         runs(
             &format!("{other}\nfn main() -> u64 {{ go([1,2]) }}"),
             ENGINES,
@@ -705,9 +705,9 @@ fn callback_parameters_must_match_even_when_results_agree() {
 #[test]
 fn each_call_checks_the_closure_with_its_actual_arguments() {
     for items in [
-        "fn f(v: Vec, mut out: Vec<Vec>) { let keep = |w| out.push(w); keep(v); }",
-        "fn f(v: Vec) { let keep = |x| [x]; keep(1); keep(v); }",
-        "fn f(v: Vec) { let keep = |x| [x]; let nested = |x| keep(x); nested(1); nested(v); }",
+        "fn f(v: Vec<u64>, mut out: Vec<Vec<u64>>) { let keep = |w| out.push(w); keep(v); }",
+        "fn f(v: Vec<u64>) { let keep = |x| [x]; keep(1); keep(v); }",
+        "fn f(v: Vec<u64>) { let keep = |x| [x]; let nested = |x| keep(x); nested(1); nested(v); }",
     ] {
         rejects(items, "MVS_MOVE_FROM_BORROW", "f");
     }
@@ -719,7 +719,7 @@ fn each_call_checks_the_closure_with_its_actual_arguments() {
     }
     runs(
         "module demo
-        fn f(v: Vec) -> u64 { let g = |x| 1; let h = |x| g(x); h(3) + h(v) }
+        fn f(v: Vec<u64>) -> u64 { let g = |x| 1; let h = |x| g(x); h(3) + h(v) }
         fn main() -> u64 { f([1]) }",
         ENGINES,
         "2",
@@ -738,7 +738,7 @@ fn discarding_a_local_closures_result_runs_drop() {
 
 #[test]
 fn a_branch_selected_closure_can_take_a_number_but_not_a_borrowed_container() {
-    let items = "fn f(v: Vec, mut out: Vec<Vec>, c: bool) {
+    let items = "fn f(v: Vec<u64>, mut out: Vec<Vec<u64>>, c: bool) {
         let same = if c { |w| w } else { |w| w }; out.push(same(v));
     }";
     rejects(items, "CALLBACK_EFFECT", "f");
@@ -757,7 +757,7 @@ fn contracts_check_the_closure_they_actually_call() {
     for (setup, condition) in [
         ("let g = |x| Clock.now_ns() > x;", "g(i)"),
         ("let g = |x| if true { v.push(x); true } else { false };", "g(i)"),
-        ("", "if true { let keep = |w| if true { let mut rows = Vec<Vec>.new(); rows.push(w); true } else { false }; keep(v) } else { true }"),
+        ("", "if true { let keep = |w| if true { let mut rows = Vec<Vec<u64>>.new(); rows.push(w); true } else { false }; keep(v) } else { true }"),
     ] {
         let items = format!("fn g(x: u64) -> bool {{ true }}
             fn f() -> u64 {{
@@ -814,8 +814,8 @@ fn local_callables_hide_the_effects_and_types_of_global_names() {
             "2",
         ),
         (
-            "fn step(take v: Vec) -> u64 { v.len() }
-          fn ap(step: fn(Vec) -> u64, v: Vec) -> u64 { step(v) }
+            "fn step(take v: Vec<u64>) -> u64 { v.len() }
+          fn ap(step: fn(Vec<u64>) -> u64, v: Vec<u64>) -> u64 { step(v) }
           fn main() -> u64 { ap(|w| w.len() + 10, [1]) }",
             "11",
         ),
@@ -829,34 +829,34 @@ fn handlers_and_server_blocks_preserve_borrows() {
     let effect = "effect E { fn op(x: u64) -> u64; }";
     for (function, code) in [
         (
-            "fn f(v: Vec) { let mut w = handle v with E { op(x) => x, }; w.push(1); }",
+            "fn f(v: Vec<u64>) { let mut w = handle v with E { op(x) => x, }; w.push(1); }",
             "MVS_IMMUTABLE_BORROW_AS_MUT",
         ),
         (
-            "fn f(v: Vec) -> Vec { handle v with E { op(x) => x, } }",
+            "fn f(v: Vec<u64>) -> Vec<u64> { handle v with E { op(x) => x, } }",
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
-            "fn f(v: Vec) { let mut r = Vec<Vec>.new(); r.push(handle v with E { op(x) => x, }); }",
+            "fn f(v: Vec<u64>) { let mut r = Vec<Vec<u64>>.new(); r.push(handle v with E { op(x) => x, }); }",
             "MVS_MOVE_FROM_BORROW",
         ),
         (
-            "fn f(v: Vec) uses { Net } { let mut w = @server { v }; w.push(1); }",
+            "fn f(v: Vec<u64>) uses { Net } { let mut w = @server { v }; w.push(1); }",
             "MVS_BORROW_ESCAPE_RETURN",
         ),
     ] {
         rejects(&format!("{effect} {function}"), code, "f");
     }
-    let change = "effect E { fn op(v: Vec) -> u64; }
-        fn f(v: Vec) -> u64 {
+    let change = "effect E { fn op(v: Vec<u64>) -> u64; }
+        fn f(v: Vec<u64>) -> u64 {
             handle E.op(v) with E {
                 op(w) => if true { let mut x = w; x.push(1); 1 } else { 0 },
             }
         }";
     rejects(change, "MVS_IMMUTABLE_BORROW_AS_MUT", "f");
-    let escape = "effect E { fn id(v: Vec) -> Vec; }
-        fn g(v: Vec) uses { E } { let mut w = E.id(v); w.push(1); }
-        fn f(v: Vec) { handle g(v) with E { id(x) => x, }; }";
+    let escape = "effect E { fn id(v: Vec<u64>) -> Vec<u64>; }
+        fn g(v: Vec<u64>) uses { E } { let mut w = E.id(v); w.push(1); }
+        fn f(v: Vec<u64>) { handle g(v) with E { id(x) => x, }; }";
     rejects(escape, "MVS_BORROW_ESCAPE_RETURN", "f");
 }
 
@@ -908,22 +908,22 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         ),
         ("", "let mut n = 0; for x in m.values() { n += x; } n", "13"),
         (
-            "fn grow(mut v: Vec) -> u64 { v.push(1); v.len() }",
+            "fn grow(mut v: Vec<u64>) -> u64 { v.push(1); v.len() }",
             "grow(mut m.values())",
             "3",
         ),
         (
-            "fn eat(take v: Vec) -> u64 { v.len() }",
+            "fn eat(take v: Vec<u64>) -> u64 { v.len() }",
             "eat(take m.values())",
             "2",
         ),
         (
-            "fn copy(m: Map) -> Vec { m.values() }",
+            "fn copy(m: Map) -> Vec<u64> { m.values() }",
             "copy(m).len()",
             "2",
         ),
         (
-            "struct B { v: Vec }",
+            "struct B { v: Vec<u64> }",
             "let b = new B { v: m.values() }; b.v.len()",
             "2",
         ),
@@ -936,7 +936,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         let source = format!("module demo\n{helpers} fn f(m: Map) -> u64 {{ {body} }} {main}");
         runs(&source, ENGINES, value);
     }
-    let items = "fn f(m: Map<u64, Vec>) { let mut rows = m.values(); }";
+    let items = "fn f(m: Map<u64, Vec<u64>>) { let mut rows = m.values(); }";
     rejects(items, "MVS_IMMUTABLE_BORROW_AS_MUT", "f");
     let strings = r#"module demo
         fn f(m: Map<u64, str>) -> u64 { let mut vs = m.values(); vs.push("x"); vs.len() }
@@ -944,12 +944,12 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
     runs(strings, ENGINES, "3");
     let field = "module demo
         struct S { m: Map }
-        fn f(s: S) -> u64 { let mut v = s.m.values(); v.reverse(); v.sum() }
+        fn f(s: S) -> u64 { let mut v = s.m.values(); v.reverse(); v.wrapping_sum() }
         fn main() -> u64 { let mut m = Map.new(); m.set(1, 7); m.set(2, 3); f(new S { m: m }) }";
     runs(field, ENGINES, "10");
-    // The JIT cannot lower Vec<Vec>.new or prove the block in this precondition.
+    // The JIT cannot lower Vec<Vec<u64>>.new or prove the block in this precondition.
     for function in [
-        "fn f(m: Map) -> u64 { let mut r = Vec<Vec>.new(); r.push(m.values()); r.len() }",
+        "fn f(m: Map) -> u64 { let mut r = Vec<Vec<u64>>.new(); r.push(m.values()); r.len() }",
         "fn f(m: Map) -> u64 requires { if true { let mut vs = m.values(); vs.sort(); vs.len() > 0 } else { false } } { m.len() }",
     ] {
         let source = format!("module demo\n{function} fn main() -> u64 {{ let mut m = Map.new(); m.set(1, 7); f(m) }}");
@@ -973,7 +973,7 @@ fn generic_drop_effects_follow_only_owned_type_arguments() {
             "3",
         ),
         (
-            "fn ap<T>(x: T, mut v: Vec) -> u64 { v.push(1); v.len() }
+            "fn ap<T>(x: T, mut v: Vec<u64>) -> u64 { v.push(1); v.len() }
           fn f(g: G) -> u64 { let mut v = [1]; ap(g, mut v) }",
             "let g = mk(); f(g)",
             "2",
@@ -1047,8 +1047,8 @@ fn mutable_receivers_can_read_values_but_not_share_containers_with_arguments() {
         }"#;
     runs(text, ENGINES, "8");
     let shared = "module demo
-        struct B { v: Vec }
-        impl B { fn add(mut self, x: Vec) { self.v.push(x.len()); } }
+        struct B { v: Vec<u64> }
+        impl B { fn add(mut self, x: Vec<u64>) { self.v.push(x.len()); } }
         fn main() -> u64 {
             let mut b = new B { v: [1] }; b.add(if b.v.len() > 0 { b.v } else { [2] }); b.v.len()
         }";

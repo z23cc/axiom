@@ -5,8 +5,11 @@
 ### Moving existing programs
 
 - [Declare effects](docs/pure-modules.md) such as `uses { Console }` on functions that perform them and on their callers. Mark arguments that can change with `mut`.
-- Use an explicit vector element type when signedness matters. A literal beginning with a negative integer now infers `Vec<i64>`. A bare `Vec.new()` can infer the same type from a first direct `push` of an `i64` in the same block.
-- Direct integer literals assigned to `i64` must fit. Use `I64.from_bits` for a deliberate bit reinterpretation. A word vector's `sum()` wraps, while a pipeline's `sum()` checks overflow.
+- Parenthesize bitwise operations and shifts when mixing them with arithmetic or comparisons. Write `(flags & mask) == 0` and choose `(a + b) << 1` or `a + (b << 1)` explicitly.
+- Use uppercase numeric namespaces for limits, such as `U64.MAX` and `I64.MIN`.
+- Write `Door.Open` in match patterns. Keep `Door<Open>` for narrowed type annotations.
+- Always specify vector element types in annotations, including `Vec<u64>`. A literal beginning with a negative integer now infers `Vec<i64>`. A bare `Vec.new()` can infer the same type from a first direct `push` of an `i64` in the same block.
+- Direct integer literals assigned to `i64` must fit. Use `I64.from_bits` for a deliberate bit reinterpretation. Replace `v.sum()` on `Vec<u64>` and `Vec<u8>` with `v.wrapping_sum()` to keep the low 64 bits. Integer pipelines keep checked `.sum()`. Floating-point vectors keep `.sum()`.
 - Start braced constructions with `new`, including `new Point { x }`, `new Event.Hit { x }` and `new Map { }`. Unit variants still use `Door.Open`.
 - Bind values explicitly in `match` arms. Write `let x => x` or `(let x, _) => x`. Choose a fresh name and a guard to compare against a local, as in `let x if x == expected => 1`.
 - Bind the whole variant with `Event.Hit as hit`. Parentheses extract the payload in `Some(x)`, `Ok(x)` and `Err(e)`, including qualified patterns such as `Option<u64>.Some(x)`.

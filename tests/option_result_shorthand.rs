@@ -189,7 +189,7 @@ fn main() -> u64 {
 fn owned_vec_payload_can_be_read_and_moved_out() {
     check_and_run(
         r#"module owned
-fn make() -> Option<Vec> { Some([41]) }
+fn make() -> Option<Vec<u64>> { Some([41]) }
 fn main() -> u64 {
     let x = make();
     let n = match x { Some(v) => v.len() + v[0], None => 0, };

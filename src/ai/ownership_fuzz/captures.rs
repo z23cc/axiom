@@ -11,10 +11,10 @@ fn half(x: f64) -> f64 { x / 2.0 }
 fn sc(n: u64) -> f64 { if n % 2 == 1 { 1.5 } else { 2.5 } }
 fn mk(n: u64) -> P { new P { s: f"p{n}", n: n, f: 1.5, i: -3 } }
 fn more(mut p: P) { p.n += 1; }
-fn add(mut v: Vec) { v.push(3); }
-fn grow(mut v: Vec, x: u64) -> u64 { v.push(x); x }
-fn size(v: Vec) -> u64 { v.len() }
-fn sum(v: Vec) -> u64 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
+fn add(mut v: Vec<u64>) { v.push(3); }
+fn grow(mut v: Vec<u64>, x: u64) -> u64 { v.push(x); x }
+fn size(v: Vec<u64>) -> u64 { v.len() }
+fn sum(v: Vec<u64>) -> u64 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
 fn hu(f: fn(u64) -> u64) -> u64 { let t = 5; let s = "z"; f(t) + Str.len(s) }
 fn hs(f: fn(u64) -> str) -> str { let t = "q"; let x = f(1); let y = f(2); f"{x}{t}{y}" }
 fn join(v: Vec<str>) -> str { Str.join(v, ",") }

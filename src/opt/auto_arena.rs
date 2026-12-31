@@ -611,7 +611,7 @@ fn is_str_alloc_call(receiver: &str, method: &str) -> bool {
 fn is_read_only_query(method: &str) -> bool {
     matches!(
         method,
-        "len" | "get" | "get_unchecked" | "has" | "sum" | "is_empty" | "as_str"
+        "len" | "get" | "get_unchecked" | "has" | "sum" | "wrapping_sum" | "is_empty" | "as_str"
     )
 }
 

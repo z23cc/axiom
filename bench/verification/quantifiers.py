@@ -11,8 +11,8 @@ from pathlib import Path
 FIND = "Range.new(0, v.len()).any(|i| v[i] == x)"
 ORDERED = "Range.new(1, v.len()).all(|i| v[i - 1] <= v[i])"
 INDEX = "k > 0, k < v.len()"
-VALUE_ARGS = "v: Vec, x: u64"
-INDEX_ARGS = "v: Vec, k: u64"
+VALUE_ARGS = "v: Vec<u64>, x: u64"
+INDEX_ARGS = "v: Vec<u64>, k: u64"
 
 
 def query(args, body, post="r == true", pre=""):
@@ -79,7 +79,7 @@ def cases():
         (
             "no_inversion",
             query(
-                "v: Vec",
+                "v: Vec<u64>",
                 "!Range.new(1, v.len()).any(|i| v.get(i - 1) > v.get(i))",
                 f"r == {ORDERED}",
             ),
@@ -95,14 +95,14 @@ def cases():
         (
             "boolean",
             query(
-                "v: Vec",
+                "v: Vec<u64>",
                 "Range.new(0, v.len()).all(|n| v.get(n) != 0 && v[n] < 8)",
                 "r == Range.new(0, v.len()).all(|i| !(v[i] == 0 || v[i] >= 8))",
             ),
         ),
-        ("singleton_ordered", query("v: Vec", ORDERED, pre="v.len() == 1")),
+        ("singleton_ordered", query("v: Vec<u64>", ORDERED, pre="v.len() == 1")),
         ("empty_any", query(VALUE_ARGS, FIND, "r == false", "v.len() == 0")),
-        ("empty_ordered", query("v: Vec", ORDERED, pre="v.len() == 0")),
+        ("empty_ordered", query("v: Vec<u64>", ORDERED, pre="v.len() == 0")),
     ):
         yield name, "valid", program
 
@@ -116,7 +116,7 @@ def cases():
                 "r == Range.new(0, v.len()).all(|i| v[i] == x)",
             ),
         ),
-        ("always_sorted", query("v: Vec", ORDERED)),
+        ("always_sorted", query("v: Vec<u64>", ORDERED)),
         (
             "excluded_head",
             query(
@@ -144,7 +144,7 @@ def cases():
         ),
         (
             "other_vector",
-            query(VALUE_ARGS + ", w: Vec", "Range.new(0, v.len()).any(|i| w[i] == x)"),
+            query(VALUE_ARGS + ", w: Vec<u64>", "Range.new(0, v.len()).any(|i| w[i] == x)"),
         ),
         (
             "unsafe_previous",

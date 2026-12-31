@@ -1146,7 +1146,7 @@ struct BigPack {
     c: u64,
     d: u64,
     e: u64,
-    buf: Vec,
+    buf: Vec<u64>,
 }
 
 fn make_big(seed: u64) -> BigPack {
@@ -1394,7 +1394,7 @@ fn f(x: Option<u64>) -> Result<u64, u64> {
 #[test]
 fn wave7_b1_pgo_smt_noalias_assume_and_proven_bounds_elision() {
     let src = r#"module wave7_b1_pgo
-fn sum_u64_proven(v: Vec, n: u64) -> u64
+fn sum_u64_proven(v: Vec<u64>, n: u64) -> u64
     requires { n <= v.len() && n <= 10000 }
 {
     let mut i: u64 = 0;
@@ -1429,14 +1429,14 @@ fn copy_f64_proven(mut dst: Vec<f64>, src: Vec<f64>, n: u64) -> u64
     n
 }
 
-fn consume_owned(take v: Vec) -> u64
+fn consume_owned(take v: Vec<u64>) -> u64
     requires { v.len() > 0 }
 {
     v.get(0)
 }
 
 fn main() -> u64 {
-    let mut a: Vec = Vec.new();
+    let mut a: Vec<u64> = Vec.new();
     let mut i: u64 = 0;
     while i < 16 {
         a.push(i * 3);
@@ -1455,7 +1455,7 @@ fn main() -> u64 {
     let copied: u64 = copy_f64_proven(mut f_dst, f_src, 8);
     let fsum_ok: u64 = if f_dst.sum() > 27.9 && f_dst.sum() < 28.1 { 1000 } else { 0 };
 
-    let mut owned: Vec = Vec.new();
+    let mut owned: Vec<u64> = Vec.new();
     owned.push(77);
     let first: u64 = consume_owned(take owned);
 
@@ -1553,22 +1553,22 @@ struct Particle {
     vx: f64,
 }
 
-fn vec_add_u64(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+fn vec_add_u64(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
         out.set(i, a.get(i) + b.get(i));
         i = i + 1;
     }
-    out.sum()
+    out.wrapping_sum()
 }
 
-fn vec_xor_u64(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+fn vec_xor_u64(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
     let mut i: u64 = 0;
     while i < n {
         out.set(i, a.get(i) ^ b.get(i));
         i = i + 1;
     }
-    out.sum()
+    out.wrapping_sum()
 }
 
 fn axpy_f64(mut y: Vec<f64>, x: Vec<f64>, dt: f64, n: u64) -> f64 {
@@ -1583,10 +1583,10 @@ fn axpy_f64(mut y: Vec<f64>, x: Vec<f64>, dt: f64, n: u64) -> f64 {
 fn main() -> u64 {
     // Non-multiple-of-4 length exercises BOTH 4x64-bit NEON/SSE2 vector body AND 3-elem scalar tail!
     let n: u64 = 1003;
-    let mut a: Vec = Vec.new();
-    let mut b: Vec = Vec.new();
-    let mut out_add: Vec = Vec.new();
-    let mut out_xor: Vec = Vec.new();
+    let mut a: Vec<u64> = Vec.new();
+    let mut b: Vec<u64> = Vec.new();
+    let mut out_add: Vec<u64> = Vec.new();
+    let mut out_xor: Vec<u64> = Vec.new();
     let mut i: u64 = 0;
     while i < n {
         a.push(i + 1);
@@ -1672,28 +1672,28 @@ fn main() -> u64 {
 #[test]
 fn wave7_b3_option_result_owned_drop_glue_and_destructuring_move() {
     let src = r#"module wave7_b3_enum_drop
-struct ErrPayload { code: u64, log: Vec }
+struct ErrPayload { code: u64, log: Vec<u64> }
 
-fn make_opt_vec(ok: bool) -> Option<Vec> {
+fn make_opt_vec(ok: bool) -> Option<Vec<u64>> {
     if !ok {
-        return new Option<Vec>.None {};
+        return new Option<Vec<u64>>.None {};
     }
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     v.push(10);
     v.push(20);
-    new Option<Vec>.Some { value: v }
+    new Option<Vec<u64>>.Some { value: v }
 }
 
-fn make_res_vec(ok: bool) -> Result<Vec, ErrPayload> {
+fn make_res_vec(ok: bool) -> Result<Vec<u64>, ErrPayload> {
     if !ok {
-        let mut l: Vec = Vec.new();
+        let mut l: Vec<u64> = Vec.new();
         l.push(99);
-        return new Result<Vec, ErrPayload>.Err { error: new ErrPayload { code: 7, log: l } };
+        return new Result<Vec<u64>, ErrPayload>.Err { error: new ErrPayload { code: 7, log: l } };
     }
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     v.push(30);
     v.push(40);
-    new Result<Vec, ErrPayload>.Ok { value: v }
+    new Result<Vec<u64>, ErrPayload>.Ok { value: v }
 }
 
 fn make_opt_bytes(ok: bool) -> Option<Bytes> {
@@ -1704,28 +1704,28 @@ fn make_opt_bytes(ok: bool) -> Option<Bytes> {
 }
 
 fn try_chain_owned(ok: bool) -> Result<u64, ErrPayload> {
-    let v: Vec = make_res_vec(ok)?;
-    new Result<u64, ErrPayload>.Ok { value: v.sum() }
+    let v: Vec<u64> = make_res_vec(ok)?;
+    new Result<u64, ErrPayload>.Ok { value: v.wrapping_sum() }
 }
 
 fn drop_unused_enums() -> u64 {
-    let _unused_opt: Option<Vec> = make_opt_vec(true);
+    let _unused_opt: Option<Vec<u64>> = make_opt_vec(true);
     let _unused_bytes: Option<Bytes> = make_opt_bytes(true);
-    let _unused_none: Option<Vec> = make_opt_vec(false);
+    let _unused_none: Option<Vec<u64>> = make_opt_vec(false);
     1
 }
 
 fn extract_from_owned_match() -> u64 {
-    let opt_local: Option<Vec> = make_opt_vec(true);
-    let v1: Vec = match opt_local {
-        Option<Vec>.Some as s => s.value,
-        Option<Vec>.None => Vec.new(),
+    let opt_local: Option<Vec<u64>> = make_opt_vec(true);
+    let v1: Vec<u64> = match opt_local {
+        Option<Vec<u64>>.Some as s => s.value,
+        Option<Vec<u64>>.None => Vec.new(),
     };
     let b1: Bytes = match make_opt_bytes(true) {
         Option<Bytes>.Some as s => s.value,
         Option<Bytes>.None => Bytes.new(),
     };
-    v1.sum() + b1.len()
+    v1.wrapping_sum() + b1.len()
 }
 
 fn run_all() -> u64 {
@@ -1800,11 +1800,11 @@ struct ErrGuard { code: u64 }
 impl Drop for ErrGuard {
     fn drop(self) -> unit uses { Out } { Out.str("E"); }
 }
-fn fail_owned() -> Result<Vec, ErrGuard> {
-    new Result<Vec, ErrGuard>.Err { error: new ErrGuard { code: 9 } }
+fn fail_owned() -> Result<Vec<u64>, ErrGuard> {
+    new Result<Vec<u64>, ErrGuard>.Err { error: new ErrGuard { code: 9 } }
 }
 fn prop() -> Result<u64, ErrGuard> {
-    let v: Vec = fail_owned()?;
+    let v: Vec<u64> = fail_owned()?;
     new Result<u64, ErrGuard>.Ok { value: v.len() }
 }
 fn run_once() -> u64 uses { Out } {
@@ -1842,14 +1842,14 @@ fn main() -> u64 uses { Out } {
     let _ = std::fs::remove_file(&gbuilt.bin_path);
 
     // 6. Negative Tier 0 ownership checks:
-    //    - moving owned field out of BORROWED `Option<Vec>` via `match` -> MVS_MOVE_FROM_BORROW
-    //    - `?` on BORROWED `Option<Vec>` -> MVS_MOVE_FROM_BORROW
-    //    - use-after-move of owned `Option<Vec>` after destructuring match -> AFFINE_USE_AFTER_MOVE
+    //    - moving owned field out of BORROWED `Option<Vec<u64>>` via `match` -> MVS_MOVE_FROM_BORROW
+    //    - `?` on BORROWED `Option<Vec<u64>>` -> MVS_MOVE_FROM_BORROW
+    //    - use-after-move of owned `Option<Vec<u64>>` after destructuring match -> AFFINE_USE_AFTER_MOVE
     let borrow_match = r#"module b3_bad_borrow_match
-fn f(opt: Option<Vec>) -> Vec {
+fn f(opt: Option<Vec<u64>>) -> Vec<u64> {
     match opt {
-        Option<Vec>.Some as s => s.value,
-        Option<Vec>.None => Vec.new(),
+        Option<Vec<u64>>.Some as s => s.value,
+        Option<Vec<u64>>.None => Vec.new(),
     }
 }
 "#;
@@ -1864,8 +1864,8 @@ fn f(opt: Option<Vec>) -> Vec {
     );
 
     let borrow_try = r#"module b3_bad_borrow_try
-fn f(opt: Option<Vec>) -> Option<u64> {
-    let v: Vec = opt?;
+fn f(opt: Option<Vec<u64>>) -> Option<u64> {
+    let v: Vec<u64> = opt?;
     new Option<u64>.Some { value: v.len() }
 }
 "#;
@@ -1882,12 +1882,12 @@ fn f(opt: Option<Vec>) -> Option<u64> {
 
     let uam = r#"module b3_bad_uam
 fn f() -> u64 {
-    let opt: Option<Vec> = new Option<Vec>.Some { value: Vec.new() };
-    let v: Vec = match opt {
-        Option<Vec>.Some as s => s.value,
-        Option<Vec>.None => Vec.new(),
+    let opt: Option<Vec<u64>> = new Option<Vec<u64>>.Some { value: Vec.new() };
+    let v: Vec<u64> = match opt {
+        Option<Vec<u64>>.Some as s => s.value,
+        Option<Vec<u64>>.None => Vec.new(),
     };
-    let _again: Option<Vec> = opt;
+    let _again: Option<Vec<u64>> = opt;
     v.len()
 }
 "#;
@@ -1962,7 +1962,7 @@ fn work() -> u64 {
     // Truly packed Vec<u8> (1 byte/elem) vs Vec<f32> (4 bytes/elem) vs Vec (8 bytes/elem)
     let mut v8: Vec<u8> = Vec<u8>.new();
     let mut vf: Vec<f32> = Vec<f32>.new();
-    let mut v64: Vec = Vec.new();
+    let mut v64: Vec<u64> = Vec.new();
     let mut i: u64 = 0;
     while i < 100 {
         v8.push(i);
@@ -2148,7 +2148,7 @@ fn test_work_stealing_nested_spawn() -> u64 uses { Task } {
 }
 
 fn test_fused_iterators() -> u64 uses { Mem } {
-    let mut v: Vec = Vec.new();
+    let mut v: Vec<u64> = Vec.new();
     let mut i: u64 = 0;
     while i < 50 {
         v.push(i + 1);
@@ -2179,11 +2179,11 @@ fn test_fused_iterators() -> u64 uses { Mem } {
     let zero_alloc_ok: u64 = if live_delta == 0 && freed_delta == 0 { 100000 } else { 0 };
 
     // Multi-stage collecting pipeline: 3 stages fused into 1 single output Vec allocation!
-    let mapped: Vec = v
+    let mapped: Vec<u64> = v
         .map(|x| x + 1)
         .filter(|y| y % 5 == 0)
         .map(|z| z * 2);
-    let msum: u64 = mapped.sum();
+    let msum: u64 = mapped.wrapping_sum();
 
     folded + summed + msum + zero_alloc_ok
 }
@@ -2491,7 +2491,7 @@ struct Particle {
 fn sum_prealloc_proven(n: u64) -> u64
     requires { n <= 10000 }
 {
-    let mut v: Vec = Vec.with_capacity(n);
+    let mut v: Vec<u64> = Vec.with_capacity(n);
     let mut i: u64 = 0;
     while i < n
         invariant { i <= n && v.len() == i }
@@ -2535,7 +2535,7 @@ fn test_all_containers() -> u64 {
         vu8.push((b & 255));
         b = b + 1;
     }
-    let u8_ok: u64 = if vu8.bytes() == 100 && vu8.sum() == 4950 { 1 } else { 0 };
+    let u8_ok: u64 = if vu8.bytes() == 100 && vu8.wrapping_sum() == 4950 { 1 } else { 0 };
 
     let mut vf32: Vec<f32> = Vec<f32>.with_capacity(64);
     vf32.reserve(128);
@@ -2740,7 +2740,7 @@ fn main() -> f64 { run_exact() }
     let bad_src = r#"
 module bad_reserve
 fn main() -> u64 {
-    let v: Vec = Vec.with_capacity(10);
+    let v: Vec<u64> = Vec.with_capacity(10);
     v.reserve(20);
     v.len()
 }
@@ -2958,7 +2958,7 @@ fn safe_div(a: u64, b: u64) -> u64
 {
     a / b
 }
-fn safe_read(v: Vec, idx: u64) -> u64
+fn safe_read(v: Vec<u64>, idx: u64) -> u64
     ensures |r| { r >= 0 }
 {
     v.get(idx)
@@ -3252,7 +3252,7 @@ fn main() -> u64 { bench_soa() }
     let full_src = r#"
 module wave12_full
 
-fn sum_pure(v: Vec, n: u64) -> u64
+fn sum_pure(v: Vec<u64>, n: u64) -> u64
     requires { n <= v.len() && n <= 10000 }
 {
     let mut i = 0;
@@ -3321,7 +3321,7 @@ fn test_range_fusion() -> u64 {
     // 4,5,6,7,8,9 -> count = 6
     let v = (1..5).map(|x| x * 3).collect();
     // [3, 6, 9, 12] -> sum = 30
-    s + c + v.sum()
+    s + c + v.wrapping_sum()
 }
 
 fn test_strbuf_inline() -> u64 {
@@ -3475,7 +3475,7 @@ fn run_wasm() -> u64 {
     let p = Str.find_byte(s, 58, 0);
     let val = Str.parse_u64_at(s, p + 1);
     let cnt = Str.count_byte(s, 58);
-    v.sum() + mp.get(1) + val + cnt
+    v.wrapping_sum() + mp.get(1) + val + cnt
 }
 "#;
     let wm = parse_module(wasm_src).expect("parse wave12_wasm");
@@ -3692,7 +3692,7 @@ fn main() -> u64 {
         );
     }
 
-    // 3. Pillar 4: WASM linear-memory `StrBuf` + `sb.push_str(f"...")` + `Map { ... }` + SIMD128 `Vec.sum` in live V8/Node!
+    // 3. Pillar 4: WASM linear-memory `StrBuf` + `sb.push_str(f"...")` + `Map { ... }` + SIMD128 `Vec.wrapping_sum` in live V8/Node!
     let wasm_src = r#"
 module wave13_wasm
 pub fn compute(n: u64) -> u64 {
@@ -3701,14 +3701,14 @@ pub fn compute(n: u64) -> u64 {
         v.push(i + 1);
     }
     let mut sb = StrBuf.with_capacity(64);
-    sb.push_str(f"id={n},sum={v.sum()}");
+    sb.push_str(f"id={n},sum={v.wrapping_sum()}");
     sb.push_byte(33);
     let s = sb.as_str();
     let eq_pos = Str.find_byte(s, 61, 0);
     let parsed_n = Str.parse_u64_at(s, eq_pos + 1);
     let mp = new Map { "k": 100 };
-    // For n=11 (odd to test SIMD128 + odd tail!): v.sum()=66, sb.len()=13 ("id=11,sum=66!"), parsed_n=11, mp=100 => 190
-    v.sum() + sb.len() + parsed_n + mp.get("k")
+    // For n=11 (odd to test SIMD128 + odd tail!): v.wrapping_sum()=66, sb.len()=13 ("id=11,sum=66!"), parsed_n=11, mp=100 => 190
+    v.wrapping_sum() + sb.len() + parsed_n + mp.get("k")
 }
 "#;
     let wm = parse_module(wasm_src).expect("parse wave13_wasm");
@@ -4891,7 +4891,7 @@ fn run_lang_suite() -> u64 {
     sm.clear();
     let sg2 = sm.get_or("k", 3); // 3
 
-    return score + enum_sum + sub.sum() + has_big + all_pos + find_ok + g1 + g2 + g3 + sg1 + sg2
+    return score + enum_sum + sub.wrapping_sum() + has_big + all_pos + find_ok + g1 + g2 + g3 + sg1 + sg2
         + pure_compute_kernel(128) + strbuf_pipeline_kernel() + fused_select_kernel(65);
 }
 

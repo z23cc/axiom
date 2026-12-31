@@ -3,8 +3,8 @@ use axiom::runtime::{Interpreter, Value};
 
 const SORT: &str = include_str!("../examples/insertion_check/sort.ax");
 const INPUT: &str = "
-fn empty() -> Vec { Vec.new() }
-fn append(take v: Vec, x: u64) -> Vec { v.push(x); v }
+fn empty() -> Vec<u64> { Vec.new() }
+fn append(take v: Vec<u64>, x: u64) -> Vec<u64> { v.push(x); v }
 ";
 
 fn runner(source: &str) -> impl Fn(&[u64]) -> Vec<u64> {

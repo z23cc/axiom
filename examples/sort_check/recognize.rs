@@ -65,7 +65,7 @@ pub fn recognize(source: &str) -> Result<(usize, Vec<(usize, usize)>), String> {
     }
 
     let mut expected = format!(
-        "pure module network\nfn sort(take v: Vec) -> Vec requires {{ v.len() == {width} }} {{\n"
+        "pure module network\nfn sort(take v: Vec<u64>) -> Vec<u64> requires {{ v.len() == {width} }} {{\n"
     );
     let mut pairs = Vec::with_capacity(sort.body.stmts.len());
     for (at, stmt) in sort.body.stmts.iter().enumerate() {
@@ -120,7 +120,7 @@ mod tests {
 
     fn network(n: usize, body: &str) -> String {
         format!(
-            "pure module network\nfn sort(take v: Vec) -> Vec requires {{ v.len() == {n} }} {{
+            "pure module network\nfn sort(take v: Vec<u64>) -> Vec<u64> requires {{ v.len() == {n} }} {{
             {body}
             v
         }}"

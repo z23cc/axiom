@@ -437,11 +437,11 @@ fn preceding_unrelated_table_invalidates_embedded_table_id() {
 #[test]
 fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
     let types = "struct P { a: u64, b: u64 } type Pair = P; \
-        struct Q { s: Secret<owner, u64>, p: Pair } struct O { n: u64, v: Vec } \
+        struct Q { s: Secret<owner, u64>, p: Pair } struct O { n: u64, v: Vec<u64> } \
         struct D { n: u64 } impl Drop for D { fn drop(self) { } } struct W { n: u64, d: D }";
     // LLVM keeps a whole struct or enum, if a row that owns nothing can have it.
     for (ty, value, get, llvm) in [
-        ("Vec", "[42]", "v.get(0)", false),
+        ("Vec<u64>", "[42]", "v.get(0)", false),
         ("Map", "one()", "v.get(1)", false),
         ("P", "new P { a: 42, b: 1 }", "v.a", true),
         (

@@ -460,7 +460,7 @@ fn smt_propagates_refinement_return_summaries_and_handles_method_call_expr() {
     let src = r#"module ref_summary
 type Port = u64 where self >= 1 && self <= 65535;
 
-struct Holder { buf: Vec }
+struct Holder { buf: Vec<u64> }
 
 fn safe_next_port(p: Port) -> Port {
     if p < 65535 {

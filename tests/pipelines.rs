@@ -33,7 +33,7 @@ fn all_give_with(fns: &str, cases: &[(&str, &str, &str)]) {
 #[test]
 fn a_filtered_sum_uses_each_elements_own_position() {
     let source = "module positions
-        fn sum_at(v: Vec) -> u64 {
+        fn sum_at(v: Vec<u64>) -> u64 {
             let mut total = 0;
             let mut i = 0;
             let n = v.len();
@@ -225,7 +225,7 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
              let k: i64 = -2;
              let w = (-2..3).map(|x| if x < 0 { 7 } else { 1 });
              let v = (-2..3).filter(|x| x > 0).map(|x| 5).collect();
-             if [1, 2, 3].map(|x| x * k).sum() == -12 { w.sum() * 10 + v.len() } else { 0 }
+             if [1, 2, 3].map(|x| x * k).sum() == -12 { w.wrapping_sum() * 10 + v.len() } else { 0 }
          }
          fn main() -> u64 uses { Mem } {
              let before = Mem.live_allocs();
@@ -251,7 +251,7 @@ fn a_vector_keeps_the_numbers_of_a_pipeline() {
 fn a_range_in_a_variable_can_be_cut_and_searched() {
     for (body, value) in [
         ("r.slice(1, 4).len()", "3"),
-        ("r.slice(1, 4).sum()", "12"),
+        ("r.slice(1, 4).wrapping_sum()", "12"),
         ("r.slice(1, 4).slice(1, 3).get(0)", "4"),
         ("if r.contains(2) && !r.contains(7) { 1 } else { 0 }", "1"),
     ] {
@@ -429,7 +429,11 @@ fn the_sum_of_a_pipeline_can_overflow() {
             );
         }
     }
-    all_give(&[("u64", "let v = [18446744073709551615, 2]; v.sum()", "1")]);
+    all_give(&[(
+        "u64",
+        "let v = [18446744073709551615, 2]; v.wrapping_sum()",
+        "1",
+    )]);
 }
 
 #[test]

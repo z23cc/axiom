@@ -95,7 +95,7 @@ fn calls_from_the_host_give_their_memory_back() {
         }
         fn arenas(n: u64) -> u64 {
             let mut s: u64 = 0;
-            arena { let mut w = Vec.new(); for i in 0..100 { w.push(i + n); } s = w.sum(); }
+            arena { let mut w = Vec.new(); for i in 0..100 { w.push(i + n); } s = w.wrapping_sum(); }
             s
         }
         fn maps(n: u64) -> u64 {
@@ -368,9 +368,9 @@ const HOSTED: &str = r#"module hosted
         arena {
             let mut w = Vec.new(); for i in 0..20 { w.push(n + i); }
             Console.print("in");
-            s = w.sum();
+            s = w.wrapping_sum();
         }
-        s + v.sum() + Str.byte_at(t, 11) + p.a * 3 + p.b
+        s + v.wrapping_sum() + Str.byte_at(t, 11) + p.a * 3 + p.b
     }"#;
 
 #[test]
@@ -457,7 +457,7 @@ fn leaving_an_arena_early_frees_it() {
                 }
             }
             let mut other = Vec.new(); for i in 0..20 { other.push(999); }
-            s + kept.sum()
+            s + kept.wrapping_sum()
         }
         fn early(k: u64) -> u64 {
             arena {

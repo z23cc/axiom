@@ -273,7 +273,7 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec", "clear", [], "unit", "", true, "Remove all elements."),
     op!(instance "Vec", "contains", ["u64"], "bool", "", false, "Check whether the vector contains the given value."),
     op!(instance "Vec", "slice", ["u64", "u64"], "Vec", "", false, "Copy elements from the start index up to the exclusive end."),
-    op!(instance "Vec", "sum", [], "u64", "", false, "Return the sum of all elements."),
+    op!(instance "Vec", "wrapping_sum", [], "u64", "", false, "Sum the elements modulo 2^64."),
     op!(instance "Vec", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec", "map", ["Fn"], "Vec", "", false, "Apply a function to each element and collect the results."),
     op!(instance "Vec", "filter", ["Fn"], "Vec", "", false, "Keep the elements that satisfy a predicate."),
@@ -297,7 +297,7 @@ pub const OPS: &[Op] = &[
     op!(instance "Vec<u8>", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec<u8>", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
     op!(instance "Vec<u8>", "pop", [], "u64", "", true, "Remove and return the last element, or zero if empty."),
-    op!(instance "Vec<u8>", "sum", [], "u64", "", false, "Return the sum of all elements."),
+    op!(instance "Vec<u8>", "wrapping_sum", [], "u64", "", false, "Sum the elements modulo 2^64."),
     op!(instance "Vec<u8>", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
     op!(instance "Vec<u8>", "__freeze_utf8", [], "str", "", true, "Consume validated UTF-8 bytes as a string for std_bytes."),
     op!(instance "Vec<u8>", "__copy_utf8", [], "str", "", false, "Copy validated UTF-8 bytes into a string for std_bytes."),
@@ -397,6 +397,9 @@ pub(crate) fn suggest(owner: &str, method: &str, module: bool) -> Vec<String> {
             }
         }
         row[b.len()]
+    }
+    if !module && method == "sum" && lookup(owner, "wrapping_sum", false).is_some() {
+        return vec!["use `wrapping_sum()` to add modulo 2^64".into()];
     }
     methods(owner, module)
         .map(|op| (distance(method, op.name), op.name))

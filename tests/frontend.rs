@@ -235,7 +235,7 @@ fn only_payload_patterns_take_parentheses() {
     for (pattern, hint) in [
         ("Door.Open(d)", "as d"),
         ("Door.Open(_)", "omit `(_)`"),
-        ("Door<Open>(d)", "as d"),
+        ("Door<Open>(d)", ".Variant"),
         ("lib::Maybe<u64>.Some(s)", "as s"),
         ("Choice.Ok(x)", "as x"),
         ("Option<u64>.None(n)", "as n"),

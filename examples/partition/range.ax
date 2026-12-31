@@ -6,7 +6,7 @@ struct Certificate { lo: u64, hi: u64, left: u64, right: u64 }
 
 // A wrong classification exposes two out-of-order elements.
 // The two searches run independently of the observed index k.
-fn equal_range(v: Vec, key: u64, k: u64) -> Certificate
+fn equal_range(v: Vec<u64>, key: u64, k: u64) -> Certificate
     ensures |r| {
         r.lo <= v.len(), r.hi <= v.len(),
         if r.left < r.right {

@@ -426,7 +426,7 @@ pub struct JsonObj {
     priv kinds: Map<str, u64>,
     priv vals: Map<str, str>,
     priv keys_blob: str,
-    priv key_spans: Vec,
+    priv key_spans: Vec<u64>,
 }
 
 impl JsonObj {
