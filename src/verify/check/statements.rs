@@ -122,6 +122,7 @@ impl Checker<'_> {
                     && self.is_borrowed(value, env));
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
                 vi.guessed = guessed;
+                vi.default_vec = ty.is_none() && crate::opt::shorthand::is_empty_vec(value);
                 self.note_value(&vi, value, f, env);
                 self.bind(env, name, vi, f, *span);
             }

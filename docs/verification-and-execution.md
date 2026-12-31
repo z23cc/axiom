@@ -501,7 +501,9 @@ Declare an `extern fn` with the number types of its C prototype: `i32` for `int`
 
 ### What a container keeps
 
-An unannotated vector of integer literals with a negative element, such as `[0, -8]`, infers `Vec<i64>`. A bare `Vec.new()` can also infer this type when its first use is a direct `push` of an `i64` in the same block. Specify the element type when the first write happens in a branch or another function.
+An unannotated vector of integer literals with a negative element, such as `[0, -8]`, infers `Vec<i64>`. A bare `Vec.new()` or `[]` can also infer this type when its first use is a direct `push` of an `i64` in the same block.
+
+Without an annotation or a direct first `push`, the element type defaults to `u64`. In that case `push`, `set` and indexed assignments require a value assignable to `u64`. For example, if a loop first pushes a negative number, declare `let mut v: Vec<i64> = Vec.new();` before the loop. To store the bits of a signed number with `push` or `set`, declare `Vec<u64>` explicitly.
 
 For `Vec<Vec<u64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
 

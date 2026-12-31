@@ -116,6 +116,7 @@ struct VarInfo {
     /// Whether `ty` can be wrong: it comes from a parameter or the result of a closure in a
     /// variable, which are `u64` here whatever the calls pass.
     guessed: bool,
+    default_vec: bool,
     match_bounds: Option<(i128, i128)>,
     mutable: bool,
     linear: bool,
@@ -1089,6 +1090,7 @@ impl Checker<'_> {
             binding_id: id,
             ty,
             guessed: false,
+            default_vec: false,
             match_bounds: None,
             mutable,
             linear,
