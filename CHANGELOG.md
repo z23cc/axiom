@@ -62,7 +62,7 @@
 
 ### Verification and development tools
 
-- Temporaries survive to the end of their statement across vector literals, indexed writes, destructuring and field checks. Indexed writes to vectors of structs evaluate the index first. Contracts reject effectful temporary drops.
+- Temporaries survive to the end of their statement across vector literals, pipelines, callback arguments, indexed writes, destructuring and field checks. A vector literal in a condition or a loop bound ends before the branch or the loop. Unused values of nested `if` and `match` blocks end in their own block. A condition that moves an owner no longer drops it twice. Indexed writes to vectors of structs evaluate the index first. Contracts reject effectful temporary drops.
 - Proofs check for empty random ranges, integer range sum overflow and unrepresentable storage requests. Tensor operations with unknown output sizes can require simulation.
 - Vectors now release nested containers and owned fields of structs and enums on replacement and final release. Saved elements keep their shares across replacement.
 - A row that an argument, a `match` or a `for` reads from a vector or map stays valid when a later argument, a guard, the arm or the loop body replaces it, also through a call with `mut` or `mut self`, a closure or the arm of a handler. The interpreter and compiled programs now agree.
