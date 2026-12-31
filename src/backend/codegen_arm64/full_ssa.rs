@@ -337,6 +337,18 @@ impl Arm64Emitter {
         }
     }
 
+    // Only pinned registers survive materialization of the other operands.
+    // The ordinary cache can evict an entry on the very next load.
+    fn full_operand(&mut self, layout: &FullSsaLayout, id: ValueId, scratch: u32) -> u32 {
+        if let Some(reg) = self.reg_cache.pinned_reg(id) {
+            self.reg_cache.hits += 1;
+            reg
+        } else {
+            self.emit_load_val_word(layout, id, 0, scratch);
+            scratch
+        }
+    }
+
     fn emit_full_ssa_term(
         &mut self,
         bb: &BasicBlock,
@@ -346,11 +358,15 @@ impl Arm64Emitter {
         fused_cmp: Option<(BinOp, ValueId, ValueId, bool)>,
         branch_patches: &mut Vec<(usize, BlockId, BranchPatchKind)>,
     ) -> Result<(), String> {
+        // Blocks are emitted in SSA index order, including zero-sized skipped blocks.
+        let next = bb.id + 1;
         match bb.term {
             Terminator::Jump(tgt) => {
                 self.emit_phi_moves(bb.id, tgt, ssa, layout);
-                let site = self.emit(0);
-                branch_patches.push((site, tgt, BranchPatchKind::Uncond));
+                if tgt != next {
+                    let site = self.emit(0);
+                    branch_patches.push((site, tgt, BranchPatchKind::Uncond));
+                }
             }
             Terminator::Branch {
                 cond,
@@ -360,17 +376,16 @@ impl Arm64Emitter {
                 let has_then_phi = !ssa.blocks[then_bb].phis.is_empty();
                 let has_else_phi = !ssa.blocks[else_bb].phis.is_empty();
                 let inv_cond_opt = if let Some((op, lhs, rhs, signed)) = fused_cmp {
-                    self.emit_load_val_word(layout, lhs, 0, 0);
-                    if let Some(&c) = layout.const_ints.get(&rhs) {
-                        if (0..4096).contains(&c) {
-                            self.emit(enc_cmp_imm(0, c as u32));
-                        } else {
-                            self.emit_load_val_word(layout, rhs, 0, 1);
-                            self.emit(enc_cmp_reg(0, 1));
-                        }
+                    let left = self.full_operand(layout, lhs, 0);
+                    if let Some(&c) = layout
+                        .const_ints
+                        .get(&rhs)
+                        .filter(|&&n| (0..4096).contains(&n))
+                    {
+                        self.emit(enc_cmp_imm(left, c as u32));
                     } else {
-                        self.emit_load_val_word(layout, rhs, 0, 1);
-                        self.emit(enc_cmp_reg(0, 1));
+                        let right = self.full_operand(layout, rhs, 1);
+                        self.emit(enc_cmp_reg(left, right));
                     }
                     Some(cmp_cond_true(op, signed) ^ 1)
                 } else {
@@ -378,14 +393,25 @@ impl Arm64Emitter {
                     None
                 };
                 if !has_then_phi && !has_else_phi {
+                    if else_bb == next {
+                        if let Some(ic) = inv_cond_opt {
+                            branch_patches.push((
+                                self.emit(0),
+                                then_bb,
+                                BranchPatchKind::BCond(ic ^ 1),
+                            ));
+                            return Ok(());
+                        }
+                    }
                     let j_else = self.emit(0);
                     let patch_kind = match inv_cond_opt {
                         Some(ic) => BranchPatchKind::BCond(ic),
                         None => BranchPatchKind::Cbz(0),
                     };
                     branch_patches.push((j_else, else_bb, patch_kind));
-                    let j_then = self.emit(0);
-                    branch_patches.push((j_then, then_bb, BranchPatchKind::Uncond));
+                    if then_bb != next {
+                        branch_patches.push((self.emit(0), then_bb, BranchPatchKind::Uncond));
+                    }
                 } else {
                     let j_to_else = self.emit(0);
                     let saved_cache = self.reg_cache.clone();
@@ -399,8 +425,9 @@ impl Arm64Emitter {
                     };
                     self.reg_cache = saved_cache;
                     self.emit_phi_moves(bb.id, else_bb, ssa, layout);
-                    let j_else = self.emit(0);
-                    branch_patches.push((j_else, else_bb, BranchPatchKind::Uncond));
+                    if else_bb != next {
+                        branch_patches.push((self.emit(0), else_bb, BranchPatchKind::Uncond));
+                    }
                 }
             }
             Terminator::Return(val) => {

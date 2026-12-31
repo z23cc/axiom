@@ -376,28 +376,29 @@ impl Arm64Emitter {
                         return Ok(());
                     }
                     match (op, lc, rc) {
-                        (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if (0..4096).contains(&c) => {
-                            self.emit_load_val_word(layout, *lhs, 0, 0);
-                            if c != 0 {
-                                self.emit(enc_add_imm(0, 0, c as u32));
+                        (BinOp::Add | BinOp::WrapAdd | BinOp::Sub | BinOp::WrapSub, _, Some(c))
+                            if (0..4096).contains(&c) =>
+                        {
+                            let src = self.full_operand(layout, *lhs, 0);
+                            let dst = self.reg_cache.pinned_reg(inst.id).unwrap_or(0);
+                            let sub = matches!(op, BinOp::Sub | BinOp::WrapSub);
+                            if c != 0 || dst != src {
+                                self.emit(if sub {
+                                    enc_sub_imm(dst, src, c as u32)
+                                } else {
+                                    enc_add_imm(dst, src, c as u32)
+                                });
                             }
-                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            self.emit_store_val_word(layout, inst.id, 0, dst);
                             return Ok(());
                         }
                         (BinOp::Add | BinOp::WrapAdd, Some(c), _) if (0..4096).contains(&c) => {
-                            self.emit_load_val_word(layout, *rhs, 0, 0);
-                            if c != 0 {
-                                self.emit(enc_add_imm(0, 0, c as u32));
+                            let src = self.full_operand(layout, *rhs, 0);
+                            let dst = self.reg_cache.pinned_reg(inst.id).unwrap_or(0);
+                            if c != 0 || dst != src {
+                                self.emit(enc_add_imm(dst, src, c as u32));
                             }
-                            self.emit_store_val_word(layout, inst.id, 0, 0);
-                            return Ok(());
-                        }
-                        (BinOp::Sub | BinOp::WrapSub, _, Some(c)) if (0..4096).contains(&c) => {
-                            self.emit_load_val_word(layout, *lhs, 0, 0);
-                            if c != 0 {
-                                self.emit(enc_sub_imm(0, 0, c as u32));
-                            }
-                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            self.emit_store_val_word(layout, inst.id, 0, dst);
                             return Ok(());
                         }
                         (BinOp::Mul | BinOp::WrapMul, _, Some(c))
@@ -940,14 +941,28 @@ impl Arm64Emitter {
                     SsaOp::VecSet { val, .. } => Some(*val),
                     _ => None,
                 };
+                if *unchecked {
+                    let handle = self.full_operand(layout, *vec_val, 9);
+                    let index = self.full_operand(layout, *idx, 10);
+                    self.emit(0xf940_0009 | (handle << 5)); // LDR X9, [handle]
+                    if let Some(val) = value {
+                        let src = self.full_operand(layout, val, 0);
+                        self.emit(0xf820_7920 | (index << 16) | src);
+                    } else {
+                        let dst = self.reg_cache.pinned_reg(inst.id).unwrap_or(0);
+                        self.emit(0xf860_7920 | (index << 16) | dst);
+                        self.emit_store_val_word(layout, inst.id, 0, dst);
+                    }
+                    return Ok(());
+                }
                 self.emit_load_val_word(layout, *vec_val, 0, 9);
                 self.emit_load_val_word(layout, *idx, 0, 10);
-                let guard = (!*unchecked).then(|| {
+                let (null, bounds) = {
                     let null = self.emit(0);
                     self.emit(0xf940_052b); // LDR X11, [X9, #8] (len)
                     self.emit(0xeb0b_015f); // CMP X10, X11
                     (null, self.emit(0))
-                });
+                };
                 if let Some(val) = value {
                     self.emit_load_val_word(layout, val, 0, 0);
                 }
@@ -957,7 +972,7 @@ impl Arm64Emitter {
                 } else {
                     0xf86a_7920
                 }); // STR/LDR X0, [X9, X10, LSL #3]
-                if let Some((null, bounds)) = guard {
+                {
                     let done = self.emit(0);
                     let slow = self.words.len();
                     self.words[null] = enc_cbz(9, null, slow);
