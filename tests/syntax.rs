@@ -110,7 +110,8 @@ fn only_braces_in_code_delimit_an_interpolation() {
         ));
     }
     for source in [
-        r#"f"{1 // }\n + 2}""#,
+        r#"f"{1 // }
+ + 2}""#,
         r#"f"{1 /* } \" // */ + 2}""#,
         r#"f"{1 /* { */ + 2}""#,
     ] {
@@ -727,7 +728,8 @@ second {1 + §)}""#,
         r#"f"abc §{1""#,
         r#"f"文\n{Str.len(\"\\\"}\") + §}""#,
         r#"f"{1 /* } 文 */ + §)}""#,
-        r#"f"{1 // }\n + §}""#,
+        r#"f"{1 // }
+ + §}""#,
         r#"f"§{1 // }""#,
     ] {
         let source = marked.replace('§', "");
@@ -1067,4 +1069,16 @@ fn a_state_tag_cannot_be_read_as_a_builtin_type() {
             parse_module(&format!("module m\n{kind} S {{ Ready }} struct Box<T> {{ x:T }} fn f(x:Box<{ty}>)->S<Ready> {{ new S.Ready {{}} }}")).unwrap();
         }
     }
+}
+
+#[test]
+fn an_escape_cannot_turn_commented_text_into_interpolation_code() {
+    refused(
+        r#"module m
+fn f() -> str { f"{1 // note§\n + 2
+}" }"#,
+        "physical newline",
+    );
+    parse_expr_str(r#"f"{1 /* note\n */ + 2}""#).unwrap();
+    parse_expr_str(r#"f"{\"// note\\n\"}""#).unwrap();
 }

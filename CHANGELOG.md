@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- End `//` comments inside interpolations with a real line break. An escaped `\n` cannot end a comment.
 - Put the module name on the header line, omit empty generic lists and remove receiver type annotations in methods. Rename aliases that hide a primitive type.
 - Use distinct variant names that cannot be read as built-in types in state annotations.
 - Separate an `if … else` statement from a following operator with `;` when any branch has a tail value.

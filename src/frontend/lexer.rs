@@ -586,7 +586,15 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
 }
 
 /// Index of the closing brace in decoded text, or the length if it is missing.
-pub(crate) fn interpolation_end(chars: &[char], mut i: usize) -> usize {
+pub(crate) fn interpolation_end(chars: &[char], i: usize) -> usize {
+    scan_interpolation(chars, i, |_| {})
+}
+
+pub(crate) fn scan_interpolation(
+    chars: &[char],
+    mut i: usize,
+    mut line_comment_end: impl FnMut(usize),
+) -> usize {
     // Only braces in code delimit the hole. Leave all characters in
     // place for the inner lexer, including escapes and comments.
     enum Mode {
@@ -609,7 +617,10 @@ pub(crate) fn interpolation_end(chars: &[char], mut i: usize) -> usize {
                 mode = Mode::LineComment;
                 i += 1;
             }
-            (Mode::LineComment, '\n', _) => mode = Mode::Code,
+            (Mode::LineComment, '\n', _) => {
+                line_comment_end(i);
+                mode = Mode::Code;
+            }
             (Mode::Code, '/', Some('*')) => {
                 mode = Mode::BlockComment;
                 i += 1;

@@ -49,6 +49,7 @@ or a loop with `+`. Floating-point vectors use `v.sum()`.
 ## Literals and guarded patterns
 
 Use underscores only between digits of the same radix. Float literals must be finite.
+Use `/* ... */` for an inline comment in a format hole. A string escape cannot end a line comment there.
 End line comments with LF or CRLF. When comparing with an `i64`, use
 `I64.from_bits(U64.MAX)` for the bit pattern of −1, in either operand order.
 

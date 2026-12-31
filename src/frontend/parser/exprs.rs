@@ -1118,9 +1118,22 @@ impl Parser {
                 }
                 i += 1;
                 let first = i;
-                i = crate::lexer::interpolation_end(&chars, first);
-                let expr_src: String = chars[first..i].iter().collect();
                 let positions = &self.format_positions[&span.start];
+                let mut escaped_end = None;
+                i = crate::lexer::scan_interpolation(&chars, first, |at| {
+                    // Decoding the outer string must not turn commented text into code.
+                    let newline = positions[at];
+                    if newline.end - newline.start > 1 {
+                        escaped_end.get_or_insert(newline);
+                    }
+                });
+                if let Some(span) = escaped_end {
+                    return Err(ParseError {
+                        message: "end an interpolation line comment with a physical newline or use /* ... */".into(),
+                        span,
+                    });
+                }
+                let expr_src: String = chars[first..i].iter().collect();
                 // Inner tokens use UTF-8 byte offsets, while escapes and Unicode
                 // each occupy one decoded character. EOF points at the closing brace.
                 let offsets: Vec<_> = expr_src.char_indices().map(|(n, _)| n).collect();
