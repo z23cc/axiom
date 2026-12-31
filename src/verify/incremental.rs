@@ -1,8 +1,8 @@
 use crate::ast::*;
-use crate::check::{check_module, CheckResult};
+use crate::check::{check_and_link, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
 use crate::smt::{
-    functions_to_prove, verify_pending, with_concrete_types, FnVerification, VerifyStatus,
+    concrete_from_linked, functions_to_prove, verify_pending, FnVerification, VerifyStatus,
 };
 use crate::util::sha256::to_hex;
 use crate::verify::solver::cache_key;
@@ -352,8 +352,8 @@ impl IncrementalDb {
     /// Session checks need the outcome but do not export a copy of the hash tables.
     pub(crate) fn check_in_place(&mut self, m: &Module) -> CheckOutcome {
         self.source = None;
-        let tier0 = check_module(m);
-        let m = &*with_concrete_types(m);
+        let (tier0, linked) = check_and_link(m);
+        let m = &*concrete_from_linked(linked);
         let keys = proof_keys(m);
         let hex_by_name = |pick: fn(&crate::frontend::fn_key::FnKey) -> Digest| {
             keys.iter()
@@ -472,6 +472,23 @@ impl IncrementalDb {
 #[cfg(test)]
 mod current_proofs {
     use super::*;
+
+    #[test]
+    fn proof_inputs_match_independent_linking_even_after_a_type_error() {
+        for (body, invalid) in [("Some(1)", false), ("None", false), ("Some(true)", true)] {
+            let source = format!("module app\nfn f() -> Option<u64> {{ {body} }}\nfn g() -> u64 {{ match f() {{ Some(n) => n, None => 0 }} }}");
+            let m = crate::parser::parse_module(&source).unwrap();
+            let (result, linked) = check_and_link(&m);
+            assert_eq!(result.has_errors(), invalid, "{source}");
+            assert_eq!(
+                concrete_from_linked(linked),
+                crate::smt::with_concrete_types(&m)
+            );
+            let report = IncrementalDb::new().check_incremental(&m);
+            assert_eq!(report.tier0.has_errors(), invalid);
+            assert_eq!(report.verifications.is_empty(), invalid);
+        }
+    }
 
     #[test]
     fn forks_share_certificates_but_not_new_proof_entries() {

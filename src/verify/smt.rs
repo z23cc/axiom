@@ -130,7 +130,10 @@ pub(crate) fn invariant_failure(v: &FnVerification) -> Option<InvariantFailure> 
 /// `m` with stdlib types linked and every generic struct and enum replaced by its instances.
 /// A proof needs the declared type of each field.
 pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
-    let mut concrete = crate::stdlib::with_referenced_stdlib(m);
+    concrete_from_linked(crate::stdlib::with_referenced_stdlib(m))
+}
+
+pub(crate) fn concrete_from_linked(mut concrete: Cow<'_, Module>) -> Cow<'_, Module> {
     let is_extern = |item: &Item| matches!(item, Item::ExternFn(_));
     if concrete.items.iter().any(is_extern) {
         crate::opt::c_abi::resolve_c_signatures(concrete.to_mut());

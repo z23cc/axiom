@@ -138,6 +138,12 @@ struct ClosureCode {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
+    check_and_link(m).0
+}
+
+/// Keep the pre-specialization module for the prover, which uses its own
+/// unknown-type policy when instantiating generic calls.
+pub(crate) fn check_and_link(m: &Module) -> (CheckResult, Cow<'_, Module>) {
     let shadows = patterns::shadowed_bindings(m);
     let (linked, shorthand) = crate::stdlib::linked_with_diagnostics(m);
     let unknown_types = signatures::check(&linked);
@@ -162,7 +168,7 @@ pub fn check_module(m: &Module) -> CheckResult {
         .extend(crate::opt::contracts::changed_elements(&linked));
     res.diagnostics.extend(impls::duplicate_impls(&linked));
     res.diagnostics.extend(conditions::circular_conditions(m));
-    res
+    (res, linked)
 }
 
 fn check_effect_names(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
