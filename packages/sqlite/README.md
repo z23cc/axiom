@@ -1,10 +1,16 @@
 # SQLite via sqlite3
 
+Use [axsqlite_prepare and axsqlite_begin](../postgres/typed-rows.md) for reusable
+parameterized statements, typed multi-row results and explicit transactions.
+See the [native Axiom example](typed_example/src/main.ax).
+
+## Single-call queries
+
 See [the consumer](example/src/main.ax) and its path dependency manifest.
 Compile sqlite.c with SQLite development headers and link sqlite3.
 Run `AXIOM=/absolute/path/to/axiom bash packages/sqlite/verify.sh` from
 the repository root for binding, package, C and native consumer checks
-against real SQLite. The adapter shares pool.h and result.h with postgres.
+against real SQLite. The adapter shares the pool, statement and result headers with postgres.
 
 `axsqlite_open(path, size)` opens or creates a read/write database. Use
 size 1 for memory and temporary databases, including SQLite file URIs.
@@ -25,7 +31,7 @@ Calls are synchronous and require `uses { Ffi }`. Inspect sanitized
 results and treat database content as untrusted. String inputs stop at NUL.
 Open returns a positive i32 pool ID. Each driver supports one pool of 1–32
 connections per process, opened together and borrowed round-robin under a
-mutex. Operations release their slot automatically. `axsqlite_close(pool)`
+mutex. The rows and scalar calls release their slot automatically. `axsqlite_close(pool)`
 returns 0 on success. After a connection failure, close and reopen the pool.
 Operations are never replayed automatically.
 
