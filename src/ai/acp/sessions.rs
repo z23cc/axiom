@@ -51,7 +51,7 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     add(
         "flush",
         "Write the committed workspace back to disk.",
-        json!({}),
+        json!({"expected_head":uint64}),
         &[],
     );
     add(
@@ -150,7 +150,7 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
     add(
         "add_fn",
         "Append one entry function as the only edit. Independent add_fn drafts can replay over each other.",
-        json!({"session":string,"code":string}),
+        json!({"session":string,"code":string,"normalize":{"type":"boolean"}}),
         &["session","code"],
     );
     let declarations = ["add_fn", "remove_fn", "add_test", "remove_test"];

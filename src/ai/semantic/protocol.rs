@@ -432,6 +432,20 @@ fn commit_error(err: CommitError) -> Value {
     }
 }
 
+fn normalize_edits(edits: &mut [Replacement]) -> Result<(), String> {
+    for edit in edits {
+        let (code, body) = match edit {
+            Replacement::Body { code, .. } => (code, true),
+            Replacement::Declaration(
+                Declaration::AddFn { code, .. } | Declaration::AddTest { code, .. },
+            ) => (code, false),
+            _ => continue,
+        };
+        *code = super::normalize(code, body)?;
+    }
+    Ok(())
+}
+
 fn normalized(code: &str, body: bool) -> Result<String, Value> {
     super::normalize(code, body).map_err(|e| error("rejected", e))
 }
@@ -471,15 +485,7 @@ impl Sessions {
         normalize: bool,
     ) -> Result<Value, Value> {
         if normalize {
-            for edit in &mut edits {
-                match edit {
-                    Replacement::Body { code, .. } => *code = normalized(code, true)?,
-                    Replacement::Declaration(
-                        Declaration::AddFn { code, .. } | Declaration::AddTest { code, .. },
-                    ) => *code = normalized(code, false)?,
-                    _ => {}
-                }
-            }
+            normalize_edits(&mut edits).map_err(|e| error("rejected", e))?;
         }
         let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
         tx.edit_items(edits).map_err(|e| error("rejected", e))?;
@@ -858,16 +864,7 @@ fn edit_and_verify(
 ) -> Result<Value, Value> {
     let rejected =
         |message: String| error("rejected", message.chars().take(1024).collect::<String>());
-    for edit in &mut edits {
-        let (code, body) = match edit {
-            Replacement::Body { code, .. } => (code, true),
-            Replacement::Declaration(
-                Declaration::AddFn { code, .. } | Declaration::AddTest { code, .. },
-            ) => (code, false),
-            _ => continue,
-        };
-        *code = super::normalize(code, body).map_err(rejected)?;
-    }
+    normalize_edits(&mut edits).map_err(rejected)?;
     let mut candidate = tx.clone();
     candidate.edit_items(edits).map_err(rejected)?;
     workspace.rebase(&mut candidate).map_err(commit_error)?;

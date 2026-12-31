@@ -51,6 +51,7 @@ fn draft() -> McpState {
 }
 
 fn assert_linked_entry(state: &mut McpState, mut input: Value) {
+    input["compact"] = json!(false);
     let check = ok(state, "axiom_check", &input);
     assert_eq!(check["status"], "OK", "{check}");
     assert!(
@@ -66,6 +67,7 @@ fn assert_linked_entry(state: &mut McpState, mut input: Value) {
     assert_eq!(tests["passed"], 1, "{tests}");
     assert_eq!(tests["failed"], 0, "{tests}");
 
+    input.as_object_mut().unwrap().remove("compact");
     let perf = ok(state, "axiom_perf_explain", &input);
     assert!(
         perf["functions"]
