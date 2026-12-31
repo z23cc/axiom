@@ -22,7 +22,7 @@ impl Checker<'_> {
         in_contract: bool,
     ) -> Vec<TypeExpr> {
         let elem = vec_elem_ty(vec_ty);
-        let op = builtins::lookup(vec_ty, method, false);
+        let op = self.types.instance_op(vec_ty, method);
         let mut types = Vec::new();
         for (nth, a) in args.iter().enumerate() {
             let elem = elem.as_ref().filter(|_| vec_elem_arg(method) == Some(nth));
@@ -251,7 +251,7 @@ impl Checker<'_> {
         f: &FnDef,
         span: Span,
     ) -> bool {
-        if let Some(op) = builtins::lookup(owner, method, false) {
+        if let Some(op) = self.types.instance_op(owner, method) {
             self.check_op(op, count, 0, f, span);
             // `set`, `remove` and `clear` drop values of a map.
             if op.mutates && op.name != "reserve" {

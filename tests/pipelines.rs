@@ -60,6 +60,8 @@ fn a_pipeline_over_numbers_below_zero_is_signed() {
         ("i64", "(-2..7).map(|x| x * 2).sum()", "36"),
         ("i64", "(-9..0).filter(|x| x % 2 == 0).sum()", "-20"),
         ("i64", "(-3..0).sum()", "-6"),
+        ("i64", "let v = (-2..3).collect(); v.get(0)", "-2"),
+        ("i64", "let v = (-2..3).map(|x| x * 2); v.get(0)", "-4"),
         ("i64", "(3..-2).map(|x| x).sum()", "0"),
         ("u64", "(-2..3).count()", "5"),
         ("u64", "(-2..3).filter(|x| x < 0).count()", "2"),
@@ -280,8 +282,6 @@ fn a_contract_can_have_a_signed_pipeline() {
 #[test]
 fn a_pipeline_with_the_wrong_types_is_refused() {
     let messages = [
-        ("let v = (-2..3).collect(); v.len()", "holds u64"),
-        ("let v = (-2..3).map(|x| x * 2); v.len()", "holds u64"),
         ("[1, 2].map(|x| 1.5).len()", "holds u64"),
         ("(0.5..4.5).count()", "bounds of a range"),
         (

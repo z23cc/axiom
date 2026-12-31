@@ -5,7 +5,9 @@
 use super::captures::{keep_values, needs_function, LastChanges};
 use super::*;
 use crate::opt::operands::is_constant;
-use crate::verify::expr_ty::{is_pipeline_method, pipeline_elem_ty, DeclaredTypes, VarTy};
+use crate::verify::expr_ty::{
+    is_pipeline_method, pipeline_elem_ty, word_elem, DeclaredTypes, VarTy,
+};
 
 type Vars<'v> = &'v dyn Fn(&str) -> VarTy;
 
@@ -124,7 +126,7 @@ impl Pipeline {
         made: &mut Vec<Stmt>,
     ) -> Option<Self> {
         let Builder { types, vars, .. } = *builder;
-        let elem = || pipeline_elem_ty(types.resolve(&types.expr_ty(e, vars)?));
+        let elem = || pipeline_elem_ty(&types.without_aliases(&types.expr_ty(e, vars)?));
         if let Some((receiver, method @ ("map" | "filter"), [step])) = method_call(e) {
             let mut pipeline = Self::of(&receiver, later, builder, made)?;
             let ([param], mut body) = builder.step(&step.expr, later, made)?;
@@ -460,7 +462,7 @@ pub(super) fn typed_pipeline(
             pipeline.into_loop(step)
         }
         // A statement: nothing keeps the values.
-        _ if pipeline_elem_ty(&ty) != Some(TypeExpr::U64) => {
+        _ if !pipeline_elem_ty(&ty).as_ref().is_some_and(word_elem) => {
             let ignore =
                 |value, _: &TypeExpr| block(vec![Stmt::ExprStmt { expr: value, span }], span);
             run.push(pipeline.into_loop(ignore));
@@ -478,8 +480,8 @@ pub(super) fn typed_pipeline(
                 block(vec![Stmt::ExprStmt { expr, span }], span)
             };
             let ctor = match pipeline.len() {
-                Some(len) => call("Vec", "with_capacity", Some(len)),
-                None => call("Vec", "new", None),
+                Some(len) => call(&ty.display(), "with_capacity", Some(len)),
+                None => call(&ty.display(), "new", None),
             };
             run.push(let_var(&name, &ty, ctor));
             pipeline.into_loop(push)

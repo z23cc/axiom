@@ -1,6 +1,6 @@
 //! Language operations implemented directly by the engines. Linked libraries use their own declarations.
 use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
-use super::expr_ty::{map_elem_vec_ty, vec_elem_ty};
+use super::expr_ty::{map_elem_vec_ty, vec_elem_ty, word_vec_elem};
 use crate::ast::{Item, Module, TypeExpr};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -36,6 +36,7 @@ impl Op {
             };
         }
         match self.ret {
+            "Vec<T>" => TypeExpr::Named(receiver.into()),
             "Key<Row>" => TypeExpr::Key(receiver.into()),
             "T" => vec_elem_ty(receiver)
                 .or_else(|| parse_channel_elem_ty(receiver))
@@ -57,7 +58,7 @@ impl Op {
     /// The type of the argument `nth`, if it is the same for each receiver.
     pub(crate) fn param_ty(&self, nth: usize) -> Option<TypeExpr> {
         let name = self.params.get(nth)?.trim_end_matches('?');
-        let depends = matches!(name, "K" | "V" | "T" | "Fn" | "Column" | "GpuFn");
+        let depends = matches!(name, "K" | "V" | "T" | "A" | "Fn" | "Column" | "GpuFn");
         (!depends && !name.ends_with("...")).then(|| TypeExpr::parse(name))
     }
 
@@ -80,7 +81,7 @@ fn family(owner: &str, module: bool) -> &str {
     if owner.ends_with('>') {
         if let Some((base, _)) = owner.split_once('<') {
             match base {
-                "Vec" if module || owner == "Vec<u64>" => return "Vec",
+                "Vec" if module || word_vec_elem(owner).is_some() => return "Vec",
                 "Vec" if !matches!(owner, "Vec<u8>" | "Vec<f32>" | "Vec<f64>" | "Vec<str>") => {
                     return "Vec<T>"
                 }
@@ -103,6 +104,9 @@ static BY_NAME: LazyLock<HashMap<(bool, &str, &str), &Op>> = LazyLock::new(|| {
 fn is_offered(op: &Op, owner: &str, family: &str) -> bool {
     if op.module && op.owner == "Vec" && op.name == "zeroed" {
         return matches!(owner, "Vec" | "Vec<u64>" | "Vec<u8>");
+    }
+    if !op.module && family == "Vec" && matches!(op.name, "wrapping_sum" | "find") {
+        return word_vec_elem(owner).is_some_and(|ty| ty.is_numeric());
     }
     !op.name.starts_with("__") && (!op.module || owner == family || op.ret == family)
 }
@@ -262,24 +266,24 @@ pub const OPS: &[Op] = &[
     op!(module "Vec", "with_capacity_u8", ["u64"], "Vec<u8>", "", false, "Create a byte vector with the given capacity."),
     op!(module "Vec", "new_f32", [], "Vec<f32>", "", false, "Create an empty vector of single-precision values."),
     op!(module "Vec", "with_capacity_f32", ["u64"], "Vec<f32>", "", false, "Create a single-precision vector with the given capacity."),
-    op!(instance "Vec", "push", ["u64"], "unit", "", true, "Append one element."),
-    op!(instance "Vec", "get", ["u64"], "u64", "", false, "Read the element at an index."),
-    op!(instance "Vec", "set", ["u64", "u64"], "unit", "", true, "Replace the element at an index."),
+    op!(instance "Vec", "push", ["T"], "unit", "", true, "Append one element."),
+    op!(instance "Vec", "get", ["u64"], "T", "", false, "Read the element at an index."),
+    op!(instance "Vec", "set", ["u64", "T"], "unit", "", true, "Replace the element at an index."),
     op!(instance "Vec", "len", [], "u64", "", false, "Return the number of elements."),
     op!(instance "Vec", "reserve", ["u64"], "unit", "", true, "Reserve storage for elements."),
-    op!(instance "Vec", "pop", [], "u64", "", true, "Remove and return the last element, or zero if empty."),
+    op!(instance "Vec", "pop", [], "T", "", true, "Remove and return the last element, or zero if empty."),
     op!(instance "Vec", "sort", [], "unit", "", true, "Sort the elements in ascending order."),
     op!(instance "Vec", "reverse", [], "unit", "", true, "Reverse the elements in place."),
     op!(instance "Vec", "clear", [], "unit", "", true, "Remove all elements."),
-    op!(instance "Vec", "contains", ["u64"], "bool", "", false, "Check whether the vector contains the given value."),
-    op!(instance "Vec", "slice", ["u64", "u64"], "Vec", "", false, "Copy elements from the start index up to the exclusive end."),
-    op!(instance "Vec", "wrapping_sum", [], "u64", "", false, "Sum the elements modulo 2^64."),
+    op!(instance "Vec", "contains", ["T"], "bool", "", false, "Check whether the vector contains the given value."),
+    op!(instance "Vec", "slice", ["u64", "u64"], "Vec<T>", "", false, "Copy elements from the start index up to the exclusive end."),
+    op!(instance "Vec", "wrapping_sum", [], "T", "", false, "Sum the elements modulo 2^64."),
     op!(instance "Vec", "bytes", [], "u64", "", false, "Return the byte size of the stored elements."),
-    op!(instance "Vec", "map", ["Fn"], "Vec", "", false, "Apply a function to each element and collect the results."),
-    op!(instance "Vec", "filter", ["Fn"], "Vec", "", false, "Keep the elements that satisfy a predicate."),
-    op!(instance "Vec", "fold", ["u64", "Fn"], "u64", "", false, "Combine the elements with an initial accumulator."),
+    op!(instance "Vec", "map", ["Fn"], "Vec<U>", "", false, "Apply a function to each element and collect the results."),
+    op!(instance "Vec", "filter", ["Fn"], "Vec<T>", "", false, "Keep the elements that satisfy a predicate."),
+    op!(instance "Vec", "fold", ["A", "Fn"], "A", "", false, "Combine the elements with an initial accumulator."),
     op!(instance "Vec", "count", [], "u64", "", false, "Count the elements in the sequence."),
-    op!(instance "Vec", "collect", [], "Vec", "", false, "Collect the sequence into a new vector."),
+    op!(instance "Vec", "collect", [], "Vec<T>", "", false, "Collect the sequence into a new vector."),
     op!(instance "Vec", "any", ["Fn"], "bool", "", false, "Check whether any element satisfies a predicate."),
     op!(instance "Vec", "all", ["Fn"], "bool", "", false, "Check whether every element satisfies a predicate."),
     op!(instance "Vec", "find", ["Fn"], "i64", "", false, "Return the first matching value or -1 if none matches."),

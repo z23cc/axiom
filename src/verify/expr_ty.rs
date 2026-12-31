@@ -182,24 +182,37 @@ pub(crate) fn range_var_ty(start: &TypeExpr, end: &TypeExpr) -> TypeExpr {
 
 const PIPELINE: &str = "pipeline of ";
 
-/// The type of a range, or of what `map` and `filter` make of one, that gives values of type
-/// `elem`. A `Vec` can keep these values if they are `u64`, and it keeps a key as its number and
-/// `()` as 0. Any other pipeline is only a loop, so its type has a name that a program cannot
-/// write.
-pub(crate) fn pipeline_ty(elem: &TypeExpr) -> TypeExpr {
-    TypeExpr::Named(match elem {
-        TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::Unit => "Vec".into(),
-        elem => format!("{PIPELINE}{}", elem.display()),
-    })
+/// These elements have a full integer lane and need no destructor.
+pub(crate) fn word_elem(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_)
+    )
 }
 
-/// The type of the values that a pipeline of type `ty` gives.
-pub(crate) fn pipeline_elem_ty(ty: &TypeExpr) -> Option<TypeExpr> {
-    match ty {
-        TypeExpr::Named(n) if n == "Vec" => Some(TypeExpr::U64),
-        TypeExpr::Named(n) => n.strip_prefix(PIPELINE).map(TypeExpr::parse),
-        _ => None,
+/// Packed vectors widen on load, but do not have the layout of a word vector.
+pub(crate) fn word_vec_elem(name: &str) -> Option<TypeExpr> {
+    if name == "Vec<u8>" {
+        return None;
     }
+    vec_elem_ty(name).filter(word_elem)
+}
+
+/// A pipeline materializes into a vector of its output type. Other values
+/// can still flow between stages of a loop. Unit occupies a zero word.
+pub(crate) fn pipeline_ty(elem: &TypeExpr) -> TypeExpr {
+    match elem {
+        TypeExpr::Unit => TypeExpr::Named("Vec".into()),
+        elem if word_elem(elem) => map_elem_vec_ty(elem),
+        elem => TypeExpr::Named(format!("{PIPELINE}{}", elem.display())),
+    }
+}
+
+pub(crate) fn pipeline_elem_ty(ty: &TypeExpr) -> Option<TypeExpr> {
+    let TypeExpr::Named(n) = ty else { return None };
+    n.strip_prefix(PIPELINE)
+        .map(TypeExpr::parse)
+        .or_else(|| word_vec_elem(n))
 }
 
 pub(crate) fn is_pipeline_method(method: &str) -> bool {
@@ -687,6 +700,24 @@ impl DeclaredTypes {
         self.typer(outer).expr(e)
     }
 
+    /// Choose operations by storage, but instantiate the signature on the
+    /// declared receiver so that reads and slices retain its refinements.
+    pub(crate) fn instance_op(
+        &self,
+        owner: &str,
+        method: &str,
+    ) -> Option<&'static super::builtins::Op> {
+        let lookup = |n: &str| super::builtins::lookup(n, method, false);
+        lookup(owner).or_else(|| {
+            let elem = vec_elem_ty(owner)?;
+            let base = self.without_aliases(&elem);
+            if base == elem || !word_elem(&base) {
+                return None;
+            }
+            lookup(&map_elem_vec_ty(&base).display())
+        })
+    }
+
     /// A word pipeline and a materialized vector both have type Vec. A checked
     /// sum needs a range or a pipeline step, even if a user method is named map.
     pub(crate) fn pipeline_method_elem(
@@ -696,7 +727,7 @@ impl DeclaredTypes {
         method: &str,
         outer: &dyn Fn(&str) -> VarTy,
     ) -> Option<TypeExpr> {
-        let elem = pipeline_elem_ty(ty)?;
+        let elem = pipeline_elem_ty(&self.without_aliases(ty))?;
         if method == "sum" {
             let source = match receiver? {
                 Expr::MethodCall {
@@ -712,7 +743,7 @@ impl DeclaredTypes {
                 }
                 _ => return None,
             };
-            pipeline_elem_ty(self.resolve(&source))?;
+            pipeline_elem_ty(&self.without_aliases(&source))?;
         }
         is_pipeline_method(method).then_some(elem)
     }
@@ -1411,7 +1442,9 @@ impl<'e> Typer<'_, 'e> {
             _ => return None,
         };
         let receiver = types.resolve(&receiver).clone();
-        if let Some(elem) = pipeline_elem_ty(&receiver).filter(|_| is_pipeline_method(method)) {
+        if let Some(elem) = pipeline_elem_ty(&types.without_aliases(&receiver))
+            .filter(|_| is_pipeline_method(method))
+        {
             return Some(match args.as_slice() {
                 [_] => vec![Some(vec![Some(elem)])],
                 [_, _] => {
@@ -1464,7 +1497,9 @@ impl<'e> Typer<'_, 'e> {
             return self.pipeline_method(elem, method, args);
         }
         if let TypeExpr::Named(owner) = resolved {
-            if let Some(ret) = lowered_method_ty(owner, method) {
+            if let Some(ret) = lowered_method_ty(owner, method)
+                .or_else(|| types.instance_op(owner, method).map(|op| op.result(owner)))
+            {
                 let gets: Vec<_> = args
                     .first()
                     .and_then(|a| self.expr(&a.expr))

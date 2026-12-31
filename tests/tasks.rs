@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ALL, ENGINES};
+use engines::{runs, ALL, ENGINES};
 use support::cli;
 
 const REC: &str = "module m
@@ -326,16 +326,6 @@ fn a_loop_with_a_spawn_reads_the_elements_from_before_the_loop() {
          }",
         ALL,
         "2242",
-    );
-}
-
-/// The compiler makes a `slice` for a loop that sets elements of its vector. Programs cannot.
-#[test]
-fn a_vector_of_i64_has_no_slice() {
-    refused(
-        "module m
-         fn main() -> u64 { let mut v = Vec<i64>.new(); v.push(-8); let w = v.slice(0, 1); 1 }",
-        "UNKNOWN_METHOD",
     );
 }
 

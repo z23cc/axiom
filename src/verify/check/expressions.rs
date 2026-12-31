@@ -95,7 +95,11 @@ impl Checker<'_> {
                 }
             }
         }
-        match container_method_ty(container, method) {
+        match self
+            .types
+            .instance_op(container, method)
+            .map(|op| op.result(container))
+        {
             None => self.unknown_method(container, method, sym, span),
             // What a contract says does not get into the program.
             Some(ret) if self.in_contract => ret,

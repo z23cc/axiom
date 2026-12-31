@@ -50,14 +50,15 @@ impl Checker<'_> {
         let ty = self.check_expr_or_pipeline(e, f, active_tier, env, expected, in_contract);
         self.check_dropped(e, &ty, f, env);
         match pipeline_elem_ty(&ty) {
-            None | Some(TypeExpr::U64) => ty,
+            None => ty,
+            Some(elem) if crate::verify::expr_ty::word_elem(&elem) => ty,
             Some(elem) => {
                 let elem = elem.display();
                 self.error(
                     "TYPE_MISMATCH",
                     &f.name,
                     e.span(),
-                    format!("a `Vec` made by a pipeline holds u64, but this one gives {elem}"),
+                    format!("a `Vec` made by a pipeline holds u64, i64, bool or a key, but this one gives {elem}"),
                     vec!["end the pipeline with `sum`, `count`, `fold` or a `for` loop".into()],
                 );
                 pipeline_ty(&TypeExpr::U64)
@@ -111,10 +112,10 @@ impl Checker<'_> {
                             "`{method}` needs a closure that returns bool, but this one returns {ret}"
                         ))
                     }
-                    _ if method == "find" && !self.type_assignable(elem, &TypeExpr::I64) => {
+                    _ if method == "find" && !matches!(elem, TypeExpr::U64 | TypeExpr::I64) => {
                         let elem = elem.display();
                         Some(format!(
-                            "`find` gives an i64, but this pipeline gives {elem}"
+                            "`find` gives an i64, but this pipeline gives {elem}. Use `any` or `filter` instead"
                         ))
                     }
                     _ => None,
