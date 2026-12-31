@@ -1,4 +1,4 @@
-//! Interpreter vector slices and arena-backed vector growth.
+//! Interpreter vector slices, iteration snapshots and arena-backed vector growth.
 use axiom::jit_rt::*;
 use axiom::parser::parse_module;
 use axiom::runtime::Interpreter;
@@ -67,6 +67,62 @@ fn tail_growth_and_slab_fallback_preserve_all_element_widths() {
         }
         axiom_arena_exit();
     }
+}
+
+#[test]
+fn alias_writes_change_the_live_vector_but_preserve_iteration_values_and_length() {
+    let source = r#"module alias_writes
+        fn main() -> u64 {
+            let values = [1, 2, 3];
+            let mut alias = values;
+            let mut seen = 0;
+            for item in values {
+                if item == 1 {
+                    alias.set(1, 8);
+                    alias.push(4);
+                    if values.get(1) != 8 || values.len() != 4 { return 0; }
+                }
+                seen = seen * 10 + item;
+            }
+            if values.get(1) != 8 || values.get(3) != 4 { return 0; }
+            seen
+        }"#;
+    let module = parse_module(source).unwrap();
+    let result = Interpreter::new(&module, 1)
+        .call_fn("main", &mut [])
+        .unwrap();
+    assert_eq!(result.as_i128(), Some(123));
+}
+
+#[test]
+fn nested_loops_snapshot_the_same_vector_at_each_loop_entry() {
+    let source = r#"module nested_snapshots
+        fn main() -> u64 {
+            let mut values = [1, 2, 3];
+            let mut outer = 0;
+            let mut inner = 0;
+            for x in values {
+                outer = outer * 10 + x;
+                if x == 1 {
+                    values.set(1, 4);
+                    for y in values {
+                        inner = inner * 10 + y;
+                        if y == 1 {
+                            values.clear();
+                            values.push(9);
+                        }
+                    }
+                }
+            }
+            if inner != 143 { return 1; }
+            if values.len() != 1 || values.get(0) != 9 { return 2; }
+            outer
+        }"#;
+    let module = parse_module(source).unwrap();
+    let result = Interpreter::new(&module, 1)
+        .call_fn("main", &mut [])
+        .unwrap();
+    assert_eq!(result.as_i128(), Some(123));
 }
 
 #[test]
