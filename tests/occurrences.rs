@@ -105,3 +105,25 @@ fn unknown_counts_cannot_disappear_from_entry_conditions() {
         ensures |r| { r == 1 } { 1 }";
     assert_ne!(status(source), VerifyStatus::Proven);
 }
+
+#[test]
+fn empty_prefix_is_only_a_refutation_search() {
+    let strict = COUNT.replace("r <= v.len()", "r < v.len()");
+    assert_eq!(status(&strict), VerifyStatus::ProofFailed);
+    let nonempty = strict.replace("ensures", "requires { v.len() > 0 } ensures");
+    assert_eq!(status(&nonempty), VerifyStatus::FallbackSim);
+    // Satisfied on the empty vector, false on [key].
+    assert_eq!(
+        status(&COUNT.replace("r <= v.len()", "r == 0")),
+        VerifyStatus::FallbackSim
+    );
+
+    let src = format!("pure module occurrences\n{strict}\nfn replay() -> u64 {{ let mut v = Vec.new(); v.push(1); v.clear(); f(v,0) }}");
+    let report = analyze_source(&src).unwrap();
+    assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+    let module = axiom::parser::parse_module(&src).unwrap();
+    assert!(matches!(
+        axiom::runtime::Interpreter::new(&module, 0).call_fn("replay", &mut []),
+        Err(axiom::runtime::RuntimeFault::EnsuresViolated(_))
+    ));
+}

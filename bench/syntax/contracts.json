@@ -419,7 +419,7 @@
     "source": "pure module filter_count\nfn keep(take v: Vec<u64>, key: u64) -> Vec<u64>\n    ensures |r| { r.filter(|x| x == key).count() < r.len() }\n{\n    v\n}\n",
     "valid": false,
     "note": "For v = [7] and key = 7, the count and length are both 1, violating the strict bound.",
-    "status": "FALLBACK_SIM",
+    "status": "PROOF_FAILED",
     "replay": "let mut v = Vec.new(); v.push(7); keep(take v, 7)"
   },
   {

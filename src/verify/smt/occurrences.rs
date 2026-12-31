@@ -4,10 +4,33 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Occurrences {
     stores: HashMap<String, (String, String, String)>,
-    roots: HashMap<(String, String, String), String>,
+    roots: std::collections::BTreeMap<(String, String, String), String>,
 }
 
 impl Symbols {
+    // Every abstract root is guarded by prefix > 0. With all prefixes
+    // empty the abstract terms are dead, so SAT is a real refutation.
+    // UNSAT here says nothing about the original unrestricted obligation.
+    pub(super) fn empty_prefix_witness(&self, ob: &Obligation) -> Option<Z3Outcome> {
+        let roots = &self.occurrences.roots;
+        if roots.is_empty()
+            || self
+                .list
+                .iter()
+                .any(|s| s.untracked && !roots.values().any(|v| v == &s.name))
+        {
+            return None;
+        }
+        let mut restricted = ob.clone();
+        for (_, prefix, _) in roots.keys() {
+            restricted.path_conds.push(format!("(= {prefix} 0)"));
+        }
+        match check_obligation_with_z3(self, &restricted) {
+            sat @ Z3Outcome::Sat(_) => Some(sat),
+            _ => None,
+        }
+    }
+
     pub(super) fn vector_store(&mut self, arr: String, at: &str, word: String) -> String {
         let result = self.short(INT_ARRAY, format!("(store {arr} {at} {word})"));
         self.occurrences

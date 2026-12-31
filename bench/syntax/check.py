@@ -79,7 +79,7 @@ def check(binary, path, case, row):
             info,
         )
         decisive = "PROVEN" if case["valid"] else "PROOF_FAILED"
-        require(actual == decisive or actual == case["status"] == "FALLBACK_SIM", proof)
+        require(actual == decisive == case["status"], proof)
         if actual == "PROVEN":
             require(
                 proc.returncode == 0

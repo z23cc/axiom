@@ -17,9 +17,11 @@ not percentages of the language or its possible programs.
   Warnings are reported separately. Two typed holes are checked for name and expected type but not run.
 * contracts.json has 32 adjacent pairs of true and false postconditions.
   A proof needs nonzero, fully discharged SMT obligations. A refutation
-  requires a violated postcondition. The status field records the baseline.
-  A known fallback may become decisive in the correct direction. An unknown
-  result never contributes to the proved or refuted count.
+  requires a violated postcondition. All 32 pairs now require decisive
+  results. For an abstract occurrence count, an additional query can
+  restrict every unknown prefix length to zero. A satisfying model then
+  refutes the claim exactly. An unsatisfiable restricted query cannot
+  prove the unrestricted claim.
 * execution.json adds 36 combinations. Each executable example here and in
   frontend.json has an independently specified integer answer. The interpreter
   and JIT must each return it. Four specific JIT diagnostics are recorded as

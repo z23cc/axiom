@@ -686,7 +686,19 @@ fn verify_fn(
 
     for (ob, result) in builder.obligations.iter().zip(outcomes) {
         let outcome = result.unwrap_or_else(|| check_obligation_with_z3(&builder.symbols, ob));
-        match outcome {
+        let abstract_model =
+            matches!(outcome, Z3Outcome::Sat(_)) && builder.symbols.depends_on_untracked(ob);
+        let exact = if abstract_model
+            && knows_entry
+            && builder.knows_fields
+            && ob.fault_kind == "postcondition_violated"
+        {
+            builder.symbols.empty_prefix_witness(ob)
+        } else {
+            None
+        };
+        let unresolved = abstract_model && exact.is_none();
+        match exact.unwrap_or(outcome) {
             Z3Outcome::Unsat => {
                 proven += 1;
             }
@@ -700,7 +712,7 @@ fn verify_fn(
                     )
                 });
             }
-            Z3Outcome::Sat(_) if builder.symbols.depends_on_untracked(ob) => {
+            Z3Outcome::Sat(_) if unresolved => {
                 first_fallback.get_or_insert_with(|| {
                     format!(
                         "`{}` depends on a value that a proof does not follow, such as the result \

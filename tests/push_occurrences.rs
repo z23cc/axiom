@@ -62,10 +62,23 @@ fn overwriting_the_appended_slot_counts_only_its_last_value() {
         v
     }";
     check(append, VerifyStatus::Proven);
-    check(
-        &append.replace("v.set(n, key);", ""),
-        VerifyStatus::FallbackSim,
-    );
+    let broken = append.replace("v.set(n, key);", "");
+    let source = format!("pure module push_counts\n{broken}");
+    let report = analyze_source(&source).unwrap();
+    assert!(!report.tier0.has_errors());
+    let proof = &report.tier1[0];
+    assert_eq!(proof.status, VerifyStatus::ProofFailed);
+    let witness = proof.counterexample.as_ref().unwrap();
+    assert_eq!(witness.fault, "postcondition_violated");
+    assert_eq!(witness.values["v.len"], "0");
+    let key = witness.values["key"].parse::<u64>().unwrap();
+    assert_ne!(key, 0);
+    let replay = format!("{source}\nfn replay() -> u64 {{ let mut v: Vec<u64> = Vec.new(); append(take v, {key}); 0 }}");
+    let module = axiom::parser::parse_module(&replay).unwrap();
+    assert!(matches!(
+        axiom::runtime::Interpreter::new(&module, 0).call_fn("replay", &mut []),
+        Err(axiom::runtime::RuntimeFault::EnsuresViolated(_))
+    ));
     check(
         &append.replace("v.set(n,", "v.set(n + 1,"),
         VerifyStatus::ProofFailed,
