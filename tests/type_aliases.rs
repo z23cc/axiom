@@ -857,43 +857,119 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
 }
 
 #[test]
-fn uncontracted_mut_field_borrow_and_gpu_table_apply_on_refined_types_fall_back() {
+fn a_mut_borrow_of_a_refined_field_without_a_contract_fails_its_proof() {
     use axiom::smt::{verify_module, VerifyStatus};
 
-    for (source, name, expected, fault) in [
-        (
-            "module m
-             type Positive = u64 where self > 0;
-             struct P { a: Positive, b: u64 }
-             fn bump(mut x: u64) { x = 0; }
-             fn reset(mut p: P) { bump(mut p.a); }",
-            "reset",
-            VerifyStatus::ProofFailed,
-            Some("refinement_violated(Positive)"),
-        ),
-        (
-            "module m
-             type Positive = u64 where self > 0;
-             table T { a: Positive, b: u64 }
-             @gpu fn zero(x: u64) -> u64 { 0 }
-             fn wipe() uses { T } { T.gpu_apply(a, zero); }",
-            "wipe",
-            VerifyStatus::FallbackSim,
-            None,
-        ),
-    ] {
-        let m = parse_module(source).unwrap();
-        let check = check_module(&m);
-        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
-        let v = verify_module(&m)
-            .into_iter()
-            .find(|r| r.fn_name == name)
-            .unwrap();
-        assert_eq!(v.status, expected, "{name}: {v:?}");
-        if let Some(fault) = fault {
-            assert_eq!(v.counterexample.unwrap().fault, fault);
+    let m = parse_module(
+        "module m
+         type Positive = u64 where self > 0;
+         struct P { a: Positive, b: u64 }
+         fn bump(mut x: u64) { x = 0; }
+         fn reset(mut p: P) { bump(mut p.a); }",
+    )
+    .unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    let found = verify_module(&m);
+    let v = found.iter().find(|r| r.fn_name == "reset").unwrap();
+    assert_eq!(v.status, VerifyStatus::ProofFailed, "{v:?}");
+    let fault = &v.counterexample.as_ref().unwrap().fault;
+    assert_eq!(fault, "refinement_violated(Positive)");
+}
+
+/// The errors of `T.call`, where the columns of `T` are `c` of type `ty` and `d: u64`.
+fn column_errors(ty: &str, call: &str) -> Vec<(String, String)> {
+    let source = format!(
+        "module m
+         type Pct = u64 where self <= 100;
+         type Low = Pct;
+         type Lower = Low;
+         type Word = u64;
+         struct Pair {{ a: u64, b: u64 }}
+         table T {{ c: {ty}, d: u64 }}
+         @gpu fn same(x: u64) -> u64 {{ x }}
+         @gpu fn first(x: u64, y: u64) -> u64 {{ x }}
+         fn f() uses {{ T }} {{ T.{call}; }}"
+    );
+    let check = check_module(&parse_module(&source).unwrap());
+    let errors = check.diagnostics.into_iter();
+    let errors = errors.filter(|d| d.severity == "ERROR");
+    errors.map(|d| (d.code.to_string(), d.message)).collect()
+}
+
+#[test]
+fn a_write_to_a_whole_column_with_a_condition_is_refused() {
+    let writes = |column: &str, other: &str| {
+        [
+            format!("add_all({column}, 1)"),
+            format!("map_gpu({column}, 2, 5)"),
+            format!("map_reduce_sum_gpu({column}, 1, 5)"),
+            format!("gpu_apply({column}, same)"),
+            format!("gpu_apply2({column}, {other}, first)"),
+        ]
+    };
+    let refused = |ty: &str, call: &str| {
+        let errors = column_errors(ty, call);
+        let [(code, message)] = &errors[..] else {
+            panic!("{ty}: {call}: {errors:?}");
+        };
+        assert_eq!(code, "UNCHECKED_COLUMN_WRITE", "{ty}: {call}: {message}");
+        assert!(message.contains("to column 'c'"), "{ty}: {call}: {message}");
+    };
+    for ty in ["Pct", "Lower"] {
+        for call in writes("c", "d") {
+            refused(ty, &call);
+        }
+        // They write to the other column, and `sum` to none.
+        for call in writes("d", "c")
+            .iter()
+            .map(String::as_str)
+            .chain(["sum(c)"])
+        {
+            assert_eq!(column_errors(ty, call), [], "{ty}: {call}");
         }
     }
+    // It writes to every column.
+    for ty in ["Pct", "Lower", "Pair"] {
+        refused(ty, "fill_seq(3, 1)");
+    }
+    for ty in ["u64", "Word"] {
+        for call in writes("c", "d")
+            .iter()
+            .map(String::as_str)
+            .chain(["fill_seq(3, 1)"])
+        {
+            assert_eq!(column_errors(ty, call), [], "{ty}: {call}");
+        }
+    }
+}
+
+/// `check` proves the program that the hints of `UNCHECKED_COLUMN_WRITE` lead to.
+#[test]
+fn the_hints_for_a_write_to_a_whole_column_lead_to_a_program() {
+    let program = |fill: &str, write: &str| {
+        format!(
+            "module m
+             type Pct = u64 where self <= 100;
+             table T {{ c: Pct, d: u64 }}
+             fn fill(rows: u64) -> unit uses {{ T }} requires {{ rows <= 100 }} {{ {fill} }}
+             fn write() -> unit uses {{ T }} {{ {write} }}
+             fn main() -> u64 uses {{ T }} {{ fill(50); write(); T.len() + T.sum(c) }}"
+        )
+    };
+    let fill = "let mut i = 0; while i < rows { T.insert(..); i += 1; }";
+    let write = "let mut i = 0; while i < T.len() { T[i].c = value; i += 1; }";
+    let (out, _) = cli(
+        &program("T.fill_seq(rows, 1);", "T.add_all(c, 1);"),
+        &["check"],
+        2,
+    );
+    for hint in [fill, write] {
+        assert!(out.contains(hint), "{hint}\n{out}");
+    }
+    let source = program(&fill.replace("..", "i, 1"), &write.replace("value", "7"));
+    cli(&source, &["check"], 0);
+    engines::runs(&source, engines::ENGINES, "400");
 }
 
 #[test]

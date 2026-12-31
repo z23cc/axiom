@@ -1,0 +1,534 @@
+//! A value that gets into a place of a type with a condition is checked at that moment.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
+use axiom::ast::Module;
+use axiom::parser::parse_module;
+use axiom::runtime::interpreter::{Interpreter, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const TYPES: &str = "module m
+type Pct = u64 where self <= 100;
+type Nm = str where self.len() > 0;
+struct P { a: u64, b: u64 }
+type PP = P where self.a <= self.b;
+struct K { p: Pct }
+struct Q { p: PP }
+struct B<T> { v: T }
+enum Sh { Circle { r: Pct }, No }
+enum Res<T> { Good { v: T }, Bad }
+effect Ask { fn ask(x: u64) -> Pct; fn tell(x: Pct) -> u64; }
+table T { c: Pct, d: u64 }
+struct Row { c: u64, d: u64 }
+impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
+fn bump(mut y: u64, x: u64) -> unit { y = x; }
+fn bumpb(mut y: B<u64>, x: u64) -> unit { y = B<u64> { v: x }; }
+fn opt(x: u64) -> Option<u64> { Some(x) }
+fn box(x: u64) -> B<u64> { B<u64> { v: x } }
+fn res(x: u64) -> Res<u64> { Res<u64>.Good { v: x } }
+fn two(x: u64) -> (u64, u64) { (x, 1) }
+fn wants(o: Option<Pct>) -> u64 { 0 }
+fn app(f: fn(u64) -> Pct, x: u64) -> u64 { f(x) }
+fn give(f: fn(Pct) -> u64, x: u64) -> u64 { f(x) }
+";
+
+/// Each one puts `x` into a place that takes 50 and not 1000.
+const PLACES: &[(&str, &str)] = &[
+    ("let", "let a: Pct = x;"),
+    ("assign", "let mut a: Pct = 1; a = x;"),
+    ("assign +=", "let mut a: Pct = 1; a += x;"),
+    ("field lit", "let k: K = K { p: x };"),
+    ("field write", "let mut k: K = K { p: 1 }; k.p = x;"),
+    ("field +=", "let mut k: K = K { p: 1 }; k.p += x;"),
+    ("variant", "let s: Sh = Sh.Circle { r: x };"),
+    ("part write", "let mut p: PP = P { a: 1, b: 100 }; p.a = x;"),
+    (
+        "first of two parts",
+        "let mut p: PP = P { a: 1, b: 100 }; p.a = x; p.b = 2000;",
+    ),
+    (
+        "method on self",
+        "let mut p: PP = P { a: 1, b: 100 }; p.inc(x);",
+    ),
+    (
+        "method on field",
+        "let mut q: Q = Q { p: P { a: 1, b: 100 } }; q.p.inc(x);",
+    ),
+    ("mut arg", "let mut a: Pct = 1; bump(mut a, x);"),
+    (
+        "mut arg field",
+        "let mut k: K = K { p: 1 }; bump(mut k.p, x);",
+    ),
+    (
+        "mut arg part",
+        "let mut p: PP = P { a: 1, b: 100 }; bump(mut p.a, x);",
+    ),
+    (
+        "mut arg generic",
+        "let mut b: B<Pct> = B<Pct> { v: 1 }; bump(mut b.v, x);",
+    ),
+    (
+        "mut arg inside",
+        "let mut b: B<Pct> = B<Pct> { v: 1 }; bumpb(mut b, x);",
+    ),
+    ("vec lit", "let v: Vec<Pct> = [1, x];"),
+    ("vec push", "let mut v: Vec<Pct> = [1]; v.push(x);"),
+    ("vec set", "let mut v: Vec<Pct> = [1]; v.set(0, x);"),
+    ("vec index", "let mut v: Vec<Pct> = [1]; v[0] = x;"),
+    ("vec index +=", "let mut v: Vec<Pct> = [1]; v[0] += x;"),
+    (
+        "map set",
+        "let mut m: Map<u64, Pct> = Map.new(); m.set(1, x);",
+    ),
+    (
+        "map index",
+        "let mut m: Map<u64, Pct> = Map.new(); m[1] = x;",
+    ),
+    ("tuple", "let t: (Pct, u64) = (x, 1);"),
+    ("generic lit", "let b: B<Pct> = B<Pct> { v: x };"),
+    (
+        "generic write",
+        "let mut b: B<Pct> = B<Pct> { v: 1 }; b.v = x;",
+    ),
+    (
+        "generic +=",
+        "let mut b: B<Pct> = B<Pct> { v: 1 }; b.v += x;",
+    ),
+    (
+        "generic variant",
+        "let b: Res<Pct> = Res<Pct>.Good { v: x };",
+    ),
+    ("some", "let o: Option<Pct> = Some(x);"),
+    ("ok", "let o: Result<Pct, str> = Ok(x);"),
+    ("vec of some", "let o: Vec<Option<Pct>> = [Some(x)];"),
+    ("option converted", "let o: Option<Pct> = opt(x);"),
+    ("struct converted", "let b: B<Pct> = box(x);"),
+    ("enum converted", "let b: Res<Pct> = res(x);"),
+    ("tuple converted", "let t: (Pct, u64) = two(x);"),
+    (
+        "nested converted",
+        "let o: Option<u64> = opt(x); let b: B<Option<Pct>> = B<Option<Pct>> { v: o };",
+    ),
+    ("arg converted", "let o: Option<u64> = opt(x); wants(o);"),
+    ("arg some", "wants(Some(x));"),
+    ("closure result", "app(|y| y + 0, x);"),
+    ("closure arg", "give(|y| y + 0, x);"),
+    (
+        "effect arg",
+        "let r = handle Ask.tell(x) with Ask { tell(y) => 1, ask(y) => 1 };",
+    ),
+    (
+        "handler result",
+        "let r = handle Ask.ask(x) with Ask { tell(y) => 1, ask(y) => y };",
+    ),
+    ("insert", "T.insert(x, 1);"),
+    ("insert row", "T.insert(Row { c: x, d: 1 });"),
+    ("column", "T.insert(1, 1); T[0].c = x;"),
+    ("column +=", "T.insert(1, 1); T[0].c += x;"),
+    (
+        "text",
+        "let s = if x > 100 { \"\" } else { \"a\" }; let n: Nm = s;",
+    ),
+    ("if value", "let a: Pct = if x > 5 { x } else { 1 };"),
+    ("match value", "let a: Pct = match x { 0 => 1, _ => x };"),
+    ("inside if", "if x > 5 { let v: Vec<Pct> = [x]; }"),
+];
+
+fn effects(body: &str) -> &str {
+    if body.contains("T.insert") {
+        "T, "
+    } else {
+        ""
+    }
+}
+
+/// The places that the interpreter runs and the other engines refuse, with or without a condition:
+/// they have no vector of an enum and no `insert` of a struct so far.
+const INTERPRETER_ONLY: &[&str] = &["vec of some", "insert row"];
+
+/// The same for Wasm, which has no tables.
+const NOT_ON_WASM: &[&str] = &["vec of some", "insert row", "insert", "column", "column +="];
+
+type Places = Vec<(&'static str, &'static str)>;
+
+/// The places that an engine runs, and the ones that it refuses.
+fn split(refused: &[&str]) -> (Places, Places) {
+    let runs = |(name, _): &(&str, &str)| !refused.contains(name);
+    let (runs, others) = PLACES.iter().copied().partition::<Vec<_>, _>(runs);
+    assert_eq!(others.len(), refused.len());
+    (runs, others)
+}
+
+/// Faults for another reason than a condition, if the wrong value 1000 gets here.
+const LATE: &str = "let v = [1]; v[x / 100];";
+
+/// A function `place0`, `place1`, ... for each one of `places`, which does `after` when `x` is in
+/// the place.
+fn functions(places: &[(&str, &str)], after: &str) -> String {
+    let mut source = format!("{TYPES}fn after(x: u64) -> unit uses {{ Console }} {{ {after} }}\n");
+    for (nth, (_, body)) in places.iter().enumerate() {
+        let effects = effects(body);
+        source += &format!(
+            "fn place{nth}(x: u64) -> unit uses {{ {effects}Console }} {{ {body} after(x); }}\n"
+        );
+    }
+    source
+}
+
+#[test]
+fn the_interpreter_checks_each_place() {
+    let module = parse_module(&functions(PLACES, LATE)).unwrap();
+    for (nth, (name, _)) in PLACES.iter().enumerate() {
+        let run = |x: u64| {
+            let mut interpreter = Interpreter::new(&module, 1);
+            interpreter
+                .call_fn(&format!("place{nth}"), &mut [Value::U64(x)])
+                .map_err(|fault| fault.display())
+        };
+        assert!(run(50).is_ok(), "{name}: {:?}", run(50));
+        let fault = run(1000).expect_err(name);
+        assert!(fault.starts_with("assertion failed: "), "{name}: {fault}");
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn the_jit_checks_each_place() {
+    use axiom::codegen_x86_64::jit_run_native_entry;
+    use axiom::jit_rt::JitError;
+
+    let run = |places: &[(&str, &str)], nth: usize, x: u64| {
+        let effects = effects(places[nth].1);
+        let source = functions(places, LATE);
+        let entry = format!("fn e() -> unit uses {{ {effects}Console }} {{ place{nth}({x}); }}");
+        let module = parse_module(&(source + &entry)).unwrap();
+        jit_run_native_entry(&module, "e").map(|_| ())
+    };
+    let (places, refused) = split(INTERPRETER_ONLY);
+    for (nth, (name, _)) in places.iter().enumerate() {
+        assert_eq!(run(&places, nth, 50), Ok(()), "{name}");
+        match run(&places, nth, 1000) {
+            Err(JitError::Fault(fault)) if fault.starts_with("assertion failed") => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    for place in refused {
+        let end = run(&[place], 0, 50);
+        assert!(matches!(end, Err(JitError::Unsupported(_))), "{end:?}");
+    }
+}
+
+type Build = fn(&Module, &Path) -> Result<(), String>;
+
+/// The engines that build a program, without the `check` that refuses one with a wrong value.
+fn native_engines() -> Vec<(&'static str, Build)> {
+    fn llvm(module: &Module, program: &Path) -> Result<(), String> {
+        use axiom::codegen_llvm::compile_to_native;
+        compile_to_native(module, &Default::default(), program, false).map(|_| ())
+    }
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    fn fast(module: &Module, program: &Path) -> Result<(), String> {
+        #[cfg(target_arch = "aarch64")]
+        use axiom::codegen_arm64::compile_to_arm64_fast_linked as compile;
+        #[cfg(target_arch = "x86_64")]
+        use axiom::codegen_x86_64::compile_to_x86_64_fast_linked as compile;
+        compile(module, program).map(|_| ())
+    }
+    vec![
+        ("./llvm", llvm),
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        ("./fast", fast),
+    ]
+}
+
+fn folder(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("axiom-places-{name}-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    root
+}
+
+#[test]
+fn the_native_engines_check_each_place() {
+    let program = |places: &[(&str, &str)]| {
+        let mut source = functions(places, LATE);
+        source += "fn main() -> u64 uses { T, Console, Io } {
+            let place = Str.parse_u64_at(Io.env(\"PLACE\"), 0);
+            let x = Str.parse_u64_at(Io.env(\"X\"), 0);\n";
+        for nth in 0..places.len() {
+            source += &format!("if place == {nth} {{ place{nth}(x); }}\n");
+        }
+        parse_module(&(source + "0 }")).unwrap()
+    };
+    let (places, refused) = split(INTERPRETER_ONLY);
+    let module = program(&places);
+    let root = folder("table");
+    for (engine, build) in native_engines() {
+        for place in &refused {
+            let built = build(&program(&[*place]), &root.join("refused"));
+            assert!(built.is_err(), "{engine}, {}", place.0);
+        }
+        build(&module, &root.join(engine)).unwrap();
+        for (nth, (name, _)) in places.iter().enumerate() {
+            for (x, code) in [("50", 0), ("1000", 102)] {
+                let mut command = Command::new(engine);
+                command.env("PLACE", nth.to_string()).env("X", x);
+                let (status, out, err) = support::process::run(command, &root);
+                let at = format!("{engine}, {name}, {x}: {out}{err}");
+                assert_eq!(status.code(), Some(code), "{at}");
+                assert_eq!(err.contains("assertion failed"), code != 0, "{at}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_proof_has_an_obligation_for_each_place() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    let mut source = String::from(TYPES);
+    for (nth, (_, body)) in PLACES.iter().enumerate() {
+        // Without a limit, `+=` fails for an overflow.
+        for (value, limit) in [("good", 50), ("wrong", 1000)] {
+            let uses = if effects(body).is_empty() {
+                ""
+            } else {
+                "uses { T }"
+            };
+            source += &format!(
+                "fn {value}{nth}(x: u64) -> u64 {uses}
+                     requires {{ x <= {limit} }} ensures |r| {{ r == 0 }} {{ {body} 0 }}\n"
+            );
+        }
+    }
+    let found = verify_module(&parse_module(&source).unwrap());
+    let proof = |name: String| found.iter().find(|v| v.fn_name == name).unwrap();
+    for (nth, (name, _)) in PLACES.iter().enumerate() {
+        let (good, wrong) = (proof(format!("good{nth}")), proof(format!("wrong{nth}")));
+        let (good_status, wrong_status, fault) = match *name {
+            // No proof follows these.
+            "closure result" | "closure arg" | "effect arg" | "handler result" => {
+                (VerifyStatus::FallbackSim, VerifyStatus::FallbackSim, "")
+            }
+            // `T` can have a row before the `insert`, so nothing is known about the first one.
+            "column +=" => (
+                VerifyStatus::ProofFailed,
+                VerifyStatus::ProofFailed,
+                "u64_overflow",
+            ),
+            _ => (
+                VerifyStatus::Proven,
+                VerifyStatus::ProofFailed,
+                "refinement_violated",
+            ),
+        };
+        assert_eq!(good.status, good_status, "{name}: {good:?}");
+        assert_eq!(wrong.status, wrong_status, "{name}: {wrong:?}");
+        let found = wrong.counterexample.as_ref().map_or("", |c| &c.fault);
+        assert!(found.starts_with(fault), "{name}: {wrong:?}");
+    }
+}
+
+/// What each engine but Wasm prints when it runs `main`, and how that ends: with a value or with
+/// the fault of a condition. Nothing checks the program first. The JIT prints to the output of
+/// this process.
+fn ends(name: &str, source: &str) -> Vec<(&'static str, Option<String>, String)> {
+    let module = parse_module(source).unwrap();
+    let fault = |text: String| match text.split_once(':') {
+        Some(("assertion failed", _)) => "assertion failed".to_string(),
+        _ => text,
+    };
+    let mut interpreter = Interpreter::new(&module, 1);
+    let end = match interpreter.call_fn("main", &mut []) {
+        Ok(value) => value.display(),
+        Err(found) => fault(found.display()),
+    };
+    let printed = interpreter.world.console_out.join(" ");
+    let mut found = vec![("interpreter", Some(printed), end)];
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    found.push(
+        match axiom::codegen_x86_64::jit_run_native_entry(&module, "main") {
+            Ok(run) => ("JIT", None, run.value.display()),
+            Err(found) => ("JIT", None, fault(found.to_string())),
+        },
+    );
+    let root = folder(name);
+    for (engine, build) in native_engines() {
+        build(&module, &root.join(engine)).unwrap();
+        let (status, out, err) = support::process::run(Command::new(engine), &root);
+        let mut lines: Vec<_> = out.lines().collect();
+        let end = match status.code() {
+            Some(0) => lines.pop().unwrap().rsplit(' ').next().unwrap().to_string(),
+            Some(102) if err.contains("assertion failed") => "assertion failed".to_string(),
+            code => format!("{code:?} {err}"),
+        };
+        found.push((engine, Some(lines.join(" ")), end));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    found
+}
+
+#[test]
+fn an_addition_takes_the_key_then_the_value_and_then_the_place() {
+    let steps = "fn key() -> u64 uses { Console } { Console.print(\"key\"); 0 }
+        fn value(x: u64) -> u64 uses { Console } { Console.print(\"value\"); x }
+        fn reset(x: u64) -> u64 uses { T } { T[0].c = 5; x }";
+    for (nth, (body, printed, end)) in [
+        (
+            "T.insert(40, 1); T[key()].c += value(50);
+             let mut v: Vec<Pct> = [40]; v[key()] += value(51);
+             Console.print(\"after\"); T[0].c * 1000 + v[0]",
+            "key value key value after",
+            "90091",
+        ),
+        (
+            "T.insert(40, 1); T[key()].c += value(70); Console.print(\"after\"); 0",
+            "key value",
+            "assertion failed",
+        ),
+        (
+            "let mut v: Vec<Pct> = [40]; v[key()] += value(70); Console.print(\"after\"); 0",
+            "key value",
+            "assertion failed",
+        ),
+        ("T.insert(40, 1); T[0].c += reset(1); T[0].c", "", "6"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("{TYPES}{steps} fn main() -> u64 uses {{ T, Console }} {{ {body} }}");
+        for (engine, found, found_end) in ends(&format!("add{nth}"), &source) {
+            assert_eq!(found_end, end, "{engine}: {body}");
+            assert!(
+                found.as_ref().is_none_or(|found| found == printed),
+                "{engine}: {body}: {found:?}"
+            );
+        }
+    }
+}
+
+/// Functions `f` with a place that a caller sees, and a call of each one.
+const FUNCTIONS: &[(&str, &str)] = &[
+    ("fn f(x: u64) -> Pct { x }", "f(1000);"),
+    (
+        "fn f(x: u64) -> Pct { if x > 5 { return x; } 1 }",
+        "f(1000);",
+    ),
+    ("fn f(x: u64) -> Option<Pct> { Some(x) }", "f(1000);"),
+    ("fn f(x: u64) -> B<Pct> { box(x) }", "f(1000);"),
+    (
+        "fn f(mut b: B<Pct>, x: u64) -> unit { b.v = x; }",
+        "let mut b: B<Pct> = B<Pct> { v: 1 }; f(mut b, 1000);",
+    ),
+];
+
+#[test]
+fn a_function_checks_its_result_and_what_it_writes() {
+    use axiom::smt::{verify_module, VerifyStatus};
+
+    for (nth, (function, call)) in FUNCTIONS.iter().enumerate() {
+        let source = format!("{TYPES}{function} fn main() -> u64 {{ {call} 7 }}");
+        for (engine, _, end) in ends(&format!("function{nth}"), &source) {
+            assert_eq!(end, "assertion failed", "{engine}: {function}");
+        }
+        let found = verify_module(&parse_module(&source).unwrap());
+        let f = found.iter().find(|v| v.fn_name == "f").unwrap();
+        assert_eq!(f.status, VerifyStatus::ProofFailed, "{function}: {f:?}");
+        let fault = &f.counterexample.as_ref().unwrap().fault;
+        assert_eq!(fault, "refinement_violated(Pct)", "{function}");
+    }
+}
+
+/// The optimizer moves the loop over a column without a condition to the GPU, which has no checks.
+#[test]
+fn a_loop_over_a_column_checks_each_row() {
+    for (nth, (column, end)) in [("c", "assertion failed"), ("d", "205")]
+        .into_iter()
+        .enumerate()
+    {
+        let source = format!(
+            "{TYPES}fn main() -> u64 uses {{ T }} {{
+                 let mut n = 0; while n < 3000 {{ T.insert(1, 1); n += 1; }}
+                 for i in 0..T.len() {{ T[i].{column} = T[i].{column} *% 200 +% 5; }}
+                 T[0].{column}
+             }}"
+        );
+        for (engine, _, found) in ends(&format!("loop{nth}"), &source) {
+            assert_eq!(found, end, "{engine}: {column}");
+        }
+    }
+}
+
+#[test]
+fn a_right_value_is_not_refused() {
+    for (body, value) in [
+        // An element of a compact type is cut, as in a program without conditions.
+        ("let mut v: Vec<u8> = [1]; v.push(300); v[1]", 44),
+        (
+            "let mut v: Vec<u8> = [1, 300]; v[0] = 301; v.set(1, 302); v[0] * 1000 + v[1]",
+            45046,
+        ),
+        (
+            "let mut n: Nm = \"abc\"; n = \"ab\"; let o: Option<Nm> = Some(n); n.len()",
+            2,
+        ),
+        // The method is over before the check, so what it writes first can be wrong for a while.
+        (
+            "let mut p: PP = P { a: 1, b: 100 }; p.both(1000, 2000); p.a + p.b",
+            3000,
+        ),
+    ] {
+        let source = format!(
+            "{TYPES}impl P {{ fn both(mut self, a: u64, b: u64) -> unit {{ self.a = a; self.b = b; }} }}
+             fn main() -> u64 {{ {body} }}"
+        );
+        engines::agree(&source, value);
+    }
+}
+
+#[test]
+fn wasm_checks_each_place() {
+    let after = "Console.print(\"after\");";
+    let (places, refused) = split(NOT_ON_WASM);
+    for place in refused {
+        let module = parse_module(&functions(&[place], after)).unwrap();
+        let built = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default());
+        assert!(built.is_err(), "{}", place.0);
+    }
+    let found = engines::wasm(
+        &functions(&places, after),
+        "let after;
+         const mine = { ...env, console_str: () => { after = true; } };
+         for (const x of [50n, 1000n]) for (let nth = 0; `place${nth}` in exports; nth++) {
+             after = false;
+             let end = 'returned';
+             try {
+                 new WebAssembly.Instance(wasm, { env: mine }).exports[`place${nth}`](x);
+             } catch (e) {
+                 end = e instanceof WebAssembly.RuntimeError ? 'trapped' : String(e);
+             }
+             console.log(`${x} ${nth} ${end} ${after}`);
+         }",
+    );
+    let mut expected = String::new();
+    for (x, end) in [(50, "returned true"), (1000, "trapped false")] {
+        for nth in 0..places.len() {
+            expected += &format!("{x} {nth} {end}\n");
+        }
+    }
+    assert_eq!(found, expected);
+}

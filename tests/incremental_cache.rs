@@ -298,6 +298,35 @@ fn incremental_check_invalidates_loop_proofs_after_callee_writes_change() {
     }
 }
 
+/// The type of an element is the only thing that has an obligation in `f`.
+#[test]
+fn incremental_check_invalidates_a_proof_after_the_condition_of_an_element_changes() {
+    let dir = test_dir("element-condition");
+    let check = |limit: u64, code: i32| {
+        let source = format!(
+            "module m
+             type Pct = u64 where self <= {limit};
+             fn f(x: u64) -> u64 requires {{ x <= 50 }} {{ let v: Vec<Pct> = [x]; 0 }}"
+        );
+        fs::write(dir.join("main.ax"), source).unwrap();
+        cli_with_exit(&dir, &dir, &["check", "main.ax", "--incremental"], code)
+    };
+    for hits in [0, 1] {
+        let report = check(100, 0);
+        assert!(
+            report.contains("Proven (SMT_T1)  f (1/1 obligations)"),
+            "{report}"
+        );
+        assert!(report.contains(&format!("Cache hits: {hits} ")), "{report}");
+    }
+    let report = check(10, 2);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        report.contains("Proof Failed (SMT_T1)  f (0/1 obligations)"),
+        "{report}"
+    );
+}
+
 #[test]
 fn changed_transitive_helper_invalidates_proof() {
     let mut db = IncrementalDb::new();

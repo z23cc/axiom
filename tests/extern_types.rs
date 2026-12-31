@@ -293,6 +293,12 @@ fn main() -> u64 uses { Ffi } {
     let order = "module m
 extern fn strcasecmp(a: str, b: str) -> i32;
 fn main() -> i64 uses { Ffi } { sanitize(strcasecmp(\"a\", \"b\")) }";
+    // `bindgen` writes such a method for each function of a handle.
+    let method = "module m
+extern fn abs(x: i32) -> i32;
+struct DbT { base: i64 }
+impl DbT { fn get(self, key: i32) -> Tainted<i32> uses { Ffi } { abs(key) } }
+fn main() -> i64 uses { Ffi } { let db = DbT { base: 40 }; db.base + sanitize(db.get(-2147483648)) }";
     // The JIT can only call the runtime, and the interpreter has no `strcasecmp`.
     let mut with_abs = engines::ALL.to_vec();
     with_abs.retain(|args| !args.contains(&"--jit"));
@@ -300,6 +306,7 @@ fn main() -> i64 uses { Ffi } { sanitize(strcasecmp(\"a\", \"b\")) }";
     engines::runs(abs, &with_abs, "-2147483648");
     engines::runs(byte, &with_abs, "44");
     engines::runs(truth, &with_abs, "2");
+    engines::runs(method, &with_abs, "-2147483608");
     engines::runs(order, native, "-1");
     // C reads the bits of a whole word: these are -1 and -10.
     for (word, value) in [
