@@ -359,8 +359,16 @@ impl Interpreter<'_> {
                 let start = end.min(arg_u64(args, 0) as usize);
                 self.spend(end - start)?;
                 let vec = &self.world.vecs[id];
-                let items: Vec<_> = (start..end).filter_map(|index| vec.at(index)).collect();
-                let slice = Vector::holding(vec.elem, &items)?;
+                let slice = match &vec.items {
+                    Items::List(items) => Vector::holding(vec.elem, &items[start..end])?,
+                    // Slices are mutable even when the source is a lazy range.
+                    Items::Range(lo, _) => Vector {
+                        elem: vec.elem,
+                        items: Items::List(
+                            (start..end).map(|i| Value::U64(*lo + i as u64)).collect(),
+                        ),
+                    },
+                };
                 let slice = self.world.new_vec(slice);
                 return Ok(self.world.reassign(Some(&Value::VecHandle(id)), slice));
             }
