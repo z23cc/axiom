@@ -776,6 +776,7 @@ impl Checker<'_> {
                     self.check_op(op, args.len(), self.tables[other].fields.len(), f, *span);
                     self.check_effect_and_tier_for_table(other, f, active_tier, *span);
                     self.check_contract_table_call(other, method, f, *span);
+                    self.check_column_write(other, method, args, f, *span);
                     for (aidx, a) in args.iter().enumerate() {
                         if op.params.get(aidx) == Some(&"Column") {
                             if let Expr::Var(col_name, cspan) = &a.expr {
@@ -1172,6 +1173,71 @@ impl Checker<'_> {
         } else {
             self.mark_var_moved(env, &vn, a.span.line);
         }
+    }
+
+    /// Refuses an operation that writes a number to each row of a column without a check, if the
+    /// type of the column has a condition or is not a single value.
+    fn check_column_write(
+        &mut self,
+        table: &str,
+        method: &str,
+        args: &[CallArg],
+        f: &FnDef,
+        span: Span,
+    ) {
+        let column = match (method, args.first().map(|a| &a.expr)) {
+            ("fill_seq", _) => None,
+            (
+                "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" | "gpu_apply2",
+                Some(Expr::Var(column, _)),
+            ) => Some(column),
+            _ => return,
+        };
+        let written = self.tables[table]
+            .fields
+            .iter()
+            .filter(|field| column.is_none_or(|column| *column == field.name));
+        let Some((name, ty)) = written
+            .filter(|field| !self.takes_any_number(&field.ty))
+            .map(|field| (field.name.clone(), field.ty.display()))
+            .next()
+        else {
+            return;
+        };
+        let (rows, write) = match column {
+            Some(_) => (
+                format!("{table}.len()"),
+                format!("{table}[i].{name} = value"),
+            ),
+            None => ("rows".into(), format!("{table}.insert(..)")),
+        };
+        self.error(
+            "UNCHECKED_COLUMN_WRITE",
+            &f.name,
+            span,
+            format!(
+                "'{table}.{method}' writes to column '{name}' without a check that the value is right for {ty}"
+            ),
+            vec![format!(
+                "write each row in a loop: `let mut i = 0; while i < {rows} {{ {write}; i += 1; }}`"
+            )],
+        );
+    }
+
+    fn takes_any_number(&self, ty: &TypeExpr) -> bool {
+        let mut ty = unlabelled(ty);
+        // A cycle of names is an error of its own.
+        for _ in 0..=self.type_aliases.len() {
+            let TypeExpr::Named(name) = &ty else { break };
+            let Some(alias) = self.type_aliases.get(name) else {
+                return matches!(name.as_str(), "u8" | "u16" | "u32" | "i32" | "f32");
+            };
+            if !matches!(alias.predicate, Expr::BoolLit(true, _)) {
+                return false;
+            }
+            ty = unlabelled(&alias.base_ty);
+        }
+        !matches!(ty, TypeExpr::Typestate(..) | TypeExpr::Union(_))
     }
 }
 
