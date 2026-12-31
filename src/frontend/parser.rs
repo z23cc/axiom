@@ -298,6 +298,13 @@ impl Parser {
         }
     }
 
+    fn comma_between(&mut self, entries: &str) -> Result<(), ParseError> {
+        if !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            self.expect(&TokenKind::Comma, &format!("',' between {entries}"))?;
+        }
+        Ok(())
+    }
+
     fn expect_gt(&mut self) -> Result<(), ParseError> {
         if self.eat(&TokenKind::Gt) {
             return Ok(());

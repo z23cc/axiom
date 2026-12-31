@@ -788,7 +788,7 @@ impl Parser {
                 body: arm_body,
                 span: aspan,
             });
-            let _ = self.eat(&TokenKind::Comma);
+            self.comma_between("handler arms")?;
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(Expr::Handle {
@@ -820,7 +820,7 @@ impl Parser {
                 body,
                 span: aspan,
             });
-            let _ = self.eat(&TokenKind::Comma);
+            self.comma_between("match arms")?;
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(Expr::Match {

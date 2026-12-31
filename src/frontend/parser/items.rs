@@ -489,7 +489,7 @@ impl Parser {
                 fields,
                 span: vspan,
             });
-            let _ = self.eat(&TokenKind::Comma);
+            self.comma_between("variants")?;
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(TypestateDef {

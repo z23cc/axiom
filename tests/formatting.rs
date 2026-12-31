@@ -192,7 +192,7 @@ let x = (if v.len()>1 { 1 } else { 2 }).max(3);
 b\t\"\\";
   let n = [I64.MIN, U64.MAX, 0xFF, 1_000]; let q = ?; let z = ?name ;
   Box<(u64, u64)>.field; match x { St<Box<(u64, u64)>>.A => 1, St<A | B>.B as q => 2, St<A | B>.C => 3 };
-  match (new Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some as q | St.Open as q => - - 1, St.Open => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
+  match (new Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1, Opt<u64>.Some as q | St.Open as q => - - 1, St.Open => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
   @server { 1 }; @edge { 2 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
   t.0 = 3; t.0.1; (0..10).len();  x = ((((a - b - c * (d - e)) +% f) << 2) & 1) | (7 ^ 3); !!a;
@@ -203,7 +203,7 @@ impl<T> Show for Box<T> { priv fn a(mut self, x: u64) uses { E } { } pub fn b(se
 impl (i64 | u64) { } impl (A | Vec<(B | C)>) for (u64, u64) { }
 type Nested = ((i64 | u64) | str) where true type Inner = Vec<str | (u64, u64) | (bool | str)> where true
 trait Show { fn a(take self) -> u64 uses { Io }  fn b(self: Self, f: fn() -> (bool | str)); }
-enum Shape { Empty, Dot { priv x: u64, y: Key<T> } A }
+enum Shape { Empty, Dot { priv x: u64, y: Key<T> }, A }
 durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: (T), b: Vec<(u64)> }
 extern fn puts(s: str) uses { } extern fn quiet(); extern fn io() -> u64 uses { Io, Net };
 extern fn lib__labs(x: i64) -> i64 uses { } = labs; extern fn same() = same extern fn other()=quiet

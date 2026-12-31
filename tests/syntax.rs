@@ -752,7 +752,7 @@ struct Box<T> { item: T }
 enum Tag { Hit { x: u64 }, miss }
 fn new() -> u64 { 7 }
 fn select(new: u64, t: Tag) -> u64 {
-    match t { Tag.Hit as v => new Tag.miss => 0 }
+    match t { Tag.Hit as v => new, Tag.miss => 0 }
 }
 fn main() -> u64 {
     let x = new();
@@ -949,4 +949,38 @@ fn main() -> u64 {
         "{text}"
     );
     agree(&text, 33);
+}
+
+#[test]
+fn adjacent_variants_and_arms_need_commas() {
+    for (item, entries) in [
+        ("enum Door { Open §Shut }", "variants"),
+        ("typestate D { On { n: u64 }\n§Off }", "variants"),
+        ("fn f() { match 1 { 0 => 3 §1 => 4 } }", "match arms"),
+        ("fn f() { match 1 { 0 => 3 -1 §=> 4 } }", "match arms"),
+        (
+            "fn f() { match 1 { 0 => if true { 3 } else { 2 }\n§_ => 4 } }",
+            "match arms",
+        ),
+        (
+            "fn f() { handle g() with E { a() => 1 §b() => 2 } }",
+            "handler arms",
+        ),
+    ] {
+        refused(
+            &format!("module m\n{item}"),
+            &format!("',' between {entries}"),
+        );
+    }
+    let src = "module m
+enum Door { Open, Shut, }
+typestate D { On { n: u64 }, Off }
+fn f() { handle g() with E { a() => 1, b() => 2, } }
+fn h(n: i64) -> u64 { match n { 0 => 3, -1 => 4, _ => 5 } }";
+    let tree = parse_module(src).unwrap();
+    let printed = axiom::fmt::format_module(&tree);
+    assert!(axiom::fmt::same_program(
+        &tree,
+        &parse_module(&printed).unwrap()
+    ));
 }

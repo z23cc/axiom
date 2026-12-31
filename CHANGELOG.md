@@ -4,6 +4,8 @@
 
 ### Moving existing programs
 
+- Separate adjacent `enum` and `typestate` variants and adjacent `match` and `handle` arms with commas. A newline alone does not separate entries.
+
 - Separate wrapping arithmetic from checked arithmetic with parentheses, as in `(x +% y) * z` or `x +% (y * z)`.
 - Group mixed logical operators explicitly. Choose `a || (b && c)` or `(a || b) && c`. Chains of only `&&` or only `||` remain valid.
 - Split chained comparisons into explicit tests such as `lo <= x && x < hi`. Use `(a == b) == expected` to compare the boolean result.

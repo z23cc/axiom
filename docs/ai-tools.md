@@ -44,6 +44,11 @@ or a loop with `+`. Floating-point vectors use `v.sum()`.
 
 ## Generating match arms
 
+Put a comma between variants in `enum` and `typestate` declarations and
+between arms of `match` and `handle`, even after an `if` expression. For example,
+write `match n { 0 => 3, -1 => 4, _ => 5 }`. Without the first comma,
+`-1` can be read as subtraction. A final comma is optional.
+
 Qualify user-defined variants, including unit variants. For example,
 `match d { Door.Open => 1, Door.Shut => 2 }` lets the checker report a
 missing arm if the enum later gains a third state. A bare name
