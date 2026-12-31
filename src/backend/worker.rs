@@ -185,11 +185,7 @@ impl Group {
         text
     }
 
-    fn turn(
-        &mut self,
-        channel: Option<&UnixStream>,
-        ends: [&Option<End>; 2],
-    ) -> Result<Turn, String> {
+    fn turn(&mut self, channel: Option<&UnixStream>) -> Result<Turn, String> {
         let [printed, spoke] = match channel {
             Some(channel) => ready([&self.output, channel], TICK),
             None => [ready([&self.output], TICK)[0], false],
@@ -203,6 +199,11 @@ impl Group {
         if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
             return Ok(Turn::Ended(status));
         }
+        Ok(Turn::Quiet)
+    }
+
+    /// An error if the time or the memory of this group is used up.
+    fn keep_limits(&mut self, ends: [&Option<End>; 2]) -> Result<(), String> {
         let mut ends = ends.into_iter().flatten();
         if let Some(end) = ends.find(|end| end.since.elapsed() > end.limit) {
             let seconds = end.limit.as_secs();
@@ -215,7 +216,7 @@ impl Group {
                 return Err(format!("stopped at {gib} GiB of memory"));
             }
         }
-        Ok(Turn::Quiet)
+        Ok(())
     }
 }
 
@@ -322,7 +323,7 @@ fn exchange(
     let mut buffer = [0; 1 << 16];
     let mut open = true;
     loop {
-        match group.turn(open.then_some(&*channel), [&program, &whole])? {
+        match group.turn(open.then_some(&*channel))? {
             Turn::Quiet => {}
             Turn::Ended(status) => {
                 return Err(format!("the program ended its process ({status})"));
@@ -346,6 +347,7 @@ fn exchange(
                 }
             }
         }
+        group.keep_limits([&program, &whole])?;
     }
 }
 
@@ -439,11 +441,18 @@ pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
         // SAFETY: the group holds this worker and what it started.
         unsafe { kill(0, SIGKILL) }
     };
-    let server = std::env::args().nth(2);
-    let served = move || server.as_ref() == Some(&parent_id().to_string());
+    let server = std::env::args().nth(2).unwrap_or_default();
     let own = own_folder().map_err(io::Error::other)?;
     let given = std::env::args_os().nth(3).map(PathBuf::from);
-    let Some(given) = given.filter(|given| served() && given.parent() == Some(&own)) else {
+    // The name that `Scratch` gives to a folder of the server.
+    let is_from_server = |given: &PathBuf| {
+        let name = given.file_name().and_then(|name| name.to_str());
+        let number = name.and_then(|name| name.strip_prefix(&server)?.strip_prefix('-'));
+        given.parent() == Some(&own) && number.is_some_and(|n| n.parse::<u64>().is_ok())
+    };
+    let given = given.filter(is_from_server);
+    let served = move || server == parent_id().to_string();
+    let Some(given) = given.filter(|_| served()) else {
         return Err(io::Error::other("only a server starts a worker"));
     };
     FILES.get_or_init(|| given);
