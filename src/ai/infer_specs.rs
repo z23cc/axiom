@@ -877,6 +877,12 @@ fn infer_while_invariants(
             return found;
         }
     }
+    if !single_loop {
+        if let Some((verified, found)) = nested::indirect::infer(m_base, fn_idx, function) {
+            *blk = verified;
+            return found;
+        }
+    }
     let mut candidates = Vec::new();
     let mut relations = Vec::new();
     let mut threshold = None;

@@ -1,6 +1,7 @@
 //! A nested traversal has a completed-row prefix and a partial row.
 //! Publish both summaries together, after checking the actual nested body.
 use super::*;
+pub(super) mod indirect;
 
 fn header(stmt: &Stmt) -> Option<(&str, &Expr, &Block)> {
     let Stmt::While {
