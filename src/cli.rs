@@ -91,7 +91,7 @@ AI Agent Tools
   axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
   axiom mcp
-  axiom sessions
+  axiom sessions     [--socket <path>]
 
 Bench & Sim
   axiom bench
@@ -183,7 +183,7 @@ pub fn run() {
 
     if matches!(cmd, "mcp" | "lsp" | "sessions" | "worker") {
         let served = match (cmd, args.get(4).map(String::as_str)) {
-            ("sessions", _) => serve_sessions(),
+            ("sessions", _) => serve_sessions(flag_val(&args, "--socket")),
             ("mcp", _) => acp::run_mcp_stdio_server(),
             ("lsp", _) => lsp::run_lsp_stdio_server(),
             (_, Some("mcp")) => acp::run_mcp_worker(),
@@ -372,17 +372,20 @@ pub fn run() {
     process::exit(1);
 }
 
-fn serve_sessions() -> std::io::Result<()> {
+fn serve_sessions(socket: Option<String>) -> std::io::Result<()> {
     use std::io::{self, BufRead, Write};
+    if let Some(path) = socket {
+        #[cfg(unix)]
+        return crate::daemon::run_sessions(Path::new(&path)).map_err(io::Error::other);
+        #[cfg(not(unix))]
+        return Err(io::Error::other(format!(
+            "Unix sockets unavailable for {path}"
+        )));
+    }
     let mut sessions = crate::ai::semantic::protocol::Sessions::default();
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().split(b'\n') {
-        let response = match serde_json::from_slice(&line?) {
-            Ok(request) => sessions.handle(&request),
-            Err(error) => serde_json::json!({
-                "ok": false, "error": {"code": "invalid_request", "message": error.to_string()}
-            }),
-        };
+        let response = sessions.handle_line(&line?);
         writeln!(out, "{response}")?;
         out.flush()?;
     }

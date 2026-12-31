@@ -225,6 +225,41 @@ pub fn run_daemon(socket_path: &Path, cache_dir: Option<PathBuf>) -> Result<(), 
     })
 }
 
+/// Share one semantic workspace, keeping each client's drafts on its own connection.
+#[cfg(unix)]
+pub fn run_sessions(socket_path: &Path) -> Result<(), String> {
+    const MAX_CLIENTS: usize = 32;
+    let listener = listen(socket_path)?;
+    let hub = crate::ai::semantic::protocol::SessionHub::default();
+    let mut clients: Vec<thread::JoinHandle<io::Result<()>>> = Vec::new();
+    for client in listener.incoming() {
+        let Ok(client) = client else {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        clients.retain(|handle| !handle.is_finished());
+        if clients.len() >= MAX_CLIENTS || user_of(&client).ok() != Some(own_user()) {
+            continue;
+        }
+        let mut sessions = hub.connect();
+        let attend = move || {
+            client.set_write_timeout(Some(Duration::from_secs(10)))?;
+            let mut reader = BufReader::new(&client);
+            while let Some(line) = rpc::read_line(&mut reader, rpc::LIMIT)? {
+                let mut reply = sessions.handle_line(&line).to_string();
+                reply.push('\n');
+                (&client).write_all(reply.as_bytes())?;
+            }
+            Ok(())
+        };
+        match crate::parser::pass_thread().spawn(attend) {
+            Ok(handle) => clients.push(handle),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    Ok(())
+}
+
 /// The process that `run_daemon` starts.
 #[cfg(unix)]
 pub fn run_worker(cache_dir: Option<&Path>) -> std::io::Result<()> {

@@ -6,10 +6,33 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt::Display;
+use std::sync::{Arc, OnceLock};
 
+/// Connections share the first successfully opened or restored workspace.
+#[derive(Clone, Default)]
+pub struct SessionHub {
+    workspace: Arc<OnceLock<Workspace>>,
+}
+
+impl SessionHub {
+    /// Start a connection with its own session names and uncommitted drafts.
+    pub fn connect(&self) -> Sessions {
+        Sessions {
+            hub: self.clone(),
+            active: BTreeMap::new(),
+        }
+    }
+
+    fn install(&self, workspace: Workspace) -> Result<(), Value> {
+        // Validation runs before publication, so concurrent initializers can race here.
+        self.workspace.set(workspace).map_err(|_| already_open())
+    }
+}
+
+/// One connection. The default creates an independent workspace hub.
 #[derive(Default)]
 pub struct Sessions {
-    workspace: Option<Workspace>,
+    hub: SessionHub,
     active: BTreeMap<String, Transaction>,
 }
 
@@ -102,6 +125,10 @@ fn unknown_session() -> Value {
     error("unknown_session", "no active session with this name")
 }
 
+fn already_open() -> Value {
+    error("already_open", "workspace already open")
+}
+
 // An explicit null must never turn a guarded commit into an unconditional one.
 fn expected_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     u64::deserialize(d).map(Some)
@@ -138,6 +165,13 @@ fn commit_error(err: CommitError) -> Value {
 }
 
 impl Sessions {
+    pub(crate) fn handle_line(&mut self, line: &[u8]) -> Value {
+        match serde_json::from_slice(line) {
+            Ok(request) => self.handle(&request),
+            Err(err) => error("invalid_request", err),
+        }
+    }
+
     /// Handle one decoded JSON request. Keep the same handler for the entire stream.
     pub fn handle(&mut self, request: &Value) -> Value {
         match Request::deserialize(request) {
@@ -154,15 +188,13 @@ impl Sessions {
 
     fn dispatch(&mut self, request: Request<'_>) -> Result<Value, Value> {
         use Request::*;
-        match (self.workspace.as_ref(), request) {
-            (Some(_), Open(_) | Restore { .. }) => {
-                return Err(error("already_open", "workspace already open"))
-            }
+        match (self.hub.workspace.get(), request) {
+            (Some(_), Open(_) | Restore { .. }) => return Err(already_open()),
             (None, Restore { checkpoint }) => {
                 let workspace =
                     Workspace::restore(checkpoint).map_err(|e| error("invalid_checkpoint", e))?;
                 let snapshot = workspace.snapshot();
-                self.workspace = Some(workspace);
+                self.hub.install(workspace)?;
                 return Ok(
                     json!({"ok":true, "revision":snapshot.revision(), "digest":snapshot.content_digest()}),
                 );
@@ -177,7 +209,7 @@ impl Sessions {
                 }
                 .map_err(|e| error("invalid_source", e))?;
                 let revision = workspace.snapshot().revision();
-                self.workspace = Some(workspace);
+                self.hub.install(workspace)?;
                 return Ok(json!({"ok": true, "revision": revision}));
             }
             (None, _) => return Err(error("not_open", "open or restore a workspace first")),

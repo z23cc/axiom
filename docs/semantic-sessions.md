@@ -7,6 +7,57 @@ a single inline module or a fixed collection of source files. It does not
 write source files and forgets all state on exit. Use `checkpoint` to keep the committed
 text together with its revision and function versions.
 
+## Connect multiple local agents
+
+On Unix, start one foreground server in a private directory. Use a short
+socket path to fit your platform's limit.
+
+```sh
+dir=$(mktemp -d /tmp/ax.XXXXXX)
+echo "$dir/s"
+axiom sessions --socket "$dir/s"
+```
+
+In another terminal, pass the printed socket path to this Python example.
+Run it against a fresh server.
+
+```python
+import json, socket, sys
+
+def connect():
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(sys.argv[1])
+    return sock.makefile("rwb")
+
+def call(stream, op, **args):
+    stream.write(json.dumps(dict(op=op, **args)).encode() + b"\n")
+    stream.flush()
+    reply = json.loads(stream.readline())
+    assert reply["ok"], reply
+    return reply
+
+with connect() as a, connect() as b:
+    call(a, "open", source="module demo\nfn f() -> u64 { 1 }\n")
+    for client in (a, b):
+        call(client, "begin", session="local")
+    call(a, "patch", session="local", kind="replace_body", fn_name="f", code="{ 2 }")
+    call(a, "commit", session="local")
+    assert "{ 1 }" in call(b, "read", session="local")["source"]
+    assert call(b, "head")["revision"] == 1
+```
+
+The first successful `open` or `restore` initializes the shared workspace.
+Other initializers get `already_open`. Each connection owns its session
+names and drafts. Disconnecting drops those drafts. A commit can finish
+even if its response is lost. Reconnect and inspect `head` and `changes`
+before retrying. Save a checkpoint before stopping the server.
+
+Only same-user peers are accepted. Any accepted peer can read and update
+the shared head. Use trusted clients. The server allows 32 concurrent
+connections, closes excess connections and limits input lines to 64 MiB.
+A blocked write times out after 10 seconds. This service is separate from
+the execution daemon.
+
 ## Try two edits
 
 ```sh
@@ -238,9 +289,9 @@ also return `UNCHECKED`. The count measures reused function results, never
 the number of proved obligations. It describes the draft, which can differ
 from the final combination. See [verification policy](verification-and-execution.md).
 
-The Rust API supports concurrent commits. The CLI processes lines in order,
+The Rust API supports concurrent commits. Each connection processes lines in order,
 so one client can multiplex private drafts over a single stream. There is
-no authentication between sessions in the same process. Only share the
+no authentication between sessions on the same stream. Only share the
 stream with trusted collaborators. A successful commit publishes a revision
 in memory. It does not run tests, execute the program, or update Git.
 
