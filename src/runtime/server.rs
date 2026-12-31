@@ -10,7 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, PoisonError,
+    mpsc, Arc, Mutex, PoisonError,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,23 +28,15 @@ pub struct RunningServer {
     pub base_url: String,
     pub bundle: SplitBundle,
     stop: Arc<AtomicBool>,
-    threads: Vec<thread::JoinHandle<()>>,
+    accepts: thread::JoinHandle<()>,
 }
 
 impl RunningServer {
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Each thread ends after the next connection that it accepts.
-        for _ in &self.threads {
-            let _ = TcpStream::connect(("127.0.0.1", self.port));
-        }
-        self.wait();
-    }
-
-    fn wait(self) {
-        for thread in self.threads {
-            let _ = thread.join();
-        }
+        // The thread looks at `stop` after the next connection.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let _ = self.accepts.join();
     }
 }
 
@@ -66,49 +58,56 @@ pub fn start_server_background(
         .map_err(|e| format!("failed binding 127.0.0.1:{}: {}", port, e))?;
     let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let listener = Arc::new(listener);
     let service = Arc::new(Service {
         module: with_refinement_checks(&bundle.server_module),
         bundle: bundle.clone(),
         db_path: db_path.to_path_buf(),
         turn: Mutex::new(()),
     });
-    let mut server = RunningServer {
+    let cannot_start = |e| format!("cannot start the server: {e}");
+    // Without a buffer, so that a connection is accepted only when a thread takes the one before.
+    let (give, take) = mpsc::sync_channel::<TcpStream>(0);
+    let take = Arc::new(Mutex::new(take));
+    // They end when `give` is dropped, also if one of them cannot start.
+    let mut threads = Vec::new();
+    for _ in 0..THREADS {
+        let (take, service) = (take.clone(), service.clone());
+        let answer = move || loop {
+            let next = (take.lock().unwrap_or_else(PoisonError::into_inner)).recv();
+            let Ok(mut stream) = next else { break };
+            handle_connection(&mut stream, &service);
+        };
+        threads.push((crate::parser::pass_thread().spawn(answer)).map_err(cannot_start)?);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let accept = move || {
+        for stream in listener.incoming() {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            match stream {
+                Ok(stream) => give.send(stream).expect("a thread waits for connections"),
+                Err(e) => {
+                    eprintln!("serve: cannot accept a connection: {e}");
+                    // Without free file descriptors the next accept fails at once too.
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        drop(give);
+        for thread in threads {
+            let _ = thread.join();
+        }
+    };
+    Ok(RunningServer {
         port: actual_port,
         base_url: format!("http://127.0.0.1:{}", actual_port),
         bundle,
-        stop: Arc::new(AtomicBool::new(false)),
-        threads: Vec::new(),
-    };
-    for _ in 0..THREADS {
-        let (listener, service) = (listener.clone(), service.clone());
-        let stop = server.stop.clone();
-        let answer = move || accept_connections(&listener, &service, &stop);
-        match crate::parser::pass_thread().spawn(answer) {
-            Ok(thread) => server.threads.push(thread),
-            Err(e) => {
-                server.stop();
-                return Err(format!("cannot start the server: {e}"));
-            }
-        }
-    }
-    Ok(server)
-}
-
-fn accept_connections(listener: &TcpListener, service: &Service, stop: &AtomicBool) {
-    for stream_res in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        match stream_res {
-            Ok(mut stream) => handle_connection(&mut stream, service),
-            Err(e) => {
-                eprintln!("serve: cannot accept a connection: {e}");
-                // Without free file descriptors the next accept fails at once too.
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
+        stop,
+        accepts: thread::Builder::new().spawn(accept).map_err(cannot_start)?,
+    })
 }
 
 /// Creates or checks the tables and reads all rows once, so that a server never starts on data it
@@ -142,7 +141,8 @@ struct Service {
     /// `where` of a type.
     module: Module,
     db_path: PathBuf,
-    /// Held by the endpoint that runs. One at a time, so that none waits for the database.
+    /// Held by the endpoint that runs. One at a time, so that none waits for the database, and only
+    /// one has its arguments in memory, which can be much larger than their text.
     turn: Mutex<()>,
 }
 
@@ -281,7 +281,7 @@ pub fn serve_blocking(
             srv.base_url, ep.name, ep.client_fn
         );
     }
-    srv.wait();
+    let _ = srv.accepts.join();
     Ok(())
 }
 
@@ -518,12 +518,10 @@ fn respond(request: &Request, service: &Service) -> Result<Response, String> {
                     &format!("unknown RPC endpoint '{name}'"),
                 ));
             };
+            // After a panic in another call, too: each call opens the database again.
+            let _turn = (service.turn.lock()).unwrap_or_else(PoisonError::into_inner);
             match decode_args(&request.body, endpoint) {
-                Ok(args) => {
-                    // A panic in another call leaves nothing behind that this one uses.
-                    let _turn = (service.turn.lock()).unwrap_or_else(PoisonError::into_inner);
-                    call_rpc(endpoint, args, service)?
-                }
+                Ok(args) => call_rpc(endpoint, args, service)?,
                 Err(e) => Response::rpc_error(name, &e),
             }
         }
