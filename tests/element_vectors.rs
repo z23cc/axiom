@@ -585,6 +585,75 @@ fn main() -> u64 uses { Mem } {
     runs(source, ALL, "6");
 }
 
+// Return the containers from a helper so a local arena cannot hide missing drops.
+fn runs_without_element_leaks(items: &str, expected: &str) {
+    let source = format!(
+        "module ownership
+{items}
+fn main() -> u64 uses {{ Mem }} {{
+    let before = Mem.live_allocs();
+    let result = work();
+    if Mem.live_allocs() == before {{ result }} else {{ 0 }}
+}}"
+    );
+    runs(&source, ALL, expected);
+}
+
+#[test]
+fn retained_rows_survive_replacement_and_all_rows_are_released() {
+    let items = "fn row(n: u64) -> Vec<T> {
+    let mut v = Vec<T>.new();
+    for i in 0..n { v.push(X); }
+    v
+}
+fn rows() -> Vec<Vec<T>> { [row(1), row(2)] }
+fn work() -> u64 {
+    let mut v = rows();
+    let first = v[0];
+    let second = v.get(1);
+    v[0] = row(3);
+    v.set(1, row(5));
+    v.set(1, row(4));
+    first.len() * 1000 + second.len() * 100 + v[0].len() * 10 + v[1].len()
+}";
+    for (ty, value) in [("bool", "true"), ("f64", "1.5"), ("str", "\"a\"")] {
+        runs_without_element_leaks(&items.replace('T', ty).replace('X', value), "1234");
+    }
+}
+
+#[test]
+fn iteration_keeps_the_original_optional_rows_until_the_loop_ends() {
+    let items = "fn rows() -> Vec<Option<Vec<bool>>> { [Some([true]), None, Some([false, true])] }
+fn size(x: Option<Vec<bool>>) -> u64 { match x { Some(a) => a.len(), None => 0 } }
+fn work() -> u64 {
+    let mut v = rows();
+    let mut seen = 0;
+    for x in v {
+        v[2] = Some([true, true, true]);
+        seen = seen * 10 + size(x);
+    }
+    seen * 10 + size(v[2])
+}";
+    runs_without_element_leaks(items, "1023");
+}
+
+#[test]
+fn nested_rows_outlive_map_replacement_and_clear() {
+    let items = "fn grid(flag: bool) -> Vec<Vec<bool>> { [[flag], [false, flag]] }
+fn work() -> u64 {
+    let mut m = Map<u64, Vec<Vec<bool>>>.new();
+    m.set(1, grid(true));
+    let original = m.get(1);
+    m.set(1, grid(false));
+    let current = m.get(1);
+    m.clear();
+    let a = original[1];
+    let b = current[1];
+    if a[1] && !b[1] { original[0].len() + b.len() } else { 0 }
+}";
+    runs_without_element_leaks(items, "3");
+}
+
 #[test]
 fn a_vector_literal_drops_holder_fields_in_declaration_order() {
     resource_drops(
