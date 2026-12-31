@@ -412,6 +412,39 @@ fn signed_container_values() {
     }
 }
 
+fn check_vec_element_sign(setup: &str, expected: i128) {
+    let source = format!(
+        "fn main() -> u64 {{
+            {setup}
+            let negative = if v[0] < 0 {{ 1 }} else {{ 0 }};
+            let signed_division = if v.get(0) / 2 == -4 {{ 2 }} else {{ 0 }};
+            negative + signed_division
+        }}"
+    );
+    check_all(&source, expected);
+}
+
+#[test]
+fn signed_vec_literal_infers_i64() {
+    check_vec_element_sign("let v = [-8];", 3);
+}
+
+#[test]
+fn signed_vec_push_infers_i64() {
+    check_vec_element_sign("let x: i64 = -8; let mut v = Vec.new(); v.push(x);", 3);
+}
+
+#[test]
+fn signed_vec_explicit_annotations_control_element_sign() {
+    for (ty, expected) in [("i64", 3), ("u64", 0)] {
+        check_vec_element_sign(&format!("let v: Vec<{ty}> = [-8];"), expected);
+        check_vec_element_sign(
+            &format!("let x: i64 = -8; let mut v: Vec<{ty}> = Vec.new(); v.push(x);"),
+            expected,
+        );
+    }
+}
+
 #[test]
 fn signed_container_reads_survive_reassignment_and_mut_calls() {
     for (source, expected) in [
