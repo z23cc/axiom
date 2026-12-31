@@ -121,6 +121,7 @@ fn build_symbols()
 // 19 is Tainted<i64>. Only sanitize removes this marker.
 // 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
+// 2^31 + the struct type code identifies an inline Option<Record>.
 // 2^32 + n identifies a typestate family or concrete state by declaration node.
 // 2^33 + n identifies a Secret<label, u64> parameter by its label token.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>, a callback or a Secret parameter.
@@ -272,6 +273,9 @@ fn build_constructs()
     construct(41, "a struct literal", true, false, false, false, false);
     construct(42, "a struct field initializer", true, false, false, false, false);
     construct(43, "a struct field", true, false, false, false, false);
+    construct(150, "Option.None", true, false, false, false, false);
+    construct(151, "Option.Some", true, false, false, false, false);
+    construct(152, "an Option match", true, false, false, false, false);
     construct(60, "an enum", true, false, false, false, false);
     construct(61, "an enum variant", true, false, false, false, false);
     construct(62, "an enum match", true, false, false, false, false);

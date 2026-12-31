@@ -111,7 +111,8 @@ fn is_builtin_name(tok: u64) -> bool
         i += 1;
     }
     let ty = type_code(tok);
-    tok_is(tok, "Console") || tok_is(tok, "Range") || (ty >= 2 && ty <= 7)
+    tok_is(tok, "Console") || tok_is(tok, "Range") || tok_is(tok, "Some") || tok_is(tok, "None")
+        || tok_is(tok, "Option") || (ty >= 2 && ty <= 7)
         || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
 }
 
@@ -137,15 +138,27 @@ fn check_new_name(tok: u64)
     }
 }
 
+fn write_type_name(ty: u64)
+    uses { Types, Out }
+{
+    if is_option_type(ty) {
+        Out.str("Option<");
+        Out.str(type_name(option_payload(ty)));
+        Out.str(">");
+    } else {
+        Out.str(type_name(ty));
+    }
+}
+
 fn check_type(tok: u64, got: u64, want: u64)
     uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
 {
     if got != want {
         Out.reset();
         Out.str("expected ");
-        Out.str(type_name(want));
+        write_type_name(want);
         Out.str(", found ");
-        Out.str(type_name(got));
+        write_type_name(got);
         refuse(tok, Out.snapshot());
     }
 }
@@ -228,8 +241,12 @@ fn as_signed(nid: u64, shift_count: bool)
 fn check_expr_type(nid: u64, want: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
+    let k = AstNodes[nid].kind;
+    if is_option_type(want) && (k == 150 || k == 151 || k == 25) {
+        AstNodes[nid].ty = want;
+    }
     let got = check_expr(nid);
-    if want == 7 && got == 2 && AstNodes[nid].kind != 25 {
+    if want == 7 && got == 2 && k != 25 && k != 152 {
         as_signed(nid, false);
     } else {
         check_type(AstNodes[nid].tok, got, want);
@@ -735,7 +752,9 @@ fn check_struct_layout(def: u64)
     let mut at: u64 = 0;
     while at < AstNodes[def].b {
         let ty = Params[AstNodes[def].a + at].ty;
-        if is_struct_type(ty) {
+        if is_option_type(ty) {
+            check_struct_layout(struct_def(option_payload(ty)));
+        } else if is_struct_type(ty) {
             check_struct_layout(struct_def(ty));
         }
         at += 1;
@@ -992,7 +1011,20 @@ fn check_consumed()
 fn check_branches(nid: u64, in_loop: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
-    check_expr_type(AstNodes[nid].a, 3);
+    let kind = AstNodes[nid].kind;
+    let guard = AstNodes[nid].a;
+    if kind == 152 {
+        let input = check_expr(guard);
+        if !is_option_type(input) {
+            refuse(AstNodes[guard].tok, "expected Option<Record> for this match");
+        }
+        let name = AstNodes[nid].f;
+        if name != 0 {
+            check_type(name, resolve_option(name), input);
+        }
+    } else {
+        check_expr_type(guard, 3);
+    }
     let mut live = Vec.new();
     let mut sy = State[0].sym_start;
     while sy < SymTab.len() {
@@ -1006,10 +1038,25 @@ fn check_branches(nid: u64, in_loop: bool) -> u64
     let mut yes_ends = false;
     let mut no_ends = false;
     let mut ty: u64 = 0;
-    if AstNodes[nid].kind == 25 {
+    if kind == 152 {
+        let scope = SymTab.len();
+        if AstNodes[nid].d != 0 {
+            AstNodes[nid].e = declare(AstNodes[nid].d, 0, option_payload(AstNodes[guard].ty));
+        }
         ty = check_expr(yes);
+        close_scope(scope);
         if ty != 2 && ty != 3 {
-            refuse(AstNodes[nid].tok, "only u64 and bool `if` expressions are in the self-hosted subset");
+            refuse(AstNodes[nid].tok, "an Option match must produce u64 or bool");
+        }
+    } else if kind == 25 {
+        if is_option_type(AstNodes[nid].ty) {
+            ty = AstNodes[nid].ty;
+            check_expr_type(yes, ty);
+        } else {
+            ty = check_expr(yes);
+            if ty != 2 && ty != 3 {
+                refuse(AstNodes[nid].tok, "only u64 and bool `if` expressions are in the self-hosted subset");
+            }
         }
     } else {
         yes_ends = check_block(yes, in_loop);
@@ -1095,7 +1142,28 @@ fn expr_type(nid: u64) -> u64
     if k == 3 || k == 33 {
         return check_operator(nid);
     }
-    if k == 25 {
+    if k == 150 {
+        if AstNodes[nid].a != 0 {
+            return resolve_option(AstNodes[nid].a);
+        }
+        if !is_option_type(AstNodes[nid].ty) {
+            refuse(tok, "`None` needs an Option<Record> context");
+        }
+        return AstNodes[nid].ty;
+    }
+    if k == 151 {
+        let value = AstNodes[nid].a;
+        if is_option_type(AstNodes[nid].ty) {
+            check_expr_type(value, option_payload(AstNodes[nid].ty));
+            return AstNodes[nid].ty;
+        }
+        let record = check_expr(value);
+        if !is_struct_type(record) {
+            refuse(tok, "`Some` requires a named struct in the self-hosted subset");
+        }
+        return option_type(record);
+    }
+    if k == 25 || k == 152 {
         return check_branches(nid, false);
     }
     if k == 6 {
@@ -1375,7 +1443,7 @@ fn check_let(nid: u64)
     } else {
         let fi = State[0].fn_id;
         let def = Fns[fi].generic_def;
-        if is_state_type(annotation) {
+        if is_state_type(annotation) || is_option_type(annotation) {
             ty = annotation;
         } else if tok_is(annotation, "Tainted") {
             ty = 19;

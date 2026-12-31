@@ -417,6 +417,10 @@ fn emit_value_type(ty: u64)
         Out.str("ptr");
     } else if is_state_type(ty) {
         emit_value_type(AstNodes[state_def(ty)].d);
+    } else if is_option_type(ty) {
+        Out.str("{ i64, ");
+        emit_value_type(option_payload(ty));
+        Out.str(" }");
     } else if is_struct_type(ty) {
         Out.str("%record.");
         Out.u64(struct_def(ty));
@@ -703,11 +707,13 @@ fn llvm_compare(op: u64, signed: bool) -> str {
     "icmp uge i64 "
 }
 
-fn emit_phi(l: u64, from: u64, r: u64, rhs_from: u64) -> u64
-    uses { State, Out }
+fn emit_phi(ty: u64, l: u64, from: u64, r: u64, rhs_from: u64) -> u64
+    uses { State, AstNodes, Out }
 {
     let t = new_tmp();
-    Out.str("phi i64 [ ");
+    Out.str("phi ");
+    emit_value_type(ty);
+    Out.str(" [ ");
     emit_tmp(l);
     Out.str(", %L");
     Out.u64(from);
@@ -738,7 +744,7 @@ fn emit_operator(nid: u64) -> u64
         let rhs_from = State[0].cur_lbl;
         emit_br(l_end);
         emit_label(l_end);
-        return emit_phi(l, from, r, rhs_from);
+        return emit_phi(3, l, from, r, rhs_from);
     }
     let r = emit_expr(AstNodes[nid].c);
     if op <= 44 || AstNodes[nid].kind == 33 {
@@ -858,7 +864,7 @@ fn emit_range_query(nid: u64) -> u64
     emit_store_slot(slot, 2, emit_cast("add nuw i64 ", index, ", 1\n"));
     emit_br(header);
     emit_label(done);
-    emit_phi(identity, header, predicate, from)
+    emit_phi(3, identity, header, predicate, from)
 }
 
 // The call has consumed its argument list. Reuse its rows for the stack of
@@ -887,6 +893,20 @@ fn emit_secret_type(ty: u64)
     Out.str(" : Secret<");
     emit_tok(ty - secret_type(0));
     Out.str(", u64>\n");
+}
+
+fn extract_option(ty: u64, value: u64, index: u64) -> u64
+    uses { State, AstNodes, Out }
+{
+    let t = new_tmp();
+    Out.str("extractvalue ");
+    emit_value_type(ty);
+    Out.str(" ");
+    emit_tmp(value);
+    Out.str(", ");
+    Out.u64(index);
+    Out.str("\n");
+    t
 }
 
 fn emit_expr(nid: u64) -> u64
@@ -957,13 +977,45 @@ fn emit_expr(nid: u64) -> u64
     if k == 3 || k == 33 {
         return emit_operator(nid);
     }
-    if k == 25 {
-        let cond = emit_expr(AstNodes[nid].a);
+    if k == 150 || k == 151 {
+        let ty = AstNodes[nid].ty;
+        let tagged = new_tmp();
+        Out.str("insertvalue ");
+        emit_value_type(ty);
+        if k == 150 {
+            Out.str(" zeroinitializer, i64 0, 0\n");
+            return tagged;
+        }
+        Out.str(" zeroinitializer, i64 1, 0\n");
+        let payload = emit_expr(AstNodes[nid].a);
+        let t = new_tmp();
+        Out.str("insertvalue ");
+        emit_value_type(ty);
+        Out.str(" ");
+        emit_tmp(tagged);
+        Out.str(", ");
+        emit_value_type(option_payload(ty));
+        Out.str(" ");
+        emit_tmp(payload);
+        Out.str(", 1\n");
+        return t;
+    }
+    if k == 25 || k == 152 {
+        let guard = AstNodes[nid].a;
+        let value = emit_expr(guard);
+        let ty = AstNodes[guard].ty;
+        let mut cond = value;
+        if k == 152 {
+            cond = extract_option(ty, value, 0);
+        }
         let l_then = new_label();
         let l_else = new_label();
         let l_end = new_label();
         emit_br_if(cond, l_then, l_else);
         emit_label(l_then);
+        if k == 152 && AstNodes[nid].d != 0 {
+            emit_store_slot(AstNodes[nid].e, option_payload(ty), extract_option(ty, value, 1));
+        }
         let yes = emit_expr(AstNodes[nid].b);
         let yes_from = State[0].cur_lbl;
         emit_br(l_end);
@@ -972,7 +1024,7 @@ fn emit_expr(nid: u64) -> u64
         let no_from = State[0].cur_lbl;
         emit_br(l_end);
         emit_label(l_end);
-        return emit_phi(yes, yes_from, no, no_from);
+        return emit_phi(AstNodes[nid].ty, yes, yes_from, no, no_from);
     }
     if k == 4 || k == 72 {
         let args = emit_args(AstNodes[nid].b);

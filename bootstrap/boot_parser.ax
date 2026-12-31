@@ -191,10 +191,36 @@ fn parse_range_query(name: u64, args: u64) -> u64
     nid
 }
 
+fn parse_option_payload() -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let _lt = expect(62, "`<Record>` after `Option`");
+    let name = expect(20, "a struct name");
+    let _gt = expect(64, "`>`");
+    name
+}
+
 fn parse_name_expr() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
+    if tok_is(name, "None") {
+        return new_node(150, name, 0, 0, 0);
+    }
+    if tok_is(name, "Some") {
+        let _lp = expect(30, "`(` after `Some`");
+        let payload = parse_expr();
+        let _rp = expect(31, "`)` after one payload");
+        return new_node(151, name, payload, 0, 0);
+    }
+    if tok_is(name, "Option") && peek_k() == 62 {
+        let payload = parse_option_payload();
+        let _dot = expect(38, "`.`");
+        if !tok_is(State[0].pos, "None") || peek_k() != 20 {
+            refuse_expected("`None`");
+        }
+        return new_node(150, bump(), payload, 0, 0);
+    }
     if peek_k() == 20 && tok_is(name, "new") {
         return parse_struct_literal();
     }
@@ -275,6 +301,9 @@ fn parse_primary() -> u64
         let name = expect(20, "a Secret parameter name");
         let _rp = expect(31, "`)`");
         return new_node(127, tok, name, 0, 0);
+    }
+    if k == 26 {
+        return parse_match();
     }
     if k == 5 {
         let tok = bump();
@@ -482,7 +511,29 @@ fn is_state_type(ty: u64) -> bool {
 }
 
 fn is_struct_type(ty: u64) -> bool {
-    ty < state_type(0) && ty >= 101 && ty % 2 == 1
+    ty < option_type(0) && ty >= 101 && ty % 2 == 1
+}
+
+fn option_type(record: u64) -> u64 {
+    2147483648 + record
+}
+
+fn is_option_type(ty: u64) -> bool {
+    ty >= option_type(0) && ty < state_type(0)
+}
+
+fn option_payload(ty: u64) -> u64 {
+    ty - option_type(0)
+}
+
+fn resolve_option(name: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    let ty = type_code(name);
+    if !is_struct_type(ty) {
+        refuse(name, "Option requires a named struct in the self-hosted subset");
+    }
+    option_type(ty)
 }
 
 fn struct_type(def: u64) -> u64 {
@@ -548,6 +599,9 @@ fn parse_signature_type(free_fn: bool) -> u64
         parse_tainted_type();
         return 19;
     }
+    if free_fn && tok_is(tok, "Option") && peek_k() == 62 {
+        return resolve_option(parse_option_payload());
+    }
     let mut i: u64 = 0;
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
@@ -601,6 +655,8 @@ fn parse_let() -> u64
         ty = expect(20, "a type");
         if tok_is(ty, "Tainted") {
             parse_tainted_type();
+        } else if tok_is(ty, "Option") && peek_k() == 62 {
+            ty = resolve_option(parse_option_payload());
         } else if is_state_type(type_code(ty)) {
             ty = parse_state_type(ty);
         }
@@ -664,14 +720,67 @@ fn parse_enum_match(tok: u64, cond: u64) -> u64
     new_node(62, tok, cond, head, 0)
 }
 
-// A function-tail bool match is an if with one return in each branch.
-fn parse_tail_match() -> u64
+// Like an if expression, b is the true (Some) arm and c the false (None) arm.
+// d holds the optional binder, e its slot, f the explicit payload type token.
+fn parse_option_match(tok: u64, cond: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let nid = new_node(152, tok, cond, 0, 0);
+    while peek_k() != 33 {
+        let mut variant = expect(20, "`Some` or `None`");
+        if tok_is(variant, "Option") {
+            let name = parse_option_payload();
+            if AstNodes[nid].f != 0 && !same_tok(name, AstNodes[nid].f) {
+                refuse(name, "inconsistent Option match payload types");
+            }
+            AstNodes[nid].f = name;
+            let _dot = expect(38, "`.`");
+            variant = expect(20, "`Some` or `None`");
+        }
+        let some = tok_is(variant, "Some");
+        if !some && !tok_is(variant, "None") {
+            refuse(variant, "expected `Some` or `None` in an Option match");
+        }
+        if (some && AstNodes[nid].b != 0) || (!some && AstNodes[nid].c != 0) {
+            refuse_name(variant, "duplicate Option match arm ", "");
+        }
+        if some {
+            let _lp = expect(30, "`(`");
+            if !eat(27) {
+                AstNodes[nid].d = expect(20, "a payload name or `_`");
+            }
+            let _rp = expect(31, "`)`");
+        }
+        let _arrow = expect(48, "`=>`");
+        let value = parse_expr();
+        if some {
+            AstNodes[nid].b = value;
+        } else {
+            AstNodes[nid].c = value;
+        }
+        if peek_k() != 33 {
+            let _comma = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    if AstNodes[nid].b == 0 || AstNodes[nid].c == 0 {
+        refuse(tok, "non-exhaustive Option match: expected both `Some` and `None` arms");
+    }
+    nid
+}
+
+// Option matches are values. Bool and enum matches lower to tail statements.
+fn parse_match() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let tok = bump();
     let cond = parse_expr();
     let _lb = expect(32, "`{`");
     if peek_k() == 20 {
+        let first = State[0].pos;
+        if tok_is(first, "Some") || tok_is(first, "None") || (tok_is(first, "Option") && Tokens[first + 1].kind == 62) {
+            return parse_option_match(tok, cond);
+        }
         return parse_enum_match(tok, cond);
     }
     let mut then_blk: u64 = 0;
@@ -679,7 +788,7 @@ fn parse_tail_match() -> u64
     while peek_k() != 33 {
         let k = peek_k();
         if k != 9 && k != 10 {
-            refuse(tok, "`match` is not in the self-hosted subset except with explicit bool or enum arms");
+            refuse(tok, "`match` is not in the self-hosted subset except with explicit bool, enum or Option arms");
         }
         let arm = bump();
         if (k == 9 && then_blk != 0) || (k == 10 && else_blk != 0) {
@@ -804,8 +913,6 @@ fn parse_block(fn_ret: u64) -> u64
                     return_arm_value(AstNodes[stmt].c);
                 }
             }
-        } else if k == 26 && fn_ret != 0 {
-            stmt = parse_tail_match();
         } else if k == 7 {
             let _wk = bump();
             let cond = parse_expr();
@@ -825,7 +932,9 @@ fn parse_block(fn_ret: u64) -> u64
         } else {
             let e = parse_expr();
             let nk = peek_k();
-            if nk >= 50 && nk <= 55 {
+            if k == 26 && fn_ret != 0 && (AstNodes[e].kind == 13 || AstNodes[e].kind == 62) {
+                stmt = e;
+            } else if nk >= 50 && nk <= 55 {
                 stmt = parse_assignment(e);
             } else if nk == 33 {
                 result = e;
@@ -975,9 +1084,11 @@ fn parse_fields(is_struct: bool) -> u64
         let _cl = expect(35, "`:`");
         if is_struct {
             let tok = expect(20, "a field type");
-            let ty = type_code(tok);
-            if ty != 2 && ty != 3 && !is_struct_type(ty) {
-                refuse(tok, "only u64 and bool scalars or named structs are supported as struct fields");
+            let mut ty = type_code(tok);
+            if tok_is(tok, "Option") && peek_k() == 62 {
+                ty = resolve_option(parse_option_payload());
+            } else if ty != 2 && ty != 3 && !is_struct_type(ty) {
+                refuse(tok, "only u64 and bool scalars, named structs and Option<Record> are supported as struct fields");
             }
             add_param(col, ty, count);
         } else {
@@ -1103,12 +1214,12 @@ fn has_enum_param(head: u64) -> bool
 fn has_struct_signature(head: u64, ret: u64) -> bool
     uses { Params }
 {
-    if is_struct_type(ret) {
+    if is_struct_type(ret) || is_option_type(ret) {
         return true;
     }
     let mut p = head;
     while p != 0 {
-        if is_struct_type(Params[p].ty) {
+        if is_struct_type(Params[p].ty) || is_option_type(Params[p].ty) {
             return true;
         }
         p = Params[p].next;
