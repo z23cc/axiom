@@ -55,7 +55,13 @@ impl<'a> LiveRanges<'a> {
         let mut used = none.clone();
         for bb in blocks() {
             for phi in &bb.phis {
-                phi.incoming.iter().for_each(|&(_, v)| insert(&mut used, v));
+                // PHI operands are uses on a single edge, independent of the fixed point.
+                for &(pred, v) in &phi.incoming {
+                    insert(&mut used, v);
+                    if ssa.blocks[pred].succs.contains(&bb.id) {
+                        insert(&mut ranges.live_out[pred], v);
+                    }
+                }
             }
             for inst in &bb.insts {
                 ranges.reads(inst, |v| insert(&mut used, v));
@@ -79,6 +85,7 @@ impl<'a> LiveRanges<'a> {
             }
         }
 
+        let mut live = none.clone();
         let mut live_in = vec![none; ssa.blocks.len()];
         let mut changed = true;
         while std::mem::take(&mut changed) {
@@ -88,12 +95,8 @@ impl<'a> LiveRanges<'a> {
                     for (out, live) in ranges.live_out[b].iter_mut().zip(&live_in[succ]) {
                         *out |= live;
                     }
-                    let incoming = ssa.blocks[succ].phis.iter().flat_map(|p| &p.incoming);
-                    for &(_, v) in incoming.filter(|&&(pred, _)| pred == b) {
-                        insert(&mut ranges.live_out[b], v);
-                    }
                 }
-                let mut live = ranges.live_out[b].clone();
+                live.clone_from(&ranges.live_out[b]);
                 ranges.reads_at_end(bb, |v| insert(&mut live, v));
                 for inst in bb.insts.iter().rev() {
                     remove(&mut live, inst.id);
@@ -101,7 +104,7 @@ impl<'a> LiveRanges<'a> {
                 }
                 bb.phis.iter().for_each(|phi| remove(&mut live, phi.id));
                 if live_in[b] != live {
-                    live_in[b] = live;
+                    std::mem::swap(&mut live_in[b], &mut live);
                     changed = true;
                 }
             }

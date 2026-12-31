@@ -18,36 +18,32 @@ impl SsaFn {
         for bb in &mut self.blocks {
             bb.preds.clear();
             bb.succs.clear();
-        }
-        let n = self.blocks.len();
-        for bb in &mut self.blocks {
-            let succs: Vec<BlockId> = match bb.term {
-                Terminator::Jump(t) => vec![t],
+            match bb.term {
+                Terminator::Jump(t) => bb.succs.push(t),
                 Terminator::Branch {
                     then_bb, else_bb, ..
                 } => {
-                    if then_bb == else_bb {
-                        vec![then_bb]
-                    } else {
-                        vec![then_bb, else_bb]
+                    bb.succs.push(then_bb);
+                    if then_bb != else_bb {
+                        bb.succs.push(else_bb);
                     }
                 }
-                Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
-            };
-            bb.succs = succs;
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
         }
-        // Only link predecessors from blocks reachable from `entry` (prunes dead branches cleanly!)
-        let reachable: BTreeSet<BlockId> = self.compute_rpo().into_iter().collect();
-        for id in 0..n {
-            if !reachable.contains(&id) {
+        let mut reachable = vec![false; self.blocks.len()];
+        for id in self.compute_rpo() {
+            reachable[id] = true;
+        }
+        // Successors are unique above. Visit sources in block order to keep PHI inputs deterministic.
+        for (id, live) in reachable.into_iter().enumerate() {
+            if !live {
                 self.blocks[id].succs.clear();
                 continue;
             }
-            let succs = self.blocks[id].succs.clone();
-            for s in succs {
-                if !self.blocks[s].preds.contains(&id) {
-                    self.blocks[s].preds.push(id);
-                }
+            for edge in 0..self.blocks[id].succs.len() {
+                let s = self.blocks[id].succs[edge];
+                self.blocks[s].preds.push(id);
             }
         }
     }
