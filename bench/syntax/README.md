@@ -156,3 +156,14 @@ The 96 pairs cover six comparisons, eight lengths (9 through 16) and two
 accumulation rules. Each valid contract is also interpreted on all 256
 input pairs. Each invalid contract must fail with both a supplied witness
 and the solver's own model. The 16-iteration limit still applies.
+
+### Running the loop bodies on four backends
+
+Run `AXIOM_GUARDS=1 cargo test --locked --test generated_backend_matrix -- --nocapture`.
+This mode requires the interpreter, JIT, native LLVM and Wasm. It executes
+the same 96 bodies without the contracts. Each group combines all six
+comparisons and checks every (x, y) in 0..=15 squared. The Rust reference
+sums contributions for the complementary predicate and packs the result
+for each y in one byte. The generated driver scales by x for the constant
+increment cases. The host also compares a positive total outside the failure
+code range, so an omitted outer loop cannot report success.

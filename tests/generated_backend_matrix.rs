@@ -10,6 +10,8 @@ mod compositions;
 mod engines;
 #[path = "generated_backend_matrix/generator.rs"]
 mod generator;
+#[path = "generated_backend_matrix/guards.rs"]
+mod guards;
 mod support;
 #[path = "generated_backend_matrix/typed.rs"]
 mod typed;
@@ -37,6 +39,12 @@ fn typed_seeds() -> impl Iterator<Item = u64> {
 }
 
 fn matrix(backend: &str, run: impl Fn(&str) -> String) {
+    if env::var_os("AXIOM_GUARDS").is_some() {
+        assert!(
+            env::var_os("AXIOM_TYPED").is_none() && env::var_os("AXIOM_COMPOSITIONS").is_none()
+        );
+        return guards::check(backend, run);
+    }
     if env::var_os("AXIOM_TYPED").is_some() {
         assert!(env::var_os("AXIOM_COMPOSITIONS").is_none());
         for seed in typed_seeds() {
@@ -67,7 +75,9 @@ fn available(backend: &str, tool: &str) -> bool {
     match Command::new(tool).arg("--version").output() {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             assert!(
-                env::var_os("AXIOM_COMPOSITIONS").is_none() && env::var_os("AXIOM_TYPED").is_none(),
+                env::var_os("AXIOM_COMPOSITIONS").is_none()
+                    && env::var_os("AXIOM_TYPED").is_none()
+                    && env::var_os("AXIOM_GUARDS").is_none(),
                 "{backend} requires {tool}"
             );
             eprintln!("SKIP {backend}: {tool} not found");
@@ -99,8 +109,10 @@ fn interpreter() {
 fn jit() {
     if engines::ENGINES.len() == 1 {
         assert!(
-            env::var_os("AXIOM_COMPOSITIONS").is_none() && env::var_os("AXIOM_TYPED").is_none(),
-            "composition matrix requires JIT support"
+            env::var_os("AXIOM_COMPOSITIONS").is_none()
+                && env::var_os("AXIOM_TYPED").is_none()
+                && env::var_os("AXIOM_GUARDS").is_none(),
+            "matrix requires JIT support"
         );
         eprintln!("SKIP jit: requires macOS arm64 or Linux x86_64");
         return;
