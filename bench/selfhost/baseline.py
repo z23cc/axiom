@@ -5,8 +5,8 @@
 Pass the main compiler and the binary built from bootstrap/axiomc_self.ax.
 Only non-archive examples with a main function are scanned. The JSON report
 measures compile coverage only, without linking or running the emitted IR.
-Exit 1 on unexpected failures or loss of any of the 20 checked or 3 emitted
-examples below. Additional successes are allowed.
+Exit 1 on unexpected failures or loss of any required example in
+CHECKED or EMITTED. Additional successes are allowed.
 """
 
 import argparse
