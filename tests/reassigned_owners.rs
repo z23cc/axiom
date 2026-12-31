@@ -1,0 +1,234 @@
+//! Each variable with a container has a share of its own, and an assignment ends the old share.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{runs, ALL};
+
+const FNS: &str = "module m
+struct P { v: Vec<u64>, n: u64 }
+impl P { fn ten(self, k: u64) -> u64 { self.v.get(0) * 10 + k } }
+fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
+fn mp(n: u64) -> P { P { v: mk(n), n: n } }
+fn renew(mut v: Vec<u64>, n: u64) -> u64 { v = mk(n); 1 }
+fn renew_buf(mut b: StrBuf) -> u64 { b = StrBuf.new(); b.push_str(\"x\"); 1 }
+fn more(take v: Vec<u64>) -> Vec<u64> { let mut w = v; w.push(9); w }
+fn len(take v: Vec<u64>) -> u64 { v.len() }
+fn ten(v: Vec<u64>, k: u64) -> u64 { v[0] * 10 + k }
+fn call(g: fn(u64) -> u64, x: u64) -> u64 { g(x) }
+fn check(n: u64) -> Result<u64, u64> { if n > 8 { Err(n) } else { Ok(n) } }
+fn or_error(r: Result<u64, u64>) -> u64 { match r { Ok(x) => x, Err(e) => e } }
+";
+
+type Row = (&'static str, u64);
+
+/// The items of a program with the function `work`, and the value of `work`.
+const JUMPS: &[Row] = &[
+    (
+        "fn work() -> u64 { let mut a = mk(1); let mut b = mk(2);
+        for i in 0..3 { let t = a; a = b; b = t; } a[0] * 10 + b[0] }",
+        21,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(0); let mut t: u64 = 0;
+        for i in 0..6 { if i == 2 { continue; } v = mk(i); if i == 4 { break; } t = t * 10 + v[0]; }
+        t * 10 + v[0] }",
+        134,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
+        for i in 0..3 { let was = v; v = mk(i + 2); if i == 1 { continue; } t = t * 10 + was[0]; }
+        t * 10 + v[0] }",
+        134,
+    ),
+    (
+        "fn f(c: u64) -> u64 { let mut v = mk(1); let mut i: u64 = 0;
+        while i < 5 { i = i + 1; if i == c { return v[0] * 10 + i; } v = mk(i + 2); } v[0] }
+      fn work() -> u64 { f(1) * 1000 + f(4) * 10 + f(9) }",
+        11547,
+    ),
+    (
+        "fn f(c: u64) -> Result<u64, u64> { let mut v = mk(1); let w = v; v = mk(5);
+        let k = check(c)?; v = mk(k); Ok(v[0] * 10 + w[0]) }
+      fn work() -> u64 { or_error(f(8)) * 10 + or_error(f(9)) }",
+        819,
+    ),
+    (
+        "fn f(c: bool) -> u64 { let mut v = mk(1); let mut w = mk(3);
+        if c { w = v; } else { w = mk(4); } v = mk(8); w[0] * 10 + v[0] }
+      fn work() -> u64 { f(true) * 100 + f(false) }",
+        1848,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
+        for i in 0..3 { v = if i == 1 { v } else { mk(i + 3) }; t = t * 10 + v[0]; } t }",
+        335,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
+        for x in v { if x == 1 { v = mk(5); continue; } t = t + x + v[0]; break; } t }",
+        7,
+    ),
+];
+
+const MOVES: &[Row] = &[
+    (
+        "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
+        for i in 0..4 { v = more(take v); if i == 1 { v = mk(7); continue; } t = t * 10 + v.len(); }
+        t * 10 + v[0] }",
+        3347,
+    ),
+    (
+        "fn f(c: bool) -> u64 { let mut v = mk(1); if c { let k = len(take v); return k; }
+        v = mk(6); let w = v; v = mk(7); v[0] * 10 + w[0] }
+      fn work() -> u64 { f(true) * 100 + f(false) }",
+        276,
+    ),
+    (
+        "fn f(take v: Vec<u64>, c: bool) -> Vec<u64> { if c { v = more(take v); } v }
+      fn work() -> u64 { let a = f(take mk(1), true); let b = f(take mk(1), false);
+        a.len() * 10 + b.len() }",
+        32,
+    ),
+];
+
+const PARAMETERS: &[Row] = &[
+    (
+        "fn f(v: Vec<u64>) -> u64 { let mut w = v; w = mk(7); w[0] * 10 + v[0] }
+      fn work() -> u64 { let v = mk(1); f(v) * 10 + v[0] }",
+        711,
+    ),
+    (
+        "fn f(mut v: Vec<u64>, c: bool) -> u64 { let was = v;
+        if c { v = mk(6); return was[0]; } v = was; v[0] }
+      fn work() -> u64 { let mut v = mk(2); let a = f(mut v, true); let b = f(mut v, false);
+        a * 100 + b * 10 + v[0] }",
+        266,
+    ),
+    (
+        "fn f(mut v: Vec<u64>, n: u64) -> Result<u64, u64> {
+        v = mk(n); let k = check(n)?; v = mk(k + 1); Ok(k) }
+      fn work() -> u64 { let mut v = mk(1); let w = v; let a = or_error(f(mut v, 9)); let k = v[0];
+        let b = or_error(f(mut v, 3)); a * 1000 + k * 100 + v[0] * 10 + w[0] }",
+        9941,
+    ),
+    (
+        "fn f(mut a: Vec<u64>, mut b: Vec<u64>) { let t = a; a = b; b = t; }
+      fn work() -> u64 { let mut x = mk(1); let mut y = mk(4); f(mut x, mut y);
+        x[0] * 10 + y[0] }",
+        41,
+    ),
+    (
+        "fn f(mut v: Vec<u64>, n: u64) { if n == 0 { return; } v = mk(n); f(mut v, n - 1); }
+      fn work() -> u64 { let mut v = mk(9); let w = v; f(mut v, 4); v[0] * 10 + w[0] }",
+        19,
+    ),
+    (
+        "fn work() -> u64 { let mut p = mp(1); let mut q = mp(2);
+        for i in 0..3 { renew(mut p.v, i + 4); if i == 1 { continue; } renew(mut q.v, p.v.get(0)); }
+        p.v.get(0) * 10 + q.v.get(0) }",
+        66,
+    ),
+];
+
+const OPERANDS: &[Row] = &[
+    (
+        "fn work() -> u64 { let mut v = mk(3); ten(v, renew(mut v, 5)) * 100 + v[0] }",
+        3105,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(3); ten(v, ten(v, renew(mut v, 5))) * 10 + v[0] }",
+        615,
+    ),
+    (
+        "fn work() -> u64 { let mut p = mp(3); p.ten(renew(mut p.v, 5)) * 100 + p.v.get(0) }",
+        3105,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(3); let w = v; v.push(renew(mut v, 5));
+        w.len() * 100 + v.len() * 10 + v[0] }",
+        235,
+    ),
+    (
+        "fn work() -> u64 { let mut p = mp(3); p.v.push(renew(mut p.v, 5));
+        p.v.len() * 10 + p.v.get(0) }",
+        35,
+    ),
+];
+
+const CLOSURES: &[Row] = &[
+    (
+        "fn work() -> u64 { let mut v = mk(1); let g = |x| v[0] + x; let a = call(g, 1); v = mk(5);
+        a * 100 + call(g, 1) * 10 + v[0] }",
+        225,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
+        for i in 0..3 { let g = |x| v[0] + x; v = mk(i * 2); t = t * 10 + g(0); }
+        t * 10 + v[0] }",
+        1024,
+    ),
+    (
+        "fn work() -> u64 { let mut p = mp(1); let g = |x| p.v.get(0) + x; renew(mut p.v, 5);
+        g(1) * 10 + p.v.get(0) }",
+        25,
+    ),
+];
+
+const KINDS: &[Row] = &[
+    (
+        "fn work() -> u64 { let mut a = mk(1); let mut b = a; a.push(5); b.push(6);
+        let k = a.len() * 10 + b.len(); a = b; a.push(1); k * 100 + a.len() * 10 + b.len() }",
+        4455,
+    ),
+    (
+        "fn work() -> u64 { let mut v = mk(1); let mut t: u64 = 0;
+        arena { let w = v; let mut u = mk(4); u = mk(5); t = u[0] * 10 + w[0]; }
+        v = mk(t); v[0] }",
+        51,
+    ),
+    (
+        "fn work() -> u64 { let mut m: Map<u64, u64> = Map.new(); m.set(1, 5); let was = m;
+        for i in 0..3 { m = Map.new(); m.set(1, was.get(1) + i); if i == 1 { break; } }
+        was.get(1) * 10 + m.get(1) }",
+        56,
+    ),
+    (
+        "fn work() -> u64 { let mut b = StrBuf.new(); b.push_str(\"abc\"); let was = b;
+        renew_buf(mut b); was.len() * 10 + b.len() }",
+        31,
+    ),
+    (
+        "fn work() -> u64 { let mut t: Tensor = Tensor.zeros(2, 2); t.set(0, 0, 3.0); let u = t;
+        for i in 0..3 { t = Tensor.zeros(2, 2); }
+        if u.get(0, 0) > t.get(0, 0) { 1 } else { 2 } }",
+        1,
+    ),
+    (
+        "fn work() -> u64 { let mut c: Channel<u64> = Channel.new(4);
+        for i in 0..3 { let d = c; c = Channel.new(4); d.send(i); c.send(d.recv() + 1); }
+        c.recv() }",
+        3,
+    ),
+];
+
+const TABLES: &[&[Row]] = &[JUMPS, MOVES, PARAMETERS, OPERANDS, CLOSURES, KINDS];
+
+#[test]
+fn an_assignment_changes_only_the_variable_that_it_names() {
+    for (items, value) in TABLES.concat() {
+        let main = "fn main() -> u64 { work() }";
+        runs(&format!("{FNS}{items}\n{main}"), ALL, &value.to_string());
+    }
+}
+
+#[test]
+fn no_old_container_stays_after_the_function() {
+    for (items, _) in TABLES.concat() {
+        let main = "fn main() -> u64 uses { Mem } {
+    let mut sum = work(); let before = Mem.live_allocs();
+    for turn in 0..50 { sum = sum + work(); }
+    Mem.live_allocs() - before
+}";
+        runs(&format!("{FNS}{items}\n{main}"), ALL, "0");
+    }
+}
