@@ -144,7 +144,7 @@ fn wrapping_products_keep_both_bounds_and_scalar_tails() {
 }
 
 #[test]
-fn pairwise_neon_sums_keep_operand_order_seed_and_tail() {
+fn pairwise_simd_sums_keep_operand_order_seed_and_tail() {
     for op in ["+%", "-%", "^", "&", "|"] {
         let mut src = format!(
             "module pairs
@@ -191,6 +191,8 @@ fn pairwise_neon_sums_keep_operand_order_seed_and_tail() {
                 .contains(&0xacc1_0580)
         };
         assert!(uses_pairs(&src), "{op}");
+        assert!(uses_sse_pairs(&src), "{op}");
+        assert!(!uses_sse_pairs(&src.replace("total +%=", "total +=")));
         assert!(!uses_pairs(&src.replace("total +%=", "total +=")));
         if op == "+%" {
             assert!(!uses_pairs(&src.replace("a.get(i) +%", "a.get(i) +")));
@@ -289,6 +291,16 @@ fn bitwise_folds_preserve_each_seed_across_group_boundaries() {
             .unwrap()
             .words;
         assert!(words.contains(&0x6e04_4080), "{op}");
+        assert!(uses_sse_pairs(&src), "{op}");
         engines::runs(&src, engines::ALL, "22");
     }
+}
+
+fn uses_sse_pairs(src: &str) -> bool {
+    // The second MOVDQU from b starts two words beyond the cursor.
+    axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&parse_module(src).unwrap())
+        .unwrap()
+        .bytes
+        .windows(6)
+        .any(|w| w == [0xf3, 0x0f, 0x6f, 0x4c, 0xce, 16])
 }
