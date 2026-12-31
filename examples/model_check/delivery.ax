@@ -1,0 +1,16 @@
+pure module delivery
+
+// 0 queued, 1 applied, 2 acknowledgement lost, 3 confirmed, 4 applied twice.
+// A retry receives the acknowledgement.
+fn initial() -> u64 { 0 }
+fn action_count() -> u64 { 2 }
+fn enabled(s: u64, a: u64) -> bool {
+    s == 1 || ((s == 0 || s == 2) && a == 0)
+}
+fn transition(s: u64, a: u64) -> u64 {
+    if s == 0 { return 1; }
+    if s == 1 && a == 1 { return 2; }
+    3
+}
+fn safe(s: u64) -> bool { s != 4 }
+fn goal(s: u64) -> bool { s == 3 }
