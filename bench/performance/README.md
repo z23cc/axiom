@@ -282,3 +282,12 @@ each publication.
 second attempt including replanning. After timing, the driver checks the
 complete entry source, both receipts and both history records. Compare
 runs with the same caller count and build profile.
+
+Pass `--add-param` to evolve both signatures as well as rename them. Each
+client adds one trailing `offset: u64` parameter to its target. The driver
+checks that every caller passes 1 to `subtotal` and 2 to `surcharge` after
+replanning. It also checks both final declarations in the imported module.
+
+```sh
+python3 bench/performance/mcp_rename.py target/debug/axiom --callers 128 --add-param
+```

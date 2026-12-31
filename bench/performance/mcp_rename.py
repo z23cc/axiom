@@ -12,7 +12,7 @@ from pathlib import Path
 from mcp_collaboration import check, connect, launch
 
 
-def measure(axiom, count):
+def measure(axiom, count, add_param=False):
     names = ["base", "extra"]
     replacements = ["subtotal", "surcharge"]
     callers = [f"price{i}" for i in range(count)]
@@ -61,10 +61,11 @@ def measure(axiom, count):
             call = clients[i]
             call("begin", session="work")
             plan = call(
-                "plan_rename",
+                "plan_add_param" if add_param else "plan_rename",
                 session="work",
                 name="rates::" + names[i],
                 new_name=replacements[i],
+                **({"param": "offset", "default_value": i + 1} if add_param else {}),
             )
             check(
                 plan["base_revision"] == revision
@@ -107,14 +108,18 @@ def measure(axiom, count):
         results[loser] = publish(loser)
         finished = time.perf_counter()
         head = clients[0]("head")
-        check(
-            head["revision"] == 2
-            and head["source"]
-            == entry.replace("r::base()", "r::subtotal()").replace(
-                "r::extra()", "r::surcharge()"
-            ),
-            head,
-        )
+        expected_source = entry
+        for i, name in enumerate(names):
+            arg = str(i + 1) if add_param else ""
+            expected_source = expected_source.replace(
+                f"r::{name}()", f"r::{replacements[i]}({arg})"
+            )
+        check(head["revision"] == 2 and head["source"] == expected_source, head)
+        if add_param:
+            dependency = head["files"]["rates.ax"]
+            for name, result_value in zip(replacements, (10, 2)):
+                declaration = f"pub fn {name}(offset: u64) -> u64 {{ {result_value} }}"
+                check(dependency.count(declaration) == 1, dependency)
         history = clients[0]("history", since=0)["entries"]
         check(len(history) == 2, history)
         for i, result in enumerate(results):
@@ -138,6 +143,7 @@ def measure(axiom, count):
                 {w["symbol"]: w["action"] for w in record["writes"]} == expected, record
             )
         return {
+            **({"add_param": True} if add_param else {}),
             "callers": count,
             "revision": 2,
             "replanned": names[loser],
@@ -152,5 +158,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--callers", type=int, default=10, choices=range(1, 129), metavar="1..128"
     )
+    parser.add_argument(
+        "--add-param",
+        action="store_true",
+        help="Append a distinct constant argument to each renamed call",
+    )
     args = parser.parse_args()
-    print(json.dumps(measure(args.axiom, args.callers)))
+    print(json.dumps(measure(args.axiom, args.callers, args.add_param)))
