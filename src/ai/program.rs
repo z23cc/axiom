@@ -101,6 +101,12 @@ impl Loaded {
         &self.ws.merged
     }
 
+    /// The declared module and item name, independent of import aliases and linker renames.
+    pub(super) fn qualified_name(&self, joined: &str) -> Option<String> {
+        let (module, name) = self.names.get(joined)?;
+        Some(format!("{module}::{name}"))
+    }
+
     pub fn analyze(&self) -> FullCheckReport {
         let mut report = acp::analyze_module(self.whole());
         report.origins = self.origins.clone();

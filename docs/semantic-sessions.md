@@ -181,6 +181,7 @@ session ends.
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
+| `observe_transitive` | `session`, `name` | Sorted canonical function names in `observed` |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
 | `rebase` | `session` | Updated private `base_revision`, `source`, `files` and `cache_hits` |
@@ -205,6 +206,17 @@ the private source does not pin every symbol. If an edit depends on the
 value of another symbol, send `{"op":"observe","session":"a","name":"g"}`
 for that symbol. A concurrent change to the observed symbol can then
 cause a conflict even if the edits target different functions.
+
+To include helpers automatically, request
+`{"op":"observe_transitive","session":"a","name":"g"}`. This pins the
+root and the editable functions reached through compiler item references
+in the **current draft**. Import aliases resolve to declared module names.
+The returned list describes this observation. Earlier observations remain
+active. Repeat after edits that introduce new dependencies.
+
+The traversal is conservative. A matching name in a string or contract
+can add an observation and cause an extra conflict. It cannot infer
+assumptions outside the program or track external data.
 
 ## Find affected functions without downloading source
 
@@ -440,6 +452,6 @@ revision. Two edits to different holes of one function still conflict.
 
 For example, if lowering one fee relies on another fee staying positive,
 observe the other fee function before submitting. If it delegates to a
-helper whose implementation matters, observe that helper too. Observations
-pin exactly the named functions. Encode shared business rules in contracts
+helper whose implementation matters, use `observe_transitive` on the fee function or
+observe that helper explicitly. Encode shared business rules in contracts
 or tests where possible.

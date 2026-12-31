@@ -101,6 +101,10 @@ enum Request<'a> {
         session: &'a str,
         edits: Vec<Replacement>,
     },
+    ObserveTransitive {
+        session: &'a str,
+        name: &'a str,
+    },
     Observe {
         session: &'a str,
         name: &'a str,
@@ -351,6 +355,13 @@ impl Sessions {
                     })
                     .collect();
                 return self.patch(session, PatchOp::Batch(ops));
+            }
+            (_, ObserveTransitive { session, name }) => {
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                let observed = tx
+                    .observe_transitive(name)
+                    .map_err(|e| error("rejected", e))?;
+                return Ok(json!({"ok": true, "observed": observed}));
             }
             (_, Observe { session, name }) => {
                 self.active
