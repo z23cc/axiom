@@ -66,6 +66,11 @@ preserve the sign or `let v: Vec<u64> = [0, n];` to store the bits.
 
 ## Names and bindings
 
+Write `module demo` on one line. Omit an empty generic list.
+Inside a trait or implementation use `fn read(self)`, `fn set(mut self)`
+or `fn finish(take self)`. The receiver type comes from the enclosing declaration.
+Keep primitive type names free of aliases.
+
 Choose enum and typestate tags distinct from built-in types. For example,
 use `S<Ready>` for a state and reserve `Vec<u64>` for an actual vector.
 Bind exactly one handler parameter per operation parameter, including `()`

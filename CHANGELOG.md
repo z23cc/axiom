@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- Put the module name on the header line, omit empty generic lists and remove receiver type annotations in methods. Rename aliases that hide a primitive type.
 - Use distinct variant names that cannot be read as built-in types in state annotations.
 - Separate an `if … else` statement from a following operator with `;` when any branch has a tail value.
 - Handler arms must bind exactly the declared number of operation parameters. Union branches retain their wider type in either order.

@@ -698,7 +698,15 @@ pub fn format_expr(e: &Expr) -> String {
 
 /// An expression that nothing binds to its neighbours, without brackets around all of it.
 pub(crate) fn clause_source(e: &Expr) -> String {
-    let text = format_expr(e);
+    let mut text = format_expr(e);
+    // Generated clauses occupy one line. quote() has already escaped literal newlines.
+    if text.contains('\n') {
+        text = text
+            .lines()
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     match e {
         Expr::Binary { .. } => without_brackets(text),
         _ => text,
@@ -971,4 +979,16 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
             }
         }
     }
+}
+
+#[test]
+fn conditional_clause_keeps_literal_whitespace_on_one_source_line() {
+    let expr = crate::parser::parse_expr_str(r#"if true { "a  b\n" } else { "  c" }"#).unwrap();
+    let printed = clause_source(&expr);
+    assert!(!printed.contains('\n'));
+    assert!(printed.contains(r#""a  b\n""#) && printed.contains(r#""  c""#));
+    assert_eq!(
+        format_expr(&crate::parser::parse_expr_str(&printed).unwrap()),
+        format_expr(&expr)
+    );
 }
