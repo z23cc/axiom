@@ -279,3 +279,19 @@ fn a_repeated_test_request_still_runs_every_test() {
         assert_eq!(reply["z3_cache_hits"], 1, "{reply}");
     }
 }
+
+#[test]
+fn a_test_without_a_check_is_named_and_not_counted() {
+    let src = r#"module m
+        fn f() -> u64 { 1 }
+        test "right" { assert(f() == 1); }
+        test "nothing" { }"#;
+    let mut daemon = AxiomDaemonEngine::new();
+    let reply = dispatch(&mut daemon, &json!({"cmd":"test","source":src}));
+    assert_eq!(
+        (&reply["ok"], &reply["passed"], &reply["failed"]),
+        (&json!(true), &json!(1), &json!(0)),
+        "{reply}"
+    );
+    assert_eq!(reply["without_a_check"], json!(["nothing"]));
+}

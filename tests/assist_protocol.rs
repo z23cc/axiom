@@ -238,6 +238,21 @@ test \"f\" { assert(f(1) == 2); }";
 }
 
 #[test]
+fn mcp_names_a_test_without_a_check_and_does_not_count_it() {
+    let source = "module m
+fn f() -> u64 { 1 }
+test \"right\" { assert(f() == 1); }
+test \"nothing\" { }";
+    let report = call("axiom_test", json!({"source":source}));
+    assert_eq!(
+        (&report["passed"], &report["failed"]),
+        (&json!(1), &json!(0)),
+        "{report}"
+    );
+    assert_eq!(report["without_a_check"], json!(["nothing"]));
+}
+
+#[test]
 fn mcp_refuses_a_source_together_with_a_folder() {
     let source = "module a\nfn main() -> u64 { 1 }";
     let root = std::env::temp_dir().join(format!("axiom-mcp-root-{}", std::process::id()));

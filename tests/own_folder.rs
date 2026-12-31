@@ -101,6 +101,29 @@ fn a_planted_file_is_not_used_and_a_planted_link_is_not_followed() {
 }
 
 #[test]
+fn a_tournament_does_not_touch_names_that_others_can_guess() {
+    let source = "module m\nfn f(x: u64) -> u64 { x }\nfn main() -> u64 { f(7) }";
+    // The tournament runs in this process, so its number is known. A build replaces what is at
+    // the name of its output and follows no link there, so each file itself has to stay.
+    let taken = |n| {
+        let name = format!("axiom_tourn_{}_{n}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        fs::write(&file, "mine").unwrap();
+        file
+    };
+    let taken: Vec<PathBuf> = (1..=8).map(taken).collect();
+    let report = axiom::oracle::run_patch_tournament(source, "f", &["{ x }".to_owned()]);
+    let is_kept = |file: &&PathBuf| fs::read(file).is_ok_and(|text| text == b"mine");
+    let kept = taken.iter().filter(is_kept).count();
+    for file in &taken {
+        let _ = fs::remove_file(file);
+    }
+    let report = report.unwrap();
+    assert!(report.candidates[0].insn_count.is_some(), "{report:?}");
+    assert_eq!(kept, taken.len());
+}
+
+#[test]
 fn a_temporary_folder_where_others_can_replace_files_is_refused() {
     let mut wrong = Vec::new();
     for (kind, mode, refused) in [
