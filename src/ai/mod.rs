@@ -18,6 +18,7 @@ pub mod package;
 pub mod patch;
 pub mod program;
 pub mod rewrite;
+pub mod semantic;
 pub mod ship;
 pub mod studio;
 pub mod superopt;
