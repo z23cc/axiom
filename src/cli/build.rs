@@ -581,7 +581,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             ) {
                 Ok(res) => {
                     println!(
-                        "✓ Built native ARM64 binary `{}` in {} ms{}",
+                        "✓ Built native {} binary `{}` in {} ms{}",
+                        std::env::consts::ARCH,
                         res.bin_path.display(),
                         res.compile_ms,
                         if embed_debug { " (DWARF -g)" } else { "" }

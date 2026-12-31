@@ -2,7 +2,9 @@
 #define AXREDIS_TEST_HIREDIS_H
 
 #include <stddef.h>
+#include <sys/time.h>
 
+#define REDIS_OK 0
 enum {
     REDIS_REPLY_STRING = 1, REDIS_REPLY_INTEGER = 3, REDIS_REPLY_NIL,
     REDIS_REPLY_STATUS, REDIS_REPLY_ERROR
@@ -17,6 +19,8 @@ typedef struct {
 } redisReply;
 
 redisContext *redisConnect(const char *host, int port);
+redisContext *redisConnectWithTimeout(const char *host, int port, struct timeval timeout);
+int redisSetTimeout(redisContext *ctx, struct timeval timeout);
 void redisFree(redisContext *ctx);
 void *redisCommand(redisContext *ctx, const char *format, ...);
 void freeReplyObject(void *reply);

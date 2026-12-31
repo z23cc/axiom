@@ -1,0 +1,7 @@
+**
+!Cargo.toml
+!Cargo.lock
+!packages/crypto/Cargo.toml
+!packages/crypto/Cargo.lock
+!packages/textobs/Cargo.toml
+!packages/textobs/Cargo.lock

@@ -23,9 +23,12 @@ def configure():
     os.environ["AXIOM"] = str(Path(executable).resolve())
     if sys.platform == "darwin" and shutil.which("brew"):
         prefix = Path(subprocess.check_output(["brew", "--prefix"], text=True).strip())
+        # Use Homebrew's current OpenSSL ABI unless the caller selected another.
         paths = [prefix / "opt" / lib / "lib/pkgconfig"
-                 for lib in ("icu4c", "curl", "libpq", "openssl@3", "hiredis")]
-        extend_path("PKG_CONFIG_PATH", [str(p) for p in paths if p.is_dir()])
+                 for lib in ("icu4c", "curl", "libpq", "openssl", "hiredis")]
+        search = list(filter(None, os.getenv("PKG_CONFIG_PATH", "").split(os.pathsep)))
+        search.extend(str(p) for p in paths if p.is_dir())
+        os.environ["PKG_CONFIG_PATH"] = os.pathsep.join(dict.fromkeys(search))
 
 
 def extend_path(key, items):

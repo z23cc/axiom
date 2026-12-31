@@ -4,7 +4,7 @@
 #include <sqlite3.h>
 #include <string.h>
 
-static void *connect_one(const char *path, int size) {
+static void *connect_one(const void *path, int size) {
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                         SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI, NULL) != SQLITE_OK) {
