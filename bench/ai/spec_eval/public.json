@@ -1,0 +1,6 @@
+{
+  "arbiter": "Two channels submit priorities x and y. Zero means idle. Return 0 if both are idle, 1 if the first has higher priority, 2 if the second has higher priority, and 3 on a nonzero tie.",
+  "blend": "Two sensors report integer levels x and y. Return the nearest integer to their weighted mean with weights 2 for x and 1 for y. There are no half-integer ties.",
+  "grants": "The low two bits of x encode requested resources and the same bits of y encode resources already occupied. Return the mask of requested resources that are free. All higher bits of the result must be zero.",
+  "hysteresis": "A controller starts at level x. The command y means hold (0), raise one level (1), lower one level (2), or reset to zero (3). Saturate changes at levels 0 and 3."
+}
