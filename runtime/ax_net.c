@@ -245,7 +245,6 @@ typedef struct {
 } AxTcpEvent;
 
 typedef struct {
-    AxJitServer jit;
     int listen_fd;
     int queue;
     int wake[2];
@@ -255,7 +254,6 @@ typedef struct {
     uint8_t handles_signals;
     uint8_t flushed_stdout;
     uint8_t http;
-    uint8_t jit_owned;
     uint64_t sweep_ms;
     struct sigaction old_int, old_term;
     AxTcpConn *conns, *current;
@@ -550,29 +548,18 @@ fail:
     return NULL;
 }
 
-static void ax_tcp_jit_stop(AxJitServer* jit) {
-    AxTcpServer* s = (AxTcpServer*)jit;
-    s->jit_owned = 0;
-    axiom_tcp_close(s);
-}
-
 void* axiom_tcp_listen(uint64_t port) {
     AxTcpServer* s = ax_tcp_open(port);
     if (!s) return NULL;
     // The first server of a native process ends on Ctrl-C. A second signal has its usual effect.
-    // A JIT invocation must not replace the host process's signal handlers.
-    if (!ax_jit_run() && ax_tcp_wake_fd < 0) {
+    // Another program must not replace the signal handlers of the process that runs it.
+    if (!ax_io_can_end() && ax_tcp_wake_fd < 0) {
         ax_tcp_wake_fd = s->wake[1];
         s->handles_signals = 1;
         struct sigaction action = { .sa_handler = ax_tcp_on_signal, .sa_flags = (int)SA_RESETHAND };
         sigemptyset(&action.sa_mask);
         sigaction(SIGINT, &action, &s->old_int);
         sigaction(SIGTERM, &action, &s->old_term);
-    }
-    if (ax_jit_run()) {
-        s->jit.stop = ax_tcp_jit_stop;
-        s->jit_owned = 1;
-        ax_jit_own(&s->jit);
     }
     return s;
 }
@@ -729,10 +716,6 @@ void axiom_tcp_close(void* sp) {
     if (s->wake[0] >= 0) close(s->wake[0]);
     if (s->wake[1] >= 0) close(s->wake[1]);
     if (s->listen_fd >= 0) close(s->listen_fd);
-    if (s->jit_owned) {
-        s->jit_owned = 0;
-        ax_jit_disown(&s->jit);
-    }
     free(s);
 }
 
@@ -741,8 +724,8 @@ void axiom_tcp_close(void* sp) {
 // request on when all of it is there, so a slow client costs a descriptor and no thread.
 // `serve_async` calls handlers on that thread, and `serve` on others.
 //
-// A server in a native program runs until the process ends. One that JIT code started ends with its
-// invocation: ax_http_stop joins all its threads, and then the code can be unmapped.
+// A server in a native program runs until the process ends. Another one ends with its program:
+// ax_http_stop joins all its threads, and then the code and the memory of the program can go away.
 
 enum {
     AX_HTTP_LINE = 8 * 1024,
@@ -761,13 +744,11 @@ typedef struct AxHttpJob {
 } AxHttpJob;
 
 typedef struct {
-    AxJitServer jit;
-    void* run;
+    AxServer server;
     AxMemScope* scope;
     AxTcpServer* tcp;
     AxHttpRouter* router;
     char* fixed;  // Without a router, the reply to every request.
-    uint8_t server_counted;
     int concurrent;
     pthread_t loop;
     size_t busy;  // Requests that a handler has. Only the loop uses it.
@@ -1029,10 +1010,6 @@ static void ax_http_request(AxHttpServer* h, AxTcpConn* c) {
 }
 
 static void ax_http_free(AxHttpServer* h) {
-    if (h->server_counted) {
-        h->server_counted = 0;
-        ax_net_server_stopped(h->scope);
-    }
     if (h->tcp) axiom_tcp_close(h->tcp);
     axiom_http_router_drop(h->router);
     free(h->fixed);
@@ -1077,12 +1054,12 @@ static void* ax_http_loop(void* raw) {
     pthread_mutex_unlock(&h->lock);
     for (size_t i = 0; i < h->workers; i++) pthread_join(h->threads[i], NULL);
     ax_http_collect(h);
-    if (!h->run) ax_http_free(h);
+    ax_net_server_stopped(h->scope);
     return NULL;
 }
 
-static void ax_http_stop(AxJitServer* jit) {
-    AxHttpServer* h = (AxHttpServer*)jit;
+static void ax_http_stop(AxServer* server) {
+    AxHttpServer* h = (AxHttpServer*)server;
     ssize_t n = write(h->tcp->wake[1], "", 1);
     (void)n;
     pthread_join(h->loop, NULL);
@@ -1095,30 +1072,21 @@ static uint64_t ax_http_start(AxHttpRouter* router, const char* fixed, uint64_t 
     if (!h) return 0;
     pthread_mutex_init(&h->lock, NULL);
     pthread_cond_init(&h->work, NULL);
-    h->jit.stop = ax_http_stop;
-    h->run = ax_jit_run();
+    h->server.stop = ax_http_stop;
     h->scope = ax_cur_mem_scope();
     h->concurrent = concurrent;
     if (router) h->router = ax_router_retain(router);
     else h->fixed = ax_strdup(fixed);
     h->tcp = ax_tcp_open(port);
-    pthread_t loop;
     if (h->tcp && (router || h->fixed)) {
         h->tcp->http = 1;
         port = h->tcp->port;
-        void* run = h->run;
-        h->server_counted = 1;
         ax_net_server_started(h->scope);
-        if (pthread_create(&loop, NULL, ax_http_loop, h) == 0) {
-            // Without an invocation nobody joins the thread, and it can free the server at any time.
-            if (!run) {
-                pthread_detach(loop);
-            } else {
-                h->loop = loop;
-                ax_jit_own(&h->jit);
-            }
+        if (pthread_create(&h->loop, NULL, ax_http_loop, h) == 0) {
+            ax_server_own(&h->server);
             return port;
         }
+        ax_net_server_stopped(h->scope);
     }
     ax_http_free(h);
     return 0;
@@ -1148,7 +1116,7 @@ void axiom_net_set_client_idle_ms(uint64_t ms) { tl_http_idle_ms = ms ? ms : AX_
 
 typedef struct {
     int fd;
-    int ended;      // The JIT invocation ends, and nobody wants the reply any more.
+    int ended;      // The program ends, and nobody wants the reply any more.
     char why[160];  // Empty until the request has failed.
 
     char* in;       // A zero follows the bytes that are here.
@@ -1203,9 +1171,9 @@ static int ax_http_wait(AxHttpCall* c, short events) {
     uint64_t now = ax_now_ms(), until = now + tl_http_idle_ms;
     int n = 0;
     ax_ws_enter_blocking();
-    while (!(c->ended = ax_jit_io_ended()) && now < until) {
+    while (!(c->ended = ax_io_ended()) && now < until) {
         int left = (int)(until - now);
-        n = poll(&p, 1, ax_jit_run() && left > 50 ? 50 : left);
+        n = poll(&p, 1, ax_io_can_end() && left > 50 ? 50 : left);
         if (n > 0 || (n < 0 && errno != EINTR)) break;
         now = ax_now_ms();
     }

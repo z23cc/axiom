@@ -42,8 +42,6 @@ typedef struct AxJitFault {
     uint32_t capacity;
     AxJitHandle* handles;
     struct AxTables* tables;
-    AxJitServer* servers;
-    _Atomic uint64_t io_ends_us;  // 0 while the entry runs.
     AxMemScope* scope;
 } AxJitFault;
 typedef struct {
@@ -1189,9 +1187,9 @@ static int ax_waiter_sleep_locked(AxWaiter* w) {
     if (w->counted) scope->blocked_tasks++;
     ax_scope_check_locked(scope);
     while (!w->woken) {
-        if (w->counted || !scope->run) {
+        if (w->counted || scope == &g_root_mem_scope) {
             pthread_cond_wait(w->cv, &scope->state_mu);
-        } else if (ax_jit_io_ended()) {
+        } else if (ax_io_ended()) {
             w->woken = w->ended = 1;
         } else {
             struct timespec until;
@@ -1230,56 +1228,34 @@ void ax_net_server_stopped(AxMemScope* scope) {
     pthread_mutex_unlock(&scope->state_mu);
 }
 
-void* ax_jit_run(void) { return ax_current_fault(); }
-
-void ax_jit_own(AxJitServer* server) {
-    AxJitFault* run = ax_current_fault();
-    if (!run || !server) return;
-    pthread_mutex_lock(&run->lock);
-    server->prev = NULL;
-    server->next = run->servers;
-    if (run->servers) run->servers->prev = server;
-    run->servers = server;
-    pthread_mutex_unlock(&run->lock);
+void ax_server_own(AxServer* server) {
+    AxMemScope* scope = ax_cur_mem_scope();
+    pthread_mutex_lock(&scope->state_mu);
+    server->next = scope->servers;
+    scope->servers = server;
+    pthread_mutex_unlock(&scope->state_mu);
 }
 
-void ax_jit_disown(AxJitServer* server) {
-    AxJitFault* run = ax_current_fault();
-    if (!run || !server) return;
-    pthread_mutex_lock(&run->lock);
-    if (server->prev) server->prev->next = server->next;
-    else if (run->servers == server) run->servers = server->next;
-    if (server->next) server->next->prev = server->prev;
-    server->prev = NULL;
-    server->next = NULL;
-    pthread_mutex_unlock(&run->lock);
-}
+int ax_io_can_end(void) { return ax_cur_mem_scope() != &g_root_mem_scope; }
 
-int ax_jit_io_ended(void) {
-    AxJitFault* run = ax_current_fault();
-    if (!run) return 0;
-    if (atomic_load_explicit(&run->code, memory_order_acquire)) return 1;
-    uint64_t end = atomic_load_explicit(&run->io_ends_us, memory_order_acquire);
+int ax_io_ended(void) {
+    if (ax_jit_has_fault()) return 1;
+    uint64_t end = atomic_load_explicit(&ax_cur_mem_scope()->io_ends_us, memory_order_acquire);
     return end && ax_platform_timer_us() >= end;
 }
 
-// A handler can start another server, so look again after each one.
-static void ax_jit_stop_servers(AxJitFault* run) {
-    for (int first = 1;; first = 0) {
-        pthread_mutex_lock(&run->lock);
-        AxJitServer* server = run->servers;
-        if (server) {
-            run->servers = server->next;
-            if (run->servers) run->servers->prev = NULL;
-            server->prev = NULL;
-            server->next = NULL;
-        }
-        pthread_mutex_unlock(&run->lock);
-        if (!server) return;
-        if (first)
-            atomic_store_explicit(&run->io_ends_us, ax_platform_timer_us() + 1000000, memory_order_release);
+void ax_scope_stop_servers(AxMemScope* scope) {
+    atomic_store_explicit(&scope->io_ends_us, ax_platform_timer_us() + 1000000, memory_order_release);
+    // A handler can start another server, so look again after each one.
+    for (;;) {
+        pthread_mutex_lock(&scope->state_mu);
+        AxServer* server = scope->servers;
+        if (server) scope->servers = server->next;
+        pthread_mutex_unlock(&scope->state_mu);
+        if (!server) break;
         server->stop(server);
     }
+    atomic_store_explicit(&scope->io_ends_us, 0, memory_order_release);
 }
 
 static void ax_restore_arenas(AxArenaFrame* saved, AxArenaFrame* saved_left) {
@@ -1324,7 +1300,7 @@ static void ax_jit_clean_up(AxJitFault* run, AxArenaFrame* arena, AxArenaFrame* 
     tl_jit_guard = &guard;
     sigsetjmp(guard.target, 0);
     // Only now can no task start a server or wait for the reply of one.
-    ax_jit_stop_servers(run);
+    ax_scope_stop_servers(run->scope);
     // A child may already have finished before the join check. Discard
     // cached lengths before JIT handles or code addresses can be reused.
     ax_str_len_forget_all();

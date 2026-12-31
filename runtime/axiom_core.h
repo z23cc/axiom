@@ -71,6 +71,8 @@ typedef struct {
     int8_t main_done;
     int8_t ending_sleepers;   // `main` has ended, and nothing sends a message to those that wait.
     int8_t faulted;           // The JIT invocation has a fault or called `Io.exit`.
+    struct AxServer* servers;     // The first of those that the program started.
+    _Atomic uint64_t io_ends_us;  // When handlers stop to wait for a peer. 0 while the program runs.
     struct AxJitFault* run;   // NULL in a native program.
     AxWaiter* sleep_head;
     AxWaiter* sleep_tail;
@@ -114,22 +116,22 @@ _Noreturn void axiom_fault(int fault);
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
 typedef void (*axiom_par_task_fn)(void* ctx);
 
-// A server that JIT code started. Its threads run that code, so `stop` ends and joins them before
-// the invocation returns and the code is unmapped.
-typedef struct AxJitServer {
-    struct AxJitServer* prev;
-    struct AxJitServer* next;
-    void (*stop)(struct AxJitServer*);
-} AxJitServer;
-// The JIT invocation that this thread works for, or NULL in a native program.
-void* ax_jit_run(void);
-// Gives the server to that invocation, which must exist.
-void ax_jit_own(AxJitServer* server);
-// Removes a server that the program already closed before the invocation ended.
-void ax_jit_disown(AxJitServer* server);
-// Whether that invocation failed, or ended a moment ago, and nothing should wait for a peer any more.
-int ax_jit_io_ended(void);
-// Whether that invocation already recorded a fault or `Io.exit`.
+// A server with threads of its own. `stop` ends it, joins them and frees it.
+typedef struct AxServer {
+    struct AxServer* next;
+    void (*stop)(struct AxServer*);
+} AxServer;
+// Gives the server to the program that this thread works for. It can be gone right afterwards.
+void ax_server_own(AxServer* server);
+// Ends all servers of the program, whose handlers get a second for what they wait for. A process that
+// goes on after a program calls this before the memory or the code of the program goes away. A native
+// program ends with its process, and its servers too.
+void ax_scope_stop_servers(AxMemScope* scope);
+// Whether this thread works for a program that can end while the process goes on.
+int ax_io_can_end(void);
+// Whether that program failed, or ended a moment ago, and nothing should wait for a peer any more.
+int ax_io_ended(void);
+// Whether the JIT invocation of this thread already recorded a fault or `Io.exit`.
 int ax_jit_has_fault(void);
 // Unwinds the current JIT thread if its invocation already recorded a fault or `Io.exit`.
 void ax_jit_propagate_fault(void);
