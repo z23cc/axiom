@@ -85,17 +85,17 @@ impl<'a> LiveRanges<'a> {
             }
         }
 
-        let mut live = none.clone();
-        let mut live_in = vec![none; ssa.blocks.len()];
+        // Every block contributes local reads once. Thereafter only a growing
+        // live-out set can change what a block passes to its predecessors.
+        let mut live = none;
+        let mut dirty = vec![true; ssa.blocks.len()];
         let mut changed = true;
         while std::mem::take(&mut changed) {
             for &b in rpo.iter().rev() {
-                let bb = &ssa.blocks[b];
-                for &succ in &bb.succs {
-                    for (out, live) in ranges.live_out[b].iter_mut().zip(&live_in[succ]) {
-                        *out |= live;
-                    }
+                if !std::mem::take(&mut dirty[b]) {
+                    continue;
                 }
+                let bb = &ssa.blocks[b];
                 live.clone_from(&ranges.live_out[b]);
                 ranges.reads_at_end(bb, |v| insert(&mut live, v));
                 for inst in bb.insts.iter().rev() {
@@ -103,9 +103,16 @@ impl<'a> LiveRanges<'a> {
                     ranges.reads(inst, |v| insert(&mut live, v));
                 }
                 bb.phis.iter().for_each(|phi| remove(&mut live, phi.id));
-                if live_in[b] != live {
-                    std::mem::swap(&mut live_in[b], &mut live);
-                    changed = true;
+                for &pred in &bb.preds {
+                    let mut grew = false;
+                    for (out, &incoming) in ranges.live_out[pred].iter_mut().zip(&live) {
+                        grew |= incoming & !*out != 0;
+                        *out |= incoming;
+                    }
+                    if grew && !dirty[pred] {
+                        dirty[pred] = true;
+                        changed = true;
+                    }
                 }
             }
         }
