@@ -531,14 +531,33 @@ fn replacing_a_holder_drops_its_resource_before_vector_exit() {
     );
 }
 
+const HOLDER: &str = "struct Holder { r: Res }
+fn make(n: u64) -> Holder { new Holder { r: new Res { id: n } } }";
+
 #[test]
-fn iteration_does_not_drop_a_second_copy_of_holder_resources() {
+fn iteration_cannot_read_a_holder_after_its_resource_was_replaced() {
+    let source = format!(
+        "{RESOURCE}
+        {HOLDER}
+        fn main() -> u64 uses {{ Log }} {{
+            let mut v = [make(1), make(2)];
+            for x in v {{
+                if x.r.id == 1 {{ v.set(1, make(3)); }}
+            }}
+            Log.len()
+        }}"
+    );
+    let out = refused(&source, "DROP_EXPIRED_BORROW");
+    assert!(out.contains("'x'") && out.contains("v.set"), "{out}");
+}
+
+#[test]
+fn breaking_after_replacement_drops_each_holder_resource_once() {
     resource_drops(
-        "struct Holder { r: Res }
-        fn make(n: u64) -> Holder { new Holder { r: new Res { id: n } } }",
+        HOLDER,
         "let mut v = [make(1), make(2)];
         for x in v {
-            if x.r.id == 1 { v.set(1, make(3)); }
+            if x.r.id == 1 { v.set(1, make(3)); break; }
         }
         Log.insert(9);",
         "2913",

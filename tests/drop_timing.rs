@@ -38,6 +38,32 @@ const MAP: &str = "let mut m = Map<u64, R>.new(); m.set(1, make(1));";
 const VEC: &str = "let mut v = Vec<R>.new(); v.push(make(1));";
 
 #[test]
+fn scalar_recursion_with_a_plain_vector_stays_a_native_tail_call() {
+    let source = "fn go(n: u64, acc: u64) -> u64 {
+        if n == 0 { return acc; }
+        let v = [n, n + 1];
+        let s = v.get(0) & 1;
+        go(n - 1, acc + s)
+    }
+    fn main() -> u64 { go(1000000, 0) }";
+    for &args in ALL {
+        if args != ["run"] {
+            engines::runs(source, &[args], "500000");
+        }
+    }
+}
+
+#[test]
+fn a_scalar_final_call_runs_before_the_vector_drops_its_resources() {
+    trace(
+        r#"fn last(n: u64) -> u64 uses { Console } { Console.print("use", n); n }"#,
+        &format!("{VEC} mark(7); last(7)"),
+        &["make 1", "mark 7", "use 7", "drop 1"],
+        7,
+    );
+}
+
+#[test]
 fn the_return_call_reads_the_element_before_its_owner_drops_it() {
     let order = ["make 1", "use 1", "drop 1"];
     for tail in [
@@ -172,6 +198,34 @@ fn a_write_ends_borrows_of_resources_even_through_branches_and_aliases() {
             "{source}\n{out}"
         );
     }
+}
+
+#[test]
+fn a_later_argument_cannot_invalidate_an_earlier_borrow() {
+    let source = format!(
+        "{RESOURCE}
+        fn wipe(mut m: Map<u64, R>) -> u64 uses {{ Console }} {{ m.clear(); 0 }}
+        fn both(x: R, n: u64) -> u64 uses {{ Console }} {{ read(x) + n }}
+        fn main() -> u64 uses {{ Console }} {{ {MAP} both(m.get(1), wipe(mut m)) }}"
+    );
+    let out = refused(&source, "DROP_EXPIRED_BORROW");
+    assert!(out.contains("wipe(mut m)"), "{out}");
+}
+
+#[test]
+fn continue_cannot_carry_a_dropped_element_into_the_next_iteration() {
+    let source = format!(
+        "{RESOURCE}
+        fn main() -> u64 uses {{ Console }} {{
+            let mut v = [make(1), make(2)];
+            for x in v {{
+                if read(x) == 1 {{ v.set(1, make(3)); continue; }}
+            }}
+            0
+        }}"
+    );
+    let out = refused(&source, "DROP_EXPIRED_BORROW");
+    assert!(out.contains("'x'") && out.contains("v.set"), "{out}");
 }
 
 #[test]
