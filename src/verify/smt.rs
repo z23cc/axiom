@@ -211,7 +211,11 @@ fn type_name(item: &Item) -> Option<&String> {
 }
 
 pub fn verify_module(m: &Module) -> Vec<FnVerification> {
-    let m = &*with_concrete_types(m);
+    verify_linked(crate::stdlib::with_referenced_stdlib(m))
+}
+
+pub(crate) fn verify_linked(linked: Cow<'_, Module>) -> Vec<FnVerification> {
+    let m = &*concrete_from_linked(linked);
     let functions: Vec<_> = m
         .items
         .iter()
