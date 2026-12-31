@@ -201,6 +201,8 @@ struct Program<'a> {
     built_in_methods: BTreeSet<String>,
     /// The name in the joined module of each item, by its module and name.
     texts: BTreeMap<(&'a str, &'a str), String>,
+    /// Type parameters must stay distinct from concrete types after removing qualifiers.
+    parameters: BTreeSet<&'a str>,
     /// All names of `texts`, and those of the functions of methods.
     taken: BTreeSet<String>,
     /// How the names of the copies of each generic item start.
@@ -222,6 +224,7 @@ impl<'a> Program<'a> {
             methods: BTreeMap::new(),
             built_in_methods: BTreeSet::new(),
             texts: BTreeMap::new(),
+            parameters: BTreeSet::new(),
             taken: BTreeSet::new(),
             families: BTreeSet::new(),
         };
@@ -230,6 +233,21 @@ impl<'a> Program<'a> {
             program.files.insert(name, module);
             if path.starts_with("<stdlib>") && crate::stdlib::is_linked_by_name(name) {
                 program.linked.insert(name);
+            }
+            for item in &module.items {
+                program
+                    .parameters
+                    .extend(type_params(item).iter().map(String::as_str));
+                if let Item::Impl(im) = item {
+                    program
+                        .parameters
+                        .extend(im.type_params.iter().map(String::as_str));
+                    for method in &im.methods {
+                        program
+                            .parameters
+                            .extend(method.type_params.iter().map(String::as_str));
+                    }
+                }
             }
             let named = |item: &'a Item| Some((item_name(item)?, item));
             let definitions = module.items.iter().filter_map(named).collect();
@@ -360,6 +378,14 @@ impl<'a> Program<'a> {
     /// Gives the item `key` the name `text`, if nothing else in the joined module can have it or a
     /// name that comes with it.
     fn take(&mut self, key: (&'a str, &'a str), text: String) -> bool {
+        if self.parameters.contains(text.as_str())
+            && matches!(
+                self.definitions[key.0][key.1],
+                Item::Struct(_) | Item::Typestate(_) | Item::TypeAlias(_)
+            )
+        {
+            return false;
+        }
         let symbols = self.symbols(key, &text);
         let family = self.family(key, &text);
         let is_in = |family: &String, name: &String| name.starts_with(family.as_str());

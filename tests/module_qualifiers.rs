@@ -36,3 +36,33 @@ fn distinct_alias_preserves_both_prefixes() {
         s.symbol_id("lib::value").unwrap()
     );
 }
+
+#[test]
+fn an_import_path_cannot_take_another_modules_declared_name_in_either_order() {
+    for imports in [
+        "import pricing;\nimport rates;",
+        "import rates;\nimport pricing;",
+    ] {
+        let app = format!("module app\n{imports}\nfn main() -> i64 {{ rates::fee() }}");
+        let err = Workspace::from_files(
+            "main.ax".into(),
+            BTreeMap::from([
+                ("main.ax".into(), app),
+                (
+                    "pricing.ax".into(),
+                    "module rates\npub fn fee() -> i64 { 1 }".into(),
+                ),
+                (
+                    "rates.ax".into(),
+                    "module other\npub fn fee() -> i64 { 2 }".into(),
+                ),
+            ]),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("accepted conflicting imports: {imports}"));
+        assert!(
+            err.contains("rates") && err.contains("other"),
+            "{imports}\n{err}"
+        );
+    }
+}

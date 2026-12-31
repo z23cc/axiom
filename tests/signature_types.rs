@@ -99,3 +99,29 @@ fn pending_imports_of_standard_modules_are_resolved_in_single_files() {
     assert_eq!(errors[0].code, "UNKNOWN_TYPE");
     assert!(errors[0].message.contains("NoSuchRecord"));
 }
+
+#[test]
+fn a_type_parameter_cannot_replace_a_qualified_return_type() {
+    let (out, err) = support::cli(
+        "module app
+         struct T { x: i64 }
+         fn id<T>(a: T) -> app::T { a }
+         fn main() -> i64 { id(42) }",
+        &["check"],
+        2,
+    );
+    let report = format!("{out}{err}");
+    assert!(report.contains("[RETURN_TYPE_MISMATCH]"), "{report}");
+}
+
+#[test]
+fn a_qualified_struct_and_a_type_parameter_can_share_a_name() {
+    support::cli(
+        "module app
+         struct T { x: i64 }
+         fn keep<T>(a: T, b: app::T) -> app::T { b }
+         fn main() -> i64 { keep(true, new T { x: 42 }).x }",
+        &["check"],
+        0,
+    );
+}

@@ -575,9 +575,9 @@ impl<'a> Loader<'a> {
             .into());
         };
 
-        // `a::util`, and `util` or the name after `as`.
+        // The resolver also accepts the declared name, even for aliased imports.
         let short = alias.unwrap_or(segs[segs.len() - 1]);
-        for name in [path, short] {
+        for name in [path, short, target.as_str()] {
             if name == module && target != module {
                 return Err(format!(
                     "module '{module}' cannot import '{path}' as '{name}': '{name}' is the module's own name"
