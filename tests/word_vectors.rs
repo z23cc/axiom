@@ -93,6 +93,27 @@ fn non_numeric_words_do_not_have_integer_operations() {
 }
 
 #[test]
+fn signed_vector_reads_compile_with_empty_branches_and_narrow_elements() {
+    for (source, result) in [
+        (
+            "module m
+             fn f(c: bool) -> Vec<i32> { if c { [7, 2] } else { [] } }
+             fn main() -> i64 { let v = f(true); v.get(0) / 2 }",
+            "3",
+        ),
+        (
+            "module m
+             fn f(c: bool) -> i64 { let v: Vec<i32> = [-7, 2]; v.get(0) / 2 }
+             fn main() -> i64 { f(true) }",
+            "-3",
+        ),
+    ] {
+        engines::runs(source, engines::ALL, result);
+        assert_eq!(engines::wasm_main(source), result);
+    }
+}
+
+#[test]
 fn no_unsigned_proof_for_negative_values() {
     for expr in [
         "v.wrapping_sum() > 0",

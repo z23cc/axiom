@@ -1221,12 +1221,66 @@ fn function_parameter_shadowing_a_global_does_not_use_its_body() {
 }
 
 #[test]
-fn untracked_container_indexing_and_compound_assignment_require_safety() {
-    assert_statuses(
-        "fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { r <= 9223372036854775807 } { v[i] }",
-        &[("f", FallbackSim)],
+fn signed_vector_proofs_track_the_element_through_reads_and_writes() {
+    check_pairs(&[
+        (
+            "fn f(c: bool) -> Vec<i64> CLAIM { if c { [-7, 2] } else { [] } }",
+            "r.len() == 2",
+            "r.len() < 3",
+        ),
+        (
+            "fn f(c: bool) -> Vec<i32> CLAIM { if c { [] } else { [-7, 2] } }",
+            "r.len() == 0 || r[0] >= 0",
+            "r.len() == 0 || r[0] == -7",
+        ),
+        (
+            "fn f(n: u64) -> i64 CLAIM { let v: Vec<i64> = [7, 2]; v.get(0) }",
+            "r == 8",
+            "r == 7",
+        ),
+        (
+            "fn f(v: Vec<i64>) -> i64 requires { v.len() > 0 } CLAIM { v.get(0) }",
+            "r >= 0",
+            "r == v[0]",
+        ),
+        (
+            "fn f() -> i64 CLAIM { let v: Vec<i32> = [-7, 2]; v.get(0) / 2 }",
+            "r > 2147483647",
+            "r == -3",
+        ),
+        (
+            "fn change(mut v: Vec<i64>) { v.set(0, -9); }
+             fn f() -> i64 CLAIM { let mut v: Vec<i64> = [7]; change(mut v); v.get(0) }",
+            "r == 7",
+            "r == -9",
+        ),
+        (
+            "fn f() -> bool CLAIM { let v = [-7, 2]; v.wrapping_sum() >= 0 }",
+            "r",
+            "!r",
+        ),
+    ]);
+    assert_claim(
+        "fn f(v: Vec<i32>) -> i64 requires { v.len() > 0 } CLAIM { v[0] }",
+        "r > 2147483647",
+        ProofFailed,
     );
+    assert_claim(
+        "fn f() -> i64 CLAIM { let v: Vec<i32> = [2147483648]; v[0] }",
+        "r == 2147483648",
+        ProofFailed,
+    );
+}
+
+#[test]
+fn container_indexing_and_compound_assignment_require_safety() {
     for (wrong, wrong_status, right) in [
+        (
+            "fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { r <= 9223372036854775807 } { v[i] }",
+            ProofFailed,
+            "fn f(v: Vec<i64>, i: u64) -> i64
+                 requires { i < v.len() } ensures |r| { r <= 9223372036854775807 } { v[i] }",
+        ),
         (
             "struct S { a: u64 }
              fn f(v: Vec<S>, i: u64) -> u64 ensures |r| { r <= 18446744073709551615 } { v[i].a }",

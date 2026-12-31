@@ -209,14 +209,10 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> TypeExpr {
-        let mut place = expected.map(|ty| self.resolve_alias(ty));
-        while let Some(TypeExpr::Tainted(clean)) = place {
-            place = Some(self.resolve_alias(clean));
-        }
-        let mut vec = match place {
-            Some(TypeExpr::Named(name)) if vec_elem_ty(name).is_some() => Some(name.clone()),
-            _ => signed_int_vector(elems),
-        };
+        let mut vec = expected
+            .and_then(|ty| self.types.expected_vector(ty))
+            .map(|(name, _)| name.to_owned())
+            .or_else(|| signed_int_vector(elems));
         // A type chosen by the first element must not authorize a change of sign.
         let inferred_from_first = vec.is_none();
         let mut is_known = vec.is_some();

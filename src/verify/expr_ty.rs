@@ -632,6 +632,39 @@ impl DeclaredTypes {
         })
     }
 
+    /// The vector a literal is written into, preserving any condition on the element.
+    pub(crate) fn expected_vector<'t>(
+        &'t self,
+        mut place: &'t TypeExpr,
+    ) -> Option<(&'t str, TypeExpr)> {
+        loop {
+            match place {
+                TypeExpr::Tainted(inner) => place = inner,
+                TypeExpr::Named(name) => match self.aliases.declared(name) {
+                    Some(target) => place = target,
+                    None => return Some((name, vec_elem_ty(name)?)),
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// Only record concrete element representations. Generic arguments may still change.
+    pub(crate) fn type_vector_literal(
+        &self,
+        ty: &mut Option<TypeExpr>,
+        place: &TypeExpr,
+    ) -> Option<TypeExpr> {
+        let (name, elem) = self.expected_vector(place)?;
+        if matches!(
+            self.resolve(&elem),
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str
+        ) {
+            *ty = Some(TypeExpr::Named(name.into()));
+        }
+        Some(elem)
+    }
+
     /// The type of a vector literal with a first element of type `elem`.
     fn literal_ty(&self, elem: &TypeExpr) -> TypeExpr {
         let is_variant = |name: &str, variant: &str| {

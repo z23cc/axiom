@@ -14,13 +14,12 @@ const MAX_CONVERTED: usize = 64;
 fn elem_range(ty_name: &str, elem_ty: &TypeExpr) -> Option<Range> {
     match elem_ty {
         TypeExpr::U64 if ty_name == "Vec<u8>" => Some(("0", "255")),
-        TypeExpr::U64 => int_range(elem_ty),
-        _ => None,
+        _ => word_range(elem_ty),
     }
 }
 
-/// The range of the values of a map, if a proof follows them.
-fn val_range(val_ty: &TypeExpr) -> Option<Range> {
+/// Integer words shared by vectors and maps. A refinement is checked on writes.
+fn word_range(val_ty: &TypeExpr) -> Option<Range> {
     match val_ty {
         TypeExpr::U64 | TypeExpr::I64 => int_range(val_ty),
         _ => None,
@@ -85,7 +84,7 @@ impl SmtBuilder<'_> {
     pub(super) fn empty_container(&mut self, ty_name: &str) -> Option<SymVal> {
         if let Some(val_ty) = self.map_val_ty(ty_name) {
             return Some(SymVal::Map {
-                vals: val_range(&val_ty).map_or(String::new(), |_| ZEROS.into()),
+                vals: word_range(&val_ty).map_or(String::new(), |_| ZEROS.into()),
                 has: "((as const (Array Int Bool)) false)".into(),
                 len: "0".into(),
                 ty_name: ty_name.into(),
@@ -100,7 +99,7 @@ impl SmtBuilder<'_> {
     pub(super) fn any_map(&mut self, label: &str, ty_name: &str, len: String) -> Option<SymVal> {
         let val_ty = self.map_val_ty(ty_name)?;
         Some(SymVal::Map {
-            vals: match val_range(&val_ty) {
+            vals: match word_range(&val_ty) {
                 Some(range) => self.symbols.fresh_array(label, range),
                 None => String::new(),
             },
@@ -266,7 +265,7 @@ impl SmtBuilder<'_> {
                     let elem = self.select(arr, &at, state);
                     return Some(SymVal::Int(elem, elem_ty.clone()));
                 }
-                self.any_vec_elem(elem_ty, state)
+                Some(self.any_elem(elem_ty, state))
             }
             SymVal::Map {
                 vals,
@@ -380,17 +379,6 @@ impl SmtBuilder<'_> {
                 *held = unknown;
             }
         }
-    }
-
-    /// An element of a vector whose elements are not followed. The interpreter can hold a `u64` in
-    /// a `Vec<i64>`, so not even the range of such an element is known.
-    fn any_vec_elem(&mut self, elem_ty: &TypeExpr, state: &mut SymState) -> Option<SymVal> {
-        if *elem_ty == TypeExpr::I64 {
-            self.unsupported_reason =
-                Some("a proof does not follow the elements of a `Vec<i64>`".into());
-            return None;
-        }
-        Some(self.any_elem(elem_ty, state))
     }
 
     /// `arr` with `value` at `at`. A vector whose elements are not followed has no array.
@@ -552,7 +540,7 @@ impl SmtBuilder<'_> {
                     }
                     ("pop", []) => {
                         let popped = if arr.is_empty() {
-                            self.any_vec_elem(&elem_ty, state)?
+                            self.any_elem(&elem_ty, state)
                         } else {
                             let last = self.select(&arr, &format!("(- {len} 1)"), state);
                             let last = format!("(ite (= {len} 0) 0 {last})");
@@ -574,7 +562,7 @@ impl SmtBuilder<'_> {
                         Some((self.membership(&arr, &len, &key, state), None))
                     }
                     ("wrapping_sum", []) if !arr.is_empty() => {
-                        Some((self.vec_sum(&arr, &len, state), None))
+                        Some((self.vec_sum(&arr, &len, &elem_ty, state), None))
                     }
                     ("sort" | "reverse", []) => {
                         let moved = self.untracked(|this| this.any_vec(label, &ty_name, len));
@@ -625,12 +613,12 @@ impl SmtBuilder<'_> {
         }
     }
 
-    fn vec_sum(&mut self, arr: &str, len: &str, state: &mut SymState) -> SymVal {
+    fn vec_sum(&mut self, arr: &str, len: &str, elem_ty: &TypeExpr, state: &mut SymState) -> SymVal {
         const MAX_TERMS: usize = 16;
         let bound = stmt::known_vec_len(len, state, &self.symbols);
         let Some(bound) = bound.filter(|b| b.max <= MAX_TERMS) else {
             return self.untracked(|this| {
-                this.fresh_val_for_type("sum", &TypeExpr::U64, &mut state.assumptions)
+                this.fresh_val_for_type("sum", elem_ty, &mut state.assumptions)
             });
         };
         let mut terms = Vec::with_capacity(bound.max);
@@ -644,9 +632,9 @@ impl SmtBuilder<'_> {
             });
         }
         match terms.len() {
-            0 => SymVal::Int("0".into(), TypeExpr::U64),
-            1 => SymVal::Int(terms.remove(0), TypeExpr::U64),
-            _ => SymVal::wrapped(TypeExpr::U64, &format!("(+ {})", terms.join(" "))),
+            0 => SymVal::Int("0".into(), elem_ty.clone()),
+            1 => SymVal::Int(terms.remove(0), elem_ty.clone()),
+            _ => SymVal::wrapped(elem_ty.clone(), &format!("(+ {})", terms.join(" "))),
         }
     }
 }

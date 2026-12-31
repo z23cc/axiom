@@ -899,6 +899,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         Expr::VecLit { elems, .. } => {
+            if shorthand::is_empty_vec(e) {
+                out.insert(NEEDS_DESUGAR.into());
+            }
             for ex in elems {
                 collect_expr_refs(ex, out);
             }

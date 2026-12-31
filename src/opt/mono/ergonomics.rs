@@ -192,21 +192,11 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
 fn type_literals(e: &mut Expr, place: &TypeExpr, types: &DeclaredTypes) {
     match e {
         Expr::VecLit { elems, ty, .. } => {
-            let TypeExpr::Named(vec) = types.resolve(place) else {
-                return;
-            };
-            let Some(elem) = vec_elem_ty(vec) else {
+            let Some(elem) = types.type_vector_literal(ty, types.resolve(place)) else {
                 return;
             };
             for value in elems {
                 type_literals(value, &elem, types);
-            }
-            // The elements of any other type are already what the place takes.
-            if matches!(
-                types.resolve(&elem),
-                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str
-            ) {
-                *ty = Some(TypeExpr::Named(vec.clone()));
             }
         }
         Expr::IfExpr {

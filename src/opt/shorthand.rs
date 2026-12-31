@@ -963,7 +963,12 @@ impl<'a> Desugar<'a> {
                 self.fields(fields, variant_def.map_or(&[], |v| &v.fields), &subst);
                 Some(TypeExpr::Typestate(typestate.clone(), variant.clone()))
             }
-            Expr::VecLit { elems, .. } => {
+            Expr::VecLit { elems, ty, .. } => {
+                // An inference variable can have been filled by a sibling branch. Only a
+                // declared place can choose the representation of both branches.
+                if let Some(place) = expected.filter(|t| open_vars(t).is_empty()) {
+                    self.decls.types.type_vector_literal(ty, place);
+                }
                 let place = expected.map(|ty| self.known(ty));
                 let declared = place.as_ref().and_then(|ty| self.elem_ty(ty));
                 let is_declared = declared.is_some();

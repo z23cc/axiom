@@ -1122,7 +1122,7 @@ pub enum Expr {
     },
     VecLit {
         elems: Vec<Expr>,
-        /// The type of the vector, once `lower_tries_and_ranges` has found it.
+        /// The vector type supplied by its place or inferred during lowering.
         ty: Option<TypeExpr>,
         span: Span,
     },

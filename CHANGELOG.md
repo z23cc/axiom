@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- Tier 1 now follows signed vector elements and uses the declared vector type for empty branches. Functions that read `Vec<i64>` or `Vec<i32>` can compile when their proof obligations hold.
 - Map and channel writes now enforce byte ranges, and map snapshots preserve `u16`, `u32` and `i32` constraints while `u8` and `f32` snapshots use full-word vectors.
 - Map snapshots and pair iteration preserve signed keys, signed values and booleans. Word vectors support pipelines and sorting in element order, including signed map snapshots. Signed pipelines and `wrapping_sum()` on `Vec<i64>` keep signed results. Use `any` or `filter` to search booleans and keys. Read values with a custom `drop` using `get`.
 - Read borrowed resources before replacing or removing map or vector elements. Later reads now fail with `DROP_EXPIRED_BORROW`, also when a closure, a handler arm or the turn before a `while` condition makes the change. A change of another field or of a map whose row has a name of its own does not end the borrow. Final calls run before any cleanup they can observe. Independent calls retain tail recursion. Discarded block results are dropped at block exit, and the interpreter drops a `take self` receiver once.
