@@ -148,9 +148,9 @@ Branch on `error.code`. The message is for people.
   replace existing state, so the process rejects it.
 - `duplicate_session` and `unknown_session` indicate a name already in use
   or no longer active.
-- `rejected` reports a failed patch, observation or commit check. A failed
-  patch or observation leaves the session open.
-- `empty` indicates a commit without edits. `conflict` identifies the
+- `rejected` reports a failed patch, observation, preview or commit check. A failed
+  patch, preview or observation leaves the session open.
+- `empty` indicates a preview or commit without edits. `conflict` identifies the
   conflicting symbol in `error.symbol`. `foreign` indicates a transaction
   belonging to another workspace and should never occur on this stream.
 
