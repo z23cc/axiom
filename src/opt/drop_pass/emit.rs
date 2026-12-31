@@ -224,13 +224,13 @@ impl Scope<'_, '_> {
             self.out.push(make_clear_flag_stmt(flag, span));
         }
         // Its flag tells whether a new value came after this one.
-        if self.pass.ip.handles.replaced.contains(name) {
-            return;
-        }
+        let stays = self.pass.ip.handles.replaced.contains(name);
         for live in [&mut self.owned, &mut self.outer] {
-            let before = live.len();
-            live.retain(|(owner, _)| owner != name);
-            self.pass.counts.moves_tracked += before - live.len();
+            let moved = live.iter().filter(|(owner, _)| owner == name).count();
+            self.pass.counts.moves_tracked += moved;
+            if !stays {
+                live.retain(|(owner, _)| owner != name);
+            }
         }
     }
 
