@@ -59,8 +59,10 @@ try {
     pending.write('before-');
     // Finishing the later stream first forces independent per-stream request state.
     const next = session.request({ ':method': 'PUT', ':path': '/next' });
-    const other = checkStream(next, '2 PUT /next beta');
-    next.end('beta');
+    // Both the upload and its echo exceed the default 65,535-byte HTTP/2 window.
+    const body = Array.from({ length: 8192 }, (_, i) => `beta-${i}\n`).join('');
+    const other = checkStream(next, `2 PUT /next ${body}`);
+    next.end(body);
     await Promise.all([result, other.then(() => pending.end('after'))]);
     assert.ok(!slow.destroyed);
     slow.destroy();

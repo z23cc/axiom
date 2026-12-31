@@ -9,6 +9,8 @@ fn main() -> u64 uses { Ffi, Net, Io, Console } {
     let cancelled = scope.child();
     cancelled.cancel();
     if server.wait_for(cancelled, 10000) != 0 || server.status() != 2 { Io.exit(3); }
+    let expiring = scope.after(20);
+    if server.wait_for(expiring, 10000) != 0 || server.status() != 2 { Io.exit(7); }
 
     Console.print("port", server.port());
     let mut served = 0;
