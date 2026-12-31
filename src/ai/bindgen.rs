@@ -301,10 +301,14 @@ pub fn bindgen_c_header_with_opts(
             .map(|(n, t)| format!("{}: {}", n, t))
             .collect();
         if bf.ret_ty == "unit" {
-            ax.push_str(&format!("pub extern fn {}({})\n", bf.name, pstr.join(", ")));
+            ax.push_str(&format!(
+                "pub extern fn {}({});\n",
+                bf.name,
+                pstr.join(", ")
+            ));
         } else {
             ax.push_str(&format!(
-                "pub extern fn {}({}) -> {}\n",
+                "pub extern fn {}({}) -> {};\n",
                 bf.name,
                 pstr.join(", "),
                 bf.ret_ty

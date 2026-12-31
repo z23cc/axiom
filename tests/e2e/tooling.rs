@@ -2326,6 +2326,7 @@ typedef struct { unsigned flags : 3; int z; } bits;
 struct pt { int x, y; };
 int plain(int a, unsigned int b, unsigned short c, unsigned char d, long e, float f);
 int ptr_pt(struct pt *p);
+void notify(void);
 div_x by_value(int n);
 int takes_pt(int n, struct pt p);
 bits make_bits(void);
@@ -2334,11 +2335,15 @@ int many(const char *fmt, ...);
 int listed(const char *fmt, va_list ap);
 "#,
     );
+    let expected_functions = [
+        "pub extern fn plain(a: i32, b: u32, c: u16, d: u8, e: i64, f: f32) -> i32;",
+        "pub extern fn ptr_pt(p: Ptr) -> i32;",
+        "pub extern fn notify();",
+    ];
+    has_lines(&module, &expected_functions);
     has_lines(
         &module,
         &[
-            "pub extern fn plain(a: i32, b: u32, c: u16, d: u8, e: i64, f: f32) -> i32",
-            "pub extern fn ptr_pt(p: Ptr) -> i32",
             "x: i32,",
             "y: i32,",
             "// Not bound: bits: `flags` is a bit field",
@@ -2350,7 +2355,11 @@ int listed(const char *fmt, va_list ap);
             "// Not bound: listed: parameter 2: it is a list of any number of arguments",
         ],
     );
-    assert_eq!(module.matches("extern fn").count(), 2, "{module}");
+    assert_eq!(
+        module.matches("extern fn").count(),
+        expected_functions.len(),
+        "{module}"
+    );
 }
 
 #[test]
@@ -2372,7 +2381,7 @@ int ok(void);
             "// Not bound: OPEN: its value is not an integer constant",
             "// Not bound: SEMI: its value is not an integer constant",
             "// Not bound: CLOSE: its value is not an integer constant",
-            "pub extern fn ok() -> i32",
+            "pub extern fn ok() -> i32;",
         ],
     );
     assert!(!module.contains("evil"), "{module}");
@@ -2398,8 +2407,8 @@ int type(int x);
             "pub fn DbT() -> u64 { 5 }",
             "pub struct DbT2 {",
             "impl Drop for DbT2 {",
-            "pub extern fn words(arg0: i32, arg1: i32, arg2: i32, arg3: i32, a: i32) -> i32",
-            "pub extern fn twice(arg0: i32, arg0_: i32, arg2: i32) -> i32",
+            "pub extern fn words(arg0: i32, arg1: i32, arg2: i32, arg3: i32, a: i32) -> i32;",
+            "pub extern fn twice(arg0: i32, arg0_: i32, arg2: i32) -> i32;",
             "// Not bound: match: its name is a word of the language",
             "// Not bound: type: its name is a word of the language",
         ],

@@ -42,6 +42,18 @@ Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
 
+## Function signatures and handlers
+
+End each function signature in a `trait` or `effect` with `;`, including
+the last one. End each `extern fn` declaration with `;` after any link name.
+Always include a parameter list on handler arms, even for zero arguments.
+
+```axiom
+module demo
+effect Input { fn read() -> u64; }
+fn main() -> u64 { handle Input.read() with Input { read() => 42 } }
+```
+
 ## Generating match arms
 
 Put a comma between variants in `enum` and `typestate` declarations and

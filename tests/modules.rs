@@ -392,7 +392,7 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
         ),
         // The method of a trait for each type: 1 + 20, and the function with 5 + 1000.
         (
-            "trait T { fn go(self) -> u64 }
+            "trait T { fn go(self) -> u64; }
              struct A { v: u64 }
              struct A__b { v: u64 }
              impl T for A { fn go(self) -> u64 { self.v } }
@@ -403,7 +403,7 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
             1026,
         ),
         (
-            "trait Show { fn show(self) -> u64 }
+            "trait Show { fn show(self) -> u64; }
              struct Box<T> { v: T, k: u64 }
              struct Box__u64 { k: u64 }
              impl<T> Show for Box<T> { fn show(self) -> u64 { self.k } }

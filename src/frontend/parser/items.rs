@@ -334,7 +334,7 @@ impl Parser {
                 TypeExpr::Unit
             };
             let uses = self.parse_signature_uses()?;
-            let _ = self.eat(&TokenKind::Semi);
+            self.expect(&TokenKind::Semi, "';' after trait method signature")?;
             methods.push(TraitMethodSig {
                 uses,
                 name: mname,
@@ -517,7 +517,7 @@ impl Parser {
             } else {
                 TypeExpr::Unit
             };
-            let _ = self.eat(&TokenKind::Semi);
+            self.expect(&TokenKind::Semi, "';' after effect operation signature")?;
             ops.push(EffectOpDef {
                 name: oname,
                 params,
@@ -628,7 +628,7 @@ impl Parser {
         } else {
             name.clone()
         };
-        let _ = self.eat(&TokenKind::Semi);
+        self.expect(&TokenKind::Semi, "';' after extern function signature")?;
         Ok(ExternFnDef {
             link_name,
             name,

@@ -769,17 +769,16 @@ impl Parser {
             ops.add(&op_name, aspan)?;
             let mut params = Vec::new();
             let mut names = DistinctNames::new("handler parameter");
-            if self.eat(&TokenKind::LParen) {
-                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                    let (p, span) = self.expect_binding("handler param")?;
-                    names.add(&p, span)?;
-                    params.push(p);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
+            self.expect(&TokenKind::LParen, "'(' for the handler parameter list, even for an operation with no arguments (use '()')")?;
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                let (p, span) = self.expect_binding("handler param")?;
+                names.add(&p, span)?;
+                params.push(p);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
                 }
-                self.expect(&TokenKind::RParen, "')'")?;
             }
+            self.expect(&TokenKind::RParen, "')'")?;
             self.expect(&TokenKind::FatArrow, "'=>'")?;
             let arm_body = self.parse_expr()?;
             arms.push(HandlerArm {

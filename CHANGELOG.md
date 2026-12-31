@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- End `trait` methods, `effect` operations and `extern fn` declarations with `;`. Regenerate C bindings with `axiom bindgen`. Write `read() => 42` for a handler with no parameters.
 - Separate adjacent `enum` and `typestate` variants and adjacent `match` and `handle` arms with commas. A newline alone does not separate entries.
 
 - Separate wrapping arithmetic from checked arithmetic with parentheses, as in `(x +% y) * z` or `x +% (y * z)`.

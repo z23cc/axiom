@@ -984,3 +984,34 @@ fn h(n: i64) -> u64 { match n { 0 => 3, -1 => 4, _ => 5 } }";
         &parse_module(&printed).unwrap()
     ));
 }
+
+#[test]
+fn signatures_have_explicit_ends_and_handlers_always_name_their_parameters() {
+    for (item, hint) in [
+        (
+            "trait T { fn f(self) §fn g(self); }",
+            "';' after trait method",
+        ),
+        (
+            "effect E { fn read() -> u64 §}",
+            "';' after effect operation",
+        ),
+        (
+            "extern fn f() = native §fn g() {}",
+            "';' after extern function",
+        ),
+        ("fn f() { handle g() with E { read §=> 1 } }", "use '()'"),
+    ] {
+        refused(&format!("module m\n{item}"), hint);
+    }
+    let src = "module m
+effect E { fn read() -> u64; }
+fn main() -> u64 { handle E.read() with E { read() => 42 } }";
+    let tree = parse_module(src).unwrap();
+    let printed = axiom::fmt::format_module(&tree);
+    assert!(axiom::fmt::same_program(
+        &tree,
+        &parse_module(&printed).unwrap()
+    ));
+    agree(&printed, 42);
+}
