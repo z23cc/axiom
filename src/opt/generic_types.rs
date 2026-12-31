@@ -5,7 +5,7 @@
 //!    Instantiates concrete `StructDef` / `TypestateDef` items for every concrete type
 //!    instantiation (e.g., `Pair<u64, f64>` -> `Pair$u64$f64`, `Option<u64>` -> `Option$u64`,
 //!    `Result<u64, u64>` -> `Result$u64$u64`, `Box<Point>` -> `Box$Point`, and nested
-//!    `Box<Option<u64>>` -> `Box$Option$u64`), rewrites all references across types,
+//!    `Box<Option<u64>>` -> `Box$Option$24u64`), rewrites all references across types,
 //!    expressions, and match patterns, and removes the generic template declarations.
 //!    Zero boxing, zero vtables, zero runtime overhead.
 //!
@@ -981,7 +981,7 @@ fn instance_name(base: &str, args: &[TypeExpr]) -> String {
     for arg in args {
         name.push('$');
         for c in arg.display().chars() {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '$') {
+            if c.is_ascii_alphanumeric() || c == '_' {
                 name.push(c);
             } else {
                 name.push_str(&format!("${:02x}", c as u32));
@@ -989,6 +989,38 @@ fn instance_name(base: &str, args: &[TypeExpr]) -> String {
         }
     }
     name
+}
+
+/// `text` with every `instance_name` in it as a program writes that type.
+pub(crate) fn written_types(text: &str) -> String {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut written = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(in_name) {
+        written.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let (name, tail) = rest.split_at(rest.find(|c| !in_name(c)).unwrap_or(rest.len()));
+        written.push_str(&written_type(name).unwrap_or_else(|| name.into()));
+        rest = tail;
+    }
+    written + rest
+}
+
+fn written_type(name: &str) -> Option<String> {
+    let (base, tail) = name.split_once('$').filter(|(base, _)| !base.is_empty())?;
+    let mut args: Vec<String> = Vec::new();
+    for part in tail.split('$') {
+        if !part.starts_with(|c: char| c.is_ascii_digit()) {
+            args.push(part.into());
+            continue;
+        }
+        let code = u8::from_str_radix(part.get(..2)?, 16).ok()?;
+        let arg = args.last_mut()?;
+        arg.push(char::from(code));
+        arg.push_str(&part[2..]);
+    }
+    let args: Vec<_> = args.iter().map(|arg| written_types(arg)).collect();
+    Some(format!("{base}<{}>", args.join(",")))
 }
 
 /// The base and the arguments of `raw` if it is the text of one generic type, not of a union.

@@ -36,8 +36,8 @@ impl FullLowerCtx<'_, '_> {
                     return Err(format!(
                         "ssa lower: line {}: a value of type `{}` cannot go in a map of `{}`",
                         span.line,
-                        given.display(),
-                        val_ty.display()
+                        written(&given),
+                        written(&val_ty)
                     ));
                 }
                 let Some(words) = packet_words else {
@@ -110,7 +110,7 @@ impl FullLowerCtx<'_, '_> {
                 return Err(format!(
                     "ssa lower: line {}: a compiled program has no vector of `{}`; read the values with `get`",
                     span.line,
-                    val_ty.display()
+                    written(&val_ty)
                 ));
             }
             "values" => self.emit_rt(&symbol("values"), &[h], map_elem_vec_ty(&val_ty), span),

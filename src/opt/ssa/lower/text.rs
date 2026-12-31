@@ -17,7 +17,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ty => Err(format!(
                 "[TYPE_MISMATCH] line {}: a value of type `{}` has no text; print its parts, which are numbers, `bool` or `str`",
                 span.line,
-                ty.display()
+                written(&ty)
             )),
         }
     }

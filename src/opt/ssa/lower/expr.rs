@@ -145,8 +145,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     return Err(format!(
                         "ssa lower: '{}' on {} and {}",
                         op.as_str(),
-                        lty.display(),
-                        rty.display()
+                        written(&lty),
+                        written(&rty)
                     ));
                 }
                 let out_ty = match op {

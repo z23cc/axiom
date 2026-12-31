@@ -62,7 +62,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 "ssa lower: line {}: `reduce({}: {name})` does not take a `{}`",
                 span.line,
                 op.as_str(),
-                ty.display()
+                written(&ty)
             )
         })?;
         let first = first.map(|slot| self.emit_load(slot.ptr, &ty, span));

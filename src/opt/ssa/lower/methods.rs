@@ -813,7 +813,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let found = unwrap_ty(&self.val_ty(v));
                 let only_counts = n == "Vec" && only_counts(&found);
                 if found != elem && !only_counts && !converts_to_elem(&found, &elem) {
-                    let wrong = wrong_elem_in_closure(n, &found.display());
+                    let wrong = wrong_elem_in_closure(n, &written(&found));
                     return Err(format!("[TYPE_MISMATCH] line {}: {wrong}", span.line));
                 }
             }
@@ -1367,7 +1367,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         {
                             return Err(format!(
                                 "ssa lower: a value of type `{}` cannot go through a `{n}`; use a channel of one enum",
-                                sent.display()
+                                written(&sent)
                             ));
                         }
                         let boxed = self.message_word(eval_args[0], span);

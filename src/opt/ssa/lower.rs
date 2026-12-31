@@ -19,7 +19,13 @@ use self::promote::optimize_full_ssa;
 use self::reduce::Reduction;
 use super::*;
 use crate::opt::concurrent::CTX;
+use crate::opt::generic_types::written_types;
 use crate::opt::mono::REFUSED_CALL;
+
+/// The type as a program writes it.
+fn written(ty: &TypeExpr) -> String {
+    written_types(&ty.display())
+}
 
 fn join_branch_ty(acc: Option<TypeExpr>, next: TypeExpr) -> TypeExpr {
     match (acc, next) {
@@ -215,7 +221,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 return Err(format!(
                     "ssa lower: line {}: a compiled program cannot keep a value of type `{}` in this container",
                     inst.span.line,
-                    boxed.display()
+                    written(&boxed)
                 ));
             }
             let TypeExpr::Union(parts) = &ty else {
@@ -225,7 +231,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 return Err(format!(
                     "ssa lower: line {}: a compiled program cannot hold a value of type `{}`; use an enum with a variant for each",
                     inst.span.line,
-                    ty.display()
+                    written(&ty)
                 ));
             }
         }

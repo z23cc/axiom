@@ -20,7 +20,7 @@ impl FullLowerCtx<'_, '_> {
             return Err(format!(
                 "ssa lower: line {}: a compiled program does not know which type a value of `{}` has, so `match` cannot ask for it; use an enum with a variant for each",
                 span.line,
-                ty.display()
+                written(&ty)
             ));
         }
         match pattern {
@@ -53,7 +53,7 @@ impl FullLowerCtx<'_, '_> {
                 let TypeExpr::Named(name) = &ty else {
                     return Err(format!(
                         "ssa lower: tuple pattern on non-struct type {}",
-                        ty.display()
+                        written(&ty)
                     ));
                 };
                 let def = *self

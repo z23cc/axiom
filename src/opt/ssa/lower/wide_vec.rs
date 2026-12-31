@@ -124,7 +124,7 @@ impl FullLowerCtx<'_, '_> {
             found => found == elem || is_state(found),
         };
         if !fits {
-            let wrong = wrong_elem_in_closure(vec, &found.display());
+            let wrong = wrong_elem_in_closure(vec, &written(&found));
             return Err(format!("[TYPE_MISMATCH] line {}: {wrong}", span.line));
         }
         Ok(self.coerce(val, elem, span))

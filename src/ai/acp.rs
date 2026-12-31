@@ -22,6 +22,7 @@ use crate::fmt;
 use crate::frontend::workspace::{LoadError, Origins, Sources};
 use crate::json;
 use crate::migrate::{migrate_to_axiom, render_migrate_json};
+use crate::opt::generic_types::written_types;
 use crate::oracle::{
     build_context_pack, build_workspace_context_pack, explain_module_perf,
     render_context_pack_json, render_debug_trace_json, render_perf_explain_json,
@@ -230,7 +231,7 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
                 "  ✗ [{}] {}: {} — {}\n",
                 d.code,
                 report.origins.at(&d.symbol, d.line, d.col),
-                d.symbol,
+                written_types(&d.symbol),
                 d.message
             ));
             for s in &d.suggestions {
@@ -253,7 +254,7 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
             out.push_str(&format!(
                 "  ?{} in `{}` ({}) -> expects `{}` | uses: [{}]\n",
                 h.id,
-                h.fn_name,
+                written_types(&h.fn_name),
                 report.origins.at(&h.fn_name, h.line, h.col),
                 h.expected_type,
                 h.available_effects.join(", ")
@@ -268,7 +269,7 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
             out.push_str(&format!(
                 "  {}  {}{} ({}/{} obligations proven)\n",
                 v.status.badge(),
-                v.fn_name,
+                written_types(&v.fn_name),
                 hash,
                 v.obligations_proven,
                 v.obligations_checked

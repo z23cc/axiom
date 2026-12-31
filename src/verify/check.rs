@@ -24,7 +24,7 @@ use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::{
-    alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view,
+    alias_cycles, subst_type_expr, unify_type_params, with_labels_in_view, written_types,
 };
 use crate::verify::effects::CallGraph;
 use crate::verify::{builtins, expr_ty::closure_sig};
@@ -279,6 +279,20 @@ fn check_module_linked(m: &Module) -> CheckResult {
             .collect();
         crate::opt::generic_types::monomorphize_with(&mut mono_mod, &mut bound_types);
         let mut res = check_module_linked(&mono_mod);
+        for diag in &mut res.diagnostics {
+            let patches = diag.auto_patches.iter_mut();
+            let texts = patches
+                .flat_map(|patch| [&mut patch.find, &mut patch.replace, &mut patch.description])
+                .chain(&mut diag.suggestions)
+                .chain([&mut diag.message]);
+            texts.for_each(|text| *text = written_types(text));
+        }
+        for hole in &mut res.holes {
+            let in_scope = hole.in_scope.iter_mut().map(|(_, _, ty)| ty);
+            in_scope
+                .chain([&mut hole.expected_type])
+                .for_each(|ty| *ty = written_types(ty));
+        }
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
         let mut concrete_impls: BTreeSet<(String, String)> = BTreeSet::new();
         for it in &mono_mod.items {
