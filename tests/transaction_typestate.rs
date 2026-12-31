@@ -134,6 +134,58 @@ fn either_alias_can_be_consumed_once_and_fresh_tickets_are_independent() {
 }
 
 #[test]
+fn a_taken_ticket_must_be_consumed_on_every_path() {
+    for body in [
+        "if flag { admit(take ticket).seat } else { 0 }",
+        "if flag { 0 } else { admit(take ticket).seat }",
+        "if flag { let entry = admit(take ticket); } else {} 0",
+        "if flag {} else { let entry = admit(take ticket); } 0",
+        "if flag { let entry = admit(take ticket); } 0",
+        "match flag { true => admit(take ticket).seat, false => 0 }",
+        "match flag { true => 0, false => admit(take ticket).seat }",
+        "if flag { return 0; } admit(take ticket).seat",
+        "if flag { return admit(take ticket).seat; } 0",
+        "if flag { return 0; } else { return admit(take ticket).seat; }",
+        "if flag { return admit(take ticket).seat; } else { return 0; }",
+    ] {
+        rejected(
+            TICKET,
+            &format!("fn bad(take ticket: Ticket<Issued>, flag: bool) -> u64 {{ {body} }}"),
+            "LINEAR_UNCONSUMED_STATE",
+        );
+    }
+}
+
+#[test]
+fn each_path_can_consume_a_different_alias_of_a_taken_ticket() {
+    for body in [
+        "if flag { admit(take ticket).seat } else { admit(take copy).seat }",
+        "if flag { let entry = admit(take copy); } else { let entry = admit(take ticket); } 0",
+        "match flag { true => admit(take copy).seat, false => admit(take ticket).seat }",
+        "if flag { return admit(take copy).seat; } admit(take ticket).seat",
+    ] {
+        let source = format!(
+            "{TICKET}\nfn good(take ticket: Ticket<Issued>, flag: bool) -> u64 {{
+                let copy = ticket;
+                {body}
+            }}"
+        );
+        support::cli(&source, &["check", "--json"], 0);
+    }
+}
+
+#[test]
+fn a_local_ticket_can_be_consumed_on_only_one_path() {
+    let source = format!(
+        "{TICKET}\nfn good(flag: bool) -> u64 {{
+            let ticket = new Ticket.Issued {{ seat: 42 }};
+            if flag {{ admit(take ticket).seat }} else {{ 0 }}
+        }}"
+    );
+    support::cli(&source, &["check", "--json"], 0);
+}
+
+#[test]
 fn copying_a_scalar_leaves_both_names_usable() {
     let source =
         format!("{TICKET}\nfn good() -> u64 {{ let seat = 42; let copy = seat; seat + copy }}");
