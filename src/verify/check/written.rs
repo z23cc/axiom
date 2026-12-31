@@ -77,7 +77,7 @@ impl Checker<'_> {
             } => match env.get(receiver) {
                 Some(var) => self.gives_unwritten(&var.ty, method, || of_var(receiver)),
                 None if locals.contains_key(receiver) => of_var(receiver),
-                None => matches!(receiver.as_str(), "Vec" | "Map" | "Channel"),
+                None => matches!(receiver.as_str(), "Vec" | "Map" | "Channel" | "Range"),
             },
             Expr::MethodCallExpr { receiver, .. } => of(receiver),
             Expr::TierRpc { body, .. } => self.has_unwritten_tail(body, env, locals),

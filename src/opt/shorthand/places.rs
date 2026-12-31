@@ -231,13 +231,17 @@ impl Desugar<'_> {
                 {
                     if let Some((index, binding)) = empty.remove(receiver) {
                         if method == "push" && args.len() == 1 {
-                            // Any other type stays unwritten, so that the checker refuses a signed
-                            // value that comes later.
-                            let signed = self
-                                .type_of(&args[0].expr, &[])
-                                .is_some_and(|ty| self.decls.types.is_i64(&ty));
-                            if signed {
-                                let ty = TypeExpr::Named("Vec<i64>".into());
+                            // A direct first push can defer a generic argument to specialization.
+                            // A later push (including one in a loop) cannot choose the layout.
+                            let inferred = match self.type_of(&args[0].expr, &[]) {
+                                Some(ty) if self.decls.types.is_i64(&ty) => Some("Vec<i64>"),
+                                Some(TypeExpr::Named(n)) if self.type_params.contains(&n) => {
+                                    Some("Vec")
+                                }
+                                _ => None,
+                            };
+                            if let Some(name) = inferred {
+                                let ty = TypeExpr::Named(name.into());
                                 if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
                                     *declared = Some(ty.clone());
                                 }
