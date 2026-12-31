@@ -487,13 +487,24 @@ pub(crate) fn resolved_edges(ws: &crate::frontend::workspace::SharedWorkspace) -
             next += 1;
         }
     }
-    let mut edges = Vec::with_capacity(next);
+    let mut edges = vec![Vec::new(); next];
+    let mut id = 0;
     for (module, file) in modules {
         let mut resolver = Resolver::new(&program, module, &ws.aliases);
         resolver.index = Some(&index);
         for item in &file.2.items {
             resolver.collect_references(item);
-            edges.push(std::mem::take(&mut resolver.edges).into_iter().collect());
+            edges[id].extend(std::mem::take(&mut resolver.edges));
+            // Lowering invokes Drop implicitly, including for owned fields. Link
+            // only the resolved target type back to its destructor.
+            if let Item::Impl(im) = item {
+                if im.trait_name == "Drop" {
+                    if let Some(target) = resolver.item_of(base_type(&im.target_ty)) {
+                        edges[index.ids[&target]].push(id);
+                    }
+                }
+            }
+            id += 1;
         }
     }
     edges
