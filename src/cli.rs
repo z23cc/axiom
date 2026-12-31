@@ -132,6 +132,8 @@ AI Agent Tools
   axiom lsp
   axiom mcp          [--allow-tests]
   axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests] [--require-tests]
+                     [--forbid-proof-regression] [--forbid-spec-weakening]
+                     [--forbid-capability-escalation] [--forbid-test-deletion]
 
 Bench & Sim
   axiom bench
@@ -451,12 +453,17 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
     let mut words = options.iter();
     let (mut socket, mut state_dir, mut allow_tests) = (None, None, false);
     let mut require_tests = false;
+    let mut policy = crate::ai::semantic::policy::CommitPolicy::default();
     while let Some(flag) = words.next() {
         match flag.as_str() {
             "--socket" => socket = words.next(),
             "--state-dir" => state_dir = words.next(),
             "--allow-tests" => allow_tests = true,
             "--require-tests" => require_tests = true,
+            "--forbid-proof-regression" => policy.proof_regression = true,
+            "--forbid-spec-weakening" => policy.spec_weakening = true,
+            "--forbid-capability-escalation" => policy.capability_escalation = true,
+            "--forbid-test-deletion" => policy.test_deletion = true,
             _ => unreachable!("validated session option"),
         }
     }
@@ -473,6 +480,7 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
     };
     hub.allow_tests = allow_tests || require_tests;
     hub.require_tests = require_tests;
+    hub.policy = policy;
     if let Some(path) = socket {
         #[cfg(unix)]
         return crate::daemon::run_sessions_with_hub(Path::new(path), hub)

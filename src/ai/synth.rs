@@ -78,6 +78,11 @@ pub fn diff_verify_modules(old_src: &str, new_src: &str) -> Result<DiffVerifyRep
     Ok(diff_verify_parsed(&old_raw, &new_raw))
 }
 
+pub(crate) fn preserves_clauses(old: &[Expr], new: &[Expr]) -> bool {
+    let clauses: BTreeSet<_> = new.iter().map(fmt::format_expr).collect();
+    old.iter().all(|e| clauses.contains(&fmt::format_expr(e)))
+}
+
 /// Compare two already-parsed Axiom modules directly with Z3 (`∀x: old(x) == new(x)` + Axiom Lock).
 pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
     // Never normalize both inputs with the optimizer whose rewrites we are checking.
@@ -96,9 +101,7 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
         }
 
         // 1. Axiom Lock: ensure no `ensures` clause from `old` was silently dropped!
-        let old_ens: BTreeSet<String> = old_f_raw.ensures.iter().map(fmt::format_expr).collect();
-        let new_ens: BTreeSet<String> = new_f_raw.ensures.iter().map(fmt::format_expr).collect();
-        let contract_preserved = old_ens.is_subset(&new_ens);
+        let contract_preserved = preserves_clauses(&old_f_raw.ensures, &new_f_raw.ensures);
         if !contract_preserved {
             results.push(FnDiffResult {
                 fn_name: name.clone(),

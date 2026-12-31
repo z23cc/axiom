@@ -10,6 +10,7 @@ mod items;
 mod merge;
 mod normalize;
 pub(crate) use normalize::normalize;
+pub(crate) mod policy;
 pub mod protocol;
 mod reads;
 mod recovery;

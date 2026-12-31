@@ -31,6 +31,7 @@ impl Pending {
 pub struct SessionHub {
     pub(crate) allow_tests: bool,
     pub(crate) require_tests: bool,
+    pub(crate) policy: super::policy::CommitPolicy,
     workspace: Arc<OnceLock<Workspace>>,
     pending: Arc<Pending>,
     unguarded_tests: Arc<Mutex<()>>,
@@ -58,6 +59,7 @@ impl SessionHub {
         Ok(Self {
             allow_tests: false,
             require_tests: false,
+            policy: Default::default(),
             workspace: Arc::new(workspace),
             pending: Default::default(),
             unguarded_tests: Default::default(),
@@ -93,7 +95,7 @@ impl SessionHub {
             }
             self.persist(snapshot)
         };
-        if !self.require_tests {
+        if !self.require_tests && self.policy == Default::default() {
             return workspace
                 .publish(tx, expected_head, |snapshot| {
                     check_digest(snapshot, expected_digest)?;
@@ -114,8 +116,10 @@ impl SessionHub {
         let draft = tx.draft.take();
         let candidate = tx.prepare(&current, draft).map_err(commit_error)?;
         check_digest(&candidate.snapshot, expected_digest).map_err(commit_error)?;
-        let report = run_tests(&candidate.snapshot)?;
-        if report["success"] != true {
+        self.policy
+            .check(&current, &candidate)
+            .map_err(|e| error("policy_violation", e))?;
+        if self.require_tests && run_tests(&candidate.snapshot)?["success"] != true {
             return Err(error(
                 "tests_failed",
                 "expected a nonempty suite of passing tests",
