@@ -79,6 +79,14 @@ fn end_sum(total: &str, env: &mut BTreeMap<String, Value>) -> Result<(), Runtime
     }
 }
 
+fn bind_iteration(env: &mut BTreeMap<String, Value>, name: &str, value: Value) {
+    if let Some(slot) = env.get_mut(name) {
+        *slot = value;
+    } else {
+        env.insert(name.to_owned(), value);
+    }
+}
+
 impl<'a> Interpreter<'a> {
     pub(super) fn exec_block(
         &mut self,
@@ -340,7 +348,7 @@ impl<'a> Interpreter<'a> {
                         if let Some(probe) = &mut self.probe {
                             probe.decision(start.span(), format!("{var} = {i} in {s}..{e}"), true);
                         }
-                        env.insert(var.clone(), Value::U64(i));
+                        bind_iteration(env, var, Value::U64(i));
                         let flow = self.exec_block(body, env)?;
                         match flow {
                             ControlFlow::Return(v) if matches!(stmt, Stmt::ForRange { .. }) => {
@@ -432,7 +440,7 @@ impl<'a> Interpreter<'a> {
                     true,
                 );
             }
-            env.insert(var.to_string(), self.element(container, Some(item)));
+            bind_iteration(env, var, self.element(container, Some(item)));
             match self.exec_block(body, env)? {
                 ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
                 ControlFlow::Break => break,

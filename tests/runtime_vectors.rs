@@ -68,3 +68,26 @@ fn tail_growth_and_slab_fallback_preserve_all_element_widths() {
         axiom_arena_exit();
     }
 }
+
+#[test]
+fn nested_iteration_restores_each_binding_on_break_and_empty_ranges() {
+    let source = r#"module shadows
+        fn main() -> u64 {
+            let i = 42;
+            let mut total = 0;
+            for i in 0..3 {
+                for i in [4, 5, 6] {
+                    if i == 5 { break; }
+                    total += i;
+                }
+                total += i;
+            }
+            for i in 9..9 { return 1; }
+            if total == 15 { i } else { 0 }
+        }"#;
+    let module = parse_module(source).unwrap();
+    let result = Interpreter::new(&module, 1)
+        .call_fn("main", &mut [])
+        .unwrap();
+    assert_eq!(result.as_i128(), Some(42));
+}
