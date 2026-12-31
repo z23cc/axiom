@@ -122,7 +122,7 @@ pub struct EffectDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestDef {
     pub name: String,
     pub origin_module: Option<String>,
@@ -944,7 +944,7 @@ impl CallArg {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
     Variant {
         typestate: String,
@@ -975,13 +975,13 @@ pub struct MatchArm {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatPart {
     Lit(String),
     Expr(Expr),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     IntLit(i128, Span),
     FloatLit(u64, Span),
@@ -1096,6 +1096,158 @@ pub enum Expr {
         ty: Option<TypeExpr>,
         span: Span,
     },
+}
+
+// Name-aware hashers restore module names and renumber parser temporaries in
+// string writes. Literal bytes must bypass both operations, even inside patterns
+// and interpolated strings. Keep the same 0xff terminator as str::hash.
+fn hash_literal(text: &str, state: &mut impl std::hash::Hasher) {
+    for byte in text.bytes() {
+        state.write_u8(byte);
+    }
+    state.write_u8(0xff);
+}
+
+impl std::hash::Hash for TestDef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Self {
+            name,
+            origin_module,
+            body,
+            span: _,
+        } = self;
+        hash_literal(name, state);
+        (origin_module, body).hash(state);
+    }
+}
+
+impl std::hash::Hash for Pattern {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Variant {
+                typestate,
+                variant,
+                bind,
+                payload,
+            } => (typestate, variant, bind, payload).hash(state),
+            Self::Bind(name) => name.hash(state),
+            Self::Wildcard => {}
+            Self::Int(n) => n.hash(state),
+            Self::Range {
+                start,
+                end,
+                inclusive,
+            } => (start, end, inclusive).hash(state),
+            Self::Bool(b) => b.hash(state),
+            Self::Str(text) => hash_literal(text, state),
+            Self::Tuple(parts) | Self::Or(parts) => parts.hash(state),
+        }
+    }
+}
+
+impl std::hash::Hash for FormatPart {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Lit(text) => hash_literal(text, state),
+            Self::Expr(expr) => expr.hash(state),
+        }
+    }
+}
+
+impl std::hash::Hash for Expr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::IntLit(n, _) => n.hash(state),
+            Self::FloatLit(n, _) => n.hash(state),
+            Self::BoolLit(b, _) => b.hash(state),
+            Self::StrLit(text, _) => hash_literal(text, state),
+            Self::UnitLit(_) => {}
+            Self::Var(name, _) => name.hash(state),
+            Self::Old(expr, _)
+            | Self::Declassify { expr, span: _ }
+            | Self::Sanitize { expr, span: _ }
+            | Self::Comptime { expr, span: _ }
+            | Self::Try { expr, span: _ } => expr.hash(state),
+            Self::Hole { name, span: _ } => name.hash(state),
+            Self::Unary { op, expr, span: _ } => (op, expr).hash(state),
+            Self::Binary {
+                op,
+                lhs,
+                rhs,
+                span: _,
+            } => (op, lhs, rhs).hash(state),
+            Self::FieldAccess {
+                expr,
+                field,
+                span: _,
+            } => (expr, field).hash(state),
+            Self::TableIndex {
+                table,
+                key,
+                span: _,
+            } => (table, key).hash(state),
+            Self::StructLit {
+                name,
+                fields,
+                span: _,
+            } => (name, fields).hash(state),
+            Self::VariantLit {
+                typestate,
+                variant,
+                fields,
+                span: _,
+            } => (typestate, variant, fields).hash(state),
+            Self::Call {
+                callee,
+                args,
+                span: _,
+            } => (callee, args).hash(state),
+            Self::MethodCall {
+                receiver,
+                method,
+                args,
+                span: _,
+            } => (receiver, method, args).hash(state),
+            Self::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                span: _,
+            } => (receiver, method, args).hash(state),
+            Self::TierRpc {
+                tier,
+                body,
+                span: _,
+            } => (tier, body).hash(state),
+            Self::Match {
+                scrutinee,
+                arms,
+                span: _,
+            } => (scrutinee, arms).hash(state),
+            Self::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                span: _,
+            } => (cond, then_blk, else_blk).hash(state),
+            Self::Handle {
+                body,
+                effect,
+                arms,
+                span: _,
+            } => (body, effect, arms).hash(state),
+            Self::Closure {
+                params,
+                body,
+                span: _,
+            } => (params, body).hash(state),
+            Self::FormatStr { parts, span: _ } => parts.hash(state),
+            Self::VecLit { elems, ty, span: _ } => (elems, ty).hash(state),
+        }
+    }
 }
 
 impl Stmt {

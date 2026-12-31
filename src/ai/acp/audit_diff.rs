@@ -369,6 +369,12 @@ impl SourceNames {
         self.replace(text, "")
     }
 
+    fn print_expr(&self, expr: &Expr) -> String {
+        fmt::rename_expr(&fmt::format_expr(expr), &mut |name| {
+            self.0.get(name).cloned()
+        })
+    }
+
     fn restore_all(&self, names: &[String]) -> Vec<String> {
         names.iter().map(|name| self.restore(name)).collect()
     }
@@ -583,7 +589,7 @@ fn without_equal<'e>(these: &Exprs<'e>, others: &Exprs) -> Exprs<'e> {
 }
 
 fn print_all(exprs: &Exprs) -> String {
-    let print = |e: &InSource<Expr>| e.1.restore(&fmt::format_expr(e.0));
+    let print = |e: &InSource<Expr>| e.1.print_expr(e.0);
     exprs.iter().map(print).collect::<Vec<_>>().join("; ")
 }
 
@@ -756,9 +762,9 @@ impl<'v> Comparison<'v> {
             let (old_version, new_version) = (self.old.version, self.new.version);
             if !self.same(&all(was), &all(is)) {
                 let print = |version: &Version, item: &RefinementTypeDef| {
-                    let (ty, predicate) =
-                        (item.base_ty.display(), fmt::format_expr(&item.predicate));
-                    version.source.restore(&format!("`{ty} where {predicate}`"))
+                    let ty = version.source.restore(&item.base_ty.display());
+                    let predicate = version.source.print_expr(&item.predicate);
+                    format!("`{ty} where {predicate}`")
                 };
                 let detail = match (was[0], is[0]) {
                     (Item::TypeAlias(was), Item::TypeAlias(is)) => format!(

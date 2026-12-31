@@ -954,3 +954,43 @@ impl A { fn g(self) -> u64 { self.x } }
         "{report}"
     );
 }
+
+#[test]
+fn changing_a_string_that_looks_like_a_tuple_temporary_changes_the_precondition() {
+    compare(&[(
+        "the caller must now supply a different string",
+        r#"fn f(x: str) -> str requires { x == "__tup_1" } { x }"#,
+        r#"fn f(x: str) -> str requires { x == "__tup_2" } { x }"#,
+        (&[("f", "REQUIRES_STRENGTHENED")], &[]),
+    )]);
+}
+
+#[test]
+fn a_report_restores_the_imported_function_name_and_keeps_the_quoted_text() {
+    let lib = "module lib\nfn tag(x: str) -> str { x }\n";
+    let old = "module main\nimport lib;\nfn f(x: str) -> str { x }\nfn main() -> u64 { 0 }\n";
+    let new = old.replace(
+        "str { x }",
+        r#"str requires { tag(x) == "lib__tag" } { x }"#,
+    );
+    let versions = Versions::new(&two_files([lib, old]), &two_files([lib, &new]));
+    let (code, report) = versions.audit("/main.ax", &[]);
+    assert_eq!(code, Some(2), "{report}");
+    assert_eq!(report["tier0_errors"], 0, "{report}");
+    assert_eq!(found(&report), [json!(["f", "REQUIRES_STRENGTHENED"])]);
+    let detail = report["axiom_violations"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains(r#"lib::tag(x) == "lib__tag""#), "{detail}");
+}
+
+#[test]
+fn an_earlier_destructuring_does_not_change_a_helper_used_in_a_contract() {
+    let old = "fn h(a: u64) -> u64 { let (x, y) = (a, 1); x }
+               fn f(a: u64) -> u64 ensures |r| { r == h(a) } { a }";
+    let new = format!("priv fn first() -> u64 {{ let (a, b) = (1, 2); a }}\n{old}");
+    compare(&[(
+        "only the generated tuple number shifts",
+        old,
+        &new,
+        (&[], &[]),
+    )]);
+}

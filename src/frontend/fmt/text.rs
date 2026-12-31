@@ -29,8 +29,7 @@ fn normal_comment(text: &str) -> String {
 
 /// Whether two modules are the same program. Positions do not count, and neither do the numbers in
 /// the names that the parser makes up (`__tup_5`), because a part of a function can have moved behind
-/// another one that has such names. A text of the user that looks
-/// like such a name counts as one, so a tool that writes refuses these texts (`pieces`).
+/// another one that has such names. Writers refuse ambiguous user identifiers (`pieces`).
 pub fn same_program(a: &Module, b: &Module) -> bool {
     same_meaning(a, b)
 }
@@ -160,11 +159,82 @@ impl Piece<'_> {
     }
 }
 
+/// Transform code inside a decoded format string, preserving literal segments.
+fn map_holes(raw: &str, mut map: impl FnMut(&str) -> String) -> String {
+    let chars: Vec<_> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '{' {
+            out.push(chars[i]);
+            i += 1;
+        } else if chars.get(i + 1) == Some(&'{') {
+            out.push_str("{{");
+            i += 2;
+        } else {
+            let start = i + 1;
+            i = crate::lexer::interpolation_end(&chars, start);
+            out.push('{');
+            out.push_str(&map(&chars[start..i].iter().collect::<String>()));
+        }
+    }
+    out
+}
+
+/// Replace names in a printed expression without touching its quoted text.
+pub(crate) fn rename_expr(text: &str, rename: &mut impl FnMut(&str) -> Option<String>) -> String {
+    let Ok(tokens) = tokenize(text) else {
+        return text.to_owned();
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    let mut prefix = None;
+    for Token { kind, span } in tokens {
+        let replacement = match &kind {
+            TokenKind::Ident(name) => rename(name),
+            TokenKind::Str(raw) if prefix == Some(span.start) => {
+                Some(super::quote(&map_holes(raw, |expr| {
+                    rename_expr(expr, rename)
+                })))
+            }
+            _ => None,
+        };
+        prefix = matches!(&kind, TokenKind::Ident(name) if name == "f").then_some(span.end);
+        if let Some(name) = replacement {
+            out.push_str(&text[at..span.start]);
+            out.push_str(&name);
+            at = span.end;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn ambiguous_name(kind: &TokenKind, formatted: bool) -> bool {
+    match kind {
+        TokenKind::Ident(_) => made_up_number(kind).is_some(),
+        TokenKind::Str(raw) if formatted && raw.contains("__") => {
+            let mut found = false;
+            map_holes(raw, |expr| {
+                rename_expr(expr, &mut |name| {
+                    found |= made_up_prefix(name.as_bytes()).is_some();
+                    None
+                })
+            });
+            found
+        }
+        _ => false,
+    }
+}
+
 fn pieces(src: &str, tokens: Vec<Token>) -> Result<Vec<Piece<'_>>, ParseError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;
+    let mut prefix = None;
     for Token { kind, span } in tokens {
-        if made_up_number(&kind).is_some() {
+        let formatted = prefix == Some(span.start);
+        prefix = matches!(&kind, TokenKind::Ident(name) if name == "f").then_some(span.end);
+        if ambiguous_name(&kind, formatted) {
             return Err(ParseError {
                 message: format!(
                     "`{}` looks like a name that the compiler makes up",

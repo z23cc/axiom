@@ -650,7 +650,6 @@ fn formatting_refuses_what_it_would_change() {
         "module m\ntype T = Res where x/* comment ?",
         // `same_program` takes these names for names of the parser, so it could miss a change.
         "module m\nfn f(p: (u64, u64), __tup_71: (u64, u64)) -> (u64, u64) {\n        let (a, b) = p;\n    __tup_71\n}\n",
-        "module m\nfn f() -> str { \"__tup_1\" }\n",
         "module m\nfn f(s: S) -> str { f\"a{s.__map_2_1}\" }\n",
     ] {
         assert!(format_source(src).is_err(), "{src}");
@@ -968,4 +967,38 @@ fn tools_on_corpus() {
     );
     let changed = changed.map(AtomicUsize::into_inner);
     assert!(changed.iter().all(|n| *n > 200), "{changed:?}");
+}
+
+#[test]
+fn changing_literal_text_that_looks_like_a_tuple_temporary_changes_the_program() {
+    for item in [
+        r#"fn f() -> str { "__tup_1" }"#,
+        r#"fn f(x: str) -> str { f"__tup_1{x}" }"#,
+        r#"fn f(x: str) -> bool { match x { "__tup_1" => true, _ => false } }"#,
+    ] {
+        let source = format!("module m\n{item}\n");
+        let before = parse_module(&source).unwrap();
+        let after = parse_module(&source.replace("__tup_1", "__tup_2")).unwrap();
+        assert!(!same_program(&before, &after), "{item}");
+        assert!(format_source(&source).unwrap().contains("__tup_1"));
+        assert!(format_module(&before).contains("__tup_1"));
+    }
+}
+
+#[test]
+fn renumbering_a_generated_tuple_temporary_preserves_the_function() {
+    let first = |text: &str| {
+        let source = format!(
+            r#"module m
+            fn first(p: (u64, u64)) -> u64 {{ let (x, y) = p; x }}
+            fn other() -> str {{ "{text}" }}"#
+        );
+        let mut module = parse_module(&source).unwrap();
+        module.items.truncate(1);
+        items_alone(&module)
+    };
+    let a = first("plain");
+    let b = first("__tup_9");
+    assert_ne!(a.items, b.items);
+    assert!(same_program(&a, &b));
 }
