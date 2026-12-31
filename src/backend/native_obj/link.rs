@@ -54,7 +54,7 @@ fn write64(data: &mut [u8], at: usize, value: u64) {
 
 fn resolve(symbols: &Symbols<'_>, name: &str) -> Result<u64> {
     symbols.get(name).copied().ok_or_else(|| {
-        format!("undefined symbol `{name}` in bundled runtime (use the LLVM target for external libraries)")
+        format!("undefined symbol `{name}` in bundled runtime (supply --link-object or --link-lib for external libraries)")
     })
 }
 
@@ -64,6 +64,44 @@ pub fn link_native_object_with_runtime(obj: &[u8], out: &Path) -> Result<()> {
 
 pub fn link_native_object_with_runtime_opts(obj: &[u8], out: &Path, metal: bool) -> Result<()> {
     link(obj, out, metal).map(|_| ())
+}
+
+pub(crate) fn link_with_inputs(
+    obj: &[u8],
+    out: &Path,
+    inputs: &[std::ffi::OsString],
+    metal: bool,
+) -> Result<(usize, u64)> {
+    if inputs.is_empty() {
+        return link(obj, out, metal);
+    }
+    // Only the platform linker handles arbitrary archives and shared libraries.
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let object = dir.path().join("main.o");
+    let executable = dir.path().join("app");
+    fs::write(&object, obj).map_err(|e| format!("writing fast object: {e}"))?;
+    let mut cmd = std::process::Command::new("cc");
+    cmd.arg(object).args(inputs);
+    crate::backend::codegen_llvm::link_archive(&mut cmd, metal, false)?;
+    let result = cmd
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .map_err(|e| format!("invoking system linker via cc: {e}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "system linker failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    let image = fs::read(executable).map_err(|e| format!("reading linked image: {e}"))?;
+    let base = match u32_at(obj, 0)? {
+        0xfeed_facf => macho::main_address(&image)?,
+        0x464c_457f => elf::main_address(&image)?,
+        _ => return Err("unknown fast object format".into()),
+    };
+    publish(out, &image)?;
+    Ok((image.len(), base))
 }
 
 /// Return the actual linked size and the unslid address of the program entry.

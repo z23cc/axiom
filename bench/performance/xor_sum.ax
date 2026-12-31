@@ -1,0 +1,20 @@
+module xor_sum
+
+fn reduce(a: Vec<u64>, b: Vec<u64>, n: u64) -> u64 {
+    let mut acc: u64 = 7;
+    for i in 0..n { acc += a.get(i) ^ b.get(i); }
+    acc
+}
+
+fn main() -> u64 {
+    let n = 65539;
+    let mut a = Vec.with_capacity(n);
+    let mut b = Vec.with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+        b.push(i * 13 + 3);
+    }
+    let mut checksum: u64 = 0;
+    for k in 0..1024 { checksum += reduce(a, b, n - k); }
+    checksum
+}

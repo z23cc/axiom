@@ -4,8 +4,8 @@
 
 mod link;
 pub(crate) mod sign;
-pub(crate) use link::{link, publish};
 pub use link::{link_native_object_with_runtime, link_native_object_with_runtime_opts};
+pub(crate) use link::{link_with_inputs, publish};
 
 use std::collections::BTreeMap;
 

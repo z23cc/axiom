@@ -371,6 +371,31 @@ impl Arm64Emitter {
         let false_cond = if sl.signed { COND_GE } else { COND_HS };
 
         match &sl.kind {
+            SsaSimdKind::VecMapReduce {
+                a_vec,
+                a_slot,
+                b_vec,
+                b_slot,
+                checked_a,
+                checked_b,
+                op,
+            } => {
+                let flags = op.map_reduce_flags(*checked_a, *checked_b, sl);
+                let acc = layout.alloca_offs[&sl.acc_slot];
+                self.emit_load_fp_neg(3, iv_off);
+                self.emit_load_val_word(layout, sl.end_val, 0, 4);
+                self.emit(enc_cmp_reg(3, 4));
+                let j_done = self.emit(0);
+                self.emit_store_fp_neg(4, iv_off);
+                self.emit_load_vec_handle(layout, *a_vec, *a_slot, 0);
+                self.emit_load_vec_handle(layout, *b_vec, *b_slot, 1);
+                self.emit_load_fp_neg(2, acc);
+                self.emit_imm64_reg(5, u64::from(flags));
+                self.emit_ext_rt_call("axiom_vec_map_reduce")?;
+                self.emit_store_fp_neg(0, acc);
+                let done = self.bind_label();
+                self.words[j_done] = enc_b_cond(j_done, done, false_cond);
+            }
             SsaSimdKind::VecStream {
                 vec_val,
                 vec_slot,

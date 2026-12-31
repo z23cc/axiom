@@ -36,8 +36,26 @@ Programs supported by the freestanding emitters can still be built for
 either target without a runtime bundle. For programs needing the runtime,
 a missing bundle or an unresolved call stops the build before replacing the
 output. The bundled C entry points are `abs`, `labs`, `llabs`, `malloc`,
-`free`, `strlen` and `strstr`. Use the LLVM target for other external
-libraries or symbols.
+`free`, `strlen` and `strstr`.
+
+## External libraries on the host
+
+When a [native package](../packages/README.md) supplies an adapter or you pass
+linker inputs, `--fast` emits a native object and invokes the system linker
+through `cc`. Axiom skips LLVM IR generation. Install the development libraries
+for the selected packages and keep `cc` on `PATH`. For example, from the
+repository root with SQLite and pkg-config installed, run
+
+```sh
+target/release/axiom build packages/sqlite/example --fast -o target/sqlite-demo
+target/sqlite-demo
+```
+
+For your own FFI declarations, repeat `--link-object` for objects or archives
+and `--link-lib` for library names, for example
+`axiom build app.ax --fast --link-object a.o --link-object b.a --link-lib m --link-lib z`.
+This path requires the host target. Cross-compilation, `--cert` and
+`--emit-ssa` do not support external link inputs.
 
 ## Building the compiler
 
@@ -60,7 +78,7 @@ Zig. Verification requirements such as Z3 for contracts are independent
 of linking. The example above has no contracts. The default LLVM pipeline
 keeps its existing toolchain requirements.
 
-## What gets linked
+## What the built-in linker accepts
 
 The linker reads the single code section, symbols and call relocations
 emitted by Axiom. It resolves ARM64 `BRANCH26` and x86-64 `PLT32` calls

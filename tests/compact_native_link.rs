@@ -78,7 +78,11 @@ fn byte_acceleration_and_map_operations_use_the_compact_runtime() {
 fn extra_linker_inputs_require_a_native_build_and_valid_inputs() {
     for (args, message) in [
         (
-            &["build", "--fast", "--link-lib", "curl"][..],
+            &["build", "--fast", "--cert", "--link-lib", "curl"][..],
+            "extra linker inputs",
+        ),
+        (
+            &["build", "--target", "wasm", "--link-lib", "curl"],
             "extra linker inputs",
         ),
         (&["build", "--link-lib", "lib/name"], "library name"),

@@ -1509,12 +1509,13 @@ pub fn compile_to_arm64_fast_linked(
     module: &Module,
     out_bin: &Path,
 ) -> Result<Arm64FastBuildResult, String> {
-    emit_linked(&FastModule::object(module), out_bin)
+    emit_linked(&FastModule::object(module), out_bin, &[])
 }
 
 pub(crate) fn emit_linked(
     input: &FastModule,
     out_bin: &Path,
+    inputs: &[std::ffi::OsString],
 ) -> Result<Arm64FastBuildResult, String> {
     let t0 = input.started;
     let m = &input.module;
@@ -1556,7 +1557,8 @@ pub(crate) fn emit_linked(
         "_main",
         &emitter.obj_ext_calls,
     );
-    let (bin_len, base) = crate::backend::native_obj::link(&obj, out_bin, needs_metal)?;
+    let (bin_len, base) =
+        crate::backend::native_obj::link_with_inputs(&obj, out_bin, inputs, needs_metal)?;
     let fn_pc_ranges = compute_arm64_macho_pc_ranges(&emitter.fn_offsets, functions_end, base);
 
     Ok(Arm64FastBuildResult {

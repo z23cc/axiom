@@ -158,6 +158,14 @@ impl<'a> Elf<'a> {
     }
 }
 
+pub(super) fn main_address(image: &[u8]) -> Result<u64> {
+    Elf::read(image)?
+        .exports()?
+        .get("main")
+        .copied()
+        .ok_or_else(|| "missing linked main symbol".into())
+}
+
 pub(super) fn link(obj: &[u8]) -> Result<(Vec<u8>, u64)> {
     let object = Elf::read(obj)?;
     if LINUX.is_empty() {

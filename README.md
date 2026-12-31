@@ -100,6 +100,8 @@ for worked examples.
 On Apple Silicon macOS and x86-64 Linux, `axiom build program.ax --fast`
 uses the [built-in native linker](docs/native-linker.md). The installed
 compiler can link a program that uses `Vec` and `Map` with an empty `PATH`.
+For [native packages](packages/README.md) or explicit external libraries,
+host `--fast` builds emit machine code directly and use `cc` for the final link.
 
 | Goal | Start here |
 | --- | --- |

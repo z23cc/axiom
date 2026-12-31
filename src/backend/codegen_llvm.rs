@@ -909,16 +909,24 @@ pub(super) fn link_runtime(
     emitted_ir: Option<&str>,
     debug: bool,
 ) -> Result<(), String> {
-    cmd.arg(runtime_archive(debug)?);
-    if cfg!(target_os = "macos") {
+    let metal = if cfg!(target_os = "macos") {
         // Native builds still own the IR. Only standalone links read it back.
-        let link_metal = match emitted_ir {
+        match emitted_ir {
             Some(ir) => needs_metal(ir),
             None => fs::read_to_string(ll_path)
                 .map(|ir| needs_metal(&ir))
                 .unwrap_or(true),
-        };
-        if link_metal {
+        }
+    } else {
+        false
+    };
+    link_archive(cmd, metal, debug)
+}
+
+pub(super) fn link_archive(cmd: &mut Command, metal: bool, debug: bool) -> Result<(), String> {
+    cmd.arg(runtime_archive(debug)?);
+    if cfg!(target_os = "macos") {
+        if metal {
             cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
         }
     } else {

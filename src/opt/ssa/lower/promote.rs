@@ -45,6 +45,9 @@ pub(super) fn optimize_full_ssa(
             } => {
                 simd_protected.insert(*vs);
             }
+            crate::opt::ssa::simd::SsaSimdKind::VecMapReduce { a_slot, b_slot, .. } => {
+                simd_protected.extend([*a_slot, *b_slot].into_iter().flatten());
+            }
             crate::opt::ssa::simd::SsaSimdKind::VecMap2 {
                 dst_slot,
                 a_slot,

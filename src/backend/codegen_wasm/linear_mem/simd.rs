@@ -42,7 +42,7 @@ pub(super) fn wasm_simd_loop_supported(sl: &SsaSimdLoop, fast_math: bool) -> boo
             }
         }
         SsaSimdKind::VecAxpy { .. } | SsaSimdKind::VecAxpyReduce { .. } => true,
-        SsaSimdKind::PureCompute { .. } => false,
+        SsaSimdKind::PureCompute { .. } | SsaSimdKind::VecMapReduce { .. } => false,
     }
 }
 
@@ -972,7 +972,7 @@ pub(super) fn emit_wasm_simd_loop(
             code.push(0x03);
             write_u32_leb(code, 0);
         }
-        SsaSimdKind::PureCompute { .. } => return None,
+        SsaSimdKind::PureCompute { .. } | SsaSimdKind::VecMapReduce { .. } => return None,
     }
 
     code.push(0x0B); // end if (start < end)

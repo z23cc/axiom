@@ -1,6 +1,6 @@
 # Native packages for Axiom
 
-These are opt-in dependencies for the LLVM native backend. Each package
+These are opt-in dependencies for LLVM native and host `--fast` builds. Each package
 exposes an Axiom module and ships its adapter sources. A project that only uses
 the built-in standard library can still build without these dependencies.
 
@@ -41,9 +41,10 @@ rules, including explicit close and result release where required.
 
 ### Trust and compilation
 
-`axiom build` on the LLVM native target and `axiom pkg native` look for
+`axiom build` on the LLVM native or host `--fast` target and `axiom pkg native` look for
 `native.json` in resolved dependencies. A package's own recipe is used by its
-consumers. A plain `axiom pkg` audit, dependency resolution, non-native targets
+consumers. Host `--fast` emits an object and invokes `cc` for the final link.
+A plain `axiom pkg` audit, dependency resolution, non-native targets
 and SSA emission do not run adapters.
 
 Only bundled path dependencies at their original locations in the compiler
@@ -67,7 +68,21 @@ the current user. The capability audit does not sandbox C code or Cargo builds.
 Recipes list C `sources`, optional `cflags`, `pkg_config` requirements and
 `libraries`, or a Rust `cargo_staticlib` crate name. See [temporal](temporal/native.json)
 and [crypto](crypto/native.json). C objects are temporary. Cargo builds with
-`--release --locked --lib`, reusing `target/adapters` for bundled Rust packages.
+`--release --locked --lib`.
+
+### Adapter cache
+
+Builds reuse static archives under `~/.cache/axiom/adapters` across projects
+that resolve the same adapter at the same path. Trust checks still apply on
+each invocation. The cache key accounts for the recipe, host, build tools
+and flags. C builds record source and header dependencies. Rust builds hash
+the package contents, including `Cargo.lock`. When the lockfile lists
+additional local packages, Axiom bypasses the Rust archive cache because
+those dependencies can change outside the adapter directory. Keep build
+script inputs inside the package. Arbitrary external files read by a build
+script are not tracked. A cache miss rebuilds the adapter. If the cache
+cannot be written, the current build can still use its temporary output.
+
 Pass `--offline` to keep both Axiom and Cargo offline.
 Set `CC` or `PKG_CONFIG_PATH` to select a compiler or development libraries.
 On macOS, Axiom also searches Homebrew prefixes. Use `--no-native` when

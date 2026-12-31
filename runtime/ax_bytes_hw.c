@@ -22,6 +22,8 @@ typedef struct {
 } ByteView;
 
 static inline ByteView bytes(const void* vec) {
+    // axiom_vec_u8_len treats a null handle as an empty vector.
+    if (!vec) return (ByteView){0};
     ByteView v;
     memcpy(&v, vec, sizeof(v));
     return v;

@@ -18,6 +18,22 @@ pub enum VecSimdOp {
 }
 
 impl VecSimdOp {
+    /// ABI of axiom_vec_map_reduce in axiom_core.c.
+    pub(crate) fn map_reduce_flags(self, a: bool, b: bool, sl: &SsaSimdLoop) -> u8 {
+        let map = match self {
+            Self::BitXor => 0,
+            Self::BitAnd => 1,
+            Self::BitOr => 2,
+            Self::Add => 3,
+            Self::Sub => 4,
+            Self::Mul => unreachable!(),
+        };
+        map | (sl.rop << 3)
+            | (u8::from(sl.checked_arithmetic) << 5)
+            | (u8::from(a) << 6)
+            | (u8::from(b) << 7)
+    }
+
     /// ABI of axiom_checked_map_range. Keep the mask in sync with axiom_core.c.
     pub(crate) fn checked_map_flags(self, a: bool, b: bool, dst: bool) -> u8 {
         debug_assert!(matches!(self, Self::Add | Self::Sub));
@@ -32,6 +48,16 @@ pub enum SsaSimdKind {
         vec_val: ValueId,
         vec_slot: Option<ValueId>,
         checked: bool,
+    },
+    /// Two contiguous u64 reads, a non-trapping map and an integer reduction.
+    VecMapReduce {
+        a_vec: ValueId,
+        a_slot: Option<ValueId>,
+        b_vec: ValueId,
+        b_slot: Option<ValueId>,
+        checked_a: bool,
+        checked_b: bool,
+        op: VecSimdOp,
     },
     /// 4x-unrolled pure scalar lane reduction (`lane_insts` are indices into `body_bb.insts`).
     PureCompute {
@@ -537,7 +563,15 @@ fn match_simd_loop(
             acc_slot,
             acc_is_float,
             alloca_ids,
-        ) {
+        )
+        .or_else(|| {
+            if acc_inst.ty != SsaType::U64 {
+                return None;
+            }
+            super::fusion::match_map_reduce(
+                prefix, &def_idx, &excluded, rhs_val, iv_slot, acc_slot, alloca_ids,
+            )
+        }) {
             return Some(SsaSimdLoop {
                 cond_bb,
                 body_bb,

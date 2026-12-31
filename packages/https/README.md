@@ -1,6 +1,6 @@
 # HTTPS and WebSocket client for native Axiom
 
-Use the LLVM native backend and allow `Ffi` in the caller's manifest. This
+Use LLVM native or host `--fast` and allow `Ffi` in the caller's manifest. This
 capability grants native code access, including networking. The adapter uses
 libcurl for TLS, HTTP/2 and WebSocket framing.
 

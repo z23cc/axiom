@@ -136,9 +136,18 @@ fn fast_build<T>(
     source: Module,
     path: &Path,
     timings: bool,
+    inputs: &[std::ffi::OsString],
     direct: fn(&FastModule, &Path) -> Result<T, String>,
-    linked: fn(&FastModule, &Path) -> Result<T, String>,
+    linked: fn(&FastModule, &Path, &[std::ffi::OsString]) -> Result<T, String>,
 ) -> (Result<T, String>, bool) {
+    if !inputs.is_empty() {
+        return (
+            timed(timings, "linked", || {
+                linked(&FastModule::owned_object(source), path, inputs)
+            }),
+            true,
+        );
+    }
     let (prepared, fallback, result) = timed(timings, "direct", || {
         let (prepared, fallback) = FastModule::build(source);
         let result = direct(&prepared, path);
@@ -148,7 +157,7 @@ fn fast_build<T>(
         Ok(result) => (Ok(result), false),
         Err(_) => (
             timed(timings, "linked", || {
-                linked(&prepared.into_object(fallback), path)
+                linked(&prepared.into_object(fallback), path, inputs)
             }),
             true,
         ),
@@ -403,7 +412,12 @@ fn dispatch_one(
                 }
                 inputs.push(format!("-l{lib}").into());
             }
-            let adapters = if target == "native"
+            let host_fast = match target.as_str() {
+                "arm64-fast" => cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "x86_64-fast" => cfg!(all(target_os = "linux", target_arch = "x86_64")),
+                _ => false,
+            };
+            let adapters = if (target == "native" || host_fast)
                 && !matches!(
                     flag_val(args, "--emit").as_deref(),
                     Some("component" | "static")
@@ -441,10 +455,12 @@ fn dispatch_one(
                 return true;
             }
             if (!inputs.is_empty() || !adapters.is_empty())
-                && (target != "native" || cert_flag || args.iter().any(|a| a == "--emit-ssa"))
+                && ((target != "native" && !host_fast)
+                    || cert_flag
+                    || args.iter().any(|a| a == "--emit-ssa"))
             {
                 eprintln!(
-                    "extra linker inputs require a native build without --cert or --emit-ssa"
+                    "extra linker inputs require a native or host --fast build without --cert or --emit-ssa"
                 );
                 process::exit(2);
             }
@@ -485,10 +501,20 @@ fn dispatch_one(
                     );
                 }
             };
-            let embed_debug = args.iter().any(|a| a == "--debug");
             let metadata = (matches!(target.as_str(), "x86_64-fast" | "arm64-fast")
                 && (embed_debug || cert_flag))
                 .then(|| ws.merged.clone());
+            let objects = adapters
+                .compile(embed_debug, &mut inputs)
+                .unwrap_or_else(|e| {
+                    eprintln!("axiom build: {e}");
+                    process::exit(1);
+                });
+            let linker = if inputs.is_empty() {
+                "built-in linker"
+            } else {
+                "system linker"
+            };
             if target == "x86_64-fast" {
                 let out_bin = flag_val(args, "-o")
                     .map(PathBuf::from)
@@ -498,9 +524,11 @@ fn dispatch_one(
                     ws.merged,
                     &out_bin,
                     timings,
+                    &inputs,
                     crate::codegen_x86_64::emit_direct,
                     crate::codegen_x86_64::emit_linked,
                 );
+                drop(objects);
                 match built_res {
                     Ok(res) => {
                         if embed_debug {
@@ -517,7 +545,7 @@ fn dispatch_one(
                         }
                         if used_obj_link {
                             println!(
-                                "⚡ Built Direct Linux x86_64 ELF64 (built-in linker) `{}` in {:.3} ms (ZERO LLVM!)",
+                                "⚡ Built Direct Linux x86_64 ELF64 ({linker}) `{}` in {:.3} ms (ZERO LLVM codegen!)",
                                 res.bin_path.display(),
                                 res.compile_us as f64 / 1000.0
                             );
@@ -558,9 +586,11 @@ fn dispatch_one(
                     ws.merged,
                     &out_bin,
                     timings,
+                    &inputs,
                     crate::codegen_arm64::emit_direct,
                     crate::codegen_arm64::emit_linked,
                 );
+                drop(objects);
                 match built_res {
                     Ok(res) => {
                         if embed_debug {
@@ -577,7 +607,7 @@ fn dispatch_one(
                         }
                         if used_obj_link {
                             println!(
-                                "⚡ Built Direct ARM64 Mach-O (built-in linker) `{}` in {:.3} ms (ZERO LLVM!)",
+                                "⚡ Built Direct ARM64 Mach-O ({linker}) `{}` in {:.3} ms (ZERO LLVM codegen!)",
                                 res.bin_path.display(),
                                 res.compile_us as f64 / 1000.0
                             );
@@ -666,12 +696,6 @@ fn dispatch_one(
             let emit_ll = args.iter().any(|a| a == "--emit-llvm");
             let run_after = args.iter().any(|a| a == "--run");
 
-            let objects = adapters
-                .compile(embed_debug, &mut inputs)
-                .unwrap_or_else(|e| {
-                    eprintln!("axiom build: {e}");
-                    process::exit(1);
-                });
             let result = compile_with_inputs(
                 &ws.merged,
                 &proven,

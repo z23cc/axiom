@@ -3,6 +3,7 @@
 //! Lowers **100% of post-monomorphization Axiom functions** into typed CFG SSA IR (`SsaFn`)
 //! so LLVM, ARM64 JIT, and x86_64 JIT consume ONE unified SSA IR with ZERO AST fallback.
 
+mod byte_loops;
 mod expr;
 mod extern_call;
 mod maps;
@@ -204,6 +205,9 @@ fn lower_full(
     ssa.compute_dominators();
     if ctx.debug.is_none() {
         optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
+        if native && extra.is_empty() {
+            byte_loops::accelerate(&mut ssa, f.body.span);
+        }
     }
     for w in &mut extra {
         w.rebuild_cfg_edges();

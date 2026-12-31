@@ -1221,16 +1221,18 @@ pub fn compile_to_x86_64_fast_linked(
     module: &Module,
     out_bin: &Path,
 ) -> Result<X86FastBuildResult, String> {
-    emit_linked(&FastModule::object(module), out_bin)
+    emit_linked(&FastModule::object(module), out_bin, &[])
 }
 
 pub(crate) fn emit_linked(
     input: &FastModule,
     out_bin: &Path,
+    inputs: &[std::ffi::OsString],
 ) -> Result<X86FastBuildResult, String> {
     let t0 = input.started;
     let (obj, emitter, opt_stats, functions_end) = emit_prepared_object(input)?;
-    let (elf_bytes, base) = crate::backend::native_obj::link(&obj, out_bin, false)?;
+    let (elf_bytes, base) =
+        crate::backend::native_obj::link_with_inputs(&obj, out_bin, inputs, false)?;
     let code_bytes = emitter.code.len();
     let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, functions_end, base);
     Ok(X86FastBuildResult {

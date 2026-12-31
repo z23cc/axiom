@@ -127,6 +127,139 @@ fn fast_linked_runtime_grows_when_json_is_used() {
 }
 
 #[test]
+fn fast_links_runtime_and_c_externs_with_repeated_objects_or_libraries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, source) in [
+        (
+            "axscale",
+            "uint64_t ax_scale(uint64_t x, uint64_t y) { return x * 2 + y; }",
+        ),
+        ("axoffset", "uint64_t ax_offset(void) { return 2; }"),
+    ] {
+        let object = format!("{name}.o");
+        let archive = format!("lib{name}.a");
+        let file = format!("{name}.c");
+        fs::write(root.join(&file), format!("#include <stdint.h>\n{source}\n")).unwrap();
+        let compile = Command::new("cc")
+            .current_dir(root)
+            .args(["-c", &file, "-o", &object])
+            .output()
+            .unwrap();
+        assert!(compile.status.success(), "{compile:?}");
+        let (tool, args) = if cfg!(target_os = "macos") {
+            ("libtool", &["-static", "-o"][..])
+        } else {
+            ("ar", &["rcs"][..])
+        };
+        let packed = Command::new(tool)
+            .current_dir(root)
+            .args(args)
+            .args([archive, object])
+            .output()
+            .unwrap();
+        assert!(packed.status.success(), "{packed:?}");
+    }
+    fs::write(
+        root.join("main.ax"),
+        "module demo
+        extern fn ax_scale(x: u64, y: u64) -> u64;
+        extern fn ax_offset() -> u64;
+        fn main() -> u64 uses { Ffi } {
+            let mut v = Vec.new();
+            v.push(4294967316);
+            let offset = sanitize(ax_offset());
+            sanitize(ax_scale(v.get(0), offset))
+        }",
+    )
+    .unwrap();
+    for (app, flags) in [
+        (
+            "objects",
+            [
+                "--link-object",
+                "axscale.o",
+                "--link-object",
+                "libaxoffset.a",
+            ],
+        ),
+        ("libs", ["--link-lib", "axscale", "--link-lib", "axoffset"]),
+    ] {
+        let built = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(root)
+            .env("LIBRARY_PATH", root)
+            .args(["build", "main.ax", "--fast", "-o", app])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{flags:?}: {built:?}");
+        let out = String::from_utf8(built.stdout).unwrap();
+        assert!(
+            out.contains("Built Direct") && out.contains("system linker"),
+            "{out}"
+        );
+        assert_eq!(run_app(&root.join(app)), "[Axiom Native] 8589934634\n");
+    }
+}
+
+#[test]
+fn fast_requires_trust_before_building_and_running_a_native_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let dep = root.join("localdep");
+    fs::create_dir(&dep).unwrap();
+    fs::write(
+        dep.join("axiom.toml"),
+        "[package]\nname = 'localdep'\nversion = '1.0.0'\nentry = 'localdep.ax'\n[capabilities]\nallow = ['Ffi']\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("localdep.ax"),
+        "module localdep\npub extern fn adapter_answer() -> i64;",
+    )
+    .unwrap();
+    fs::write(dep.join("native.json"), r#"{"sources":["answer.c"]}"#).unwrap();
+    fs::write(
+        dep.join("answer.c"),
+        "long long adapter_answer(void) { return 42; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("axiom.toml"),
+        "[package]\nname = 'consumer'\nversion = '1.0.0'\nentry = 'main.ax'\n\
+         [dependencies]\nlocaldep = { path = 'localdep' }\n[capabilities]\nallow = ['Ffi']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.ax"),
+        "module consumer
+        import localdep as dep;
+        fn main() -> i64 uses { Ffi } { sanitize(dep::adapter_answer()) }",
+    )
+    .unwrap();
+
+    let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    build
+        .current_dir(root)
+        .args(["build", ".", "--fast", "-o", "./app", "--run"]);
+    let denied = build.output().unwrap();
+    let err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success() && err.contains("--trust-native localdep"),
+        "{denied:?}"
+    );
+    assert!(!root.join("app").exists());
+
+    let trusted = build.args(["--trust-native", "localdep"]).output().unwrap();
+    assert!(trusted.status.success(), "{trusted:?}");
+    let out = String::from_utf8(trusted.stdout).unwrap();
+    assert!(
+        out.contains("system linker") && out.trim_end().ends_with("[Axiom Native] 42"),
+        "{out}"
+    );
+}
+
+#[test]
 fn fast_links_libc_llabs() {
     let root = test_dir("ffi");
     let source = "module demo

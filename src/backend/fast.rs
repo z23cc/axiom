@@ -77,6 +77,10 @@ impl FastModule {
         Self::prepare(Cow::Borrowed(source), optimize_module_for_object)
     }
 
+    pub(crate) fn owned_object(source: Module) -> Self {
+        Self::prepare(Cow::Owned(source), optimize_module_for_object)
+    }
+
     pub(crate) fn build(mut module: Module) -> (Self, Option<Module>) {
         let started = Instant::now();
         Self::specialize(&mut module);

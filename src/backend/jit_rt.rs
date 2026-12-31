@@ -73,6 +73,14 @@ extern "C" {
     fn axiom_table_add_all(id: u64, width: u64, col: u64, delta: u64);
 
     // Arena Vec
+    fn axiom_vec_map_reduce(
+        a: *mut c_void,
+        b: *mut c_void,
+        acc: u64,
+        start: u64,
+        end: u64,
+        flags: u64,
+    ) -> u64;
     fn axiom_checked_reduce(src: *const u64, n: u64, acc: u64, sub: u64) -> u64;
     fn axiom_checked_map(a: *const u64, b: *const u64, dst: *mut u64, n: u64, sub: u64);
     fn axiom_checked_map_range(
@@ -472,6 +480,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_table_fill_seq" => (axiom_table_fill_seq as *const () as usize as u64, false),
         "axiom_table_sum" => (axiom_table_sum as *const () as usize as u64, false),
         "axiom_table_add_all" => (axiom_table_add_all as *const () as usize as u64, false),
+        "axiom_vec_map_reduce" => (axiom_vec_map_reduce as *const () as usize as u64, false),
         "axiom_checked_reduce" => (axiom_checked_reduce as *const () as usize as u64, false),
         "axiom_checked_map" => (axiom_checked_map as *const () as usize as u64, false),
         "axiom_checked_map_range" => (axiom_checked_map_range as *const () as usize as u64, false),

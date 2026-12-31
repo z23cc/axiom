@@ -193,6 +193,14 @@ fn select_runtime(object: &Mach<'_>, metal: bool) -> Result<(Mach<'static>, Symb
     Ok((image, exports))
 }
 
+pub(super) fn main_address(image: &[u8]) -> Result<u64> {
+    Mach::read(image, 2)?
+        .exports()?
+        .get("main")
+        .copied()
+        .ok_or_else(|| "missing linked main symbol".into())
+}
+
 pub(super) fn link(obj: &[u8], metal: bool) -> Result<(Vec<u8>, u64)> {
     let object = Mach::read(obj, 1)?;
     if MAC.is_empty() {

@@ -82,10 +82,14 @@ pub fn parse_expr_str(src: &str) -> Result<Expr, ParseError> {
 }
 
 pub fn parse_block_str(src: &str) -> Result<Block, ParseError> {
+    parse_block_with_tokens(src).map(|(block, _)| block)
+}
+
+pub(crate) fn parse_block_with_tokens(src: &str) -> Result<(Block, Vec<Token>), ParseError> {
     let mut p = Parser::new(src)?;
     let blk = p.parse_block()?;
     p.expect_end()?;
-    Ok(blk)
+    Ok((blk, p.tokens))
 }
 
 /// The parser and every later pass recurse over the syntax tree. With a tree of `MAX_HEIGHT` they

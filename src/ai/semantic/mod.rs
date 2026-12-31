@@ -7,6 +7,7 @@ mod history;
 mod holes;
 mod impact;
 mod items;
+mod merge;
 pub mod protocol;
 mod reads;
 mod recovery;
@@ -105,6 +106,7 @@ impl Files {
     }
 }
 
+#[derive(Clone)]
 struct Edit {
     path: String,
     op: PatchOp,
@@ -128,6 +130,11 @@ impl Draft {
             impact: Default::default(),
         }
     }
+}
+
+struct Replay {
+    draft: Draft,
+    merged: Option<Vec<Edit>>,
 }
 
 pub struct Transaction {
@@ -332,7 +339,11 @@ impl Workspace {
     /// A failed replay leaves the transaction unchanged.
     pub fn rebase(&self, tx: &mut Transaction) -> Result<(), CommitError> {
         let current = self.capture(tx, None)?;
-        if let Some(draft) = tx.replay_if_stale(&current)? {
+        if let Some(Replay { draft, merged }) = tx.replay_if_stale(&current)? {
+            // A later replay must retain the edits incorporated from this head.
+            if let Some(operations) = merged {
+                tx.operations = operations;
+            }
             tx.base = current;
             tx.draft = Some(draft);
         }
@@ -427,7 +438,7 @@ impl Transaction {
             && self.writes.iter().eq(self.declarations.keys())
     }
 
-    fn replay_if_stale(&self, current: &Head) -> Result<Option<Draft>, CommitError> {
+    fn replay_if_stale(&self, current: &Head) -> Result<Option<Replay>, CommitError> {
         if current.snapshot.revision() == self.base_revision() {
             return Ok(None);
         }
@@ -467,17 +478,38 @@ impl Transaction {
                 }
             }
         }
+        let mut merged = None;
         for symbol in self.writes.union(&self.reads) {
-            if current.snapshot.version(symbol) != self.base.snapshot.version(symbol)
-                && (self.reads.contains(symbol) || !self.independent_fills(current, symbol))
-            {
-                return Err(CommitError::Conflict {
-                    symbol: symbol.clone(),
-                });
+            if current.snapshot.version(symbol) == self.base.snapshot.version(symbol) {
+                continue;
             }
+            let conflict = || CommitError::Conflict {
+                symbol: symbol.clone(),
+            };
+            if self.reads.contains(symbol) {
+                return Err(conflict());
+            }
+            if self.independent_fills(current, symbol) {
+                continue;
+            }
+            if merged.is_none() {
+                independent_bodies(&self.operations).ok_or_else(conflict)?;
+            }
+            merge::combine(
+                &self.base,
+                current,
+                symbol,
+                merged.get_or_insert_with(|| self.operations.clone()),
+            )
+            .ok_or_else(conflict)?;
         }
         if self.adds_function() {
-            return self.replay_addition(current).map(Some);
+            return self.replay_addition(current).map(|draft| {
+                Some(Replay {
+                    draft,
+                    merged: None,
+                })
+            });
         }
         // Re-resolve ranges against the new text and check the combination,
         // including callers outside the explicitly observed set.
@@ -488,10 +520,10 @@ impl Transaction {
             if append_only {
                 &self.test_appends
             } else {
-                &self.operations
+                merged.as_deref().unwrap_or(&self.operations)
             },
         )
-        .map(Some)
+        .map(|draft| Some(Replay { draft, merged }))
         .map_err(CommitError::Rejected)
     }
 
@@ -499,6 +531,7 @@ impl Transaction {
         // Publication moves the draft. Only a preview needs its own copy of the files.
         let draft = self
             .replay_if_stale(current)?
+            .map(|replay| replay.draft)
             .or(draft)
             .or_else(|| self.draft.clone())
             .ok_or(CommitError::Empty)?;

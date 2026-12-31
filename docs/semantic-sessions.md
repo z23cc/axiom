@@ -180,8 +180,9 @@ one batch so the verifier sees the final combination.
 A batch contains one or more body replacements or declaration edits. Each target may occur
 once, including through different spellings of the entry function.
 A failed batch leaves prior draft edits and observations intact.
-Accepted edits remain private until commit. If another session writes
-any target first, the entire commit conflicts.
+Accepted edits remain private until commit. A body batch can merge with
+independent edits as described [below](#merge-independent-body-edits).
+A conflict at any target rejects the whole batch.
 
 ## Add or remove functions and tests
 
@@ -902,6 +903,49 @@ the starting snapshot. It replays compatible edits against the latest text
 and rechecks the combination outside the publication lock. A new head that
 wins that race forces another comparison. Readers see the entire old or new
 revision.
+
+### Merge independent body edits
+
+Edits to separate functions replay together unless an observation or a
+structural change blocks them. Two sessions can also replace the same
+function body when they change independent local calculations. For example,
+send these lines to a fresh server.
+
+```jsonl
+{"op":"open","source":"module demo\nfn total() -> u64 { let fee = 2; let tax = 3; fee + tax }"}
+{"op":"begin","session":"a"}
+{"op":"begin","session":"b"}
+{"op":"patch","session":"a","kind":"replace_body","fn_name":"total","code":"{ let fee = 4; let tax = 3; fee + tax }"}
+{"op":"patch","session":"b","kind":"replace_body","fn_name":"total","code":"{ let fee = 2; let tax = 5; fee + tax }"}
+{"op":"commit","session":"a"}
+{"op":"preview","session":"b"}
+{"op":"commit","session":"b"}
+```
+
+Either commit order gives `{ let fee = 4; let tax = 5; fee + tax }`.
+Preview, rebase and commit compare the starting body, the latest committed
+body and the draft. A successful rebase keeps the combined body for later
+replay. An explicit observation of the function still pins its version.
+
+This rule applies to drafts consisting only of body replacements with
+one replacement per target. The function must have no declared effects or
+failures. All three bodies must keep the same sequence of uniquely named
+immutable lets and a final expression. Keep the declaration text through
+each `=` unchanged. Each initializer and the final expression is a separate
+edit target, including surrounding whitespace and comments. Expressions
+can use numbers, booleans, variables and unary or binary operators.
+Calls, holes, assignments and control flow fall outside this rule.
+
+Both sides must change at least one target. Changing the same target
+conflicts even if the edits agree. A changed expression also conflicts
+if it reads a binding changed by the other side, directly or through
+intermediate bindings, in either the old or new calculation. An unchanged
+final expression can use both results.
+
+The server splices the combined bodies into the captured head and checks
+the linked workspace under the usual patch policy, reusing unchanged proof
+inputs. Two edits can pass separately and together violate a contract.
+That returns `rejected` and publishes nothing from the failed attempt.
 
 ### Fill different holes in one function
 

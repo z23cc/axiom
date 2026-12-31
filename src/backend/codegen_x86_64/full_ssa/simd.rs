@@ -164,6 +164,36 @@ impl X86Emitter {
         let jcc_ge: u8 = if sl.signed { 0x8d } else { 0x83 }; // JGE / JAE
 
         match &sl.kind {
+            SsaSimdKind::VecMapReduce {
+                a_vec,
+                a_slot,
+                b_vec,
+                b_slot,
+                checked_a,
+                checked_b,
+                op,
+            } => {
+                let flags = op.map_reduce_flags(*checked_a, *checked_b, sl);
+                let acc = layout.alloca_offs[&sl.acc_slot];
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                self.emit(&[0x0f, jcc_ge]);
+                let j_done = self.code.len();
+                self.emit_i32(0);
+                self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX
+                self.emit_store_rbp_neg_rax(iv_off);
+                self.emit_x86_load_vec_handle_rax(layout, *a_vec, *a_slot);
+                self.emit_mov_rr(7, 0);
+                self.emit_x86_load_vec_handle_rax(layout, *b_vec, *b_slot);
+                self.emit_mov_rr(6, 0);
+                self.emit_load_rbp_neg_argreg(acc, 2);
+                self.emit(&[0x41, 0xb9, flags, 0, 0, 0]); // MOV R9D, flags
+                self.emit_x86_ext_rt_call("axiom_vec_map_reduce")?;
+                self.emit_store_rbp_neg_rax(acc);
+                let done = self.bind_label();
+                self.patch_rel32(j_done, done);
+            }
             SsaSimdKind::VecStream {
                 vec_val,
                 vec_slot,

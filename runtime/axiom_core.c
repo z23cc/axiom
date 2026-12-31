@@ -2081,6 +2081,108 @@ uint64_t axiom_checked_reduce(const uint64_t *src, uint64_t n, uint64_t acc, uin
     return acc;
 }
 
+// Flags mirror VecSimdOp::map_reduce_flags. Dispatch outside the loop so the
+// NEON/SSE2 kernel contains only the selected map, including the odd tail.
+enum { AX_REDUCE_SUB = 8, AX_REDUCE_XOR = 16, AX_REDUCE_CHECK = 32,
+       AX_CHECK_A = 64, AX_CHECK_B = 128 };
+
+static inline AxU64x2 ax_map_pair(AxU64x2 x, AxU64x2 y, unsigned op) {
+    switch (op) {
+    case 0: return x ^ y;
+    case 1: return x & y;
+    case 2: return x | y;
+    case 3: return x + y;
+    default: return x - y;
+    }
+}
+
+static inline __attribute__((always_inline))
+uint64_t ax_map_reduce_prefix(const uint64_t *a, const uint64_t *b, uint64_t acc,
+                              uint64_t n, unsigned op, unsigned flags) {
+    const AxU64x2 mask = { UINT32_MAX, UINT32_MAX };
+    while (n) {
+        // As in axiom_checked_reduce, bound each sum of 32-bit limbs to u64.
+        uint64_t count = n > UINT32_MAX ? UINT32_MAX : n;
+        AxU64x2 lo = {0, 0}, hi = {0, 0};
+        uint64_t i = 0;
+        if ((flags & AX_REDUCE_CHECK) && count >= 8) {
+            // Break both limb dependency chains across four independent pairs.
+            AxU64x2 lows[4] = {0}, highs[4] = {0};
+            for (; i + 8 <= count; i += 8) {
+                for (unsigned j = 0; j < 4; ++j) {
+                    AxU64x2 x, y;
+                    memcpy(&x, a + i + 2*j, sizeof(x));
+                    memcpy(&y, b + i + 2*j, sizeof(y));
+                    AxU64x2 v = ax_map_pair(x, y, op);
+                    lows[j] += v & mask;
+                    highs[j] += v >> 32;
+                }
+            }
+            for (unsigned j = 0; j < 4; ++j) {
+                lo += lows[j];
+                hi += highs[j];
+            }
+        }
+        for (; i + 1 < count; i += 2) {
+            AxU64x2 x, y;
+            memcpy(&x, a + i, sizeof(x));
+            memcpy(&y, b + i, sizeof(y));
+            AxU64x2 v = ax_map_pair(x, y, op);
+            if (flags & AX_REDUCE_CHECK) {
+                lo += v & mask;
+                hi += v >> 32;
+            } else if (flags & AX_REDUCE_XOR) {
+                lo ^= v;
+            } else {
+                lo += v;
+            }
+        }
+        uint64_t tail = 0;
+        if (i < count)
+            tail = ax_map_pair((AxU64x2){a[i], 0}, (AxU64x2){b[i], 0}, op)[0];
+        if (flags & AX_REDUCE_XOR) {
+            acc ^= lo[0] ^ lo[1] ^ tail;
+        } else {
+            __uint128_t sum = ((__uint128_t)(hi[0] + hi[1]) << 32) + lo[0] + lo[1] + tail;
+            int sub = flags & AX_REDUCE_SUB;
+            if ((flags & AX_REDUCE_CHECK) && sum > (sub ? acc : UINT64_MAX - acc))
+                axiom_fault(sub ? 2 : 1);
+            acc = sub ? acc - (uint64_t)sum : acc + (uint64_t)sum;
+        }
+        a += count;
+        b += count;
+        n -= count;
+    }
+    return acc;
+}
+
+uint64_t axiom_vec_map_reduce(void *av, void *bv, uint64_t acc,
+                              uint64_t start, uint64_t end, uint64_t flags) {
+    AxVec *a = av, *b = bv;
+    uint64_t limit = end;
+    if ((flags & AX_CHECK_A) && axiom_vec_len(a) < limit) limit = axiom_vec_len(a);
+    if ((flags & AX_CHECK_B) && axiom_vec_len(b) < limit) limit = axiom_vec_len(b);
+    if (start < limit) {
+#define AX_MAP_CASE(op) case op: acc = ax_map_reduce_prefix(a->data + start, b->data + start, \
+                                      acc, limit - start, op, flags); break
+        switch (flags & 7) {
+            AX_MAP_CASE(0);
+            AX_MAP_CASE(1);
+            AX_MAP_CASE(2);
+            AX_MAP_CASE(3);
+            AX_MAP_CASE(4);
+        }
+#undef AX_MAP_CASE
+        start = limit;
+    }
+    // Report the first invalid read only after all preceding arithmetic.
+    if (start != end) {
+        if (flags & AX_CHECK_A) axiom_vec_get(a, start);
+        if (flags & AX_CHECK_B) axiom_vec_get(b, start);
+    }
+    return acc;
+}
+
 // Return the number of committed elements. VecMap2 passes disjoint buffers
 // or the same vector at the same index, never partially overlapping slices.
 static inline uint64_t ax_map_prefix(const uint64_t *a, const uint64_t *b, uint64_t *dst,

@@ -25,11 +25,25 @@ The last four CSV columns are wall time in milliseconds, peak resident memory in
 
 ## Workloads and limits
 
+The ARM64 and x86-64 native backends can fuse two same-index `Vec<u64>`
+reads with a bitwise XOR, AND, OR or non-trapping addition or subtraction,
+then reduce by addition, subtraction or XOR. The checked sum and difference
+preserve overflow checks before any later out-of-bounds read. Offset reads
+and potentially trapping maps stay on the scalar path.
+
+For native byte-loop recognition, [the executable examples](../../tests/byte_loop_idioms.rs)
+show the accepted CRC32, CRC32C and padded Base64 encoder loops. These
+patterns take one read-only `Vec<u8>` and cover the whole function. Changing
+the alphabet, padding, polynomial or observable effects can prevent a match.
+Run `cargo test --test byte_loop_idioms` to check both the generated calls
+and the native output for complete groups and tails.
+
 - `many` calls 500 functions in one long basic block. `chain` exercises purity analysis along a 1,000-call chain. These synthetic cases expose repeated work in compiler passes.
 - `v32`, `ledger` and `self` run the systems example, the million-row SoA ledger and the bootstrap compiler from this checkout.
 - `arena` creates 32 vectors of 250,000 entries each. The compiler can reserve once for simple fixed-count fills. `reserve` grows one vector in 157 steps. Arena tail growth only works in place while no other allocation intervenes and the slab has enough room.
 - `multi_fill` fills two vectors together over a range with a nonzero starting index. The two allocations alternate during growth unless the compiler reserves their final capacities.
 - `reduction` adds 256 different vector prefixes into a checksum. Each checked unsigned reduction starts at 7. The lengths include all tails of the eight-element SIMD kernel.
+- `xor_sum` sums the pairwise XOR of two vectors over 1,024 shrinking prefixes. Run `axiom build bench/performance/xor_sum.ax --fast -o /tmp/xor-sum && /tmp/xor-sum` to check the fast backend separately. The expected checksum is `28006062988800`.
 - `mod_fill` fills and sums 500 local vectors of a million elements using a fixed divisor and a different starting value in each round.
 - `repeat_sum` sums an unchanged million-element vector 500 times. The result must match the sum of all 500 reductions.
 - `sort_keys` sorts two million pseudorandom 32-bit keys stored in unsigned 64-bit slots and reads the upper median.

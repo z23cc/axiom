@@ -2,9 +2,12 @@
 //! before starting any compiler, Cargo build script, or pkg-config invocation.
 use crate::frontend::resolve::{Resolution, ResolvedPackage};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -200,8 +203,20 @@ impl Adapter {
             let stdout = run(&mut cmd)?;
             shlex::split(&stdout).ok_or_else(|| format!("invalid pkg-config output: {stdout}"))
         };
-        let cflags = flags("--cflags")?;
-        for (index, src) in recipe.sources.iter().enumerate() {
+        let mut cflags = flags("--cflags")?;
+        if debug {
+            cflags.extend(
+                [
+                    "-gdwarf-5",
+                    "-fno-omit-frame-pointer",
+                    "-fno-optimize-sibling-calls",
+                ]
+                .map(String::from),
+            );
+        }
+        let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let mut sources = Vec::new();
+        for src in &recipe.sources {
             let source = root
                 .join(src)
                 .canonicalize()
@@ -212,55 +227,78 @@ impl Adapter {
                     src.display()
                 ));
             }
-            let obj = dir.join(format!("{index}.o"));
-            let mut cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
-            cc.current_dir(root)
-                .arg("-O2")
-                .args(&recipe.cflags)
-                .args(&cflags);
-            if debug {
-                cc.args([
-                    "-gdwarf-5",
-                    "-fno-omit-frame-pointer",
-                    "-fno-optimize-sibling-calls",
-                ]);
-            }
-            run(cc.arg("-c").arg(source).arg("-o").arg(&obj))?;
-            inputs.push(obj.into());
+            sources.push(source);
+        }
+        if !sources.is_empty() {
+            // GNU ar on PATH may misalign Mach-O members for Apple's linker.
+            let default_ar = if cfg!(target_os = "macos") {
+                "/usr/bin/ar"
+            } else {
+                "ar"
+            };
+            let ar = env::var_os("AR").unwrap_or_else(|| default_ar.into());
+            let key = self.cache_key(&[&cc, &ar], &cflags, false);
+            let archive = cached("c", key, |dependencies| {
+                let mut objects = Vec::new();
+                for (index, source) in sources.iter().enumerate() {
+                    let obj = dir.join(format!("{index}.o"));
+                    let deps = dir.join(format!("{index}.d"));
+                    run(Command::new(&cc)
+                        .current_dir(root)
+                        .arg("-O2")
+                        .args(&recipe.cflags)
+                        .args(&cflags)
+                        .args(["-MD", "-MT", "axiom", "-MF"])
+                        .arg(&deps)
+                        .arg("-c")
+                        .arg(source)
+                        .arg("-o")
+                        .arg(&obj))?;
+                    if let Some(paths) = dependencies {
+                        match header_paths(root, &deps) {
+                            Some(files) => paths.extend(files),
+                            None => *dependencies = None,
+                        }
+                    }
+                    objects.push(obj);
+                }
+                let archive = dir.join("adapter.a");
+                run(Command::new(&ar).arg("rcs").arg(&archive).args(objects))?;
+                Ok(archive)
+            })?;
+            inputs.push(archive.into());
         }
         if let Some(name) = &recipe.cargo_staticlib {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(format!("invalid cargo_staticlib: {name}"));
             }
-            // Keep foreign builds out of the compiler checkout's trusted Cargo cache.
-            let target = if self.bundled {
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("target/adapters")
-                    .join(&self.package.name)
-            } else {
-                dir.to_path_buf()
-            };
-            let mut cargo = Command::new("cargo");
-            cargo
-                .current_dir(root)
-                .args([
-                    "build",
-                    "--locked",
-                    "--release",
-                    "--lib",
-                    "--manifest-path",
-                    "Cargo.toml",
-                    "--target-dir",
-                ])
-                .arg(&target);
-            if self.offline {
-                cargo.arg("--offline");
-            }
-            run(&mut cargo)?;
-            let archive = target.join("release").join(format!("lib{name}.a"));
-            if !archive.is_file() {
-                return Err(format!("missing static library {}", archive.display()));
-            }
+            let key = self.cache_key(&["cargo".as_ref(), "rustc".as_ref(), &cc], &[], true);
+            let archive = cached("rust", key, |_| {
+                // A private target avoids publishing stale Cargo outputs or racing another build.
+                let target = dir.join("target");
+                let mut cargo = Command::new("cargo");
+                cargo
+                    .current_dir(root)
+                    .args([
+                        "build",
+                        "--locked",
+                        "--release",
+                        "--lib",
+                        "--manifest-path",
+                        "Cargo.toml",
+                        "--target-dir",
+                    ])
+                    .arg(&target);
+                if self.offline {
+                    cargo.arg("--offline");
+                }
+                run(&mut cargo)?;
+                let archive = target.join("release").join(format!("lib{name}.a"));
+                if !archive.is_file() {
+                    return Err(format!("missing static library {}", archive.display()));
+                }
+                Ok(archive)
+            })?;
             inputs.push(archive.into());
         }
         libs.extend(flags("--libs")?.into_iter().map(OsString::from));
@@ -272,6 +310,201 @@ impl Adapter {
         );
         Ok(())
     }
+    fn cache_key(&self, tools: &[&std::ffi::OsStr], flags: &[String], rust: bool) -> Option<Key> {
+        let root = &self.package.root;
+        let mut key = Key::default();
+        (
+            "axiom-adapter-v1",
+            env::consts::OS,
+            env::consts::ARCH,
+            root,
+            self.bundled,
+            flags,
+            &self.recipe.cflags,
+            &self.recipe.sources,
+            &self.recipe.cargo_staticlib,
+        )
+            .hash(&mut key);
+        fs::read(root.join("native.json")).ok()?.hash(&mut key);
+        let mut vars: Vec<_> = env::vars_os()
+            .filter(|(k, _)| {
+                let k = k.to_string_lossy();
+                matches!(
+                    k.as_ref(),
+                    "PATH"
+                        | "CPATH"
+                        | "C_INCLUDE_PATH"
+                        | "SDKROOT"
+                        | "MACOSX_DEPLOYMENT_TARGET"
+                        | "DEVELOPER_DIR"
+                        | "CC"
+                        | "CFLAGS"
+                        | "AR"
+                        | "CXX"
+                        | "CXXFLAGS"
+                ) || (rust && (k.starts_with("RUST") || k.starts_with("CARGO_")))
+            })
+            .collect();
+        vars.sort();
+        vars.hash(&mut key);
+        for tool in tools {
+            let path = env::split_paths(&env::var_os("PATH")?)
+                .map(|p| root.join(p).join(tool))
+                .find(|p| p.is_file())?;
+            let meta = path.metadata().ok()?;
+            (path, meta.len(), meta.modified().ok()?).hash(&mut key);
+        }
+        if !rust {
+            for source in &self.recipe.sources {
+                root.join(source).canonicalize().ok()?.hash(&mut key);
+            }
+        }
+        if rust {
+            // Path dependencies have no content hash in Cargo.lock and may
+            // live outside the package tree. Let Cargo rebuild those adapters.
+            let lock: toml::Table =
+                toml::from_str(&fs::read_to_string(root.join("Cargo.lock")).ok()?).ok()?;
+            if lock
+                .get("package")?
+                .as_array()?
+                .iter()
+                .filter(|package| package.get("source").is_none())
+                .count()
+                != 1
+            {
+                return None;
+            }
+            for tool in ["rustc", "cargo"] {
+                run(Command::new(tool).current_dir(root).arg("-Vv"))
+                    .ok()?
+                    .hash(&mut key);
+            }
+            hash_package(root, &mut key).ok()?;
+        }
+        Some(key)
+    }
+}
+
+// Use Hash's length framing for lists, paths and byte strings.
+#[derive(Default, Clone)]
+struct Key(Sha256);
+impl Hasher for Key {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    fn finish(&self) -> u64 {
+        u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().unwrap())
+    }
+}
+impl Key {
+    fn digest(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
+fn hash_package(dir: &Path, key: &mut Key) -> io::Result<()> {
+    let mut files = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    files.sort_by_key(|f| f.file_name());
+    for file in files {
+        if file.file_name() == "target" || file.file_name() == ".git" {
+            continue;
+        }
+        let path = file.path();
+        path.hash(key);
+        let ty = file.file_type()?;
+        if ty.is_dir() {
+            hash_package(&path, key)?;
+        } else if ty.is_file() {
+            fs::read(path)?.hash(key);
+        } else {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    Ok(())
+}
+
+// GCC and Clang emit Make prerequisites, including headers outside the package.
+fn header_paths(root: &Path, file: &Path) -> Option<Vec<PathBuf>> {
+    let text = fs::read_to_string(file).ok()?.replace("\\\n", " ");
+    let list = text.strip_prefix("axiom:")?.replace("$$", "$");
+    // Only accept Make escaping for spaces. Unknown syntax disables reuse.
+    if list.trim().is_empty() || list.replace("\\ ", "").contains(['\'', '"', '#', '\\']) {
+        return None;
+    }
+    Some(
+        shlex::split(&list)?
+            .into_iter()
+            .map(|p| root.join(p))
+            .collect(),
+    )
+}
+
+fn publish(path: &Path, source: &mut impl io::Read) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    io::copy(source, &mut temp)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+// The dependency index is only a hint. Rehash its files before choosing an
+// immutable archive, so simultaneous builds with different headers cannot alias.
+fn cached(
+    kind: &str,
+    key: Option<Key>,
+    build: impl FnOnce(&mut Option<Vec<PathBuf>>) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let Some((home, key)) = env::var_os("HOME")
+        .filter(|h| Path::new(h).is_absolute())
+        .zip(key)
+    else {
+        return build(&mut None);
+    };
+    let cache = PathBuf::from(home).join(".cache/axiom/adapters");
+    let index = cache.join(format!("{}-{kind}.json", key.clone().digest()));
+    let archive = |files: &[PathBuf]| -> Option<PathBuf> {
+        let mut hash = key.clone();
+        for path in files {
+            path.hash(&mut hash);
+            fs::read(path).ok()?.hash(&mut hash);
+        }
+        Some(cache.join(format!("{}-{kind}.a", hash.digest())))
+    };
+    if let Some((files, size)) = fs::read(&index)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<(Vec<PathBuf>, u64)>(&b).ok())
+    {
+        if let Some(path) = archive(&files).filter(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && size > 8 && m.len() == size)
+        }) {
+            return Ok(path);
+        }
+    }
+    let started = std::time::SystemTime::now();
+    let mut deps = Some(Vec::new());
+    let local = build(&mut deps)?;
+    let save = || -> Option<()> {
+        let mut files = deps?;
+        files.sort();
+        files.dedup();
+        // Avoid attributing an object to a header edited during compilation.
+        for file in &files {
+            if file.metadata().ok()?.modified().ok()? >= started {
+                return None;
+            }
+        }
+        let path = archive(&files)?;
+        fs::create_dir_all(&cache).ok()?;
+        publish(&path, &mut fs::File::open(&local).ok()?).ok()?;
+        let size = local.metadata().ok()?.len();
+        publish(
+            &index,
+            &mut serde_json::to_vec(&(files, size)).ok()?.as_slice(),
+        )
+        .ok()
+    };
+    save();
+    Ok(local)
 }
 
 fn run(cmd: &mut Command) -> Result<String, String> {

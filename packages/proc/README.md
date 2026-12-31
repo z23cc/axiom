@@ -1,6 +1,6 @@
 # Native process tools
 
-Use the native LLVM backend on macOS or Linux, with a C11 compiler and
+Use LLVM native or host `--fast` on macOS or Linux, with a C11 compiler and
 standard descriptors 0, 1 and 2 open. Grant the caller `Ffi`. This gives
 native code access to the host, environment and process creation. Choose a
 trusted executable, preferably by absolute path. See [the consumer](example/src/main.ax)

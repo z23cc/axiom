@@ -238,3 +238,85 @@ impl SsaFn {
         })
     }
 }
+
+// Fuse two same-index reads and a non-trapping map into one stream. Every
+// instruction must belong to the map or the surrounding reduction. In
+// particular, an earlier checked map may fault before the accumulator does.
+pub(super) fn match_map_reduce(
+    prefix: &[SsaInst],
+    defs: &HashMap<ValueId, usize>,
+    excluded: &BTreeSet<usize>,
+    rhs_val: ValueId,
+    iv_slot: ValueId,
+    acc_slot: ValueId,
+    allocas: &BTreeSet<ValueId>,
+) -> Option<SsaSimdKind> {
+    let &map = defs.get(&rhs_val)?;
+    let SsaOp::BinOp { op, lhs, rhs } = prefix[map].op else {
+        return None;
+    };
+    if prefix[map].may_overflow() || prefix[map].ty != SsaType::U64 {
+        return None;
+    }
+    let op = match op {
+        BinOp::BitXor => VecSimdOp::BitXor,
+        BinOp::BitAnd => VecSimdOp::BitAnd,
+        BinOp::BitOr => VecSimdOp::BitOr,
+        BinOp::WrapAdd | BinOp::Add => VecSimdOp::Add,
+        BinOp::WrapSub | BinOp::Sub => VecSimdOp::Sub,
+        _ => return None,
+    };
+    let mut used = excluded.clone();
+    used.insert(map);
+    let mut read = |value| {
+        let &get = defs.get(&value)?;
+        if prefix[get].ty != SsaType::U64 {
+            return None;
+        }
+        let SsaOp::VecGet {
+            vec_val,
+            idx,
+            unchecked,
+            ..
+        } = prefix[get].op
+        else {
+            return None;
+        };
+        used.insert(get);
+        let &index = defs.get(&idx)?;
+        if !matches!(prefix[index].op, SsaOp::Load {ptr, ..} if ptr == iv_slot) {
+            return None;
+        }
+        used.insert(index);
+        let slot = if let Some(&load) = defs.get(&vec_val) {
+            let SsaOp::Load { ptr, .. } = prefix[load].op else {
+                return None;
+            };
+            if ptr == iv_slot
+                || ptr == acc_slot
+                || (!allocas.contains(&ptr) && defs.contains_key(&ptr))
+            {
+                return None;
+            }
+            used.insert(load);
+            Some(ptr)
+        } else {
+            None
+        };
+        Some((vec_val, slot, !unchecked, get))
+    };
+    let (a_vec, a_slot, checked_a, first) = read(lhs)?;
+    let (b_vec, b_slot, checked_b, second) = read(rhs)?;
+    if first > second || used.len() != prefix.len() {
+        return None;
+    }
+    Some(SsaSimdKind::VecMapReduce {
+        a_vec,
+        a_slot,
+        b_vec,
+        b_slot,
+        checked_a,
+        checked_b,
+        op,
+    })
+}
