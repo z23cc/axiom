@@ -335,3 +335,19 @@ Add `--queries 8` to measure dependency index reuse. The driver checks all
 eight responses after each edit for equality. It reports the median first
 lookup as `dependents_first` and pools the other seven requests per edit
 for `dependents_warm`. The default single lookup keeps the `dependents` key.
+
+### Measure live session memory
+
+On Linux or macOS, compare two binaries built with the same Cargo profile.
+
+```sh
+python3 -B bench/performance/session_memory.py /tmp/axiom-before /tmp/axiom-after --functions 256 --drafts 16 --rounds 6
+```
+
+The driver places the generated functions in the entry file, then repeats
+with those functions in one import. Each process opens all drafts on one
+base and changes the same entry function to a distinct value in each draft.
+It checks every draft and the unchanged head. The JSON lines report median
+process RSS in KiB from `ps` after opening the drafts and after editing all
+of them. RSS includes the runtime and allocator. These samples measure live
+memory at two points. Peak memory may be higher.
