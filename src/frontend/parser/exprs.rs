@@ -245,6 +245,36 @@ impl Parser {
         })
     }
 
+    fn constructor_type(&mut self, name: String) -> String {
+        match self.try_parse_expr_type_args() {
+            None => name,
+            Some(args)
+                if matches!(
+                    (name.as_str(), args.as_str()),
+                    ("Channel" | "Vec", "u64") | ("Map", "u64,u64")
+                ) =>
+            {
+                name
+            }
+            Some(args) => format!("{name}<{args}>"),
+        }
+    }
+
+    // A bare variable named new can end an arm just before the next pattern.
+    // Commit to a constructor only after seeing its opening brace.
+    fn constructor_head(&mut self) -> Option<(String, Option<String>, Span)> {
+        let span = self.peek().span;
+        let name = self.parse_path("constructor type").ok()?;
+        let name = self.constructor_type(name);
+        let variant = if self.eat(&TokenKind::Dot) {
+            Some(self.expect_ident("variant").ok()?.0)
+        } else {
+            None
+        };
+        self.check(&TokenKind::LBrace)
+            .then_some((name, variant, span))
+    }
+
     pub(super) fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -460,23 +490,32 @@ impl Parser {
             }),
             TokenKind::Ident(mut name) => {
                 self.bump();
+                if (self.original_name)(&name) == "new"
+                    && matches!(self.peek().kind, TokenKind::Ident(_))
+                {
+                    if let Some((name, variant, span)) = self.speculate(Self::constructor_head) {
+                        if variant.is_none() && (name == "Map" || name.starts_with("Map<")) {
+                            return self.with_struct_lit(true, |p| p.parse_map_lit(name, span));
+                        }
+                        let fields = self.parse_struct_field_inits()?;
+                        return Ok(match variant {
+                            Some(variant) => Expr::VariantLit {
+                                typestate: name,
+                                variant,
+                                fields,
+                                span,
+                            },
+                            None => Expr::StructLit { name, fields, span },
+                        });
+                    }
+                }
                 while self.eat(&TokenKind::ColonColon) {
                     let (sub, _) = self.expect_ident("qualified symbol name")?;
                     name = format!("{}::{}", name, sub);
                 }
                 let is_upper_head = is_type_name(&name);
-                if is_upper_head && self.check(&TokenKind::Lt) {
-                    if let Some(targs) = self.try_parse_expr_type_args() {
-                        if name == "Channel" && targs == "u64" {
-                            // canonical `Channel`
-                        } else if name == "Map" && targs == "u64,u64" {
-                            // canonical `Map`
-                        } else if name == "Vec" && targs == "u64" {
-                            // canonical `Vec`
-                        } else {
-                            name = format!("{}<{}>", name, targs);
-                        }
-                    }
+                if is_upper_head {
+                    name = self.constructor_type(name);
                 }
                 if name == "comptime" && self.check(&TokenKind::LParen) {
                     self.bump();

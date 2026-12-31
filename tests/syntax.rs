@@ -721,3 +721,62 @@ second {1 + §)}""#,
         );
     }
 }
+
+#[test]
+fn explicit_constructors_keep_their_braces_in_control_headers() {
+    let src = "module m
+struct Empty {}
+struct Box<T> { item: T }
+enum Tag { Hit { x: u64 }, miss }
+fn new() -> u64 { 7 }
+fn select(new: u64, t: Tag) -> u64 {
+    match t { Tag.Hit(v) => new Tag.miss => 0 }
+}
+fn main() -> u64 {
+    let x = new();
+    let item = new Box<u64> { item: x };
+    let flag = false;
+    if item == new Box<u64> { item: x } || flag {
+        let t = new Tag.Hit { x };
+        let k = match new Empty {} { _ => 6 };
+        let n = new Box<Box<u64>> { item }.item.item;
+        if new Tag.miss {} == t { 0 } else { select(n, t) * k }
+    } else { 0 }
+}";
+    let tree = parse_module(src).unwrap();
+    let formatted = axiom::fmt::format_source(src).unwrap();
+    assert_eq!(formatted, axiom::fmt::format_source(&formatted).unwrap());
+    let printed = axiom::fmt::format_module(&tree);
+    for text in [&formatted, &printed] {
+        assert!(
+            axiom::fmt::same_program(&tree, &parse_module(text).unwrap()),
+            "{text}"
+        );
+    }
+    agree(&formatted, 42);
+}
+
+#[test]
+fn explicit_and_grouped_literals_have_the_same_meaning() {
+    for (explicit, grouped) in [
+        ("new Empty {}", "(Empty {})"),
+        ("new Point { x }", "(Point { x })"),
+        ("new Tag.Hit { x }", "(Tag.Hit { x })"),
+        (
+            "new lib::Pair<Vec<u64>> { x }",
+            "(lib::Pair<Vec<u64>> { x })",
+        ),
+        ("new Map<u64,u64> { 1: x }", "(Map<u64,u64> { 1: x })"),
+    ] {
+        let program = |lit| {
+            parse_module(&format!(
+                "module m\nfn f() -> u64 {{ match {lit} {{ _ => 1 }} }}"
+            ))
+            .unwrap()
+        };
+        assert!(
+            axiom::fmt::same_program(&program(explicit), &program(grouped)),
+            "{explicit}"
+        );
+    }
+}

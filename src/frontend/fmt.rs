@@ -747,7 +747,13 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            format!("{} {{ {} }}", name, fs.join(", "))
+            if fields.is_empty() {
+                format!("new {name} {{}}")
+            } else if is_type_name(name) {
+                format!("{} {{ {} }}", name, fs.join(", "))
+            } else {
+                format!("new {name} {{ {} }}", fs.join(", "))
+            }
         }
         Expr::VariantLit {
             typestate,
@@ -759,7 +765,15 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            if fs.is_empty() {
+            if !is_type_name(typestate)
+                || !variant.starts_with(char::is_uppercase)
+                || matches!(
+                    (typestate.as_str(), variant.as_str()),
+                    ("U64" | "I64", "MIN" | "MAX")
+                )
+            {
+                format!("new {typestate}.{variant} {{ {} }}", fs.join(", "))
+            } else if fs.is_empty() {
                 format!("{typestate}.{variant}")
             } else {
                 format!("{typestate}.{variant} {{ {} }}", fs.join(", "))

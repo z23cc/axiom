@@ -37,14 +37,23 @@ Custom enums such as `Door.Open(d)` retain their whole-variant binding.
 
 ## Constructors in control flow
 
-Single-field shorthand works before a body or a field access, as in
-`if p == Point { x } { 1 } else { 0 }` and `match Point { x }.x { _ => 1 }`.
-It also works before an unambiguous binary operator, as in
-`if p == Point { x } && ready { 1 } else { 0 }`. For stable edits use
-`(Point { x })` in headers, especially before `-`, `|` or `||`, which can
-also start a new expression. Group empty constructors
-too, for example `match (Empty {}) { _ => 1 }`. This keeps an empty
-match body distinct from an empty constructor.
+Prefer `new Type { fields }` or `new Type.Variant { fields }` when generating
+constructors. Always include braces, even for an empty value. The braces belong
+to the constructor regardless of what follows. This works with module paths,
+generic types, shorthand fields, maps and lowercase variant names.
+
+```axiom
+if p == new Point { x } || ready { 1 } else { 0 }
+match new Empty {} { _ => 1 }
+match new Box<u64> { item }.item { 0 => 1, _ => 2 }
+if new Tag.Hit { x } == t || ready { x } else { 0 }
+```
+
+This syntax constructs a value with the same ownership rules as an ordinary
+literal. It does not call a function or imply heap allocation. The word `new`
+can still name a variable, function or method. Existing `Point { x }` and
+`(Empty {})` expressions remain valid. In a control header, use the explicit
+form before appending an operator that can also start a statement.
 
 ## Reading local check results
 

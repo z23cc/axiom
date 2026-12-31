@@ -339,22 +339,25 @@ impl Parser {
         Ok(type_params)
     }
 
-    /// Speculatively parse `<T1, T2, ...>` only when followed by `{` or `.`
-    /// (for generic struct literals, generic enum variants, and `Vec<Point>.new()`).
-    fn try_parse_expr_type_args(&mut self) -> Option<String> {
-        if !self.check(&TokenKind::Lt) {
-            return None;
-        }
+    /// Failed lookahead must also undo nested splits of `>>` and `>=`.
+    fn speculate<T>(&mut self, parse: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         let (pos, height, splits) = (self.pos, self.height, self.split_tokens.len());
-        let args = self.parse_expr_type_args();
-        if args.is_none() {
+        let result = parse(self);
+        if result.is_none() {
             self.pos = pos;
             self.height = height;
             for (at, original) in self.split_tokens.drain(splits..).rev() {
                 self.tokens[at] = original;
             }
         }
-        args
+        result
+    }
+
+    fn try_parse_expr_type_args(&mut self) -> Option<String> {
+        if !self.check(&TokenKind::Lt) {
+            return None;
+        }
+        self.speculate(Self::parse_expr_type_args)
     }
 
     fn parse_expr_type_args(&mut self) -> Option<String> {
