@@ -357,6 +357,70 @@ fn main() -> u64 uses { Clock } {
     assert!(live["jit_live_allocs_delta"].is_number(), "{report}");
 }
 
+/// The files and folders below `folder`, without the caches that the next run uses again and the
+/// folder of the user, which stays there.
+fn left_in(folder: &std::path::Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains("_cache_") {
+            continue;
+        }
+        if !name.starts_with("axiom-") {
+            found.push(entry.path());
+        }
+        if entry.path().is_dir() {
+            found.extend(left_in(&entry.path()));
+        }
+    }
+    found
+}
+
+/// Waits until `done` is true for what is left in `folder`.
+fn wait_for(what: &str, folder: &std::path::Path, done: impl Fn(&[PathBuf]) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        let left = left_in(folder);
+        if done(&left) {
+            return;
+        }
+        assert!(start.elapsed() < WAIT / 3, "{what}: {left:#?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_measured_program_leaves_no_file() {
+    // The compiler and the linker have ended when only the program is there.
+    let runs = |left: &[PathBuf]| {
+        let mut files = left.iter().filter(|path| path.is_file());
+        let program = files.next().is_some_and(|path| path.extension().is_none());
+        program && files.next().is_none()
+    };
+    let mut mcp = Mcp::start();
+    let folder = mcp.server.folder.clone();
+    mcp.send(&measured_run(ENDLESS_LOOP));
+    wait_for("no program", &folder, runs);
+    let stopped = answer(&mcp.line());
+    assert_eq!(stopped["error"], STOPPED, "{stopped}");
+    wait_for("stopped", &folder, <[_]>::is_empty);
+
+    mcp.send(&measured_run(ORDINARY));
+    let next = answer(&mcp.line());
+    assert_eq!(next["live"]["exit_ok"], true, "{next}");
+    let Mcp { input, server, .. } = mcp;
+    drop(input);
+    wait_for("closed", &folder, <[_]>::is_empty);
+    drop(server);
+
+    let mut mcp = Mcp::start();
+    let folder = mcp.server.folder.clone();
+    mcp.send(&measured_run(ENDLESS_LOOP));
+    wait_for("no program", &folder, runs);
+    mcp.server.child.kill().unwrap();
+    wait_for("killed", &folder, <[_]>::is_empty);
+}
+
 #[test]
 fn mcp_looks_at_the_private_folder_again_for_each_program_that_it_ships() {
     let mut mcp = Mcp::start();
