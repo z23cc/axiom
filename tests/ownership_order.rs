@@ -144,6 +144,51 @@ fn tuple_and_vector_elements_share_a_statement() {
 }
 
 #[test]
+fn vector_literals_in_a_tuple_share_the_tuple_drop_order() {
+    trace(
+        "fn main() -> u64 uses { Console } {
+             let (a, b) = ([look(mk(1)), p(5)].get(0), [look(mk(2)), p(6)].get(1) + 1);
+             p(9); a + b
+         }",
+        &[
+            "make 1", "use 1", "p 5", "make 2", "use 2", "p 6", "drop 2", "drop 1", "p 9",
+        ],
+        8,
+    );
+    trace(
+        "fn main() -> u64 uses { Console } {
+             let (a, b, c) = (look(mk(1)), [6, p(5)].get(0), look(mk(6)));
+             p(9); a + b + c
+         }",
+        &[
+            "make 1", "use 1", "p 5", "make 6", "use 6", "drop 6", "drop 1", "p 9",
+        ],
+        13,
+    );
+}
+
+#[test]
+fn map_literal_temporaries_live_until_the_enclosing_statement_ends() {
+    trace(
+        "fn main() -> u64 uses { Console } {
+             let m = new Map { 1: look(mk(3)), 2: p(5) };
+             p(9); m.get(1) + m.get(2) - 8
+         }",
+        &["make 3", "use 3", "p 5", "drop 3", "p 9"],
+        0,
+    );
+    trace(
+        "fn add(m: Map<u64, u64>, n: u64) -> u64 { m.get(1) + m.get(2) + n }
+         fn main() -> u64 uses { Console } {
+             let x = add(new Map { 1: look(mk(3)), 2: p(5) }, p(7));
+             p(9); x
+         }",
+        &["make 3", "use 3", "p 5", "p 7", "drop 3", "p 9"],
+        15,
+    );
+}
+
+#[test]
 fn question_mark_keeps_the_temporary_on_success() {
     trace(
         "fn prod(n: u64) -> u64 fails { Bad } { if n == 0 { fail Bad; } n }
