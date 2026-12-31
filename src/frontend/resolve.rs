@@ -208,6 +208,44 @@ impl Graph {
         }
         Ok(())
     }
+
+    // Path packages are fixed inputs. Discover all their requirements before
+    // deciding whether any remote pin can be replayed, even for symbolic Git refs.
+    fn prepare_paths(&mut self, manifests: &mut BTreeMap<String, String>) -> Result<()> {
+        let mut index = 0;
+        while let Some(req) = self.pending.get(index) {
+            index += 1;
+            let Some(root) = req.path.clone() else {
+                continue;
+            };
+            if self.chosen.contains_key(&req.name) {
+                continue;
+            }
+            let manifest = if root.join("axiom.toml").is_file() {
+                read_input(&root, format!("path:{}", req.name), manifests)?
+            } else {
+                Manifest::default()
+            };
+            let pin = Pin {
+                name: req.name.clone(),
+                version: manifest.package.version.clone().unwrap_or_default(),
+                source: req.source.clone(),
+                rev: None,
+                checksum: fetch::checksum(&root, true)?,
+            };
+            self.chosen.insert(
+                req.name.clone(),
+                Choice {
+                    root: root.clone(),
+                    pin,
+                    requested_rev: None,
+                },
+            );
+            // Leave each request queued so solve checks every incoming constraint.
+            self.expand(&root, &manifest, false)?;
+        }
+        Ok(())
+    }
 }
 
 struct Solver<'a> {
@@ -283,17 +321,13 @@ impl Solver<'_> {
         Ok(vec![pin])
     }
 
-    fn choose(&mut self, req: &Request, mut pin: Pin) -> Result<(Choice, Manifest)> {
-        let remote = req.path.is_none();
-        let cached = if remote && self.locked.is_some() {
+    fn choose_remote(&mut self, req: &Request, mut pin: Pin) -> Result<(Choice, Manifest)> {
+        let cached = if self.locked.is_some() {
             fetch::cached(&self.cache, &pin)?
         } else {
             None
         };
-        let root = if let Some(root) = &req.path {
-            pin.checksum = fetch::checksum(root, true)?;
-            root.clone()
-        } else if let Some(path) = cached {
+        let root = if let Some(path) = cached {
             path
         } else {
             if self.offline {
@@ -309,26 +343,20 @@ impl Solver<'_> {
             };
             fetch::download(&cache, &mut pin, index)?
         };
-        let manifest = if !remote && !root.join("axiom.toml").is_file() {
-            Manifest::default()
-        } else {
-            read(&root)?
-        };
+        let manifest = read(&root)?;
         let version = manifest.package.version.as_deref().unwrap_or("");
-        if remote {
-            if manifest.package.name.as_deref() != Some(&req.name)
-                || (!pin.version.is_empty() && pin.version != version)
-            {
-                return Err(format!("package identity mismatch for '{}'", req.name).into());
-            }
-            Version::parse(version)?;
-            if let Some(entry) = &manifest.package.entry {
-                let file = root
-                    .join(entry.as_str().ok_or("invalid package entry")?)
-                    .canonicalize()?;
-                if !file.starts_with(&root) {
-                    return Err(format!("entry escapes package {}", req.name).into());
-                }
+        if manifest.package.name.as_deref() != Some(&req.name)
+            || (!pin.version.is_empty() && pin.version != version)
+        {
+            return Err(format!("package identity mismatch for '{}'", req.name).into());
+        }
+        Version::parse(version)?;
+        if let Some(entry) = &manifest.package.entry {
+            let file = root
+                .join(entry.as_str().ok_or("invalid package entry")?)
+                .canonicalize()?;
+            if !file.starts_with(&root) {
+                return Err(format!("entry escapes package {}", req.name).into());
             }
         }
         if !req.accepts(version) {
@@ -376,10 +404,10 @@ impl Solver<'_> {
             let mut last = None;
             for pin in candidates {
                 let result = (|| {
-                    let (choice, manifest) = self.choose(&req, pin)?;
+                    let (choice, manifest) = self.choose_remote(&req, pin)?;
                     let mut next = graph.clone();
                     next.edges.insert(key.clone(), choice.root.clone());
-                    next.expand(&choice.root, &manifest, req.path.is_none())?;
+                    next.expand(&choice.root, &manifest, true)?;
                     next.chosen.insert(req.name.clone(), choice);
                     self.solve(next)
                 })();
@@ -399,6 +427,20 @@ impl Solver<'_> {
 fn read(root: &Path) -> Result<Manifest> {
     let path = root.join("axiom.toml");
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+fn read_input(
+    root: &Path,
+    label: String,
+    manifests: &mut BTreeMap<String, String>,
+) -> Result<Manifest> {
+    let path = root.join("axiom.toml");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    if manifests.insert(label.clone(), digest).is_some() {
+        return Err(format!("duplicate manifest identity {label}").into());
+    }
     Manifest::parse(&text).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
@@ -509,15 +551,12 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
     let mut manifests = BTreeMap::new();
     for dir in std::iter::once(&root).chain(members.iter().filter(|m| **m != root)) {
         let label = dir.strip_prefix(&root)?.join("axiom.toml");
-        let text = fs::read(root.join(&label))?;
-        manifests.insert(
-            label.display().to_string(),
-            format!("{:x}", Sha256::digest(text)),
-        );
+        let manifest = read_input(dir, label.display().to_string(), &mut manifests)?;
         if members.contains(dir) {
-            graph.expand(dir, &read(dir)?, false)?;
+            graph.expand(dir, &manifest, false)?;
         }
     }
+    graph.prepare_paths(&mut manifests)?;
     let lockpath = root.join("axiom.lock");
     let old: Option<Lock> = if lockpath.try_exists()? {
         let data = fs::read(&lockpath)?;
@@ -528,8 +567,8 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
     let replay = old
         .as_ref()
         .filter(|l| l.format == 1 && l.manifests == manifests);
-    if locked && replay.is_none() {
-        return Err("missing or stale axiom.lock (--locked)".into());
+    if replay.is_none() && (locked || (offline && old.is_some())) {
+        return Err("missing or stale axiom.lock (--locked or --offline)".into());
     }
     let mut solver = Solver {
         cache: root.join(".axiom/packages"),
