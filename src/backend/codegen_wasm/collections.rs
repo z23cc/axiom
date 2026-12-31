@@ -247,6 +247,7 @@ impl RtHelper {
             VecGrow | VecU8Grow | VecReserveWords | StrBufReserve => &[Alloc, CopyWords, Free],
             VecPush => &[VecGrow],
             VecSort(SortKey::U64) => &[SortRange(SortKey::U64)],
+            VecSort(SortKey::I64) => &[SortRange(SortKey::I64)],
             VecSort(SortKey::F64) => &[SortRange(SortKey::F64)],
             VecSort(SortKey::Str) => &[SortRange(SortKey::Str)],
             SortRange(SortKey::Str) => &[StrGtI32],
@@ -417,6 +418,7 @@ impl WasmRtHelpers {
             RtHelper::SortRange(key) => {
                 let compare = match key {
                     SortKey::U64 => sort::Compare::U64,
+                    SortKey::I64 => sort::Compare::I64,
                     SortKey::F64 => sort::Compare::F64,
                     SortKey::Str => sort::Compare::Str(self.idx(RtHelper::StrGtI32)),
                 };

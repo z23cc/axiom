@@ -7,6 +7,7 @@ use crate::backend::codegen_wasm::{VAL_I32, VAL_I64};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::backend::codegen_wasm) enum SortKey {
     U64,
+    I64,
     F64,
     Str,
 }
@@ -15,6 +16,7 @@ pub(in crate::backend::codegen_wasm) enum SortKey {
 #[derive(Clone, Copy)]
 pub(super) enum Compare {
     U64,
+    I64,
     F64,
     Str(u32),
 }
@@ -80,6 +82,11 @@ fn before(a: &mut WasmAsm, compare: Compare, x: u32, y: u32) {
             a.local_get(x);
             a.local_get(y);
             a.i64_lt_u();
+        }
+        Compare::I64 => {
+            a.local_get(x);
+            a.local_get(y);
+            a.i64_lt_s();
         }
         Compare::F64 => {
             let number = |a: &mut WasmAsm, local: u32| {

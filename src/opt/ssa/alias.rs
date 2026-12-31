@@ -41,7 +41,9 @@ pub(super) fn vec_use(op: &SsaOp) -> Option<(ValueId, VecUse)> {
         ("set" | "set_unchecked", [_, (_, val)]) => VecUse::Write(*val),
         ("push" | "push_unchecked", [(_, val)]) => VecUse::Push(*val),
         ("reserve" | "__set_len" | "__drop" | "drop", _) => VecUse::Resize,
-        ("pop" | "clear" | "reverse" | "sort" | "sort_f64" | "sort_str", _) => VecUse::Any,
+        ("pop" | "clear" | "reverse" | "sort" | "sort_i64" | "sort_f64" | "sort_str", _) => {
+            VecUse::Any
+        }
         _ => return None,
     };
     Some((vec, action))

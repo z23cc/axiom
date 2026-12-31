@@ -74,13 +74,23 @@ fn map_snapshots_keep_the_element_type_and_insertion_order() {
 }
 
 #[test]
-fn signed_snapshots_have_no_unsigned_sort() {
-    let source = "module m fn main() -> u64 {
-        let mut m = Map<u64, i64>.new(); m.set(1, -14);
-        let mut v = m.values(); v.sort(); v.len()
-    }";
-    let report = refused(source, "UNKNOWN_METHOD");
-    assert!(report.contains("sort"), "{report}");
+fn signed_snapshots_sort_and_reduce_in_signed_order() {
+    for (ty, insert, read) in [
+        ("u64, i64", "m.set(1, 3); m.set(2, -7);", "values"),
+        ("i64, u64", "m.set(3, 1); m.set(-7, 2);", "keys"),
+    ] {
+        let source = format!(
+            "module m fn main() -> u64 {{
+            let mut m = Map<{ty}>.new(); {insert}
+            let mut v = m.{read}(); v.sort();
+            let z: i64 = 0;
+            if v[0] == -7 && m.{read}().fold(z, |a, x| a + x) == -4
+                && m.{read}().filter(|x| x < 0).count() == 1
+                && m.{read}().map(|x| x).sum() == -4 {{ 1 }} else {{ 0 }}
+        }}"
+        );
+        engines::agree(&source, 1);
+    }
 }
 
 #[test]

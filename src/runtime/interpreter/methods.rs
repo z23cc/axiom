@@ -605,17 +605,19 @@ impl<'a> Interpreter<'a> {
                         let vec_ty = crate::verify::expr_ty::map_elem_vec_ty(ty);
                         let elem = Elem::of(&self.types, &vec_ty.display()).unwrap_or(Elem::Other);
                         let keys = Vector::holding(elem, &keys.collect::<Vec<_>>())?;
-                        return Ok(self.world.new_vec(keys));
+                        let keys = self.world.new_vec(keys);
+                        return Ok(self.conform(keys, &vec_ty));
                     }
                     if method == "values" {
                         let vals = self.world.maps[mid].iter().map(|(_, value)| value.clone());
                         let vals: Vec<_> = vals.collect();
-                        let vals = self.world.new_vec(Vector::literal(&vals)?);
                         let ty = self.world.elem_tys.get(&Container::Map(mid));
                         let Some(ty) = ty.map(|ty| self.types.resolve(ty)) else {
-                            return Ok(vals);
+                            return Ok(self.world.new_vec(Vector::literal(&vals)?));
                         };
                         let vec_ty = crate::verify::expr_ty::map_elem_vec_ty(ty);
+                        let elem = Elem::of(&self.types, &vec_ty.display()).unwrap_or(Elem::Other);
+                        let vals = self.world.new_vec(Vector::holding(elem, &vals)?);
                         return Ok(self.conform(vals, &vec_ty));
                     }
                     if method == "reserve" {

@@ -1784,6 +1784,15 @@ void axiom_vec_sort(void* vp) {
     }
 }
 
+// Flip the sign bit to map signed order to unsigned order, including in radix sort.
+void axiom_vec_sort_i64(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data || v->len < 2) return;
+    for (uint64_t i = 0; i < v->len; ++i) v->data[i] ^= UINT64_C(1) << 63;
+    axiom_vec_sort(vp);
+    for (uint64_t i = 0; i < v->len; ++i) v->data[i] ^= UINT64_C(1) << 63;
+}
+
 static inline int ax_f64_lt(uint64_t ba, uint64_t bb) {
     double a = 0.0, b = 0.0;
     memcpy(&a, &ba, sizeof(double));

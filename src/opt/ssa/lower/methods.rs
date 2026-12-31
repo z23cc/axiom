@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::verify::expr_ty::{
-    converts_to_elem, only_counts, vec_elem_arg, vec_elem_ty, wrong_elem_in_closure,
+    converts_to_elem, only_counts, vec_elem_arg, vec_elem_ty, word_vec_elem, wrong_elem_in_closure,
 };
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
@@ -556,7 +556,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Net", "http_post") => {
                 Some(self.emit_rt("axiom_net_http_post", &eval_args, TypeExpr::Str, span))
             }
-            ("Vec" | "Vec<i64>" | "Vec<bool>", "new") => {
+            (vec, "new") if word_vec_elem(vec).is_some() => {
                 Some(self.emit_rt("axiom_vec_new", &[], TypeExpr::Named(receiver.into()), span))
             }
             ("Vec", "new_f64") => Some(self.emit_rt(
@@ -592,7 +592,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 };
                 Some(self.emit_rt(callee, &[len], TypeExpr::Named(ty.into()), span))
             }
-            ("Vec" | "Vec<i64>" | "Vec<bool>", "with_capacity") => {
+            (vec, "with_capacity") if word_vec_elem(vec).is_some() => {
                 let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                 Some(self.emit_rt(
                     "axiom_vec_with_capacity",
@@ -813,19 +813,17 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
             }
             match n.as_str() {
-                _ if matches!(
-                    element,
-                    Some(TypeExpr::I64 | TypeExpr::U64 | TypeExpr::Bool | TypeExpr::Key(_))
-                ) && n != "Vec<u8>" =>
-                {
+                _ if word_vec_elem(n).is_some() => {
+                    let elem = element.unwrap();
                     return match method {
                         "push" => {
-                            let val =
-                                if n == "Vec<i64>" || self.val_ty(eval_args[0]) == TypeExpr::U64 {
-                                    eval_args[0]
-                                } else {
-                                    self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span)
-                                };
+                            let val = if elem == TypeExpr::I64
+                                || self.val_ty(eval_args[0]) == TypeExpr::U64
+                            {
+                                eval_args[0]
+                            } else {
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span)
+                            };
                             Ok(self.emit_ty(
                                 TypeExpr::Unit,
                                 SsaOp::MethodCall {
@@ -841,9 +839,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "get" | "get_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             let word = self.emit_ty(
-                                match element {
-                                    Some(ty @ (TypeExpr::I64 | TypeExpr::Key(_))) => ty,
-                                    _ => TypeExpr::U64,
+                                if elem == TypeExpr::Bool {
+                                    TypeExpr::U64
+                                } else {
+                                    elem.clone()
                                 },
                                 SsaOp::VecGet {
                                     vec_name: receiver.into(),
@@ -853,7 +852,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 },
                                 span,
                             );
-                            Ok(if n == "Vec<bool>" {
+                            Ok(if elem == TypeExpr::Bool {
                                 self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span)
                             } else {
                                 word
@@ -861,12 +860,13 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         }
                         "set" | "set_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
-                            let val =
-                                if n == "Vec<i64>" || self.val_ty(eval_args[1]) == TypeExpr::U64 {
-                                    eval_args[1]
-                                } else {
-                                    self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span)
-                                };
+                            let val = if elem == TypeExpr::I64
+                                || self.val_ty(eval_args[1]) == TypeExpr::U64
+                            {
+                                eval_args[1]
+                            } else {
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span)
+                            };
                             Ok(self.emit_ty(
                                 TypeExpr::Unit,
                                 SsaOp::VecSet {
@@ -887,8 +887,21 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             },
                             span,
                         )),
-                        "pop" => Ok(self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span)),
-                        "sort" => Ok(self.emit_rt("axiom_vec_sort", &[h], TypeExpr::Unit, span)),
+                        "pop" => {
+                            if elem == TypeExpr::Bool {
+                                Ok(self.emit_rt_bool_i64("axiom_vec_pop", &[h], span))
+                            } else {
+                                Ok(self.emit_rt("axiom_vec_pop", &[h], elem, span))
+                            }
+                        }
+                        "sort" => {
+                            let sort = if elem == TypeExpr::I64 {
+                                "axiom_vec_sort_i64"
+                            } else {
+                                "axiom_vec_sort"
+                            };
+                            Ok(self.emit_rt(sort, &[h], TypeExpr::Unit, span))
+                        }
                         "reverse" => {
                             Ok(self.emit_rt("axiom_vec_reverse", &[h], TypeExpr::Unit, span))
                         }
@@ -907,13 +920,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             Ok(self.emit_rt(
                                 "axiom_vec_slice",
                                 &[h, s, e],
-                                TypeExpr::Named("Vec".into()),
+                                TypeExpr::Named(n.clone()),
                                 span,
                             ))
                         }
-                        "wrapping_sum" => {
-                            Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span))
-                        }
+                        "wrapping_sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], elem, span)),
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);

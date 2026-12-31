@@ -280,6 +280,11 @@ impl Vector {
     fn sort(&mut self) -> Result<(), RuntimeFault> {
         let elem = self.elem;
         let items = self.list()?;
+        if elem == Elem::Other {
+            // Keep the table of a key and the tag of a bool.
+            items.sort_unstable_by_key(word);
+            return Ok(());
+        }
         if elem == Elem::Str {
             items.sort_by_key(|item| arg_text(std::slice::from_ref(item), 0));
             return Ok(());
@@ -293,7 +298,9 @@ impl Vector {
         let view = std::ptr::from_mut(&mut view).cast();
         // SAFETY: a sort only moves the words that `view` points to.
         unsafe {
-            if elem == Elem::F64 {
+            if elem == Elem::I64 {
+                crate::backend::jit_rt::axiom_vec_sort_i64(view);
+            } else if elem == Elem::F64 {
                 crate::backend::jit_rt::axiom_vec_sort_f64(view);
             } else {
                 crate::backend::jit_rt::axiom_vec_sort(view);
@@ -302,6 +309,7 @@ impl Vector {
         for (item, bits) in items.iter_mut().zip(words) {
             *item = match item {
                 Value::F64(_) => Value::F64(f64::from_bits(bits)),
+                Value::I64(_) => Value::I64(bits as i64),
                 _ => Value::U64(bits),
             };
         }
@@ -312,6 +320,17 @@ impl Vector {
         if matches!(self.elem, Elem::F64 | Elem::F32) {
             let floats = self.iter().filter_map(|item| item.as_f64());
             return Ok(Value::F64(floats.fold(0.0, |sum, n| sum + n)));
+        }
+        if self.elem == Elem::I64 {
+            let mut sum = 0i64;
+            for item in self.iter() {
+                let (next, wrapped) = sum.overflowing_add(word(&item).unwrap_or(0) as i64);
+                if wrapped && !wrapping {
+                    return Err(RuntimeFault::Overflow("i64_overflow on sum".into()));
+                }
+                sum = next;
+            }
+            return Ok(Value::I64(sum));
         }
         let mut sum = 0u64;
         for item in self.iter() {
@@ -355,12 +374,13 @@ impl Interpreter<'_> {
             "len" => return Ok(Value::U64(vec.len() as u64)),
             "pop" => {
                 let zero = match vec.elem {
-                    Elem::F64 | Elem::F32 => Value::F64(0.0),
-                    Elem::Str => Value::Str(Text::default()),
-                    _ => Value::U64(0),
+                    Elem::F64 | Elem::F32 => Some(Value::F64(0.0)),
+                    Elem::I64 => Some(Value::I64(0)),
+                    Elem::Str => Some(Value::Str(Text::default())),
+                    _ => None,
                 };
-                let last = vec.list()?.pop().unwrap_or(zero);
-                return Ok(self.element(Container::Vec(id), Some(last)));
+                let last = vec.list()?.pop().or(zero);
+                return Ok(self.element(Container::Vec(id), last));
             }
             "sort" => vec.sort()?,
             "reverse" => vec.list()?.reverse(),
@@ -388,7 +408,7 @@ impl Interpreter<'_> {
                 return Ok(self.world.reassign(Some(&Value::VecHandle(id)), slice));
             }
             "sum" | "wrapping_sum"
-                if method == "sum" || matches!(vec.elem, Elem::U64 | Elem::U8) =>
+                if method == "sum" || matches!(vec.elem, Elem::U64 | Elem::I64 | Elem::U8) =>
             {
                 let wrapping = method == "wrapping_sum";
                 if let Items::Range(lo, hi) = vec.items {

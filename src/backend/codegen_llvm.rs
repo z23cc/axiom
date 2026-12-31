@@ -458,6 +458,7 @@ pub(super) fn emit_module(
     header.push_str("declare ptr @axiom_vec_push_wide(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_reserve_wide(ptr, i64, i64)\n");
     header.push_str("declare void @axiom_vec_sort(ptr)\n");
+    header.push_str("declare void @axiom_vec_sort_i64(ptr)\n");
     header.push_str("declare void @axiom_vec_sort_f64(ptr)\n");
     header.push_str("declare void @axiom_vec_sort_str(ptr)\n");
     header.push_str("declare void @axiom_vec_reverse(ptr)\n");

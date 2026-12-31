@@ -484,7 +484,7 @@ pub(super) fn emit_wasm_runtime_call(
         SsaOp::RuntimeCall { callee, args }
             if matches!(
                 callee.as_str(),
-                "axiom_vec_len" | "axiom_vec_u8_len" | "axiom_vec_u8_bytes"
+                "axiom_vec_len" | "axiom_vec_bytes" | "axiom_vec_u8_len" | "axiom_vec_u8_bytes"
             ) =>
         {
             get(&args[0].1, code)?;
@@ -493,6 +493,9 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x02);
             write_u32_leb(code, 4);
             code.push(0xAD);
+            if callee == "axiom_vec_bytes" {
+                code.extend([0x42, 3, 0x86]); // i64.shl(len, 3)
+            }
         }
         SsaOp::RuntimeCall { callee, args }
             if matches!(
@@ -1194,6 +1197,7 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_str_eq_slice"
                     | "axiom_str_slice_eq"
                     | "axiom_vec_sort"
+                    | "axiom_vec_sort_i64"
                     | "axiom_vec_sort_f64"
                     | "axiom_vec_sort_str"
                     | "axiom_vec_reverse"
@@ -1240,6 +1244,7 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_str_eq_slice" => (RtHelper::StrEqSlice, false),
                 "axiom_str_slice_eq" => (RtHelper::StrSliceEq, false),
                 "axiom_vec_sort" => (RtHelper::VecSort(SortKey::U64), true),
+                "axiom_vec_sort_i64" => (RtHelper::VecSort(SortKey::I64), true),
                 "axiom_vec_sort_f64" => (RtHelper::VecSort(SortKey::F64), true),
                 "axiom_vec_sort_str" => (RtHelper::VecSort(SortKey::Str), true),
                 "axiom_vec_reverse" => (RtHelper::VecReverse, true),
