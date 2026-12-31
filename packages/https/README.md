@@ -26,15 +26,15 @@ All four synchronous constructors return an owning `HttpsResponse`.
 | `h2(url, ca_file)` | HTTPS GET requiring HTTP/2, rejecting a downgraded response |
 | `websocket(url, ca_file, message)` | Connect to a `wss://` endpoint, send one UTF-8 text message, read the first complete text or binary message and disconnect |
 
-WebSocket is a single exchange. It skips ping/pong control frames, treats
-early close as failure and sends a best-effort close after the reply.
-It does not keep a session open. GET requires `https://`. An empty CA path
-uses libcurl's default trust configuration. Supply a trusted PEM path for
-a local CA. Peer and hostname checks stay enabled. Use trusted URLs and
-paths and avoid embedded NULs in all inputs, which are C strings. Redirects
-are disabled and libcurl honors proxy environment variables. Transfers
-time out after 30 seconds with a separate 30 seconds for the WebSocket
-exchange. Bodies and WebSocket messages are limited to 8 MiB each.
+The one-shot `HttpsResponse.websocket` sends a best-effort close after the
+reply. GET requires `https://` and both WebSocket APIs require `wss://`.
+An empty CA path uses libcurl's default trust configuration. Supply a
+trusted PEM path for a local CA. Peer and hostname checks stay enabled.
+Use trusted URLs and paths and avoid embedded NULs in all inputs, which
+are C strings. Redirects are disabled and libcurl honors proxy environment
+variables. These four constructors use a 30-second transfer timeout with
+a separate 30 seconds for the one-shot WebSocket exchange. Bodies and
+WebSocket messages are limited to 8 MiB each.
 
 Check `error()` first. Zero means success, including HTTP 4xx and 5xx.
 Nonzero is a CURLcode. On failure, status and size are zero and no partial
@@ -43,6 +43,52 @@ upgrade), `size()` the byte count and `byte(index)` a byte from 0 to 255 or
 -1 outside the body. These methods return `Tainted<i64>`. Validate network
 data before using it. The wrapper drops the response automatically.
 Do not manually release its handle.
+
+## Persistent WebSocket sessions
+
+Use `WebSocket.connect(url, ca_file, timeout_ms)` to keep one verified
+connection open across calls. This example assumes an echo server.
+
+```ax
+module example
+import https as h;
+
+fn main() -> i64 uses { Ffi } {
+    let ws = h::WebSocket.connect("wss://localhost:8443/echo", "", 5000);
+    let connected = sanitize(ws.error());
+    if connected != 0 { return connected; }
+    let sent = sanitize(ws.send("first"));
+    if sent != 0 { return sent; }
+    let first = ws.receive();
+    let received = sanitize(first.error());
+    if received != 0 { return received; }
+    let again = sanitize(ws.send("second"));
+    if again != 0 { return again; }
+    let second = ws.receive();
+    let result = sanitize(second.error());
+    if result != 0 { return result; }
+    sanitize(ws.close())
+}
+```
+
+- Use the session from one caller at a time. Each connect, send, receive
+  and explicit close gets a fresh timeout of 1–2,147,483,647 milliseconds.
+  Partial progress and control frames do not reset the deadline.
+- `send(message)` sends one UTF-8 text message. `receive()` returns an
+  independent `HttpsResponse` containing one complete text or binary
+  message, including any continuation frames. Responses remain readable
+  after the session closes. The client answers pings while reading, and
+  ping/pong payloads never enter the response. There is no background reader.
+- `error()`, `send()` and `close()` return a `Tainted<i64>` CURLcode.
+  Check each response's own `error()` as well. A transport error or
+  timeout (28) ends the session and subsequent calls report the error.
+  On peer close during receive, the client replies with CLOSE and reports
+  52 without exposing a partial message. Reconnect to resume.
+- `close()` sends CLOSE, waits for the peer's CLOSE and releases the
+  connection even on timeout. Repeated successful closes return zero.
+  Sending or receiving after a successful close reports 52. Dropping an
+  open session sends a best-effort CLOSE without waiting for a reply.
+  Axiom owns both handles and drops them automatically.
 
 ## Build and verify
 

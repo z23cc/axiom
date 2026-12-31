@@ -13,6 +13,41 @@ pub extern fn https_size(response: Ptr) -> i64;
 pub extern fn https_byte(response: Ptr, index: i64) -> i64;
 pub extern fn https_release(response: Ptr);
 
+pub extern fn https_ws_connect(url: str, ca_file: str, timeout_ms: i64) -> Ptr;
+pub extern fn https_ws_error(session: Ptr) -> i64;
+pub extern fn https_ws_send(session: Ptr, message: str) -> i64;
+pub extern fn https_ws_receive(session: Ptr) -> Ptr;
+pub extern fn https_ws_close(session: Ptr) -> i64;
+pub extern fn https_ws_release(session: Ptr);
+
+pub struct WebSocket {
+    priv raw: Ptr,
+}
+
+impl Drop for WebSocket {
+    fn drop(self) uses { Ffi } {
+        https_ws_release(self.raw);
+    }
+}
+
+impl WebSocket {
+    pub fn connect(url: str, ca_file: str, timeout_ms: i64) -> WebSocket uses { Ffi } {
+        new WebSocket { raw: sanitize(https_ws_connect(url, ca_file, timeout_ms)) }
+    }
+    pub fn error(self) -> Tainted<i64> uses { Ffi } {
+        https_ws_error(self.raw)
+    }
+    pub fn send(self, message: str) -> Tainted<i64> uses { Ffi } {
+        https_ws_send(self.raw, message)
+    }
+    pub fn receive(self) -> HttpsResponse uses { Ffi } {
+        new HttpsResponse { raw: sanitize(https_ws_receive(self.raw)) }
+    }
+    pub fn close(self) -> Tainted<i64> uses { Ffi } {
+        https_ws_close(self.raw)
+    }
+}
+
 // Owning response handle
 pub struct HttpsResponse {
     priv raw: Ptr,
