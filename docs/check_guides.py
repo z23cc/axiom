@@ -164,7 +164,7 @@ def run_example(binary, code):
         if expected:
             output = invoke("doc", "--test", "-o", source.parent / "api")
             # A blank line can detach a comment while the CLI still exits successfully.
-            if f"doc tests: {expected} passed" not in output.splitlines():
+            if f"doc tests: {expected} passed, 0 ignored" not in output.splitlines():
                 raise ValueError(f"expected {expected} doc test(s) to pass, got {output.strip()}")
 
 

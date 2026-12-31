@@ -28,7 +28,7 @@ CHAPTER = Path("docs/book/start.md")
 
 
 class GuideTests(unittest.TestCase):
-    doc_output = "doc tests: 1 passed\n"
+    doc_output = "doc tests: 1 passed, 0 ignored\n"
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -99,7 +99,7 @@ class GuideTests(unittest.TestCase):
 
     def test_doc_success_with_zero_tests_is_rejected(self):
         CHAPTER.write_text(self.chapter.replace(PROGRAM, WITH_TESTS), encoding="utf-8")
-        self.doc_output = "doc tests: 0 passed\n"
+        self.doc_output = "doc tests: 0 passed, 0 ignored\n"
         with self.assertRaisesRegex(ValueError, "expected 1 doc test"):
             self.check()
 
