@@ -32,6 +32,7 @@ pub struct SsaArm64Code {
     pub uses_jit_rt: bool,
 }
 
+pub(crate) mod conditional;
 mod enc;
 mod narrow;
 mod pipeline;
@@ -1349,7 +1350,34 @@ fn emit_ssa_fn_arm64_inner(
         bb_offsets.insert(bid, words.len());
 
         if let Some(plan) = unroll_plans.get(&bid) {
-            if let Some(stride) = &plan.stride {
+            let prefix = conditional::plan(ssa, &ssa.blocks[bid], &val_types, &const_ints)
+                .and_then(|p| {
+                    let &PhysLoc::Gpr(iv) = loc_of.get(&p.iv)? else {
+                        return None;
+                    };
+                    let &PhysLoc::Gpr(acc) = loc_of.get(&p.sum)? else {
+                        return None;
+                    };
+                    Some((p, iv, acc))
+                });
+            if let Some((p, iv, acc)) = prefix {
+                for (value, reg) in p.broadcasts() {
+                    let from = mat_gpr(&mut words, value, 15)?;
+                    words.push(conditional::dup(from, reg));
+                }
+                let handle = mat_gpr(&mut words, p.vec_val, 15)?;
+                let limit = mat_gpr(&mut words, p.end, 16)?;
+                p.emit(
+                    &mut words,
+                    iv,
+                    acc,
+                    limit,
+                    conditional::Base::Handle(handle),
+                );
+                loops_vectorized += 1;
+                loops_unrolled += 1;
+                loops_data_hoisted += 1;
+            } else if let Some(stride) = &plan.stride {
                 if let (Some(&PhysLoc::Gpr(iv)), Some(&PhysLoc::Gpr(acc))) =
                     (loc_of.get(&plan.iv_phi), loc_of.get(&stride.acc))
                 {

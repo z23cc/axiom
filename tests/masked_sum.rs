@@ -52,23 +52,25 @@ fn main() -> u64 {{
 "#
     );
     let mut misses = Vec::new();
-    for (args, key) in [
-        (&["run", "--jit"][..], "simd-loops="),
-        (
-            &["build", "--fast", "-o", "./app", "--run"][..],
-            "NEON SIMD loops: ",
-        ),
-    ] {
-        let (out, err) = support::cli(&source, args, 0);
-        assert!(
-            out.contains(key) && out.trim_end().ends_with(&format!(" {expected}")),
-            "{source}\n{args:?} expected {expected}: {out} {err}"
-        );
-        if require_simd && !out.contains(&format!("{key}1 |")) {
-            misses.push(out);
+    for source in [&source, &source.replace("(mut v", "(v")] {
+        for (args, key) in [
+            (&["run", "--jit"][..], "simd-loops="),
+            (
+                &["build", "--fast", "-o", "./app", "--run"][..],
+                "NEON SIMD loops: ",
+            ),
+        ] {
+            let (out, err) = support::cli(source, args, 0);
+            assert!(
+                out.contains(key) && out.trim_end().ends_with(&format!(" {expected}")),
+                "{source}\n{args:?} expected {expected}: {out} {err}"
+            );
+            if require_simd && !out.contains(&format!("{key}1 |")) {
+                misses.push(format!("{source}\n{out}"));
+            }
         }
     }
-    assert!(misses.is_empty(), "{source}\n{}", misses.join("\n"));
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 #[test]

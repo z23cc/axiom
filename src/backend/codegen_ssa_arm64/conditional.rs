@@ -1,20 +1,27 @@
 //! Vectorize the complete groups of a conditional wrapping sum. The original
 //! header still checks the final index and executes the scalar remainder.
 use super::*;
+use crate::opt::ssa::BasicBlock;
 
-pub(super) struct Plan {
-    data: u32,
-    iv: ValueId,
-    end: ValueId,
-    sum: ValueId,
+pub(crate) struct Plan {
+    pub(crate) vec_val: ValueId,
+    count: bool,
+    pub(crate) iv: ValueId,
+    pub(crate) end: ValueId,
+    pub(crate) sum: ValueId,
     pivot: ValueId,
     compare: u32,
     reverse: bool,
-    element: ValueId,
+    pub(crate) element: ValueId,
     arms: [ValueId; 2],
 }
 
-pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Plan> {
+pub(crate) fn plan(
+    ssa: &SsaFn,
+    head: &BasicBlock,
+    val_types: &HashMap<ValueId, SsaType>,
+    const_ints: &HashMap<ValueId, i128>,
+) -> Option<Plan> {
     let [test] = head.insts.as_slice() else {
         return None;
     };
@@ -57,7 +64,6 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
     else {
         return None;
     };
-    let data = layout.cached_vec_data(read.id)?;
     let pre = *head.preds.iter().find(|&&p| p != then_bb)?;
     if idx != iv
         || !ssa.blocks[pre]
@@ -89,7 +95,7 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
             .any(|p| p.id == id && p.ty == SsaType::U64 && p.incoming.contains(&(then_bb, next)))
     };
     if iv != base
-        || layout.const_ints.get(&one) != Some(&1)
+        || const_ints.get(&one) != Some(&1)
         || term != select.id
         || !carried(iv, step.id)
         || !carried(sum, add.id)
@@ -120,7 +126,7 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
         || cond != cmp.id
         || ![x, pivot, end, select.id]
             .iter()
-            .all(|v| layout.val_types.get(v) == Some(&SsaType::U64))
+            .all(|v| val_types.get(v) == Some(&SsaType::U64))
     {
         return None;
     }
@@ -129,7 +135,7 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
     let mut arms = [then_val, else_val];
     if arms
         .iter()
-        .any(|v| *v == iv || *v == sum || layout.val_types.get(v) != Some(&SsaType::U64))
+        .any(|v| *v == iv || *v == sum || val_types.get(v) != Some(&SsaType::U64))
     {
         return None;
     }
@@ -144,7 +150,8 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
     }
     let reverse = (rhs == x) ^ matches!(op, BinOp::Lt | BinOp::Le);
     Some(Plan {
-        data,
+        vec_val,
+        count: const_ints.get(&arms[0]) == Some(&1) && const_ints.get(&arms[1]) == Some(&0),
         iv,
         end,
         sum,
@@ -156,77 +163,78 @@ pub(super) fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Op
     })
 }
 
-impl Arm64Emitter {
-    pub(super) fn emit_conditional_prefix(
-        &mut self,
-        p: Plan,
-        layout: &FullSsaLayout,
-    ) -> Result<(), String> {
-        self.emit_load_val_word(layout, p.iv, 0, 10);
-        self.emit_load_val_word(layout, p.end, 0, 11);
-        self.emit(enc_cmp_reg(10, 11));
-        let empty = self.emit(0);
-        self.emit(0xcb0a_016e); // SUB X14, X11, X10
-        self.emit(enc_lsr_imm_x(14, 14, 3));
-        let short = self.emit(0);
-        self.emit_load_val_word(layout, p.pivot, 0, 13);
-        self.emit(0x8b0a_0c0c | (p.data << 5)); // ADD X12, data, X10, LSL #3
-        self.emit(0x4e08_0db4); // DUP V20.2D, X13
+pub(crate) enum Base {
+    Handle(u32),
+    Data(u32),
+}
 
-        // A true NEON lane is all ones, so subtracting the mask counts matches.
-        let count = layout.const_ints.get(&p.arms[0]) == Some(&1)
-            && layout.const_ints.get(&p.arms[1]) == Some(&0);
-        let mut inputs = [None; 2];
-        if !count {
-            for (slot, value) in p.arms.into_iter().enumerate() {
-                if value == p.element {
-                    continue;
-                }
-                inputs[slot] = Some(if value == p.pivot {
-                    20
-                } else {
-                    let reg = 21 + slot as u32;
-                    self.emit_load_val_word(layout, value, 0, 13);
-                    self.emit(0x4e08_0da0 | reg); // DUP Vd.2D, X13
-                    reg
-                });
+impl Plan {
+    // D8..D23 may hold live SSA values in the direct allocator.
+    pub(crate) fn broadcasts(&self) -> impl Iterator<Item = (ValueId, u32)> + '_ {
+        std::iter::once((self.pivot, 28)).chain(self.arms.into_iter().enumerate().filter_map(
+            |(slot, v)| {
+                (!self.count && v != self.element && v != self.pivot)
+                    .then_some((v, 29 + slot as u32))
+            },
+        ))
+    }
+    pub(crate) fn emit(&self, words: &mut Vec<u32>, iv: u32, acc: u32, limit: u32, base: Base) {
+        words.push(enc_cmp_reg(iv, limit));
+        let empty = words.len();
+        words.push(0);
+        words.push(enc_sub_reg(1, limit, iv));
+        words.push(enc_lsr_imm(1, 1, 3));
+        let short = words.len();
+        words.push(0);
+        let data = match base {
+            Base::Handle(r) => {
+                words.push(enc_ldr_x_uoff(0, r, 0));
+                0
             }
-        }
+            Base::Data(r) => r,
+        };
+        words.push(enc_add_reg_lsl(0, data, iv, 3));
+        let inputs = [0, 1].map(|slot| match self.arms[slot] {
+            v if v == self.element => None,
+            v if v == self.pivot => Some(28),
+            _ => Some(29 + slot as u32),
+        });
         for r in 4..8 {
-            self.emit(0x6f00_e400 | r);
+            words.push(0x6f00_e400 | r);
         }
-        let top = self.words.len();
-        self.emit(0xad40_0580); // LDP Q0,Q1,[X12]
-        self.emit(0xad41_0d82); // LDP Q2,Q3,[X12,#32]
+        let top = words.len();
+        words.push(0xad40_0400); // LDP Q0,Q1,[X0]
+        words.push(0xad41_0c02); // LDP Q2,Q3,[X0,#32]
         for i in 0..4 {
-            let (a, b) = if p.reverse { (20, i) } else { (i, 20) };
-            self.emit(p.compare | (b << 16) | (a << 5) | (16 + i));
+            let (a, b) = if self.reverse { (28, i) } else { (i, 28) };
+            words.push(self.compare | (b << 16) | (a << 5) | (24 + i));
         }
         for i in 0..4 {
-            let op = if count {
-                0x6ee0_8400 // SUB
+            let op = if self.count {
+                0x6ee0_8400 // SUB counts all-ones lanes
             } else {
                 let [yes, no] = inputs.map(|reg| reg.unwrap_or(i));
-                self.emit(0x6e60_1c00 | (no << 16) | (yes << 5) | (16 + i)); // BSL
+                words.push(0x6e60_1c00 | (no << 16) | (yes << 5) | (24 + i)); // BSL
                 0x4ee0_8400 // ADD
             };
-            self.emit(op | ((16 + i) << 16) | ((4 + i) << 5) | (4 + i));
+            words.push(op | ((24 + i) << 16) | ((4 + i) << 5) | (4 + i));
         }
-        self.emit(0x9101_018c); // ADD X12, X12, #64
-        self.emit(0x9100_214a); // ADD X10, X10, #8
-        self.emit(0xf100_05ce); // SUBS X14, X14, #1
-        self.emit(checked_enc_b_cond(self.words.len(), top, COND_NE)?);
-        self.emit(0x4ee6_8484); // ADD V4.2D,V4.2D,V6.2D
-        self.emit(0x4ee7_84a5); // ADD V5.2D,V5.2D,V7.2D
-        self.emit_neon_hreduce_v4_v5_to_x0(0);
-        self.emit_load_val_word(layout, p.sum, 0, 1);
-        self.emit(enc_add_reg(0, 0, 1));
-        self.emit_store_val_word(layout, p.sum, 0, 0);
-        self.emit_store_val_word(layout, p.iv, 0, 10);
-        let done = self.words.len();
-        self.words[empty] = checked_enc_b_cond(empty, done, COND_HS)?;
-        self.words[short] = checked_enc_cbz(14, short, done)?;
-        self.reg_cache.clear();
-        Ok(())
+
+        words.push(0x9101_0000); // ADD X0, X0, #64
+        words.push(0x9100_2000 | (iv << 5) | iv);
+        words.push(0xf100_0421); // SUBS X1, X1, #1
+        words.push(enc_b_cond(words.len(), top, COND_NE));
+        words.push(0x4ee6_8484);
+        words.push(0x4ee7_84a5);
+        words.push(0x4ee5_8484);
+        words.push(0x5ef1_b884); // ADDP D4, V4.2D
+        words.push(enc_fmov_x_from_d(0, 4));
+        words.push(enc_add_reg(acc, acc, 0));
+        words[empty] = enc_b_cond(empty, words.len(), COND_CS);
+        words[short] = enc_cbz(1, short, words.len());
     }
+}
+
+pub(crate) fn dup(from: u32, to: u32) -> u32 {
+    0x4e08_0c00 | (from << 5) | to
 }

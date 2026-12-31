@@ -25,17 +25,37 @@ fn main() -> u64 {
 }
 "#;
 
+fn read_only(source: &str) -> String {
+    source.replace("(mut v", "(v")
+}
+
+#[test]
+fn readonly_choose_uses_arm64_direct_ssa() {
+    let mut module = axiom::parser::parse_module(&read_only(SUM)).unwrap();
+    axiom::mono::specialize_module(&mut module);
+    let axiom::ast::Item::Fn(sum) = &module.items[0] else {
+        panic!("expected sum");
+    };
+    let ssa = axiom::ssa::build_verified_ssa_fn_for_codegen(sum, &module).expect("direct SSA");
+    let arm = axiom::codegen_ssa_arm64::emit_ssa_fn_arm64_obj(&ssa).expect("ARM64 object");
+    assert_eq!(arm.loops_vectorized, 1, "{}", ssa.dump());
+}
+
 fn check(source: &str, expected: u64, simd: Option<usize>) {
-    for (args, key) in [(JIT, "simd-loops="), (FAST, "NEON SIMD loops: ")] {
-        let (out, err) = support::cli(source, args, 0);
-        assert!(
-            out.contains(key) && out.trim_end().ends_with(&format!(" {expected}")),
-            "{args:?} expected {expected}: {out} {err}"
-        );
-        if let Some(n) = simd {
-            assert!(out.contains(&format!("{key}{n} |")), "{args:?}: {out}");
+    let mut misses = Vec::new();
+    for source in [source, &read_only(source)] {
+        for (args, key) in [(JIT, "simd-loops="), (FAST, "NEON SIMD loops: ")] {
+            let (out, err) = support::cli(source, args, 0);
+            assert!(
+                out.contains(key) && out.trim_end().ends_with(&format!(" {expected}")),
+                "{args:?} expected {expected}: {out} {err}"
+            );
+            if simd.is_some_and(|n| !out.contains(&format!("{key}{n} |"))) {
+                misses.push(format!("{args:?}: {source}\n{out}"));
+            }
         }
     }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 #[test]
@@ -50,12 +70,14 @@ fn checked_sum_and_nonunit_stride_stay_scalar() {
     check(&SUM.replace("j += 1", "j += 2"), 36, Some(0));
 
     let overflow = checked.replace("let mut a = 0", "let mut a = u64.MAX");
-    for (args, exit) in [(JIT, 1), (FAST, 101)] {
-        let (out, err) = support::cli(&overflow, args, exit);
-        assert!(
-            format!("{out}{err}").contains("arithmetic overflow"),
-            "{args:?}: {out} {err}"
-        );
+    for overflow in [&overflow, &read_only(&overflow)] {
+        for (args, exit) in [(JIT, 1), (FAST, 101)] {
+            let (out, err) = support::cli(overflow, args, exit);
+            assert!(
+                format!("{out}{err}").contains("arithmetic overflow"),
+                "{args:?}: {out} {err}"
+            );
+        }
     }
 }
 

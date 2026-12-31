@@ -16,7 +16,7 @@ use crate::opt::ssa::{
 };
 use std::collections::BTreeSet;
 
-mod conditional;
+use crate::backend::codegen_ssa_arm64::conditional;
 mod data;
 mod inst;
 mod layout;
@@ -210,8 +210,21 @@ impl Arm64Emitter {
                 continue;
             }
 
-            if let Some(plan) = conditional::plan(ssa, bb, &layout) {
-                self.emit_conditional_prefix(plan, &layout)?;
+            if let Some((p, data)) =
+                conditional::plan(ssa, bb, &layout.val_types, &layout.const_ints)
+                    .and_then(|p| layout.cached_vec_data(p.element).map(|data| (p, data)))
+            {
+                for (value, reg) in p.broadcasts() {
+                    self.emit_load_val_word(&layout, value, 0, 13);
+                    self.emit(conditional::dup(13, reg));
+                }
+                self.emit_load_val_word(&layout, p.iv, 0, 10);
+                self.emit_load_val_word(&layout, p.end, 0, 11);
+                self.emit_load_val_word(&layout, p.sum, 0, 9);
+                p.emit(&mut self.words, 10, 9, 11, conditional::Base::Data(data));
+                self.emit_store_val_word(&layout, p.sum, 0, 9);
+                self.emit_store_val_word(&layout, p.iv, 0, 10);
+                self.reg_cache.clear();
                 self.simd_loops_vectorized += 1;
             }
 

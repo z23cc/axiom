@@ -555,6 +555,7 @@ mod tests {
     enum Kernel {
         Scalar,
         ConstantAffine,
+        DynamicFilter,
         Lane(&'static [u32]),
         SignedShift,
         SpilledOperands,
@@ -583,6 +584,12 @@ mod tests {
         paths.push(("full", lowering.lower_full(f, &mut 0).unwrap().0));
         for (path, ssa) in paths {
             let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
+            // Only full lowering turns the dynamic filter into a single select body.
+            let expected = if expected == DynamicFilter && path == "direct" {
+                Scalar
+            } else {
+                expected
+            };
             assert_eq!(
                 code.loops_vectorized,
                 vectorized_fills(&code.words) + usize::from(expected != Scalar),
@@ -595,6 +602,19 @@ mod tests {
                 .windows(2)
                 .position(|w| w == [0xacc1_0460, 0xacc1_0c62]);
             let ops: &[u32] = match expected {
+                DynamicFilter => {
+                    assert!(top.is_none(), "{path}: {source}");
+                    // One BSL per pair of elements in the eight-element prefix.
+                    assert_eq!(
+                        code.words
+                            .iter()
+                            .filter(|&&w| w & 0xffe0_fc00 == 0x6e60_1c00)
+                            .count(),
+                        4,
+                        "{path}: {source}"
+                    );
+                    continue;
+                }
                 Scalar | ConstantAffine => {
                     assert!(top.is_none(), "{path}: {source}");
                     continue;
@@ -694,7 +714,7 @@ mod tests {
             // No vector is long enough for this sum to overflow.
             ("map(|x| x & 255).fold(0, |a, y| a + y)", Lane(&[AND])),
             ("map(|x| x & 255).fold(0, |a, y| a ^ y)", Scalar),
-            ("filter(|x| x > k).fold(0, |a, y| a +% y)", Scalar),
+            ("filter(|x| x > k).fold(0, |a, y| a +% y)", DynamicFilter),
             ("filter(|x| x > 8).fold(0, |a, y| a +% y)", ConstantAffine),
         ] {
             check_lane_sum(&format!("{prefix} v.{chain} }}"), expected);
