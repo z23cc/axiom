@@ -390,6 +390,39 @@ The first test intentionally fails. The second succeeds and publishes
 revision 1. The client enforces the test policy. Other clients can still
 use ordinary commits.
 
+## Export a published revision for Git review
+
+Use [semantic_git.py](../examples/semantic_git.py) with Python 3 on Unix.
+Start the session with the exact tracked bytes from a known Git commit.
+Use repository-relative paths for every file, including the entry.
+Inline sessions map to `main.ax`. Keep the original commit ID as `base`.
+
+After publication, inspect one `head` response and use its `revision` and
+`digest` together. Run this from the target repository root, with
+`client` pointing to the script in your Axiom checkout and `socket` to the
+trusted server. Choose a new patch file outside the repository.
+
+```sh
+python3 "$client" "$socket" "$base" "$revision" "$digest" > "$patch" &&
+if test -s "$patch"; then
+    git apply --stat "$patch" && git apply --check --index "$patch"
+fi
+```
+
+The exporter reads one published snapshot. A revision or digest mismatch
+fails the export. It compares **every supplied file** against the chosen
+base, including differences already present at session initialization.
+The server cannot verify the association between that base and the initial
+source. Review the whole patch before applying it. An unchanged snapshot
+produces an empty patch and needs no apply step.
+
+The client uses a temporary Git index and writes blobs to the local Git
+object database. It preserves the exact source bytes and tracked executable
+bits. It only updates existing regular `.ax` files in the temporary index.
+It leaves the real index, working files and refs alone. The check above
+does not apply the patch. If it fails, inspect local changes and the selected
+base before proceeding.
+
 ## Errors and retries
 
 ```json
