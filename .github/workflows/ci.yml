@@ -13,6 +13,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  bootstrap:
+    name: Bootstrap without Rust (${{ matrix.os }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: macos-latest
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check runner architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Install Z3 and Clang on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y z3 clang
+      - name: Install Z3 and verify Apple Clang on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install z3
+          clang --version
+      - name: Rebuild and test without Rust
+        run: sh bootstrap/rebuild.sh
+
   native-packages-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
