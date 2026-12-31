@@ -291,3 +291,24 @@ replanning. It also checks both final declarations in the imported module.
 ```sh
 python3 bench/performance/mcp_rename.py target/debug/axiom --callers 128 --add-param
 ```
+
+### Compare parameter migration builds
+
+Build two revisions with the same Cargo profile and save each binary under
+a different path. Run from the repository root, for example
+
+```sh
+python3 -B bench/performance/session_migration.py /tmp/axiom-before /tmp/axiom-after --rounds 4 --callers 1 32 128
+```
+
+The driver alternates binary order each round and starts a fresh session
+process per sample. It measures a rename with an extra argument in the
+entry module, then in an imported module with qualified caller names.
+Each JSON line reports median milliseconds for generating a validated plan
+and staging that plan separately. Timings include JSON and stdio. Startup,
+opening the workspace, preview and guarded publication are outside both
+intervals. The driver verifies the expected caller bodies and compares
+plans, staging results, previews, commits, published files and history
+across builds and rounds. The generated functions have no contracts or
+business tests. These timings measure source edits and session validation,
+not solver throughput.
