@@ -329,6 +329,21 @@ On Unix, `--cpu` adds the median child CPU time in ms for an entire session
 including startup, reads and commit, excluding the separate cold checks.
 The reported session cache hits count proof reuse, not skipped type checks.
 
+Add `--calls` to put the edited function first, followed by the requested
+number of direct callers and one indirect caller. Successful edits alternate
+literal widths to shift the positions of the unchanged callers. Each edit
+is also checked cold. This measures end-to-end session work, including proof
+invalidation when a callee changes.
+
+In sessions with only scalar function signatures, an unchanged expression can
+reuse its type check across position changes and direct calls. The checker
+compares the ordered function interfaces, including visibility, execution
+tier and parameter modes. Changes to the interface set, generic types,
+contracts and effects keep the full check. The optimization covers read-only
+`u64`, `i64` and `bool` parameters and single expressions built from those
+parameters, integer and boolean literals, unary and binary operators, and
+direct calls to functions in the same linked program.
+
 ### Compare pattern checks during edits
 
 ```sh

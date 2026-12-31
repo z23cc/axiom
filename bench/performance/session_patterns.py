@@ -49,8 +49,8 @@ def cold_check(binary, prefix, cases):
                 raise RuntimeError(f"unexpected cold check for {body}: {errors}")
 
 
-def sample(binary, prefix, cases, times):
-    current = prefix + "{ n }\n"
+def sample(binary, prefix, cases, times, suffix=""):
+    current = prefix + "{ n }\n" + suffix
     replies = []
     with subprocess.Popen(
         [binary, "sessions"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
@@ -71,7 +71,7 @@ def sample(binary, prefix, cases, times):
             times["accepted" if valid else "rejected"].append(elapsed["patch"])
             expect(reply, ok=valid)
             if valid:
-                current = prefix + body + "\n"
+                current = prefix + body + "\n" + suffix
             else:
                 expect(reply["error"], code="rejected")
             expect(

@@ -11,22 +11,32 @@ from session_incremental import expect
 from session_patterns import sample
 
 
-def workload(count, edits):
-    prefix = "module app\n" + "".join(
-        f"fn quote{i}(x: u64) -> u64 {{ (x + {i}) * 3 + x }}\n" for i in range(count)
+def workload(count, edits, calls=False):
+    surrounding = ""
+    if calls:
+        surrounding += "fn summary(x: u64) -> u64 { quote0(x) }\n"
+    callee = "total" if calls else ""
+    surrounding += "".join(
+        f"fn quote{i}(x: u64) -> u64 {{ {callee}(x + {i}) * 3 + x }}\n"
+        for i in range(count)
     )
     cases = []
     for i in range(1, edits + 1):
+        # Alternate widths so editing total shifts every caller on each success.
+        if calls and i % 2 == 0:
+            i *= 1000
         cases.append((f"{{ (n + {i}) * 3 + true }}", False))
         cases.append((f"{{ (n + {i}) * 3 + n }}", True))
-    return prefix + "fn total(n: u64) -> u64 ", cases
+    prefix = "module app\n" + ("" if calls else surrounding)
+    suffix = surrounding if calls else ""
+    return prefix + "fn total(n: u64) -> u64 ", cases, suffix
 
 
-def cold_check(binaries, prefix, cases):
+def cold_check(binaries, prefix, cases, suffix):
     with tempfile.TemporaryDirectory() as root:
         path = Path(root) / "app.ax"
         for body, valid in [("{ n }", True), *cases]:
-            path.write_text(prefix + body + "\n", encoding="utf-8")
+            path.write_text(prefix + body + "\n" + suffix, encoding="utf-8")
             baseline = None
             for binary in binaries:
                 run = subprocess.run(
@@ -60,16 +70,16 @@ def child_cpu_ms():
     return 1000 * (usage.ru_utime + usage.ru_stime)
 
 
-def compare(binaries, count, edits, rounds, cpu):
-    prefix, cases = workload(count, edits)
-    cold_check(binaries, prefix, cases)
+def compare(binaries, count, edits, rounds, cpu, calls=False):
+    prefix, cases, suffix = workload(count, edits, calls)
+    cold_check(binaries, prefix, cases, suffix)
     times = [{"accepted": [], "rejected": []} for _ in binaries]
     baseline = None
     for turn in range(rounds):
         for i in (0, 1) if turn % 2 == 0 else (1, 0):
             # The shared driver checks the exact draft after every patch and the committed head.
             start = child_cpu_ms() if cpu else 0
-            replies = sample(binaries[i], prefix, cases, times[i])
+            replies = sample(binaries[i], prefix, cases, times[i], suffix)
             if cpu:
                 times[i].setdefault("session_cpu", []).append(child_cpu_ms() - start)
             if baseline is None:
@@ -80,6 +90,7 @@ def compare(binaries, count, edits, rounds, cpu):
                 )
     return {
         "functions": count,
+        **({"calls": True} if calls else {}),
         "rounds": rounds,
         "edits": edits,
         "median_ms": [
@@ -95,6 +106,11 @@ if __name__ == "__main__":
     parser.add_argument("--functions", type=int, default=256)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument(
+        "--calls",
+        action="store_true",
+        help="add direct callers of the edited function and one indirect caller",
+    )
+    parser.add_argument(
         "--edits", type=int, default=4, help="rejected/accepted pairs per round"
     )
     parser.add_argument(
@@ -107,6 +123,13 @@ if __name__ == "__main__":
         parser.error("functions, rounds and edits must be positive")
     print(
         json.dumps(
-            compare(args.binaries, args.functions, args.edits, args.rounds, args.cpu)
+            compare(
+                args.binaries,
+                args.functions,
+                args.edits,
+                args.rounds,
+                args.cpu,
+                args.calls,
+            )
         )
     )
