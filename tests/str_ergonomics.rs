@@ -640,7 +640,7 @@ fn a_text_with_a_zero_byte_has_the_same_length_from_comptime() {
 fn texts_count_for_the_arena_that_has_them() {
     let freed = results(
         "module freed
-         fn main() -> u64 {
+         fn main() -> u64 uses { Mem } {
              let before = Arena.freed_bytes();
              arena {
                  let parts = Str.split(Str.concat(\"hello \", \"world\"), \" \");

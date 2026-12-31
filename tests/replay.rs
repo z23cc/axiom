@@ -530,7 +530,7 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
         ),
         (
             r#"fn f(x: u64) -> u64 uses { Fs } ensures |r| { r == 0 } {
-                 let text = Fs.read_text("count.txt");
+                 let text = sanitize(Fs.read_text("count.txt"));
                  Fs.write_text("count.txt", f"{text}x");
                  text.len()
              }"#,
