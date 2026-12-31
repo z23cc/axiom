@@ -887,6 +887,30 @@ fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
+    if k == 171 {
+        let arg = emit_expr(ListItems[AstNodes[nid].b].node_id);
+        let t = new_tmp();
+        Out.str("call i64 @");
+        emit_tok(AstNodes[AstNodes[nid].e].tok);
+        Out.str("(i64 ");
+        emit_tmp(arg);
+        Out.str(") nobuiltin\n");
+        return t;
+    }
+    if k == 175 {
+        return emit_expr(AstNodes[nid].a);
+    }
+    if k == 173 {
+        // As in native SSA, evaluate each entry before allocating its sequence number.
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            let _value = emit_expr(ListItems[cur].node_id);
+            cur = ListItems[cur].next;
+        }
+        let t = new_tmp();
+        Out.str("call i64 @__axiom_audit_next()\n");
+        return t;
+    }
     if k == 1 || k == 9 || k == 61 {
         let t = new_tmp();
         Out.str("add i64 0, ");
@@ -1432,6 +1456,27 @@ fn emit_llvm_prelude()
     Out.str("define internal ptr @ax.cell(ptr %col, ptr %len, i64 %i) alwaysinline {\n  %n = load i64, ptr %len\n  %in = icmp ult i64 %i, %n\n  br i1 %in, label %ok, label %bad\nbad:\n  call void @axiom_fault(i32 4)\n  unreachable\nok:\n  %b = load ptr, ptr %col\n  %g = getelementptr inbounds i64, ptr %b, i64 %i\n  ret ptr %g\n}\n\n");
 }
 
+fn emit_externs()
+    uses { State, Tokens, AstNodes, Out }
+{
+    let mut def = AstNodes[0].b;
+    while def != 0 {
+        Out.str("declare i64 @");
+        emit_tok(AstNodes[def].tok);
+        Out.str("(i64)\n");
+        def = AstNodes[def].b;
+    }
+}
+
+fn emit_audit_helper()
+    uses { Out }
+{
+    Out.str("@__axiom_audit_seq = internal global i64 0\n");
+    Out.str("define internal i64 @__axiom_audit_next() {\nentry:\n");
+    Out.str("  %c = load i64, ptr @__axiom_audit_seq\n  %n = add i64 %c, 1\n");
+    Out.str("  store i64 %n, ptr @__axiom_audit_seq\n  ret i64 %n\n}\n\n");
+}
+
 fn emit_llvm_module() -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Params, Fns, Tables, SymTab, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1441,6 +1486,8 @@ fn emit_llvm_module() -> u64
     StrPool.clear();
     let _c0 = CallTmps.insert(0, 0, 0, 0);
     emit_llvm_prelude();
+    emit_externs();
+    emit_audit_helper();
     emit_struct_types();
     if Tables.len() > 0 {
         emit_bulk_helpers();

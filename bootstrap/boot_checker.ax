@@ -48,6 +48,19 @@ fn fn_lookup(tok: u64) -> u64
     0
 }
 
+fn extern_lookup(tok: u64) -> u64
+    uses { State, Tokens, AstNodes }
+{
+    let mut def = AstNodes[0].b;
+    while def != 0 {
+        if same_tok(tok, AstNodes[def].tok) {
+            return def;
+        }
+        def = AstNodes[def].b;
+    }
+    0
+}
+
 fn method_lookup(ty: u64, tok: u64) -> u64
     uses { State, Tokens, Fns }
 {
@@ -99,6 +112,7 @@ fn is_builtin_name(tok: u64) -> bool
     }
     let ty = type_code(tok);
     tok_is(tok, "Console") || tok_is(tok, "Range") || (ty >= 2 && ty <= 7)
+        || tok_is(tok, "Ffi") || tok_is(tok, "AuditLog") || tok_is(tok, "Tainted")
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -578,24 +592,42 @@ fn check_table_method(nid: u64, tbl: u64) -> u64
     1
 }
 
-fn check_print(nid: u64) -> u64
+fn check_output(nid: u64, record: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
-    if !tok_is(AstNodes[nid].a, "print") {
-        refuse_name(AstNodes[nid].a, "method ", " is not in the self-hosted subset");
+    let meth = AstNodes[nid].a;
+    if record {
+        if !tok_is(meth, "record") {
+            refuse_name(meth, "method ", " is not in the self-hosted subset");
+        }
+        check_effect(AstNodes[nid].tok, "AuditLog");
+    } else {
+        if !tok_is(meth, "print") {
+            refuse_name(meth, "method ", " is not in the self-hosted subset");
+        }
+        check_effect(AstNodes[nid].tok, "Console");
     }
-    check_effect(AstNodes[nid].tok, "Console");
     let mut cur = AstNodes[nid].b;
-    if cur == 0 {
+    if !record && cur == 0 {
         refuse(AstNodes[nid].tok, "`Console.print` without a value is not in the self-hosted subset");
     }
     while cur != 0 {
         let arg = ListItems[cur].node_id;
         let ty = check_expr(arg);
+        if record && ty == 19 {
+            refuse(AstNodes[arg].tok, "a Tainted<i64> value cannot go into AuditLog.record without sanitize");
+        }
         if ty < 2 || (ty > 4 && ty != 7) {
+            if record {
+                refuse(AstNodes[arg].tok, "`AuditLog.record` accepts u64, i64, bool and str in the self-hosted subset");
+            }
             refuse(AstNodes[arg].tok, "`Console.print` prints u64, i64, bool and str in the self-hosted subset");
         }
         cur = ListItems[cur].next;
+    }
+    if record {
+        AstNodes[nid].kind = 173;
+        return 2;
     }
     AstNodes[nid].d = 5;
     1
@@ -626,8 +658,11 @@ fn check_method(nid: u64) -> u64
     if table1 != 0 {
         return check_table_method(nid, table1 - 1);
     }
+    if tok_is(tok, "AuditLog") {
+        return check_output(nid, true);
+    }
     if tok_is(tok, "Console") {
-        return check_print(nid);
+        return check_output(nid, false);
     }
     let mut i: u64 = 0;
     while i < Methods.len() {
@@ -998,6 +1033,13 @@ fn expr_type(nid: u64) -> u64
 {
     let k = AstNodes[nid].kind;
     let tok = AstNodes[nid].tok;
+    if k == 175 {
+        let inner = check_expr(AstNodes[nid].a);
+        if inner != 19 && inner != 7 {
+            refuse(tok, "`sanitize` supports Tainted<i64> and i64 in the self-hosted subset");
+        }
+        return 7;
+    }
     if k == 127 {
         let name = AstNodes[nid].a;
         let sy1 = binding_lookup(name);
@@ -1070,6 +1112,14 @@ fn expr_type(nid: u64) -> u64
             AstNodes[nid].kind = 72;
             AstNodes[nid].e = SymTab[sy1 - 1].slot;
             return 2;
+        }
+        let ext = extern_lookup(tok);
+        if ext != 0 {
+            check_effect(tok, "Ffi");
+            let _arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[ext].a, 1);
+            AstNodes[nid].kind = 171;
+            AstNodes[nid].e = ext;
+            return 19;
         }
         let def = generic_lookup(tok);
         if def != 0 {
@@ -1297,6 +1347,8 @@ fn check_let(nid: u64)
         let def = Fns[fi].generic_def;
         if is_state_type(annotation) {
             ty = annotation;
+        } else if tok_is(annotation, "Tainted") {
+            ty = 19;
         } else if def != 0 && same_tok(annotation, AstNodes[def].b) {
             ty = Fns[fi].type_arg;
         } else {
@@ -1505,19 +1557,19 @@ fn check_conditions(head: u64)
 fn has_i64(fi: u64) -> bool
     uses { Fns, Params, AstNodes }
 {
-    if Fns[fi].ret == 7 {
+    if Fns[fi].ret == 7 || Fns[fi].ret == 19 {
         return true;
     }
     let mut p = Fns[fi].param_head;
     while p != 0 {
-        if Params[p].ty == 7 {
+        if Params[p].ty == 7 || Params[p].ty == 19 {
             return true;
         }
         p = Params[p].next;
     }
     let mut n = Fns[fi].first_node;
     while n < Fns[fi].last_node {
-        if AstNodes[n].ty == 7 {
+        if AstNodes[n].ty == 7 || AstNodes[n].ty == 19 {
             return true;
         }
         n += 1;
@@ -1611,7 +1663,8 @@ fn check_fn(fi: u64)
     }
     while cur != 0 {
         let name = ListItems[cur].node_id;
-        if table_lookup(name) == 0 && !tok_is(name, "Io") && !tok_is(name, "Out") && !tok_is(name, "Console") {
+        if table_lookup(name) == 0 && !tok_is(name, "Io") && !tok_is(name, "Out") && !tok_is(name, "Console")
+            && !tok_is(name, "Ffi") && !tok_is(name, "AuditLog") {
             refuse_name(name, "effect ", " is not in the self-hosted subset");
         }
         cur = ListItems[cur].next;
@@ -1757,6 +1810,15 @@ fn check_all()
     while i < Impls.len() {
         check_impl(i);
         i += 1;
+    }
+    let mut ext = AstNodes[0].b;
+    while ext != 0 {
+        let name = AstNodes[ext].tok;
+        check_new_name(name);
+        if extern_lookup(name) != ext || fn_lookup(name) != 0 || generic_lookup(name) != 0 {
+            refuse_name(name, "", " is defined twice");
+        }
+        ext = AstNodes[ext].b;
     }
     let mut def = AstNodes[0].a;
     while def != 0 {

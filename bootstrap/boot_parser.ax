@@ -268,6 +268,13 @@ fn parse_primary() -> u64
     if k == 20 {
         return parse_name_expr();
     }
+    if k == 181 {
+        let tok = bump();
+        let _lp = expect(30, "`(`");
+        let inner = parse_expr();
+        let _rp = expect(31, "`)`");
+        return new_node(175, tok, inner, 0, 0);
+    }
     if k == 94 {
         let tok = bump();
         let _dc = expect(95, "`declassify` after `audit`");
@@ -449,6 +456,9 @@ fn type_name(ty: u64) -> str
     if ty == 9 {
         return "fn(u64) -> u64";
     }
+    if ty == 19 {
+        return "Tainted<i64>";
+    }
     if is_secret_type(ty) {
         return "a Secret parameter";
     }
@@ -522,10 +532,25 @@ fn parse_state_type(name: u64) -> u64
     resolve_state(name, state)
 }
 
+fn parse_tainted_type()
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let _lt = expect(62, "`<i64>` after `Tainted`");
+    let inner = expect(20, "`i64`");
+    if !tok_is(inner, "i64") {
+        refuse(inner, "only Tainted<i64> is in the self-hosted subset");
+    }
+    let _gt = expect(64, "`>`");
+}
+
 fn parse_signature_type(free_fn: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
     let tok = expect(20, "a type");
+    if free_fn && tok_is(tok, "Tainted") {
+        parse_tainted_type();
+        return 19;
+    }
     let mut i: u64 = 0;
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
@@ -577,7 +602,9 @@ fn parse_let() -> u64
     if eat(35) {
         // Resolve local annotations after all struct declarations have been read.
         ty = expect(20, "a type");
-        if is_state_type(type_code(ty)) {
+        if tok_is(ty, "Tainted") {
+            parse_tainted_type();
+        } else if is_state_type(type_code(ty)) {
             ty = parse_state_type(ty);
         }
     }
@@ -1372,6 +1399,31 @@ fn parse_module_head() -> u64
     mi
 }
 
+// The two supported libc functions have the same ABI on our 64-bit hosts.
+// Keep declarations outside Fns: they have neither a body nor a proof.
+fn parse_extern(mi: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Io, Out, Console }
+{
+    let _ext = bump();
+    let _fn = expect(2, "`fn` after `extern`");
+    let name = expect(20, "an external function name");
+    if LoadedMods[mi].is_pure {
+        refuse(name, "a pure module cannot have external functions");
+    }
+    if !tok_is(name, "labs") && !tok_is(name, "llabs") {
+        refuse_name(name, "external function ", " is not in the self-hosted subset");
+    }
+    let count = parse_params(0, 0);
+    let params = first_param(count);
+    let ret = parse_result(0, 0);
+    if count != 1 || Params[params].ty != 7 || ret != 7 {
+        refuse(name, "expected an external function of type fn(i64) -> i64");
+    }
+    let _sc = expect(36, "`;`");
+    let def = new_node(170, name, params, AstNodes[0].b, 0);
+    AstNodes[0].b = def;
+}
+
 fn parse_all()
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
 {
@@ -1397,6 +1449,8 @@ fn parse_all()
             mi = parse_module_head();
         } else if k == 2 || k == 90 {
             parse_fn(mi, 0, 0);
+        } else if k == 180 {
+            parse_extern(mi);
         } else if k == 92 {
             let family = state_def(type_code(State[0].pos + 1));
             State[0].pos = AstNodes[family].c;
