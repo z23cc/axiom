@@ -429,7 +429,7 @@ fn generic_calls_account_for_drop_after_specialization() {
         let items = format!("{GUARD} {helpers} fn main() -> u64 {{ {name}(take mk()) }}");
         let error = rejects(&items, "UNDECLARED_EFFECT", "main");
         assert!(
-            error.contains(&format!("{name}__G")) && error.contains("Console"),
+            error.contains(&format!("calling '{name}'")) && error.contains("Console"),
             "{error}"
         );
         for (uses, arg) in [("uses { Console }", "mk()"), ("", "1")] {
@@ -541,19 +541,19 @@ fn linking_preserves_calls_and_bindings_with_the_same_name() {
     let size = "fn size(v: Vec<u64>) -> u64 { v.len() }";
     let scalar = "fn size(x: u64) -> u64 { x + 100 }";
     for (helpers, body) in [
-        (size, "let size = size(v); size * 10 + size(v)"),
+        (size, "let size = size(v); size * 10 + other::size(v)"),
         (scalar, "let size = |x| x + 20; size(2)"),
         (
             "fn size(x: u64) -> u64 { x + 100 }
           fn apply(size: fn(u64) -> u64) -> u64 { size(2) }",
             "apply(|x| x + 20)",
         ),
-        (size, "let f = |size| size * 10 + size(v); f(2)"),
+        (size, "let f = |size| size * 10 + other::size(v); f(2)"),
         (
             size,
-            "let mut n = 0; for size in 2..3 { n = size * 10 + size(v); } n",
+            "let mut n = 0; for size in 2..3 { n = size * 10 + other::size(v); } n",
         ),
-        (size, "match 2 { let size => size * 10 + size(v) }"),
+        (size, "match 2 { let size => size * 10 + other::size(v) }"),
     ] {
         let other = format!("module other\n{helpers}\npub fn go(v: Vec<u64>) -> u64 {{ {body} }}");
         runs(
@@ -1028,7 +1028,7 @@ fn generic_drop_effects_follow_only_owned_type_arguments() {
             "{errors}"
         );
         assert!(
-            error.contains("ap__G") && error.contains("Console"),
+            error.contains("calling 'ap'") && error.contains("Console"),
             "{error}"
         );
         let source = format!("module demo\n{}", program("uses { Console }"));

@@ -80,6 +80,7 @@ impl Checker<'_> {
 
     /// Requires the `effect` of what is called `name` here.
     pub(super) fn require_call_effect(&mut self, name: &str, effect: &str, f: &FnDef, span: Span) {
+        let name = crate::opt::generic_fns::source_callee(name);
         if self.leaves_contract(effect) {
             self.contract_effect(&format!("calls '{name}', which uses `{effect}`"), f, span);
         } else if !self.takes_effect(effect, f) {

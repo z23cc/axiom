@@ -6,6 +6,13 @@ use crate::opt::generic_types::subst_fn_types;
 use crate::verify::expr_ty::{hides_fn, is_open, vec_elem_ty, DeclaredTypes, Takes, VarTy};
 use std::collections::{BTreeMap, BTreeSet};
 
+const SPECIALIZATION_MARKER: &str = "__$";
+
+pub(crate) fn source_callee(name: &str) -> &str {
+    name.split_once(SPECIALIZATION_MARKER)
+        .map_or(name, |(base, _)| base)
+}
+
 #[derive(Debug, Clone)]
 pub struct BoundCheckObligation {
     pub caller_fn: String,
@@ -669,7 +676,10 @@ impl GenericMonomorphizer {
             return None;
         }
         // Keep the module's family prefix, but exclude source bindings in every caller.
-        let mut name = format!("{callee}__${}", type_args(mangle_ty, "_"));
+        let mut name = format!(
+            "{callee}{SPECIALIZATION_MARKER}{}",
+            type_args(mangle_ty, "_")
+        );
         while !self.names.insert(name.clone()) {
             name.push('_');
         }

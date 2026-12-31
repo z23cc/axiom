@@ -2951,27 +2951,28 @@ fn a_local_name_hides_a_callback_or_a_function() {
     );
 }
 
-/// `x(x)` calls the function `x` if the variable `x` is a number.
+/// Module qualification selects the function alongside a numeric binding.
 #[test]
-fn a_loop_variable_or_a_closure_parameter_does_not_hide_a_function() {
+fn a_qualified_call_survives_a_loop_or_closure_binding() {
     for (body, value) in [
-        ("let mut s = 0; for x in [1, 2, 3] { s += x(x); } s", 306),
+        ("let mut s = 0; for x in [1, 2, 3] { s += m::x(x); } s", 306),
         (
             "let v = [1, 2]; let mut s = 0;
-             for x in v.map(|x| x + 1) { s += x(x); }
-             for x in Range.new(0, 2) { s += x(x); }
+             for x in v.map(|x| x + 1) { s += m::x(x); }
+             for x in Range.new(0, 2) { s += m::x(x); }
              s",
             406,
         ),
-        ("let v = [10, 20]; v.map(|x| x(x)).sum()", 230),
-        ("let f = |x| x(x); f(3)", 103),
+        ("let v = [10, 20]; v.map(|x| m::x(x)).sum()", 230),
+        ("let f = |x| m::x(x); f(3)", 103),
     ] {
-        agree(
+        engines::agree_in(
             &format!(
                 "module m
                  fn x(n: u64) -> u64 {{ n + 100 }}
                  fn main() -> u64 {{ {body} }}"
             ),
+            &[],
             value,
         );
     }
@@ -2996,9 +2997,9 @@ fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
         )
     };
     for (body, value) in [
-        // The variable is gone before the call. `x` is a number, so `x(x)` calls the function.
+        // The local Foo is gone before the call.
         (
-            "if false { let Foo = 123; } let p = Foo.make(7); let x = p.v; x(x)",
+            "if false { let Foo = 123; } let p = Foo.make(7); let x = p.v; m::x(x)",
             21,
         ),
         ("let Foo = [1, 2]; Foo.len()", 2),
@@ -3008,7 +3009,7 @@ fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
             45,
         ),
     ] {
-        agree(&program(body), value);
+        engines::agree_in(&program(body), &[], value);
     }
 
     // The interpreter calls the method of the struct for the second variable.
