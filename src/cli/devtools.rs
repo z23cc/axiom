@@ -15,6 +15,9 @@ pub(super) struct TestOptions {
 
 // Consume values together with their flags. An inline value can itself look like a switch.
 pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), String> {
+    if cmd == "doc" && args.first().is_some_and(|v| !v.starts_with('-')) {
+        return super::doc_query::run(path.to_str().unwrap(), &args[0], &args[1..]);
+    }
     let mut opts = TestOptions {
         jobs: 1,
         ..Default::default()
@@ -23,6 +26,7 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
     let mut docs = apidoc::Options::default();
     let (mut warmup, mut samples, mut iterations) = (5, 30, 100);
     let mut json = false;
+    let mut verify = false;
     let mut words = args.iter().map(String::as_str);
     while let Some(flag) = words.next() {
         let mut value = || words.next().expect("validated by options::arrange");
@@ -32,11 +36,12 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
             "--filter" => opts.filter = Some(value().into()),
             "--tag" => opts.tags.push(value().into()),
             "--jobs" => opts.jobs = value().parse().unwrap(),
-            "--json" if cmd == "bench" => json = true,
+            "--json" if cmd != "test" => json = true,
             "--json" => opts.json = Some(value().into()),
             "--junit" => opts.junit = Some(value().into()),
             "--lcov" => opts.lcov = Some(value().into()),
             "-o" => out = Path::new(value()),
+            "--verify" => verify = true,
             "--test" => docs.test = true,
             "--public-only" => docs.public_only = true,
             "--deny-missing-docs" => docs.deny_missing = true,
@@ -48,6 +53,7 @@ pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), St
         }
     }
     match cmd {
+        "doc" if json => super::doc_query::export(path, docs.public_only, verify),
         "doc" => apidoc::run(path, out, docs),
         "bench" => microbench::run(
             path,

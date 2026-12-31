@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Axiom documentation index",
+  "type": "object",
+  "required": ["schema", "compiler_version", "symbols"],
+  "properties": {
+    "schema": { "const": "axiom.doc.v1" },
+    "compiler_version": { "type": "string" },
+    "symbols": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Symbol" },
+      "description": "Sorted by id. Each id is unique within this index."
+    }
+  },
+  "$defs": {
+    "Symbol": {
+      "type": "object",
+      "required": [
+        "id", "module", "name", "path", "kind", "visibility", "parent",
+        "signature", "docs", "source", "examples", "metadata", "verification", "related"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "module": { "type": "string" },
+        "name": { "type": "string" },
+        "path": { "type": "string" },
+        "kind": {
+          "enum": ["fn", "extern", "struct", "table", "enum", "effect", "type", "trait", "impl", "method"]
+        },
+        "visibility": { "enum": ["public", "private"] },
+        "parent": { "type": ["string", "null"] },
+        "signature": { "type": "string" },
+        "docs": { "type": "string" },
+        "source": { "$ref": "#/$defs/Source" },
+        "examples": { "type": "array", "items": { "$ref": "#/$defs/Example" } },
+        "metadata": { "$ref": "#/$defs/Metadata" },
+        "verification": { "type": "string" },
+        "related": { "$ref": "#/$defs/Strings" }
+      }
+    },
+    "Source": {
+      "type": "object",
+      "required": ["file", "line", "column"],
+      "properties": {
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "Example": {
+      "type": "object",
+      "required": ["line", "language", "code"],
+      "properties": {
+        "line": { "type": "integer", "minimum": 1 },
+        "language": { "const": "axiom" },
+        "code": { "type": "string" }
+      }
+    },
+    "Metadata": {
+      "type": "object",
+      "required": [
+        "parameters", "returns", "effects", "type_parameters", "bounds",
+        "requires", "ensures", "fails", "decreases", "fields"
+      ],
+      "properties": {
+        "parameters": { "type": "array", "items": { "$ref": "#/$defs/Parameter" } },
+        "returns": { "type": ["string", "null"] },
+        "effects": { "$ref": "#/$defs/Strings" },
+        "type_parameters": { "$ref": "#/$defs/Strings" },
+        "bounds": { "$ref": "#/$defs/Strings" },
+        "requires": { "$ref": "#/$defs/Strings" },
+        "ensures": { "$ref": "#/$defs/Strings" },
+        "fails": { "$ref": "#/$defs/Strings" },
+        "decreases": { "$ref": "#/$defs/Strings" },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Parameter",
+            "properties": { "mode": { "const": "value" } }
+          }
+        }
+      }
+    },
+    "Parameter": {
+      "type": "object",
+      "required": ["name", "ty", "mode"],
+      "properties": {
+        "name": { "type": "string" },
+        "ty": { "type": "string" },
+        "mode": { "enum": ["mut", "take", "borrowed", "value"] }
+      }
+    },
+    "Strings": { "type": "array", "items": { "type": "string" } }
+  }
+}

@@ -73,7 +73,9 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--test", Switch),
                 ("--stdlib", Switch),
                 ("--public-only", Switch),
+                ("--verify", Switch),
                 ("--deny-missing-docs", Switch),
+                ("--json", Switch),
             ],
         ),
         "test" => (
@@ -316,7 +318,34 @@ fn check(kind: Kind, value: &str) -> Result<(), String> {
 /// The words after `command` with the arguments first, and then the options with their values.
 /// `None` is a command that does not exist.
 pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<String>>, String> {
-    let Some((count, known)) = syntax(command) else {
+    const QUERY: Options = &[
+        ("--json", Switch),
+        ("--path", Text),
+        ("--public-only", Switch),
+        ("--verify", Switch),
+        ("--kind", Text),
+        ("--returns", Text),
+        ("--input", Text),
+        ("--effect", Text),
+        ("--pure", Switch),
+        ("--module", Text),
+        ("--limit", Count),
+        ("--budget", Count),
+        ("--level", OneOf(&["summary", "usage", "detail", "deep"])),
+    ];
+    let query = command == "doc"
+        && words.first().is_some_and(|s| {
+            matches!(
+                s.as_str(),
+                "search" | "show" | "contracts" | "examples" | "related" | "context"
+            )
+        });
+    let spec = if query {
+        Some((1..=2, QUERY))
+    } else {
+        syntax(command)
+    };
+    let Some((count, known)) = spec else {
         return Ok(None);
     };
     let kind_of = |name: &str| {
@@ -392,6 +421,42 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             "needs {wanted} argument(s), but got {}",
             arguments.len()
         ));
+    }
+    if command == "doc"
+        && !query
+        && seen.contains(&"--verify")
+        && (!seen.contains(&"--json") || seen.contains(&"--stdlib"))
+    {
+        return Err("--verify requires a project path and --json".into());
+    }
+    if query {
+        let action = arguments[0].as_str();
+        if action != "search" && arguments.len() != 2 {
+            return Err(format!("doc {action} needs a symbol"));
+        }
+        for name in &seen {
+            let valid = match *name {
+                "--budget" | "--level" => action == "context",
+                "--json" | "--path" | "--public-only" => true,
+                "--verify" => seen.contains(&"--path"),
+                _ => action == "search",
+            };
+            if !valid {
+                return Err(format!("{name} is not valid for doc {action}"));
+            }
+        }
+        if action == "search" && arguments.len() == 1 {
+            arguments.push(String::new());
+        }
+    } else if command == "doc"
+        && seen.contains(&"--json")
+        && seen
+            .iter()
+            .any(|name| matches!(*name, "-o" | "--test" | "--deny-missing-docs"))
+    {
+        return Err(
+            "doc --json exports the index only; omit -o, --test and --deny-missing-docs".into(),
+        );
     }
     if command == "bench"
         && (!arguments.is_empty() || !options.is_empty())

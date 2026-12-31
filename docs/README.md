@@ -44,6 +44,9 @@ examples with the installed compiler.
 
 ## Work with an editor or agent
 
+[Search the API from an agent](doc-queries.md), inspect contracts and
+examples, or export the [versioned documentation index](doc-ir.md).
+
 Start with [editor and MCP tools](ai-tools.md). Use [semantic sessions](semantic-sessions.md)
 to check a draft and inspect affected callers before publishing it.
 [AI Bench](../bench/ai/README.md) shows how to evaluate attempts offline.

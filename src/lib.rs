@@ -4,6 +4,7 @@ pub mod ai;
 pub mod backend;
 pub mod bench;
 pub mod cli;
+pub mod doc;
 pub mod frontend;
 pub mod opt;
 pub mod runtime;

@@ -4,6 +4,7 @@ mod ai;
 mod apidoc;
 mod build;
 mod devtools;
+mod doc_query;
 mod init;
 mod microbench;
 mod native;
@@ -48,6 +49,12 @@ Build & Run
   axiom doc          (<file.ax|dir>|--stdlib) [-o DIR] [--test]
                      [--public-only] [--deny-missing-docs]
       Write API docs to target/doc/index.html by default. --test checks and runs axiom fences.
+      Use --json to export the versioned index to stdout. Add --verify for project proofs.
+      doc search [TEXT] [--path FILE|DIR] [--json] [--module NAME] [--kind KIND]
+        [--input TYPE] [--returns TYPE] [--pure] [--effect NAME] [--limit N]
+      doc show|contracts|examples|related|context SYMBOL [--path FILE|DIR] [--json]
+        context accepts --level summary|usage|detail|deep and --budget N.
+      Queries default to the embedded standard library. Use --path with --verify for project proofs.
   axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N]
                      [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]
       Match a name substring and all [tag] markers. LCOV requires the interpreter.

@@ -1,0 +1,104 @@
+//! Public documentation data shared by CLI, editor and agent integrations.
+use serde::{Deserialize, Serialize};
+
+pub mod budget;
+pub mod collect;
+pub mod metadata;
+pub mod query;
+mod relations;
+pub mod search;
+pub mod verification;
+
+pub const SCHEMA: &str = "axiom.doc.v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Index {
+    pub schema: String,
+    pub compiler_version: String,
+    pub symbols: Vec<Symbol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Symbol {
+    pub id: String,
+    pub module: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub visibility: String,
+    pub parent: Option<String>,
+    pub signature: String,
+    pub docs: String,
+    pub source: Source,
+    pub examples: Vec<Example>,
+    pub metadata: Metadata,
+    pub verification: String,
+    pub related: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Example {
+    pub line: usize,
+    pub language: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Metadata {
+    pub parameters: Vec<Parameter>,
+    pub returns: Option<String>,
+    pub effects: Vec<String>,
+    pub type_parameters: Vec<String>,
+    pub bounds: Vec<String>,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    pub fails: Vec<String>,
+    pub decreases: Vec<String>,
+    pub fields: Vec<Parameter>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Parameter {
+    pub name: String,
+    pub ty: String,
+    pub mode: String,
+}
+
+impl Index {
+    pub fn project(
+        ws: &crate::workspace::LoadedWorkspace,
+        public_only: bool,
+    ) -> Result<Self, String> {
+        Self::from_symbols(collect::workspace(ws, None, public_only)?)
+    }
+
+    pub fn standard_library() -> Result<Self, String> {
+        let mut symbols = Vec::new();
+        for &(name, _) in crate::stdlib::MODULES {
+            let ws =
+                crate::workspace::Sources::link_text(&format!("module consumer\nimport {name};"))?;
+            symbols.extend(collect::workspace(&ws, Some(name), true)?);
+        }
+        Self::from_symbols(symbols)
+    }
+
+    fn from_symbols(mut symbols: Vec<Symbol>) -> Result<Self, String> {
+        symbols.sort_by(|a, b| a.id.cmp(&b.id));
+        if let Some(pair) = symbols.windows(2).find(|p| p[0].id == p[1].id) {
+            return Err(format!("duplicate documentation id: {}", pair[0].id));
+        }
+        relations::link(&mut symbols);
+        Ok(Self {
+            schema: SCHEMA.to_owned(),
+            compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+            symbols,
+        })
+    }
+}
