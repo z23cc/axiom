@@ -13,6 +13,7 @@ fn violation(name: &str, span: Span, what: &str) -> Diagnostic {
         suggestions: vec![
             "do this in another module and pass the result to this one as a value".into(),
         ],
+        quick_fix: None,
         auto_patches: vec![],
     }
 }

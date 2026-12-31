@@ -1059,7 +1059,7 @@ impl Checker<'_> {
         }
         let owner = self.owner(&a.expr, env);
         if let (Owner::Variable(vn, _), true) = (owner, self.is_owned_heap_handle_ty(elem_ty)) {
-            self.error(
+            self.error_with_fix(
                 "CONCURRENT_SEND_REQUIRES_TAKE",
                 &f.name,
                 a.span,
@@ -1068,6 +1068,11 @@ impl Checker<'_> {
                     elem_ty.display()
                 ),
                 vec![format!("{channel}.send(take {vn})")],
+                Some(if a.mode == ParamMode::Read {
+                    crate::parser::QuickFix::insert(a.span, "take ")
+                } else {
+                    crate::parser::QuickFix {span:a.span, replacement:"take".into()}
+                }),
             );
             return;
         }

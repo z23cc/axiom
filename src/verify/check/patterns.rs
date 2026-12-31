@@ -369,6 +369,7 @@ pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
                                 format!("use a fresh binding and compare it with `{name}` in an `if` guard"),
                                 "to bind the value, choose a fresh name, or use `_` to ignore it".into(),
                             ],
+                            quick_fix: None,
                             auto_patches: vec![],
                         });
                     }

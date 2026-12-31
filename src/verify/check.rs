@@ -72,6 +72,7 @@ pub struct Diagnostic {
     pub col: usize,
     pub message: String,
     pub suggestions: Vec<String>,
+    pub quick_fix: Option<crate::parser::QuickFix>,
     pub auto_patches: Vec<AutoPatch>,
 }
 
@@ -196,6 +197,7 @@ fn check_effect_names(m: &Module, diagnostics: &mut Vec<Diagnostic>) {
                 col: span.col,
                 message: format!("unknown effect '{effect}' in uses of '{name}'"),
                 suggestions: vec![],
+                quick_fix: None,
                 auto_patches: vec![],
             });
         }
@@ -251,6 +253,7 @@ fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
         suggestions: vec![
             "pass the type parameters on unchanged there, or name a concrete type".into(),
         ],
+        quick_fix: None,
         auto_patches: Vec::new(),
     }
 }
@@ -267,6 +270,7 @@ fn endless_generic_fn(call: &EndlessCall) -> Diagnostic {
             call.callee, call.caller, call.path
         ),
         suggestions: vec!["call it with values of the same types there".into()],
+        quick_fix: None,
         auto_patches: Vec::new(),
     }
 }
@@ -287,6 +291,7 @@ fn recursive_type_alias(cycle: &[&RefinementTypeDef]) -> Diagnostic {
             first.name
         ),
         suggestions: vec!["name a type that is not one of these aliases".into()],
+        quick_fix: None,
         auto_patches: Vec::new(),
     }
 }
@@ -324,6 +329,7 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
             let patches = diag.auto_patches.iter_mut();
             let texts = patches
                 .flat_map(|patch| [&mut patch.find, &mut patch.replace, &mut patch.description])
+                .chain(diag.quick_fix.iter_mut().map(|fix| &mut fix.replacement))
                 .chain(&mut diag.suggestions)
                 .chain([&mut diag.message]);
             texts.for_each(|text| *text = written_types(text));
@@ -360,6 +366,7 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
                         "add `impl {} for {} {{ ... }}`",
                         ob.required_trait, raw_name
                     )],
+                    quick_fix: None,
                     auto_patches: vec![AutoPatch {
                         op: "add_impl_stub".into(),
                         fn_name: ob.caller_fn,
@@ -407,6 +414,7 @@ fn check_module_linked(m: &Module, previous: Option<&Module>) -> CheckResult {
             if depends_on_type && reported.insert(place(&d)) {
                 // A patch would look for the types of the copy in the source.
                 d.auto_patches.clear();
+                d.quick_fix = None;
                 res.diagnostics.push(d);
             }
         }
@@ -1380,6 +1388,18 @@ impl Checker<'_> {
     }
 
     fn error(&mut self, code: &str, sym: &str, span: Span, msg: String, suggestions: Vec<String>) {
+        self.error_with_fix(code, sym, span, msg, suggestions, None);
+    }
+
+    fn error_with_fix(
+        &mut self,
+        code: &str,
+        sym: &str,
+        span: Span,
+        msg: String,
+        suggestions: Vec<String>,
+        quick_fix: Option<crate::parser::QuickFix>,
+    ) {
         let auto_patches = derive_auto_patches(code, sym, span.line, &msg, &suggestions);
         self.diagnostics.push(Diagnostic {
             code: code.into(),
@@ -1389,6 +1409,7 @@ impl Checker<'_> {
             col: span.col,
             message: msg,
             suggestions,
+            quick_fix,
             auto_patches,
         });
     }

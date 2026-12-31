@@ -195,7 +195,7 @@ pub fn proof_coverage(rows: &[FnVerification]) -> serde_json::Value {
 }
 
 pub fn frontend_error(e: &LoadError, file: Option<&str>) -> serde_json::Value {
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "status": "FRONTEND_ERROR",
         "ok": false,
         "tier0_diagnostics": [{
@@ -205,7 +205,11 @@ pub fn frontend_error(e: &LoadError, file: Option<&str>) -> serde_json::Value {
         }],
         "typed_holes": [],
         "tier1_verifications": []
-    })
+    });
+    if let Some(fix) = &e.quick_fix {
+        report["tier0_diagnostics"][0]["quick_fix"] = fix.json();
+    }
+    report
 }
 
 pub fn render_check_json(report: &FullCheckReport) -> String {
@@ -520,6 +524,11 @@ fn diag_to_json(d: &Diagnostic, origins: &Origins) -> String {
         Some(file) => format!("\"file\": {}, ", json::esc(&file)),
         None => String::new(),
     };
+    let fix = d
+        .quick_fix
+        .as_ref()
+        .map(|f| format!(r#""quick_fix": {}, "#, f.json()))
+        .unwrap_or_default();
     let patches: Vec<String> = d
         .auto_patches
         .iter()
@@ -536,7 +545,7 @@ fn diag_to_json(d: &Diagnostic, origins: &Origins) -> String {
         })
         .collect();
     format!(
-        "{{\"code\": {}, \"severity\": {}, \"symbol\": {}, {file}\"line\": {}, \"col\": {}, \"message\": {}, \"suggestions\": {}, \"auto_patches\": {}}}",
+        "{{\"code\": {}, \"severity\": {}, \"symbol\": {}, {file}{fix}\"line\": {}, \"col\": {}, \"message\": {}, \"suggestions\": {}, \"auto_patches\": {}}}",
         json::esc(&d.code),
         json::esc(&d.severity),
         json::esc(&d.symbol),

@@ -184,10 +184,14 @@ enum Request<'a> {
     },
     Patch(#[serde(borrow)] Edit<'a>),
     AddFn {
+        #[serde(default)]
+        normalize: bool,
         session: &'a str,
         code: String,
     },
     AddTest {
+        #[serde(default)]
+        normalize: bool,
         session: &'a str,
         code: String,
     },
@@ -196,6 +200,8 @@ enum Request<'a> {
         edits: Vec<Replacement>,
     },
     Batch {
+        #[serde(default)]
+        normalize: bool,
         session: &'a str,
         edits: Vec<Replacement>,
     },
@@ -296,6 +302,8 @@ enum Input {
 
 #[derive(Deserialize)]
 struct Edit<'a> {
+    #[serde(default)]
+    normalize: bool,
     session: &'a str,
     #[serde(flatten)]
     action: Action,
@@ -424,6 +432,10 @@ fn commit_error(err: CommitError) -> Value {
     }
 }
 
+fn normalized(code: &str, body: bool) -> Result<String, Value> {
+    super::normalize(code, body).map_err(|e| error("rejected", e))
+}
+
 impl Sessions {
     pub(crate) fn transaction(&self, name: &str) -> Result<&Transaction, String> {
         self.active
@@ -452,7 +464,23 @@ impl Sessions {
         Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}))
     }
 
-    fn patch(&mut self, session: &str, edits: Vec<Replacement>) -> Result<Value, Value> {
+    fn patch(
+        &mut self,
+        session: &str,
+        mut edits: Vec<Replacement>,
+        normalize: bool,
+    ) -> Result<Value, Value> {
+        if normalize {
+            for edit in &mut edits {
+                match edit {
+                    Replacement::Body { code, .. } => *code = normalized(code, true)?,
+                    Replacement::Declaration(
+                        Declaration::AddFn { code, .. } | Declaration::AddTest { code, .. },
+                    ) => *code = normalized(code, false)?,
+                    _ => {}
+                }
+            }
+        }
         let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
         tx.edit_items(edits).map_err(|e| error("rejected", e))?;
         Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}))
@@ -541,7 +569,14 @@ impl Sessions {
                     .map_err(|e| error("rejected", e))?;
                 return Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}));
             }
-            (_, Patch(Edit { session, action })) => {
+            (
+                _,
+                Patch(Edit {
+                    session,
+                    action,
+                    normalize,
+                }),
+            ) => {
                 let edit = match action {
                     Action::Body(BodyEdit::ReplaceBody { fn_name, code }) => {
                         Replacement::Body { fn_name, code }
@@ -555,22 +590,63 @@ impl Sessions {
                         tx.patch(PatchOp::FillHole {
                             fn_name,
                             hole_id,
-                            expr_src: code,
+                            expr_src: if normalize {
+                                let block = normalized(&format!("{{ {code} }}"), true)?;
+                                block
+                                    .strip_prefix('{')
+                                    .and_then(|s| s.strip_suffix('}'))
+                                    .ok_or_else(|| error("rejected", "invalid expression"))?
+                                    .trim()
+                                    .to_owned()
+                            } else {
+                                code
+                            },
                         })
                         .map_err(|e| error("rejected", e))?;
                         return Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}));
                     }
                     Action::Declaration(d) => Replacement::Declaration(d),
                 };
-                return self.patch(session, vec![edit]);
+                return self.patch(session, vec![edit], normalize);
             }
-            (_, AddFn { session, code }) => {
+            (
+                _,
+                AddFn {
+                    session,
+                    code,
+                    normalize,
+                },
+            ) => {
+                let code = if normalize {
+                    normalized(&code, false)?
+                } else {
+                    code
+                };
                 return self.patch_single(session, PatchOp::AddFn { fn_src: code });
             }
-            (_, AddTest { session, code }) => {
+            (
+                _,
+                AddTest {
+                    session,
+                    code,
+                    normalize,
+                },
+            ) => {
+                let code = if normalize {
+                    normalized(&code, false)?
+                } else {
+                    code
+                };
                 return self.patch_single(session, PatchOp::AddTest { test_src: code });
             }
-            (_, Batch { session, edits }) => return self.patch(session, edits),
+            (
+                _,
+                Batch {
+                    session,
+                    edits,
+                    normalize,
+                },
+            ) => return self.patch(session, edits, normalize),
             (_, Symbols { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
                 return Ok(

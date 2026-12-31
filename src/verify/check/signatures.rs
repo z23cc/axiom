@@ -83,6 +83,7 @@ pub(super) fn check(m: &Module) -> Vec<Diagnostic> {
                     col: place.col,
                     message: format!("unknown type '{id}' in signature of '{name}'"),
                     suggestions: vec![],
+                    quick_fix: None,
                     auto_patches: vec![],
                 });
             });

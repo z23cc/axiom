@@ -78,6 +78,7 @@ pub(super) fn duplicate_names(m: &Module) -> Vec<Diagnostic> {
             col: span.col,
             message: format!("{kind} '{name}' has the name of {owner}"),
             suggestions: vec![suggestion.into()],
+            quick_fix: None,
             auto_patches: Vec::new(),
         });
     }
@@ -111,6 +112,7 @@ fn conflicting_symbols(m: &Module) -> Vec<Diagnostic> {
                     ef.link_name, other.span.line
                 ),
                 suggestions: vec!["give both declarations the types of the C function".into()],
+                quick_fix: None,
                 auto_patches: Vec::new(),
             });
         }
@@ -170,6 +172,7 @@ pub(super) fn unusable_name(v: &VisibilityViolation) -> Diagnostic {
         col: v.span.col,
         message,
         suggestions: vec![suggestion],
+        quick_fix: None,
         auto_patches,
     }
 }

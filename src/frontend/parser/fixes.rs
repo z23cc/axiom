@@ -41,6 +41,15 @@ pub(crate) fn syntax_fix(src: &str, error: &ParseError) -> Option<QuickFix> {
     if message.starts_with("value constructors require 'new'") {
         return Some(QuickFix::insert(span, "new "));
     }
+    if message.ends_with(" for the numeric limit") {
+        let ty = src.get(span.start..span.end)?;
+        if matches!(ty, "u64" | "i64") {
+            return Some(QuickFix {
+                span,
+                replacement: ty.to_ascii_uppercase(),
+            });
+        }
+    }
     if message.starts_with("expected ';', found")
         || message.starts_with("expected ';' or '}' after expression")
     {

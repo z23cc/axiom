@@ -326,6 +326,7 @@ impl Checker<'_> {
             col: span.col,
             message,
             suggestions: vec![],
+            quick_fix: None,
             auto_patches: vec![],
         });
     }

@@ -742,6 +742,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                 "read what the closure needs into a variable before the closure".into(),
                 "or call a function that does not start a task with the closure".into(),
             ],
+            quick_fix: None,
             auto_patches: Vec::new(),
         });
     }
@@ -902,6 +903,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                     .into(),
                 "append text to a `StrBuf` made outside the arena, which copies it".into(),
             ],
+            quick_fix: None,
             auto_patches: Vec::new(),
         });
     }

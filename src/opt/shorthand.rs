@@ -379,6 +379,7 @@ impl<'a> Desugar<'a> {
             col: span.col,
             message,
             suggestions: vec![suggestion],
+            quick_fix: None,
             auto_patches: Vec::new(),
         });
     }

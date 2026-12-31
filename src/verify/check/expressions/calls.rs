@@ -404,7 +404,7 @@ impl Checker<'_> {
                 continue;
             }
             if param.mode == ParamMode::Mut && arg.mode != ParamMode::Mut {
-                self.error(
+                self.error_with_fix(
                     "MVS_MISSING_MUT",
                     &f.name,
                     arg.span,
@@ -416,10 +416,18 @@ impl Checker<'_> {
                         "pass argument as `mut {}`",
                         fmt::format_expr(&arg.expr)
                     )],
+                    Some(if arg.mode == ParamMode::Read {
+                        crate::parser::QuickFix::insert(arg.span, "mut ")
+                    } else {
+                        crate::parser::QuickFix {
+                            span: arg.span,
+                            replacement: "mut".into(),
+                        }
+                    }),
                 );
             }
             if param.mode == ParamMode::Take && arg.mode != ParamMode::Take {
-                self.error(
+                self.error_with_fix(
                     "AFFINE_MISSING_TAKE",
                     &f.name,
                     arg.span,
@@ -431,6 +439,14 @@ impl Checker<'_> {
                         "pass argument as `take {}`",
                         fmt::format_expr(&arg.expr)
                     )],
+                    Some(if arg.mode == ParamMode::Read {
+                        crate::parser::QuickFix::insert(arg.span, "take ")
+                    } else {
+                        crate::parser::QuickFix {
+                            span: arg.span,
+                            replacement: "take".into(),
+                        }
+                    }),
                 );
             }
             if param.mode == ParamMode::Take {

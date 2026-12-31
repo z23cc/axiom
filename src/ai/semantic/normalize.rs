@@ -17,7 +17,12 @@ pub(crate) fn normalize(code: &str, body: bool) -> Result<String, String> {
                     .ok_or("missing module")?
                     .trim();
                 return if body {
-                    Ok(rest[rest.find('{').ok_or("missing block")?..].to_owned())
+                    let block = rest
+                        .strip_prefix("fn fragment() -> u64")
+                        .ok_or("missing function")?
+                        .trim();
+                    parser::parse_block_str(block).map_err(|e| e.message)?;
+                    Ok(block.to_owned())
                 } else {
                     Ok(rest.to_owned())
                 };

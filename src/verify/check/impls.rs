@@ -70,6 +70,7 @@ pub(super) fn duplicate_impls(m: &Module) -> Vec<Diagnostic> {
                             "method '{method}' conflicts with {kind} of type '{target}'"
                         ),
                         suggestions: vec!["remove or rename the method".into()],
+                        quick_fix: None,
                         auto_patches: Vec::new(),
                     });
                     return false;
@@ -155,6 +156,7 @@ fn duplicate(name: Name, first: &Given, second: &Given) -> Diagnostic {
         col: second.span.col,
         message,
         suggestions,
+        quick_fix: None,
         auto_patches: Vec::new(),
     }
 }

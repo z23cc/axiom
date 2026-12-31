@@ -181,6 +181,7 @@ impl<'m> Search<'m> {
             suggestions: vec![
                 "call a function there that has no such condition on its parameters".into(),
             ],
+            quick_fix: None,
             auto_patches: Vec::new(),
         });
     }
