@@ -922,13 +922,44 @@ fn check_operator(nid: u64) -> u64
     ty
 }
 
+// Struct declarations can follow their uses. Inspect the resolved layout after parsing.
+fn unsupported_proof_struct(ty: u64) -> bool
+    uses { AstNodes, Params }
+{
+    if !is_struct_type(ty) {
+        return false;
+    }
+    let def = struct_def(ty);
+    let mut at: u64 = 0;
+    while at < AstNodes[def].b {
+        if Params[AstNodes[def].a + at].ty != 2 {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+fn unsupported_struct_signature(fi: u64) -> bool
+    uses { AstNodes, Params, Fns }
+{
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        if unsupported_proof_struct(Params[p].ty) {
+            return true;
+        }
+        p = Params[p].next;
+    }
+    unsupported_proof_struct(Fns[fi].ret)
+}
+
 // check_method restricts contract methods to reads of borrowed vectors.
 fn check_pure(nid: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
     let ctx = State[0].pure_ctx;
-    if ctx == 1 && (k == 110 || k == 111 || k == 123) {
+    if ctx == 1 && (k == 110 || k == 111 || k == 123 || k == 43) {
         return;
     }
     if (ctx == 1 || ctx == 3) && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 7 || k == 9 || k == 22 || k == 24 || k == 25) {
@@ -1772,6 +1803,9 @@ fn check_fn(fi: u64)
             refuse_name(name, "effect ", " is not in the self-hosted subset");
         }
         cur = ListItems[cur].next;
+    }
+    if Fns[fi].has_contract && unsupported_struct_signature(fi) {
+        refuse(name, "struct contracts require only u64 fields");
     }
     let mut p = Fns[fi].param_head;
     while p != 0 {

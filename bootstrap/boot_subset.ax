@@ -270,9 +270,9 @@ fn build_constructs()
     construct(30, "a table", true, false, false, false, false);
     construct(31, "an `impl`", true, false, false, false, false);
     construct(40, "a struct", true, false, false, false, false);
-    construct(41, "a struct literal", true, false, false, false, false);
-    construct(42, "a struct field initializer", true, false, false, false, false);
-    construct(43, "a struct field", true, false, false, false, false);
+    construct(41, "a struct literal", true, false, false, false, true);
+    construct(42, "a struct field initializer", true, false, false, false, true);
+    construct(43, "a struct field", true, false, false, false, true);
     construct(150, "Option.None", true, false, false, false, false);
     construct(151, "Option.Some", true, false, false, false, false);
     construct(152, "an Option match", true, false, false, false, false);

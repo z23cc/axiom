@@ -1410,9 +1410,6 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         if k != 13 && secret_sig {
             refuse(clause, "contracts on functions with Secret parameters are not in the self-hosted subset");
         }
-        if k != 13 && struct_sig {
-            refuse(clause, "contracts on functions with struct parameters or results are not in the self-hosted subset");
-        }
         if (k == 13 && seen_uses) || (k == 14 && seen_req) {
             refuse_name(clause, "a second ", " clause is not in the self-hosted subset");
         }

@@ -145,8 +145,8 @@ fn smt_term(nid: u64)
         }
     } else if k == 122 {
         smt_term(AstNodes[nid].c);
-    } else if k == 125 {
-        // A checked payload initializes every index exactly once. Use the
+    } else if k == 41 || k == 125 {
+        // A checked struct initializes every index exactly once. Use the
         // declaration index even when the literal is in a different order.
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
@@ -164,7 +164,7 @@ fn smt_term(nid: u64)
             Out.str(")");
             cur = ListItems[cur].next;
         }
-    } else if k == 123 && is_struct_type(AstNodes[nid].c) {
+    } else if k == 43 || (k == 123 && is_struct_type(AstNodes[nid].c)) {
         Out.str("(select s");
         Out.u64(AstNodes[nid].e);
         Out.str(" ");
@@ -251,7 +251,8 @@ fn smt_contract(call: u64, fi: u64, head: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
 {
     let mut arg = AstNodes[call].b;
-    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3 || is_state_type(Fns[fi].ret);
+    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3
+        || is_state_type(Fns[fi].ret) || is_struct_type(Fns[fi].ret);
     if arg != 0 || has_result {
         Out.str("(let (");
         let mut slot: u64 = 0;
@@ -305,7 +306,7 @@ fn vc_open(nid: u64, guard: u64) -> u64
     if k == 122 {
         return vc_open(AstNodes[nid].c, guard);
     }
-    if k == 125 {
+    if k == 41 || k == 125 {
         let mut opened: u64 = 0;
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
@@ -568,8 +569,12 @@ fn declare_const(name: str, id: u64, ty: u64)
     Out.str("(declare-const ");
     Out.str(name);
     Out.u64(id);
-    if is_state_type(ty) && is_struct_type(AstNodes[state_def(ty)].d) {
-        let def = struct_def(AstNodes[state_def(ty)].d);
+    let mut payload = ty;
+    if is_state_type(ty) {
+        payload = AstNodes[state_def(ty)].d;
+    }
+    if is_struct_type(payload) {
+        let def = struct_def(payload);
         Out.str(" (Array Int Int))\n");
         let mut at: u64 = 0;
         while at < AstNodes[def].b {
@@ -608,7 +613,7 @@ fn reads_slot(nid: u64, slot: u64) -> bool
 // Match the entire local lifetime, so no other write or alias can invalidate the
 // inferred prefix. The checker has resolved receivers and lowered += to addition.
 fn prefix_loop(fi: u64) -> u64
-    uses { State, Tokens, AstNodes, ListItems, Fns }
+    uses { State, Tokens, AstNodes, ListItems, Params, Fns }
 {
     let body = Fns[fi].body;
     let first = AstNodes[body].a;
@@ -698,8 +703,8 @@ fn check_provable(fi: u64, prefix: u64) -> bool
     if has_enum(fi) {
         unproven(fi, ": the self-hosted prover cannot use enums");
     }
-    if has_struct_signature(Fns[fi].param_head, Fns[fi].ret) {
-        unproven(fi, ": the self-hosted prover cannot use struct parameters or results");
+    if unsupported_struct_signature(fi) {
+        unproven(fi, ": struct contracts require only u64 fields");
     }
     if has_i64(fi) {
         unproven(fi, ": the self-hosted prover cannot prove i64 arithmetic");
@@ -722,9 +727,15 @@ fn check_provable(fi: u64, prefix: u64) -> bool
             Out.str(Constructs[row].what);
             unproven(fi, Out.snapshot());
         }
+        if unsupported_proof_struct(AstNodes[nid].ty) || (k == 43 && unsupported_proof_struct(AstNodes[nid].c)) {
+            unproven(fi, ": struct contracts require only u64 fields");
+        }
+        if k == 11 && AstNodes[AstNodes[nid].a].kind == 43 {
+            unproven(fi, ": the self-hosted prover cannot use struct field assignments");
+        }
         let vec_param = AstNodes[nid].ty == 5 && AstNodes[nid].e < Fns[fi].param_count;
-        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && !vec_param {
-            unproven(fi, ": the self-hosted prover knows only u64, bool and borrowed Vec<u64> variables");
+        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && !vec_param && !is_struct_type(AstNodes[nid].ty) {
+            unproven(fi, ": the self-hosted prover knows only u64, bool, u64 structs and borrowed Vec<u64> variables");
         }
         if k == 14 && AstNodes[nid].c == 0 && nid != prefix {
             unproven(fi, ": the self-hosted prover cannot use `while` without an `invariant`");
@@ -732,9 +743,6 @@ fn check_provable(fi: u64, prefix: u64) -> bool
         if k == 4 {
             calls = true;
             let callee = AstNodes[nid].e;
-            if has_struct_signature(Fns[callee].param_head, Fns[callee].ret) {
-                unproven(fi, ": it calls a function with struct parameters or result");
-            }
             if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
                 unproven(fi, ": it calls a function with effects or with a str result");
             }
@@ -762,7 +770,7 @@ fn smt_declarations(fi: u64)
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
-        if Params[p].ty != 4 && Params[p].ty != 9 && !is_struct_type(Params[p].ty) {
+        if Params[p].ty != 4 && Params[p].ty != 9 {
             declare_const("s", slot, Params[p].ty);
         }
         slot += 1;
@@ -770,7 +778,7 @@ fn smt_declarations(fi: u64)
     }
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {
-        if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 && !is_struct_type(AstNodes[nid].ty) {
+        if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 {
             declare_const("c", nid, AstNodes[nid].ty);
         }
         if AstNodes[nid].kind == 14 {
@@ -835,9 +843,25 @@ fn has_input(fi: u64) -> bool
 
 // True if the prover can read the expression with just the function parameters in scope.
 fn is_term(nid: u64, params: u64, binder: u64) -> bool
-    uses { AstNodes, ListItems }
+    uses { AstNodes, ListItems, Params }
 {
     let k = AstNodes[nid].kind;
+    if k == 43 {
+        return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].c);
+    }
+    if k == 2 && is_struct_type(AstNodes[nid].ty) {
+        return AstNodes[nid].e < params && !unsupported_proof_struct(AstNodes[nid].ty);
+    }
+    if k == 41 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            if !is_term(AstNodes[ListItems[cur].node_id].a, params, binder) {
+                return false;
+            }
+            cur = ListItems[cur].next;
+        }
+        return !unsupported_proof_struct(AstNodes[nid].ty);
+    }
     if k == 123 || k == 124 {
         return AstNodes[nid].e < params;
     }
