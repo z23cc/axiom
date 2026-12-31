@@ -79,6 +79,9 @@ impl Checker<'_> {
                         if let Some(info) = env.get(name).cloned() {
                             self.note_change(info.binding_id, name);
                             self.note_new_value((name, &info), *span);
+                            if self.params.contains(&info.binding_id) {
+                                self.replacements.assign(f, name);
+                            }
                             if self.type_needs_drop(&info.ty) {
                                 self.error(
                                     "DROP_OVERWRITE",

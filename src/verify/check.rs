@@ -465,6 +465,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         closure_runs: BTreeMap::new(),
         named_closure: None,
         kept: BTreeSet::new(),
+        replacements: Default::default(),
         lent: BTreeSet::new(),
         params: BTreeSet::new(),
         in_contract: false,
@@ -810,6 +811,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
     }
 
     checker.check_arms();
+    checker.check_replacements();
 
     let res = CheckResult {
         diagnostics: checker.diagnostics,
@@ -841,6 +843,7 @@ struct Checker<'m> {
     named_closure: Option<Span>,
     /// The new values that something takes, by the place of the expression that makes each.
     kept: BTreeSet<effects::Place>,
+    replacements: lending::Replacements,
     /// The variables that hold what the caller of the function only lent to it.
     lent: BTreeSet<usize>,
     /// The parameters of the function.

@@ -498,6 +498,7 @@ impl Checker<'_> {
                     Some(_) => How::Changes,
                 };
                 self.check_part_change((root.as_deref(), how), &arg.expr, &aty, f, env, arg.span);
+                self.note_mut_argument(target_fn, param, arg, &aty, f, env);
                 if let Some(root) = root {
                     if let Some(info) = env.get(&root) {
                         if !info.mutable {

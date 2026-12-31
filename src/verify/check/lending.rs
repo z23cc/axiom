@@ -11,6 +11,30 @@ pub(super) struct Root {
     pub(super) name: String,
 }
 
+type Parameter = (Option<String>, performed::FnPlace, String);
+
+fn parameter(f: &FnDef, name: &str) -> Parameter {
+    (
+        f.origin_module.clone(),
+        (f.name.clone(), f.span.place()),
+        name.into(),
+    )
+}
+
+// Assigning a handle replaces the caller's binding. Mutating its contents needs no write-back.
+#[derive(Default)]
+pub(super) struct Replacements {
+    assigned: BTreeSet<Parameter>,
+    forwarded: BTreeMap<Parameter, Vec<Parameter>>,
+    elements: Vec<(Parameter, Expr, Expr, String, Span)>,
+}
+
+impl Replacements {
+    pub(super) fn assign(&mut self, f: &FnDef, name: &str) {
+        self.assigned.insert(parameter(f, name));
+    }
+}
+
 type Locals = BTreeMap<String, Vec<Root>>;
 
 fn bound_names(pattern: &Pattern, names: &mut Vec<String>) {
@@ -309,7 +333,7 @@ impl Checker<'_> {
                 }
             }
             None => match self.copied_element(part, ty, env) {
-                Some(element) => self.refuse_copy_change(part, element, f, span),
+                Some(element) => self.refuse_copy_change(part, element, &f.name, span),
                 None => {
                     self.check_borrowed_change(part, ty, f, env, span);
                     self.note_part_change(part, env, span);
@@ -364,7 +388,63 @@ impl Checker<'_> {
         self.gives_element(Some(&container), method).then_some(part)
     }
 
-    fn refuse_copy_change(&mut self, part: &Expr, element: &Expr, f: &FnDef, span: Span) {
+    pub(super) fn note_mut_argument(
+        &mut self,
+        callee: &FnDef,
+        param: &Param,
+        arg: &CallArg,
+        ty: &TypeExpr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let part = Self::peel_transparent_expr(&arg.expr);
+        if let Expr::Var(name, _) = part {
+            if env
+                .get(name)
+                .is_some_and(|v| self.params.contains(&v.binding_id))
+            {
+                self.replacements
+                    .forwarded
+                    .entry(parameter(callee, &param.name))
+                    .or_default()
+                    .push(parameter(f, name));
+            }
+        } else if let Some(element) = self.element(part, env) {
+            if self.copied_element(part, ty, env).is_none() {
+                self.replacements.elements.push((
+                    parameter(callee, &param.name),
+                    part.clone(),
+                    element.clone(),
+                    f.name.clone(),
+                    arg.span,
+                ));
+            }
+        }
+    }
+
+    // Follow resolved parameter bindings after all bodies, including recursive calls, are checked.
+    pub(super) fn check_replacements(&mut self) {
+        let Replacements {
+            mut assigned,
+            mut forwarded,
+            elements,
+        } = std::mem::take(&mut self.replacements);
+        let mut pending: Vec<_> = assigned.iter().cloned().collect();
+        while let Some(param) = pending.pop() {
+            for caller in forwarded.remove(&param).unwrap_or_default() {
+                if assigned.insert(caller.clone()) {
+                    pending.push(caller);
+                }
+            }
+        }
+        for (param, part, element, caller, span) in elements {
+            if assigned.contains(&param) {
+                self.refuse_copy_change(&part, &element, &caller, span);
+            }
+        }
+    }
+
+    fn refuse_copy_change(&mut self, part: &Expr, element: &Expr, caller: &str, span: Span) {
         let place = fmt::format_expr(element);
         let mut advice = "take the element out, change it and store it".to_string();
         let store = match element {
@@ -387,7 +467,7 @@ impl Checker<'_> {
         }
         self.error(
             "CHANGE_OF_COPY",
-            &f.name,
+            caller,
             span,
             format!(
                 "this changes a copy of '{}', so the change can be lost",
