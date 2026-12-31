@@ -127,6 +127,10 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
     assert!(proven.contains("boot_loader__is_ident_start"));
     assert!(proven.contains("boot_loader__is_ident_cont"));
     assert!(proven.contains("boot_loader__is_space"));
+    assert!(proven.contains("boot_loader__is_digit_byte"));
+    assert!(proven.contains("boot_loader__is_ident_start_byte"));
+    assert!(proven.contains("boot_loader__is_ident_cont_byte"));
+    assert!(proven.contains("boot_loader__is_space_byte"));
 
     let tmp = temp_folder();
     let stage1_bin = tmp.join("axiom_fp_stage1_bin");
@@ -298,13 +302,28 @@ fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
         .expect("run stage1");
     assert!(s1_out.status.success());
     let s1_txt = String::from_utf8_lossy(&s1_out.stdout);
-    // Stage-1 proves its OWN 4 lexer contracts via built-in Z3 during self-compilation!
+    // Stage-1 proves the four byte predicates and their four guarded callers.
+    let proof_report = "[axiomc-self] Z3 Formal Verification: PROVEN functions: 8";
     assert!(
-        s1_txt.contains("Z3 Formal Verification: PROVEN functions: 4"),
-        "expected self-hosted Z3 to prove 4 lexer contracts, got:\n{}",
-        s1_txt
+        s1_txt.lines().any(|line| line == proof_report),
+        "expected self-hosted Z3 to prove 8 lexer contracts, got:\n{s1_txt}"
     );
     link_llvm_ir_with_runtime(&s2_ll, &s2_bin).expect("link stage2");
+
+    // Unlike compilation, --verify-only rejects calls relying on runtime precondition checks.
+    let verify = Command::new(&s2_bin)
+        .arg("--verify-only")
+        .arg(self_path)
+        .output()
+        .expect("run stage2 --verify-only on itself");
+    let verify_txt = String::from_utf8_lossy(&verify.stdout);
+    assert!(
+        verify.status.success()
+            && verify_txt.lines().any(|line| line == proof_report)
+            && verify_txt.contains("[axiomc-self] VERIFY OK"),
+        "Stage-2 self-verification failed:\n{verify_txt}{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
 
     // 2. Stage-2 built-in Z3 catches & rejects a broken `ensures` contract (exit code 5)!
     std::fs::write(
