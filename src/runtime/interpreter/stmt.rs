@@ -9,13 +9,19 @@ fn below(a: &Value, b: &Value) -> bool {
 }
 
 /// The variables of a block, with what their names meant before.
-type Hidden = Vec<(String, Option<Value>)>;
+#[derive(Default)]
+struct Hidden<'a> {
+    first: Option<(&'a str, Option<Value>)>,
+    rest: Vec<(&'a str, Option<Value>)>,
+}
 
-fn end_scope(env: &mut BTreeMap<String, Value>, hidden: Hidden) {
-    for (name, before) in hidden.into_iter().rev() {
+fn end_scope(env: &mut BTreeMap<String, Value>, hidden: Hidden<'_>) {
+    for (name, before) in hidden.rest.into_iter().rev().chain(hidden.first) {
         match before {
-            Some(value) => env.insert(name, value),
-            None => env.remove(&name),
+            Some(value) => set_binding(env, name, value),
+            None => {
+                env.remove(name);
+            }
         };
     }
 }
@@ -67,7 +73,7 @@ fn add_term(total: &str, term: &Expr, env: &mut BTreeMap<String, Value>) -> bool
     let sum = (high << 64) + low + term;
     let low = sum as i64;
     let high = (sum - low as i128) >> 64;
-    env.insert(total.to_string(), Value::I64(low));
+    set_binding(env, total, Value::I64(low));
     env.insert(high_half, Value::I64(high as i64));
     true
 }
@@ -79,7 +85,7 @@ fn end_sum(total: &str, env: &mut BTreeMap<String, Value>) -> Result<(), Runtime
     }
 }
 
-fn bind_iteration(env: &mut BTreeMap<String, Value>, name: &str, value: Value) {
+fn set_binding(env: &mut BTreeMap<String, Value>, name: &str, value: Value) {
     if let Some(slot) = env.get_mut(name) {
         *slot = value;
     } else {
@@ -93,7 +99,7 @@ impl<'a> Interpreter<'a> {
         blk: &Block,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
-        let mut hidden = Hidden::new();
+        let mut hidden = Hidden::default();
         let flow = match self.exec_stmts(blk, env, &mut hidden) {
             Err(RuntimeFault::ReturnFromExpr(v)) => ControlFlow::Return(*v),
             Err(RuntimeFault::BreakFromExpr) => ControlFlow::Break,
@@ -169,11 +175,11 @@ impl<'a> Interpreter<'a> {
         value
     }
 
-    fn exec_stmts(
+    fn exec_stmts<'b>(
         &mut self,
-        blk: &Block,
+        blk: &'b Block,
         env: &mut BTreeMap<String, Value>,
-        hidden: &mut Hidden,
+        hidden: &mut Hidden<'b>,
     ) -> Result<ControlFlow, RuntimeFault> {
         for stmt in &blk.stmts {
             // The drop pass added these to the program, so they use no fuel.
@@ -211,7 +217,12 @@ impl<'a> Interpreter<'a> {
                     } else {
                         String::new()
                     };
-                    hidden.push((name.clone(), env.insert(name.clone(), v)));
+                    let binding = (name.as_str(), env.insert(name.clone(), v));
+                    if hidden.first.is_none() {
+                        hidden.first = Some(binding);
+                    } else {
+                        hidden.rest.push(binding);
+                    }
                     if self.world.trace_enabled {
                         self.world.record_trace(
                             span.line,
@@ -341,14 +352,17 @@ impl<'a> Interpreter<'a> {
                         Stmt::ParFor { reduce, .. } => begin_sum(reduce, env),
                         _ => None,
                     };
-                    let before = vec![(var.clone(), env.get(var).cloned())];
+                    let before = Hidden {
+                        first: Some((var, env.get(var).cloned())),
+                        ..Default::default()
+                    };
                     let mut returned = None;
                     for i in s..e {
                         self.tick()?;
                         if let Some(probe) = &mut self.probe {
                             probe.decision(start.span(), format!("{var} = {i} in {s}..{e}"), true);
                         }
-                        bind_iteration(env, var, Value::U64(i));
+                        set_binding(env, var, Value::U64(i));
                         let flow = self.exec_block(body, env)?;
                         match flow {
                             ControlFlow::Return(v) if matches!(stmt, Stmt::ForRange { .. }) => {
@@ -373,7 +387,10 @@ impl<'a> Interpreter<'a> {
                     var, iter, body, ..
                 } => {
                     let items = self.eval_expr(iter, env)?;
-                    let before = vec![(var.clone(), env.get(var).cloned())];
+                    let before = Hidden {
+                        first: Some((var, env.get(var).cloned())),
+                        ..Default::default()
+                    };
                     let flow = self.exec_for_in(var, iter, items, body, env)?;
                     end_scope(env, before);
                     if let ControlFlow::Return(v) = flow {
@@ -440,7 +457,7 @@ impl<'a> Interpreter<'a> {
                     true,
                 );
             }
-            bind_iteration(env, var, self.element(container, Some(item)));
+            set_binding(env, var, self.element(container, Some(item)));
             match self.exec_block(body, env)? {
                 ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
                 ControlFlow::Break => break,
@@ -481,7 +498,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     String::new()
                 };
-                env.insert(vname.clone(), new_v);
+                set_binding(env, vname, new_v);
                 if self.world.trace_enabled {
                     self.world.record_trace(
                         span.line,
