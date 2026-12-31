@@ -152,7 +152,7 @@ fn overflows(sum: &str) {
     );
     for args in ALL {
         let (status, out, err) = outcome(&source, &[], args);
-        let fault = ["arithmetic overflow", "64_overflow on "]
+        let fault = ["arithmetic overflow", "64_overflow on t\n"]
             .iter()
             .any(|text| out.contains(text) || err.contains(text));
         assert!(

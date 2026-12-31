@@ -41,22 +41,23 @@ fn begin_sum<'s>(
     Some(total)
 }
 
-/// Does `total = total + term$N`, as `name_terms` leaves it, if `total` is an exact sum.
-fn add_term(total: &str, value: &Expr, env: &mut BTreeMap<String, Value>) -> bool {
-    let Expr::Binary {
-        op: BinOp::Add,
-        rhs,
-        ..
-    } = value
-    else {
-        return false;
-    };
-    let Expr::Var(term, _) = rhs.as_ref() else {
-        return false;
-    };
-    if !term.starts_with("term$") {
-        return false;
+/// The variable `term$N` in `total + term$N`, as `name_terms` leaves it.
+fn term_of(value: &Expr) -> Option<&Expr> {
+    match value {
+        Expr::Binary {
+            op: BinOp::Add,
+            rhs,
+            ..
+        } if matches!(rhs.as_ref(), Expr::Var(name, _) if name.starts_with("term$")) => Some(rhs),
+        _ => None,
     }
+}
+
+/// Adds `term` to `total` if that is an exact sum.
+fn add_term(total: &str, term: &Expr, env: &mut BTreeMap<String, Value>) -> bool {
+    let Expr::Var(term, _) = term else {
+        return false;
+    };
     let high_half = high_half(total);
     let number = |name: &str| env.get(name).and_then(Value::as_i128);
     let (Some(term), Some(high), Some(low)) = (number(term), number(&high_half), number(total))
@@ -458,9 +459,11 @@ impl<'a> Interpreter<'a> {
     ) -> Result<(), RuntimeFault> {
         match target {
             LValue::Var(vname, _) => {
-                if add_term(vname, value, env) {
-                    return Ok(());
-                }
+                let (op, value) = match term_of(value) {
+                    Some(term) if add_term(vname, term, env) => return Ok(()),
+                    Some(term) => (AssignOp::AddAssign, term),
+                    None => (op, value),
+                };
                 let rhs = self.eval_expr(value, env)?;
                 let new_v = if op == AssignOp::Assign {
                     rhs
