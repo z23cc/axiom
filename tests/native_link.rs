@@ -284,3 +284,36 @@ fn unresolved_symbol_preserves_existing_output() {
     assert_eq!(fs::read(app).unwrap(), b"previous output");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn identical_fast_images_reuse_only_regular_executables() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let root = test_dir("reuse");
+    let app = root.join("app");
+    let other = root.join("other");
+    for body in ["42", "let mut v = Vec.new(); v.push(42); v.get(0)"] {
+        let source = format!("module demo\nfn main() -> u64 {{ {body} }}");
+        let build = || build_fast(&root, &root, &source, &[]);
+        build();
+        let original = fs::read(&app).unwrap();
+        let inode = || fs::symlink_metadata(&app).unwrap().ino();
+        let first = inode();
+        build();
+        assert_eq!(first, inode());
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o644)).unwrap();
+        build();
+        assert_ne!(first, inode());
+        assert!(run_app(&app).trim_end().ends_with(" 42"));
+        fs::rename(&app, &other).unwrap();
+        symlink(&other, &app).unwrap();
+        build();
+        assert!(!app.is_symlink());
+        assert_eq!(fs::read(&other).unwrap(), original);
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        fs::write(&app, changed).unwrap();
+        build();
+        assert_eq!(fs::read(&app).unwrap(), original);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

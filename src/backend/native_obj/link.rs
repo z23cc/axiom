@@ -77,9 +77,44 @@ pub(crate) fn link(obj: &[u8], out: &Path, metal: bool) -> Result<(usize, u64)> 
     Ok((image.len(), address))
 }
 
+#[cfg(unix)]
+fn matches_executable(out: &Path, image: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::symlink_metadata(out)?;
+    if !meta.is_file()
+        || meta.len() != image.len() as u64
+        || meta.mode() & 0o7777 != 0o755
+        || meta.uid() != crate::util::own_folder::own_user()
+        || meta.nlink() != 1
+    {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(out)?;
+    let mut buf = [0; 8192];
+    for chunk in image.chunks(buf.len()) {
+        let bytes = &mut buf[..chunk.len()];
+        file.read_exact(bytes)?;
+        if bytes != chunk {
+            return Ok(false);
+        }
+    }
+    let current = fs::symlink_metadata(out)?;
+    Ok(current.dev() == meta.dev()
+        && current.ino() == meta.ino()
+        && current.len() == meta.len()
+        && current.mode() == meta.mode())
+}
+
 /// Publish a complete file on a fresh inode. Overwriting a previously executed
 /// file in place can leave macOS with a stale signature for that inode.
 pub(crate) fn publish(out: &Path, image: &[u8]) -> Result<()> {
+    // Replacing identical bytes discards the OS's cached launch state.
+    #[cfg(unix)]
+    if matches_executable(out, image).unwrap_or(false) {
+        return Ok(());
+    }
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = out
         .parent()
