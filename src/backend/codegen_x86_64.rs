@@ -10,11 +10,12 @@ pub(crate) mod intrinsics;
 
 use self::fn_cache::{CachedX86FnCode, Mode};
 use crate::ast::*;
+use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
 use crate::codegen_arm64::Arm64JitResult;
-use crate::egraph::{optimize_module_for_direct, optimize_module_for_object, OptStats};
+use crate::egraph::{optimize_module_for_direct, OptStats};
 use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{
@@ -1101,13 +1102,18 @@ pub fn compile_to_x86_64_fast(
     module: &Module,
     out_bin: &Path,
 ) -> Result<X86FastBuildResult, String> {
-    let t0 = Instant::now();
-    let mut m = module.clone();
-    let _mono = specialize_module(&mut m);
-    crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_direct(&mut m);
+    emit_direct(&FastModule::direct(module), out_bin)
+}
 
-    let mut emitter = X86Emitter::new(&m)?;
+pub(crate) fn emit_direct(
+    input: &FastModule,
+    out_bin: &Path,
+) -> Result<X86FastBuildResult, String> {
+    let t0 = input.started;
+    let m = &input.module;
+    let mut opt_stats = input.stats.clone();
+
+    let mut emitter = X86Emitter::new(m)?;
     let main_fn = m
         .items
         .iter()
@@ -1122,7 +1128,7 @@ pub fn compile_to_x86_64_fast(
         return Err("printing an f64 or bool result requires the linked x86-64 runtime".into());
     }
     emitter.emit_start_stub(main_kind);
-    emitter.emit_functions(&m)?;
+    emitter.emit_functions(m)?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     let code_end_bytes = emitter.code.len();
@@ -1163,12 +1169,15 @@ pub fn compile_to_x86_64_obj_bytes(module: &Module) -> Result<X86ObjOutput, Stri
 }
 
 fn emit_object(module: &Module) -> Result<(Vec<u8>, X86Emitter, OptStats, usize), String> {
-    let mut m = module.clone();
-    let _mono_stats = specialize_module(&mut m);
-    crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_object(&mut m);
+    emit_prepared_object(&FastModule::object(module))
+}
 
-    let mut emitter = X86Emitter::new(&m)?;
+fn emit_prepared_object(
+    input: &FastModule,
+) -> Result<(Vec<u8>, X86Emitter, OptStats, usize), String> {
+    let m = &input.module;
+    let mut opt_stats = input.stats.clone();
+    let mut emitter = X86Emitter::new(m)?;
     emitter.obj_mode = true;
 
     let main_fn = m
@@ -1183,7 +1192,7 @@ fn emit_object(module: &Module) -> Result<(Vec<u8>, X86Emitter, OptStats, usize)
     let is_unit = main_fn.ret_ty == TypeExpr::Unit;
 
     emitter.emit_obj_entry_stub(main_kind, is_unit);
-    emitter.emit_functions(&m)?;
+    emitter.emit_functions(m)?;
     if emitter.memo_fn_count > 0 {
         return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
     }
@@ -1206,8 +1215,15 @@ pub fn compile_to_x86_64_fast_linked(
     module: &Module,
     out_bin: &Path,
 ) -> Result<X86FastBuildResult, String> {
-    let t0 = Instant::now();
-    let (obj, emitter, opt_stats, functions_end) = emit_object(module)?;
+    emit_linked(&FastModule::object(module), out_bin)
+}
+
+pub(crate) fn emit_linked(
+    input: &FastModule,
+    out_bin: &Path,
+) -> Result<X86FastBuildResult, String> {
+    let t0 = input.started;
+    let (obj, emitter, opt_stats, functions_end) = emit_prepared_object(input)?;
     let (elf_bytes, base) = crate::backend::native_obj::link(&obj, out_bin, false)?;
     let code_bytes = emitter.code.len();
     let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, functions_end, base);

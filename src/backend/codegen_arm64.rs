@@ -15,10 +15,11 @@ use crate::backend::codegen_ssa_arm64::{
     emit_ssa_fn_arm64_obj, emit_ssa_fn_arm64_with_rt,
     is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
 };
+use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
-use crate::egraph::{optimize_module_for_direct, optimize_module_for_object, OptStats};
+use crate::egraph::{optimize_module_for_direct, OptStats};
 use crate::frontend::fn_key::Digest;
 use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
@@ -1437,15 +1438,19 @@ pub fn compile_to_arm64_fast(
     module: &Module,
     out_bin: &Path,
 ) -> Result<Arm64FastBuildResult, String> {
-    let t0 = Instant::now();
+    emit_direct(&FastModule::direct(module), out_bin)
+}
 
-    let mut m = module.clone();
-    let _mono_stats = specialize_module(&mut m);
-    crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_direct(&mut m);
+pub(crate) fn emit_direct(
+    input: &FastModule,
+    out_bin: &Path,
+) -> Result<Arm64FastBuildResult, String> {
+    let t0 = input.started;
+    let m = &input.module;
+    let mut opt_stats = input.stats.clone();
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
-    let mut emitter = Arm64Emitter::new(&m)?;
+    let mut emitter = Arm64Emitter::new(m)?;
 
     let main_fn = m
         .items
@@ -1461,7 +1466,7 @@ pub fn compile_to_arm64_fast(
     }
 
     emitter.emit_start_stub(main_kind);
-    emitter.emit_functions(&m)?;
+    emitter.emit_functions(m)?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     let code_end_words = emitter.words.len();
@@ -1497,14 +1502,19 @@ pub fn compile_to_arm64_fast_linked(
     module: &Module,
     out_bin: &Path,
 ) -> Result<Arm64FastBuildResult, String> {
-    let t0 = Instant::now();
-    let mut m = module.clone();
-    let _mono_stats = specialize_module(&mut m);
-    crate::stdlib::prune_unused_stdlib_fns(&mut m);
-    let mut opt_stats = optimize_module_for_object(&mut m);
+    emit_linked(&FastModule::object(module), out_bin)
+}
+
+pub(crate) fn emit_linked(
+    input: &FastModule,
+    out_bin: &Path,
+) -> Result<Arm64FastBuildResult, String> {
+    let t0 = input.started;
+    let m = &input.module;
+    let mut opt_stats = input.stats.clone();
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
-    let mut emitter = Arm64Emitter::new(&m)?;
+    let mut emitter = Arm64Emitter::new(m)?;
     emitter.obj_mode = true;
 
     let main_fn = m
@@ -1519,7 +1529,7 @@ pub fn compile_to_arm64_fast_linked(
     let is_unit = main_fn.ret_ty == TypeExpr::Unit;
 
     emitter.emit_obj_entry_stub(main_kind, is_unit);
-    emitter.emit_functions(&m)?;
+    emitter.emit_functions(m)?;
     if emitter.memo_fn_count > 0 {
         return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
     }

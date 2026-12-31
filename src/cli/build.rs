@@ -3,14 +3,14 @@
 use super::{cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
 use crate::ast::{Expr, FnDef, Item, Module, TypeExpr};
+use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
-use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::compile_with_inputs;
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
-use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_input};
+use crate::codegen_x86_64::jit_run_native_input;
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
 use crate::runtime::{Interpreter, Outcome, Value};
@@ -121,6 +121,29 @@ fn timed<T>(enabled: bool, stage: &str, f: impl FnOnce() -> T) -> T {
     let result = f();
     eprintln!("axiom-build {stage}_us={}", start.elapsed().as_micros());
     result
+}
+
+fn fast_build<T>(
+    source: &Module,
+    path: &Path,
+    timings: bool,
+    direct: fn(&FastModule, &Path) -> Result<T, String>,
+    linked: fn(&FastModule, &Path) -> Result<T, String>,
+) -> (Result<T, String>, bool) {
+    let (prepared, result) = timed(timings, "direct", || {
+        let prepared = FastModule::direct(source);
+        let result = direct(&prepared, path);
+        (prepared, result)
+    });
+    match result {
+        Ok(result) => (Ok(result), false),
+        Err(_) => (
+            timed(timings, "linked", || {
+                linked(&prepared.into_object(source), path)
+            }),
+            true,
+        ),
+    }
 }
 
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
@@ -365,20 +388,13 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let direct = timed(timings, "direct", || {
-                    compile_to_x86_64_fast(&ws.merged, &out_bin)
-                });
-                let (built_res, used_obj_link) = match direct {
-                    Ok(res) => (Ok(res), false),
-                    Err(_) => (
-                        timed(timings, "linked", || {
-                            crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-                                &ws.merged, &out_bin,
-                            )
-                        }),
-                        true,
-                    ),
-                };
+                let (built_res, used_obj_link) = fast_build(
+                    &ws.merged,
+                    &out_bin,
+                    timings,
+                    crate::codegen_x86_64::emit_direct,
+                    crate::codegen_x86_64::emit_linked,
+                );
                 match built_res {
                     Ok(res) => {
                         if embed_debug {
@@ -433,20 +449,13 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let direct = timed(timings, "direct", || {
-                    compile_to_arm64_fast(&ws.merged, &out_bin)
-                });
-                let (built_res, used_obj_link) = match direct {
-                    Ok(res) => (Ok(res), false),
-                    Err(_) => (
-                        timed(timings, "linked", || {
-                            crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-                                &ws.merged, &out_bin,
-                            )
-                        }),
-                        true,
-                    ),
-                };
+                let (built_res, used_obj_link) = fast_build(
+                    &ws.merged,
+                    &out_bin,
+                    timings,
+                    crate::codegen_arm64::emit_direct,
+                    crate::codegen_arm64::emit_linked,
+                );
                 match built_res {
                     Ok(res) => {
                         if embed_debug {
