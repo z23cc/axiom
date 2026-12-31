@@ -61,8 +61,10 @@ python3 -B bench/doc/run.py score trials.json
 timeout. It sends one UTF-8 JSON object on stdin containing only `id` and
 `query`. The adapter must return one trial object on stdout with the same
 `id`. Send diagnostics to your own log. The runner discards adapter stderr.
-A malformed reply, timeout or nonzero exit stops collection. No partial
-report is printed. An adapter runs with your permissions and may use
+A malformed reply, timeout or nonzero exit stops collection. On timeout the
+runner kills the adapter's process group on POSIX and only the adapter on
+other systems. Detached jobs and remote requests require separate cancellation.
+No partial report is printed. An adapter runs with your permissions and may use
 external services or incur charges. Keep the answer key inaccessible to
 the agent. The runner itself provides no sandbox.
 
