@@ -718,6 +718,15 @@ impl DeclaredTypes {
         })
     }
 
+    /// A filter or copy keeps a word's declared type, including its condition.
+    pub(crate) fn kept_pipeline(&self, elem: &TypeExpr) -> TypeExpr {
+        if word_elem(self.resolve(elem)) {
+            map_elem_vec_ty(elem)
+        } else {
+            pipeline_ty(elem)
+        }
+    }
+
     /// A word pipeline and a materialized vector both have type Vec. A checked
     /// sum needs a range or a pipeline step, even if a user method is named map.
     pub(crate) fn pipeline_method_elem(
@@ -727,7 +736,15 @@ impl DeclaredTypes {
         method: &str,
         outer: &dyn Fn(&str) -> VarTy,
     ) -> Option<TypeExpr> {
-        let elem = pipeline_elem_ty(&self.without_aliases(ty))?;
+        if !is_pipeline_method(method) {
+            return None;
+        }
+        let elem = pipeline_elem_ty(ty).or_else(|| pipeline_elem_ty(&self.without_aliases(ty)))?;
+        if matches!(method, "filter" | "collect") {
+            if let TypeExpr::Named(name) = self.resolve(ty) {
+                return Some(vec_elem_ty(name).unwrap_or(elem));
+            }
+        }
         if method == "sum" {
             let source = match receiver? {
                 Expr::MethodCall {
@@ -745,7 +762,7 @@ impl DeclaredTypes {
             };
             pipeline_elem_ty(&self.without_aliases(&source))?;
         }
-        is_pipeline_method(method).then_some(elem)
+        Some(elem)
     }
 
     /// The type of the variable of `for v in start..end`.
@@ -1536,7 +1553,7 @@ impl<'e> Typer<'_, 'e> {
                 let ret = ret.unwrap_or(TypeExpr::U64);
                 Some(pipeline_ty(self.types.resolve(&ret)))
             }
-            ("filter" | "collect", _) => Some(pipeline_ty(&elem)),
+            ("filter" | "collect", _) => Some(self.types.kept_pipeline(&elem)),
             ("sum", _) => Some(elem),
             ("count", _) => Some(TypeExpr::U64),
             ("any" | "all", _) => Some(TypeExpr::Bool),

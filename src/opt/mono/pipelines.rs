@@ -335,7 +335,7 @@ pub(super) fn typed_pipeline(
     counter: &mut usize,
 ) -> Option<Expr> {
     let (receiver, method, args) = method_call(e)?;
-    let ty = types.resolve(&types.expr_ty(e, vars)?).clone();
+    let ty = types.without_aliases(&types.expr_ty(e, vars)?);
     let kept = method == "map" || method == "filter";
     let mut run = Vec::new();
     let source = if kept { e } else { &receiver };

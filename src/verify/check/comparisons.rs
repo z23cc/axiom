@@ -24,7 +24,15 @@ impl Checker<'_> {
                     "cannot compare {left} with {right}: a value equals only one of its own type"
                 )
             };
-            self.error("TYPE_MISMATCH", &f.name, span, message, vec![]);
+            let hints = if matches!(
+                (lty, rty),
+                (TypeExpr::Bool, TypeExpr::U64) | (TypeExpr::U64, TypeExpr::Bool)
+            ) {
+                vec!["compare a bool with `true` or `false`".into()]
+            } else {
+                vec![]
+            };
+            self.error("TYPE_MISMATCH", &f.name, span, message, hints);
         }
         // The parts of the left value are read when both operands are there.
         if !self.is_owned_heap_handle_ty(lty) {

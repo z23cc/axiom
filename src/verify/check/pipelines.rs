@@ -101,7 +101,7 @@ impl Checker<'_> {
                 let ret =
                     self.returned_by((step, method), params, f, active_tier, env, in_contract);
                 let ty = match method {
-                    "filter" => pipeline_ty(elem),
+                    "filter" => self.types.kept_pipeline(elem),
                     "find" => TypeExpr::I64,
                     _ => TypeExpr::Bool,
                 };
@@ -161,7 +161,7 @@ impl Checker<'_> {
                 (elem.clone(), wrong)
             }
             ("count", []) => (TypeExpr::U64, None),
-            ("collect", []) => (pipeline_ty(elem), None),
+            ("collect", []) => (self.types.kept_pipeline(elem), None),
             _ if is_pipeline_method(method) => {
                 let form = match method {
                     "fold" => "(init, |acc, x| ...)",
