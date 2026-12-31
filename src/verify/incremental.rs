@@ -150,6 +150,8 @@ pub struct IncrementalDb {
     last_spec_hashes: BTreeMap<String, String>,
     /// Tracks previous `full_hash` per symbol
     last_full_hashes: BTreeMap<String, String>,
+    // Disk entries alone never describe a checked snapshot.
+    last_complete: bool,
 }
 
 const CACHED_NOTE: &str = "CACHED: proof certificate reused in 0ms";
@@ -161,6 +163,15 @@ fn cacheable(status: &VerifyStatus) -> bool {
 impl IncrementalDb {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The last checked module only, excluding historical versions kept for undo.
+    pub(crate) fn current_proofs(&self) -> Option<impl Iterator<Item = (&str, &CachedProof)>> {
+        self.last_complete.then(|| {
+            self.proof_cache.iter().filter_map(|((name, hash), proof)| {
+                (self.last_full_hashes.get(name) == Some(hash)).then_some((name.as_str(), proof))
+            })
+        })
     }
 
     pub fn cache_len(&self) -> usize {
@@ -411,6 +422,9 @@ impl IncrementalDb {
             self.proof_cache
                 .retain(|(name, hash), _| full_hashes.get(name) == Some(hash));
         }
+        self.last_complete = !tier0.has_errors()
+            && verifications.len() == full_hashes.len()
+            && verifications.iter().all(|v| cacheable(&v.status));
         self.last_spec_hashes.clone_from(&spec_hashes);
         self.last_full_hashes.clone_from(&full_hashes);
 
@@ -425,5 +439,29 @@ impl IncrementalDb {
             early_cutoffs,
             elapsed_us: t0.elapsed().as_micros(),
         }
+    }
+}
+
+#[cfg(test)]
+mod current_proofs {
+    use super::*;
+
+    #[test]
+    fn only_the_last_successful_inputs_are_visible() {
+        let mut db = IncrementalDb::new();
+        assert!(db.current_proofs().is_none());
+        for body in ["1", "2", "1"] {
+            let m = crate::parser::parse_module(&format!("module app\nfn f() -> u64 {{ {body} }}"))
+                .unwrap();
+            let report = db.check_incremental(&m);
+            let proofs: Vec<_> = db.current_proofs().unwrap().collect();
+            assert_eq!(proofs.len(), 1);
+            assert_eq!(proofs[0].0, "f");
+            assert_eq!(proofs[0].1.full_hash, report.full_hashes["f"]);
+        }
+        let invalid =
+            crate::parser::parse_module("module app\nfn f() -> u64 { missing() }").unwrap();
+        assert!(db.check_incremental(&invalid).tier0.has_errors());
+        assert!(db.current_proofs().is_none());
     }
 }

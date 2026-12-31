@@ -1,6 +1,4 @@
-use super::Transaction;
-use crate::ai::program::SessionProgram;
-use crate::incremental::IncrementalDb;
+use super::{Analysis, Transaction};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,11 +47,9 @@ impl Transaction {
             return Ok(reply);
         }
         let draft = self.draft.as_ref().ok_or("missing draft")?;
-        let loaded = &draft.analysis.program;
         let (direct, callers) = self.callers(|name| self.writes.contains(name));
-        let original = &self.base.analysis.program;
-        let before = self.proofs(original, &self.base.analysis.cache);
-        let after = self.proofs(loaded, &draft.analysis.cache);
+        let before = self.proofs(&self.base.analysis);
+        let after = self.proofs(&draft.analysis);
         for name in writes.into_iter().chain(callers.iter().copied()) {
             let old = before.get(name);
             let new = after.get(name);
@@ -103,26 +99,40 @@ impl Transaction {
         (direct, callers)
     }
 
-    fn proofs(&self, loaded: &SessionProgram, cache: &IncrementalDb) -> BTreeMap<&str, Proof> {
-        // Non-cacheable results can require verification again. Keep all
-        // resulting cache entries and last-seen proof keys private to this read.
-        let mut check = cache.clone().check_incremental(loaded.whole());
+    fn proofs(&self, analysis: &Analysis) -> BTreeMap<&str, Proof> {
+        let loaded = &analysis.program;
+        let resolve = |joined: &str| {
+            self.workspace_name(loaded, joined).or_else(|| {
+                // A removed function can only be resolved in the base snapshot.
+                let base = &self.base.snapshot;
+                let qualified = loaded.qualified_name(joined)?;
+                base.resolve(base.canonical(&qualified)).map(|(key, _)| key)
+            })
+        };
+        if let Some(current) = analysis.cache.current_proofs() {
+            return current
+                .filter_map(|(joined, proof)| {
+                    Some((
+                        resolve(joined)?,
+                        Proof {
+                            status: proof.status.as_str(),
+                            input: proof.full_hash.clone(),
+                        },
+                    ))
+                })
+                .collect();
+        }
+        // Retry inconclusive results without changing the draft's cache.
+        let mut check = analysis.cache.clone().check_incremental(loaded.whole());
         check
             .verifications
             .into_iter()
             .filter_map(|v| {
-                // A removed function can only be resolved in the base snapshot.
-                let name = self.workspace_name(loaded, &v.fn_name).or_else(|| {
-                    let base = &self.base.snapshot;
-                    let qualified = loaded.qualified_name(&v.fn_name)?;
-                    base.resolve(base.canonical(&qualified)).map(|(key, _)| key)
-                })?;
-                let input = check.full_hashes.remove(&v.fn_name)?;
                 Some((
-                    name,
+                    resolve(&v.fn_name)?,
                     Proof {
                         status: v.status.as_str(),
-                        input,
+                        input: check.full_hashes.remove(&v.fn_name)?,
                     },
                 ))
             })
