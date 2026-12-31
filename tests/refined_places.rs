@@ -567,6 +567,28 @@ fn a_function_checks_its_result_and_what_it_writes() {
     }
 }
 
+/// A program of `PROGRAMS` where a value with a condition and one without it meet. A right and a
+/// wrong `x` take the same branch, the one without the condition.
+macro_rules! two_types {
+    ($name:literal, $body:literal) => {
+        (
+            $name,
+            concat!(
+                "struct B<T> { v: T }
+                 fn opt(x: u64) -> Option<u64> { Some(x) }
+                 fn good() -> Option<Pct> { Some(1) }
+                 fn box(x: u64) -> B<u64> { B<u64> { v: x } }
+                 fn right() -> B<Pct> { B<Pct> { v: 1 } }
+                 fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } { ",
+                $body,
+                " 0 }"
+            ),
+            "f(X)",
+            "0",
+        )
+    };
+}
+
 /// Whole programs, where the names, the types and the contract of `f` count: the name, the
 /// declarations with `f`, what `main` does with `X`, and what it gives for a right value.
 const PROGRAMS: &[(&str, &str, &str, &str)] = &[
@@ -703,6 +725,46 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
         "f(X)",
         "0",
     ),
+    two_types!(
+        "if, wrong last",
+        "let o: Option<Pct> = if x < 5 { good() } else { opt(x) };"
+    ),
+    two_types!(
+        "if, wrong first",
+        "let o: Option<Pct> = if x >= 5 { opt(x) } else { good() };"
+    ),
+    two_types!(
+        "match, wrong last",
+        "let o: Option<Pct> = match x { 1 => good(), _ => opt(x) };"
+    ),
+    two_types!(
+        "match, wrong first",
+        "let o: Option<Pct> = match x < 5 { false => opt(x), true => good() };"
+    ),
+    two_types!(
+        "if of a struct",
+        "let b: B<Pct> = if x < 5 { right() } else { box(x) };"
+    ),
+    two_types!(
+        "if in an if",
+        "let o: Option<Pct> = if x < 5 { good() } else { if x < 7 { good() } else { opt(x) } };"
+    ),
+    two_types!(
+        "if in an assignment",
+        "let mut o: Option<Pct> = None; o = if x < 5 { good() } else { opt(x) };"
+    ),
+    two_types!(
+        "if without a type",
+        "let i = if x < 5 { good() } else { opt(x) }; let o: Option<Pct> = i;"
+    ),
+    two_types!(
+        "a vector without a type",
+        "let v = [good(), opt(x)]; let o: Option<Pct> = v[1];"
+    ),
+    two_types!(
+        "get_or",
+        "let mut m: Map<u64, Option<Pct>> = Map.new(); let o: Option<Pct> = m.get_or(1, opt(x));"
+    ),
 ];
 
 #[test]
@@ -733,6 +795,8 @@ fn a_program_checks_the_places_that_its_shape_can_hide() {
             "a method of a part of a result",
             "a row with a generic column",
             "the only column is a struct",
+            "a vector without a type",
+            "get_or",
         ]
         .contains(name);
         let uses = if source.contains("table Tab") {
@@ -824,6 +888,8 @@ fn a_right_value_is_not_refused() {
             2,
         ),
         ("let mut v: Plain = [1]; v[0] = 1000; v[0] += 1; 3", 3),
+        // A variable without a type has no condition.
+        ("let p: Pct = 5; let v = [p, 1000]; v[1]", 1000),
         // The method is over before the check, so what it writes first can be wrong for a while.
         (
             "let mut p: PP = P { a: 1, b: 100 }; p.both(1000, 2000); p.a + p.b",
