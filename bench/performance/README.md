@@ -335,14 +335,19 @@ literal widths to shift the positions of the unchanged callers. Each edit
 is also checked cold. This measures end-to-end session work, including proof
 invalidation when a callee changes.
 
-In sessions with only scalar function signatures, an unchanged expression can
-reuse its type check across position changes and direct calls. The checker
-compares the ordered function interfaces, including visibility, execution
-tier and parameter modes. Changes to the interface set, generic types,
-contracts and effects keep the full check. The optimization covers read-only
-`u64`, `i64` and `bool` parameters and single expressions built from those
-parameters, integer and boolean literals, unary and binary operators, and
-direct calls to functions in the same linked program.
+Combine `--mixed` with either layout to include a struct, a contracted
+function and a test. The session checker can reuse unchanged scalar
+expressions alongside these declarations. It compares function names in
+order and requires stable scalar signatures, including visibility, execution
+tier and parameter modes. Non-function items must match exactly.
+
+Eligible bodies are single expressions over read-only `u64`, `i64` and
+`bool` parameters, integer and boolean literals, unary and binary operators,
+and direct calls to ordinary scalar functions. Each nested call must qualify.
+Generic functions, contracts, effects and their direct callers still receive
+a full body check. Standard library injection, constructor expansion, label
+expansion and generic data type specialization bypass reuse. Proof inputs
+are recomputed independently.
 
 ### Replay nested scalar calls
 
@@ -354,7 +359,9 @@ Each seed generates 20 functions with acyclic nested calls and 12 transactions.
 Every transaction tries four invalid argument lists or expressions, each
 followed by a valid retry. The driver maintains its own expected source,
 write set and revision, checks rejection codes, then compares every parsed
-reply between builds. This is a correctness check without timing thresholds.
+reply between builds. Add `--mixed` to route some edits through a wrapper
+that calls both a generic identity function and a contracted function. This
+is a correctness check without timing thresholds.
 
 ### Compare pattern checks during edits
 

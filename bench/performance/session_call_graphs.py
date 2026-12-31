@@ -6,7 +6,16 @@ import random
 import subprocess
 
 
-def workload(seed):
+def workload(seed, mixed=False):
+    prefix = "module app\n"
+    if mixed:
+        prefix += (
+            "struct Price { cents: u64 }\n"
+            "fn keep(x: u64) -> u64 ensures |r| { r == x } { x }\n"
+            "fn identity<T>(x: T) -> T { x }\n"
+            'test "keep" { assert_eq(keep(1), 1); }\n'
+            "fn wrapped(n: u64) -> u64 { identity(keep(f0(n))) }\n"
+        )
     rng = random.Random(seed)
     functions = ["fn f0(n: u64) -> u64 { n + 1 }\n"]
     for i in range(1, 20):
@@ -15,7 +24,7 @@ def workload(seed):
         )
 
     def source():
-        return "module app\n" + "".join(functions)
+        return prefix + "".join(functions)
 
     yield {"op": "open", "source": source()}, {"revision": 0}
     for revision in range(12):
@@ -26,6 +35,8 @@ def workload(seed):
             index = rng.randrange(1, len(functions))
             callee = f"f{rng.randrange(index)}"
             wrong = rng.choice(["true", "n,n", "", "missing(n)", "!n", "n + false"])
+            if mixed and index % 3 == 0:
+                callee = "wrapped"
             for valid, arg in [(False, wrong), (True, f"n + {rng.randrange(100000)}")]:
                 body = f"{{ {callee}({callee}({arg})) + 1 }}"
                 if valid:
@@ -82,12 +93,15 @@ if __name__ == "__main__":
     parser.add_argument("before")
     parser.add_argument("after")
     parser.add_argument("--seeds", type=int, default=10)
+    parser.add_argument(
+        "--mixed", action="store_true", help="exercise generic and contracted calls"
+    )
     args = parser.parse_args()
     if args.seeds < 1:
         parser.error("seeds must be positive")
     count = 0
     for seed in range(args.seeds):
-        steps = list(workload(seed))
+        steps = list(workload(seed, args.mixed))
         before = replay(args.before, steps, seed)
         after = replay(args.after, steps, seed)
         for i, (left, right) in enumerate(zip(before, after)):
@@ -96,4 +110,7 @@ if __name__ == "__main__":
                     f"seed {seed}, step {i}: {steps[i][0]}: {left} != {right}"
                 )
         count += len(steps)
-    print(json.dumps({"seeds": args.seeds, "matching_replies": count}))
+    result = {"seeds": args.seeds, "matching_replies": count}
+    if args.mixed:
+        result["mixed"] = True
+    print(json.dumps(result))
