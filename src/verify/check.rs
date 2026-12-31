@@ -14,6 +14,7 @@ mod match_coverage;
 mod names;
 mod ownership;
 mod patterns;
+mod performed;
 mod pipelines;
 mod purity;
 mod races;
@@ -477,7 +478,12 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         borrowing_tails: BTreeMap::new(),
         changes: Vec::new(),
         parallel: 0,
+        tasks: 0,
+        noting: 0,
         used: Vec::new(),
+        performers: Vec::new(),
+        performed: BTreeMap::new(),
+        handlers: Vec::new(),
         loop_exits: LoopExits::default(),
         closure_code: BTreeMap::new(),
         spawned_closures: BTreeSet::new(),
@@ -801,6 +807,8 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         }
     }
 
+    checker.check_arms();
+
     let res = CheckResult {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
@@ -855,10 +863,19 @@ struct Checker<'m> {
     borrowing_tails: BTreeMap<(usize, usize, usize, usize), bool>,
     /// The variables that the code so far changed or moved, in this order, and whether it moved them.
     changes: Vec<(usize, bool)>,
-    /// The `par_for` and `parallel` blocks around the code.
+    /// How many blocks around the code run at the same time as other code, and how many of these are
+    /// tasks.
     parallel: usize,
-    /// What the code of a closure or of these blocks used so far.
+    tasks: usize,
+    /// Whether something around the code asks what it uses.
+    noting: usize,
+    /// What the code uses so far, if something asks that.
     used: races::Uses,
+    /// The code around this code whose effects are collected, from the outside in.
+    performers: Vec<performed::Performer>,
+    /// What the functions so far perform.
+    performed: BTreeMap<performed::FnPlace, performed::Performs>,
+    handlers: Vec<performed::Handler>,
     loop_exits: LoopExits,
     /// By the binding id of the variable that holds the closure.
     closure_code: BTreeMap<usize, Rc<ClosureCode>>,
@@ -1365,7 +1382,8 @@ impl Checker<'_> {
         }
     }
 
-    fn check_fn(&mut self, f: &FnDef) {
+    /// Checks the signature, the contract and the body of `f`.
+    fn check_fn_code(&mut self, f: &FnDef) {
         // Check each returned owner for borrow escape on the same edges used by cleanup.
         let mut normalized;
         let f = if self.type_needs_drop(&f.ret_ty) {
@@ -2108,7 +2126,7 @@ impl Checker<'_> {
         let mut visiting = BTreeSet::new();
         self.collect_drop_effects(ty, &mut effects, &mut visiting);
         let facts = self.facts_of_signature(&effects);
-        self.note_uses(&facts.used, span);
+        self.note_facts(&facts, span);
         for effect in effects {
             self.require_effect(&effect, f, span);
         }

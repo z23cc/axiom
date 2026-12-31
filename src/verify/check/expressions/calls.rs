@@ -173,7 +173,7 @@ impl Checker<'_> {
             self.require_call_effect(call_name, effect, f, span);
         }
         let facts = self.facts_of_fn(call_name, target_fn);
-        self.note_uses(&facts.used, span);
+        self.note_facts(&facts, span);
         // Check Failures propagation
         self.require_failures(call_name, target_fn, f, span);
         if args.len() != params_slice.len() {

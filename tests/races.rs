@@ -26,6 +26,19 @@ fn put(mut v: Vec, i: u64, x: u64) { v.set(i, x); }
 fn turns(mut v: Vec, f: fn(u64) -> u64) uses { Task } { let n = v.len(); par_for i in 0..n { v.set(i, f(i)); } }
 fn go(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { spawn { c.send(f(1)); } }
 fn pass(f: fn(u64) -> u64, c: Channel<u64>) uses { Task } { go(f, c); }
+effect Ask { fn ask(x: u64) -> u64; }
+effect Tell { fn tell(x: u64) -> u64; }
+fn one(x: u64) -> u64 uses { Ask } { Ask.ask(x) }
+fn asks(n: u64) -> u64 uses { Ask, Task } { let mut s = 0; par_for i in 0..n reduce(+: s) { s += Ask.ask(i); } s }
+fn ones(n: u64) -> u64 uses { Ask, Task } { let mut s = 0; par_for i in 0..n reduce(+: s) { s += one(i); } s }
+fn tells(n: u64) -> u64 uses { Tell, Task } { let mut s = 0; par_for i in 0..n reduce(+: s) { s += Tell.tell(i); } s }
+fn both() uses { Ask, Task } { parallel { Ask.ask(1); Ask.ask(2); } }
+fn later(c: Channel<u64>) uses { Ask, Task } { spawn { c.send(Ask.ask(1)); } }
+fn through(n: u64) -> u64 uses { Ask, Task } { asks(n) }
+fn of(f: fn(u64) -> u64 uses { Ask }, n: u64) -> u64 uses { Ask, Task } { let mut s = 0; par_for i in 0..n reduce(+: s) { s += f(i); } s }
+fn before(n: u64) -> u64 uses { Ask, Task } { let k = Ask.ask(n); let mut s = 0; par_for i in 0..n reduce(+: s) { s += i; } s + k }
+fn into(mut v: Vec) uses { Ask, Task } { let n = v.len(); par_for i in 0..n { v.set(i, Ask.ask(i)); } }
+fn rows() uses { T, Ask, Task } { let n = T.len(); par_for i in 0..n { T[i].a = Ask.ask(i); } }
 ";
 
 fn program(body: &str) -> String {
@@ -220,6 +233,57 @@ fn a_function_cannot_run_a_closure_in_a_task_that_outlives_what_it_uses() {
     ] {
         runs(&program(body), ENGINES, value);
     }
+}
+
+/// The arm of a handler runs where the handled code calls the operation.
+#[test]
+fn an_arm_that_runs_at_the_same_time_as_other_code_changes_nothing() {
+    all_refused(
+        "DATA_RACE_TABLE_ALIAS",
+        &[
+            ("fill(9); handle asks(9) with Ask { ask(x) => keep(x) }", "T"),
+            ("fill(9); handle ones(9) with Ask { ask(x) => keep(x) }", "T"),
+            ("fill(9); handle through(9) with Ask { ask(x) => keep(x) }", "T"),
+            ("fill(9); handle both() with Ask { ask(x) => keep(x) }; T[0].a", "T"),
+            ("fill(9); let c = Channel<u64>.new(); handle later(c) with Ask { ask(x) => keep(x) }; c.recv()", "T"),
+            ("fill(9); handle of(one, 9) with Ask { ask(x) => keep(x) }", "T"),
+            ("fill(9); handle of(|x| one(x) + 1, 9) with Ask { ask(x) => keep(x) }", "T"),
+            ("fill(9); let g = |x| one(x) + 1; handle of(g, 9) with Ask { ask(x) => keep(x) }", "T"),
+            // The arm of the inner handler asks.
+            ("fill(9); handle (handle tells(9) with Tell { tell(x) => Ask.ask(x) }) with Ask { ask(x) => keep(x) }", "T"),
+            ("fill(9); handle (handle tells(9) with Tell { tell(x) => one(x) }) with Ask { ask(x) => keep(x) }", "T"),
+            // What the turns change.
+            ("fill(9); handle rows() with Ask { ask(x) => total() }; T[0].a", "T"),
+        ],
+    );
+    all_refused(
+        "DATA_RACE_SHARED_MUT",
+        &[
+            ("let mut v = [0]; handle asks(9) with Ask { ask(x) => if true { v.push(x); x } else { 0 } }", "v"),
+            ("let mut b = Bag { v: [0] }; handle both() with Ask { ask(x) => if true { b.v.push(x); x } else { 0 } }; b.v.len()", "b"),
+            ("let mut v = [1, 2]; handle into(mut v) with Ask { ask(x) => v.len() }; v[0]", "v"),
+        ],
+    );
+    all_refused(
+        "CONCURRENT_SHARED_OWNED_HANDLE",
+        &[("let v = [5, 6]; let c = Channel<u64>.new(); handle later(c) with Ask { ask(x) => v[x] }; c.recv()", "v")],
+    );
+}
+
+#[test]
+fn an_arm_that_runs_after_other_code_or_only_reads_runs() {
+    all_run(&[
+        ("fill(4); handle before(3) with Ask { ask(x) => keep(x) } * 10 + T[0].a", 63),
+        ("let mut v = [0]; handle before(3) with Ask { ask(x) => if true { v.push(x); x } else { 0 } } * 10 + v.len()", 62),
+        ("handle asks(4) with Ask { ask(x) => x * 10 }", 60),
+        ("let v = [5, 6, 7]; handle asks(3) with Ask { ask(x) => v[x] }", 18),
+        ("let n = total(); handle ones(3) with Ask { ask(x) => total() + x } - n * 3", 3),
+        // A handler in each turn.
+        ("let mut s = 0; par_for i in 0..4 reduce(+: s) { let k = i * 2; s += handle one(i) with Ask { ask(x) => x + k }; } s", 18),
+        // The arm of the inner handler does not ask.
+        ("fill(4); handle (handle tells(3) with Tell { tell(x) => x * 5 }) + Ask.ask(7) with Ask { ask(x) => keep(x) }", 22),
+        ("let k = 41; let c = Channel<u64>.new(); handle later(c) with Ask { ask(x) => x + k }; c.recv()", 42),
+    ]);
 }
 
 /// Each closure runs the one before it twice.

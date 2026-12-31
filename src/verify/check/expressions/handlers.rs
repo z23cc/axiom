@@ -14,18 +14,23 @@ impl Checker<'_> {
     ) -> TypeExpr {
         self.check_handled_ops(effect, arms, span, f);
         let used = self.variables_in(body, &[], env);
+        let handler = self.add_handler(effect, f);
         for arm in arms {
             let ops = self.effects.get(effect).map(|def| &def.ops);
             let op = ops.and_then(|ops| ops.iter().find(|op| op.name == arm.op_name).cloned());
             if let Some(op) = op {
-                let arm = (effect, arm, &op);
-                self.check_handler_arm(arm, &used, f, active_tier, env, in_contract);
+                let checked = (effect, arm, &op);
+                let facts =
+                    self.check_handler_arm(checked, &used, f, active_tier, env, in_contract);
+                self.add_arm(handler, &arm.op_name, &facts, arm.span);
             }
         }
         let changes = self.changes.len();
         let moved = self.moves.moved.clone();
         self.handled_effects.push(effect.to_string());
-        let ty = self.check_expr(body, f, active_tier, env, expected, in_contract);
+        let ty = self.check_handled(handler, |checker| {
+            checker.check_expr(body, f, active_tier, env, expected, in_contract)
+        });
         self.handled_effects.pop();
         for arm in arms {
             let is_moved = |var: &usize| {
@@ -119,7 +124,7 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &BTreeMap<String, VarInfo>,
         in_contract: bool,
-    ) {
+    ) -> ClosureFacts {
         let name = format!("{effect}.{}", arm.op_name);
         let moves = self.moves.clone();
         // The code that runs the operation gets the value.
@@ -182,5 +187,6 @@ impl Checker<'_> {
             );
         }
         self.run_closure(&format!("the handler of {name}"), &facts, f, arm.span);
+        facts
     }
 }

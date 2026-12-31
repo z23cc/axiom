@@ -11,6 +11,7 @@ pub(super) struct ClosureFacts {
     pub(super) changes: BTreeMap<usize, String>,
     /// The containers that it captures and the tables that it uses.
     pub(super) used: BTreeSet<races::Use>,
+    pub(super) performs: performed::Performs,
 }
 
 /// The type of an argument of a closure, and whether it is only a guess.
@@ -153,7 +154,7 @@ impl Checker<'_> {
             self.require_call_effect(name, effect, f, span);
         }
         let facts = self.facts_of_signature(uses);
-        self.note_uses(&facts.used, span);
+        self.note_facts(&facts, span);
     }
 
     /// Checks `body` as the body of a closure, and tells what it does each time that it runs.
@@ -170,13 +171,18 @@ impl Checker<'_> {
             facts: ClosureFacts::default(),
         });
         let (changes, used) = (self.changes.len(), self.used.len());
-        let checked = check(self);
+        let (checked, performs) = self.performed_by(None, check);
         self.changes.truncate(changes);
         let used = self.uses_of_closure(used, first_id);
         let closure = std::mem::replace(&mut self.closure, outer);
         self.handled_effects = handled;
         let facts = closure.map(|c| c.facts).unwrap_or_default();
-        (checked, ClosureFacts { used, ..facts })
+        let facts = ClosureFacts {
+            used,
+            performs,
+            ..facts
+        };
+        (checked, facts)
     }
 
     /// Adds what a closure does to what this code does.
@@ -187,7 +193,7 @@ impl Checker<'_> {
         for (var, name) in &facts.changes {
             self.note_change(*var, name);
         }
-        self.note_uses(&facts.used, span);
+        self.note_facts(facts, span);
     }
 
     /// Checks the call of the closure in the variable `name` with arguments of the types `gets`, and
@@ -326,7 +332,7 @@ impl Checker<'_> {
                 vec!["let the callback return the new value, or use a `for` loop".into()],
             );
         }
-        self.note_uses(&facts.used, span);
+        self.note_facts(facts, span);
     }
 
     fn refuse_one_of_several(&mut self, name: &str, unknown: &str, f: &FnDef, span: Span) {

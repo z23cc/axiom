@@ -1,6 +1,7 @@
 //! Code that runs at the same time as other code: the turns of a `par_for` and the branches of a
 //! `parallel`. The check of each expression and statement notes here what it uses, so no use is
 //! left out because of the form that it has.
+use super::performed::By;
 use super::*;
 use crate::opt::concurrent::Branch;
 use crate::verify::expr_ty::vec_elem_ty;
@@ -59,15 +60,23 @@ pub(super) struct Use {
     part: Part,
     how: How,
     /// How the program calls what it uses.
-    name: String,
+    pub(super) name: String,
     /// Whether this reaches storage that other names can have, too. Of all else that a closure
     /// captures, it uses only a copy of its own.
     is_common: bool,
 }
 
 impl Use {
-    fn changes(&self) -> bool {
+    pub(super) fn changes(&self) -> bool {
         self.how >= How::ByOtherName
+    }
+
+    /// The code of the error for a race.
+    pub(super) fn race_code(&self) -> &'static str {
+        match self.shared {
+            Shared::Variable(_) => "DATA_RACE_SHARED_MUT",
+            Shared::Table(..) => "DATA_RACE_TABLE_ALIAS",
+        }
     }
 
     /// Whether the code names `self.shared`, also in a closure or a function that it runs.
@@ -76,7 +85,7 @@ impl Use {
     }
 
     /// Whether two threads cannot do both at the same time.
-    fn is_race(&self, other: &Self) -> bool {
+    pub(super) fn is_race(&self, other: &Self) -> bool {
         let (a, b) = (self, other);
         let is_reached = |a: &Self, b: &Self| a.is_direct() || b.is_common;
         a.shared.is_with(&b.shared)
@@ -92,19 +101,27 @@ pub(super) type Uses = Vec<(Use, Span)>;
 impl Checker<'_> {
     /// Runs `check` on code that runs at the same time as other code, and tells what that uses.
     fn at_the_same_time(&mut self, check: impl FnOnce(&mut Self)) -> Uses {
-        let before = self.used.len();
         self.parallel += 1;
-        check(self);
+        let ((), used) = self.with_uses(check);
         self.parallel -= 1;
+        used
+    }
+
+    /// Runs `check` on some code, and tells what that uses.
+    pub(super) fn with_uses<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, Uses) {
+        let before = self.used.len();
+        self.noting += 1;
+        let checked = check(self);
+        self.noting -= 1;
         let used = self.used[before..].to_vec();
         if !self.notes_uses() {
             self.used.truncate(before);
         }
-        used
+        (checked, used)
     }
 
     fn notes_uses(&self) -> bool {
-        self.parallel > 0 || self.closure.is_some()
+        self.noting > 0 || self.closure.is_some()
     }
 
     fn note(&mut self, used: Use, span: Span) {
@@ -368,8 +385,11 @@ impl Checker<'_> {
         let uses: BTreeSet<_> = uses.into_iter().cloned().collect();
         let tables = uses.iter().filter(|e| self.tables.contains_key(*e));
         let changed = |table: &String| Self::use_of_table(table, None, Part::Any, How::Changes);
+        let can_start_tasks = uses.contains("Task");
+        let in_tasks = uses.iter().filter(|_| can_start_tasks);
         ClosureFacts {
             used: tables.map(changed).collect(),
+            performs: in_tasks.map(|effect| (effect.clone(), By::Task)).collect(),
             uses,
             ..ClosureFacts::default()
         }
@@ -378,6 +398,7 @@ impl Checker<'_> {
     /// What `callee`, called `name` here, does.
     pub(super) fn facts_of_fn(&mut self, name: &str, callee: &FnDef) -> ClosureFacts {
         let mut facts = self.facts_of_signature(&callee.uses);
+        facts.performs = Self::performs_of_fn(callee);
         if self.notes_uses() {
             let tables = std::mem::take(&mut facts.used).into_iter();
             let as_it_does = |mut used: Use| {
@@ -453,12 +474,11 @@ impl Checker<'_> {
 
     fn refuse_turn(&mut self, turn: &str, used: &Use, f: &FnDef, span: Span) {
         let name = &used.name;
-        let (code, own) = match &used.shared {
-            Shared::Variable(_) => ("DATA_RACE_SHARED_MUT", format!("`{name}.set({turn}, ..)`")),
+        let own = match &used.shared {
+            Shared::Variable(_) => format!("`{name}.set({turn}, ..)`"),
             Shared::Table(table, column) => {
                 let column = column.as_deref().unwrap_or("column");
-                let own = format!("`{table}[{turn}].{column}`");
-                ("DATA_RACE_TABLE_ALIAS", own)
+                format!("`{table}[{turn}].{column}`")
             }
         };
         let (message, advice) = match used.changes() {
@@ -479,7 +499,7 @@ impl Checker<'_> {
                 ],
             ),
         };
-        self.error(code, &f.name, span, message, advice.into());
+        self.error(used.race_code(), &f.name, span, message, advice.into());
     }
 
     /// Checks the `body` of a `spawn`, which can run at the same time as all other code.
@@ -491,11 +511,13 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
     ) {
         let first = self.next_binding_id;
+        self.tasks += 1;
         let used = self.at_the_same_time(|checker| {
             checker.in_body(Body::Unit("a task"), |checker| {
                 checker.check_block(body, f, active_tier, env, None);
             });
         });
+        self.tasks -= 1;
         for (used, span) in used {
             let is_outside = match used.shared {
                 Shared::Variable(var) => var < first,

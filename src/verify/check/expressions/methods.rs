@@ -603,6 +603,7 @@ impl Checker<'_> {
                 }
                 if let Some(eff_def) = self.effects.get(other).cloned() {
                     self.require_effect(other, f, *span);
+                    self.note_performed(other, None);
                     if let Some(op) = eff_def.ops.iter().find(|o| o.name == *method) {
                         if args.len() != op.params.len() {
                             self.error(
