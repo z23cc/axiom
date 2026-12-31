@@ -814,9 +814,71 @@ impl ScopedWalk for OwnerTypes<'_> {
     }
 }
 
+// A closed scalar expression cannot create, move, or borrow a handle.
+// Keep this a whitelist: calls, indexing and new expression forms need the full pass.
+fn scalar_body(body: &Block, params: &[Param]) -> bool {
+    fn scalar(ty: &TypeExpr) -> bool {
+        matches!(
+            ty,
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64 | TypeExpr::Unit
+        )
+    }
+    fn value(expr: &Expr) -> bool {
+        match expr {
+            Expr::Var(..)
+            | Expr::IntLit(..)
+            | Expr::BoolLit(..)
+            | Expr::FloatLit(..)
+            | Expr::UnitLit(_) => true,
+            Expr::Unary { expr, .. } => value(expr),
+            Expr::Binary { lhs, rhs, .. } => value(lhs) && value(rhs),
+            _ => false,
+        }
+    }
+    params.iter().all(|p| scalar(&p.ty))
+        && body.stmts.iter().all(|stmt| match stmt {
+            Stmt::Let {
+                ty, value: expr, ..
+            } => ty.as_ref().is_none_or(scalar) && value(expr),
+            Stmt::Assign {
+                target: LValue::Var(..),
+                value: expr,
+                ..
+            } => value(expr),
+            Stmt::Return { value: expr, .. } => expr.as_ref().is_none_or(value),
+            _ => false,
+        })
+        && body.tail.as_deref().is_none_or(value)
+}
+
+#[test]
+fn scalar_body_excludes_owned_inputs_and_nested_allocations() {
+    let module = crate::parser::parse_module(
+        "module m
+    fn leaf(x:u64) -> u64 { let mut y = x; y = y *% 9; y ^ 3 }
+    fn owned(take v:Vec<u64>) -> u64 { 0 }
+    fn nested() -> u64 { let v = Vec<u64>.new(); v.len() }
+    fn call(x:u64) -> u64 { leaf(x) +% 2 }",
+    )
+    .unwrap();
+    let actual: Vec<_> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) => Some(scalar_body(&f.body, &f.params)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actual, [true, false, false, false]);
+}
+
 fn insert_drops(ip: &mut InterprocInfo, counts: &mut Counts, body: &mut Block, params: &[Param]) {
     let mut used: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
     alpha_rename_block(body, &mut used, &BTreeMap::new(), ip, &mut counts.names);
+    // Even scalar locals can shadow one another, so rename before skipping cleanup.
+    if scalar_body(body, params) {
+        return;
+    }
     ip.handles = Handles::of(body);
 
     let scope = (params.iter())
