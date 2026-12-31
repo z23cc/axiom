@@ -279,9 +279,7 @@ fn effects(body: &str) -> &str {
 /// condition. The interpreter runs them all.
 fn refuses(engine: &str, name: &str) -> bool {
     match name {
-        "insert row" | "a method of a part of a result" | "a row with a generic column" => {
-            engine != "interpreter"
-        }
+        "insert row" | "a row with a generic column" => engine != "interpreter",
         "the only column is a struct" => !["interpreter", "./llvm"].contains(&engine),
         // Wasm has no tables, and no vector of an enum or of a vector.
         "insert"
