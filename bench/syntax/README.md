@@ -24,14 +24,11 @@ not percentages of the language or its possible programs.
   prove the unrestricted claim.
 * execution.json adds 36 combinations. Each executable example here and in
   frontend.json has an independently specified integer answer. The interpreter
-  and JIT must each return it. Four specific JIT diagnostics are recorded as
-  unsupported. A wrong answer, crash, timeout or different error fails.
+  and JIT must each return it. Any refusal, wrong answer, crash or timeout fails.
 
-The initial 224 programs yielded 192 front-end accepts, 32 expected errors,
-29 proofs, 28 refutations and seven fallbacks. The latter include loop control,
-closure application, comptime and a strict occurrence bound. The interpreter
-matched all 127 executable cases. The JIT matched 123 and declined four
-involving error propagation, union dispatch or multi-field variant payloads.
+The 229 programs include 197 front-end accepts and 32 expected errors.
+The 64 contract cases require 32 proofs and 32 refutations. The interpreter
+and JIT each match all 131 executable cases.
 These samples were selected to exercise features, so they do not estimate
 success rates on other code. No native or Wasm execution is implied.
 
@@ -73,7 +70,7 @@ The extended corpus has 229 inputs. The closed arithmetic subset of
 at x = 5. It covers integer literals and checked addition, subtraction,
 multiplication, division and remainder, with all intermediates in
 0 through i64::MAX. Unsupported expressions retain the fallback.
-One of 64 contract cases remains inconclusive (strict filtered count bound). Except for an explicitly
+Except for an explicitly
 pinned unique witness, the runner checks the kind of failure, not the
 individual values in a solver model.
 

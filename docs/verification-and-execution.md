@@ -501,7 +501,7 @@ Declare an `extern fn` with the number types of its C prototype: `i32` for `int`
 
 ### What a container keeps
 
-An unannotated literal beginning with an `i64` value, such as `[-8]`, infers `Vec<i64>`. A bare `Vec.new()` can also infer this type when its first use is a direct `push` of an `i64` in the same block. Specify the element type when the first write happens in a branch or another function.
+An unannotated vector of integer literals with a negative element, such as `[0, -8]`, infers `Vec<i64>`. A bare `Vec.new()` can also infer this type when its first use is a direct `push` of an `i64` in the same block. Specify the element type when the first write happens in a branch or another function.
 
 For `Vec<Vec<u64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
 
@@ -560,4 +560,4 @@ The result is 2. If a task needs a message from the caller to finish, send it be
 
 ### Native code
 
-LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Clock`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.
+LLVM, ARM64 and x86_64 generate code from SSA. Functions outside the promoted subset use full SSA lowering, including nested aggregates, multi-register aggregate returns and guarded matches. Debug builds and unit tests verify full SSA after lowering and after each optimization pass, including for parallel workers.

@@ -10,12 +10,6 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-GAPS = {
-    "fail_payload_propagation": "cannot use `?` here",
-    "union_unit_variant": "does not know which type",
-    "union_named_payload": "supports up to 1 payload field",
-    "union_option_inference": "does not know which type",
-}
 
 
 def require(condition, detail):
@@ -121,17 +115,6 @@ def check(binary, path, case, row):
     for engine, flags in [("interpreter", []), ("jit", ["--jit"])]:
         proc = invoke("run", *flags)
         output = proc.stdout + proc.stderr
-        gap = GAPS.get(case["name"])
-        if (
-            flags
-            and proc.returncode == 1
-            and gap
-            and not proc.stdout
-            and proc.stderr.startswith("JIT error:")
-            and gap in proc.stderr
-        ):
-            row[engine] = "unsupported"
-            continue
         prefix = "⚡ [Axiom Native Zero-Disk JIT " if flags else "[Deterministic World "
         answer = re.fullmatch(re.escape(prefix) + r"[^\n]*\] => (\d+)\s*", proc.stdout)
         require(
