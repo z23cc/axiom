@@ -11,7 +11,7 @@ The rebuilt compiler runs `--verify-only` on its own source. This checks
 explicit contracts and rejects unproved preconditions at call sites. It does
 not prove correctness of functions without contracts.
 
-After nine examples run and the rejection and contract tests pass, the script
+After the examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -92,10 +92,12 @@ verifier proves four functions. The call to `ordered_pair` in `main` still
 requires a runtime check, so strict verification rejects the full example.
 The LLVM executable checks the precondition and returns 42.
 
-The LLVM typestate subset accepts straight-line transfers of immutable,
-named values with one `u64` field per state. A call consumes its argument
-with `take`. Copying the token or reading it after transfer is rejected.
-The ticket example proves both functions and returns 42.
+The LLVM typestate subset supports immutable named tokens with one field
+per state. The field can hold a `u64` or a record of `u64` fields. A call
+consumes its argument with `take`. Both branches of an `if` must agree on
+which tokens remain available at the join. Copying a token and reading it
+after transfer are rejected. The ticket example proves two functions.
+The transaction example proves six and checks both commit and rollback.
 
 ## Seed provenance
 

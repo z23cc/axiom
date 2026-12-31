@@ -71,6 +71,6 @@ fn broken(x: u64) -> u64
 fn main() -> u64 { broken(1) }
 AX
 
-for suite in pure ensures condition match invariants vec-param signed bulk struct enum literal-drop gpu-apply record-args vec-view generic nested-records if-values quantifiers ticket; do
+for suite in pure ensures condition match invariants vec-param signed bulk struct enum literal-drop gpu-apply record-args vec-view generic nested-records if-values quantifiers ticket transaction; do
     sh "bootstrap/tests/$suite.sh" "$compiler"
 done
