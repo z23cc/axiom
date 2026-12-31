@@ -5,11 +5,13 @@ use crate::check::Diagnostic;
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::item_name;
 use crate::frontend::workspace::{
-    parse_import_spec, LoadedWorkspace, Origins, SharedWorkspace, SourceFile, Sources, SOURCE,
+    parse_import_spec, IndexedFile, ItemRanges, LoadedWorkspace, Origins, SharedWorkspace,
+    SourceFile, Sources, SOURCE,
 };
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 /// The program around a file that a tool writes again. The tool changes the text of this file only,
@@ -261,7 +263,7 @@ impl SessionProgram {
         &self,
         entry: &str,
         files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
-        edits: &[Arc<SourceFile>],
+        edits: &[IndexedFile],
     ) -> Result<Self, String> {
         let ws = Sources::reload_parsed(entry, files, Some(&self.ws), edits)?;
         let names = Loaded::linked_names(&ws.files, &ws.merged);
@@ -270,10 +272,11 @@ impl SessionProgram {
 
     // File names need not match declared module names. Never edit the
     // linked tree: its identifiers and positions can belong to other files.
-    pub(super) fn original(&self, path: &str, text: &str) -> Option<&Module> {
+    pub(super) fn original(&self, path: &str, text: &str) -> Option<(&Module, &ItemRanges)> {
+        let ranges = self.ws.item_ranges.get(Path::new(path))?;
         self.ws.files.values().find_map(|file| {
             let (name, source, module) = file.as_ref();
-            (name == Path::new(path) && source == text).then_some(module)
+            (name == Path::new(path) && source == text).then_some((module, ranges))
         })
     }
 

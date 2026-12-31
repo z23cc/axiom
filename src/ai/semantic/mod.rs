@@ -207,16 +207,20 @@ fn validated(
     if let Some(groups) = independent_bodies(edits) {
         for (path, bodies) in groups {
             let text = files.get_mut(path).ok_or("missing edit target")?;
-            let original = before
+            let (original, ranges) = before
                 .original(path, text)
                 .ok_or("edit source does not match analysis")?;
-            let (updated, module) = crate::patch::replace_parsed_bodies(
+            let (updated, module, next_ranges) = crate::patch::replace_parsed_bodies(
                 text,
                 original.clone(),
+                ranges,
                 bodies,
                 edits.len() > 1,
             )?;
-            parsed.push(Arc::new((path.into(), updated.clone(), module)));
+            parsed.push((
+                Arc::new((path.into(), updated.clone(), module)),
+                next_ranges,
+            ));
             *text = Arc::new(updated);
         }
     } else {

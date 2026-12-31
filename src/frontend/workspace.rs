@@ -11,10 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) type SourceFile = (PathBuf, String, Module);
+pub(crate) type ItemRanges = Arc<[std::ops::Range<usize>]>;
+pub(crate) type IndexedFile = (Arc<SourceFile>, ItemRanges);
 type Files = BTreeMap<String, SourceFile>;
 
 #[derive(Debug)]
 pub(crate) struct SharedWorkspace {
+    pub item_ranges: BTreeMap<PathBuf, ItemRanges>,
     pub files: BTreeMap<String, Arc<SourceFile>>,
     pub aliases: BTreeMap<(String, String), String>,
     pub merged: Module,
@@ -172,7 +175,7 @@ impl SourceSet<'_> {
         entry: &str,
         files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
         previous: Option<&SharedWorkspace>,
-        edits: &[Arc<SourceFile>],
+        edits: &[IndexedFile],
     ) -> Result<SharedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
@@ -191,20 +194,26 @@ impl SourceSet<'_> {
         let mut loader = Loader::new(&sources, true);
         // Only the unlinked syntax belongs to a single file. Resolve imports
         // and rebuild the joined module even when the importer is unchanged.
-        for file in previous.into_iter().flat_map(|ws| ws.files.values()) {
-            let (path, text, _) = file.as_ref();
-            if sources.open.get(path).map(Cow::as_ref) == Some(text.as_str())
-                || path.starts_with("<stdlib>")
-            {
-                loader.parsed.insert(path, file);
+        if let Some(ws) = previous {
+            for file in ws.files.values() {
+                let (path, text, _) = file.as_ref();
+                if sources.open.get(path).map(Cow::as_ref) == Some(text.as_str())
+                    || path.starts_with("<stdlib>")
+                {
+                    loader.parsed.insert(path, file);
+                    if let Some(ranges) = ws.item_ranges.get(path) {
+                        loader.item_ranges.insert(path.clone(), Arc::clone(ranges));
+                    }
+                }
             }
         }
         // The edited files supply unlinked syntax only. Import resolution,
         // module names and reachability are still checked from the root.
-        for file in edits {
+        for (file, ranges) in edits {
             let (path, text, _) = file.as_ref();
             if sources.open.get(path).map(Cow::as_ref) == Some(text.as_str()) {
                 loader.parsed.insert(path, file);
+                loader.item_ranges.insert(path.clone(), Arc::clone(ranges));
             }
         }
         let name = loader.file(Path::new(entry))?;
@@ -376,6 +385,7 @@ fn same_namespace(old: &Module, new: &Module) -> bool {
 }
 
 struct Loader<'a> {
+    item_ranges: BTreeMap<PathBuf, ItemRanges>,
     sources: &'a SourceSet<'a>,
     parsed: BTreeMap<&'a Path, &'a Arc<SourceFile>>,
     /// The program was named by its entry file. That file can be a new version of a standard module.
@@ -392,6 +402,7 @@ impl<'a> Loader<'a> {
             sources,
             one_file,
             parsed: BTreeMap::new(),
+            item_ranges: BTreeMap::new(),
             visited: BTreeMap::new(),
             files: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -419,6 +430,7 @@ impl<'a> Loader<'a> {
         });
         let (merged, single_pass) = merge_files(&entry, &self.files, &self.aliases, reusable);
         SharedWorkspace {
+            item_ranges: self.item_ranges,
             single_pass,
             files: self.files,
             aliases: self.aliases,
@@ -459,7 +471,15 @@ impl<'a> Loader<'a> {
                 .sources
                 .read(fpath)
                 .map_err(|e| at(e, Span::default()))?;
-            let mut m = parse_module(&src).map_err(|e| {
+            let syntax = if self.sources.mode == SourceMode::Virtual {
+                crate::parser::parse_with_ranges(&src).map(|(module, ranges)| {
+                    self.item_ranges.insert(canon.clone(), ranges.into());
+                    module
+                })
+            } else {
+                parse_module(&src)
+            };
+            let mut m = syntax.map_err(|e| {
                 let place = if fpath == Path::new(SOURCE) {
                     String::new()
                 } else {

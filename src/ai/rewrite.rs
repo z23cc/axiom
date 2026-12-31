@@ -35,7 +35,9 @@ pub fn rewrite(old: &str, wanted: &Module) -> Result<String, String> {
 
 /// `new` if it is the program `wanted` and has every comment of `old`.
 pub fn accept(old: &str, new: String, wanted: &Module) -> Result<String, String> {
-    accept_parsed(old, new, wanted).map(|(text, _)| text)
+    let parsed = parse(&new)?;
+    check_edit(old, &new, &parsed, wanted)?;
+    Ok(new)
 }
 
 /// Only the tree parsed from the final text has the updated source positions.
@@ -43,20 +45,26 @@ pub(crate) fn accept_parsed(
     old: &str,
     new: String,
     wanted: &Module,
-) -> Result<(String, Module), String> {
-    let parsed = parse(&new)?;
-    if !fmt::same_program(&parsed, wanted) {
+) -> Result<(String, Module, crate::workspace::ItemRanges), String> {
+    let (parsed, ranges) = crate::parser::parse_with_ranges(&new).map_err(parse_error)?;
+    check_edit(old, &new, &parsed, wanted)?;
+    Ok((new, parsed, ranges.into()))
+}
+
+fn check_edit(old: &str, new: &str, parsed: &Module, wanted: &Module) -> Result<(), String> {
+    if !fmt::same_program(parsed, wanted) {
         return Err("the change cannot be written as an edit of the source text".into());
     }
-    keeps_parsed_comments(old, &new)?;
-    Ok((new, parsed))
+    keeps_parsed_comments(old, new)
 }
 
 fn parse(src: &str) -> Result<Module, String> {
-    parse_module(src).map_err(|e| {
-        let Span { line, col, .. } = e.span;
-        format!("parse error at {line}:{col}: {}", e.message)
-    })
+    parse_module(src).map_err(parse_error)
+}
+
+fn parse_error(e: crate::parser::ParseError) -> String {
+    let Span { line, col, .. } = e.span;
+    format!("parse error at {line}:{col}: {}", e.message)
 }
 
 /// Both texts have already parsed. Only tokenize again if the old text
@@ -101,19 +109,25 @@ impl<'a> Edits<'a> {
         })
     }
 
-    pub(crate) fn apply(mut self) -> Result<String, String> {
-        self.edits
-            .sort_by_key(|(range, _)| (range.start, range.end));
+    pub(crate) fn apply(self) -> Result<String, String> {
+        Self::apply_ranges(self.src, self.edits)
+    }
+
+    pub(crate) fn apply_ranges(
+        src: &str,
+        mut edits: Vec<(Range<usize>, String)>,
+    ) -> Result<String, String> {
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
         // Shorthand such as `let (a, b) = e` puts one place of the text into the tree twice.
-        self.edits.dedup();
-        let windows = self.src.contains("\r\n");
-        let mut out = String::with_capacity(self.src.len() + 64);
+        edits.dedup();
+        let windows = src.contains("\r\n");
+        let mut out = String::with_capacity(src.len() + 64);
         let mut at = 0;
-        for (range, text) in &self.edits {
+        for (range, text) in &edits {
             if range.start < at {
                 return Err("two changes overlap in the source text".into());
             }
-            out.push_str(&self.src[at..range.start]);
+            out.push_str(&src[at..range.start]);
             if windows {
                 out.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
             } else {
@@ -121,7 +135,7 @@ impl<'a> Edits<'a> {
             }
             at = range.end;
         }
-        out.push_str(&self.src[at..]);
+        out.push_str(&src[at..]);
         Ok(out)
     }
 

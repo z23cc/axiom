@@ -371,28 +371,33 @@ pub(super) fn replace_bodies(
     src: &str,
     bodies: BTreeMap<&str, impl AsRef<str>>,
 ) -> Result<String, String> {
-    replace_parsed_bodies(src, parse_source(src)?, bodies, true).map(|(text, _)| text)
+    let (module, ranges) = crate::parser::parse_with_ranges(src).map_err(source_error)?;
+    replace_parsed_bodies(src, module, &ranges, bodies, true).map(|(text, _, _)| text)
 }
 
 pub(super) fn replace_parsed_bodies(
     src: &str,
     mut wanted: Module,
+    ranges: &[std::ops::Range<usize>],
     mut bodies: BTreeMap<&str, impl AsRef<str>>,
     batch: bool,
-) -> Result<(String, Module), String> {
-    let mut edits = Edits::of(src)?;
-    for f in functions(&mut wanted) {
+) -> Result<(String, Module, crate::workspace::ItemRanges), String> {
+    let mut edits = Vec::with_capacity(bodies.len());
+    for (item, declaration) in wanted.items.iter_mut().zip(ranges) {
+        let Item::Fn(f) = item else { continue };
         let Some(text) = bodies.remove(f.name.as_str()) else {
             continue;
         };
         let text = text.as_ref();
         let body = replacement_body(text)?;
-        let range = edits.block_range(&f.body)?;
+        // A top-level function ends at its block's closing brace. The
+        // parser already excluded trailing comments and whitespace.
+        let range = f.body.span.start..declaration.end;
         // A comment added to another body must not mask a deletion here.
         if batch {
             crate::rewrite::keeps_parsed_comments(&src[range.clone()], text)?;
         }
-        edits.replace(range, text.trim());
+        edits.push((range, text.trim().to_owned()));
         f.body = body;
     }
     if let Some(name) = bodies.keys().next() {
@@ -401,16 +406,18 @@ pub(super) fn replace_parsed_bodies(
             wanted.name
         ));
     }
-    crate::rewrite::accept_parsed(src, edits.apply()?, &wanted)
+    crate::rewrite::accept_parsed(src, Edits::apply_ranges(src, edits)?, &wanted)
 }
 
 pub(super) fn parse_source(src: &str) -> Result<Module, String> {
-    parse_module(src).map_err(|e| {
-        format!(
-            "source parse error at {}:{}: {}",
-            e.span.line, e.span.col, e.message
-        )
-    })
+    parse_module(src).map_err(source_error)
+}
+
+fn source_error(e: crate::parser::ParseError) -> String {
+    format!(
+        "source parse error at {}:{}: {}",
+        e.span.line, e.span.col, e.message
+    )
 }
 
 /// The one item in `src`.
