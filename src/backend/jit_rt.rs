@@ -209,6 +209,7 @@ extern "C" {
         path: *const i8,
         body: *const i8,
     ) -> *const i8;
+    pub fn axiom_net_set_client_idle_ms(ms: u64);
 
     // Programmable Unified-Memory Tensor + Reverse-Mode Autograd
     pub fn axiom_tensor_zeros(rows: u64, cols: u64) -> *mut c_void;

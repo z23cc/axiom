@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,114 +59,6 @@ static ssize_t ax_send_some(int fd, const char* bytes, size_t n) {
     do sent = send(fd, bytes, n, flags);
     while (sent < 0 && errno == EINTR);
     return sent;
-}
-
-// Returns 0 if there is nothing to wait for any more.
-static int ax_socket_wait(int fd, short events) {
-    struct pollfd p = { .fd = fd, .events = events };
-    int n = 0;
-    ax_ws_enter_blocking();
-    while (n <= 0 && !ax_jit_io_ended()) {
-        n = poll(&p, 1, ax_jit_run() ? 50 : -1);
-        if (n < 0 && errno != EINTR) break;
-    }
-    ax_ws_leave_blocking();
-    return n > 0;
-}
-
-static int ax_send_all(int fd, const char* bytes, size_t n) {
-    while (n) {
-        ssize_t sent = ax_send_some(fd, bytes, n);
-        if (sent < 0) {
-            if ((errno == EAGAIN || errno == EWOULDBLOCK) && ax_socket_wait(fd, POLLOUT)) continue;
-            return 0;
-        }
-        bytes += sent;
-        n -= (size_t)sent;
-    }
-    return 1;
-}
-
-static int ax_connect(const char* host, uint64_t port) {
-    int fd = ax_socket(socket(AF_INET, SOCK_STREAM, 0));
-    if (fd < 0) return -1;
-    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return fd;
-    int error = errno;
-    socklen_t size = sizeof(error);
-    if ((error == EINPROGRESS || error == EINTR) && ax_socket_wait(fd, POLLOUT)
-        && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0) return fd;
-    close(fd);
-    return -1;
-}
-
-static const char* ax_http_fetch(const char* method, const char* host, uint64_t port, const char* path,
-                                 const char* length, const char* body) {
-    static const char format[] = "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n";
-    if (!host || !path || port == 0 || port > 65535) return "";
-    int head = snprintf(NULL, 0, format, method, path, host, length);
-    if (head < 0) return "";
-    // One piece, because some small servers expect a request from a single read.
-    size_t size = (size_t)head + strlen(body);
-    char* req = malloc(size + 1);
-    if (!req) return "";
-    snprintf(req, (size_t)head + 1, format, method, path, host, length);
-    memcpy(req + head, body, size - (size_t)head);
-    int fd = ax_connect(host, port);
-    // A server can refuse a request before it has read all of it. The reply says why.
-    if (fd >= 0) ax_send_all(fd, req, size);
-    free(req);
-    if (fd < 0) {
-        ax_jit_propagate_fault();
-        return "";
-    }
-    size_t cap = 4096, len = 0;
-    char* buf = malloc(cap);
-    while (buf) {
-        if (len + 1024 >= cap) {
-            char* grown = realloc(buf, cap *= 2);
-            if (!grown) {
-                free(buf);
-                buf = NULL;
-                break;
-            }
-            buf = grown;
-        }
-        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
-        if (n > 0) len += (size_t)n;
-        else if (n == 0) break;
-        else if (errno == EINTR) continue;
-        else if ((errno != EAGAIN && errno != EWOULDBLOCK) || !ax_socket_wait(fd, POLLIN)) break;
-    }
-    close(fd);
-    if (ax_jit_has_fault()) {
-        free(buf);
-        ax_jit_propagate_fault();
-    }
-    if (!buf) return "";
-    buf[len] = '\0';
-    const char* sep = strstr(buf, "\r\n\r\n");
-    if (sep) {
-        char* out = ax_strdup(sep + 4);
-        free(buf);
-        return out ? out : "";
-    }
-    return buf;
-}
-
-const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path) {
-    (void)ctx;
-    return ax_http_fetch("GET", host, port, path, "", "");
-}
-
-const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body) {
-    (void)ctx;
-    char length[48];
-    snprintf(length, sizeof(length), "Content-Length: %zu\r\n", strlen(body ? body : ""));
-    return ax_http_fetch("POST", host, port, path, length, body ? body : "");
 }
 
 // === HttpRouter: the routes ===
@@ -314,7 +207,7 @@ enum {
     AX_TCP_BACKLOG = 1024 * 1024,
     AX_TCP_EVENTS = 128,
     AX_TCP_FLUSH_MS = 1000,
-    // An HTTP client that moves no byte for so long is gone.
+    // An HTTP peer that moves no byte for so long is gone.
     AX_HTTP_IDLE_MS = 30 * 1000,
     // How long a refused client can go on sending before it is cut off.
     AX_HTTP_LINGER_MS = 2000,
@@ -889,6 +782,58 @@ typedef struct {
 
 static int ax_http_token_char(char c) { return ax_name_char(c) || (c && strchr("!#$%&'*+-.^`|~", c)); }
 
+// Looks from `*scanned` on for the empty line that ends a head. Then `*head` is the size of the head.
+// Returns 0 if a line is broken.
+static int ax_http_find_head(const char* in, size_t len, size_t* scanned, size_t* head) {
+    for (; *scanned < len && !*head; ++*scanned) {
+        size_t i = *scanned;
+        if (!in[i]) return 0;
+        if (in[i] != '\n') continue;
+        if (i == 0 || in[i - 1] != '\r') return 0;
+        if (i > 1 && in[i - 2] == '\n') *head = i + 1;
+    }
+    return 1;
+}
+
+typedef struct {
+    size_t length;
+    int has_length, coded, expects;
+    int chunked;  // `coded`, and in no other way.
+} AxHttpFields;
+
+// Reads the lines after the first one, up to the empty line that `ax_http_find_head` found. Returns 0
+// if one of them is broken.
+static int ax_http_read_fields(const char* line, AxHttpFields* f) {
+    *f = (AxHttpFields){ 0 };
+    for (const char* end; strncmp(line, "\r\n", 2) != 0; line = end + 2) {
+        end = strstr(line, "\r\n");
+        size_t name = 0;
+        while (ax_http_token_char(line[name])) name++;
+        if (!name || line[name] != ':') return 0;
+        const char *value = line + name + 1, *value_end = end;
+        while (*value == ' ' || *value == '\t') value++;
+        while (value_end > value && (value_end[-1] == ' ' || value_end[-1] == '\t')) value_end--;
+        if (name == 14 && strncasecmp(line, "Content-Length", name) == 0) {
+            size_t n = 0;
+            if (value == value_end) return 0;
+            for (; value < value_end; value++) {
+                if (*value < '0' || *value > '9') return 0;
+                // Larger ones are all the same: too large.
+                if (n <= AX_HTTP_BODY) n = n * 10 + (size_t)(*value - '0');
+            }
+            if (f->has_length && n != f->length) return 0;
+            f->has_length = 1;
+            f->length = n;
+        } else if (name == 17 && strncasecmp(line, "Transfer-Encoding", name) == 0) {
+            f->chunked = !f->coded && value_end - value == 7 && strncasecmp(value, "chunked", 7) == 0;
+            f->coded = 1;
+        } else if (name == 6 && strncasecmp(line, "Expect", name) == 0) {
+            f->expects = value_end - value == 12 && strncasecmp(value, "100-continue", 12) == 0;
+        }
+    }
+    return !(f->coded && f->has_length);
+}
+
 // Reads the head, which is complete and has no zero byte. Returns the status if it is refused.
 static const char* ax_http_parse_head(AxTcpConn* c) {
     static const char bad[] = "400 Bad Request";
@@ -899,38 +844,13 @@ static const char* ax_http_parse_head(AxTcpConn* c) {
     if (strncmp(target_end, " HTTP/1.", 8) != 0 || target_end[8] < '0' || target_end[8] > '9'
         || strncmp(target_end + 9, "\r\n", 2) != 0) return bad;
 
-    int has_length = 0, coded = 0, expects = 0;
-    size_t length = 0;
-    for (char *line = target_end + 11, *end; strncmp(line, "\r\n", 2) != 0; line = end + 2) {
-        end = strstr(line, "\r\n");
-        size_t name = 0;
-        while (ax_http_token_char(line[name])) name++;
-        if (!name || line[name] != ':') return bad;
-        char *value = line + name + 1, *value_end = end;
-        while (*value == ' ' || *value == '\t') value++;
-        while (value_end > value && (value_end[-1] == ' ' || value_end[-1] == '\t')) value_end--;
-        if (name == 14 && strncasecmp(line, "Content-Length", name) == 0) {
-            size_t n = 0;
-            if (value == value_end) return bad;
-            for (; value < value_end; value++) {
-                if (*value < '0' || *value > '9') return bad;
-                // Larger ones are all the same: too large.
-                if (n <= AX_HTTP_BODY) n = n * 10 + (size_t)(*value - '0');
-            }
-            if (has_length && n != length) return bad;
-            has_length = 1;
-            length = n;
-        } else if (name == 17 && strncasecmp(line, "Transfer-Encoding", name) == 0) {
-            coded = 1;
-        } else if (name == 6 && strncasecmp(line, "Expect", name) == 0) {
-            expects = value_end - value == 12 && strncasecmp(value, "100-continue", 12) == 0;
-        }
-    }
-    if (coded) return has_length ? bad : "501 Not Implemented";
-    if (length > AX_HTTP_BODY) return "413 Content Too Large";
+    AxHttpFields f;
+    if (!ax_http_read_fields(target_end + 11, &f)) return bad;
+    if (f.coded) return "501 Not Implemented";
+    if (f.length > AX_HTTP_BODY) return "413 Content Too Large";
     *method_end = *target_end = '\0';
-    c->size = c->head + length;
-    c->continued = !expects;
+    c->size = c->head + f.length;
+    c->continued = !f.expects;
     return NULL;
 }
 
@@ -944,13 +864,7 @@ static const char* ax_http_parse(AxTcpConn* c) {
         size_t method = 0;
         while (method < c->in_len && ax_http_token_char(in[method])) method++;
         if (method > 32 || (method < c->in_len && (!method || in[method] != ' '))) return bad;
-        for (; c->scanned < c->in_len && !c->head; c->scanned++) {
-            size_t i = c->scanned;
-            if (!in[i]) return bad;
-            if (in[i] != '\n') continue;
-            if (in[i - 1] != '\r') return bad;
-            if (in[i - 2] == '\n') c->head = i + 1;
-        }
+        if (!ax_http_find_head(in, c->in_len, &c->scanned, &c->head)) return bad;
         size_t line = c->in_len < AX_HTTP_LINE ? c->in_len : AX_HTTP_LINE;
         if (line == AX_HTTP_LINE && !memchr(in, '\n', line)) return "414 URI Too Long";
         if ((c->head ? c->head : c->in_len) > AX_HTTP_HEAD) return "431 Request Header Fields Too Large";
@@ -1221,4 +1135,300 @@ uint64_t axiom_http_router_serve(void* router, uint64_t port) {
 
 uint64_t axiom_http_router_serve_async(void* router, uint64_t port) {
     return router ? ax_http_start(router, NULL, port, 0) : 0;
+}
+
+// === HTTP client ===
+// A request that fails gives "", and one line on stderr says why. The line has no query, because that
+// can hold a secret. Only a reply that is there from the first byte to the last is one.
+
+static __thread uint64_t tl_http_idle_ms = AX_HTTP_IDLE_MS;
+
+// For tests of the runtime. It holds for the requests of this thread.
+void axiom_net_set_client_idle_ms(uint64_t ms) { tl_http_idle_ms = ms ? ms : AX_HTTP_IDLE_MS; }
+
+typedef struct {
+    int fd;
+    int ended;      // The JIT invocation ends, and nobody wants the reply any more.
+    char why[160];  // Empty until the request has failed.
+
+    char* in;       // A zero follows the bytes that are here.
+    size_t len, cap;
+    size_t scanned;
+    size_t head;    // 0 until the whole head is here.
+    size_t extra;   // Bytes of other heads before it, and of what the chunks have besides their data.
+    int cut;        // The server took only a part of the request.
+    AxHttpFields fields;
+    // The body is from `head` to `end`. In a chunked one the bytes after that are still coded.
+    size_t end;
+    int last_chunk;
+} AxHttpCall;
+
+__attribute__((format(printf, 2, 3)))
+static int ax_http_fail(AxHttpCall* c, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(c->why, sizeof(c->why), format, args);
+    va_end(args);
+    return 0;
+}
+
+static int ax_http_fail_part(AxHttpCall* c, const char* reason) {
+    static const char part[] = "the reply is not complete";
+    size_t got = c->end - c->head;
+    if (!c->head) return ax_http_fail(c, "%s: got %zu bytes and not the end of its head%s", part, c->len, reason);
+    if (c->fields.has_length)
+        return ax_http_fail(c, "%s: got %zu of %zu bytes%s", part, got, c->fields.length, reason);
+    if (c->fields.coded) return ax_http_fail(c, "%s: got %zu bytes and not the last chunk%s", part, got, reason);
+    return ax_http_fail(c, "%s: got %zu bytes%s", part, got, reason);
+}
+
+static int ax_http_fail_size(AxHttpCall* c) {
+    return ax_http_fail(c, "the reply is too large: more than %d MiB", AX_HTTP_BODY / (1024 * 1024));
+}
+
+static int ax_http_fail_extra(AxHttpCall* c) {
+    return ax_http_fail(c, "the reply is too large: more than %d KiB besides its body", AX_HTTP_HEAD / 1024);
+}
+
+// "connection refused", as part of a sentence.
+static const char* ax_http_error(int error, char* text, size_t size) {
+    snprintf(text, size, "%s", strerror(error));
+    if (text[0] >= 'A' && text[0] <= 'Z') text[0] = (char)(text[0] - 'A' + 'a');
+    return text;
+}
+
+// Waits until the socket is ready. Otherwise it returns 0, and the request is over.
+static int ax_http_wait(AxHttpCall* c, short events) {
+    struct pollfd p = { .fd = c->fd, .events = events };
+    uint64_t now = ax_now_ms(), until = now + tl_http_idle_ms;
+    int n = 0;
+    ax_ws_enter_blocking();
+    while (!(c->ended = ax_jit_io_ended()) && now < until) {
+        int left = (int)(until - now);
+        n = poll(&p, 1, ax_jit_run() && left > 50 ? 50 : left);
+        if (n > 0 || (n < 0 && errno != EINTR)) break;
+        now = ax_now_ms();
+    }
+    ax_ws_leave_blocking();
+    if (n > 0) return 1;
+    if (c->ended) return 0;
+    return ax_http_fail(c, "no byte for %g s", (double)tl_http_idle_ms / 1000);
+}
+
+static int ax_http_connect(AxHttpCall* c, const char* host, uint64_t port) {
+    char text[96];
+    int error = EADDRNOTAVAIL;
+    if (port && port <= 65535) {
+        c->fd = ax_socket(socket(AF_INET, SOCK_STREAM, 0));
+        struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+        if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (c->fd >= 0 && connect(c->fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return 1;
+        error = errno;
+        socklen_t size = sizeof(error);
+        if (c->fd >= 0 && (error == EINPROGRESS || error == EINTR)) {
+            if (!ax_http_wait(c, POLLOUT)) {
+                if (!c->ended) ax_http_fail(c, "cannot connect: no answer for %g s", (double)tl_http_idle_ms / 1000);
+                return 0;
+            }
+            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) error = errno;
+            if (!error) return 1;
+        }
+    }
+    return ax_http_fail(c, "cannot connect: %s", ax_http_error(error, text, sizeof(text)));
+}
+
+// A server can refuse a request before it has read all of it, and then the reply says why. So a
+// connection that takes no more bytes is not a failure yet.
+static int ax_http_send(AxHttpCall* c, const char* bytes, size_t n) {
+    while (n) {
+        ssize_t sent = ax_send_some(c->fd, bytes, n);
+        if (sent < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return c->cut = 1;
+            if (!ax_http_wait(c, POLLOUT)) return 0;
+            continue;
+        }
+        bytes += sent;
+        n -= (size_t)sent;
+    }
+    return 1;
+}
+
+// Finds the end of the head and reads it. Returns whether the reply can go on.
+static int ax_http_read_head(AxHttpCall* c) {
+    static const char broken[] = "the reply is not complete: its head is broken";
+    for (;;) {
+        if (!ax_http_find_head(c->in, c->len, &c->scanned, &c->head)) return ax_http_fail(c, broken);
+        if (c->extra + (c->head ? c->head : c->len) > AX_HTTP_HEAD) return ax_http_fail_extra(c);
+        if (!c->head) return 1;
+        const char *line = c->in, *status = line + 9;
+        if (strncmp(line, "HTTP/1.", 7) != 0 || line[7] < '0' || line[7] > '9' || line[8] != ' '
+            || strspn(status, "0123456789") != 3 || (status[3] != ' ' && status[3] != '\r')
+            || !ax_http_read_fields(strchr(status, '\n') + 1, &c->fields)) return ax_http_fail(c, broken);
+        if (*status != '1') {
+            c->end = c->head;
+            if (strncmp(status, "204", 3) == 0 || strncmp(status, "304", 3) == 0)
+                c->fields = (AxHttpFields){ .has_length = 1 };
+            if (c->fields.coded && !c->fields.chunked)
+                return ax_http_fail(c, "the reply has a transfer encoding that is not chunked");
+            return c->fields.length <= AX_HTTP_BODY || ax_http_fail_size(c);
+        }
+        // Before the reply there can be others that only say that it will come. Nobody asked for 101.
+        if (strncmp(status, "101", 3) == 0) return ax_http_fail(c, broken);
+        c->extra += c->head;
+        c->len -= c->head;
+        memmove(c->in, c->in + c->head, c->len + 1);
+        c->head = c->scanned = 0;
+        c->fields = (AxHttpFields){ 0 };
+    }
+}
+
+// Moves the bytes of the chunks that are here to the end of the body. Returns 1 after the last chunk.
+static int ax_http_read_chunks(AxHttpCall* c) {
+    static const char broken[] = "the reply is not complete: a chunk is broken";
+    size_t next = c->end;
+    int done = 0;
+    while (!done) {
+        const char* line = c->in + next;
+        const char* line_end = memchr(line, '\n', c->len - next);
+        size_t here = line_end ? (size_t)(line_end + 1 - line) : c->len - next;
+        if (here > AX_HTTP_LINE) return ax_http_fail(c, broken);
+        if (!line_end) break;
+        if (here < 2 || line_end[-1] != '\r') return ax_http_fail(c, broken);
+        size_t size = 0, digits = 0;
+        if (c->last_chunk) {
+            done = here == 2;
+        } else {
+            digits = strspn(line, "0123456789abcdefABCDEF");
+            for (size_t i = 0; i < digits && size <= AX_HTTP_BODY; i++) {
+                size = size * 16 + (size_t)(line[i] <= '9' ? line[i] - '0' : (line[i] | 32) - 'a' + 10);
+            }
+            // The line has the size, or the size and an extension.
+            if (!digits || (digits + 2 != here && (!line[digits] || !strchr(" \t;", line[digits]))))
+                return ax_http_fail(c, broken);
+            if (size > AX_HTTP_BODY - (c->end - c->head)) return ax_http_fail_size(c);
+            if (size) {
+                if (c->len - next - here < size + 2) break;
+                if (memcmp(line + here + size, "\r\n", 2) != 0) return ax_http_fail(c, broken);
+                memmove(c->in + c->end, line + here, size);
+                c->end += size;
+                next += size + 2;
+            } else {
+                c->last_chunk = 1;
+            }
+        }
+        next += here;
+        c->extra += here - 2 - (digits < 16 ? digits : 16);
+        if (c->extra > AX_HTTP_HEAD) return ax_http_fail_extra(c);
+    }
+    memmove(c->in + c->end, c->in + next, c->len - next + 1);
+    c->len -= next - c->end;
+    return done;
+}
+
+// Looks at the bytes that are here. Returns whether the reply is complete.
+static int ax_http_read(AxHttpCall* c) {
+    if (!c->head && (!ax_http_read_head(c) || !c->head)) return 0;
+    if (c->fields.coded) return ax_http_read_chunks(c);
+    c->end = c->len;
+    if (c->fields.has_length && c->end - c->head > c->fields.length) c->end = c->head + c->fields.length;
+    if (c->end - c->head > AX_HTTP_BODY) return ax_http_fail_size(c);
+    return c->fields.has_length && c->end - c->head == c->fields.length;
+}
+
+static int ax_http_receive(AxHttpCall* c) {
+    for (;;) {
+        if (c->cap - c->len <= AX_TCP_CHUNK) {
+            size_t cap = c->cap ? c->cap * 2 : 2 * AX_TCP_CHUNK;
+            char* in = realloc(c->in, cap);
+            if (!in) return ax_http_fail(c, "no memory for the reply");
+            c->in = in;
+            c->cap = cap;
+        }
+        ssize_t n = recv(c->fd, c->in + c->len, AX_TCP_CHUNK, 0);
+        if (n > 0) {
+            c->len += (size_t)n;
+            c->in[c->len] = '\0';
+            if (ax_http_read(c)) return 1;
+            if (c->why[0]) return 0;
+        } else if (n == 0) {
+            // Without a length the reply ends with the connection, unless that was reset. Linux tells
+            // only the first call that comes, and that can be the one that sends.
+            if (c->head && !c->fields.has_length && !c->fields.coded && !c->cut) return 1;
+            return ax_http_fail_part(c, c->cut ? ", and the server did not take the whole request" : "");
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (!ax_http_wait(c, POLLIN)) return 0;
+        } else if (errno != EINTR) {
+            char text[64] = ", ";
+            ax_http_error(errno, text + 2, sizeof(text) - 2);
+            return ax_http_fail_part(c, text);
+        }
+    }
+}
+
+// Prints a host or a path without what can be a secret: the query, and in `http://user:key@host/` what
+// is before the `@`. A character that could end the line is a `?`.
+static void ax_http_print(const char* s) {
+    const char* end = s + strcspn(s, "?#");
+    for (const char* p = s; *s != '/' && p < end; p++) {
+        if (*p == '@') s = p + 1;
+    }
+    for (; s < end; s++) fputc((unsigned char)*s < 32 || *s == 127 ? '?' : *s, stderr);
+}
+
+static const char* ax_http_fetch(const char* method, const char* host, uint64_t port, const char* path,
+                                 const char* length, const char* body) {
+    static const char format[] = "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n";
+    if (!host || !path) return "";
+    AxHttpCall c = { .fd = -1 };
+    // One piece, because some small servers expect a request from a single read.
+    int fits = snprintf(NULL, 0, format, method, path, host, length);
+    size_t head = fits < 0 ? 0 : (size_t)fits, size = head + strlen(body);
+    char* request = fits < 0 ? NULL : malloc(size + 1);
+    char* reply = NULL;
+    if (request) {
+        snprintf(request, head + 1, format, method, path, host, length);
+        memcpy(request + head, body, size - head);
+        if (ax_http_connect(&c, host, port) && ax_http_send(&c, request, size) && ax_http_receive(&c)) {
+            // The program gets a C string, and would see only a part of this body.
+            if (memchr(c.in + c.head, 0, c.end - c.head)) {
+                ax_http_fail(&c, "the reply has a zero byte");
+            } else {
+                c.in[c.end] = '\0';
+                reply = ax_strdup(c.in + c.head);
+                if (!reply) ax_http_fail(&c, "no memory for the reply");
+            }
+        }
+    } else {
+        ax_http_fail(&c, "no memory for the request");
+    }
+    if (c.fd >= 0) close(c.fd);
+    free(request);
+    free(c.in);
+    if (ax_jit_has_fault()) {
+        free(reply);
+        ax_jit_propagate_fault();
+    }
+    if (reply) return reply;
+    if (c.why[0]) {
+        flockfile(stderr);
+        fprintf(stderr, "Net.http_%s ", strcmp(method, "GET") == 0 ? "get" : "post");
+        ax_http_print(host);
+        fprintf(stderr, ":%llu%s", (unsigned long long)port, *path == '/' ? "" : "/");
+        ax_http_print(path);
+        fprintf(stderr, ": %s\n", c.why);
+        funlockfile(stderr);
+    }
+    return "";
+}
+
+const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path) {
+    (void)ctx;
+    return ax_http_fetch("GET", host, port, path, "", "");
+}
+
+const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body) {
+    (void)ctx;
+    char length[48];
+    snprintf(length, sizeof(length), "Content-Length: %zu\r\n", strlen(body ? body : ""));
+    return ax_http_fetch("POST", host, port, path, length, body ? body : "");
 }

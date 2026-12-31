@@ -99,6 +99,10 @@ For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and 
 
 An arithmetic fault, a failed assertion, a declared `fail` or an index out of bounds ends the program. The native JIT returns the fault to its caller after joining child tasks, so `axiom test --jit`, the daemon and the MCP server report it and go on. `run --jit` prints it as an error and exits with code 1. On a fault the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries print the fault on standard error and exit with code 101 for arithmetic and tables and 102 for the others. WebAssembly traps.
 
+### Failed HTTP requests
+
+`Net.http_get` and `Net.http_post` return the body of the reply, whatever its status is. A request that fails returns `""` and prints one line on standard error, such as `Net.http_get 127.0.0.1:8080/x: cannot connect: connection refused`. The line has no query. It fails if there is no connection, if no byte moves for 30 seconds, if the reply is not complete, or if its body has more than 16 MiB or a zero byte.
+
 ### Programs in a server
 
 `axiom mcp`, `axiom daemon` and `axiom studio` do their work in a process of its own. A program may run for 3 seconds, a whole request may take 120 seconds, and both may use 4 GiB of memory. An MCP tool that writes files has no time limit. A program that breaks a limit or crashes gives an error, and the server goes on without its caches. The first 64 KiB of the output come back as data: as a second text block in MCP, and as `output` in the daemon and the studio. Use `axiom run` for a program that needs more.
