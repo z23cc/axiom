@@ -313,6 +313,20 @@ across builds and rounds. The generated functions have no contracts or
 business tests. These timings measure source edits and session validation,
 not solver throughput.
 
+### Compare pattern checks during edits
+
+```sh
+python3 -B bench/performance/session_patterns.py /tmp/axiom-before /tmp/axiom-after --functions 128 --rounds 8 --edits 8
+```
+
+Each round alternates rejected and accepted changes to one function beside
+128 unchanged functions matching an optional value. Each build first checks
+every distinct candidate with `check --no-cache`. A rejected edit must produce
+`PATTERN_SHADOW` in the cold check and leave the draft unchanged. The driver
+alternates binary order and compares patch replies and the final commit.
+It reports median milliseconds per patch, including stdio and excluding cold
+checks, draft reads and publication. Use the same build profile for both binaries.
+
 ### Compare edits and dependency queries
 
 Use two binaries built with the same Cargo profile.

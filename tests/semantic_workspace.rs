@@ -259,3 +259,27 @@ fn racing_stale_writers_preserve_every_edit_and_respect_the_guard() {
     assert_eq!(final_head.revision(), 9);
     assert_eq!(final_head.source(), source.replace("{ 0 }", "{ 1 }"));
 }
+
+#[test]
+fn shadowed_pattern_keeps_the_last_valid_draft_and_allows_retry() {
+    let ws = Workspace::new(
+        "module app\nfn value(x: u64) -> Option<u64> { Some(x) }\nfn total(n: u64) -> u64 { n }\n"
+            .into(),
+    )
+    .unwrap();
+    let mut tx = edit(&ws, "total", "{ match n { let m => m } }");
+    let preview = ws.preview(&tx).unwrap();
+    let error = tx
+        .patch(replace("total", "{ match n { let n => n } }"))
+        .unwrap_err();
+    assert!(error.contains("Tier 0"), "{error}");
+    assert_eq!(ws.preview(&tx).unwrap().files(), preview.files());
+    assert_eq!(ws.snapshot().revision(), 0);
+
+    let body = "{ match value(n) { Some(v) => v, None => 0 } }";
+    tx.patch(replace("total", body)).unwrap();
+    let head = ws.commit(tx).unwrap();
+    assert_eq!(head.revision(), 1);
+    assert!(head.source().contains(body));
+    Workspace::new(head.source().into()).unwrap();
+}
