@@ -3,6 +3,7 @@ use crate::frontend::manifest::Manifest;
 use crate::frontend::namespaces::{merge_files, Names};
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,8 +87,8 @@ enum SourceMode {
 
 /// Open documents, optionally backed by disk, or a closed virtual file set.
 #[derive(Debug, Default, Clone)]
-pub struct Sources {
-    open: BTreeMap<PathBuf, String>,
+pub struct SourceSet<'src> {
+    open: BTreeMap<PathBuf, Cow<'src, str>>,
     mode: SourceMode,
 }
 
@@ -104,7 +105,10 @@ pub fn canonical(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-impl Sources {
+/// Disk and editor sources own their text. Virtual reloads borrow it for one load.
+pub type Sources = SourceSet<'static>;
+
+impl SourceSet<'_> {
     pub fn disk() -> Self {
         Sources {
             open: BTreeMap::new(),
@@ -124,7 +128,7 @@ impl Sources {
     }
 
     pub fn insert(&mut self, path: &Path, text: String) {
-        self.open.insert(self.key(path), text);
+        self.open.insert(self.key(path), Cow::Owned(text));
     }
 
     pub fn is_file(&self, path: &Path) -> bool {
@@ -133,7 +137,7 @@ impl Sources {
 
     pub fn read(&self, path: &Path) -> Result<String, String> {
         if let Some(text) = self.open.get(&self.key(path)) {
-            return Ok(text.clone());
+            return Ok(text.as_ref().to_owned());
         }
         if self.mode != SourceMode::Disk {
             return Err(format!("no source for '{}'", path.display()));
@@ -165,20 +169,24 @@ impl Sources {
         if !files.contains_key(entry) {
             return Err(format!("virtual entry '{entry}' is missing"));
         }
-        let mut sources = Sources {
+        let mut sources = SourceSet {
             open: BTreeMap::new(),
             mode: SourceMode::Virtual,
         };
         for (path, text) in files {
             validate_virtual_path(path)?;
-            sources.open.insert(PathBuf::from(path), text.clone());
+            sources
+                .open
+                .insert(PathBuf::from(path), Cow::Borrowed(text.as_str()));
         }
         let mut loader = Loader::new(&sources, true);
         // Only the unlinked syntax belongs to a single file. Resolve imports
         // and rebuild the joined module even when the importer is unchanged.
         for file in previous.into_iter().flat_map(|ws| ws.files.values()) {
             let (path, text, _) = file.as_ref();
-            if sources.open.get(path) == Some(text) || path.starts_with("<stdlib>") {
+            if sources.open.get(path).map(Cow::as_ref) == Some(text.as_str())
+                || path.starts_with("<stdlib>")
+            {
                 loader.parsed.insert(path, file);
             }
         }
@@ -351,7 +359,7 @@ fn same_namespace(old: &Module, new: &Module) -> bool {
 }
 
 struct Loader<'a> {
-    sources: &'a Sources,
+    sources: &'a SourceSet<'a>,
     parsed: BTreeMap<&'a Path, &'a Arc<SourceFile>>,
     /// The program was named by its entry file. That file can be a new version of a standard module.
     one_file: bool,
@@ -362,7 +370,7 @@ struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    fn new(sources: &'a Sources, one_file: bool) -> Self {
+    fn new(sources: &'a SourceSet<'a>, one_file: bool) -> Self {
         Self {
             sources,
             one_file,
