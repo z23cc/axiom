@@ -6,6 +6,7 @@
 //! into single zero-copy Metal compute kernels (`map_gpu` fusion + `map_reduce_sum_gpu`).
 
 use crate::ast::*;
+use crate::opt::drop_pass::is_element_drop;
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::effects::root_var;
 use crate::verify::solver;
@@ -1216,6 +1217,11 @@ pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars
         }
         Expr::Call { callee, args, .. } => {
             mutated.called(callee, args);
+            if let (true, Some(of)) = (is_element_drop(callee), args.first()) {
+                root_var(&of.expr)
+                    .into_iter()
+                    .for_each(|name| mutated.changed_in_place(name));
+            }
             collect_args_mutated_vars(args, mutated);
         }
         Expr::Binary { lhs, rhs, .. } => {

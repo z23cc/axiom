@@ -12,6 +12,7 @@ mod shares;
 mod views;
 
 pub(crate) use desugar::rename_free;
+pub(crate) use elements::is_element_drop;
 
 use collect::*;
 use desugar::*;

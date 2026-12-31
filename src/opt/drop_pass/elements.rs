@@ -92,6 +92,13 @@ pub(super) fn parts_fn(action: &str, name: &str) -> String {
     format!("{PARTS}{action}_{name}")
 }
 
+/// Whether `callee` drops elements of its first argument, or takes them out. The first argument is a
+/// handle, so nothing at the call tells that it changes.
+pub(crate) fn is_element_drop(callee: &str) -> bool {
+    let nth = callee.strip_prefix("__ax_drop_glue_");
+    nth.is_some_and(|nth| nth.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Other passes know the drop of a value by the start of this prefix.
 const PARTS: &str = "__ax_drop_glue_0";
 
