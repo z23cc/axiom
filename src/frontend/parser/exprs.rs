@@ -38,29 +38,35 @@ impl Parser {
     }
 
     /// Parses an expression of the operators that bind at least as tightly as `min`.
-    fn parse_binary(&mut self, min: u8, previous: &mut Option<BinOp>) -> Result<Expr, ParseError> {
+    fn parse_binary(&mut self, min: u8, group: &mut Option<BinOp>) -> Result<Expr, ParseError> {
         let outer = std::mem::take(&mut self.height);
         let mut lhs = self.parse_unary()?;
         while let Some(op) = binary_op(&self.peek().kind).filter(|op| op.level() >= min) {
             // Precedence recursion shares a chain. Parentheses start a new parse_expr.
             if matches!(op, BinOp::And | BinOp::Or) {
-                *previous = None;
-            } else if let Some(first) = previous.replace(op) {
-                let bitwise = |op| {
-                    matches!(
-                        op,
-                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
-                    )
-                };
-                if bitwise(first) != bitwise(op) {
-                    return Err(ParseError {
-                        span: self.peek().span,
-                        message: format!("use parentheses to group '{}' and '{}' when mixing bitwise and arithmetic or comparison operators", first.as_str(), op.as_str()),
-                    });
+                *group = None;
+            } else {
+                if let Some(first) = *group {
+                    if first.is_comparison() && op.is_comparison() {
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: format!("chained comparisons '{}' and '{}': join separate comparisons with '&&' or use parentheses to compare a boolean result", first.as_str(), op.as_str()),
+                        });
+                    }
+                    if first != op && (first.is_bitwise() || op.is_bitwise()) {
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: format!("use parentheses to group '{}' and '{}' when mixing a bitwise operator with another operator", first.as_str(), op.as_str()),
+                        });
+                    }
+                }
+                // Keep the comparison across arithmetic in its right operand.
+                if group.is_none() || op.is_comparison() {
+                    *group = Some(op);
                 }
             }
             self.bump();
-            let rhs = self.parse_binary(op.level() + 1, previous)?;
+            let rhs = self.parse_binary(op.level() + 1, group)?;
             self.grow()?;
             let span = lhs.span();
             lhs = Expr::Binary {

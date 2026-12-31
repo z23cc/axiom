@@ -1284,3 +1284,20 @@ fn workspace_tools_write_only_files_of_their_folder() {
     }
     assert_none(faults);
 }
+
+#[test]
+fn vector_bounds_advice_is_a_valid_precondition() {
+    let src = "module m\nfn get(v: Vec<u64>, i: u64) -> u64 ensures |r| { r >= 0 } { v[i] }\n";
+    let folder = Folder::new(&[("m.ax", src)]);
+    let (code, report) = folder.axiom("check m.ax --json");
+    assert_eq!(code, Some(2), "{report}");
+    assert!(
+        report.contains("ensure 0 <= i && i < v.len() before indexing"),
+        "{report}"
+    );
+    let (code, out) = folder.axiom("fix m.ax --write");
+    assert_eq!(code, Some(0), "{out}");
+    let fixed = folder.read("m.ax");
+    assert!(fixed.contains("(0 <= i) && (i < v.len())"), "{fixed}");
+    assert!(folder.checks("m.ax"));
+}

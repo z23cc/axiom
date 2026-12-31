@@ -1258,10 +1258,9 @@ fn synthesize_overflow_guard(
             ))
         }
         ("vec_index_out_of_bounds", _) => {
-            // Parse suggestion `"ensure 0 <= <idx> < <vec>.len() before indexing"`
             let (req, text) = suggestions.iter().find_map(|suggestion| {
-                let rest = suggestion.strip_prefix("ensure 0 <= ")?;
-                known(rest.split_once(" before indexing")?.0.to_string())
+                let rest = suggestion.strip_prefix("ensure ")?;
+                known(rest.strip_suffix(" before indexing")?.to_string())
             })?;
             f.requires.push(req);
             Some(format!(

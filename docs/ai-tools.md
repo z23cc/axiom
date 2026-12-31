@@ -10,6 +10,15 @@ Parse the JSON text in `result.content[0].text`. Check for `error` before using 
 
 ## Numeric expressions
 
+Use one comparison per operand of `&&` or `||`. Write `lo <= x && x < hi`
+for an interval and `a == b && b == c` for three equal values. Bind a
+computed middle value once with `let` before testing it twice. To compare
+a boolean result explicitly, write `(x < hi) == expected`.
+
+When different bitwise operators occur together, make the order explicit.
+For example, `(word >> 8) & 255` selects the second byte. Repeating the
+same operator, as in `a | b | c`, needs no extra parentheses.
+
 Group bitwise operations and shifts explicitly when combining them with
 arithmetic or comparisons. Write `(flags & mask) == 0`. Choose between
 `(a + b) << 1` and `a + (b << 1)` according to the intended result.

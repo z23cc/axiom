@@ -615,7 +615,9 @@ fn a_binary_operator_groups_by_its_level_and_then_to_the_left() {
                     of(&format!("a {second} b")).0,
                 );
                 let bitwise = |k| matches!(k, 2..=4 | 6);
-                if i >= 2 && j >= 2 && bitwise(i) != bitwise(j) {
+                if (i == 5 && j == 5)
+                    || (i >= 2 && j >= 2 && first != second && (bitwise(i) || bitwise(j)))
+                {
                     let err = parse_expr_str(&source).unwrap_err();
                     assert!(err.message.contains("parentheses"), "{source}: {err:?}");
                     assert_eq!(
@@ -895,6 +897,11 @@ fn main() -> u64 { score(Door.Open) }";
 #[test]
 fn ambiguous_spellings_are_rejected_at_the_source() {
     for (expr, hint) in [
+        ("false == false §== true", "&&"),
+        ("0 <= i + 2 * n §< end", "chained comparisons"),
+        ("(a < b §< c)", "chained comparisons"),
+        ("a & b §| c", "parentheses"),
+        ("v >> n §<< k", "parentheses"),
         ("flags & mask §== 0", "parentheses"),
         ("a + b §<< 1", "parentheses"),
         ("N < b §>> 1", "parentheses"),

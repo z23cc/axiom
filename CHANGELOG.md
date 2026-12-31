@@ -4,6 +4,8 @@
 
 ### Moving existing programs
 
+- Split chained comparisons into explicit tests such as `lo <= x && x < hi`. Use `(a == b) == expected` to compare the boolean result.
+- Group different bitwise operators explicitly, including opposite shifts. Write `(x >> 8) & 255`. Repeated uses of the same operator still group to the left.
 - [Declare effects](docs/pure-modules.md) such as `uses { Console }` on functions that perform them and on their callers. Mark arguments that can change with `mut`.
 - Parenthesize bitwise operations and shifts when mixing them with arithmetic or comparisons. Write `(flags & mask) == 0` and choose `(a + b) << 1` or `a + (b << 1)` explicitly.
 - Use uppercase numeric namespaces for limits, such as `U64.MAX` and `I64.MIN`.

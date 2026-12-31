@@ -227,7 +227,7 @@ impl SmtBuilder<'_> {
             "vec_index_out_of_bounds".into(),
             format!("(and (>= {word} 0) (< {word} {len}))"),
             vec![format!(
-                "ensure 0 <= {index} < {label}.len() before indexing"
+                "ensure 0 <= {index} && {index} < {label}.len() before indexing"
             )],
             state,
         );
