@@ -1,0 +1,20 @@
+pure module order_induction
+
+fn transitive(v: Vec<u64>, ids: Vec<u64>, a: u64, b: u64) -> bool
+    requires {
+        Range.new(0, ids.len()).all(|k| ids[k] < v.len()),
+        Range.new(1, ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]]),
+        a < b, b < ids.len()
+    }
+    ensures |r| { r }
+{
+    // At the starting position even a strict order has no pair to compare.
+    let mut i = a;
+    while i < b
+        invariant { a <= i, i <= b, i == a || v[ids[a]] <= v[ids[i]] }
+        decreases { b - i }
+    {
+        i += 1;
+    }
+    v[ids[a]] <= v[ids[b]]
+}
