@@ -838,6 +838,14 @@ fn link_llvm_file(
     if cfg!(target_os = "macos") && opt_level != "-O0" {
         cmd.arg("-mcpu=native");
     }
+    // Standalone IR and external objects may rely on symbols outside our call graph.
+    if emitted_ir.is_some() && inputs.is_empty() && !debug_info && opt_level != "-O0" {
+        if cfg!(target_os = "macos") {
+            cmd.arg("-Wl,-dead_strip");
+        } else if cfg!(target_os = "linux") {
+            cmd.arg("-Wl,--gc-sections");
+        }
+    }
     cmd.arg("-Wno-override-module").arg(ll_path);
     cmd.args(inputs).arg(&archive);
     if cfg!(target_os = "macos") {
