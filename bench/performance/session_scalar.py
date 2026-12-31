@@ -11,7 +11,7 @@ from session_incremental import expect
 from session_patterns import sample
 
 
-def workload(count, edits, calls=False, mixed=False, blocks=False):
+def workload(count, edits, calls=False, mixed=False, blocks=False, bindings=0):
     surrounding = ""
     if calls:
         surrounding += "fn summary(x: u64) -> u64 { quote0(x) }\n"
@@ -25,13 +25,22 @@ def workload(count, edits, calls=False, mixed=False, blocks=False):
                 "if base > 100 { scaled } else { scaled + x }"
             )
         surrounding += f"fn quote{i}(x: u64) -> u64 {{ {body} }}\n"
+    # Seed the same prefix at open so even the first rejection tests a warm edit.
+    statements = []
+    last = "n"
+    for index in range(bindings):
+        name = f"v{index}"
+        statements.append(f"let {name}: u64 = {last} + 1; ")
+        last = name
+    start = "{ " + "".join(statements)
+    initial = start + last + " }"
     cases = []
     for i in range(1, edits + 1):
         # Alternate widths so editing total shifts every caller on each success.
         if calls and i % 2 == 0:
             i *= 1000
-        cases.append((f"{{ (n + {i}) * 3 + true }}", False))
-        cases.append((f"{{ (n + {i}) * 3 + n }}", True))
+        cases.append((f"{start}({last} + {i}) * 3 + true }}", False))
+        cases.append((f"{start}({last} + {i}) * 3 + n }}", True))
     prefix = "module app\n" + ("" if calls else surrounding)
     if mixed:
         prefix += (
@@ -40,13 +49,13 @@ def workload(count, edits, calls=False, mixed=False, blocks=False):
             'test "keep value" { assert_eq(keep(7), 7); }\n'
         )
     suffix = surrounding if calls else ""
-    return prefix + "fn total(n: u64) -> u64 ", cases, suffix
+    return prefix + "fn total(n: u64) -> u64 ", cases, suffix, initial
 
 
-def cold_check(binaries, prefix, cases, suffix):
+def cold_check(binaries, prefix, cases, suffix, initial):
     with tempfile.TemporaryDirectory() as root:
         path = Path(root) / "app.ax"
-        for body, valid in [("{ n }", True), *cases]:
+        for body, valid in [(initial, True), *cases]:
             path.write_text(prefix + body + "\n" + suffix, encoding="utf-8")
             baseline = None
             for binary in binaries:
@@ -82,17 +91,19 @@ def child_cpu_ms():
 
 
 def compare(
-    binaries, count, edits, rounds, cpu, calls=False, mixed=False, blocks=False
+    binaries, count, edits, rounds, cpu, calls=False, mixed=False, blocks=False, bindings=0
 ):
-    prefix, cases, suffix = workload(count, edits, calls, mixed, blocks)
-    cold_check(binaries, prefix, cases, suffix)
+    prefix, cases, suffix, initial = workload(
+        count, edits, calls, mixed, blocks, bindings
+    )
+    cold_check(binaries, prefix, cases, suffix, initial)
     times = [{"accepted": [], "rejected": []} for _ in binaries]
     baseline = None
     for turn in range(rounds):
         for i in (0, 1) if turn % 2 == 0 else (1, 0):
             # The shared driver checks the exact draft after every patch and the committed head.
             start = child_cpu_ms() if cpu else 0
-            replies = sample(binaries[i], prefix, cases, times[i], suffix)
+            replies = sample(binaries[i], prefix, cases, times[i], suffix, initial)
             if cpu:
                 times[i].setdefault("session_cpu", []).append(child_cpu_ms() - start)
             if baseline is None:
@@ -103,6 +114,7 @@ def compare(
                 )
     return {
         "functions": count,
+        **({"bindings": bindings} if bindings else {}),
         **({"calls": True} if calls else {}),
         **({"mixed": True} if mixed else {}),
         **({"blocks": True} if blocks else {}),
@@ -143,7 +155,13 @@ if __name__ == "__main__":
         action="store_true",
         help="include total session child CPU per round (Unix)",
     )
+    parser.add_argument(
+        "--bindings", type=int, default=0,
+        help="keep this many typed immutable bindings before the edited expression",
+    )
     args = parser.parse_args()
+    if args.bindings < 0:
+        parser.error("bindings must be nonnegative")
     if min(args.functions, args.rounds, args.edits) < 1:
         parser.error("functions, rounds and edits must be positive")
     print(
@@ -157,6 +175,7 @@ if __name__ == "__main__":
                 args.calls,
                 args.mixed,
                 args.blocks,
+                args.bindings,
             )
         )
     )

@@ -329,6 +329,12 @@ On Unix, `--cpu` adds the median child CPU time in ms for an entire session
 including startup, reads and commit, excluding the separate cold checks.
 The reported session cache hits count proof reuse, not skipped type checks.
 
+Use `--functions 1 --bindings 256` to isolate edits at the end of a long
+function. The session opens with 256 typed immutable bindings, each using
+the preceding value. Every replacement retains that chain and edits only
+the final expression. Vary `--bindings` with the surrounding function count
+fixed to measure how the cost of a patch grows with the unchanged prefix.
+
 Add `--calls` to put the edited function first, followed by the requested
 number of direct callers and one indirect caller. Successful edits alternate
 literal widths to shift the positions of the unchanged callers. Each edit
