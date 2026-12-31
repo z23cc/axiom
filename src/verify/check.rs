@@ -550,10 +550,10 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                         );
                     }
                 }
-                if previous.is_some_and(|old| scalar::reusable(old, index, f, &checker.fns)) {
-                    checker.record_pure_scalar(f);
-                } else {
-                    checker.check_fn(f);
+                match previous.map(|old| scalar::reusable(old, index, f, &checker.fns)) {
+                    Some(scalar::Reuse::Whole) => checker.record_pure_scalar(f),
+                    Some(scalar::Reuse::Prefix(n)) => checker.check_fn(f, n),
+                    None => checker.check_fn(f, 0),
                 }
             }
             Item::ExternFn(ef) if matches!(ef.link_name.as_str(), "malloc" | "free") => {
@@ -800,7 +800,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                     {
                         continue;
                     }
-                    checker.check_fn(mf);
+                    checker.check_fn(mf, 0);
                 }
                 checker.active_type_params = saved_impl_tps;
             }
@@ -833,14 +833,14 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                     span: td.span,
                 });
                 synth.requires.push(td.predicate.clone());
-                checker.check_fn(&synth);
+                checker.check_fn(&synth, 0);
             }
             Item::Test(t) => {
                 let name = format!("test::{}", t.name);
                 let mut synth = FnDef::of_body(name, &m.name, t.body.clone(), t.span);
                 synth.origin_module.clone_from(&t.origin_module);
                 synth.uses = builtins::all_effects(m).into_iter().collect();
-                checker.check_fn(&synth);
+                checker.check_fn(&synth, 0);
             }
             _ => {}
         }
@@ -1424,7 +1424,7 @@ impl Checker<'_> {
     }
 
     /// Checks the signature, the contract and the body of `f`.
-    fn check_fn_code(&mut self, f: &FnDef) {
+    fn check_fn_code(&mut self, f: &FnDef, prefix: usize) {
         // Check each returned owner for borrow escape on the same edges used by cleanup.
         let mut normalized;
         let f = if self.type_needs_drop(&f.ret_ty) {
@@ -1533,7 +1533,7 @@ impl Checker<'_> {
         if let Some(tail) = &f.body.tail {
             self.keep(tail);
         }
-        let body_ty = self.check_block(&f.body, f, f.tier, &mut env, Some(&f.ret_ty));
+        let body_ty = self.check_block_from(&f.body, f, f.tier, &mut env, Some(&f.ret_ty), prefix);
         if let Some(tail) = &f.body.tail {
             let place = format!("from '{}'", f.name);
             self.check_gives(tail, &body_ty, Goes::Out(&place), f, &env);
@@ -1707,7 +1707,36 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         expected_tail: Option<&TypeExpr>,
     ) -> TypeExpr {
-        for stmt in &blk.stmts {
+        self.check_block_from(blk, f, active_tier, env, expected_tail, 0)
+    }
+
+    fn check_block_from(
+        &mut self,
+        blk: &Block,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        expected_tail: Option<&TypeExpr>,
+        prefix: usize,
+    ) -> TypeExpr {
+        // Replay binding identities and borrow facts at their current spans.
+        // Only identical, explicitly typed immutable scalar lets reach here.
+        for stmt in &blk.stmts[..prefix] {
+            let Stmt::Let {
+                name,
+                ty: Some(ty),
+                value,
+                span,
+                mutable: false,
+            } = stmt
+            else {
+                unreachable!("invalid scalar prefix");
+            };
+            let vi = self.new_var(ty.clone(), false, false, true);
+            self.note_value(&vi, value, f, env);
+            self.bind(env, name, vi, f, *span);
+        }
+        for stmt in &blk.stmts[prefix..] {
             self.check_stmt(stmt, f, active_tier, env);
         }
         if let Some(ref tail) = blk.tail {

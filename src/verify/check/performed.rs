@@ -113,8 +113,8 @@ impl Checker<'_> {
         self.performed.insert(place_of(f), Performs::new());
     }
 
-    pub(super) fn check_fn(&mut self, f: &FnDef) {
-        let ((), performs) = self.performed_by(None, |checker| checker.check_fn_code(f));
+    pub(super) fn check_fn(&mut self, f: &FnDef, prefix: usize) {
+        let ((), performs) = self.performed_by(None, |checker| checker.check_fn_code(f, prefix));
         self.performed.insert(place_of(f), performs);
     }
 

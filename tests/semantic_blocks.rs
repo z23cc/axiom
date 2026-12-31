@@ -63,3 +63,34 @@ fn quote(x: u64) -> u64 { total(x) }
         assert_eq!(impact["proofs"][name]["inputs_changed"], true, "{name}");
     }
 }
+
+#[test]
+fn typed_prefix_keeps_branch_locals_private_across_rejected_edits() {
+    let prefix = "let up: bool = x > 0;
+        let y: i64 = if up { let local = bump(x); local } else { x };";
+    let source = format!(
+        "module app
+fn bump(x: i64) -> i64 {{ x + 1 }}
+fn total(x: i64) -> i64 {{ {prefix} y }}
+"
+    );
+    let mut cli = Sessions::default();
+    ok(&mut cli, json!({"op":"open","source":source}));
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    let read = json!({"op":"read","session":"a"});
+    let draft = ok(&mut cli, read.clone());
+    for tail in ["local", "y + up", "y = x; y", "bump(up)"] {
+        let code = format!("{{\n{prefix} {tail} }}");
+        let reply = cli.handle(&replace("a", "total", &code));
+        assert_eq!(reply["error"]["code"], "rejected", "{reply}");
+        assert_eq!(ok(&mut cli, read.clone()), draft);
+    }
+    let code = format!("{{\n{prefix} if up {{ y }} else {{ bump(y) }} }}");
+    ok(&mut cli, replace("a", "total", &code));
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let head = ok(&mut cli, json!({"op":"head"}));
+    assert_eq!(
+        head["source"],
+        source.replace(&format!("{{ {prefix} y }}"), &code)
+    );
+}

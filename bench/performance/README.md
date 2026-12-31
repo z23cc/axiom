@@ -356,8 +356,15 @@ boolean literals, unary and binary operators, and ordinary scalar calls.
 A block may bind immutable locals with inferred or primitive scalar types
 and must end in a value. The checker compares names, annotations, initializers,
 conditions and both branches recursively. A binding enters scope after its
-initializer and stays inside its block. Changes to these expressions,
-mutable bindings, holes and unsupported statements trigger a full body check.
+initializer and stays inside its block.
+
+When the body changes, the checker can still reuse a contiguous prefix of
+identical top-level immutable bindings annotated with `u64`, `i64` or `bool`.
+It rebuilds local bindings and borrow facts at the new source positions
+without type-checking those initializers again. The first change, inferred
+binding, mutable binding, hole or unsupported statement starts normal
+checking for the rest of the body. Nested blocks qualify as parts of
+unchanged initializers but do not independently resume a partial check.
 
 Generic functions, contracts, effects and their direct callers still receive
 a full body check. Standard library injection, constructor expansion, label

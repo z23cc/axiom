@@ -96,8 +96,8 @@ fn same_expr(a: &Expr, b: &Expr, bound: &dyn Fn(&str) -> bool, functions: &Funct
             },
         ) => {
             same(cond, next)
-                && same_block(then_blk, yes, bound, functions)
-                && same_block(else_blk, no, bound, functions)
+                && compare_block(then_blk, yes, bound, functions) == Reuse::Whole
+                && compare_block(else_blk, no, bound, functions) == Reuse::Whole
         }
         (
             Call { callee, args, .. },
@@ -132,47 +132,66 @@ fn binding(stmt: &Stmt) -> Option<(&str, Option<&TypeExpr>, &Expr)> {
     }
 }
 
-fn same_block(
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reuse {
+    Whole,
+    Prefix(usize),
+}
+
+fn compare_block(
     a: &Block,
     b: &Block,
     outer: &dyn Fn(&str) -> bool,
     functions: &Functions<'_>,
-) -> bool {
-    if a.stmts.len() != b.stmts.len() {
-        return false;
-    }
+) -> Reuse {
+    // An inferred binding can qualify for whole-body reuse, but its type
+    // isn't available to rebuild the environment for a changed suffix.
+    let mut prefix = 0;
     let mut locals = BTreeSet::new();
-    for (left, right) in a.stmts.iter().zip(&b.stmts) {
+    for (i, (left, right)) in a.stmts.iter().zip(&b.stmts).enumerate() {
         let (Some((name, ty, value)), Some((other, annotation, init))) =
             (binding(left), binding(right))
         else {
-            return false;
+            return Reuse::Prefix(prefix);
         };
         // A binding enters scope only after its initializer. Each branch
         // inherits the enclosing names without sharing its own declarations.
         let bound = |key: &str| locals.contains(key) || outer(key);
         if name != other || ty != annotation || !same_expr(value, init, &bound, functions) {
-            return false;
+            return Reuse::Prefix(prefix);
+        }
+        if i == prefix && ty.is_some() {
+            prefix += 1;
         }
         locals.insert(name);
     }
-    a.tail
-        .as_deref()
-        .zip(b.tail.as_deref())
-        .is_some_and(|(x, y)| same_expr(x, y, &|key| locals.contains(key) || outer(key), functions))
+    if a.stmts.len() == b.stmts.len()
+        && a.tail
+            .as_deref()
+            .zip(b.tail.as_deref())
+            .is_some_and(|(x, y)| {
+                same_expr(x, y, &|key| locals.contains(key) || outer(key), functions)
+            })
+    {
+        Reuse::Whole
+    } else {
+        Reuse::Prefix(prefix)
+    }
 }
 
-pub(super) fn reusable(old: &Module, index: usize, f: &FnDef, functions: &Functions<'_>) -> bool {
+pub(super) fn reusable(old: &Module, index: usize, f: &FnDef, functions: &Functions<'_>) -> Reuse {
     let Some(Item::Fn(previous)) = old.items.get(index) else {
-        return false;
+        return Reuse::Prefix(0);
     };
-    plain(f)
-        && same_block(
-            &previous.body,
-            &f.body,
-            &|name| f.params.iter().any(|p| p.name == name),
-            functions,
-        )
+    if !plain(f) {
+        return Reuse::Prefix(0);
+    }
+    compare_block(
+        &previous.body,
+        &f.body,
+        &|name| f.params.iter().any(|p| p.name == name),
+        functions,
+    )
 }
 
 #[cfg(test)]
@@ -198,7 +217,7 @@ mod tests {
             .enumerate()
             .filter_map(|(i, item)| {
                 let Item::Fn(f) = item else { return None };
-                reusable(old, i, f, &functions).then(|| f.name.clone())
+                (reusable(old, i, f, &functions) == Reuse::Whole).then(|| f.name.clone())
             })
             .collect()
     }
@@ -377,6 +396,42 @@ fn quote(x: u64) -> u64 {{ {body} }}"
             ));
             assert!(hits(&m, &m).is_empty(), "{body}");
         }
+    }
+
+    #[test]
+    fn typed_prefix_stops_at_the_first_change_and_replays_scope() {
+        let source = |body: &str| module(&format!("fn total(n: u64) -> u64 {{ {body} }}"));
+        let old = source("let a: u64 = n + 1; let b: u64 = a + 2; b");
+        assert!(!check_module(&old).has_errors());
+        for (body, count) in [
+            ("let a: u64 = n + 1; let b: u64 = a + 2; b + true", 2),
+            ("let a: u64 = n + 1; let b: u64 = a + 2; let c = b; c", 2),
+            ("let a: u64 = n + 1; let b: u64 = a + 2; ?", 2),
+            ("let a: u64 = n + 1; let b: u64 = a + true; b", 1),
+            ("let a: u64 = n + 1; let b: bool = a + 2; b", 1),
+            ("let a: u64 = n + 1; b", 1),
+            ("let a: u64 = n + 1; a = 4; a", 1),
+            ("let a: u64 = n + 2; let b: u64 = a + 2; b", 0),
+        ] {
+            let new = source(&format!("\n    {body}"));
+            let Item::Fn(f) = &new.items[0] else {
+                unreachable!()
+            };
+            assert_eq!(
+                reusable(&old, 0, f, &Functions::new()),
+                Reuse::Prefix(count),
+                "{body}"
+            );
+            let warm = check_edit(&new, Some(&old)).0;
+            let cold = check_module(&new);
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "{body}");
+        }
+        let old = source("let a = n; let b: u64 = a; b");
+        let new = source("let a = n; let b: u64 = a; b + 1");
+        let Item::Fn(f) = &new.items[0] else {
+            unreachable!()
+        };
+        assert_eq!(reusable(&old, 0, f, &Functions::new()), Reuse::Prefix(0));
     }
 
     #[test]
