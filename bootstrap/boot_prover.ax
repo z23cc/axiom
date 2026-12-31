@@ -3,9 +3,9 @@ module boot_prover
 import boot_state;
 import boot_subset;
 import boot_diagnostics;
+import boot_lexer;
 import boot_parser;
 import boot_checker;
-import boot_parser;
 
 // ============================================================================
 // SECTION 7: Z3 SMT-LIB2 CONTRACT PROVER
@@ -599,11 +599,98 @@ fn declare_const(name: str, id: u64, ty: u64)
     Out.str(" 18446744073709551615))\n");
 }
 
+fn reads_slot(nid: u64, slot: u64) -> bool
+    uses { AstNodes }
+{
+    AstNodes[nid].kind == 2 && AstNodes[nid].e == slot
+}
+
+// Match the entire local lifetime, so no other write or alias can invalidate the
+// inferred prefix. The checker has resolved receivers and lowered += to addition.
+fn prefix_loop(fi: u64) -> u64
+    uses { State, Tokens, AstNodes, ListItems, Fns }
+{
+    let body = Fns[fi].body;
+    let first = AstNodes[body].a;
+    let second = ListItems[first].next;
+    let third = ListItems[second].next;
+    let vec = ListItems[first].node_id;
+    let counter = ListItems[second].node_id;
+    let loop_id = ListItems[third].node_id;
+    if ListItems[third].next != 0 || AstNodes[vec].kind != 10 || AstNodes[counter].kind != 10
+        || AstNodes[loop_id].kind != 14 || AstNodes[loop_id].c != 0 {
+        return 0;
+    }
+    let init = AstNodes[vec].c;
+    let zero = AstNodes[counter].c;
+    if AstNodes[init].kind != 7 || AstNodes[init].d != 1 || AstNodes[init].ty != 5
+        || !tok_is(AstNodes[init].a, "new") || AstNodes[zero].kind != 1 || AstNodes[zero].a != 0 {
+        return 0;
+    }
+    let i = AstNodes[counter].e;
+    let cond = AstNodes[loop_id].a;
+    if AstNodes[cond].kind != 3 || AstNodes[cond].a != 62 || !reads_slot(AstNodes[cond].b, i)
+        || !is_term(AstNodes[cond].c, Fns[fi].param_count, 0) {
+        return 0;
+    }
+    let block = AstNodes[loop_id].b;
+    let head = AstNodes[block].a;
+    let stmt = ListItems[head].node_id;
+    let step = ListItems[ListItems[head].next].node_id;
+    if AstNodes[block].b != 0 || list_len(head) != 2 || AstNodes[stmt].kind != 15
+        || AstNodes[step].kind != 11 || AstNodes[step].e != i {
+        return 0;
+    }
+    let push = AstNodes[stmt].a;
+    let add = AstNodes[step].c;
+    let slot = AstNodes[vec].e;
+    if AstNodes[push].kind != 7 || AstNodes[push].d != 2 || AstNodes[push].f != slot
+        || !tok_is(AstNodes[push].a, "push") || !reads_slot(vec_index(push), i)
+        || AstNodes[add].kind != 3 || AstNodes[add].a != 40 || !reads_slot(AstNodes[add].b, i)
+        || AstNodes[AstNodes[add].c].kind != 1 || AstNodes[AstNodes[add].c].a != 1 {
+        return 0;
+    }
+    let read = AstNodes[body].b;
+    if AstNodes[read].kind != 7 || AstNodes[read].d != 2 || AstNodes[read].f != slot
+        || !tok_is(AstNodes[read].a, "get") || !is_term(vec_index(read), Fns[fi].param_count, 0) {
+        return 0;
+    }
+    loop_id
+}
+
+// Track just the cell observed by the final read. Both its index and the
+// limit depend only on inputs. A push changes this cell iff index == old len.
+fn vc_prefix(fi: u64, loop_id: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let limit = AstNodes[AstNodes[loop_id].a].c;
+    let index = vec_index(AstNodes[Fns[fi].body].b);
+    declare_const("i", 0, 2);
+    declare_const("len", 0, 2);
+    declare_const("cell", 0, 2);
+    Out.str("(define-fun limit () Int ");
+    smt_term(limit);
+    Out.str(")\n(define-fun idx () Int ");
+    smt_term(index);
+    Out.str(")\n(define-fun prefix ((i Int) (len Int) (cell Int)) Bool ");
+    Out.str("(and (<= 0 i limit) (= len i) (=> (and (<= 0 idx) (< idx len)) (= cell idx))))\n");
+    Out.str("(assert (not ");
+    let opened = vc_open(limit, 0) + vc_open(index, 0);
+    Out.str("(and (prefix 0 0 cell0) (=> (prefix i0 len0 cell0) (ite (< i0 limit) ");
+    Out.str("(and (< i0 18446744073709551615) ");
+    Out.str("(prefix (+ i0 1) (+ len0 1) (ite (= idx len0) i0 cell0))) ");
+    Out.str("(and (<= 0 idx) (< idx len0) (let ((s");
+    Out.u64(result_slot(fi));
+    Out.str(" cell0)) ");
+    smt_conditions(Fns[fi].ens_head);
+    close_parens(opened + 5);
+}
+
 // Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
 // it calls another function. A proof is good only if each callee has a result, so each needs a
 // proof too, also without `ensures`.
-fn check_provable(fi: u64) -> bool
-    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Params, Io, Out, Console }
+fn check_provable(fi: u64, prefix: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Params, Io, Out, Console }
 {
     if has_param_type(Fns[fi].param_head, 9) {
         unproven(fi, ": the self-hosted prover cannot use callback parameters");
@@ -622,7 +709,14 @@ fn check_provable(fi: u64) -> bool
     while nid < Fns[fi].last_node {
         let k = AstNodes[nid].kind;
         let row = construct_of(k);
-        if row == Constructs.len() || !Constructs[row].proof {
+        let mut modeled = false;
+        if k == 7 && prefix != 0 {
+            let body = Fns[fi].body;
+            let vec = ListItems[AstNodes[body].a].node_id;
+            let stmt = ListItems[AstNodes[AstNodes[prefix].b].a].node_id;
+            modeled = nid == AstNodes[vec].c || nid == AstNodes[stmt].a || nid == AstNodes[body].b;
+        }
+        if row == Constructs.len() || (!Constructs[row].proof && !modeled) {
             Out.reset();
             Out.str(": the self-hosted prover cannot use ");
             Out.str(Constructs[row].what);
@@ -632,7 +726,7 @@ fn check_provable(fi: u64) -> bool
         if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 && !vec_param {
             unproven(fi, ": the self-hosted prover knows only u64, bool and borrowed Vec<u64> variables");
         }
-        if k == 14 && AstNodes[nid].c == 0 {
+        if k == 14 && AstNodes[nid].c == 0 && nid != prefix {
             unproven(fi, ": the self-hosted prover cannot use `while` without an `invariant`");
         }
         if k == 4 {
@@ -773,7 +867,7 @@ fn is_term(nid: u64, params: u64, binder: u64) -> bool
 }
 
 // 0 proven, 1 a counterexample, 2 no answer.
-fn solve(fi: u64) -> u64
+fn solve(fi: u64, prefix: u64) -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
     if Fns[fi].req_head != 0 && !has_input(fi) {
@@ -782,9 +876,13 @@ fn solve(fi: u64) -> u64
     Conts.clear();
     let _c0 = Conts.insert(0, 0, 0, 0);
     smt_header(fi);
-    Out.str("(assert (not ");
-    let body = Fns[fi].body;
-    vc_stmts(fi, AstNodes[body].a, AstNodes[body].b, 0);
+    if prefix != 0 {
+        vc_prefix(fi, prefix);
+    } else {
+        Out.str("(assert (not ");
+        let body = Fns[fi].body;
+        vc_stmts(fi, AstNodes[body].a, AstNodes[body].b, 0);
+    }
     Out.str("))\n(check-sat)\n");
     Io.check_z3_buf()
 }
@@ -792,8 +890,9 @@ fn solve(fi: u64) -> u64
 fn prove(fi: u64)
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
-    let calls = check_provable(fi);
-    let answer = solve(fi);
+    let prefix = prefix_loop(fi);
+    let calls = check_provable(fi, prefix);
+    let answer = solve(fi, prefix);
     if answer == 1 && !calls {
         refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", "");
     } else if answer == 1 {
