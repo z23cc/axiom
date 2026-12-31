@@ -1,8 +1,8 @@
 # Redis via hiredis
 
 See [the consumer](example/src/main.ax) and its path dependency manifest.
-Build with [native.py](../README.md) or compile `redis.c` and link with
-`pkg-config --cflags --libs hiredis_ssl hiredis openssl`. Use a TLS-enabled
+Run [`axiom build example`](../README.md) from this directory. Check dependencies
+with `pkg-config --cflags --libs hiredis_ssl hiredis openssl`. Use a TLS-enabled
 hiredis build and the same OpenSSL ABI it links against, even for plaintext
 consumers. On Debian trixie the development packages are `libhiredis-dev`
 and `libssl-dev`.

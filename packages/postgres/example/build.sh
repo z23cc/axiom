@@ -12,15 +12,13 @@ case "${1:-}" in
     archiver=ar
     if [ "$(uname -s)" = Darwin ]; then archiver=$(xcrun --find ar); fi
     "$archiver" rcs "$tmp/adapter.a" "$tmp/postgres.o" "$tmp/mock.o"
-    "$ax" build example --link-object "$tmp/adapter.a" -o "$tmp/pg-mock"
+    "$ax" build example --no-native --link-object "$tmp/adapter.a" -o "$tmp/pg-mock"
     result=$("$tmp/pg-mock")
     printf '%s\n' "$result"
     test "$result" = '[Axiom Native] true'
     ;;
 "")
-    cc -I"$(pkg-config --variable=includedir libpq)" -c postgres.c -o "$tmp/postgres.o"
-    LIBRARY_PATH="$(pkg-config --variable=libdir libpq)${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-        "$ax" build example --link-object "$tmp/postgres.o" --link-lib pq -o ../../target/pg-example
+    "$ax" build example -o ../../target/pg-example
     ;;
 *) exit 2 ;;
 esac

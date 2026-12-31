@@ -17,9 +17,8 @@ Axiom native compiler. Populate a fresh Cargo cache once with
 AXIOM=/absolute/path/to/axiom bash verify.sh
 ```
 
-To link a different consumer, build with `cargo build --offline --locked` and
-pass `--link-object /absolute/path/to/target/debug/libaxiom_crypto.a` to
-`axiom build`. The adapter borrows Axiom strings by runtime length and returns
+Build other consumers with `axiom build /path/to/project`. The adapter borrows
+Axiom strings by runtime length and returns
 runtime-allocated strings. It requires the native runtime.
 
 ## Formats and checks

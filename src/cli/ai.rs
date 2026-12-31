@@ -792,7 +792,13 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             let subcommand = args[2].as_str();
             let target_dir = match (subcommand, argument(args, 3)) {
                 ("check" | "audit" | "resolve", dir) => Path::new(dir.unwrap_or(".")),
-                // native dispatch
+                ("native", dir) => {
+                    if let Err(e) = super::native::pkg(Path::new(dir.unwrap_or(".")), args) {
+                        eprintln!("axiom pkg native: {e}");
+                        process::exit(1);
+                    }
+                    return true;
+                }
                 (_, None) => path,
                 (first, Some(_)) => {
                     eprintln!("axiom pkg: two arguments need 'check' first, not '{first}'");

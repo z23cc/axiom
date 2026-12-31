@@ -1,8 +1,8 @@
 # SQLite via sqlite3
 
 See [the consumer](example/src/main.ax) and its path dependency manifest.
-Compile sqlite.c with SQLite development headers and link sqlite3.
-Run `AXIOM=/absolute/path/to/axiom bash packages/sqlite/verify.sh` from
+Install SQLite development headers and run `axiom build example` from this
+directory. Run `AXIOM=/absolute/path/to/axiom bash packages/sqlite/verify.sh` from
 the repository root for binding, package, C and native consumer checks
 against real SQLite. The adapter shares pool.h and result.h with postgres.
 

@@ -389,7 +389,18 @@ fn dispatch_one(
                 }
                 inputs.push(format!("-l{lib}").into());
             }
-            if !inputs.is_empty()
+            let adapters = if target == "native" && !args.iter().any(|a| a == "--emit-ssa") {
+                let graph = resolution
+                    .expect("build resolved the workspace")
+                    .for_member(path);
+                super::native::Plan::load(graph, args).unwrap_or_else(|e| {
+                    eprintln!("axiom build: {e}");
+                    process::exit(2);
+                })
+            } else {
+                super::native::Plan::default()
+            };
+            if (!inputs.is_empty() || !adapters.is_empty())
                 && (target != "native" || cert_flag || args.iter().any(|a| a == "--emit-ssa"))
             {
                 eprintln!(
@@ -616,14 +627,20 @@ fn dispatch_one(
             let embed_debug = args.iter().any(|a| a == "--debug");
             let run_after = args.iter().any(|a| a == "--run");
 
-            match compile_with_inputs(
+            let objects = adapters.compile(&mut inputs).unwrap_or_else(|e| {
+                eprintln!("axiom build: {e}");
+                process::exit(1);
+            });
+            let result = compile_with_inputs(
                 &ws.merged,
                 &proven,
                 &out_bin,
                 emit_ll,
                 embed_debug.then_some(path),
                 &inputs,
-            ) {
+            );
+            drop(objects);
+            match result {
                 Ok(res) => {
                     println!(
                         "✓ Built native ARM64 binary `{}` in {} ms{}",

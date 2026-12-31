@@ -3,6 +3,7 @@
 mod ai;
 mod build;
 mod init;
+mod native;
 mod options;
 mod proof;
 mod runner;
@@ -41,7 +42,7 @@ Build & Run
   axiom test         <file.ax|dir> [--jit] [--incremental]
   axiom fmt          <file.ax>
   axiom pkg          [check|audit|resolve] <dir> [--json] [--locked] [--offline]
-  axiom pkg native   <dir> [--trust-native NAME]... [--locked] [--offline]
+  axiom pkg native   [dir] [--trust-native NAME]... [--locked] [--offline] [--json]
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]
   axiom split        <file.ax|dir> [-o dist_dir]
   axiom serve        <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]

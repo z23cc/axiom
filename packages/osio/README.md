@@ -6,11 +6,10 @@ network services are needed.
 
 Add `osio = { path = "../packages/osio" }` under `[dependencies]` in the
 consumer's axiom.toml, adjusting the relative path. Allow `Ffi` if using a
-capability allowlist. Link the adapter when building the consumer. From here:
+capability allowlist. From this directory, run
 
 ```sh
-cc -std=c11 -c osio.c -o /tmp/osio.o
-axiom build example --link-object /tmp/osio.o -o /tmp/osio-example
+axiom build example -o /tmp/osio-example
 AXIOM=/absolute/path/to/axiom bash verify.sh
 ```
 

@@ -18,8 +18,14 @@ export NO_PROXY='*' no_proxy='*'
 python3 test_offline.py
 cc -std=c11 -Wall -Wextra -Werror -c https.c -o "$tmp/https.o"
 # Keep the consumer's Io and Console effects outside the package audit.
-cp src/https.ax "$tmp/"
+cat > "$tmp/axiom.toml" <<EOF
+[package]
+name = "test_native"
+entry = "test_native.ax"
+[dependencies]
+https = { path = "$PWD" }
+EOF
 cp test_native.ax.in "$tmp/test_native.ax"
-"$ax" build "$tmp/test_native.ax" --link-object "$tmp/https.o" --link-lib curl -o "$tmp/client"
+"$ax" build "$tmp" -o "$tmp/client"
 python3 -B -c 'import sys; from pathlib import Path; from test_offline import certificate; certificate(Path(sys.argv[1]))' "$tmp"
 node test_native.mjs "$tmp"

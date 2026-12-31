@@ -18,8 +18,13 @@ for module in "${modules[@]}"; do
     export LIBRARY_PATH="$directory${LIBRARY_PATH:+:$LIBRARY_PATH}"
     export LD_LIBRARY_PATH="$directory${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 done
-cp src/redis.ax "$tmp/"
+cat > "$tmp/axiom.toml" <<EOF
+[package]
+name = "tls"
+entry = "tls.ax"
+[dependencies]
+redis = { path = "$PWD" }
+EOF
 cp tests/tls.ax.in "$tmp/tls.ax"
-"${AXIOM:-axiom}" build "$tmp/tls.ax" --link-object "$tmp/redis.o" \
-    --link-lib hiredis_ssl --link-lib hiredis --link-lib ssl --link-lib crypto -o "$tmp/consumer"
+"${AXIOM:-axiom}" build "$tmp" -o "$tmp/consumer"
 python3 tests/tls.py "$tmp"

@@ -16,10 +16,10 @@ cargo fetch --locked   # once, if the locked crates aren't already cached
 bash verify.sh         # offline, includes the native Axiom consumer
 ```
 
-To link your own program, use the archive built by verify.sh:
+To link your own program, declare the path dependency and run:
 
 ```sh
-axiom build /path/to/project --link-object target/release/libtextobs.a -o target/app
+axiom build /path/to/project -o target/app
 ```
 
 ## API

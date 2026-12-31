@@ -9,8 +9,7 @@ and its [path dependency](example/axiom.toml).
 From this directory with the repository compiler on PATH:
 
 ```sh
-cc -std=c11 -c proc.c -o /tmp/proc.o
-axiom build example --link-object /tmp/proc.o -o /tmp/proc-example
+axiom build example -o /tmp/proc-example
 AX_PROC_TEST=yes /tmp/proc-example --message=hello
 bash verify.sh
 ```
