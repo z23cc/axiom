@@ -37,11 +37,13 @@ fn declaration<'a>(source: &'a str, name: &str) -> Result<&'a str, String> {
 impl Transaction {
     /// List canonical workspace function names without observing their implementations.
     pub fn symbols(&self) -> Vec<String> {
-        self.base
-            .snapshot
-            .canonical_versions()
-            .into_keys()
-            .collect()
+        let mut names = self.base.snapshot.canonical_versions();
+        if self.adds_function() {
+            for key in &self.writes {
+                names.insert(key.clone(), 0);
+            }
+        }
+        names.into_keys().collect()
     }
 
     /// Read the exact draft declaration and pin its version in the base snapshot.

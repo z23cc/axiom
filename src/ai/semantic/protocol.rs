@@ -162,6 +162,10 @@ enum Request<'a> {
         session: &'a str,
     },
     Patch(#[serde(borrow)] Edit<'a>),
+    AddFn {
+        session: &'a str,
+        code: String,
+    },
     AddTest {
         session: &'a str,
         code: String,
@@ -478,6 +482,9 @@ impl Sessions {
                     ),
                 };
                 return self.patch(session, op);
+            }
+            (_, AddFn { session, code }) => {
+                return self.patch(session, PatchOp::AddFn { fn_src: code });
             }
             (_, AddTest { session, code }) => {
                 return self.patch(session, PatchOp::AddTest { test_src: code });

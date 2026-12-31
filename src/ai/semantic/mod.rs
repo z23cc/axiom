@@ -260,9 +260,22 @@ impl Workspace {
 }
 
 impl Transaction {
+    fn adds_function(&self) -> bool {
+        self.operations
+            .first()
+            .is_some_and(|edit| matches!(edit.op, PatchOp::AddFn { .. }))
+    }
+
     fn replay_if_stale(&self, current: &Head) -> Result<Option<Draft>, CommitError> {
         if current.snapshot.revision() == self.base_revision() {
             return Ok(None);
+        }
+        // New declarations can change name resolution even for untouched callers.
+        if self.adds_function() || !self.base.snapshot.same_namespace(&current.snapshot) {
+            return Err(CommitError::StaleHead {
+                expected: self.base_revision(),
+                actual: current.snapshot.revision(),
+            });
         }
         for symbol in self.writes.union(&self.reads) {
             if current.snapshot.version(symbol) != self.base.snapshot.version(symbol)
@@ -294,7 +307,7 @@ impl Transaction {
             .ok_or(CommitError::Empty)?;
         let snapshot = current
             .snapshot
-            .next(draft.files, &self.writes)
+            .next(draft.files, &self.writes, self.adds_function())
             .map_err(CommitError::Rejected)?;
         Ok(Head {
             snapshot,
@@ -324,8 +337,13 @@ impl Transaction {
     }
 
     fn require_function(&self, name: &str) -> Result<(&str, &str), String> {
-        self.base
-            .snapshot
+        let snapshot = &self.base.snapshot;
+        if self.adds_function() {
+            if let Some(key) = self.writes.get(snapshot.entry_key(name)) {
+                return Ok((key.as_str(), snapshot.entry()));
+            }
+        }
+        snapshot
             .resolve(name)
             .ok_or_else(|| format!("unknown function '{name}'"))
     }
@@ -337,10 +355,45 @@ impl Transaction {
         Ok(())
     }
 
+    fn add_function(&mut self, op: PatchOp) -> Result<(), String> {
+        let base = &self.base.snapshot;
+        let (source, name, _) = apply_patch_op(base.source(), &op)?;
+        let before = Program::load_virtual(base.entry(), base.files())?;
+        if before
+            .ws
+            .names()
+            .owner(&before.ws.entry_module, &name)
+            .is_some()
+        {
+            return Err(format!("definition '{name}' already in scope"));
+        }
+        let mut files = base.files().clone();
+        let path = base.entry().to_owned();
+        files.insert(path.clone(), source);
+        let after = Program::load_virtual(base.entry(), &files)?;
+        let mut cache = IncrementalDb::new();
+        let cache_hits = validate_graph(&before, &after, &mut cache, false)?;
+        self.draft = Some(Draft {
+            files,
+            cache: Arc::new(cache),
+            cache_hits,
+        });
+        self.writes.insert(name);
+        self.operations.push(Edit { path, op });
+        Ok(())
+    }
+
     /// Check a single edit or a batch of distinct body replacements as one draft.
+    /// Adding a function to the entry must be the only edit in its transaction.
     /// Failed operations leave the draft, write set and replay log unchanged.
     pub fn patch(&mut self, op: PatchOp) -> Result<(), String> {
+        if self.adds_function()
+            || matches!(op, PatchOp::AddFn { .. }) && !self.operations.is_empty()
+        {
+            return Err("AddFn must be the only edit in a transaction".into());
+        }
         let (ops, batch) = match op {
+            PatchOp::AddFn { .. } => return self.add_function(op),
             PatchOp::Batch(ops) if ops.is_empty() => return Err("empty batch".into()),
             PatchOp::Batch(ops) => (ops, true),
             op => (vec![op], false),
@@ -359,7 +412,7 @@ impl Transaction {
                     });
                     continue;
                 }
-                _ => return Err("expected ReplaceBody, FillHole or AddTest".into()),
+                _ => return Err("expected ReplaceBody, FillHole, AddTest or AddFn".into()),
             };
             let (key, path) = self.require_function(name)?;
             if !writes.insert(key.to_owned()) {

@@ -9,8 +9,7 @@ impl Transaction {
     /// Returns the canonical names for this observation in sorted order.
     pub fn observe_transitive(&mut self, name: &str) -> Result<Vec<String>, String> {
         let (root, _) = self.require_function(name)?;
-        let snapshot = &self.base.snapshot;
-        let loaded = Program::load_virtual(snapshot.entry(), self.files())?;
+        let loaded = Program::load_virtual(self.base.snapshot.entry(), self.files())?;
         let module = loaded.whole();
         let symbols: Vec<_> = module
             .items
@@ -18,7 +17,7 @@ impl Transaction {
             .map(|item| {
                 let Item::Fn(f) = item else { return None };
                 let qualified = loaded.qualified_name(&f.name)?;
-                snapshot.resolve(&qualified).map(|(key, _)| key)
+                self.require_function(&qualified).ok().map(|(key, _)| key)
             })
             .collect();
         let start = symbols

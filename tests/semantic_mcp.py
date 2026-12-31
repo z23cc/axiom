@@ -91,6 +91,7 @@ class SemanticMcp(unittest.TestCase):
             ("observe_transitive", FUNCTION),
             ("patch", PATCH),
             ("patch", FILL),
+            ("add_fn", dict(SESSION, code="fn twice() -> u64 { 2 }")),
             ("add_test", dict(SESSION, code='test "value" { assert(true); }')),
             ("batch", dict(SESSION, edits=[BODY])),
             ("rebase", SESSION),

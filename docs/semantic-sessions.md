@@ -197,6 +197,7 @@ session ends.
 | `restore` | `checkpoint` object, before opening a workspace | Restored `revision` and content `digest` |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
+| `add_fn` | `session`, `code` containing one new function | `cache_hits` for the checked entry addition |
 | `add_test` | `session`, `code` containing one named test | `cache_hits` for this draft check |
 | `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `symbols` | `session` | Sorted canonical function names in `symbols` and `base_revision` |
@@ -221,6 +222,14 @@ in an active session.
 ```json
 {"op":"patch","session":"a","kind":"fill_hole","fn_name":"f","hole_id":"answer","code":"42"}
 ```
+
+To introduce a function, use a fresh draft and send
+`{"op":"add_fn","session":"a","code":"fn twice(x: u64) -> u64 { x +% x }"}`.
+The function must be the only edit in that transaction. It appears in
+`symbols` immediately. Its draft `symbol` version is `null` until publication.
+Adding a function requires an unchanged head. Other drafts crossing this
+namespace change also receive `stale_head` and must start over to avoid
+silently changing name resolution. Subsequent drafts can edit the new body.
 
 Append a test to the entry module with
 `{"op":"add_test","session":"a","code":"test \"fee\" { assert(fee() == 2); }"}`.

@@ -252,16 +252,46 @@ impl Snapshot {
         Ok(Self(Arc::new(state), Arc::default()))
     }
 
+    pub(super) fn entry_key<'a>(&self, name: &'a str) -> &'a str {
+        match name.rsplit_once("::") {
+            Some((owner, key)) if owner == self.0.index.entry_module => key,
+            _ => name,
+        }
+    }
+
+    pub(super) fn same_namespace(&self, other: &Self) -> bool {
+        // The only structural operation appends exactly one entry function.
+        self.0.index.functions.len() == other.0.index.functions.len()
+    }
+
     /// Advance from the published head after the caller validates the edits.
     pub(super) fn next(
         &self,
         files: BTreeMap<String, String>,
         writes: &BTreeSet<String>,
+        adds_function: bool,
     ) -> Result<Self, String> {
         if !self.files().keys().eq(files.keys()) {
             return Err("edits cannot change the workspace file set".into());
         }
         let revision = self.revision().checked_add(1).ok_or("revision overflow")?;
+        if adds_function {
+            // Appending in the entry shifts the slots of files ordered after it.
+            let mut versions = self.canonical_versions();
+            for name in writes {
+                versions.insert(name.clone(), revision);
+            }
+            let mut expanded = Self::from_checkpoint(
+                self.entry().to_owned(),
+                files,
+                self.is_inline(),
+                revision,
+                None,
+                versions,
+            )?;
+            expanded.1 = Arc::clone(&self.1);
+            return Ok(expanded);
+        }
         let mut versions = self.0.versions.clone();
         // A write counts even if it restores earlier source bytes.
         for name in writes {
