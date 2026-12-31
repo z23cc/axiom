@@ -65,6 +65,33 @@ signed. Every element must fit. When mixing signed and unsigned values, give the
 type. For example, if `n: i64`, use `let v: Vec<i64> = [0, n];` to
 preserve the sign or `let v: Vec<u64> = [0, n];` to store the bits.
 
+An empty `[]` and `Vec.new()` can both use the first direct `push` to infer
+the element type. Each nonempty integer row in an inferred nested vector
+is checked independently. Use `Vec<Vec<i64>>` when rows need a common signed type.
+Explicit map types constrain both keys and values even for `new Map<u64,u64>{}`.
+
+## Assignment and destructuring
+
+For indexed `*=`, `/=` and `+%=`, put calls and complex expressions in
+bindings before the update. For example, write `let i = next(); v[i] *= 2;`
+so the index is evaluated once. If a right-hand side also changes the target,
+make the order explicit with a separate statement.
+
+A tuple binding has one position per element, including every `_`.
+For a pair use `let (first, _) = pair;`. Explicit tuple constructors select
+fields by index even when the initializer lists them out of order.
+
+Pass plain values to `assert`, `assert_eq` and `Console.print`. A scalar
+returned by `v.get(i)` is a copy. Update the container explicitly when
+the change must persist.
+
+## Contract names
+
+Give an `ensures` result a name distinct from the function parameters.
+Use fresh closure parameters when reading entry values with `old`.
+For example, write `ensures { Range.new(0, v.len()).all(|i| v[i] == old(v[i])) }`.
+Both loop and function `decreases` clauses need a numeric measure.
+
 ## Names and bindings
 
 Write `module demo` on one line. Omit an empty generic list.
@@ -77,6 +104,10 @@ use `S<Ready>` for a state and reserve `Vec<u64>` for an actual vector.
 Bind exactly one handler parameter per operation parameter, including `()`
 for a nullary operation. Give an `if` with a value in just one branch a
 terminating semicolon before starting a negative expression.
+
+Avoid naming a local callback after a built-in such as `comptime`. A closure
+parameter cannot silently redirect a call to a global function with the same name.
+Keep the declared names, paths and aliases of imports distinct across modules.
 
 Keep a module's own name free for local references. In `module app`, use
 `import lib as ext;` to distinguish `ext::run()` from `app::run()`.

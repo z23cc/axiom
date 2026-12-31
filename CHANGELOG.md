@@ -4,6 +4,12 @@
 
 ### Moving existing programs
 
+- Evaluate complex keys and operands before indexed `*=`, `/=` or `+%=`. Separate a write to the target from a compound update of that target.
+- Match tuple arity even when ignoring elements. Reordered tuple fields bind by index.
+- Use distinct import prefixes, local callbacks and contract binders. Numeric termination measures and nested `old` references are checked in the enclosing contract.
+- Pass read arguments to assertions and console output. A mutable argument cannot be a scalar copy from a vector.
+- Explicit map types constrain literal contents. Empty vector forms infer alike and nested integer rows no longer take the first row as an annotation.
+- Audit comparisons and formatting now distinguish literal text from compiler-generated names.
 - End `//` comments inside interpolations with a real line break. An escaped `\n` cannot end a comment.
 - Put the module name on the header line, omit empty generic lists and remove receiver type annotations in methods. Rename aliases that hide a primitive type.
 - Use distinct variant names that cannot be read as built-in types in state annotations.
