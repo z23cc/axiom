@@ -55,7 +55,7 @@ pub struct LoadedWorkspace {
 /// Why a workspace has no module, and where. `message` alone is complete.
 #[derive(Debug, Clone)]
 pub struct LoadError {
-    pub quick_fix: Option<crate::parser::QuickFix>,
+    pub quick_fix: Option<Box<crate::parser::QuickFix>>,
     pub code: &'static str,
     pub message: String,
     pub file: Option<PathBuf>,
@@ -609,7 +609,7 @@ impl<'a> Loader<'a> {
                 };
                 let (line, col) = (e.span.line, e.span.col);
                 LoadError {
-                    quick_fix: crate::parser::syntax_fix(&src, &e),
+                    quick_fix: crate::parser::syntax_fix(&src, &e).map(Box::new),
                     code: "PARSE_ERROR",
                     message: format!("parse error {place}at {line}:{col}: {}", e.message),
                     file: Some(canon.clone()),
