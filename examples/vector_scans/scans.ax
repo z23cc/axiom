@@ -1,0 +1,62 @@
+pure module vector_scans
+
+// k appears only in the contracts. The same scan result must work for every k.
+fn maximum(v: Vec, k: u64) -> u64
+    ensures |r| { k >= v.len() || r >= v.get(k) }
+{
+    let mut best: u64 = 0;
+    let mut i: u64 = 0;
+    while i < v.len() decreases { v.len() - i } {
+        if v.get(i) > best { best = v.get(i); }
+        i += 1;
+    }
+    best
+}
+
+fn locate(v: Vec, x: u64, k: u64) -> u64
+    ensures |r| { r <= v.len(), r == v.len() || v.get(r) == x, k >= r || v.get(k) != x }
+{
+    let mut i: u64 = 0;
+    while i < v.len() decreases { v.len() - i } {
+        if v.get(i) == x { return i; }
+        i += 1;
+    }
+    i
+}
+
+fn copy(v: Vec, k: u64) -> Vec
+    ensures |r| { r.len() == v.len(), k >= v.len() || r.get(k) == v.get(k) }
+{
+    let mut out = Vec.new();
+    let mut i: u64 = 0;
+    while i < v.len() decreases { v.len() - i } {
+        out.push(v.get(i));
+        i += 1;
+    }
+    out
+}
+
+fn argmax(v: Vec, k: u64) -> u64
+    requires { v.len() > 0 }
+    ensures |r| { r < v.len(), k >= v.len() || v.get(r) >= v.get(k), k >= v.len() || v.get(r) != v.get(k) || r <= k }
+{
+    let mut best: u64 = 0;
+    let mut i: u64 = 1;
+    while i < v.len() decreases { v.len() - i } {
+        if v.get(i) > v.get(best) { best = i; }
+        i += 1;
+    }
+    best
+}
+
+fn inversion(v: Vec, k: u64) -> u64
+    requires { v.len() > 0 }
+    ensures |r| { r > 0, r <= v.len(), r == v.len() || v.get(r - 1) > v.get(r), k == 0 || k >= r || v.get(k - 1) <= v.get(k) }
+{
+    let mut i: u64 = 1;
+    while i < v.len() decreases { v.len() - i } {
+        if v.get(i - 1) > v.get(i) { return i; }
+        i += 1;
+    }
+    i
+}

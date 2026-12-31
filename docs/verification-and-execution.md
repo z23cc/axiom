@@ -283,6 +283,12 @@ must admit every valid `k`. A bound alone does not establish that an
 extremum occurs in the vector. The [scan benchmark](../bench/verification/scans.md)
 checks the exact edits against independent positive and negative controls.
 
+For a returned position, the generator can also lift `r < v.len()` to
+`best < i` or maintain `i > 0` for a scan of adjacent pairs. The
+[executable examples](../examples/vector_scans/README.md) distinguish an
+upper bound from the first actual maximum, and prove the first inversion
+or its absence.
+
 ### Conditional invariants from ICE samples
 
 For example, an index starts at zero, increments by one and counts only

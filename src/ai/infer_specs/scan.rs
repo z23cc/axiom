@@ -95,7 +95,31 @@ pub(super) fn candidates(f: &FnDef, index: usize) -> Vec<String> {
             break;
         }
     }
-    if !facts.is_empty() && is_vector(&f.ret_ty) {
+    if facts.is_empty() {
+        return facts;
+    }
+    // An index witness must already lie in the visited prefix. A scan of
+    // adjacent pairs also needs the lower bound before reading i - 1.
+    for post in &f.ensures {
+        let Expr::Binary { op, lhs, rhs, .. } = post else {
+            continue;
+        };
+        if !matches!(&**lhs, Expr::Var(name,_) if name==result) {
+            continue;
+        }
+        match op {
+            BinOp::Lt if counter != acc && len_of(rhs) == Some(input) => {
+                facts.insert(0, format!("{acc} < {counter}"));
+                break;
+            }
+            BinOp::Gt if counter == acc && matches!(&**rhs, Expr::IntLit(0, _)) => {
+                facts.insert(0, format!("{counter} > 0"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    if is_vector(&f.ret_ty) {
         facts.insert(0, format!("{acc}.len() == {counter}"));
     }
     facts
