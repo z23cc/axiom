@@ -111,10 +111,15 @@ fn refresh<T: Send>(
             .min(dirty.len())
             .min(16);
         std::thread::scope(|s| {
-            let handles: Vec<_> = dirty
-                .chunks(dirty.len().div_ceil(parallel_threads))
-                .map(|chunk| {
-                    let work = || chunk.iter().map(compile).collect::<Vec<_>>();
+            let width = dirty.len() / parallel_threads;
+            let extra = dirty.len() % parallel_threads;
+            let handles: Vec<_> = (0..parallel_threads)
+                .map(|worker| {
+                    let start = worker * width + worker.min(extra);
+                    let len = width + usize::from(worker < extra);
+                    let chunk = &dirty[start..start + len];
+                    let compile = &compile;
+                    let work = move || chunk.iter().map(compile).collect::<Vec<_>>();
                     let thread = crate::parser::pass_thread().spawn_scoped(s, work);
                     thread.expect("start a codegen thread")
                 })
@@ -206,13 +211,16 @@ impl IncrementalJitEngine {
         };
 
         // Assemble final machine-code buffer via O(N) memcpy + O(K) BL relocation patching!
-        let total_words: usize = 4 + fn_names
-            .iter()
-            .map(|name| self.arm64_cache[name].code.len())
-            .sum::<usize>();
-        let mut words = Vec::with_capacity(total_words);
-        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fn_names.len());
-        let mut all_patches: Vec<(usize, &str)> = Vec::new();
+        let (units, calls) = fn_names.iter().fold((4, 1), |(units, calls), name| {
+            let f = &self.arm64_cache[name];
+            (units + f.code.len(), calls + f.call_patches.len())
+        });
+        // Include room for cold fault stubs so a single checked operation
+        // does not double the entire linked image.
+        let faults = super::integer::Fault::ALL.len().min(calls - 1);
+        let mut words = Vec::with_capacity(units + 9 * faults);
+        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fn_names.len() + faults);
+        let mut all_patches: Vec<(usize, &str)> = Vec::with_capacity(calls);
         let mut loops_unrolled = 0usize;
 
         // C-ABI entry stub: STP X29, X30, [SP, #-16]!; BL entry; LDP X29, X30, [SP], #16; RET
@@ -298,14 +306,16 @@ impl IncrementalJitEngine {
             return Ok(None);
         };
 
-        let total_bytes: usize = 16
-            + fn_names
-                .iter()
-                .map(|name| self.x86_cache[name].code.len())
-                .sum::<usize>();
-        let mut bytes = Vec::with_capacity(total_bytes);
-        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fn_names.len());
-        let mut all_patches: Vec<(usize, &str)> = Vec::new();
+        let (units, calls) = fn_names.iter().fold((14, 1), |(units, calls), name| {
+            let f = &self.x86_cache[name];
+            (units + f.code.len(), calls + f.call_patches.len())
+        });
+        // Include room for cold fault stubs so a single checked operation
+        // does not double the entire linked image.
+        let faults = super::integer::Fault::ALL.len().min(calls - 1);
+        let mut bytes = Vec::with_capacity(units + 26 * faults);
+        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fn_names.len() + faults);
+        let mut all_patches: Vec<(usize, &str)> = Vec::with_capacity(calls);
         let mut loops_unrolled = 0usize;
 
         // C-ABI entry stub: SUB RSP, 8; CALL entry; ADD RSP, 8; RET
