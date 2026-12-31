@@ -606,6 +606,24 @@ fn a_new_text_in_released_memory_has_its_own_length() {
 }
 
 #[test]
+fn tasks_that_read_one_buffer_at_the_same_time_see_all_of_it() {
+    let source = "module shared
+        fn main() -> u64 {
+            let mut b = StrBuf.new();
+            for _i in 0..100 { b.push_byte(65); }
+            b.push_byte(0);
+            b.push_byte(66);
+            let mut whole = 0;
+            par_for _i in 0..2000 reduce(+: whole) {
+                let text = b.as_str();
+                if text.len() == 102 && Str.byte_at(text, 101) == 66 { whole = whole + 1; }
+            }
+            if whole == 2000 { 42 } else { 1 }
+        }";
+    runs(source, ALL, "42");
+}
+
+#[test]
 fn a_text_with_a_zero_byte_has_the_same_length_from_comptime() {
     engines::agree(
         "module folded

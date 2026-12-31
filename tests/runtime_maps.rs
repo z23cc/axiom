@@ -1,4 +1,5 @@
-//! Exercise the linked native maps directly, including reusing dirty arena pages.
+//! Exercise the linked runtime directly: native maps, including reusing dirty arena pages, and the
+//! text lengths that a thread remembers.
 use axiom::jit_rt::*;
 use std::ffi::CString;
 
@@ -54,6 +55,35 @@ fn load_limit_does_not_grow_on_reserve_update_or_reuse() {
 #[test]
 fn heap_maps_match_reference() {
     compare_with_reference(false);
+}
+
+#[test]
+fn a_sent_buffer_does_not_leave_its_length_at_its_address() {
+    let long = CString::new("x".repeat(1000)).unwrap();
+    // SAFETY: the other thread has the buffer only between `spawn` and `join`. The text stays in the
+    // room of the buffer, so its address stays valid until the drop.
+    unsafe {
+        let buffer = axiom_strbuf_with_capacity(4096);
+        let channel = axiom_chan_new();
+        axiom_strbuf_push_str(buffer, long.as_ptr().cast());
+        let text = axiom_strbuf_borrow_str(buffer);
+        assert_eq!(axiom_str_len(text), 1000);
+        axiom_chan_send(channel, buffer as u64);
+        // A join or a receive of the runtime would forget the lengths, too.
+        let channel_address = channel as usize;
+        let reused = std::thread::spawn(move || {
+            let buffer = axiom_chan_recv(channel_address as *mut _) as *mut _;
+            axiom_strbuf_clear(buffer);
+            axiom_strbuf_push_str(buffer, c"42".as_ptr().cast());
+            axiom_strbuf_borrow_str(buffer) as usize
+        })
+        .join()
+        .unwrap();
+        assert_eq!(reused, text as usize);
+        assert_eq!((axiom_str_to_u64(text), axiom_str_len(text)), (42, 2));
+        axiom_strbuf_drop(buffer);
+        axiom_chan_drop(channel);
+    }
 }
 
 fn compare_with_reference(arena: bool) {
