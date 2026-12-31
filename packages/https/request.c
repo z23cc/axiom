@@ -2,12 +2,13 @@
 #include "https_internal.h"
 #include <limits.h>
 #include <stdlib.h>
-#include <time.h>
+#include <stdint.h>
 
 // Native runtime ABI. A watch retains the scope and owns the cancellation fd.
 extern void *axiom_cancel_watch(void *scope);
 extern int axiom_cancel_fd(void *watch);
-extern int axiom_cancel_remaining_ms(void *scope);
+extern uint64_t ax_platform_timer_us(void);
+extern uint64_t axiom_cancel_deadline_us(void *scope);
 extern void axiom_cancel_unwatch(void *watch);
 extern void ax_ws_enter_blocking(void);
 extern void ax_ws_leave_blocking(void);
@@ -18,19 +19,11 @@ struct https_request_state {
     enum transport mode;
     struct response *result;
     void *scope, *watch;
-    long long deadline;
-    int scope_first;
+    uint64_t deadline_us;
 };
 
-static long long now_ns(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (long long)now.tv_sec * 1000000000 + now.tv_nsec;
-}
-
-static int remaining_ms(long long deadline) {
-    long long left = deadline - now_ns();
-    return left <= 0 ? 0 : (int)((left + 999999) / 1000000);
+static int remaining_ms(uint64_t deadline_us, uint64_t now) {
+    return now >= deadline_us ? 0 : (int)((deadline_us - now + 999) / 1000);
 }
 
 // A non-null multi owns exactly one attached easy handle until completion or drop.
@@ -52,10 +45,9 @@ static CURLcode prepare(https_request q, const char *url, const char *ca_file,
     if (!scope || timeout_ms < 0 || timeout_ms > INT_MAX)
         return CURLE_BAD_FUNCTION_ARGUMENT;
     q->scope = scope;
-    int cap = axiom_cancel_remaining_ms(scope);
-    q->deadline = now_ns() + timeout_ms * 1000000;
-    q->scope_first = cap >= 0 && cap <= timeout_ms;
-    if (!cap)
+    uint64_t now = ax_platform_timer_us();
+    q->deadline_us = now + (uint64_t)timeout_ms * 1000;
+    if (axiom_cancel_deadline_us(scope) <= now)
         return CURLE_ABORTED_BY_CALLBACK;
     if (!timeout_ms)
         return CURLE_OPERATION_TIMEDOUT;
@@ -65,8 +57,7 @@ static CURLcode prepare(https_request q, const char *url, const char *ca_file,
     CURLcode code = https_configure(&q->curl, url, ca_file, q->mode, (long)timeout_ms, q->result);
     if (code)
         return code;
-    // Without asynchronous DNS even curl_multi_perform can block inside getaddrinfo.
-    if (!(curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_ASYNCHDNS))
+    if (!https_async_dns())
         return CURLE_NOT_BUILT_IN;
     CURLM *multi = curl_multi_init();
     if (!multi)
@@ -110,15 +101,14 @@ https_request https_start_h2(const char *url, const char *ca_file, void *scope, 
 
 // Preserve which deadline wins even if the caller polls after both have passed.
 static int budget(https_request q) {
-    int cap = axiom_cancel_remaining_ms(q->scope);
-    int left = remaining_ms(q->deadline);
-    if (!cap && (q->scope_first || left))
-        complete(q, CURLE_ABORTED_BY_CALLBACK);
-    else if (!left)
-        complete(q, CURLE_OPERATION_TIMEDOUT);
-    else
-        return cap < 0 || left < cap ? left : cap;
-    return 0;
+    // Read the clock first so a trigger before an elapsed timeout is in the snapshot.
+    uint64_t now = ax_platform_timer_us();
+    uint64_t cancel = axiom_cancel_deadline_us(q->scope);
+    int cancelled_first = cancel <= q->deadline_us;
+    int left = remaining_ms(cancelled_first ? cancel : q->deadline_us, now);
+    if (!left)
+        complete(q, cancelled_first ? CURLE_ABORTED_BY_CALLBACK : CURLE_OPERATION_TIMEDOUT);
+    return left;
 }
 
 long long https_poll(https_request q) {
@@ -148,12 +138,12 @@ long long https_wait_for(https_request q, long long wait_ms) {
         return https_poll(q);
     if (wait_ms > INT_MAX)
         wait_ms = INT_MAX;
-    long long until = now_ns() + wait_ms * 1000000;
+    uint64_t until = ax_platform_timer_us() + (uint64_t)wait_ms * 1000;
     while (!https_poll(q)) {
         int left = budget(q);
         if (!left)
             return 1;
-        int wait = remaining_ms(until);
+        int wait = remaining_ms(until, ax_platform_timer_us());
         if (!wait)
             return 0;
         struct curl_waitfd wake = {axiom_cancel_fd(q->watch), CURL_WAIT_POLLIN, 0};

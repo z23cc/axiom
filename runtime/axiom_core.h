@@ -243,6 +243,9 @@ void axiom_cancel_drop(void* scope);
 // -1 means unlimited, 0 means cancelled or expired. Deadlines do not write to the fd.
 void* axiom_cancel_watch(void* scope);
 int axiom_cancel_fd(void* watch);
+// Earliest inherited deadline or explicit trigger on ax_platform_timer_us()'s clock.
+// UINT64_MAX means neither is set. Recheck on wake because a trigger can shorten it.
+uint64_t axiom_cancel_deadline_us(void* scope);
 int axiom_cancel_remaining_ms(void* scope);
 void axiom_cancel_unwatch(void* watch);
 

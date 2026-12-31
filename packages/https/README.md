@@ -75,7 +75,9 @@ fn main() -> i64 uses { Ffi, Net } {
   returns 42. The example inherits the earlier three-second deadline.
 - The last argument is a monotonic timeout in milliseconds from construction
   (0–2,147,483,647). Zero expires immediately. An earlier request timeout
-  returns 28, even across partial reads and repeated waits.
+  returns 28, even across partial reads and repeated waits. If cancellation
+  and timeout have both occurred by the next poll, the earlier event wins.
+  Cancellation wins a tie.
 - Each request has one owner and its own libcurl multi handle. Construction
   queues the transfer. Call `poll()` to advance it without waiting for I/O.
   For concurrent requests poll each in turn. There is no background driver.
@@ -137,8 +139,9 @@ fn main() -> i64 uses { Ffi } {
 ## Build and verify
 
 Use a POSIX host, Clang, pkg-config and thread-safe libcurl 8.14.1+ with
-TLS 1.3, HTTP/2 and WSS enabled. Nonblocking requests also require
-AsynchDNS (otherwise error 4) and an Axiom runtime with cancellation watches.
+TLS 1.3, HTTP/2 and WSS enabled. WebSocket connections and nonblocking GETs
+require AsynchDNS (otherwise error 4). Nonblocking GETs also require an
+Axiom runtime with cancellation watches and timestamped cancellation.
 On macOS select a full build such as
 Homebrew curl when the system TLS backend lacks TLS 1.3 support.
 

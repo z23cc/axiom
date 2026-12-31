@@ -69,6 +69,8 @@ CURLcode https_configure(CURL **handle, const char *url, const char *ca_file,
     if (mode == H2_GET)
         SET(HTTP_VERSION, (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
     if (mode == WSS) {
+        if (!https_async_dns())
+            return CURLE_NOT_BUILT_IN;
         SET(CONNECT_ONLY, 2L);
         // An automatic PONG may stay queued while the peer awaits it.
         SET(WS_OPTIONS, (long)CURLWS_NOAUTOPONG);

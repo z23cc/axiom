@@ -237,7 +237,7 @@ typedef struct AxCancel {
     struct AxCancel* parent;
     uint64_t deadline_us; // Earliest deadline in the chain, fixed at creation.
     size_t refs;
-    int cancelled;
+    uint64_t triggered_us; // First explicit trigger, protected by ax_cancel_lock.
 } AxCancel;
 
 typedef struct AxCancelWait {
@@ -254,6 +254,7 @@ void* axiom_cancel_new(void) {
     if (!scope) return NULL;
     scope->refs = 1;
     scope->deadline_us = UINT64_MAX;
+    scope->triggered_us = UINT64_MAX;
     return scope;
 }
 
@@ -287,7 +288,7 @@ void axiom_cancel_drop(void* raw) {
 
 static int ax_cancel_triggered(AxCancel* scope) {
     pthread_mutex_lock(&ax_cancel_lock);
-    while (scope && !scope->cancelled) scope = scope->parent;
+    while (scope && scope->triggered_us == UINT64_MAX) scope = scope->parent;
     pthread_mutex_unlock(&ax_cancel_lock);
     return scope != NULL;
 }
@@ -301,8 +302,8 @@ void axiom_cancel_trigger(void* raw) {
     AxCancel* scope = raw;
     if (!scope) return;
     pthread_mutex_lock(&ax_cancel_lock);
-    if (!scope->cancelled) {
-        scope->cancelled = 1;
+    if (scope->triggered_us == UINT64_MAX) {
+        scope->triggered_us = ax_platform_timer_us();
         for (AxCancelWait* w = ax_cancel_waits; w; w = w->next) {
             AxCancel* p = w->scope;
             while (p && p != scope) p = p->parent;
@@ -335,10 +336,20 @@ typedef struct {
     int reader;
 } AxCancelWatch;
 
-int axiom_cancel_remaining_ms(void* raw) {
+uint64_t axiom_cancel_deadline_us(void* raw) {
     AxCancel* scope = raw;
-    if (!scope || ax_cancel_triggered(scope)) return 0;
-    return ax_remaining_ms(scope->deadline_us);
+    if (!scope) return 0;
+    uint64_t deadline = scope->deadline_us;
+    pthread_mutex_lock(&ax_cancel_lock);
+    // A nearer ancestor may have been triggered later than a more distant one.
+    for (; scope; scope = scope->parent)
+        if (scope->triggered_us < deadline) deadline = scope->triggered_us;
+    pthread_mutex_unlock(&ax_cancel_lock);
+    return deadline;
+}
+
+int axiom_cancel_remaining_ms(void* raw) {
+    return ax_remaining_ms(axiom_cancel_deadline_us(raw));
 }
 
 void* axiom_cancel_watch(void* raw) {
