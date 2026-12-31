@@ -50,9 +50,16 @@ Use `U64.MAX`, `U64.MIN`, `I64.MAX` and `I64.MIN`. Spell out the element
 type in annotations, including `Vec<u64>`. A call to `Vec.new()` can
 still infer its element type.
 
-Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
+Use `v.wrapping_sum()` on `Vec<u64>`, `Vec<i64>` and `Vec<u8>` for addition modulo 2^64.
+The result is signed for `Vec<i64>`.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
+
+A vector of `u64`, `i64`, `bool` or `Key<T>` can start a pipeline, including a map
+snapshot. For example, `m.values().filter(|x| x < 0).sum()` on a
+`Map<u64, i64>` adds the negative values as `i64`. Use `any` or `filter` to
+search booleans and keys. Integer `find` returns `-1` on a miss, which is
+ambiguous when `-1` itself can match.
 
 ## Literals and guarded patterns
 

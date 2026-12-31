@@ -380,7 +380,7 @@ An integer literal in an `i64` context must be in the range `-922337203685477580
 
 An integer operation uses the types of its operands. For example, in a function returning `i64`, `(if b { 0 } else { U64.MAX }) >> 63` shifts an unsigned value and returns 1 when `b` is false. To shift the same bits as a signed value, use `I64.from_bits(U64.MAX) >> 63`, which gives -1.
 
-On `Vec<u64>` and `Vec<u8>`, `v.wrapping_sum()` returns the low 64 bits of the total. Floating-point vectors use `v.sum()` and return an `f64`. A pipeline such as `v.map(|x| x).sum()` checks for overflow, as does a loop with ordinary `+`.
+On `Vec<u64>`, `Vec<i64>` and `Vec<u8>`, `v.wrapping_sum()` returns the low 64 bits of the total. The result is `i64` for signed elements and `u64` otherwise. Floating-point vectors use `v.sum()` and return an `f64`. A pipeline such as `v.map(|x| x).sum()` checks for overflow, as does a loop with ordinary `+`.
 
 ### Runtime faults
 
@@ -504,6 +504,12 @@ Declare an `extern fn` with the number types of its C prototype: `i32` for `int`
 An unannotated vector of integer literals with a negative element, such as `[0, -8]`, infers `Vec<i64>`. A bare `Vec.new()` or `[]` can also infer this type when its first use is a direct `push` of an `i64` in the same block.
 
 Without an annotation or a direct first `push`, the element type defaults to `u64`. In that case `push`, `set` and indexed assignments require a value assignable to `u64`. An unannotated alias or block result keeps this restriction if any branch relies on the default, even when the branches use `Vec<u64>.new()`. For example, if a loop first pushes a negative number, declare `let mut v: Vec<i64> = Vec.new();` before the loop. To store the bits of a signed number with `push` or `set`, write `Vec<u64>` on the binding.
+
+Vectors of `u64`, `i64`, `bool` and `Key<T>` use eight bytes per element. Sorting uses numeric order for integers, `false` before `true` for booleans and row number for keys. On an empty vector, `pop()` yields zero, `false` or the key for row zero. Check the length first when that value could also be an element.
+
+The callbacks of `map`, `filter`, `fold`, `any`, `all` and `find` receive the element in its own type. A slice, a filter and a collected copy keep the element type. A map uses its callback's result type. Signed ranges can also produce a `Vec<i64>`. Integer `find` gives an `i64` with `-1` for a miss. Use `any` or `filter` for booleans and keys, or when `-1` can match. Only numeric pipelines support `sum()`. A signed sum checks each addition as `i64`.
+
+The prover tracks lengths and byte counts for these vectors. Sorting and reversing preserve the length and discard information about the order. The prover does not model signed, boolean or key elements as unsigned values. A proof that needs their contents, such as a signed wrapping total, can fall back to simulation. This can also occur for a condition on an element type.
 
 Map snapshots keep insertion order. For `Map<K, V>`, `keys()` returns a vector of keys and `values()` returns a vector of values. The loop `for (k, v) in m` reads these snapshots. Signed numbers stay signed and booleans stay booleans. Snapshots use full words, so `u8`, `u16` and `u32` yield `Vec<u64>`, `i32` yields `Vec<i64>`, and `f32` yields `Vec<f64>`. To get packed storage, copy the elements into a new `Vec<u8>` or `Vec<f32>`.
 
