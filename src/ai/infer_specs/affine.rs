@@ -1,8 +1,8 @@
-//! Propose affine loop relations. Only the caller's whole-function proof can accept them.
+//! Propose relations for additive recurrences. Only the caller's whole-function proof can accept them.
 use crate::ast::{AssignOp, BinOp, Expr, FnDef, LValue, ParamMode, Stmt, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn update(stmt: &Stmt) -> Option<(&str, i128)> {
+fn increment(stmt: &Stmt) -> Option<(&str, bool, &Expr)> {
     let Stmt::Assign {
         target: LValue::Var(name, _),
         op,
@@ -24,6 +24,11 @@ pub(super) fn update(stmt: &Stmt) -> Option<(&str, i128)> {
         },
         _ => return None,
     };
+    Some((name, subtract, amount))
+}
+
+pub(super) fn update(stmt: &Stmt) -> Option<(&str, i128)> {
+    let (name, subtract, amount) = increment(stmt)?;
     let Expr::IntLit(n, _) = amount else {
         return None;
     };
@@ -142,7 +147,27 @@ pub(super) fn candidates(f: &FnDef, index: usize) -> Vec<String> {
             }
         }
     }
+    if start == "0" && body.tail.is_none() && found.len() < super::MAX_LOOP_RELATIONS {
+        found.extend(series_relation(&body.stmts, counter, &initial));
+    }
     found
+}
+
+fn series_relation(
+    stmts: &[Stmt],
+    counter: &str,
+    initial: &BTreeMap<&str, String>,
+) -> Option<String> {
+    // Only use the pre-increment index for a straight-line prefix sum.
+    let [add, advance] = stmts else { return None };
+    if update(advance)? != (counter, 1) {
+        return None;
+    }
+    let (name, false, term) = increment(add)? else {
+        return None;
+    };
+    let seed = initial.get(name)?;
+    super::series::relation(term, counter, name, seed)
 }
 
 #[cfg(test)]

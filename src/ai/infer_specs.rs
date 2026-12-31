@@ -16,6 +16,7 @@
 
 mod affine;
 mod ice;
+mod series;
 
 use crate::ai::evidence;
 use crate::ai::program::Program;

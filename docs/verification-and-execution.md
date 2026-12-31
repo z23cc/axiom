@@ -175,6 +175,34 @@ one separate progress proof. A ninth relation can be missed. See the
 [regressions](../tests/inferred_loop_bounds.rs) and the
 [two-accumulator benchmark](../bench/verification/loops.md).
 
+### Infer a quadratic sum
+
+A single loop with a zero-based counter can add an arithmetic progression
+before advancing the counter by one. For example, `sum += 2 * i + 1`
+starting from zero suggests `sum == i * i`. Inference can discover this
+from the updates even if the postcondition only gives upper and lower
+bounds.
+
+For the term `k * i + b` and initial accumulator `seed`, the sum of the
+first `i` terms satisfies
+
+```text
+2 * (sum - seed) = k * i² + (2b - k) * i
+```
+
+The generator cancels a common factor of two and moves a negative linear
+term to the left. For `sum += i` it proposes `2 * sum + i == i * i`.
+This avoids dividing a polynomial or subtracting one from a zero index.
+It still checks every intermediate expression for overflow. At `i = 2^32`
+the triangular sum fits a u64 but its squared index does not, so the
+candidate cannot establish a proof over that full domain.
+
+This rule handles two direct assignments in order, a positive literal
+slope and a nonnegative literal intercept. Every candidate uses the same
+type, progress and whole-function checks as other relations. The
+[series benchmark](../bench/verification/series.md) compares the inferred
+source with separately supplied manual controls.
+
 ### Conditional invariants from ICE samples
 
 For example, an index starts at zero, increments by one and counts only
