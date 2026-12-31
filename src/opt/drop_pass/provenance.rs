@@ -47,15 +47,21 @@ pub(super) fn is_container_store_arg(
     }
 }
 
-/// Whether the call moves a variable that is this argument. A vector does not run the `drop` of its
-/// elements so far. So the variable keeps an element with a `drop`, on every engine: the native ones
-/// split a vector of such structs into one vector for each field, which has no value to move.
+/// Whether the call moves the variable that is this argument. A container that another one stores
+/// does not move: it gets one more owner. A vector does not run the `drop` of its elements so far.
+/// So the variable keeps an element with a `drop`, on every engine: the native ones split a vector
+/// of such structs into one vector for each field, which has no value to move.
 pub(super) fn moves_into_container(
     receiver: Option<&TypeExpr>,
     method: &str,
-    arg_idx: usize,
+    (arg_idx, arg): (usize, &Expr),
+    var_types: &BTreeMap<String, TypeExpr>,
     ip: &InterprocInfo,
 ) -> bool {
+    let is_shared = || match peel_transparent(arg) {
+        Expr::Var(name, _) => var_types.get(name).is_some_and(|ty| ip.counts_owners(ty)),
+        _ => false,
+    };
     let elem = receiver.and_then(|ty| match ip.resolve_ty(ty) {
         TypeExpr::Named(name) => vec_elem_ty(name),
         _ => None,
@@ -65,6 +71,7 @@ pub(super) fn moves_into_container(
         _ => false,
     };
     is_container_store_arg(receiver, method, arg_idx, ip)
+        && (method == "send" || !is_shared())
         && !elem.is_some_and(|elem| ip.declared_types.has_part(&elem, &has_drop))
 }
 

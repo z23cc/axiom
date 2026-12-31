@@ -216,6 +216,36 @@ impl Scope<'_, '_> {
         self.temps.extend(owners);
     }
 
+    /// Whether `e` is a container that can have another owner.
+    pub(super) fn is_shared(&self, e: &Expr) -> bool {
+        self.ty(e).is_some_and(|ty| self.pass.ip.counts_owners(&ty))
+            && (is_place(peel_transparent(e)) || self.provenance(e) != Provenance::Owned)
+    }
+
+    /// Puts the container `value` into a variable, with a share for the one that stores it.
+    pub(super) fn share(&mut self, value: &mut Expr) {
+        let made = if is_place(peel_transparent(value)) {
+            Provenance::Borrowed
+        } else {
+            self.provenance(value)
+        };
+        let ty = self.ty(value);
+        self.with_share(value, ty, made);
+    }
+
+    fn with_share(&mut self, value: &mut Expr, ty: Option<TypeExpr>, made: Provenance) {
+        let span = value.span();
+        let new = self.new_name("__ax_new_");
+        if made == Provenance::Mixed {
+            self.flag_from_branches(&new, value, span);
+        }
+        self.eval(value, true, span);
+        let value = std::mem::replace(value, Expr::Var(new.clone(), span));
+        self.define(&new, ty, value, span);
+        let own = self.own_share(&new, made, span);
+        self.out.extend(own);
+    }
+
     /// Rewrites `name = value`, where `name` has a container: the new container gets its owner, the
     /// old one loses it, and then the variable changes.
     pub(super) fn replace(&mut self, name: &str, value: &mut Expr, span: Span) {
@@ -225,17 +255,9 @@ impl Scope<'_, '_> {
             value.clone()
         } else {
             let made = self.provenance(value);
-            let new = self.new_name("__ax_new_");
-            if made == Provenance::Mixed {
-                self.flag_from_branches(&new, value, span);
-            }
-            self.eval(value, true, span);
             let ty = self.vars.types.get(name).cloned();
-            let value = std::mem::replace(value, Expr::UnitLit(span));
-            self.define(&new, ty, value, span);
-            let own = self.own_share(&new, made, span);
-            self.out.extend(own);
-            Expr::Var(new, span)
+            self.with_share(value, ty, made);
+            value.clone()
         };
         self.drop_owner(&(name.into(), span));
         self.out.push(Stmt::Assign {

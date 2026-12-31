@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{runs, ALL};
+use engines::{refused, runs, ALL};
 
 const FNS: &str = "module m
 struct P { v: Vec<u64>, n: u64 }
@@ -230,5 +230,55 @@ fn no_old_container_stays_after_the_function() {
     Mem.live_allocs() - before
 }";
         runs(&format!("{FNS}{items}\n{main}"), ALL, "0");
+    }
+}
+
+/// `main` makes other containers before it reads the map, so a value that was freed is lost.
+#[test]
+fn a_map_has_a_share_of_each_container_in_it() {
+    for (fill, value) in [
+        ("m.set(0, v); m.set(1, mk(6));", 56),
+        ("m[0] = v; m[1] = mk(6);", 56),
+        (
+            "let mut row = mk(1); for i in 0..2 { m.set(i, row); row = mk(i + 5); }",
+            15,
+        ),
+        (
+            "let mut row = mk(1); m.set(0, row); row = mk(7); m.set(1, row); row = mk(8);",
+            17,
+        ),
+        ("let same = v; m.set(0, same); m.set(1, mk(3));", 53),
+        (
+            "let w = mk(8); m.set(0, if w.len() > 9 { w } else { v }); m.set(1, mk(8));",
+            58,
+        ),
+        ("m.set(0, v); m.set(1, mk(5)); m.set(0, mk(4));", 45),
+    ] {
+        let fill = format!("fn fill(mut m: Map<u64, Vec<u64>>, take v: Vec<u64>) {{ {fill} }}");
+        let main = "fn main() -> u64 {
+    let mut m = Map<u64, Vec<u64>>.new(); fill(mut m, take mk(5));
+    let mut other: u64 = 0; for i in 0..50 { let mut w = mk(77); w.push(i); other += w.len(); }
+    let a = m.get(0); let b = m.get(1); a[0] * 10 + b[0] + other - 150
+}";
+        runs(&format!("{FNS}{fill}\n{main}"), ALL, &value.to_string());
+    }
+}
+
+/// A struct has one owner.
+#[test]
+fn a_map_cannot_store_a_borrowed_struct() {
+    for store in ["m.set(1, p);", "m[1] = p;"] {
+        let program = |mode: &str| {
+            format!(
+                "{FNS}fn fill(mut m: Map<u64, P>, {mode} p: P) {{ {store} }}
+                 fn main() -> u64 {{
+                     let mut m = Map<u64, P>.new(); fill(mut m, {mode} mp(5));
+                     let mut other: u64 = 0; for i in 0..50 {{ other += len(take mk(i)); }}
+                     let p = m.get(1); ten(p.v, 1) + other - 100
+                 }}"
+            )
+        };
+        refused(&program(""), "MVS_MOVE_FROM_BORROW");
+        runs(&program("take"), ALL, "51");
     }
 }

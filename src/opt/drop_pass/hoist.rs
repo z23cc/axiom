@@ -12,6 +12,8 @@ enum Use {
     Reads,
     /// It passes the value on to a new owner, or gives it as its own value.
     Keeps,
+    /// It stores a container that has an owner, and becomes one more owner of it.
+    Shares,
     /// It can put another value there.
     Changes,
 }
@@ -247,11 +249,18 @@ impl Scope<'_, '_> {
     fn uses(&self, e: &Expr) -> Vec<Use> {
         let ip = self.pass.ip;
         let types = &self.vars.types;
-        let args = |args: &[CallArg], takes: Option<&Vec<bool>>, stores: &dyn Fn(usize) -> bool| {
+        type Stores<'a> = &'a dyn Fn(usize) -> bool;
+        let args = |args: &[CallArg], takes: Option<&Vec<bool>>, stores: Stores, is_send: bool| {
             let use_of = |(nth, arg): (usize, &CallArg)| {
                 let takes = takes.is_some_and(|takes| takes.get(nth) == Some(&true));
-                if arg.mode == ParamMode::Take || takes || stores(nth) {
+                if arg.mode == ParamMode::Take || takes {
                     Use::Keeps
+                } else if stores(nth) {
+                    if !is_send && self.is_shared(&arg.expr) {
+                        Use::Shares
+                    } else {
+                        Use::Keeps
+                    }
                 } else if arg.mode == ParamMode::Mut {
                     Use::Changes
                 } else {
@@ -263,7 +272,7 @@ impl Scope<'_, '_> {
         match e {
             Expr::Call {
                 callee, args: list, ..
-            } => args(list, ip.fn_take_params.get(callee), &|_| false),
+            } => args(list, ip.fn_take_params.get(callee), &|_| false, false),
             Expr::MethodCall {
                 receiver,
                 method,
@@ -272,9 +281,8 @@ impl Scope<'_, '_> {
             } => {
                 let takes = ip.method_take_params(receiver, method, types);
                 let of = types.get(receiver);
-                args(list, takes, &|nth| {
-                    is_container_store_arg(of, method, nth, ip)
-                })
+                let stores = |nth| is_container_store_arg(of, method, nth, ip);
+                args(list, takes, &stores, method == "send")
             }
             Expr::MethodCallExpr {
                 receiver,
@@ -284,9 +292,8 @@ impl Scope<'_, '_> {
             } => {
                 let of = can_store(method).then(|| self.ty(receiver)).flatten();
                 let mut uses = vec![Use::Reads];
-                uses.extend(args(list, None, &|nth| {
-                    is_container_store_arg(of.as_ref(), method, nth, ip)
-                }));
+                let stores = |nth| is_container_store_arg(of.as_ref(), method, nth, ip);
+                uses.extend(args(list, None, &stores, method == "send"));
                 uses
             }
             Expr::FieldAccess { .. } | Expr::Match { .. } => vec![Use::Reads],
@@ -349,6 +356,7 @@ impl Scope<'_, '_> {
             let is_new = role == Role::Value && self.ctor(operand, None).is_some();
             let moves_out = self.needs_place(operand);
             if (is_new && uses[nth] != Use::Keeps)
+                || uses[nth] == Use::Shares
                 || (role == Role::Value && uses[nth] == Use::Changes)
                 || moves_out
             {
@@ -435,6 +443,10 @@ impl Scope<'_, '_> {
             }
             let in_args = in_args || is_call || (is_method_call && nth > 0);
             self.hoist_operands(operand, in_args);
+            if uses[nth] == Use::Shares {
+                self.share(operand);
+                continue;
+            }
             if uses[nth] == Use::Changes {
                 if role == Role::Value {
                     self.hoist_changed(operand);
@@ -482,7 +494,7 @@ impl Scope<'_, '_> {
         }
     }
 
-    /// Moves the new owners out of the operands `first` and `then` of a statement.
+    /// Moves the new owners out of the operands of `x[first] = then`.
     pub(super) fn hoist_in_order(&mut self, first: &mut Expr, then: &mut Expr) {
         self.split_short_circuits(first);
         self.split_short_circuits(then);
@@ -497,6 +509,10 @@ impl Scope<'_, '_> {
             self.bind(first, Use::Keeps, &names);
         }
         self.hoist_operands(then, false);
+        if self.is_shared(then) {
+            self.bind(first, Use::Keeps, &BTreeSet::new());
+            self.share(then);
+        }
     }
 
     /// Puts a `mut` argument that has no variable into one. The function that gets it can replace a
