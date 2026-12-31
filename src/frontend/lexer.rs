@@ -352,26 +352,28 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 });
                 continue;
             }
-            let mut num_str = String::new();
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                if bytes[i] != b'_' {
-                    num_str.push(bytes[i] as char);
-                }
                 i += 1;
-                col += 1;
             }
             let prev_is_dot = tokens.last().is_some_and(|t| t.kind == TokenKind::Dot);
-            if !prev_is_dot && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                num_str.push('.');
+            let float =
+                !prev_is_dot && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit();
+            if float {
                 i += 1;
-                col += 1;
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                    if bytes[i] != b'_' {
-                        num_str.push(bytes[i] as char);
-                    }
                     i += 1;
-                    col += 1;
                 }
+            }
+            col += i - start;
+            let raw = &src[start..i];
+            let cleaned;
+            let num_str = if raw.contains('_') {
+                cleaned = raw.replace('_', "");
+                cleaned.as_str()
+            } else {
+                raw
+            };
+            if float {
                 let fval: f64 = num_str.parse().map_err(|_| LexError {
                     message: format!("invalid float literal '{}'", num_str),
                     span: Span {

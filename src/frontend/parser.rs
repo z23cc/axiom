@@ -419,17 +419,18 @@ impl Parser {
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Ident(s) => {
-                self.bump();
-                Ok((s, tok.span))
-            }
-            _ => Err(ParseError {
+        if !matches!(self.peek().kind, TokenKind::Ident(_)) {
+            let tok = self.peek();
+            return Err(ParseError {
                 message: format!("expected {}, found {:?}", label, tok.kind),
                 span: tok.span,
-            }),
+            });
         }
+        let tok = self.bump();
+        let TokenKind::Ident(name) = tok.kind else {
+            unreachable!()
+        };
+        Ok((name, tok.span))
     }
 
     fn parse_tier_opt(&mut self) -> Result<Tier, ParseError> {
