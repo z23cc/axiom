@@ -29,9 +29,15 @@ def race(stream, index, name, value):
     start = time.perf_counter_ns()
     reply = request(stream, "commit", session="work")
     elapsed = (time.perf_counter_ns() - start) / 1e6
-    if not reply["ok"] and reply["error"]["symbol"] != name:
-        raise RuntimeError(reply)
-    return index, value, reply.get("revision"), elapsed
+    if reply["ok"]:
+        revision = reply.get("revision")
+        if type(revision) is not int:
+            raise RuntimeError(reply)
+    else:
+        if reply["error"]["symbol"] != name:
+            raise RuntimeError(reply)
+        revision = None
+    return index, value, revision, elapsed
 
 
 def measure(clients, rounds):
