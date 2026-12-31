@@ -5,6 +5,8 @@ mod process;
 
 use axiom::acp::{handle_mcp_message, McpState};
 use axiom::ai::patch::{apply_transactional_patch, PatchOp};
+use axiom::parser::parse_module;
+use axiom::rewrite::rewrite;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -333,6 +335,21 @@ fn only_a_caller_that_does_not_meet_the_new_precondition_stops_the_write() {
     assert_none(faults);
 }
 
+#[test]
+fn a_new_clause_does_not_move_a_brace_on_its_own_line() {
+    let old = "module m
+
+fn div(a: u64, b: u64) -> u64
+  {
+    a / b
+  }
+
+fn low(a: u64) -> u64 /* why */
+
+{ // body
+    a % 7
+}
+
 fn half(a: u64, b: u64) -> u64 // note
 \t{ a / b }
 ";
@@ -347,6 +364,40 @@ fn half(a: u64, b: u64) -> u64 // note
         let (clauses, rest): (Vec<&str>, Vec<&str>) = text.lines().partition(is_clause);
         if clauses.len() < 5 || rest != old.lines().collect::<Vec<_>>() {
             faults.push(format!("{command}:\n{text}"));
+        }
+    }
+    assert_none(faults);
+}
+
+#[test]
+fn a_statement_goes_in_front_of_the_brackets_of_an_expression() {
+    let mut faults = Vec::new();
+    for (ty, last) in [
+        ("u64", "(a + b) / b"),
+        ("u64", "((a + b) / b) + 1"),
+        ("u64", "( // why\n        a + b) / b"),
+        ("u64", "(a)"),
+        ("u64", "(v)[0]"),
+        ("u64", "(v).len() + (b)"),
+        ("()", "(v).push(1);"),
+        ("(u64, u64)", "((a + b), b)"),
+        // These were right before, too.
+        ("u64", "id((a + b) / b)"),
+        ("u64", "return (a + b) / b;"),
+        ("bool", "!(a == b)"),
+    ] {
+        for before in ["\n    ", " // note\n    // about it\n    "] {
+            let program = |added: &str| {
+                format!(
+                    "module m\nfn id(x: u64) -> u64 {{ x }}
+fn f(a: u64, b: u64, v: Vec<u64>) -> {ty} {{\n    let x = a;{before}{added}{last}\n}}\n"
+                )
+            };
+            let (old, new) = (program(""), program("let t = 1;\n    "));
+            let found = rewrite(&old, &parse_module(&new).unwrap());
+            if found.as_ref() != Ok(&new) {
+                faults.push(format!("{found:?} and not\n{new}"));
+            }
         }
     }
     assert_none(faults);
