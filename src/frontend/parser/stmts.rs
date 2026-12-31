@@ -205,6 +205,27 @@ impl Parser {
                     span: other.span(),
                 }),
             },
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                mut args,
+                span,
+            } if method == "$index" => {
+                if let Expr::FieldAccess { expr, field, .. } = *receiver {
+                    if let Expr::Var(table, _) = *expr {
+                        return Ok(LValue::TableField {
+                            table,
+                            field: format!("$index{field}"),
+                            key: Box::new(args.remove(0).expr),
+                            span,
+                        });
+                    }
+                }
+                Err(ParseError {
+                    message: "invalid array assignment target".into(),
+                    span,
+                })
+            }
             Expr::TableIndex { table, key, span } => Ok(LValue::Index {
                 base: table,
                 index: key,

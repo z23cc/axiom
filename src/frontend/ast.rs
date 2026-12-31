@@ -1356,6 +1356,27 @@ impl Expr {
         }
     }
 
+    /// Array lowering uses an expression block before type checking. The internal
+    /// binding distinguishes it from a user-written `if true { x } else {}`.
+    pub(crate) fn array_block(&self) -> Option<&Block> {
+        match self {
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } if matches!(**cond, Expr::BoolLit(true, _))
+                && matches!(then_blk.stmts.first(), Some(Stmt::Let { name, .. }) if name.starts_with("$array"))
+                && then_blk.tail.is_some()
+                && else_blk.stmts.is_empty()
+                && else_blk.tail.is_none() =>
+            {
+                Some(then_blk)
+            }
+            _ => None,
+        }
+    }
+
     /// The block that `in_block` made. No program can write one: its other branch is empty.
     pub(crate) fn own_block(&mut self) -> Option<&mut Block> {
         match self {

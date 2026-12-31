@@ -57,6 +57,12 @@ impl Parser {
     }
 
     pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
+        if self.eat(&TokenKind::LBracket) {
+            let elem = self.parse_type()?;
+            self.expect(&TokenKind::Semi, "';'")?;
+            let n = self.array_len()?;
+            return Ok(super::arrays::array_type(&elem, n));
+        }
         if self.check(&TokenKind::Fn) {
             return Err(ParseError {
                 message: "function types are only allowed as function or method parameter types"

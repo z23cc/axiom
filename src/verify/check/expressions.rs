@@ -191,6 +191,9 @@ impl Checker<'_> {
         expected: Option<&TypeExpr>,
         in_contract: bool,
     ) -> TypeExpr {
+        if let Some(block) = expr.array_block() {
+            return self.check_value_block(block, f, active_tier, &mut env.clone(), expected);
+        }
         match expr {
             Expr::IntLit(v, span) => {
                 if matches!(

@@ -11,7 +11,7 @@ pub struct ParseError {
 }
 
 pub fn parse_module(src: &str) -> Result<Module, ParseError> {
-    Parser::new(src)?.parse_module(None)
+    Parser::new(src)?.parse_arrays(None)
 }
 
 /// Compare two revisions with the same temporary numbers, avoiding names
@@ -30,7 +30,7 @@ pub(crate) fn align_temporaries(a: &str, b: &str, old: &mut Module, new: &mut Mo
     };
     parser.first_made_up = start;
     parser.next_made_up = start;
-    if let Ok(parsed) = parser.parse_module(None) {
+    if let Ok(parsed) = parser.parse_arrays(None) {
         *module = parsed;
     }
 }
@@ -38,7 +38,7 @@ pub(crate) fn align_temporaries(a: &str, b: &str, old: &mut Module, new: &mut Mo
 /// Preserve exactly the token boundaries accepted by the parser for source layout.
 pub(crate) fn parse_with_tokens(src: &str) -> Result<(Module, Vec<Token>), ParseError> {
     let mut parser = Parser::new(src)?;
-    let module = parser.parse_module(None)?;
+    let module = parser.parse_arrays(None)?;
     if parser.split_tokens.is_empty() {
         return Ok((module, parser.tokens));
     }
@@ -63,14 +63,14 @@ pub(crate) fn parse_marked_module(
 ) -> Result<(Module, Vec<String>), ParseError> {
     let mut parser = Parser::new(src)?;
     parser.original_name = Rc::new(original_name);
-    Ok((parser.parse_module(None)?, parser.marked_keywords))
+    Ok((parser.parse_arrays(None)?, parser.marked_keywords))
 }
 
 pub(crate) fn parse_with_ranges(
     src: &str,
 ) -> Result<(Module, Vec<std::ops::Range<usize>>), ParseError> {
     let mut ranges = Vec::new();
-    let module = Parser::new(src)?.parse_module(Some(&mut ranges))?;
+    let module = Parser::new(src)?.parse_arrays(Some(&mut ranges))?;
     Ok((module, ranges))
 }
 
@@ -104,6 +104,7 @@ pub(crate) fn pass_thread() -> std::thread::Builder {
 }
 
 struct Parser {
+    arrays: BTreeMap<usize, Span>,
     /// Original source positions indexed by decoded character, including the closing quote.
     format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
@@ -207,6 +208,7 @@ impl Parser {
         let taken = tokens.iter().filter_map(|t| made_up_number(&t.kind)).max();
         let first_made_up = taken.map_or(0, |n| n + 1);
         Ok(Self {
+            arrays: BTreeMap::new(),
             format_positions,
             tokens,
             marked_keywords: Vec::new(),
@@ -511,6 +513,7 @@ impl Parser {
     }
 }
 
+mod arrays;
 mod exprs;
 mod items;
 mod stmts;

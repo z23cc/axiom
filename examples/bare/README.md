@@ -213,3 +213,30 @@ increase natural alignment. Packing instead places fields at byte
 boundaries. Avoid naturally aligned MMIO or atomic operations at unaligned
 offsets. Use nonempty records of fixed-layout scalar or nested record
 fields. The freestanding path excludes floating-point operations.
+
+## Fixed-size arrays
+
+```axiom
+#[repr(C, align(4096))]
+struct PageTable { words: [u64; 512] }
+
+fn updated(index: u64, value: u64) -> u64 {
+    let mut root = new PageTable { words: [0; 512] };
+    root.words[index] = value;
+    root.words[index]
+}
+```
+
+Use a positive integer literal for the length, up to 4096. The element
+type may also be a struct or a generic type parameter. A list such as
+`let flags: [bool; 2] = [true, false];` must match the specified length.
+A repeated initializer evaluates its expression once. An unannotated
+list retains its existing vector semantics when no array type is expected.
+
+Arrays have inline value storage. An array of 512 u64 words occupies
+4096 bytes, and the enclosing representation above aligns it to a page.
+Use `.len()` to read the count. Out-of-range integer literals are rejected
+at compile time. Dynamic u64 indices are checked before access. The current
+lowering uses a field per element and a balanced decision tree for dynamic
+indices, so generated code size grows with the length. Budget stack space
+for temporary copies as well as the final value.

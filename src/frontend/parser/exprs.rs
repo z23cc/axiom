@@ -247,17 +247,22 @@ impl Parser {
                     span: fspan,
                 };
             } else if self.check(&TokenKind::LBracket) {
+                let span = self.bump().span;
+                let key = self.with_struct_lit(true, Self::parse_expr)?;
+                self.expect(&TokenKind::RBracket, "']'")?;
                 if let Expr::Var(table, tspan) = expr {
-                    self.bump();
-                    let key = self.with_struct_lit(true, Self::parse_expr)?;
-                    self.expect(&TokenKind::RBracket, "']'")?;
                     expr = Expr::TableIndex {
                         table,
                         key: Box::new(key),
                         span: tspan,
                     };
                 } else {
-                    break;
+                    expr = Expr::MethodCallExpr {
+                        receiver: Box::new(expr),
+                        method: "$index".into(),
+                        args: vec![CallArg::read(key)],
+                        span,
+                    };
                 }
             } else if self.check(&TokenKind::Question) {
                 let qspan = self.bump().span;
@@ -569,7 +574,19 @@ impl Parser {
                 p.bump();
                 let mut elems = Vec::new();
                 while !p.check(&TokenKind::RBracket) && !p.check(&TokenKind::Eof) {
-                    elems.push(p.parse_expr()?);
+                    let value = p.parse_expr()?;
+                    if elems.is_empty() && p.eat(&TokenKind::Semi) {
+                        let n = p.array_len()?;
+                        return Ok(Expr::Call {
+                            callee: "$repeat".into(),
+                            args: vec![
+                                CallArg::read(value),
+                                CallArg::read(Expr::IntLit(n as i128, tok.span)),
+                            ],
+                            span: tok.span,
+                        });
+                    }
+                    elems.push(value);
                     if !p.eat(&TokenKind::Comma) {
                         break;
                     }

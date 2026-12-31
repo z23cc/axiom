@@ -1147,6 +1147,9 @@ impl<'e> Typer<'_, 'e> {
     }
 
     fn expr(&mut self, e: &'e Expr) -> Option<TypeExpr> {
+        if let Some(block) = e.array_block() {
+            return self.block(block);
+        }
         let types = self.types;
         Some(match e {
             Expr::IntLit(n, _) if *n < 0 => TypeExpr::I64,

@@ -1,0 +1,554 @@
+//! Fixed arrays are value types. Expand them before checking so field permissions,
+//! generic specialization and all targets use ordinary aggregate operations.
+use super::*;
+use crate::opt::generic_types::parse_generic_inst_str;
+use crate::opt::walk::{self, Part};
+use crate::verify::expr_ty::DeclaredTypes;
+
+// Expansion creates one field per element and one leaf per dynamic access.
+const MAX_LEN: usize = 4096;
+const PREFIX: &str = "AxiomFixedArray";
+pub(super) fn array_type(elem: &TypeExpr, n: usize) -> TypeExpr {
+    TypeExpr::Named(format!("{PREFIX}{n}<{}>", elem.display()))
+}
+fn shape(ty: &TypeExpr) -> Option<(usize, TypeExpr)> {
+    let TypeExpr::Named(name) = ty else {
+        return None;
+    };
+    let (base, mut args) = parse_generic_inst_str(name)?;
+    let n = base.strip_prefix(PREFIX)?.parse().ok()?;
+    if !(1..=MAX_LEN).contains(&n) || args.len() != 1 {
+        return None;
+    }
+    Some((n, args.pop()?))
+}
+
+impl Parser {
+    pub(super) fn array_len(&mut self) -> Result<usize, ParseError> {
+        let token = self.bump();
+        let n = match token.kind {
+            TokenKind::Int(value) => usize::try_from(value).ok(),
+            _ => None,
+        };
+        let Some(n @ 1..=MAX_LEN) = n else {
+            return Err(ParseError {
+                message: format!("fixed array length must be an integer from 1 to {MAX_LEN}"),
+                span: token.span,
+            });
+        };
+        self.expect(&TokenKind::RBracket, "']'")?;
+        self.arrays.insert(n, token.span);
+        Ok(n)
+    }
+    pub(super) fn parse_arrays(
+        &mut self,
+        mut ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+    ) -> Result<Module, ParseError> {
+        let mut m = self.parse_module(ranges.as_deref_mut())?;
+        if self.arrays.is_empty() {
+            return Ok(m);
+        }
+        for (&n, &span) in &self.arrays {
+            m.items.push(Item::Struct(StructDef {
+                repr: Default::default(),
+                name: format!("{PREFIX}{n}"),
+                type_params: vec!["T".into()],
+                fields: (0..n)
+                    .map(|i| FieldDef {
+                        name: slot(i),
+                        ty: TypeExpr::Named("T".into()),
+                        is_priv: false,
+                        span,
+                    })
+                    .collect(),
+                origin_module: None,
+                span,
+            }));
+            if let Some(r) = &mut ranges {
+                r.push(span.start..span.end)
+            }
+        }
+        let types = DeclaredTypes::of(&m);
+        let mut pass = Lower {
+            types: &types,
+            vars: BTreeMap::new(),
+            ret: None,
+            next: 0,
+        };
+        for item in &mut m.items {
+            match item {
+                Item::Fn(f) => pass.function(f)?,
+                Item::Impl(d) => {
+                    for f in &mut d.methods {
+                        pass.function(f)?
+                    }
+                }
+                Item::Test(t) => {
+                    pass.vars.clear();
+                    pass.ret = None;
+                    pass.block(&mut t.body, None)?
+                }
+                _ => {}
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn slot(i: usize) -> String {
+    format!("element{i}")
+}
+struct Lower<'a> {
+    types: &'a DeclaredTypes,
+    vars: BTreeMap<String, Option<TypeExpr>>,
+    ret: Option<TypeExpr>,
+    next: usize,
+}
+impl Lower<'_> {
+    fn temp(&mut self) -> String {
+        self.next += 1;
+        format!("$array{}", self.next)
+    }
+    fn ty(&self, e: &Expr) -> Option<TypeExpr> {
+        self.types.expr_ty(e, &|v| self.vars.get(v).cloned())
+    }
+    fn function(&mut self, f: &mut FnDef) -> Result<(), ParseError> {
+        self.vars = f
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), Some(p.ty.clone())))
+            .collect();
+        self.ret = Some(f.ret_ty.clone());
+        for e in f
+            .requires
+            .iter_mut()
+            .chain(&mut f.ensures)
+            .chain(&mut f.decreases)
+        {
+            self.expr(e, None)?
+        }
+        self.block(&mut f.body, Some(&f.ret_ty))
+    }
+    fn part(&mut self, p: Part) -> Result<(), ParseError> {
+        match p {
+            Part::Expr(e) => self.expr(e, None),
+            Part::Block(b) => self.block(b, None),
+        }
+    }
+    fn block(&mut self, b: &mut Block, want: Option<&TypeExpr>) -> Result<(), ParseError> {
+        let saved = self.vars.clone();
+        let mut out = Vec::new();
+        for mut s in std::mem::take(&mut b.stmts) {
+            match &mut s {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    self.expr(value, ty.as_ref())?;
+                    self.vars
+                        .insert(name.clone(), ty.clone().or_else(|| self.ty(value)));
+                }
+                Stmt::Return { value: Some(e), .. } => self.expr(e, self.ret.clone().as_ref())?,
+                Stmt::Assign {
+                    target,
+                    op,
+                    value,
+                    span,
+                } => {
+                    let span = *span;
+                    let place = match target {
+                        LValue::Index { base, index, .. } => {
+                            Some((Expr::Var(base.clone(), span), index))
+                        }
+                        LValue::TableField {
+                            table, key, field, ..
+                        } if field.starts_with("$index") => Some((
+                            Expr::FieldAccess {
+                                expr: Box::new(Expr::Var(table.clone(), span)),
+                                field: field[6..].into(),
+                                span,
+                            },
+                            key,
+                        )),
+                        _ => None,
+                    };
+                    if let Some((place, key)) = place {
+                        self.expr(key, None)?;
+                        if let Some((n, elem)) = self.ty(&place).as_ref().and_then(shape) {
+                            self.expr(value, Some(&elem))?;
+                            let index = self.index(key, n, &mut out)?;
+                            let (base, writeback) = match place {
+                                Expr::Var(v, _) => (v, None),
+                                Expr::FieldAccess {
+                                    ref expr,
+                                    ref field,
+                                    ..
+                                } => {
+                                    let Expr::Var(v, _) = &**expr else {
+                                        unreachable!()
+                                    };
+                                    let tmp = self.temp();
+                                    let target = LValue::Field {
+                                        base: v.clone(),
+                                        field: field.clone(),
+                                        span,
+                                    };
+                                    out.push(Stmt::Let {
+                                        mutable: true,
+                                        name: tmp.clone(),
+                                        value: place,
+                                        ty: None,
+                                        span,
+                                    });
+                                    (tmp, Some(target))
+                                }
+                                _ => unreachable!(),
+                            };
+                            let rhs = self.temp();
+                            out.push(Stmt::Let {
+                                mutable: false,
+                                name: rhs.clone(),
+                                value: std::mem::replace(value, Expr::UnitLit(span)),
+                                ty: Some(elem),
+                                span,
+                            });
+                            out.push(index.write(&base, *op, &rhs, span));
+                            if let Some(target) = writeback {
+                                out.push(Stmt::Assign {
+                                    target,
+                                    op: AssignOp::Assign,
+                                    value: Expr::Var(base, span),
+                                    span,
+                                })
+                            }
+                            continue;
+                        }
+                    } else if let LValue::TableField { key, .. } = target {
+                        self.expr(key, None)?
+                    }
+                    let ty = self.types.target_ty(target, &|v| self.vars.get(v).cloned());
+                    self.expr(value, ty.as_ref())?;
+                }
+                _ => {
+                    let mut result = Ok(());
+                    walk::stmt_parts(&mut s, &mut |p| {
+                        if result.is_ok() {
+                            result = self.part(p)
+                        }
+                    });
+                    result?
+                }
+            }
+            out.push(s)
+        }
+        b.stmts = out;
+        if let Some(e) = &mut b.tail {
+            self.expr(e, want)?
+        }
+        self.vars = saved;
+        Ok(())
+    }
+    fn expr(&mut self, e: &mut Expr, want: Option<&TypeExpr>) -> Result<(), ParseError> {
+        let span = e.span();
+        let expected = want.and_then(shape);
+        match e {
+            Expr::Call { callee, args, .. } if callee == "$repeat" => {
+                let Expr::IntLit(count, _) = args[1].expr else {
+                    unreachable!()
+                };
+                let n = count as usize;
+                let mut value = args.remove(0).expr;
+                self.expr(&mut value, expected.as_ref().map(|(_, t)| t))?;
+                let elem = match expected {
+                    Some((len, t)) if len == n => t,
+                    Some(_) => return Err(mismatch(span)),
+                    None => self.ty(&value).ok_or_else(|| ParseError {
+                        message: "annotate the fixed array element type".into(),
+                        span,
+                    })?,
+                };
+                let name = self.temp();
+                *e = literal(
+                    &elem,
+                    (0..n).map(|_| Expr::Var(name.clone(), span)),
+                    n,
+                    span,
+                )
+                .in_block(vec![Stmt::Let {
+                    mutable: false,
+                    name,
+                    ty: Some(elem),
+                    value,
+                    span,
+                }]);
+            }
+            Expr::VecLit { elems, .. } if expected.is_some() => {
+                let (n, t) = expected.unwrap();
+                if elems.len() != n {
+                    return Err(mismatch(span));
+                }
+                for x in elems.iter_mut() {
+                    self.expr(x, Some(&t))?
+                }
+                *e = literal(&t, std::mem::take(elems).into_iter(), n, span)
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let owner = TypeExpr::Named(name.clone());
+                for (f, v) in fields {
+                    self.expr(v, self.types.member(&owner, f).as_ref())?
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                for (i, a) in args.iter_mut().enumerate() {
+                    let ty = self
+                        .types
+                        .param_ty(callee, i, &|v| self.vars.get(v).cloned());
+                    self.expr(&mut a.expr, ty.as_ref())?
+                }
+            }
+            Expr::TableIndex { table, key, .. } => {
+                self.expr(key, None)?;
+                if let Some((n, _)) = self
+                    .vars
+                    .get(table)
+                    .and_then(Option::as_ref)
+                    .and_then(shape)
+                {
+                    *e = self.read(Expr::Var(table.clone(), span), key, n, span)?;
+                }
+            }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "$index" => {
+                self.expr(receiver, None)?;
+                let Some((n, _)) = self.ty(receiver).as_ref().and_then(shape) else {
+                    return Err(ParseError {
+                        message: "expected a fixed array".into(),
+                        span,
+                    });
+                };
+                self.expr(&mut args[0].expr, None)?;
+                *e = self.read(
+                    std::mem::replace(&mut **receiver, Expr::UnitLit(span)),
+                    &args[0].expr,
+                    n,
+                    span,
+                )?;
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "len" && args.is_empty() => {
+                if let Some((n, _)) = self
+                    .vars
+                    .get(receiver)
+                    .and_then(Option::as_ref)
+                    .and_then(shape)
+                {
+                    *e = length(Expr::Var(receiver.clone(), span), n, span);
+                }
+            }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "len" && args.is_empty() => {
+                self.expr(receiver, None)?;
+                if let Some((n, _)) = self.ty(receiver).as_ref().and_then(shape) {
+                    *e = length(
+                        std::mem::replace(&mut **receiver, Expr::UnitLit(span)),
+                        n,
+                        span,
+                    );
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.expr(cond, None)?;
+                self.block(then_blk, want)?;
+                self.block(else_blk, want)?
+            }
+            _ => {
+                let mut result = Ok(());
+                walk::expr_parts(e, &mut |p| {
+                    if result.is_ok() {
+                        result = self.part(p)
+                    }
+                });
+                result?
+            }
+        }
+        Ok(())
+    }
+    fn read(&mut self, base: Expr, key: &Expr, n: usize, span: Span) -> Result<Expr, ParseError> {
+        let mut stmts = vec![];
+        let base = if matches!(base, Expr::Var(..)) || matches!(key, Expr::IntLit(..)) {
+            base
+        } else {
+            let name = self.temp();
+            stmts.push(Stmt::Let {
+                mutable: false,
+                name: name.clone(),
+                ty: None,
+                value: base,
+                span,
+            });
+            Expr::Var(name, span)
+        };
+        let index = self.index(key, n, &mut stmts)?;
+        let read = index.read(&base, span);
+        Ok(if stmts.is_empty() {
+            read
+        } else {
+            read.in_block(stmts)
+        })
+    }
+    fn index(&mut self, key: &Expr, n: usize, out: &mut Vec<Stmt>) -> Result<Index, ParseError> {
+        let span = key.span();
+        if let Expr::IntLit(i, _) = key {
+            if !(0..n as i128).contains(i) {
+                return Err(ParseError {
+                    message: format!("array index {i} out of bounds for length {n}"),
+                    span,
+                });
+            }
+            return Ok(Index {
+                lo: *i as usize,
+                hi: *i as usize + 1,
+                key: String::new(),
+            });
+        }
+        let name = self.temp();
+        out.push(Stmt::Let {
+            mutable: false,
+            name: name.clone(),
+            value: key.clone(),
+            ty: Some(TypeExpr::U64),
+            span,
+        });
+        let idx = Index {
+            lo: 0,
+            hi: n,
+            key: name,
+        };
+        out.push(Stmt::ExprStmt {
+            expr: Expr::Call {
+                callee: "assert".into(),
+                args: vec![CallArg::read(idx.lt(n, span))],
+                span,
+            },
+            span,
+        });
+        Ok(idx)
+    }
+}
+fn mismatch(span: Span) -> ParseError {
+    ParseError {
+        message: "fixed array length mismatch".into(),
+        span,
+    }
+}
+fn literal(t: &TypeExpr, xs: impl Iterator<Item = Expr>, n: usize, span: Span) -> Expr {
+    Expr::StructLit {
+        name: array_type(t, n).display(),
+        fields: xs.enumerate().map(|(i, x)| (slot(i), x)).collect(),
+        span,
+    }
+}
+fn length(base: Expr, n: usize, span: Span) -> Expr {
+    Expr::IntLit(n as i128, span).in_block(vec![Stmt::Let {
+        mutable: false,
+        name: "$arrayLen".into(),
+        ty: None,
+        value: base,
+        span,
+    }])
+}
+
+// Split at the midpoint to keep generated nesting logarithmic in the array size.
+#[derive(Clone)]
+struct Index {
+    lo: usize,
+    hi: usize,
+    key: String,
+}
+impl Index {
+    fn lt(&self, n: usize, span: Span) -> Expr {
+        Expr::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(Expr::Var(self.key.clone(), span)),
+            rhs: Box::new(Expr::IntLit(n as i128, span)),
+            span,
+        }
+    }
+    fn split(&self, span: Span) -> (Expr, Self, Self) {
+        let mid = (self.lo + self.hi) / 2;
+        (
+            self.lt(mid, span),
+            Self {
+                hi: mid,
+                ..self.clone()
+            },
+            Self {
+                lo: mid,
+                ..self.clone()
+            },
+        )
+    }
+    fn read(&self, base: &Expr, span: Span) -> Expr {
+        if self.lo + 1 == self.hi {
+            return Expr::FieldAccess {
+                expr: Box::new(base.clone()),
+                field: slot(self.lo),
+                span,
+            };
+        }
+        let (cond, l, r) = self.split(span);
+        let branch = |i: Self| Block {
+            stmts: vec![],
+            tail: Some(Box::new(i.read(base, span))),
+            span,
+        };
+        Expr::IfExpr {
+            cond: Box::new(cond),
+            then_blk: branch(l),
+            else_blk: branch(r),
+            span,
+        }
+    }
+    fn write(&self, base: &str, op: AssignOp, rhs: &str, span: Span) -> Stmt {
+        if self.lo + 1 == self.hi {
+            return Stmt::Assign {
+                target: LValue::Field {
+                    base: base.into(),
+                    field: slot(self.lo),
+                    span,
+                },
+                op,
+                value: Expr::Var(rhs.into(), span),
+                span,
+            };
+        }
+        let (cond, l, r) = self.split(span);
+        let branch = |i: Self| Block {
+            stmts: vec![i.write(base, op, rhs, span)],
+            tail: None,
+            span,
+        };
+        Stmt::If {
+            cond,
+            then_blk: branch(l),
+            else_blk: Some(branch(r)),
+            span,
+        }
+    }
+}
