@@ -19,6 +19,7 @@ mod coupled;
 mod ice;
 mod nested;
 mod polynomial;
+mod scan;
 
 use crate::ai::evidence;
 use crate::ai::program::Program;
@@ -917,6 +918,7 @@ fn infer_while_invariants(
             if single_loop && relations.len() < MAX_LOOP_RELATIONS {
                 let mut proposals = affine::candidates(function, index);
                 proposals.extend(coupled::candidates(function, index));
+                proposals.extend(scan::candidates(function, index));
                 // The verifier can already summarize some unannotated loops.
                 // Do not replace that proof with unnecessary explicit facts.
                 if invariants.is_empty()

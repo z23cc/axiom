@@ -266,6 +266,23 @@ remain in force. Verification includes the partial-row subtraction and
 the safety of the bound itself. See the [triangular cases](../tests/triangular_inference.rs)
 and [quadratic rows](../tests/nested_inference.rs).
 
+### Prove a property at an arbitrary vector index
+
+For a scan of the form `while i < v.len()` advancing by one, a read-only
+`u64` parameter `k` in a postcondition such as `r >= v.get(k)` can serve as
+an observer. If the function returns `best`, the prefix candidate is
+`k >= i || best >= v.get(k)`. The first branch postpones the comparison
+until the loop visits that element. For a vector result the generator
+also tries `out.len() == i`. For an early return of the scan index, a
+postcondition such as `k >= r || v.get(k) != x` already supplies the guard.
+
+The observer is an ordinary argument. A proof covers all inputs satisfying
+the declared preconditions. To conclude that **one result** covers every
+valid position, the body must be independent of `k` and the preconditions
+must admit every valid `k`. A bound alone does not establish that an
+extremum occurs in the vector. The [scan benchmark](../bench/verification/scans.md)
+checks the exact edits against independent positive and negative controls.
+
 ### Conditional invariants from ICE samples
 
 For example, an index starts at zero, increments by one and counts only
