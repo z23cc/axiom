@@ -426,3 +426,19 @@ edits allows room for both the edited function and its entry caller.
 Use `--edit-import` to edit a small imported module while the large
 `prices.ax` import and its sibling's entry caller remain unchanged. This
 runs only the `edit_import` case and checks every draft against all three files.
+
+### Single-function edits in fast builds
+
+```sh
+python3 bench/performance/build_edit.py "$baseline/target/release/axiom" \
+    target/release/axiom --runs 10 > edits.csv
+```
+
+Each trial changes a constant in one helper and then rebuilds the same source.
+The dense program calls all 512 helpers. The sparse programs call the edited
+helper in modules with 2,048 or 8,000 helpers. Each compiler gets its own cache
+and output path. The script discards one warm-up pair and alternates compiler
+order. It executes every image and checks the result against Python arithmetic
+outside the timed build. Compare medians by case, helper count and mode.
+A blank hit count means that the target omitted it. On ARM64 a change to an
+inlined helper normally invalidates both the helper and its caller.
