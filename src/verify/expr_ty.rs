@@ -417,18 +417,28 @@ impl DeclaredTypes {
     /// What drops of values of type `ty` do.
     pub(crate) fn drop_effects(&self, ty: &TypeExpr) -> BTreeSet<String> {
         let mut effects = BTreeSet::new();
-        self.each_drop(ty, |uses| effects.extend(uses.iter().cloned()));
+        self.each_owned_type(ty, |_, uses| {
+            if let Some(uses) = uses {
+                effects.extend(uses.iter().cloned());
+            }
+        });
         effects
     }
 
     /// Even a destructor with no declared effects may release a borrowed resource.
     pub(crate) fn has_custom_drop(&self, ty: &TypeExpr) -> bool {
         let mut found = false;
-        self.each_drop(ty, |_| found = true);
+        self.each_owned_type(ty, |_, uses| found |= uses.is_some());
         found
     }
 
-    fn each_drop(&self, ty: &TypeExpr, mut visit: impl FnMut(&[String])) {
+    /// Visit the named parts of a value, including elements of nested containers.
+    /// Only types with a user destructor have a list of effects, possibly empty.
+    pub(crate) fn each_owned_type(
+        &self,
+        ty: &TypeExpr,
+        mut visit: impl FnMut(&str, Option<&[String]>),
+    ) {
         let (mut types, mut seen) = (vec![ty.clone()], BTreeSet::new());
         while let Some(ty) = types.pop() {
             if !seen.insert(ty.display()) {
@@ -442,9 +452,7 @@ impl DeclaredTypes {
                 false
             });
             for name in parts.into_inner() {
-                if let Some(uses) = self.drops.get(base_name(&name)) {
-                    visit(uses);
-                }
+                visit(&name, self.drops.get(base_name(&name)).map(Vec::as_slice));
                 types.extend(parse_dropped_elem_ty(&name));
             }
         }

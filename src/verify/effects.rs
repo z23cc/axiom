@@ -673,17 +673,54 @@ impl CallGraph {
         self.can_reach(&format!("method:{method}"), &format!("fn:{target_fn}"))
     }
 
-    /// The calls that send a message or start a task, also through other functions: what is
-    /// allocated for them can be in use after they return.
-    pub(crate) fn calls_that_share_memory(&self) -> BTreeSet<String> {
+    fn callers(&self) -> BTreeMap<&str, Vec<&str>> {
         let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (caller, callees) in &self.edges {
             for callee in callees {
                 callers.entry(callee).or_default().push(caller);
             }
         }
+        callers
+    }
+
+    /// Functions whose callees are all known, in callee-first order. A cycle
+    /// or an unresolved function call leaves its callers pending as well.
+    pub(crate) fn functions_bottom_up(&self) -> Vec<&str> {
+        let callers = self.callers();
+        let mut pending = BTreeMap::new();
+        let mut ready = Vec::new();
+        for (node, calls) in &self.edges {
+            if node.starts_with("fn:") {
+                let count = calls.iter().filter(|c| c.starts_with("fn:")).count();
+                if count == 0 {
+                    ready.push(node.as_str());
+                } else {
+                    pending.insert(node.as_str(), count);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        while let Some(node) = ready.pop() {
+            order.push(&node[3..]);
+            for &caller in callers.get(node).into_iter().flatten() {
+                if let Some(count) = pending.get_mut(caller) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push(caller);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// A callee also uses its caller's arena. Exclude calls that can send memory
+    /// to another task or run a resource destructor, even indirectly.
+    pub(crate) fn arena_barriers(&self, drops: &BTreeSet<String>) -> BTreeSet<String> {
+        let callers = self.callers();
         let mut found = BTreeSet::new();
         let mut stack = vec![SPAWN, "method:send"];
+        stack.extend(drops.iter().map(String::as_str));
         while let Some(node) = stack.pop() {
             if found.insert(node.to_string()) {
                 stack.extend(callers.get(node).into_iter().flatten());

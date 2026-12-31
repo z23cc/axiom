@@ -218,3 +218,119 @@ fn avoid_speculation_when_the_fill_or_size_is_unknown_or_excessive() {
         assert_eq!(specialized(body).0, 0, "{body}");
     }
 }
+
+#[test]
+fn arena_cleanup_can_release_nested_vectors() {
+    let source = "fn row(n: u64) -> Vec<f64> {
+            let mut v: Vec<f64> = Vec.new();
+            for i in 0..n { v.push(1.5); }
+            v
+        }
+        fn turn() -> u64 {
+            let mut rows: Vec<Vec<f64>> = Vec.new();
+            for i in 0..4 { rows.push(row(17)); }
+            rows.set(3, row(5));
+            let saved = rows[2];
+            rows[2] = row(4);
+            saved.len() + rows[2].len()
+        }
+        fn main() -> u64 {
+            let mut n = 0;
+            for i in 0..3 { n += turn(); }
+            n
+        }";
+    let mut m = parse_module(source).unwrap();
+    specialize_module(&mut m);
+    assert!(
+        m.items.iter().any(|item| matches!(item,
+            axiom::ast::Item::Fn(f) if f.name == "turn" &&
+            f.body.stmts.iter().any(|s| matches!(s, axiom::ast::Stmt::Arena { .. }))
+        )),
+        "{}",
+        format_module(&m)
+    );
+    engines::agree(source, 63);
+}
+
+#[test]
+fn loop_arenas_distinguish_memory_from_nested_resources() {
+    for (ty, expected) in [
+        ("Vec<u64>", 1),
+        ("Vec<Tensor>", 0),
+        ("Channel<u64>", 0),
+        ("Handle", 0),
+    ] {
+        let source = format!(
+            "struct File {{ id: u64 }}
+             impl Drop for File {{ fn drop(self) {{ }} }}
+             struct Handle {{ file: File }}
+             fn main() -> u64 {{
+                 let mut n = 0;
+                 for i in 0..3 {{ let v: Vec<{ty}> = Vec.new(); n += v.len(); }}
+                 n
+             }}"
+        );
+        assert_eq!(promotions(&source), expected, "{ty}");
+    }
+}
+
+#[test]
+fn a_function_arena_would_accumulate_replaced_rows() {
+    let source = "fn row(x: u64) -> Vec<u64> { [x, x] }
+        fn turn(n: u64) -> u64 {
+            let mut rows: Vec<Vec<u64>> = Vec.new();
+            rows.push(row(0));
+            for i in 0..n { rows.set(0, row(i)); }
+            rows.get(0).get(1)
+        }
+        fn main() -> u64 {
+            let mut total = 0;
+            for i in 0..3 { total += turn(10); }
+            total
+        }";
+    assert_eq!(promotions(source), 0);
+    engines::agree(source, 27);
+}
+
+#[test]
+fn function_arenas_bound_allocations_through_calls() {
+    let source = |end: &str, call: &str| {
+        format!(
+            "fn row(x: u64) -> Vec<u64> {{ [x, x] }}
+         fn size(x: u64) -> u64 {{ let r = row(x); r.len() }}
+         fn batch(x: u64) -> u64 {{
+             let mut t = 0;
+             for i in 0..4 {{ t += size(x); }}
+             t
+         }}
+         fn recur(x: u64) -> u64 {{
+             let v = [x, x];
+             if x == 0 {{ v.len() }} else {{ recur(x - 1) + v.len() }}
+         }}
+         fn turn(n: u64) -> u64 {{
+             let base = [1, 2];
+             let mut s = 0;
+             for i in 0..{end} {{ s += {call}; }}
+             s + base.len()
+         }}
+         fn main() -> u64 {{
+             let mut total = 0;
+             for i in 0..2 {{ total += turn(8); }}
+             total
+         }}"
+        )
+    };
+    for (end, call, expected) in [
+        ("n", "size(i)", 0),
+        ("8", "size(i)", 1),
+        ("4", "batch(i)", 1),
+        ("5", "batch(i)", 0),
+        ("n", "recur(3)", 0),
+        ("8", "recur(3)", 0),
+    ] {
+        let program = source(end, call);
+        assert_eq!(promotions(&program), expected, "{program}");
+    }
+    engines::agree(&source("n", "size(i)"), 36);
+    engines::agree(&source("n", "recur(3)"), 132);
+}

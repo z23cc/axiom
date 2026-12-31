@@ -2,7 +2,7 @@
 //!
 //! Uses Axiom's static MVS ownership boundaries to identify helper functions whose local
 //! `Vec` / `Map` / `StrBuf` allocations provably never escape the function scope (scalar return,
-//! no `mut` params, no `take` escapes, no allocations inside loops, no recursion, no `Mem`/`Arena`
+//! no `mut` params, no `take` escapes, bounded scratch allocations, no recursion, no `Mem`/`Arena`
 //! instrumentation, and nothing sent, spawned or stored in a table by the function or its
 //! callees). Wraps qualifying functions automatically in an implicit `arena { ... }`
 //! scope so repeated scratch allocations run in O(1) bump-pointer time with ZERO `malloc`/`free`
@@ -15,8 +15,10 @@
 mod scratch;
 
 use crate::ast::*;
+use crate::opt::drop_pass::{kind_from_type_name, OwnedKind};
 use crate::verify::check::unsafe_arenas;
 use crate::verify::effects::{collect_block_calls, root_var, CallGraph};
+use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Automatically promote provably non-escaping local container functions AND non-escaping loop
@@ -46,7 +48,8 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             _ => None,
         })
         .collect();
-    let sharing = graph.calls_that_share_memory();
+    let candidates = function_arenas(m, &graph, &called_in_loop);
+    let barriers = graph.arena_barriers(&resource_drops(m));
     let process_loops = |f: &mut FnDef, pass| {
         if f.tier == Tier::Gpu
             || !f.type_params.is_empty()
@@ -69,15 +72,15 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
     for item in &mut m.items {
         let Item::Fn(f) = item else { continue };
         // `uses` names the tables of the called functions, too.
-        let added = if should_auto_arena(f, &called_in_loop)
+        let added = if candidates.contains(&f.name)
             && !f.uses.iter().any(|u| tables.contains(u))
-            && !shares_memory(&f.body, &sharing)
+            && !has_barrier(&f.body, &barriers)
         {
             bodies.insert(f.name.clone(), f.body.clone());
             wrap_fn_in_auto_arena(f);
             1
         } else {
-            process_loops(f, LoopPass::Promote(&sharing))
+            process_loops(f, LoopPass::Promote(&barriers))
         };
         if added > 0 {
             changed.insert(f.name.clone());
@@ -93,7 +96,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             if bodies.contains_key(&f.name) && is_unsafe(f.body.span) {
                 f.body = bodies.remove(&f.name).expect("just found");
                 removed += 1;
-                promoted += process_loops(f, LoopPass::Promote(&sharing));
+                promoted += process_loops(f, LoopPass::Promote(&barriers));
             } else {
                 removed += remove_loop_arenas(&mut f.body, &is_unsafe);
             }
@@ -116,12 +119,43 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
     promoted
 }
 
-/// An arena also holds what the called functions allocate, so no part of it may give memory to a
-/// message or a task.
-fn shares_memory(blk: &Block, sharing: &BTreeSet<String>) -> bool {
+const DROP_GLUE: &str = "__ax_drop_glue_";
+
+/// Generated glue takes the value it cleans up first. Its declared effects
+/// include unrelated destructors, so inspect the actual owned types instead.
+fn resource_drops(m: &Module) -> BTreeSet<String> {
+    let mut types = None;
+    let mut drops = BTreeSet::new();
+    for item in &m.items {
+        let Item::Fn(f) = item else { continue };
+        if f.name.starts_with(DROP_GLUE) {
+            if let Some(first) = f.params.first() {
+                let types = types.get_or_insert_with(|| DeclaredTypes::of(m));
+                let mut resource = false;
+                types.each_owned_type(&first.ty, |name, custom| {
+                    resource |= custom.is_some()
+                        || name == "Ptr"
+                        || matches!(
+                            kind_from_type_name(name),
+                            Some(OwnedKind::Tensor | OwnedKind::Channel)
+                        );
+                });
+                if !resource {
+                    continue;
+                }
+            }
+        } else if !f.name.ends_with("__drop") {
+            continue;
+        }
+        drops.insert(format!("fn:{}", f.name));
+    }
+    drops
+}
+
+fn has_barrier(blk: &Block, barriers: &BTreeSet<String>) -> bool {
     let mut calls = BTreeSet::new();
     collect_block_calls(blk, &mut calls);
-    !calls.is_disjoint(sharing)
+    !calls.is_disjoint(barriers)
 }
 
 fn module_observes_mem_counters(m: &Module, graph: &CallGraph) -> bool {
@@ -251,6 +285,7 @@ fn collect_expr_calls_in_loops(e: &Expr, in_loop: bool, out: &mut BTreeSet<Strin
 struct EscapeScan {
     disqualified: bool,
     top_level_allocs: usize,
+    repetitions: u64,
     has_map_or_strbuf: bool,
 }
 
@@ -275,14 +310,43 @@ fn is_arena_ctor(receiver: &str, method: &str) -> (bool, bool) {
     }
 }
 
-fn scan_block_escape(blk: &Block, fn_name: &str, in_loop: bool, scan: &mut EscapeScan) {
+impl EscapeScan {
+    // Limit the number of times any one allocation can be retained, including
+    // nested loops and calls. Sixteen permits short fixed batches without
+    // turning a large constant loop into a function-long scratch buffer.
+    fn allocate(&mut self, repetitions: u64) {
+        self.repetitions = self.repetitions.max(repetitions);
+        self.disqualified |= repetitions > 16;
+    }
+}
+
+// After method lowering these builtins read or update existing storage.
+// In particular, a push keeps its argument, which is scanned independently.
+fn in_place(method: &str) -> bool {
+    matches!(
+        method,
+        "len"
+            | "get"
+            | "get_unchecked"
+            | "has"
+            | "is_empty"
+            | "push"
+            | "set"
+            | "set_unchecked"
+            | "__drop"
+            | "__last"
+            | "__retain"
+    )
+}
+
+fn scan_block_escape(blk: &Block, known: &BTreeMap<&str, u64>, trips: u64, scan: &mut EscapeScan) {
     if scan.disqualified {
         return;
     }
     for s in &blk.stmts {
         match s {
             Stmt::Let { value, .. } => {
-                scan_expr_escape(value, fn_name, in_loop, scan);
+                scan_expr_escape(value, known, trips, scan);
             }
             Stmt::Assign { target, value, .. } => {
                 if matches!(target, LValue::TableField { .. }) {
@@ -290,14 +354,14 @@ fn scan_block_escape(blk: &Block, fn_name: &str, in_loop: bool, scan: &mut Escap
                     return;
                 }
                 if let LValue::Index { index, .. } = target {
-                    scan_expr_escape(index, fn_name, in_loop, scan);
+                    scan_expr_escape(index, known, trips, scan);
                 }
-                scan_expr_escape(value, fn_name, in_loop, scan);
+                scan_expr_escape(value, known, trips, scan);
             }
-            Stmt::ExprStmt { expr, .. } => scan_expr_escape(expr, fn_name, in_loop, scan),
+            Stmt::ExprStmt { expr, .. } => scan_expr_escape(expr, known, trips, scan),
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    scan_expr_escape(v, fn_name, in_loop, scan);
+                    scan_expr_escape(v, known, trips, scan);
                 }
             }
             Stmt::Fail { .. }
@@ -314,26 +378,33 @@ fn scan_block_escape(blk: &Block, fn_name: &str, in_loop: bool, scan: &mut Escap
                 else_blk,
                 ..
             } => {
-                scan_expr_escape(cond, fn_name, in_loop, scan);
-                scan_block_escape(then_blk, fn_name, in_loop, scan);
+                scan_expr_escape(cond, known, trips, scan);
+                scan_block_escape(then_blk, known, trips, scan);
                 if let Some(eb) = else_blk {
-                    scan_block_escape(eb, fn_name, in_loop, scan);
+                    scan_block_escape(eb, known, trips, scan);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                scan_expr_escape(cond, fn_name, true, scan);
-                scan_block_escape(body, fn_name, true, scan);
+                scan_expr_escape(cond, known, u64::MAX, scan);
+                scan_block_escape(body, known, u64::MAX, scan);
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                scan_expr_escape(start, fn_name, in_loop, scan);
-                scan_expr_escape(end, fn_name, in_loop, scan);
-                scan_block_escape(body, fn_name, true, scan);
+                scan_expr_escape(start, known, trips, scan);
+                scan_expr_escape(end, known, trips, scan);
+                let count = match (start, end) {
+                    (Expr::IntLit(lo, _), Expr::IntLit(hi, _)) => hi
+                        .checked_sub(*lo)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .unwrap_or(u64::MAX),
+                    _ => u64::MAX,
+                };
+                scan_block_escape(body, known, trips.saturating_mul(count), scan);
             }
             Stmt::ForIn { iter, body, .. } => {
-                scan_expr_escape(iter, fn_name, in_loop, scan);
-                scan_block_escape(body, fn_name, true, scan);
+                scan_expr_escape(iter, known, trips, scan);
+                scan_block_escape(body, known, u64::MAX, scan);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
         }
@@ -342,29 +413,27 @@ fn scan_block_escape(blk: &Block, fn_name: &str, in_loop: bool, scan: &mut Escap
         }
     }
     if let Some(t) = &blk.tail {
-        scan_expr_escape(t, fn_name, in_loop, scan);
+        scan_expr_escape(t, known, trips, scan);
     }
 }
 
-fn scan_expr_escape(e: &Expr, fn_name: &str, in_loop: bool, scan: &mut EscapeScan) {
+fn scan_expr_escape(e: &Expr, known: &BTreeMap<&str, u64>, trips: u64, scan: &mut EscapeScan) {
     if scan.disqualified {
         return;
     }
     match e {
         Expr::Call { callee, args, .. } => {
-            if callee == fn_name
-                || callee.ends_with("__drop")
-                || callee.starts_with("__ax_drop_glue_")
-            {
+            let Some(&cost) = known.get(callee.as_str()) else {
                 scan.disqualified = true;
                 return;
-            }
+            };
+            scan.allocate(trips.saturating_mul(cost));
             for a in args {
                 if a.mode != ParamMode::Read {
                     scan.disqualified = true;
                     return;
                 }
-                scan_expr_escape(&a.expr, fn_name, in_loop, scan);
+                scan_expr_escape(&a.expr, known, trips, scan);
             }
         }
         Expr::MethodCall {
@@ -381,70 +450,68 @@ fn scan_expr_escape(e: &Expr, fn_name: &str, in_loop: bool, scan: &mut EscapeSca
                 return;
             }
             let (is_ctor, is_map_or_sb) = is_arena_ctor(receiver, method);
-            if is_ctor || is_str_alloc_call(receiver, method) {
-                if in_loop {
-                    // Never allocate unboundedly inside a loop into a function-scoped arena.
-                    scan.disqualified = true;
-                    return;
-                }
+            if !in_place(method) {
+                scan.allocate(trips);
+            }
+            if trips == 1 && (is_ctor || is_str_alloc_call(receiver, method)) {
                 scan.top_level_allocs += 1;
-                if is_map_or_sb {
-                    scan.has_map_or_strbuf = true;
-                }
+                scan.has_map_or_strbuf |= is_map_or_sb;
             }
             for a in args {
                 if a.mode != ParamMode::Read {
                     scan.disqualified = true;
                     return;
                 }
-                scan_expr_escape(&a.expr, fn_name, in_loop, scan);
+                scan_expr_escape(&a.expr, known, trips, scan);
             }
         }
-        Expr::MethodCallExpr { receiver, args, .. } => {
-            scan_expr_escape(receiver, fn_name, in_loop, scan);
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if !in_place(method) {
+                scan.allocate(trips);
+            }
+            scan_expr_escape(receiver, known, trips, scan);
             for a in args {
                 if a.mode != ParamMode::Read {
                     scan.disqualified = true;
                     return;
                 }
-                scan_expr_escape(&a.expr, fn_name, in_loop, scan);
+                scan_expr_escape(&a.expr, known, trips, scan);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            scan_expr_escape(lhs, fn_name, in_loop, scan);
-            scan_expr_escape(rhs, fn_name, in_loop, scan);
+            scan_expr_escape(lhs, known, trips, scan);
+            scan_expr_escape(rhs, known, trips, scan);
         }
         Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Sanitize { expr, .. }
         | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. } => scan_expr_escape(expr, fn_name, in_loop, scan),
+        | Expr::Try { expr, .. } => scan_expr_escape(expr, known, trips, scan),
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, v) in fields {
-                scan_expr_escape(v, fn_name, in_loop, scan);
+                scan_expr_escape(v, known, trips, scan);
             }
         }
         Expr::FormatStr { parts, .. } => {
-            if in_loop {
-                scan.disqualified = true;
-                return;
-            }
-            scan.top_level_allocs += 1;
+            scan.allocate(trips);
+            scan.top_level_allocs += usize::from(trips == 1);
             for part in parts {
                 if let FormatPart::Expr(expr) = part {
-                    scan_expr_escape(expr, fn_name, in_loop, scan);
+                    scan_expr_escape(expr, known, trips, scan);
                 }
             }
         }
         Expr::VecLit { elems, .. } => {
-            if in_loop {
-                scan.disqualified = true;
-                return;
-            }
-            scan.top_level_allocs += 1;
+            scan.allocate(trips);
+            scan.top_level_allocs += usize::from(trips == 1);
             for el in elems {
-                scan_expr_escape(el, fn_name, in_loop, scan);
+                scan_expr_escape(el, known, trips, scan);
             }
         }
         Expr::IfExpr {
@@ -453,29 +520,66 @@ fn scan_expr_escape(e: &Expr, fn_name: &str, in_loop: bool, scan: &mut EscapeSca
             else_blk,
             ..
         } => {
-            scan_expr_escape(cond, fn_name, in_loop, scan);
-            scan_block_escape(then_blk, fn_name, in_loop, scan);
-            scan_block_escape(else_blk, fn_name, in_loop, scan);
+            scan_expr_escape(cond, known, trips, scan);
+            scan_block_escape(then_blk, known, trips, scan);
+            scan_block_escape(else_blk, known, trips, scan);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            scan_expr_escape(scrutinee, fn_name, in_loop, scan);
+            scan_expr_escape(scrutinee, known, trips, scan);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    scan_expr_escape(g, fn_name, in_loop, scan);
+                    scan_expr_escape(g, known, trips, scan);
                 }
-                scan_expr_escape(&arm.body, fn_name, in_loop, scan);
+                scan_expr_escape(&arm.body, known, trips, scan);
             }
         }
         Expr::TableIndex { .. } | Expr::TierRpc { .. } | Expr::Handle { .. } => {
             scan.disqualified = true;
         }
-        _ => {}
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..) => {}
+        _ => scan.disqualified = true,
     }
 }
 
-fn should_auto_arena(f: &FnDef, called_in_loop: &BTreeSet<String>) -> bool {
+/// Summarize the original bodies. A tentative callee arena can be removed
+/// by escape checking, so never rely on it to reclaim the caller's storage.
+fn function_arenas(
+    m: &Module,
+    graph: &CallGraph,
+    called_in_loop: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let functions: BTreeMap<_, _> = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) => Some((f.name.as_str(), f)),
+            _ => None,
+        })
+        .collect();
+    let mut known = BTreeMap::new();
+    let mut candidates = BTreeSet::new();
+    for name in graph.functions_bottom_up() {
+        let f = functions[name];
+        let mut scan = EscapeScan::default();
+        scan_block_escape(&f.body, &known, 1, &mut scan);
+        if !scan.disqualified {
+            known.insert(name, scan.repetitions);
+            if should_auto_arena(f, called_in_loop, &scan) {
+                candidates.insert(f.name.clone());
+            }
+        }
+    }
+    candidates
+}
+
+fn should_auto_arena(f: &FnDef, called_in_loop: &BTreeSet<String>, scan: &EscapeScan) -> bool {
     if f.name == "main"
         || f.name.starts_with("__")
         || f.tier == Tier::Gpu
@@ -494,9 +598,7 @@ fn should_auto_arena(f: &FnDef, called_in_loop: &BTreeSet<String>) -> bool {
     if f.params.iter().any(|p| p.mode != ParamMode::Read) {
         return false;
     }
-    let mut scan = EscapeScan::default();
-    scan_block_escape(&f.body, &f.name, false, &mut scan);
-    if scan.disqualified || scan.top_level_allocs == 0 {
+    if scan.top_level_allocs == 0 {
         return false;
     }
     // Promote when called repeatedly in a loop (massive malloc/free elimination via cached slab)
@@ -793,11 +895,7 @@ fn scan_loop_iter_expr(
                 scan_loop_iter_expr(&a.expr, outer_tys, locals, sb_push, borrows, scan);
             }
         }
-        Expr::Call { callee, args, .. } => {
-            if callee.ends_with("__drop") || callee.starts_with("__ax_drop_glue_") {
-                scan.disqualified = true;
-                return;
-            }
+        Expr::Call { args, .. } => {
             for a in args {
                 if a.mode != ParamMode::Read {
                     scan.disqualified = true;
@@ -942,7 +1040,7 @@ fn process_loop_block(
             inner.insert(var.into(), Some(TypeExpr::U64));
         }
         promoted += process_loop_block(body, &mut inner, pass, in_arena);
-        let LoopPass::Promote(sharing) = pass else {
+        let LoopPass::Promote(barriers) = pass else {
             scratch::reuse_vector(stmt, outer_tys, true);
             continue;
         };
@@ -955,7 +1053,7 @@ fn process_loop_block(
             let mut scan = LoopIterScan::default();
             let mut locals = index.into_iter().map(String::from).collect();
             scan_loop_iter_block(body, outer_tys, &mut locals, &mut scan);
-            !scan.disqualified && scan.has_heap_alloc && !shares_memory(body, sharing)
+            !scan.disqualified && scan.has_heap_alloc && !has_barrier(body, barriers)
         };
         if promote {
             let stmts = std::mem::take(&mut body.stmts);
