@@ -92,7 +92,7 @@ fn the_interpreter_pays_for_the_copies_in_archives_caches_and_files() {
             r#"assert(g.get_tensor("a").rows() == 1000);"#,
         ),
         ("", "let c = KvCache.new(1000, 250); assert(c.len() == 0);"),
-        ("let c = KvCache.new(1000, 250);", "c.append(t, t);"),
+        ("let mut c = KvCache.new(1000, 250);", "c.append(t, t);"),
         (r#"g.add_tensor("a", t);"#, r#"assert(g.save("w.gguf"));"#),
         (
             r#"t.save_gguf("w.gguf");"#,
@@ -112,7 +112,7 @@ fn the_interpreter_pays_for_the_copies_in_archives_caches_and_files() {
 import std_gguf;
 import std_kv;
 fn main() uses {{ Fs, Io, Out }} {{
-    let g = Gguf.new(); let t = Tensor.zeros(1000, 250); {start}
+    let mut g = Gguf.new(); let t = Tensor.zeros(1000, 250); {start}
     for _i in 0..60 {{ {round} }}
 }}
 test "copies" {{ main(); }}"#
@@ -127,7 +127,7 @@ test "copies" {{ main(); }}"#
 
 #[test]
 fn tensors_have_the_same_values_in_the_interpreter_and_the_jit() {
-    let ab = "let a = Tensor.arange(2, 3); let b = Tensor.fill(3, 2, 0.5);";
+    let ab = "let mut a = Tensor.arange(2, 3); let b = Tensor.fill(3, 2, 0.5);";
     let products = printed(&format!("{ab} show(a.matmul(b)); show(a.transpose());"));
     assert_eq!(
         products,
@@ -138,7 +138,7 @@ fn tensors_have_the_same_values_in_the_interpreter_and_the_jit() {
         "show(a.matmul(b).transpose().gelu().add(a.matmul(b)));
          Console.print(a.sum(), a.argmax(), a.mse_loss(a.gelu()));",
         "let g = a.backward_mse(a.gelu()); a.sgd_step(g, 0.5); show(a); show(a.linear_backward_w(g));",
-        "let q = Tensor.arange(2, 32).quantize_q4(); let x = Tensor.fill(1, 32, 0.25);
+        "let mut q = Tensor.arange(2, 32).quantize_q4(); let x = Tensor.fill(1, 32, 0.25);
          show(q.matmul_q4(x)); q.set(0, 1, 7.0); show(q.matmul_q4(x));",
         // These shapes do not fit.
         "show(a.matmul(a)); show(a.add(b)); show(a.backward_mse(b));",
@@ -151,7 +151,7 @@ fn tensors_have_the_same_values_in_the_interpreter_and_the_jit() {
 #[test]
 fn an_archive_and_a_cache_give_the_same_tensors_in_the_interpreter_and_the_jit() {
     let archive = printed(
-        r#"let g = Gguf.new();
+        r#"let mut g = Gguf.new();
         g.add_tensor("w", Tensor.arange(2, 3));
         g.add_q4_tensor("q", Tensor.arange(1, 32).quantize_q4());
         Console.print(g.save("w.gguf"));
@@ -170,7 +170,7 @@ fn an_archive_and_a_cache_give_the_same_tensors_in_the_interpreter_and_the_jit()
         "{archive}"
     );
     let cache = printed(
-        "let c = KvCache.new(2, 2);
+        "let mut c = KvCache.new(2, 2);
          let v = Tensor.arange(1, 2);
          for i in 0..3 { c.append(Tensor.fill(1, 2, 1.0), v); }
          Console.print(c.len());
