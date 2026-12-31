@@ -8,7 +8,31 @@ mod tables;
 use super::maps::KeyUse;
 use crate::verify::expr_ty::{container_elem_ty, container_method_ty, TryKind};
 
+// A closure parameter starts out with a guessed u64 type. Resolving its call to a
+// global here would bake in a different target from the one at the call site.
+fn hides_function(var: &VarInfo) -> bool {
+    var.guessed || closure_sig(&var.ty).is_some()
+}
+
 impl Checker<'_> {
+    fn check_builtin_name(
+        &mut self,
+        name: &str,
+        span: Span,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        if env.get(name).is_some_and(hides_function) {
+            self.error(
+                "BUILTIN_SHADOW",
+                &f.name,
+                span,
+                format!("'{name}' calls a built-in instead of the local binding"),
+                vec![format!("rename the local binding '{name}'")],
+            );
+        }
+    }
+
     /// Refuses a value that has a secret in itself where everyone can see it. `goes` says how it
     /// gets there.
     fn refuse_secret(&mut self, ty: &TypeExpr, goes: &str, f: &FnDef, span: Span) -> bool {
@@ -430,6 +454,9 @@ impl Checker<'_> {
                 self.check_variant_lit(made, fields, *span, f, active_tier, env, in_contract)
             }
             Expr::Call { callee, args, span } => {
+                if BUILT_IN.contains(&callee.as_str()) {
+                    self.check_builtin_name(callee, *span, f, env);
+                }
                 // Builtin `secret(val)` helper for testing/wrapping Secret values
                 if callee == "secret" && args.len() == 1 {
                     let inner =
@@ -478,7 +505,7 @@ impl Checker<'_> {
 
                 // The engines run the closure if a function has the same name.
                 let local = env.get(callee).cloned();
-                let hides = (local.as_ref()).is_some_and(|var| closure_sig(&var.ty).is_some());
+                let hides = local.as_ref().is_some_and(hides_function);
                 if let Some(target_fn) = self.fns.get(callee).filter(|_| !hides).copied() {
                     self.check_callable_invocation(
                         callee,
@@ -848,7 +875,8 @@ impl Checker<'_> {
                 }
                 TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret_ty.display()))
             }
-            Expr::Comptime { expr: inner, .. } => {
+            Expr::Comptime { expr: inner, span } => {
+                self.check_builtin_name("comptime", *span, f, env);
                 let pure_fn = FnDef {
                     tier: Tier::Shared,
                     reactive: false,

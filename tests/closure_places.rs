@@ -827,3 +827,25 @@ fn a_closure_can_call_a_generic_function() {
         refused(&program(bx, "i64", body), "TYPE_MISMATCH");
     }
 }
+
+#[test]
+fn a_call_through_a_closure_parameter_cannot_fall_back_to_a_global_function() {
+    let source = "module m
+        fn f(x: u64) -> u64 { 9 }
+        fn main() -> u64 { let g = |f| f(2); g(|x| x + 1) }";
+    refused(source, "UNKNOWN_FUNCTION");
+}
+
+#[test]
+fn a_local_closure_cannot_be_called_as_a_builtin() {
+    for body in [
+        "let comptime = |x| x + 1; comptime(7)",
+        "let secret = |x| x + 1; let y = secret(7); 0",
+        "let taint = |x| x + 1; let y = taint(7); 0",
+        "let assert = |x| x; assert(true); 0",
+        "let assert_eq = |x, y| x + y; assert_eq(7, 7); 0",
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        refused(&source, "BUILTIN_SHADOW");
+    }
+}
