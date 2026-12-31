@@ -59,7 +59,7 @@ def case(name, args):
     fields = {"lease": ("Lease", "owner", "expiry"), "refill": ("Bucket", "units", "tick")}
     if name in fields:
         kind, a, b = fields[name]
-        state = f"{kind} {{ {a}: {args[0]}, {b}: {args[1]} }}"
+        state = f"new {kind} {{ {a}: {args[0]}, {b}: {args[1]} }}"
         call = f"let result = solve({state}, {', '.join(map(str, args[2:]))}); "
         call += f"if result.{a} == {expected[0]} && result.{b} == {expected[1]} {{ 1 }} else {{ 0 }}"
         return dict(call=call, expected=1)

@@ -749,8 +749,6 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .collect();
             if fields.is_empty() {
                 format!("new {name} {{}}")
-            } else if is_type_name(name) {
-                format!("{} {{ {} }}", name, fs.join(", "))
             } else {
                 format!("new {name} {{ {} }}", fs.join(", "))
             }
@@ -765,7 +763,8 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 .iter()
                 .map(|(k, v)| format!("{}: {}", k, expr_at(v, level)))
                 .collect();
-            if !is_type_name(typestate)
+            if !fs.is_empty()
+                || !is_type_name(typestate)
                 || !variant.starts_with(char::is_uppercase)
                 || matches!(
                     (typestate.as_str(), variant.as_str()),
@@ -773,10 +772,8 @@ fn expr_at(e: &Expr, level: usize) -> String {
                 )
             {
                 format!("new {typestate}.{variant} {{ {} }}", fs.join(", "))
-            } else if fs.is_empty() {
-                format!("{typestate}.{variant}")
             } else {
-                format!("{typestate}.{variant} {{ {} }}", fs.join(", "))
+                format!("{typestate}.{variant}")
             }
         }
         Expr::Call { callee, args, .. } => {

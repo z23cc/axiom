@@ -17,15 +17,15 @@ impl Tr for S { fn m(self) -> u64 { 1 } }";
 fn distinct_impls_keep_all_their_methods() {
     for (items, value) in [
         ("impl<T> Box<T> { fn a(self) -> u64 { 1 } } impl<T> Box<T> { fn b(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; a.a() * 10 + a.b() }", 12),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; a.a() * 10 + a.b() }", 12),
         (r#"impl Tr for Box<str> { fn m(self) -> u64 { 1 } } impl Tr for Box<u64> { fn m(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; let b = Box<str> { v: "x" }; a.m() * 10 + b.m() }"#, 21),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; let b = new Box<str> { v: "x" }; a.m() * 10 + b.m() }"#, 21),
         ("impl S { fn a(self) -> u64 { 1 } } impl S { fn b(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = S { v: 1 }; a.a() * 10 + a.b() }", 12),
+          fn main() -> u64 { let a = new S { v: 1 }; a.a() * 10 + a.b() }", 12),
         ("impl<T> Box<T> { fn a(self) -> u64 { 1 } } impl<U> Tr for Box<U> { fn m(self) -> u64 { 2 } } impl<U> Tq for Box<U> { fn q(self) -> u64 { 3 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; a.a() * 100 + a.m()*10 + a.q() }", 123),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; a.a() * 100 + a.m()*10 + a.q() }", 123),
         ("impl<T> Box<Vec<T>> { fn a(self) -> u64 { 1 } } impl<T> Box<T> { fn b(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; a.b() }", 2),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; a.b() }", 2),
     ] {
         let (out, _) = cli(&format!("{DECLS}\n{items}"), &["run"], 0);
         assert!(
@@ -36,7 +36,7 @@ fn distinct_impls_keep_all_their_methods() {
     let source = "module main
         import shapes
         impl S { fn b(self) -> u64 { 2 } }
-        fn main() -> u64 { let s = S { v: 1 }; s.a() * 10 + s.b() }";
+        fn main() -> u64 { let s = new S { v: 1 }; s.a() * 10 + s.b() }";
     let (out, _) = workspace(source, &[("shapes.ax", SHAPES)], &["run"], 0);
     assert!(out.trim_end().ends_with("=> 12"), "{out}");
 }
@@ -77,22 +77,22 @@ fn the_check_of_a_method_has_the_hash_of_the_impls_of_its_type() {
 fn overlapping_impls_and_duplicate_methods_are_rejected() {
     for (items, code) in [
         (r#"impl<T> Tr for Box<T> { fn m(self) -> u64 { 1 } } impl Tr for Box<u64> { fn m(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; let b = Box<str> { v: "x" }; a.m() * 10 + b.m() }"#, "DUPLICATE_IMPL"),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; let b = new Box<str> { v: "x" }; a.m() * 10 + b.m() }"#, "DUPLICATE_IMPL"),
         ("impl Tr for S { fn m(self) -> u64 { 1 } } impl Tr for S { fn m(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = S { v: 1 }; a.m() }", "DUPLICATE_IMPL"),
+          fn main() -> u64 { let a = new S { v: 1 }; a.m() }", "DUPLICATE_IMPL"),
         ("impl<T> Tr for Box<Vec<T>> { fn m(self) -> u64 { 1 } } impl<T> Tr for Box<T> { fn m(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; let b = Box<Vec<str>> { v: Vec<str>.new() }; a.m() *10 + b.m() }", "DUPLICATE_IMPL"),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; let b = new Box<Vec<str>> { v: Vec<str>.new() }; a.m() *10 + b.m() }", "DUPLICATE_IMPL"),
         ("impl Tr for S { fn m(self) -> u64 { 1 } } impl Tm for S { fn m(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = S { v: 1 }; a.m() }", "DUPLICATE_METHOD"),
+          fn main() -> u64 { let a = new S { v: 1 }; a.m() }", "DUPLICATE_METHOD"),
         ("impl S { fn a(self) -> u64 { 1 } } impl S { fn a(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = S { v: 1 }; a.a() }", "DUPLICATE_METHOD"),
+          fn main() -> u64 { let a = new S { v: 1 }; a.a() }", "DUPLICATE_METHOD"),
         ("impl S { fn a(self) -> u64 { 1 } fn a(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = S { v: 1 }; a.a() }", "DUPLICATE_METHOD"),
+          fn main() -> u64 { let a = new S { v: 1 }; a.a() }", "DUPLICATE_METHOD"),
         (r#"impl Box<u64> { fn a(self) -> u64 { 1 } } impl Box<str> { fn a(self) -> u64 { 2 } } impl<T> Box<T> { fn a(self) -> u64 { 3 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; let b = Box<str> { v: "x" }; let c = Box<bool> { v: true }; a.a() * 100 + b.a()*10 + c.a() }"#, "DUPLICATE_METHOD"),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; let b = new Box<str> { v: "x" }; let c = new Box<bool> { v: true }; a.a() * 100 + b.a()*10 + c.a() }"#, "DUPLICATE_METHOD"),
         ("type Id = u64;
           impl Box<Id> { fn a(self) -> u64 { 1 } } impl Box<u64> { fn a(self) -> u64 { 2 } }
-          fn main() -> u64 { let a = Box<u64> { v: 1 }; a.a() }", "DUPLICATE_METHOD"),
+          fn main() -> u64 { let a = new Box<u64> { v: 1 }; a.a() }", "DUPLICATE_METHOD"),
         ("impl Drop for S { fn drop(self) {} } impl Drop for S { fn drop(self) {} }
           fn main() -> u64 { 1 }", "INVALID_DROP_IMPL"),
     ] {
@@ -103,7 +103,7 @@ fn overlapping_impls_and_duplicate_methods_are_rejected() {
         import shapes
         impl S { fn a(self) -> u64 { 2 } }
         impl Tr for S { fn m(self) -> u64 { 1 } }
-        fn main() -> u64 { let s = S { v: 1 }; s.a() * 10 }";
+        fn main() -> u64 { let s = new S { v: 1 }; s.a() * 10 }";
     let (out, _) = workspace(source, &[("shapes.ax", SHAPES)], &["check"], 2);
     assert!(
         out.contains("[DUPLICATE_METHOD]") && out.contains("[DUPLICATE_IMPL]"),

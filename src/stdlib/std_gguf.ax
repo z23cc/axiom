@@ -23,10 +23,10 @@ impl Drop for Gguf {
 
 impl Gguf {
     pub fn new() -> Gguf {
-        Gguf { raw: sanitize(axiom_gguf_new()) }
+        new Gguf { raw: sanitize(axiom_gguf_new()) }
     }
     pub fn open(path: str) -> Gguf uses { Fs } {
-        Gguf { raw: sanitize(axiom_gguf_open(path)) }
+        new Gguf { raw: sanitize(axiom_gguf_open(path)) }
     }
     pub fn add_tensor(mut self, name: str, t: Tensor) -> unit {
         axiom_gguf_add_tensor(self.raw, name, t);

@@ -182,17 +182,17 @@ let x = (if v.len()>1 { 1 } else { 2 }).max(3);
       (if x > 1 { 1 } else { 2 });
   (if x > 1 { x; } else { });
   let g = (|a, b| a).call; let h = || x;
-  while (Empty {}).ok invariant { x>1 } invariant { x > 2 } decreases (Up.Down) { }
+  while (new Empty {}).ok invariant { x>1 } invariant { x > 2 } decreases (Up.Down) { }
   if x == Shape.Empty { return; } else if x>2 { y *= 2; } else { t[1].f -= 1; }
   par_for i in 0..(N) reduce(+%: acc) { acc = acc +% i; }
   for (i, _) in v.enumerate() { } for (k, w) in make() { w; }
-  let (a, mut b, _) = (b, a, 1); let mm = Map { "a": 1, "b": 2 };
+  let (a, mut b, _) = (b, a, 1); let mm = new Map { "a": 1, "b": 2 };
   let s = f"{{x}} {a}}} {g(\"q{1}\")} \n \\ é"; let t = "a
      kept
 b\t\"\\";
   let n = [i64.MIN, u64.MAX, 0xFF, 1_000]; let q = ?; let z = ?name ;
   Box<(u64, u64)>.field; match x { St<Box<(u64, u64)>> => 1, St<A | B>(q) => 2, St<A | B>.C => 3 };
-  match (Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open>(q) => - - 1, St<Open> => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
+  match (new Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open>(q) => - - 1, St<Open> => 5, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
   @server { 1 }; @edge { 2 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
   t.0 = 3; t.0.1; (0..10).len();  x = a - b - c * (d - e) +% f << 2 & 1 | 7 ^ 3; !!a;
@@ -291,7 +291,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
         'e',
         &[
             "1", "0xF_F", "2.50", "true", "\"a {b}\"", "\"\\\"q\\\" \\\\ \\n\\té\"", "()", "x", "T",
-            "T.A", "i64.MIN", "u64.MAX", "?", "?h", "lib::x", "[]", "T { }", "Map { }", "x.0",
+            "T.A", "i64.MIN", "u64.MAX", "?", "?h", "lib::x", "[]", "new T { }", "new Map { }", "x.0",
         ],
         &[
             "$e $o $e",
@@ -308,7 +308,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "|| $e",
             "|x, y| $e",
             "(0..$e)",
-            "Map { $e: $e, $e: $e }",
+            "new Map { $e: $e, $e: $e }",
             "Vec<$t>.new($a)",
             "T.b($a)",
             "match $c { $k }",
@@ -354,19 +354,19 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "f($a)",
             "[$e, $e]",
             "($e, $e)",
-            "T { a: $e, b: $e }",
-            "Box<$t> { a: $e }",
+            "new T { a: $e, b: $e }",
+            "new Box<$t> { a: $e }",
             "Opt<$t>.A",
-            "Opt<$t>.A { a: $e }",
+            "new Opt<$t>.A { a: $e }",
             "f\"a{$q}{{b}}\\n{$q}\"",
             "match $c { $k }",
             "if $c $b else $b",
         ],
     ),
-    // An expression in front of a block, where `T { }` would be a type and the block.
+    // An expression in front of a block, including uppercase variables and explicit constructors.
     (
         'c',
-        &["x", "T", "T.A", "x.0", "1", "(T { })"],
+        &["x", "T", "T.A", "x.0", "1", "(new T { })"],
         &[
             "($e)",
             "($e)",
@@ -375,8 +375,8 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "|x| $c",
             "f($a)",
             "[$e]",
-            "T { a: $e }",
-            "(T { }).f",
+            "new T { a: $e }",
+            "(new T { }).f",
             "Vec<$t>.new()",
             "@edge $b",
             "if $c $b else $b",
@@ -604,15 +604,15 @@ fn a_program_of_several_modules_survives_printing() {
             pub struct G { n: u64 }
             pub enum S { A, B { p: P<S> } }
             pub table T { k: Key<T>, s: Secret<Bob, Vec<P<S>>> }
-            pub fn p() -> P<S> { P<S> { v: S.A, f: |g, x| (x, S.A) } }
+            pub fn p() -> P<S> { new P<S> { v: S.A, f: |g, x| (x, S.A) } }
             pub fn f(s: S) -> u64 { match s { S.A => 1, S.B(b) => 2 } }
             impl P<u64> { fn g(self) -> u64 { self.v } }
             test \"a\" { let (a, b) = (1, 2); assert(f(S.A) == a); }";
         let main = "module main
             import lib;
             struct S { p: lib::P<u64> }
-            fn q(p: S) -> lib::G { let g = lib::G { n: 1 }; g }
-            fn labs(x: lib::S) -> u64 uses { lib::T } { let s = lib::S.B { p: lib::p() }; lib::T.len() }
+            fn q(p: S) -> lib::G { let g = new lib::G { n: 1 }; g }
+            fn labs(x: lib::S) -> u64 uses { lib::T } { let s = new lib::S.B { p: lib::p() }; lib::T.len() }
             fn main() -> i64 uses { Ffi } { sanitize(lib::labs(-3)) }
             test \"a\" { let (a, b) = (1, 2); }";
         std::fs::create_dir(&root).unwrap();

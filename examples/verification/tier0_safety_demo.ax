@@ -16,7 +16,7 @@ typestate Token {
 }
 
 fn spend(take t: Token<Fresh>) -> Token<Spent> {
-    Token.Spent { id: t.amount }
+    new Token.Spent { id: t.amount }
 }
 
 fn swap_wallets(mut a: Wallet, mut b: Wallet) {
@@ -46,7 +46,7 @@ fn hidden_clock_bug() -> u64 {
 
 // 4. Mutable aliasing violation caught by MVS checker
 fn aliasing_bug() {
-    let mut w = Wallet { balance: 100 };
+    let mut w = new Wallet { balance: 100 };
     swap_wallets(mut w, mut w);
 }
 

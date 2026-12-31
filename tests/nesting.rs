@@ -11,7 +11,7 @@ use support::cli;
 const ITEMS: &str = "module m
 fn f(x: u64) -> u64 { x }
 struct P { a: u64 }
-impl P { fn m(self) -> P { P { a: self.a } } }
+impl P { fn m(self) -> P { new P { a: self.a } } }
 fn main() -> u64 {
 ";
 
@@ -41,14 +41,15 @@ fn a_program_that_is_nested_too_deep_is_refused() {
             11472,
         ),
         (["", "for i in 0..1 { ", "", "} ", "7"], 7994),
-        (["let p = P { a: 7 }; p", ".m()", ".a", "", ""], 2022),
+        (["let p = new P { a: 7 }; p", ".m()", ".a", "", ""], 2026),
         (["let x = 1; x", " + x", "", "", ""], 2018),
         (["let x = true; x", " && x", "", "", "; 7"], 2522),
         (["let x: ", "Vec<", "u64", ">", " = 1; 7"], 2004),
         (["match 1 { ", "(_, ", "_", ")", " => 1 }"], 2004),
         (["let f = ", "|x| ", "1", "", "; 7"], 2005),
         (["let A = 1; ", "A<", "1", "", "; 7"], 1015),
-        (["Str.len(f\"{", "(", "7", ")", "}\")"], 10),
+        // Interpolation errors point at the offending parenthesis in the original source.
+        (["Str.len(f\"{", "(", "7", ")", "}\")"], 509),
     ] {
         let source = nested(20_000, shape);
         for command in ["check", "run"] {
@@ -76,7 +77,7 @@ fn a_program_of_400_levels_has_its_value() {
             "7",
         ),
         (["let x = 1; x", " + x", "", "", ""], "401"),
-        (["let p = P { a: 7 }; p", ".m()", ".a", "", ""], "7"),
+        (["let p = new P { a: 7 }; p", ".m()", ".a", "", ""], "7"),
         (["let mut s = 0; ", "if true { ", "s = 7; ", "} ", "s"], "7"),
         (
             ["let x = 5; ", "if x == 1 { 1 } else ", "{ 7 }", "", ""],
@@ -99,7 +100,13 @@ fn a_long_program_is_not_a_deep_one() {
             "601",
         ),
         (
-            ["let mut p = P { a: 1 }; ", "p.a += 1; ", "p.m().a", "", ""],
+            [
+                "let mut p = new P { a: 1 }; ",
+                "p.a += 1; ",
+                "p.m().a",
+                "",
+                "",
+            ],
             "601",
         ),
         (

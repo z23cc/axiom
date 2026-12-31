@@ -7,7 +7,7 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     pub fn new() -> Tokenizer {
-        Tokenizer { vocab: Vec.new_str() }
+        new Tokenizer { vocab: Vec.new_str() }
     }
 
     pub fn add_token(mut self, piece: str) -> u64 {

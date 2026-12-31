@@ -178,19 +178,19 @@ fn settle(
 {
     let src = Accounts.get(p.from)?;
     if src.balance < p.amount {
-        return Payment.Rejected { reason: "insufficient_funds" };
+        return new Payment.Rejected { reason: "insufficient_funds" };
     }
     // 下面如果 AI 误写了 `AuditLog.write(src.ssn_last4)`，Tier 0 信息流检查直接报错阻断！
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
     let id = AuditLog.record(p.from, p.to, p.amount, Clock.now());
-    Payment.Settled { receipt: id }
+    new Payment.Settled { receipt: id }
 }
 
 // 4. 跨端实时 UI：编译器自动生成安全 RPC 与响应式增量订阅，禁止访问 Secret 字段
 @client reactive fn BalanceCard(acct: Key<Account>, actor: Auth<UserId>) -> Ui {
     let bal = @server { Accounts[acct].balance }; // 自动边界切片 + 权限校验
-    Card { Text("Balance: {bal}") }
+    new Card { Text("Balance: {bal}") }
 }
 ```
 

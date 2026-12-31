@@ -292,19 +292,19 @@ fn wasi_destructor_prints_owned_struct_field() {
     let one_field = r#"module dg
 struct G { v: u64 }
 impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
-fn early(n: u64) -> u64 uses {Console} { let g = G { v: n }; g.v }
+fn early(n: u64) -> u64 uses {Console} { let g = new G { v: n }; g.v }
 fn main() -> u64 uses {Console} { early(41) }
 "#;
     let two_fields = r#"module dh
 struct G { v: u64, w: u64 }
 impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
-fn early(n: u64) -> u64 uses {Console} { let g = G { v: n, w: 1 }; g.v }
+fn early(n: u64) -> u64 uses {Console} { let g = new G { v: n, w: 1 }; g.v }
 fn main() -> u64 uses {Console} { early(41) }
 "#;
     let distinct_return = r#"module di
 struct G { v: u64 }
 impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
-fn early(n: u64) -> u64 uses {Console} { let g = G { v: n }; g.v + 1 }
+fn early(n: u64) -> u64 uses {Console} { let g = new G { v: n }; g.v + 1 }
 fn main() -> u64 uses {Console} { early(41) }
 "#;
 
@@ -403,7 +403,7 @@ fn main() uses {Console} {
     assert_eq!(wasi_stdout(&wasi_f64.bytes), "2.75\n");
 
     let print_struct = axiom::parser::parse_module(
-        "module s\nstruct S { x: u64 }\nfn main() uses {Console} { Console.print(S { x: 1 }); }",
+        "module s\nstruct S { x: u64 }\nfn main() uses {Console} { Console.print(new S { x: 1 }); }",
     )
     .unwrap();
     assert!(emit_wasm_module(&print_struct, &Default::default()).is_err());
@@ -417,7 +417,7 @@ fn wasm_enum_variants_with_multiple_payload_fields() {
     let multi = r#"module multi
 struct Q { a: u64, b: f64 }
 enum Pay { Pending { id: u64, amt: f64, ok: bool }, Settled { q: Q, tag: u64, name: str }, Open }
-fn mk(n: u64) -> Pay { if n == 0 { return Pay.Pending { id: 7, amt: 2.5, ok: true }; } if n == 1 { return Pay.Settled { q: Q { a: 30, b: 0.5 }, tag: 400, name: "hello" }; } Pay.Open }
+fn mk(n: u64) -> Pay { if n == 0 { return new Pay.Pending { id: 7, amt: 2.5, ok: true }; } if n == 1 { return new Pay.Settled { q: new Q { a: 30, b: 0.5 }, tag: 400, name: "hello" }; } Pay.Open }
 fn pend(id: u64, amt: f64, ok: bool) -> u64 { let mut r = id * 10; if amt == 2.5 { r = r + 1; } if ok { r = r + 2; } r }
 fn sett(q: Q, tag: u64, name: str) -> u64 { let mut r = q.a + tag + Str.len(name); if q.b == 0.5 { r = r + 1000; } r }
 fn val(p: Pay) -> u64 { match p { Pay.Pending(x) => pend(x.id, x.amt, x.ok), Pay.Settled(s) => sett(s.q, s.tag, s.name), Pay.Open(o) => 5 } }
@@ -455,7 +455,7 @@ fn parallel_keeps_its_scope() {
     let dropscope = r#"module m
 struct G { v: u64 }
 impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
-fn main() -> u64 uses {Console} { parallel { let g = G { v: 1 }; } Console.print(2); 0 }
+fn main() -> u64 uses {Console} { parallel { let g = new G { v: 1 }; } Console.print(2); 0 }
 "#;
     let module = axiom::parser::parse_module(dropscope).unwrap();
     let wasi = emit_wasi_module(&module).unwrap();

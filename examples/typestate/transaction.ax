@@ -12,26 +12,26 @@ typestate Transaction {
 fn begin(balance: u64) -> Transaction<Open>
     ensures |t| { t.balance == balance }
 {
-    Transaction.Open { balance }
+    new Transaction.Open { balance }
 }
 
 fn prepare(take tx: Transaction<Open>, amount: u64) -> Transaction<Prepared>
     requires { amount > 0, amount <= tx.balance }
     ensures |p| { p.debit.before == tx.balance, p.debit.after == tx.balance - amount }
 {
-    Transaction.Prepared { debit: Debit { before: tx.balance, after: tx.balance - amount } }
+    new Transaction.Prepared { debit: new Debit { before: tx.balance, after: tx.balance - amount } }
 }
 
 fn commit(take tx: Transaction<Prepared>) -> Transaction<Committed>
     ensures |done| { done.balance == tx.debit.after }
 {
-    Transaction.Committed { balance: tx.debit.after }
+    new Transaction.Committed { balance: tx.debit.after }
 }
 
 fn rollback(take tx: Transaction<Prepared>) -> Transaction<RolledBack>
     ensures |done| { done.balance == tx.debit.before }
 {
-    Transaction.RolledBack { balance: tx.debit.before }
+    new Transaction.RolledBack { balance: tx.debit.before }
 }
 
 fn settle(balance: u64, amount: u64, accept: bool) -> u64

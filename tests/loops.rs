@@ -96,7 +96,7 @@ fn a_range_can_start_or_end_below_zero() {
                  fn same<T>(x: T) -> T {{ x }}
                  fn times<T>(x: T, a: i64) -> i64 {{ let mut n: i64 = 0; for i in a..3 {{ n = n + 1; }} n }}
                  fn f(lo: i64, three: u64, p: P) -> i64 uses {{ Task }} {{ {body} }}
-                 fn main() -> i64 uses {{ Task }} {{ f(-2, 3, P {{ lo: -3, hi: 2 }}) }}"
+                 fn main() -> i64 uses {{ Task }} {{ f(-2, 3, new P {{ lo: -3, hi: 2 }}) }}"
             ),
             value,
         );
@@ -241,7 +241,7 @@ fn the_body_can_change_the_vector_in_place() {
         ("let g = |x| v.pop() + x; for e in v { s = s * 10 + e; g(1); } s = s * 10 + v.len();", "1230"),
         ("for a in v { for b in v { v[2] = b; s = s * 10 + b; } }", "123123123"),
         ("for e in v { v = mk(5); v.clear(); s = s * 10 + e; }", "123"),
-        ("let mut h = H { v: mk(4) }; for e in h.v { h.v.clear(); h.v.push(9); s = s * 10 + e; }", "456"),
+        ("let mut h = new H { v: mk(4) }; for e in h.v { h.v.clear(); h.v.push(9); s = s * 10 + e; }", "456"),
         (
             "let mut t = [f\"a{1}\", \"bcd\"]; for e in t { t.clear(); t.push(\"zzzzz\"); s = s * 10 + Str.len(e); }",
             "23",
@@ -319,12 +319,12 @@ fn enumerate_goes_over_the_elements_that_the_vector_had_at_the_start() {
         ("for (i, _) in v.enumerate() { v.clear(); s = s * 10 + i + 1; }", 123),
         ("for (_, x) in v.enumerate() { v.clear(); s = s * 10 + x; }", 123),
         ("for (_, _) in v.enumerate() { v.clear(); s = s + 1; }", 3),
-        ("let mut h = H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v.clear(); s = s * 100 + i * 10 + x; }", 51627),
+        ("let mut h = new H { v: mk(5) }; for (i, x) in h.v.enumerate() { h.v.clear(); s = s * 100 + i * 10 + x; }", 51627),
         ("for (i, x) in mk(5).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 51627),
         ("for (i, x) in [4, 5].enumerate() { s = s * 100 + i * 10 + x; }", 415),
         ("for (i, x) in v.map(|x| x * 2).enumerate() { v.clear(); s = s * 100 + i * 10 + x; }", 21426),
         (
-            "let mut t = [P { a: 3, b: \"xy\" }, P { a: 4, b: \"z\" }];
+            "let mut t = [new P { a: 3, b: \"xy\" }, new P { a: 4, b: \"z\" }];
              for (i, p) in t.enumerate() { t.push(p); s = s * 100 + i * 10 + p.a + Str.len(p.b); }",
             515,
         ),
@@ -381,7 +381,7 @@ fn a_call_in_a_loop_sees_what_the_loop_changes() {
                  fn pull(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.recv() }}
                  fn pending(c: Channel<u64>) -> u64 uses {{ Task }} {{ c.len() }}
                  fn main() -> u64 uses {{ Task }} {{
-                     let mut p = P {{ v: [7] }};
+                     let mut p = new P {{ v: [7] }};
                      let mut v = [7]; let mut w = v;
                      let c: Channel<u64> = Channel.new(); for i in 0..3 {{ c.send(i); }}
                      let mut s: u64 = 0;

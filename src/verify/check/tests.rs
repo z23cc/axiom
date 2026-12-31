@@ -57,7 +57,7 @@ fn trait_impl_signature_conformance_and_duplicates_are_enforced() {
         impl Addable for Boxed {
             fn add_one(mut self, delta: u64) -> Boxed {
                 self.v = self.v + delta;
-                Boxed { v: self.v }
+                new Boxed { v: self.v }
             }
         }",
     );

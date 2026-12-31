@@ -121,7 +121,7 @@ fn generic_arguments_from_branches_and_patterns() {
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; half(n) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = match 3 { 1 => 0, _ => -7 }; half(n) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, let y => half(y) } }", -3),
-        ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = E.A { v: -7 }; match e { E.A(q) => half(q.v), E.B(q) => q.w } }", -3),
+        ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = new E.A { v: -7 }; match e { E.A(q) => half(q.v), E.B(q) => q.w } }", -3),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -132,9 +132,9 @@ fn generic_arguments_from_branches_and_patterns() {
 #[test]
 fn generic_arguments_from_fields_and_methods() {
     for (program, expected) in [
-        ("struct S { a: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let s = S { a: -7 }; half(s.a) }", -3),
-        ("struct P<A, B> { a: A, b: B }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = P<i64, u64> { a: -7, b: 1 }; half(p.a) }", -3),
-        ("struct P { a: i64 }\ntrait D { fn delta(self: P) -> i64; }\nimpl D for P { fn delta(self: P) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = P { a: -7 }; half(p.delta()) }", -3),
+        ("struct S { a: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let s = new S { a: -7 }; half(s.a) }", -3),
+        ("struct P<A, B> { a: A, b: B }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P<i64, u64> { a: -7, b: 1 }; half(p.a) }", -3),
+        ("struct P { a: i64 }\ntrait D { fn delta(self: P) -> i64; }\nimpl D for P { fn delta(self: P) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = new P { a: -7 }; half(p.delta()) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m.set(1, -7); half(m.get(1)) }", -3),
     ] {
         for source in generic_variants(program) {
@@ -180,7 +180,7 @@ fn refinement_aliases_lower_through_generics_and_containers() {
         ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> S { -7 }", -7),
         ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: S = -7; half(x) }", -3),
         ("type Age = i64 where self >= -100;\nfn main() -> i64 { let mut m = Map<u64, Age>.new(); m.set(1, -7); m.get(1) / 2 }", -3),
-        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nstruct P<T> { a: T }\nfn main() -> i64 { let p = P<S> { a: -7 }; p.a / 2 }", -3),
+        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nstruct P<T> { a: T }\nfn main() -> i64 { let p = new P<S> { a: -7 }; p.a / 2 }", -3),
     ] {
         for source in generic_variants(program) {
             check_all(&source, expected);
@@ -253,16 +253,16 @@ fn generic_type_arguments_use_alias_targets() {
             "enum Opt<T> { Some { v: T }, None }
           type UserId = u64;
           struct User { id: UserId }
-          fn some<T>(x: T) -> Opt<T> { Opt<T>.Some { v: x } }
+          fn some<T>(x: T) -> Opt<T> { new Opt<T>.Some { v: x } }
           fn find(u: User) -> Opt<u64> { some(u.id) }
-          fn main() -> u64 { match find(User { id: 7 }) { Opt<u64>.Some(s) => s.v, _ => 0 } }",
+          fn main() -> u64 { match find(new User { id: 7 }) { Opt<u64>.Some(s) => s.v, _ => 0 } }",
             7,
         ),
         (
             "struct Zz<T> { zz: T }
           type UserId = u64;
           fn f(b: Zz<UserId>) -> u64 { b.zz }
-          fn main() -> u64 { f(Zz<u64> { zz: 5 }) }",
+          fn main() -> u64 { f(new Zz<u64> { zz: 5 }) }",
             5,
         ),
         (
@@ -270,7 +270,7 @@ fn generic_type_arguments_use_alias_targets() {
           type Small = u64 where self < 10;
           struct User { id: Small }
           fn add<T>(a: T, b: u64) -> T { a + b }
-          fn main() -> u64 { let u = User { id: 7 }; let r = add(u.id, 90); r }",
+          fn main() -> u64 { let u = new User { id: 7 }; let r = add(u.id, 90); r }",
             97,
         ),
     ] {
@@ -286,7 +286,7 @@ fn channel_receive_returns_a_struct_by_value() {
         "fn mk<T>(x: T) -> T uses { Task } { let v = Channel<T>.new(); v.send(x); v.recv() }",
     ] {
         let source = format!(
-            "struct Q {{ b: i64, c: u64 }}\n{mk}\nfn main() -> i64 uses {{ Task }} {{ let q = mk(Q {{ b: -4, c: 2 }}); q.b / 2 }}"
+            "struct Q {{ b: i64, c: u64 }}\n{mk}\nfn main() -> i64 uses {{ Task }} {{ let q = mk(new Q {{ b: -4, c: 2 }}); q.b / 2 }}"
         );
         check_all(&source, -2);
     }
@@ -297,7 +297,7 @@ fn generic_call_with_explicit_self_preserves_signed_result() {
     let source = "struct P { a: i64 }
         fn half<T>(a: T) -> T { a / 2 }
         fn pick<T>(self: P, x: T) -> T { x }
-        fn main() -> i64 { let p = P { a: -7 }; let z = if false { 0 } else { p.a }; half(pick(p, z)) }";
+        fn main() -> i64 { let p = new P { a: -7 }; let z = if false { 0 } else { p.a }; half(pick(p, z)) }";
     check_all(source, -3);
 }
 
@@ -328,10 +328,10 @@ fn signed_arithmetic_and_type_propagation() {
         ("param", "fn f(x: i64) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(0) }", 0),
         ("ret", "fn g() -> i64 { 0 }\nfn main() -> u64 { if g() -% 1 > 3 { 1 } else { 0 } }", 0),
         ("ret_stmt", "fn g(c: bool) -> i64 { if c { return 0; } 5 }\nfn main() -> u64 { if g(true) -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("field", "struct P { a: i64 }\nfn main() -> u64 { let p = P { a: 0 }; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("field_assign", "struct P { a: i64 }\nfn main() -> u64 { let mut p = P { a: 7 }; p.a = 0; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
+        ("field", "struct P { a: i64 }\nfn main() -> u64 { let p = new P { a: 0 }; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
+        ("field_assign", "struct P { a: i64 }\nfn main() -> u64 { let mut p = new P { a: 7 }; p.a = 0; if p.a -% 1 > 3 { 1 } else { 0 } }", 0),
         ("var_assign", "fn main() -> u64 { let mut x: i64 = 7; x = 0; if x -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("variant", "enum E { A { v: i64 }, B }\nfn main() -> u64 { let e = E.A { v: 0 }; match e { E.A(p) => if p.v -% 1 > 3 { 1 } else { 0 }, E.B => 9, } }", 0),
+        ("variant", "enum E { A { v: i64 }, B }\nfn main() -> u64 { let e = new E.A { v: 0 }; match e { E.A(p) => if p.v -% 1 > 3 { 1 } else { 0 }, E.B => 9, } }", 0),
         ("sub_checked", "fn main() -> i64 { let x: i64 = 0; x - 1 }", -1),
         ("sub_assign", "fn main() -> i64 { let mut x: i64 = 0; x -= 1; x }", -1),
         ("mul", "fn main() -> i64 { let x: i64 = 3; let m: i64 = 0 - x; m * 2 }", -6),
@@ -350,7 +350,7 @@ fn signed_arithmetic_and_type_propagation() {
         ("wrap_mul", "fn main() -> u64 { let x: i64 = 0; let a: i64 = x - 3; if a *% 5 < 0 { 1 } else { 0 } }", 1),
         ("min_wrap", "fn main() -> u64 { let x: i64 = 9223372036854775807; if x +% 1 < 0 { 1 } else { 0 } }", 1),
         ("mut_param", "fn f(mut x: i64) { x = 0; }\nfn main() -> u64 { let mut y: i64 = 9; f(mut y); if y -% 1 > 3 { 1 } else { 0 } }", 0),
-        ("nested_field", "struct Q { b: i64 }\nstruct P { q: Q }\nfn main() -> u64 { let p = P { q: Q { b: 0 } }; if p.q.b -% 1 > 3 { 1 } else { 0 } }", 0),
+        ("nested_field", "struct Q { b: i64 }\nstruct P { q: Q }\nfn main() -> u64 { let p = new P { q: new Q { b: 0 } }; if p.q.b -% 1 > 3 { 1 } else { 0 } }", 0),
         ("map_f", "fn main() -> u64 { let a: u64 = 0; if a -% 1 > 3 { 1 } else { 0 } }", 1),
         ("alias", "type S = i64 where self >= 0;\nfn f(x: S) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }\nfn main() -> u64 { f(0) }", 0),
         ("fail_shl_big", "fn main() -> u64 { let a: u64 = 1; a << 63 }", 9223372036854775808),
@@ -366,7 +366,7 @@ fn signed_arithmetic_and_type_propagation() {
 fn power_of_two_division_and_remainder_preserve_signedness() {
     for (prefix, value) in [
         (
-            "struct P { a: i64 } fn main() -> i64 { let p = P { a: -7 };",
+            "struct P { a: i64 } fn main() -> i64 { let p = new P { a: -7 };",
             "p.a",
         ),
         ("fn g() -> i64 { -7 } fn main() -> i64 {", "g()"),
@@ -406,7 +406,7 @@ fn signed_container_values() {
         "fn main() -> u64 { let w: Vec<i64> = [-4, -5]; if w[0] < 0 && w.get(0) / 2 == -2 { 1 } else { 0 } }",
         "fn below(w: Vec<i64>) -> u64 { let mut n = 0; for x in w { if x < 0 { n += 1; } } n }\nfn main() -> u64 { below([-4, 5]) }",
         "fn make() -> Vec<i64> { [-4, 5] }\nfn main() -> u64 { let w = make(); if w[0] / 2 == -2 { 1 } else { 0 } }",
-        "struct B { w: Vec<i64> }\nfn main() -> u64 { let b = B { w: [-4, 5] }; if b.w.get(0) < 0 { 1 } else { 0 } }",
+        "struct B { w: Vec<i64> }\nfn main() -> u64 { let b = new B { w: [-4, 5] }; if b.w.get(0) < 0 { 1 } else { 0 } }",
     ] {
         check(source, 1);
     }
@@ -505,7 +505,7 @@ fn joins_respect_generic_results_shadowing_and_returning_branches() {
 #[test]
 fn literal_field_reset_preserves_signed_subtraction() {
     let source = "struct S { a: i64 }
-        fn f(z: i64) -> i64 { let mut s = S { a: z }; s.a = 0; s.a - 1 }
+        fn f(z: i64) -> i64 { let mut s = new S { a: z }; s.a = 0; s.a - 1 }
         fn main() -> i64 { f(5) }";
     check_all(source, -1);
 }
@@ -698,7 +698,7 @@ fn smt_proves_machine_integer_arithmetic() {
 #[test]
 fn smt_preserves_signedness_across_bindings_calls_and_joins() {
     for (items, body) in [
-        ("struct P { a: i64 }", "let p = P { a: 0 }; p.a -% 1"),
+        ("struct P { a: i64 }", "let p = new P { a: 0 }; p.a -% 1"),
         ("", "let mut x: i64 = -1; x = 0; x -% 1"),
         ("fn g(x: i64) -> i64 { x -% 1 }", "g(0)"),
         ("fn g() -> i64 { 0 }", "g() -% 1"),
@@ -730,7 +730,7 @@ fn smt_does_not_assume_signed_reads_are_nonnegative() {
         "struct P { a: i64 }
          trait D { fn delta(self: P) -> i64; }
          impl D for P { fn delta(self: P) -> i64 { self.a } }
-         fn f() -> i64 ensures |r| { r >= 0 } { let p = P { a: -5 }; p.delta() }",
+         fn f() -> i64 ensures |r| { r >= 0 } { let p = new P { a: -5 }; p.delta() }",
         "fn f(x: i64) -> i64 ensures |r| { r >= 0 } { x }",
         "table T { v: i64 }
          fn f(k: Key<T>) -> i64 uses { T } ensures |r| { r >= 0 } { T[k].v }",

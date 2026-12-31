@@ -378,7 +378,7 @@ pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
     if end > n || __json_skip_string(s, start, n) != end {
         return "";
     }
-    let mut out = __JsonUtf8 { data: Vec<u8>.with_capacity(end - start) };
+    let mut out = new __JsonUtf8 { data: Vec<u8>.with_capacity(end - start) };
     let mut i: u64 = start;
     while i < end {
         let b: u64 = Str.byte_at(s, i);
@@ -433,7 +433,7 @@ impl JsonObj {
     pub fn new() -> JsonObj {
         let mut spans = Vec.new();
         spans.push(1);
-        JsonObj {
+        new JsonObj {
             kinds: Map<str, u64>.new(),
             vals: Map<str, str>.new(),
             keys_blob: "",
@@ -444,7 +444,7 @@ impl JsonObj {
     pub fn parse(json: str) -> JsonObj {
         let mut spans = Vec.new();
         spans.push(0);
-        let mut obj = JsonObj {
+        let mut obj = new JsonObj {
             kinds: Map<str, u64>.new(),
             vals: Map<str, str>.new(),
             keys_blob: "",
@@ -752,7 +752,7 @@ pub struct Json {
 
 impl Json {
     pub fn parse(json: str) -> JsonDoc {
-        JsonDoc { raw: sanitize(axiom_json_parse(json)) }
+        new JsonDoc { raw: sanitize(axiom_json_parse(json)) }
     }
     pub fn parse_obj(json: str) -> JsonObj {
         JsonObj.parse(json)

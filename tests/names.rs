@@ -14,13 +14,13 @@ fn own(p: (u64, u64)) -> u64 {
     let own_tuple = 40;
     let own_map = 1;
     let (a, b) = p;
-    let m = Map { 1: 2 };
+    let m = new Map { 1: 2 };
     own_tuple + a + b + own_map + m.get(1)
 }
 fn nested(p: (u64, u64)) -> u64 {
     let (a, b) = swap(p);
-    let outer = Map {
-        a: if a > 0 { let (x, y) = swap((a, b)); let inner = Map { x: y }; inner.get(x) } else { 0 },
+    let outer = new Map {
+        a: if a > 0 { let (x, y) = swap((a, b)); let inner = new Map { x: y }; inner.get(x) } else { 0 },
         5: b
     };
     let mut sum = 0;
@@ -117,7 +117,7 @@ fn a_function_cannot_have_the_name_of_a_built_in_one() {
         "module m
          struct S { v: u64 }
          impl S { fn taint(self, x: u64) -> u64 { self.v + x } }
-         fn main() -> u64 { let s = S { v: 1 }; let secret = 4; s.taint(2) * 10 + secret }",
+         fn main() -> u64 { let s = new S { v: 1 }; let secret = 4; s.taint(2) * 10 + secret }",
         ENGINES,
         "34",
     );
@@ -172,7 +172,7 @@ fn names_that_do_not_meet_are_no_duplicates() {
              impl S { fn f(self) -> u64 { self.f + 1 } }
              fn f() -> u64 { 3 }
              test \"f\" { assert(f() == 3); }
-             fn main() -> u64 { let s = S { f: 1 }; s.f() * 10 + f() }",
+             fn main() -> u64 { let s = new S { f: 1 }; s.f() * 10 + f() }",
             "23",
         ),
     ] {
@@ -196,13 +196,13 @@ fn names_that_do_not_meet_are_no_duplicates() {
         trait T { fn m(self) -> u64; }
         struct S { v: u64 }
         impl T for S { fn m(self) -> u64 { self.v } }
-        fn main() -> u64 { let s = S { v: 7 }; a::fa() * 10 + s.m() + c::fc() }";
+        fn main() -> u64 { let s = new S { v: 7 }; a::fa() * 10 + s.m() + c::fc() }";
     let a = "module a
         import c;
         trait T { fn m(self) -> u64; }
         struct S { w: u64 }
         impl T for S { fn m(self) -> u64 { self.w + 1 } }
-        pub fn fa() -> u64 { let s = S { w: 1 }; s.m() + c::fc() }";
+        pub fn fa() -> u64 { let s = new S { w: 1 }; s.m() + c::fc() }";
     let c = "module c\npub fn fc() -> u64 { 1 }";
     for args in ENGINES {
         let (out, _) = workspace(main, &[("a.ax", a), ("c.ax", c)], args, 0);
@@ -239,8 +239,8 @@ fn a_test_uses_the_private_parts_of_its_own_module_only() {
     let lib = "module lib
         pub struct S { priv a: u64 }
         impl S { priv fn twice(self) -> u64 { self.a * 2 } }
-        pub fn make() -> S { S { a: 4 } }
-        test \"private\" { let s = S { a: 1 }; assert(s.a + s.twice() == 3); }";
+        pub fn make() -> S { new S { a: 4 } }
+        test \"private\" { let s = new S { a: 1 }; assert(s.a + s.twice() == 3); }";
     let main = "module main
 import lib;
 fn main() -> u64 { 1 }
@@ -265,7 +265,7 @@ fn the_server_that_split_writes_uses_an_extern_function_and_types_of_an_import()
     let main = "module main
         import lib;
         fn main() -> i64 uses { Ffi } { 
-            let p = lib::P { v: lib::S.B { n: sanitize(lib::labs(-4)) } };
+            let p = new lib::P { v: new lib::S.B { n: sanitize(lib::labs(-4)) } };
             match p.v { lib::S.A => 0, lib::S.B(b) => b.n * 10 + lib::f(lib::S.A) }
         }
         @client fn add(a: u64) -> u64 { a + 1 }";
@@ -428,14 +428,14 @@ fn an_error_names_the_file_that_has_its_line() {
     let shapes = "module lib
 struct Circle { r: u64 }
 impl Circle {
-    fn new(r: u64) -> Circle { Circle { r: r } }
+    fn new(r: u64) -> Circle { new Circle { r: r } }
     fn area(self) -> u64 { self.r * self.r * 3 }
 }";
     let square = "module main
 import lib;
 struct Square { w: u64 }
 impl Square {
-    fn new(w: u64) -> Square { Square { w: w, h: 1 } }
+    fn new(w: u64) -> Square { new Square { w: w, h: 1 } }
     fn area(self) -> u64 { self.w * self.q }
 }
 fn main() -> u64 { 0 }";
@@ -453,11 +453,11 @@ struct Bar { y: u64 }
 impl Bar {
     fn new() -> Bar {
         let bad: u64 = \"oops\";
-        Bar { y: bad }
+        new Bar { y: bad }
     }
 }
 fn main() -> u64 { 0 }",
-            "module lib\nstruct Foo { x: u64 }\nimpl Foo {\n    fn new() -> Foo { Foo { x: 1 } }\n}",
+            "module lib\nstruct Foo { x: u64 }\nimpl Foo {\n    fn new() -> Foo { new Foo { x: 1 } }\n}",
             "[TYPE_MISMATCH] 6:9: new ",
         ),
         (
@@ -465,7 +465,7 @@ fn main() -> u64 { 0 }",
             "module lib\npub fn ok() -> u64 { 1 }\ntest \"bad\" {\n    let x: u64 = \"wrong\";\n}",
             "[TYPE_MISMATCH] lib.ax:4:5: test::bad ",
         ),
-        (square, shapes, "[UNKNOWN_FIELD] 5:32: new "),
+        (square, shapes, "[UNKNOWN_FIELD] 5:36: new "),
         (square, shapes, "[UNKNOWN_FIELD] 6:42: area "),
     ] {
         let (out, _) = workspace(main, &[("lib.ax", lib)], &["check"], 2);
@@ -483,7 +483,7 @@ struct Circle { r: u64 }
 impl Circle {
     fn new(r: u64) -> Circle {
         let bad: u64 = \"oops\";
-        Circle { r: r }
+        new Circle { r: r }
     }
 }";
     let main = "module main
@@ -491,7 +491,7 @@ import lib;
 struct Square { w: u64 }
 impl Square { fn new(w: u64) -> Square {
         let fine: u64 = w * 2 + 1;
-        Square { w: fine }
+        new Square { w: fine }
     }
 }
 fn main() -> u64 { 0 }";
@@ -568,7 +568,7 @@ fn imported_functions_do_not_shadow_constructor_shorthand() {
 fn a_table_of_the_entry_does_not_take_a_built_in_name_from_an_import() {
     let lib = "module lib
         pub fn half(n: u64) -> Result<u64, str> {
-            if n % 2 == 0 { Result<u64, str>.Ok { value: n / 2 } } else { Result<u64, str>.Err { error: \"odd\" } }
+            if n % 2 == 0 { new Result<u64, str>.Ok { value: n / 2 } } else { new Result<u64, str>.Err { error: \"odd\" } }
         }
         pub fn code(n: u64) -> u64 {
             match half(n) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 9 }

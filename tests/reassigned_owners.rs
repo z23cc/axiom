@@ -8,7 +8,7 @@ const FNS: &str = "module m
 struct P { v: Vec<u64>, n: u64 }
 impl P { fn ten(self, k: u64) -> u64 { self.v.get(0) * 10 + k } }
 fn mk(n: u64) -> Vec<u64> { [n, n + 1] }
-fn mp(n: u64) -> P { P { v: mk(n), n: n } }
+fn mp(n: u64) -> P { new P { v: mk(n), n: n } }
 fn renew(mut v: Vec<u64>, n: u64) -> u64 { v = mk(n); 1 }
 fn renew_buf(mut b: StrBuf) -> u64 { b = StrBuf.new(); b.push_str(\"x\"); 1 }
 fn more(take v: Vec<u64>) -> Vec<u64> { let mut w = v; w.push(9); w }

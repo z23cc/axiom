@@ -15,7 +15,7 @@ struct Shop { prices: Vec<Price> }
 enum E { A { s: str }, B }
 type Name = str
 type Price = f64
-fn p() -> P { P { s: "six", n: 6, f: 1.5, i: -3 } }
+fn p() -> P { new P { s: "six", n: 6, f: 1.5, i: -3 } }
 fn id(s: str) -> str { s }
 fn name() -> Name { "nine" }
 fn price() -> Price { 2.25 }
@@ -108,7 +108,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "str",
-            r#"let e = E.A { s: "e" }; let v = [match e { E.A(a) => a.s, E.B => "z" }]; f"{v[0]}""#,
+            r#"let e = new E.A { s: "e" }; let v = [match e { E.A(a) => a.s, E.B => "z" }]; f"{v[0]}""#,
             r#""e""#,
         ),
         (
@@ -134,7 +134,7 @@ fn a_vector_literal_holds_strings_without_a_written_type() {
         ),
         (
             "str",
-            r#"let p = p(); let w = Names { all: [p.s, p.s], n: 1 }; f"{w.all.get(1)}""#,
+            r#"let p = p(); let w = new Names { all: [p.s, p.s], n: 1 }; f"{w.all.get(1)}""#,
             r#""six""#,
         ),
         (
@@ -195,7 +195,7 @@ fn a_vector_literal_of_an_alias_holds_what_the_alias_stands_for() {
         ),
         (
             "f64",
-            "let v = prices(); let w = Shop { prices: [price()] }; v[1] + w.prices.get(0)",
+            "let v = prices(); let w = new Shop { prices: [price()] }; v[1] + w.prices.get(0)",
             "4.5",
         ),
         ("f64", "last([price(), 1.5])", "1.5"),
@@ -251,12 +251,12 @@ fn a_function_gets_what_its_closure_captures() {
         ),
         (
             "str",
-            r#"let e = E.A { s: "e" }; let t = match e { E.A(a) => a.s, E.B => "z" }; text(|x| t)"#,
+            r#"let e = new E.A { s: "e" }; let t = match e { E.A(a) => a.s, E.B => "z" }; text(|x| t)"#,
             r#""e""#,
         ),
         (
             "str",
-            r#"let e = E.A { s: "e" }; match e { E.A(a) => text(|x| f"{x}{a.s}"), E.B => "z" }"#,
+            r#"let e = new E.A { s: "e" }; match e { E.A(a) => text(|x| f"{x}{a.s}"), E.B => "z" }"#,
             r#""1e""#,
         ),
         (
@@ -615,7 +615,7 @@ fn a_loop_sees_what_a_closure_changes_in_a_captured_vector() {
         each("let g = |x| if x < 9 { let mut u = v; u.push(x); x } else { 0 };"),
         each("let h = |x| if x < 9 { v.push(x); x } else { 0 }; let g = h;"),
         each("let g = |x| if x < 9 { v.push(x); x } else { 0 };").replace("g(i)", "number_of(g(i), |x| x)"),
-        each("let mut w = Names { all: words(), n: 1 }; let g = |x| if x < 9 { w.all.push(\"a\"); x } else { 0 };")
+        each("let mut w = new Names { all: words(), n: 1 }; let g = |x| if x < 9 { w.all.push(\"a\"); x } else { 0 };")
             .replace("size(v)", "size_of(w.all) - 1"),
     ];
     let cases = bodies.each_ref().map(|body| ("u64", body.as_str(), "234"));
@@ -644,7 +644,7 @@ fn a_closure_returns_only_new_containers() {
         "let g = |x| x; let c = g([2, 3]);",
         "let g = |x| x; let h = |x| g(x); h(v);",
         "let g = |x| if 1 == 1 { let y = x; y } else { [2] }; g(v);",
-        "let w = Names { all: words(), n: 5 }; let g = |x| x; g(w);",
+        "let w = new Names { all: words(), n: 5 }; let g = |x| x; g(w);",
         "let g = |x| x; ap(v, g);",
         "ap(v, |x| x);",
     ] {
@@ -684,7 +684,7 @@ struct K { h: H }
 enum E { A { v: Vec }, B }
 fn keep(take v: Vec) -> Vec { v }
 fn eat(take v: Vec) -> u64 { v.len() }
-fn some() -> E { E.A { v: [1, 2] } }
+fn some() -> E { new E.A { v: [1, 2] } }
 fn made(f: fn(u64) -> Vec) -> u64 { let v = f(1); v.len() }
 fn both(f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(1) }
 impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(1) } }
@@ -698,24 +698,24 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
         "let g = |x| if x > 0 { let w = v; w } else { [x] }; g(1);",
         "let g = |x| if x > 0 { v.push(x); v } else { [x] }; g(1);",
         "let g = |x| match x { 0 => v, _ => [x] }; g(1);",
-        "let h = H { v: [1] }; let g = |x| h; g(1);",
+        "let h = new H { v: [1] }; let g = |x| h; g(1);",
         "made(|x| v);",
     ];
-    let field = "let h = H { v: [1] }; let g = |x| h.v; g(1);";
+    let field = "let h = new H { v: [1] }; let g = |x| h.v; g(1);";
     let returned = returned.map(|code| (code, "MVS_BORROW_ESCAPE_RETURN"));
     for (code, error) in returned.into_iter().chain([(field, "DROP_ALIAS")]) {
         let report = refused(&program(code), error);
         assert!(report.contains("a closure can run many times"), "{report}");
     }
     let moved = [
-        "let g = |x| H { v: v }; g(1);",
-        "let g = |x| K { h: H { v: v } }; g(1);",
-        "let g = |x| E.A { v: v }; g(1);",
+        "let g = |x| new H { v: v }; g(1);",
+        "let g = |x| new K { h: new H { v: v } }; g(1);",
+        "let g = |x| new E.A { v: v }; g(1);",
         "let g = |x| keep(take v); g(1);",
         "let g = |x| eat(take v); g(1);",
         "made(|x| keep(take v));",
         "let w = v; let n = w.map(|x| eat(take v)).sum();",
-        "let w = v; let n = w.filter(|x| if x > 0 { let h = H { v: v }; true } else { false }).count();",
+        "let w = v; let n = w.filter(|x| if x > 0 { let h = new H { v: v }; true } else { false }).count();",
     ];
     for code in moved {
         let report = refused(&program(code), "MVS_MOVE_FROM_BORROW");
@@ -730,12 +730,12 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
         "if v[0] == 1 { eat(take w); } g(1);",
         "let u = if v[0] == 1 { w } else { [1] }; g(1);",
         "for i in 0..1 { eat(take w); } g(1);",
-        "let h = H { v: w }; g(1);",
+        "let h = new H { v: w }; g(1);",
         "eat(take w); both(g, take [1]);",
         "both(g, take w);",
         "both(|x| w[0] + x, take w);",
         "both(|x| g(x), take w);",
-        "let h = H { v: [1] }; h.both(|x| w[0] + x, take w);",
+        "let h = new H { v: [1] }; h.both(|x| w[0] + x, take w);",
     ];
     let program_with =
         |code: &str| program(&format!("let w = [3, 4]; let g = |x| w[0] + x; {code}"));
@@ -757,7 +757,7 @@ impl H { fn both(self, f: fn(u64) -> u64, take v: Vec) -> u64 { eat(take v) + f(
         "for i in 0..1 { let w = [3]; let g = |x| w[0] + x; v.push(g(1)); eat(take w); }",
         "let w = [3]; v.push(both(|x| v[0] + x, take w));",
         "let g = |x| if x > 0 { v.push(x); v.len() } else { v[0] }; g(5); g(0);",
-        "let g = |x| if x > 0 { let mut w = [x]; w.push(v[1]); H { v: w } } else { H { v: [x] } }; g(1); g(0); v.push(1);",
+        "let g = |x| if x > 0 { let mut w = [x]; w.push(v[1]); new H { v: w } } else { new H { v: [x] } }; g(1); g(0); v.push(1);",
         "v.push(made(|x| keep(take [x, v[0]])));",
         "v.push(made(|x| match some() { E.A(a) => a.v, E.B => [x] }));",
     ];
@@ -774,32 +774,32 @@ fn f(e: E) -> u64 { match e { E.A(a) => a.v.len(), E.P(p) => p.x, E.B => 0 } }";
 #[test]
 fn a_variant_literal_gives_each_field_once() {
     let missing = [
-        ("'v' in variant literal 'E.A'", "f(E.A { w: 3 })"),
+        ("'v' in variant literal 'E.A'", "f(new E.A { w: 3 })"),
         ("'v' in variant literal 'E.A'", "f(E.A)"),
-        ("'v' in variant literal 'E.A'", "f(E.A {})"),
+        ("'v' in variant literal 'E.A'", "f(new E.A {})"),
         (
             "'y' in variant literal 'Two.P'",
-            "let t = Two.P { x: 1 }; 1",
+            "let t = new Two.P { x: 1 }; 1",
         ),
         (
             "'value' in variant literal 'Option<u64>.Some'",
-            "let o = Option<u64>.Some { val: 41 }; o.unwrap_or(9) + 1",
+            "let o = new Option<u64>.Some { val: 41 }; o.unwrap_or(9) + 1",
         ),
         (
             "'value' in variant literal 'Result<u64,str>.Ok'",
-            "let r = Result<u64, str>.Ok { error: \"a\" }; r.unwrap_or(9)",
+            "let r = new Result<u64, str>.Ok { error: \"a\" }; r.unwrap_or(9)",
         ),
     ];
     let unknown = [
-        ("'E.A' has no field 'w'", "f(E.A { w: 3 })"),
-        ("'E.B' has no field 'x'", "f(E.B { x: 1 })"),
+        ("'E.A' has no field 'w'", "f(new E.A { w: 3 })"),
+        ("'E.B' has no field 'x'", "f(new E.B { x: 1 })"),
         (
             "'Two.P' has no field 'z'",
-            "let t = Two.P { x: 1, y: 2, z: 3 }; 1",
+            "let t = new Two.P { x: 1, y: 2, z: 3 }; 1",
         ),
         (
             "'Option<u64>.Some' has no field 'val'",
-            "let o = Option<u64>.Some { val: 41 }; o.unwrap_or(9) + 1",
+            "let o = new Option<u64>.Some { val: 41 }; o.unwrap_or(9) + 1",
         ),
     ];
     // The value of a field that is not there is checked, too.
@@ -807,18 +807,18 @@ fn a_variant_literal_gives_each_field_once() {
         (
             "DUPLICATE_FIELD",
             "duplicate field 'x' in variant literal 'E.P'",
-            "f(E.P { x: 1, x: 2 })",
+            "f(new E.P { x: 1, x: 2 })",
         ),
-        ("UNKNOWN_VAR", "'nope'", "f(E.P { x: 1, z: nope })"),
+        ("UNKNOWN_VAR", "'nope'", "f(new E.P { x: 1, z: nope })"),
         (
             "UNDECLARED_EFFECT",
             "'Clock'",
-            "f(E.P { x: 1, z: Clock.now() })",
+            "f(new E.P { x: 1, z: Clock.now() })",
         ),
         (
             "INFO_FLOW_SECRET_LEAK",
             "Console.print",
-            "f(E.P { x: 1, z: Console.print(\"leak\", secret(5)) })",
+            "f(new E.P { x: 1, z: Console.print(\"leak\", secret(5)) })",
         ),
     ];
     let missing = missing.map(|(words, body)| ("MISSING_FIELD", words, body));
@@ -833,13 +833,13 @@ fn a_variant_literal_gives_each_field_once() {
 #[test]
 fn a_new_value_of_an_enum_moves_no_other_value() {
     for body in [
-        "let other = Pay.Settled { receipt: 9 }; 1",
-        "let other = Pay.Settled { receipt: 9 }; other.receipt",
-        "let one = Pay.Settled { receipt: 9 }; let two = Pay.Settled { receipt: 8 }; one.receipt",
+        "let other = new Pay.Settled { receipt: 9 }; 1",
+        "let other = new Pay.Settled { receipt: 9 }; other.receipt",
+        "let one = new Pay.Settled { receipt: 9 }; let two = new Pay.Settled { receipt: 8 }; one.receipt",
     ] {
         let source = format!(
             "module m\n{VARIANTS}\nfn lose(take p: Pay<Pending>) -> u64 {{ {body} }}
-             fn main() -> u64 {{ lose(take Pay.Pending {{ amount: 50 }}) }}"
+             fn main() -> u64 {{ lose(take new Pay.Pending {{ amount: 50 }}) }}"
         );
         no_check(&source, "LINEAR_UNCONSUMED_STATE", "'p'");
     }
@@ -851,22 +851,22 @@ fn a_new_value_of_an_enum_moves_no_other_value() {
         "{VARIANTS}
          typestate Conn {{ Open {{ fd: u64 }}, Closed }}
          fn finish(take c: Conn<Open>) -> u64 {{ let done = Conn.Closed; 3 }}
-         fn settle(take p: Pay<Pending>) -> Pay<Settled> {{ Pay.Settled {{ receipt: p.amount + 1 }} }}
-         fn close(take p: Pay<Pending>) -> Pay<Settled> {{ Pay.Settled {{ receipt: 7 }} }}"
+         fn settle(take p: Pay<Pending>) -> Pay<Settled> {{ new Pay.Settled {{ receipt: p.amount + 1 }} }}
+         fn close(take p: Pay<Pending>) -> Pay<Settled> {{ new Pay.Settled {{ receipt: 7 }} }}"
     );
     agree_all(
         &items,
         "",
         &[
-            ("let a = Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)", 4),
-            ("let a = Option<u64>.Some { value: 4 }; let b = Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)", 4),
-            ("let a = Result<u64, str>.Ok { value: 4 }; let b = Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)", 43),
-            ("let a = E.P { x: 7 }; let b = E.B; let c = E.A { v: [1, 2, 3] }; f(a) * 100 + f(b) * 10 + f(c)", 703),
-            ("let a = E.P { x: 7 }; match a { E.P(p) => f(E.B) + p.x, _ => 9 }", 7),
-            ("let a = E.P { x: 7 }; let b = E.P { x: f(a) + 1 }; f(b) * 10 + f(a)", 87),
-            ("let s = settle(take Pay.Pending { amount: 50 }); s.receipt", 51),
-            ("let s = close(take Pay.Pending { amount: 50 }); s.receipt", 7),
-            ("let c = Conn.Open { fd: 1 }; finish(take c)", 3),
+            ("let a = new Option<u64>.Some { value: 4 }; let b = Option<u64>.None; a.unwrap_or(0) + b.unwrap_or(0)", 4),
+            ("let a = new Option<u64>.Some { value: 4 }; let b = new Option<u64>.Some { value: 0 }; a.unwrap_or(0) + b.unwrap_or(0)", 4),
+            ("let a = new Result<u64, str>.Ok { value: 4 }; let b = new Result<u64, str>.Err { error: \"x\" }; a.unwrap_or(0) * 10 + b.unwrap_or(3)", 43),
+            ("let a = new E.P { x: 7 }; let b = E.B; let c = new E.A { v: [1, 2, 3] }; f(a) * 100 + f(b) * 10 + f(c)", 703),
+            ("let a = new E.P { x: 7 }; match a { E.P(p) => f(E.B) + p.x, _ => 9 }", 7),
+            ("let a = new E.P { x: 7 }; let b = new E.P { x: f(a) + 1 }; f(b) * 10 + f(a)", 87),
+            ("let s = settle(take new Pay.Pending { amount: 50 }); s.receipt", 51),
+            ("let s = close(take new Pay.Pending { amount: 50 }); s.receipt", 7),
+            ("let c = new Conn.Open { fd: 1 }; finish(take c)", 3),
         ],
     );
 }
@@ -885,9 +885,9 @@ fn only_numbers_are_added_to_a_variable() {
         ("+=", "let mut v = [1]; v += [2]; v.len()"),
         ("-=", "let mut v = [1, 2]; v -= [2]; v.len()"),
         ("+=", "let mut b = true; b += true; if b { 1 } else { 0 }"),
-        ("+=", "let mut p = P { n: 1, s: \"a\" }; p += P { n: 2, s: \"b\" }; p.n"),
-        ("+=", "let mut p = P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()"),
-        ("+=", "let mut o = Option<u64>.Some { value: 1 }; o += Option<u64>.Some { value: 2 }; o.unwrap_or(0)"),
+        ("+=", "let mut p = new P { n: 1, s: \"a\" }; p += new P { n: 2, s: \"b\" }; p.n"),
+        ("+=", "let mut p = new P { n: 1, s: \"a\" }; p.s += \"b\"; p.s.len()"),
+        ("+=", "let mut o = new Option<u64>.Some { value: 1 }; o += new Option<u64>.Some { value: 2 }; o.unwrap_or(0)"),
         ("+=", "let mut v = [\"a\"]; v[0] += \"z\"; v[0].len()"),
         ("+=", "let mut m = Map<u64, str>.new(); m.set(1, \"a\"); m[1] += \"b\"; m.len()"),
         ("+=", "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [1]); m[1] += [2]; m.len()"),
@@ -904,7 +904,7 @@ fn only_numbers_are_added_to_a_variable() {
         "",
         &[
             (
-                "let mut n = 5; n += 3; n -= 1; let mut p = P { n: 1, s: \"a\" }; p.n += n; let mut v = [1, 2]; v[1] += p.n;
+                "let mut n = 5; n += 3; n -= 1; let mut p = new P { n: 1, s: \"a\" }; p.n += n; let mut v = [1, 2]; v[1] += p.n;
                  let mut m = Map<u64, u64>.new(); m.set(1, 5); m[1] -= 2; v[1] * 10 + m[1]",
                 103,
             ),
@@ -945,7 +945,7 @@ fn a_closure_keeps_the_struct_from_where_it_is_made() {
         ),
         (
             "u64",
-            "let w = Names { all: words(), n: 1 }; let g = |x| w.all.len() + x; let w = 5; g(1) + w",
+            "let w = new Names { all: words(), n: 1 }; let g = |x| w.all.len() + x; let w = 5; g(1) + w",
             "8",
         ),
     ]);
@@ -1010,12 +1010,12 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
             ),
             (
                 "struct S { t: (u64, E) }",
-                "let s = S { t: (4, E.B) }; let (a, b) = s.t; a * 10 + n(b)",
+                "let s = new S { t: (4, E.B) }; let (a, b) = s.t; a * 10 + n(b)",
                 49,
             ),
             (
                 "enum F { X { v: u64 }, Y }
-                 fn g(k: u64) -> (F, u64) { if k > 0 { (F.X { v: k }, 1) } else { (F.Y, 2) } }
+                 fn g(k: u64) -> (F, u64) { if k > 0 { (new F.X { v: k }, 1) } else { (F.Y, 2) } }
                  fn m(f: F) -> u64 { match f { F.X(x) => x.v, F.Y => 7 } }",
                 "let (a, b) = g(4); let (c, d) = g(0); m(a) * 1000 + b * 100 + m(c) * 10 + d",
                 4172,
@@ -1033,7 +1033,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
             ("fn id<T>(x: T) -> T { x }", "n(id(E.B))", 9),
             (
                 "struct Box<T> { v: T }",
-                "let b = Box<E> { v: E.B }; n(b.v)",
+                "let b = new Box<E> { v: E.B }; n(b.v)",
                 9,
             ),
             (
@@ -1049,7 +1049,7 @@ fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
             ),
             (
                 "struct Box<T> { v: T }
-                 fn bx<T>(x: T) -> Box<T> { Box<T> { v: x } }
+                 fn bx<T>(x: T) -> Box<T> { new Box<T> { v: x } }
                  fn un(b: Box<E>) -> u64 { n(b.v) }",
                 "un(bx(E.B))",
                 9,
@@ -1084,7 +1084,7 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
     let items = "enum Pay { Pending { id: u64 }, Paid { id: u64, at: u64 } }
         struct Order { p: Pay<Pending>, n: u64 }
         struct Box<T> { v: T }
-        fn pay(p: Pay<Pending>) -> Pay<Paid> { Pay.Paid { id: p.id, at: 9 } }
+        fn pay(p: Pay<Pending>) -> Pay<Paid> { new Pay.Paid { id: p.id, at: 9 } }
         fn at(p: Pay<Paid>) -> u64 { p.at * 10 + p.id }
         fn id<T>(x: T) -> T { x }
         fn five(p: Pay<Pending>) -> (Pay<Pending>, u64) { (p, 5) }";
@@ -1092,15 +1092,15 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
     let source = format!(
         "module m\n{items}
          fn main() -> u64 {{
-             let (q, n) = five(Pay.Pending {{ id: 3 }});
+             let (q, n) = five(new Pay.Pending {{ id: 3 }});
              let mut r = at(pay(q)) + n;
-             let o = Order {{ p: Pay.Pending {{ id: 3 }}, n: 4 }};
+             let o = new Order {{ p: new Pay.Pending {{ id: 3 }}, n: 4 }};
              r = r * 100 + at(pay(o.p)) + o.n;
-             let s = Option<Pay<Paid>>.Some {{ value: pay(Pay.Pending {{ id: 3 }}) }};
+             let s = new Option<Pay<Paid>>.Some {{ value: pay(new Pay.Pending {{ id: 3 }}) }};
              r = r * 100 + match s {{ Some(q) => at(q), None => 0 }};
-             let b = Box<Pay<Paid>> {{ v: pay(Pay.Pending {{ id: 3 }}) }};
+             let b = new Box<Pay<Paid>> {{ v: pay(new Pay.Pending {{ id: 3 }}) }};
              r = r * 100 + at(b.v);
-             r * 100 + at(id(pay(Pay.Pending {{ id: 3 }})))
+             r * 100 + at(id(pay(new Pay.Pending {{ id: 3 }})))
          }}"
     );
     // The JIT and `--fast` have only variants with one field.
@@ -1109,10 +1109,10 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
     // The variable has the type `Pay`, and `Pending` is not `Paid`.
     for wrong in [
         "fn main() -> u64 {
-             let t = (Pay.Pending { id: 3 }, 5); let (q, n) = t; at(pay(q)) + n
+             let t = (new Pay.Pending { id: 3 }, 5); let (q, n) = t; at(pay(q)) + n
          }",
         "fn f(p: Pay<Pending>) -> (Pay<Paid>, u64) { (p, 5) }
-         fn main() -> u64 { let (q, n) = f(Pay.Pending { id: 3 }); at(q) + n }",
+         fn main() -> u64 { let (q, n) = f(new Pay.Pending { id: 3 }); at(q) + n }",
     ] {
         refused(&format!("module m\n{items}\n{wrong}"), "TYPE_MISMATCH");
     }

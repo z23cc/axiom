@@ -9,7 +9,7 @@ fn id(s: str) -> str { s }
 fn cut(s: str) -> str { if Str.len(s) > 24 { "cut" } else { s } }
 fn half(x: f64) -> f64 { x / 2.0 }
 fn sc(n: u64) -> f64 { if n % 2 == 1 { 1.5 } else { 2.5 } }
-fn mk(n: u64) -> P { P { s: f"p{n}", n: n, f: 1.5, i: -3 } }
+fn mk(n: u64) -> P { new P { s: f"p{n}", n: n, f: 1.5, i: -3 } }
 fn more(mut p: P) { p.n += 1; }
 fn add(mut v: Vec) { v.push(3); }
 fn grow(mut v: Vec, x: u64) -> u64 { v.push(x); x }

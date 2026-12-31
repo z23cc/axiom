@@ -701,7 +701,7 @@ fn peak_memory() -> i64 {
 fn a_faulted_jit_server_leaves_no_port_and_no_message() {
     let start = router(
         "let ch = Channel<Packet>.new();
-         for i in 0..400000 { ch.send(Packet { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i }); }
+         for i in 0..400000 { ch.send(new Packet { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i }); }
          let port = r.serve_async(0);",
     );
     // `jit_server` checks that the run ends soon and that its port is free.

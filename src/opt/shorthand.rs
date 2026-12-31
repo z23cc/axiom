@@ -1,7 +1,7 @@
 //! `Some(x)`, `None`, `Ok(x)` and `Err(e)`, as values and as `match` patterns.
 //!
 //! The parser does not know the type arguments of these, so this pass writes them out:
-//! `Some(x)` becomes `Option<u64>.Some { value: x }`, and the arm `Some(v) => v + 1` becomes
+//! `Some(x)` becomes `new Option<u64>.Some { value: x }`, and the arm `Some(v) => v + 1` becomes
 //! `Option<u64>.Some as v => v.value + 1`. It runs as the last step of linking the standard library,
 //! so the checker, the prover and every engine only see the full syntax.
 //!

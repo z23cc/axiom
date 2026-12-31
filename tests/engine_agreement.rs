@@ -78,7 +78,7 @@ fn aggregates_compare_every_field() {
         (
             "struct Pair { x: u64, y: u64 }
              struct Item { id: u64, pair: Pair }
-             fn item(y: u64) -> Item { Item { id: 1, pair: Pair { x: 2, y: y } } }
+             fn item(y: u64) -> Item { new Item { id: 1, pair: new Pair { x: 2, y: y } } }
              fn main() -> u64 {
                  let a = item(3);
                  let b = item(3);
@@ -89,7 +89,7 @@ fn aggregates_compare_every_field() {
         ),
         (
             "enum Reply { Empty, Missing, Found { n: u64 } }
-             fn found(n: u64) -> Reply { Reply.Found { n: n } }
+             fn found(n: u64) -> Reply { new Reply.Found { n: n } }
              fn empty() -> Reply { Reply.Empty }
              fn missing() -> Reply { Reply.Missing }
              fn main() -> u64 {
@@ -120,8 +120,8 @@ fn aggregates_compare_every_field() {
         (
             "struct Sample { n: u64, value: f64 }
              fn check(z: f64) -> u64 {
-                 let a = Sample { n: 1, value: z / z };
-                 let b = Sample { n: 1, value: z / z };
+                 let a = new Sample { n: 1, value: z / z };
+                 let b = new Sample { n: 1, value: z / z };
                  if a != b && !(a == b) { 42 } else { 0 }
              }
              fn main() -> u64 { check(0.0) }",
@@ -130,7 +130,7 @@ fn aggregates_compare_every_field() {
         // Each operand runs once, the left one first.
         (
             "struct Pair { x: u64, y: u64 }
-             fn log(mut v: Vec<u64>, n: u64) -> Pair { v.push(n); Pair { x: 1, y: 2 } }
+             fn log(mut v: Vec<u64>, n: u64) -> Pair { v.push(n); new Pair { x: 1, y: 2 } }
              fn main() -> u64 {
                  let mut v = Vec.new();
                  let same = log(mut v, 1) == log(mut v, 2);
@@ -142,9 +142,9 @@ fn aggregates_compare_every_field() {
             "struct Pair { x: u64, y: u64 }
              fn apply(f: fn(u64) -> bool) -> u64 { if f(2) { 1 } else { 0 } }
              fn main() -> u64 {
-                 let a = Pair { x: 1, y: 2 };
-                 apply(|y| Pair { x: 1, y: y } == a) * 10
-                     + apply(|y| Pair { x: 1, y: y + 1 } == a)
+                 let a = new Pair { x: 1, y: 2 };
+                 apply(|y| new Pair { x: 1, y: y } == a) * 10
+                     + apply(|y| new Pair { x: 1, y: y + 1 } == a)
              }",
             10,
         ),
@@ -154,8 +154,8 @@ fn aggregates_compare_every_field() {
                  match k { 1 if a == b => 10, 1 if a != b => 20, _ => 0 }
              }
              fn main() -> u64 {
-                 let a = Pair { x: 1, y: 2 };
-                 let b = Pair { x: 1, y: 3 };
+                 let a = new Pair { x: 1, y: 2 };
+                 let b = new Pair { x: 1, y: 3 };
                  pick(1, a, a) + pick(1, a, b)
              }",
             30,
@@ -163,8 +163,8 @@ fn aggregates_compare_every_field() {
         (
             "struct Pair { x: u64, y: u64 }
              fn main() -> u64 {
-                 let a = Pair { x: 1, y: 2 };
-                 let b = Pair { x: 1, y: 3 };
+                 let a = new Pair { x: 1, y: 2 };
+                 let b = new Pair { x: 1, y: 3 };
                  assert(a == a);
                  assert(a != b);
                  42
@@ -193,7 +193,7 @@ fn a_field_of_a_struct_parameter_reaches_a_helper() {
                      struct Index {{ {fields} }}
                      {helper}
                      fn lookup(index: Index) -> u64 {{ at({value}, index.n){more} }}
-                     fn main() -> u64 {{ let index = Index {{ {init} }}; lookup(index) }}"
+                     fn main() -> u64 {{ let index = new Index {{ {init} }}; lookup(index) }}"
                 ),
                 98,
             );
@@ -205,19 +205,19 @@ fn a_field_of_a_struct_parameter_reaches_a_helper() {
 fn a_proven_function_keeps_its_runtime_checks() {
     let from_vector = "
         fn proven(v: Vec<u64>) -> u64 requires { v.len() > 0 } ensures |r| { r == r } {
-            let cell = Cell { n: v.get(0) };
+            let cell = new Cell { n: v.get(0) };
             cell.CALL
         }
         fn main() -> u64 { proven(one(BAD)) }";
     let from_method = "
         fn proven(n: u64) -> u64 ensures |r| { r == r } {
-            let cell = Cell { n: n };
+            let cell = new Cell { n: n };
             cell.CALL
         }
         fn main() -> u64 { proven(BAD) }";
     let from_value = "
         fn proven(n: u64) -> u64 ensures |r| { r == r } {
-            let cell = Cell { n: n };
+            let cell = new Cell { n: n };
             cell.CALL
         }
         fn apply(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
@@ -438,68 +438,68 @@ fn equality_is_by_value_and_ignores_names() {
         (
             r#"struct P { x: u64, y: u64 }
 
-fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = P { x: 3, y: 5 }; let __ax_eq_P = |x,y| true;  if a == b { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 3, y: 4 }; let b = new P { x: 3, y: 5 }; let __ax_eq_P = |x,y| true;  if a == b { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"struct P { x: u64 }
 fn __ax_eq_P(a: P,b: P) -> bool { false }
-fn main() -> u64 { let a = P { x: 4 }; if a == a && __ax_eq_P(a,a) { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 4 }; if a == a && __ax_eq_P(a,a) { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"struct P { x: u64 }
 fn __ax_eq_P() -> u64 { 33 }
-fn main() -> u64 { let a = P { x: 4 }; if a == a { __ax_eq_P() } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 4 }; if a == a { __ax_eq_P() } else { 22 } }"#,
             33,
         ),
         (
             r#"struct P { x: f64 }
-fn main() -> u64 { let a = P { x: 1.0 }; let b = P { x: 1.0000000001 }; if a == b { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 1.0 }; let b = new P { x: 1.0000000001 }; if a == b { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"struct P { x: f64 }
-fn main() -> u64 { let a = P { x: -0.0 }; let b = P { x: 0.0 }; if a == b { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: -0.0 }; let b = new P { x: 0.0 }; if a == b { 11 } else { 22 } }"#,
             11,
         ),
         (
             r#"struct P { x: f64 }
-fn main() -> u64 { let a = P { x: 0.0 / 0.0 }; if a == a { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 0.0 / 0.0 }; if a == a { 11 } else { 22 } }"#,
             22,
         ),
         // Containers compare by identity.
         (
             r#"struct H { v: Vec }
-fn main() -> u64 { let a = H { v: [1] }; let b = H { v: [1] }; if a == b { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new H { v: [1] }; let b = new H { v: [1] }; if a == b { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"struct H { v: Vec }
-fn main() -> u64 { let a = H { v: [1] }; if a == a { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new H { v: [1] }; if a == a { 11 } else { 22 } }"#,
             11,
         ),
         (
             r#"struct P { x: u64, y: u64 }
-fn inc(mut a: P) -> P { a.y = a.y + 1; P { x: 3, y: a.y } }
-fn main() -> u64 { let mut a = P { x: 3, y: 4 }; if a == inc(mut a) { 11 } else { 22 } }"#,
+fn inc(mut a: P) -> P { a.y = a.y + 1; new P { x: 3, y: a.y } }
+fn main() -> u64 { let mut a = new P { x: 3, y: 4 }; if a == inc(mut a) { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"enum E { A { x: u64 }, B }
-fn main() -> u64 { let a = E.A { x: 3 }; let b = E.A { x: 4 }; if a == b { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new E.A { x: 3 }; let b = new E.A { x: 4 }; if a == b { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"struct P { x: u64, y: u64 }
 fn compare(f: fn(P, P) -> bool, a: P, b: P) -> bool { f(a,b) }
-fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = P { x: 3, y: 5 };  if compare(|x, y| x == y, a, b) { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 3, y: 4 }; let b = new P { x: 3, y: 5 };  if compare(|x, y| x == y, a, b) { 11 } else { 22 } }"#,
             22,
         ),
         (
             r#"struct P { x: u64, y: u64 }
 fn main() -> u64 {
-    let eq = comptime(P { x: 3, y: 4 } == P { x: 3, y: 5 });
+    let eq = comptime(new P { x: 3, y: 4 } == new P { x: 3, y: 5 });
     if eq { 11 } else { 22 }
 }"#,
             22,
@@ -522,7 +522,7 @@ fn main() -> u64 { app(dec, 10) * 100 + app(inc, 10) }"#,
         (
             "enum E { A { x: u64 }, B }
             fn same(a: E, b: E) -> bool { a == b }
-            fn main() -> u64 { if same(E.A { x: 3 }, E.B) { 11 } else { 22 } }",
+            fn main() -> u64 { if same(new E.A { x: 3 }, E.B) { 11 } else { 22 } }",
             22,
         ),
         // A number on the left side keeps the value from before the call.
@@ -545,10 +545,10 @@ impl Drop for G {
         Log.insert(self.tag);
     }
 }
-fn make_g<Tag>(t: Tag, n: u64) -> G { G { tag: n } }
+fn make_g<Tag>(t: Tag, n: u64) -> G { new G { tag: n } }
 fn main() -> u64 uses { Log } {
-    let p1 = P { x: 1, y: 2 };
-    let p2 = P { x: 1, y: 3 };
+    let p1 = new P { x: 1, y: 2 };
+    let p2 = new P { x: 1, y: 3 };
     let eq = make_g(p1 == p2, 1) == make_g(p1 == p2, 2);
     let n = Log.len();
     if !eq { n * 100 } else { 999 }
@@ -562,7 +562,7 @@ fn main() -> u64 uses { Log } {
 fn assert_eq_compares_like_an_assertion() {
     let source = "module equality
         struct Pair { x: u64, y: u64 }
-        fn main() -> u64 { assert_eq(Pair { x: 1, y: 2 }, Pair { x: 1, y: 3 }); 42 }";
+        fn main() -> u64 { assert_eq(new Pair { x: 1, y: 2 }, new Pair { x: 1, y: 3 }); 42 }";
     stops(source, "assertion failed", 102);
     let (_, err) = support::cli(source, &["run"], 1);
     assert!(err.contains("assert_eq failed"), "{err}");
@@ -685,7 +685,7 @@ fn comparisons_without_one_meaning_are_refused() {
         (
             r#"struct P { x: u64, y: u64 }
 struct Q { x: u64, y: u64 }
-fn main() -> u64 { let a = P { x: 3, y: 4 }; let b = Q { x: 3, y: 4 }; if a == b { 11 } else { 22 } }"#,
+fn main() -> u64 { let a = new P { x: 3, y: 4 }; let b = new Q { x: 3, y: 4 }; if a == b { 11 } else { 22 } }"#,
             "TYPE_MISMATCH",
         ),
         (
@@ -715,10 +715,10 @@ impl Drop for G {
 struct P { g: G, y: u64 }
 fn inc(mut a: P) -> P {
     a.y = a.y + 1;
-    P { g: G { tag: 1 }, y: a.y }
+    new P { g: new G { tag: 1 }, y: a.y }
 }
 fn main() -> u64 {
-    let mut a = P { g: G { tag: 1 }, y: 4 };
+    let mut a = new P { g: new G { tag: 1 }, y: 4 };
     if a == inc(mut a) { 11 } else { 22 }
 }"#,
             "MVS_ALIASING_VIOLATION",
@@ -729,12 +729,12 @@ fn inc(mut a: P) -> P {
     a.y = a.y + 1;
     let mut v = Vec.new();
     v.push(1);
-    P { v: v, y: a.y }
+    new P { v: v, y: a.y }
 }
 fn main() -> u64 {
     let mut v = Vec.new();
     v.push(1);
-    let mut a = P { v: v, y: 4 };
+    let mut a = new P { v: v, y: 4 };
     if a == inc(mut a) { 11 } else { 22 }
 }"#,
             "MVS_ALIASING_VIOLATION",
@@ -1503,20 +1503,20 @@ fn a_name_ends_with_its_block() {
         ("arena { let double = |x| x * 5; } double(2)", 4),
         // A loop variable that has the name of a type.
         (
-            "for One in [Ten { x: 10 }] { let k = One.val(); } One.val()",
+            "for One in [new Ten { x: 10 }] { let k = One.val(); } One.val()",
             1,
         ),
-        ("for One in [Ten { x: 10 }] { break; } One.val()", 1),
-        ("for One in [Ten { x: 10 }] { continue; } One.val()", 1),
+        ("for One in [new Ten { x: 10 }] { break; } One.val()", 1),
+        ("for One in [new Ten { x: 10 }] { continue; } One.val()", 1),
         // Two variables that have the name of a type.
         (
-            "let One = Ten { x: 10 }; let a = One.val();
-             let One = Ten { x: 42 }; a * 100 + One.val()",
+            "let One = new Ten { x: 10 }; let a = One.val();
+             let One = new Ten { x: 42 }; a * 100 + One.val()",
             1042,
         ),
         (
-            "let a = if true { let One = Ten { x: 10 }; One.val() } else { 0 };
-             let b = if true { let One = Ten { x: 42 }; One.val() } else { 0 };
+            "let a = if true { let One = new Ten { x: 10 }; One.val() } else { 0 };
+             let b = if true { let One = new Ten { x: 42 }; One.val() } else { 0 };
              a * 100 + b",
             1042,
         ),
@@ -1595,7 +1595,7 @@ fn wasm_enum_state_unions_keep_payload_and_refuse_mixed_unions() {
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
-fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
 fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y } }
 fn main() -> u64 { let k = mk(1); let j = mk(0); g(k) + g(j) + 1 }"#,
             12_u64,
@@ -1603,7 +1603,7 @@ fn main() -> u64 { let k = mk(1); let j = mk(0); g(k) + g(j) + 1 }"#,
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
-fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
 fn main() -> u64 { match mk(0) { E.A(a) => a.x, E.B(b) => b.y } }"#,
             5_u64,
         ),
@@ -1611,13 +1611,13 @@ fn main() -> u64 { match mk(0) { E.A(a) => a.x, E.B(b) => b.y } }"#,
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
 struct S { e: E<A> | E<B>, n: u64 }
-fn main() -> u64 { let s = S { e: E.A { x: 5 }, n: 4 }; s.n + (match s.e { E.A(a) => a.x, E.B(b) => b.y }) }"#,
+fn main() -> u64 { let s = new S { e: new E.A { x: 5 }, n: 4 }; s.n + (match s.e { E.A(a) => a.x, E.B(b) => b.y }) }"#,
             9_u64,
         ),
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
-fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
 fn g(k: u64, e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y } }
 fn main() -> u64 { g(9, mk(1)) }"#,
             6_u64,
@@ -1625,7 +1625,7 @@ fn main() -> u64 { g(9, mk(1)) }"#,
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
-fn mk(n: u64) -> E<B> { E.B { y: n } }
+fn mk(n: u64) -> E<B> { new E.B { y: n } }
 fn g(k: u64, e: E<B>) -> u64 { e.y }
 fn main() -> u64 { g(9, mk(6)) }"#,
             6_u64,
@@ -1633,7 +1633,7 @@ fn main() -> u64 { g(9, mk(6)) }"#,
         (
             r#"module m
 enum E { A { x: u64 }, B { y: u64 } }
-fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return new E.A { x: 5 }; } new E.B { y: 6 } }
 fn pick(n: u64) -> E<A> | E<B> { match n { 0 => mk(0), _ => mk(1) } }
 fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y + 100 } }
 fn main() -> u64 { g(pick(0)) * 1000 + g(pick(1)) }"#,
@@ -1690,7 +1690,7 @@ typestate Conn { Open { n: u64 }, Shut { why: str }, Gone }
 type Live = Conn<Open> | Conn<Shut>;
 type Any = Live | Conn<Gone>;
 struct Link { a: u64, c: Any }
-fn mk(n: u64) -> Live { if n > 2 { return Conn.Open { n: n }; } Conn.Shut { why: \"abc\" } }
+fn mk(n: u64) -> Live { if n > 2 { return new Conn.Open { n: n }; } new Conn.Shut { why: \"abc\" } }
 fn any(n: u64) -> Any { if n == 0 { return Conn.Gone; } mk(n) }
 fn score(c: Any) -> u64 { match c { Conn.Open(o) => o.n, Conn.Shut(w) => w.why.len(), Conn.Gone => 9 } }
 fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
@@ -1698,7 +1698,7 @@ fn some(o: Option<Live>) -> u64 { match o { Some(c) => score(c), None => 1 } }
 fn ok(n: u64) -> Result<Live, str> { if n > 9 { return Err(\"no\"); } let c = mk(n); Ok(c) }";
     for (body, value) in [
         ("score(any(7)) * 100 + score(any(1)) * 10 + score(any(0))", 739),
-        ("field(Link { a: 4, c: any(6) }) * 100 + field(Link { a: 1, c: any(0) })", 4619),
+        ("field(new Link { a: 4, c: any(6) }) * 100 + field(new Link { a: 1, c: any(0) })", 4619),
         ("some(Some(mk(5))) * 100 + some(Some(mk(1))) * 10 + some(None)", 531),
         ("match ok(5) { Ok(c) => score(c), Err(e) => 1 } * 10 + match ok(10) { Ok(c) => score(c), Err(e) => Str.len(e) }", 52),
     ] {
@@ -1711,10 +1711,10 @@ typestate Conn { Open { n: u64, s: str }, Shut { why: str }, Gone }
 type Live = Conn<Open> | Conn<Shut>;
 type Any = Live | Conn<Gone>;
 struct Link { a: u64, c: Any }
-fn mk(n: u64) -> Any { if n > 2 { return Conn.Open { n: n, s: "xy" }; } if n == 2 { return Conn.Gone; } Conn.Shut { why: "abc" } }
+fn mk(n: u64) -> Any { if n > 2 { return new Conn.Open { n: n, s: "xy" }; } if n == 2 { return Conn.Gone; } new Conn.Shut { why: "abc" } }
 fn score(c: Any) -> u64 { match c { Conn.Open(o) => o.n + o.s.len(), Conn.Shut(w) => w.why.len(), Conn.Gone => 9 } }
 fn field(l: Link) -> u64 { l.a * 10 + score(l.c) }
-fn main() -> u64 { score(mk(5)) * 10000 + score(mk(1)) * 1000 + score(mk(2)) * 100 + field(Link { a: 3, c: mk(4) }) }"#;
+fn main() -> u64 { score(mk(5)) * 10000 + score(mk(1)) * 1000 + score(mk(2)) * 100 + field(new Link { a: 3, c: mk(4) }) }"#;
     runs(wide, &[ALL[0], ALL[ALL.len() - 1]], "73936");
     engines::wasm_gives(wide, 73936);
 }
@@ -1724,7 +1724,7 @@ fn a_compiled_union_of_states_frees_what_it_owns() {
     for turn in [
         "t += size(mk(i));",
         "t += match mk(i) { R.Has(h) => h.v.len(), R.Not(w) => w.why.len() };",
-        "let b = Link { c: mk(i) }; t += size(b.c);",
+        "let b = new Link { c: mk(i) }; t += size(b.c);",
         "let c = mk(i); if i < 5 { t += i + 1; }",
     ] {
         let source = format!(
@@ -1732,7 +1732,7 @@ fn a_compiled_union_of_states_frees_what_it_owns() {
 typestate R {{ Has {{ v: Vec<u64> }}, Not {{ why: str }} }}
 type Either = R<Has> | R<Not>;
 struct Link {{ c: Either }}
-fn mk(n: u64) -> R<Has> | R<Not> {{ if n > 2 {{ return R.Has {{ v: [n, n] }}; }} R.Not {{ why: "abc" }} }}
+fn mk(n: u64) -> R<Has> | R<Not> {{ if n > 2 {{ return new R.Has {{ v: [n, n] }}; }} new R.Not {{ why: "abc" }} }}
 fn size(c: Either) -> u64 {{ match c {{ R.Has(h) => h.v.len(), R.Not(w) => w.why.len() }} }}
 fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ {turn} }} t * 100 + Mem.live_allocs() - m }}"#
         );
@@ -1754,8 +1754,8 @@ type N = i64;
 struct H { n: u64 }
 impl H { fn go(self, g: fn(N, Vec<N>) -> N, c: N, v: Vec<N>) -> N { g(c, v) } }
 fn whole(g: fn(N) -> N, c: N) -> N { g(c) }
-fn live(n: u64) -> Live { if n > 2 { return Conn.Open { n: n }; } Conn.Shut { why: \"abc\" } }
-fn one(n: u64) -> One { if n > 2 { return E.A { x: n }; } E.B }
+fn live(n: u64) -> Live { if n > 2 { return new Conn.Open { n: n }; } new Conn.Shut { why: \"abc\" } }
+fn one(n: u64) -> One { if n > 2 { return new E.A { x: n }; } E.B }
 fn state(g: fn(Live) -> u64, n: u64) -> u64 { g(live(n)) }
 fn variant(g: fn(One) -> u64, n: u64) -> u64 { g(one(n)) }
 fn given(g: fn(Pair) -> u64, p: Pair) -> u64 { g(p) }
@@ -1764,11 +1764,11 @@ fn real(g: fn(Real) -> Real, x: Real) -> Real { g(x) }";
     for (body, value) in [
         ("state(|c| match c { Conn.Open(o) => o.n, Conn.Shut(w) => w.why.len(), Conn.Gone => 9 }, 5)", 5),
         ("variant(|e| match e { E.A(a) => a.x, E.B => 1 }, 5)", 5),
-        ("given(|p| p.a * 10 + p.b, P { a: 4, b: 2 })", 42),
-        ("made(|n| P { a: n, b: 2 }, 4)", 42),
+        ("given(|p| p.a * 10 + p.b, new P { a: 4, b: 2 })", 42),
+        ("made(|n| new P { a: n, b: 2 }, 4)", 42),
         ("if real(|x| x * 2.0, 1.5) == 3.0 { 42 } else { 1 }", 42),
         ("if whole(|c| c / 2, -6) == -3 { 42 } else { 1 }", 42),
-        ("let h = H { n: 1 }; if h.go(|c, v| c / 2 + v.get(0) / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }", 42),
+        ("let h = new H { n: 1 }; if h.go(|c, v| c / 2 + v.get(0) / 2, -9, [-7, 8]) == -7 { 42 } else { 1 }", 42),
     ] {
         agree(&format!("{decls}\nfn main() -> u64 {{ {body} }}"), value);
     }
@@ -1791,7 +1791,7 @@ fn a_vector_of_i64_takes_a_number_without_a_sign() {
             "-3",
         ),
         (
-            "let mut s = S { v: [-4] }; s.v.push(2); s.v.get(0) + s.v.get(1)",
+            "let mut s = new S { v: [-4] }; s.v.push(2); s.v.get(0) + s.v.get(1)",
             "-2",
         ),
         ("first([4, 5]) - first([5, -4])", "-1"),
@@ -1833,7 +1833,7 @@ fn main() -> Tainted<i64> uses { Ffi } { labs(-9223372036854775807 - 1) }";
 
     for (result, body, shown) in [
         ("str", "\"hi\"", "str"),
-        ("P", "P { a: 1, b: 2 }", "P"),
+        ("P", "new P { a: 1, b: 2 }", "P"),
         ("Option<u64>", "Some(3)", ""),
         ("Vec<u64>", "[1, 2]", "Vec"),
     ] {
@@ -1900,7 +1900,7 @@ fn main() -> u64 {
     if place((1, 5, 6)) * 100 + place((3, 1, 7)) * 10 + place((8, 2, 1)) != 578 { return 1; }
     if swap((1, 5, 6)) * 100 + swap((2, 5, 6)) != 5665 { return 2; }
     if guard((1, 4, 2)) * 1000 + guard((6, 1, 3)) * 10 + guard((1, 1, 5)) != 42631 { return 3; }
-    if state(E.A { x: 7 }, 2) * 1000 + state(E.A { x: 5 }, 1) * 100 + state(E.B { y: 3 }, 1) * 10 + state(E.C, 6) != 7146 { return 4; }
+    if state(new E.A { x: 7 }, 2) * 1000 + state(new E.A { x: 5 }, 1) * 100 + state(new E.B { y: 3 }, 1) * 10 + state(E.C, 6) != 7146 { return 4; }
     if deep((1, (5, 6))) * 1000 + deep((2, (5, 6))) * 100 + deep((3, (1, 2))) + deep((3, (3, 1))) != 5650 { return 5; }
     if hide((1, 5)) * 1000 + hide((6, 1)) != 105106 { return 6; }
     if lead((1, 5)) * 100 + lead((4, 8)) * 10 + lead((4, 9)) != 549 { return 7; }
@@ -1926,7 +1926,7 @@ fn main() -> u64 {
         let source = format!(
             r#"module m
 enum E {{ A {{ v: Vec<u64> }}, B }}
-fn mk(n: u64) -> E {{ if n == 0 {{ E.B }} else {{ E.A {{ v: [n, n + 1] }} }} }}
+fn mk(n: u64) -> E {{ if n == 0 {{ E.B }} else {{ new E.A {{ v: [n, n + 1] }} }} }}
 fn size(e: E) -> u64 {{ match e {{ E.A(a) => a.v.len(), E.B => 0 }} }}
 fn score(take e: E, n: u64) -> u64 {{ match {score} }}
 fn main() -> u64 uses {{ Mem }} {{ let m = Mem.live_allocs(); let mut t = 0; for i in 0..6 {{ t += score(take mk(i), i); }} t * 100 + Mem.live_allocs() - m }}"#
@@ -1960,7 +1960,7 @@ fn main() -> u64 {{ {main} }}"
         "x: u64",
         "x: f64",
         "if v.x > 2 { 1 } else { 2 }",
-        "f(E.A { x: 1 }, 1) * 100 + f(E.B { x: 0.5 }, 2)",
+        "f(new E.A { x: 1 }, 1) * 100 + f(new E.B { x: 0.5 }, 2)",
     ) {
         refused(&source, "v");
     }
@@ -1968,7 +1968,7 @@ fn main() -> u64 {{ {main} }}"
         "n: u64",
         "m: u64",
         "which(v)",
-        "f(E.A { n: 4 }, 1) * 100 + f(E.B { m: 5 }, 2)",
+        "f(new E.A { n: 4 }, 1) * 100 + f(new E.B { m: 5 }, 2)",
     ) {
         refused(&source, "v");
     }
@@ -1976,7 +1976,7 @@ fn main() -> u64 {{ {main} }}"
         "x: u64, y: u64",
         "y: u64, x: u64",
         "v.x",
-        "f(E.A { x: 1, y: 2 }, 1) * 100 + f(E.B { x: 3, y: 4 }, 2)",
+        "f(new E.A { x: 1, y: 2 }, 1) * 100 + f(new E.B { x: 3, y: 4 }, 2)",
     ) {
         refused(&source, "v");
     }
@@ -1993,7 +1993,7 @@ fn main() -> u64 {{ if f((2, {tuple})) {{ 42 }} else {{ 1 }} }}"
         "x: u64",
         "x: u64",
         "which(v) + v.x * 10",
-        "f(E.A { x: 1 }, 1) * 100 + f(E.B { x: 3 }, 2)",
+        "f(new E.A { x: 1 }, 1) * 100 + f(new E.B { x: 3 }, 2)",
     ) {
         agree(&source, 1132);
     }
@@ -2027,7 +2027,7 @@ struct A { n: u64 }
 impl A { fn go(self) -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..2 { v.set(i, i + 5); } v.get(0) + v.get(1) * 10 + self.n } }
 trait T { fn t(self) -> u64 uses { Task }; }
 impl T for A { fn t(self) -> u64 uses { Task } { parallel { let q = self.n; } self.n + 1 } }
-fn main() -> u64 uses { Task } { let a = A { n: 100 }; a.go() + a.t() }
+fn main() -> u64 uses { Task } { let a = new A { n: 100 }; a.go() + a.t() }
 "#,
         266,
     );
@@ -2090,7 +2090,7 @@ fn uncalled_wasm_only_errors_do_not_block_build() {
         agree(&uncalled, 3);
 
         let called = format!(
-            "module m\nstruct P {{ a: u64 }}\n{bad_fn}\nfn main() -> u64 uses {{ Net }} {{ bad(P {{ a: 3 }}) }}\n"
+            "module m\nstruct P {{ a: u64 }}\n{bad_fn}\nfn main() -> u64 uses {{ Net }} {{ bad(new P {{ a: 3 }}) }}\n"
         );
         let module = axiom::parser::parse_module(&called).unwrap();
         let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
@@ -2108,7 +2108,7 @@ enum E1 { A { x: u64 }, B { y: u64 } }
 enum E2 { C { z: u64 }, D { w: u64 } }
 type U1 = E1<A> | E1<B>;
 fn f(x: U1 | E2<C>) -> u64 { match x { E1.A(a) => a.x, E1.B(b) => b.y, E2.C(c) => c.z + 100 } }
-fn main() -> u64 { f(E2.C { z: 7 }) }
+fn main() -> u64 { f(new E2.C { z: 7 }) }
 "#;
     let module = axiom::parser::parse_module(source).unwrap();
     let check = axiom::check::check_module(&module);
@@ -2127,14 +2127,14 @@ fn wasm_unit_fields_do_not_overrun_page() {
         (
             r#"module m
 enum E { A { x: u64, u: () }, B }
-fn mk(n: u64) -> E { E.A { x: n, u: () } }
+fn mk(n: u64) -> E { new E.A { x: n, u: () } }
 fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { E.A(a) => a.x, E.B => 0 }); } s }"#,
             "40495500",
         ),
         (
             r#"module m
 struct S { x: u64, u: () }
-fn mk(n: u64) -> S { S { x: n, u: () } }
+fn mk(n: u64) -> S { new S { x: n, u: () } }
 fn main() -> u64 { let mut s = 0; for i in 0..9000 { let k = mk(i); let q = k.u; s = s + k.x; } s }"#,
             "40495500",
         ),
@@ -2148,7 +2148,7 @@ fn main() -> u64 { let mut s = 0; for i in 0..9000 { s = s + (match mk(i) { Some
             r#"module m
 struct S { x: u64, u: () }
 fn touch(mut s: S) -> u64 { s.u = (); s.x = s.x + 1; s.x }
-fn main() -> u64 { let mut t = 0; for i in 0..9000 { let mut k = S { x: i, u: () }; t = t + touch(mut k); k.u = (); let g = S { x: 5, u: k.u }; t = t + g.x; } t }"#,
+fn main() -> u64 { let mut t = 0; for i in 0..9000 { let mut k = new S { x: i, u: () }; t = t + touch(mut k); k.u = (); let g = new S { x: 5, u: k.u }; t = t + g.x; } t }"#,
             "40549500",
         ),
     ] {
@@ -2218,7 +2218,7 @@ fn a_broken_precondition_stops_whoever_calls() {
              fn weight(op: Op) -> u64 { match op { Op.Add(a) => a.n, Op.Nop => 0 } }
              fn step(op: Op, x: u64) -> u64 requires { weight(op) < 5 } { weight(op) +% x }
              fn both(f: fn(Op, u64) -> u64, n: u64) -> u64 {
-                 f(Op.Add { n: n }, 1) * 100 + f(Op.Nop, 2)
+                 f(new Op.Add { n: n }, 1) * 100 + f(Op.Nop, 2)
              }
              fn main() -> u64 { both(step, K) }",
             "4",
@@ -2229,11 +2229,11 @@ fn a_broken_precondition_stops_whoever_calls() {
         (
             "fn draw(mut host: Host, n: u64) requires { n < 2 } { host.n = host.n -% n; }
              impl Host { fn go(self, n: u64) -> u64 {
-                 let mut host = Host { n: 10 };
+                 let mut host = new Host { n: 10 };
                  draw(mut host, n);
                  host.n
              } }
-             fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
+             fn main() -> u64 { let host = new Host { n: 0 }; host.go(K) }",
             "1",
             9,
             "8",
@@ -2242,7 +2242,7 @@ fn a_broken_precondition_stops_whoever_calls() {
         (
             "fn eat(take v: Vec<u64>, n: u64) -> u64 requires { n < 2 } { n +% v.len() }
              impl Host { fn go(self, n: u64) -> u64 { let v = [5, 6, 7]; eat(take v, n) } }
-             fn main() -> u64 { let host = Host { n: 0 }; host.go(K) }",
+             fn main() -> u64 { let host = new Host { n: 0 }; host.go(K) }",
             "1",
             4,
             "2",
@@ -2318,7 +2318,7 @@ fn a_refined_parameter_type_is_a_precondition() {
         "type Two = u64 where self < 2
          struct Pair<T> { a: T }
          impl<T> Pair<T> { fn pick(self, i: Two) -> T { self.a } }",
-        ("let pair = Pair<u64> { a: 3 };", "pair.pick(K)"),
+        ("let pair = new Pair<u64> { a: 3 };", "pair.pick(K)"),
         ("1", 3),
         ("2", "(i < 2)"),
     );
@@ -2365,18 +2365,18 @@ fn a_type_parameter_hides_only_the_alias_with_its_name() {
          type B = A where self < 10
          struct S<A> { base: A }
          impl<A> S<A> { fn pick(self, x: B, _tag: A) -> u64 { x +% 100 } }",
-        ("let s = S<u64> { base: 0 };", "s.pick(K, 0)"),
+        ("let s = new S<u64> { base: 0 };", "s.pick(K, 0)"),
         ("3", 103),
         ("0", "(x > 0)"),
     );
     for program in [
         "struct Pair<T> { a: T }
          impl<T> Pair<T> { fn same(self, x: T) -> T { x } }
-         fn main() -> u64 { let pair = Pair<u64> { a: 3 }; pair.same(20) }",
+         fn main() -> u64 { let pair = new Pair<u64> { a: 3 }; pair.same(20) }",
         "struct Host { n: u64 }
          fn same<T>(x: T) -> T { x }
          impl Host { fn go(self) -> u64 { same(self.n) } }
-         fn main() -> u64 { let host = Host { n: 20 }; host.go() }",
+         fn main() -> u64 { let host = new Host { n: 20 }; host.go() }",
     ] {
         agree(
             &format!("module entry\ntype T = u64 where self < 3\n{program}"),
@@ -2542,7 +2542,7 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
         ),
         (
             "struct P { a: u64, v: Vec, b: u64 }",
-            "let p = P { a: lg(mut c, 1), v: [lg(mut c, 2), 5], b: lg(mut c, 3) };
+            "let p = new P { a: lg(mut c, 1), v: [lg(mut c, 2), 5], b: lg(mut c, 3) };
              c * 1000 + p.a * 100 + p.v.get(0) * 10 + p.b",
             123123,
         ),
@@ -2577,7 +2577,8 @@ fn a_vector_literal_waits_for_the_operands_on_its_left() {
     runs(&logged("", text), ALL, "123123");
 
     // Only the interpreter and LLVM have a variant with more than one field.
-    let variant = "let e = E.Some { a: lg(mut c, 1), n: [lg(mut c, 2), 5].len(), b: lg(mut c, 3) };
+    let variant =
+        "let e = new E.Some { a: lg(mut c, 1), n: [lg(mut c, 2), 5].len(), b: lg(mut c, 3) };
         match e { E.Some(s) => c * 1000 + s.a * 100 + s.n * 10 + s.b, E.None => 0 }";
     runs(
         &logged("enum E { None, Some { a: u64, n: u64, b: u64 } }", variant),
@@ -2629,7 +2630,7 @@ fn an_operand_keeps_its_value_when_a_later_literal_changes_the_variable() {
         (
             "P",
             "P",
-            "P { a: 1, b: 2 }",
+            "new P { a: 1, b: 2 }",
             "x",
             "x.b = 9",
             "r.left.b * 100 + r.n * 10 + x.b",
@@ -2638,7 +2639,7 @@ fn an_operand_keeps_its_value_when_a_later_literal_changes_the_variable() {
         (
             "u64",
             "P",
-            "P { a: 1, b: 2 }",
+            "new P { a: 1, b: 2 }",
             "x.b",
             "x.b = 9",
             "r.left * 100 + r.n * 10 + x.b",
@@ -2662,7 +2663,7 @@ fn an_operand_keeps_its_value_when_a_later_literal_changes_the_variable() {
                  fn change(mut x: {ty}) -> u64 {{ {change}; 7 }}
                  fn main() -> u64 {{
                      let mut x: {ty} = {init};
-                     let r = R {{ left: {left}, n: [change(mut x), 5].len() }};
+                     let r = new R {{ left: {left}, n: [change(mut x), 5].len() }};
                      {result}
                  }}"
             ),
@@ -2704,7 +2705,7 @@ fn an_if_waits_for_the_operands_on_its_left() {
         ),
         (
             "struct P { a: u64, b: u64 }",
-            "let mut p = P { a: 1, b: 2 };
+            "let mut p = new P { a: 1, b: 2 };
              let s = p.a + if p.a == 1 { p.a = 50; p.b } else { 0 };
              s * 100 + p.a",
             350,
@@ -2857,7 +2858,7 @@ fn a_closure_reads_what_it_captures_before_the_later_arguments() {
             1350,
         ),
         (
-            "let mut s = S { n: 10 }; ap(|x| x + s.n, set(mut s)) * 100 + s.n",
+            "let mut s = new S { n: 10 }; ap(|x| x + s.n, set(mut s)) * 100 + s.n",
             1350,
         ),
         // The argument before the closure has already changed `k`.
@@ -2933,7 +2934,7 @@ fn a_local_name_hides_a_callback_or_a_function() {
              r = r * 10000 + inner(|x| x + 1, 3);
              r = r * 1000 + round(|x| x + 1);
              r = r * 100 + param(|x| x + 1, 3);
-             r = r * 100 + arm(|x| x + 1, O.A { x: 7 }) + arm(|x| x + 1, O.B);
+             r = r * 100 + arm(|x| x + 1, new O.A { x: 7 }) + arm(|x| x + 1, O.B);
              let k = double(2);
              let double = |x| x * 5;
              r * 100 + double(2) + k + local(3)
@@ -2984,7 +2985,7 @@ fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
             "module m
              struct Foo {{ v: u64 }}
              impl Foo {{
-                 fn make(n: u64) -> Foo {{ Foo {{ v: n }} }}
+                 fn make(n: u64) -> Foo {{ new Foo {{ v: n }} }}
                  fn len() -> u64 {{ 77 }}
                  fn val() -> u64 {{ 1 }}
              }}
@@ -3003,7 +3004,7 @@ fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
         ("let Foo = [1, 2]; Foo.len()", 2),
         ("let Foo = 123; let p = Foo.make(7); p.v + Foo", 130),
         (
-            "let Foo = Bar { v: 40 }; let p = Foo.make(5); p.v + Foo.val()",
+            "let Foo = new Bar { v: 40 }; let p = Foo.make(5); p.v + Foo.val()",
             45,
         ),
     ] {
@@ -3012,7 +3013,7 @@ fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
 
     // The interpreter calls the method of the struct for the second variable.
     let twice = "let mut r = 0; if true { let Foo = 9; r = Foo; }
-        let Foo = Bar { v: 40 }; let p = Foo.make(5); r + p.v + Foo.val()";
+        let Foo = new Bar { v: 40 }; let p = Foo.make(5); r + p.v + Foo.val()";
     runs(&program(twice), &ALL[1..], "54");
 }
 
@@ -3027,7 +3028,7 @@ fn a_struct_beside_a_literal_keeps_its_drop() {
          impl Drop for G { fn drop(self) uses { Log } { Log.insert(self.tag); } }
          fn main() -> u64 uses { Log } {
              let mut n = 0;
-             if true { let g = G { tag: 2 }; if g == G { tag: [1, 2].len() } { n = 100; } }
+             if true { let g = new G { tag: 2 }; if g == new G { tag: [1, 2].len() } { n = 100; } }
              n + Log.len()
          }",
         ALL,
@@ -3043,7 +3044,7 @@ fn an_index_that_is_a_method_call_runs_once() {
          struct Cursor { pos: u64 }
          impl Cursor { fn get(mut self) -> u64 { let p = self.pos; self.pos += 1; p } }
          fn main() -> u64 {
-             let mut c = Cursor { pos: 0 }; let mut v = [10, 20, 30];
+             let mut c = new Cursor { pos: 0 }; let mut v = [10, 20, 30];
              v[c.get()] += 5;
              v[0] * 1000 + v[1] * 10 + c.pos
          }",
@@ -3070,11 +3071,11 @@ fn a_closure_reads_before_the_later_arguments() {
          fn five(a: u64, f: fn(u64) -> u64, b: u64, g: fn(u64) -> u64, d: u64) -> u64 {
              a + f(1) * 10 + b + g(2) * 100 + d
          }
-         fn renew(mut s: Pair) -> u64 { s = Pair { x: 99, y: 99 }; 0 }
+         fn renew(mut s: Pair) -> u64 { s = new Pair { x: 99, y: 99 }; 0 }
          fn set(mut n: u64) -> u64 { n = 50; 3 }";
     for (body, value) in [
         (
-            "let mut s = Pair { x: 10, y: 20 };
+            "let mut s = new Pair { x: 10, y: 20 };
              let r = ap(|x| s.x + x, renew(mut s));
              r * 1000 + s.x",
             11099,
@@ -3200,7 +3201,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
         .to_string(),
         format!("{numbers} for x in v {{ s += x + set(mut v); }} s"),
         "let mut v = bytes(); let mut s = 0; for x in v { v[3] = 100; s += x; } s".to_string(),
-        "let mut h = Bytes8 { v: bytes() }; let mut s = 0;
+        "let mut h = new Bytes8 { v: bytes() }; let mut s = 0;
          for x in h.v { h.v.set(3, 100); s += x; }
          s"
         .to_string(),
@@ -3214,13 +3215,13 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
 
     // Wasm does not build these.
     for body in [
-        "let mut h = Bytes8 { v: bytes() }; let mut s = 0;
+        "let mut h = new Bytes8 { v: bytes() }; let mut s = 0;
          for x in h.v { h.v.pop(); s += x; }
          s",
-        "let mut h = Floats { v: floats() }; let mut s = 0.0;
+        "let mut h = new Floats { v: floats() }; let mut s = 0.0;
          for x in h.v { h.v.set(3, 100.0); s += x; }
          if s == 10.0 { 10 } else { 0 }",
-        "let mut h = Floats { v: floats() }; let mut s = 0.0;
+        "let mut h = new Floats { v: floats() }; let mut s = 0.0;
          for x in h.v { h.v.pop(); s += x; }
          if s == 10.0 { 10 } else { 0 }",
         "let mut v = floats(); let mut w = v; let mut s = 0.0;
@@ -3239,7 +3240,7 @@ fn a_loop_over_a_vector_does_not_see_what_its_body_changes() {
 fn a_loop_over_a_vector_does_not_see_a_change_from_another_place() {
     let map = "let mut m: Map<u64, Vec<u64>> = Map.new(); m.set(0, [10, 20, 30]);
          let v = m[0]; let mut s = 0;";
-    let holder = "let mut h = Holder { v: [10, 20, 30] }; let mut s = 0;";
+    let holder = "let mut h = new Holder { v: [10, 20, 30] }; let mut s = 0;";
     for body in [
         "let v: Vec<i64> = [-10, -4]; let mut w: Vec<i64> = v; let mut s: i64 = 0;
          for x in v { w[1] = -999; s += x; }
@@ -3307,8 +3308,8 @@ fn a_loop_over_a_changed_vector_frees_the_elements_it_keeps() {
              let mut b: Vec<i64> = [-10, -250]; let b = second(mut b, -999);
              let mut c: Vec<f64> = [1.5, 3.5]; let c = second(mut c, 9.0);
              let mut d: Vec<str> = [\"hi\", \"world\"]; let d = second(mut d, \"x\");
-             let mut e: Vec<Pair> = [Pair { a: 1, b: 2 }, Pair { a: 7, b: 8 }];
-             let e = second(mut e, Pair { a: 9, b: 9 });
+             let mut e: Vec<Pair> = [new Pair { a: 1, b: 2 }, new Pair { a: 7, b: 8 }];
+             let e = second(mut e, new Pair { a: 9, b: 9 });
              let mut r: u64 = 0;
              if a == 250 { r += 1; }
              if b < 0 && b / 2 == -125 { r += 10; }
@@ -3349,7 +3350,7 @@ fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
              r = r * 100 + long(Some(3)) * 10 + long(None);
              r = r * 1000 + pair(Some(3), 1) * 100 + pair(None, 1) * 10 + pair(None, 3);
              r = r * 100 + result(Ok(3)) * 10 + result(Err(3));
-             r * 1000 + own(Box<u64>.Full { v: 3 }) * 100 + own(Box<u64>.Empty) * 10
+             r * 1000 + own(new Box<u64>.Full { v: 3 }) * 100 + own(Box<u64>.Empty) * 10
                  + own(Box<u64>.Off)
          }",
         111111211112,
@@ -3425,7 +3426,7 @@ fn an_effect_is_used_in_arenas_loops_closures_texts_and_tasks() {
         (
             "struct P { a: u64 }
              impl P { fn go(self) -> u64 uses { Log } { Log.note(self.a) } }",
-            "let p = P { a: 4 }; handle p.go() with Log { note(x) => x * 3 }",
+            "let p = new P { a: 4 }; handle p.go() with Log { note(x) => x * 3 }",
             12,
         ),
     ]);
@@ -3593,7 +3594,7 @@ fn a_struct_drops_after_a_handler_arm_reads_its_field() {
         struct D { n: u64 }
         impl Drop for D { fn drop(self) uses { Console } { Console.print(self.n); } }
         fn go() -> u64 uses { Console } {
-            let mut d = D { n: 4 };
+            let mut d = new D { n: 4 };
             let r = handle (if true { d.n = 7; Ask.get(1) } else { 0 })
                 with Ask { get(x) => x + d.n };
             r

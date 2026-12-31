@@ -168,7 +168,7 @@ fn id(v: u64) -> u64 { v }
             r#"module m
 struct Boxed { v: u64 }
 @client fn f(x: u64) -> u64 uses { Net } {
-    let b = Boxed { v: @server { let s = "MARKER_STRUCT_06"; s.len() + x } };
+    let b = new Boxed { v: @server { let s = "MARKER_STRUCT_06"; s.len() + x } };
     b.v
 }"#,
         ),
@@ -193,7 +193,7 @@ impl S {
     }
 }
 @client fn f(x: u64) -> u64 uses { Net } {
-    let o = S { v: x };
+    let o = new S { v: x };
     o.grab()
 }"#,
         ),
@@ -270,12 +270,12 @@ fn split_and_wasm_keep_secrets_out_of_client() {
         (
             "method",
             "4:",
-            "module m\nstruct S { v: u64 }\nimpl S {\n    fn peek(self) -> u64 { let _p = secret(self.v); self.v }\n}\n@client fn f(x: u64) -> u64 { let o = S { v: x }; o.peek() }",
+            "module m\nstruct S { v: u64 }\nimpl S {\n    fn peek(self) -> u64 { let _p = secret(self.v); self.v }\n}\n@client fn f(x: u64) -> u64 { let o = new S { v: x }; o.peek() }",
         ),
         (
             "drop",
             "4:",
-            "module m\nstruct S { v: u64 }\nimpl S {\n    fn drop(self) { let _p = secret(self.v); }\n}\n@client fn f(x: u64) -> u64 { let o = S { v: x }; o.v }",
+            "module m\nstruct S { v: u64 }\nimpl S {\n    fn drop(self) { let _p = secret(self.v); }\n}\n@client fn f(x: u64) -> u64 { let o = new S { v: x }; o.v }",
         ),
         (
             "type condition",
@@ -398,7 +398,7 @@ fn variable_shadowing_type_name_still_checks_constructed_types() {
 struct Guard { x: u64 }
 impl Drop for Guard { fn drop(self) { let _v = srv(); } }
 fn ignore<T>(x: T) -> u64 { 1 }
-@client fn f(Guard: u64) -> u64 { ignore(Guard { x: Guard }) }
+@client fn f(Guard: u64) -> u64 { ignore(new Guard { x: Guard }) }
 "#,
         ),
         (
@@ -406,7 +406,7 @@ fn ignore<T>(x: T) -> u64 { 1 }
             "Secret",
             r#"module auth
 typestate Auth { Locked { owner: u64, tok: Secret<owner, str> }, Open { id: u64 } }
-@client fn f(Auth: u64) -> u64 { Auth.Open { id: Auth }; 1 }
+@client fn f(Auth: u64) -> u64 { new Auth.Open { id: Auth }; 1 }
 "#,
         ),
     ];
@@ -2458,7 +2458,7 @@ assert.strictEqual(BigInt.asUintN(64, exports.inner_shadow()), 1008n);
                 "struct capture",
                 "5:",
                 "Point",
-                "module m\nstruct Point { x: u64 }\n@client fn f(x: u64) -> u64 uses { Net } {\n    let p = Point { x: x };\n    @server { p.x }\n}",
+                "module m\nstruct Point { x: u64 }\n@client fn f(x: u64) -> u64 uses { Net } {\n    let p = new Point { x: x };\n    @server { p.x }\n}",
             ),
             (
                 "closure param",
@@ -2642,7 +2642,7 @@ trait Show { fn show(self: View) -> u64; }
 @client fn render_num(n: u64) -> u64 { n +% 1 }
 impl Show for View { fn show(self: View) -> u64 { render_num(self.n) } }
 fn show_pair(a: View, b: View) -> u64 { a.show() +% b.show() }
-@client fn ui() -> u64 { show_pair(View { n: 1 }, View { n: 2 }) }
+@client fn ui() -> u64 { show_pair(new View { n: 1 }, new View { n: 2 }) }
 "#,
             ),
             (
@@ -2686,7 +2686,7 @@ struct G { n: u64 }
 trait Safe { }
 impl Safe for G { }
 fn tag<T: Safe>(g: T) -> u64 { 7 }
-@client fn f(x: u64) -> u64 uses { Net } { @server { tag(G { n: x }) } }
+@client fn f(x: u64) -> u64 uses { Net } { @server { tag(new G { n: x }) } }
 "#,
             ),
             (
@@ -2697,7 +2697,7 @@ struct Token { id: u64 }
 trait Allowed { fn tag(self: Token) -> u64; }
 impl Allowed for Token { fn tag(self: Token) -> u64 { self.id } }
 @server fn accept<T: Allowed>(x: T) -> u64 { 1 }
-@server fn entry() -> u64 { accept(Token { id: 7 }) }
+@server fn entry() -> u64 { accept(new Token { id: 7 }) }
 @client fn ui() -> u64 uses { Net } { @server { entry() } }
 "#,
             ),
@@ -2711,7 +2711,7 @@ impl V {
     fn show(self: V) -> u64 { paint(self.n) }
     fn size(self: V) -> u64 { self.n +% 1 }
 }
-@client fn g(x: u64) -> u64 uses { Net } { let v = V { n: x }; v.show() +% @server { V { n: x }.size() } }
+@client fn g(x: u64) -> u64 uses { Net } { let v = new V { n: x }; v.show() +% @server { new V { n: x }.size() } }
 "#,
             ),
             (
@@ -2745,7 +2745,7 @@ struct View {{ n: u64 }}
 trait Show {{ fn show(self) -> u64; }}
 impl Show for View {{ fn show(self: View) -> u64 {{ self.n }} }}
 impl Show for Option<{secret}> {{ fn show(self: Option<{secret}>) -> u64 {{ 0 }} }}
-@client fn ui() -> u64 {{ let v = View {{ n: 42 }}; v.show() }}
+@client fn ui() -> u64 {{ let v = new View {{ n: 42 }}; v.show() }}
 "#
             ))
             .unwrap();
@@ -2759,7 +2759,7 @@ impl Show for Option<{secret}> {{ fn show(self: Option<{secret}>) -> u64 {{ 0 }}
 struct G { n: u64 }
 @client fn note(n: u64) -> u64 { n }
 impl Drop for G { fn drop(self) uses { Log } { Log.insert(note(self.n)); } }
-@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = G { n: x }; g.n } }
+@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = new G { n: x }; g.n } }
 "#,
         )
         .unwrap();
@@ -2771,7 +2771,7 @@ impl Drop for G { fn drop(self) uses { Log } { Log.insert(note(self.n)); } }
 @server durable table Log { n: u64 }
 struct G { n: u64 }
 impl Drop for G { fn drop(self) uses { Log } { Log.insert(self.n); } }
-@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = G { n: x }; g.n } }
+@client fn f(x: u64) -> u64 uses { Log, Net } { @server { let g = new G { n: x }; g.n } }
 "#,
         )
         .unwrap();
@@ -2837,7 +2837,7 @@ impl Drop for Guard<Id> { fn drop(self: Guard<Id>) uses { L } { log(self.v); } }
             (
                 "type parameter with the name of a client struct",
                 "struct K { q: u64 }
-@client fn k(x: u64) -> u64 { let a = K { q: x }; a.q }
+@client fn k(x: u64) -> u64 { let a = new K { q: x }; a.q }
 impl<K> Drop for Guard<K> { fn drop(self: Guard<K>) uses { L } { log(1); } }",
             ),
             (
@@ -2852,7 +2852,7 @@ impl<K> Drop for Guard<K> { fn drop(self: Guard<K>) uses { L } { log(1); } }",
             let m = parse_module(&format!(
                 r#"module drop_target
 struct Guard<T> {{ v: T }}
-fn guard<T>(v: T) -> Guard<T> {{ Guard<T> {{ v: v }} }}
+fn guard<T>(v: T) -> Guard<T> {{ new Guard<T> {{ v: v }} }}
 @server durable table L {{ n: u64 }}
 fn log(n: u64) uses {{ L }} {{ L.insert(n); }}
 trait Drop {{ fn drop(self: Self); }}
@@ -2877,7 +2877,7 @@ trait Drop {{ fn drop(self: Self); }}
             r#"module client_drop
 type Id = u64;
 struct Guard<T> { v: T }
-fn guard<T>(v: T) -> Guard<T> { Guard<T> { v: v } }
+fn guard<T>(v: T) -> Guard<T> { new Guard<T> { v: v } }
 trait Drop { fn drop(self: Self); }
 impl Drop for Guard<Id> { fn drop(self: Guard<Id>) { let v = [1, 2]; let _x = v[self.v]; } }
 @client fn f(x: u64) -> u64 { let g = guard(x); 5 }

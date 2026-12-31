@@ -104,7 +104,7 @@ fn contracts_check_calls_callbacks_nested_expressions_and_implicit_drop() {
         "if x > 0 { let y = #save(x); y == x } else { true }",
         "if x > 0 { let mut j: u64 = 0; while j < 2 invariant { j <= 2 } { j = j + 1; }
             #save(x) == x } else { true }",
-        "if x > 0 { #let g = Guard { n: x }; true } else { true }",
+        "if x > 0 { #let g = new Guard { n: x }; true } else { true }",
     ]);
 }
 
@@ -346,7 +346,7 @@ fn pure_predicates_and_handlers_of_other_effects_keep_working() {
             "struct P { x: u64, y: u64 }
              type A = P where self.x > 0;
              fn f(p: A) -> u64 { p.x }
-             fn main() -> u64 { f(P { x: 4, y: 1 }) }",
+             fn main() -> u64 { f(new P { x: 4, y: 1 }) }",
             "4",
         ),
         (

@@ -10,7 +10,7 @@ fn encode_reply(state: State, code: u64, emitted: bool) -> Reply {
     b.add_u64("left", state.left);
     b.add_u64("right", state.right);
     b.add_bool("event", emitted);
-    Reply { state, body: b.finish() }
+    new Reply { state, body: b.finish() }
 }
 
 fn decode_command(body: str) -> Result<Command, JsonReadError> {
@@ -18,7 +18,7 @@ fn decode_command(body: str) -> Result<Command, JsonReadError> {
     let id = json_read_u64(json_field(request, "id"))?;
     let from = json_read_u64(json_field(request, "from"))?;
     let amount = json_read_u64(json_field(request, "amount"))?;
-    Ok(Command { id, from, amount })
+    Ok(new Command { id, from, amount })
 }
 
 // The host supplies the caller's account independently of the request body.

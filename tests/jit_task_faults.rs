@@ -382,7 +382,7 @@ fn a_module_that_the_jit_does_not_support_is_not_a_fault() {
     let module = parse_module(
         "module wide
          enum Reply { Empty, Found { n: u64, score: u64 } }
-         fn found(n: u64) -> Reply { Reply.Found { n: n, score: 1 } }
+         fn found(n: u64) -> Reply { new Reply.Found { n: n, score: 1 } }
          fn main() -> u64 { if found(1) == found(2) { 1 } else { 0 } }",
     )
     .unwrap();

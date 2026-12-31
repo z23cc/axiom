@@ -206,7 +206,7 @@ fn a_payload_of_the_library_has_the_methods_of_its_type() {
                 Result<Csv, BytesError>.Ok as v => v.value.rows(),
                 Result<Csv, BytesError>.Err as e => 90
             };
-            len(\"abcd\") * 10000 + rows * 1000 + first(Option<Bytes>.Some { value: Bytes.from_str(\"AB\") })
+            len(\"abcd\") * 10000 + rows * 1000 + first(new Option<Bytes>.Some { value: Bytes.from_str(\"AB\") })
         }";
     engines::agree_in(source, &[], 21065);
 }

@@ -160,7 +160,7 @@ fn the_names_of_one_list_differ() {
     let body = |body: &str| {
         format!(
             "enum S {{ A {{ x: u64 }}, B {{ x: u64 }} }}
-             fn main() -> u64 {{ let s = S.A {{ x: 1 }}; {body} }}"
+             fn main() -> u64 {{ let s = new S.A {{ x: 1 }}; {body} }}"
         )
     };
     let pattern = |pattern: &str| body(&format!("match (s, s) {{ {pattern} => 1, (_, _) => 2 }}"));
@@ -280,10 +280,10 @@ fn an_equal_name_somewhere_else_is_legal() {
          }
          fn either(s: S) -> u64 { match s { S.A | S.B => 1, S.C => 2 } }
          fn main() -> u64 {
-             let p = P { a: 1 };
+             let p = new P { a: 1 };
              if shadows(1) != 54 { return 1; }
              if wild() != 32 { return 2; }
-             if either(S.A { x: 1 }) * 100 + either(S.B { x: 1 }) * 10 + either(S.C) != 112 { return 3; }
+             if either(new S.A { x: 1 }) * 100 + either(new S.B { x: 1 }) * 10 + either(S.C) != 112 { return 3; }
              if p.a(2) * 10 + p.b(4) != 34 { return 4; }
              42
          }",
@@ -341,7 +341,7 @@ fn a_pattern_can_have_none_more_than_once() {
              if two(Some(1), None) + two(None, Some(1)) + two(Some(1), Some(1)) != 21 { return 1; }
              if three(None, Some(1), 5) + three(Some(1), None, 5) != 14 { return 2; }
              if three(None, None, 5) != 5 { return 3; }
-             if wild(S.A { x: 1 }) * 100 + wild(S.B { x: 1 }) * 10 + wild(S.C) != 112 { return 4; }
+             if wild(new S.A { x: 1 }) * 100 + wild(new S.B { x: 1 }) * 10 + wild(S.C) != 112 { return 4; }
              two(None, None)
          }",
         42,
@@ -670,9 +670,9 @@ fn a_shift_after_a_comparison_stays_a_shift() {
         ("if a < b >> 2 { 1 } else { 2 }", 2),
         ("let x = a < b >> 1; if x && a < b >> a { 1 } else { 2 }", 2),
         ("if a < b >> 1 && b < c >> 2 { 1 } else { 2 }", 1),
-        ("let w = W<W<u64>> { v: W<u64> { v: a } }; if w.v.v < b >> 1 { b >> 2 } else { 9 }", 2),
-        ("let w = W<Vec<u64>> { v: [a, b] }; if w.v.len() < b >> 1 { w.v.get(1) >> 1 } else { 9 }", 4),
-        ("if a < b >> 1 { let w = W<Vec<u64>> { v: [a] }; same(w.v.get(0)) } else { 9 }", 3),
+        ("let w = new W<W<u64>> { v: new W<u64> { v: a } }; if w.v.v < b >> 1 { b >> 2 } else { 9 }", 2),
+        ("let w = new W<Vec<u64>> { v: [a, b] }; if w.v.len() < b >> 1 { w.v.get(1) >> 1 } else { 9 }", 4),
+        ("if a < b >> 1 { let w = new W<Vec<u64>> { v: [a] }; same(w.v.get(0)) } else { 9 }", 3),
         ("b >> 1 >> 1", 2),
     ];
     let functions: String = (cases.iter().enumerate())
@@ -757,7 +757,7 @@ fn main() -> u64 {
 }
 
 #[test]
-fn explicit_and_grouped_literals_have_the_same_meaning() {
+fn grouping_cannot_replace_the_constructor_prefix() {
     for (explicit, grouped) in [
         ("new Empty {}", "(Empty {})"),
         ("new Point { x }", "(Point { x })"),
@@ -768,15 +768,11 @@ fn explicit_and_grouped_literals_have_the_same_meaning() {
         ),
         ("new Map<u64,u64> { 1: x }", "(Map<u64,u64> { 1: x })"),
     ] {
-        let program = |lit| {
-            parse_module(&format!(
-                "module m\nfn f() -> u64 {{ match {lit} {{ _ => 1 }} }}"
-            ))
-            .unwrap()
-        };
+        parse_expr_str(explicit).unwrap();
+        let error = parse_expr_str(grouped).unwrap_err();
         assert!(
-            axiom::fmt::same_program(&program(explicit), &program(grouped)),
-            "{explicit}"
+            error.message.contains("require 'new'"),
+            "{grouped}: {error:?}"
         );
     }
 }
@@ -813,9 +809,9 @@ fn constructor_edits_preserve_meaning_and_results() {
         ),
     ];
     let inputs = [
-        "Point { x: 7 }, 7, false, Tag.Hit { x: 7 }, 0",
-        "Point { x: 8 }, 7, false, Tag.Miss, 1",
-        "Point { x: 8 }, 7, true, Tag.Miss, 2",
+        "new Point { x: 7 }, 7, false, new Tag.Hit { x: 7 }, 0",
+        "new Point { x: 8 }, 7, false, Tag.Miss, 1",
+        "new Point { x: 8 }, 7, true, Tag.Miss, 2",
     ];
     let mut program = String::from(
         "module m
@@ -832,8 +828,12 @@ struct Box<T> { item: T }
                 "fn f{i}(p: Point, x: u64, flag: bool, t: Tag, item: u64) -> u64 {{ {body} }}\n"
             )
         };
-        let parse = |body| parse_module(&format!("module m\n{}", function(body))).unwrap();
-        assert!(axiom::fmt::same_program(&parse(old), &parse(new)), "{new}");
+        let parse = |body| parse_module(&format!("module m\n{}", function(body)));
+        assert!(
+            parse(old).unwrap_err().message.contains("require 'new'"),
+            "{old}"
+        );
+        parse(new).unwrap();
         program += &function(new);
         for (args, answer) in inputs.iter().zip(expected) {
             checks += &format!("if f{i}({args}) != {answer} {{ return {i}; }}\n");

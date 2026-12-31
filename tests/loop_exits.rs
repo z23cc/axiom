@@ -15,7 +15,7 @@ enum O { Has { v: Vec<u64> }, No }
 fn mk(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v.push(i + 1); v }
 fn eat(take v: Vec<u64>) -> u64 { v.len() }
 fn len(v: Vec<u64>) -> u64 { v.len() }
-fn opt(i: u64) -> O { if i == 1 { O.No } else { O.Has { v: mk(i) } } }
+fn opt(i: u64) -> O { if i == 1 { O.No } else { new O.Has { v: mk(i) } } }
 fn twice(f: fn(u64) -> u64) -> u64 { f(1) + f(2) }
 "#;
 
@@ -79,7 +79,7 @@ fn an_exit_frees_what_the_body_of_the_loop_has_made() {
     all_free(&[
         ("for i in 0..10 { let v = [i, 1]; if i % 2 == 0 { continue; } s += v[1]; }", 5),
         ("for i in 0..10 { let v = [\"a\", \"bcd\"]; if i == 7 { break; } if i > 1 { continue; } s += Str.len(v[1]); }", 6),
-        ("for i in 0..10 { let p = P { v: mk(i), n: i }; if i == 3 { continue; } if i > 5 { break; } s += p.n; }", 12),
+        ("for i in 0..10 { let p = new P { v: mk(i), n: i }; if i == 3 { continue; } if i > 5 { break; } s += p.n; }", 12),
         ("for i in 0..10 { let mut k = Map.new(); k.set(i, 2); if i == 3 { continue; } s += k.get(i); }", 18),
         ("for i in 0..10 { let mut b = StrBuf.new(); b.push_str(\"ab\"); if i == 3 { continue; } s += Str.len(b.as_str()); }", 18),
         ("let mut i = 0; while len(mk(i)) == 2 { i += 1; let v = mk(i); if i == 2 { continue; } if i == 5 { break; } s += v[0]; }", 8),
@@ -118,7 +118,7 @@ fn an_exit_drops_no_value_that_is_not_there() {
         ("for i in 0..6 { if i == 1 { continue; } let v = mk(i); if i == 2 { continue; } let w = mk(i); s += w[0] + v[0]; }", 24),
         // Moved before it, on some turns or on all of them, or after it.
         ("for i in 0..6 { let v = mk(i); if i % 2 == 0 { s += eat(take v); } if i > 3 { continue; } s += 10; }", 46),
-        ("for i in 0..6 { let v = mk(i); let p = P { v: v, n: 3 }; if i == 2 { continue; } s += p.n; }", 15),
+        ("for i in 0..6 { let v = mk(i); let p = new P { v: v, n: 3 }; if i == 2 { continue; } s += p.n; }", 15),
         ("for i in 0..6 { let v = mk(i); if i == 2 { continue; } s += eat(take v); }", 10),
         // Borrowed on some turns.
         ("for i in 0..6 { let v = mk(i); let w = if i > 2 { mk(8) } else { v }; if i % 3 == 1 { continue; } s += w[0]; }", 18),
@@ -155,10 +155,10 @@ fn a_view_outlives_the_block_of_its_owner() {
         "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = Str.byte_at(o, 0);",
         "let mut o = Vec.new_str(); FOR { o.push(b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
         "let mut o = Vec.new_str(); FOR { add(mut o, b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
-        "let mut o = Name { s: \"\" }; FOR { o = Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
-        "let mut o = Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o = new Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = new Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
         "let mut o = mk(0); for i in 0..3 { let v = mk(96 + i); if i == 1 { o = v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
-        "let mut o = mk(0); for i in 0..3 { let p = P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
+        "let mut o = mk(0); for i in 0..3 { let p = new P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
     ];
     let cases: Vec<String> = (text.iter())
         .flat_map(|body| ["break;", "continue;", ""].map(|exit| body.replace("EXIT", exit)))
@@ -190,8 +190,8 @@ fn a_view_outlives_the_block_of_its_owner() {
 
     // These are no views: numbers, new text, and text that a map copies.
     all_free(&[
-        ("let mut o = mk(9); for i in 0..5 { let p = P { v: mk(i), n: i }; s += len(p.v); if i == 3 { break; } } s += o[0];", 17),
-        ("let mut o = \"\"; for i in 0..5 { let p = P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);", 2),
+        ("let mut o = mk(9); for i in 0..5 { let p = new P { v: mk(i), n: i }; s += len(p.v); if i == 3 { break; } } s += o[0];", 17),
+        ("let mut o = \"\"; for i in 0..5 { let p = new P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);", 2),
         ("let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = Str.concat(b.as_str(), \"x\"); if i == 3 { break; } } s = Str.len(o);", 3),
         ("let mut o = Map.new_str(); for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o.set(b.as_str(), i); if i == 3 { break; } } s = o.get(\"ab\");", 3),
         ("for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += Str.len(t); }", 8),
@@ -201,19 +201,19 @@ fn a_view_outlives_the_block_of_its_owner() {
 #[test]
 fn drop_runs_once_with_the_last_value_first() {
     prints(
-        "for i in 0..3 { let g = G { id: i }; if i == 1 { continue; } if i == 2 { break; } Console.print(100 + i); }",
+        "for i in 0..3 { let g = new G { id: i }; if i == 1 { continue; } if i == 2 { break; } Console.print(100 + i); }",
         &["100", "0", "1", "2"],
     );
     prints(
-        "let o = G { id: 90 };
+        "let o = new G { id: 90 };
          for i in 0..2 {
-             let a = G { id: 10 + i };
-             let b = G { id: 20 + i };
+             let a = new G { id: 10 + i };
+             let b = new G { id: 20 + i };
              for j in 0..3 {
-                 let c = G { id: 30 + j };
-                 if j == 1 { let d = G { id: 40 }; if i == 0 { continue; } break; }
+                 let c = new G { id: 30 + j };
+                 if j == 1 { let d = new G { id: 40 }; if i == 0 { continue; } break; }
              }
-             if i == 0 { let e = G { id: 50 }; continue; }
+             if i == 0 { let e = new G { id: 50 }; continue; }
              Console.print(60);
          }",
         &[
@@ -222,11 +222,11 @@ fn drop_runs_once_with_the_last_value_first() {
         ],
     );
     prints(
-        "for i in 0..2 { let a = G { id: i }; arena { let b = G { id: 10 + i }; if i == 0 { continue; } } Console.print(60); }",
+        "for i in 0..2 { let a = new G { id: i }; arena { let b = new G { id: 10 + i }; if i == 0 { continue; } } Console.print(60); }",
         &["10", "0", "11", "60", "1"],
     );
     prints(
-        "for i in 0..2 { let a = G { id: i }; let x = if i == 0 { continue; 5 } else { 6 }; Console.print(60 + x); }",
+        "for i in 0..2 { let a = new G { id: i }; let x = if i == 0 { continue; 5 } else { 6 }; Console.print(60 + x); }",
         &["0", "66", "1"],
     );
 }
@@ -238,13 +238,13 @@ fn a_server_block_drops_each_value_once() {
         impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
         fn eat(take g: G) -> u64 uses { Console } { g.id }
         @client fn takes(k: u64) -> u64 uses { Console, Net } {
-            let g = G { id: k }; let n = @server { eat(take g) }; n + 1
+            let g = new G { id: k }; let n = @server { eat(take g) }; n + 1
         }
         @client fn makes(k: u64) -> u64 uses { Console, Net } {
-            let g = G { id: k }; @server { let s = G { id: k + 1 }; g.id + s.id }
+            let g = new G { id: k }; @server { let s = new G { id: k + 1 }; g.id + s.id }
         }
         @client fn can_take(k: u64) -> u64 uses { Console, Net } {
-            let g = G { id: k }; let n = @server { if k > 20 { eat(take g) } else { 0 } }; n + 1
+            let g = new G { id: k }; let n = @server { if k > 20 { eat(take g) } else { 0 } }; n + 1
         }
         fn main() -> u64 uses { Console, Net } { takes(10) + makes(20) + can_take(30) + can_take(4) }";
     for args in engines::ALL {
@@ -316,8 +316,8 @@ fn a_parallel_block_drops_what_it_has_made_and_keeps_the_rest() {
         ("for i in 0..3 { let x = mk(1); parallel { let y = mk(2); if i == 1 { break; } let z = 1; } s += x.len(); }", 2),
     ]);
     prints(
-        "let outer = G { id: 1 }; let mut n = 0;
-         parallel { let g = G { id: 2 }; n = outer.id; }
+        "let outer = new G { id: 1 }; let mut n = 0;
+         parallel { let g = new G { id: 2 }; n = outer.id; }
          Console.print(3);",
         &["2", "3", "1"],
     );
@@ -337,7 +337,7 @@ fn a_return_in_a_par_for_frees_what_the_turn_has_made() {
 fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
     prints_and_gives(
         "fn main() -> u64 uses { Console, Task } {
-             let g = G { id: 3 };
+             let g = new G { id: 3 };
              par_for i in 0..4 { for j in 0..3 { if j == 1 { return 9; } } }
              par_for i in 0..4 { return 9; }
              Console.print(100);
@@ -348,8 +348,8 @@ fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
     );
     // One turn, so that the order of the lines is known.
     prints(
-        "let g = G { id: 3 }; par_for i in 0..1 { let h = G { id: 50 }; if i == 0 { return 9; } }
-         for k in 0..2 { let q = G { id: 60 + k }; par_for i in 0..4 { return 9; } }",
+        "let g = new G { id: 3 }; par_for i in 0..1 { let h = new G { id: 50 }; if i == 0 { return 9; } }
+         for k in 0..2 { let q = new G { id: 60 + k }; par_for i in 0..4 { return 9; } }",
         &["50", "60", "61", "3"],
     );
 }
@@ -470,9 +470,9 @@ fn a_jump_inside_of_its_code_runs() {
 fn a_return_in_a_normal_loop_drops_what_the_function_has_made() {
     prints_and_gives(
         "fn f(k: u64) -> u64 uses { Console } {
-             let a = G { id: 1 };
+             let a = new G { id: 1 };
              for i in 0..4 {
-                 let b = G { id: 10 + i };
+                 let b = new G { id: 10 + i };
                  if i == k { return i; } if i == 0 { continue; } if i == 2 { break; }
              }
              a.id + 50

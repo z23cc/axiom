@@ -48,7 +48,7 @@ fn containers_cannot_keep_borrowed_storage() {
         "fn f(v: Vec) { let mut m = Map<u64, Vec>.new(); m.set(1, v); }",
         "table T { values: Vec } fn f(v: Vec) uses { T } { T.insert(v); }",
         "table T { values: Vec } fn f(v: Vec, k: Key<T>) uses { T } { T[k].values = v; }",
-        "struct B { values: Vec } fn f(v: Vec) { let b = B { values: v }; }",
+        "struct B { values: Vec } fn f(v: Vec) { let b = new B { values: v }; }",
         "fn f(v: Vec) { let rows: Vec<Vec> = [v]; }",
         "struct B { values: Vec } fn f(b: B) { let rows = [b]; }",
     ] {
@@ -78,7 +78,9 @@ fn a_function_cannot_give_away_the_default_of_a_map() {
             "MVS_MOVE_FROM_BORROW",
         ),
         (
-            format!("struct B {{ v: Vec }} fn f({map}) {{ let b = B {{ v: m.get_or(1, d) }}; }}"),
+            format!(
+                "struct B {{ v: Vec }} fn f({map}) {{ let b = new B {{ v: m.get_or(1, d) }}; }}"
+            ),
             "MVS_MOVE_FROM_BORROW",
         ),
     ] {
@@ -139,7 +141,7 @@ fn an_argument_cannot_change_what_an_argument_before_it_lends() {
     ] {
         let source = format!(
             "{CHANGES} fn main() -> u64 {{
-                let mut n = 1; let mut v = [1, 2]; let mut p = P {{ a: 1 }};
+                let mut n = 1; let mut v = [1, 2]; let mut p = new P {{ a: 1 }};
                 {call} + n + v.len() + p.a
             }}"
         );
@@ -163,7 +165,7 @@ fn arguments_can_read_what_a_call_changes_and_change_it_one_after_the_other() {
     ] {
         let source = format!(
             "{CHANGES} fn main() -> u64 {{
-                let mut n = 1; let mut v = [1, 2]; let mut p = P {{ a: 1 }}; {body}
+                let mut n = 1; let mut v = [1, 2]; let mut p = new P {{ a: 1 }}; {body}
             }}"
         );
         runs(&source, ENGINES, value);
@@ -177,10 +179,10 @@ fn a_function_can_change_copies_owned_values_and_mutable_arguments() {
           fn main() -> u64 { let v = [1, 2]; f(v); v.len() * 10 + v[0] }", "21"),
         ("struct C { n: u64 } impl C { fn bump(mut self) { self.n += 1; } }
           fn f(c: C) -> u64 { let mut d = c; d.bump(); d.n }
-          fn main() -> u64 { let c = C { n: 1 }; let r = f(c); c.n * 10 + r }", "12"),
+          fn main() -> u64 { let c = new C { n: 1 }; let r = f(c); c.n * 10 + r }", "12"),
         ("fn grow(mut v: Vec) { let mut w = v; w.push(1); }
           fn main() -> u64 { let mut v = [1]; grow(mut v); v.len() }", "2"),
-        ("struct B { v: Vec } fn own(take v: Vec) -> u64 { let mut b = B { v: v }; b.v.push(3); b.v.len() }
+        ("struct B { v: Vec } fn own(take v: Vec) -> u64 { let mut b = new B { v: v }; b.v.push(3); b.v.len() }
           fn main() -> u64 { let v = [1, 2]; own(take v) }", "3"),
     ] {
         runs(&format!("module demo\n{items}"), ENGINES, value);
@@ -195,7 +197,7 @@ fn nested_locals_copies_and_selected_closures_run_in_the_interpreter() {
           vs[0].push(3); let mut x = vs.get(0); x.push(4); for row in vs { let mut y = row; y.push(5); } vs[0].len() }", "5"),
         ("struct C { n: u64 } impl C { fn bump(mut self) { self.n += 1; } }
           fn f(cs: Vec<C>) { let mut c = cs[0]; c.bump(); }
-          fn main() -> u64 { let mut cs = Vec<C>.new(); cs.push(C { n: 1 }); f(cs); cs[0].n }", "1"),
+          fn main() -> u64 { let mut cs = Vec<C>.new(); cs.push(new C { n: 1 }); f(cs); cs[0].n }", "1"),
         ("fn main() -> u64 { let c = if true { |x| x + 1 } else { |x| x + 2 }; c(1) }", "2"),
         ("fn main() -> u64 { let c = match 3 { 3 => |x| x + 1, _ => |x| x + 2 }; c(1) }", "2"),
     ] {
@@ -213,14 +215,14 @@ fn callbacks_cannot_use_the_callers_effects_or_change_captures() {
         "v.filter(|x| Clock.now_ns() > x);",
         "v.fold(0, |a, x| Clock.now_ns());",
         "v.any(|x| Clock.now_ns() > x);",
-        "let o = Option<u64>.Some { value: 1 }; o.map(stamp);",
-        "let r = Result<u64, u64>.Ok { value: 1 }; r.map(|x| Clock.now_ns());",
-        "let r = Result<u64, u64>.Err { error: 1 }; r.map_err(|x| Clock.now_ns());",
+        "let o = new Option<u64>.Some { value: 1 }; o.map(stamp);",
+        "let r = new Result<u64, u64>.Ok { value: 1 }; r.map(|x| Clock.now_ns());",
+        "let r = new Result<u64, u64>.Err { error: 1 }; r.map_err(|x| Clock.now_ns());",
         "apply(stamp);",
         "apply(|x| Clock.now_ns());",
         "let g = |x| Clock.now_ns(); apply(g);",
         "let mut w = [0]; v.map(|x| if true { w.push(x); x } else { 0 });",
-        "let mut p = P { n: 0 }; v.map(|x| if true { p.n = x; x } else { 0 });",
+        "let mut p = new P { n: 0 }; v.map(|x| if true { p.n = x; x } else { 0 });",
         "let mut n = 0; apply(|x| if true { n = x; n } else { 0 });",
     ] {
         let items = format!("{helpers} fn f() uses {{ Clock }} {{ let v = [1, 2]; {body} }}");
@@ -284,7 +286,7 @@ fn callbacks_can_read_captures_and_use_declared_effects() {
         ("let f = |x| show(x); f(2)", "3"),
         ("let mut v = Vec.new(); let f = |x| v.push(x); f(1); f(2); v.len()", "2"),
         ("let n = 10; let v = [1, 2, 3]; v.filter(|x| x > 1).map(|x| x + n).fold(0, |a, x| a + x)", "25"),
-        ("let o = Option<u64>.Some { value: 3 }; o.map(inc).unwrap_or(0)", "4"),
+        ("let o = new Option<u64>.Some { value: 3 }; o.map(inc).unwrap_or(0)", "4"),
     ] {
         let source = format!("{helpers} fn main() -> u64 uses {{ Console }} {{ {body} }}");
         runs(&source, ENGINES, value);
@@ -333,22 +335,22 @@ fn a_handler_covers_calls_but_does_not_change_the_callback_type() {
 const GUARD: &str = "struct G { n: u64 }
     impl Drop for G { fn drop(self) uses { Console } { Console.print(self.n); } }
     impl G { fn read(self) -> u64 { self.n } }
-    fn mk() -> G { G { n: 3 } }";
+    fn mk() -> G { new G { n: 3 } }";
 
 #[test]
 fn dropping_a_temporary_requires_the_drop_effect() {
     let helpers = "fn read(g: G) -> u64 { g.n }
         struct Builder { n: u64 }
-        impl Builder { fn build(self) -> G { G { n: self.n } } }
-        fn start() -> Builder { Builder { n: 3 } }";
+        impl Builder { fn build(self) -> G { new G { n: self.n } } }
+        fn start() -> Builder { new Builder { n: 3 } }";
     for body in [
         "mk(); 0",
         "read(mk())",
         "mk().n",
         "mk().read()",
         "start().build().read()",
-        "G { n: 4 }; 0",
-        "read(G { n: 4 })",
+        "new G { n: 4 }; 0",
+        "read(new G { n: 4 })",
         "match mk() { let g => g.n }",
         "if mk().read() == 3 { 1 } else { 0 }",
         "let g = mk(); g.n",
@@ -358,8 +360,8 @@ fn dropping_a_temporary_requires_the_drop_effect() {
         assert!(error.contains("Console"), "{error}");
     }
     let items = format!(
-        "{GUARD} fn o() -> Option<G> {{ Option<G>.Some {{ value: mk() }} }}
-        fn f() -> Option<u64> {{ o()?; Option<u64>.Some {{ value: 1 }} }}"
+        "{GUARD} fn o() -> Option<G> {{ new Option<G>.Some {{ value: mk() }} }}
+        fn f() -> Option<u64> {{ o()?; new Option<u64>.Some {{ value: 1 }} }}"
     );
     rejects(&items, "UNDECLARED_EFFECT", "f");
     // The call itself requires Console. The transferred temporary incurs no second drop.
@@ -384,15 +386,15 @@ fn a_returned_temporary_is_owned_by_the_recipient() {
     for (items, body) in [
         ("fn f() -> G { mk() }", "let g = f(); g.n"),
         (
-            "fn f() -> G { if true { return mk(); } G { n: 1 } }",
+            "fn f() -> G { if true { return mk(); } new G { n: 1 } }",
             "let g = f(); g.n",
         ),
         (
-            "struct W { g: G } fn f() -> W { W { g: mk() } }",
+            "struct W { g: G } fn f() -> W { new W { g: mk() } }",
             "let w = f(); w.g.n",
         ),
         (
-            "fn f() -> Option<G> { Option<G>.Some { value: mk() } }",
+            "fn f() -> Option<G> { new Option<G>.Some { value: mk() } }",
             "match f() { Option<G>.Some as g => g.value.n, Option<G>.None => 0 }",
         ),
         (
@@ -400,13 +402,13 @@ fn a_returned_temporary_is_owned_by_the_recipient() {
             "let g = id(take mk()); g.n",
         ),
         (
-            "fn o() -> Option<G> { Option<G>.Some { value: mk() } }
-             fn f() -> Option<G> { Option<G>.Some { value: o()? } }",
+            "fn o() -> Option<G> { new Option<G>.Some { value: mk() } }
+             fn f() -> Option<G> { new Option<G>.Some { value: o()? } }",
             "match f() { Option<G>.Some as g => g.value.n, Option<G>.None => 0 }",
         ),
         (
-            "fn r() -> Result<u64, G> { Result<u64, G>.Err { error: mk() } }
-             fn f() -> Result<u64, G> { let v = r()?; Result<u64, G>.Ok { value: v } }",
+            "fn r() -> Result<u64, G> { new Result<u64, G>.Err { error: mk() } }
+             fn f() -> Result<u64, G> { let v = r()?; new Result<u64, G>.Ok { value: v } }",
             "match f() { Result<u64, G>.Ok as v => v.value, Result<u64, G>.Err as e => e.error.n }",
         ),
     ] {
@@ -519,12 +521,12 @@ fn user_table_methods_keep_their_own_signatures() {
         }
         fn half<T>(x: T) -> T { x / 2 }";
     runs(
-        &format!("{items} fn main() -> i64 {{ let t = Table {{ n: 4 }}; half(t.len()) }}"),
+        &format!("{items} fn main() -> i64 {{ let t = new Table {{ n: 4 }}; half(t.len()) }}"),
         ENGINES,
         "-3",
     );
     runs(
-        &format!("{items} fn main() -> u64 {{ let t = Table {{ n: 4 }}; t.insert(2, 5) }}"),
+        &format!("{items} fn main() -> u64 {{ let t = new Table {{ n: 4 }}; t.insert(2, 5) }}"),
         ENGINES,
         "11",
     );
@@ -595,7 +597,7 @@ fn callback_results_are_inferred_in_dependency_order() {
         ),
         (
             "struct P { n: u64 } fn go<A>(g: fn(A) -> u64, f: fn(u64) -> A) -> u64 { g(f(1)) }",
-            "go(|p| p.n, |x| P { n: x + 3 })",
+            "go(|p| p.n, |x| new P { n: x + 3 })",
             "4",
         ),
     ] {
@@ -647,13 +649,13 @@ fn a_projected_field_determines_the_callback_result_type() {
         ("u64", "Str.len(ap(p, |q| q.s))", "3"),
         (
             "u64",
-            r#"let o = Option<P>.Some { value: p }; Str.len(o.map(|q| q.s).unwrap_or(""))"#,
+            r#"let o = new Option<P>.Some { value: p }; Str.len(o.map(|q| q.s).unwrap_or(""))"#,
             "3",
         ),
     ] {
         let source = format!(
             r#"{items}
-            fn main() -> {ty} {{ let p = P {{ n: -6, s: "abc" }}; {body} }}"#
+            fn main() -> {ty} {{ let p = new P {{ n: -6, s: "abc" }}; {body} }}"#
         );
         runs(&source, ENGINES, value);
     }
@@ -922,7 +924,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
         ),
         (
             "struct B { v: Vec }",
-            "let b = B { v: m.values() }; b.v.len()",
+            "let b = new B { v: m.values() }; b.v.len()",
             "2",
         ),
         (
@@ -943,7 +945,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
     let field = "module demo
         struct S { m: Map }
         fn f(s: S) -> u64 { let mut v = s.m.values(); v.reverse(); v.sum() }
-        fn main() -> u64 { let mut m = Map.new(); m.set(1, 7); m.set(2, 3); f(S { m: m }) }";
+        fn main() -> u64 { let mut m = Map.new(); m.set(1, 7); m.set(2, 3); f(new S { m: m }) }";
     runs(field, ENGINES, "10");
     // The JIT cannot lower Vec<Vec>.new or prove the block in this precondition.
     for function in [
@@ -959,7 +961,7 @@ fn map_values_copy_plain_elements_but_not_nested_containers() {
 fn generic_drop_effects_follow_only_owned_type_arguments() {
     for (items, body, value) in [
         (
-            "fn option() -> Option<G> { Option<G>.Some { value: mk() } }
+            "fn option() -> Option<G> { new Option<G>.Some { value: mk() } }
              fn f(o: Option<G>) -> u64 { o.map(|g| g.n).unwrap_or(0) }",
             "let o = option(); f(o) + f(o)",
             "6",
@@ -1033,14 +1035,14 @@ fn mutable_receivers_can_read_values_but_not_share_containers_with_arguments() {
         (&format!("{branch} {matched}"), "8"),
     ] {
         let source =
-            format!("{counter} fn main() -> u64 {{ let mut b = B {{ n: 2 }}; {calls} b.n }}");
+            format!("{counter} fn main() -> u64 {{ let mut b = new B {{ n: 2 }}; {calls} b.n }}");
         runs(&source, ENGINES, value);
     }
     let text = r#"module demo
         struct B { s: str, n: u64 }
         impl B { fn add(mut self, x: str) { self.n += Str.len(x); } }
         fn main() -> u64 {
-            let mut b = B { s: "abc", n: 2 };
+            let mut b = new B { s: "abc", n: 2 };
             b.add(b.s); b.add(if b.n > 1 { b.s } else { "" }); b.n
         }"#;
     runs(text, ENGINES, "8");
@@ -1048,7 +1050,7 @@ fn mutable_receivers_can_read_values_but_not_share_containers_with_arguments() {
         struct B { v: Vec }
         impl B { fn add(mut self, x: Vec) { self.v.push(x.len()); } }
         fn main() -> u64 {
-            let mut b = B { v: [1] }; b.add(if b.v.len() > 0 { b.v } else { [2] }); b.v.len()
+            let mut b = new B { v: [1] }; b.add(if b.v.len() > 0 { b.v } else { [2] }); b.v.len()
         }";
     let out = refused(shared, "MVS_ALIASING_VIOLATION");
     assert!(out.contains("main — mutable aliasing violation"), "{out}");

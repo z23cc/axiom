@@ -33,7 +33,7 @@ pub(super) struct Use {
     pub start: usize,
     pub end: usize,
     pub meaning: Option<Meaning>,
-    /// `x` in `P { x }`: the label and the variable.
+    /// `x` in `new P { x }`: the label and the variable.
     shorthand: bool,
 }
 

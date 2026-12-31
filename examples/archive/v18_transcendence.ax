@@ -48,7 +48,7 @@ fn main() -> u64
 {
     // 1. Compile-time constant folding + zero-cost static trait dispatch
     let ct: u64 = comptime(fib(16)); // 987
-    let sc = Score { base: 30, bonus: 12 };
+    let sc = new Score { base: 30, bonus: 12 };
     let trait_val: u64 = sc.total(); // 42
 
     // 2. Match variable binding + `if` guards

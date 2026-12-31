@@ -142,7 +142,7 @@ fn a_new_precondition_is_met_by_every_caller() {
         format!(
             "{part} {low} struct A {{ x: u64 }}
              impl A {{ fn go(self) -> u64 {{ part(false, self.x) }} }}
-             fn main() -> u64 {{ let a = A {{ x: 0 }}; a.go() }}"
+             fn main() -> u64 {{ let a = new A {{ x: 0 }}; a.go() }}"
         ),
         format!(
             "{part} {low} fn main() -> u64 {{ 1 }}
@@ -151,11 +151,11 @@ fn a_new_precondition_is_met_by_every_caller() {
         // Only a proof reads the measure. It has braces of its own around a call and before one.
         format!(
             "{part} {low} struct Boxed {{ v: u64 }}
-             fn main() -> u64 {{ let mut i = 0; while i < 3 decreases {{ Boxed {{ v: 9 + part(false, 0) }}.v - i }} {{ i += 1; }} i }}"
+             fn main() -> u64 {{ let mut i = 0; while i < 3 decreases {{ new Boxed {{ v: 9 + part(false, 0) }}.v - i }} {{ i += 1; }} i }}"
         ),
         format!(
             "{part} {low} struct Boxed {{ v: u64 }}
-             fn main() -> u64 {{ let mut i = 0; while i < 3 decreases {{ Boxed {{ v: 9 }}.v + part(false, 0) - i }} {{ i += 1; }} i }}"
+             fn main() -> u64 {{ let mut i = 0; while i < 3 decreases {{ new Boxed {{ v: 9 }}.v + part(false, 0) - i }} {{ i += 1; }} i }}"
         ),
         format!(
             "{part} {low} fn apply(f: fn(bool, u64) -> u64, x: u64) -> u64 {{ f(false, x) }}

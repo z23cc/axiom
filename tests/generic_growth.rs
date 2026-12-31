@@ -88,7 +88,7 @@ fn endless_growth_points_to_the_field_or_method() {
             (
                 "struct Box<T> { v: T }
                  impl<T> Box<T> {
-                     fn wrap(self) -> Box<Box<T>> { Box<Box<T>> { v: self } }
+                     fn wrap(self) -> Box<Box<T>> { new Box<Box<T>> { v: self } }
                  }",
                 4,
                 "method `wrap`",
@@ -149,7 +149,7 @@ fn growth_checks_follow_the_last_place_of_a_type_parameter() {
              impl<T> Duo<T, T> {
                  fn f(self) -> u64 { let z: Vec<Duo<Vec<T>, u64>> = Vec.new(); 1 }
              }
-             fn main() -> u64 { let d = Duo<u64,u64>{x: 1, y: 2}; d.f() }";
+             fn main() -> u64 { let d = new Duo<u64,u64>{x: 1, y: 2}; d.f() }";
         let m = parse_module(source).unwrap();
         let check = check_module(&m);
         assert!(!check.has_errors(), "{source}\n{check:?}");
@@ -246,33 +246,33 @@ fn growing_calls_in_generic_struct_modules_are_rejected() {
     for source in [
         "module m
          struct Box<T> { v: T }
-         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { g(Box<T> { v: x }, n - 1) } }
+         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { g(new Box<T> { v: x }, n - 1) } }
          fn g<U>(x: U, n: u64) -> u64 { if n == 0 { 0 } else { f(x, n - 1) } }
          fn main() -> u64 { f(1, 3) }",
         "module m
          struct Box<T> { v: T }
          struct Opt<T> { v: T }
-         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let a = Box<T> { v: x }; let b = Vec<T>.new(); f(a, n - 1) + f(b, n - 1) } }
+         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let a = new Box<T> { v: x }; let b = Vec<T>.new(); f(a, n - 1) + f(b, n - 1) } }
          fn main() -> u64 { f(1, 3) }",
         r#"module m
          struct Box<T> { v: T }
-         fn f<A, B, C>(a: A, b: B, c: C, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, n - 1) + f(b, c, a, n - 1) + f(Box<A> { v: a }, b, c, n - 1) } }
+         fn f<A, B, C>(a: A, b: B, c: C, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, n - 1) + f(b, c, a, n - 1) + f(new Box<A> { v: a }, b, c, n - 1) } }
          fn main() -> u64 { f(1, "a", true, 3) }"#,
         "module m
          struct Duo<A, B> { a: A, b: B }
-         fn f<T>(x: T, y: T, n: u64) -> u64 { if n == 0 { 0 } else { f(Duo<T, T> { a: x, b: y }, Duo<T, T> { a: x, b: y }, n - 1) } }
+         fn f<T>(x: T, y: T, n: u64) -> u64 { if n == 0 { 0 } else { f(new Duo<T, T> { a: x, b: y }, new Duo<T, T> { a: x, b: y }, n - 1) } }
          fn main() -> u64 { f(1, 2, 3) }",
         r#"module m
          struct Box<T> { v: T }
-         fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, d, e, n - 1) + f(b, c, d, e, a, n - 1) + f(Box<A> { v: a }, b, c, d, e, n - 1) } }
+         fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, d, e, n - 1) + f(b, c, d, e, a, n - 1) + f(new Box<A> { v: a }, b, c, d, e, n - 1) } }
          fn main() -> u64 { f(1, "a", true, 1.5, Vec<str>.new(), 3) }"#,
         "module m
          struct Box<T> { v: T }
          struct Two<A, B> { a: A, b: B }
          fn div<T>(v: T, c: T) -> T { v / c }
-         fn f0<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 2) } else { f1(taint(a), b, y + (4), n - 1) + f2([a], b, y + (9), n - 1) + f2(Box<B> { v: b }, taint([a]), y + (3), n - 1) } }
-         fn f1<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 3) } else { f0(Box<B> { v: b }, a, y + (7), n - 1) } }
-         fn f2<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 5) } else { f2([b], Two<A, u64> { a: a, b: 1 }, y + (-3), n - 1) + f0(taint([b]), taint([a]), y + (-2), n - 1) + f2(Two<B, u64> { a: b, b: 1 }, taint([a]), y + (4), n - 1) } }
+         fn f0<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 2) } else { f1(taint(a), b, y + (4), n - 1) + f2([a], b, y + (9), n - 1) + f2(new Box<B> { v: b }, taint([a]), y + (3), n - 1) } }
+         fn f1<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 3) } else { f0(new Box<B> { v: b }, a, y + (7), n - 1) } }
+         fn f2<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 5) } else { f2([b], new Two<A, u64> { a: a, b: 1 }, y + (-3), n - 1) + f0(taint([b]), taint([a]), y + (-2), n - 1) + f2(new Two<B, u64> { a: b, b: 1 }, taint([a]), y + (4), n - 1) } }
          fn main() -> i64 { f0(1, true, 24, 5) }",
     ] {
         let (out, _) = cli(source, &["check"], 2);
@@ -288,7 +288,7 @@ fn other_copies_of_a_function_with_an_endless_call_are_still_checked() {
             let y = x;
             if n == 0 { 0 } else {
                 let v: Vec<T> = Vec<T>.new();
-                f(v, n - 1) + f(S { v: Vec.new() }, n - 1)
+                f(v, n - 1) + f(new S { v: Vec.new() }, n - 1)
             }
         }
         fn main() -> u64 { f(1, 2) }";
@@ -317,12 +317,12 @@ fn growing_calls_can_run_without_native_specialization() {
     for (source, value) in [
         (r#"module m
           struct Box<T> { v: T }
-          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { f(Box<u64> { v: 1 }, n - 1) } }
+          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { f(new Box<u64> { v: 1 }, n - 1) } }
           fn s<A, B>(a: A, b: B, n: u64) -> u64 { if n == 0 { 7 } else { s(b, a, n - 1) } }
           fn main() -> u64 { f("a", 3) + s(1, "x", 3) }"#, 7),
         ("module m
           struct Box<T> { v: T }
-          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { f(Box<T> { v: x }, n - 1) } }
+          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { f(new Box<T> { v: x }, n - 1) } }
           fn main() -> u64 { 5 }", 5),
         (r#"module m
           struct Box<T> { v: T }

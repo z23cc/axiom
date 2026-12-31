@@ -32,10 +32,10 @@ const TYPES: &[[&str; 3]] = &[
         "if n == 0 { None } else { Some(row(n)) }",
         "match x { None => 0, Some(v) => v.len() }",
     ],
-    ["Bag", "Bag { row: row(n), n: n }", "x.row.len()"],
+    ["Bag", "new Bag { row: row(n), n: n }", "x.row.len()"],
     [
         "Item",
-        "if n == 0 { Item.One } else { Item.Many { row: row(n) } }",
+        "if n == 0 { Item.One } else { new Item.Many { row: row(n) } }",
         "match x { Item.One => 0, Item.Many(m) => m.row.len() }",
     ],
 ];
@@ -150,7 +150,7 @@ struct Res {{ id: u64 }}
 impl Drop for Res {{ fn drop(self) uses {{ Log }} {{ Log.insert(self.id); }} }}
 struct Pair {{ a: Res, b: Res }}
 struct Shelf {{ m: Map<u64, Res>, k: u64 }}
-fn res(n: u64) -> Res {{ Res {{ id: n }} }}
+fn res(n: u64) -> Res {{ new Res {{ id: n }} }}
 fn turn() uses {{ Log, Task }} {{ {body} }}
 fn main() -> u64 uses {{ Log, Task }} {{
     turn(); let mut order = 0; for i in 0..Log.len() {{ order = order * 10 + Log[i].n; }} order
@@ -175,8 +175,8 @@ fn a_drop_of_the_program_runs_once_for_each_value() {
         (format!("{map} let r = res(1); if m.len() == 0 {{ m.set(1, r); }} Log.insert(9);"), 91),
         // The first of two names is not the end.
         (format!("{map} m.set(1, res(1)); if m.len() == 1 {{ let n = m; }} Log.insert(9);"), 91),
-        ("let mut s = Shelf { m: Map<u64, Res>.new(), k: 1 }; s.m.set(1, res(1)); s.m.set(1, res(2)); Log.insert(9);".into(), 192),
-        ("let mut m = Map<u64, Pair>.new(); m.set(1, Pair { a: res(1), b: res(2) }); Log.insert(9);".into(), 912),
+        ("let mut s = new Shelf { m: Map<u64, Res>.new(), k: 1 }; s.m.set(1, res(1)); s.m.set(1, res(2)); Log.insert(9);".into(), 192),
+        ("let mut m = Map<u64, Pair>.new(); m.set(1, new Pair { a: res(1), b: res(2) }); Log.insert(9);".into(), 912),
         (format!("{channel} c.send(res(1)); c.send(res(2)); c.send(res(3)); let r = c.recv(); Log.insert(9);"), 9123),
         (format!("{channel} for i in 1..4 {{ c.send(res(i)); }} Log.insert(9);"), 9123),
         // The last of the tasks and the function that have a channel drops what is left.

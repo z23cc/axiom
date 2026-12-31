@@ -14,7 +14,7 @@ struct Transition { state: State, event: Option<Event> }
 struct LedgerError { code: u64 }
 
 fn initial(left: u64, right: u64) -> State {
-    State { left, right, last_id: 0, last_from: 0, last_amount: 0 }
+    new State { left, right, last_id: 0, last_from: 0, last_amount: 0 }
 }
 
 fn debit(balance: u64, amount: u64) -> u64
@@ -32,7 +32,7 @@ fn credit(balance: u64, amount: u64) -> u64
 }
 
 fn reject(code: u64) -> Result<Transition, LedgerError> {
-    Err(LedgerError { code })
+    Err(new LedgerError { code })
 }
 
 fn apply(state: State, command: Command) -> Result<Transition, LedgerError>
@@ -75,7 +75,7 @@ fn apply(state: State, command: Command) -> Result<Transition, LedgerError>
         if command.from != state.last_from || command.amount != state.last_amount {
             return reject(2);
         }
-        return Ok(Transition { state, event: None });
+        return Ok(new Transition { state, event: None });
     }
     if command.from > 1 { return reject(3); }
     if command.amount == 0 { return reject(4); }
@@ -88,13 +88,13 @@ fn apply(state: State, command: Command) -> Result<Transition, LedgerError>
     let remaining = debit(source, command.amount);
     let received = credit(destination, command.amount);
 
-    let next = State {
+    let next = new State {
         left: if forward { remaining } else { received },
         right: if forward { received } else { remaining },
         last_id: command.id,
         last_from: command.from,
         last_amount: command.amount,
     };
-    let event = Event { id: command.id, from: command.from, amount: command.amount };
-    Ok(Transition { state: next, event: Some(event) })
+    let event = new Event { id: command.id, from: command.from, amount: command.amount };
+    Ok(new Transition { state: next, event: Some(event) })
 }

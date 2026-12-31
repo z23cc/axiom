@@ -20,7 +20,7 @@ pub struct BoundCheckObligation {
 const MAX_TYPE_NESTING: usize = 32;
 
 /// A call that needs a larger copy of a generic function every time, as in
-/// `fn f<T>(x: T) { f(Box<T> { v: x }) }`.
+/// `fn f<T>(x: T) { f(new Box<T> { v: x }) }`.
 #[derive(Clone)]
 pub struct EndlessCall {
     /// The generic function with the call.

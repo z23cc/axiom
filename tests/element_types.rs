@@ -45,7 +45,7 @@ fn an_untyped_vector_holds_only_words() {
         (r#""abc""#, "str"),
         ("2.5", "f64"),
         (r#"f"{1}""#, "str"),
-        ("P { n: 1, m: 2 }", "P"),
+        ("new P { n: 1, m: 2 }", "P"),
         ("E.B", "E"),
         ("[1.5]", "Vec<f64>"),
     ] {
@@ -65,7 +65,7 @@ fn an_untyped_vector_holds_only_words() {
         r#"let mut v = [1, 2]; v.set(0, "a"); v[0]"#,
         r#"let mut v = [1, 2]; v[0] = "a"; v[0]"#,
         r#"let v = [1, 2]; if v.contains("a") { 1 } else { 0 }"#,
-        r#"let mut h = H { v: Vec.new(), w: Vec<str>.new() }; h.v.push("a"); h.v.len()"#,
+        r#"let mut h = new H { v: Vec.new(), w: Vec<str>.new() }; h.v.push("a"); h.v.len()"#,
         "let c = Channel.new(); let mut v = Vec.new(); v.push(c); v.len()",
     ] {
         let out = refused(&main_of(body), "TYPE_MISMATCH");
@@ -123,17 +123,17 @@ fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
             "Vec<str>",
             "let n = 2; texts(match n { 2 => [5], _ => [\"a\"] })",
         ),
-        ("Vec<str>", "let p = P { x: 1 }; p.first([5])"),
+        ("Vec<str>", "let p = new P { x: 1 }; p.first([5])"),
         ("Vec<str>", "let mut v = [\"a\"]; v = [5]; v[0].len()"),
         ("Vec<str>", "let v: Vec<str> = [5, 6]; v[1].len()"),
         ("Vec<str>", "let v = [\"abc\", 5]; v[1].len()"),
         (
             "Vec<str>",
-            "let h = H { w: [5], f: [1.5] }; h.w.get(0).len()",
+            "let h = new H { w: [5], f: [1.5] }; h.w.get(0).len()",
         ),
         (
             "Vec<str>",
-            "match E.A { w: [5] } { E.A(a) => a.w.get(0).len(), _ => 0 }",
+            "match new E.A { w: [5] } { E.A(a) => a.w.get(0).len(), _ => 0 }",
         ),
         (
             "Vec<str>",
@@ -154,10 +154,13 @@ fn each_element_of_a_literal_fits_into_the_vector_of_its_place() {
             "let s: Secret<owner, u64> = secret(5); let v = [1, s]; v.len()",
         ),
         ("Vec<P>", "points([5])"),
-        ("Vec<P>", "let v = [P { x: 1 }, Q { y: \"a\" }]; v[1].x"),
+        (
+            "Vec<P>",
+            "let v = [new P { x: 1 }, new Q { y: \"a\" }]; v[1].x",
+        ),
         (
             "Vec<Q>",
-            "let v = [Q { y: \"a\" }, P { x: 1 }]; v[1].y.len()",
+            "let v = [new Q { y: \"a\" }, new P { x: 1 }]; v[1].y.len()",
         ),
         ("Vec<bool>", "let v = [true, 5]; v.len()"),
         ("Vec<bool>", "let v = [true, \"a\"]; v.len()"),
@@ -193,8 +196,8 @@ fn a_literal_has_the_type_of_its_place_on_every_engine() {
             ("let n: Name = \"ab\"; let v = [n, \"c\"]; v[0].len() * 10 + v[1].len()", 21),
             ("let n: u64 = 7; if signed([n, -2]) == 5 { 1 } else { 0 }", 1),
             ("let n: u64 = 7; let v: Vec<i64> = [n, -2]; if v[0] + v[1] == 5 { 1 } else { 0 }", 1),
-            ("let v = [P { x: 1 }, P { x: 7 }]; v[1].x", 7),
-            ("let h = H { w: [\"ab\"], f: [1, 2] }; if h.f.get(1) == 2.0 { h.w.get(0).len() } else { 0 }", 2),
+            ("let v = [new P { x: 1 }, new P { x: 7 }]; v[1].x", 7),
+            ("let h = new H { w: [\"ab\"], f: [1, 2] }; if h.f.get(1) == 2.0 { h.w.get(0).len() } else { 0 }", 2),
         ],
     );
     // Only the interpreter runs a vector of vectors.
@@ -238,7 +241,7 @@ fn a_vector_of_bools_holds_bools_on_every_engine() {
             ("if second([false, true]) { 1 } else { 0 }", 1),
             ("let mut v = [true, false]; v[1] = v[0]; v.set(0, 1 > 2); if v[1] == true && v[0] == false { v.len() } else { 0 }", 2),
             ("let mut n = 0; for b in [true, false, true] { if b { n += 1; } } n", 2),
-            ("let e = E.F { f: [true] }; match e { E.F(a) => if a.f.get(0) { 5 } else { 6 }, _ => 0 }", 5),
+            ("let e = new E.F { f: [true] }; match e { E.F(a) => if a.f.get(0) { 5 } else { 6 }, _ => 0 }", 5),
         ],
     );
 }
@@ -255,7 +258,7 @@ fn a_typed_vector_holds_only_its_type() {
         ),
         (
             "Vec<str>",
-            "let mut h = H { v: Vec.new(), w: Vec<str>.new() }; h.w.push(5); 1",
+            "let mut h = new H { v: Vec.new(), w: Vec<str>.new() }; h.w.push(5); 1",
         ),
         (
             "Vec<f64>",
@@ -387,7 +390,7 @@ fn an_element_has_the_type_that_the_program_declares() {
             "1",
         ),
         (
-            "let mut v = Vec<P>.new(); v.push(P { n: 10, m: 2 });
+            "let mut v = Vec<P>.new(); v.push(new P { n: 10, m: 2 });
              let mut p = v[0]; p.n += 5; v.set(0, p); v[0].n"
                 .to_string(),
             "15",
@@ -428,7 +431,7 @@ fn every_vector_checks_its_index() {
         ("i64", "-1", "Vec"),
         ("f64", "1.5", "Vec"),
         ("str", r#""a""#, "Vec"),
-        ("P", "P { n: 1, m: 2 }", "Vec"),
+        ("P", "new P { n: 1, m: 2 }", "Vec"),
         ("u8", "1", "Vec<u8>"),
         ("f32", "1.5", "Vec<f32>"),
     ] {
@@ -544,7 +547,7 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
         ),
         (
             "Vec",
-            "let mut v = Vec.new(); let g = |x| v.push(x); g(P { n: 1, m: 2 }); v.len()",
+            "let mut v = Vec.new(); let g = |x| v.push(x); g(new P { n: 1, m: 2 }); v.len()",
         ),
         (
             "Vec",

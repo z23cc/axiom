@@ -20,7 +20,7 @@ fn explicit_option_keeps_the_payload_and_guard_after_a_join() {
     check(
         "pure module limits
          fn f(x: u64) -> u64 ensures |r| { if x > 10 { r == 10 } else { r == x } } {
-             let n = if x == 0 { Option<u64>.None } else { Option<u64>.Some { value: x } };
+             let n = if x == 0 { Option<u64>.None } else { new Option<u64>.Some { value: x } };
              match n {
                  Option<u64>.Some as s if s.value > 10 => 10,
                  Option<u64>.Some as s => s.value,
@@ -123,8 +123,8 @@ fn nested_records_keep_same_named_payloads_distinct() {
          struct Row { detail: Detail }
          enum Update { Added { data: Row }, Removed { data: Row } }
          fn f(add: bool) -> u64 ensures |r| { if add { r == 3 } else { r == 5 } } {
-             let change = if add { Update.Added { data: Row { detail: Detail { value: 3 } } } }
-                          else { Update.Removed { data: Row { detail: Detail { value: 5 } } } };
+             let change = if add { new Update.Added { data: new Row { detail: new Detail { value: 3 } } } }
+                          else { new Update.Removed { data: new Row { detail: new Detail { value: 5 } } } };
              match change { Update.Added(p) => p.data.detail.value, Update.Removed(p) => p.data.detail.value }
          }",
         "f",
@@ -162,9 +162,9 @@ fn ledger_contract_rejects_reapplying_a_retry() {
 #[test]
 fn binary_search_contract_rejects_a_past_the_end_hit() {
     let source = include_str!("../src/stdlib/std_collections.ax");
-    let hit = "Option<u64>.Some { value: lo }";
+    let hit = "new Option<u64>.Some { value: lo }";
     assert_eq!(source.matches(hit).count(), 1);
-    let broken = source.replace(hit, "Option<u64>.Some { value: values.len() }");
+    let broken = source.replace(hit, "new Option<u64>.Some { value: values.len() }");
     check(&broken, "binary_search", ProofFailed);
 }
 

@@ -367,8 +367,8 @@ fn json_leaves_the_names_of_structs_to_the_program() {
         struct JsonUtf8 { len: u64 }
         struct _Priv { n: u64 }
         fn main() -> u64 {
-            let u = JsonUtf8 { len: 40 };
-            let p = _Priv { n: 2 };
+            let u = new JsonUtf8 { len: 40 };
+            let p = new _Priv { n: 2 };
             let o = JsonObj.parse("{\"a\":1}");
             if o.is_valid() { u.len + p.n } else { 99 }
         }"#,

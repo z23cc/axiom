@@ -6,7 +6,7 @@ pub struct U64Set {
 
 impl U64Set {
     pub fn new() -> U64Set {
-        U64Set { keys: Map<u64, u64>.new() }
+        new U64Set { keys: Map<u64, u64>.new() }
     }
 
     pub fn len(self) -> u64 {
@@ -34,7 +34,7 @@ pub struct StrSet {
 
 impl StrSet {
     pub fn new() -> StrSet {
-        StrSet { keys: Map<str, u64>.new() }
+        new StrSet { keys: Map<str, u64>.new() }
     }
 
     pub fn len(self) -> u64 {
@@ -64,7 +64,7 @@ pub struct Deque {
 
 impl Deque {
     pub fn new() -> Deque {
-        Deque { slots: [0, 0, 0, 0], head: 0, count: 0 }
+        new Deque { slots: [0, 0, 0, 0], head: 0, count: 0 }
     }
 
     pub fn len(self) -> u64 {
@@ -103,14 +103,14 @@ impl Deque {
         let x = self.slots.get(self.head);
         self.head = (self.head + 1) % self.slots.len();
         self.count = self.count - 1;
-        Option<u64>.Some { value: x }
+        new Option<u64>.Some { value: x }
     }
 
     pub fn pop_back(mut self) -> Option<u64> {
         if self.count == 0 { return Option<u64>.None; }
         self.count = self.count - 1;
         let i = (self.head + self.count) % self.slots.len();
-        Option<u64>.Some { value: self.slots.get(i) }
+        new Option<u64>.Some { value: self.slots.get(i) }
     }
 }
 
@@ -120,7 +120,7 @@ pub struct MinHeap {
 
 impl MinHeap {
     pub fn new() -> MinHeap {
-        MinHeap { data: Vec<u64>.new() }
+        new MinHeap { data: Vec<u64>.new() }
     }
 
     pub fn len(self) -> u64 {
@@ -129,7 +129,7 @@ impl MinHeap {
 
     pub fn peek(self) -> Option<u64> {
         if self.data.len() == 0 { return Option<u64>.None; }
-        Option<u64>.Some { value: self.data.get(0) }
+        new Option<u64>.Some { value: self.data.get(0) }
     }
 
     pub fn push(mut self, x: u64) -> unit {
@@ -164,7 +164,7 @@ impl MinHeap {
             i = child;
         }
         if n > 0 { self.data.set(i, last); }
-        Option<u64>.Some { value: root }
+        new Option<u64>.Some { value: root }
     }
 }
 
@@ -193,7 +193,7 @@ pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64>
         }
     }
     if lo < values.len() {
-        if values.get(lo) == key { return Option<u64>.Some { value: lo }; }
+        if values.get(lo) == key { return new Option<u64>.Some { value: lo }; }
     }
     Option<u64>.None
 }

@@ -92,7 +92,7 @@ class ReplayTests(unittest.TestCase):
             "signature": "fn solve(b: Bucket) -> u64",
             "requires": "b.tokens > 0",
             "ensures": "r == b.tokens - 1",
-            "cases": [{"call": "solve(Bucket { tokens: 8 })", "expected": 7}],
+            "cases": [{"call": "solve(new Bucket { tokens: 8 })", "expected": 7}],
         }
         driver.validate_task(task)
         calls = []
@@ -116,7 +116,7 @@ class ReplayTests(unittest.TestCase):
             row = driver.replay("axiom", task, "b.tokens")
         header = "pure module sample struct Bucket { tokens: u64 } fn solve(b: Bucket) -> u64 "
         check = header + "requires { b.tokens > 0 } ensures |r| { r == b.tokens - 1 } { b.tokens }"
-        run = header + "{ b.tokens } fn main() -> u64 { solve(Bucket { tokens: 8 }) }"
+        run = header + "{ b.tokens } fn main() -> u64 { solve(new Bucket { tokens: 8 }) }"
         self.assertEqual(calls, [
             ("check", ("--json",), check.split()),
             ("run", (), run.split()),

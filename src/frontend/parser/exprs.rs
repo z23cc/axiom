@@ -125,20 +125,15 @@ impl Parser {
                         _ => {}
                     }
                 }
-                // Check VariantLit: `Payment.Settled { ... }` or unit enum variant `Shape.Empty`
+                // Only a unit variant can be constructed without new.
                 if let Expr::Var(ref base_name, bspan) = expr {
                     let upper_field = field.starts_with(char::is_uppercase);
                     if is_type_name(base_name) && upper_field && !self.check(&TokenKind::LParen) {
-                        let fields =
-                            if self.check(&TokenKind::LBrace) && self.looks_like_struct_lit() {
-                                self.parse_struct_field_inits()?
-                            } else {
-                                Vec::new()
-                            };
+                        self.reject_implicit_constructor(bspan)?;
                         expr = Expr::VariantLit {
                             typestate: base_name.clone(),
                             variant: field,
-                            fields,
+                            fields: Vec::new(),
                             span: bspan,
                         };
                         continue;
@@ -552,21 +547,8 @@ impl Parser {
                         span: tok.span,
                     });
                 }
-                // Map literal: `Map { k0: v0, ... }` or `Map<K, V> { k0: v0, ... }`
-                if (name == "Map" || name.starts_with("Map<"))
-                    && self.check(&TokenKind::LBrace)
-                    && (!self.no_struct_lit || matches!(self.peek_n(2).kind, TokenKind::Colon))
-                {
-                    return self.parse_map_lit(name, tok.span);
-                }
-                // Struct literal: CapitalizedIdent { field: val, ... } or Pair<u64, f64> { ... }
-                if self.check(&TokenKind::LBrace) && is_upper_head && self.looks_like_struct_lit() {
-                    let fields = self.parse_struct_field_inits()?;
-                    return Ok(Expr::StructLit {
-                        name,
-                        fields,
-                        span: tok.span,
-                    });
+                if is_upper_head {
+                    self.reject_implicit_constructor(tok.span)?;
                 }
                 Ok(Expr::Var(name, tok.span))
             }
@@ -577,22 +559,23 @@ impl Parser {
         }
     }
 
-    pub(super) fn looks_like_struct_lit(&self) -> bool {
-        match (&self.peek_n(1).kind, &self.peek_n(2).kind) {
-            // `{ ident: ... }` and `{ ident, ... }` can never start a block body.
-            (TokenKind::Ident(_), TokenKind::Colon | TokenKind::Comma) => true,
-            // Only consume the braces when the continuation cannot start a new statement.
-            (TokenKind::Ident(_), TokenKind::RBrace) => {
-                let next = &self.peek_n(3).kind;
-                !self.no_struct_lit
-                    || matches!(next, TokenKind::LBrace | TokenKind::Dot)
-                    || (binary_op(next).is_some()
-                        && !matches!(next, TokenKind::Minus | TokenKind::Pipe | TokenKind::OrOr))
-            }
-            // An empty match can itself be the scrutinee of an outer match.
-            (TokenKind::RBrace, _) => !self.no_struct_lit,
-            _ => false,
+    fn reject_implicit_constructor(&self, span: Span) -> Result<(), ParseError> {
+        // A header may end in a variable or unit variant followed by its body.
+        // A field label, however, cannot start a body.
+        if self.check(&TokenKind::LBrace)
+            && (!self.no_struct_lit
+                || matches!(
+                    (&self.peek_n(1).kind, &self.peek_n(2).kind),
+                    (TokenKind::Ident(_), TokenKind::Colon | TokenKind::Comma)
+                ))
+        {
+            return Err(ParseError {
+                message: "value constructors require 'new' before the type, e.g. new Point { x }"
+                    .into(),
+                span,
+            });
         }
+        Ok(())
     }
 
     pub(super) fn parse_map_lit(

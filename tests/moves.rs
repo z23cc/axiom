@@ -11,7 +11,7 @@ const HEAD: &str = r#"module m
 struct H { v: Vec }
 enum Q { A { v: Vec }, B }
 fn mk(n: u64) -> Vec { [n, n + 1] }
-fn mkq(n: u64) -> Q { Q.A { v: mk(n) } }
+fn mkq(n: u64) -> Q { new Q.A { v: mk(n) } }
 fn eat(take v: Vec) -> u64 { v.len() }
 fn eatq(take q: Q) -> u64 { 1 }
 "#;
@@ -50,7 +50,7 @@ fn another_name_for_a_moved_container_cannot_be_used() {
         "let v = mk(1); let w = v; let x = v; eat(take w); x[0]",
         "let v = mk(1); let w = v; let x = w; eat(take v); x[0]",
         "let v = mk(1); let mut w = mk(5); w = v; eat(take v); w[0]",
-        "let v = mk(1); let w = v; let h = H { v: v }; w[0]",
+        "let v = mk(1); let w = v; let h = new H { v: v }; w[0]",
         "let v = mk(1); let w = v; if w[0] == 1 { eat(take v); } w[0]",
         "let v = mk(1); let mut w = mk(5); if v[0] == 1 { w = v; } eat(take v); w[0]",
         "let v = mk(1); let mut w = mk(5); if v[0] == 1 { w = v; } else { w = mk(3); } eat(take w); v[0]",
@@ -226,10 +226,10 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
         ("", "eat(take SRC)"),
         ("return SRC;", "out().first()"),
         ("SRC", "out().first()"),
-        ("", "let h = H { f: SRC }; h.f.first()"),
+        ("", "let h = new H { f: SRC }; h.f.first()"),
         (
             "",
-            "match E.A { f: SRC } { E.A(x) => x.f.first(), E.B => 0 }",
+            "match new E.A { f: SRC } { E.A(x) => x.f.first(), E.B => 0 }",
         ),
         (
             "",
@@ -252,7 +252,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
     ];
     let fresh = ["mk(1)", "if n == 1 { mk(1) } else { mk(5) }"];
 
-    for (ty, new) in [("Vec", "[n, n + 1]"), ("V", "V { v: [n, n + 1] }")] {
+    for (ty, new) in [("Vec", "[n, n + 1]"), ("V", "new V { v: [n, n + 1] }")] {
         for (out, code) in places {
             // Only a struct has methods of its own.
             if ty == "Vec" && code.contains("done()") {
@@ -260,7 +260,7 @@ fn a_value_with_an_owner_is_moved_from_no_place() {
             }
             let program = |src: &str| {
                 let setup = "let mut m = Map<u64, T>.new(); m.set(1, mk(1));
-                    let p = H { f: mk(1) }; let n = m.len();";
+                    let p = new H { f: mk(1) }; let n = m.len();";
                 let out = match out {
                     "" => String::new(),
                     code => format!("fn out() -> T {{ {setup} {code} }}"),
@@ -317,7 +317,7 @@ impl H {
     fn end(take self) -> u64 { self.v.len() }
 }
 fn mk(n: u64) -> Vec { [n, n + 1] }
-fn mkq(n: u64) -> Q { Q.A { v: mk(n) } }
+fn mkq(n: u64) -> Q { new Q.A { v: mk(n) } }
 fn eat(take v: Vec) -> u64 { v.len() }
 fn eatq(take q: Q) -> u64 { match q { Q.A(p) => p.v.len(), Q.B => 0 } }
 fn eath(take h: H) -> u64 { h.v.len() }
@@ -340,11 +340,11 @@ fn a_call_does_not_move_what_it_also_reads() {
         "a later part of the same call moves it",
         &[
             "let v = mk(40); both(v, take v)",
-            "let h = H { v: mk(40) }; field(h.v, take h)",
+            "let h = new H { v: mk(40) }; field(h.v, take h)",
             "let v = mk(40); let w = v; both(w, take v)",
             "let v = mk(40); both(v, take mk(eat(take v)))",
-            "let h = H { v: mk(40) }; h.join(take h)",
-            "let h = H { v: mk(40) }; h.plus(eath(take h))",
+            "let h = new H { v: mk(40) }; h.join(take h)",
+            "let h = new H { v: mk(40) }; h.plus(eath(take h))",
             "let mut v = mk(40); v.push(eat(take v)); 1",
             "let v = mk(40); v.get(eat(take v))",
             "let v = mk(40); handle E.two(v, take v) with E { op(v) => 1, two(w, v) => w[0] }",
@@ -358,17 +358,17 @@ fn a_field_has_no_second_owner() {
         "MVS_MOVE_FROM_BORROW",
         "cannot move borrowed value 'o'",
         &[
-            "let h = H { v: mk(1) }; let mut o = mk(5); o = h.v; eat(take o)",
-            "let h = H { v: mk(1) }; let mut o = mk(5); if o[0] == 5 { o = h.v; } eat(take o)",
+            "let h = new H { v: mk(1) }; let mut o = mk(5); o = h.v; eat(take o)",
+            "let h = new H { v: mk(1) }; let mut o = mk(5); if o[0] == 5 { o = h.v; } eat(take o)",
         ],
     );
     not_owned(
         "MVS_MOVE_FROM_BORROW",
         "a container owns its elements",
         &[
-            "let h = H { v: mk(1) }; let mut a = Vec<Vec<u64>>.new(); a.push(h.v); a.len()",
-            "let h = H { v: mk(1) }; let mut m = Map<u64, Vec<u64>>.new(); m.set(1, h.v); m.len()",
-            "let h = H { v: mk(1) }; let a = [h.v]; a.len()",
+            "let h = new H { v: mk(1) }; let mut a = Vec<Vec<u64>>.new(); a.push(h.v); a.len()",
+            "let h = new H { v: mk(1) }; let mut m = Map<u64, Vec<u64>>.new(); m.set(1, h.v); m.len()",
+            "let h = new H { v: mk(1) }; let a = [h.v]; a.len()",
         ],
     );
 }
@@ -381,7 +381,7 @@ fn a_matched_variant_only_borrows_the_value() {
         &[
             "let q = mkq(1); match q { Q.A(d) => eatq(take d), Q.B => 9 }",
             "match mkq(1) { Q.A(d) => eatq(take d), Q.B => 9 }",
-            "let q = mkq(1); match q { Q.A(d) => if 1 == 1 { let w = W { q: d }; 1 } else { 0 }, Q.B => 9 }",
+            "let q = mkq(1); match q { Q.A(d) => if 1 == 1 { let w = new W { q: d }; 1 } else { 0 }, Q.B => 9 }",
             "let c = Channel<Q>.new(2); let q = mkq(1); match q { Q.A(d) => if 1 == 1 { c.send(take d); 1 } else { 0 }, Q.B => 9 }",
         ],
     );
@@ -458,7 +458,7 @@ fn a_handler_and_the_code_it_handles_do_not_both_use_a_container_that_goes_away(
 fn a_handler_uses_what_is_around_it_and_can_fill_a_table() {
     let cases = [
         ("let mut m = Map<u64, u64>.new(); let r = handle Log.note(4) with Log { note(x) => if x > 0 { m.set(x, 1); 1 } else { 0 } }; r + m.len()", 2),
-        ("let mut s = S { n: 1 }; let r = handle Log.note(4) with Log { note(x) => if x > 0 { s.n = 9; 1 } else { 0 } }; r * 10 + s.n", 11),
+        ("let mut s = new S { n: 1 }; let r = handle Log.note(4) with Log { note(x) => if x > 0 { s.n = 9; 1 } else { 0 } }; r * 10 + s.n", 11),
         ("let mut n = 0; let r = handle Log.note(4) with Log { note(x) => if x > 0 { n += x; n } else { 0 } }; r * 10 + n", 40),
         ("let mut v = [1, 2]; handle grow(mut v) + Log.note(1) with Log { note(x) => v.len() }", 6),
         ("let mut v = [1, 2]; let w = v; handle grow(mut v) + Log.note(1) with Log { note(x) => w.len() }", 6),
@@ -540,9 +540,9 @@ fn a_value_with_one_owner_at_a_time_runs() {
         &[
             ("let v = mk(40); let w = mk(7); both(w, take v)", 9),
             ("let v = mk(40); both(v, take mk(v[0])) + v.len()", 44),
-            ("let h = H { v: mk(40) }; h.join(take H { v: mk(3) }) + h.end()", 44),
-            ("let h = H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)", 4),
-            ("let h = H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)", 4),
+            ("let h = new H { v: mk(40) }; h.join(take new H { v: mk(3) }) + h.end()", 44),
+            ("let h = new H { v: mk(1) }; let mut n = 5; n = h.v.get(1); n + eath(take h)", 4),
+            ("let h = new H { v: mk(1) }; let mut o = mk(5); o = mk(h.v.get(1)); o[0] + eath(take h)", 4),
             ("let q = mkq(1); let n = match q { Q.A(d) => d.v.get(1), Q.B => 9 }; n + eatq(take q)", 4),
             ("let q = mkq(1); match q { Q.A(d) => d.v.len() + eatq(take q), Q.B => 9 }", 4),
             ("let q = mkq(1); let w = match q { Q.A(d) => d.v, Q.B => mk(5) }; eat(take w)", 2),

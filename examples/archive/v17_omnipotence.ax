@@ -58,7 +58,7 @@ fn main() -> u64
     let c_fib: u64 = comptime(fib(20));
 
     // 2. Zero-cost static trait dispatch (`0 ns`, no vtable)
-    let spec = LayerSpec { in_dim: 16, out_dim: 32 };
+    let spec = new LayerSpec { in_dim: 16, out_dim: 32 };
     let params: u64 = spec.param_count();
 
     // 3. Typed `Vec<f64>` + `Map<str, u64>`

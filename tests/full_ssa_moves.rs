@@ -144,7 +144,7 @@ fn checked_field_store_preserves_live_operands_with_cached_vector_base() {
 struct Bx { q: Vec<u64>, z: u64 }
 fn fresh(k: u64) -> Vec<u64> { let mut q: Vec<u64> = Vec.with_capacity(2); q.push(k); q.push(k); q }
 fn work(mut v: Vec<u64>, n: u64) -> u64 {
-    let mut b: Bx = Bx { q: fresh(n), z: n };
+    let mut b: Bx = new Bx { q: fresh(n), z: n };
     let i: u64 = (n *% 7 +% 1) % 2;
     let x: u64 = n *% 13 +% 5;
     b.q.set(i, x);

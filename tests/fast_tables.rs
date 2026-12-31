@@ -124,13 +124,13 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
         "{decls}
         fn shape(i: u64) -> E {{
             if i % 3 == 0 {{ E.None }}
-            else if i % 3 == 1 {{ E.One {{ v: i }} }}
-            else {{ E.Two {{ v: i, w: i + 1 }} }}
+            else if i % 3 == 1 {{ new E.One {{ v: i }} }}
+            else {{ new E.Two {{ v: i, w: i + 1 }} }}
         }}
         fn main() -> u64 uses {{ Row }} {{
             Row.reserve(2000);
             for i in 0..3000 {{
-                let _k = Row.insert(P {{ a: i, b: i + 1, c: i + 2 }}, shape(i), i % 2 == 0, 0.5);
+                let _k = Row.insert(new P {{ a: i, b: i + 1, c: i + 2 }}, shape(i), i % 2 == 0, 0.5);
             }}
             let mut x = 0.0;
             for i in 0..3000 {{
@@ -141,8 +141,8 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
                 x = x + Row[i].x;
             }}
             if x != 1500.0 {{ return 4; }}
-            Row[2999].p = P {{ a: 7, b: 8, c: 9 }};
-            Row[1500].e = E.Two {{ v: 5, w: 6 }};
+            Row[2999].p = new P {{ a: 7, b: 8, c: 9 }};
+            Row[1500].e = new E.Two {{ v: 5, w: 6 }};
             Row[0].on = false;
             Row[1].x = 2.5;
             if Row[2999].p.c != 9 || Row[2998].p.c != 3000 {{ return 5; }}
@@ -443,16 +443,16 @@ fn a_compiled_table_refuses_a_column_that_it_cannot_keep() {
     for (ty, value, get, llvm) in [
         ("Vec", "[42]", "v.get(0)", false),
         ("Map", "one()", "v.get(1)", false),
-        ("P", "P { a: 42, b: 1 }", "v.a", true),
+        ("P", "new P { a: 42, b: 1 }", "v.a", true),
         (
             "Q",
-            "Q { s: secret(1), p: P { a: 42, b: 1 } }",
+            "new Q { s: secret(1), p: new P { a: 42, b: 1 } }",
             "v.p.a",
             true,
         ),
-        ("O", "O { n: 42, v: [1] }", "v.n", false),
-        ("D", "D { n: 42 }", "v.n", false),
-        ("W", "W { n: 42, d: D { n: 1 } }", "v.n", false),
+        ("O", "new O { n: 42, v: [1] }", "v.n", false),
+        ("D", "new D { n: 42 }", "v.n", false),
+        ("W", "new W { n: 42, d: new D { n: 1 } }", "v.n", false),
     ] {
         let column = if ty == "Map" { "Map<u64, u64>" } else { ty };
         let source = format!(

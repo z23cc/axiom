@@ -190,7 +190,7 @@ fn a_test_counts_only_if_it_checks_something() {
             "assert in a method",
             format!(
                 "{id}struct P {{ x: u64 }}\nimpl P {{ fn look(self) -> () {{ assert(self.x == 1); }} }}
-                test \"t\" {{ let p = P {{ x: 1 }}; p.look(); }}"
+                test \"t\" {{ let p = new P {{ x: 1 }}; p.look(); }}"
             ),
             true,
             1,

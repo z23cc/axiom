@@ -197,7 +197,7 @@ fn invalid_jit_entry_never_runs_main() {
 fn jit_rejects_aggregate_result_instead_of_calling_without_a_return_buffer() {
     let source = "module entry
         struct Big { a: u64, b: u64, c: u64, d: u64, e: u64 }
-        fn wide() -> Big { Big { a: 1, b: 2, c: 3, d: 4, e: 5 } }
+        fn wide() -> Big { new Big { a: 1, b: 2, c: 3, d: 4, e: 5 } }
         fn main() -> u64 { 42 }";
     let (out, err) = cli(source, &["run", "--jit", "--fn", "wide"], 1);
     assert!(out.is_empty(), "{out}");

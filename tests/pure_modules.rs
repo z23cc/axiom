@@ -31,7 +31,7 @@ fn formatting_preserves_purity_and_explicit_mutation_is_allowed() {
             fn twice(mut self, n: u64) { self.push(n); self.push(n); }
         }
         fn fill(mut b: Buffer) { let mut n = 20; n += 1; b.twice(n); }
-        fn main() -> u64 { let mut b = Buffer { values: Vec.new() }; fill(mut b); b.values.sum() }";
+        fn main() -> u64 { let mut b = new Buffer { values: Vec.new() }; fill(mut b); b.values.sum() }";
     for prefix in ["", "pure "] {
         let source = format!("{prefix}{source}");
         let formatted = format_module(&parse_module(&source).unwrap());

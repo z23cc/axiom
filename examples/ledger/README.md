@@ -6,7 +6,7 @@ returned `State` between calls, including `last_id`, `last_from` and
 `last_amount`. The initial request ID marker is zero.
 
 `apply(state, command) -> Result<Transition, LedgerError>` takes a
-`Command { id, from, amount }`. Source 0 moves funds from left to right.
+`new Command { id, from, amount }`. Source 0 moves funds from left to right.
 Source 1 moves them from right to left. Amounts must be positive.
 
 - A new ID must exceed the last successful ID. Gaps are allowed. On success,

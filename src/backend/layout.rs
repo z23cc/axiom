@@ -1256,7 +1256,7 @@ mod tests {
 module m
 struct Box2 { a: u64, b: u64 }
 fn compute(x: u64, y: u64) -> u64 {
-    let b = Box2 { a: x, b: y };
+    let b = new Box2 { a: x, b: y };
     let t0 = b.a + 1;
     let t1 = t0 * 3;
     let t2 = t1 ^ 7;
@@ -1362,7 +1362,7 @@ fn run_loop(a: Acc, n: u64, stride: u64) -> u64 {
     s
 }
 fn main() -> u64 {
-    let a = Acc { v: 3, bias: 7 };
+    let a = new Acc { v: 3, bias: 7 };
     run_loop(a, 10, 5)
 }
 "#;
@@ -1584,7 +1584,7 @@ fn fib_swap(cfg: Cfg, n: u64) -> u64 {
     acc + b
 }
 fn main() -> u64 {
-    let c = Cfg { base: 4, scale: 2 };
+    let c = new Cfg { base: 4, scale: 2 };
     fib_swap(c, 10)
 }
 "#;
@@ -1673,7 +1673,7 @@ fn signed_loop(b: Bounds, limit: i64) -> i64 {
     acc
 }
 fn main() -> i64 {
-    let b = Bounds { lo: -2, hi: 7 };
+    let b = new Bounds { lo: -2, hi: 7 };
     signed_loop(b, 15)
 }
 "#;
@@ -1725,7 +1725,7 @@ fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
     if sd == -3 { sum + fp_bonus + s.mul + Str.len(s.tag) } else { 0 }
 }
 fn main() -> u64 {
-    let s = Scale { mul: 7, bias: 3.0, tag: "ok" };
+    let s = new Scale { mul: 7, bias: 3.0, tag: "ok" };
     vec_bounds_and_select(s, 13, -5)
 }
 "#;
@@ -1792,14 +1792,14 @@ struct Accum { sum: u64, cnt: u64, bias: u64 }
 //    SROA splits `Accum` -> 0 struct allocas, mem2reg lifts fields to Phis,
 //    and global interference-graph RegAlloc shares callee-saved regs across disjoint loops!
 fn sroa_two_loops(n: u64) -> u64 {
-    let mut a = Accum { sum: 0, cnt: 0, bias: 3 };
+    let mut a = new Accum { sum: 0, cnt: 0, bias: 3 };
     let mut i: u64 = 0;
     while i < n {
         a.sum = a.sum + i + a.bias;
         a.cnt = a.cnt + 1;
         i = i + 1;
     }
-    let mut b = Accum { sum: a.sum, cnt: 0, bias: 5 };
+    let mut b = new Accum { sum: a.sum, cnt: 0, bias: 5 };
     let mut j: u64 = 0;
     while j < n {
         b.sum = b.sum + (j * 2) + b.bias;

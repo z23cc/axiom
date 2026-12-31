@@ -80,7 +80,7 @@ fn one_call(program: &str, calls: &[(Call, Call)]) {
 fn calls_from_the_host_give_their_memory_back() {
     let program = r#"module calls
         struct P { a: u64, b: u64 }
-        fn make(i: u64) -> P { P { a: i, b: 2 } }
+        fn make(i: u64) -> P { new P { a: i, b: 2 } }
         fn bump(mut x: u64) { x += 1; }
         fn vectors(n: u64) -> u64 {
             let mut v = Vec.new(); for i in 0..200 { v.push(i * 2); } v.len() + v.get(n)
@@ -125,7 +125,7 @@ fn calls_from_the_host_give_their_memory_back() {
 fn a_loop_in_one_call_reuses_what_each_turn_drops() {
     let program = "module loops
         struct P { a: u64, b: u64 }
-        fn make(i: u64) -> P { P { a: i, b: 2 } }
+        fn make(i: u64) -> P { new P { a: i, b: 2 } }
         fn bump(mut x: u64) { x += 1; }
         fn vecs(n: u64) -> u64 {
             let mut s: u64 = 0;
@@ -309,7 +309,7 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
         struct P { a: u64, b: u64 }
         fn structs(n: u64) -> u64 {
             let mut m = Map<u64, P>.new(); let mut s: u64 = 0;
-            arena { for i in 0..n { m.set(i, P { a: i, b: i * 3 }); } }
+            arena { for i in 0..n { m.set(i, new P { a: i, b: i * 3 }); } }
             s += junk(n);
             for i in 0..n { let p = m.get(i); s += p.a + p.b; }
             s
@@ -319,7 +319,7 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
             arena {
                 for i in 0..n {
                     let mut b = StrBuf.new(); b.push_u64(i);
-                    m.set(b.as_str(), P { a: i, b: i * 3 });
+                    m.set(b.as_str(), new P { a: i, b: i * 3 });
                 }
             }
             s += junk(n);
@@ -344,7 +344,7 @@ fn a_container_that_grows_in_an_arena_outlives_it() {
 /// `work`, `bad`, `endless` and `say` each hold a struct, and the last three can end early.
 const HOSTED: &str = r#"module hosted
     struct P { a: u64, b: u64 }
-    fn make(i: u64) -> P { P { a: i, b: 2 } }
+    fn make(i: u64) -> P { new P { a: i, b: 2 } }
     fn work(n: u64) -> u64 {
         let mut v = Vec.new(); let p = make(n); for i in 0..200 { v.push(i + 7000); }
         let t = Str.concat("abcdefgh", "ijkl");
@@ -502,26 +502,26 @@ fn structs_and_enums_in_frames_keep_their_values() {
         struct Q { p: P, n: u64, q: P }
         enum E { A { x: u64 }, B { p: P }, C }
         fn swap(n: u64) -> u64 {
-            let mut x = P { a: 1, b: 2 }; let mut y = P { a: 3, b: 4 };
-            for i in 0..n { let t = x; x = y; y = P { a: t.a + 1, b: t.b }; }
+            let mut x = new P { a: 1, b: 2 }; let mut y = new P { a: 3, b: 4 };
+            for i in 0..n { let t = x; x = y; y = new P { a: t.a + 1, b: t.b }; }
             x.a * 1000 + x.b * 100 + y.a * 10 + y.b
         }
         fn rec(n: u64) -> P {
-            if n == 0 { return P { a: 1, b: 0 }; }
+            if n == 0 { return new P { a: 1, b: 0 }; }
             let r = rec(n - 1); let s = rec(n / 2);
-            P { a: r.a + s.b + 1, b: r.b + s.a % 7 }
+            new P { a: r.a + s.b + 1, b: r.b + s.a % 7 }
         }
         fn returned(n: u64) -> u64 { let r = rec(n); r.a * 1000 + r.b }
         fn nest(n: u64) -> u64 {
-            let mut q = Q { p: P { a: 1, b: 2 }, n: 0, q: P { a: 3, b: 4 } };
+            let mut q = new Q { p: new P { a: 1, b: 2 }, n: 0, q: new P { a: 3, b: 4 } };
             for i in 0..n {
-                q = Q { p: q.q, n: q.n + q.p.a, q: P { a: q.p.b, b: q.p.a + i } };
+                q = new Q { p: q.q, n: q.n + q.p.a, q: new P { a: q.p.b, b: q.p.a + i } };
             }
             q.p.a + q.p.b * 3 + q.n * 5 + q.q.a * 7 + q.q.b * 11
         }
         fn mk(i: u64) -> E {
-            if i % 3 == 0 { return E.A { x: i }; }
-            if i % 3 == 1 { return E.B { p: P { a: i, b: 2 } }; }
+            if i % 3 == 0 { return new E.A { x: i }; }
+            if i % 3 == 1 { return new E.B { p: new P { a: i, b: 2 } }; }
             E.C
         }
         fn ev(e: E) -> u64 {
@@ -534,11 +534,11 @@ fn structs_and_enums_in_frames_keep_their_values() {
         }
         fn walk(n: u64, p: P) -> u64 {
             if n == 0 { return p.a + p.b; }
-            let q = P { a: p.b + 1, b: p.a };
+            let q = new P { a: p.b + 1, b: p.a };
             let r = walk(n - 1, q);
             r + q.a % 2 + p.b % 3
         }
-        fn deep(n: u64) -> u64 { walk(n, P { a: 1, b: 2 }) }";
+        fn deep(n: u64) -> u64 { walk(n, new P { a: 1, b: 2 }) }";
     let calls = [
         ("swap", 7, 6452),
         ("returned", 12, 94037),

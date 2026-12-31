@@ -16,7 +16,7 @@ fn consume(take g: Guard, take d: JsonDoc, early: bool) -> u64 uses { Console, N
     g.id + 1
 }
 fn once(early: bool) -> u64 uses { Console, Net } {
-    let g = Guard { id: 20 };
+    let g = new Guard { id: 20 };
     let d = Json.parse("{}");
     let v = consume(take g, take d, early);
     v
@@ -151,7 +151,7 @@ fn run_bytes_and_tok() -> u64 {
     let dec: str = tok.decode(ids);
     let dec_ok: u64 = if Str.eq(dec, "hello") { 1 } else { 0 };
 
-    let mut c = Counter { val: 5 };
+    let mut c = new Counter { val: 5 };
     c.inc();
 
     let find_ok: u64 = if idx_o == 4 && idx_miss == -1 { 1 } else { 0 };
@@ -481,7 +481,7 @@ impl Inner {
 struct Outer { inner: Inner, items: Vec }
 impl Outer {
     fn new() -> Outer {
-        Outer { inner: Inner { count: 0x10 }, items: Vec.new() }
+        new Outer { inner: new Inner { count: 0x10 }, items: Vec.new() }
     }
     fn push_and_bump(mut self, x: u64) -> u64 {
         self.items.push(x & 0xFF);

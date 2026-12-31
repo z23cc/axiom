@@ -50,7 +50,7 @@ fn circular_preconditions_and_refinements_are_rejected() {
         "module m
          type A = u64 where ok(self) > 0;
          struct S { v: u64 }
-         fn ok(x: u64) -> u64 { let s = S{v: x}; s.v }
+         fn ok(x: u64) -> u64 { let s = new S{v: x}; s.v }
          fn g(x: A) -> A { x }
          fn main() -> u64 { g(3) }",
     ] {
@@ -286,7 +286,7 @@ fn holes_distinguishes_skipped_checks_from_ordinary_type_errors() {
         for (items, main, code) in [
             ("type A = B; type B = A;", "1", "RECURSIVE_TYPE_ALIAS"),
             (
-                "struct Box<T> { v: T }\nfn g<T>(x: T, n: u64) -> u64 { g(Box<T> { v: x }, n) }",
+                "struct Box<T> { v: T }\nfn g<T>(x: T, n: u64) -> u64 { g(new Box<T> { v: x }, n) }",
                 "g(1, 2)",
                 "ENDLESS_GENERIC_FN",
             ),

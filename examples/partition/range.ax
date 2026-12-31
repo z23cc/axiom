@@ -23,20 +23,20 @@ fn equal_range(v: Vec, key: u64, k: u64) -> Certificate
     let lo = lower(v, key);
     let hi = upper(v, key);
     if hi < lo {
-        return Certificate { lo, hi, left: hi, right: lo - 1 };
+        return new Certificate { lo, hi, left: hi, right: lo - 1 };
     }
     if k < v.len() {
         let x = v.get(k);
         if k < lo && x >= key {
-            return Certificate { lo, hi, left: k, right: lo - 1 };
+            return new Certificate { lo, hi, left: k, right: lo - 1 };
         }
         if k >= hi && x <= key {
-            return Certificate { lo, hi, left: hi, right: k };
+            return new Certificate { lo, hi, left: hi, right: k };
         }
         if k >= lo && k < hi {
-            if x < key { return Certificate { lo, hi, left: lo, right: k }; }
-            if x > key { return Certificate { lo, hi, left: k, right: hi - 1 }; }
+            if x < key { return new Certificate { lo, hi, left: lo, right: k }; }
+            if x > key { return new Certificate { lo, hi, left: k, right: hi - 1 }; }
         }
     }
-    Certificate { lo, hi, left: 0, right: 0 }
+    new Certificate { lo, hi, left: 0, right: 0 }
 }

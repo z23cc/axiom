@@ -60,7 +60,7 @@ impl<T, E> Result<T, E> {
 // determines U independently of the type of the receiver.
 fn __axiom_option_map<T, U>(input: Option<T>, step: fn(T) -> U) -> Option<U> {
     match input {
-        Option<T>.Some as s => Option<U>.Some { value: step(s.value) },
+        Option<T>.Some as s => new Option<U>.Some { value: step(s.value) },
         Option<T>.None => Option<U>.None,
     }
 }
@@ -74,28 +74,28 @@ fn __axiom_option_and_then<T, U>(input: Option<T>, step: fn(T) -> Option<U>) -> 
 
 fn __axiom_result_map<T, E, U>(input: Result<T, E>, step: fn(T) -> U) -> Result<U, E> {
     match input {
-        Result<T, E>.Ok as s => Result<U, E>.Ok { value: step(s.value) },
-        Result<T, E>.Err as e => Result<U, E>.Err { error: e.error },
+        Result<T, E>.Ok as s => new Result<U, E>.Ok { value: step(s.value) },
+        Result<T, E>.Err as e => new Result<U, E>.Err { error: e.error },
     }
 }
 
 fn __axiom_result_and_then<T, E, U>(input: Result<T, E>, step: fn(T) -> Result<U, E>) -> Result<U, E> {
     match input {
         Result<T, E>.Ok as s => step(s.value),
-        Result<T, E>.Err as e => Result<U, E>.Err { error: e.error },
+        Result<T, E>.Err as e => new Result<U, E>.Err { error: e.error },
     }
 }
 
 fn __axiom_result_map_err<T, E, F>(input: Result<T, E>, step: fn(E) -> F) -> Result<T, F> {
     match input {
-        Result<T, E>.Ok as s => Result<T, F>.Ok { value: s.value },
-        Result<T, E>.Err as e => Result<T, F>.Err { error: step(e.error) },
+        Result<T, E>.Ok as s => new Result<T, F>.Ok { value: s.value },
+        Result<T, E>.Err as e => new Result<T, F>.Err { error: step(e.error) },
     }
 }
 
 fn __axiom_vec_get_opt<C, T>(items: C, index: u64) -> Option<T> {
     if index < items.len() {
-        Option<T>.Some { value: items.get(index) }
+        new Option<T>.Some { value: items.get(index) }
     } else {
         Option<T>.None
     }
@@ -105,7 +105,7 @@ fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
     for i in 0..items.len() {
         let item: T = items.get(i);
         if predicate(item) {
-            return Option<T>.Some { value: item };
+            return new Option<T>.Some { value: item };
         }
     }
     Option<T>.None
@@ -113,7 +113,7 @@ fn __axiom_vec_find_opt<C, T>(items: C, predicate: fn(T) -> bool) -> Option<T> {
 
 fn __axiom_map_get_opt<K, V>(items: Map<K, V>, key: K) -> Option<V> {
     if items.has(key) {
-        Option<V>.Some { value: items.get(key) }
+        new Option<V>.Some { value: items.get(key) }
     } else {
         Option<V>.None
     }
@@ -123,7 +123,7 @@ fn __axiom_str_find_byte_opt(text: str, target: u64, start: u64) -> Option<u64> 
     let mut i = start;
     while i < Str.len(text) {
         if Str.byte_at(text, i) == target {
-            return Option<u64>.Some { value: i };
+            return new Option<u64>.Some { value: i };
         }
         i = i + 1;
     }

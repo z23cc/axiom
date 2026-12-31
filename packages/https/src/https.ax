@@ -23,7 +23,7 @@ impl Drop for HttpsResponse {
 
 impl HttpsResponse {
     pub fn open(url: str, ca_file: str) -> HttpsResponse uses { Ffi } {
-        HttpsResponse { raw: sanitize(https_open(url, ca_file)) }
+        new HttpsResponse { raw: sanitize(https_open(url, ca_file)) }
     }
     pub fn error(self) -> Tainted<i64> uses { Ffi } {
         https_error(self.raw)

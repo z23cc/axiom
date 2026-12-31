@@ -16,5 +16,5 @@ impl Drop for OwnedBuffer {
 
 // A foreign call may borrow the opaque pointer only while the owner is live.
 pub fn alloc_buffer(size: u64) -> OwnedBuffer uses { Ffi } {
-    OwnedBuffer { raw: sanitize(malloc(size)), size: size }
+    new OwnedBuffer { raw: sanitize(malloc(size)), size: size }
 }

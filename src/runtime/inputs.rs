@@ -129,9 +129,9 @@ impl Input {
                     .collect();
                 format!("({})", items?.join(", "))
             }
-            Input::Struct(name, fields) => format!("{name} {{ {} }}", fields_source(fields)?),
+            Input::Struct(name, fields) => format!("new {name} {{ {} }}", fields_source(fields)?),
             Input::Variant(name, variant, fields) if !fields.is_empty() => {
-                format!("{name}.{variant} {{ {} }}", fields_source(fields)?)
+                format!("new {name}.{variant} {{ {} }}", fields_source(fields)?)
             }
             Input::Vec(ty, items) => {
                 let items: Option<Vec<_>> = items.iter().map(|i| i.to_source(lets)).collect();

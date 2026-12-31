@@ -25,7 +25,7 @@ fn main() -> u64 {
     if !(s == other) || s != other || s != "axiom" { return 5; }
     if s == Str.concat("ax", "ion") || !(s != "ax") { return 6; }
     if s.len() != 5 || escaped.len() != 4 || "".len() != 0 || "ax".len() != 2 { return 7; }
-    let label = Label { text: other };
+    let label = new Label { text: other };
     if label.text.len() != 5 || label.text != join("ax") { return 8; }
     if join("a").len() != 4 || Str.concat(label.text, "!").len() != 6 { return 9; }
     42
@@ -177,10 +177,10 @@ fn main() -> u64 uses {{ Console }} {{
         )
     };
     for value in [
-        "P { x: 5, y: 6 }",
+        "new P { x: 5, y: 6 }",
         "(5, 6)",
         "Color.Green",
-        "Option<u64>.Some { value: 7 }",
+        "new Option<u64>.Some { value: 7 }",
         "[5, 6]",
         "counts()",
     ] {

@@ -1833,7 +1833,7 @@ fn leaf(x: u64) -> u64 { match x { 0 => 1, _ => 2, } }
             ("let mut w = Vec.new(); let mut v = w; LOOP", 0),
             ("let w = Vec.new(); let mut v = Vec.new(); v = w; LOOP", 0),
             ("let w = Vec.new(); let mut v = same(w); LOOP", 0),
-            ("let w = Vec.new(); let p = P { v: w }; let mut v = p.v; LOOP", 0),
+            ("let w = Vec.new(); let p = new P { v: w }; let mut v = p.v; LOOP", 0),
             ("let mut v = Vec.new(); let w = v; LOOP", 0),
             ("let mut v = Vec.new(); let w = same(v); LOOP", 0),
             ("let mut w = Vec.new(); let mut v = w.slice(0, 1); LOOP", 0),

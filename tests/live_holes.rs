@@ -238,7 +238,7 @@ fn invisible_values_are_not_recovered_from_erased_runtime_labels() {
 struct Wrapped { x: Secret<owner, u64> }
 fn observe() -> u64 {
     let s: Secret<owner, u64> = secret(987654321);
-    let wrapped = Wrapped { x: s };
+    let wrapped = new Wrapped { x: s };
     let visible = 7;
     ?h
 }"#;

@@ -330,7 +330,7 @@ impl Drop for HttpRouter {
 
 impl HttpRouter {
     pub fn new() -> HttpRouter uses { Net } {
-        HttpRouter { raw: sanitize(axiom_http_router_new()) }
+        new HttpRouter { raw: sanitize(axiom_http_router_new()) }
     }
     pub fn route(self, path: str, body: str) -> unit uses { Net } {
         axiom_http_router_route(self.raw, path, body);

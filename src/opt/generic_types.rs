@@ -11,7 +11,7 @@
 //!
 //! 2. `lower_soa_struct_vecs(m)`:
 //!    Transforms `Vec<MyStruct>` (e.g. `let mut pts: Vec<Point> = Vec<Point>.new();` or
-//!    `let mut pts = [Point { ... }];`) into Data-Oriented Structure-of-Arrays (SoA) parallel
+//!    `let mut pts = [new Point { ... }];`) into Data-Oriented Structure-of-Arrays (SoA) parallel
 //!    column vectors (`__soa_pts_x: Vec`, `__soa_pts_y: Vec<f64>`, ...).
 //!    - Cache-contiguous per-field memory layout
 //!    - Column projection (`pts[i].x` only loads from the `x` column!)

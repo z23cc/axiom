@@ -238,7 +238,7 @@ mod tests {
              effect E { fn read(x: u64) -> u64; }
              struct S { n: u64 }
              impl S { fn get(self) -> u64 uses { E } { E.read(self.n) } }
-             fn sample(x: u64) -> u64 uses { E } { let s = S { n: x }; s.get() }
+             fn sample(x: u64) -> u64 uses { E } { let s = new S { n: x }; s.get() }
              fn read_clock() -> u64 uses { Clock } {
                  handle sample(1) with E {
                      read(x) => if x > 5 { return x; } else { Clock.now() + x }

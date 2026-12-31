@@ -62,14 +62,14 @@ fn safe_next_port(p: Port) -> Port {
     1
 }
 fn vec2_dot(a: Vec2, b: Vec2) -> u64 { a.x * b.x + a.y * b.y }
-fn vec2_add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+fn vec2_add(a: Vec2, b: Vec2) -> Vec2 { new Vec2 { x: a.x + b.x, y: a.y + b.y } }
 fn main() -> u64 {
     let mut i: u64 = 0;
     let mut acc: u64 = 0;
-    let base = Vec2 { x: 2, y: 3 };
+    let base = new Vec2 { x: 2, y: 3 };
     while is_small(i) {
         let p = safe_next_port(65534 + (i % 2));
-        let shifted = vec2_add(base, Vec2 { x: i, y: 1 });
+        let shifted = vec2_add(base, new Vec2 { x: i, y: 1 });
         acc = acc + p + vec2_dot(shifted, base);
         i = i + 1;
     }

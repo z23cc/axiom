@@ -151,7 +151,7 @@ fn str_checksum() -> u64 {
 }
 
 fn struct_linear_mem(x: u64) -> u64 {
-    let mut b = Box5 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 };
+    let mut b = new Box5 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 };
     let mut copy_b = b;
     copy_b.a = 999;
     b.e = b.e + 10;
@@ -285,13 +285,13 @@ fn test_vec_growth_and_ops(n: u64) -> u64 {
 }
 
 fn test_enum_match_and_mut_method(x: u64) -> u64 {
-    let mut p = Pair { x: x, y: 7 };
+    let mut p = new Pair { x: x, y: 7 };
     p.bump(3);
     let e0 = ExprVal.Zero;
     let r0 = eval_val(e0);
-    let e1 = ExprVal.Lit { val: 15 };
+    let e1 = new ExprVal.Lit { val: 15 };
     let r1 = eval_val(e1);
-    let e2 = ExprVal.PairVal { p: p };
+    let e2 = new ExprVal.PairVal { p: p };
     let r2 = eval_val(e2);
     r0 + r1 + r2
 }
@@ -503,7 +503,7 @@ fn deep_tail_sum(n: u64, acc: u64) -> u64 {
 
 // SROA + branchless if-conversion reduces this to a single reachable block (no $pc loop!).
 fn sroa_branchless(x: u64) -> u64 {
-    let mut a = Accum { sum: x, bonus: 10 };
+    let mut a = new Accum { sum: x, bonus: 10 };
     let add: u64 = if (x & 1) == 0 { a.bonus +% 5 } else { a.bonus +% 2 };
     a.sum = a.sum +% add;
     a.sum

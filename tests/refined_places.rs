@@ -24,10 +24,10 @@ table T { c: Pct, d: u64 }
 struct Row { c: u64, d: u64 }
 impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
 fn bump(mut y: u64, x: u64) -> unit { y = x; }
-fn bumpb(mut y: B<u64>, x: u64) -> unit { y = B<u64> { v: x }; }
+fn bumpb(mut y: B<u64>, x: u64) -> unit { y = new B<u64> { v: x }; }
 fn opt(x: u64) -> Option<u64> { Some(x) }
-fn box(x: u64) -> B<u64> { B<u64> { v: x } }
-fn res(x: u64) -> Res<u64> { Res<u64>.Good { v: x } }
+fn box(x: u64) -> B<u64> { new B<u64> { v: x } }
+fn res(x: u64) -> Res<u64> { new Res<u64>.Good { v: x } }
 fn two(x: u64) -> (u64, u64) { (x, 1) }
 fn wants(o: Option<Pct>) -> u64 { 0 }
 fn app(f: fn(u64) -> Pct, x: u64) -> u64 { f(x) }
@@ -54,39 +54,42 @@ const PLACES: &[(&str, &str)] = &[
     ("let", "let a: Pct = x;"),
     ("assign", "let mut a: Pct = 1; a = x;"),
     ("assign +=", "let mut a: Pct = 1; a += x;"),
-    ("field lit", "let k: K = K { p: x };"),
-    ("field write", "let mut k: K = K { p: 1 }; k.p = x;"),
-    ("field +=", "let mut k: K = K { p: 1 }; k.p += x;"),
-    ("variant", "let s: Sh = Sh.Circle { r: x };"),
-    ("part write", "let mut p: PP = P { a: 1, b: 100 }; p.a = x;"),
+    ("field lit", "let k: K = new K { p: x };"),
+    ("field write", "let mut k: K = new K { p: 1 }; k.p = x;"),
+    ("field +=", "let mut k: K = new K { p: 1 }; k.p += x;"),
+    ("variant", "let s: Sh = new Sh.Circle { r: x };"),
+    (
+        "part write",
+        "let mut p: PP = new P { a: 1, b: 100 }; p.a = x;",
+    ),
     (
         "first of two parts",
-        "let mut p: PP = P { a: 1, b: 100 }; p.a = x; p.b = 2000;",
+        "let mut p: PP = new P { a: 1, b: 100 }; p.a = x; p.b = 2000;",
     ),
     (
         "method on self",
-        "let mut p: PP = P { a: 1, b: 100 }; p.inc(x);",
+        "let mut p: PP = new P { a: 1, b: 100 }; p.inc(x);",
     ),
     (
         "method on field",
-        "let mut q: Q = Q { p: P { a: 1, b: 100 } }; q.p.inc(x);",
+        "let mut q: Q = new Q { p: new P { a: 1, b: 100 } }; q.p.inc(x);",
     ),
     ("mut arg", "let mut a: Pct = 1; bump(mut a, x);"),
     (
         "mut arg field",
-        "let mut k: K = K { p: 1 }; bump(mut k.p, x);",
+        "let mut k: K = new K { p: 1 }; bump(mut k.p, x);",
     ),
     (
         "mut arg part",
-        "let mut p: PP = P { a: 1, b: 100 }; bump(mut p.a, x);",
+        "let mut p: PP = new P { a: 1, b: 100 }; bump(mut p.a, x);",
     ),
     (
         "mut arg generic",
-        "let mut b: B<Pct> = B<Pct> { v: 1 }; bump(mut b.v, x);",
+        "let mut b: B<Pct> = new B<Pct> { v: 1 }; bump(mut b.v, x);",
     ),
     (
         "mut arg inside",
-        "let mut b: B<Pct> = B<Pct> { v: 1 }; bumpb(mut b, x);",
+        "let mut b: B<Pct> = new B<Pct> { v: 1 }; bumpb(mut b, x);",
     ),
     ("vec lit", "let v: Vec<Pct> = [1, x];"),
     ("vec push", "let mut v: Vec<Pct> = [1]; v.push(x);"),
@@ -102,18 +105,18 @@ const PLACES: &[(&str, &str)] = &[
         "let mut m: Map<u64, Pct> = Map.new(); m[1] = x;",
     ),
     ("tuple", "let t: (Pct, u64) = (x, 1);"),
-    ("generic lit", "let b: B<Pct> = B<Pct> { v: x };"),
+    ("generic lit", "let b: B<Pct> = new B<Pct> { v: x };"),
     (
         "generic write",
-        "let mut b: B<Pct> = B<Pct> { v: 1 }; b.v = x;",
+        "let mut b: B<Pct> = new B<Pct> { v: 1 }; b.v = x;",
     ),
     (
         "generic +=",
-        "let mut b: B<Pct> = B<Pct> { v: 1 }; b.v += x;",
+        "let mut b: B<Pct> = new B<Pct> { v: 1 }; b.v += x;",
     ),
     (
         "generic variant",
-        "let b: Res<Pct> = Res<Pct>.Good { v: x };",
+        "let b: Res<Pct> = new Res<Pct>.Good { v: x };",
     ),
     ("some", "let o: Option<Pct> = Some(x);"),
     ("ok", "let o: Result<Pct, str> = Ok(x);"),
@@ -124,7 +127,7 @@ const PLACES: &[(&str, &str)] = &[
     ("tuple converted", "let t: (Pct, u64) = two(x);"),
     (
         "nested converted",
-        "let o: Option<u64> = opt(x); let b: B<Option<Pct>> = B<Option<Pct>> { v: o };",
+        "let o: Option<u64> = opt(x); let b: B<Option<Pct>> = new B<Option<Pct>> { v: o };",
     ),
     ("arg converted", "let o: Option<u64> = opt(x); wants(o);"),
     ("arg some", "wants(Some(x));"),
@@ -139,7 +142,7 @@ const PLACES: &[(&str, &str)] = &[
         "let r = handle Ask.ask(x) with Ask { tell(y) => 1, ask(y) => y };",
     ),
     ("insert", "T.insert(x, 1);"),
-    ("insert row", "T.insert(Row { c: x, d: 1 });"),
+    ("insert row", "T.insert(new Row { c: x, d: 1 });"),
     ("column", "T.insert(1, 1); T[0].c = x;"),
     ("column +=", "T.insert(1, 1); T[0].c += x;"),
     (
@@ -163,17 +166,20 @@ const PLACES: &[(&str, &str)] = &[
     ("alias, struct converted", "let b: BPct = box(x);"),
     (
         "alias, generic write",
-        "let mut b: BPct = B<Pct> { v: 1 }; b.v = x;",
+        "let mut b: BPct = new B<Pct> { v: 1 }; b.v = x;",
     ),
     (
         "alias, generic +=",
-        "let mut b: BPct = B<Pct> { v: 1 }; b.v += x;",
+        "let mut b: BPct = new B<Pct> { v: 1 }; b.v += x;",
     ),
-    ("alias, field lit", "let h: H = H { v: [x], o: None };"),
-    ("alias, field some", "let h: H = H { v: [1], o: Some(x) };"),
+    ("alias, field lit", "let h: H = new H { v: [x], o: None };"),
+    (
+        "alias, field some",
+        "let h: H = new H { v: [1], o: Some(x) };",
+    ),
     (
         "alias, field push",
-        "let mut h: H = H { v: [1], o: None }; h.v.push(x);",
+        "let mut h: H = new H { v: [1], o: None }; h.v.push(x);",
     ),
     (
         "alias, vec in vec push",
@@ -185,7 +191,10 @@ const PLACES: &[(&str, &str)] = &[
     ("alias, arg struct converted", "wantsb(box(x));"),
     ("alias, ok", "let o: Try = Ok(x);"),
     ("alias, vec in vec lit", "let w: Vec<Pcts> = [[x]];"),
-    ("alias, nested", "let b: B<BPct> = B<BPct> { v: box(x) };"),
+    (
+        "alias, nested",
+        "let b: B<BPct> = new B<BPct> { v: box(x) };",
+    ),
     ("alias of alias", "let mut v: Again = [1]; v[0] = x;"),
     ("alias of a condition", "let a: Same = x;"),
     // The vector has a condition of its own.
@@ -594,13 +603,13 @@ const FUNCTIONS: &[(&str, &str)] = &[
     ("fn f(x: u64) -> B<Pct> { box(x) }", "f(1000);"),
     (
         "fn f(mut b: B<Pct>, x: u64) -> unit { b.v = x; }",
-        "let mut b: B<Pct> = B<Pct> { v: 1 }; f(mut b, 1000);",
+        "let mut b: B<Pct> = new B<Pct> { v: 1 }; f(mut b, 1000);",
     ),
     ("fn f(x: u64) -> May { Some(x) }", "f(1000);"),
     ("fn f(x: u64) -> BPct { box(x) }", "f(1000);"),
     (
         "fn f(mut b: BPct, x: u64) -> unit { b.v = x; }",
-        "let mut b: BPct = B<Pct> { v: 1 }; f(mut b, 1000);",
+        "let mut b: BPct = new B<Pct> { v: 1 }; f(mut b, 1000);",
     ),
 ];
 
@@ -631,8 +640,8 @@ macro_rules! two_types {
                 "struct B<T> { v: T }
                  fn opt(x: u64) -> Option<u64> { Some(x) }
                  fn good() -> Option<Pct> { Some(1) }
-                 fn box(x: u64) -> B<u64> { B<u64> { v: x } }
-                 fn right() -> B<Pct> { B<Pct> { v: 1 } }
+                 fn box(x: u64) -> B<u64> { new B<u64> { v: x } }
+                 fn right() -> B<Pct> { new B<Pct> { v: 1 } }
                  fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } { ",
                 $body,
                 " 0 }"
@@ -649,7 +658,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
     (
         "a variable with the name of a part",
         "struct B<T> { v: T }
-         fn box(x: u64) -> B<u64> { B<u64> { v: x } }
+         fn box(x: u64) -> B<u64> { new B<u64> { v: x } }
          fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 999 } {
              let b_v: u64 = 999; let b: B<Pct> = box(x); b_v
          }",
@@ -663,7 +672,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
          struct Q { p: PP }
          impl P { fn inc(mut self, x: u64) -> unit { self.a = x; } }
          fn make(mut n: u64) -> Q requires { n < 100 } ensures |r| { n == old(n) + 1 } {
-             n += 1; Q { p: P { a: 1, b: 100 } }
+             n += 1; new Q { p: new P { a: 1, b: 100 } }
          }
          fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 1 } {
              let mut n: u64 = 0; make(mut n).p.inc(x); n
@@ -683,7 +692,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
     (
         "a struct in a struct",
         "struct B<T> { v: T }
-         fn two(x: u64) -> B<B<u64>> { B<B<u64>> { v: B<u64> { v: x } } }
+         fn two(x: u64) -> B<B<u64>> { new B<B<u64>> { v: new B<u64> { v: x } } }
          fn f(x: u64) -> u64 requires { x <= LIMIT } ensures |r| { r == 0 } {
              let b: B<B<Pct>> = two(x); 0
          }",
@@ -706,7 +715,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
          table Tab { b: B<Pct>, d: u64 }
          struct Row { b: B<u64>, d: u64 }
          fn f(x: u64) -> u64 uses { Tab } requires { x <= LIMIT } ensures |r| { r == 0 } {
-             Tab.insert(Row { b: B<u64> { v: x }, d: 1 }); 0
+             Tab.insert(new Row { b: new B<u64> { v: x }, d: 1 }); 0
          }",
         "f(X)",
         "0",
@@ -734,7 +743,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
          type PP = P where self.a <= self.b;
          table Tab { p: PP }
          fn f(x: u64) -> u64 uses { Tab } requires { x <= LIMIT } ensures |r| { r == 0 } {
-             Tab.insert(P { a: x, b: 100 }); 0
+             Tab.insert(new P { a: x, b: 100 }); 0
          }",
         "f(X)",
         "0",
@@ -742,7 +751,7 @@ const PROGRAMS: &[(&str, &str, &str, &str)] = &[
     (
         "the end of a body",
         "struct B<T> { v: T }
-         fn box(x: u64) -> B<u64> { B<u64> { v: x } }
+         fn box(x: u64) -> B<u64> { new B<u64> { v: x } }
          fn f(x: u64) -> B<Pct> requires { x <= LIMIT } ensures |r| { r.v == x } { box(x) }",
         "f(X).v",
         "50",
@@ -922,14 +931,14 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
         (
             "fn f(s: S) -> u64 USES ensures |r| { r <= 100 } { PRINT s.a }",
             "f",
-            "f(S { a: X, n: 1 })",
+            "f(new S { a: X, n: 1 })",
             "100",
             "101",
         ),
         (
             "fn f(o: O) -> u64 USES ensures |r| { r <= 100 } { PRINT o.s.a }",
             "f",
-            "f(O { s: S { a: X, n: 1 } })",
+            "f(new O { s: new S { a: X, n: 1 } })",
             "100",
             "101",
         ),
@@ -938,7 +947,7 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
                  PRINT match e { E.A(v) => v.a, E.C(w) => 0 }
              }",
             "f",
-            "f(E.A { a: X })",
+            "f(new E.A { a: X })",
             "100",
             "101",
         ),
@@ -946,7 +955,7 @@ fn a_proof_knows_the_condition_of_a_field_that_every_caller_meets() {
         (
             "impl S { fn f(self) -> i32 USES { PRINT id(self.n) } }",
             "S.f",
-            "S { a: 1, n: X }.f()",
+            "new S { a: 1, n: X }.f()",
             "2147483647",
             "2147483648",
         ),
@@ -1025,7 +1034,7 @@ fn conversions(from: &str, value: &str, place: &str) -> Vec<String> {
         ),
         format!(
             "struct H {{ w: {place} }}
-             fn f({v}: {from}) -> u64 {uses}{{ let h = H {{ w: {value} }}; 0 }}"
+             fn f({v}: {from}) -> u64 {uses}{{ let h = new H {{ w: {value} }}; 0 }}"
         ),
         format!("fn f({v}: {from}) -> {place} {uses}{{ {value} }}"),
     ];
@@ -1195,7 +1204,7 @@ fn a_right_value_is_not_refused() {
         ("let p: Pct = 5; let v = [p, 1000]; v[1]", 1000),
         // The method is over before the check, so what it writes first can be wrong for a while.
         (
-            "let mut p: PP = P { a: 1, b: 100 }; p.both(1000, 2000); p.a + p.b",
+            "let mut p: PP = new P { a: 1, b: 100 }; p.both(1000, 2000); p.a + p.b",
             3000,
         ),
     ] {

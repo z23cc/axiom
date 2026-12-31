@@ -24,10 +24,10 @@ fn the_jit_agrees_with_the_interpreter_on_every_test() {
         (
             r#"struct Pair { a: u64, b: u64 }
             enum Opt { Some { v: u64 }, None }
-            test "struct" { assert_eq(Pair { a: 1, b: 2 }, Pair { a: 1, b: 999 }); }
+            test "struct" { assert_eq(new Pair { a: 1, b: 2 }, new Pair { a: 1, b: 999 }); }
             test "tuple" { assert_eq((1, 2), (1, 999)); }
-            test "enum" { assert_eq(Opt.Some { v: 1 }, Opt.Some { v: 999 }); }
-            test "same" { assert_eq(Pair { a: 1, b: 2 }, Pair { a: 1, b: 2 }); }"#,
+            test "enum" { assert_eq(new Opt.Some { v: 1 }, new Opt.Some { v: 999 }); }
+            test "same" { assert_eq(new Pair { a: 1, b: 2 }, new Pair { a: 1, b: 2 }); }"#,
             &["same"][..],
             &["struct", "tuple", "enum"][..],
         ),

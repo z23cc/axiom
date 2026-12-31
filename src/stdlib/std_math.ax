@@ -21,9 +21,9 @@ pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
     }
 {
     if lo > hi {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
-    Option<i64>.Some { value: min(max(x, lo), hi) }
+    new Option<i64>.Some { value: min(max(x, lo), hi) }
 }
 
 pub fn abs(x: i64) -> Option<i64>
@@ -35,9 +35,9 @@ pub fn abs(x: i64) -> Option<i64>
     }
 {
     if x == -9223372036854775808 {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
-    Option<i64>.Some { value: if x < 0 { -x } else { x } }
+    new Option<i64>.Some { value: if x < 0 { -x } else { x } }
 }
 
 pub fn gcd(a: i64, b: i64) -> Option<i64>
@@ -52,11 +52,11 @@ pub fn gcd(a: i64, b: i64) -> Option<i64>
     }
 {
     if a == 0 && b == 0 {
-        return Option<i64>.Some { value: 0 };
+        return new Option<i64>.Some { value: 0 };
     }
     if (a == -9223372036854775808 && (b == 0 || b == a))
         || (b == -9223372036854775808 && a == 0) {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
     // Start with a representable nonzero magnitude. Each candidate is a
     // multiple of the gcd. The nearer remainder at least halves it.
@@ -69,7 +69,7 @@ pub fn gcd(a: i64, b: i64) -> Option<i64>
         let mag: i64 = if rem < 0 { -rem } else { rem };
         d = min(mag, d - mag);
     }
-    Option<i64>.Some { value: d }
+    new Option<i64>.Some { value: d }
 }
 
 pub fn isqrt(n: i64) -> Option<i64>
@@ -85,7 +85,7 @@ pub fn isqrt(n: i64) -> Option<i64>
     }
 {
     if n < 0 {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
     let mut lo: i64 = 0;
     let mut hi: i64 = 3037000500;
@@ -103,7 +103,7 @@ pub fn isqrt(n: i64) -> Option<i64>
             hi = mid;
         }
     }
-    Option<i64>.Some { value: lo }
+    new Option<i64>.Some { value: lo }
 }
 
 fn math_add_mod(a: i64, b: i64, m: i64) -> i64
@@ -145,7 +145,7 @@ pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
     }
 {
     if exp < 0 || m <= 0 {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
     let rem: i64 = base % m;
     let mut x: i64 = if rem < 0 { rem + m } else { rem };
@@ -163,7 +163,7 @@ pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
         x = math_mul_mod(x, x, m);
         y = y / 2;
     }
-    Option<i64>.Some { value: acc }
+    new Option<i64>.Some { value: acc }
 }
 
 fn math_add_overflows(a: i64, b: i64) -> bool
@@ -181,9 +181,9 @@ pub fn checked_add(a: i64, b: i64) -> Option<i64>
     }
 {
     if math_add_overflows(a, b) {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
-    Option<i64>.Some { value: a + b }
+    new Option<i64>.Some { value: a + b }
 }
 
 pub fn saturating_add(a: i64, b: i64) -> i64
@@ -213,9 +213,9 @@ pub fn checked_sub(a: i64, b: i64) -> Option<i64>
     }
 {
     if math_sub_overflows(a, b) {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
-    Option<i64>.Some { value: a - b }
+    new Option<i64>.Some { value: a - b }
 }
 
 pub fn saturating_sub(a: i64, b: i64) -> i64
@@ -261,9 +261,9 @@ pub fn checked_mul(a: i64, b: i64) -> Option<i64>
     }
 {
     if math_mul_overflows(a, b) {
-        return Option<i64>.None {};
+        return new Option<i64>.None {};
     }
-    Option<i64>.Some { value: a * b }
+    new Option<i64>.Some { value: a * b }
 }
 
 pub fn saturating_mul(a: i64, b: i64) -> i64

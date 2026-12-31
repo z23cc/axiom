@@ -339,7 +339,7 @@ pub fn bindgen_c_header_with_opts(
                 .collect();
             let c_args: Vec<String> = ctor.params.iter().map(|(n, _)| n.clone()).collect();
             ax.push_str(&format!(
-                "    pub fn open({}) -> {} uses {{ Ffi }} {{\n        {} {{ raw: sanitize({}({})) }}\n    }}\n",
+                "    pub fn open({}) -> {} uses {{ Ffi }} {{\n        new {} {{ raw: sanitize({}({})) }}\n    }}\n",
                 c_params.join(", "),
                 w.struct_name,
                 w.struct_name,

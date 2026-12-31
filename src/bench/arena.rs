@@ -168,7 +168,7 @@ fn bench() -> u64 {{
     let n = {n};
     let mut pts = Vec<Particle>.with_capacity(n);
     for i in 0..n {{
-        pts.push(Particle {{
+        pts.push(new Particle {{
             id: i, x: 1.5, y: 2.0, z: 3.0, vx: 0.5, vy: 0.25, vz: 0.125, mass: 4.0,
         }});
     }}

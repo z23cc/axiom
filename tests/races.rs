@@ -67,8 +67,8 @@ fn a_turn_of_par_for_changes_only_what_is_its_own() {
         ("let mut t = 0; par_for i in 0..9 { let u = if i > 5 { t += 1; 2 } else { 1 }; } t", "t"),
         ("let mut t = 0; let w = [1, 1]; par_for i in 0..9 { for x in w { t += x; } } t", "t"),
         ("let mut t = 0; par_for i in 0..9 { let u = match i { 1 => if true { t = 2; 1 } else { 0 }, _ => 0 }; } t", "t"),
-        ("let mut c = Counter { n: 0 }; par_for i in 0..9 { c.inc(); } c.n", "c"),
-        ("let mut c = Counter { n: 0 }; par_for i in 0..9 { c.n = i; } c.n", "c"),
+        ("let mut c = new Counter { n: 0 }; par_for i in 0..9 { c.inc(); } c.n", "c"),
+        ("let mut c = new Counter { n: 0 }; par_for i in 0..9 { c.n = i; } c.n", "c"),
         ("let mut b = StrBuf.new(); par_for i in 0..9 { b.push_str(\"ab\"); } b.len()", "b"),
         // The element of all turns, of another turn, or of a variable with the same name.
         ("V par_for i in 0..9 { v.set(0, v.get(0) + 1); } v[0]", "v"),
@@ -82,7 +82,7 @@ fn a_turn_of_par_for_changes_only_what_is_its_own() {
         // Under another name.
         ("V par_for i in 0..9 { let mut w = v; w.push(i); } v.len()", "v"),
         ("V let mut w = v; par_for i in 0..9 { w.set(i, v[i + 1]); } v.len()", "v"),
-        ("let mut b = Bag { v: [1] }; par_for i in 0..9 { b.v.push(i); } b.v.len()", "b"),
+        ("let mut b = new Bag { v: [1] }; par_for i in 0..9 { b.v.push(i); } b.v.len()", "b"),
     ];
     for (body, name) in all {
         all_refused("DATA_RACE_SHARED_MUT", &[(&body.replace('V', V), name)]);
@@ -109,7 +109,7 @@ fn a_turn_of_par_for_changes_only_its_own_row() {
         ("fill(9); par_for i in 0..9 { bump(); } T[0].a", "T"),
         ("fill(9); par_for i in 0..9 { nested(); } T[0].a", "T"),
         ("fill(9); par_for i in 0..9 { by_value(i); } T[0].a", "T"),
-        ("par_for i in 0..9 { let r = Res { n: i }; } Log.len()", "Log"),
+        ("par_for i in 0..9 { let r = new Res { n: i }; } Log.len()", "Log"),
     ];
     all_refused("DATA_RACE_TABLE_ALIAS", &bodies);
 }
@@ -123,7 +123,7 @@ fn turns_of_par_for_that_have_nothing_in_common_run() {
             ("let mut v = [1, 2, 3]; let g = |x| x + 7; par_for i in 0..3 { v.set(i, g(v[i])); } v.sum()", 27),
             ("let mut v = [1, 2, 3]; turns(mut v, |x| x * 2); v.sum()", 6),
             ("let v = [1, 2, 3]; let mut s = 0; par_for i in 0..3 reduce(+: s) { let mut w = [v[i]]; w.push(size(v)); s += w.sum(); } s", 15),
-            ("let c = Counter { n: 4 }; let mut s = 0; par_for i in 0..3 reduce(+: s) { let mut d = Counter { n: i }; d.inc(); s += d.n * c.get(); } s", 24),
+            ("let c = new Counter { n: 4 }; let mut s = 0; par_for i in 0..3 reduce(+: s) { let mut d = new Counter { n: i }; d.inc(); s += d.n * c.get(); } s", 24),
             ("fill(4); par_for i in 0..4 { T[i].a = T[i].a * 10 + T[3 - i].b; } T.sum(a)", 72),
             ("let mut s = 0; let n = T.len(); par_for i in 0..n reduce(+: s) { s += total() + T.sum(b); } s", 336),
         ],
@@ -179,8 +179,14 @@ fn a_task_changes_nothing_of_other_code() {
                 "let mut n = 0; spawn { let k = if true { n += 1; 1 } else { 2 }; } n",
                 "n",
             ),
-            ("let mut c = Counter { n: 0 }; spawn { c.n = 1; } c.n", "c"),
-            ("let mut c = Counter { n: 0 }; spawn { c.inc(); } c.n", "c"),
+            (
+                "let mut c = new Counter { n: 0 }; spawn { c.n = 1; } c.n",
+                "c",
+            ),
+            (
+                "let mut c = new Counter { n: 0 }; spawn { c.inc(); } c.n",
+                "c",
+            ),
             ("spawn { T.insert(1, 2); } Task.join_all(); T.len()", "T"),
             (
                 "fill(1); spawn { spawn { T[0].a = 3; } } Task.join_all(); T.len()",
@@ -193,7 +199,7 @@ fn a_task_changes_nothing_of_other_code() {
                 "T",
             ),
             (
-                "spawn { let r = Res { n: 1 }; } Task.join_all(); Log.len()",
+                "spawn { let r = new Res { n: 1 }; } Task.join_all(); Log.len()",
                 "Log",
             ),
         ],
@@ -213,8 +219,8 @@ fn a_function_cannot_run_a_closure_in_a_task_that_outlives_what_it_uses() {
             ("let c = Channel<u64>.new(); let v = [5, 6]; go(|x| v[x], c); c.recv()", "v"),
             ("let c = Channel<u64>.new(); let v = [5, 6]; pass(|x| v[x], c); c.recv()", "v"),
             ("let c = Channel<u64>.new(); let v = [5, 6]; let g = |x| v[x]; let k = |x| g(x); go(k, c); c.recv()", "v"),
-            ("let c = Channel<u64>.new(); let b = Bag { v: [5, 6] }; go(|x| b.v.get(x), c); c.recv()", "b"),
-            ("let c = Channel<u64>.new(); let r = Res { n: 5 }; go(|x| r.n + x, c); c.recv()", "r"),
+            ("let c = Channel<u64>.new(); let b = new Bag { v: [5, 6] }; go(|x| b.v.get(x), c); c.recv()", "b"),
+            ("let c = Channel<u64>.new(); let r = new Res { n: 5 }; go(|x| r.n + x, c); c.recv()", "r"),
         ],
     );
     for (body, value) in [
@@ -223,7 +229,7 @@ fn a_function_cannot_run_a_closure_in_a_task_that_outlives_what_it_uses() {
             "5",
         ),
         (
-            "let c = Channel<u64>.new(); let d = Counter { n: 6 }; pass(|x| d.n + x, c); c.recv()",
+            "let c = Channel<u64>.new(); let d = new Counter { n: 6 }; pass(|x| d.n + x, c); c.recv()",
             "7",
         ),
         (
@@ -260,7 +266,7 @@ fn an_arm_that_runs_at_the_same_time_as_other_code_changes_nothing() {
         "DATA_RACE_SHARED_MUT",
         &[
             ("let mut v = [0]; handle asks(9) with Ask { ask(x) => if true { v.push(x); x } else { 0 } }", "v"),
-            ("let mut b = Bag { v: [0] }; handle both() with Ask { ask(x) => if true { b.v.push(x); x } else { 0 } }; b.v.len()", "b"),
+            ("let mut b = new Bag { v: [0] }; handle both() with Ask { ask(x) => if true { b.v.push(x); x } else { 0 } }; b.v.len()", "b"),
             ("let mut v = [1, 2]; handle into(mut v) with Ask { ask(x) => v.len() }; v[0]", "v"),
         ],
     );

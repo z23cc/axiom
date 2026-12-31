@@ -14,19 +14,19 @@ fn option_changes_types_and_propagates_both_sources_of_none() {
 fn is_zero(x: u64) -> bool { x == 0 }
 fn choose(zero: bool) -> Option<u64> {
     if zero { return Option<u64>.None; }
-    Option<u64>.Some { value: 41 }
+    new Option<u64>.Some { value: 41 }
 }
 fn chain(input: Option<u64>) -> Option<u64> {
     let mapped: Option<bool> = input.map(is_zero);
     let n = mapped.and_then(choose)?;
-    Option<u64>.Some { value: n + 1 }
+    new Option<u64>.Some { value: n + 1 }
 }
 fn main() -> u64 {
     let missing = Option<u64>.None;
     if missing.map(is_zero).is_some() { return 1; }
     if chain(missing).is_some() { return 2; }
-    if chain(Option<u64>.Some { value: 0 }).is_some() { return 3; }
-    chain(Option<u64>.Some { value: 7 }).unwrap_or(4)
+    if chain(new Option<u64>.Some { value: 0 }).is_some() { return 3; }
+    chain(new Option<u64>.Some { value: 7 }).unwrap_or(4)
 }
 "#,
     );
@@ -38,13 +38,13 @@ fn result_preserves_the_original_error_and_propagates_callback_errors() {
         r#"module result_chain
 fn is_even(x: u64) -> bool { x % 2 == 0 }
 fn choose(even: bool) -> Result<u64, u64> {
-    if even { return Result<u64, u64>.Ok { value: 41 }; }
-    Result<u64, u64>.Err { error: 17 }
+    if even { return new Result<u64, u64>.Ok { value: 41 }; }
+    new Result<u64, u64>.Err { error: 17 }
 }
 fn chain(input: Result<u64, u64>) -> Result<u64, u64> {
     let mapped: Result<bool, u64> = input.map(is_even);
     let n = mapped.and_then(choose)?;
-    Result<u64, u64>.Ok { value: n + 1 }
+    new Result<u64, u64>.Ok { value: n + 1 }
 }
 fn error_code(r: Result<u64, u64>) -> u64 {
     match r {
@@ -53,10 +53,10 @@ fn error_code(r: Result<u64, u64>) -> u64 {
     }
 }
 fn main() -> u64 {
-    let failed = Result<u64, u64>.Err { error: 93 };
+    let failed = new Result<u64, u64>.Err { error: 93 };
     if error_code(chain(failed)) != 93 { return 1; }
-    if error_code(chain(Result<u64, u64>.Ok { value: 7 })) != 17 { return 2; }
-    chain(Result<u64, u64>.Ok { value: 8 }).unwrap_or(3)
+    if error_code(chain(new Result<u64, u64>.Ok { value: 7 })) != 17 { return 2; }
+    chain(new Result<u64, u64>.Ok { value: 8 }).unwrap_or(3)
 }
 "#,
     );
@@ -152,12 +152,12 @@ fn inline_option_callbacks_infer_each_intermediate_type() {
         r#"module inline_option
 fn chain(input: Option<bool>) -> Option<bool> {
     input.map(|flag| if flag { 7 } else { 3 })
-         .and_then(|n| Option<bool>.Some { value: n == 7 })
+         .and_then(|n| new Option<bool>.Some { value: n == 7 })
 }
 fn main() -> u64 {
-    if chain(Option<bool>.Some { value: false }).unwrap_or(true) { return 1; }
+    if chain(new Option<bool>.Some { value: false }).unwrap_or(true) { return 1; }
     if chain(Option<bool>.None).is_some() { return 2; }
-    if chain(Option<bool>.Some { value: true }).unwrap_or(false) { 42 } else { 3 }
+    if chain(new Option<bool>.Some { value: true }).unwrap_or(false) { 42 } else { 3 }
 }
 "#,
     );
@@ -169,11 +169,11 @@ fn inline_result_callbacks_change_the_success_type_then_the_error_type() {
         r#"module inline_result
 fn chain(input: Result<u64, u64>) -> Result<u64, bool> {
     input.map(|x| x == 7)
-         .and_then(|ok| Result<u64, u64>.Ok { value: if ok { 42 } else { 0 } })
+         .and_then(|ok| new Result<u64, u64>.Ok { value: if ok { 42 } else { 0 } })
          .map_err(|code| code == 17)
 }
 fn check_error(code: u64, expected: bool) -> bool {
-    match chain(Result<u64, u64>.Err { error: code }) {
+    match chain(new Result<u64, u64>.Err { error: code }) {
         Result<u64, bool>.Ok => false,
         Result<u64, bool>.Err as e => e.error == expected,
     }
@@ -181,7 +181,7 @@ fn check_error(code: u64, expected: bool) -> bool {
 fn main() -> u64 {
     if !check_error(17, true) { return 1; }
     if !check_error(93, false) { return 2; }
-    chain(Result<u64, u64>.Ok { value: 7 }).unwrap_or(3)
+    chain(new Result<u64, u64>.Ok { value: 7 }).unwrap_or(3)
 }
 "#,
     );
@@ -192,7 +192,7 @@ fn result_map_cannot_alias_an_owned_error() {
     engines::refused(
         r#"module owned_error
 fn main() -> u64 {
-    let failed = Result<u64, Vec>.Err { error: Vec.new() };
+    let failed = new Result<u64, Vec>.Err { error: Vec.new() };
     let _mapped = failed.map(|x| x);
     0
 }

@@ -816,19 +816,19 @@ fn a_file_can_have_the_names_that_the_joined_module_gives() {
 struct A { v: u64 }
 impl A { fn get(self) -> u64 { self.v } }
 fn A__get(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 1 } { ?h }
-fn main() -> u64 { let a = A { v: 3 }; a.get() + A__get(4) }
+fn main() -> u64 { let a = new A { v: 3 }; a.get() + A__get(4) }
 ";
     let json = "module main
 import std_json_value;
 struct Json { v: u64 }
 fn next(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 1 } { ?h }
-fn main() -> u64 { let j = Json { v: 3 }; j.v + next(4) }
+fn main() -> u64 { let j = new Json { v: 3 }; j.v + next(4) }
 ";
     let option = "module main
 import std_math;
 enum Option { No, Yes { v: u64 } }
 fn next(x: u64) -> u64 requires { x < 9 } ensures |r| { r == x + 1 } { ?h }
-fn main() -> u64 { let o = Option.Yes { v: 3 }; match o { Option.No => 0, Option.Yes(y) => y.v + next(4) } }
+fn main() -> u64 { let o = new Option.Yes { v: 3 }; match o { Option.No => 0, Option.Yes(y) => y.v + next(4) } }
 ";
     let mut faults = Vec::new();
     for (main, name) in [(method, "A__get"), (json, "next"), (option, "next")] {
@@ -1042,7 +1042,7 @@ fn f(a: u64, b: u64) -> u64 { a + b }
 fn a_proof_of_a_generic_function_counts() {
     let main = "module m
 fn pick<T>(x: u64, y: T) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }
-fn main() -> u64 { let o: Option<u64> = Option<u64>.Some { value: pick(3, 4) }; o.unwrap_or(0) }
+fn main() -> u64 { let o: Option<u64> = new Option<u64>.Some { value: pick(3, 4) }; o.unwrap_or(0) }
 ";
     let folder = Folder::new(&[("m.ax", main)]);
     for line in [
@@ -1062,7 +1062,7 @@ fn a_field_or_a_variable_does_not_lock_a_function_of_the_same_name() {
     let field = "module m
 struct P { size: u64 }
 fn size(x: u64) -> u64 { x + 1 }
-fn mk(x: u64) -> P requires { x < 10 } ensures |r| { r == P { size: x } } { P { size: x } }
+fn mk(x: u64) -> P requires { x < 10 } ensures |r| { r == new P { size: x } } { new P { size: x } }
 ";
     let variable = "module m
 fn half(x: u64) -> u64 { x / 2 }
@@ -1181,7 +1181,7 @@ fn low() -> T { 100 }
 fn synth_proves_a_file_next_to_generic_functions() {
     let lib = "module lib
 pub struct Boxed<T> { pub v: T }
-pub fn wrap<T>(v: T) -> Boxed<T> { Boxed<T> { v: v } }
+pub fn wrap<T>(v: T) -> Boxed<T> { new Boxed<T> { v: v } }
 ";
     let double =
         "fn double(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x * 2 } { ?h }";

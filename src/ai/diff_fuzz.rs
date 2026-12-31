@@ -432,12 +432,12 @@ fn gen_nested_struct_mut(rng: &mut Rng, idx: usize) -> String {
                  next_a = next_a + 2;\n\
              }}\n\
              let next_b: f64 = o.inner.b + {scale:.1};\n\
-             o.inner = Inner {{ a: next_a, b: next_b }};\n\
+             o.inner = new Inner {{ a: next_a, b: next_b }};\n\
              o.tag = o.tag + k + 1;\n\
              o.inner.a\n\
          }}\n\
          fn main() -> i64 {{\n\
-             let mut o = Outer {{ inner: Inner {{ a: {init_a}, b: 1.5 }}, tag: {init_tag} }};\n\
+             let mut o = new Outer {{ inner: new Inner {{ a: {init_a}, b: 1.5 }}, tag: {init_tag} }};\n\
              let mut acc: i64 = 0;\n\
              let mut i: u64 = 0;\n\
              while i < {n} {{\n\
@@ -481,10 +481,10 @@ fn gen_payload_enum_match(rng: &mut Rng, idx: usize) -> String {
              while i < {n} {{\n\
                  let rem: i64 = i % 3;\n\
                  let p: Packet = if rem == 0 {{\n\
-                     Packet.Signed {{ v: (i * 5) - 30 }}\n\
+                     new Packet.Signed {{ v: (i * 5) - 30 }}\n\
                  }} else {{\n\
                      if rem == 1 {{\n\
-                         Packet.Raw {{ u: uval }}\n\
+                         new Packet.Raw {{ u: uval }}\n\
                      }} else {{\n\
                          Packet.Empty\n\
                      }}\n\

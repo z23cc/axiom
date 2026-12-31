@@ -12,15 +12,15 @@ pub struct BytesError {
 
 impl Bytes {
     pub fn new() -> Bytes {
-        Bytes { data: Vec<u8>.new() }
+        new Bytes { data: Vec<u8>.new() }
     }
 
     pub fn zeroed(n: u64) -> Bytes {
-        Bytes { data: Vec<u8>.zeroed(n) }
+        new Bytes { data: Vec<u8>.zeroed(n) }
     }
 
     pub fn with_capacity(n: u64) -> Bytes {
-        Bytes { data: Vec<u8>.with_capacity(n) }
+        new Bytes { data: Vec<u8>.with_capacity(n) }
     }
 
     pub fn from_str(s: str) -> Bytes {
@@ -31,7 +31,7 @@ impl Bytes {
             out.push(Str.byte_at(s, i));
             i = i + 1;
         }
-        Bytes { data: out }
+        new Bytes { data: out }
     }
 
     pub fn push(mut self, b: u64) -> unit {
@@ -60,7 +60,7 @@ impl Bytes {
             out.push(self.data.get(i));
             i = i + 1;
         }
-        Bytes { data: out }
+        new Bytes { data: out }
     }
 
     pub fn eq(self, other: Bytes) -> bool {
@@ -238,19 +238,19 @@ impl Bytes {
         while i < n {
             let hi: u64 = __bytes_hex_nibble(Str.byte_at(hex, i));
             if hi == 16 {
-                return Result<Bytes, BytesError>.Err { error: BytesError { offset: i } };
+                return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: i } };
             }
             if i + 1 == n {
-                return Result<Bytes, BytesError>.Err { error: BytesError { offset: n } };
+                return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: n } };
             }
             let lo: u64 = __bytes_hex_nibble(Str.byte_at(hex, i + 1));
             if lo == 16 {
-                return Result<Bytes, BytesError>.Err { error: BytesError { offset: i + 1 } };
+                return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: i + 1 } };
             }
             out.push((hi << 4) | lo);
             i = i + 2;
         }
-        Result<Bytes, BytesError>.Ok { value: Bytes { data: out } }
+        new Result<Bytes, BytesError>.Ok { value: new Bytes { data: out } }
     }
 
     pub fn from_hex(hex: str) -> Bytes {
@@ -267,7 +267,7 @@ impl Bytes {
                 i = i + 1;
             }
         }
-        Bytes { data: out }
+        new Bytes { data: out }
     }
 
     pub fn to_base64(self) -> str {
@@ -318,7 +318,7 @@ impl Bytes {
     pub fn try_from_base64(b64: str) -> Result<Bytes, BytesError> {
         let n: u64 = Str.len(b64);
         if n % 4 != 0 {
-            return Result<Bytes, BytesError>.Err { error: BytesError { offset: n } };
+            return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: n } };
         }
         let mut out = Vec<u8>.with_capacity(n / 4 * 3);
         let mut buf: u64 = 0;
@@ -328,16 +328,16 @@ impl Bytes {
             let ch: u64 = Str.byte_at(b64, i);
             if ch == 0x3D {
                 if !((bits == 2 && i + 1 == n) || (bits == 4 && i + 2 == n && Str.byte_at(b64, i + 1) == 0x3D)) {
-                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: i } };
+                    return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: i } };
                 }
                 if buf != 0 {
-                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: i - 1 } };
+                    return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: i - 1 } };
                 }
                 break;
             }
             let v: u64 = __bytes_b64_val(ch);
             if v == 64 {
-                return Result<Bytes, BytesError>.Err { error: BytesError { offset: i } };
+                return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: i } };
             }
             buf = (buf << 6) | v;
             bits = bits + 6;
@@ -348,7 +348,7 @@ impl Bytes {
             }
             i = i + 1;
         }
-        Result<Bytes, BytesError>.Ok { value: Bytes { data: out } }
+        new Result<Bytes, BytesError>.Ok { value: new Bytes { data: out } }
     }
 
     pub fn from_base64(b64: str) -> Bytes {
@@ -374,7 +374,7 @@ impl Bytes {
                 i = i + 1;
             }
         }
-        Bytes { data: out }
+        new Bytes { data: out }
     }
 
     pub fn is_valid_utf8(self) -> bool {
@@ -384,17 +384,17 @@ impl Bytes {
     pub fn into_utf8(take self) -> Result<str, BytesError> {
         let end = __bytes_utf8_prefix(self.data, true);
         if end < self.data.len() {
-            return Result<str, BytesError>.Err { error: BytesError { offset: end } };
+            return new Result<str, BytesError>.Err { error: new BytesError { offset: end } };
         }
-        Result<str, BytesError>.Ok { value: self.data.__freeze_utf8() }
+        new Result<str, BytesError>.Ok { value: self.data.__freeze_utf8() }
     }
 
     pub fn to_utf8(self) -> Result<str, BytesError> {
         let end = __bytes_utf8_prefix(self.data, true);
         if end < self.data.len() {
-            return Result<str, BytesError>.Err { error: BytesError { offset: end } };
+            return new Result<str, BytesError>.Err { error: new BytesError { offset: end } };
         }
-        Result<str, BytesError>.Ok { value: self.data.__copy_utf8() }
+        new Result<str, BytesError>.Ok { value: self.data.__copy_utf8() }
     }
 
     pub fn crc32(self) -> u64 {

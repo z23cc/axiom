@@ -89,17 +89,17 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         ),
         (
             p,
-            "let mut p = P { s: \"1\", n: 1 }; arena { p = P { s: f\"{6}\", n: 2 }; } p.n",
+            "let mut p = new P { s: \"1\", n: 1 }; arena { p = new P { s: f\"{6}\", n: 2 }; } p.n",
             "outer variable 'p'",
         ),
         (
             e,
-            "let mut e: E = E.B; arena { e = E.A { s: f\"{6}\" }; } 1",
+            "let mut e: E = E.B; arena { e = new E.A { s: f\"{6}\" }; } 1",
             "outer variable 'e'",
         ),
         (
             p,
-            "let mut p = P { s: \"1\", n: 1 }; arena { p.s = f\"{6}\"; } p.n",
+            "let mut p = new P { s: \"1\", n: 1 }; arena { p.s = f\"{6}\"; } p.n",
             "cannot store arena-scoped value (str) in 'p'",
         ),
         (
@@ -146,7 +146,7 @@ fn arena_memory_cannot_be_kept_in_an_older_value() {
         ),
         (
             e,
-            "let mut o = \"\"; arena { let e = E.A { s: f\"{42}\" }; o = match e { E.A(a) => a.s, E.B => \"\" }; } Str.to_u64(o)",
+            "let mut o = \"\"; arena { let e = new E.A { s: f\"{42}\" }; o = match e { E.A(a) => a.s, E.B => \"\" }; } Str.to_u64(o)",
             "outer variable 'o'",
         ),
         // The second time, `s` has the string that the loop made last.
@@ -178,7 +178,7 @@ fn arena_memory_cannot_be_shared_or_returned() {
         ),
         (
             "struct P { s: str, n: u64 }",
-            "let c: Channel<P> = Channel.new(); arena { c.send(P { s: f\"{6}\", n: 1 }); } let p: P = c.recv(); p.n",
+            "let c: Channel<P> = Channel.new(); arena { c.send(new P { s: f\"{6}\", n: 1 }); } let p: P = c.recv(); p.n",
             "cannot send arena-scoped value (P)",
         ),
         (
@@ -193,14 +193,14 @@ fn arena_memory_cannot_be_shared_or_returned() {
         ),
         (
             "struct P { s: str, n: u64 }
-             fn f() -> P { arena { return P { s: f\"{6}\", n: 1 }; } P { s: \"\", n: 0 } }",
+             fn f() -> P { arena { return new P { s: f\"{6}\", n: 1 }; } new P { s: \"\", n: 0 } }",
             "f().n",
             "cannot return arena-scoped value (P)",
         ),
         // The text of the error is in the arena.
         (
-            "fn bad(n: u64) -> Result<u64, str> { if n > 1 { return Result<u64, str>.Err { error: f\"{n}\" }; } Result<u64, str>.Ok { value: n } }
-             fn f(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = bad(n)?; } Result<u64, str>.Ok { value: s } }",
+            "fn bad(n: u64) -> Result<u64, str> { if n > 1 { return new Result<u64, str>.Err { error: f\"{n}\" }; } new Result<u64, str>.Ok { value: n } }
+             fn f(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = bad(n)?; } new Result<u64, str>.Ok { value: s } }",
             "match f(3) { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => Str.to_u64(e.error) }",
             "f — cannot return arena-scoped value (str)",
         ),
@@ -232,13 +232,13 @@ fn a_call_cannot_keep_arena_memory() {
         (
             "struct Q { v: Vec<str> }
              impl Q { fn put(mut self, s: str) { self.v.push(s); } }",
-            "let mut q = Q { v: Vec<str>.new() }; arena { q.put(f\"{6}\"); } q.v.len()",
+            "let mut q = new Q { v: Vec<str>.new() }; arena { q.put(f\"{6}\"); } q.v.len()",
             "in 'q'",
         ),
         (
             "struct B<T> { v: T }
              fn keep<T>(mut b: B<T>, x: T) { b.v = x; }",
-            "let mut b = B<str> { v: \"1\" }; arena { keep(mut b, f\"{6}\"); } Str.to_u64(b.v)",
+            "let mut b = new B<str> { v: \"1\" }; arena { keep(mut b, f\"{6}\"); } Str.to_u64(b.v)",
             "in 'b'",
         ),
         (
@@ -268,14 +268,14 @@ fn a_call_cannot_keep_arena_memory() {
              struct P { s: str, n: u64 }
              struct Q { p: P }
              impl Drop for P { fn drop(self) uses { T } { T.insert(self.s); } }",
-            "arena { let q = Q { p: P { s: f\"{6}\", n: 1 } }; } T.len()",
+            "arena { let q = new Q { p: new P { s: f\"{6}\", n: 1 } }; } T.len()",
             "cannot call 'drop' with or for arena-scoped values",
         ),
         (
             "table T { s: str }
              struct P { s: str, n: u64 }
              impl Drop for P { fn drop(self) uses { T } { T.insert(self.s); } }",
-            "arena { let mut p = P { s: \"1\", n: 1 }; p.s = f\"{6}\"; } T.len()",
+            "arena { let mut p = new P { s: \"1\", n: 1 }; p.s = f\"{6}\"; } T.len()",
             "cannot call 'drop' with or for arena-scoped values",
         ),
         // Foreign code can give back what it gets.
@@ -365,24 +365,24 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
     all_give(
         "struct P { a: u64, b: u64 }
          enum Opt { Som { v: str }, Non }
-         fn mk() -> P { arena { let v = [4, 5]; return P { a: v[0], b: v[1] }; } P { a: 0, b: 0 } }
+         fn mk() -> P { arena { let v = [4, 5]; return new P { a: v[0], b: v[1] }; } new P { a: 0, b: 0 } }
          fn pick(a: str, b: str) -> str { if Str.to_u64(a) > Str.to_u64(b) { a } else { b } }
-         fn check(n: u64) -> Result<u64, str> { if n > 9 { return Result<u64, str>.Err { error: \"404\" }; } Result<u64, str>.Ok { value: n } }
-         fn work(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = check(n)?; } Result<u64, str>.Ok { value: s } }
+         fn check(n: u64) -> Result<u64, str> { if n > 9 { return new Result<u64, str>.Err { error: \"404\" }; } new Result<u64, str>.Ok { value: n } }
+         fn work(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = check(n)?; } new Result<u64, str>.Ok { value: s } }
          fn same<T>(x: T) -> T { x }
          struct R { s: str, n: u64 }
-         fn read(s: str) -> Result<u64, str> { Result<u64, str>.Ok { value: Str.to_u64(s) } }
+         fn read(s: str) -> Result<u64, str> { new Result<u64, str>.Ok { value: Str.to_u64(s) } }
          fn look(m: Map<str, str>, k: str) -> str { m.get(k) }\n",
         &[
             // Numbers.
             ("let mut n = 0; arena { let v = [1, 2, 3]; n = v.sum(); } junk(); n", 6),
             ("let mut v = Vec<u64>.new(); for i in 0..4 { arena { let s = f\"{i + 5}\"; v.push(Str.to_u64(s)); } } junk(); v.sum()", 26),
             ("let p = mk(); junk(); p.a * 10 + p.b", 45),
-            ("let mut p = P { a: 1, b: 2 }; arena { p = P { a: 6, b: 7 }; } junk(); p.a * 10 + p.b", 67),
-            ("let c: Channel<P> = Channel.new(); arena { c.send(P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
+            ("let mut p = new P { a: 1, b: 2 }; arena { p = new P { a: 6, b: 7 }; } junk(); p.a * 10 + p.b", 67),
+            ("let c: Channel<P> = Channel.new(); arena { c.send(new P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
             // A number that was read from a string in the arena.
-            ("let mut r = R { s: \"4\", n: 1 }; arena { let t = f\"{12}\"; r = R { s: \"13\", n: Str.to_u64(t) }; } junk(); r.n * 100 + Str.to_u64(r.s)", 1213),
-            ("let mut o: Result<u64, str> = Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 0 }", 12),
+            ("let mut r = new R { s: \"4\", n: 1 }; arena { let t = f\"{12}\"; r = new R { s: \"13\", n: Str.to_u64(t) }; } junk(); r.n * 100 + Str.to_u64(r.s)", 1213),
+            ("let mut o: Result<u64, str> = new Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok as o => o.value, Result<u64, str>.Err as e => 0 }", 12),
             // Only the key was made in the arena, and the result is not from it.
             ("let mut m = Map<str, str>.new(); m.set(\"k1\", \"12\"); let mut s = \"0\"; arena { s = look(m, f\"k{1}\"); } junk(); Str.to_u64(s)", 12),
             // A string builder and the keys of a map copy the text.
@@ -398,7 +398,7 @@ fn what_does_not_point_into_the_arena_can_leave_it() {
             ("let mut s = \"\"; let w = f\"{123}\"; arena { s = pick(w, \"45\"); } junk(); Str.to_u64(s)", 123),
             ("let w = [f\"{4}\", f\"{5}\"]; let mut v = Vec<str>.new(); arena { for s in w { v.push(s); } v.push(w[0]); v.push(w.get(1)); } junk(); let mut n = 0; for s in v { n = n * 10 + Str.to_u64(s); } n", 4545),
             ("let w = [\"4\", \"5\", \"6\"]; let mut v = Vec<str>.new(); arena { for (i, s) in w.enumerate() { if i > 0 { v.push(s); } } } junk(); v.len() * 10 + Str.to_u64(v.get(1))", 26),
-            ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = Opt.Som { v: w[1] }; s = match e { Opt.Som(b) => b.v, Opt.Non => \"\" }; } junk(); Str.to_u64(s)", 5),
+            ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = new Opt.Som { v: w[1] }; s = match e { Opt.Som(b) => b.v, Opt.Non => \"\" }; } junk(); Str.to_u64(s)", 5),
             ("let mut m = Map<u64, str>.new(); m.set(1, f\"{42}\"); let mut s = \"\"; arena { s = m.get_or(1, \"7\"); } let mut t = \"\"; arena { t = m.get_or(2, \"7\"); } junk(); Str.to_u64(s) * 10 + Str.to_u64(t)", 427),
             // What a task allocates is not in the arena, and neither is a channel.
             ("let c = Channel<str>.new(2); arena { spawn { c.send(f\"{6}\"); } } junk(); Str.to_u64(c.recv())", 6),
@@ -495,7 +495,7 @@ fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
             10,
         ),
         (
-            "let p = P { s: f\"{i}\", n: i }; n = n + Str.to_u64(p.s) + p.n;",
+            "let p = new P { s: f\"{i}\", n: i }; n = n + Str.to_u64(p.s) + p.n;",
             20,
         ),
         (
@@ -633,7 +633,7 @@ fn a_strbuf_snapshot_in_an_arena_cannot_escape() {
         ),
         (
             p,
-            "let mut sb = StrBuf.new(); sb.push_str(\"12\"); let mut p = P { s: \"1\", n: 1 }; arena { p.s = sb.as_str(); } Str.to_u64(p.s)",
+            "let mut sb = StrBuf.new(); sb.push_str(\"12\"); let mut p = new P { s: \"1\", n: 1 }; arena { p.s = sb.as_str(); } Str.to_u64(p.s)",
             "in 'p'",
         ),
         (

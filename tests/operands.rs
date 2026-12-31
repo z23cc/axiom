@@ -12,7 +12,7 @@ impl R {
     fn add(self, a: u64, b: u64) -> u64 uses { Console } { look(self, a) + b }
     fn join(self, a: u64, take r: R) -> u64 uses { Console } { look(self, a) + eat(take r, 0) }
 }
-fn mk(n: u64) -> R uses { Console } { Console.print(1000 + n); R { id: n } }
+fn mk(n: u64) -> R uses { Console } { Console.print(1000 + n); new R { id: n } }
 fn look(r: R, k: u64) -> u64 uses { Console } { Console.print(3000 + r.id); r.id + k }
 fn eat(take r: R, k: u64) -> u64 uses { Console } { Console.print(4000 + r.id); r.id + k }
 fn p(n: u64) -> u64 uses { Console } { Console.print(5000 + n); n }
@@ -95,12 +95,12 @@ fn a_new_value_waits_for_the_operands_on_its_left() {
             21,
         ),
         (
-            "let t = T { r: mk(1), n: mk(2).add(p(3), mk(4).id) }; t.n",
+            "let t = new T { r: mk(1), n: mk(2).add(p(3), mk(4).id) }; t.n",
             "1001 1002 5003 1004 3002 4 2 1",
             9,
         ),
         (
-            "match E.A { t: T { r: mk(1), n: mk(2).add(p(3), look(mk(4), 0)) } } {
+            "match new E.A { t: new T { r: mk(1), n: mk(2).add(p(3), look(mk(4), 0)) } } {
                  E.A(e) => look(e.t.r, e.t.n), E.B => 0
              }",
             "1001 1002 5003 1004 3004 3002 3001 1 4 2",
@@ -134,14 +134,14 @@ fn an_operand_keeps_its_value_when_a_later_one_changes_the_variable() {
             "struct H { v: Vec<u64>, n: u64 }
              fn change(mut h: H) -> u64 { h.n = 9; 3 }
              fn g(h: H, k: u64) -> u64 { h.n * 10 + k }
-             fn main() -> u64 { let mut h = H { v: [1], n: 1 }; g(h, [change(mut h), 5].len()) }",
+             fn main() -> u64 { let mut h = new H { v: [1], n: 1 }; g(h, [change(mut h), 5].len()) }",
             12,
         ),
         (
             "struct H { v: Vec<u64> }
              fn grow(mut v: Vec<u64>) -> Vec<u64> { v.push(9); vec(1) }
              fn main() -> u64 {
-                 let mut o = H { v: vec(3) }; let mut h = vec(3);
+                 let mut o = new H { v: vec(3) }; let mut h = vec(3);
                  o.v.set(h.len() - 2, len(grow(mut h)));
                  o.v.get(0) * 10 + o.v.get(1)
              }",
@@ -180,7 +180,7 @@ fn a_container_shows_what_a_later_operand_does_with_it() {
              impl C { fn add(mut self, k: u64) -> u64 { self.n += k; self.n } }
              struct O { c: C }
              fn main() -> u64 {
-                 let mut o = O { c: C { n: 5 } }; let r = o.c.add([1, 2, 3].len());
+                 let mut o = new O { c: new C { n: 5 } }; let r = o.c.add([1, 2, 3].len());
                  r * 100 + o.c.n
              }",
             808,
@@ -204,13 +204,13 @@ fn a_value_for_a_call_is_dropped_when_a_later_operand_leaves() {
             703,
         ),
         (
-            "fn f(c: bool) -> u64 uses { Console } { let t = T { r: mk(1), n: if c { return 7; } else { 2 } }; t.n }",
+            "fn f(c: bool) -> u64 uses { Console } { let t = new T { r: mk(1), n: if c { return 7; } else { 2 } }; t.n }",
             "1001 1 1001 1",
             702,
         ),
         (
             "fn f(c: bool) -> u64 uses { Console } {
-                 match E.A { t: T { r: mk(1), n: if c { return 7; } else { 2 } } } { E.A(e) => e.t.n, E.B => 0 }
+                 match new E.A { t: new T { r: mk(1), n: if c { return 7; } else { 2 } } } { E.A(e) => e.t.n, E.B => 0 }
              }",
             "1001 1 1001 1",
             702,
@@ -230,7 +230,7 @@ fn a_value_for_a_call_is_dropped_when_a_later_operand_leaves() {
         ),
         (
             "fn f(c: bool) -> u64 uses { Console } {
-                 let r = R { id: 4 }; let mut x: u64 = 0;
+                 let r = new R { id: 4 }; let mut x: u64 = 0;
                  if p(1) == 1 { x = eat(take r, if c { return 9; } else { 1 }); }
                  x + 50
              }",
@@ -239,7 +239,7 @@ fn a_value_for_a_call_is_dropped_when_a_later_operand_leaves() {
         ),
         // Here the variable drops it.
         (
-            "fn f(c: bool) -> u64 uses { Console } { let a = R { id: 1 }; eat(take a, if c { return 7; } else { 1 }) }",
+            "fn f(c: bool) -> u64 uses { Console } { let a = new R { id: 1 }; eat(take a, if c { return 7; } else { 1 }) }",
             "1 4001 1",
             702,
         ),
@@ -333,18 +333,18 @@ fn a_value_that_a_call_took_is_not_dropped_again_when_the_statement_leaves() {
 fn a_new_receiver_in_a_later_operand_is_dropped() {
     let lock = "struct Lock { held: Vec<u64> }
         impl Drop for Lock { fn drop(self) uses { Console } { Console.print(9); } }
-        fn lock() -> Lock { Lock { held: Vec.new() } }
+        fn lock() -> Lock { new Lock { held: Vec.new() } }
         fn main() -> u64 uses { Console } { 1 + lock().held.len() }";
     prints(lock, "9", 1);
     let items = "struct H { v: Vec<u64>, n: u64 }
         impl H { fn plus(self, take v: Vec<u64>) -> u64 { self.n + v.len() } }
         struct O { f: H }
-        fn mkh(n: u64) -> H { H { v: vec(n), n: n } }";
+        fn mkh(n: u64) -> H { new H { v: vec(n), n: n } }";
     for (body, value) in [
         ("s = s + mkh(i).v.get(0);", 10),
         ("s = s + three(i, mkh(i).v.get(0), len(vec(i)));", 1110),
         (
-            "let o = O { f: mkh(1) }; s += mkh(i).plus(take vec(1)) + o.f.plus(take vec(i));",
+            "let o = new O { f: mkh(1) }; s += mkh(i).plus(take vec(1)) + o.f.plus(take vec(i));",
             35,
         ),
     ] {
@@ -392,7 +392,7 @@ fn a_condition_frees_what_its_right_side_makes() {
         gives(
             &format!(
                 "{has}
-                 fn work() -> u64 {{ let o = S {{ v: [1, 2, 3, 4] }}; let mut s = 0; {body} s }}
+                 fn work() -> u64 {{ let o = new S {{ v: [1, 2, 3, 4] }}; let mut s = 0; {body} s }}
                  fn main() -> u64 uses {{ Mem }} {{
                      let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
                  }}"
@@ -536,18 +536,18 @@ fn a_new_value_can_be_changed_before_it_is_dropped() {
     let items = "struct Buf { v: Vec<u64> }
         impl Buf {
             fn put(mut self, x: u64) -> u64 { self.v.push(x); self.v.len() }
-            fn next(mut self, x: u64) -> Buf { self.v.push(x); Buf { v: [x, self.v.len()] } }
+            fn next(mut self, x: u64) -> Buf { self.v.push(x); new Buf { v: [x, self.v.len()] } }
         }
-        fn buf() -> Buf { Buf { v: Vec.new() } }
+        fn buf() -> Buf { new Buf { v: Vec.new() } }
         fn renew(mut v: Vec<u64>, k: u64) -> u64 { v.push(k); v.len() * 10 + v[v.len() - 1] }
         fn fill(mut b: Buf, k: u64) -> u64 { b.put(k) * 10 + k }
         struct Q { id: u64 }
         impl Drop for Q { fn drop(self) uses { Console } { Console.print(self.id); } }
         impl Q {
             fn set(mut self, n: u64) -> u64 { self.id = n; self.id }
-            fn next(mut self, n: u64) -> Q { self.id = n; Q { id: n + 1 } }
+            fn next(mut self, n: u64) -> Q { self.id = n; new Q { id: n + 1 } }
         }
-        fn mkq(n: u64) -> Q uses { Console } { Console.print(1000 + n); Q { id: n } }
+        fn mkq(n: u64) -> Q uses { Console } { Console.print(1000 + n); new Q { id: n } }
         fn rename(mut q: Q, n: u64) -> u64 { q.id = n; n }";
     for (code, value) in [
         ("buf().put(3)", 1),
@@ -606,7 +606,7 @@ fn a_new_value_can_be_changed_before_it_is_dropped() {
             706,
         ),
         (
-            "rename(mut Q { id: 1 }, if c { return 7; } else { 6 })",
+            "rename(mut new Q { id: 1 }, if c { return 7; } else { 6 })",
             "1 6",
             706,
         ),
@@ -686,7 +686,7 @@ fn a_function_with_the_name_of_a_destructor_only_reads_its_argument() {
          impl H { fn drop(self, k: u64) -> u64 { self.v.len() + k } }
          struct F { id: u64, v: Vec<u64> }
          impl Drop for F { fn drop(self) uses { Console } { Console.print(self.id); } }
-         fn mkh(n: u64) -> H { let mut v: Vec<u64> = []; v.push(n); H { v: v } }
+         fn mkh(n: u64) -> H { let mut v: Vec<u64> = []; v.push(n); new H { v: v } }
          fn my__drop(h: H, w: H) -> u64 { h.v.len() + w.v.len() }
          fn len__drop(n: u64) -> u64 { n }
          fn main() -> u64 uses { Mem, Console } {
@@ -695,7 +695,7 @@ fn a_function_with_the_name_of_a_destructor_only_reads_its_argument() {
                  let h = mkh(i); let w = mkh(i);
                  s += h.drop(1) + my__drop(h, w) + len__drop(mkh(1).v.len());
              }
-             if s > 0 { let f = F { id: 5, v: [1, 2] }; s += f.v.len(); }
+             if s > 0 { let f = new F { id: 5, v: [1, 2] }; s += f.v.len(); }
              (Mem.live_allocs() - before) * 100000 + s
          }",
         "5",
@@ -761,7 +761,7 @@ fn an_arena_drops_what_a_channel_gives() {
                          let a = vec(i);
                          arena {
                              let c = Channel<u64>.new(); c.send(a[1]); s += c.recv();
-                             let h = H { v: vec(i), n: 1 }; s += h.v.len();
+                             let h = new H { v: vec(i), n: 1 }; s += h.v.len();
                          }
                          let m = Map<u64, u64>.new(); s += m.len() + a.len();
                      }

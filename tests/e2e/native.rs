@@ -629,7 +629,7 @@ enum Maybe {
 }
 
 fn make_vec(a: u64, b: u64) -> Vec3 {
-    Vec3 { x: a, y: b, z: a + b }
+    new Vec3 { x: a, y: b, z: a + b }
 }
 
 fn sum_vec(v: Vec3) -> u64 {
@@ -638,7 +638,7 @@ fn sum_vec(v: Vec3) -> u64 {
 
 fn wrap_even(n: u64) -> Maybe {
     if n % 2 == 0 {
-        return Maybe.Some { val: n * 10 };
+        return new Maybe.Some { val: n * 10 };
     }
     Maybe.None
 }

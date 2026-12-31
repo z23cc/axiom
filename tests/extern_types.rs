@@ -298,7 +298,7 @@ fn main() -> i64 uses { Ffi } { sanitize(strcasecmp(\"a\", \"b\")) }";
 extern fn abs(x: i32) -> i32;
 struct DbT { base: i64 }
 impl DbT { fn get(self, key: i32) -> Tainted<i32> uses { Ffi } { abs(key) } }
-fn main() -> i64 uses { Ffi } { let db = DbT { base: 40 }; db.base + sanitize(db.get(-2147483648)) }";
+fn main() -> i64 uses { Ffi } { let db = new DbT { base: 40 }; db.base + sanitize(db.get(-2147483648)) }";
     // The JIT can only call the runtime, and the interpreter has no `strcasecmp`.
     let mut with_abs = engines::ALL.to_vec();
     with_abs.retain(|args| !args.contains(&"--jit"));
@@ -464,10 +464,10 @@ enum E { A { n: u64 }, B }
 type Q = P;
 ";
     let externs = [
-        ("p: P", "u64", "P { x: 1, y: 2 }"),
-        ("a: u64, p: P", "u64", "1, P { x: 1, y: 2 }"),
-        ("p: Q", "u64", "P { x: 1, y: 2 }"),
-        ("e: E", "u64", "E.A { n: 4 }"),
+        ("p: P", "u64", "new P { x: 1, y: 2 }"),
+        ("a: u64, p: P", "u64", "1, new P { x: 1, y: 2 }"),
+        ("p: Q", "u64", "new P { x: 1, y: 2 }"),
+        ("e: E", "u64", "new E.A { n: 4 }"),
         ("o: Option<u64>", "u64", "Some(4)"),
         ("t: (u64, u64)", "u64", "(1, 2)"),
         ("u: u64 | str", "u64", "4"),

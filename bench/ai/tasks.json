@@ -142,10 +142,10 @@
     "signature": "fn solve(b: Bucket, cost: u64) -> u64",
     "ensures": "if cost <= b.tokens { r == b.tokens - cost } else { r == b.tokens }",
     "cases": [
-      {"call": "solve(Bucket { tokens: 0 }, 1)", "expected": 0},
-      {"call": "solve(Bucket { tokens: 3 }, 4)", "expected": 3},
-      {"call": "solve(Bucket { tokens: 8 }, 8)", "expected": 0},
-      {"call": "solve(Bucket { tokens: 7 }, 3)", "expected": 4}
+      {"call": "solve(new Bucket { tokens: 0 }, 1)", "expected": 0},
+      {"call": "solve(new Bucket { tokens: 3 }, 4)", "expected": 3},
+      {"call": "solve(new Bucket { tokens: 8 }, 8)", "expected": 0},
+      {"call": "solve(new Bucket { tokens: 7 }, 3)", "expected": 4}
     ]
   },
   "idempotent_seq_apply": {

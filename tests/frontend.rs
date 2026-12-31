@@ -107,15 +107,15 @@ fn full(x: Option<u64>, n: u64) -> u64 {
 #[test]
 fn shorthand_struct_literals_before_if_and_match_blocks() {
     for body in [
-        "if p == Point { x } { 1 } else { 0 }",
-        "if p == Point { x } && true { 1 } else { 0 }",
-        "if Point { x } == p { 1 } else { 0 }",
-        "if Point { x }.x == x { 1 } else { 0 }",
-        "match Point { x } { _ => 1 }",
-        "match Point { x }.x { 7 => 1, _ => 0 }",
+        "if p == new Point { x } { 1 } else { 0 }",
+        "if p == new Point { x } && true { 1 } else { 0 }",
+        "if new Point { x } == p { 1 } else { 0 }",
+        "if new Point { x }.x == x { 1 } else { 0 }",
+        "match new Point { x } { _ => 1 }",
+        "match new Point { x }.x { 7 => 1, _ => 0 }",
     ] {
         let source = format!(
-            "module m\nstruct Point {{ x: u64 }}\nfn f(p: Point, x: u64) -> u64 {{ {body} }}\nfn main() -> u64 {{ f(Point {{ x: 7 }}, 7) }}"
+            "module m\nstruct Point {{ x: u64 }}\nfn f(p: Point, x: u64) -> u64 {{ {body} }}\nfn main() -> u64 {{ f(new Point {{ x: 7 }}, 7) }}"
         );
         let text = axiom::fmt::format_source(&source).unwrap();
         let (out, _) = support::cli(&text, &["run"], 0);
@@ -223,7 +223,7 @@ fn f(v: Result<u64, u64>) -> u64 {
     }
 }
 fn main() -> u64 {
-    f(Result<u64, u64>.Ok { value: 40 }) + f(Result<u64, u64>.Err { error: 2 })
+    f(new Result<u64, u64>.Ok { value: 40 }) + f(new Result<u64, u64>.Err { error: 2 })
 }";
     let formatted = axiom::fmt::format_source(src).unwrap();
     let (out, _) = support::cli(&formatted, &["run"], 0);

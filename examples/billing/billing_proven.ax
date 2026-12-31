@@ -35,16 +35,16 @@ fn settle(
     }
 {
     if Accounts[p.from].balance < p.amount {
-        return Payment.Rejected { reason: "insufficient_funds" };
+        return new Payment.Rejected { reason: "insufficient_funds" };
     }
     if Accounts[p.to].balance > 18446744073709551615 - p.amount {
-        return Payment.Rejected { reason: "balance_overflow_guard" };
+        return new Payment.Rejected { reason: "balance_overflow_guard" };
     }
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
     let ts = Clock.now();
     let receipt_id = AuditLog.record(p.from, p.to, p.amount, ts);
-    Payment.Settled { receipt: receipt_id }
+    new Payment.Settled { receipt: receipt_id }
 }
 
 @client reactive
@@ -59,7 +59,7 @@ fn main() -> u64
 {
     let alice = Accounts.insert(1, 500, secret("4242"));
     let bob = Accounts.insert(2, 100, secret("9876"));
-    let p = Payment.Pending { from: alice, to: bob, amount: 150 };
+    let p = new Payment.Pending { from: alice, to: bob, amount: 150 };
     let res = settle(take p, 1);
     let alice_bal = render_balance(alice);
     let bob_bal = render_balance(bob);

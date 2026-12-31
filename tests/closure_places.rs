@@ -79,28 +79,28 @@ fn a_closure_is_called_in_a_struct_and_a_variant() {
     all_give(&[
         (
             "u64",
-            r#"let g = |x| x + 1; let p = P { s: "a", n: g(1), f: 1.0 }; p.n"#,
+            r#"let g = |x| x + 1; let p = new P { s: "a", n: g(1), f: 1.0 }; p.n"#,
             "2",
         ),
         (
             "str",
-            r#"let t = "k"; let g = |x| f"{x}{t}"; let p = P { s: g(1.5), n: Str.len(g("abc")), f: 1.0 }; f"{p.s}{p.n}""#,
+            r#"let t = "k"; let g = |x| f"{x}{t}"; let p = new P { s: g(1.5), n: Str.len(g("abc")), f: 1.0 }; f"{p.s}{p.n}""#,
             r#""1.5k4""#,
         ),
         (
             "f64",
-            r#"let t = 2.5; let g = |x| x * t; let p = P { s: "a", n: 1, f: g(1.5) }; p.f"#,
+            r#"let t = 2.5; let g = |x| x * t; let p = new P { s: "a", n: 1, f: g(1.5) }; p.f"#,
             "3.75",
         ),
         (
             "str",
-            r#"let g = |x| f"{x}!"; let e = E.A { s: g("a") }; match e { E.A(a) => a.s, E.B => "z" }"#,
+            r#"let g = |x| f"{x}!"; let e = new E.A { s: g("a") }; match e { E.A(a) => a.s, E.B => "z" }"#,
             r#""a!""#,
         ),
         (
             "u64",
             r#"let v = [5]; let g = |x| v[0] + x; let h = |x| g(x) * 2; let mut r = 0;
-               for i in 0..3 { let p = P { s: "a", n: h(i), f: 1.0 }; r += p.n; } r"#,
+               for i in 0..3 { let p = new P { s: "a", n: h(i), f: 1.0 }; r += p.n; } r"#,
             "36",
         ),
         (
@@ -119,12 +119,12 @@ fn a_closure_is_called_in_a_match() {
         // The type of the argument is of the field that the pattern binds.
         (
             "str",
-            r#"let t = "k"; let g = |x| f"{x}{t}"; let e = E.A { s: "ab" }; match e { E.A(a) => g(a.s), E.B => "z" }"#,
+            r#"let t = "k"; let g = |x| f"{x}{t}"; let e = new E.A { s: "ab" }; match e { E.A(a) => g(a.s), E.B => "z" }"#,
             r#""abk""#,
         ),
         (
             "f64",
-            "let t = 2.5; let g = |x| x * t; let e = F.A { f: 3.0 }; match e { F.A(a) if g(a.f) > 5.0 => g(a.f), F.A(a) => 0.5, F.B => 1.0 }",
+            "let t = 2.5; let g = |x| x * t; let e = new F.A { f: 3.0 }; match e { F.A(a) if g(a.f) > 5.0 => g(a.f), F.A(a) => 0.5, F.B => 1.0 }",
             "7.5",
         ),
         (
@@ -154,7 +154,7 @@ fn a_name_that_is_bound_again_hides_the_closure_or_what_it_captured() {
         ),
         (
             "u64",
-            r#"let t = 7; let g = |x| Str.len(x) + t; let e = E.A { s: "ab" }; match e { E.A(t) => g(t.s), E.B => 0 }"#,
+            r#"let t = 7; let g = |x| Str.len(x) + t; let e = new E.A { s: "ab" }; match e { E.A(t) => g(t.s), E.B => 0 }"#,
             "9",
         ),
         (
@@ -226,9 +226,9 @@ fn a_loop_sees_what_a_closure_changes_in_every_place() {
     let bodies = [
         of_v(r#"let s = f"{g(i)}";"#),
         of_v("let s = match i { 7 => 0, _ => g(i) };"),
-        of_v(r#"let p = P { s: "a", n: g(i), f: 1.0 };"#),
+        of_v(r#"let p = new P { s: "a", n: g(i), f: 1.0 };"#),
         of_v("let k = g; arena { k(i); }"),
-        of_pipeline(r#"let p = P { s: "a", n: w.fold(g(i), |a, x| a + x), f: 1.0 };"#),
+        of_pipeline(r#"let p = new P { s: "a", n: w.fold(g(i), |a, x| a + x), f: 1.0 };"#),
         of_pipeline("let u = g(if w.any(|x| x < 9) { i } else { 9 });"),
     ];
     let cases: Vec<_> = (bodies.iter())
@@ -265,7 +265,7 @@ fn a_closure_is_called_in_an_arena() {
             "24506",
         ),
         (
-            "let mut h = H { v: [1] }; let g = |x| h.v.push(x); arena { for i in 0..99 { g(i); } } let y = [6, 6]; h.v.get(99) + h.v.len()",
+            "let mut h = new H { v: [1] }; let g = |x| h.v.push(x); arena { for i in 0..99 { g(i); } } let y = [6, 6]; h.v.get(99) + h.v.len()",
             "198",
         ),
     ]);
@@ -300,7 +300,7 @@ fn a_task_calls_a_closure_that_captured_no_container() {
     ]);
     for body in [
         "let v = [1]; let g = |x| v[0] + x; let c = Channel<u64>.new(); spawn { c.send(g(1)); } c.recv()",
-        "let h = H { v: [1] }; let g = |x| h.v.get(0) + x; let c = Channel<u64>.new(); spawn { c.send(g(1)); } c.recv()",
+        "let h = new H { v: [1] }; let g = |x| h.v.get(0) + x; let c = Channel<u64>.new(); spawn { c.send(g(1)); } c.recv()",
         "let v = [1]; let g = |x| v[0] + x; let k = |x| g(x) + 1; let c = Channel<u64>.new(); spawn { c.send(k(1)); } c.recv()",
         "let v = [1]; let g = |x| v[0] + x; let k = g; let c = Channel<u64>.new(); spawn { c.send(k(1)); } c.recv()",
         // Another `v` hides the captured one.
@@ -490,7 +490,7 @@ fn a_function_passes_its_callback_on() {
                      self.total(f) * 1000 + self.total(|x| g(f(x)))
                  }
              }
-             fn bag(k: u64) -> Bag { Bag { v: [1, k], k: 2 } }",
+             fn bag(k: u64) -> Bag { new Bag { v: [1, k], k: 2 } }",
             "let q = 5; let b = bag(3);
              b.both(|x| x + q, |x| x * 2) + bag(4).total(|x| x)",
             28066,
@@ -520,8 +520,8 @@ fn a_callback_gets_and_returns_text_fractions_bools_and_enums() {
             let k = 1.5; let a = fraction(|x| x * k, 2.0);
             let n: i64 = -9; let b = signed(|x| x + n, 2);
             let l = 3;
-            let square = |x| Shape.Sq { n: x };
-            let small = |x| if x > 2 { Shape.Dot } else { Shape.Sq { n: x * 5 } };
+            let square = |x| new Shape.Sq { n: x };
+            let small = |x| if x > 2 { Shape.Dot } else { new Shape.Sq { n: x * 5 } };
             let mut r = s.len() * 10 + yes(|x| x > l, 4);
             r = r * 10 + (if a == 4.5 { 1 } else { 0 });
             r = r * 10 + (if b == -3 { 1 } else { 0 });
@@ -637,7 +637,7 @@ fn a_call_with_a_closure_runs_its_arguments_from_left_to_right() {
                      a * 100 + f(0) * 10 + b + self.n
                  }
              }",
-            "let s = S { n: 0 }; let mut c = 0;
+            "let s = new S { n: 0 }; let mut c = 0;
              log(mut c, 7) + s.ap(log(mut c, 1), |x| x + c, log(mut c, 2))",
             819,
         ),
@@ -657,7 +657,7 @@ fn a_closure_and_an_arm_of_handle_drop_what_they_make() {
         impl Drop for Track {
             fn drop(self) uses { Console } { Console.print(2000 + self.id); }
         }
-        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); Track { id: id } }
+        fn mk(id: u64) -> Track uses { Console } { Console.print(1000 + id); new Track { id: id } }
         fn eat(take t: Track) -> u64 uses { Console } { Console.print(4000 + t.id); 0 }
         fn two(a: u64, b: u64) -> u64 { a + b }
         fn sum(v: Vec<u64>) -> u64 { let mut s: u64 = 0; for x in v { s += x; } s }";
@@ -741,12 +741,12 @@ fn a_closure_can_call_a_generic_function() {
         ("", "u64", "let f = |x| id(x); f(6)", "6"),
         ("fn call(f: fn(u64) -> u64) -> u64 { f(6) }", "u64", "call(|x| id(x))", "6"),
         (
-            "fn some(x: u64) -> Option<u64> { Option<u64>.Some { value: x } }",
+            "fn some(x: u64) -> Option<u64> { new Option<u64>.Some { value: x } }",
             "u64",
             "[6].map(|z| some(z).map(|w| w + 1).unwrap_or(0)).sum()",
             "7",
         ),
-        (bx, "u64", "let p = Bx<u64> { v: 1 }; [1, 2, 3].map(|x| id(x) + p.v).sum()", "9"),
+        (bx, "u64", "let p = new Bx<u64> { v: 1 }; [1, 2, 3].map(|x| id(x) + p.v).sum()", "9"),
         // 4 + 3 letters
         (
             bx,

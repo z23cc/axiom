@@ -184,7 +184,7 @@ fn a_task_gets_the_fields_that_a_struct_has_at_the_spawn() {
          struct S { a: u64, b: f64, c: bool, d: i64, e: u64, f: u64 }
          fn main() -> u64 uses { Task } {
              let c = Channel<u64>.new();
-             let mut s = S { a: 1, b: 2.5, c: true, d: -3, e: 4, f: 5 };
+             let mut s = new S { a: 1, b: 2.5, c: true, d: -3, e: 4, f: 5 };
              let r = if s.c {
                  spawn { if s.b > 1.0 && s.d / 3 == -1 { c.send(s.a + s.e + s.f); } else { c.send(0); } }
                  1
@@ -240,7 +240,7 @@ fn a_task_keeps_a_channel_alive_that_a_match_arm_binds() {
         "match c { let d => if k == 2 { SEND 1 } else { 0 } }",
         "match (k, c) { (0, _) => 0, (let n, let d) => if n == 2 { SEND 1 } else { 0 } }",
         "match (k, c) { (let n, let d) if n == 2 => if n > 0 { SEND 1 } else { 0 }, _ => 0 }",
-        "match (H { c: c, n: k }).c { let d => if k == 2 { SEND 1 } else { 0 } }",
+        "match (new H { c: c, n: k }).c { let d => if k == 2 { SEND 1 } else { 0 } }",
         "match c { let e => match e { let d => if k == 2 { SEND 1 } else { 0 } } }",
         "match c { let e => if k == 2 { let d = e; SEND 1 } else { 0 } }",
         "match c { let d => if k == 2 { SEND return 1; } else { 0 } }",
@@ -318,9 +318,9 @@ fn a_loop_with_a_spawn_reads_the_elements_from_before_the_loop() {
              for x in v {
                  v.push(x); spawn { if x / 2 < 0 { c.send(1); } else { c.send(100); } } n += c.recv();
              }
-             let mut ps = Vec<P>.new(); ps.push(P { a: 1, b: 2 });
+             let mut ps = Vec<P>.new(); ps.push(new P { a: 1, b: 2 });
              for p in ps {
-                 ps.push(P { a: 9, b: 9 }); let b = p.b; spawn { c.send(b); } n += c.recv() * 10;
+                 ps.push(new P { a: 9, b: 9 }); let b = p.b; spawn { c.send(b); } n += c.recv() * 10;
              }
              n * 100 + v.len() * 10 + ps.len()
          }",
@@ -1098,19 +1098,19 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
             506,
         ),
         (
-            "let mut p = P { x: 1, y: 2 }; let mut q = P { x: 3, y: 4 };
-             parallel { if p.x == 1 { p = P { x: 7, y: 8 }; } for i in 0..3 { q.y += 1; } }
+            "let mut p = new P { x: 1, y: 2 }; let mut q = new P { x: 3, y: 4 };
+             parallel { if p.x == 1 { p = new P { x: 7, y: 8 }; } for i in 0..3 { q.y += 1; } }
              p.x * 1000 + p.y * 100 + q.x * 10 + q.y",
             7837,
         ),
         (
-            "let mut p = P { x: 1, y: 2 }; let mut q = P { x: 3, y: 4 };
+            "let mut p = new P { x: 1, y: 2 }; let mut q = new P { x: 3, y: 4 };
              parallel { inc(mut p.y); q.add(6); }
              p.x * 1000 + p.y * 100 + q.x * 10 + q.y",
             1794,
         ),
         (
-            "let k = 1; let mut a: Option<u64> = None; let mut b: E = E.A { n: 2 };
+            "let k = 1; let mut a: Option<u64> = None; let mut b: E = new E.A { n: 2 };
              parallel { if k == 1 { a = Some(7); } if k == 1 { b = E.B; } }
              let x = match a { Some(n) => n, None => 0 };
              let y = match b { E.A(s) => s.n, E.B => 5 };
@@ -1148,7 +1148,7 @@ fn an_outer_variable_keeps_what_a_parallel_branch_gives_it() {
         ),
         // The function has a value that is not a number.
         (
-            "let p = P { x: 1, y: 2 }; let mut a = 0; let mut b = 0;
+            "let p = new P { x: 1, y: 2 }; let mut a = 0; let mut b = 0;
              parallel { a = 5; b = 6; }
              a * 100 + b * 10 + p.x",
             561,
@@ -1173,14 +1173,14 @@ fn branches_that_change_the_same_container_run_one_after_another() {
     // Each program has 20 blocks with 3000 changes in each of two branches.
     for (start, first, second, end, value) in [
         (
-            "let mut b = Bag { v: [] };",
+            "let mut b = new Bag { v: [] };",
             "b.v.push(i);",
             "b.v.push(i);",
             "b.v.len()",
             120000,
         ),
         (
-            "let mut o = Outer { b: Bag { v: [] } };",
+            "let mut o = new Outer { b: new Bag { v: [] } };",
             "o.b.v.push(i);",
             "o.b.v.push(i);",
             "o.b.v.len()",
@@ -1201,7 +1201,7 @@ fn branches_that_change_the_same_container_run_one_after_another() {
             180000,
         ),
         (
-            "let mut b = Bag { v: [] };",
+            "let mut b = new Bag { v: [] };",
             "b.add(i);",
             "b.add(i);",
             "b.v.len()",
@@ -1209,7 +1209,7 @@ fn branches_that_change_the_same_container_run_one_after_another() {
         ),
         // The second branch reads what the first one has added.
         (
-            "let mut b = Bag { v: [] }; let mut n = 0;",
+            "let mut b = new Bag { v: [] }; let mut n = 0;",
             "b.v.push(i);",
             "n += b.v.len();",
             "n",
@@ -1380,7 +1380,7 @@ fn a_parallel_block_runs_often_and_deep() {
              let c = Channel<u64>.new(); let mut v = Vec<P>.new(); let mut s = 0;
              for i in 0..50 {
                  c.send(1); c.send(2);
-                 parallel { v.push(P { x: late(c), y: c.recv() }); }
+                 parallel { v.push(new P { x: late(c), y: c.recv() }); }
                  s += v[i].x * 10 + v[i].y;
              }
              s
@@ -1409,7 +1409,7 @@ fn calls(n: u64) -> u64 uses { Task } { if n == 0 { down(300) } else { calls(n -
 fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
     for (body, value) in [
         (
-            "let d = D { p: P { x: 1, y: 2 }, t: (3, 4), v: [1, 2] }; let mut s = 0;
+            "let d = new D { p: new P { x: 1, y: 2 }, t: (3, 4), v: [1, 2] }; let mut s = 0;
              par_for i in 0..1500 reduce(+: s) {
                  let (a, b) = d.t; s += d.p.x + d.p.y + a + b + d.v.len();
              }
@@ -1417,7 +1417,7 @@ fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
             18000,
         ),
         (
-            "let t = (3, 4); let e: E = E.A { n: 4 }; let mut s = 0;
+            "let t = (3, 4); let e: E = new E.A { n: 4 }; let mut s = 0;
              par_for i in 0..1500 reduce(+: s) {
                  let (a, b) = t; s += a * b + match e { E.A(v) => v.n, E.B => 0 };
              }
@@ -1425,21 +1425,21 @@ fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
             24000,
         ),
         (
-            "let p = P { x: 3, y: 4 }; let o: Option<u64> = Some(5); let mut s = 0;
+            "let p = new P { x: 3, y: 4 }; let o: Option<u64> = Some(5); let mut s = 0;
              par_for i in 0..1500 reduce(+: s) { s += p.sum() + match o { Some(n) => n, None => 0 }; }
              s",
             18000,
         ),
         // Each loop sees the value of its time.
         (
-            "let mut p = P { x: 0, y: 4 }; let mut s = 0;
+            "let mut p = new P { x: 0, y: 4 }; let mut s = 0;
              for k in 0..2 { p.x = k; par_for i in 0..1100 reduce(+: s) { s += p.x * 10 + p.y; } }
              s",
             19800,
         ),
         (
-            "let p = P { x: 3, y: 4 }; let t = (6, 7);
-             let e: E = E.A { n: 4 }; let o: Option<u64> = Some(5);
+            "let p = new P { x: 3, y: 4 }; let t = (6, 7);
+             let e: E = new E.A { n: 4 }; let o: Option<u64> = Some(5);
              let k = 1; let mut a = 0; let mut b = 0; let mut c = 0; let mut d = 0;
              parallel {
                  if k == 1 { a = p.x + p.y; }
@@ -1460,20 +1460,20 @@ fn a_parallel_body_reads_every_kind_of_value_of_its_parent() {
 fn the_value_at_the_end_of_a_parallel_block_runs() {
     for (body, value) in [
         (
-            "let mut a = 0; let mut b = 0; let mut p = P { x: 1, y: 2 };
+            "let mut a = 0; let mut b = 0; let mut p = new P { x: 1, y: 2 };
              parallel { if a == 0 { a = 5; } if b == 0 { b = 6; } put(mut p, 30) }
              a * 1000 + b * 100 + p.x * 10 + p.y",
             5902,
         ),
         (
-            "let mut a = 0; let mut p = P { x: 1, y: 2 };
+            "let mut a = 0; let mut p = new P { x: 1, y: 2 };
              parallel { a = 5; put(mut p, 30) }
              a * 1000 + p.x * 10 + p.y",
             5302,
         ),
         // It runs after the `let` that it reads, and the outer `n` stays as it is.
         (
-            "let n = 1; let mut a = 0; let mut p = P { x: 1, y: 2 };
+            "let n = 1; let mut a = 0; let mut p = new P { x: 1, y: 2 };
              parallel { let n = 30; if a == 0 { a = 4; } put(mut p, n) }
              a * 10000 + p.x * 100 + n",
             43001,
@@ -1504,7 +1504,7 @@ fn each_let_of_a_parallel_block_is_a_branch_on_llvm() {
         ("let a = d.send(got(c)); let b = give(c, i);", "1275"),
         // Each branch waits for the next one.
         (
-            "let p = P { x: give(d, got(c)), y: i };
+            "let p = new P { x: give(d, got(c)), y: i };
              let v: Vec<u64> = [got(e), give(c, i)];
              let b = give(e, i);",
             "1275",
@@ -1534,7 +1534,7 @@ fn a_let_in_a_parallel_block_keeps_its_effects_and_its_value() {
              for i in 0..50 {{
                  parallel {{
                      let a = give(c, i);
-                     let p = P {{ x: give(d, i * 2), y: i }};
+                     let p = new P {{ x: give(d, i * 2), y: i }};
                      let v: Vec<u64> = [give(e, i * 3), i, give(e, 7)];
                      let b = f.send(sum([i, i + 1, i + 2]));
                  }}
@@ -1550,10 +1550,10 @@ fn a_let_in_a_parallel_block_keeps_its_effects_and_its_value() {
          fn made(k: u64) -> Vec<u64> { [k, k * 2, k * 3] }
          fn put(mut p: P, n: u64) { p.x = n; }
          fn main() -> u64 uses { Task } {
-             let k = 3; let p = P { x: 9, y: 8 }; let v: Vec<u64> = [1];
-             let mut out = P { x: 0, y: 4 }; let mut n = 0;
+             let k = 3; let p = new P { x: 9, y: 8 }; let v: Vec<u64> = [1];
+             let mut out = new P { x: 0, y: 4 }; let mut n = 0;
              parallel {
-                 let p = P { x: k, y: k + 1 };
+                 let p = new P { x: k, y: k + 1 };
                  let v = made(k);
                  for i in 0..5 { n += i; }
                  put(mut out, p.x * 100 + p.y * 10 + v.get(2))
@@ -1621,8 +1621,8 @@ fn a_parallel_block_can_end_the_function_or_the_loop_around_it() {
         "{PARALLEL}
          fn point(k: u64) -> P uses {{ Task }} {{
              let mut b = 0;
-             parallel {{ if k == 4 {{ return P {{ x: 3, y: k }}; }} if b == 0 {{ b = 1; }} }}
-             P {{ x: 1, y: b }}
+             parallel {{ if k == 4 {{ return new P {{ x: 3, y: k }}; }} if b == 0 {{ b = 1; }} }}
+             new P {{ x: 1, y: b }}
          }}
          fn text(k: u64) -> str uses {{ Task }} {{
              let mut b = 0; parallel {{ if k == 4 {{ return \"four\"; }} if b == 0 {{ b = 1; }} }} \"no\"
@@ -1810,7 +1810,7 @@ fn the_memory_counters_agree() {
         ),
         (
             "struct S { v: Vec, m: Map<u64, u64> }
-             fn mk(n: u64) -> S { let mut s = S { v: Vec.new(), m: Map.new() }; s.v.push(n); s }
+             fn mk(n: u64) -> S { let mut s = new S { v: Vec.new(), m: Map.new() }; s.v.push(n); s }
              fn main() -> u64 uses { Mem } {
                let l0 = Mem.live_allocs(); let a = mk(3); let b = mk(4);
                (Mem.live_allocs() - l0) * 10 + a.v.len() + b.v.len()

@@ -24,18 +24,18 @@ impl Codec {
             let b = input.get(i);
             // The tenth group has just one payload bit left and cannot continue.
             if (i == 9 && b > 1) || (i > 0 && b == 0) {
-                return Result<u64, BytesError>.Err { error: BytesError { offset: i } };
+                return new Result<u64, BytesError>.Err { error: new BytesError { offset: i } };
             }
             value = value | ((b & 127) << (7 * i));
             i = i + 1;
             if b < 128 {
                 if i != n {
-                    return Result<u64, BytesError>.Err { error: BytesError { offset: i } };
+                    return new Result<u64, BytesError>.Err { error: new BytesError { offset: i } };
                 }
-                return Result<u64, BytesError>.Ok { value: value };
+                return new Result<u64, BytesError>.Ok { value: value };
             }
         }
-        Result<u64, BytesError>.Err { error: BytesError { offset: n } }
+        new Result<u64, BytesError>.Err { error: new BytesError { offset: n } }
     }
 
     pub fn zigzag_encode(value: i64) -> u64 {
@@ -71,13 +71,13 @@ impl Codec {
             let b = input.get(i);
             if b == 37 {
                 if n - i < 3 {
-                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: n } };
+                    return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: n } };
                 }
                 let hi = __codec_hex(input.get(i + 1));
                 let lo = __codec_hex(input.get(i + 2));
                 if hi == 16 || lo == 16 {
                     let pos = if hi == 16 { i + 1 } else { i + 2 };
-                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: pos } };
+                    return new Result<Bytes, BytesError>.Err { error: new BytesError { offset: pos } };
                 }
                 out.push((hi << 4) | lo);
                 i = i + 2;
@@ -86,7 +86,7 @@ impl Codec {
             }
             i = i + 1;
         }
-        Result<Bytes, BytesError>.Ok { value: out }
+        new Result<Bytes, BytesError>.Ok { value: out }
     }
 
     pub fn csv_encode_field(input: Bytes) -> Bytes {
@@ -140,14 +140,14 @@ impl Codec {
                 } else {
                     if b == 44 || b == 10 || b == 13 { break; }
                     if b == 34 {
-                        return Result<Csv, BytesError>.Err { error: BytesError { offset: i } };
+                        return new Result<Csv, BytesError>.Err { error: new BytesError { offset: i } };
                     }
                 }
                 data.push(b);
                 i = i + 1;
             }
             if quoted {
-                return Result<Csv, BytesError>.Err { error: BytesError { offset: n } };
+                return new Result<Csv, BytesError>.Err { error: new BytesError { offset: n } };
             }
             fields.push(data.len());
             if i == n {
@@ -164,19 +164,19 @@ impl Codec {
             } else {
                 if sep == 13 {
                     if i + 1 == n || input.get(i + 1) != 10 {
-                        return Result<Csv, BytesError>.Err { error: BytesError { offset: i } };
+                        return new Result<Csv, BytesError>.Err { error: new BytesError { offset: i } };
                     }
                     i = i + 1;
                 } else {
                     if sep != 10 {
-                        return Result<Csv, BytesError>.Err { error: BytesError { offset: i } };
+                        return new Result<Csv, BytesError>.Err { error: new BytesError { offset: i } };
                     }
                 }
                 rows.push(fields.len() - 1);
                 i = i + 1;
             }
         }
-        Result<Csv, BytesError>.Ok { value: Csv { data: data, fields: fields, row_offsets: rows } }
+        new Result<Csv, BytesError>.Ok { value: new Csv { data: data, fields: fields, row_offsets: rows } }
     }
 }
 
@@ -200,7 +200,7 @@ impl Csv {
     pub fn field(self, row: u64, col: u64) -> Option<Bytes> {
         if col >= self.cols(row) { return Option<Bytes>.None; }
         let i = self.row_offsets.get(row) + col;
-        Option<Bytes>.Some { value: self.data.slice(self.fields.get(i), self.fields.get(i + 1)) }
+        new Option<Bytes>.Some { value: self.data.slice(self.fields.get(i), self.fields.get(i + 1)) }
     }
 }
 

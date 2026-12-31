@@ -396,18 +396,18 @@ fn eval_res(r: Result<u64, u64>) -> u64 {
 }
 
 fn main() -> u64 {
-    let p: Pair<u64, f64> = Pair<u64, f64> { first: 30, second: 4.5 };
-    let o1: Option<u64> = Option<u64>.Some { val: p.first + 12 };
+    let p: Pair<u64, f64> = new Pair<u64, f64> { first: 30, second: 4.5 };
+    let o1: Option<u64> = new Option<u64>.Some { val: p.first + 12 };
     let o2: Option<u64> = Option<u64>.None;
-    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: eval_opt(o1) + eval_opt(o2) };
-    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 7 };
+    let r1: Result<u64, u64> = new Result<u64, u64>.Ok { val: eval_opt(o1) + eval_opt(o2) };
+    let r2: Result<u64, u64> = new Result<u64, u64>.Err { err: 7 };
     let adt_sum: u64 = eval_res(r1) + eval_res(r2); // 142 + 7 = 149
 
     let mut pts: Vec<Point> = Vec<Point>.new();
-    pts.push(Point { x: 10, y: 1.5, active: true });
-    pts.push(Point { x: 20, y: 2.5, active: false });
-    pts.push(Point { x: 30, y: 3.5, active: true });
-    pts[1] = Point { x: 25, y: 2.0, active: true };
+    pts.push(new Point { x: 10, y: 1.5, active: true });
+    pts.push(new Point { x: 20, y: 2.5, active: false });
+    pts.push(new Point { x: 30, y: 3.5, active: true });
+    pts[1] = new Point { x: 25, y: 2.0, active: true };
 
     let mut active_x: u64 = 0;
     let mut y_acc: f64 = 0.0;
@@ -483,7 +483,7 @@ struct Record {
 fn compute(x: u64) -> u64
     requires { x < 10000 }
 {
-    let r: Record = Record { amount: x * 2 };
+    let r: Record = new Record { amount: x * 2 };
     r.amount
 }
 "#,
@@ -499,7 +499,7 @@ struct Record {
 fn compute(x: u64) -> u64
     requires { x < 10000 }
 {
-    let r: Record = Record { score: x + 100 };
+    let r: Record = new Record { score: x + 100 };
     r.score
 }
 "#,
@@ -515,8 +515,8 @@ import analytics;
 fn main() -> u64 {
     let a: u64 = billing::compute(21);
     let b: u64 = analytics::compute(21);
-    let br: billing::Record = billing::Record { amount: a };
-    let ar: analytics::Record = analytics::Record { score: b };
+    let br: billing::Record = new billing::Record { amount: a };
+    let ar: analytics::Record = new analytics::Record { score: b };
     br.amount + ar.score
 }
 "#,
@@ -578,7 +578,7 @@ fn double_area<T: Area>(x: T) -> u64 {
     x.area() * 2
 }
 fn main() -> u64 {
-    let p = Point { x: 3, y: 4 };
+    let p = new Point { x: 3, y: 4 };
     double_area(p)
 }
 "#;
@@ -629,8 +629,8 @@ fn score<T: Area + Scale>(x: T, k: u64) -> u64 {
 }
 
 fn main() -> u64 {
-    let r = Rect { w: 10, h: 5 };   // 50 + 15*4 = 110
-    let sq = Square { s: 7 };       // 49 + 7*4 = 77
+    let r = new Rect { w: 10, h: 5 };   // 50 + 15*4 = 110
+    let sq = new Square { s: 7 };       // 49 + 7*4 = 77
     score(r, 4) + score(sq, 4)      // 187
 }
 "#;
@@ -675,7 +675,7 @@ trait Area { fn area(self) -> u64; }
 struct Pair<A, B> { first: A, second: B }
 fn double_area<T: Area>(x: T) -> u64 { x.area() * 2 }
 fn main() -> u64 {
-    let p: Pair<u64, u64> = Pair<u64, u64> { first: 1, second: 2 };
+    let p: Pair<u64, u64> = new Pair<u64, u64> { first: 1, second: 2 };
     double_area(p)
 }
 "#;
@@ -744,12 +744,12 @@ fn double_area<T: Area>(x: T) -> u64 {
 }
 
 fn main() -> u64 {
-    let b: Box<u64> = Box<u64> { val: 7 };
+    let b: Box<u64> = new Box<u64> { val: 7 };
     let ba: u64 = double_area(b); // 200
-    let o1: Option<u64> = Option<u64>.Some { val: 42 };
+    let o1: Option<u64> = new Option<u64>.Some { val: 42 };
     let o2: Option<u64> = Option<u64>.None;
-    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: 58 };
-    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 99 };
+    let r1: Result<u64, u64> = new Result<u64, u64>.Ok { val: 58 };
+    let r2: Result<u64, u64> = new Result<u64, u64>.Err { err: 99 };
     let flag: u64 = if o1.is_some() && !o2.is_some() { 10 } else { 0 };
     // 200 + 42 + 13 + 58 + 7 + 10 = 330
     ba + unwrap_generic(o1, 0) + unwrap_generic(o2, 13) + r1.unwrap_or(0) + r2.unwrap_or(7) + flag
@@ -1153,7 +1153,7 @@ fn make_big(seed: u64) -> BigPack {
     let mut v = Vec.new();
     v.push(seed);
     v.push(seed + 1);
-    BigPack { a: seed, b: seed + 2, c: seed + 3, d: seed + 4, e: seed + 5, buf: v }
+    new BigPack { a: seed, b: seed + 2, c: seed + 3, d: seed + 4, e: seed + 5, buf: v }
 }
 
 fn consume_big_and_many(p: BigPack, x1: u64, x2: u64, x3: u64, x4: u64, x5: u64) -> u64 {
@@ -1164,14 +1164,14 @@ fn safe_div_opt(a: u64, b: u64) -> Option<u64> {
     if b == 0 {
         return Option<u64>.None;
     }
-    Option<u64>.Some { value: a / b }
+    new Option<u64>.Some { value: a / b }
 }
 
 fn safe_div_res(a: u64, b: u64) -> Result<u64, u64> {
     if b == 0 {
-        return Result<u64, u64>.Err { error: 400 };
+        return new Result<u64, u64>.Err { error: 400 };
     }
-    Result<u64, u64>.Ok { value: a / b }
+    new Result<u64, u64>.Ok { value: a / b }
 }
 
 // Formal Z3 SMT proof THROUGH `Option<u64>?` and `Result<u64, u64>?`!
@@ -1185,7 +1185,7 @@ fn verified_opt_chain(a: u64) -> Option<u64>
     }
 {
     let q: u64 = safe_div_opt(a, 2)?;
-    Option<u64>.Some { value: q + 1 }
+    new Option<u64>.Some { value: q + 1 }
 }
 
 fn verified_res_chain(a: u64, d: u64) -> Result<u64, u64>
@@ -1198,7 +1198,7 @@ fn verified_res_chain(a: u64, d: u64) -> Result<u64, u64>
     }
 {
     let q: u64 = safe_div_res(a, d)?;
-    Result<u64, u64>.Ok { value: q + 1 }
+    new Result<u64, u64>.Ok { value: q + 1 }
 }
 
 // Early `?` return with owned `Vec` + `JsonDoc` in scope — MUST drop cleanly with 0 leaks!
@@ -1210,17 +1210,17 @@ fn try_with_owned_cleanup(a: u64, d: u64) -> Result<u64, u64> {
     let extra: u64 = safe_div_res(q + 10, 2)?;
     let doc_ok: bool = doc.is_valid();
     let bonus: u64 = if doc_ok { 0 } else { 1 };
-    Result<u64, u64>.Ok { value: tmp.get(0) + extra + bonus }
+    new Result<u64, u64>.Ok { value: tmp.get(0) + extra + bonus }
 }
 
 // Cross-type `?` propagation (`Option<u64>?` inside `-> Option<bool>`, and expression-level `?`)
 fn sum_two_opts(a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
-    Option<u64>.Some { value: safe_div_opt(a, b)? + safe_div_opt(c, d)? }
+    new Option<u64>.Some { value: safe_div_opt(a, b)? + safe_div_opt(c, d)? }
 }
 
 fn opt_is_even(a: u64, b: u64) -> Option<bool> {
     let q: u64 = safe_div_opt(a, b)?;
-    Option<bool>.Some { value: (q % 2) == 0 }
+    new Option<bool>.Some { value: (q % 2) == 0 }
 }
 
 fn run_owned_work() -> u64 {
@@ -1322,13 +1322,13 @@ impl Drop for Guard {
     fn drop(self) -> unit uses { Out } { Out.str("D"); }
 }
 fn maybe(d: u64) -> Result<u64, u64> {
-    if d == 0 { return Result<u64, u64>.Err { error: 1 }; }
-    Result<u64, u64>.Ok { value: 42 / d }
+    if d == 0 { return new Result<u64, u64>.Err { error: 1 }; }
+    new Result<u64, u64>.Ok { value: 42 / d }
 }
 fn step(d: u64) -> Result<u64, u64> uses { Out } {
-    let g: Guard = Guard { id: d };
+    let g: Guard = new Guard { id: d };
     let v: u64 = maybe(d)?;
-    Result<u64, u64>.Ok { value: v + g.id }
+    new Result<u64, u64>.Ok { value: v + g.id }
 }
 fn main() -> u64 uses { Out } {
     Out.reset();
@@ -1367,14 +1367,14 @@ fn f(x: Option<u64>) -> u64 {
         r#"module bad_try2
 fn f(x: Result<u64, str>) -> Result<u64, u64> {
     let v: u64 = x?;
-    Result<u64, u64>.Ok { value: v }
+    new Result<u64, u64>.Ok { value: v }
 }
 "#,
         // Option<u64>? inside -> Result<u64, u64>
         r#"module bad_try3
 fn f(x: Option<u64>) -> Result<u64, u64> {
     let v: u64 = x?;
-    Result<u64, u64>.Ok { value: v }
+    new Result<u64, u64>.Ok { value: v }
 }
 "#,
     ];
@@ -1606,7 +1606,7 @@ fn main() -> u64 {
     while j < n {
         y.push(1.0);
         x.push(2.0);
-        pts.push(Particle { x: 1.0, vx: 2.0 });
+        pts.push(new Particle { x: 1.0, vx: 2.0 });
         j = j + 1;
     }
     let ax_sum: f64 = axpy_f64(mut y, x, 0.5, n);
@@ -1676,36 +1676,36 @@ struct ErrPayload { code: u64, log: Vec }
 
 fn make_opt_vec(ok: bool) -> Option<Vec> {
     if !ok {
-        return Option<Vec>.None {};
+        return new Option<Vec>.None {};
     }
     let mut v: Vec = Vec.new();
     v.push(10);
     v.push(20);
-    Option<Vec>.Some { value: v }
+    new Option<Vec>.Some { value: v }
 }
 
 fn make_res_vec(ok: bool) -> Result<Vec, ErrPayload> {
     if !ok {
         let mut l: Vec = Vec.new();
         l.push(99);
-        return Result<Vec, ErrPayload>.Err { error: ErrPayload { code: 7, log: l } };
+        return new Result<Vec, ErrPayload>.Err { error: new ErrPayload { code: 7, log: l } };
     }
     let mut v: Vec = Vec.new();
     v.push(30);
     v.push(40);
-    Result<Vec, ErrPayload>.Ok { value: v }
+    new Result<Vec, ErrPayload>.Ok { value: v }
 }
 
 fn make_opt_bytes(ok: bool) -> Option<Bytes> {
     if !ok {
-        return Option<Bytes>.None {};
+        return new Option<Bytes>.None {};
     }
-    Option<Bytes>.Some { value: Bytes.from_str("hello") }
+    new Option<Bytes>.Some { value: Bytes.from_str("hello") }
 }
 
 fn try_chain_owned(ok: bool) -> Result<u64, ErrPayload> {
     let v: Vec = make_res_vec(ok)?;
-    Result<u64, ErrPayload>.Ok { value: v.sum() }
+    new Result<u64, ErrPayload>.Ok { value: v.sum() }
 }
 
 fn drop_unused_enums() -> u64 {
@@ -1801,11 +1801,11 @@ impl Drop for ErrGuard {
     fn drop(self) -> unit uses { Out } { Out.str("E"); }
 }
 fn fail_owned() -> Result<Vec, ErrGuard> {
-    Result<Vec, ErrGuard>.Err { error: ErrGuard { code: 9 } }
+    new Result<Vec, ErrGuard>.Err { error: new ErrGuard { code: 9 } }
 }
 fn prop() -> Result<u64, ErrGuard> {
     let v: Vec = fail_owned()?;
-    Result<u64, ErrGuard>.Ok { value: v.len() }
+    new Result<u64, ErrGuard>.Ok { value: v.len() }
 }
 fn run_once() -> u64 uses { Out } {
     let r: Result<u64, ErrGuard> = prop();
@@ -1866,7 +1866,7 @@ fn f(opt: Option<Vec>) -> Vec {
     let borrow_try = r#"module b3_bad_borrow_try
 fn f(opt: Option<Vec>) -> Option<u64> {
     let v: Vec = opt?;
-    Option<u64>.Some { value: v.len() }
+    new Option<u64>.Some { value: v.len() }
 }
 "#;
     let bt = parse_module(borrow_try).unwrap();
@@ -1882,7 +1882,7 @@ fn f(opt: Option<Vec>) -> Option<u64> {
 
     let uam = r#"module b3_bad_uam
 fn f() -> u64 {
-    let opt: Option<Vec> = Option<Vec>.Some { value: Vec.new() };
+    let opt: Option<Vec> = new Option<Vec>.Some { value: Vec.new() };
     let v: Vec = match opt {
         Option<Vec>.Some as s => s.value,
         Option<Vec>.None => Vec.new(),
@@ -1997,8 +1997,8 @@ fn work() -> u64 {
 
     // SoA Vec<Pixel> with packed u8 columns!
     let mut img: Vec<Pixel> = Vec<Pixel>.new();
-    img.push(Pixel { r: 10, g: 20, b: 30 });
-    img.push(Pixel { r: 40, g: 50, b: 60 });
+    img.push(new Pixel { r: 10, g: 20, b: 30 });
+    img.push(new Pixel { r: 40, g: 50, b: 60 });
     let mut pix_sum: u64 = 0;
     for p in img {
         pix_sum = pix_sum + p.r + p.g + p.b;
@@ -2551,7 +2551,7 @@ fn test_all_containers() -> u64 {
     pts.reserve(200);
     let mut p: u64 = 0;
     while p < 150 {
-        pts.push(Particle { id: p, x: 2.0, vx: 1.0, flags: 3, weight: 0.5 });
+        pts.push(new Particle { id: p, x: 2.0, vx: 1.0, flags: 3, weight: 0.5 });
         p = p + 1;
     }
     let mut p_acc: f64 = 0.0;
@@ -2687,7 +2687,7 @@ fn run_exact() -> f64 {
     while i < n {
         let fi: f64 = i * 0.1 + 0.3;
         let fv: f64 = (i % 7) * 0.17 - 0.11;
-        bs.push(Body { x: fi, vx: fv, mass: 1.0 });
+        bs.push(new Body { x: fi, vx: fv, mass: 1.0 });
         i = i + 1;
     }
     let mut acc: f64 = 0.0;
@@ -3214,7 +3214,7 @@ fn bench_soa() -> u64 {
     let n = 100;
     let mut pts = Vec<Particle>.with_capacity(n);
     for i in 0..n {
-        pts.push(Particle { id: i, x: 1.5, y: 2.0, z: 3.0, vx: 0.5, vy: 0.25, vz: 0.125, mass: 4.0 });
+        pts.push(new Particle { id: i, x: 1.5, y: 2.0, z: 3.0, vx: 0.5, vy: 0.25, vz: 0.125, mass: 4.0 });
     }
     let mut acc = 0.0;
     for pt in pts {
@@ -3645,9 +3645,9 @@ fn main() -> u64 {
         if nl < 0 { break; }
         pos = U64.from_bits(nl) + 1;
     }
-    let m1 = Map { "alpha": 100, "beta": 200 };
-    let m2 = Map { 1: 7, 2: 8 };
-    let mf = Map<str, f64> { "half": 0.5 };
+    let m1 = new Map { "alpha": 100, "beta": 200 };
+    let m2 = new Map { 1: 7, 2: 8 };
+    let mf = new Map<str, f64> { "half": 0.5 };
     let half_ok: u64 = if mf.get("half") > 0.49 && mf.get("half") < 0.51 { 1 } else { 0 };
     // lines=10, sum=sum_{0..10}(3i+1)=145, m1=300, m2=15, half_ok=1 => 471
     lines + sum + m1.get("alpha") + m1.get("beta") + m2.get(1) + m2.get(2) + half_ok
@@ -3706,7 +3706,7 @@ pub fn compute(n: u64) -> u64 {
     let s = sb.as_str();
     let eq_pos = Str.find_byte(s, 61, 0);
     let parsed_n = Str.parse_u64_at(s, eq_pos + 1);
-    let mp = Map { "k": 100 };
+    let mp = new Map { "k": 100 };
     // For n=11 (odd to test SIMD128 + odd tail!): v.sum()=66, sb.len()=13 ("id=11,sum=66!"), parsed_n=11, mp=100 => 190
     v.sum() + sb.len() + parsed_n + mp.get("k")
 }
@@ -3910,7 +3910,7 @@ struct Particle {
 fn main() -> u64 {
     let mut ps = Vec<Particle>.with_capacity(128);
     for i in 0..128 {
-        ps.push(Particle {
+        ps.push(new Particle {
             x: 1.5, y: 2.0, z: 3.0,
             vx: 0.5, vy: 0.25, vz: 0.1,
             mass: 9.0, energy: 7.0,
@@ -4065,7 +4065,7 @@ fn main() -> u64 {
     parts.sort();
     let s_ok = if Str.eq(parts.get(0), "apple") && Str.eq(parts.get(2), "pear") { 1 } else { 0 };
 
-    let m = Map { "alpha": 100, "beta": 200, "gamma": 300 };
+    let m = new Map { "alpha": 100, "beta": 200, "gamma": 300 };
     let mut msum: u64 = 0;
     let mut klen: u64 = 0;
     for (k, val) in m {
@@ -4073,7 +4073,7 @@ fn main() -> u64 {
         msum = msum + val;
     }
 
-    let im = Map { 1: 10, 2: 20, 3: 30 };
+    let im = new Map { 1: 10, 2: 20, 3: 30 };
     let mut ik_sum: u64 = 0;
     let mut iv_sum: u64 = 0;
     for (k, val) in im {
@@ -4194,7 +4194,7 @@ struct Body {
 fn main() -> u64 {
     let mut bs = Vec<Body>.with_capacity(64);
     for i in 0..64 {
-        bs.push(Body { x: 1.0, y: 2.0, z: 3.0, mass: 4.0 });
+        bs.push(new Body { x: 1.0, y: 2.0, z: 3.0, mass: 4.0 });
     }
     let mut v = Vec.new();
     for i in 0..64 {
@@ -4719,7 +4719,7 @@ module mem_gate;
 struct Particle { x: f64, y: f64, z: f64 }
 fn sum_x(n: u64) -> f64 {
     let mut ps = Vec<Particle>.with_capacity(n);
-    for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
+    for i in 0..n { ps.push(new Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut s: f64 = 0.0;
     for i in 0..n {
         let p = ps.get(i);
@@ -4734,7 +4734,7 @@ module mem_gate;
 struct Particle { x: f64, y: f64, z: f64 }
 fn sum_x(n: u64) -> f64 {
     let mut ps = Vec<Particle>.with_capacity(n);
-    for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
+    for i in 0..n { ps.push(new Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut s: f64 = 0.0;
     for i in 0..n {
         let p = ps.get(i);
@@ -5118,7 +5118,7 @@ fn proven_add(a: u64, b: u64) -> u64
 }
 fn soa_worker(n: u64) -> f64 {
     let mut ps = Vec<Particle>.with_capacity(n);
-    for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
+    for i in 0..n { ps.push(new Particle { x: 1.0, y: 2.0, z: 3.0 }); }
     let mut acc: f64 = 0.0;
     for i in 0..n {
         let p = ps.get(i);

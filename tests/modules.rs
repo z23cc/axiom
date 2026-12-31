@@ -86,7 +86,7 @@ fn two_modules_can_have_types_of_the_same_name() {
         pub enum S { A, B { r: R } }
         pub trait Show { fn show(self) -> u64; }
         impl Show for R { fn show(self) -> u64 { self.v } }
-        impl R { fn new(v: u64) -> R { R { v: v } } fn twice(self) -> u64 { self.v * 2 } }
+        impl R { fn new(v: u64) -> R { new R { v: v } } fn twice(self) -> u64 { self.v * 2 } }
         pub struct Box<T> { r: T }
         impl<T> Box<T> { fn get(self) -> T { self.r } }
         pub effect Log { fn note(x: u64) -> u64; }
@@ -95,9 +95,9 @@ fn two_modules_can_have_types_of_the_same_name() {
         pub fn shown<T: Show>(x: T) -> u64 { x.show() }
         pub fn pick(s: S) -> u64 { match s { S.A => 1, S.B(b) => b.r.v } }
         pub fn apply(f: fn(R) -> R, r: R) -> R { f(r) }
-        pub fn all() -> Vec<R> { [R { v: 1 }, R { v: 2 }] }
-        pub fn some(x: u64) -> Option<R> { if x > 0 { Some(R { v: x }) } else { None } }
-        pub fn result(x: u64) -> Result<R, Bad> { if x > 0 { Ok(R { v: x }) } else { Err(Bad { c: 9 }) } }
+        pub fn all() -> Vec<R> { [new R { v: 1 }, new R { v: 2 }] }
+        pub fn some(x: u64) -> Option<R> { if x > 0 { Some(new R { v: x }) } else { None } }
+        pub fn result(x: u64) -> Result<R, Bad> { if x > 0 { Ok(new R { v: x }) } else { Err(new Bad { c: 9 }) } }
 ";
     let main = "module main
         import lib as l;
@@ -114,27 +114,27 @@ fn two_modules_can_have_types_of_the_same_name() {
         fn shown<T: l::Show>(x: T) -> u64 { x.show() }
         fn mine<T: Show>(x: T) -> u64 { x.show() }
         fn note() -> u64 uses { Log } { Log.note(2) }
-        fn up(r: l::R) -> l::R { l::R { v: r.v * 10 } }
+        fn up(r: l::R) -> l::R { new l::R { v: r.v * 10 } }
         fn value(r: Result<l::R, l::Bad>) -> u64 { match r { Ok(r) => r.v, Err(e) => e.c } }
         fn long(r: Result<l::R, l::Bad>) -> u64 {
             match r { Result<l::R, l::Bad>.Ok as r => r.value.v, Result<l::R, l::Bad>.Err as e => 1000 }
         }
         fn main() -> u64 {
-            let b = l::Box<l::R> { r: l::R.new(21) };
-            let q = Box { q: 5 };
-            let r = R { w: true };
+            let b = new l::Box<l::R> { r: l::R.new(21) };
+            let q = new Box { q: 5 };
+            let r = new R { w: true };
             if b.get().twice() * 100 + q.q * 10 + r.twice() != 4256 { return 1; }
-            if l::pick(l::S.A) * 10 + l::pick(l::S.B { r: l::R { v: 9 } }) != 19 { return 2; }
+            if l::pick(l::S.A) * 10 + l::pick(new l::S.B { r: new l::R { v: 9 } }) != 19 { return 2; }
             let s = S.Y;
             if (match s { S.X => 1, S.Y => 2 }) != 2 { return 3; }
-            if shown(Z { v: 1 }) * 100 + l::shown(l::R { v: 3 }) * 10 + mine(r) != 4134 { return 4; }
+            if shown(new Z { v: 1 }) * 100 + l::shown(new l::R { v: 3 }) * 10 + mine(r) != 4134 { return 4; }
             let theirs = handle l::work(5) with l::Log { note(x) => x * 3 };
             let ours = handle note() with Log { note(x) => x };
             if theirs * 100 + ours * 10 + l::quiet(1) != 1626 { return 5; }
             let v: Vec<l::R> = l::all();
             let r = v.get(1);
             if v.len() * 10 + r.v != 22 { return 6; }
-            let r = l::apply(up, l::R { v: 2 });
+            let r = l::apply(up, new l::R { v: 2 });
             if r.v != 20 { return 7; }
             let o = match l::some(8) { Some(r) => r.v, None => 0 };
             if o * 100 + value(l::result(0)) * 10 + long(l::result(6)) != 896 { return 8; }
@@ -165,10 +165,10 @@ fn a_type_parameter_or_a_state_is_no_item() {
         impl<T> U<T> { fn get(self) -> T { self.t } }
         pub fn id<T>(x: T) -> T { let y: T = x; y }
         pub fn first<T>(v: Vec<T>) -> T { v.get(0) }
-        pub fn go() -> u64 { let t = T { a: 5 }; id(t.a) }
+        pub fn go() -> u64 { let t = new T { a: 5 }; id(t.a) }
         pub typestate Door { Open { n: u64 }, Closed { n: u64 } }
-        pub fn mk() -> Door<Open> { Door.Open { n: 10 } }
-        pub fn close(d: Door<Open>) -> Door<Closed> { Door.Closed { n: d.n + 1 } }
+        pub fn mk() -> Door<Open> { new Door.Open { n: 10 } }
+        pub fn close(d: Door<Open>) -> Door<Closed> { new Door.Closed { n: d.n + 1 } }
         pub fn read(d: Door<Closed>) -> u64 { d.n }";
     let main = "module main
         import lib;
@@ -177,8 +177,8 @@ fn a_type_parameter_or_a_state_is_no_item() {
         typestate Door { Shut { k: u64 } }
         fn hold(d: lib::Door<Open>) -> lib::Door<Closed> { lib::close(d) }
         fn main() -> u64 {
-            let t = T { b: true };
-            let u = lib::U<u64> { t: 4 };
+            let t = new T { b: true };
+            let u = new lib::U<u64> { t: 4 };
             let n = lib::id(7) + lib::go() + u.get() + lib::first([8]);
             let door = hold(lib::mk());
             if t.b { n * 100 + lib::read(door) } else { 0 }
@@ -205,7 +205,7 @@ fn two_modules_can_have_tables_of_the_same_name() {
         fn w() -> u64 { 1 }
         fn read(k: Key<lib::T>) -> u64 uses { lib::T } { lib::T[k].w }
         fn main() -> u64 uses { T, lib::T, lib::Own } {
-            let held = Held { k: lib::add(5, 6) };
+            let held = new Held { k: lib::add(5, 6) };
             let k = held.k;
             let j = T.insert(70);
             lib::T[k].w = 9;
@@ -300,8 +300,8 @@ fn an_import_gives_the_items_of_that_module_only() {
             "c.ax",
             "module c
              pub struct P { v: u64 }
-             impl P { fn up(self) -> P { P { v: self.v + 1 } } }
-             pub fn p() -> P { P { v: 3 } }
+             impl P { fn up(self) -> P { new P { v: self.v + 1 } } }
+             pub fn p() -> P { new P { v: 3 } }
              pub fn f() -> u64 { 5 }",
         ),
     ];
@@ -331,7 +331,7 @@ fn an_item_can_have_the_name_that_joining_gives_to_another_one() {
             "module Lib
              pub struct P { v: u64 }
              pub fn f(x: u64) -> u64 { x + 1 }
-             pub fn g() -> P { P { v: 7 } }",
+             pub fn g() -> P { new P { v: 7 } }",
         ),
         ("Lib__P.ax", "module Lib__P\npub fn g() -> u64 { 60 }"),
     ];
@@ -345,7 +345,7 @@ fn an_item_can_have_the_name_that_joining_gives_to_another_one() {
             if Lib::f(1) + Lib__f(1) != 502 { return 1; }
             let Lib__f = |x| x * 1000;
             if Lib__f(3) + Lib::f(5) != 3006 { return 2; }
-            let p = Lib__P { w: 8 };
+            let p = new Lib__P { w: 8 };
             let Lib__g = Lib__g();
             let q = Lib::g();
             if q.v + p.w * 1000 + Lib__P::g() + Lib__g != 8767 { return 3; }
@@ -360,14 +360,14 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
     for (items, body, value) in [
         (
             "struct Option__u64 { a: u64 }",
-            "let t = Option<u64>.Some { value: 10 }; let u = Option__u64 { a: 20 };
+            "let t = new Option<u64>.Some { value: 10 }; let u = new Option__u64 { a: 20 };
              t.unwrap_or(1) + u.a",
             30,
         ),
         (
             "struct Vec_u8 { a: u64 }
              fn bytes() -> Option<Vec<u8>> { let mut b = Vec<u8>.new(); b.push(7); Some(b) }
-             fn own() -> Option<Vec_u8> { Some(Vec_u8 { a: 30 }) }",
+             fn own() -> Option<Vec_u8> { Some(new Vec_u8 { a: 30 }) }",
             "let x = match bytes() { Some(v) => v.len(), None => 0 };
              x * 100 + match own() { Some(v) => v.a, None => 0 }",
             130,
@@ -375,7 +375,7 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
         (
             "struct Tuple2__u64__u64 { q: u64 }
              fn pair() -> (u64, u64) { (3, 4) }",
-            "let t = Tuple2__u64__u64 { q: 10 }; let (a, b) = pair(); a * 100 + b + t.q",
+            "let t = new Tuple2__u64__u64 { q: 10 }; let (a, b) = pair(); a * 100 + b + t.q",
             314,
         ),
         // `P<X, Y__Z>` and `P<X__Y, Z>`
@@ -385,8 +385,8 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
              struct X { a: u64 }
              struct Z { a: u64 }
              struct P<A, B> { a: A, b: B }",
-            "let p = P<X, Y__Z> { a: X { a: 1 }, b: Y__Z { a: 20 } };
-             let q = P<X__Y, Z> { a: X__Y { a: 300 }, b: Z { a: 4000 } };
+            "let p = new P<X, Y__Z> { a: new X { a: 1 }, b: new Y__Z { a: 20 } };
+             let q = new P<X__Y, Z> { a: new X__Y { a: 300 }, b: new Z { a: 4000 } };
              p.a.a + p.b.a + q.a.a + q.b.a",
             4321,
         ),
@@ -399,7 +399,7 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
              impl T for A__b { fn go(self) -> u64 { self.v * 2 } }
              fn A__go(a: A) -> u64 { a.v + 1000 }
              fn call<X: T>(x: X) -> u64 { x.go() }",
-            "call(A { v: 1 }) + call(A__b { v: 10 }) + A__go(A { v: 5 })",
+            "call(new A { v: 1 }) + call(new A__b { v: 10 }) + A__go(new A { v: 5 })",
             1026,
         ),
         (
@@ -409,9 +409,9 @@ fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
              impl<T> Show for Box<T> { fn show(self) -> u64 { self.k } }
              impl Show for Box__u64 { fn show(self) -> u64 { self.k * 2 } }
              fn call<X: Show>(x: X) -> u64 { x.show() }",
-            "let one = Box<u64> { v: 1, k: 4 };
-             let two = Box<Box<u64>> { v: Box<u64> { v: 1, k: 2 }, k: 5 };
-             call(one) * 100 + call(two) * 10 + call(Box__u64 { k: 3 })",
+            "let one = new Box<u64> { v: 1, k: 4 };
+             let two = new Box<Box<u64>> { v: new Box<u64> { v: 1, k: 2 }, k: 5 };
+             call(one) * 100 + call(two) * 10 + call(new Box__u64 { k: 3 })",
             456,
         ),
     ] {
@@ -429,7 +429,7 @@ fn a_message_shows_a_generic_type_as_a_program_writes_it() {
     for (wrong, exit, message) in [
         (
             "fn f(b: Box<Option<u64>>) -> u64 { 1 }
-             fn g() -> u64 { f(Box<Option<str>> { v: Option<str>.Some { value: \"a\" } }) }",
+             fn g() -> u64 { f(new Box<Option<str>> { v: new Option<str>.Some { value: \"a\" } }) }",
             2,
             "argument for 'b' expects Box<Option<u64>>, found Box<Option<str>>",
         ),
@@ -475,7 +475,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
     );
     let generic = "struct Box<T> { s: str, v: T }
         impl<T> Box<T> { fn get(self) -> u64 { Str.len(self.s) } }
-        fn boxed() -> u64 { let b = Box<u64> { s: \"hello\", v: 42 }; b.get() * 10000 }";
+        fn boxed() -> u64 { let b = new Box<u64> { s: \"hello\", v: 42 }; b.get() * 10000 }";
     let show = "module b
         import a;
         pub trait Show { fn show(self) -> u64; }
@@ -485,7 +485,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
         (
             "import lib;
              fn lib__A__get() -> u64 { 4 }
-             fn main() -> u64 { let a = lib::A { v: 3 }; let n = a.get() * 10 + lib__A__get(); n + lib::read(a) * 100 }",
+             fn main() -> u64 { let a = new lib::A { v: 3 }; let n = a.get() * 10 + lib__A__get(); n + lib::read(a) * 100 }",
             &[("lib.ax", lib)][..],
             334,
         ),
@@ -493,7 +493,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
             "struct A { v: u64 }
              impl A { fn get(self) -> u64 { self.v } }
              fn A__get() -> u64 { 4 }
-             fn main() -> u64 { let a = A { v: 3 }; a.get() * 10 + A__get() }",
+             fn main() -> u64 { let a = new A { v: 3 }; a.get() * 10 + A__get() }",
             &[],
             34,
         ),
@@ -502,7 +502,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
              struct A__b { v: u64 }
              impl A { fn b__go(self) -> u64 { self.v } }
              impl A__b { fn go(self) -> u64 { self.v } }
-             fn main() -> u64 { let a = A { v: 10 }; let b = A__b { v: 20 }; a.b__go() + b.go() * 10 }",
+             fn main() -> u64 { let a = new A { v: 10 }; let b = new A__b { v: 20 }; a.b__go() + b.go() * 10 }",
             &[],
             210,
         ),
@@ -510,14 +510,14 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
             "struct A<T> { v: T }
              fn A__get() -> u64 { 4 }
              impl<T> A<T> { fn get(self) -> T { self.v } }
-             fn main() -> u64 { let a = A<u64> { v: 3 }; a.get() * 10 + A__get() }",
+             fn main() -> u64 { let a = new A<u64> { v: 3 }; a.get() * 10 + A__get() }",
             &[],
             34,
         ),
         (
             "import lib;
              import lib__A;
-             fn main() -> u64 { let a = lib::A { v: 3 }; a.get() * 10 + lib__A::get() }",
+             fn main() -> u64 { let a = new lib::A { v: 3 }; a.get() * 10 + lib__A::get() }",
             &[("lib.ax", lib), ("lib__A.ax", "module lib__A\npub fn get() -> u64 { 4 }")],
             34,
         ),
@@ -535,7 +535,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
             "import S;
              struct S { s: str }
              impl S { fn get(self) -> u64 { Str.len(self.s) } }
-             fn main() -> u64 { let v = S { s: \"hello\" }; v.get() * 10000 + S::get(1) }",
+             fn main() -> u64 { let v = new S { s: \"hello\" }; v.get() * 10000 + S::get(1) }",
             &[("S.ax", &s)],
             51_000,
         ),
@@ -581,7 +581,7 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
             "import a;
              import b;
              fn a__Foo__show() -> u64 { 500 }
-             fn main() -> u64 { b::call_show(a::Foo { x: 3 }) * 1000 + a__Foo__show() }",
+             fn main() -> u64 { b::call_show(new a::Foo { x: 3 }) * 1000 + a__Foo__show() }",
             &[("a.ax", "module a\npub struct Foo { pub x: u64 }"), ("b.ax", show)],
             13_500,
         ),
@@ -708,21 +708,21 @@ fn a_program_can_define_a_name_of_the_library() {
         import std_codec;
         struct Bytes { n: u64 }
         struct JsonObj { v: u64 }
-        impl JsonObj { fn new() -> JsonObj { JsonObj { v: 41 } } }
+        impl JsonObj { fn new() -> JsonObj { new JsonObj { v: 41 } } }
         enum Option { No, Yes }
         enum Result { Lost, Won { n: u64 } }
         fn abs(x: i64) -> i64 { 1000 }
         fn max(a: i64, b: i64) -> i64 { 90 }
         fn won(r: Result) -> u64 { match r { Result.Lost => 1, Result.Won(w) => w.n } }
         fn main() -> u64 {
-            let b = Bytes { n: 2 };
+            let b = new Bytes { n: 2 };
             if b.n * 10 + lib::bytes(\"abc\") != 23 { return 1; }
             let o = Option.Yes;
             let k = match o { Option.No => 1, Option.Yes => 2 };
             let m = match lib::some(9) { Some(v) => v, None => 0 };
             if k * 10 + m != 29 { return 2; }
             let n = match lib::next(9) { Ok(v) => v, Err(e) => 100 };
-            if n * 100 + won(Result.Won { n: 7 }) * 10 + won(Result.Lost) != 1071 { return 3; }
+            if n * 100 + won(new Result.Won { n: 7 }) * 10 + won(Result.Lost) != 1071 { return 3; }
             let j = JsonObj.new();
             if j.v * 10 + lib::json() != 410 { return 4; }
             if abs(3) + max(3, 9) + std_math::max(3, 9) != 1099 { return 5; }
@@ -736,7 +736,7 @@ fn a_program_can_define_a_name_of_the_library() {
         impl Bytes { fn len(self) -> u64 { self.n + 1 } }
         enum Option<T> { Some { value: T }, None }
         fn f(b: bool) -> Option<u64> { if b { return Some(4); } None }
-        fn main() -> u64 { let b = Bytes { n: 6 }; let o = match f(true) { Some(v) => v, None => 0 }; b.len() * 10 + o }";
+        fn main() -> u64 { let b = new Bytes { n: 6 }; let o = match f(true) { Some(v) => v, None => 0 }; b.len() * 10 + o }";
     agree_in(main, &[], 74);
 }
 
@@ -805,9 +805,9 @@ const REFERENCES: &[&str] = &[
     "fn $() -> u64 { let r: Vec<@R> = []; 1 }",
     "struct $ { r: @R }",
     "enum $ { A { r: @R } }",
-    "fn $() -> u64 { let r = @R { v: 1 }; 1 }",
+    "fn $() -> u64 { let r = new @R { v: 1 }; 1 }",
     "fn $() -> u64 { @R.new() }",
-    "fn $() -> u64 { let s = @S.B { v: 1 }; 1 }",
+    "fn $() -> u64 { let s = new @S.B { v: 1 }; 1 }",
     "fn $(x: u64) -> u64 { match x { @S.A => 1, _ => 2 } }",
     "fn $() -> u64 { let k = @T.insert(1); 1 }",
     "fn $(k: u64) -> u64 { @T[k].v }",

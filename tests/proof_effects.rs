@@ -67,7 +67,7 @@ fn match_result_type_includes_unselected_arms() {
         (
             "enum E { A { v: u64 }, B { w: i64 } }
              fn f() -> u64 CLAIM {
-                 let e = E.A { v: 0 };
+                 let e = new E.A { v: 0 };
                  let z = match e { E.A(p) => p.v, E.B(p) => p.w };
                  if z -% 1 > 3 { 1 } else { 0 }
              }",
@@ -100,7 +100,7 @@ fn vector_field_reads_preserve_signedness_and_observe_writes() {
             "struct P { a: i64 }
          fn f(mut v: Vec<P>) -> u64 requires { v.len() > 0 } CLAIM {
              if v[0].a == 1 {
-                 v.set(0, P { a: 2 });
+                 v.set(0, new P { a: 2 });
                  if v[0].a == 1 { 1 } else { 0 }
              } else { 1 }
          }",
@@ -179,7 +179,7 @@ fn loop_proofs_account_for_indirect_writes() {
              trait P { fn put(mut self: S) -> u64; }
              impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
              fn f() -> u64 CLAIM {
-                 let mut s = S { a: 0 }; let mut i: u64 = 0;
+                 let mut s = new S { a: 0 }; let mut i: u64 = 0;
                  while i < 3 invariant { i <= 3 } decreases 3 - i { let z = s.put(); i += 1; }
                  s.a % 10
              }",
@@ -366,7 +366,7 @@ fn every_insert_changes_the_number_of_rows_for_the_caller() {
         ),
         ("put();", "T.len() == old(T.len()) + 1"),
         (
-            "let s = S { n: n }; s.add();",
+            "let s = new S { n: n }; s.add();",
             "T.len() == old(T.len()) + 1",
         ),
         ("@server { T.insert(1); };", "T.len() == old(T.len()) + 1"),
@@ -540,7 +540,7 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
              trait P { fn put(mut self: S) -> u64; }
              impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
              fn f() -> u64 ensures |r| { r == 1 } {
-                 let mut T = S { a: 1 }; let z = T.put(); T.a
+                 let mut T = new S { a: 1 }; let z = T.put(); T.a
              }",
             Some("RESERVED_SYMBOL"),
         ),
@@ -631,7 +631,7 @@ fn repeated_short_circuits_and_matches_prove_within_ten_seconds() {
                     p.pos = p.pos +% want; p.ok = p.pos < 100; p.ok
                 }}
                 fn f(x: u64) -> u64 CLAIM {{
-                    let mut p = P {{ pos: x, ok: true }};
+                    let mut p = new P {{ pos: x, ok: true }};
                     {calls}
                     if p.ok {{ 1 }} else {{ 0 }}
                 }}"
@@ -737,7 +737,7 @@ fn method_results_and_writes_depend_on_the_receiver_and_impl() {
              struct S {{ a: u64 }}
              impl P for S {{ fn put(self: S) -> {ret_ty} {{ {body} }} }}
              fn f<X: P>(x: X) -> u64 CLAIM {{ let v = x.put(); {result} }}
-             fn main() -> u64 {{ f(S {{ a: 500 }}) }}"
+             fn main() -> u64 {{ f(new S {{ a: 500 }}) }}"
         );
         assert_claim(&source, claim, status);
     }
@@ -769,7 +769,7 @@ fn method_results_and_writes_depend_on_the_receiver_and_impl() {
         let source = format!(
             "{methods}
              fn f() -> u64 CLAIM {{
-                 let mut s = {ty} {{ {field}: 7 }}; let z = s.put(); s.{field}
+                 let mut s = new {ty} {{ {field}: 7 }}; let z = s.put(); s.{field}
              }}"
         );
         assert_claim(&source, "r == 7", status);
@@ -828,12 +828,12 @@ fn table_writes_in_handlers_and_destructors_need_simulation() {
         "table T { v: u64 }
          struct S { id: Key<T> }
          impl Drop for S { fn drop(self) uses { T } { T[self.id].v = 9; } }
-         fn g(k: Key<T>) -> u64 uses { T } { let s = S { id: k }; 0 }
+         fn g(k: Key<T>) -> u64 uses { T } { let s = new S { id: k }; 0 }
          fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } ensures |r| { r == 1 } {
              T[k].v = 1; let z = g(k); T[k].v
          }
          fn local(k: Key<T>) -> u64 uses { T } requires { k < T.len() } ensures |r| { T[k].v == 1 } {
-             T[k].v = 1; let s = S { id: k }; 0
+             T[k].v = 1; let s = new S { id: k }; 0
          }
          fn borrow(s: S) -> u64 uses { T } requires { s.id < T.len() } ensures |r| { T[s.id].v == 1 } {
              T[s.id].v = 1; 0
@@ -1324,11 +1324,11 @@ fn a_change_in_a_struct_that_a_vector_holds_falls_back() {
     for source in [
         "struct P { v: Vec<u64> }
          fn f() -> u64 ensures |r| { r == 1 } {
-             let p = P { v: [1] }; let mut w = [p]; w[0].v.push(2); w[0].v.len()
+             let p = new P { v: [1] }; let mut w = [p]; w[0].v.push(2); w[0].v.len()
          }",
         "struct P { v: Vec<u64> }
          fn f() -> u64 ensures |r| { r == 1 } {
-             let p = P { v: [1] }; let mut w = Vec<P>.new(); w.push(p); w[0].v.push(2); w[0].v.len()
+             let p = new P { v: [1] }; let mut w = Vec<P>.new(); w.push(p); w[0].v.push(2); w[0].v.len()
          }",
     ] {
         assert_statuses(source, &[("f", FallbackSim)]);
@@ -1403,7 +1403,7 @@ fn callers_follow_method_bodies_and_check_method_safety() {
          impl C {
              fn inc(mut self) { self.n = self.n + 1; }
              fn get(self) -> u64 { self.n }
-             fn new(n: u64) -> C { C { n: n } }
+             fn new(n: u64) -> C { new C { n: n } }
              fn div(self, d: u64) -> u64 { self.n / d }
              fn pick(self, k: u64) -> u64 {
                  if k == 0 { 1 }
@@ -1448,7 +1448,7 @@ fn nested_mut_field_calls_and_methods_in_loops_prove_and_run() {
         impl T { fn bump(mut self) { self.n = self.n + 1; } }
         fn set(mut x: u64) { x = 5; }
         fn f() -> u64 ensures |r| { r == 312 } {
-            let mut k = Node { t: T { n: 1 }, u: T { n: 2 } };
+            let mut k = new Node { t: new T { n: 1 }, u: new T { n: 2 } };
             k.t.bump();
             k.t.bump();
             let mut n = k.t.n * 100;
@@ -1458,7 +1458,7 @@ fn nested_mut_field_calls_and_methods_in_loops_prove_and_run() {
             n
         }
         fn loopy() -> u64 ensures |r| { r == 3 } {
-            let mut c = T { n: 0 };
+            let mut c = new T { n: 0 };
             let mut i: u64 = 0;
             while i < 3 invariant { c.n == i, i <= 3 } { c.bump(); i = i + 1; }
             c.n
@@ -1481,7 +1481,7 @@ fn decreases_checks_recursion_through_a_method() {
              fn down(self, k: u64) -> u64 { if k == 0 { 0 } else { self.down(k - 1) } }
              fn call(self, k: u64) -> u64 { spin(k) }
          }
-         fn spin(k: u64) -> u64 decreases { k } { let r = R { n: 1 }; r.call(k) }",
+         fn spin(k: u64) -> u64 decreases { k } { let r = new R { n: 1 }; r.call(k) }",
         &[("spin", ProofFailed)],
     );
 }
@@ -1505,7 +1505,7 @@ fn trait_generic_table_and_value_methods_prove_in_callers() {
                  fn put(mut self, v: T) { self.v = v; }
              }
              fn f() -> u64 ensures |r| { r == 7 } {
-                 let mut b: Box<u64> = Box<u64> { v: 3 }; b.put(7); b.get()
+                 let mut b: Box<u64> = new Box<u64> { v: 3 }; b.put(7); b.get()
              }",
             &[("f", Proven)],
         ),
@@ -1529,11 +1529,11 @@ fn trait_generic_table_and_value_methods_prove_in_callers() {
                  fn inc(mut self) -> u64 { self.n = self.n + 1; self.n }
              }
              fn f() -> u64 ensures |r| { r == 126 } {
-                 let n: u64 = 5; let mut a = A { n: 1 };
+                 let n: u64 = 5; let mut a = new A { n: 1 };
                  let r = a.inc() * 10 + a.n * 50 + n + 1; r
              }
              fn g() -> u64 ensures |r| { r == 6 } {
-                 let mut a = A { n: 1 }; let mut b = A { n: 0 };
+                 let mut a = new A { n: 1 }; let mut b = new A { n: 0 };
                  a.n2() + a.inc() + b.n2() + a.n - b.inc()
              }",
             &[("f", Proven), ("g", Proven)],

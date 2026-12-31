@@ -453,7 +453,7 @@ impl Drop for Guard {
 }
 fn consume(take b: OwnedBuffer) -> u64 uses { Ffi } { b.size }
 fn main() -> u64 uses { Console, Ffi } {
-    let g = Guard { id: 20 };
+    let g = new Guard { id: 20 };
     let b = alloc_buffer(41);
     consume(take b)
 }

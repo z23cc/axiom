@@ -14,7 +14,7 @@ fn sum(ty: &str, start: &str, turns: u64, op: &str, body: &str) -> String {
         "module m
 {DECLS}
 fn sum() -> {ty} uses {{ Task }} {{
-    let p = P {{ x: 3, d: -3 }};
+    let p = new P {{ x: 3, d: -3 }};
     let mut t: {ty} = {start};
     par_for i in 0..{turns} reduce({op}: t) {{ {body} }}
     t

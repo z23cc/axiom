@@ -1279,8 +1279,8 @@ fn synthesize_overflow_guard(
             };
             let refusal = match rejected_ts {
                 Some(ts) => {
-                    let src = format!("{ts}.Rejected {{ reason: \"auto_overflow_guard\" }}");
-                    Some((parse_expr_str(&src).ok()?, format!("{ts}.Rejected ...")))
+                    let src = format!("new {ts}.Rejected {{ reason: \"auto_overflow_guard\" }}");
+                    Some((parse_expr_str(&src).ok()?, format!("new {ts}.Rejected ...")))
                 }
                 None => None,
             };

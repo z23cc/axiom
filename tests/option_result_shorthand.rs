@@ -83,7 +83,7 @@ fn fallback<T>(x: Option<T>, other: T) -> T {
 }
 fn main() -> u64 {
     if !absent(None) { return 1; }
-    let offset = Offset { n: fallback(None, 40) };
+    let offset = new Offset { n: fallback(None, 40) };
     offset.add(Ok(2))
 }
 "#,
@@ -100,9 +100,9 @@ fn main() -> u64 {
     let mut x: Result<u64, str> = Err("missing");
     if x.is_ok() { return 1; }
     x = Ok(42);
-    let entry = Entry { key: None };
+    let entry = new Entry { key: None };
     if entry.key.is_some() { return 2; }
-    let reply = Reply.Ready { item: Ok(x.unwrap_or(3)) };
+    let reply = new Reply.Ready { item: Ok(x.unwrap_or(3)) };
     match reply { Reply.Ready(r) => r.item.unwrap_or(4), Reply.Empty => 5, }
 }
 "#,
@@ -206,7 +206,7 @@ fn full_patterns_keep_the_variant_and_short_patterns_bind_the_payload() {
     check_and_run(
         r#"module mixed
 fn lookup(c: bool) -> Option<u64> {
-    if c { return Option<u64>.Some { value: 40 }; }
+    if c { return new Option<u64>.Some { value: 40 }; }
     Option<u64>.None
 }
 fn convert(c: bool) -> Result<u64, u64> {
@@ -273,7 +273,7 @@ fn a_function_named_some_shadows_the_constructor_but_not_the_pattern() {
         r#"module item
 fn Some(x: u64) -> u64 { x + 2 }
 fn main() -> u64 {
-    let o = Option<u64>.Some { value: 40 };
+    let o = new Option<u64>.Some { value: 40 };
     match o { Some(v) => Some(v), None => 0, }
 }
 "#,
@@ -303,7 +303,7 @@ enum Option<T> { None, Some { inner: T } }
 fn main() -> u64 {
     let x: Option<u64> = Some(40);
     let n = match x { Option<u64>.Some as s => s.inner, None => 0, };
-    let y = Option<u64>.Some { inner: n + 2 };
+    let y = new Option<u64>.Some { inner: n + 2 };
     match y { Some(v) => v, Option<u64>.None => 1, }
 }
 "#,
@@ -429,7 +429,7 @@ fn shorthand_and_full_syntax_prove_the_same_contract() {
             .map(|(status, _)| status.trim().to_owned())
             .unwrap_or_else(|| panic!("{out}"))
     }
-    let full = verdict("let y = Option<u64>.Some { value: x }; match y { Option<u64>.Some as s => s.value, Option<u64>.None => 0, }");
+    let full = verdict("let y = new Option<u64>.Some { value: x }; match y { Option<u64>.Some as s => s.value, Option<u64>.None => 0, }");
     let short = verdict("let y = Some(x); match y { Some(v) => v, None => 0, }");
     assert!(full.contains("Proven"), "{full}");
     assert_eq!(short, full);
@@ -576,7 +576,7 @@ fn the_interpreter_prints_a_type_as_the_program_writes_it() {
 enum E { A { n: u64 }, B }
 struct Bx<T> { v: T }
 struct R { o: Option<E>, b: Bx<u64> }
-fn main() -> R { R { o: Option<E>.Some { value: E.A { n: 4 } }, b: Bx<u64> { v: 3 } } }
+fn main() -> R { new R { o: new Option<E>.Some { value: new E.A { n: 4 } }, b: new Bx<u64> { v: 3 } } }
 "#;
     let (out, _) = support::cli(source, &["run"], 0);
     let value = "=> R { b: Bx<u64> { v: 3 }, o: Option<E>.Some { value: E.A { n: 4 } } }";
@@ -613,7 +613,7 @@ fn f(
     match v { E.A(e) => e.x, E.B(e) => 2, F.A(e) => e.x + 1, F.B(e) => 4 }
 }
 fn main() -> u64 {
-    let e = F.A { x: 41 };
+    let e = new F.A { x: 41 };
     f(e)
 }
 "#,
@@ -625,7 +625,7 @@ fn main() -> u64 {
 struct P { n: u64 }
 fn f(x: u64 | P) -> u64 { 42 }
 fn main() -> u64 {
-    let p = P { n: 1 };
+    let p = new P { n: 1 };
     f(p)
 }
 "#,

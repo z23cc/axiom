@@ -399,12 +399,12 @@ fn byte_vector_literals_narrow_elements_to_u8() {
             "module m
              struct B { b: Vec<u8> }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 300 } {
-                 let b = B { b: [n] }; b.b.get(0)
+                 let b = new B { b: [n] }; b.b.get(0)
              }",
             "module m
              struct B { b: Vec<u8> }
              fn f(n: u64) -> u64 requires { n == 300 } ensures |r| { r == 44 } {
-                 let b = B { b: [n] }; b.b.get(0)
+                 let b = new B { b: [n] }; b.b.get(0)
              }",
         ),
         (
@@ -449,13 +449,13 @@ fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
             "module m
              struct P { x: u64, y: u64 }
              fn f(mut vs: Vec<P>, i: u64) -> u64 ensures |r| { r == 5 } {
-                 vs[i] = P { x: 1, y: 2 }; 5
+                 vs[i] = new P { x: 1, y: 2 }; 5
              }",
             "module m
              struct P { x: u64, y: u64 }
              fn f(mut vs: Vec<P>, i: u64) -> u64
                  requires { i < vs.len() } ensures |r| { r == 5 } {
-                 vs[i] = P { x: 1, y: 2 }; 5
+                 vs[i] = new P { x: 1, y: 2 }; 5
              }",
         ),
         (

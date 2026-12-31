@@ -297,11 +297,11 @@ fn a_condition_changes_with_every_definition_behind_it() {
             "through the Drop of a type in a helper",
             "struct A { x: u64 }
              impl Drop for A { fn drop(self) { } }
-             fn g(n: u64) -> u64 { let a = A { x: n }; a.x }
+             fn g(n: u64) -> u64 { let a = new A { x: n }; a.x }
              fn f(n: u64) -> u64 ensures |r| { r == g(n) } { n }",
             "struct A { x: u64 }
              impl Drop for A { fn drop(self) { let z = 1; } }
-             fn g(n: u64) -> u64 { let a = A { x: n }; a.x }
+             fn g(n: u64) -> u64 { let a = new A { x: n }; a.x }
              fn f(n: u64) -> u64 ensures |r| { r == g(n) } { n }",
             (&[("f", "CONTRACT_HELPER_CHANGED")], &["A.drop"]),
         ),
@@ -654,7 +654,7 @@ fn a_drop_for_a_type_of_an_import_is_a_change() {
     let lib = "module lib;\npub struct Point { x: u64 }\n";
     let main = "module main;
 import lib;
-pub fn f(x: u64) -> u64 { let p = Point { x: x }; p.x }
+pub fn f(x: u64) -> u64 { let p = new Point { x: x }; p.x }
 fn main() -> u64 { f(1) }
 ";
     let new = format!("{main}impl Drop for Point {{ fn drop(self) {{ }} }}\n");
@@ -888,9 +888,9 @@ fn a_comment_changes_no_hash_and_a_function_only_its_own() {
     let (a, b) = p;
     let (c, d) = (b, a);
     let mut sum = 0;
-    for (k, v) in Map { a: b, c: d } { sum += k + v; }
+    for (k, v) in new Map { a: b, c: d } { sum += k + v; }
     for (i, x) in [a, b].enumerate() { sum += i * x; }
-    f\"{Map { 1: sum }.get(1)}\".len()
+    f\"{new Map { 1: sum }.get(1)}\".len()
 }";
     let old = symbols(&format!("module m\n{f}"));
     let commented = f.replace('\n', "\n\n  // A comment\n");

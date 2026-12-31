@@ -17,9 +17,9 @@ const FORMS: &[(&str, u64)] = &[
     ("let mut v = made(3); for i in 0..9 { let x = new(i); if i > 6 { v.push(x); } } reuse(); all(v) * 10 + v.len()", 185),
     ("let mut v = made(3); let x = new(8); v[0] = x; let y = new(5); v.set(2, y); v.set(1, new(6)); reuse(); k(v[0]) * 100 + k(v[1]) * 10 + k(v[2])", 865),
     ("let mut v = made(1); add(mut v, 4); add(mut v, 9); reuse(); k(v[1]) * 10 + k(v[2])", 49),
-    ("let mut h = Holder { v: made(2), n: 3 }; let x = new(6); h.v.push(x); h.v.push(new(1)); reuse(); all(h.v) * 10 + h.n", 83),
+    ("let mut h = new Holder { v: made(2), n: 3 }; let x = new(6); h.v.push(x); h.v.push(new(1)); reuse(); all(h.v) * 10 + h.n", 83),
     ("let mut v = made(1); let x = new(4); let y = new(2); give(mut v, take x); v.push(if v.len() > 1 { y } else { new(9) }); reuse(); k(v[1]) * 10 + k(v[2])", 42),
-    ("let mut v: Vec<T> = Vec.new(); v.push(new(4)); let mut h = Holder { v: Vec.with_capacity(1), n: 1 }; h.v.push(new(3)); reuse(); all(v) * 10 + all(h.v)", 43),
+    ("let mut v: Vec<T> = Vec.new(); v.push(new(4)); let mut h = new Holder { v: Vec.with_capacity(1), n: 1 }; h.v.push(new(3)); reuse(); all(v) * 10 + all(h.v)", 43),
     // Reading does not take the element.
     ("let v = made(9); let mut s = 0; for x in v { s += k(x); } reuse(); for i in 0..v.len() { s += k(v[i]); } s + all(v)", 108),
     // A loop gives the elements that were there at its start.
@@ -41,12 +41,12 @@ struct Bag { on: bool, row: Vec<u64>, x: f64, name: str }
 struct Pair { bag: Bag, three: Three }
 struct Holder { v: Vec<T>, n: u64 }
 fn row(n: u64) -> Vec<u64> { let mut v = Vec.new(); for i in 0..n { v.push(n); } v }
-fn bag(n: u64) -> Bag { Bag { on: n > 3, row: row(n), x: 0.5, name: \"ab\" } }
+fn bag(n: u64) -> Bag { new Bag { on: n > 3, row: row(n), x: 0.5, name: \"ab\" } }
 fn in_bag(b: Bag) -> u64 {
     if b.on == (b.row.len() > 3) && b.x < 1.0 && Str.len(b.name) == 2 { b.row.len() } else { 99 }
 }
 fn three(n: u64) -> Three {
-    if n == 0 { Three.One } else if n % 2 == 1 { Three.Two { n: n } } else { Three.Owner { row: row(n) } }
+    if n == 0 { Three.One } else if n % 2 == 1 { new Three.Two { n: n } } else { new Three.Owner { row: row(n) } }
 }
 fn in_three(t: Three) -> u64 { match t { Three.One => 0, Three.Two(x) => x.n, Three.Owner(o) => o.row.len() } }
 fn new(n: u64) -> T { NEW }
@@ -64,7 +64,7 @@ const ELEMENTS: &[[&str; 3]] = &[
     ["Bag", "bag(n)", "in_bag(x)"],
     [
         "Pair",
-        "Pair { bag: bag(n), three: three(n) }",
+        "new Pair { bag: bag(n), three: three(n) }",
         "if in_bag(x.bag) == in_three(x.three) { in_three(x.three) } else { 99 }",
     ],
     ["Vec<u64>", "row(n)", "x.len()"],
@@ -80,7 +80,7 @@ const ELEMENTS: &[[&str; 3]] = &[
     ],
     [
         "Option<u64>",
-        "if n == 0 { Option<u64>.None } else { Option<u64>.Some { value: n } }",
+        "if n == 0 { Option<u64>.None } else { new Option<u64>.Some { value: n } }",
         "match x { Option<u64>.Some as s => s.value, Option<u64>.None => 0 }",
     ],
 ];
@@ -131,7 +131,7 @@ fn a_container_keeps_only_what_nothing_else_owns() {
             owned_by_another,
         ),
         (
-            "let mut n = Holder { v: [new()] }; n.v.push(x);",
+            "let mut n = new Holder { v: [new()] }; n.v.push(x);",
             owned_by_another,
         ),
         ("let n: Vec<T> = [new(), x];", owned_by_another),
@@ -169,9 +169,9 @@ fn a_container_keeps_only_what_nothing_else_owns() {
     ];
     for (ty, new) in [
         ("Vec<u64>", "[1]"),
-        ("Bag", "Bag { on: true, row: [1] }"),
-        ("Three", "Three.Owner { row: [1] }"),
-        ("Res", "Res { id: 1 }"),
+        ("Bag", "new Bag { on: true, row: [1] }"),
+        ("Three", "new Three.Owner { row: [1] }"),
+        ("Res", "new Res { id: 1 }"),
     ] {
         for (body, reason) in cases {
             // No variable of the other types gets a second value.
@@ -219,7 +219,7 @@ fn a_borrowed_value_stays_borrowed_under_another_name() {
         "let mut y = row(1); y = x; return y;",
         "let mut y = row(1); if x.len() > 1 { y = x; } y",
         "let mut y = row(1); y = x; eat(take y); row(1)",
-        "let mut y = row(1); y = x; let b = Bag { row: y }; row(1)",
+        "let mut y = row(1); y = x; let b = new Bag { row: y }; row(1)",
         "if x.len() > 1 { let mut y = row(1); y = x; y } else { row(1) }",
         "match x.len() { 1 => row(1), let n => if n > 2 { let mut y = row(1); y = x; y } else { row(1) } }",
         "let mut y = row(1); for i in 0..3 { eat(take y); y = x; } row(1)",
@@ -288,7 +288,7 @@ impl Drop for Res { fn drop(self) uses { Log } { Log.insert(self.id); } }";
 fn resource_drops(items: &str, body: &str, order: &str) {
     let source = format!(
         "{RESOURCE}
-fn res(n: u64) -> Res {{ Res {{ id: n }} }}
+fn res(n: u64) -> Res {{ new Res {{ id: n }} }}
 {items}
 fn turn() uses {{ Log }} {{ {body} }}
 fn main() -> u64 uses {{ Log }} {{
@@ -326,7 +326,7 @@ fn the_interpreter_drops_the_old_resource_at_set_and_the_new_one_at_exit() {
 #[test]
 fn only_the_caller_drops_the_resource_in_a_returned_vector() {
     let made = "fn made() -> Vec<Res> uses { Log } {
-        let r = Res { id: 1 };
+        let r = new Res { id: 1 };
         let mut v = Vec<Res>.new();
         v.push(r);
         v
@@ -338,7 +338,7 @@ fn only_the_caller_drops_the_resource_in_a_returned_vector() {
 fn a_vector_literal_owns_its_resource() {
     resource_drops(
         "",
-        "let v = [Res { id: 1 }]; Log.insert(8 + v.len());",
+        "let v = [new Res { id: 1 }]; Log.insert(8 + v.len());",
         "91",
     );
 }
@@ -355,14 +355,14 @@ fn main() -> u64 {{ 1 }}"
     let nested = "struct Holder { r: Res }
 fn main() -> u64 uses { Log } {
     let mut v = Vec<Holder>.new();
-    v.push(Holder { r: Res { id: 1 } });
+    v.push(new Holder { r: new Res { id: 1 } });
     v.len()
 }";
     refused(&format!("{RESOURCE}\n{nested}"), "DROP_IN_VEC");
 
     let plain = "struct Item { id: u64 }
 struct Holder { r: Item }
-fn main() -> u64 { let v = [Holder { r: Item { id: 7 } }]; v[0].r.id }";
+fn main() -> u64 { let v = [new Holder { r: new Item { id: 7 } }]; v[0].r.id }";
     runs(plain, ALL, "7");
 }
 
@@ -388,7 +388,7 @@ fn an_index_counts_elements_and_not_words() {
             "enum Shape {{ Square {{ side: u64 }}, Empty }}
 fn k(s: Shape) -> u64 {{ match s {{ Shape.Square(q) => q.side, Shape.Empty => 0 }} }}
 fn f(z: u64) -> u64 {{
-    let mut v = [Shape.Empty, Shape.Square {{ side: 5 }}, Shape.Empty];
+    let mut v = [Shape.Empty, new Shape.Square {{ side: 5 }}, Shape.Empty];
     {body}
 }}
 fn main() -> u64 {{ f(0) }}"
@@ -404,7 +404,7 @@ fn main() -> u64 {{ f(0) }}"
 #[test]
 fn what_is_not_supported_is_an_error_before_the_program_runs() {
     let items = "enum E { X { n: u64 }, Y }
-fn made() -> Vec<E> { [E.Y, E.X { n: 1 }] }";
+fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }";
     for call in [
         "pop()",
         "clear()",
@@ -442,7 +442,7 @@ fn made() -> Vec<E> { [E.Y, E.X { n: 1 }] }";
             "table T {{ n: u64 }}
 struct R {{ n: u64, row: Vec<u64> }}
 impl Drop for R {{ fn drop(self) uses {{ T }} {{ T.insert(self.n); }} }}
-fn main() -> u64 uses {{ T }} {{ {vector} v.push(R {{ n: 1, row: [2] }}); v.len() }}"
+fn main() -> u64 uses {{ T }} {{ {vector} v.push(new R {{ n: 1, row: [2] }}); v.len() }}"
         );
         refused(&source, "DROP_IN_VEC");
     }

@@ -9,8 +9,8 @@ struct H { v: Vec, k: u64 }
 enum Q { A { v: Vec }, N { n: u64 }, B }
 fn mk(n: u64) -> Vec { [n, n + 1, n + 2] }
 fn mks(n: u64) -> Vec<str> { [f"a{n}", "bc"] }
-fn mkh(n: u64) -> H { H { v: mk(n), k: n } }
-fn mkq(n: u64) -> Q { if n % 3 == 0 { Q.B } else if n % 3 == 1 { Q.N { n: n } } else { Q.A { v: mk(n) } } }
+fn mkh(n: u64) -> H { new H { v: mk(n), k: n } }
+fn mkq(n: u64) -> Q { if n % 3 == 0 { Q.B } else if n % 3 == 1 { new Q.N { n: n } } else { new Q.A { v: mk(n) } } }
 fn ofq(q: Q) -> u64 { match q { Q.A(p) => p.v.len() + p.v.get(0), Q.N(p) => p.n, Q.B => 5 } }
 fn eat(take v: Vec) -> u64 { v.len() + v[0] }
 fn eath(take h: H) -> u64 { h.v.len() + h.k }
@@ -248,7 +248,7 @@ impl Generator<'_> {
             }
             2 => {
                 let p = self.declare("p", Kind::Struct, false);
-                return format!("let {p} = H {{ v: [1, 2], k: {a} }}; t += {p}.k;");
+                return format!("let {p} = new H {{ v: [1, 2], k: {a} }}; t += {p}.k;");
             }
             3 => {
                 if let Some(h) = self.any(Kind::Struct) {

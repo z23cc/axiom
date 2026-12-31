@@ -40,7 +40,7 @@ function would fail Tier 0 checking if added to that file.
 
 ```axiom
 fn bad() -> u64 {
-    let ticket = Ticket.Issued { seat: 42 };
+    let ticket = new Ticket.Issued { seat: 42 };
     let first = admit(take ticket);
     admit(take ticket).seat
 }

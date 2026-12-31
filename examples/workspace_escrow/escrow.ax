@@ -32,13 +32,13 @@ fn release_deal(take d: Deal<Funded>) -> Deal<Released>
     let payout = d.amount - fee;
     let ts = Clock.now();
     let _id = AuditLog.record(payout, fee, ts);
-    Deal.Released { seller_payout: payout, platform_fee: fee }
+    new Deal.Released { seller_payout: payout, platform_fee: fee }
 }
 
 fn main() -> u64
     uses { Clock, AuditLog, Console }
 {
-    let deal = Deal.Funded { amount: 10_000 };
+    let deal = new Deal.Funded { amount: 10_000 };
     let released = release_deal(take deal);
     Console.print("Seller payout:", released.seller_payout, "| Platform fee:", released.platform_fee);
     released.seller_payout

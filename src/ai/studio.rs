@@ -278,13 +278,13 @@ fn settle_draft(take p: Payment<Pending>, actor_id: u64) -> Payment<Settled> | P
     }
 {
     if Accounts[p.from].balance < p.amount {
-        return Payment.Rejected { reason: "insufficient_funds" };
+        return new Payment.Rejected { reason: "insufficient_funds" };
     }
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
     let ts = Clock.now();
     let id = AuditLog.record(p.from, p.to, p.amount, ts);
-    Payment.Settled { receipt: id }
+    new Payment.Settled { receipt: id }
 }
 
 fn credit_exact(balance: u64, amount: u64) -> u64

@@ -93,7 +93,7 @@ fn admission_requires_an_explicit_move_of_an_issued_ticket() {
     ] {
         rejected(
             TICKET,
-            &format!("fn bad() -> u64 {{ let ticket = Ticket.Issued {{ seat: 42 }}; {body} }}"),
+            &format!("fn bad() -> u64 {{ let ticket = new Ticket.Issued {{ seat: 42 }}; {body} }}"),
             code,
         );
     }

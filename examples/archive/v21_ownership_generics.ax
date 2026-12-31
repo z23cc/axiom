@@ -127,9 +127,9 @@ struct Particle {
 fn make_particles(n: u64) -> Vec<Particle> {
     let mut ps: Vec<Particle> = Vec<Particle>.new();
     for i in 0..n {
-        ps.push(Particle {
+        ps.push(new Particle {
             id: i + 1,
-            pos: Vec2 { x: 1.5, y: 2.5 },
+            pos: new Vec2 { x: 1.5, y: 2.5 },
             mass: 3.0,
         });
     }
@@ -137,9 +137,9 @@ fn make_particles(n: u64) -> Vec<Particle> {
 }
 
 fn add_particle(mut ps: Vec<Particle>, pid: u64) {
-    ps.push(Particle {
+    ps.push(new Particle {
         id: pid,
-        pos: Vec2 { x: 2.0, y: 4.0 },
+        pos: new Vec2 { x: 2.0, y: 4.0 },
         mass: 5.0,
     });
 }
@@ -163,15 +163,15 @@ fn consume_particles(take ps: Vec<Particle>) -> u64 {
 
 fn main() -> u64 uses { Mem } {
     // 1. Multi-bound Trait Generics (`T: Area + Scale`)
-    let r = Rect { w: 6, h: 4 };      // area=24, scaled(3)=30 => 54
-    let sq = Square { side: 5 };      // area=25, scaled(3)=15 => 40
+    let r = new Rect { w: 6, h: 4 };      // area=24, scaled(3)=30 => 54
+    let sq = new Square { side: 5 };      // area=25, scaled(3)=15 => 40
     let trait_sum: u64 = score_shape(r, 3) + score_shape(sq, 3); // 94
 
     // 2. Generic `impl<T> Option<T>` / `impl<T, E> Result<T, E>` + Generic Fn over Generic ADTs
-    let o1: Option<u64> = Option<u64>.Some { val: 40 };
+    let o1: Option<u64> = new Option<u64>.Some { val: 40 };
     let o2: Option<u64> = Option<u64>.None;
-    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: 60 };
-    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 9 };
+    let r1: Result<u64, u64> = new Result<u64, u64>.Ok { val: 60 };
+    let r2: Result<u64, u64> = new Result<u64, u64>.Err { err: 9 };
     let has1: u64 = if o1.is_some() { 1 } else { 0 };
     let adt_sum: u64 = pick_opt(o1, 0) + pick_opt(o2, 5) + r1.unwrap_or(0) + r2.unwrap_or(1) + has1; // 40+5+60+1+1 = 107
 

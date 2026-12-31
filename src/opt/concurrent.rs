@@ -822,7 +822,7 @@ mod tests {
              fn three(a: u64, b: unit, v: Vec<u64>) -> u64 {{ a + v.len() }}
              fn main() {{
                  let c = Channel<u64>.new(); let d = Channel<u64>.new();
-                 let v = [1, 2]; let mut rows = [P {{ x: 1, y: 2 }}];
+                 let v = [1, 2]; let mut rows = [new P {{ x: 1, y: 2 }}];
                  parallel {{ {code} }}
              }}"
         );
@@ -847,10 +847,16 @@ mod tests {
             ("spawn { eat(take v, c); }", 1),
             ("let k = c.len(); spawn { c.send(k); }", 1),
             ("spawn { c.send(7); } spawn { d.send(8); } d.send(9);", 3),
-            ("rows.push(P { x: c.recv(), y: c.recv() });", 1),
-            ("rows.push(P { x: c.recv(), y: c.recv() })", 1),
-            ("rows[0] = P { x: c.recv(), y: c.recv() }; d.send(9);", 2),
-            ("let r = [P { x: c.recv(), y: c.recv() }]; d.send(9);", 2),
+            ("rows.push(new P { x: c.recv(), y: c.recv() });", 1),
+            ("rows.push(new P { x: c.recv(), y: c.recv() })", 1),
+            (
+                "rows[0] = new P { x: c.recv(), y: c.recv() }; d.send(9);",
+                2,
+            ),
+            (
+                "let r = [new P { x: c.recv(), y: c.recv() }]; d.send(9);",
+                2,
+            ),
             ("three(c.recv(), c.send(5), [c.recv()]);", 1),
         ] {
             assert_eq!(branches(code), count, "{code}");

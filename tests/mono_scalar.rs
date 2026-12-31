@@ -69,8 +69,8 @@ fn comptime_folds_in_fields_methods_closures_and_loops() {
         fn twice(n: u64) -> u64 { n * 2 }
         impl P { fn go(self) -> u64 { self.x + comptime(twice(1)) } }
         fn all() -> u64 {
-            let p = P { x: comptime(twice(5)) };
-            let o = O.A { x: comptime(twice(50)) };
+            let p = new P { x: comptime(twice(5)) };
+            let o = new O.A { x: comptime(twice(50)) };
             let f = |k| k + comptime(twice(500));
             let mut s = 0;
             for x in [1] { s += x * comptime(twice(5000)); }

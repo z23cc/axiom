@@ -428,9 +428,9 @@ struct Particle {
 fn make_particles(n: u64) -> Vec<Particle> {
     let mut ps: Vec<Particle> = Vec<Particle>.new();
     for i in 0..n {
-        ps.push(Particle {
+        ps.push(new Particle {
             id: i + 1,
-            pos: Vec2 { x: 1.5, y: 2.5 },
+            pos: new Vec2 { x: 1.5, y: 2.5 },
             mass: 3.0,
         });
     }
@@ -438,9 +438,9 @@ fn make_particles(n: u64) -> Vec<Particle> {
 }
 
 fn append_particle(mut ps: Vec<Particle>, pid: u64) {
-    ps.push(Particle {
+    ps.push(new Particle {
         id: pid,
-        pos: Vec2 { x: 2.0, y: 4.0 },
+        pos: new Vec2 { x: 2.0, y: 4.0 },
         mass: 5.0,
     });
 }
@@ -758,7 +758,7 @@ fn main() -> u64 uses { Mem, Task } {
         v.push(5);
         v.push(10);
         let t = Tensor.fill(2, 2, 1.5); // sum = 6.0
-        let p = Packet { id: k + 1, scale: 2.0 };
+        let p = new Packet { id: k + 1, scale: 2.0 };
         ch_vec.send(take v);
         ch_ten.send(take t);
         ch_pkt.send(p);

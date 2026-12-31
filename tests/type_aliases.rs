@@ -213,7 +213,7 @@ fn an_alias_can_have_the_name_of_the_copy_that_it_means() {
         struct Box<T> { v: T }
         type Box__u64 = Box<u64>;
         fn f(x: Box__u64) -> u64 { x.v }
-        fn main() -> u64 { f(Box<u64> { v: 41 }) + 1 }";
+        fn main() -> u64 { f(new Box<u64> { v: 41 }) + 1 }";
     engines::agree(main, 42);
 }
 
@@ -340,7 +340,7 @@ fn type_arguments_preserve_union_aliases_and_secret_elements() {
         fn f(x: P<Id | str>) -> u64 | str { x.v }
         fn g(x: P<u64 | str>) -> u64 | str { f(x) }
         fn use(v: u64 | str) -> u64 { 7 }
-        fn main() -> u64 { use(g(P<u64 | str> { v: 3 })) }";
+        fn main() -> u64 { use(g(new P<u64 | str> { v: 3 })) }";
     cli(source, &["check"], 0);
     let (out, _) = cli(source, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 7"), "{out}");
@@ -374,7 +374,7 @@ fn every_container_holds_the_types_behind_its_aliases() {
         fn f(c: Channel<J>) -> u64 uses { Task } { let a = c.recv(); a.v * 10 + a.w }
         fn g(x: Vec<Channel<U>>) -> u64 { 0 }
         fn main() -> u64 uses { Task } {
-            let c = Channel<P<u64>>.new(4); c.send(P<u64> { v: 5, w: 6 });
+            let c = Channel<P<u64>>.new(4); c.send(new P<u64> { v: 5, w: 6 });
             let v: Vec<Channel<P<u64> | str>> = Vec.new();
             f(c) + g(v)
         }";
@@ -526,15 +526,15 @@ fn refined_type_predicate_is_checked_in_every_place() {
         ),
         (
             "struct H { s: Small }
-             fn f() -> u64 { let h = H { s: 50 }; h.s }",
+             fn f() -> u64 { let h = new H { s: 50 }; h.s }",
             "struct H { s: Small }
-             fn f() -> u64 { let h = H { s: 5 }; h.s }",
+             fn f() -> u64 { let h = new H { s: 5 }; h.s }",
         ),
         (
             "struct H { s: Small }
-             fn f() -> u64 { let mut h = H { s: 1 }; h.s = 50; h.s }",
+             fn f() -> u64 { let mut h = new H { s: 1 }; h.s = 50; h.s }",
             "struct H { s: Small }
-             fn f() -> u64 { let mut h = H { s: 1 }; h.s = 5; h.s }",
+             fn f() -> u64 { let mut h = new H { s: 1 }; h.s = 5; h.s }",
         ),
         (
             "table T { c: Small }
@@ -667,7 +667,7 @@ fn functions_without_refined_types_stay_unchecked() {
          fn use_small(k: Small) -> u64 { k + 1 }
          struct Plain { a: u64 }
          fn bytes() -> u64 { let mut v: Vec<u8> = [1, 2]; v.push(3); v[0] }
-         fn plain() -> u64 { let mut p = Plain { a: 1 }; p.a = 2; p.a }",
+         fn plain() -> u64 { let mut p = new Plain { a: 1 }; p.a = 2; p.a }",
     );
     let m = parse_module(&source).unwrap();
     let check = check_module(&m);
@@ -745,13 +745,13 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
          type FirstPos = Vec where self.len() > 0 && self[0] > 0;
          struct G { v: FirstPos }
          fn victim() -> u64 ensures |r| { r > 0 } {
-             let mut p: ValidPair = Pair { a: 1 };
+             let mut p: ValidPair = new Pair { a: 1 };
              let mut i: u64 = 0;
              while i < 1 invariant { i <= 1 } decreases 1 - i { p.a = 0; i += 1; }
              p.a
          }
          fn good() -> u64 ensures |r| { r > 0 } {
-             let mut p: ValidPair = Pair { a: 1 };
+             let mut p: ValidPair = new Pair { a: 1 };
              let mut i: u64 = 0;
              while i < 1 invariant { i <= 1 } decreases 1 - i { p.a = 5; i += 1; }
              p.a
@@ -760,7 +760,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
          fn keep_pair(mut p: ValidPair) ensures { true } { p.a = 3; }
          fn plain(mut p: ValidPair) { p.a = 0; }
          fn use_pair() -> u64 ensures |r| { r > 0 } {
-             let mut p: ValidPair = Pair { a: 1 }; keep_pair(mut p); p.a
+             let mut p: ValidPair = new Pair { a: 1 }; keep_pair(mut p); p.a
          }
          fn break_vec(mut v: FirstPos) ensures { true } { v[0] = 0; }
          fn clear(mut h: NonEmptyHolder) ensures { true } { h.v.clear(); }
@@ -804,7 +804,7 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
          struct Inspector { tag: u64 }
          impl Inspector { fn check(self: Inspector, v: Vec) -> u64 { v.len() } }
          fn caller(v: Vec) -> u64 requires { v.len() == 2 } ensures |r| { r == 2 } {
-             let ins = Inspector { tag: 1 };
+             let ins = new Inspector { tag: 1 };
              let ignored = ins.check(v);
              v.len()
          }",
@@ -824,8 +824,8 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
          fn show(c: Config) -> u64 {
              let mut i: u64 = 0; while i < c.count { i = i +% 1; } i
          }
-         fn make(n: u64) -> Config { Config { count: n } }
-         fn make2() -> Config { Config { count: 2 } }"#,
+         fn make(n: u64) -> Config { new Config { count: n } }
+         fn make2() -> Config { new Config { count: 2 } }"#,
         &[
             ("banner", VerifyStatus::Unchecked),
             ("local", VerifyStatus::Unchecked),
@@ -1093,7 +1093,7 @@ fn a_variable_cannot_hide_a_function_that_a_condition_calls() {
         format!(
             "module m\n{items}
              fn f(p: Pct, max: u64) -> u64 {{ if p < max {{ p }} else {{ max }} }}
-             fn main() -> u64 {{ let s = S {{ limit: 3 }}; f({x}, 1000) + s.limit + limit(5) }}"
+             fn main() -> u64 {{ let s = new S {{ limit: 3 }}; f({x}, 1000) + s.limit + limit(5) }}"
         )
     };
     engines::agree(&source(100), 203);

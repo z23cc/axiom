@@ -110,7 +110,7 @@ fn changed_dependencies_match_a_fresh_compile() {
             "module m
          struct P { a: u64, b: u64 }
          fn f(p: P) -> u64 { p.a }
-         fn main() -> u64 { let p = P { a: 4, b: 7 }; f(p) }",
+         fn main() -> u64 { let p = new P { a: 4, b: 7 }; f(p) }",
             "a: u64, b: u64",
             "b: u64, a: u64",
             (0, 2),
@@ -231,12 +231,12 @@ fn daemon_observes_signedness_edits() {
     for source in [
         "module m
          struct P { a: u64 }
-         fn f() -> u64 { let p = P { a: 0 -% 1 }; if p.a > 3 { 1 } else { 0 } }
+         fn f() -> u64 { let p = new P { a: 0 -% 1 }; if p.a > 3 { 1 } else { 0 } }
          fn main() -> u64 { f() }",
         "module m
          struct P { a: u64 }
          fn big(p: P) -> u64 { if p.a > 3 { 1 } else { 0 } }
-         fn main() -> u64 { big(P { a: 0 -% 1 }) }",
+         fn main() -> u64 { big(new P { a: 0 -% 1 }) }",
         "module m
          fn g(x: u64) -> u64 { x -% 1 }
          fn f() -> u64 { if g(0) > 3 { 1 } else { 0 } }
@@ -356,7 +356,7 @@ fn generic_signed_field_proofs_agree_across_checkers() {
             "module m
             struct Box<T> {{ v: T }}
             fn f() -> u64 ensures |r| {{ {claim} }} {{
-                let b: Box<i64> = Box<i64> {{ v: 0 }};
+                let b: Box<i64> = new Box<i64> {{ v: 0 }};
                 if b.v -% 1 > 3 {{ return 1; }}
                 return 2;
             }}
@@ -674,11 +674,11 @@ impl Meter {
     }
 }
 fn helper_a(x: u64) -> u64 {
-    let m = Meter { base: x, step: 2 };
+    let m = new Meter { base: x, step: 2 };
     m.run(5)
 }
 fn helper_b(x: u64) -> u64 {
-    let m = Meter { base: x, step: 3 };
+    let m = new Meter { base: x, step: 3 };
     m.run(4)
 }
 fn main() -> u64 {
@@ -701,11 +701,11 @@ impl Meter {
     }
 }
 fn helper_a(x: u64) -> u64 {
-    let m = Meter { base: x, step: 2 };
+    let m = new Meter { base: x, step: 2 };
     m.run(5)
 }
 fn helper_b(x: u64) -> u64 {
-    let m = Meter { base: x, step: 7 };
+    let m = new Meter { base: x, step: 7 };
     m.run(4)
 }
 fn main() -> u64 {
@@ -1072,7 +1072,7 @@ fn decreases_cache_invalidates_when_callee_body_changes() {
 fn proof_cache_invalidates_unchecked_fn_when_refined_field_name_is_added() {
     let v1 = "module m
 struct Plain { val: u64 }
-fn bad() -> u64 { let mut p = Plain { val: 1 }; p.val = 1 - 2; p.val }
+fn bad() -> u64 { let mut p = new Plain { val: 1 }; p.val = 1 - 2; p.val }
 ";
     let v2 = format!("{v1}type Pos = u64 where self > 0;\nstruct Guarded {{ val: Pos }}\n");
 

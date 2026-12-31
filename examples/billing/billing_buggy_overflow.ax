@@ -32,11 +32,11 @@ fn settle_unsafe(
     }
 {
     if Accounts[p.from].balance < p.amount {
-        return Payment.Rejected { reason: "insufficient_funds" };
+        return new Payment.Rejected { reason: "insufficient_funds" };
     }
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
     let ts = Clock.now();
     let receipt_id = AuditLog.record(p.from, p.to, p.amount, ts);
-    Payment.Settled { receipt: receipt_id }
+    new Payment.Settled { receipt: receipt_id }
 }

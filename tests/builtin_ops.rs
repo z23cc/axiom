@@ -178,7 +178,7 @@ fn program(op: &Op) -> String {
             "Vec<str>" => r#"let mut v = Vec.new_str(); v.push("");"#,
             "Vec<T>" => {
                 decl = "struct Cell { value: u64 }";
-                "let mut v = Vec<Cell>.new(); v.push(Cell { value: 0 });"
+                "let mut v = Vec<Cell>.new(); v.push(new Cell { value: 0 });"
             }
             "Map" => "let mut v = Map.new(); v.set(0, 0);",
             "Channel" => "let v = Channel.new(); v.send(0);",
@@ -212,7 +212,7 @@ fn program(op: &Op) -> String {
             "str" => "\"\"",
             "f64" => "0.0",
             "T" if op.owner == "Channel" => "0",
-            "T" => "Cell { value: 0 }",
+            "T" => "new Cell { value: 0 }",
             "Tensor" => "Tensor.zeros(2, 2)",
             "Vec<str>" => "Vec.new_str()",
             "Column" if i == 0 => "a",

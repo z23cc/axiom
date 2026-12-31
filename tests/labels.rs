@@ -19,7 +19,7 @@ fn refused(items: &str, code: &str) {
 #[test]
 fn a_secret_cannot_be_printed_through_another_type() {
     for body in [
-        "let q = P<Secret<owner, u64> | str> { v: s }; Console.print(\"x\", q.v);",
+        "let q = new P<Secret<owner, u64> | str> { v: s }; Console.print(\"x\", q.v);",
         "let x: Secret<owner, u64> | str = s; Console.print(\"x\", x);",
         "let mut v = Vec<Secret<owner, u64>>.new(); v.push(s); for x in v { Console.print(\"x\", x); }",
         "let c = |x| s; Console.print(\"x\", c(1));",
@@ -114,8 +114,8 @@ fn a_result_has_the_labels_of_what_it_depends_on() {
             "let mut m = Map<Pin, u64>.new(); m.set(s, 1); let k = m.keys(); Console.print(k[0]); 1",
             LEAK,
         ),
-        ("Console.print(U { k: s, n: 1 }); 1", LEAK),
-        ("Console.print(E.A { k: s }); 1", LEAK),
+        ("Console.print(new U { k: s, n: 1 }); 1", LEAK),
+        ("Console.print(new E.A { k: s }); 1", LEAK),
         ("let t = (s, 1); Console.print(f\"{t}\"); 1", LEAK),
         ("Console.print(taint(s)); 1", LEAK),
         ("let x: Pin = s; Console.print(x); 1", LEAK),
@@ -158,11 +158,11 @@ fn a_match_on_a_tainted_value_gives_tainted_parts() {
         struct P { s: str, n: u64 }
         fn kind(e: Tainted<E>) -> u64 { match e { E.A(a) => 1, E.B(b) => sanitize(b.n), E.C => 3 } }";
     for body in [
-        "match taint(E.A { v: \"x\" }) { E.A(a) => trust(a.v), _ => 0 }",
+        "match taint(new E.A { v: \"x\" }) { E.A(a) => trust(a.v), _ => 0 }",
         "match (taint(\"x\"), 1) { (let t, _) => trust(t) }",
         "match taint((\"x\", 1)) { (let t, _) => trust(t) }",
         "match taint(\"x\") { let t => trust(t) }",
-        "let p = taint(P { s: \"x\", n: 1 }); trust(p.s)",
+        "let p = taint(new P { s: \"x\", n: 1 }); trust(p.s)",
     ] {
         let source = format!(
             "module m\n{items}\nfn trust(s: str) -> u64 {{ 1 }}\nfn main() -> u64 {{ {body} }}"
@@ -183,10 +183,10 @@ fn a_match_on_a_tainted_value_gives_tainted_parts() {
                 3,
             ),
             (
-                "kind(E.A { v: \"x\" }) * 100 + kind(E.B { n: 2 }) * 10 + kind(E.C)",
+                "kind(new E.A { v: \"x\" }) * 100 + kind(new E.B { n: 2 }) * 10 + kind(E.C)",
                 123,
             ),
-            ("let p = taint(P { s: \"x\", n: 4 }); sanitize(p.n)", 4),
+            ("let p = taint(new P { s: \"x\", n: 4 }); sanitize(p.n)", 4),
         ],
     );
 }
@@ -196,7 +196,7 @@ fn a_declassified_result_runs_like_a_plain_one() {
     for (body, value) in [
         ("if audit declassify(s == 42) { 1 } else { 0 }", "1"),
         (
-            "let u = U { k: s, n: 3 }; Console.print(\"n\", u.n); if audit declassify(u.k == 41) { 1 } else { 0 }",
+            "let u = new U { k: s, n: 3 }; Console.print(\"n\", u.n); if audit declassify(u.k == 41) { 1 } else { 0 }",
             "0",
         ),
         (
@@ -247,7 +247,7 @@ fn containers_of_labelled_values_run_like_plain_ones() {
     runs(
         "fn main() -> u64 uses { Task } {
            let c = Channel<Tainted<Pair>>.new(4);
-           c.send(taint(Pair { v: 5, w: 6 })); c.send(taint(Pair { v: 7, w: 8 }));
+           c.send(taint(new Pair { v: 5, w: 6 })); c.send(taint(new Pair { v: 7, w: 8 }));
            let p = c.recv(); let q = c.recv(); let a = sanitize(p); let b = sanitize(q);
            a.v * 1000 + a.w * 100 + b.v * 10 + b.w
          }",
@@ -282,7 +282,7 @@ fn a_label_does_not_hide_who_owns_a_value() {
     for (items, code) in [
         (
             "struct R { v: u64 } impl Drop for R { fn drop(self) { let _v = self.v; } }
-             fn main() -> u64 { let r = R { v: 1 }; let s = taint(r); 1 }",
+             fn main() -> u64 { let r = new R { v: 1 }; let s = taint(r); 1 }",
             "DROP_ALIAS",
         ),
         (
@@ -306,7 +306,7 @@ fn a_generic_struct_can_hold_keys_of_the_table_that_it_names() {
          @server fn main() -> u64 uses { Users } {
            let k = Users.insert(\"a\", 4);
            let mut all = Vec<Key<Users>>.new(); all.push(k);
-           let r = Ref<Users> { k: k, all: all };
+           let r = new Ref<Users> { k: k, all: all };
            Users[r.k].age * 10 + r.all.len()
          }",
         &[&["run"]],
@@ -345,7 +345,7 @@ fn an_alias_of_a_label_accepts_what_the_label_accepts() {
         ),
         (
             "struct F { k: $K, s: $S }
-             fn main() -> u64 { let f = F { k: taint(\"ab\"), s: secret(8) }; audit declassify(f.s) }",
+             fn main() -> u64 { let f = new F { k: taint(\"ab\"), s: secret(8) }; audit declassify(f.s) }",
             "8",
         ),
     ] {
@@ -405,7 +405,7 @@ fn a_type_parameter_hides_an_alias_of_a_label() {
             "{alias}
              impl<T> P<T> {{ fn m(self) -> T {{ self.v }} }}
              fn id<T>(x: T) -> T {{ let y: T = x; y }}
-             fn main() -> u64 {{ P<u64> {{ v: id(4) }}.m() }}"
+             fn main() -> u64 {{ new P<u64> {{ v: id(4) }}.m() }}"
         ),
         ENGINES,
         "4",

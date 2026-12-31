@@ -20,7 +20,7 @@ enum CalcRes {
 }
 
 fn add_vec(a: Vec2, b: Vec2) -> Vec2 {
-    Vec2 {
+    new Vec2 {
         x: a.x + b.x,
         y: a.y + b.y,
     }
@@ -32,9 +32,9 @@ fn vec_norm2(v: Vec2) -> u64 {
 
 fn safe_scale(v: u64, flag: bool) -> CalcRes {
     if flag {
-        return CalcRes.Ok { val: v * 3 + 1 };
+        return new CalcRes.Ok { val: v * 3 + 1 };
     }
-    CalcRes.None {}
+    new CalcRes.None {}
 }
 
 fn unwrap_or_zero(r: CalcRes) -> u64 {
@@ -76,9 +76,9 @@ fn sum_cubes(n: u64) -> u64 {
 }
 
 test "struct pass mutate return and payload enum match" {
-    let mut p = Vec2 { x: 3, y: 4 };
+    let mut p = new Vec2 { x: 3, y: 4 };
     p.x += 1;
-    let q = add_vec(p, Vec2 { x: 2, y: 1 });
+    let q = add_vec(p, new Vec2 { x: 2, y: 1 });
     assert_eq(vec_norm2(q), 61);
     assert_eq(unwrap_or_zero(safe_scale(14, true)), 43);
     assert_eq(unwrap_or_zero(safe_scale(14, false)), 0);
@@ -94,9 +94,9 @@ test "pell, tribonacci, and cubic exact values" {
 }
 
 fn main() -> u64 {
-    let mut p = Vec2 { x: 3, y: 4 };
+    let mut p = new Vec2 { x: 3, y: 4 };
     p.x += 1;
-    let q = add_vec(p, Vec2 { x: 2, y: 1 });
+    let q = add_vec(p, new Vec2 { x: 2, y: 1 });
     let n2 = vec_norm2(q);
     let okv = unwrap_or_zero(safe_scale(14, true));
     let nonev = unwrap_or_zero(safe_scale(14, false));

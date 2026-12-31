@@ -98,7 +98,7 @@ fn an_else_if_chain_is_the_value_of_its_block() {
         (
             "struct P { a: u64, s: str }
              fn make(n: u64) -> P {
-                 if n == 1 { P { a: 1, s: \"5\" } } else if n == 2 { P { a: 2, s: \"6\" } } else { P { a: 3, s: \"7\" } }
+                 if n == 1 { new P { a: 1, s: \"5\" } } else if n == 2 { new P { a: 2, s: \"6\" } } else { new P { a: 3, s: \"7\" } }
              }
              fn i(n: u64) -> u64 { let p = make(n); return p.a * 10 + Str.to_u64(p.s); }",
             "(i(1) * 100 + i(2)) * 100 + i(3)",
@@ -177,7 +177,7 @@ fn a_function_that_can_end_without_its_value_is_refused() {
     }
     let in_method = "struct P { a: u64 }
          impl P { fn get(self) -> u64 { let x = self.a; } }
-         fn main() -> u64 { let p = P { a: 1 }; return p.get(); }";
+         fn main() -> u64 { let p = new P { a: 1 }; return p.get(); }";
     refused(in_method, "MISSING_RETURN");
 }
 

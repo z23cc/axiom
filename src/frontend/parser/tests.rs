@@ -55,13 +55,13 @@ fn struct_and_variant_field_shorthand_and_control_flow_disambiguation() {
         struct Command { id: u64, from: u64, amount: u64 }
         enum Boxed { Some { value: u64 }, None }
         fn build(id: u64, from: u64, amount: u64) -> Command {
-            Command { id, from, amount }
+            new Command { id, from, amount }
         }
         fn mixed(id: u64, amount: u64) -> Command {
-            Command { id, from: 0, amount }
+            new Command { id, from: 0, amount }
         }
         fn wrap(value: u64) -> Boxed {
-            Boxed.Some { value }
+            new Boxed.Some { value }
         }
         fn branch(Flag: bool, x: u64) -> u64 {
             if Flag { x } else { 0 }
@@ -74,7 +74,7 @@ fn struct_and_variant_field_shorthand_and_control_flow_disambiguation() {
         }
         fn for_over_struct_lit(k: u64) -> u64 {
             let mut a = 0;
-            for x in Command { id: k, from: 0, amount: 1 }.id..3 {
+            for x in new Command { id: k, from: 0, amount: 1 }.id..3 {
                 a = a + x;
             }
             a

@@ -534,9 +534,9 @@ fn lookup(n: u64) -> u64 {
     0
 }
 fn main() -> u64 {
-    let mut p = Pair { x: 4, y: 6 };
+    let mut p = new Pair { x: 4, y: 6 };
     p.y += 8;
-    let some = Maybe.Some { val: 10 };
+    let some = new Maybe.Some { val: 10 };
     score(p) + unwrap(some) + lookup(8)
 }"#,
         )

@@ -72,15 +72,15 @@ fn main() -> u64
     let leak_free: u64 = if live_after == live_before && cs > 0 { 1000 } else { 0 };
 
     // 2. Generic Struct/Enum ADTs + Data-Oriented SoA `Vec<Point>`
-    let pr: Pair<u64, f64> = Pair<u64, f64> { first: 25, second: 1.5 };
-    let opt: Option<u64> = Option<u64>.Some { val: pr.first + 17 };
-    let res: Result<u64, u64> = Result<u64, u64>.Ok { val: unwrap_opt(opt) };
+    let pr: Pair<u64, f64> = new Pair<u64, f64> { first: 25, second: 1.5 };
+    let opt: Option<u64> = new Option<u64>.Some { val: pr.first + 17 };
+    let res: Result<u64, u64> = new Result<u64, u64>.Ok { val: unwrap_opt(opt) };
     let adt_val: u64 = unwrap_res(res); // 42
 
     let mut pts: Vec<Point> = Vec<Point>.new();
-    pts.push(Point { x: 10, y: 1.5 });
-    pts.push(Point { x: 20, y: 2.5 });
-    pts.push(Point { x: 30, y: 3.5 });
+    pts.push(new Point { x: 10, y: 1.5 });
+    pts.push(new Point { x: 20, y: 2.5 });
+    pts.push(new Point { x: 30, y: 3.5 });
     let mut x_sum: u64 = 0;
     let mut y_sum: f64 = 0.0;
     for p in pts {

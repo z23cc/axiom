@@ -1090,7 +1090,7 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
         "{types}
         fn field(x: Host) -> u64 ensures |r| {{ r == x.port }} {{ x.port }}
         fn vector(x: Vec<u64>) -> u64 ensures |r| {{ r == x.len() }} {{ x.len() }}
-        fn main() -> u64 {{ field(Host {{ port: 4 }}) }}"
+        fn main() -> u64 {{ field(new Host {{ port: 4 }}) }}"
     );
     support::cli(&proven, &["verify-loop"], 0);
     support::cli(&proven, &["ship", "-o", "./prog"], 0);
@@ -2585,7 +2585,7 @@ fn a_context_pack_finds_who_uses_the_focus_in_other_files() {
     let library = "module lib_b
         pub struct Token { v: u64 }
         impl Token { pub fn twice(self) -> u64 { self.v * 2 } }
-        pub fn make_token(v: u64) -> Token { Token { v: v } }
+        pub fn make_token(v: u64) -> Token { new Token { v: v } }
         pub fn a() -> u64 { 1 }
     ";
     let main = "module main

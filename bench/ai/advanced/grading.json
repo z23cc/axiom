@@ -25,14 +25,14 @@
   },
   "lease": {
     "ensures": "if requester == 0 || duration == 0 || (prev.owner != 0 && prev.expiry > now && prev.owner != requester) { r.owner == prev.owner && r.expiry == prev.expiry } else { r.owner == requester && (if prev.owner != 0 && prev.expiry > now { if duration > U64.MAX - prev.expiry { r.expiry == U64.MAX } else { r.expiry == prev.expiry + duration } } else if duration > U64.MAX - now { r.expiry == U64.MAX } else { r.expiry == now + duration }) }",
-    "reference": "let active = prev.owner != 0 && prev.expiry > now;\nif requester == 0 || duration == 0 || (active && prev.owner != requester) { return prev; }\nlet base = if active { prev.expiry } else { now };\nlet end = if duration > U64.MAX - base { U64.MAX } else { base + duration };\nLease { owner: requester, expiry: end }",
-    "mutant": "let active = prev.owner != 0 && prev.expiry >= now;\nif requester == 0 || duration == 0 || (active && prev.owner != requester) { return prev; }\nlet base = if active { prev.expiry } else { now };\nlet end = if duration > U64.MAX - base { U64.MAX } else { base + duration };\nLease { owner: requester, expiry: end }",
+    "reference": "let active = prev.owner != 0 && prev.expiry > now;\nif requester == 0 || duration == 0 || (active && prev.owner != requester) { return prev; }\nlet base = if active { prev.expiry } else { now };\nlet end = if duration > U64.MAX - base { U64.MAX } else { base + duration };\nnew Lease { owner: requester, expiry: end }",
+    "mutant": "let active = prev.owner != 0 && prev.expiry >= now;\nif requester == 0 || duration == 0 || (active && prev.owner != requester) { return prev; }\nlet base = if active { prev.expiry } else { now };\nlet end = if duration > U64.MAX - base { U64.MAX } else { base + duration };\nnew Lease { owner: requester, expiry: end }",
     "inputs": [[1,15,15,2,8],[1,15,14,2,8],[1,15,14,1,3],[0,100,10,2,8],[1,5,10,0,2],[0,9,10,2,0],[1,18446744073709551614,12,1,3],[1,9,18446744073709551615,2,4]]
   },
   "refill": {
     "ensures": "if now < prev.tick { r.tick == prev.tick && r.units == prev.units } else { r.tick == now && (if now - prev.tick > (cap - prev.units) / 3 { if cost > cap { r.units == cap } else { r.units == cap - cost } } else if cost > prev.units + (now - prev.tick) * 3 { r.units == prev.units + (now - prev.tick) * 3 } else { r.units == prev.units + (now - prev.tick) * 3 - cost }) }",
-    "reference": "if now < prev.tick { return prev; }\nlet d = now - prev.tick;\nlet total = if d > (cap - prev.units) / 3 { cap } else { prev.units + d * 3 };\nlet left = if cost <= total { total - cost } else { total };\nBucket { units: left, tick: now }",
-    "mutant": "if now < prev.tick { return prev; }\nlet d = now - prev.tick;\nlet total = if d > (cap - prev.units) / 3 { cap } else { prev.units + d * 3 };\nif cost > total { return prev; }\nBucket { units: total - cost, tick: now }",
+    "reference": "if now < prev.tick { return prev; }\nlet d = now - prev.tick;\nlet total = if d > (cap - prev.units) / 3 { cap } else { prev.units + d * 3 };\nlet left = if cost <= total { total - cost } else { total };\nnew Bucket { units: left, tick: now }",
+    "mutant": "if now < prev.tick { return prev; }\nlet d = now - prev.tick;\nlet total = if d > (cap - prev.units) / 3 { cap } else { prev.units + d * 3 };\nif cost > total { return prev; }\nnew Bucket { units: total - cost, tick: now }",
     "inputs": [[2,7,8,6,1],[2,7,8,7,1],[2,7,8,8,6],[2,7,8,9,8],[2,7,9,10,2],[0,0,0,100,1],[1,0,18446744073709551615,18446744073709551615,3],[0,0,18446744073709551615,6148914691236517205,18446744073709551615]]
   },
   "settlement": {

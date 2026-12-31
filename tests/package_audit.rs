@@ -188,7 +188,7 @@ fn a_package_that_keeps_its_limits_passes() {
         "demo",
         &format!("{CONSOLE}\n[dependencies]\nlib = \"../lib\""),
     );
-    let main = "module demo\nimport util as u;\nimport lib;\nstruct R { x: u64 }\nimpl R { fn get(self) -> u64 { self.x } }\ntable T { a: u64 }\nfn main() -> u64 uses { Console, T } { let _k = T.insert(u::one()); let r = R { x: lib::two() }; Console.print(\"n\", r.get()); T.len() }\ntest \"pure\" { assert(u::one() == 1); }\n";
+    let main = "module demo\nimport util as u;\nimport lib;\nstruct R { x: u64 }\nimpl R { fn get(self) -> u64 { self.x } }\ntable T { a: u64 }\nfn main() -> u64 uses { Console, T } { let _k = T.insert(u::one()); let r = new R { x: lib::two() }; Console.print(\"n\", r.get()); T.len() }\ntest \"pure\" { assert(u::one() == 1); }\n";
     let root = folder(&[
         ("app/axiom.toml", &toml),
         ("app/src/main.ax", main),

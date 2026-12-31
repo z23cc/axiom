@@ -35,23 +35,23 @@ fn settle(
     }
 {
     if Accounts[p.from].balance < p.amount {
-        return Payment.Rejected { reason: "insufficient_funds" };
+        return new Payment.Rejected { reason: "insufficient_funds" };
     }
     if Accounts[p.to].balance > 18446744073709551615 - p.amount {
-        return Payment.Rejected { reason: "balance_overflow_guard" };
+        return new Payment.Rejected { reason: "balance_overflow_guard" };
     }
     Accounts[p.from].balance -= p.amount;
     Accounts[p.to].balance += p.amount;
     let ts = Clock.now();
     let receipt_id = AuditLog.record(p.from, p.to, p.amount, ts);
-    Payment.Settled { receipt: receipt_id }
+    new Payment.Settled { receipt: receipt_id }
 }
 
 @server
 fn transfer_rpc(from: Key<Accounts>, to: Key<Accounts>, amount: u64, actor_id: u64) -> u64
     uses { Accounts, Clock, AuditLog }
 {
-    let p = Payment.Pending { from: from, to: to, amount: amount };
+    let p = new Payment.Pending { from: from, to: to, amount: amount };
     let _res = settle(take p, actor_id);
     Accounts[to].balance
 }
@@ -83,7 +83,7 @@ fn main() -> u64
 {
     let alice = Accounts.insert(1, 500, secret("4242"));
     let bob = Accounts.insert(2, 100, secret("9876"));
-    let p = Payment.Pending { from: alice, to: bob, amount: 150 };
+    let p = new Payment.Pending { from: alice, to: bob, amount: 150 };
     let _res = settle(take p, 1);
     Accounts[bob].balance
 }

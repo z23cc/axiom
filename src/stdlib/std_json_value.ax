@@ -6,7 +6,7 @@ pub struct JsonBuilder {
 
 impl JsonBuilder {
     pub fn new() -> JsonBuilder {
-        JsonBuilder { fields: "" }
+        new JsonBuilder { fields: "" }
     }
 
     fn add_raw(mut self, key: str, encoded: str) -> unit {
@@ -53,7 +53,7 @@ fn __jv_add(b: JsonBuilder, key: str, encoded: str) -> JsonBuilder {
         prefix = Str.concat(prefix, ",");
     }
     let field: str = Str.concat(__jv_quote(key), Str.concat(":", encoded));
-    JsonBuilder { fields: Str.concat(prefix, field) }
+    new JsonBuilder { fields: Str.concat(prefix, field) }
 }
 
 pub fn json_add_str(b: JsonBuilder, key: str, value: str) -> JsonBuilder {
@@ -85,9 +85,9 @@ pub fn json_value(s: str) -> JsonValue {
     let start: u64 = __json_skip_ws(s, 0, n);
     let end: u64 = __json_skip_value(s, start, n, 0);
     if end > n || __json_skip_ws(s, end, n) != n {
-        return JsonValue { raw: "" };
+        return new JsonValue { raw: "" };
     }
-    JsonValue { raw: Str.slice(s, start, end) }
+    new JsonValue { raw: Str.slice(s, start, end) }
 }
 
 pub fn json_valid(v: JsonValue) -> bool {
@@ -137,11 +137,11 @@ pub fn json_as_str(v: JsonValue) -> str {
 fn __jv_child(s: str, object: bool, key: str, index: u64) -> JsonValue {
     let n: u64 = Str.len(s);
     if n < 2 {
-        return JsonValue { raw: "" };
+        return new JsonValue { raw: "" };
     }
     let first: u64 = Str.byte_at(s, 0);
     if (object && first != 123) || (!object && first != 91) {
-        return JsonValue { raw: "" };
+        return new JsonValue { raw: "" };
     }
     let mut p: u64 = __json_skip_ws(s, 1, n);
     let mut i: u64 = 0;
@@ -159,13 +159,13 @@ fn __jv_child(s: str, object: bool, key: str, index: u64) -> JsonValue {
         }
         let end: u64 = __json_skip_value(s, p, n, 0);
         if hit {
-            return JsonValue { raw: Str.slice(s, p, end) };
+            return new JsonValue { raw: Str.slice(s, p, end) };
         }
         let sep: u64 = __json_skip_ws(s, end, n);
         p = __json_skip_ws(s, sep + 1, n);
         i = i + 1;
     }
-    JsonValue { raw: "" }
+    new JsonValue { raw: "" }
 }
 
 pub fn json_field(v: JsonValue, key: str) -> JsonValue {
@@ -181,37 +181,37 @@ pub enum JsonReadError { InvalidDocument, Missing, ExpectedU64, ExpectedBool, Ex
 pub fn json_parse_value(text: str) -> Result<JsonValue, JsonReadError> {
     let value = json_value(text);
     if !json_valid(value) {
-        return Result<JsonValue, JsonReadError>.Err { error: JsonReadError.InvalidDocument };
+        return new Result<JsonValue, JsonReadError>.Err { error: JsonReadError.InvalidDocument };
     }
-    Result<JsonValue, JsonReadError>.Ok { value: value }
+    new Result<JsonValue, JsonReadError>.Ok { value: value }
 }
 
 pub fn json_read_u64(v: JsonValue) -> Result<u64, JsonReadError> {
     if !json_valid(v) {
-        return Result<u64, JsonReadError>.Err { error: JsonReadError.Missing };
+        return new Result<u64, JsonReadError>.Err { error: JsonReadError.Missing };
     }
     if !json_is_u64(v) {
-        return Result<u64, JsonReadError>.Err { error: JsonReadError.ExpectedU64 };
+        return new Result<u64, JsonReadError>.Err { error: JsonReadError.ExpectedU64 };
     }
-    Result<u64, JsonReadError>.Ok { value: json_as_u64(v) }
+    new Result<u64, JsonReadError>.Ok { value: json_as_u64(v) }
 }
 
 pub fn json_read_bool(v: JsonValue) -> Result<bool, JsonReadError> {
     if !json_valid(v) {
-        return Result<bool, JsonReadError>.Err { error: JsonReadError.Missing };
+        return new Result<bool, JsonReadError>.Err { error: JsonReadError.Missing };
     }
     if !json_is_bool(v) {
-        return Result<bool, JsonReadError>.Err { error: JsonReadError.ExpectedBool };
+        return new Result<bool, JsonReadError>.Err { error: JsonReadError.ExpectedBool };
     }
-    Result<bool, JsonReadError>.Ok { value: json_as_bool(v) }
+    new Result<bool, JsonReadError>.Ok { value: json_as_bool(v) }
 }
 
 pub fn json_read_str(v: JsonValue) -> Result<str, JsonReadError> {
     if !json_valid(v) {
-        return Result<str, JsonReadError>.Err { error: JsonReadError.Missing };
+        return new Result<str, JsonReadError>.Err { error: JsonReadError.Missing };
     }
     if !json_is_str(v) {
-        return Result<str, JsonReadError>.Err { error: JsonReadError.ExpectedStr };
+        return new Result<str, JsonReadError>.Err { error: JsonReadError.ExpectedStr };
     }
-    Result<str, JsonReadError>.Ok { value: json_as_str(v) }
+    new Result<str, JsonReadError>.Ok { value: json_as_str(v) }
 }

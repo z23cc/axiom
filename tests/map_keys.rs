@@ -44,7 +44,7 @@ fn a_key_that_an_engine_cannot_compare_is_refused() {
     for items in [
         "fn f<T>(a: T) -> u64 { let mut v = Map<T, u64>.new(); v.set(a, 5); v.len() }
          fn main() -> u64 { f(1) + f(1.5) }",
-        "fn main() -> u64 { let b = Box<f64> { m: Map.new() }; b.m.len() }",
+        "fn main() -> u64 { let b = new Box<f64> { m: Map.new() }; b.m.len() }",
         "fn f() -> Map<f64, u64> { Map.new() }
          fn main() -> u64 { f().len() }",
     ] {
@@ -77,8 +77,8 @@ fn a_key_of_another_type_is_refused() {
         map("bool", "v[1] = 5; v.len()"),
         map("str", "let t = taint(\"a\"); v.set(t, 1); v.len()"),
         "let mut v = Map.new(); v.set(1.5, 5); v.len()".into(),
-        "let mut s = S { m: Map.new() }; s.m.set(\"a\", 1); s.m.len()".into(),
-        "let mut b = Box<str> { m: Map<str, u64>.new() }; b.m.get(1)".into(),
+        "let mut s = new S { m: Map.new() }; s.m.set(\"a\", 1); s.m.len()".into(),
+        "let mut b = new Box<str> { m: Map<str, u64>.new() }; b.m.get(1)".into(),
     ] {
         let out = engines::refused(&program(&body), "TYPE_MISMATCH");
         assert!(out.contains("Map key type mismatch"), "{body}\n{out}");
@@ -123,7 +123,7 @@ fn every_engine_finds_the_same_keys() {
             "79",
         ),
         (
-            "let mut b = Box<str> { m: Map<str, u64>.new() };
+            "let mut b = new Box<str> { m: Map<str, u64>.new() };
              b.m.set(\"a\", 3); b.m.set(\"b\", 4); b.m.len() * 10 + b.m.get(\"a\")",
             "23",
         ),
@@ -201,7 +201,7 @@ fn insert_takes_a_value_for_each_column() {
         no_row("TYPE_MISMATCH", column, body);
     }
     for body in [
-        "let k = U.insert(R { n: 1, s: \"a\" }); U.len()",
+        "let k = U.insert(new R { n: 1, s: \"a\" }); U.len()",
         "let k = U.insert(1); U.len()",
     ] {
         no_row("ARG_COUNT_MISMATCH", "but got 1 arguments", body);
@@ -358,7 +358,7 @@ fn an_untyped_vector_holds_the_elements_of_its_place() {
             "12",
         ),
         (
-            "let mut v: Vec<K> = Vec.new(); v.push(K { a: 1, b: 2 }); v.push(K { a: 3, b: 4 }); v[1].b * 10 + v[0].a",
+            "let mut v: Vec<K> = Vec.new(); v.push(new K { a: 1, b: 2 }); v.push(new K { a: 3, b: 4 }); v[1].b * 10 + v[0].a",
             "41",
         ),
     ] {
@@ -370,7 +370,7 @@ fn an_untyped_vector_holds_the_elements_of_its_place() {
          fn mk() -> Vec<str> { Vec.new() }
          fn main() -> u64 {
            let mut v = mk(); v.push(\"abc\");
-           let mut n = N { names: Vec.new() }; n.names.push(\"ab\");
+           let mut n = new N { names: Vec.new() }; n.names.push(\"ab\");
            Str.len(v[0]) * 10 + Str.len(n.names.get(0))
          }",
         ENGINES,

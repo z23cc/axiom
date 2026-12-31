@@ -115,7 +115,7 @@ pub struct Kv {
 
 impl Kv {
     pub fn new() -> Kv {
-        Kv {
+        new Kv {
             index: Map<str, u64>.new(),
             starts: Vec<u64>.new(),
             sizes: Vec<u64>.new(),
@@ -163,7 +163,7 @@ impl Kv {
                 commands = commands + 1;
             }
         }
-        Fed { used, commands, close: self.broken }
+        new Fed { used, commands, close: self.broken }
     }
 
     // Finds the arguments of the frame at `at`. Returns where the next frame starts, or 0 if this
@@ -423,7 +423,7 @@ impl Kv {
         if first == end { return Option<i64>.None; }
         if self.heap.get(first) == 48 {
             if negative || end - first > 1 { return Option<i64>.None; }
-            return Option<i64>.Some { value: 0 };
+            return new Option<i64>.Some { value: 0 };
         }
         let mut n: i64 = 0;
         let mut i = first;
@@ -437,9 +437,9 @@ impl Kv {
             n = append_negative_digit(n, digit);
             i = i + 1;
         }
-        if negative { return Option<i64>.Some { value: n }; }
+        if negative { return new Option<i64>.Some { value: n }; }
         if n == I64.MIN { return Option<i64>.None; }
-        Option<i64>.Some { value: -n }
+        new Option<i64>.Some { value: -n }
     }
 
     // Loads the key in argument `arg` and returns its slot, or 0.

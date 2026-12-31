@@ -623,7 +623,7 @@ fn a_pipeline_can_start_with_a_field_an_element_or_a_call() {
          fn six() -> Vec<u64> { let mut v = Vec.new(); v.push(6); v }",
         &[
             (
-                "let h = H { v: [1, 2, 3] }; h.v.fold(0, |a, x| a + x * 2)",
+                "let h = new H { v: [1, 2, 3] }; h.v.fold(0, |a, x| a + x * 2)",
                 12,
             ),
             (
@@ -692,7 +692,7 @@ fn a_pipeline_does_not_see_what_the_loop_changes() {
                 63,
             ),
             (
-                "let mut h = H { v: [10, 20, 30] }; let mut s = 0;
+                "let mut h = new H { v: [10, 20, 30] }; let mut s = 0;
                  for x in h.v.map(|x| x + 1) { h.v.set(1, 999); h.v.set(2, 999); s = s + x; }
                  s",
                 63,
@@ -740,7 +740,7 @@ fn a_step_reads_a_captured_variable_as_it_was_before_the_pipeline() {
     each_gives(
         "struct P { a: u64, b: u64 }",
         &[(
-            "let mut p = P { a: 1, b: 2 }; let mut s = 0;
+            "let mut p = new P { a: 1, b: 2 }; let mut s = 0;
              for y in (0..3).map(|x| p.a + x) { p.a = p.a + 50; s = s * 100 + y; }
              s * 1000 + p.a",
             10203151,
@@ -791,13 +791,13 @@ fn a_step_takes_its_variables_from_before_the_loop() {
                 203,
             ),
             (
-                "let mut p = P { a: 1, b: 2 }; let mut n = 0;
+                "let mut p = new P { a: 1, b: 2 }; let mut n = 0;
                  for y in (0..3).map(|x| x + p.a) { p.a = p.a + 10; n = n * 100 + y; }
                  n",
                 10203,
             ),
             (
-                "let mut p = P { a: 1, b: 2 }; let mut n = 0;
+                "let mut p = new P { a: 1, b: 2 }; let mut n = 0;
                  for y in (0..3).map(|x| x + p.a) { p.add(); n = n * 100 + y; }
                  n * 100 + p.a",
                 1020331,
@@ -863,7 +863,7 @@ fn the_first_value_of_a_fold_does_not_change_what_comes_before_it() {
             ),
             // 4 + 5
             (
-                "let mut p = P { a: 3, b: 0 }; let v = [1, 2];
+                "let mut p = new P { a: 3, b: 0 }; let v = [1, 2];
                  v.map(|x| x + p.a).fold(if true { p.a = 50; 0 } else { 1 }, |s, x| s + x)",
                 9,
             ),

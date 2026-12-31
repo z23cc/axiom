@@ -61,14 +61,14 @@ fn rejected(before: State, cmd: Command, code: u64) -> State {
 fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64)
     uses { Owner }
 {
-    let before = State {
+    let before = new State {
         left: Owner[0].left,
         right: Owner[0].right,
         last_id: Owner[0].last_id,
         last_from: Owner[0].last_from,
         last_amount: Owner[0].last_amount,
     };
-    let cmd = Command { id: msg_id, from: kind, amount: payload };
+    let cmd = new Command { id: msg_id, from: kind, amount: payload };
     let next = match apply(before, cmd) {
         Result<Transition, LedgerError>.Ok as ok => accepted(before, cmd, ok.value),
         Result<Transition, LedgerError>.Err as err => rejected(before, cmd, err.error.code),

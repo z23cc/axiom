@@ -24,7 +24,7 @@ fn add_scaled(val: u64, scale: u64) -> u64 {
 }
 
 fn main() -> u64 {
-    let p = Point { x: 3, y: 4 };
+    let p = new Point { x: 3, y: 4 };
     add_scaled(p.sum(1), 5)
 }
 "#;
@@ -220,7 +220,7 @@ fn lsp_capabilities_document_symbol_definition_signature_help_and_rename() {
         ws_def[0]
     );
 
-    // 10. textDocument/inlayHint infers `: Point` on `let p = Point { x: 3, y: 4 };`
+    // 10. textDocument/inlayHint infers `: Point` on `let p = new Point { x: 3, y: 4 };`
     let hints = handle_lsp_message(
         &mut st,
         &format!(
@@ -521,12 +521,12 @@ fn rename_changes_each_use_of_the_symbol_and_nothing_else() {
         (
             "module m
 struct P { x: u64 }
-fn main() -> u64 { let x = 5; let p = P { x }; let q = P { x: x }; p.x + q.x + x }",
+fn main() -> u64 { let x = 5; let p = new P { x }; let q = new P { x: x }; p.x + q.x + x }",
             "x = 5",
             "total",
             "module m
 struct P { x: u64 }
-fn main() -> u64 { let total = 5; let p = P { x: total }; let q = P { x: total }; p.x + q.x + total }",
+fn main() -> u64 { let total = 5; let p = new P { x: total }; let q = new P { x: total }; p.x + q.x + total }",
         ),
         (
             "module m
@@ -559,7 +559,7 @@ fn main() -> u64 { let total = 1; let b = if total == 1 { let a = 2; a } else { 
 fn rename_changes_the_files_that_use_the_symbol() {
     let lib = "module lib
 pub struct Item { n: u64 }
-pub fn make(n: u64) -> Item { Item { n: n } }
+pub fn make(n: u64) -> Item { new Item { n: n } }
 pub fn some(n: u64) -> Option<Item> { Some(make(n)) }
 ";
     let main = "module main
@@ -603,7 +603,7 @@ fn rename_refuses_a_name_that_it_cannot_change_alone() {
             "'two' is already used in '/refused.ax'",
         ),
         (
-            "module m\nstruct P { n: u64 }\nimpl P { fn get(self) -> u64 { self.n } }\nfn main() -> u64 { let p = P { n: 1 }; p.get() }",
+            "module m\nstruct P { n: u64 }\nimpl P { fn get(self) -> u64 { self.n } }\nfn main() -> u64 { let p = new P { n: 1 }; p.get() }",
             "get(self)",
             "value",
             "'get' is a method, and only variables, functions, types and other symbols of a module can be renamed",
@@ -764,7 +764,7 @@ type Aa = Bb;
 type Bb = Aa;
 enum Wrap<T> { Item { v: T }, Empty }
 struct @Item { x: u64 }
-fn mk() -> Wrap<Item> { Wrap<Item>.Item { v: Item { x: 4 } } }
+fn mk() -> Wrap<Item> { new Wrap<Item>.Item { v: new Item { x: 4 } } }
 fn main() -> u64 { let w = mk(); 1 }",
             )],
             "Thing",
@@ -802,7 +802,7 @@ fn rename_changes_the_symbol_in_every_file_and_no_other_of_its_name() {
                     "module main
 import conn;
 import types;
-fn f(d: Door<Open>) -> u64 { let o = @Open { id: 41 }; o.id }
+fn f(d: Door<Open>) -> u64 { let o = new @Open { id: 41 }; o.id }
 fn main() -> u64 { 1 }",
                 ),
             ],
@@ -817,13 +817,13 @@ fn main() -> u64 { 1 }",
 import pay;
 pub struct @Settled { x: u64 }
 pub fn same(p: Payment<Settled>) -> Payment<Settled> { p }
-pub fn mk() -> u64 { let s = @Settled { x: 1 }; s.x }",
+pub fn mk() -> u64 { let s = new @Settled { x: 1 }; s.x }",
                 ),
                 (
                     "pay.ax",
                     "module pay
 pub enum Payment { Pending { id: u64 }, Settled { id: u64 } }
-pub fn paid(n: u64) -> Payment<Settled> { Payment.Settled { id: n } }",
+pub fn paid(n: u64) -> Payment<Settled> { new Payment.Settled { id: n } }",
                 ),
                 (
                     "main.ax",
@@ -878,7 +878,7 @@ fn main() -> u64 { let p = same(paid(3)); mk() }",
                 "module main
 enum Wrap<T> { Item { v: T }, Empty }
 struct @Item { x: u64 }
-fn mk() -> Wrap<@Item> { Wrap<@Item>.Item { v: @Item { x: 4 } } }
+fn mk() -> Wrap<@Item> { new Wrap<@Item>.Item { v: new @Item { x: 4 } } }
 fn main() -> u64 { let w = mk(); 1 }",
             )],
             "Thing",
@@ -891,7 +891,7 @@ fn main() -> u64 { let w = mk(); 1 }",
                     "module lib
 pub struct @Item { x: u64 }
 pub struct Boxed<T> { v: T }
-pub fn mk() -> Boxed<@Item> { Boxed<@Item> { v: @Item { x: 4 } } }",
+pub fn mk() -> Boxed<@Item> { new Boxed<@Item> { v: new @Item { x: 4 } } }",
                 ),
                 ("door.ax", "module door\npub enum Boxed { Item }"),
                 (
@@ -1177,7 +1177,7 @@ struct Circle { r: u64 }
 impl Circle {
     fn new(r: u64) -> Circle {
         let bad: u64 = \"oops\";
-        Circle { r: r }
+        new Circle { r: r }
     }
 }";
     let main = "module main
@@ -1185,7 +1185,7 @@ import lib;
 struct Square { w: u64 }
 impl Square { fn new(w: u64) -> Square {
         let fine: u64 = w * 2 + 1;
-        Square { w: fine }
+        new Square { w: fine }
     }
 }";
     let folder = Folder::new("two-files", &[("lib.ax", lib), ("main.ax", main)]);

@@ -36,7 +36,7 @@ impl KvCache {
     pub fn new(max_seq: u64, head_dim: u64) -> KvCache {
         let cap: u64 = if max_seq > 0 { max_seq } else { 1 };
         let dim: u64 = if head_dim > 0 { head_dim } else { 1 };
-        KvCache {
+        new KvCache {
             raw: sanitize(axiom_kv_new(cap, dim)),
             max_seq: cap,
             head_dim: dim,
@@ -78,7 +78,7 @@ pub struct KvStore {
 
 impl KvStore {
     pub fn new() -> KvStore {
-        KvStore { store: Map<str, str>.new() }
+        new KvStore { store: Map<str, str>.new() }
     }
     pub fn set(mut self, key: str, value: str) -> unit {
         self.store.set(key, value);

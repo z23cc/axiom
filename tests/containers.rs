@@ -14,8 +14,8 @@ struct Pair { v: Vec, n: u64 }
 struct Nest { p: Pair }
 struct Port { c: Channel<Vec> }
 struct Hub { p: Port, m: Map<u64, Vec> }
-fn pair(k: u64) -> Pair { Pair { v: [k, 1], n: k } }
-fn nest(k: u64) -> Nest { Nest { p: pair(k) } }
+fn pair(k: u64) -> Pair { new Pair { v: [k, 1], n: k } }
+fn nest(k: u64) -> Nest { new Nest { p: pair(k) } }
 fn open(b: Holder) -> u64 { match b { Holder.Full(f) => f.v.len(), Holder.Empty => 0, } }
 fn len(v: Vec) -> u64 { v.len() }
 fn floats(v: Vec<f64>) -> u64 { v.len() }
@@ -96,7 +96,7 @@ fn every_engine_frees_what_an_expression_makes() {
                 4,
             ),
             (
-                "let p = Port { c: Channel.new() }; p.c.send(@); let v: Vec = p.c.recv(); v.len()",
+                "let p = new Port { c: Channel.new() }; p.c.send(@); let v: Vec = p.c.recv(); v.len()",
                 2,
             ),
         ];
@@ -104,7 +104,7 @@ fn every_engine_frees_what_an_expression_makes() {
     }
     let bodies = [
         (
-            "open(Holder.Full { v: mk(k) }) + open(Holder.Full { v: [k] })",
+            "open(new Holder.Full { v: mk(k) }) + open(new Holder.Full { v: [k] })",
             2,
         ),
         (
@@ -127,7 +127,7 @@ fn every_engine_frees_what_an_expression_makes() {
         ),
         // This is not the `send` of a channel, so the caller still owns the argument.
         (
-            "let p = Post { id: 1 }; p.send(mk(k)) + p.send([k, 2]) + p.send(w)",
+            "let p = new Post { id: 1 }; p.send(mk(k)) + p.send([k, 2]) + p.send(w)",
             2,
         ),
         ("w.map(|x| x + 1).sum()", 0),
@@ -148,7 +148,7 @@ fn every_engine_frees_what_an_expression_makes() {
         // The loop reads the vector after the statement that made its owner.
         ("let mut a = 0; for x in pair(k).v { a = a + x; } a", 1),
         (
-            "let mut a = 0; for x in Pair { v: [k, 2], n: k }.v { a = a + x; } a",
+            "let mut a = 0; for x in new Pair { v: [k, 2], n: k }.v { a = a + x; } a",
             1,
         ),
         ("let mut a = 0; for x in nest(k).p.v { a = a + x; } a", 1),
@@ -193,7 +193,7 @@ fn a_loop_reads_the_elements_of_a_result() {
                  fn halves() -> Vec<f64> {{ [1.5, 2.5] }}
                  fn row() -> Row {{
                      let mut b: Vec<u8> = Vec.new(); b.push(1); b.push(300);
-                     Row {{ f: halves(), s: [\"ab\", \"abc\"], b: b }}
+                     new Row {{ f: halves(), s: [\"ab\", \"abc\"], b: b }}
                  }}
                  fn main() -> u64 uses {{ Task }} {{ {body} }}"
             ),
@@ -237,14 +237,14 @@ fn a_message_can_be_a_literal() {
         ),
         // The channel and the map are fields.
         (
-            "let mut hub = Hub { p: Port { c: Channel.new() }, m: Map.new() };
+            "let mut hub = new Hub { p: new Port { c: Channel.new() }, m: Map.new() };
              hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m.set(1, [7, 3]); hub.m.set(2, mk(5));
              let u: Vec = hub.p.c.recv(); let v: Vec = hub.p.c.recv();
              u.get(1) * 1000 + v.get(0) * 100 + hub.m.get(1).get(0) * 10 + hub.m.get(2).get(0)",
             "2675",
         ),
         (
-            "let b = Bytes { c: Channel.new() }; b.c.send([1, 300]);
+            "let b = new Bytes { c: Channel.new() }; b.c.send([1, 300]);
              let v: Vec<u8> = b.c.recv(); v.sum()",
             "45",
         ),
@@ -299,7 +299,7 @@ fn a_message_outlives_the_function_that_sends_it() {
             "str",
             "struct Office { id: u64 }
              impl Office { fn deliver(self, c: Channel<str>) -> u64 uses { Task } { c.send(f\"{self.id}\"); 1 } }
-             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let o = Office { id: i + i + 1 }; o.deliver(c) }",
+             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 uses { Task } { let o = new Office { id: i + i + 1 }; o.deliver(c) }",
             "Str.to_u64(x)",
         ),
     ] {
@@ -352,7 +352,7 @@ fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
                 "struct Room {{ names: Vec<str>, m: Map<u64, str>, c: Channel<str>, v: Vec }}
                  fn main() -> u64 uses {{ Task }} {{
                      let names: Vec<str> = Vec.new_str();
-                     let mut p = Room {{ names: names, m: Map<u64, str>.new(), c: Channel.new(), v: Vec.new() }};
+                     let mut p = new Room {{ names: names, m: Map<u64, str>.new(), c: Channel.new(), v: Vec.new() }};
                      for i in 0..400 {{ {give} }}
                      let mut s = 0; for i in 0..400 {{ {read} s = s + Str.to_u64(x); }}
                      s
@@ -409,7 +409,7 @@ fn a_method_of_a_field_takes_every_kind_of_argument() {
         runs(
             &format!(
                 "fn main() -> u64 {{
-                     let t: Vec = [3, 4]; let mut p = Pair {{ v: [1, 2], n: 0 }}; {body}
+                     let t: Vec = [3, 4]; let mut p = new Pair {{ v: [1, 2], n: 0 }}; {body}
                  }}"
             ),
             value,
@@ -430,9 +430,15 @@ fn an_assignment_and_a_call_read_from_left_to_right() {
             format!("{map} let mut c = 0; m[log(mut c, 1)] = log(mut c, 2); c"),
             "12",
         ),
-        ("let mut s = S { n: 1 }; s.add(s.bump())".to_string(), "1"),
+        (
+            "let mut s = new S { n: 1 }; s.add(s.bump())".to_string(),
+            "1",
+        ),
         // A container and the receiver of a `mut self` method are read after the arguments.
-        ("let mut s = S { n: 1 }; s.grow(s.bump())".to_string(), "50"),
+        (
+            "let mut s = new S { n: 1 }; s.grow(s.bump())".to_string(),
+            "50",
+        ),
         (format!("{vec} v.get(renew(mut v))"), "99"),
         (format!("{vec} v[renew(mut v)] = 77; v[0]"), "77"),
         (format!("{vec} v.set(renew(mut v), 77); v[0]"), "77"),
@@ -542,7 +548,7 @@ fn a_map_takes_memory_for_its_entries_and_not_for_its_capacity() {
 #[test]
 fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
     for (ty, value) in [
-        ("Post", "Post { id: 5 }"),
+        ("Post", "new Post { id: 5 }"),
         ("Light", "Light.On"),
         ("Vec<u64>", "[5]"),
         ("Map<u64, u64>", "Map.new()"),
@@ -565,9 +571,13 @@ fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
         }
     }
     for (ty, body, value) in [
-        ("Post", "m.get_or(2, Post { id: 4 }).id", "4"),
+        ("Post", "m.get_or(2, new Post { id: 4 }).id", "4"),
         ("Vec<u64>", "m.get_or(2, [4, 5]).len()", "2"),
-        ("Post", "m[2] = Post { id: 5 }; m[2].id + m.get(2).id", "10"),
+        (
+            "Post",
+            "m[2] = new Post { id: 5 }; m[2].id + m.get(2).id",
+            "10",
+        ),
     ] {
         let source =
             format!("{DECLS}\nfn main() -> u64 {{ let mut m = Map<u64, {ty}>.new(); {body} }}");
@@ -770,7 +780,7 @@ fn a_compact_vector_is_packed_in_every_place() {
         (
             "struct P { a: Vec<u8>, b: Vec<f32> }
              fn main() -> u64 {
-                 let mut p = P { a: Vec.new(), b: Vec.new() };
+                 let mut p = new P { a: Vec.new(), b: Vec.new() };
                  p.a.push(300); p.b.push(0.1);
                  if p.b.get(0) == 0.1 { 1 } else { p.a.get(0) }
              }",
@@ -884,14 +894,19 @@ fn a_program_cannot_call_a_method_of_the_compiler() {
         ("Vec<u8>", "[1]", "1", "get set push"),
         ("Vec<bool>", "[true]", "true", "get set push"),
         ("Vec<str>", "[\"a\"]", "\"a\"", "get set push"),
-        ("Vec<S>", "[S { n: 1 }]", "S { n: 1 }", "get set push"),
+        (
+            "Vec<S>",
+            "[new S { n: 1 }]",
+            "new S { n: 1 }",
+            "get set push",
+        ),
         ("Vec<E>", "[E.A]", "E.A", "get set push"),
         ("Map<u64, u64>", "Map.new()", "1", "get set"),
         ("Channel<u64>", "Channel.new()", "1", ""),
         ("StrBuf", "StrBuf.new()", "1", ""),
         ("Tensor", "Tensor.fill(1, 1, 1.0)", "1.0", "get set"),
         ("str", "\"a\"", "1", ""),
-        ("S", "S { n: 1 }", "1", ""),
+        ("S", "new S { n: 1 }", "1", ""),
         ("E", "E.A", "1", ""),
         ("Option<u64>", "Some(1)", "1", ""),
         ("Key<T>", "T.insert(1, \"a\")", "1", ""),
@@ -1017,7 +1032,7 @@ fn a_struct_can_have_a_method_with_the_name_of_an_internal_one() {
          }
          fn push_unchecked(n: u64) -> u64 { n * 2 }
          fn main() -> u64 {
-             let mut s = S { n: 1 }; s.set_unchecked(40);
+             let mut s = new S { n: 1 }; s.set_unchecked(40);
              s.get_unchecked(3) + s.__drop() * 100 + s.__retain() * 1000 + push_unchecked(5) * 10000
          }",
         106543,
@@ -1042,12 +1057,12 @@ const ELEMENTS: &str = "struct P { a: u64, b: u64 }
     fn blue(mut c: C) -> unit { c = C.Blue; }
     fn name(mut s: str) -> unit { s = \"seven77\"; }
     fn add(mut l: Vec<u64>, x: u64) -> unit { l.push(x); }
-    fn mk() -> S { S { a: 1, p: P { a: 1, b: 1 } } }
+    fn mk() -> S { new S { a: 1, p: new P { a: 1, b: 1 } } }
     fn vs() -> Vec<S> { [mk()] }
     fn ms() -> Map<u64, S> { let mut m: Map<u64, S> = Map.new(); m.set(1, mk()); m }
     fn mn() -> Map<u64, u64> { let mut m: Map<u64, u64> = Map.new(); m.set(1, 1); m }
-    fn ls() -> Vec<L> { [L { l: [1] }] }
-    fn ml() -> Map<u64, L> { let mut m: Map<u64, L> = Map.new(); m.set(1, L { l: [1] }); m }";
+    fn ls() -> Vec<L> { [new L { l: [1] }] }
+    fn ml() -> Map<u64, L> { let mut m: Map<u64, L> = Map.new(); m.set(1, new L { l: [1] }); m }";
 
 /// A container and a table give a copy of a number or a struct. Every engine lost a change of it.
 #[test]

@@ -8,13 +8,13 @@ typestate Ticket {
 fn admit(take ticket: Ticket<Issued>) -> Ticket<Admitted>
     ensures |entry| { entry.seat == ticket.seat }
 {
-    Ticket.Admitted { seat: ticket.seat }
+    new Ticket.Admitted { seat: ticket.seat }
 }
 
 fn main() -> u64
     ensures |r| { r == 42 }
 {
-    let ticket = Ticket.Issued { seat: 42 };
+    let ticket = new Ticket.Issued { seat: 42 };
     let entry = admit(take ticket);
     entry.seat
 }
