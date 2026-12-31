@@ -29,7 +29,7 @@ fn zero(stmt: &Stmt, index: &str) -> bool {
 
 fn append(
     stmt: &mut Stmt,
-    proposed: [Expr; 2],
+    proposed: impl IntoIterator<Item = Expr>,
     found: &mut Vec<InferredClause>,
     name: &str,
 ) -> Option<()> {
@@ -53,7 +53,19 @@ fn append(
 
 pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<InferredClause>)> {
     let (outer, prefix) = f.body.stmts.split_last()?;
-    let (i, Expr::Var(n, _), row) = header(outer)? else {
+    let (i, limit, row) = header(outer)?;
+    if let Expr::MethodCall {
+        receiver,
+        method,
+        args,
+        ..
+    } = limit
+    {
+        if method == "len" && args.is_empty() && prefix.iter().any(|s| zero(s, i)) {
+            return backward_scan(m, idx, f, i, receiver, row);
+        }
+    }
+    let Expr::Var(n, _) = limit else {
         return None;
     };
     let [init, inner, next_row] = row.stmts.as_slice() else {
@@ -131,27 +143,102 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
         };
         (relation(acc)?, relation(&format!("({acc} - {delta})"))?)
     };
+    certify(
+        m,
+        idx,
+        f,
+        [clause(m, idx, &format!("{i} <= {n}"))?, rows],
+        [clause(m, idx, &format!("{j} <= ({width})"))?, partial],
+        [format!("{n} - {i}"), format!("({width}) - {j}")],
+    )
+}
+
+// A backward scan starts at the outer cursor. A vector write can havoc
+// its length, so carry the entry length through both loop headers.
+fn backward_scan(
+    m: &Module,
+    idx: usize,
+    f: &FnDef,
+    i: &str,
+    v: &str,
+    row: &Block,
+) -> Option<(Block, Vec<InferredClause>)> {
+    let [Stmt::Let {
+        name: j,
+        mutable: true,
+        value: Expr::Var(start, _),
+        ..
+    }, Stmt::While {
+        cond: Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            ..
+        },
+        body,
+        ..
+    }, next] = row.stmts.as_slice()
+    else {
+        return None;
+    };
+    let Expr::Binary {
+        op: BinOp::Gt,
+        lhs,
+        rhs,
+        ..
+    } = lhs.as_ref()
+    else {
+        return None;
+    };
+    if start != i
+        || !matches!(lhs.as_ref(),Expr::Var(x,_) if x==j)
+        || !matches!(rhs.as_ref(), Expr::IntLit(0, _))
+        || affine::update(next)? != (i, 1)
+        || affine::update(body.stmts.last()?)? != (j, -1)
+        || !f
+            .params
+            .iter()
+            .any(|p| p.name == v && matches!(&p.ty,TypeExpr::Named(t) if t=="Vec" || t=="Vec<u64>"))
+        || fn_status(m, &f.name) == VerifyStatus::Proven
+    {
+        return None;
+    }
+    let length = clause(m, idx, &format!("{v}.len() == old({v}.len())"))?;
+    certify(
+        m,
+        idx,
+        f,
+        [
+            clause(m, idx, &format!("{i} <= {v}.len()"))?,
+            length.clone(),
+        ],
+        [
+            clause(m, idx, &format!("{j} <= {i}"))?,
+            clause(m, idx, &format!("{i} < {v}.len()"))?,
+            length,
+        ],
+        [format!("{v}.len() - {i}"), j.clone()],
+    )
+}
+
+fn certify(
+    m: &Module,
+    idx: usize,
+    f: &FnDef,
+    outer_facts: [Expr; 2],
+    inner_facts: impl IntoIterator<Item = Expr>,
+    measures: [String; 2],
+) -> Option<(Block, Vec<InferredClause>)> {
     let mut probe = m.clone();
     let Item::Fn(target) = &mut probe.items[idx] else {
         return None;
     };
     let mut found = vec![];
     let outer = target.body.stmts.last_mut()?;
-    append(
-        outer,
-        [clause(m, idx, &format!("{i} <= {n}"))?, rows],
-        &mut found,
-        &f.name,
-    )?;
+    append(outer, outer_facts, &mut found, &f.name)?;
     let Stmt::While { body, .. } = outer else {
         return None;
     };
-    append(
-        &mut body.stmts[1],
-        [clause(m, idx, &format!("{j} <= ({width})"))?, partial],
-        &mut found,
-        &f.name,
-    )?;
+    append(body.stmts.get_mut(1)?, inner_facts, &mut found, &f.name)?;
     let verified = target.body.clone();
     if found.is_empty()
         || check_module(&probe).has_errors()
@@ -170,13 +257,13 @@ pub(super) fn infer(m: &Module, idx: usize, f: &FnDef) -> Option<(Block, Vec<Inf
         return None;
     };
     if decreases.is_none() {
-        *decreases = Some(clause(m, idx, &format!("{n} - {i}"))?);
+        *decreases = Some(clause(m, idx, &measures[0])?);
     }
     let Stmt::While { decreases, .. } = &mut body.stmts[1] else {
         return None;
     };
     if decreases.is_none() {
-        *decreases = Some(clause(m, idx, &format!("({width}) - {j}"))?);
+        *decreases = Some(clause(m, idx, &measures[1])?);
     }
     (fn_status(&probe, &f.name) == VerifyStatus::Proven).then_some((verified, found))
 }

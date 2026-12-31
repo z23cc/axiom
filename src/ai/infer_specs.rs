@@ -1359,7 +1359,9 @@ fn is_writable(clause: &Expr, f: &FnDef, m: &Module) -> bool {
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => true,
         Expr::Var(name, _) => !merged(name),
         Expr::MethodCall { receiver, .. } if merged(receiver) => false,
-        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => is_writable(expr, f, m),
+        Expr::Old(expr, _) | Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            is_writable(expr, f, m)
+        }
         Expr::Binary { lhs, rhs, .. } => is_writable(lhs, f, m) && is_writable(rhs, f, m),
         Expr::MethodCall { args: list, .. } => args(list),
         Expr::Call {
