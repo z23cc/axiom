@@ -12,6 +12,8 @@ use crate::opt::walk::{expr_parts, stmt_parts, Part};
 pub(in crate::opt) struct Handles {
     /// They can get another value: from an assignment, or from a function that has them as `mut`.
     pub(super) replaced: BTreeSet<String>,
+    /// Referenced as a value or captured by code that can run later.
+    pub(super) passed: BTreeSet<String>,
     /// The types of all variables that can own something. No two of them have the same name.
     pub(super) types: BTreeMap<String, TypeExpr>,
     /// All variables, with their types as far as they are known.
@@ -41,6 +43,16 @@ impl Handles {
             {
                 self.replaced.insert(name.clone());
             }
+            if let Stmt::Spawn { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::ParFor { body, .. } = stmt
+            {
+                crate::opt::concurrent::collect_free_vars_block(
+                    body,
+                    &BTreeSet::new(),
+                    &mut self.passed,
+                );
+            }
             stmt_parts(stmt, &mut |mut part| {
                 // A statement has no reader for its block's result. Give it ordinary
                 // expression-statement cleanup before collecting moves and escapes.
@@ -64,6 +76,10 @@ impl Handles {
             Part::Block(blk) => return self.block(blk),
         };
         match e {
+            Expr::Var(name, _) => {
+                self.passed.insert(name.clone());
+            }
+            Expr::Closure { body, .. } => collect_all_vars_in_expr(body, &mut self.passed),
             Expr::Call { args, .. }
             | Expr::MethodCall { args, .. }
             | Expr::MethodCallExpr { args, .. } => {
@@ -75,8 +91,22 @@ impl Handles {
             }
             _ => {}
         }
+        // A field path used as a receiver is a place, just like a named receiver.
+        if let Expr::MethodCallExpr { receiver, args, .. } = e {
+            if projection_root(receiver).is_some() {
+                for arg in args {
+                    self.part(Part::Expr(&mut arg.expr));
+                }
+                return;
+            }
+        }
         expr_parts(e, &mut |part| self.part(part));
     }
+}
+
+pub(super) struct ElementRead<'e> {
+    // A temporary receiver or a fallback argument need not live past the statement.
+    pub(super) owner: Option<&'e String>,
 }
 
 impl InterprocInfo {
@@ -101,24 +131,41 @@ impl InterprocInfo {
         !is_soa_read_binding(name) && ty.is_some_and(|ty| self.counts_owners(ty)) && is_shared()
     }
 
+    pub(super) fn element_read<'e>(
+        &self,
+        e: &'e Expr,
+        types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<ElementRead<'e>> {
+        let drops_elements =
+            |ty: Option<&TypeExpr>| ty.is_some_and(|ty| self.owned_element(ty).is_some());
+        let of_method = |owner: Option<&'e String>, method: &str| ElementRead {
+            owner: owner.filter(|_| method != "get_or"),
+        };
+        match peel_transparent(e) {
+            Expr::TableIndex { table, .. } => {
+                drops_elements(types.get(table)).then_some(ElementRead { owner: Some(table) })
+            }
+            Expr::MethodCall {
+                receiver, method, ..
+            } if reads_element(method) => {
+                drops_elements(types.get(receiver)).then(|| of_method(Some(receiver), method))
+            }
+            Expr::MethodCallExpr {
+                receiver, method, ..
+            } if reads_element(method) => {
+                let ty = infer_expr_type(receiver, None, types, &BTreeSet::new(), self);
+                drops_elements(ty.as_ref()).then(|| of_method(projection_root(receiver), method))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether a map or row vector can drop the value of `e` while
     /// somebody still uses `e`.
     pub(super) fn reads_owned_element(&self, e: &Expr, types: &BTreeMap<String, TypeExpr>) -> bool {
-        let drops_elements =
-            |ty: Option<&TypeExpr>| ty.is_some_and(|ty| self.owned_element(ty).is_some());
         let tail =
             |blk: &Block| (blk.tail.as_deref()).is_some_and(|e| self.reads_owned_element(e, types));
         match peel_transparent(e) {
-            Expr::TableIndex { table, .. } => drops_elements(types.get(table)),
-            Expr::MethodCall {
-                receiver, method, ..
-            } => reads_element(method) && drops_elements(types.get(receiver)),
-            Expr::MethodCallExpr {
-                receiver, method, ..
-            } => {
-                let ty = || infer_expr_type(receiver, None, types, &BTreeSet::new(), self);
-                reads_element(method) && drops_elements(ty().as_ref())
-            }
             Expr::FieldAccess { expr, .. } => self.reads_owned_element(expr, types),
             Expr::IfExpr {
                 then_blk, else_blk, ..
@@ -126,7 +173,7 @@ impl InterprocInfo {
             Expr::Match { arms, .. } => arms
                 .iter()
                 .any(|arm| self.reads_owned_element(&arm.body, types)),
-            _ => false,
+            _ => self.element_read(e, types).is_some(),
         }
     }
 }

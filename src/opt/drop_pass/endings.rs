@@ -303,3 +303,80 @@ impl Finder<'_> {
         self.ip.declared_types.expr_ty(e, &|name| self.var(name))
     }
 }
+
+/// A reader can borrow only from a named owner that lives through its block.
+/// From the definition through the last use, no statement may end an element or replace that owner.
+/// A nested loop counts as one statement, and a value that may leave the interval keeps its share.
+pub(super) fn borrowing_readers(
+    blk: &mut Block,
+    ip: &InterprocInfo,
+    types: &BTreeMap<String, TypeExpr>,
+    moved: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut readers = BTreeMap::new();
+    for stmt in &blk.stmts {
+        let Stmt::Let { name, value, .. } = stmt else {
+            continue;
+        };
+        if !types.contains_key(name)
+            || ip.handles.passed.contains(name)
+            || ip.handles.replaced.contains(name)
+            || moved.contains(name)
+        {
+            continue;
+        }
+        let Some(owner) = ip.element_read(value, types).and_then(|read| read.owner) else {
+            continue;
+        };
+        if !moved.contains(owner) {
+            readers.insert(name.clone(), owner.clone());
+        }
+    }
+    if readers.is_empty() {
+        return readers;
+    }
+
+    // A use starts a live interval in this backward walk. The binding ends it.
+    let mut live = BTreeSet::new();
+    let mut finder = Finder {
+        ip,
+        types,
+        found: Endings::default(),
+    };
+    let mut visit = |uses: BTreeSet<String>, ends: Endings, defined: Option<&String>| {
+        live.extend(uses.into_iter().filter(|n| readers.contains_key(n)));
+        if !ends.is_empty() {
+            live.retain(|name| {
+                if ends.elements
+                    || ends.variables.contains(name)
+                    || ends.variables.contains(&readers[name])
+                {
+                    readers.remove(name);
+                    return false;
+                }
+                true
+            });
+        }
+        if let Some(name) = defined {
+            live.remove(name);
+        }
+    };
+    if let Some(tail) = &mut blk.tail {
+        let mut used = BTreeSet::new();
+        collect_all_vars_in_expr(tail, &mut used);
+        finder.part(Part::Expr(tail));
+        visit(used, std::mem::take(&mut finder.found), None);
+    }
+    for stmt in blk.stmts.iter_mut().rev() {
+        let mut used = BTreeSet::new();
+        collect_all_vars_in_stmts(std::slice::from_ref(stmt), &mut used);
+        finder.stmt(stmt);
+        stmt_parts(stmt, &mut |part| finder.part(part));
+        let defined = match stmt {
+            Stmt::Let { name, .. } => Some(&*name),
+            _ => None,
+        };
+        visit(used, std::mem::take(&mut finder.found), defined);
+    }
+    readers
+}

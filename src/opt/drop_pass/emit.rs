@@ -54,6 +54,7 @@ pub(super) struct Scope<'p, 'a> {
     pub(super) in_transit: BTreeSet<String>,
     /// The variables whose value leaves the block, which does not drop them.
     escaped: BTreeSet<String>,
+    readers: BTreeMap<String, String>,
     /// The variables that lose their value on some paths only.
     cond_moved: BTreeSet<String>,
     seen: BTreeSet<String>,
@@ -93,6 +94,7 @@ pub(super) fn process_block(
     let mut cond_moved = BTreeSet::new();
     // A variable that gets a new value after a move has something to drop again.
     collect_any_moved_in_block(blk, ip, types, &mut cond_moved);
+    let readers = borrowing_readers(blk, ip, types, &cond_moved);
     cond_moved.retain(|name| ip.handles.replaced.contains(name));
     collect_cond_moved_in_block(blk, ip, types, false, false, &mut cond_moved);
     let mut escaped = BTreeSet::new();
@@ -109,6 +111,7 @@ pub(super) fn process_block(
         outer,
         in_transit: BTreeSet::new(),
         escaped,
+        readers,
         cond_moved,
         seen: BTreeSet::new(),
     };
@@ -589,11 +592,22 @@ impl Scope<'_, '_> {
             self.ctor(value, ty)
         };
         let var_ty = ty.cloned().or_else(|| self.ty(value));
+        let borrows = ctor.is_none()
+            && self.readers.get(name).is_some_and(|owner| {
+                !self.escapes(name)
+                    && !self.cond_moved.contains(name)
+                    && (self
+                        .owned
+                        .iter()
+                        .chain(&self.outer)
+                        .any(|(n, _)| n == owner)
+                        || self.pass.params.iter().any(|p| &p.name == owner))
+            });
         let takes_share =
-            (self.pass.ip).takes_share(name, var_ty.as_ref(), value, &self.vars.types);
+            !borrows && (self.pass.ip).takes_share(name, var_ty.as_ref(), value, &self.vars.types);
         // A variable for a value in a map has a share of each part of it.
         let is_new = matches!(ctor, Some((_, _, Provenance::Owned)));
-        let shares_parts = !takes_share && !is_new && {
+        let shares_parts = !borrows && !takes_share && !is_new && {
             matches!(peel_transparent(value), Expr::Var(..)) && ctor.is_none()
                 || self.pass.ip.reads_owned_element(value, &self.vars.types)
         };

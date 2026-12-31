@@ -797,7 +797,14 @@ pub(super) fn collect_moved_in_expr(
 }
 
 pub(super) fn collect_all_vars_in_block(blk: &Block, out: &mut BTreeSet<String>) {
-    for s in &blk.stmts {
+    collect_all_vars_in_stmts(&blk.stmts, out);
+    if let Some(t) = &blk.tail {
+        collect_all_vars_in_expr(t, out);
+    }
+}
+
+pub(super) fn collect_all_vars_in_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
         match s {
             Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
                 collect_all_vars_in_expr(value, out)
@@ -835,11 +842,21 @@ pub(super) fn collect_all_vars_in_block(blk: &Block, out: &mut BTreeSet<String>)
                     collect_all_vars_in_block(eb, out);
                 }
             }
-            Stmt::While { cond, body, .. }
-            | Stmt::ForIn {
-                iter: cond, body, ..
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
             } => {
                 collect_all_vars_in_expr(cond, out);
+                for clause in invariants.iter().chain(decreases) {
+                    collect_all_vars_in_expr(clause, out);
+                }
+                collect_all_vars_in_block(body, out);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                collect_all_vars_in_expr(iter, out);
                 collect_all_vars_in_block(body, out);
             }
             Stmt::ForRange {
@@ -857,9 +874,6 @@ pub(super) fn collect_all_vars_in_block(blk: &Block, out: &mut BTreeSet<String>)
             }
             Stmt::Break(_) | Stmt::Continue(_) => {}
         }
-    }
-    if let Some(t) = &blk.tail {
-        collect_all_vars_in_expr(t, out);
     }
 }
 
