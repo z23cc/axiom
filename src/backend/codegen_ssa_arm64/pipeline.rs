@@ -645,11 +645,11 @@ mod tests {
             assert_eq!(round, steps.repeat(4), "{path}: {source}");
             if expected == SpilledOperands {
                 assert!(code.spills_used >= 2, "{path}: {source}");
-                // LDR X0, [X29, #slot*8] followed by DUP V5.2D or V4.2D, X0.
+                // LDR X0, [SP, #slot*8] followed by DUP V5.2D or V4.2D, X0.
                 let reload = |dup| {
                     code.words[..top]
                         .windows(2)
-                        .find(|w| w[0] & 0xffc0_03ff == 0xf940_03a0 && w[1] == dup)
+                        .find(|w| w[0] & 0xffc0_03ff == 0xf940_03e0 && w[1] == dup)
                         .unwrap_or_else(|| panic!("missing DUP {dup:x}: {path}: {source}"))[0]
                 };
                 assert_ne!(reload(0x4e08_0c05), reload(0x4e08_0c04), "{path}: {source}");
@@ -761,13 +761,22 @@ mod tests {
 
     #[test]
     fn lane_sum_reloads_spilled_operands() {
+        // Exceed the sixteen GPRs available before the first call. The long-lived
+        // mask and b must spill before the vector itself is allocated.
         check_lane_sum(
             "module m
              fn sum(len: u64, k: u64, b: u64, mask: u64, p: u64, q: u64, r: u64, s: u64) -> u64 {
                  let a = p ^ q;
                  let c = q ^ r;
                  let d = r ^ s;
-                 let mut acc = a +% c +% d +% p +% q +% r +% s;
+                 let e = s ^ p;
+                 let f = p & q;
+                 let g = q & r;
+                 let h = r & s;
+                 let j = s & p;
+                 let t = p | r;
+                 let u = q | s;
+                 let mut acc = a +% c +% d +% e +% f +% g +% h +% j +% t +% u +% p +% q +% r +% s;
                  let mut v = Vec.with_capacity(len);
                  for i in 0..len { v.push(i *% 9223372036854775809); }
                  let n = v.len();
