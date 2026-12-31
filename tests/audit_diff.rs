@@ -854,14 +854,14 @@ fn a_package_hash_changes_with_an_import_and_with_an_empty_module() {
     assert_eq!(package(&[one]), package(&[spaced]));
     assert_ne!(package(&[one]), package(&[two]));
     assert_ne!(package(&[one]), package(&[one, ("n.ax", "module n\n")]));
+}
 
-    let both = |imports: &str| {
-        let text = format!("module m\n{imports}\nfn f() -> u64 {{ 1 }}\n");
-        package(&[("m.ax", &text)])
-    };
-    let ordered = both("import one;\nimport two;");
-    assert_eq!(ordered, both("import two;\nimport one;"));
-    assert_ne!(ordered, package(&[one]));
+#[test]
+fn the_order_of_the_imports_does_not_change_a_symbol() {
+    let of = |imports: &str| symbols(&format!("module m\n{imports}\nfn f() -> u64 {{ 1 }}\n"));
+    let ordered = of("import one;\nimport two;");
+    assert_eq!(ordered, of("import two;\nimport one;"));
+    assert_ne!(ordered, of("import one;"));
 }
 
 #[test]
