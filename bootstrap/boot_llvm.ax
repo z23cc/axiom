@@ -740,7 +740,7 @@ fn emit_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
-    if k == 1 || k == 9 {
+    if k == 1 || k == 9 || k == 61 {
         let t = new_tmp();
         Out.str("add i64 0, ");
         Out.u64(AstNodes[nid].a);
@@ -906,6 +906,39 @@ fn emit_ret(value: u64, live: u64)
     Out.str("\n");
 }
 
+fn emit_enum_match(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let value = emit_expr(AstNodes[nid].a);
+    let invalid = new_label();
+    Out.str("  switch i64 ");
+    emit_tmp(value);
+    Out.str(", label %L");
+    Out.u64(invalid);
+    Out.str(" [\n");
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        AstNodes[arm].f = new_label();
+        Out.str("    i64 ");
+        Out.u64(AstNodes[arm].e);
+        Out.str(", label %L");
+        Out.u64(AstNodes[arm].f);
+        Out.str("\n");
+        cur = ListItems[cur].next;
+    }
+    Out.str("  ]\n");
+    emit_label(invalid);
+    Out.str("  unreachable\n");
+    cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        emit_label(AstNodes[arm].f);
+        emit_ret(AstNodes[arm].b);
+        cur = ListItems[cur].next;
+    }
+}
+
 // Returns true if the last instruction was a return, after which a basic block cannot go on.
 fn emit_block(blk: u64, outer: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
@@ -935,6 +968,9 @@ fn emit_block(blk: u64, outer: u64) -> bool
             }
         } else if k == 12 {
             emit_ret(AstNodes[nid].a, live);
+            return true;
+        } else if k == 62 {
+            emit_enum_match(nid);
             return true;
         } else if k == 13 {
             if emit_if(nid, live) {

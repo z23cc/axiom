@@ -410,6 +410,9 @@ fn declare_const(name: str, id: u64, ty: u64)
 fn check_provable(fi: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Params, Io, Out, Console }
 {
+    if has_enum(fi) {
+        unproven(fi, ": the self-hosted prover cannot use enums");
+    }
     if has_i64(fi) {
         unproven(fi, ": the self-hosted prover cannot prove i64 arithmetic");
     }
@@ -602,6 +605,9 @@ fn check_inputs()
 fn prove_call_inputs(fi: u64, call: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
 {
+    if has_enum(fi) {
+        return false;
+    }
     let mut arg = AstNodes[call].b;
     while arg != 0 {
         if !is_term(ListItems[arg].node_id, Fns[fi].param_count) {

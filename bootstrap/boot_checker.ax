@@ -86,7 +86,7 @@ fn is_builtin_name(tok: u64) -> bool
         i += 1;
     }
     let ty = type_code(tok);
-    tok_is(tok, "Console") || (ty != 0 && !is_struct_type(ty))
+    tok_is(tok, "Console") || (ty != 0 && !is_struct_type(ty) && !is_enum_type(ty))
 }
 
 // A name with two meanings could mean another thing here than in Stage-0.
@@ -95,6 +95,9 @@ fn check_new_name(tok: u64)
 {
     if is_builtin_name(tok) {
         refuse_name(tok, "", " is a builtin name");
+    }
+    if is_enum_type(type_code(tok)) {
+        refuse_name(tok, "", " is also the name of an enum");
     }
     if is_struct_type(type_code(tok)) {
         refuse_name(tok, "", " is also the name of a struct");
@@ -545,6 +548,60 @@ fn check_struct_literal(nid: u64) -> u64
     ty
 }
 
+fn variant_tag(ty: u64, variant: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Io, Out, Console }
+{
+    let def = enum_def(ty);
+    let mut tag: u64 = 0;
+    while tag < AstNodes[def].b {
+        if same_tok(variant, Params[AstNodes[def].a + tag].name_tok) {
+            return tag;
+        }
+        tag += 1;
+    }
+    refuse_name(variant, "unknown variant ", "");
+    0
+}
+
+fn check_enum_match(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let value = AstNodes[nid].a;
+    let ty = check_expr(value);
+    if !is_enum_type(ty) {
+        refuse(AstNodes[value].tok, "expected an enum for this match");
+    }
+    let mut seen = Map.new();
+    let mut cur = AstNodes[nid].b;
+    while cur != 0 {
+        let arm = ListItems[cur].node_id;
+        let name = AstNodes[arm].tok;
+        check_type(name, type_code(name), ty);
+        let variant = AstNodes[arm].a;
+        let tag = variant_tag(ty, variant);
+        if seen.has(tag) {
+            refuse_name(variant, "duplicate enum match arm ", "");
+        }
+        seen.set(tag, 1);
+        AstNodes[arm].e = tag;
+        check_expr_type(AstNodes[arm].b, Fns[State[0].fn_id].ret);
+        cur = ListItems[cur].next;
+    }
+    let def = enum_def(ty);
+    let mut tag: u64 = 0;
+    while tag < AstNodes[def].b {
+        if !seen.has(tag) {
+            let missing = Params[AstNodes[def].a + tag].name_tok;
+            Out.reset();
+            Out.str("non-exhaustive enum match: missing `");
+            Out.slice(State[0].text, Tokens[missing].start, Tokens[missing].len);
+            Out.str("`");
+            refuse(AstNodes[nid].tok, Out.snapshot());
+        }
+        tag += 1;
+    }
+}
+
 fn check_operator(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -557,8 +614,8 @@ fn check_operator(nid: u64) -> u64
         return 3;
     }
     let l = check_expr(lhs);
-    if l == 3 && (op == 60 || op == 61) {
-        check_expr_type(rhs, 3);
+    if (l == 3 || is_enum_type(l)) && (op == 60 || op == 61) {
+        check_expr_type(rhs, l);
         return 3;
     }
     if l != 2 && l != 7 {
@@ -598,6 +655,9 @@ fn check_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     enter(AstNodes[nid].tok);
+    if AstNodes[nid].kind == 43 && is_enum_type(type_code(AstNodes[nid].tok)) {
+        AstNodes[nid].kind = 61;
+    }
     check_pure(nid);
     let ty = expr_type(nid);
     AstNodes[nid].ty = ty;
@@ -678,6 +738,11 @@ fn expr_type(nid: u64) -> u64
         } else {
             AstNodes[nid].kind = 9;
         }
+        return ty;
+    }
+    if k == 61 {
+        let ty = type_code(tok);
+        AstNodes[nid].a = variant_tag(ty, AstNodes[nid].a);
         return ty;
     }
     if k == 41 {
@@ -889,6 +954,10 @@ fn check_stmt(nid: u64) -> bool
         }
         return true;
     }
+    if k == 62 {
+        check_enum_match(nid);
+        return true;
+    }
     if k == 13 {
         check_expr_type(AstNodes[nid].a, 3);
         let then_ends = check_block(AstNodes[nid].b);
@@ -1015,6 +1084,22 @@ fn has_i64(fi: u64) -> bool
     false
 }
 
+fn has_enum(fi: u64) -> bool
+    uses { Fns, Params, AstNodes }
+{
+    if is_enum_type(Fns[fi].ret) || has_enum_param(Fns[fi].param_head) {
+        return true;
+    }
+    let mut n = Fns[fi].first_node;
+    while n < Fns[fi].last_node {
+        if is_enum_type(AstNodes[n].ty) {
+            return true;
+        }
+        n += 1;
+    }
+    false
+}
+
 fn check_fn(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -1061,6 +1146,9 @@ fn check_fn(fi: u64)
     close_scope(scope);
     State[0].pure_ctx = 0;
     check_body(fi);
+    if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0 || Fns[fi].proof != 0) && has_enum(fi) {
+        refuse(name, "contracts for functions using enums are not in the self-hosted subset");
+    }
     if (Fns[fi].req_head != 0 || Fns[fi].ens_head != 0) && has_i64(fi) {
         refuse(name, "contracts for functions using i64 are not in the self-hosted subset");
     }
@@ -1127,8 +1215,15 @@ fn check_all()
     SymTab.clear();
     let mut i: u64 = 0;
     while i < Types.len() {
-        if is_struct_type(Types[i].ty) {
-            let tok = AstNodes[struct_def(Types[i].ty)].tok;
+        let ty = Types[i].ty;
+        let mut def: u64 = 0;
+        if is_struct_type(ty) {
+            def = struct_def(ty);
+        } else if is_enum_type(ty) {
+            def = enum_def(ty);
+        }
+        if def != 0 {
+            let tok = AstNodes[def].tok;
             if is_builtin_name(tok) || trait_lookup(tok) != 0 {
                 refuse_name(tok, "", " is also a builtin or trait name");
             }

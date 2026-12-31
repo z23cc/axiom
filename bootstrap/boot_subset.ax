@@ -12,7 +12,7 @@ import boot_state;
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
-//   75 &, 76 ^, 77 <<, 78 >>, 99 the end
+//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 99 the end
 fn build_words()
     uses { Words }
 {
@@ -42,7 +42,7 @@ fn build_words()
     word("struct", 29);
     word("durable", 98);
     word("typestate", 98);
-    word("enum", 98);
+    word("enum", 80);
     word("effect", 98);
     word("handle", 98);
     word("with", 98);
@@ -115,6 +115,7 @@ fn build_symbols()
 }
 
 // Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 7 i64.
+// 20..99 are nominal enums (19 + the declaration node).
 // 100 + 2*n is the key of table n, 101 + 2*n the struct declared by node n.
 // `in_signature`: also for parameters, results and columns. Only parse_param_type admits Vec<u64>.
 fn build_types()
@@ -197,6 +198,10 @@ fn build_methods()
 //   41 struct literal b=initializers in source order
 //   42 field initializer a=value f=field index
 //   43 field access a=name token e=slot f=field index
+//   60 enum definition a=variants in Params b=count
+//   61 enum variant a=tag (resolved from a dotted name, kind 43)
+//   62 tail enum match a=scrutinee b=arms
+//   63 enum arm tok=enum name a=variant token b=result e=tag f=LLVM label
 fn build_constructs()
     uses { Constructs }
 {
@@ -230,6 +235,10 @@ fn build_constructs()
     construct(41, "a struct literal", true, false, false, false, false);
     construct(42, "a struct field initializer", true, false, false, false, false);
     construct(43, "a struct field", true, false, false, false, false);
+    construct(60, "an enum", true, false, false, false, false);
+    construct(61, "an enum variant", true, false, false, false, false);
+    construct(62, "an enum match", true, false, false, false, false);
+    construct(63, "an enum match arm", true, false, false, false, false);
 }
 
 fn word(text: str, kind: u64)
