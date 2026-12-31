@@ -882,6 +882,105 @@ fn main() -> i64 { std_math::max(next(4), 2) }
 }
 
 #[test]
+fn a_variable_with_the_name_of_an_imported_function_keeps_its_name() {
+    let lib = "module lib
+pub fn size(x: u64) -> u64 requires { x < 100 } ensures |r| { r == x + 1 } { x + 1 }
+";
+    let hole = "module main
+import lib
+fn f(x: u64) -> u64
+    requires { x < 50 }
+    ensures |r| { r == x + 1 }
+{
+    let size: u64 = size(x);
+    ?h
+}
+";
+    let qualified = hole.replace("x < 50", "x < 50, lib::size(x) > 0");
+    let assigned = hole.replace("?h", "size = x + 1;\n    size");
+    let mut faults = Vec::new();
+    for (main, old, new) in [
+        (hole, "?h", "size"),
+        (&qualified, "?h", "size"),
+        (&assigned, "let size", "let mut size"),
+    ] {
+        for tool in ["fix", "synth", "heal"] {
+            let folder = Folder::new(&[("lib.ax", lib), ("main.ax", main)]);
+            let (code, out) = folder.axiom(&format!("{tool} main.ax --write"));
+            let text = folder.read("main.ax");
+            if code != Some(0) || text != main.replace(old, new) || !folder.checks("main.ax") {
+                faults.push(format!("{tool}: exit {code:?}\n{out}\n{text}"));
+            }
+        }
+    }
+    assert_none(faults);
+}
+
+#[test]
+fn infer_specs_gives_a_function_no_clause_of_one_with_a_joined_name() {
+    let main = "module m
+fn m__f(a: u64, b: u64) -> u64 { a / b }
+fn f(a: u64, b: u64) -> u64 { a + b }
+";
+    let folder = Folder::new(&[("m.ax", main)]);
+    let (code, out) = folder.axiom("infer-specs m.ax --write");
+    assert_eq!(code, Some(0), "{out}");
+    let text = folder.read("m.ax");
+    let (joined, own) = text.split_once("\nfn f(").unwrap();
+    assert!(joined.contains("requires { b != 0 }"), "{text}");
+    assert!(joined.contains("res == (a / b)"), "{text}");
+    assert!(!own.contains("b != 0") && !own.contains("a / b"), "{text}");
+    assert!(own.contains("res == (a + b)"), "{text}");
+    assert!(folder.checks("m.ax"), "{text}");
+}
+
+#[test]
+fn a_proof_of_a_generic_function_counts() {
+    let main = "module m
+fn pick<T>(x: u64, y: T) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }
+fn main() -> u64 { let o: Option<u64> = Option<u64>.Some { value: pick(3, 4) }; o.unwrap_or(0) }
+";
+    let folder = Folder::new(&[("m.ax", main)]);
+    for line in [
+        "fix m.ax --write",
+        "verify-loop m.ax --iters 10 --write",
+        "heal m.ax --write",
+        "ship m.ax --iters 10 -o ./bin --write",
+    ] {
+        let (code, out) = folder.axiom(line);
+        assert_eq!(code, Some(0), "{line}: {out}");
+        assert_eq!(folder.read("m.ax"), main, "{line}");
+    }
+}
+
+#[test]
+fn a_field_or_a_variable_does_not_lock_a_function_of_the_same_name() {
+    let field = "module m
+struct P { size: u64 }
+fn size(x: u64) -> u64 { x + 1 }
+fn mk(x: u64) -> P requires { x < 10 } ensures |r| { r == P { size: x } } { P { size: x } }
+";
+    let variable = "module m
+fn half(x: u64) -> u64 { x / 2 }
+fn lim(x: u64) -> u64 { let half: u64 = x; half + 1 }
+fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r < lim(x) } { x }
+";
+    for (main, function, body, is_allowed) in [
+        (field, "size", "{x+2}", true),
+        (variable, "half", "{x/3}", true),
+        (variable, "lim", "{x+2}", false),
+    ] {
+        let folder = Folder::new(&[("m.ax", main)]);
+        let line = format!("patch m.ax --fn {function} --body {body} --write");
+        let (code, out) = folder.axiom(&line);
+        assert_eq!(code, Some(if is_allowed { 0 } else { 2 }), "{line}: {out}");
+        assert_eq!(folder.read("m.ax").contains(body), is_allowed, "{line}");
+        let reason = format!("a contract that calls `{function}` now means something else");
+        assert_eq!(out.contains(&reason), !is_allowed, "{line}: {out}");
+    }
+}
+
+#[test]
 fn an_effect_is_written_with_the_alias_of_its_module() {
     let lib = "module lib
 pub effect Log { fn info() -> (); }
