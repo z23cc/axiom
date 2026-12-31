@@ -531,7 +531,6 @@ fn tuple_binding(stmt: &Stmt, tail: &[Stmt], level: usize) -> Option<(String, us
         let Stmt::Let {
             mutable,
             name,
-            ty: None,
             value: Expr::FieldAccess { expr, field, .. },
             ..
         } = stmt

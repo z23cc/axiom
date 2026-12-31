@@ -303,6 +303,19 @@ impl Parser {
                 }
             }
 
+            // Each named projection is a declared binding when the pattern is typed.
+            // Otherwise mutable inference would discard the element's refinement.
+            let element_types = match &ty {
+                Some(TypeExpr::Named(name)) => {
+                    crate::opt::generic_types::parse_generic_inst_str(name)
+                        .filter(|(base, args)| {
+                            base == &format!("Tuple{}", bindings.len())
+                                && args.len() == bindings.len()
+                        })
+                        .map(|(_, args)| args)
+                }
+                _ => None,
+            };
             let prefix = TUPLE_BINDINGS[bindings.len() - 2].1;
             let tmp = format!("{prefix}{}", self.made_up());
             let mut out = Vec::with_capacity(1 + bindings.len());
@@ -318,7 +331,7 @@ impl Parser {
                     out.push(Stmt::Let {
                         mutable: is_mut,
                         name: var,
-                        ty: None,
+                        ty: element_types.as_ref().map(|types| types[idx].clone()),
                         value: Expr::FieldAccess {
                             expr: Box::new(Expr::Var(tmp.clone(), bspan)),
                             field: format!("_{}", idx),
