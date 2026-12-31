@@ -132,3 +132,32 @@ fn second() -> u64 { 2 }
     assert_eq!(draft["source"], source);
     ok(&mut cli, batch("{ /* local */ 3 }", "{ 4 }"));
 }
+
+#[test]
+fn tuple_batch_preserves_untouched_helper_and_rejects_an_extra_function() {
+    let source = "module app
+fn first() -> u64 { let (x, y) = (1, 2); x }
+fn helper() -> u64 { let (x, y) = (3, 4); y }
+fn last() -> u64 { let (x, y) = (5, 6); x }
+";
+    let mut cli = Sessions::default();
+    ok(&mut cli, json!({"op":"open","source":source}));
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    let batch = |last: &str| {
+        json!({"op":"batch","session":"a","edits":[
+            {"fn_name":"first","code":"{ let (x, y) = (100, 200); y }"},
+            {"fn_name":"last","code":last}
+        ]})
+    };
+    let last = "{ let (x, y) = (7, 8); y }";
+    let reply = cli.handle(&batch(&format!("{last}\nfn extra() -> u64 {{ 9 }}")));
+    assert_eq!(reply["error"]["code"], "rejected", "{reply}");
+    let draft = ok(&mut cli, json!({"op":"read","session":"a"}));
+    assert_eq!(draft["source"], source);
+    ok(&mut cli, batch(last));
+    let expected = source
+        .replace("(1, 2); x", "(100, 200); y")
+        .replace("(5, 6); x", "(7, 8); y");
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    assert_eq!(ok(&mut cli, json!({"op":"head"}))["source"], expected);
+}
