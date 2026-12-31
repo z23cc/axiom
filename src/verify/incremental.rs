@@ -47,17 +47,26 @@ pub fn verify_module_with_disk_cache(
     cache_dir: &Path,
 ) -> (CheckResult, Vec<FnVerification>, ProofCacheStats) {
     let dir = resolve_proof_cache_dir(cache_dir);
-    let mut db = IncrementalDb::load_from_dir(&dir);
-    let rep = db.check_incremental(m);
-    db.persist_changes(&dir);
+    let (rep, stats) = check_at(m, &dir);
+    (rep.tier0, rep.verifications, stats)
+}
+
+/// One-shot callers need verification results, not copies of both module hash maps.
+/// The caller selects the cache directory before entering this shared path.
+pub(crate) fn check_at(m: &Module, dir: &Path) -> (CheckOutcome, ProofCacheStats) {
+    let mut db = IncrementalDb::load_from_dir(dir);
+    let start = Instant::now();
+    let rep = db.check_in_place(m);
+    let elapsed_us = start.elapsed().as_micros();
+    db.persist_changes(dir);
     let stats = ProofCacheStats {
         z3_invocations: rep.z3_invocations,
         cache_hits: rep.cache_hits,
         early_cutoffs: rep.early_cutoffs,
-        elapsed_us: rep.elapsed_us,
+        elapsed_us,
         disk_entries: db.cache_len(),
     };
-    (rep.tier0, rep.verifications, stats)
+    (rep, stats)
 }
 
 /// Proofs of other versions and modules to keep, whatever the size of the module.

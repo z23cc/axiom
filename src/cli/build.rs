@@ -12,7 +12,6 @@ use crate::codegen_llvm::compile_with_inputs;
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::jit_run_native_input;
 use crate::durable_sqlite::SqliteStore;
-use crate::incremental::IncrementalDb;
 use crate::runtime::{Interpreter, Outcome, Value};
 use crate::server;
 use crate::sim::simulate_with_replay;
@@ -170,9 +169,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let ws = build_input(path, json_flag);
             let incremental = args.iter().any(|a| a == "--incremental");
             if incremental {
-                let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
-                let rep = db.check_incremental(&ws.merged);
-                db.persist_changes(&ws.root_dir);
+                let (rep, stats) = crate::incremental::check_at(&ws.merged, &ws.root_dir);
                 let proven = rep
                     .verifications
                     .iter()
@@ -189,7 +186,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     let base = format!(
                         "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"proof_coverage\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
                         !failed,
-                        crate::util::json::esc(&rep.module_name),
+                        crate::util::json::esc(&ws.merged.name),
                         ws.file_count,
                         rep.tier0.diagnostics.len(),
                         proven,
@@ -198,7 +195,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         rep.cache_hits,
                         rep.z3_invocations,
                         rep.early_cutoffs,
-                        rep.elapsed_us
+                        stats.elapsed_us
                     );
                     println!("{}", strength::append_json(base, rows.as_deref()));
                     if failed {
@@ -208,11 +205,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 println!(
                     "=== Axiom Incremental Check: module `{}` ({} files) ===",
-                    rep.module_name, ws.file_count
+                    ws.merged.name, ws.file_count
                 );
                 println!(
                     "  Time: {:.2} ms | Z3 runs: {} | Cache hits: {} | Early cutoffs: {}",
-                    rep.elapsed_us as f64 / 1000.0,
+                    stats.elapsed_us as f64 / 1000.0,
                     rep.z3_invocations,
                     rep.cache_hits,
                     rep.early_cutoffs
