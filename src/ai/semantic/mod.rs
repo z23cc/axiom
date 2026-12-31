@@ -139,6 +139,7 @@ struct Replay {
     merged: Option<Vec<Edit>>,
 }
 
+#[derive(Clone)]
 pub struct Transaction {
     owner: Arc<()>,
     base: Head,

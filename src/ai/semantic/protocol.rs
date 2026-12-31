@@ -187,6 +187,10 @@ enum Request<'a> {
         session: &'a str,
         code: String,
     },
+    EditAndVerify {
+        session: &'a str,
+        edits: Vec<Replacement>,
+    },
     Batch {
         session: &'a str,
         edits: Vec<Replacement>,
@@ -667,11 +671,15 @@ impl Sessions {
                     "files": tx.files(), "cache_hits": tx.cache_hits()
                 }));
             }
-            (_, Test { .. }) if !self.hub.allow_tests => {
+            (_, Test { .. } | EditAndVerify { .. }) if !self.hub.allow_tests => {
                 return Err(error(
                     "tests_disabled",
                     "start sessions with --allow-tests for trusted code",
                 ));
+            }
+            (Some(workspace), EditAndVerify { session, edits }) => {
+                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+                return edit_and_verify(workspace, tx, edits);
             }
             (Some(workspace), Test { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
@@ -751,4 +759,54 @@ impl Sessions {
         }
         Ok(json!({"ok": true}))
     }
+}
+
+#[cfg(not(unix))]
+fn edit_and_verify(
+    _: &Workspace,
+    _: &mut Transaction,
+    _: Vec<Replacement>,
+) -> Result<Value, Value> {
+    Err(error("tests_disabled", "tests require Unix"))
+}
+
+#[cfg(unix)]
+fn edit_and_verify(
+    workspace: &Workspace,
+    tx: &mut Transaction,
+    mut edits: Vec<Replacement>,
+) -> Result<Value, Value> {
+    let rejected =
+        |message: String| error("rejected", message.chars().take(1024).collect::<String>());
+    for edit in &mut edits {
+        let (code, body) = match edit {
+            Replacement::Body { code, .. } => (code, true),
+            Replacement::Declaration(
+                Declaration::AddFn { code, .. } | Declaration::AddTest { code, .. },
+            ) => (code, false),
+            _ => continue,
+        };
+        *code = super::normalize(code, body).map_err(rejected)?;
+    }
+    let mut candidate = tx.clone();
+    candidate.edit_items(edits).map_err(rejected)?;
+    workspace.rebase(&mut candidate).map_err(commit_error)?;
+    // Keep selection, execution and commit guards on the same captured head.
+    let snapshot = candidate
+        .prepare(&candidate.base, None)
+        .map_err(commit_error)?
+        .snapshot;
+    let tests =
+        super::runner::affected(&candidate, &snapshot).map_err(|e| error("test_error", e))?;
+    if tests["total"] != tests["passed"] {
+        let mut reply = error(
+            "test_failed",
+            "affected tests failed or contained no checks",
+        );
+        reply["tests"] = tests;
+        return Err(reply);
+    }
+    *tx = candidate;
+    Ok(json!({"ok":true,"cache_hits":tx.cache_hits(),"tests":tests,
+        "head_revision":tx.base_revision(),"digest":snapshot.content_digest()}))
 }
