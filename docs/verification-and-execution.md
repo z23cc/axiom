@@ -384,6 +384,8 @@ On `Vec<u64>` and `Vec<u8>`, `v.wrapping_sum()` returns the low 64 bits of the t
 
 ### Runtime faults
 
+A proof of a call to `Rand.range(lo, hi)` requires `lo < hi`. The sum of an integer range must fit at each step, including the negative prefix of a signed range. Explicit capacities, zero-filled vectors, table fills and tensor constructors must fit the native size limits. For tensor products and Q4 conversions whose storage depends on untracked dimensions, verification falls back to simulation. A proof assumes sufficient memory and stack space. It does not guarantee successful allocation, thread availability or completion within a host resource limit.
+
 An arithmetic fault, a failed assertion, a declared `fail` or an index out of bounds ends the program. The native JIT returns the fault to its caller after joining child tasks, so `axiom test --jit`, the daemon and the MCP server report it and go on. `run --jit` prints it as an error and exits with code 1. On a fault the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries print the fault on standard error and exit with code 101 for arithmetic and tables and 102 for the others. WebAssembly traps.
 
 A native program runs its tasks on at most 1024 threads, and a task that waits keeps its thread. If tasks of the program need a thread and all of them wait, that is the fault `too many tasks wait at the same time`. If only the tasks of a request handler need one, that request waits for ever. The interpreter has no such limit.
@@ -470,6 +472,8 @@ Metal is attempted from 65,536 rows. Set `AXIOM_GPU_DEVICE=measured` to raise th
 Set `AXIOM_GPU_TRACE=1` to see the actual device, reason, threshold, row count, pipeline cache status and threadgroup size on stderr. On replay, `cpu_from` gives the first row left for the CPU. The device is `mixed` if Metal committed a prefix or `cpu` when row zero faulted. On macOS, `init_ns` records Metal initialization and waiting, `pipeline_ns` covers pipeline lookup or creation, and `dispatch_ns` covers submission through completion. These timings exclude CPU fallback execution. See the [device comparison](../bench/performance/README.md) for whole-call measurements.
 
 ## Ownership and native execution
+
+An operand that creates a temporary keeps it alive through the rest of its statement. For example, in `let v = [read(make()), next()];`, the temporary from `make()` is dropped after `next()`. Each condition of an `if` or `while` and the range of a `for` have their own lifetime. Indexed assignment evaluates the index before the value, including when a vector stores struct fields in separate columns. A contract may not create a temporary whose destructor has effects.
 
 A concrete struct can implement `Drop`, and structs containing owned or `Drop` fields receive synthesized recursive drop glue (`__ax_drop_glue_<Struct>`). The compiler tracks 3-state ownership (`Owned`/`Borrowed`/`Mixed`), checks destructor signatures and effects, evaluates return values, and inserts cleanup in reverse order for owned locals, `take` parameters, and conditionally-moved owners via per-owner drop flags (`__ax_live_*`). Moving a value with `take` transfers cleanup to the receiver. When a function returns one of two owners through a tail `if` or `match`, each branch releases the unused owner.
 
