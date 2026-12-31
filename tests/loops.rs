@@ -212,7 +212,7 @@ fn multiplying_wide_loop_measures_costs_extra_steps() {
     ));
 }
 
-/// The proof does not follow `Str.trim(s)` and `w[i]`, so only the run can check these conditions.
+/// The proof does not follow `Str.trim(s)`, so only the run can check these conditions.
 #[test]
 fn the_interpreter_checks_the_conditions_of_a_loop() {
     let count = |start: u64, condition: &str| {
@@ -227,10 +227,11 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
     let walk = |list: &str| {
         format!(
             "module m
-             fn walk(w: Vec<i64>) -> u64 {{
-                 let mut i: u64 = 0; while i < w.len() decreases {{ w[i] }} {{ i += 1; }} i
+             fn walk(w: Vec<i64>, s: str) -> u64 {{
+                 let mut i: u64 = 0;
+                 while i < w.len() decreases {{ w[i + Str.len(Str.trim(s))] }} {{ i += 1; }} i
              }}
-             fn main() -> u64 {{ walk({list}) }}"
+             fn main() -> u64 {{ walk({list}, \" \") }}"
         )
     };
     for (source, fault) in [
@@ -251,7 +252,7 @@ fn the_interpreter_checks_the_conditions_of_a_loop() {
             count(0, "decreases { Str.len(Str.trim(s)) }"),
             "decreases violated: Str.len(Str.trim(s))",
         ),
-        (walk("[1, 0, -1]"), "decreases violated: w[i]"),
+        (walk("[1, 0, -1]"), "decreases violated: w["),
     ] {
         let (out, err) = cli(&source, &["run"], 1);
         assert!(

@@ -423,12 +423,14 @@ fn byte_vector_literals_narrow_elements_to_u8() {
 
 #[test]
 fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
-    verify(
-        "module m
-         fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { true } { v[i] }",
-        &[("f", FallbackSim)],
-    );
     for (wrong, right) in [
+        (
+            "module m
+             fn f(v: Vec<i64>, i: u64) -> i64 ensures |r| { true } { v[i] }",
+            "module m
+             fn f(v: Vec<i64>, i: u64) -> i64
+                 requires { i < v.len() } ensures |r| { true } { v[i] }",
+        ),
         (
             "module m
              fn f(mut v: Vec<i64>, i: u64) -> u64 ensures |r| { r == 1 } { v.set(i, -7); 1 }",
@@ -474,12 +476,14 @@ fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
 }
 
 #[test]
-fn signed_vector_elements_fall_back_and_keep_bounds() {
-    verify(
-        "module m
-         fn f() -> bool ensures |r| { r } { let v: Vec<i64> = [-1]; v[0] < 0 }",
-        &[("f", FallbackSim)],
-    );
+fn a_proof_follows_signed_vector_elements_and_keeps_bounds() {
+    for (claim, status) in [("r", Proven), ("!r", ProofFailed)] {
+        let source = format!(
+            "module m
+             fn f() -> bool ensures |r| {{ {claim} }} {{ let v: Vec<i64> = [-1]; v[0] < 0 }}"
+        );
+        verify(&source, &[("f", status)]);
+    }
     let m = parse_module(
         "module m
          fn f(v: Vec<i64>) -> u64 ensures |r| { r == 0 } { let x = v[0]; 0 }",
