@@ -486,7 +486,7 @@ fn a_closure_can_fill_a_vector_of_its_type() {
             "7",
         ),
         (
-            "let mut v = Vec.new(); let g = |x| v.push(x); g(6); g(true); v[0] * 10 + v[1]",
+            "let mut v: Vec<u64> = Vec.new(); let g = |x| v.push(x); g(6); g(true); v[0] * 10 + v[1]",
             "61",
         ),
         (
@@ -544,6 +544,10 @@ fn a_closure_cannot_put_a_wrong_value_into_a_vector() {
         (
             "Vec",
             r#"let mut v = Vec.new(); let g = |x| v.push(x); g("abc"); v[0]"#,
+        ),
+        (
+            "Vec",
+            "let mut v = Vec.new(); let g = |x| v.push(x); g(6); g(true); v[0] * 10 + v[1]",
         ),
         (
             "Vec",

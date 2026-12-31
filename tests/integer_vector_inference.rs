@@ -81,6 +81,61 @@ fn first_negative_push_selects_i64_unless_the_empty_vector_is_typed() {
 }
 
 #[test]
+fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
+    for empty in ["Vec.new()", "[]"] {
+        for body in [
+            "for i in 0..3 { v.push(neg(7 + i)); }",
+            "if true { v.push(neg(7)); }",
+            "match neg(7) { let n => v.push(n) };",
+            "let g = |x| v.push(x); g(neg(7));",
+            "for i in 0..1 { v.push(i); } v.set(0, neg(7));",
+            "for i in 0..1 { v.push(i); } v[0] = neg(7);",
+        ] {
+            let source = format!(
+                "module m
+                 fn neg(n: u64) -> i64 {{ let z: i64 = 0; z - n }}
+                 fn main() -> i64 {{ let mut v = {empty}; {body} v.get(0) / 2 }}"
+            );
+            let report = engines::refused(&source, "TYPE_MISMATCH");
+            assert!(
+                report.contains("a `Vec` holds u64, found i64"),
+                "{source}\n{report}"
+            );
+            assert!(report.contains("let mut v: Vec<i64>"), "{source}\n{report}");
+        }
+    }
+}
+
+#[test]
+fn a_direct_push_or_annotation_keeps_the_chosen_integer_type() {
+    engines::agree_all(
+        "fn neg(n: u64) -> i64 { let z: i64 = 0; z - n }",
+        "",
+        &[
+            (
+                "let mut v: Vec<i64> = Vec.new(); for i in 0..3 { v.push(neg(7 + i)); }
+                 if v.get(0) / 2 == -3 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut v: Vec<u64> = []; for i in 0..3 { v.push(neg(7 + i)); }
+                 if v[0] > 0 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut v = Vec.new(); v.push(0); v.set(0, neg(7));
+                 if v[0] > 0 { 1 } else { 0 }",
+                1,
+            ),
+            (
+                "let mut v = []; for i in 0..3 { v.push(7 + i); } v.get(0) / 2",
+                3,
+            ),
+        ],
+    );
+}
+
+#[test]
 fn nested_integer_vectors_with_mixed_signs_need_an_explicit_type() {
     for rows in ["[[0], [0, -1]]", "[[0], [0, -1 + 0]]"] {
         let source = format!("module m fn main() -> u64 {{ let v = {rows}; v.len() }}");
