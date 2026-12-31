@@ -944,10 +944,14 @@ fn emit_host_alloc(from_host_idx: u32, alloc_idx: u32) -> Vec<u8> {
 /// `(len: i32) -> (str: i64)`: `emit_str_alloc` as JavaScript calls it.
 fn emit_host_str_alloc(from_host_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
+    // locals: 1=str
     a.call(from_host_idx);
     a.local_get(0);
     a.call(str_alloc_idx);
-    a.finish(&[])
+    a.local_set(1);
+    memory::give_to_host(&mut a, 1);
+    a.local_get(1);
+    a.finish(&[VAL_I64])
 }
 
 /// Pushes nothing and puts the address of the header of a new empty vector into local `vec`.

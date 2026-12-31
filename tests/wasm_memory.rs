@@ -643,16 +643,101 @@ fn a_map_keeps_the_order_of_insertion_and_as_str_keeps_its_text() {
             for i in 0..50 { t.push_u64(i); }
             text(text(h, x), z)
         }"#;
-    // The native engines iterate a map in another order.
-    let maps = [
+    let calls = [
         ("overwritten", 9, 391223),
         ("reinserted", 4, 122334),
         ("churn", 5000, 43722003),
         ("words", 999, 545100048),
+        ("snapshots", 7, 243850779),
     ];
-    interpreted(program, &maps);
-    steady(program, &maps, 100, 1000);
-    let texts = [("snapshots", 7, 243850779)];
-    on_every_engine(program, &texts);
-    steady(program, &texts, 100, 1000);
+    on_every_engine(program, &calls);
+    steady(program, &calls, 100, 1000);
+}
+
+#[test]
+fn the_host_can_free_its_texts_and_nothing_else() {
+    let client = axiom::parser::parse_module(
+        r#"module client
+        @client fn echo(x: str) -> str uses { Net } { @server { x } }
+        @client fn shout(x: str) -> str uses { Net } { let y = Str.concat(x, "!"); @server { y } }
+        @client fn part_of_the_module() -> str { "literal" }"#,
+    )
+    .unwrap();
+    let bundle = axiom::tier_split::split_fullstack(&client).unwrap();
+    let dir = std::env::temp_dir().join(format!("axiom-host-texts-{}", std::process::id()));
+    axiom::tier_split::write_split_bundle(&bundle, &dir).unwrap();
+    let script = r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+const { loadAxiomClient, writeStr, readStr, freeStr } = await import(`file://${DIR}/client_bridge.mjs`);
+let down = false;
+const transport = (path, body) => {
+  if (down) throw new Error('down');
+  return `{"ok":true,"result":${JSON.stringify(JSON.parse(body).args[0])}}`;
+};
+const { exports } = await loadAxiomClient(`${DIR}/client.wasm`, { transport });
+const size = () => exports.memory.buffer.byteLength;
+const refused = (str, of = exports) =>
+  assert.throws(() => freeStr(of, str), WebAssembly.RuntimeError, `${str}`);
+
+const text = 'x'.repeat(3000);
+let after;
+for (let i = 1; i <= 3000; i++) {
+  const sent = writeStr(exports, text);
+  const got = exports.shout(sent);
+  assert.equal(readStr(exports, got), `${text}!`);
+  freeStr(exports, sent);
+  freeStr(exports, got);
+  if (i === 100) after = size();
+}
+assert.equal(size(), after);
+
+down = true;
+for (let i = 0; i < 3; i++) {
+  const sent = writeStr(exports, text);
+  assert.throws(() => exports.echo(sent), /down/);
+  freeStr(exports, sent);
+  assert.equal(writeStr(exports, text), sent);
+  freeStr(exports, sent);
+}
+down = false;
+
+const kept = writeStr(exports, 'kept');
+const freed = writeStr(exports, 'freed');
+freeStr(exports, freed);
+const strange = [1n, 1023n, kept - 16n, kept + 1n, kept + 16n, kept + (1n << 32n), 1n << 31n, -1n];
+for (const str of [freed, ...strange]) refused(str);
+const literal = exports.part_of_the_module();
+for (const str of [literal, literal, 0n]) freeStr(exports, str);
+assert.equal(readStr(exports, literal), 'literal');
+const more = Array.from({ length: 200 }, (_, i) => writeStr(exports, `text ${i}`));
+more.forEach((str, i) => assert.equal(readStr(exports, str), `text ${i}`));
+assert.equal(readStr(exports, kept), 'kept');
+
+// The argument of an import belongs to the program, which also frees the result.
+const wasm = new WebAssembly.Module(fs.readFileSync(`${DIR}/client.wasm`));
+let own, made;
+const endpoint = (str) => {
+  refused(str, own);
+  return (made = writeStr(own, `${readStr(own, str)}?`));
+};
+const imports = { env: {}, rpc: {} };
+for (const { module, name } of WebAssembly.Module.imports(wasm)) imports[module][name] = endpoint;
+own = new WebAssembly.Instance(wasm, imports).exports;
+const got = own.shout(writeStr(own, 'hi'));
+assert.equal(readStr(own, got), 'hi!?');
+refused(made, own);
+freeStr(own, got);
+"#;
+    let script = script.replace("${DIR}", dir.to_str().unwrap());
+    let out = std::process::Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("Node.js is required to execute Wasm");
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

@@ -17,7 +17,7 @@
 //! Chunks stay, so the stack holds at most about twice what its deepest call needed.
 
 use super::WasmAsm;
-use crate::backend::codegen_wasm::{write_u32_leb, VAL_I32, VAL_I64};
+use crate::backend::codegen_wasm::{write_u32_leb, VAL_I32, VAL_I64, WASM_DATA_BASE};
 
 const SMALL: i32 = 65536;
 const HEADER: i32 = 16;
@@ -29,6 +29,10 @@ const STATE: u32 = 12;
 const FREE: i32 = 0;
 const LIVE_ZERO: i32 = 0x6c69_7630;
 const LIVE_USED: i32 = LIVE_ZERO + 1;
+/// A text that the host made or got as a result. Only such a block can the host free.
+const LIVE_HOST: i32 = LIVE_ZERO + 2;
+/// The bits that differ between the live states.
+const LIVE_KINDS: i32 = 3;
 
 /// 64 list heads for the size classes: four classes between two powers of two.
 const SMALL_LISTS: i32 = 512;
@@ -330,7 +334,7 @@ pub(super) fn emit_free(free_large: u32) -> Vec<u8> {
     a.i32_sub();
     a.local_tee(0);
     a.i32_load(STATE);
-    a.i32_const(-2);
+    a.i32_const(!LIVE_KINDS);
     a.i32_and();
     a.i32_const(LIVE_ZERO);
     a.i32_ne();
@@ -686,10 +690,87 @@ pub(in crate::backend::codegen_wasm) fn emit_export(
     a.i32_load(0);
     a.call(copy);
     a.local_set(params);
+    give_to_host(&mut a, params);
     a.end();
     a.call(scope_exit);
     a.local_get(params);
     a.finish(&[VAL_I64])
+}
+
+/// Lets the host free the text in local `str`, which is a block of its own.
+pub(super) fn give_to_host(a: &mut WasmAsm, str: u32) {
+    a.local_get(str);
+    a.i32_wrap_i64();
+    a.i32_const(HEADER);
+    a.i32_sub();
+    a.i32_const(LIVE_HOST);
+    a.i32_store(STATE);
+}
+
+/// `(str: i64) -> ()`: the host frees a text that it made or got as a result. `heap` is the first
+/// address of the heap. There is nothing to free for a text that is part of the module and for 0,
+/// the empty text. Any other value that is not the address of such a text traps.
+pub(in crate::backend::codegen_wasm) fn emit_host_str_free(
+    heap: u32,
+    from_host: u32,
+    free: u32,
+) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 1=address, 2=header
+    a.call(from_host);
+    a.local_get(0);
+    a.i64_eqz();
+    a.local_get(0);
+    a.i64_const(WASM_DATA_BASE.into());
+    a.i64_ge_u();
+    a.local_get(0);
+    a.i64_const(heap.into());
+    a.i64_lt_u();
+    a.i32_and();
+    a.i32_or();
+    a.if_void();
+    a.ret();
+    a.end();
+    a.local_get(0);
+    a.trap_unless_u32();
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_const(HEADER);
+    a.i32_sub();
+    a.local_set(2);
+
+    let trap_if = |a: &mut WasmAsm| {
+        a.if_void();
+        a.unreachable();
+        a.end();
+    };
+    a.local_get(2);
+    a.i32_const(heap as i32);
+    a.i32_lt_u();
+    a.local_get(1);
+    a.global_get(HEAP_END);
+    a.i32_ge_u();
+    a.i32_or();
+    a.local_get(2);
+    a.i32_const(heap as i32);
+    a.i32_sub();
+    a.i32_const(HEADER - 1);
+    a.i32_and();
+    a.i32_or();
+    trap_if(&mut a);
+    load(&mut a, 2, STATE);
+    a.i32_const(LIVE_HOST);
+    a.i32_ne();
+    trap_if(&mut a);
+    load(&mut a, 2, PREVIOUS);
+    a.i32_load(NEXT);
+    a.local_get(2);
+    a.i32_ne();
+    trap_if(&mut a);
+    a.local_get(1);
+    a.call(free);
+    a.finish(&[VAL_I32, VAL_I32])
 }
 
 /// `(container: i64) -> ()` for a `Vec` or a `StrBuf`: `[data: i32, ..]`, where the block of the data

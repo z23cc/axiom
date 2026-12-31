@@ -4,7 +4,10 @@ import { execFileSync } from 'node:child_process';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-/** Copies `text` into the memory of the client. Returns the `str` for its functions. */
+/**
+ * Copies `text` into the memory of the client. Returns the `str` for its functions. It stays there
+ * until `freeStr`, also if the function that takes it throws.
+ */
 export function writeStr(exports, text) {
   const bytes = encoder.encode(text);
   const str = exports.axiom_str_alloc(bytes.length);
@@ -16,6 +19,11 @@ export function writeStr(exports, text) {
 export function readStr(exports, str) {
   const length = exports.axiom_str_byte_len(str);
   return decoder.decode(new Uint8Array(exports.memory.buffer, exports.axiom_str_ptr(str), length));
+}
+
+/** Frees a `str` from `writeStr` or the result of a function of the client. Throws for any other. */
+export function freeStr(exports, str) {
+  exports.axiom_str_free(str);
 }
 
 function writeF64(value) {

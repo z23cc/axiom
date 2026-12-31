@@ -83,8 +83,8 @@ pub fn emit_wasm_module(m_in: &Module, rpc: &RpcImports) -> Result<WasmBuildResu
 }
 
 /// Compile an Axiom module to standalone WebAssembly 1.0 with full UTF-8 linear-memory
-/// string ABI exports (`axiom_alloc`, `axiom_str_alloc`, `axiom_str_ptr`, `axiom_str_byte_len`),
-/// exporting both scalar functions and functions with `str` parameters or return values.
+/// string ABI exports (`axiom_alloc`, `axiom_str_alloc`, `axiom_str_free`, `axiom_str_ptr`,
+/// `axiom_str_byte_len`), exporting both scalar functions and functions with `str` parameters or return values.
 pub fn emit_wasm_module_with_str_abi(
     m_in: &Module,
     rpc: &RpcImports,
@@ -99,7 +99,8 @@ pub fn emit_wasi_module(m_in: &Module) -> Result<WasmBuildResult, String> {
 }
 
 /// Minimal zero-dependency JS helper for passing UTF-8 strings to/from a WASM module
-/// compiled with `emit_wasm_module_with_str_abi`.
+/// compiled with `emit_wasm_module_with_str_abi`. A handle from `writeAxiomStr` or from an export
+/// keeps its memory until `exports.axiom_str_free(handle)`.
 pub fn wasm_js_string_bridge_snippet() -> &'static str {
     r#"const __axEnc = new TextEncoder();
 const __axDec = new TextDecoder();
@@ -349,11 +350,21 @@ fn emit_wasm_module_impl(
                     ]
                     .map(|helper| rt_helpers.require(helper, &mut mem_pool))
                 });
-                let str_copy = (boundary.is_some() && export_str_abi).then(|| {
-                    let copy = rt_helpers.require(RtHelper::StrCopy, &mut mem_pool);
-                    (copy, mem_pool.heap_base())
+                let host_texts = boundary.filter(|_| export_str_abi).map(|[from_host, ..]| {
+                    let [copy, free] = [RtHelper::StrCopy, RtHelper::Free]
+                        .map(|helper| rt_helpers.require(helper, &mut mem_pool));
+                    let heap = mem_pool.heap_base();
+                    let free_body = memory::emit_host_str_free(heap, from_host, free);
+                    ((copy, heap), free_body)
                 });
                 rt_helpers.emit_into(&mut types, &mut fn_type_indices, &mut code_bodies);
+                let str_copy = host_texts.map(|(copy, free_body)| {
+                    let free_idx = import_count + code_bodies.len() as u32;
+                    fn_type_indices.push(type_index(&mut types, (vec![VAL_I64], Vec::new())));
+                    code_bodies.push(free_body);
+                    abi_exports.push(("axiom_str_free", free_idx));
+                    copy
+                });
                 if is_wasi {
                     let entry = fn_indices
                         .get(print::PRINT_MAIN)
