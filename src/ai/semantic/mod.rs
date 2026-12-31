@@ -3,6 +3,7 @@
 //! implementation assumptions with Transaction::observe.
 
 mod checkpoint;
+mod holes;
 pub mod protocol;
 mod reads;
 #[cfg(unix)]
@@ -29,6 +30,7 @@ pub struct Workspace {
 struct Head {
     snapshot: Snapshot,
     cache: Arc<IncrementalDb>,
+    barriers: holes::Barriers,
 }
 
 type Files = BTreeMap<String, String>;
@@ -50,6 +52,7 @@ pub struct Transaction {
     base: Head,
     reads: BTreeSet<String>,
     writes: BTreeSet<String>,
+    fills: BTreeMap<String, BTreeSet<String>>,
     operations: Vec<Edit>,
     draft: Option<Draft>,
 }
@@ -137,6 +140,7 @@ impl Workspace {
             head: Mutex::new(Head {
                 snapshot,
                 cache: Arc::new(cache),
+                barriers: Default::default(),
             }),
         })
     }
@@ -155,6 +159,7 @@ impl Workspace {
             base: self.head.lock().expect("workspace lock poisoned").clone(),
             reads: BTreeSet::new(),
             writes: BTreeSet::new(),
+            fills: BTreeMap::new(),
             operations: Vec::new(),
             draft: None,
         }
@@ -246,7 +251,9 @@ impl Transaction {
             return Ok(None);
         }
         for symbol in self.writes.union(&self.reads) {
-            if current.snapshot.version(symbol) != self.base.snapshot.version(symbol) {
+            if current.snapshot.version(symbol) != self.base.snapshot.version(symbol)
+                && (self.reads.contains(symbol) || !self.independent_fills(current, symbol))
+            {
                 return Err(CommitError::Conflict {
                     symbol: symbol.clone(),
                 });
@@ -278,6 +285,7 @@ impl Transaction {
         Ok(Head {
             snapshot,
             cache: draft.cache,
+            barriers: self.next_barriers(current),
         })
     }
 
@@ -349,6 +357,7 @@ impl Transaction {
             .as_ref()
             .map_or(self.base.cache.as_ref(), |draft| &draft.cache);
         let draft = validated(self.base.snapshot.entry(), self.files(), cache, &edits)?;
+        self.record_fills(&writes, &edits, &draft);
         self.writes.extend(writes);
         self.operations.extend(edits);
         self.draft = Some(draft);

@@ -338,7 +338,7 @@ use the returned `head_revision` and `digest` as the two commit guards.
 A changed head requires testing a new candidate. The service still permits
 ordinary commits without tests.
 
-The default service rejects execution with `tests_disabled`. A worker
+After initialization the default service rejects execution with `tests_disabled`. A worker
 error yields `test_error`. Preview errors have the same meaning as for
 `preview`.
 
@@ -448,7 +448,32 @@ compares the versions of all written and explicitly observed functions with
 the starting snapshot. It replays compatible edits against the latest text
 and rechecks the combination outside the publication lock. A new head that
 wins that race forces another comparison. Readers see the entire old or new
-revision. Two edits to different holes of one function still conflict.
+revision.
+
+### Fill different holes in one function
+
+Two agents can fill distinct, uniquely named holes in the same function.
+For example, send these lines to a fresh server.
+
+```jsonl
+{"op":"open","source":"module demo\nfn sum() -> u64 { let x: u64 = ?left; let y: u64 = ?right; x + y }"}
+{"op":"begin","session":"a"}
+{"op":"begin","session":"b"}
+{"op":"patch","session":"a","kind":"fill_hole","fn_name":"sum","hole_id":"left","code":"10"}
+{"op":"patch","session":"b","kind":"fill_hole","fn_name":"sum","hole_id":"right","code":"20"}
+{"op":"commit","session":"a"}
+{"op":"commit","session":"b"}
+{"op":"head","name":"sum"}
+```
+
+Both fills are present at revision 2. Replay rechecks the combined
+program. The same hole cannot be claimed twice. A whole-body replacement
+blocks older fills even when it writes the original text. Wildcards,
+ordinal IDs such as `hole_1`, ambiguous targets and explicit observations
+retain function-level conflict checks. Observers see the function version
+advance on each publication.
+
+### Pin assumptions across functions
 
 For example, if lowering one fee relies on another fee staying positive,
 observe the other fee function before submitting. If it delegates to a
