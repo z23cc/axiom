@@ -42,7 +42,7 @@ impl InferredClause {
         if self.z3_proven {
             "Z3 proven"
         } else {
-            "assumed: the callers in this project meet it, other projects were not searched"
+            "assumed: every caller in these files meets it; only --write searches the project, and nothing searches other projects"
         }
     }
 }

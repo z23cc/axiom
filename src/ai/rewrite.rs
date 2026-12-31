@@ -803,7 +803,7 @@ fn unmet_in_callers(
         let Some(name) = words.find(|word| stronger.contains(*word)) else {
             continue;
         };
-        let refuse = |why: &str| {
+        let refuse = |name: &str, why: &str| {
             let file = file.display();
             Err(format!(
                 "`{name}` would get a precondition, and {why} '{file}'"
@@ -812,18 +812,21 @@ fn unmet_in_callers(
         const BROKEN: &str = "nobody can check the calls in the broken file";
         // Nobody knows what a file with an error imports.
         let (Ok(before), Ok(after)) = (load_workspace(&file), sources.load(&file)) else {
-            return refuse(BROKEN);
+            return refuse(name, BROKEN);
         };
         // An import can come through another file.
         if !before.files.values().any(|(file, _, _)| file == path) {
             continue;
         }
         if check_module(&after.merged).has_errors() {
-            return refuse(BROKEN);
+            return refuse(name, BROKEN);
         }
-        let stronger = evidence::strengthened(&before.merged, &after.merged);
-        if !evidence::unmet_preconditions(&after.merged, &stronger).is_empty() {
-            return refuse("no proof shows that it holds for the calls in");
+        let joined = evidence::strengthened(&before.merged, &after.merged);
+        let unmet = evidence::unmet_preconditions(&after.merged, &joined);
+        if let Some(unmet) = unmet.first() {
+            let is_own = |own: &&String| unmet == *own || unmet.ends_with(&format!("__{own}"));
+            let name = stronger.iter().find(is_own).unwrap_or(unmet);
+            return refuse(name, "no proof shows that it holds for the calls in");
         }
     }
     Ok(())

@@ -5,6 +5,7 @@ use crate::acp::FullCheckReport;
 use crate::ai::program::Loaded;
 use crate::ai::synth::fn_has_hole;
 use crate::ast::*;
+use crate::check::{check_module, BUILT_IN_EFFECTS};
 use crate::fmt;
 use crate::frontend::namespaces::item_name;
 use crate::fuzzer::FuzzReport;
@@ -154,6 +155,23 @@ pub(crate) fn check_function(module: &Module, fn_name: &str) -> VerifyStatus {
         .map_or(VerifyStatus::Unchecked, |v| v.status)
 }
 
+/// Whether `test` and all that it calls use nothing but tables. Then each run does the same, and
+/// leaves nothing behind.
+fn has_no_effect(module: &Module, test: &TestDef) -> bool {
+    let tables = module.items.iter().filter_map(|item| match item {
+        Item::Table(t) if !BUILT_IN_EFFECTS.contains(&t.name.as_str()) => Some(t.name.clone()),
+        _ => None,
+    });
+    // A function must declare its effects, and this one declares none.
+    let name = format!("test::{}", test.name);
+    let mut body = FnDef::of_body(name, &module.name, test.body.clone(), test.span);
+    body.uses = tables.collect();
+    let mut probe = module.clone();
+    probe.items.push(Item::Fn(body));
+    let found = check_module(&probe).diagnostics;
+    !found.iter().any(|d| d.code == "UNDECLARED_EFFECT")
+}
+
 /// The functions of `strengthened`, which have a new precondition in `module`, that a caller is not
 /// proven to call correctly.
 pub(crate) fn unmet_preconditions(
@@ -184,7 +202,10 @@ pub(crate) fn unmet_preconditions(
             let met = called.is_empty()
                 || match item {
                     Item::Fn(f) => check_function(module, &f.name) == VerifyStatus::Proven,
-                    Item::Test(test) => Interpreter::new(module, 42).run_test(test).is_ok(),
+                    Item::Test(test) => {
+                        has_no_effect(module, test)
+                            && Interpreter::new(module, 42).run_test(test).is_ok()
+                    }
                     _ => false,
                 };
             if !met {
