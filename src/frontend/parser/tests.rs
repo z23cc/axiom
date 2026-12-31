@@ -5,7 +5,14 @@ mod function_types;
 #[test]
 fn a_fixed_array_of_any_element_type_survives_printing() {
     for elem in [
-        "T", "P", "u64", "Vec<u64>", "Map<str, u64>", "Boxed<T>", "(u64, T)", "[T; 3]",
+        "T",
+        "P",
+        "u64",
+        "Vec<u64>",
+        "Map<str, u64>",
+        "Boxed<T>",
+        "(u64, T)",
+        "[T; 3]",
     ] {
         let source = format!(
             "module arrays

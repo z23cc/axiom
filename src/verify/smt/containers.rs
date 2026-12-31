@@ -613,13 +613,18 @@ impl SmtBuilder<'_> {
         }
     }
 
-    fn vec_sum(&mut self, arr: &str, len: &str, elem_ty: &TypeExpr, state: &mut SymState) -> SymVal {
+    fn vec_sum(
+        &mut self,
+        arr: &str,
+        len: &str,
+        elem_ty: &TypeExpr,
+        state: &mut SymState,
+    ) -> SymVal {
         const MAX_TERMS: usize = 16;
         let bound = stmt::known_vec_len(len, state, &self.symbols);
         let Some(bound) = bound.filter(|b| b.max <= MAX_TERMS) else {
-            return self.untracked(|this| {
-                this.fresh_val_for_type("sum", elem_ty, &mut state.assumptions)
-            });
+            return self
+                .untracked(|this| this.fresh_val_for_type("sum", elem_ty, &mut state.assumptions));
         };
         let mut terms = Vec::with_capacity(bound.max);
         for i in 0..bound.max {

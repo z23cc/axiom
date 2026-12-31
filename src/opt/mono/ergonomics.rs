@@ -1722,7 +1722,13 @@ fn lower_ergo_block(
                     out.extend(hoist);
                     out.push(stmt);
                     out.extend(pushes);
-                    group(&mut out, from, Group::Statement, s, locals.known(&lookup(&locals.vars)));
+                    group(
+                        &mut out,
+                        from,
+                        Group::Statement,
+                        s,
+                        locals.known(&lookup(&locals.vars)),
+                    );
                     continue;
                 }
                 let known = ty.clone().or_else(|| locals.ty_of(value));
@@ -1795,7 +1801,13 @@ fn lower_ergo_block(
                         expr: method_call(base, "set", [idx_expr, new_val], s),
                         span: s,
                     });
-                    group(&mut out, from, Group::Statement, s, locals.known(&lookup(&locals.vars)));
+                    group(
+                        &mut out,
+                        from,
+                        Group::Statement,
+                        s,
+                        locals.known(&lookup(&locals.vars)),
+                    );
                     continue;
                 }
                 out.extend(hoist);
@@ -1908,7 +1920,13 @@ fn lower_ergo_block(
                     },
                     span: s,
                 });
-                group(&mut out, from, Group::For, s, locals.known(&lookup(&locals.vars)));
+                group(
+                    &mut out,
+                    from,
+                    Group::For,
+                    s,
+                    locals.known(&lookup(&locals.vars)),
+                );
             }
             Stmt::ForRange {
                 var,
@@ -2007,7 +2025,13 @@ fn lower_ergo_block(
         }
         let from = out.len();
         out.extend(hoist);
-        group(&mut out, from, Group::Tail, span, locals.known(&lookup(&locals.vars)));
+        group(
+            &mut out,
+            from,
+            Group::Tail,
+            span,
+            locals.known(&lookup(&locals.vars)),
+        );
     }
     blk.stmts = out;
 }

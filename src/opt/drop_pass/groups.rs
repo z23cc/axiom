@@ -212,8 +212,7 @@ fn can_outlive(stmts: &[Stmt], variables: bool, known: Known) -> bool {
         Stmt::Let { ty, value, .. } => {
             marker(stmt).is_some()
                 || has_no_temp(value)
-                    && (!variables
-                        || ty.as_ref().map_or_else(|| gives_number(value), is_number))
+                    && (!variables || ty.as_ref().map_or_else(|| gives_number(value), is_number))
         }
         Stmt::ExprStmt { expr, .. } => has_no_temp(expr),
         Stmt::Assign {

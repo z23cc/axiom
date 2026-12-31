@@ -16,7 +16,9 @@ mod views;
 
 pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
-pub(super) use groups::{group, group_statement_parts, group_untyped, marker, run_before, Group, Known};
+pub(super) use groups::{
+    group, group_statement_parts, group_untyped, marker, run_before, Group, Known,
+};
 pub(crate) use release::is_release_work;
 
 /// Loop snapshots own their backing storage but only borrow custom Drop elements.
