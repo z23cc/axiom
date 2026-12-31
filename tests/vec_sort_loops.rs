@@ -171,6 +171,119 @@ fn shrinking_through_an_alias_keeps_the_length_and_read_check_in_the_loop() {
 }
 
 #[test]
+fn checked_pivot_proves_partition_reads_and_writes_through_loop_exit() {
+    let f = partition("lo + 1 < hi", "let pivot: u64 = v.get(bound);", "", 1);
+    assert_eq!(
+        partition_reads(&f),
+        [false, true, true, true],
+        "{}",
+        f.dump()
+    );
+    let writes: Vec<_> = f
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst.op {
+            SsaOp::VecSet { unchecked, .. } => Some(unchecked),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, [true; 4], "{}", f.dump());
+}
+
+#[test]
+fn partition_needs_a_dominating_pivot_and_stable_length() {
+    for (pivot, resize) in [
+        ("let pivot: u64 = v.get(bound);", "v.pop();"),
+        (
+            "let pivot: u64 = v.get(bound); let mut other = w;",
+            "other.pop();",
+        ),
+        (
+            "let mut pivot: u64 = 0; if choose { pivot = v.get(bound); }",
+            "",
+        ),
+    ] {
+        let f = partition("lo + 1 < hi", pivot, resize, 1);
+        assert_eq!(partition_reads(&f), [false; 4], "{}", f.dump());
+    }
+}
+
+#[test]
+fn partition_index_that_can_overtake_the_scan_stays_checked() {
+    let f = partition("lo + 1 < hi", "let pivot: u64 = v.get(bound);", "", 2);
+    // Only the scan at j can still use the pivot bound.
+    assert!(
+        matches!(partition_reads(&f).as_slice(), [false, _, false, false]),
+        "{}",
+        f.dump()
+    );
+}
+
+#[test]
+fn zero_trip_partition_keeps_the_exit_read_checked_without_an_initial_bound() {
+    // The pivot can be valid while lo is already past the end of v.
+    let f = partition("choose", "let pivot: u64 = v.get(bound);", "", 1);
+    let exit = f
+        .blocks
+        .iter()
+        .find_map(|bb| match bb.term {
+            Terminator::Branch { else_bb, .. } if !bb.phis.is_empty() => Some(&f.blocks[else_bb]),
+            _ => None,
+        })
+        .expect("partition loop exit");
+    assert!(
+        exit.insts.iter().any(|inst| matches!(
+            inst.op,
+            SsaOp::VecGet {
+                unchecked: false,
+                ..
+            }
+        )),
+        "{}",
+        f.dump()
+    );
+}
+
+fn partition(guard: &str, pivot: &str, resize: &str, step: u64) -> SsaFn {
+    optimized(&format!(
+        "fn partition(mut v: Vec<u64>, lo: u64, hi: u64, choose: bool, w: Vec<u64>) {{
+            if {guard} {{
+                let bound: u64 = hi - 1;
+                {pivot}
+                let mut i: u64 = lo;
+                let mut j: u64 = lo;
+                while j < bound {{
+                    {resize}
+                    let x: u64 = v.get(j);
+                    if x < pivot {{
+                        let y: u64 = v.get(i);
+                        v.set(i, x);
+                        v.set(j, y);
+                        i = i + {step};
+                    }}
+                    j = j + 1;
+                }}
+                let last: u64 = v.get(i);
+                v.set(i, pivot);
+                v.set(bound, last);
+            }}
+        }}"
+    ))
+}
+
+fn partition_reads(f: &SsaFn) -> Vec<bool> {
+    f.blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst.op {
+            SsaOp::VecGet { unchecked, .. } => Some(unchecked),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
 fn ordinary_push_preserves_every_element_through_growth() {
     engines::runs(
         "module growth

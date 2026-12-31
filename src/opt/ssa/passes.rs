@@ -1,7 +1,7 @@
 use super::alias::{vec_use, VecAliases, VecUse};
 use super::*;
 
-type NaturalLoop = (BlockId, BlockId, BTreeSet<BlockId>);
+pub(super) type NaturalLoop = (BlockId, BlockId, BTreeSet<BlockId>);
 
 /// The value `n` has once it is held in a register of type `ty`.
 pub(super) fn wrap_int(ty: &SsaType, n: i128) -> i128 {
@@ -668,7 +668,7 @@ impl SsaFn {
 
     fn run_ssa_bounds_elision(&mut self, loops: &[NaturalLoop], defs: &[Option<(BlockId, usize)>]) {
         let mut aliases = None;
-        for &(_preheader, header, ref loop_blocks) in loops {
+        for natural_loop @ &(_, header, ref loop_blocks) in loops {
             let definition = |v: &ValueId| {
                 let (bb, idx) = defs[*v]?;
                 Some(&self.blocks[bb].insts[idx].op)
@@ -698,6 +698,9 @@ impl SsaFn {
                 ..
             }) = definition(len)
             else {
+                if self.is_full_ssa {
+                    self.elide_relational_checks(natural_loop, defs);
+                }
                 continue;
             };
             // The true edge proves the unsigned index in range on each

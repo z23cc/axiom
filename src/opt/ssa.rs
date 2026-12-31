@@ -37,6 +37,7 @@ mod normalize;
 mod passes;
 mod ranges;
 mod reconstruct;
+mod relations;
 pub mod simd;
 
 pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
