@@ -123,3 +123,50 @@ fn signed_and_non_power_divisors_do_not_use_the_mask_law() {
         assert_eq!(bad.counterexample.unwrap().fault, "postcondition_violated");
     }
 }
+
+#[test]
+fn quotient_by_a_shifted_one_is_a_logical_shift_for_unsigned_words() {
+    check(
+        "fn word(x: u64, k: u64) -> u64
+         ensures |r| { r == (x >> k) } { x / (1 << k) }",
+        VerifyStatus::Proven,
+    );
+    check(
+        "fn word(x: u64, k: u64) -> u64
+         ensures |r| { r == ((x % 2) >> k) } { (x % 2) / (1 << k) }",
+        VerifyStatus::Proven,
+    );
+    for k in [0, 4, 63, 64, 65, u64::MAX] {
+        check(
+            &format!(
+                "fn word(x: u64, k: u64) -> u64
+             requires {{ k == {k}, x == 18446744073709551615 }}
+             ensures |r| {{ r == {} }} {{ x / (1 << k) }}",
+                u64::MAX >> (k & 63)
+            ),
+            VerifyStatus::Proven,
+        );
+    }
+}
+
+#[test]
+fn quotient_shift_preserves_faults_and_rejects_invalid_identities() {
+    for f in [
+        "fn word(x: u64, k: u64) -> u64
+         requires { x == 1, k == 4 }
+         ensures |r| { r == 1 } { (x % 2) / (1 << k) }",
+        "fn word(x: u64, k: u64) -> u64
+         requires { x == 3, k == 0 }
+         ensures |r| { r == x } { x / (3 << k) }",
+        "fn word(x: i64) -> i64 requires { x == -3 }
+         ensures |r| { r == -2 } { x / (1 << 1) }",
+    ] {
+        check(f, VerifyStatus::ProofFailed);
+    }
+    let bad = check(
+        "fn word(x: u64, k: u64) -> u64
+         ensures |r| { r <= x } { x / (2 << k) }",
+        VerifyStatus::ProofFailed,
+    );
+    assert!(bad.counterexample.unwrap().fault.starts_with("div_by_zero"));
+}

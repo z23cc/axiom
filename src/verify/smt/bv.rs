@@ -49,7 +49,7 @@ struct Encoder<'a> {
 impl Encoder<'_> {
     // Recognize only the two exact encodings of 1u64 << k. An unmasked
     // bvshl, or a different base, could yield zero or a non-power of two.
-    fn shift_mask(&self, divisor: &str) -> Option<String> {
+    fn power_exponent(&self, divisor: &str) -> Option<Int> {
         let term = self
             .ints
             .get(divisor)
@@ -59,7 +59,13 @@ impl Encoder<'_> {
             return None;
         };
         match parts(value)?.as_slice() {
-            ["*", "1", factor] if factor.parse::<u64>().ok()?.is_power_of_two() => {}
+            ["*", "1", factor] => {
+                let factor = factor.parse::<u64>().ok()?;
+                factor.is_power_of_two().then(|| Int {
+                    term: format!("(_ bv{} 7)", factor.trailing_zeros()),
+                    width: 7,
+                })
+            }
             ["bv2int", bits] => {
                 let ["bvshl", "((_ int2bv 64) 1)", count] = *parts(bits)?.as_slice() else {
                     return None;
@@ -70,11 +76,10 @@ impl Encoder<'_> {
                 if !matches!(parts(masked)?.as_slice(), ["mod", _, "64"]) {
                     return None;
                 }
+                self.int(masked)
             }
-            _ => return None,
+            _ => None,
         }
-        let power = self.int(divisor)?.resize(64);
-        Some(format!("(bvsub {power} (_ bv1 64))"))
     }
 
     fn int(&self, term: &str) -> Option<Int> {
@@ -121,11 +126,23 @@ impl Encoder<'_> {
                     64,
                 ))
             }
-            ["mod", x, k] if k.starts_with('(') || self.ints.contains_key(k) => {
+            [op @ ("mod" | "div"), x, k] if k.starts_with('(') || self.ints.contains_key(k) => {
+                let exponent = self.power_exponent(k)?;
+                let x = self.int(x)?;
+                if *op == "div" {
+                    // SMT div floors for positive divisors. Keep the sign of x and
+                    // all six shift bits even if x itself is a narrow remainder.
+                    let width = x.width.max(exponent.width);
+                    return Some(Int {
+                        term: format!("(bvashr {} {})", x.resize(width), exponent.resize(width)),
+                        width,
+                    });
+                }
                 // A divisor of 2^64 gives the same Euclidean remainder
                 // before and after taking the low word, even for negative x.
-                let mask = self.shift_mask(k)?;
-                let word = self.int(x)?.resize(64);
+                let power = format!("(bvshl (_ bv1 64) {})", exponent.resize(64));
+                let mask = format!("(bvsub {power} (_ bv1 64))");
+                let word = x.resize(64);
                 Some(Int::unsigned(&format!("(bvand {word} {mask})"), 64))
             }
             [op @ ("mod" | "div"), x, k] => {
