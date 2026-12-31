@@ -22,6 +22,7 @@ pub struct LoadedWorkspace {
 /// Why a workspace has no module, and where. `message` alone is complete.
 #[derive(Debug, Clone)]
 pub struct LoadError {
+    pub code: &'static str,
     pub message: String,
     pub file: Option<PathBuf>,
     pub span: Span,
@@ -36,6 +37,7 @@ impl From<LoadError> for String {
 impl From<String> for LoadError {
     fn from(message: String) -> Self {
         LoadError {
+            code: "LOAD_ERROR",
             message,
             file: None,
             span: Span::default(),
@@ -341,6 +343,7 @@ impl<'a> Loader<'a> {
             return Ok(name.clone());
         }
         let at = |message: String, span: Span| LoadError {
+            code: "LOAD_ERROR",
             message,
             file: Some(canon.clone()),
             span,
@@ -356,10 +359,12 @@ impl<'a> Loader<'a> {
                 format!("in '{}' ", fpath.display())
             };
             let (line, col) = (e.span.line, e.span.col);
-            at(
-                format!("parse error {place}at {line}:{col}: {}", e.message),
-                e.span,
-            )
+            LoadError {
+                code: "PARSE_ERROR",
+                message: format!("parse error {place}at {line}:{col}: {}", e.message),
+                file: Some(canon.clone()),
+                span: e.span,
+            }
         })?;
         // Checking the standard library file directly must use the same intrinsic
         // boundary as an import. The declared name alone grants no privileges.

@@ -51,8 +51,13 @@ def check(result):
         report = json.loads(result.stdout)
     except ValueError:
         return {"error": f"missing check JSON (exit {result.returncode})"}
+    if report.get("status") == "FRONTEND_ERROR":
+        error = report["tier0_diagnostics"][0]
+        return {"compile": False, "error": "parse error" if error["code"] == "PARSE_ERROR" else error["message"]}
+    if report.get("status") not in {"OK", "HAS_HOLES", "TIER0_ERROR", "PROOF_FAILED", "FALLBACK_SIM"}:
+        return {"error": "unexpected check status"}
     diagnostics = report["tier0_diagnostics"]
-    row = {"compile": report["status"] != "TIER0_ERROR" and not report["typed_holes"],
+    row = {"compile": report["status"] in {"OK", "PROOF_FAILED", "FALLBACK_SIM"} and not report["typed_holes"],
            "purity_violations": sum(d["code"] in PURITY for d in diagnostics),
            "diagnostics": [d["code"] for d in diagnostics]}
     for item in report["tier1_verifications"]:

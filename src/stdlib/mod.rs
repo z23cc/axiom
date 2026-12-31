@@ -777,9 +777,6 @@ fn collect_pattern_refs(pattern: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Variant { typestate, .. } => {
             collect_named_ref(typestate, out);
         }
-        Pattern::Bind(name) if shorthand::enum_of(name).is_some() => {
-            out.insert(shorthand_ref(name));
-        }
         Pattern::Tuple(patterns) | Pattern::Or(patterns) => {
             for pattern in patterns {
                 collect_pattern_refs(pattern, out);

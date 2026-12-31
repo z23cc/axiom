@@ -70,6 +70,22 @@ class SummarizeTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_frontend_and_unknown_status_skip_both_engines(self):
+        task = {"ensures": "r == x", "cases": [[1, 2, 1]]}
+        for status, exit_code, compiled, error in (
+            ("FRONTEND_ERROR", 1, False, "parse error"),
+            ("FUTURE_STATUS", 0, None, "unexpected check status"),
+        ):
+            with self.subTest(status=status), patch.object(driver, "invoke") as invoke:
+                report = {"status": status, "typed_holes": [], "tier1_verifications": [],
+                          "tier0_diagnostics": [{"code": "PARSE_ERROR"}] if exit_code else []}
+                invoke.return_value = CompletedProcess("check", exit_code, json.dumps(report), "")
+                row = driver.replay("axiom", task, "x")
+                invoke.assert_called_once()
+                self.assertEqual(invoke.call_args.args[2:], ("check", "sample.ax", "--json"))
+                self.assertIs(row.get("compile"), compiled)
+                self.assertEqual(row["error"], error)
+
     def test_custom_harness_runs_both_engines_even_after_failed_proof(self):
         task = {
             "setup": "struct Bucket { tokens: u64 }",

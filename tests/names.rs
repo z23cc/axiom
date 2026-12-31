@@ -163,8 +163,8 @@ fn names_that_do_not_meet_are_no_duplicates() {
         (
             "module m
              enum Option { A, B }
-             fn main() -> u64 { let o = Option.A; match o { A => 1, B => 2 } }",
-            "1",
+             fn main() -> u64 { let o = Option.B; match o { Option.A => 1, Option.B => 2 } }",
+            "2",
         ),
         (
             "module m

@@ -3,13 +3,17 @@
 
 use crate::ast::{Module, Span};
 use crate::lexer::{tokenize, Token, TokenKind};
-use crate::parser::{parse_module, ParseError};
+use crate::parser::{parse_module, parse_with_tokens, ParseError};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// The comments of `src` in order, without the spaces at the end of their lines.
 pub fn comments(src: &str) -> Result<Vec<String>, ParseError> {
-    Ok(pieces(src)?
+    let tokens = tokenize(src).map_err(|e| ParseError {
+        message: e.message,
+        span: e.span,
+    })?;
+    Ok(pieces(src, tokens)?
         .into_iter()
         .filter(|p| p.token.is_none())
         .map(|p| normal_comment(p.text))
@@ -156,11 +160,7 @@ impl Piece<'_> {
     }
 }
 
-fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
-    let tokens = tokenize(src).map_err(|e| ParseError {
-        message: e.message,
-        span: e.span,
-    })?;
+fn pieces(src: &str, tokens: Vec<Token>) -> Result<Vec<Piece<'_>>, ParseError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;
     for Token { kind, span } in tokens {
@@ -208,8 +208,8 @@ fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
 
 /// `src` with one style of indentation, spacing and blank lines. Line breaks stay where they are.
 pub fn format_source(src: &str) -> Result<String, ParseError> {
-    let module = parse_module(src)?;
-    let pieces = pieces(src)?;
+    let (module, tokens) = parse_with_tokens(src)?;
+    let pieces = pieces(src, tokens)?;
     let mut out = String::with_capacity(src.len());
     // The indentation of the line that has the bracket, for each open bracket.
     let mut open: Vec<(usize, bool)> = Vec::new();

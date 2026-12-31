@@ -1,0 +1,74 @@
+mod support;
+
+use serde_json::Value;
+
+fn check(source: &str, exit: i32) -> Value {
+    let (out, _) = support::cli(source, &["check", "--json"], exit);
+    serde_json::from_str(&out).unwrap()
+}
+
+#[test]
+fn a_bare_door_variant_is_a_parse_error() {
+    for name in ["Shut", "Shutt"] {
+        let source = format!(
+            "module m
+enum Door {{ Open, Shut, Ajar }}
+fn main() -> u64 {{
+    match Door.Ajar {{ Door.Open => 1, {name} => 2 }}
+}}"
+        );
+        let report = check(&source, 1);
+        assert_eq!(report["status"], "FRONTEND_ERROR", "{report}");
+        let error = &report["tier0_diagnostics"][0];
+        assert_eq!(error["code"], "PARSE_ERROR", "{report}");
+        assert_eq!(error["file"], "main.ax");
+        assert_eq!(error["line"], 4);
+        assert!(error["col"].as_u64().is_some_and(|col| col > 0), "{error}");
+    }
+}
+
+#[test]
+fn a_local_none_does_not_make_an_option_match_exhaustive() {
+    let source = "module m
+fn main() -> u64 { let None=2; match Some(5){None=>0} }";
+    let report = check(source, 2);
+    assert!(
+        report["tier0_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "MATCH_NON_EXHAUSTIVE"),
+        "{report}"
+    );
+}
+
+#[test]
+fn type_arguments_can_end_immediately_before_assignment() {
+    for body in [
+        "let xs: Vec<u64>= [1]; xs.len()",
+        "let rows: Vec<Vec<u64>>= [[1]]; rows.len()",
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        assert_eq!(check(&source, 0)["status"], "OK");
+        let text = axiom::fmt::format_source(&source).unwrap();
+        assert!(text.contains("> = ["), "{text}");
+        assert_eq!(axiom::fmt::format_source(&text).unwrap(), text);
+    }
+}
+
+#[test]
+fn greater_or_equal_remains_a_comparison() {
+    let source = "module m\nfn main() -> u64 { if 5 >= 2 { 1 } else { 0 } }";
+    assert_eq!(check(source, 0)["status"], "OK");
+}
+
+#[test]
+fn comparisons_survive_speculative_type_parsing() {
+    let source = "module m
+fn f(x: bool, y: bool) -> u64 { if x && y { 1 } else { 0 } }
+fn main() -> u64 {
+    let N = 1; let b = 2; let c = 3; let d = 3;
+    f(N < b, c >= d)
+}";
+    assert_eq!(check(source, 0)["status"], "OK");
+}

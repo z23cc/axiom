@@ -252,12 +252,19 @@ fn main() -> u64 {
 }
 
 #[test]
-fn bare_some_still_binds_a_name_on_a_number() {
-    check_and_run(
-        r#"module binding
-fn main() -> u64 { match 41 { Some => Some + 1, } }
-"#,
-    );
+fn bare_constructors_do_not_bind_numbers() {
+    for pattern in ["Some", "None", "Ok", "Err", "(None, None)"] {
+        let value = if pattern.starts_with('(') {
+            "(1, 2)"
+        } else {
+            "42"
+        };
+        refused(
+            &format!("fn main() -> u64 {{ match {value} {{ {pattern} => 1 }} }}"),
+            "TYPE_MISMATCH",
+            "pattern",
+        );
+    }
 }
 
 #[test]
@@ -677,13 +684,10 @@ fn shorthand_errors_preserve_other_errors_on_the_same_line_without_duplicates() 
 }
 
 #[test]
-fn none_binds_a_number_but_matches_a_variant_on_an_option() {
-    for expr in [
-        "match 42 { None => None }",
-        "match Some(1) { None => 1, _ => 42 }",
-    ] {
-        check_and_run_with_wasm(&format!("module binding\nfn main() -> u64 {{ {expr} }}"));
-    }
+fn none_matches_a_variant_on_an_option() {
+    check_and_run_with_wasm(
+        "module binding\nfn main() -> u64 { match Some(1) { None => 1, _ => 42 } }",
+    );
 }
 
 #[test]

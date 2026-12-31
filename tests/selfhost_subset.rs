@@ -626,11 +626,14 @@ fn stage0_disagrees(source: &str, count: usize) -> Option<String> {
     fs::write(dir.join("t.ax"), source).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
     command.args(["check", "t.ax", "--json"]);
-    let (_, out, err) = process::run(command, &dir);
+    let (status, out, err) = process::run(command, &dir);
     let report: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
     let verdicts = report["tier1_verifications"].as_array().unwrap();
     let of = |status: &str| verdicts.iter().filter(|v| v["status"] == status).count();
-    let agrees = of("PROVEN") >= count && of("PROVEN") + of("UNCHECKED") == verdicts.len();
+    let agrees = status.success()
+        && report["status"] == "OK"
+        && of("PROVEN") >= count
+        && of("PROVEN") + of("UNCHECKED") == verdicts.len();
     (!agrees).then(|| format!("Stage-0 does not prove what stage 1 did:\n{source}\n{out}"))
 }
 

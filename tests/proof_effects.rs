@@ -565,7 +565,8 @@ fn checker_rejects_builtin_collisions_and_impure_memoization() {
         ),
         (
             "effect E { fn op() -> u64; }
-             fn c(x: u64) -> u64 { match x { E => E } }",
+             enum S { A { value: u64 } }
+             fn c(x: S) -> u64 { match x { S.A(E) => E.value } }",
             Some("RESERVED_SYMBOL"),
         ),
         (

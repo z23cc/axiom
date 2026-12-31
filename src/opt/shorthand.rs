@@ -39,9 +39,9 @@ pub(crate) fn enum_of(name: &str) -> Option<&'static str> {
 }
 
 /// The pattern `name(bind)` for a shorthand `name`. Only `desugar` finds its type.
-pub(crate) fn pattern(name: String, bind: Option<String>) -> Pattern {
+pub(crate) fn pattern(kind: &str, name: String, bind: Option<String>) -> Pattern {
     Pattern::Variant {
-        typestate: format!("{PATTERN}{}", enum_of(&name).unwrap_or_default()),
+        typestate: format!("{PATTERN}{kind}"),
         variant: name,
         bind,
     }
@@ -1745,22 +1745,7 @@ impl<'a> Desugar<'a> {
                 let ty = TypeExpr::Typestate(typestate.clone(), variant.clone());
                 self.bind(name, Some(ty));
             }
-            Pattern::Bind(name) => {
-                let place = matched.map(|ty| self.follow(ty).0);
-                let is_variant = self.is_shorthand(name)
-                    && place.is_none_or(|ty| {
-                        as_var(&ty).is_some() || !self.candidates(name, &ty).is_empty()
-                    });
-                if is_variant {
-                    // `Some =>` is `Some(_) =>`, like `Option<u64>.Some =>`. For a value of
-                    // another type, it is a name like any other. For one of unknown type, a name
-                    // could silently match every value.
-                    *pattern = self::pattern(std::mem::take(name), None);
-                    self.pattern(pattern, matched, span, payloads);
-                } else {
-                    self.bind(name, matched.cloned());
-                }
-            }
+            Pattern::Bind(name) => self.bind(name, matched.cloned()),
             Pattern::Tuple(patterns) => {
                 let elems = matched.map_or(Vec::new(), |ty| self.tuple_elems(ty));
                 for (nth, pattern) in patterns.iter_mut().enumerate() {
@@ -2155,7 +2140,6 @@ fn has_shorthand(e: &mut Expr) -> bool {
     fn in_pattern(pattern: &Pattern) -> bool {
         match pattern {
             Pattern::Variant { typestate, .. } => pattern_enum(typestate).is_some(),
-            Pattern::Bind(name) => enum_of(name).is_some(),
             Pattern::Tuple(patterns) | Pattern::Or(patterns) => patterns.iter().any(in_pattern),
             _ => false,
         }

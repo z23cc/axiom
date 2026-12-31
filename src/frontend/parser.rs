@@ -13,6 +13,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     Parser::new(src)?.parse_module(None)
 }
 
+/// Preserve exactly the token boundaries accepted by the parser for source layout.
+pub(crate) fn parse_with_tokens(src: &str) -> Result<(Module, Vec<Token>), ParseError> {
+    let mut parser = Parser::new(src)?;
+    let module = parser.parse_module(None)?;
+    if parser.split_tokens.is_empty() {
+        return Ok((module, parser.tokens));
+    }
+    let mut tokens = Vec::with_capacity(parser.tokens.len() + parser.split_tokens.len());
+    let mut splits = parser.split_tokens.into_iter().peekable();
+    for (i, token) in parser.tokens.into_iter().enumerate() {
+        if let Some((_, mut first)) = splits.next_if(|(at, _)| *at == i) {
+            first.kind = TokenKind::Gt;
+            first.span.end = token.span.start;
+            tokens.push(first);
+        }
+        tokens.push(token);
+    }
+    Ok((module, tokens))
+}
+
+/// Navigation marks identifiers to recover their locations in the AST.
+/// Use the original spelling only to classify patterns, retaining marks in the tree.
+pub(crate) fn parse_marked_module(
+    src: &str,
+    original_name: fn(&str) -> &str,
+) -> Result<Module, ParseError> {
+    let mut parser = Parser::new(src)?;
+    parser.original_name = original_name;
+    parser.parse_module(None)
+}
+
 pub(crate) fn parse_with_ranges(
     src: &str,
 ) -> Result<(Module, Vec<std::ops::Range<usize>>), ParseError> {
@@ -48,6 +79,7 @@ pub(crate) fn pass_thread() -> std::thread::Builder {
 
 struct Parser {
     tokens: Vec<Token>,
+    original_name: fn(&str) -> &str,
     pos: usize,
     no_struct_lit: bool,
     /// Where the last statement that is an expression starts.
@@ -56,8 +88,8 @@ struct Parser {
     depth: usize,
     /// The height of the tallest tree that the innermost open `nested` call has built.
     height: usize,
-    /// Where `expect_gt` split a `>>`.
-    split_shr: Vec<usize>,
+    /// Original tokens for rollback after speculative type arguments.
+    split_tokens: Vec<(usize, Token)>,
     /// The first number for a name that the parser makes up. The text has no such name with this
     /// number or a higher one.
     first_made_up: u64,
@@ -105,12 +137,13 @@ impl Parser {
         let first_made_up = taken.map_or(0, |n| n + 1);
         Ok(Self {
             tokens,
+            original_name: |name| name,
             pos: 0,
             no_struct_lit: false,
             statement: usize::MAX,
             depth: 0,
             height: 0,
-            split_shr: Vec::new(),
+            split_tokens: Vec::new(),
             first_made_up,
             next_made_up: first_made_up,
         })
@@ -222,10 +255,17 @@ impl Parser {
         if self.eat(&TokenKind::Gt) {
             return Ok(());
         }
-        if self.check(&TokenKind::Shr) {
-            // Split `>>` into two `>` tokens for nested generics like `Box<Option<u64>>`
-            self.tokens[self.pos].kind = TokenKind::Gt;
-            self.split_shr.push(self.pos);
+        let remainder = match self.peek().kind {
+            TokenKind::Shr => Some(TokenKind::Gt),
+            TokenKind::Ge => Some(TokenKind::Eq),
+            _ => None,
+        };
+        if let Some(kind) = remainder {
+            let token = &mut self.tokens[self.pos];
+            self.split_tokens.push((self.pos, token.clone()));
+            token.kind = kind;
+            token.span.start += 1;
+            token.span.col += 1;
             return Ok(());
         }
         Err(ParseError {
@@ -260,13 +300,13 @@ impl Parser {
         if !self.check(&TokenKind::Lt) {
             return None;
         }
-        let (pos, height, splits) = (self.pos, self.height, self.split_shr.len());
+        let (pos, height, splits) = (self.pos, self.height, self.split_tokens.len());
         let args = self.parse_expr_type_args();
         if args.is_none() {
             self.pos = pos;
             self.height = height;
-            for at in self.split_shr.drain(splits..) {
-                self.tokens[at].kind = TokenKind::Shr;
+            for (at, original) in self.split_tokens.drain(splits..).rev() {
+                self.tokens[at] = original;
             }
         }
         args

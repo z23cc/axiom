@@ -861,14 +861,18 @@ impl Parser {
                     ts = format!("{}::{}", ts, sub);
                 }
                 // `Some(v)`, `Ok(v)` and `Err(e)` bind the value in the variant.
-                if matches!(ts.as_str(), "Some" | "Ok" | "Err") && self.eat(&TokenKind::LParen) {
+                let original = (self.original_name)(&ts);
+                let constructor = shorthand::enum_of(original);
+                if let Some(kind) =
+                    constructor.filter(|_| original != "None" && self.eat(&TokenKind::LParen))
+                {
                     let bind = if self.eat(&TokenKind::Underscore) {
                         None
                     } else {
                         Some(self.expect_ident("name or `_`")?.0)
                     };
                     self.expect(&TokenKind::RParen, "')'")?;
-                    return Ok(shorthand::pattern(ts, bind));
+                    return Ok(shorthand::pattern(kind, ts, bind));
                 }
                 if ts.contains("::") && !matches!(self.peek().kind, TokenKind::Dot | TokenKind::Lt)
                 {
@@ -886,6 +890,17 @@ impl Parser {
                     || self.check(&TokenKind::RParen)
                     || self.check(&TokenKind::Pipe)
                 {
+                    if let Some(kind) = constructor {
+                        return Ok(shorthand::pattern(kind, ts, None));
+                    }
+                    if ts.starts_with(char::is_uppercase) {
+                        return Err(ParseError {
+                            message: format!(
+                                "bare pattern '{ts}' cannot bind a value: qualify a variant as 'Type.{ts}', use a lowercase binding, or use '_' to match anything"
+                            ),
+                            span: tok.span,
+                        });
+                    }
                     return Ok(Pattern::Bind(ts));
                 }
                 let variant = if self.eat(&TokenKind::Lt) {
@@ -991,6 +1006,7 @@ impl Parser {
                 // The spans in the hole count from its start.
                 let here = |e: ParseError| ParseError { span, ..e };
                 let mut inner = Parser::new(&expr_src).map_err(here)?;
+                inner.original_name = self.original_name;
                 inner.depth = self.depth;
                 inner.next_made_up = self.next_made_up;
                 let e = inner.parse_expr().map_err(here)?;
@@ -1016,8 +1032,6 @@ impl Parser {
 /// The names that a pattern binds. Each alternative of an or-pattern binds the same ones.
 fn pattern_binds(pat: &Pattern) -> Vec<&str> {
     match pat {
-        // `None` is the variant.
-        Pattern::Bind(name) if shorthand::enum_of(name).is_some() => Vec::new(),
         Pattern::Bind(name) => vec![name],
         Pattern::Variant { bind, .. } => bind.iter().map(String::as_str).collect(),
         Pattern::Tuple(pats) => pats.iter().flat_map(pattern_binds).collect(),

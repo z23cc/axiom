@@ -18,7 +18,7 @@ use crate::server;
 use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
 use crate::tier_split::{split_fullstack, write_split_bundle};
-use crate::workspace::{load_workspace, Origins};
+use crate::workspace::{canonical, Origins, Sources};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -34,9 +34,36 @@ struct BuildInput {
     origins: Origins,
 }
 
-fn build_input(path: &Path) -> BuildInput {
-    let ws = load_workspace(path).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
+fn build_input(path: &Path, json: bool) -> BuildInput {
+    let ws = Sources::disk().load(path).unwrap_or_else(|e| {
+        if json {
+            let entry = canonical(path);
+            let root = if path.is_dir() {
+                &entry
+            } else {
+                entry.parent().unwrap_or(path)
+            };
+            let file = e
+                .file
+                .as_deref()
+                .map(|p| p.strip_prefix(root).unwrap_or(p).to_string_lossy());
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "FRONTEND_ERROR",
+                    "ok": false,
+                    "tier0_diagnostics": [{
+                        "severity": "ERROR", "code": e.code, "message": e.message,
+                        "file": file, "line": e.span.line, "col": e.span.col,
+                        "suggestions": [], "auto_patches": []
+                    }],
+                    "typed_holes": [],
+                    "tier1_verifications": []
+                })
+            );
+        } else {
+            eprintln!("error: {}", e.message);
+        }
         process::exit(1);
     });
     BuildInput {
@@ -120,7 +147,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     return true;
                 }
             }
-            let ws = build_input(path);
+            let ws = build_input(path, json_flag);
             let incremental = args.iter().any(|a| a == "--incremental");
             if incremental {
                 let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
@@ -230,7 +257,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 eprintln!("axiom build: --fast and --target exclude each other");
                 process::exit(2);
             }
-            let ws = build_input(path);
+            let ws = build_input(path, false);
             let no_cache = args.iter().any(|a| a == "--no-cache");
             let checks = if no_cache {
                 acp::Verification::check(&ws.merged)
@@ -564,7 +591,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
         }
         "split" => {
-            let ws = build_input(path);
+            let ws = build_input(path, false);
             let out_dir = flag_val(args, "-o")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(format!("./dist_{}", ws.merged.name)));
@@ -597,7 +624,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
         }
         "serve" => {
-            let ws = build_input(path);
+            let ws = build_input(path, false);
             let port = flag_val(args, "--port")
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(8787);
@@ -626,7 +653,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let explicit_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
             let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
             let db_opt = flag_val(args, "--db").map(PathBuf::from);
-            let ws = build_input(path);
+            let ws = build_input(path, false);
             let report = acp::Verification::check(&ws.merged);
             let rejected = if jit_flag {
                 !report.allows_codegen()
@@ -753,7 +780,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 .unwrap_or(300);
             let replay = flag_val(args, "--seed");
             let jit_flag = args.iter().any(|a| a == "--jit");
-            let ws = build_input(path);
+            let ws = build_input(path, false);
             let reps = acp::accept(&ws.merged)
                 .and_then(|()| simulate_with_replay(&ws.merged, seeds, replay.as_deref(), jit_flag))
                 .unwrap_or_else(|e| {
@@ -786,7 +813,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(20);
             let replay = flag_val(args, "--seed");
-            let ws = build_input(path);
+            let ws = build_input(path, false);
             let cfg = ChaosConfig {
                 num_nodes,
                 seeds,

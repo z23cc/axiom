@@ -149,7 +149,10 @@ pub(super) fn uses(
         done = *end;
     }
     marked.push_str(&src[done..]);
-    let module = parse_module(&marked).map_err(|e| e.message)?;
+    let module = crate::parser::parse_marked_module(&marked, |word| {
+        word.rsplit_once(MARK).map_or(word, |(name, _)| name)
+    })
+    .map_err(|e| e.message)?;
     let alone;
     let names;
     let modules = match program {

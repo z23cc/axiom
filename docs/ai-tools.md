@@ -8,6 +8,39 @@ Use MCP `tools/list` for argument schemas. The following example calls the in-pr
 
 Parse the JSON text in `result.content[0].text`. Check for `error` before using the report. Both `axiom_prove` and `axiom_captures` require complete, well-typed source. They reject extra arguments, including paths, and never run a supplied command.
 
+## Generating match arms
+
+Qualify user-defined variants, including unit variants. For example,
+`match d { Door.Open => 1, Door.Shut => 2 }` lets the checker report a
+missing arm if the enum later gains a third state. A bare uppercase name
+such as `Shut` or `Shutt` is rejected. Use `_` only if every remaining
+case should have the same result.
+
+The bare patterns `Some`, `None`, `Ok` and `Err` always select variants,
+even when a local variable has that name. Rename former uppercase catch-all
+bindings and their uses to lowercase. A lowercase pattern introduces a new
+binding. To compare with an existing value, use a guard such as
+`match n { x if x == expected => 1, _ => 0 }`.
+
+In `Some(x)`, `x` is the payload. In `Option<u64>.Some(x)`, it is the
+whole variant and the payload is `x.value`. Preserve the binding type
+when rewriting a pattern.
+
+## Reading local check results
+
+For a local `axiom check FILE --json`, a source loading or parsing failure
+exits with code 1 and writes a JSON report to stdout. Check for
+`status == "FRONTEND_ERROR"` before reading proof results. The first
+`tier0_diagnostics` entry has code `LOAD_ERROR` or `PARSE_ERROR` (including
+lexical errors), a message and a location. The file may be null and
+coordinates may be zero when no location is available. Empty proof and
+hole arrays at this stage mean analysis did not run.
+
+After loading, inspect diagnostics, typed holes and per-function proof
+status separately. A successful exit can still include warnings or holes.
+Use the ordinary local check for the full report. Incremental summaries,
+daemon replies and MCP tool errors have their own envelopes.
+
 ## Choose the check
 
 - **Postcondition** — `axiom_prove` requires `fn` and an `ensures` clause for ordinary Tier 1 proof. A successful result identifies the function, property, `PROVEN` status and positive obligation count. Supported functions are pure, scalar and loop-free, with read-only parameters, no calls and no failure clauses.
