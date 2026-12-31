@@ -39,17 +39,54 @@ pub fn encode(f: &FnDef) -> Result<String, String> {
         else {
             return Err("expected immutable u64 binding".into());
         };
-        let rhs = expr(value, &env, &mut smt)?;
+        let rhs = expr(value, &env, &mut smt, "true")?;
         if env.insert(name, rhs).is_some() {
             return Err("shadowed binding".into());
         }
     }
     let tail = f.body.tail.as_deref().ok_or("missing tail expression")?;
-    let result = expr(tail, &env, &mut smt)?;
+    let result = if let Expr::IfExpr {
+        cond,
+        then_blk,
+        else_blk,
+        ..
+    } = tail
+    {
+        let Expr::Binary { op, lhs, rhs, .. } = cond.as_ref() else {
+            return Err("expected u64 comparison".into());
+        };
+        let cmp = match op {
+            BinOp::Eq => "=",
+            BinOp::Ne => "distinct",
+            BinOp::Lt => "bvult",
+            BinOp::Gt => "bvugt",
+            BinOp::Le => "bvule",
+            BinOp::Ge => "bvuge",
+            _ => return Err("expected u64 comparison".into()),
+        };
+        if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
+            return Err("expected expression-only branches".into());
+        }
+        let l = expr(lhs, &env, &mut smt, "true")?;
+        let r = expr(rhs, &env, &mut smt, "true")?;
+        let cond = format!("({cmp} {l} {r})");
+        let yes = then_blk.tail.as_deref().ok_or("missing then expression")?;
+        let no = else_blk.tail.as_deref().ok_or("missing else expression")?;
+        let a = expr(yes, &env, &mut smt, &cond)?;
+        let b = expr(no, &env, &mut smt, &format!("(not {cond})"))?;
+        format!("(ite {cond} {a} {b})")
+    } else {
+        expr(tail, &env, &mut smt, "true")?
+    };
     Ok(smt.finish(&result))
 }
 
-fn expr(e: &Expr, env: &BTreeMap<&str, String>, smt: &mut Formula) -> Result<String, String> {
+fn expr(
+    e: &Expr,
+    env: &BTreeMap<&str, String>,
+    smt: &mut Formula,
+    path: &str,
+) -> Result<String, String> {
     match e {
         Expr::Var(name, _) => env
             .get(name.as_str())
@@ -60,8 +97,8 @@ fn expr(e: &Expr, env: &BTreeMap<&str, String>, smt: &mut Formula) -> Result<Str
             Ok(format!("(_ bv{n} 64)"))
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            let a = expr(lhs, env, smt)?;
-            let mut b = expr(rhs, env, smt)?;
+            let a = expr(lhs, env, smt, path)?;
+            let mut b = expr(rhs, env, smt, path)?;
             let op = match op {
                 BinOp::WrapAdd => "bvadd",
                 BinOp::WrapSub => "bvsub",
@@ -70,7 +107,7 @@ fn expr(e: &Expr, env: &BTreeMap<&str, String>, smt: &mut Formula) -> Result<Str
                 BinOp::BitOr => "bvor",
                 BinOp::BitXor => "bvxor",
                 BinOp::Div | BinOp::Mod => {
-                    smt.trap_if_zero(&b);
+                    smt.trap_if_zero(path, &b);
                     if *op == BinOp::Div {
                         "bvudiv"
                     } else {

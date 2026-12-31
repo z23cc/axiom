@@ -23,8 +23,9 @@ impl Formula {
         name
     }
 
-    pub fn trap_if_zero(&mut self, divisor: &str) {
-        self.faults.push(format!("(= {divisor} (_ bv0 64))"));
+    pub fn trap_if_zero(&mut self, path: &str, divisor: &str) {
+        self.faults
+            .push(format!("(and {path} (= {divisor} (_ bv0 64)))"));
     }
 
     pub fn finish(self, result: &str) -> String {
