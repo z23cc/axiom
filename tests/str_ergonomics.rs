@@ -795,3 +795,34 @@ fn wasm_str_to_u64_matches_interpreter_table() {
     let out = node.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
 }
+
+#[test]
+fn long_interpolation_preserves_order_bytes_and_snapshots() {
+    let source = r#"module pieces
+        fn grow(mut sb: StrBuf) -> u64 { sb.push_str("x"); sb.len() }
+        fn main() -> u64 {
+            let mut sb = StrBuf.new();
+            sb.push_byte(0);
+            let s = f"中{sb.as_str()}:{grow(mut sb)}:{sb.as_str()}:{grow(mut sb)}:{true}!";
+            sb.push_str("later");
+            if s.len() != 17 || Str.byte_at(s, 3) != 0 || Str.byte_at(s, 7) != 0 { return 1; }
+            if Str.byte_at(s, 5) != 50 || Str.byte_at(s, 10) != 51 || sb.len() != 8 { return 2; }
+            42
+        }"#;
+    runs(source, ALL, "42");
+}
+
+#[test]
+fn long_interpolation_keeps_every_digit_across_buffer_growth() {
+    let parts = "ab{x}".repeat(64);
+    let source = format!(
+        r#"module growth
+        fn render(x: u64) -> str {{ f"{parts}" }}
+        fn main() -> u64 {{
+            let s = render(18446744073709551615);
+            if s == "{}" {{ 42 }} else {{ 0 }}
+        }}"#,
+        "ab18446744073709551615".repeat(64)
+    );
+    runs(&source, ALL, "42");
+}

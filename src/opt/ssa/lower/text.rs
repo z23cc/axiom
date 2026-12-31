@@ -34,12 +34,48 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         Ok(self.emit_rt(callee, &[arg], TypeExpr::Str, span))
     }
 
+    fn format_pieces<'a>(
+        &mut self,
+        parts: &'a [FormatPart],
+        env: &mut BTreeMap<String, VarSlot>,
+        span: Span,
+    ) -> Result<Vec<Piece<'a>>, String> {
+        let mut pieces = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                FormatPart::Lit(s) if s.is_empty() => {}
+                FormatPart::Lit(s) => pieces.push(Piece::Lit(s)),
+                FormatPart::Expr(e) => {
+                    let val = self.lower_expr(e, env)?;
+                    self.check_has_text(val, span)?;
+                    pieces.push(Piece::Value(val));
+                }
+            }
+        }
+        Ok(pieces)
+    }
+
     pub(super) fn lower_format_str(
         &mut self,
         parts: &[FormatPart],
         env: &mut BTreeMap<String, VarSlot>,
         span: Span,
     ) -> Result<ValueId, String> {
+        // Avoid copying each growing prefix. Evaluate the expressions before
+        // allocating scratch so an early return cannot strand the buffer.
+        if parts.len() >= 8 {
+            let pieces = self.format_pieces(parts, env, span)?;
+            let buf = self.emit_rt(
+                "axiom_strbuf_new",
+                &[],
+                TypeExpr::Named("StrBuf".into()),
+                span,
+            );
+            self.push_pieces(buf, &pieces, span)?;
+            let text = self.emit_rt("axiom_strbuf_as_str", &[buf], TypeExpr::Str, span);
+            self.emit_rt("axiom_strbuf_drop", &[buf], TypeExpr::Unit, span);
+            return Ok(text);
+        }
         let mut text: Option<ValueId> = None;
         for part in parts {
             let chunk = match part {
@@ -68,18 +104,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         env: &mut BTreeMap<String, VarSlot>,
         span: Span,
     ) -> Result<ValueId, String> {
-        let mut pieces = Vec::with_capacity(parts.len());
-        for part in parts {
-            match part {
-                FormatPart::Lit(s) if s.is_empty() => {}
-                FormatPart::Lit(s) => pieces.push(Piece::Lit(s)),
-                FormatPart::Expr(e) => {
-                    let val = self.lower_expr(e, env)?;
-                    self.check_has_text(val, span)?;
-                    pieces.push(Piece::Value(val));
-                }
-            }
-        }
+        let pieces = self.format_pieces(parts, env, span)?;
         let buf = self.emit_load(buf_slot.ptr, &buf_slot.ty, span);
         // A `str` can be the text of the buffer itself, which the first append changes or moves.
         let reads_after_append = pieces
