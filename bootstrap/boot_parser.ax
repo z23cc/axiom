@@ -1307,7 +1307,7 @@ fn parse_all()
         } else if k == 11 {
             refuse(State[0].pos, "an `import` comes before the items of a module");
         } else {
-            refuse_expected("`fn`, `table`, `struct`, `enum`, `trait` or `impl`");
+            refuse_expected("`fn`, `table`, `struct`, `enum`, `typestate`, `trait` or `impl`");
         }
     }
 }

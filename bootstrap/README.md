@@ -11,7 +11,7 @@ The rebuilt compiler runs `--verify-only` on its own source. This checks
 explicit contracts and rejects unproved preconditions at call sites. It does
 not prove correctness of functions without contracts.
 
-After eight examples run and the rejection and contract tests pass, the script
+After nine examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -91,6 +91,11 @@ binding and a pure predicate. In `examples/quantifiers/queries.ax` the
 verifier proves four functions. The call to `ordered_pair` in `main` still
 requires a runtime check, so strict verification rejects the full example.
 The LLVM executable checks the precondition and returns 42.
+
+The LLVM typestate subset accepts straight-line transfers of immutable,
+named values with one `u64` field per state. A call consumes its argument
+with `take`. Copying the token or reading it after transfer is rejected.
+The ticket example proves both functions and returns 42.
 
 ## Seed provenance
 
