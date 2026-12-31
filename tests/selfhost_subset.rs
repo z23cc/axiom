@@ -617,8 +617,8 @@ fn proven(run: &Compiled) -> usize {
     count.map_or(0, |n| n.parse().unwrap())
 }
 
-/// `None` if Stage-0 proves at least `count` functions and fails or gives up on none.
-fn stage0_disagrees(source: &str, count: usize) -> Option<String> {
+/// Stage 1 counts functions with `ensures`. Stage-0 can also prove other functions.
+fn stage0_disagrees(source: &str, expected: &[&str]) -> Option<String> {
     let dir = temp_folder();
     fs::write(dir.join("t.ax"), source).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
@@ -626,12 +626,21 @@ fn stage0_disagrees(source: &str, count: usize) -> Option<String> {
     let (status, out, err) = process::run(command, &dir);
     let report: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
     let verdicts = report["tier1_verifications"].as_array().unwrap();
-    let of = |status: &str| verdicts.iter().filter(|v| v["status"] == status).count();
+    let module = report["module"].as_str().unwrap();
+    let proves = |name: &str| {
+        let prefix = format!("{module}.{name}#");
+        verdicts.iter().any(|v| {
+            v["status"] == "PROVEN" && v["symbol"].as_str().is_some_and(|s| s.starts_with(&prefix))
+        })
+    };
     let agrees = status.success()
         && report["status"] == "OK"
-        && of("PROVEN") >= count
-        && of("PROVEN") + of("UNCHECKED") == verdicts.len();
-    (!agrees).then(|| format!("Stage-0 does not prove what stage 1 did:\n{source}\n{out}"))
+        && expected.iter().all(|name| proves(name))
+        && verdicts
+            .iter()
+            .all(|v| v["status"] == "PROVEN" || v["status"] == "UNCHECKED");
+    (!agrees)
+        .then(|| format!("Stage-0 disagrees, expected proofs for {expected:?}:\n{source}\n{out}"))
 }
 
 #[test]
@@ -681,18 +690,18 @@ fn a_contract_is_proven_only_if_it_holds() {
         (calls(&format!("{positive} {{ x }}"), "{ g(0) }"), "t:3:23: UNPROVEN `requires` of `g`"),
     ];
     #[rustfmt::skip]
-    let kept = [
-        (f("ensures |r| { r <= 10 }", "let mut y = x; if x > 10 { y = 10; } y"), 1),
-        (f("requires { x < 10 } ensures |r| { r <= 10 }", "let mut y = x; y += 1; y"), 1),
-        (f("requires { x < 100 } ensures |r| { r > x }", "x + 1"), 1),
-        (f("ensures |r| { r == x }", "let y = x; if x > 3 { let y = 1; } y"), 1),
-        (f("ensures |r| { r <= 2 }", "let mut y = 0; if x > 5 { y = 1; } y + 1"), 1),
-        ("module t\nfn f(x: u64) -> bool ensures |r| { r == (x > 3) } { if x > 3 { return true; } false }\nfn main() -> u64 { 0 }\n".to_owned(), 1),
-        (calls("ensures |r| { r <= 1 } { if x > 3 { return 1; } 0 }", "{ x }"), 1),
-        (calls(&format!("{one} {{ if x > 0 {{ return x; }} 1 }}"), &format!("{one} {{ g(x) }}")), 2),
-        (calls(&format!("{positive} {{ x }}"), &format!("{positive} {{ g(x) }}")), 2),
-        (calls("requires { x < 10 } { 1 / (x + 1) }", &zero("g(9)")), 1),
-        (f("requires { x < 10 }", "x"), 0),
+    let kept: &[(String, &[&str])] = &[
+        (f("ensures |r| { r <= 10 }", "let mut y = x; if x > 10 { y = 10; } y"), &["f"]),
+        (f("requires { x < 10 } ensures |r| { r <= 10 }", "let mut y = x; y += 1; y"), &["f"]),
+        (f("requires { x < 100 } ensures |r| { r > x }", "x + 1"), &["f"]),
+        (f("ensures |r| { r == x }", "let y = x; if x > 3 { let y = 1; } y"), &["f"]),
+        (f("ensures |r| { r <= 2 }", "let mut y = 0; if x > 5 { y = 1; } y + 1"), &["f"]),
+        ("module t\nfn f(x: u64) -> bool ensures |r| { r == (x > 3) } { if x > 3 { return true; } false }\nfn main() -> u64 { 0 }\n".to_owned(), &["f"]),
+        (calls("ensures |r| { r <= 1 } { if x > 3 { return 1; } 0 }", "{ x }"), &["g"]),
+        (calls(&format!("{one} {{ if x > 0 {{ return x; }} 1 }}"), &format!("{one} {{ g(x) }}")), &["g", "f"]),
+        (calls(&format!("{positive} {{ x }}"), &format!("{positive} {{ g(x) }}")), &["g", "f"]),
+        (calls("requires { x < 10 } { 1 / (x + 1) }", &zero("g(9)")), &["f"]),
+        (f("requires { x < 10 }", "x"), &[]),
     ];
     let mut wrong = Vec::new();
     for (source, reason) in &refused {
@@ -701,15 +710,15 @@ fn a_contract_is_proven_only_if_it_holds() {
             wrong.push(format!("{error}\n{source}"));
         }
     }
-    for (source, count) in &kept {
+    for (source, expected) in kept {
         let run = compile(stage1(), "--verify-only", source);
-        if run.code != Some(0) || proven(&run) != *count {
+        if run.code != Some(0) || proven(&run) != expected.len() {
             wrong.push(format!(
-                "want {count} proven, got {:?} {}\n{source}",
+                "want proofs for {expected:?}, got {:?} {}\n{source}",
                 run.code, run.out
             ));
         } else {
-            wrong.extend(stage0_disagrees(source, *count));
+            wrong.extend(stage0_disagrees(source, expected));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -841,7 +850,7 @@ fn what_stage1_proves_in_random_functions_stage0_proves_too() {
                         match run.code {
                             Some(0) if proven(&run) == 1 => {
                                 accepted += 1;
-                                wrong.extend(stage0_disagrees(&source, 1));
+                                wrong.extend(stage0_disagrees(&source, &["f"]));
                             }
                             // Unreachable code, or a contract without a proof.
                             Some(3 | 5) => {}
