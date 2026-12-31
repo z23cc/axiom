@@ -189,6 +189,7 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--socket", Text),
                 ("--state-dir", Text),
                 ("--allow-tests", Switch),
+                ("--require-tests", Switch),
             ],
         ),
         "mcp" | "bench" => (0..=0, &[]),

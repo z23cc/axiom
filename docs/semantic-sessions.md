@@ -344,6 +344,21 @@ After initialization the default service rejects execution with `tests_disabled`
 error yields `test_error`. Preview errors have the same meaning as for
 `preview`.
 
+### Require a passing suite for every commit
+
+On Unix, start `axiom sessions --require-tests` for trusted code and
+clients. This enables explicit test requests and also runs the suite on
+the combined candidate of every commit, even if the client never requested
+a test. A failed check, a test without checks, or a suite with no tests
+returns `tests_failed`. Worker errors return `test_error`. Both leave the
+published revision unchanged and consume the committing session.
+
+If another commit wins while the tests run, even an unguarded commit
+returns `stale_head`. Start a new transaction to test the new combination.
+This policy applies to every connection on that server. Specify the flag
+again on restart. Opening or restoring a baseline does not execute its
+tests. Tests can access host resources, so keep them safe to run repeatedly.
+
 ### Test a preview from a local client
 
 Use the Python `connect` and `call` helpers from the socket example above
@@ -467,7 +482,8 @@ The Rust API supports concurrent commits. Each connection processes lines in ord
 so one client can multiplex private drafts over a single stream. There is
 no authentication between sessions on the same stream. Only share the
 stream with trusted collaborators. A successful commit publishes a revision
-to the shared workspace and, with `--state-dir`, to its checkpoint. It does not run tests, execute the program, or update Git.
+to the shared workspace and, with `--state-dir`, to its checkpoint. Only
+`--require-tests` runs the suite automatically on commit. Git is unchanged.
 
 ## Revision and dependency rules
 

@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Default)]
 pub struct SessionHub {
     pub(crate) allow_tests: bool,
+    pub(crate) require_tests: bool,
     workspace: Arc<OnceLock<Workspace>>,
     #[cfg(unix)]
     durable: Option<Arc<Durable>>,
@@ -36,6 +37,7 @@ impl SessionHub {
         }
         Ok(Self {
             allow_tests: false,
+            require_tests: false,
             workspace: Arc::new(workspace),
             durable: Some(Arc::new(Durable {
                 store,
@@ -53,6 +55,46 @@ impl SessionHub {
                 .map_err(CommitError::Storage)?;
         }
         Ok(())
+    }
+
+    fn commit(
+        &self,
+        workspace: &Workspace,
+        tx: Transaction,
+        expected_head: Option<u64>,
+        expected_digest: Option<&str>,
+    ) -> Result<Snapshot, Value> {
+        let tested_digest;
+        let (head, digest) = if self.require_tests {
+            // Check the head guard before draft validation and the digest before user code.
+            let current = workspace
+                .capture(&tx, expected_head)
+                .map_err(commit_error)?;
+            let candidate = tx.prepare(&current, None).map_err(commit_error)?.snapshot;
+            check_digest(&candidate, expected_digest).map_err(commit_error)?;
+            let report = run_tests(&candidate)?;
+            if report["success"] != true {
+                return Err(error(
+                    "tests_failed",
+                    "expected a nonempty suite of passing tests",
+                ));
+            }
+            // Pin both the parent and the tested bytes. A concurrent commit must
+            // never cause an automatic replay onto an untested head.
+            tested_digest = candidate.content_digest().to_owned();
+            (
+                Some(current.snapshot.revision()),
+                Some(tested_digest.as_str()),
+            )
+        } else {
+            (expected_head, expected_digest)
+        };
+        workspace
+            .publish(tx, head, |snapshot| {
+                check_digest(snapshot, digest)?;
+                self.persist(snapshot)
+            })
+            .map_err(commit_error)
     }
 
     /// Start a connection with its own session names and uncommitted drafts.
@@ -218,6 +260,25 @@ fn snapshot_reply(snapshot: &Snapshot) -> Value {
         "entry": snapshot.entry(),
         "digest": snapshot.content_digest()
     })
+}
+
+fn check_digest(snapshot: &Snapshot, expected: Option<&str>) -> Result<(), CommitError> {
+    if expected.is_some_and(|digest| digest != snapshot.content_digest()) {
+        return Err(CommitError::DigestMismatch {
+            actual: snapshot.content_digest().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_tests(snapshot: &Snapshot) -> Result<Value, Value> {
+    super::runner::test(snapshot).map_err(|e| error("test_error", e))
+}
+
+#[cfg(not(unix))]
+fn run_tests(_: &Snapshot) -> Result<Value, Value> {
+    Err(error("tests_disabled", "tests require Unix"))
 }
 
 fn commit_error(err: CommitError) -> Value {
@@ -390,14 +451,10 @@ impl Sessions {
                     "start sessions with --allow-tests for trusted code",
                 ));
             }
-            #[cfg(not(unix))]
-            (_, Test { .. }) => return Err(error("tests_disabled", "tests require Unix")),
-            #[cfg(unix)]
             (Some(workspace), Test { session }) => {
                 let tx = self.active.get(session).ok_or_else(unknown_session)?;
                 let snapshot = workspace.preview(tx).map_err(commit_error)?;
-                let mut reply =
-                    super::runner::test(&snapshot).map_err(|e| error("test_error", e))?;
+                let mut reply = run_tests(&snapshot)?;
                 reply["ok"] = json!(true);
                 reply["head_revision"] = json!(snapshot.revision() - 1);
                 reply["digest"] = json!(snapshot.content_digest());
@@ -420,18 +477,9 @@ impl Sessions {
                 },
             ) => {
                 let tx = self.active.remove(session).ok_or_else(unknown_session)?;
-                let snapshot = workspace
-                    .publish(tx, expected_head, |snapshot| {
-                        if expected_digest
-                            .is_some_and(|expected| expected != snapshot.content_digest())
-                        {
-                            return Err(CommitError::DigestMismatch {
-                                actual: snapshot.content_digest().to_owned(),
-                            });
-                        }
-                        self.hub.persist(snapshot)
-                    })
-                    .map_err(commit_error)?;
+                let snapshot = self
+                    .hub
+                    .commit(workspace, tx, expected_head, expected_digest)?;
                 return Ok(
                     json!({"ok": true, "revision": snapshot.revision(), "digest":snapshot.content_digest()}),
                 );

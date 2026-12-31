@@ -91,7 +91,7 @@ AI Agent Tools
   axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
   axiom mcp
-  axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests]
+  axiom sessions     [--socket <path>] [--state-dir <dir>] [--allow-tests] [--require-tests]
 
 Bench & Sim
   axiom bench
@@ -381,17 +381,19 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
     // cannot accidentally grant execution permission.
     let mut words = options.iter();
     let (mut socket, mut state_dir, mut allow_tests) = (None, None, false);
+    let mut require_tests = false;
     while let Some(flag) = words.next() {
         match flag.as_str() {
             "--socket" => socket = words.next(),
             "--state-dir" => state_dir = words.next(),
             "--allow-tests" => allow_tests = true,
+            "--require-tests" => require_tests = true,
             _ => unreachable!("validated session option"),
         }
     }
     #[cfg(not(unix))]
-    if allow_tests {
-        return Err(io::Error::other("--allow-tests requires Unix"));
+    if allow_tests || require_tests {
+        return Err(io::Error::other("session tests require Unix"));
     }
     let mut hub = match state_dir {
         None => SessionHub::default(),
@@ -400,7 +402,8 @@ fn serve_sessions(options: &[String]) -> std::io::Result<()> {
         #[cfg(not(unix))]
         Some(_) => return Err(io::Error::other("--state-dir requires Unix")),
     };
-    hub.allow_tests = allow_tests;
+    hub.allow_tests = allow_tests || require_tests;
+    hub.require_tests = require_tests;
     if let Some(path) = socket {
         #[cfg(unix)]
         return crate::daemon::run_sessions_with_hub(Path::new(path), hub)
