@@ -263,8 +263,9 @@ impl Parser {
                     {
                         let mut out = Vec::with_capacity(bindings.len() * 2);
                         let mut tmps = Vec::with_capacity(bindings.len());
+                        let id = self.made_up();
                         for (idx, (_, fexpr)) in fields.iter().enumerate() {
-                            let tname = format!("__tup_{}_{}", span.start, idx);
+                            let tname = format!("__tup_{id}_{idx}");
                             out.push(Stmt::Let {
                                 mutable: false,
                                 name: tname.clone(),
@@ -290,7 +291,7 @@ impl Parser {
                 }
             }
 
-            let tmp = format!("__tup_{}", span.start);
+            let tmp = format!("__tup_{}", self.made_up());
             let mut out = Vec::with_capacity(1 + bindings.len());
             out.push(Stmt::Let {
                 mutable: false,
@@ -458,7 +459,7 @@ impl Parser {
                 _ => None,
             };
             if let Some(iter) = items {
-                let id = span.start;
+                let id = self.made_up();
                 let count = format!("__ei_{id}");
                 let mut scope_stmts = Vec::new();
                 if let Some((index, sp)) = k_bind {
@@ -505,7 +506,7 @@ impl Parser {
                 });
             }
 
-            let id = span.start;
+            let id = self.made_up();
             let mut scope_stmts = Vec::new();
             let map_var = if let Expr::Var(ref vname, _) = iter_expr {
                 vname.clone()

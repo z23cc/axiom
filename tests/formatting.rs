@@ -648,7 +648,7 @@ fn formatting_refuses_what_it_would_change() {
         // The last byte is a token to the lexer, until a line break follows it.
         "module m\nfn f() {\n/* comment }",
         "module m\ntype T = Res where x/* comment ?",
-        // The parser gives the tuple a name with its position, which the layout changes.
+        // `same_program` takes these names for names of the parser, so it could miss a change.
         "module m\nfn f(p: (u64, u64), __tup_71: (u64, u64)) -> (u64, u64) {\n        let (a, b) = p;\n    __tup_71\n}\n",
         "module m\nfn f() -> str { \"__tup_1\" }\n",
         "module m\nfn f(s: S) -> str { f\"a{s.__map_2_1}\" }\n",

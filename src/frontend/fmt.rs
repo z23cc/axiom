@@ -2,8 +2,8 @@ use crate::ast::*;
 
 mod text;
 
-pub(crate) use text::same_meaning;
 pub use text::{comments, format_source, same_program};
+pub(crate) use text::{made_up_number, same_meaning};
 
 pub fn format_module(m: &Module) -> String {
     let mut out = format!("{}\n", module_line(m));

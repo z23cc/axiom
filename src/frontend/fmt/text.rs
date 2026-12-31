@@ -24,7 +24,8 @@ fn normal_comment(text: &str) -> String {
 }
 
 /// Whether two modules are the same program. Positions do not count, and neither do the numbers in
-/// the names that the parser makes up from a position (`__tup_57`). A text of the user that looks
+/// the names that the parser makes up (`__tup_5`), because a part of a function can have moved behind
+/// another one that has such names. A text of the user that looks
 /// like such a name counts as one, so a tool that writes refuses these texts (`pieces`).
 pub fn same_program(a: &Module, b: &Module) -> bool {
     same_meaning(a, b)
@@ -50,7 +51,7 @@ impl Fingerprint {
     }
 }
 
-/// The start of a name that the parser makes up, up to the position in it.
+/// The start of a name that the parser makes up, up to the number in it.
 fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
     const PREFIXES: [&str; 8] = [
         "__tup_",
@@ -70,13 +71,23 @@ fn made_up_prefix(name: &[u8]) -> Option<&'static str> {
     })
 }
 
-/// Whether the user has written a text that `made_up_prefix` takes for a name of the parser.
-fn looks_made_up(token: &TokenKind) -> bool {
+/// The highest number in the texts of the user that `made_up_prefix` takes for names of the parser.
+pub(crate) fn made_up_number(token: &TokenKind) -> Option<u64> {
     let (TokenKind::Ident(text) | TokenKind::Str(text)) = token else {
-        return false;
+        return None;
     };
+    // The parser asks this for each token.
+    if !text.contains("__") {
+        return None;
+    }
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| made_up_prefix(word.as_bytes()).is_some())
+        .filter_map(|word| {
+            let number = &word[made_up_prefix(word.as_bytes())?.len()..];
+            let number = number.split('_').next()?.parse::<u32>();
+            // The parser never counts so far.
+            Some(number.map_or(0, u64::from))
+        })
+        .max()
 }
 
 impl Hasher for Fingerprint {
@@ -153,7 +164,7 @@ fn pieces(src: &str) -> Result<Vec<Piece<'_>>, ParseError> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;
     for Token { kind, span } in tokens {
-        if looks_made_up(&kind) {
+        if made_up_number(&kind).is_some() {
             return Err(ParseError {
                 message: format!(
                     "`{}` looks like a name that the compiler makes up",

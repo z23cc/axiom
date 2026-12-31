@@ -602,7 +602,7 @@ impl Parser {
             });
         }
 
-        let tmp = format!("__map_lit_{}", span.start);
+        let tmp = format!("__map_lit_{}", self.made_up());
         let mut stmts = Vec::with_capacity(1 + entries.len());
         stmts.push(Stmt::Let {
             mutable: true,
@@ -992,8 +992,10 @@ impl Parser {
                 let here = |e: ParseError| ParseError { span, ..e };
                 let mut inner = Parser::new(&expr_src).map_err(here)?;
                 inner.depth = self.depth;
+                inner.next_made_up = self.next_made_up;
                 let e = inner.parse_expr().map_err(here)?;
                 inner.expect_end().map_err(here)?;
+                self.next_made_up = inner.next_made_up;
                 self.height = self.height.max(inner.height);
                 parts.push(FormatPart::Expr(e));
             } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {

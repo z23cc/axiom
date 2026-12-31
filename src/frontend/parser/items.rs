@@ -290,6 +290,7 @@ impl Parser {
     }
 
     pub(super) fn parse_type_alias(&mut self) -> Result<RefinementTypeDef, ParseError> {
+        self.next_made_up = self.first_made_up;
         let start = self.bump().span; // contextual `type`
         let (name, _) = self.expect_ident("refinement type name")?;
         self.expect(&TokenKind::Eq, "'='")?;
@@ -523,6 +524,7 @@ impl Parser {
     }
 
     pub(super) fn parse_test(&mut self) -> Result<TestDef, ParseError> {
+        self.next_made_up = self.first_made_up;
         let span = self.expect(&TokenKind::Test, "'test'")?.span;
         let name = match self.peek().kind.clone() {
             TokenKind::Str(s) => {
@@ -636,6 +638,7 @@ impl Parser {
     }
 
     fn parse_fn(&mut self) -> Result<FnDef, ParseError> {
+        self.next_made_up = self.first_made_up;
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_ident("function name")?;
         let mut names = DistinctNames::new("type parameter");

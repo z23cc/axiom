@@ -2,8 +2,40 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::ENGINES;
+use engines::{agree, ENGINES};
 use support::{cli, workspace};
+
+/// The parser makes up names for tuples, map literals and loops, one inside of the other here.
+#[test]
+fn a_name_that_the_parser_makes_up_hides_no_other_name() {
+    let source = "module m
+fn swap(p: (u64, u64)) -> (u64, u64) { let (a, b) = p; let (c, d) = (b, a); (c, d) }
+fn own(p: (u64, u64)) -> u64 {
+    let own_tuple = 40;
+    let own_map = 1;
+    let (a, b) = p;
+    let m = Map { 1: 2 };
+    own_tuple + a + b + own_map + m.get(1)
+}
+fn nested(p: (u64, u64)) -> u64 {
+    let (a, b) = swap(p);
+    let outer = Map {
+        a: if a > 0 { let (x, y) = swap((a, b)); let inner = Map { x: y }; inner.get(x) } else { 0 },
+        5: b
+    };
+    let mut sum = 0;
+    for (k, v) in outer {
+        let pair = [k, v];
+        for (i, w) in pair.enumerate() { let (s, t) = (i, w); sum += s * 10 + t; }
+    }
+    sum
+}
+fn main() -> u64 { let (a, b) = swap((3, 4)); a * 1000 + b * 100 + own((1, 2)) + nested((6, 7)) }
+";
+    // The formatter refuses such names, and its test formats each program that stands in a test.
+    let source = source.replace("own_tuple", "__tup_0");
+    agree(&source.replace("own_map", "__map_lit_1"), 4391);
+}
 
 #[test]
 fn a_second_definition_is_an_error() {

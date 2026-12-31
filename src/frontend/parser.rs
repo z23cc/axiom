@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::frontend::fmt::made_up_number;
 use crate::lexer::{tokenize, Token, TokenKind};
 use std::collections::BTreeMap;
 
@@ -49,6 +50,12 @@ struct Parser {
     height: usize,
     /// Where `expect_gt` split a `>>`.
     split_shr: Vec<usize>,
+    /// The first number for a name that the parser makes up. The text has no such name with this
+    /// number or a higher one.
+    first_made_up: u64,
+    /// The next number, counted in each function. A position in the text would change with comments
+    /// and white space, and so would everything that has a hash of the function.
+    next_made_up: u64,
 }
 
 /// The names of one list, such as the parameters of a function. No two may be equal: every engine
@@ -86,6 +93,8 @@ impl Parser {
             message: e.message,
             span: e.span,
         })?;
+        let taken = tokens.iter().filter_map(|t| made_up_number(&t.kind)).max();
+        let first_made_up = taken.map_or(0, |n| n + 1);
         Ok(Self {
             tokens,
             pos: 0,
@@ -94,7 +103,15 @@ impl Parser {
             depth: 0,
             height: 0,
             split_shr: Vec::new(),
+            first_made_up,
+            next_made_up: first_made_up,
         })
+    }
+
+    /// The number for the names that the parser makes up for one statement or literal.
+    fn made_up(&mut self) -> u64 {
+        self.next_made_up += 1;
+        self.next_made_up - 1
     }
 
     fn expect_end(&self) -> Result<(), ParseError> {
