@@ -721,3 +721,195 @@ fn a_proof_sees_the_order_of_unused_nested_values() {
         );
     }
 }
+
+const FOR_ITEMS: &str = "
+    struct G { r: R, v: Vec<u64> }
+    fn mg(n: u64) -> G uses { Console } { new G { r: mk(n), v: [n, n + 1] } }
+    fn two() -> Vec<R> uses { Console } { [mk(1), mk(2)] }
+";
+
+#[test]
+fn the_container_of_a_for_ends_with_the_loop() {
+    let program = |body: &str| {
+        format!(
+            "{FOR_ITEMS} fn main() -> u64 uses {{ Console }} {{ let mut s = 0; {body} p(8); s }}"
+        )
+    };
+    let field = ["make 1", "p 1", "p 2", "drop 1", "p 8"];
+    let rows = [
+        "make 1", "make 2", "use 1", "use 2", "drop 1", "drop 2", "p 8",
+    ];
+    for (body, events, result) in [
+        ("for x in mg(1).v { s += p(x); }", &field[..], 3),
+        (
+            "for x in mg(1).v.map(|x| x + 1) { s += p(x - 1); }",
+            &field,
+            3,
+        ),
+        (
+            "for x in mg(1).v { p(x); if x == 1 { continue; } s += x; }",
+            &field,
+            2,
+        ),
+        ("if s == 0 { for x in mg(1).v { s += p(x); } }", &field, 3),
+        ("for x in two() { s += look(x); }", &rows, 3),
+        ("for x in [mk(1), mk(2)] { s += look(x); }", &rows, 3),
+        (
+            "for x in if s == 0 { two() } else { [mk(5)] } { s += look(x); }",
+            &rows,
+            3,
+        ),
+        (
+            "for x in mg(1).v { s += p(x); break; }",
+            &["make 1", "p 1", "drop 1", "p 8"],
+            1,
+        ),
+        (
+            "for x in [mk(1), mk(2)] { s += look(x); break; }",
+            &["make 1", "make 2", "use 1", "drop 1", "drop 2", "p 8"],
+            1,
+        ),
+        (
+            "for h in [new H { a: look(mk(1)), b: 2 }, new H { a: 3, b: 4 }] { s += p(h.a); }",
+            &["make 1", "use 1", "p 1", "p 3", "drop 1", "p 8"],
+            4,
+        ),
+        (
+            "for x in mg(1).v { for y in mg(5).v { s += p(y); if x == 1 { break; } } }",
+            &[
+                "make 1", "make 5", "p 5", "drop 5", "make 5", "p 5", "p 6", "drop 5", "drop 1",
+                "p 8",
+            ],
+            16,
+        ),
+        // The variable owns this one.
+        (
+            "let v = two(); for x in v { s += look(x); }",
+            &[
+                "make 1", "make 2", "use 1", "use 2", "p 8", "drop 1", "drop 2",
+            ],
+            3,
+        ),
+    ] {
+        trace(&program(body), events, result);
+    }
+}
+
+#[test]
+fn a_jump_out_of_a_for_evaluates_its_value_before_the_container_ends() {
+    let program = |body: &str, main: &str| {
+        format!(
+            "{FOR_ITEMS}
+             fn odd(n: u64) -> Result<u64, u64> {{ if n == 1 {{ Err(6) }} else {{ Ok(n) }} }}
+             {body}
+             fn main() -> u64 uses {{ Console }} {{ {main} }}"
+        )
+    };
+    for (body, main, events, result) in [
+        (
+            "fn f() -> u64 uses { Console } { for x in mg(1).v { return p(x + 4); } 0 }",
+            "let r = f(); p(8); r",
+            &["make 1", "p 5", "drop 1", "p 8"][..],
+            5,
+        ),
+        (
+            "fn f() -> R uses { Console } { for x in two() { return mk(look(x) + 8); } mk(3) }",
+            "let r = f(); p(8); r.id",
+            &[
+                "make 1", "make 2", "use 1", "make 9", "drop 1", "drop 2", "p 8", "drop 9",
+            ],
+            9,
+        ),
+        (
+            "fn f() -> u64 uses { Console } {
+                 for x in mg(1).v { for y in mg(5).v { return p(x + y); } } 0
+             }",
+            "let r = f(); p(8); r",
+            &["make 1", "make 5", "p 6", "drop 5", "drop 1", "p 8"],
+            6,
+        ),
+        (
+            "fn f() -> Result<u64, u64> uses { Console } {
+                 let mut s = 0; for x in mg(1).v { p(x); s += odd(x)?; } Ok(s)
+             }",
+            "let r = f(); p(8); match r { Ok(x) => x, Err(e) => e }",
+            &["make 1", "p 1", "drop 1", "p 8"],
+            6,
+        ),
+    ] {
+        trace(&program(body, main), events, result);
+    }
+}
+
+#[test]
+fn what_the_body_of_a_for_saves_outlives_the_container() {
+    let items = "
+        struct Row { id: u64, v: Vec<u64> }
+        fn rows() -> Vec<Vec<u64>> { [[1, 2], [3, 4]] }
+        fn structs() -> Vec<Row> { [new Row { id: 1, v: [1, 2] }, new Row { id: 2, v: [3, 4] }] }
+        fn text(s: str) -> StrBuf { let mut b = StrBuf.new(); b.push_str(s); b }
+        fn texts() -> Vec<StrBuf> { [text(\"ab\"), text(\"cde\")] }
+        fn last() -> str { let mut t = \"\"; for b in texts() { t = b.as_str(); } t }";
+    for (body, result) in [
+        (
+            "let mut b = [9]; for r in rows() { b = r; } let z = [7, 7]; b[0] + b[1]",
+            "7",
+        ),
+        (
+            "let mut b = [9]; for r in rows() { b = r; break; } let z = [7, 7]; b[0] + b[1]",
+            "3",
+        ),
+        (
+            "let mut b = [9]; for r in structs() { b = r.v; } let z = [7, 7]; b[0] + b[1]",
+            "7",
+        ),
+        (
+            "let mut b = text(\"\"); for r in texts() { b = r; } let z = text(\"zzz\"); b.len()",
+            "3",
+        ),
+        (
+            "let t = last(); let z = text(\"zzz\"); if t == \"cde\" { 1 } else { 0 }",
+            "1",
+        ),
+    ] {
+        engines::runs(
+            &format!("{items} fn main() -> u64 {{ {body} }}"),
+            engines::ALL,
+            result,
+        );
+    }
+}
+
+#[test]
+fn a_for_gives_back_its_container_before_the_next_statement() {
+    let items = "
+        struct G { r: R, v: Vec<u64> }
+        struct R { id: u64 }
+        impl Drop for R { fn drop(self) {} }
+        fn mg() -> G { new G { r: new R { id: 1 }, v: [1, 2] } }
+        fn rows() -> Vec<Vec<u64>> { [[1, 2], [3, 4]] }
+        struct C { a: u64, b: f64 }
+        fn cols() -> Vec<C> { [new C { a: 1, b: 1.0 }, new C { a: 2, b: 2.0 }] }";
+    for turn in [
+        "for x in mg().v { s += x; }",
+        "for x in mg().v { s += x; if x == 2 { break; } }",
+        "for x in rows() { s += x[0] + x[1] - x[1]; if x[0] == 3 { s -= 1; } }",
+        "for x in [i - i + 1, 2] { s += x; }",
+        "for x in cols() { s += x.a; }",
+        "for x in mg().v.map(|x| x + 1) { s += x - 1; }",
+    ] {
+        // `held` is what is still there right after the loop.
+        engines::runs(
+            &format!(
+                "{items} fn main() -> u64 uses {{ Mem }} {{
+                     let before = Mem.live_allocs(); let mut s = 0; let mut held = 0;
+                     for i in 0..100000 {{ {turn} held += Mem.live_allocs() - before; }}
+                     if s != 300000 {{ return 7; }}
+                     held + Mem.live_allocs() - before
+                 }}"
+            ),
+            engines::ALL,
+            "0",
+        );
+    }
+}

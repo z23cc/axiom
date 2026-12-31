@@ -307,8 +307,9 @@ pub(super) fn alpha_rename_expr(
     }
 }
 
-/// Gives the vector of each `for` a variable in front of the loop, which owns it. If the body can
-/// change an element, the loop runs over a copy that has a share of each one, as in compiled code.
+/// Gives the vector of each `for` a variable in front of the loop, which owns it until the loop
+/// ends. If the body can change an element, the loop runs over a copy that has a share of each one,
+/// as in compiled code.
 pub(super) fn bind_loop_vecs(
     stmts: Vec<Stmt>,
     ip: &InterprocInfo,
@@ -316,6 +317,7 @@ pub(super) fn bind_loop_vecs(
 ) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for mut stmt in stmts {
+        let mut made = Vec::new();
         if let Stmt::ForIn {
             iter, body, span, ..
         } = &mut stmt
@@ -334,16 +336,24 @@ pub(super) fn bind_loop_vecs(
                 }
                 .changes_vector(body);
             if !matches!(iter, Expr::Var(name, _) if !ip.handles.replaced.contains(name)) {
-                out.push(bind_loop_input(iter, counter));
+                made.push(bind_loop_input(iter, counter));
             }
             if copies {
                 *counter += 1;
                 let name = format!("{LOOP_SNAPSHOT}{counter}");
                 let of = std::mem::replace(iter, Expr::Var(name.clone(), *span));
-                out.push(copy_all(name, ty, of, *span));
+                made.push(copy_all(name, ty, of, *span));
             }
         }
+        if made.is_empty() {
+            out.push(stmt);
+            continue;
+        }
+        let span = *stmt.span_mut();
+        out.push(for_boundary(true, span));
+        out.append(&mut made);
         out.push(stmt);
+        out.push(for_boundary(false, span));
     }
     out
 }

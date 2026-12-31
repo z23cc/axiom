@@ -124,21 +124,20 @@ pub(super) fn process_block(
             scope.owned.push((name, span));
         }
     }
-    let mut groups = 0usize;
+    // The open groups. That of a `for` has the number of temporaries that are older than it.
+    let mut groups: Vec<Option<usize>> = Vec::new();
     for stmt in std::mem::take(&mut blk.stmts) {
-        if let Some(start) = marker(&stmt) {
-            if start {
-                groups += 1;
-            } else {
-                groups -= 1;
-                if groups == 0 {
-                    scope.end_temps();
+        match marker(&stmt) {
+            Some(true) => groups.push(is_for_marker(&stmt).then_some(scope.temps.len())),
+            Some(false) => {
+                if let Some(older) = groups.pop().expect("a group ends once") {
+                    scope.end_temps_since(older);
                 }
             }
-            continue;
+            None if groups.iter().any(Option::is_some) => scope.fragment(stmt),
+            None => scope.stmt(stmt),
         }
-        scope.stmt(stmt);
-        if groups == 0 {
+        if groups.is_empty() {
             scope.end_temps();
         }
     }
@@ -692,14 +691,6 @@ impl Scope<'_, '_> {
             }
         } else if self.provenance(value) == Provenance::Borrowed {
             self.vars.borrowed.insert(name.into());
-            // `for x in f().v` reads the vector after this statement, so the temporary that owns
-            // it has to live as long as the variable.
-            if var_ty.is_none_or(|ty| self.pass.ip.kind_from_type(&ty).is_some()) {
-                let owner = projection_root(value);
-                if let Some(nth) = self.temps.iter().position(|(temp, _)| Some(temp) == owner) {
-                    self.owned.push(self.temps.remove(nth));
-                }
-            }
         }
         then
     }

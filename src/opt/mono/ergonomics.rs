@@ -2,7 +2,7 @@ use super::loop_vectors::{gives_new_value, LoopBody, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::drop_pass::{boundary, run_before};
+use crate::opt::drop_pass::{boundary, for_boundary, run_before};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
@@ -279,7 +279,10 @@ fn lower_try_block(
     while let Some(mut stmt) = rest.pop_front() {
         let mut signed_range = false;
         if let Stmt::ForIn {
-            var, iter, body, ..
+            var,
+            iter,
+            body,
+            span,
         } = &mut stmt
         {
             let mut first = Vec::new();
@@ -303,6 +306,10 @@ fn lower_try_block(
                     }
                 }));
                 pass.pipelines += 1;
+                if first.len() > 1 {
+                    first.insert(0, for_boundary(true, *span));
+                    first.push(for_boundary(false, *span));
+                }
                 for stmt in first.into_iter().rev() {
                     rest.push_front(stmt);
                 }
@@ -1863,6 +1870,7 @@ fn lower_ergo_block(
                     span: s,
                 });
                 loop_stmts.extend(std::mem::take(&mut body.stmts));
+                out.push(for_boundary(true, s));
                 out.extend(hoist);
                 let len = method_call(&recv_name, "len", [], s);
                 let mut before_loop = out.len();
@@ -1907,6 +1915,7 @@ fn lower_ergo_block(
                     },
                     span: s,
                 });
+                out.push(for_boundary(false, s));
             }
             Stmt::ForRange {
                 var,

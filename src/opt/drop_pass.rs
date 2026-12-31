@@ -16,14 +16,26 @@ pub(crate) use desugar::rename_free;
 pub(crate) use elements::is_element_drop;
 
 const STATEMENT: &str = "$statement";
+/// The part of a statement that is the expansion of a `for`.
+const FOR: &str = "$statement_for";
 
 /// Preserve the boundary of a source statement across lowering. A binding is
 /// inert until drop insertion consumes it, even after copying or alpha renaming.
 /// An open group at the end of a block includes its tail.
 pub(super) fn boundary(start: bool, span: Span) -> Stmt {
+    marker_named(STATEMENT, start, span)
+}
+
+/// The boundary of what a `for` expands to: the variables for its container, then the loop. All
+/// that these variables own is a temporary of the `for`, and ends with it.
+pub(super) fn for_boundary(start: bool, span: Span) -> Stmt {
+    marker_named(FOR, start, span)
+}
+
+fn marker_named(name: &str, start: bool, span: Span) -> Stmt {
     Stmt::Let {
         mutable: false,
-        name: STATEMENT.into(),
+        name: name.into(),
         ty: None,
         value: Expr::BoolLit(start, span),
         span,
@@ -50,6 +62,11 @@ pub(super) fn marker(stmt: &Stmt) -> Option<bool> {
         } if name.contains(STATEMENT) => Some(*start),
         _ => None,
     }
+}
+
+/// Whether a marker is a `for_boundary`.
+pub(super) fn is_for_marker(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Let { name, .. } if name.contains(FOR))
 }
 
 /// The parser evaluates tuple fields into temporaries before introducing

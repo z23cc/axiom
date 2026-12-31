@@ -8,7 +8,7 @@ use super::dead_columns::{MadeHere, INDEX_CHECK};
 use super::replaced::{names_in, ReplacedParams};
 use super::walk::{expr_parts, stmt_parts, Part};
 use super::*;
-use crate::opt::drop_pass::{boundary, run_before};
+use crate::opt::drop_pass::{boundary, for_boundary, run_before};
 use crate::opt::mono::REFUSED_CALL;
 use crate::verify::expr_ty::{closure_sig, hides_fn, vec_elem_ty, VarTy};
 
@@ -1061,6 +1061,7 @@ impl<'p> Lowering<'p> {
             });
             return;
         };
+        out.push(for_boundary(true, span));
         let id = self.bind_vector(iter, &layout, "iter", out);
         let is_aliased =
             id < self.params && self.program.aliased.contains(layout.struct_name.as_str());
@@ -1110,6 +1111,7 @@ impl<'p> Lowering<'p> {
             body,
             span,
         });
+        out.push(for_boundary(false, span));
     }
 
     fn copy_column(&mut self, column: &str, repr: Repr, len: &Expr, out: &mut Vec<Stmt>) -> String {
