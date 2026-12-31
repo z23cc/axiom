@@ -66,6 +66,8 @@ pub(crate) struct Subject<'m> {
     pub f: &'m FnDef,
     pub inputs: Inputs,
     vm: Interpreter<'m>,
+    /// The steps that each run may take.
+    steps: usize,
     params: Vec<TypeExpr>,
 }
 
@@ -77,8 +79,13 @@ impl<'m> Subject<'m> {
             f,
             inputs: Inputs::of(m, f),
             params: vm.param_types(&f.name),
+            steps: vm.world.max_steps,
             vm,
         }
+    }
+
+    pub(crate) fn with_steps(self, steps: usize) -> Self {
+        Subject { steps, ..self }
     }
 
     pub(crate) fn case(&mut self, seed: u64) -> Result<Case, NoInput> {
@@ -92,6 +99,7 @@ impl<'m> Subject<'m> {
 
     pub(crate) fn run(&mut self, case: &Case, seed: u64) -> Verdict {
         self.vm.restart(seed);
+        self.vm.world.max_steps = self.steps;
         for (table, rows) in &case.tables {
             self.vm.place_rows(table, rows);
         }

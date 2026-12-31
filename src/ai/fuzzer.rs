@@ -102,6 +102,8 @@ const BEFORE_NATIVE: u64 = 16;
 const LITERALS: usize = 512;
 const LITERALS_OF_TWO: usize = 24;
 const MAX_INCONCLUSIVE: usize = 4;
+/// The steps of one case. All cases without a result together take as many as one run elsewhere.
+const STEPS: usize = 10_000_000 / MAX_INCONCLUSIVE;
 
 pub fn fuzz_source(
     src: &str,
@@ -238,7 +240,7 @@ impl Progress {
 }
 
 fn fuzz_fn(m: &Module, f: &FnDef, iterations: u64) -> FnFuzzReport {
-    let mut subject = Subject::new(m, f);
+    let mut subject = Subject::new(m, f).with_steps(STEPS);
     let mut progress = Progress {
         started: Instant::now(),
         engine: "literals",

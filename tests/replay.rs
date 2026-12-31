@@ -320,11 +320,14 @@ fn used_up_steps_are_inconclusive_and_never_a_failure() {
     assert_eq!(sim["inconclusive"], out_of_steps);
 
     let args = ["fuzz", "--iters", "64", "--json"];
-    let fuzz = &report(&program(enough, once), &args, 0)["functions"][0];
+    // A case of the fuzzer has a quarter of the steps.
+    let fuzz = &report(&program(400_000, once), &args, 0)["functions"][0];
     assert_eq!(fuzz["status"], "PASSED");
-    let fuzz = &report(&program(too_many, once), &args, 3)["functions"][0];
-    assert_eq!(fuzz["status"], "INCONCLUSIVE");
-    assert_eq!(fuzz["reason"], out_of_steps);
+    for rounds in [enough, too_many] {
+        let fuzz = &report(&program(rounds, once), &args, 3)["functions"][0];
+        assert_eq!(fuzz["status"], "INCONCLUSIVE");
+        assert_eq!(fuzz["reason"], out_of_steps);
+    }
 }
 
 #[test]
