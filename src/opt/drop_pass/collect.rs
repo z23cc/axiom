@@ -266,10 +266,10 @@ pub(super) fn collect_cond_moved_in_expr(
             }
         }
         Expr::Handle { body, arms, .. } => {
-            collect_cond_moved_in_expr(body, ip, var_types, out);
-            for arm in arms {
-                collect_moved_in_expr(&arm.body, ip, var_types, out);
-                collect_cond_moved_in_expr(&arm.body, ip, var_types, out);
+            let arms = arms.iter().map(|arm| &arm.body);
+            for code in arms.chain([&**body]) {
+                collect_moved_in_expr(code, ip, var_types, out);
+                collect_cond_moved_in_expr(code, ip, var_types, out);
             }
         }
         Expr::TierRpc { body, .. } => {
@@ -768,10 +768,7 @@ pub(super) fn collect_moved_in_expr(
         Expr::Match { scrutinee, .. } => {
             collect_moved_in_expr(scrutinee, ip, var_types, moved);
         }
-        Expr::Handle { body, .. } => {
-            collect_moved_in_expr(body, ip, var_types, moved);
-        }
-        Expr::TierRpc { .. } => {}
+        Expr::Handle { .. } | Expr::TierRpc { .. } => {}
     }
 }
 

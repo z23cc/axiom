@@ -2,6 +2,7 @@
 //! statement, at the end of the block, or at a jump out of the block.
 
 use super::*;
+use crate::opt::operands::is_constant;
 
 /// No variable has these names. In `Scope::outer` they are before the owners that were made since
 /// the start of the body of a loop. A `return` in the body of a `par_for` only ends the turn.
@@ -279,9 +280,14 @@ impl Scope<'_, '_> {
             matches!(kind, Some(OwnedKind::Custom(_) | OwnedKind::StrBuf))
         };
         if let Some(value) = value {
-            let reads =
-                expr_mentions_any(value, owners) || self.reads_container(value) || can_leave(value);
-            if !owners.is_empty() && (reads || owners.iter().any(can_read)) {
+            // A call that needs no owner goes last, so that a recursion can become a loop.
+            let can_wait = is_constant(value)
+                || (matches!(value, Expr::Call { .. })
+                    && !expr_mentions_any(value, owners)
+                    && !self.reads_container(value)
+                    && !can_leave(value)
+                    && !owners.iter().any(can_read));
+            if !owners.is_empty() && !can_wait {
                 let name = self.new_name(prefix);
                 let result = Expr::Var(name.clone(), span);
                 self.out.push(Stmt::Let {
