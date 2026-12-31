@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import median
 import subprocess
 import tempfile
+from decimal import Decimal
 
 KERNELS = ("light", "light2", "straight", "looped", "select")
 MODES = ("cpu", "auto", "measured", "metal")
@@ -38,18 +39,23 @@ def crossovers(results, calls):
     for row in results:
         if row["requested"] in ("cpu", "metal"):
             sizes = pairs.setdefault(row["kernel"], {})
-            sizes.setdefault(row["rows"], {})[row["requested"]] = row
+            pair = sizes.setdefault(row["rows"], {})
+            mode = row["requested"]
+            pair[mode] = None if mode in pair else row
 
     def threshold(sizes, count):
         wins = []
         for size, pair in sorted(sizes.items(), reverse=True):
-            if any(mode not in pair or pair[mode]["device"] != mode for mode in ("cpu", "metal")):
+            if any(not pair.get(mode) or pair[mode]["device"] != mode for mode in ("cpu", "metal")):
                 break
             cpu, metal = pair["cpu"], pair["metal"]
+
             def cost(row):
+                warm = Decimal(str(row["warm_us"]))
                 if count is None:
-                    return row["warm_us"]
-                return row["first_us"] + (count - 1) * row["warm_us"]
+                    return warm
+                return Decimal(str(row["first_us"])) + (count - 1) * warm
+
             if cost(metal) >= cost(cpu):
                 break
             wins.append(size)
@@ -70,6 +76,9 @@ def main():
     args = parser.parse_args()
     if args.runs < 1 or args.calls < 2 or min(args.rows) < 1:
         parser.error("use positive rows and runs and at least 2 calls")
+
+    if len(set(args.rows)) != len(args.rows):
+        parser.error("specify each row count once and use --runs for repetitions")
 
     results = []
     with tempfile.TemporaryDirectory() as root:
