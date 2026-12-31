@@ -61,10 +61,10 @@ fn mcp_discovery_distinguishes_cli_guidance_from_callable_options() {
     let proof = tool("axiom_prove");
     assert!(proof["description"].as_str().unwrap().contains("--alethe"));
     let schema = &proof["inputSchema"];
-    for arg in ["source", "fn"] {
+    for arg in ["source", "session", "workspace_root", "file_path", "fn"] {
         assert_eq!(schema["properties"][arg]["type"], "string");
-        assert!(schema["required"].as_array().unwrap().contains(&json!(arg)));
     }
+    assert_eq!(schema["required"], json!(["fn"]));
     for arg in ["alethe", "path"] {
         assert!(schema["properties"].get(arg).is_none());
     }
