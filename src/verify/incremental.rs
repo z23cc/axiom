@@ -49,7 +49,7 @@ pub fn verify_module_with_disk_cache(
     let dir = resolve_proof_cache_dir(cache_dir);
     let mut db = IncrementalDb::load_from_dir(&dir);
     let rep = db.check_incremental(m);
-    let _ = db.save_to_dir(&dir);
+    db.persist_changes(&dir);
     let stats = ProofCacheStats {
         z3_invocations: rep.z3_invocations,
         cache_hits: rep.cache_hits,
@@ -145,6 +145,7 @@ pub struct IncrementalDb {
     source: Option<VerifiedSource>,
     /// Keyed by `(fn_name, full_hash)` -> verified proof certificate
     proof_cache: BTreeMap<(String, String), CachedProof>,
+    proof_cache_changed: bool,
     /// Tracks previous `spec_hash` per symbol to count genuine Early Cutoff events
     last_spec_hashes: BTreeMap<String, String>,
     /// Tracks previous `full_hash` per symbol
@@ -214,6 +215,14 @@ impl IncrementalDb {
             }
         }
         db
+    }
+
+    /// One-shot CLI checks write back to their input directory. An unchanged
+    /// snapshot must not replace a newer cache saved by a concurrent check.
+    pub(crate) fn persist_changes(&mut self, root_dir: &Path) {
+        if self.proof_cache_changed && self.save_to_dir(root_dir).is_ok() {
+            self.proof_cache_changed = false;
+        }
     }
 
     pub fn save_to_dir(&self, root_dir: &Path) -> Result<(), String> {
@@ -376,6 +385,7 @@ impl IncrementalDb {
                 // `FallbackSim` may only mean that the solver ran out of time or did not start.
                 if cacheable(&v.status) {
                     let fh = &full_hashes[&f.name];
+                    self.proof_cache_changed = true;
                     self.proof_cache.insert(
                         (f.name.clone(), fh.clone()),
                         CachedProof {
@@ -397,6 +407,7 @@ impl IncrementalDb {
 
         // Older versions stay cached for undo and branch switches, but not without bound.
         if self.proof_cache.len() > 2 * keys.len() + SPARE_PROOFS {
+            self.proof_cache_changed = true;
             self.proof_cache
                 .retain(|(name, hash), _| full_hashes.get(name) == Some(hash));
         }

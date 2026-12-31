@@ -198,7 +198,7 @@ pub(super) fn run_axiom_tests(
     let (rep, inc_note) = if incremental {
         let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
         let (rep, hits, z3_calls, cutoffs) = acp::analyze_module_incremental(&mut db, &ws.merged);
-        let _ = db.save_to_dir(&ws.root_dir);
+        db.persist_changes(&ws.root_dir);
         (
             rep,
             format!(" | Z3 cache hits: {hits}, runs: {z3_calls}, cutoffs: {cutoffs}"),

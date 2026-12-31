@@ -1108,3 +1108,30 @@ fn bad() -> u64 { let mut p = Plain { val: 1 }; p.val = 1 - 2; p.val }
     let _ = fs::remove_dir_all(&warm_root);
     let _ = fs::remove_dir_all(&cold_root);
 }
+
+#[cfg(unix)]
+#[test]
+fn unchanged_cli_checks_keep_the_proof_cache_file() {
+    use std::os::unix::fs::MetadataExt;
+    let root = test_dir("unchanged-proof-file");
+    let input = root.join("main.ax");
+    let cache = root.join(".axiom/proof_cache.tsv");
+    let check = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(&root)
+            .env("AXIOM_PROOF_CACHE_DIR", &root)
+            .args(["check", "main.ax", "--incremental"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::metadata(&cache).unwrap().ino()
+    };
+    fs::write(&input, "module m\nfn main() -> u64 { 13 }").unwrap();
+    let first = check();
+    assert_eq!(check(), first);
+    fs::write(&input, "module m\nfn main() -> u64 { 14 }").unwrap();
+    let changed = check();
+    assert_ne!(changed, first);
+    assert_eq!(check(), changed);
+    fs::remove_dir_all(root).unwrap();
+}

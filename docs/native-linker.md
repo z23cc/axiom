@@ -41,8 +41,8 @@ libraries or symbols.
 
 ## Building the compiler
 
-The Cargo build still uses the platform C toolchain and SDK. It links the
-runtime once, including startup, TLS and system imports. The Rust compiler
+The Cargo build still uses the platform C toolchain and SDK. It prelinks
+runtime templates, including startup, TLS and system imports. The Rust compiler
 embeds those images in Axiom. A normal Linux build uses the host's system
 libraries and produces PIE executables. macOS programs use the platform
 dynamic loader and system frameworks.
@@ -72,5 +72,29 @@ format is limited to these Axiom objects.
   and signs the finished image in 4 KiB hash pages.
 - ELF64 maps the program in a final read-execute segment, keeping the
   runtime's existing virtual addresses and segment alignment.
-- The linker publishes a new executable by renaming a complete sibling
-  file. It writes no intermediate object files or persistent linker cache.
+- The linker checks the required symbols against the compact runtime.
+  Mach-O tries a smaller basic vector template first. Calls outside the
+  available compact exports fall back to the full runtime.
+- The linker can reuse an identical, singly linked executable owned by
+  the current user with mode 0755. Otherwise it publishes a complete new
+  file by renaming a sibling. It writes no intermediate object files or
+  persistent linker cache.
+
+## Measuring repeated builds
+
+Run the same command twice to compare verification and code generation.
+
+```sh
+AXIOM_BUILD_TIMINGS=1 axiom build lookup.ax --fast -o lookup
+```
+
+The compiler reports elapsed microseconds on stderr. `workspace_us` covers
+loading and merging the inputs, and `verify_us` includes proof cache I/O.
+`direct_us` measures the freestanding build attempt. When that attempt
+falls back, `linked_us` measures the entire second build including code
+generation and publication. These measurements exclude process startup
+and execution of the result.
+
+Ordinary builds still check the module. When all proof entries are
+unchanged, the CLI leaves the proof cache file in place. `--no-cache`
+bypasses the proof cache and can still reuse compiled functions.

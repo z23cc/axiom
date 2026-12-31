@@ -336,3 +336,34 @@ fn compact_programs_do_not_link_the_hal_dispatch_table() {
     assert!(run_app(&app).trim_end().ends_with(" 42"));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn fast_timings_are_opt_in_and_report_fallback_costs() {
+    let root = test_dir("build-timings");
+    fs::write(
+        root.join("main.ax"),
+        "module m\nfn main() -> u64 { let mut v=Vec.new(); v.push(3); v.get(0) }",
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    cmd.current_dir(&root)
+        .env("AXIOM_PROOF_CACHE_DIR", &root)
+        .args(["build", "main.ax", "--fast", "-o", "./app"])
+        .env_remove("AXIOM_BUILD_TIMINGS");
+    let plain = cmd.output().unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("axiom-build "));
+    let timed = cmd.env("AXIOM_BUILD_TIMINGS", "1").output().unwrap();
+    assert!(timed.status.success(), "{timed:?}");
+    let stderr = String::from_utf8_lossy(&timed.stderr);
+    for stage in ["workspace", "verify", "direct", "linked"] {
+        let key = format!("axiom-build {stage}_us=");
+        assert!(
+            stderr.lines().any(|s| s
+                .strip_prefix(&key)
+                .is_some_and(|t| t.parse::<u128>().is_ok())),
+            "{stderr}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}

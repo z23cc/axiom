@@ -113,6 +113,16 @@ fn run_built_binary(path: &Path) {
     }
 }
 
+fn timed<T>(enabled: bool, stage: &str, f: impl FnOnce() -> T) -> T {
+    if !enabled {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let result = f();
+    eprintln!("axiom-build {stage}_us={}", start.elapsed().as_micros());
+    result
+}
+
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
         "check" => {
@@ -139,7 +149,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             if incremental {
                 let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
                 let rep = db.check_incremental(&ws.merged);
-                let _ = db.save_to_dir(&ws.root_dir);
+                db.persist_changes(&ws.root_dir);
                 let proven = rep
                     .verifications
                     .iter()
@@ -244,15 +254,19 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 eprintln!("axiom build: --fast and --target exclude each other");
                 process::exit(2);
             }
-            let ws = build_input(path, false);
+            let timings = std::env::var_os("AXIOM_BUILD_TIMINGS").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            let ws = timed(timings, "workspace", || build_input(path, false));
             let no_cache = args.iter().any(|a| a == "--no-cache");
-            let mut checks = if no_cache {
-                acp::Verification::check(&ws.merged)
-            } else {
-                let (tier0, tier1, _) =
-                    crate::incremental::verify_module_with_disk_cache(&ws.merged, &ws.root_dir);
-                acp::Verification { tier0, tier1 }
-            };
+            let mut checks = timed(timings, "verify", || {
+                if no_cache {
+                    acp::Verification::check(&ws.merged)
+                } else {
+                    let (tier0, tier1, _) =
+                        crate::incremental::verify_module_with_disk_cache(&ws.merged, &ws.root_dir);
+                    acp::Verification { tier0, tier1 }
+                }
+            });
             checks.tier0.require_compilable();
             if !checks.allows_codegen() {
                 let mut report = checks.into_report(&ws.merged);
@@ -351,13 +365,17 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let (built_res, used_obj_link) = match compile_to_x86_64_fast(&ws.merged, &out_bin)
-                {
+                let direct = timed(timings, "direct", || {
+                    compile_to_x86_64_fast(&ws.merged, &out_bin)
+                });
+                let (built_res, used_obj_link) = match direct {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
-                        crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-                            &ws.merged, &out_bin,
-                        ),
+                        timed(timings, "linked", || {
+                            crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
+                                &ws.merged, &out_bin,
+                            )
+                        }),
                         true,
                     ),
                 };
@@ -415,12 +433,17 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let (built_res, used_obj_link) = match compile_to_arm64_fast(&ws.merged, &out_bin) {
+                let direct = timed(timings, "direct", || {
+                    compile_to_arm64_fast(&ws.merged, &out_bin)
+                });
+                let (built_res, used_obj_link) = match direct {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
-                        crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-                            &ws.merged, &out_bin,
-                        ),
+                        timed(timings, "linked", || {
+                            crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
+                                &ws.merged, &out_bin,
+                            )
+                        }),
                         true,
                     ),
                 };
