@@ -1174,8 +1174,8 @@ impl Checker<'_> {
         }
     }
 
-    /// Notes that the variable `var` gets the `value`. A container or a closure can be another name
-    /// for what a variable of `env` has, or borrow from it.
+    /// Notes that the variable `var` gets the `value`. Aliases of a linear state share its
+    /// move even when the state owns no memory.
     pub(super) fn note_value(
         &mut self,
         var: &VarInfo,
@@ -1191,8 +1191,10 @@ impl Checker<'_> {
             self.note_borrow(var.binding_id..var.binding_id + 1, value, env);
         }
         self.note_loans(var, value, gets, env);
-        let borrows = |ty| self.is_owned_heap_handle_ty(ty) || closure_sig(ty).is_some();
-        if !borrows(&var.ty) {
+        let tracks_moves = |ty| {
+            self.is_linear_type(ty) || self.is_owned_heap_handle_ty(ty) || closure_sig(ty).is_some()
+        };
+        if !tracks_moves(&var.ty) {
             return;
         }
         let mut names = BTreeSet::new();
@@ -1202,7 +1204,7 @@ impl Checker<'_> {
             let captured = names
                 .iter()
                 .filter_map(|name| env.get(name.strip_prefix("fn:").unwrap_or(name)));
-            let captured = captured.filter(|source| borrows(&source.ty));
+            let captured = captured.filter(|source| tracks_moves(&source.ty));
             sources.extend(captured.map(|source| source.binding_id));
         }
         let mut others = self.moves.aliases(sources);
@@ -1394,7 +1396,7 @@ impl Checker<'_> {
     }
 
     fn is_linear_type(&self, ty: &TypeExpr) -> bool {
-        match ty {
+        match self.resolve_alias(ty) {
             TypeExpr::Typestate(name, _) => self
                 .typestates
                 .get(name)
