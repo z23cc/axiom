@@ -21,6 +21,9 @@ fn divrem(n: i64, d: i64) uses { Console } {
 fn invert(x: i64) -> i64 { -x }
 
 fn main() -> i64 uses { Console } {
+    let mut mask: u64 = 3;
+    mask *= 2;
+    Console.print(12 & 10, 12 ^ 10, 1 << 2, mask);
     let lo: i64 = -9223372036854775808;
     let hi: i64 = 9223372036854775807;
     Console.print(lo, hi, invert(lo));
@@ -47,6 +50,7 @@ AX
 
 # MIN / -1 wraps to MIN and MIN % -1 is zero. Raw LLVM sdiv/srem are undefined here.
 cat > "$work/expected" <<'TRACE'
+8 6 4 6
 -9223372036854775808 9223372036854775807 -9223372036854775808
 -9223372036854775808 9223372036854775807 -2
 true true false false

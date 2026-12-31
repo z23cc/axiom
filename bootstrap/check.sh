@@ -69,6 +69,6 @@ fn broken(x: u64) -> u64
 fn main() -> u64 { broken(1) }
 AX
 
-for suite in pure ensures condition match; do
+for suite in pure ensures condition match signed; do
     sh "bootstrap/tests/$suite.sh" "$compiler"
 done

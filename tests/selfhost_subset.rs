@@ -420,11 +420,6 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
     #[rustfmt::skip]
     let rows = [
         // Tokens.
-        (2, p("", "12 & 10"), "t:4:6: `&` is not in"),
-        (2, p("", "12 ^ 10"), "t:4:6: `^` is not in"),
-        (2, p("", "1 << 2"), "t:4:5: `<<` is not in"),
-        (2, p("", "1 +% 2"), "t:4:5: `+%` is not in"),
-        (2, p("", "let mut x = 1; x *= 2; x"), "t:4:20: `*=` is not in"),
         (2, p("", "/* x */ 1"), "t:4:3: `/*` is not in"),
         (2, p("", "0x10"), "t:4:3: only decimal integers"),
         (2, p("", "let x = 1.5; 1"), "t:4:11: only decimal integers"),
@@ -434,12 +429,12 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "let s = \"a\\q\"; 1"), "t:4:14: unknown escape"),
         (2, text("module t\nfn main() -> u64 { let s = \"abc; 1 }\n"), "t:2:28: a string must end"),
         // Types.
-        (2, p("", "let x: i64 = 1; 1"), "t:4:10: type `i64` is not in"),
+        (3, p("", "let x: i64 = 9223372036854775808; 1"), "t:4:16: integer literal is out of range for i64"),
         (2, p("fn f(x: u8) -> u64 { 1 }", "1"), "t:2:9: type `u8` is not in"),
         (2, p("table T { a: f64 }", "1"), "t:2:14: type `f64` is not in"),
         // Expressions and statements.
         (2, p("", "12 10"), "t:4:6: expected `;` or `}`, found `10`"),
-        (2, p("", "-1"), "t:4:3: expected an expression, found `-`"),
+        (3, p("", "-1"), "t:4:3: expected u64, found i64"),
         (2, p("", "f()?"), "t:4:6: `?` is not in"),
         (2, p("", "match 1 { _ => 2 }"), "t:4:3: `match` is not in"),
         (2, p("", "while true { break; } 1"), "t:4:16: `break` is not in"),
@@ -459,6 +454,11 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("fn f(x: u64) -> u64 ensures |r| { r == old(x) } { x }", "1"), "t:2:40: `old` is not in"),
         (2, p("fn f(x: u64, x: u64) -> u64 { x }", "1"), "t:2:14: `x` is defined twice"),
         // Names, types, effects and mutability.
+        (3, p("", "12 & true"), "t:4:8: expected u64, found bool"),
+        (3, p("", "12 ^ true"), "t:4:8: expected u64, found bool"),
+        (3, p("", "1 << true"), "t:4:8: expected u64, found bool"),
+        (3, p("", "1 +% true"), "t:4:8: expected u64, found bool"),
+        (3, p("", "let mut x = 1; x *= true; x"), "t:4:23: expected u64, found bool"),
         (3, p("", "x"), "t:4:3: undefined variable `x`"),
         (3, p("", "f(1)"), "t:4:3: undefined function `f`"),
         (3, p("fn f() -> u64 { 1 }", "f(1)"), "t:4:3: `f` is called with another number"),
@@ -467,7 +467,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (3, p("", "if 1 { return 1; } 2"), "t:4:6: expected bool, found u64"),
         (3, p("", "true"), "t:4:3: expected u64, found bool"),
         (3, p("", "if true { return 1; }"), "t:3:4: `main` can end without a result"),
-        (3, p("", "if \"a\" == \"a\" { return 1; } 2"), "t:4:10: `==` and `!=` compare u64 and bool"),
+        (3, p("", "if \"a\" == \"a\" { return 1; } 2"), "t:4:7: expected u64 or i64"),
         (3, p("fn f() -> u64 { 1 }\nfn f() -> u64 { 2 }", "1"), "t:3:4: `f` is defined twice"),
         (3, p("", "let x = 1; x = 2; x"), "cannot mutate immutable binding `x`"),
         (3, p("fn f(x: u64) -> u64 { x = 2; x }", "1"), "cannot mutate immutable binding `x`"),
