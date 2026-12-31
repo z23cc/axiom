@@ -279,34 +279,35 @@ fn main() -> u64 {
     runs(source, ALL, value);
 }
 
-/// A vector does not run the `drop` of its elements so far: the variable that had one does.
 #[test]
-fn the_variable_of_an_element_runs_its_drop() {
-    for (body, value) in [
-        (
-            "let r = Res { id: 1 }; v.push(r); v.push(Res { id: 2 });",
-            12,
-        ),
-        ("let r = Res { id: 1 }; if b { v.push(r); }", 12),
-        (
-            "v.push(Res { id: 2 }); let r = Res { id: 1 }; v.set(0, r);",
-            12,
-        ),
-        (
-            "let r = Res { id: 1 }; let q = Res { id: 2 }; v = [r, q];",
-            24,
-        ),
+fn the_checker_rejects_elements_that_need_drop() {
+    let items = "module m
+table Log { n: u64 }
+struct Res { id: u64 }
+impl Drop for Res { fn drop(self) uses { Log } { Log.insert(self.id); } }";
+    for program in [
+        "fn made() -> Vec<Res> uses { Log } {
+            let r = Res { id: 1 };
+            let mut v = Vec<Res>.new();
+            v.push(r);
+            v
+        }
+        fn main() -> u64 uses { Log } { let v = made(); v[0].id }",
+        "fn main() -> u64 uses { Log } { let v = [Res { id: 1 }]; v.len() }",
+        "struct Holder { r: Res }
+        fn main() -> u64 uses { Log } {
+            let mut v = Vec<Holder>.new();
+            v.push(Holder { r: Res { id: 1 } });
+            v.len()
+        }",
     ] {
-        let source = format!(
-            "module m
-table Log {{ n: u64 }}
-struct Res {{ id: u64 }}
-impl Drop for Res {{ fn drop(self) uses {{ Log }} {{ Log.insert(self.id); }} }}
-fn f(b: bool) uses {{ Log }} {{ let mut v = Vec<Res>.new(); {body} }}
-fn main() -> u64 uses {{ Log }} {{ f(true); let a = Log.len(); f(false); a * 10 + Log.len() }}"
-        );
-        runs(&source, ALL, &value.to_string());
+        refused(&format!("{items}\n{program}"), "DROP_IN_VEC");
     }
+
+    let plain = "struct Item { id: u64 }
+struct Holder { r: Item }
+fn main() -> u64 { let v = [Holder { r: Item { id: 7 } }]; v[0].r.id }";
+    runs(plain, ALL, "7");
 }
 
 #[test]
@@ -376,7 +377,6 @@ fn made() -> Vec<E> { [E.Y, E.X { n: 1 }] }";
         let reason = "a vector of structs, enums or containers is not available on Wasm";
         assert!(err.contains(reason), "{args:?}: {err}");
     }
-    // No engine but the interpreter keeps an element that has a `drop`.
     for vector in [
         "let mut v = Vec<R>.new();",
         "let mut v: Vec<R> = Vec.new();",
@@ -388,12 +388,6 @@ struct R {{ n: u64, row: Vec<u64> }}
 impl Drop for R {{ fn drop(self) uses {{ T }} {{ T.insert(self.n); }} }}
 fn main() -> u64 uses {{ T }} {{ {vector} v.push(R {{ n: 1, row: [2] }}); v.len() }}"
         );
-        for args in &ALL[1..] {
-            let (_, err) = cli(&source, args, 1);
-            assert!(
-                err.contains("line 4: only the interpreter runs a `Vec<R>` so far"),
-                "{args:?}: {err}"
-            );
-        }
+        refused(&source, "DROP_IN_VEC");
     }
 }
