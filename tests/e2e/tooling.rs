@@ -1108,11 +1108,15 @@ fn fuzz_calls_a_function_with_values_of_its_parameter_types() {
         ),
         (
             "Option<Port>",
-            "x.unwrap_or(0)",
+            "match x { Some(p) => p, None => 0 }",
             "Option<Port>.Some { value: 1 }",
         ),
         ("Vec<Port>", "x.len()", "[1]"),
-        ("Map<bool, Port>", "x.get_or(true, 0)", "{true: 1}"),
+        (
+            "Map<bool, Port>",
+            "if x.has(true) { x.get(true) } else { 0 }",
+            "{true: 1}",
+        ),
     ] {
         let source =
             format!("{types}\nfn zero(x: {param}) -> u64 ensures |r| {{ r == 0 }} {{ {body} }}\n");

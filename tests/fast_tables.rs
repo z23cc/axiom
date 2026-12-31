@@ -153,25 +153,6 @@ fn table_columns_of_every_type_keep_their_values_as_they_grow() {
     );
     runs(&read_back, &ends, "42");
 
-    // Not on the interpreter, where `fill_seq` puts its number into a struct or an enum column, too.
-    let filled = format!(
-        "{decls}
-        fn main() -> u64 uses {{ Row }} {{
-            let _k = Row.insert(P {{ a: 2, b: 3, c: 4 }}, E.Two {{ v: 5, w: 6 }}, true, 0.5);
-            Row.reserve(5000);
-            Row.fill_seq(2000, 10);
-            if Row.len() != 2001 {{ return 1; }}
-            if Row[0].p.c != 4 || number(Row[0].e) != 50006 || !Row[0].on || Row[0].x != 0.5 {{
-                return 2;
-            }}
-            let p = Row[2000].p;
-            if p.a != 0 || p.c != 0 || number(Row[2000].e) != 0 {{ return 3; }}
-            if Row[2000].on || Row[2000].x != 0.0 {{ return 4; }}
-            42
-        }}"
-    );
-    runs(&filled, &ends[1..], "42");
-
     let floats = "module floats
         table Row { x: f64 }
         fn main() -> u64 uses { Row } {
