@@ -354,10 +354,10 @@ impl Checker<'_> {
                 self.check_operands_stay(base.as_slice(), f);
                 match target {
                     LValue::Var(name, _) if self.is_container_ty(&target_ty) => {
-                        self.end_element_borrows(name, " = ...", *span, env)
+                        self.end_element_borrows(name, &format!("{name} = ..."), *span, env)
                     }
                     LValue::Index { base, .. } => {
-                        self.end_element_borrows(base, "[...] = ...", *span, env)
+                        self.end_element_borrows(base, &format!("{base}[...] = ..."), *span, env)
                     }
                     _ => {}
                 }

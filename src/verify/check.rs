@@ -491,6 +491,7 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
         kept: BTreeSet::new(),
         replacements: Default::default(),
         lent: BTreeSet::new(),
+        element_borrows: BTreeSet::new(),
         params: BTreeSet::new(),
         in_contract: false,
         contract_from: 0,
@@ -874,6 +875,8 @@ struct Checker<'m> {
     replacements: lending::Replacements,
     /// The variables that hold what the caller of the function only lent to it.
     lent: BTreeSet<usize>,
+    /// Named and temporary bindings whose resource stays with its container.
+    element_borrows: BTreeSet<usize>,
     /// The parameters of the function.
     params: BTreeSet<usize>,
     /// Whether the code is a part of a contract, also inside of its blocks and closures.
@@ -997,6 +1000,15 @@ struct LoopExits {
 }
 
 impl Moves {
+    fn aliases(&self, sources: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let mut others = BTreeSet::new();
+        for source in sources {
+            others.insert(source);
+            others.extend(self.shared.others(source));
+        }
+        others
+    }
+
     /// Gives `var` a new value, which it shares with the variables `others`.
     fn set_value(&mut self, var: usize, others: BTreeSet<usize>) {
         self.shared.remove_all_of(var);
@@ -1162,11 +1174,10 @@ impl Checker<'_> {
             let captured = captured.filter(|source| borrows(&source.ty));
             sources.extend(captured.map(|source| source.binding_id));
         }
-        let mut others = BTreeSet::new();
-        for source in sources {
-            others.insert(source);
-            others.extend(self.moves.shared.others(source));
+        if !var.owned && self.borrows_resource(&var.ty) {
+            self.element_borrows.insert(var.binding_id);
         }
+        let mut others = self.moves.aliases(sources);
         // Nothing moves a closure, so two of them do not have to know each other.
         if closure_sig(&var.ty).is_some() {
             others.retain(|other| !self.closure_code.contains_key(other));
@@ -1473,6 +1484,7 @@ impl Checker<'_> {
         self.closure_code.clear();
         self.closure_runs.clear();
         self.lent.clear();
+        self.element_borrows.clear();
         self.kept.clear();
         self.params.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
@@ -1657,6 +1669,15 @@ impl Checker<'_> {
             }
             self.check_loop_moves(cond, body, f, outer, &moves);
             self.moves.join(&moves);
+            // A for-in snapshot still needs its borrowed elements on the next turn.
+            // Paths ending in break or return do not reach this point.
+            for (name, var) in body_env {
+                if !outer_vars.contains(&var.binding_id)
+                    && self.element_borrows.contains(&var.binding_id)
+                {
+                    self.refuse_expired_element(name, var.binding_id, f, body.span);
+                }
+            }
         }
         for path in breaks.iter().chain([&no_turn]) {
             self.moves.join(path);

@@ -527,7 +527,7 @@ impl Checker<'_> {
             if let Some(name) = expr_root_var(&arg.expr) {
                 self.end_element_borrows(
                     &name,
-                    &format!(" passed as `mut` to {call_name}"),
+                    &format!("{call_name}(mut {})", fmt::format_expr(&arg.expr)),
                     arg.span,
                     env,
                 );

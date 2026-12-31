@@ -246,7 +246,7 @@ impl Checker<'_> {
                     self.note_whole((name, &info), How::Reads, *span);
                     if info.moved
                         && !in_contract
-                        && !self.refuse_expired_element(name, &info, f, *span)
+                        && !self.refuse_expired_element(name, info.binding_id, f, *span)
                     {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
@@ -329,8 +329,11 @@ impl Checker<'_> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let raw_lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
                 let lty = self.resolve_alias(&raw_lty).clone();
+                let held = matches!(op, BinOp::Eq | BinOp::Ne)
+                    .then(|| self.operand(lhs, &lty, ParamMode::Read, env));
                 let changes = self.changes.len();
                 let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                self.check_operands_stay(held.as_slice(), f);
                 let rty = self.resolve_alias(&raw_rty).clone();
                 // Only the right operand received the other operand's type as context.
                 if lty == TypeExpr::U64 && rty == TypeExpr::I64 {
@@ -784,8 +787,8 @@ impl Checker<'_> {
                     in_contract,
                 );
                 self.check_operands_stay(held.as_slice(), f);
-                if let Some((_, ty)) = var {
-                    self.end_method_borrows(receiver, &ty, method, *span, env);
+                if let Some((var, ty)) = var {
+                    self.end_method_borrows(&var, &ty, method, *span, env);
                 }
                 ty
             }

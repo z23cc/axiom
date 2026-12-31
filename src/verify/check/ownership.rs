@@ -31,6 +31,7 @@ pub(super) struct Operand {
     span: Span,
     /// The variables that it shares its storage with, and whether each of them was moved.
     roots: Vec<(Root, bool)>,
+    temporary: Option<usize>,
 }
 
 impl Checker<'_> {
@@ -337,6 +338,30 @@ impl Checker<'_> {
     }
 
     pub(super) fn operand(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        mode: ParamMode,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> Operand {
+        let mut operand = self.operand_roots(value, ty, mode, env);
+        // An unnamed element needs the same loan as a let binding until the
+        // remaining operands have been evaluated.
+        if !operand.roots.is_empty()
+            && !matches!(value, Expr::Var(..))
+            && self.borrows_resource(ty)
+            && self.is_borrowed(value, env)
+        {
+            let id = self.new_var(ty.clone(), false, false, false).binding_id;
+            let sources = operand.roots.iter().map(|(root, _)| root.var);
+            self.moves.set_value(id, self.moves.aliases(sources));
+            self.element_borrows.insert(id);
+            operand.temporary = Some(id);
+        }
+        operand
+    }
+
+    pub(super) fn operand_roots(
         &self,
         value: &Expr,
         ty: &TypeExpr,
@@ -356,6 +381,7 @@ impl Checker<'_> {
             mode,
             span: value.span(),
             roots: roots.into_iter().map(was_moved).collect(),
+            temporary: None,
         }
     }
 
@@ -368,6 +394,7 @@ impl Checker<'_> {
             mode: ParamMode::Read,
             span,
             roots: roots.map(|root| (root, true)).collect(),
+            temporary: None,
         }
     }
 
@@ -389,11 +416,24 @@ impl Checker<'_> {
     /// Refuses a call whose `operands` lose what they hold while the call gets its other operands.
     pub(super) fn check_operands_stay(&mut self, operands: &[Operand], f: &FnDef) {
         for operand in operands {
+            if let Some(id) = operand.temporary {
+                let name = &operand.roots[0].0.name;
+                let expired = self.refuse_expired_element(name, id, f, operand.span);
+                self.moves.shared.remove_all_of(id);
+                self.moves.moved.remove(&id);
+                self.element_borrows.remove(&id);
+                if expired {
+                    continue;
+                }
+            }
             let mut roots = operand.roots.iter();
             let lost = roots
                 .find(|(root, was_moved)| !was_moved && self.moves.moved.contains_key(&root.var));
             if let Some((root, _)) = lost {
                 let name = &root.name;
+                if self.refuse_expired_element(name, root.var, f, operand.span) {
+                    continue;
+                }
                 self.error(
                     "MVS_ALIASING_VIOLATION",
                     &f.name,

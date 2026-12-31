@@ -419,7 +419,7 @@ impl Checker<'_> {
                     }
                     if vinfo.moved
                         && !in_contract
-                        && !self.refuse_expired_element(other, &vinfo, f, *span)
+                        && !self.refuse_expired_element(other, vinfo.binding_id, f, *span)
                     {
                         self.error(
                                     "AFFINE_USE_AFTER_MOVE",
@@ -779,9 +779,7 @@ impl Checker<'_> {
             in_contract,
         );
         self.check_operands_stay(held.as_slice(), f);
-        if let Some(name) = expr_root_var(receiver) {
-            self.end_method_borrows(&name, &rty, method, span, env);
-        }
+        self.end_method_borrows(receiver, &rty, method, span, env);
         ty
     }
 
@@ -993,7 +991,7 @@ impl Checker<'_> {
             );
         }
         let mode = this.map_or(ParamMode::Read, |param| param.mode);
-        let operand = this.map(|_| self.operand(receiver, receiver_ty, mode, env));
+        let operand = this.map(|_| self.operand_roots(receiver, receiver_ty, mode, env));
         let result = self.check_callable_invocation(
             &name,
             callee,
@@ -1008,7 +1006,12 @@ impl Checker<'_> {
         );
         if mode == ParamMode::Mut {
             if let Some(root) = root {
-                self.end_element_borrows(&root, &format!(".{method}"), span, env);
+                self.end_element_borrows(
+                    &root,
+                    &format!("{}.{method}", fmt::format_expr(receiver)),
+                    span,
+                    env,
+                );
             }
         }
         result

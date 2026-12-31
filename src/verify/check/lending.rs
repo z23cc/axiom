@@ -267,6 +267,11 @@ impl Checker<'_> {
         lent
     }
 
+    pub(super) fn borrows_resource(&self, ty: &TypeExpr) -> bool {
+        self.types
+            .has_part(ty, &|part| self.custom_drop(part).is_some())
+    }
+
     /// A container can drop the old element after evaluating all operands of a write.
     /// The alias pairs already follow the element through bindings, branches and loops.
     pub(super) fn end_element_borrows(
@@ -276,6 +281,9 @@ impl Checker<'_> {
         span: Span,
         env: &mut BTreeMap<String, VarInfo>,
     ) {
+        if self.element_borrows.is_empty() {
+            return;
+        }
         let Some(owner) = env.get(name) else { return };
         if !self
             .types
@@ -283,26 +291,13 @@ impl Checker<'_> {
         {
             return;
         }
-        let shared = &self.moves.shared;
-        let borrowers = shared.others(owner.binding_id).collect::<BTreeSet<_>>();
-        if borrowers.is_empty() {
-            return;
-        }
-        for var in env.values() {
-            if borrowers.contains(&var.binding_id)
-                && !self.is_owned(var)
-                && self
-                    .types
-                    .has_part(&var.ty, &|ty| self.custom_drop(ty).is_some())
-            {
-                self.moves
-                    .moved
-                    .entry(var.binding_id)
-                    .or_insert_with(|| Move {
-                        line: span.line,
-                        direct: false,
-                        invalidated_by: Some(format!("{name}{change}").into()),
-                    });
+        for id in self.moves.shared.others(owner.binding_id) {
+            if self.element_borrows.contains(&id) {
+                self.moves.moved.entry(id).or_insert_with(|| Move {
+                    line: span.line,
+                    direct: false,
+                    invalidated_by: Some(change.into()),
+                });
             }
         }
         self.sync_env_moved(env);
@@ -311,7 +306,7 @@ impl Checker<'_> {
     pub(super) fn refuse_expired_element(
         &mut self,
         name: &str,
-        info: &VarInfo,
+        id: usize,
         f: &FnDef,
         span: Span,
     ) -> bool {
@@ -319,7 +314,7 @@ impl Checker<'_> {
             line,
             invalidated_by: Some(change),
             ..
-        }) = self.moves.moved.get(&info.binding_id)
+        }) = self.moves.moved.get(&id)
         else {
             return false;
         };
@@ -335,14 +330,17 @@ impl Checker<'_> {
 
     pub(super) fn end_method_borrows(
         &mut self,
-        name: &str,
+        receiver: &Expr,
         ty: &TypeExpr,
         method: &str,
         span: Span,
         env: &mut BTreeMap<String, VarInfo>,
     ) {
         if matches!(method, "set" | "remove" | "clear") && self.is_container_ty(ty) {
-            self.end_element_borrows(name, &format!(".{method}"), span, env);
+            let change = format!("{}.{method}", fmt::format_expr(receiver));
+            for root in self.roots(receiver, env) {
+                self.end_element_borrows(&root.name, &change, span, env);
+            }
         }
     }
 
