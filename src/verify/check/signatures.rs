@@ -27,6 +27,33 @@ pub(super) fn check(m: &Module) -> Vec<Diagnostic> {
         });
     }
 
+    // A merged workspace has no pending imports. In a standalone file, an unloaded
+    // user module may supply unqualified names or names under its own qualifier.
+    let mut pending = BTreeSet::new();
+    let mut imported = BTreeSet::new();
+    for spec in &m.imports {
+        let (path, alias) = crate::workspace::parse_import_spec(spec);
+        let qualifier = alias.unwrap_or_else(|| path.rsplit("::").next().unwrap());
+        let Some(source) = crate::stdlib::module_source(path) else {
+            pending.insert(qualifier);
+            continue;
+        };
+        let module = crate::parser::parse_module(source).expect("embedded standard library");
+        for item in &module.items {
+            let name = match item {
+                Item::Struct(s) => &s.name,
+                Item::TypeAlias(a) => &a.name,
+                Item::Table(t) => &t.name,
+                Item::Typestate(t) => &t.name,
+                _ => continue,
+            };
+            if !module.private_symbols.contains(name) {
+                imported.insert(name.clone());
+                imported.insert(format!("{qualifier}::{name}"));
+            }
+        }
+    }
+
     let mut errors = Vec::new();
     let mut signature = |name: &str,
                          span: Span,
@@ -36,7 +63,16 @@ pub(super) fn check(m: &Module) -> Vec<Diagnostic> {
                          method: bool| {
         for (ty, place) in params.iter().map(|p| (&p.ty, p.span)).chain([(ret, span)]) {
             visit(ty, &enums, &mut |id| {
-                if types.contains(id) || scope.iter().any(|t| t == id) || (method && id == "Self") {
+                let unresolved = match id.split_once("::") {
+                    Some((module, _)) => pending.contains(module),
+                    None => !pending.is_empty(),
+                };
+                if unresolved
+                    || imported.contains(id)
+                    || types.contains(id)
+                    || scope.iter().any(|t| t == id)
+                    || (method && id == "Self")
+                {
                     return;
                 }
                 errors.push(Diagnostic {

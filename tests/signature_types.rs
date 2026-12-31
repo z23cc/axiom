@@ -63,3 +63,39 @@ fn check_resolves_types_inside_callbacks_before_specialization() {
         0,
     );
 }
+
+#[test]
+fn pending_imports_do_not_hide_unknown_types_in_merged_workspaces() {
+    let (out, err) = support::workspace(
+        "module signatures
+         import records;
+         fn f(x: Vec<NoSuchRecord>) -> u64 { 1 }
+         fn main() -> u64 { 0 }",
+        &[(
+            "records.ax",
+            "module records\npub struct Record { id: u64 }",
+        )],
+        &["check"],
+        2,
+    );
+    let report = format!("{out}{err}");
+    assert!(
+        report.contains("[UNKNOWN_TYPE]") && report.contains("NoSuchRecord"),
+        "{report}"
+    );
+}
+
+#[test]
+fn pending_imports_of_standard_modules_are_resolved_in_single_files() {
+    let report = axiom::acp::analyze_source(
+        "module signatures
+         import std_collections as collections;
+         fn known(x: collections::U64Set) -> u64 { 1 }
+         fn missing(x: NoSuchRecord) -> u64 { 1 }",
+    )
+    .unwrap();
+    let errors = report.tier0.diagnostics;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, "UNKNOWN_TYPE");
+    assert!(errors[0].message.contains("NoSuchRecord"));
+}
