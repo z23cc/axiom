@@ -771,6 +771,37 @@ impl ScopedWalk for OwnerTypes<'_> {
         &self.ip.declared_types
     }
 
+    // Let move analysis and drop flags see index replacement exactly like an explicit set.
+    fn stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
+        self.walk_stmt(stmt, env);
+        if let Stmt::Assign {
+            target: LValue::Index { base, index, .. },
+            value,
+            span,
+            op: AssignOp::Assign,
+            ..
+        } = stmt
+        {
+            if env
+                .get(base)
+                .and_then(Option::as_ref)
+                .and_then(|ty| self.ip.resource_element(ty))
+                .is_some()
+            {
+                let expr = Expr::MethodCall {
+                    receiver: base.clone(),
+                    method: "set".into(),
+                    args: vec![
+                        CallArg::read(index.as_ref().clone()),
+                        CallArg::read(value.clone()),
+                    ],
+                    span: *span,
+                };
+                *stmt = Stmt::ExprStmt { expr, span: *span };
+            }
+        }
+    }
+
     fn bind(&mut self, env: &mut Env, name: &str, ty: Option<TypeExpr>) {
         if let Some(ty) = &ty {
             if self.ip.kind_from_type(ty).is_some() {

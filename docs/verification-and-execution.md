@@ -381,7 +381,7 @@ Declare an `extern fn` with the number types of its C prototype: `i32` for `int`
 
 An unannotated literal beginning with an `i64` value, such as `[-8]`, infers `Vec<i64>`. A bare `Vec.new()` can also infer this type when its first use is a direct `push` of an `i64` in the same block. Specify the element type when the first write happens in a branch or another function.
 
-A function can mutate a row in place with `push`. If it can replace the row itself, passing `mut rows[i]` reports `CHANGE_OF_COPY`. Assign the new row directly with `rows[i] = [7, 8, 9]`.
+For `Vec<Vec<u64>>`, a call with `mut rows[i]` can mutate the row or replace it. The call evaluates the index once and writes the final row back to the original vector. An alias of the old row keeps its share. Passing a copy such as `mut rows.get(i)` for replacement reports `CHANGE_OF_COPY`.
 
 A vector owns its elements, and a map owns its values. For supported element types, when the type of `x` needs an owner (a vector, a map, a channel, or a struct or enum that has one of these or a `drop`), `v.push(x)`, `v.set(i, x)`, `v[i] = x`, `m.set(k, x)`, `m[k] = x` and the literal `[x]` move `x` into the container. A later use of `x`, or of another name for the same value, is the error `AFFINE_USE_AFTER_MOVE`. A vector or a map in a variable can get a new value after that: `rows.push(row); row = Vec.new();`.
 
@@ -401,9 +401,9 @@ fn main() -> u64 {
 
 `let w = v` moves nothing. It gives the same vector a second name.
 
-The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. The checker rejects storing elements with a custom `drop`, including one on a nested field, in a vector (`DROP_IN_VEC`). Keep the resource outside the vector and store its index instead.
+The interpreter, the JIT and the native builds run vectors of enums, structs and containers. WebAssembly refuses them. Only the interpreter supports a vector of structs with a custom `drop` and plain scalar or string fields. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. Compiled targets and nested resource elements are refused (`DROP_IN_VEC`).
 
-A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A vector does not free its elements yet.
+A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
 
 ### When a parallel block finishes
 

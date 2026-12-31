@@ -53,10 +53,18 @@ pub(super) fn is_container_store_arg(
     }
 }
 
-/// Whether the call moves the variable that is this argument. A container that another one stores
-/// does not move: it gets one more owner. A vector does not run the `drop` of its elements so far.
-/// So the variable keeps an element with a `drop`, on every engine: the native ones split a vector
-/// of such structs into one vector for each field, which has no value to move.
+impl InterprocInfo {
+    pub(super) fn resource_element(&self, ty: &TypeExpr) -> Option<TypeExpr> {
+        let TypeExpr::Named(name) = self.resolve_ty(ty) else {
+            return None;
+        };
+        let elem = vec_elem_ty(name)?;
+        matches!(self.resolve_ty(&elem), TypeExpr::Named(n) if self.user_drops.contains(n))
+            .then_some(elem)
+    }
+}
+
+/// A stored container gets a share. A stored resource changes owners.
 pub(super) fn moves_into_container(
     receiver: Option<&TypeExpr>,
     method: &str,
@@ -68,17 +76,7 @@ pub(super) fn moves_into_container(
         Expr::Var(name, _) => var_types.get(name).is_some_and(|ty| ip.counts_owners(ty)),
         _ => false,
     };
-    let elem = receiver.and_then(|ty| match ip.resolve_ty(ty) {
-        TypeExpr::Named(name) => vec_elem_ty(name),
-        _ => None,
-    });
-    let has_drop = |ty: &TypeExpr| match ty {
-        TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => ip.user_drops.contains(name),
-        _ => false,
-    };
-    is_container_store_arg(receiver, method, arg_idx, ip)
-        && (method == "send" || !is_shared())
-        && !elem.is_some_and(|elem| ip.declared_types.has_part(&elem, &has_drop))
+    is_container_store_arg(receiver, method, arg_idx, ip) && (method == "send" || !is_shared())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

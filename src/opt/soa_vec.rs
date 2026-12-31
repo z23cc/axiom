@@ -30,10 +30,19 @@ use replaced::ReplacedParams;
 pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
     normalize_constructors(m);
     let types = DeclaredTypes::of(m);
+    // A resource needs its complete value at replacement and at final release.
+    let resources: BTreeSet<_> = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Impl(im) if im.trait_name == "Drop" => Some(&im.target_ty),
+            _ => None,
+        })
+        .collect();
     let mut structs = BTreeMap::new();
     for item in &m.items {
         if let Item::Struct(s) = item {
-            if s.type_params.is_empty() {
+            if s.type_params.is_empty() && !resources.contains(&s.name) {
                 structs.insert(s.name.clone(), s.clone());
             }
         }

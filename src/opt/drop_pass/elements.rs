@@ -48,7 +48,7 @@ fn remove(of: Of, key: Of) -> bool {
     false
 }";
 
-const ROWS: &str = "
+const VECTOR: &str = "
 fn end(of: Of) {
     if of.__last() {
         for i in 0..of.len() { let was = of.get(i); DROP(was); }
@@ -134,14 +134,17 @@ impl Elements<'_> {
             None if crate::verify::expr_ty::owns_vector_rows(of) => (
                 TypeExpr::U64,
                 crate::verify::expr_ty::vec_elem_ty(name)?,
-                ROWS,
+                VECTOR,
             ),
+            None if name.starts_with("Vec<") => {
+                (TypeExpr::U64, self.ip.resource_element(of)?, VECTOR)
+            }
             None => (TypeExpr::Unit, parse_channel_elem_ty(name)?, CHANNEL),
         };
         let kind = self.ip.kind_from_type(&elem)?;
         let action = match method {
             "__drop" => "end",
-            "set" | "set_unchecked" if source == ROWS => "set",
+            "set" | "set_unchecked" if source == VECTOR => "set",
             "set" | "remove" | "clear" if source == MAP => method,
             _ => return None,
         };

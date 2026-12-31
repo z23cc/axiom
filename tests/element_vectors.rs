@@ -279,30 +279,86 @@ fn main() -> u64 {
     runs(source, ALL, value);
 }
 
-#[test]
-fn the_checker_rejects_elements_that_need_drop() {
-    let items = "module m
+const RESOURCE: &str = "module m
 table Log { n: u64 }
 struct Res { id: u64 }
 impl Drop for Res { fn drop(self) uses { Log } { Log.insert(self.id); } }";
-    for program in [
-        "fn made() -> Vec<Res> uses { Log } {
-            let r = Res { id: 1 };
-            let mut v = Vec<Res>.new();
-            v.push(r);
-            v
-        }
-        fn main() -> u64 uses { Log } { let v = made(); v[0].id }",
-        "fn main() -> u64 uses { Log } { let v = [Res { id: 1 }]; v.len() }",
-        "struct Holder { r: Res }
-        fn main() -> u64 uses { Log } {
-            let mut v = Vec<Holder>.new();
-            v.push(Holder { r: Res { id: 1 } });
-            v.len()
-        }",
-    ] {
-        refused(&format!("{items}\n{program}"), "DROP_IN_VEC");
-    }
+
+// 8 and 9 mark points in the program. Only a destructor can write 1 or 2.
+fn resource_drops(items: &str, body: &str, order: &str) {
+    let source = format!(
+        "{RESOURCE}
+fn res(n: u64) -> Res {{ Res {{ id: n }} }}
+{items}
+fn turn() uses {{ Log }} {{ {body} }}
+fn main() -> u64 uses {{ Log }} {{
+    turn();
+    let mut order = 0;
+    for i in 0..Log.len() {{ order = order * 10 + Log[i].n; }}
+    order
+}}"
+    );
+    runs(&source, &[&["run"]], order);
+}
+
+#[test]
+fn the_interpreter_keeps_a_pushed_resource_until_vector_exit() {
+    resource_drops(
+        "",
+        "let mut v = Vec<Res>.new(); v.push(res(1)); Log.insert(9);",
+        "91",
+    );
+}
+
+#[test]
+fn the_interpreter_drops_the_old_resource_at_set_and_the_new_one_at_exit() {
+    resource_drops(
+        "",
+        "let mut v = Vec<Res>.new();
+        v.push(res(1));
+        Log.insert(8);
+        v.set(0, res(2));
+        Log.insert(9);",
+        "8192",
+    );
+}
+
+#[test]
+fn only_the_caller_drops_the_resource_in_a_returned_vector() {
+    let made = "fn made() -> Vec<Res> uses { Log } {
+        let r = Res { id: 1 };
+        let mut v = Vec<Res>.new();
+        v.push(r);
+        v
+    }";
+    resource_drops(made, "let v = made(); Log.insert(8 + v[0].id);", "91");
+}
+
+#[test]
+fn a_vector_literal_owns_its_resource() {
+    resource_drops(
+        "",
+        "let v = [Res { id: 1 }]; Log.insert(8 + v.len());",
+        "91",
+    );
+}
+
+#[test]
+fn a_vector_cannot_own_a_borrowed_or_nested_resource() {
+    let borrowed = format!(
+        "{RESOURCE}
+fn add(r: Res) uses {{ Log }} {{ let mut v = Vec<Res>.new(); v.push(r); }}
+fn main() -> u64 {{ 1 }}"
+    );
+    refused(&borrowed, "MVS_MOVE_FROM_BORROW");
+
+    let nested = "struct Holder { r: Res }
+fn main() -> u64 uses { Log } {
+    let mut v = Vec<Holder>.new();
+    v.push(Holder { r: Res { id: 1 } });
+    v.len()
+}";
+    refused(&format!("{RESOURCE}\n{nested}"), "DROP_IN_VEC");
 
     let plain = "struct Item { id: u64 }
 struct Holder { r: Item }

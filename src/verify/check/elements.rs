@@ -7,7 +7,51 @@ pub(super) fn keeps_value(method: &str) -> bool {
 }
 
 impl Checker<'_> {
-    // Vectors cannot yet run a destructor when an element is replaced or removed.
+    fn simple_resource(&self, elem: &TypeExpr) -> bool {
+        let TypeExpr::Named(name) = self.resolve_alias(elem) else {
+            return false;
+        };
+        self.custom_drop(elem).is_some()
+            && self.structs.get(name).is_some_and(|s| {
+                s.type_params.is_empty()
+                    && s.fields
+                        .iter()
+                        .all(|field| match self.resolve_alias(&field.ty) {
+                            TypeExpr::U64
+                            | TypeExpr::I64
+                            | TypeExpr::Bool
+                            | TypeExpr::F64
+                            | TypeExpr::Str => true,
+                            TypeExpr::Named(n) => {
+                                matches!(n.as_str(), "u8" | "u16" | "u32" | "i32" | "f32")
+                            }
+                            _ => false,
+                        })
+            })
+    }
+
+    // Fields can hide further containers. An outer vector does not release their contents.
+    fn contains_resource(&self, ty: &TypeExpr) -> bool {
+        let mut seen = BTreeSet::new();
+        let pending = std::cell::RefCell::new(vec![ty.clone()]);
+        loop {
+            let Some(ty) = pending.borrow_mut().pop() else {
+                return false;
+            };
+            if !seen.insert(ty.display()) {
+                continue;
+            }
+            if self.types.has_part(&ty, &|part| {
+                if let TypeExpr::Named(name) = part {
+                    pending.borrow_mut().extend(parse_dropped_elem_ty(name));
+                }
+                self.custom_drop(part).is_some()
+            }) {
+                return true;
+            }
+        }
+    }
+
     pub(super) fn keep_vec_element(
         &mut self,
         e: &Expr,
@@ -16,10 +60,22 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) {
-        if self
-            .types
-            .has_part(elem, &|part| self.custom_drop(part).is_some())
-        {
+        if self.simple_resource(elem) {
+            self.require_drop_effects(elem, f, e.span());
+            self.interpreter_only.get_or_insert_with(|| Diagnostic {
+                code: "DROP_IN_VEC".into(),
+                severity: "ERROR".into(),
+                symbol: f.name.clone(),
+                line: e.span().line,
+                col: e.span().col,
+                message: format!(
+                    "only the interpreter can drop elements of Vec<{}>",
+                    elem.display()
+                ),
+                suggestions: vec!["run the program without --jit".into()],
+                auto_patches: Vec::new(),
+            });
+        } else if self.contains_resource(elem) {
             self.error(
                 "DROP_IN_VEC",
                 &f.name,
