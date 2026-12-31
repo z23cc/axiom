@@ -1103,10 +1103,11 @@ fn parse_fields(is_struct: bool) -> u64
     count
 }
 
-fn parse_record(is_struct: bool)
+fn parse_record(is_durable: bool)
     uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Tables, Io, Out, Console }
 {
-    let _tk = bump();
+    let tk = bump();
+    let is_struct = Tokens[tk].kind == 29;
     let name = expect(20, "the name of a table or struct");
     let head = Params.len();
     let count = parse_fields(is_struct);
@@ -1121,6 +1122,12 @@ fn parse_record(is_struct: bool)
     }
     if count == 0 {
         refuse(name, "a table without columns is not in the self-hosted subset");
+    }
+    // Every entry in Tables gets in-memory storage in LLVM.
+    if is_durable {
+        let def = new_node(176, name, head, count, AstNodes[0].c);
+        AstNodes[0].c = def;
+        return;
     }
     let _t = Tables.insert(name, head, count);
     let _n = new_node(30, name, 0, 0, 0);
@@ -1570,6 +1577,17 @@ fn parse_all()
             mi = parse_module_head();
         } else if k == 2 || k == 90 {
             parse_fn(mi, 0, 0);
+        } else if k == 91 || k == 182 {
+            let modifier = bump();
+            if k == 91 && peek_k() == 2 {
+                // There is no client tier in the subset. Server calls are local.
+                parse_fn(mi, 0, 0);
+            } else {
+                if !((k == 91 && eat(182)) || (k == 182 && eat(91))) || peek_k() != 12 {
+                    refuse(modifier, "expected `@server fn` or `@server durable table` in the self-hosted subset");
+                }
+                parse_record(true);
+            }
         } else if k == 180 {
             parse_extern(mi);
         } else if k == 92 {
@@ -1578,7 +1596,7 @@ fn parse_all()
         } else if k == 80 {
             parse_enum();
         } else if k == 12 || k == 29 {
-            parse_record(k == 29);
+            parse_record(false);
         } else if k == 16 {
             parse_trait();
         } else if k == 17 {

@@ -13,8 +13,8 @@ import boot_state;
 //   20 name, 21 integer, 22 string, 26 match, 27 _ (reserved), 28 invariant, 29 struct,
 //   30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |, 48 =>,
 //   50..55 assignment, 60..65 comparison, 70 &&, 71 ||, 72..74 wrapping arithmetic,
-//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 92 typestate, 93 take,
-//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end
+//   75 &, 76 ^, 77 <<, 78 >>, 80 enum, 90 @gpu, 91 @server, 92 typestate, 93 take,
+//   94 audit, 95 declassify, 96 break, 97 continue, 99 the end, 182 durable
 fn build_words()
     uses { Words }
 {
@@ -43,7 +43,8 @@ fn build_words()
     word("invariant", 28);
     word("struct", 29);
     word("@gpu", 90);
-    word("durable", 98);
+    word("@server", 91);
+    word("durable", 182);
     word("typestate", 92);
     word("enum", 80);
     word("effect", 98);
@@ -229,6 +230,7 @@ fn build_methods()
 //  171 extern call: b=arguments c=count e=declaration
 //  173 AuditLog.record: b=arguments c=count
 //  175 sanitize: a=operand
+//  176 unused @server durable table: a=columns b=count c=next declaration from AstNodes[0].c
 fn build_constructs()
     uses { Constructs, Io, Console }
 {
@@ -292,6 +294,7 @@ fn build_constructs()
     construct(171, "an external call", true, false, false, false, false);
     construct(173, "`AuditLog.record`", true, false, false, false, false);
     construct(175, "`sanitize`", true, false, false, false, false);
+    construct(176, "a durable table declaration", true, true, true, true, false);
     construct(64, "a generic function", true, true, true, true, true);
 }
 

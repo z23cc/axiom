@@ -87,6 +87,27 @@ fn table_lookup(tok: u64) -> u64
     0
 }
 
+fn durable_lookup(tok: u64) -> u64
+    uses { State, Tokens, AstNodes }
+{
+    let mut def = AstNodes[0].c;
+    while def != 0 {
+        if same_tok(tok, AstNodes[def].tok) {
+            return def;
+        }
+        def = AstNodes[def].c;
+    }
+    0
+}
+
+fn check_durable_use(tok: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    if durable_lookup(tok) != 0 {
+        refuse_name(tok, "durable table ", " cannot be accessed or declared in `uses` in the self-hosted subset");
+    }
+}
+
 fn trait_lookup(tok: u64) -> u64
     uses { State, Tokens, Traits }
 {
@@ -118,7 +139,7 @@ fn is_builtin_name(tok: u64) -> bool
 
 // A name with two meanings could mean another thing here than in Stage-0.
 fn check_new_name(tok: u64)
-    uses { State, LoadedMods, Tokens, Types, Methods, Tables, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Tables, Io, Out, Console }
 {
     if is_builtin_name(tok) {
         refuse_name(tok, "", " is a builtin name");
@@ -133,7 +154,8 @@ fn check_new_name(tok: u64)
         refuse_name(tok, "", " is also the name of a struct");
     }
     let table1 = table_lookup(tok);
-    if table1 != 0 && Tables[table1 - 1].name_tok != tok {
+    let stored = durable_lookup(tok);
+    if (table1 != 0 && Tables[table1 - 1].name_tok != tok) || (stored != 0 && AstNodes[stored].tok != tok) {
         refuse_name(tok, "", " is also the name of a table");
     }
 }
@@ -282,8 +304,9 @@ fn check_effect(tok: u64, needs: str)
 
 // The current function must declare the effect or table that `name` names.
 fn check_effect_name(tok: u64, name: u64)
-    uses { State, LoadedMods, Tokens, ListItems, Fns, Tables, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Fns, Tables, Io, Out, Console }
 {
+    check_durable_use(name);
     if State[0].arenas > 0 && table_lookup(name) != 0 {
         refuse_name(tok, "", " uses a table inside of `arena`, which is not in the self-hosted subset");
     }
@@ -975,6 +998,9 @@ fn check_expr(nid: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     enter(AstNodes[nid].tok);
+    if Tokens[AstNodes[nid].tok].kind == 20 {
+        check_durable_use(AstNodes[nid].tok);
+    }
     if AstNodes[nid].kind == 43 {
         let tok = AstNodes[nid].tok;
         let sy1 = sym_lookup(tok);
@@ -1445,7 +1471,7 @@ fn fold(nid: u64) -> u64
 }
 
 fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
-    uses { State, LoadedMods, Tokens, Types, Methods, Tables, SymTab, Io, Out, Console }
+    uses { State, LoadedMods, Tokens, Types, Methods, AstNodes, Tables, SymTab, Io, Out, Console }
 {
     check_new_name(tok);
     let slot = State[0].slot;
@@ -1614,6 +1640,7 @@ fn check_stmt(nid: u64, in_loop: bool) -> bool
         return false;
     }
     if k == 16 {
+        check_durable_use(tok);
         let ty = check_column(nid, AstNodes[nid].d);
         AstNodes[nid].ty = ty;
         if AstNodes[nid].a != 50 && ty != 7 {
@@ -1764,8 +1791,8 @@ fn check_fn(fi: u64)
     State[0].sym_start = SymTab.len();
     Fns[fi].first_sym = State[0].sym_start;
     check_new_name(name);
-    // Stage-0 reserves the Secret constructor even when a user defines it.
-    if Fns[fi].self_ty == 0 && tok_is(name, "secret") {
+    if Fns[fi].self_ty == 0 && (tok_is(name, "secret") || tok_is(name, "taint")
+        || tok_is(name, "assert") || tok_is(name, "assert_eq")) {
         refuse_name(name, "", " is a builtin function name");
     }
     let def = Fns[fi].generic_def;
@@ -1799,6 +1826,7 @@ fn check_fn(fi: u64)
     }
     while cur != 0 {
         let name = ListItems[cur].node_id;
+        check_durable_use(name);
         if table_lookup(name) == 0 && !tok_is(name, "Console") && !is_method_effect(name)
             && !tok_is(name, "Ffi") && !tok_is(name, "AuditLog") {
             refuse_name(name, "effect ", " is not in the self-hosted subset");
@@ -1932,6 +1960,11 @@ fn check_all()
         }
         i += 1;
     }
+    let mut stored = AstNodes[0].c;
+    while stored != 0 {
+        check_new_name(AstNodes[stored].tok);
+        stored = AstNodes[stored].c;
+    }
     i = 0;
     while i < Tables.len() {
         let name = Tables[i].name_tok;
@@ -1940,8 +1973,9 @@ fn check_all()
     }
     i = 0;
     while i < Traits.len() {
-        if trait_lookup(Traits[i].name_tok) != i + 1 {
-            refuse_name(Traits[i].name_tok, "", " is defined twice");
+        let name = Traits[i].name_tok;
+        if trait_lookup(name) != i + 1 || durable_lookup(name) != 0 || fn_lookup(name) != 0 || generic_lookup(name) != 0 {
+            refuse_name(name, "", " is defined twice");
         }
         i += 1;
     }
