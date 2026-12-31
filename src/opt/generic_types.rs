@@ -574,12 +574,13 @@ impl GenericMonoCtx {
             }
         }
 
-        if let Some(sdef) = self.gen_structs.get(base).cloned() {
+        if let Some(sdef) = self.gen_structs.get(base) {
             if sdef.type_params.len() != norm_args.len() {
                 return None;
             }
             let mangled = instance_name(base, &norm_args);
             if self.instantiated_names.insert(mangled.clone()) {
+                let sdef = sdef.clone();
                 let mut subst = BTreeMap::new();
                 for (tp, arg) in sdef.type_params.iter().zip(norm_args.iter()) {
                     subst.insert(tp.clone(), arg.clone());
@@ -610,12 +611,13 @@ impl GenericMonoCtx {
             return Some(mangled);
         }
 
-        if let Some(tdef) = self.gen_enums.get(base).cloned() {
+        if let Some(tdef) = self.gen_enums.get(base) {
             if tdef.type_params.len() != norm_args.len() {
                 return None;
             }
             let mangled = instance_name(base, &norm_args);
             if self.instantiated_names.insert(mangled.clone()) {
+                let tdef = tdef.clone();
                 let mut subst = BTreeMap::new();
                 for (tp, arg) in tdef.type_params.iter().zip(norm_args.iter()) {
                     subst.insert(tp.clone(), arg.clone());

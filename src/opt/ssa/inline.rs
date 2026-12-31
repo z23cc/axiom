@@ -948,8 +948,8 @@ fn inline_calls_in_expr(
                     return;
                 }
                 let mut subst: HashMap<String, Expr> = HashMap::new();
-                for ((pname, _), a) in cand.params.iter().zip(args.iter()) {
-                    subst.insert(pname.clone(), a.expr.clone());
+                for ((pname, _), a) in cand.params.iter().zip(args.drain(..)) {
+                    subst.insert(pname.clone(), a.expr);
                 }
                 *e = subst_expr_vars(&cand.tail, &subst);
                 *total_inlined += 1;
@@ -962,13 +962,13 @@ fn inline_calls_in_expr(
             let mut subst: HashMap<String, Expr> = HashMap::new();
             // Always bind parameters through explicitly typed `let`s so declared signedness
             // (`i64` vs `u64` / `f64`) is preserved and each argument is evaluated once.
-            for ((pname_orig, pty), a) in cand.params.iter().zip(args.iter()) {
+            for ((pname_orig, pty), a) in cand.params.iter().zip(args.drain(..)) {
                 let pname = format!("__inl_p{}_{}", tag, pname_orig);
                 hoist.push(Stmt::Let {
                     mutable: false,
                     name: pname.clone(),
                     ty: Some(pty.clone()),
-                    value: a.expr.clone(),
+                    value: a.expr,
                     span: sp,
                 });
                 subst.insert(pname_orig.clone(), Expr::Var(pname, sp));
