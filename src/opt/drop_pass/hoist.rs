@@ -437,6 +437,16 @@ impl Scope<'_, '_> {
     /// Makes an `if` of each `&&` and `||` in `e` whose right side, which does not run every time,
     /// makes or ends an owner, or can leave after the left side did so.
     pub(super) fn split_short_circuits(&self, e: &mut Expr) {
+        // An if condition has its own lifetime, even when the if is an operand.
+        // Give it a block before turning && and || into synthetic branches:
+        // their left sides must stay alive through the right side.
+        if let Expr::IfExpr { cond, span, .. } = e {
+            if self.needs_place(cond) {
+                let value = std::mem::replace(&mut **cond, Expr::UnitLit(*span));
+                **cond = value.in_block(Vec::new());
+                return;
+            }
+        }
         for (operand, _) in operands(e) {
             self.split_short_circuits(operand);
         }
