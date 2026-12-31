@@ -445,7 +445,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("", "1 = 2; 1"), "t:4:5: only a variable, struct field or table column"),
         (3, p("", "if true { 1 } else { false }"), "t:4:24: expected u64, found bool"),
         // Items.
-        (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64 and bool scalars or named structs"),
+        (2, p("struct P { x: i64 }", "1"), "t:2:15: only u64 and bool scalars, named structs and Option<Record> are supported as struct fields"),
         (2, p("enum E {}", "1"), "t:2:6: an enum without variants"),
         (2, p("test \"a\" { assert(true); }", "1"), "t:2:1: `test` is not in"),
         (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `enum`, `typestate`, `trait` or `impl`"),
