@@ -900,7 +900,9 @@ pub(super) fn collect_all_vars_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
                 collect_all_vars_in_expr(&a.expr, out);
             }
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { callee, args, .. } => {
+            // A closure call also reads the binding that holds its captures.
+            out.insert(callee.clone());
             for a in args {
                 collect_all_vars_in_expr(&a.expr, out);
             }

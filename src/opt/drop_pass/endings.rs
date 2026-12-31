@@ -336,15 +336,65 @@ pub(super) fn borrowing_readers(
         return readers;
     }
 
-    // A use starts a live interval in this backward walk. The binding ends it.
-    let mut live = BTreeSet::new();
+    // A use of a borrowed payload is a use of its reader, transitively.
+    // Record whole statements: a match or a loop can assign a payload to an
+    // outer name, even though the binding itself only lives inside that statement.
+    let mut sources = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut steps = Vec::new();
     let mut finder = Finder {
         ip,
         types,
         found: Endings::default(),
     };
-    let mut visit = |uses: BTreeSet<String>, ends: Endings, defined: Option<&String>| {
-        live.extend(uses.into_iter().filter(|n| readers.contains_key(n)));
+    for stmt in &mut blk.stmts {
+        let mut used = BTreeSet::new();
+        collect_all_vars_in_stmts(std::slice::from_ref(stmt), &mut used);
+        finder.stmt(stmt);
+        stmt_parts(stmt, &mut |part| finder.part(part));
+        let ends = std::mem::take(&mut finder.found);
+        let defined = match stmt {
+            Stmt::Let { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        for name in defined.iter().chain(&ends.variables) {
+            // A counted handle either gets its own share, or is itself a
+            // candidate below and will get a share if its lifetime needs one.
+            if let Some(Some(ty)) = finder.var(name) {
+                let ty = ip.resolve_ty(&ty);
+                if ip.counts_owners(ty)
+                    || ty.is_numeric()
+                    || matches!(ty, TypeExpr::Bool | TypeExpr::Unit | TypeExpr::Key(_))
+                {
+                    continue;
+                }
+            }
+            sources
+                .entry(name.clone())
+                .or_default()
+                .extend(used.iter().cloned());
+        }
+        steps.push((used, ends, defined));
+    }
+    if let Some(tail) = &mut blk.tail {
+        let mut used = BTreeSet::new();
+        collect_all_vars_in_expr(tail, &mut used);
+        finder.part(Part::Expr(tail));
+        steps.push((used, finder.found, None));
+    }
+
+    // A use starts a live interval in this backward walk. The binding ends it.
+    let mut live = BTreeSet::new();
+    for (mut used, ends, defined) in steps.into_iter().rev() {
+        // Removing visited edges also handles cycles through assignments. The
+        // first use reached here is already the last one in execution order.
+        while let Some(name) = used.pop_first() {
+            if let Some(from) = sources.remove(&name) {
+                used.extend(from);
+            }
+            if readers.contains_key(&name) {
+                live.insert(name);
+            }
+        }
         if !ends.is_empty() {
             live.retain(|name| {
                 if ends.elements
@@ -358,25 +408,8 @@ pub(super) fn borrowing_readers(
             });
         }
         if let Some(name) = defined {
-            live.remove(name);
+            live.remove(&name);
         }
-    };
-    if let Some(tail) = &mut blk.tail {
-        let mut used = BTreeSet::new();
-        collect_all_vars_in_expr(tail, &mut used);
-        finder.part(Part::Expr(tail));
-        visit(used, std::mem::take(&mut finder.found), None);
-    }
-    for stmt in blk.stmts.iter_mut().rev() {
-        let mut used = BTreeSet::new();
-        collect_all_vars_in_stmts(std::slice::from_ref(stmt), &mut used);
-        finder.stmt(stmt);
-        stmt_parts(stmt, &mut |part| finder.part(part));
-        let defined = match stmt {
-            Stmt::Let { name, .. } => Some(&*name),
-            _ => None,
-        };
-        visit(used, std::mem::take(&mut finder.found), defined);
     }
     readers
 }
