@@ -427,6 +427,9 @@ pub(super) fn changed_promise(
             changed.insert((method, f.name.clone()));
             continue;
         };
+        if f == now {
+            continue;
+        }
         let mut same_body = now.clone();
         same_body.body = f.body.clone();
         if !fmt::same_meaning(f, &same_body) {
@@ -437,6 +440,9 @@ pub(super) fn changed_promise(
         }
     }
 
+    if changed.is_empty() {
+        return None;
+    }
     let params = |f: &FnDef| -> BTreeSet<String> {
         let names = f.params.iter().map(|p| p.name.clone());
         names.collect()

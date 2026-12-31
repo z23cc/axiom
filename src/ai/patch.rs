@@ -183,8 +183,14 @@ fn body_holes(module: &Module) -> BTreeMap<(&str, Option<&str>), usize> {
 }
 
 fn invalid_holes(before: &Module, after: &Module, report: &FullCheckReport, fill: bool) -> bool {
-    let mut old = check_module(before).holes;
     let new = &report.tier0.holes;
+    let after = body_holes(after);
+    // Both multisets must be empty: the checker and syntax distinguish
+    // anonymous holes differently. A fill must still prove a strict decrease.
+    if !fill && new.is_empty() && after.is_empty() {
+        return false;
+    }
+    let mut old = check_module(before).holes;
     if fill {
         if new.len() >= old.len() {
             return true;
@@ -203,7 +209,6 @@ fn invalid_holes(before: &Module, after: &Module, report: &FullCheckReport, fill
         }
     }
     let before = body_holes(before);
-    let after = body_holes(after);
     (fill && before == after)
         || after
             .iter()
