@@ -148,3 +148,30 @@ fn floating_point_accumulator_stays_scalar() {
         false,
     );
 }
+
+#[test]
+fn materialized_comparisons_only_encode_sign_extendable_immediates() {
+    for (ty, n, cc, immediate) in [
+        ("u64", 127, 0x92, true),
+        ("u64", 128, 0x92, true),
+        ("i64", 2147483647, 0x9c, true),
+        ("u64", 2147483648i64, 0x92, false),
+        ("u64", 4294967295, 0x92, false),
+    ] {
+        let source = format!("module m\nfn less(x: {ty}) -> bool {{ x < {n} }}");
+        let module = crate::parser::parse_module(&source).unwrap();
+        let Item::Fn(f) = &module.items[0] else {
+            unreachable!()
+        };
+        let ssa = SsaLowering::new(&module).for_codegen(f).unwrap();
+        let code = emit_ssa_fn_x86_64_obj(&ssa).unwrap().bytes;
+        let cmp = code
+            .windows(3)
+            .any(|w| (w[0] & 0xf8) == 0x48 && matches!(w[1], 0x81 | 0x83) && w[2] & 0xf8 == 0xf8);
+        assert_eq!(cmp, immediate, "{source}: {code:02x?}");
+        assert!(
+            code.windows(2).any(|w| w == [0x0f, cc]),
+            "{source}: {code:02x?}"
+        );
+    }
+}

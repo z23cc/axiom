@@ -464,12 +464,8 @@ fn emit_ssa_fn_x86_64_inner(
         }
     };
 
-    let emit_fused_cmp = |code: &mut Vec<u8>, cond: ValueId| -> Option<u8> {
-        let Some(SsaInst {
-            op: SsaOp::BinOp { op, lhs, rhs },
-            ..
-        }) = inst_by_id.get(&cond)
-        else {
+    let emit_cmp = |code: &mut Vec<u8>, inst: &SsaInst| -> Option<u8> {
+        let SsaOp::BinOp { op, lhs, rhs } = &inst.op else {
             return None;
         };
         if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
@@ -643,6 +639,12 @@ fn emit_ssa_fn_x86_64_inner(
                 };
                 let is_signed = val_types.get(lhs) == Some(&SsaType::I64)
                     || val_types.get(rhs) == Some(&SsaType::I64);
+                if cc_for_cmp(*op, is_signed).is_some() {
+                    let cc = emit_cmp(code, inst)?;
+                    emit_setcc(code, rd, cc);
+                    store_gpr(code, dst, rd);
+                    return Some(());
+                }
                 let rc = const_ints.get(rhs).copied();
 
                 if super::integer::needs_check(*op, rc)
@@ -826,11 +828,7 @@ fn emit_ssa_fn_x86_64_inner(
                         emit_sh_cl(code, if is_signed { 7 } else { 5 }, RAX);
                         emit_mov_rr(code, rd, RAX);
                     }
-                    _ => {
-                        let cc = cc_for_cmp(*op, is_signed)?;
-                        emit_cmp_rr(code, rn, rm);
-                        emit_setcc(code, rd, cc);
-                    }
+                    _ => return None,
                 }
                 store_gpr(code, dst, rd);
             }
@@ -920,7 +918,7 @@ fn emit_ssa_fn_x86_64_inner(
             }
             SsaOp::Assert { cond, fault } => {
                 let holds = if fused_cmps.contains(cond) {
-                    emit_fused_cmp(code, *cond)?
+                    emit_cmp(code, inst_by_id.get(cond)?)?
                 } else {
                     let rc = mat_gpr(code, *cond, RAX)?;
                     emit_test_rr(code, rc, rc);
@@ -1389,7 +1387,7 @@ fn emit_ssa_fn_x86_64_inner(
                     .any(|p| p.incoming.iter().any(|(pr, _)| *pr == bid));
                 if then_has_phis || else_has_phis {
                     let cc = if fused_cmps.contains(&cond) {
-                        emit_fused_cmp(&mut code, cond)?
+                        emit_cmp(&mut code, inst_by_id.get(&cond)?)?
                     } else {
                         let cr = mat_gpr(&mut code, cond, RAX)?;
                         emit_cmp_ri32(&mut code, cr, 0);
@@ -1409,7 +1407,7 @@ fn emit_ssa_fn_x86_64_inner(
                     jmp_patches.push((code.len(), else_bb));
                     code.extend_from_slice(&[0, 0, 0, 0]);
                 } else if fused_cmps.contains(&cond) {
-                    let cc = emit_fused_cmp(&mut code, cond)?;
+                    let cc = emit_cmp(&mut code, inst_by_id.get(&cond)?)?;
                     code.extend_from_slice(&[0x0f, 0x80 | cc, 0, 0, 0, 0]);
                     jcc_patches.push((code.len() - 4, then_bb));
                     code.push(0xe9);
