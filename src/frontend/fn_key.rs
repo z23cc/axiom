@@ -54,7 +54,8 @@ pub(crate) fn proof_keys(m: &Module) -> Vec<FnKey<'_>> {
     let mut ending = ending.filter(|(_, f)| f.decreases.is_some()).peekable();
     if ending.peek().is_some() {
         let module = module_digest(m);
-        ending.for_each(|(key, _)| key.key = combine([key.key], [module].into_iter()));
+        let mut scratch = DigestBuffer::default();
+        ending.for_each(|(key, _)| key.key = scratch.combine([key.key], [module].into_iter()));
     }
     keys
 }
@@ -204,6 +205,7 @@ fn fn_keys(
     }
     let reachable = reachable_digests(&summaries);
 
+    let mut scratch = DigestBuffer::default();
     let mut keys = Vec::with_capacity(m.items.len());
     for (idx, (item, summary)) in m.items.iter().zip(summaries).enumerate() {
         let Item::Fn(f) = item else { continue };
@@ -223,7 +225,7 @@ fn fn_keys(
             .collect();
         keys.push(FnKey {
             name: &f.name,
-            key: combine([own], mentions.iter().map(|&i| reachable[i])),
+            key: scratch.combine([own], mentions.iter().map(|&i| reachable[i])),
             summary: reachable[idx],
             callees,
         });
@@ -231,19 +233,61 @@ fn fn_keys(
     keys
 }
 
-/// Order-independent digest of two groups. The count keeps the groups apart.
-fn combine(own: impl IntoIterator<Item = Digest>, deps: impl Iterator<Item = Digest>) -> Digest {
-    let mut own: Vec<Digest> = own.into_iter().collect();
-    let mut deps: Vec<Digest> = deps.collect();
-    own.sort_unstable();
-    deps.sort_unstable();
-    deps.dedup();
-    let mut bytes = Vec::with_capacity(8 + 32 * (own.len() + deps.len()));
-    bytes.extend_from_slice(&(own.len() as u64).to_le_bytes());
-    own.iter()
-        .chain(&deps)
-        .for_each(|d| bytes.extend_from_slice(d));
-    sha256_bytes(&bytes)
+// Reuse the sorting and encoding storage across a whole graph traversal.
+#[derive(Default)]
+struct DigestBuffer {
+    own: Vec<Digest>,
+    deps: Vec<Digest>,
+    bytes: Vec<u8>,
+}
+
+impl DigestBuffer {
+    /// Order-independent digest of two groups. The count keeps the groups apart.
+    fn combine(
+        &mut self,
+        own: impl IntoIterator<Item = Digest>,
+        deps: impl Iterator<Item = Digest>,
+    ) -> Digest {
+        let Self {
+            own: members,
+            deps: edges,
+            bytes,
+        } = self;
+        members.clear();
+        edges.clear();
+        bytes.clear();
+        members.extend(own);
+        edges.extend(deps);
+        members.sort_unstable();
+        edges.sort_unstable();
+        edges.dedup();
+        bytes.reserve(8 + 32 * (members.len() + edges.len()));
+        bytes.extend_from_slice(&(members.len() as u64).to_le_bytes());
+        for digest in members.iter().chain(edges.iter()) {
+            bytes.extend_from_slice(digest);
+        }
+        sha256_bytes(bytes)
+    }
+}
+
+#[test]
+fn digest_buffer_keeps_groups_separate_across_reuse() {
+    let mut buffer = DigestBuffer::default();
+    for n in [4, 0, 1, 2, 0] {
+        let members = [[3; 32], [1; 32], [1; 32], [2; 32]];
+        let edges = [[5; 32], [4; 32], [4; 32], [6; 32]];
+        let mut expected = (n as u64).to_le_bytes().to_vec();
+        let mut sorted = members[..n].to_vec();
+        sorted.sort();
+        expected.extend(sorted.concat());
+        for edge in edges[..n].iter().collect::<std::collections::BTreeSet<_>>() {
+            expected.extend_from_slice(edge);
+        }
+        assert_eq!(
+            buffer.combine(members[..n].iter().copied(), edges[..n].iter().copied()),
+            sha256_bytes(&expected)
+        );
+    }
 }
 
 /// For each node, a digest of everything reachable from it. Nodes on a cycle share one.
@@ -255,6 +299,7 @@ fn reachable_digests(nodes: &[Summary]) -> Vec<Digest> {
     let mut order = vec![UNSEEN; nodes.len()];
     let mut low = vec![0; nodes.len()];
     let mut result: Vec<Option<Digest>> = vec![None; nodes.len()];
+    let mut scratch = DigestBuffer::default();
     let mut open = Vec::new();
     let mut calls: Vec<(usize, usize)> = Vec::new();
     let mut next = 0;
@@ -285,15 +330,16 @@ fn reachable_digests(nodes: &[Summary]) -> Vec<Digest> {
             }
             if low[v] == order[v] {
                 let start = open.iter().rposition(|&w| w == v).expect("v is open");
-                let cycle = open.split_off(start);
+                let cycle = &open[start..];
                 let deps = cycle
                     .iter()
                     .flat_map(|&w| &nodes[w].mentions)
                     .filter_map(|&w| result[w]);
-                let digest = combine(cycle.iter().map(|&w| nodes[w].digest), deps);
-                for w in cycle {
+                let digest = scratch.combine(cycle.iter().map(|&w| nodes[w].digest), deps);
+                for &w in cycle {
                     result[w] = Some(digest);
                 }
+                open.truncate(start);
             }
         }
     }
