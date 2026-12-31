@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 pub struct Workspace {
     identity: Arc<()>,
     head: Mutex<Head>,
+    retries: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -122,6 +123,7 @@ impl Workspace {
         }
         Ok(Self {
             identity: Arc::new(()),
+            retries: Mutex::new(()),
             head: Mutex::new(Head {
                 snapshot,
                 cache: Arc::new(cache),
@@ -195,6 +197,7 @@ impl Workspace {
 
     fn publish(&self, mut tx: Transaction, expected: Option<u64>) -> Result<Snapshot, CommitError> {
         let mut current = self.capture(&tx, expected)?;
+        let mut retry = None;
         loop {
             let draft = tx.draft.take();
             let candidate = tx.prepare(&current, draft)?;
@@ -206,6 +209,13 @@ impl Workspace {
             }
             if let Some(expected) = expected {
                 return Err(CommitError::StaleHead { expected, actual });
+            }
+            // Only serialize retries after losing a publication race. First
+            // attempts, including conflicting or rejected edits, run independently.
+            if retry.is_none() {
+                drop(head);
+                retry = Some(self.retries.lock().unwrap_or_else(|e| e.into_inner()));
+                head = self.head.lock().expect("workspace lock poisoned");
             }
             current = head.clone();
         }

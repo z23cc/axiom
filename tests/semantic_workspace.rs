@@ -214,3 +214,48 @@ fn total() -> u64 ensures |r| { r <= 1 } { left() + right() }
     assert_head(&workspace, &winner);
     assert_eq!(workspace.snapshot().version("total"), Some(0));
 }
+
+#[test]
+fn racing_stale_writers_preserve_every_edit_and_respect_the_guard() {
+    let mut source = String::from("module demo\n");
+    for i in 0..9 {
+        source.push_str(&format!("fn f{i}() -> u64 {{ 0 }}\n"));
+    }
+    let workspace = Workspace::new(source.clone()).unwrap();
+    let drafts: Vec<_> = (1..9)
+        .map(|i| edit(&workspace, &format!("f{i}"), "{ 1 }"))
+        .collect();
+    workspace.commit(edit(&workspace, "f0", "{ 1 }")).unwrap();
+
+    let start = &Barrier::new(drafts.len());
+    let ws = &workspace;
+    thread::scope(|scope| {
+        for (i, tx) in drafts.into_iter().enumerate() {
+            scope.spawn(move || {
+                start.wait();
+                let published = if i == 0 {
+                    match ws.commit_if_head(tx, 1) {
+                        Ok(snapshot) => {
+                            assert_eq!(snapshot.revision(), 2);
+                            snapshot
+                        }
+                        Err(CommitError::StaleHead {
+                            expected: 1,
+                            actual,
+                        }) if actual > 1 => ws.commit(edit(ws, "f1", "{ 1 }")).unwrap(),
+                        other => panic!("unexpected guarded result: {:?}", other.err()),
+                    }
+                } else {
+                    ws.commit(tx).unwrap()
+                };
+                assert_eq!(
+                    published.source().matches("{ 1 }").count() as u64,
+                    published.revision()
+                );
+            });
+        }
+    });
+    let final_head = workspace.snapshot();
+    assert_eq!(final_head.revision(), 9);
+    assert_eq!(final_head.source(), source.replace("{ 0 }", "{ 1 }"));
+}
