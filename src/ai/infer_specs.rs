@@ -1364,6 +1364,21 @@ fn is_writable(clause: &Expr, f: &FnDef, m: &Module) -> bool {
     match clause {
         Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => true,
         Expr::Var(name, _) => !merged(name),
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args: list,
+            ..
+        } if method == "all"
+            && matches!(&**receiver, Expr::MethodCall {receiver, method, ..} if receiver=="Range" && method=="new") =>
+        {
+            let [predicate] = list.as_slice() else {
+                return false;
+            };
+            is_writable(receiver, f, m)
+                && matches!(&predicate.expr, Expr::Closure {params, body, ..}
+                    if params.len()==1 && !merged(&params[0]) && is_writable(body,f,m))
+        }
         Expr::MethodCall { receiver, .. } if merged(receiver) => false,
         Expr::Old(expr, _) | Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
             is_writable(expr, f, m)

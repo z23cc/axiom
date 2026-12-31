@@ -1,0 +1,22 @@
+pure module demo
+
+import search;
+import argsort;
+
+fn count_matches(v: Vec<u64>, key: u64) -> u64
+    ensures |r| { r <= v.len() }
+{
+    let ids = argsort(v, key);
+    let hit = equal_range(v, ids, key);
+    hit.hi - hit.lo
+}
+
+fn main() -> u64 {
+    let mut v: Vec<u64> = Vec.new();
+    v.push(9);
+    v.push(0);
+    v.push(9);
+    v.push(U64.MAX);
+    v.push(0);
+    if count_matches(v, 9) == 2 && count_matches(v, 1) == 0 && count_matches(v, U64.MAX) == 1 { 42 } else { 0 }
+}

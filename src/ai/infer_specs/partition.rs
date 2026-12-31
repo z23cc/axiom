@@ -41,7 +41,7 @@ pub(super) fn candidates(stmt: &Stmt) -> Vec<String> {
     let Expr::Var(key, _) = &**rhs else {
         return vec![];
     };
-    if method != "get" || args.len() != 1 || !matches!(&args[0].expr, Expr::Var(v, _) if v == mid) {
+    if method != "get" || args.len() != 1 {
         return vec![];
     }
     let target = |block: &Block, expected: &str| {
@@ -65,6 +65,32 @@ pub(super) fn candidates(stmt: &Stmt) -> Vec<String> {
     } else {
         return vec![];
     };
+    if let Expr::MethodCall {
+        receiver: ids,
+        method,
+        args,
+        ..
+    } = &args[0].expr
+    {
+        if method != "get"
+            || args.len() != 1
+            || !matches!(&args[0].expr, Expr::Var(v, _) if v == mid)
+        {
+            return vec![];
+        }
+        let mut k = String::from("edge");
+        while [ids, receiver, lo, hi, key].contains(&&k) {
+            k.push('_');
+        }
+        return vec![
+            format!("{hi} <= {ids}.len()"),
+            format!("Range.new(0, {ids}.len()).all(|{k}| {k} >= {lo} || {receiver}.get({ids}.get({k})) {left} {key})"),
+            format!("Range.new(0, {ids}.len()).all(|{k}| {k} < {hi} || {receiver}.get({ids}.get({k})) {right} {key})"),
+        ];
+    }
+    if !matches!(&args[0].expr, Expr::Var(v, _) if v == mid) {
+        return vec![];
+    }
     vec![
         format!("{hi} <= {receiver}.len()"),
         format!("{lo} == 0 || {receiver}.get({lo} - 1) {left} {key}"),

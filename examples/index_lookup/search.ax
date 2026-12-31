@@ -1,0 +1,68 @@
+pure module index_lookup
+
+struct Span { lo: u64, hi: u64 }
+
+fn lower(v: Vec<u64>, ids: Vec<u64>, key: u64) -> u64
+    requires {
+        Range.new(0, ids.len()).all(|k| ids[k] < v.len()),
+        Range.new(1, ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]])
+    }
+    ensures |r| {
+        r <= ids.len(),
+        Range.new(0, ids.len()).all(|k| k >= r || v[ids[k]] < key),
+        Range.new(0, ids.len()).all(|k| k < r || v[ids[k]] >= key)
+    }
+{
+    let mut lo: u64 = 0;
+    let mut hi = ids.len();
+    while lo < hi decreases { hi - lo } {
+        let mid = lo + (hi - lo) / 2;
+        if v.get(ids.get(mid)) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn upper(v: Vec<u64>, ids: Vec<u64>, key: u64) -> u64
+    requires {
+        Range.new(0, ids.len()).all(|k| ids[k] < v.len()),
+        Range.new(1, ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]])
+    }
+    ensures |r| {
+        r <= ids.len(),
+        Range.new(0, ids.len()).all(|k| k >= r || v[ids[k]] <= key),
+        Range.new(0, ids.len()).all(|k| k < r || v[ids[k]] > key)
+    }
+{
+    let mut lo: u64 = 0;
+    let mut hi = ids.len();
+    while lo < hi decreases { hi - lo } {
+        let mid = lo + (hi - lo) / 2;
+        if v.get(ids.get(mid)) <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn equal_range(v: Vec<u64>, ids: Vec<u64>, key: u64) -> Span
+    requires {
+        Range.new(0, ids.len()).all(|k| ids[k] < v.len()),
+        Range.new(1, ids.len()).all(|k| v[ids[k - 1]] <= v[ids[k]])
+    }
+    ensures |r| {
+        r.lo <= r.hi, r.hi <= ids.len(),
+        Range.new(0, ids.len()).all(|k| k >= r.lo || v[ids[k]] < key),
+        Range.new(0, ids.len()).all(|k| k < r.hi || v[ids[k]] > key),
+        Range.new(0, ids.len()).all(|k| k < r.lo || k >= r.hi || v[ids[k]] == key)
+    }
+{
+    let lo = lower(v, ids, key);
+    let hi = upper(v, ids, key);
+    new Span { lo, hi }
+}
