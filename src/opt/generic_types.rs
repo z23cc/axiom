@@ -189,11 +189,37 @@ fn resolve_tuple_literals(m: &mut Module) {
             }
         }
 
+        // Specialization erases refinements such as u8. Recover them from the
+        // declared tuple alias while its original type arguments are available.
+        fn tuple_alias_projection(
+            &self,
+            value: &Expr,
+            env: &BTreeMap<String, TypeExpr>,
+        ) -> Option<TypeExpr> {
+            let Expr::FieldAccess { expr, field, .. } = value else {
+                return None;
+            };
+            let Expr::Var(tmp, _) = expr.as_ref() else {
+                return None;
+            };
+            let arity = tuple_binding_arity(tmp)?;
+            let ty = env.get(tmp)?;
+            if self.declared.resolve(ty) == ty {
+                return None;
+            }
+            self.expected_tuple_args(Some(ty), arity)?
+                .get(tuple_index(field)?)
+                .cloned()
+        }
+
         fn resolve_stmt(&self, st: &mut Stmt, env: &mut BTreeMap<String, TypeExpr>) {
             match st {
                 Stmt::Let {
                     name, ty, value, ..
                 } => {
+                    if ty.is_none() {
+                        *ty = self.tuple_alias_projection(value, env);
+                    }
                     self.resolve_expr(value, env, ty.as_ref());
                     let resolved_ty = ty.clone().or_else(|| self.infer_ty(value, env));
                     if let Some(t) = resolved_ty {

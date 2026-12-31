@@ -37,3 +37,23 @@ fn tuple_binding_preserves_u8_refinement_on_compound_assignment() {
         assert_eq!(outcome(&reparsed), baseline, "{printed}");
     }
 }
+
+#[test]
+fn tuple_aliases_keep_element_constraints_through_projection() {
+    for (initial, expected) in [
+        (255, VerifyStatus::ProofFailed),
+        (254, VerifyStatus::Proven),
+    ] {
+        let source = format!("module m\ntype Pair = (u8, u64); type Row = Pair;\nfn main()->u64{{let (mut x,_):Row=({initial},0);x+=1;x}}");
+        let module = parse_module(&source).unwrap();
+        let result = outcome(&module);
+        assert_eq!(result.0, expected, "{source}");
+        if initial == 255 {
+            assert_eq!(result.1.as_deref(), Some("refinement_violated(u8)"));
+        }
+        assert_eq!(
+            outcome(&parse_module(&format_module(&module)).unwrap()),
+            result
+        );
+    }
+}
