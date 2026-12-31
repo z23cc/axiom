@@ -142,10 +142,31 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
             let mut s: u64 = 0;
             for i in 0..n { arena { let mut v = Vec.new(); v.push(i); s += v.get(0); } }
             s
+        }
+        fn shares(n: u64) -> u64 {
+            let mut s: u64 = 0;
+            for i in 0..n {
+                let mut v = Vec.new(); v.push(i); let w = v;
+                v = Vec.new(); v.push(1); s += w.get(0) + v.get(0);
+            }
+            s
+        }
+        fn kept(n: u64) -> u64 {
+            let mut s: u64 = 0;
+            for i in 0..n {
+                arena {
+                    let mut v = Vec<u64>.new(); v.push(i);
+                    let mut m = Map<u64, Vec<u64>>.new(); m.set(0, v);
+                    let w = m.get(0); s += w.get(0);
+                }
+            }
+            s
         }";
     one_call(
         program,
         &[
+            (("shares", 1000, 500500), ("shares", 100_000, 5000050000)),
+            (("kept", 1000, 499500), ("kept", 100_000, 4999950000)),
             (("vecs", 1000, 499500), ("vecs", 100_000, 4999950000)),
             (("structs", 1000, 501500), ("structs", 100_000, 5000150000)),
             (("muts", 1000, 500500), ("muts", 100_000, 5000050000)),
@@ -331,8 +352,9 @@ const HOSTED: &str = r#"module hosted
     }
     fn bad(n: u64) -> u64 {
         let mut v = Vec.new(); let p = make(n); for i in 0..200 { v.push(i); }
+        let row = [n]; let same = row;
         arena { let mut w = Vec.new(); w.push(p.a); v.push(w.get(n)); }
-        v.len()
+        v.len() + same.len() - row.len()
     }
     fn endless(n: u64) -> u64 {
         let p = make(n); let mut v = Vec.new(); v.push(n);

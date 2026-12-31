@@ -2,7 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ALL};
+use engines::{agree, refused, runs, ALL};
 
 const FNS: &str = "module m
 struct P { v: Vec<u64>, n: u64 }
@@ -93,8 +93,8 @@ const MOVES: &[Row] = &[
 
 const PARAMETERS: &[Row] = &[
     (
-        "fn f(v: Vec<u64>) -> u64 { let mut w = v; w = mk(7); w[0] * 10 + v[0] }
-      fn work() -> u64 { let v = mk(1); f(v) * 10 + v[0] }",
+        "fn f(mut v: Vec<u64>) -> u64 { let mut w = v; w = mk(7); w[0] * 10 + v[0] }
+      fn work() -> u64 { let mut v = mk(1); f(mut v) * 10 + v[0] }",
         711,
     ),
     (
@@ -204,7 +204,7 @@ const KINDS: &[Row] = &[
         1,
     ),
     (
-        "fn work() -> u64 { let mut c: Channel<u64> = Channel.new(4);
+        "fn work() -> u64 uses { Task } { let mut c: Channel<u64> = Channel.new(4);
         for i in 0..3 { let d = c; c = Channel.new(4); d.send(i); c.send(d.recv() + 1); }
         c.recv() }",
         3,
@@ -216,15 +216,20 @@ const TABLES: &[&[Row]] = &[JUMPS, MOVES, PARAMETERS, OPERANDS, CLOSURES, KINDS]
 #[test]
 fn an_assignment_changes_only_the_variable_that_it_names() {
     for (items, value) in TABLES.concat() {
-        let main = "fn main() -> u64 { work() }";
-        runs(&format!("{FNS}{items}\n{main}"), ALL, &value.to_string());
+        let source = format!("{FNS}{items}\nfn main() -> u64 uses {{ Task }} {{ work() }}");
+        // Wasm has no tensors and no channels.
+        if items.contains("Tensor") || items.contains("Channel") {
+            runs(&source, ALL, &value.to_string());
+        } else {
+            agree(&source, value);
+        }
     }
 }
 
 #[test]
 fn no_old_container_stays_after_the_function() {
     for (items, _) in TABLES.concat() {
-        let main = "fn main() -> u64 uses { Mem } {
+        let main = "fn main() -> u64 uses { Mem, Task } {
     let mut sum = work(); let before = Mem.live_allocs();
     for turn in 0..50 { sum = sum + work(); }
     Mem.live_allocs() - before
@@ -260,7 +265,7 @@ fn a_map_has_a_share_of_each_container_in_it() {
     let mut other: u64 = 0; for i in 0..50 { let mut w = mk(77); w.push(i); other += w.len(); }
     let a = m.get(0); let b = m.get(1); a[0] * 10 + b[0] + other - 150
 }";
-        runs(&format!("{FNS}{fill}\n{main}"), ALL, &value.to_string());
+        agree(&format!("{FNS}{fill}\n{main}"), value);
     }
 }
 
@@ -279,6 +284,6 @@ fn a_map_cannot_store_a_borrowed_struct() {
             )
         };
         refused(&program(""), "MVS_MOVE_FROM_BORROW");
-        runs(&program("take"), ALL, "51");
+        agree(&program("take"), 51);
     }
 }
