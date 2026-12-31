@@ -2198,6 +2198,13 @@ impl Checker<'_> {
         let mut effects = BTreeSet::new();
         let mut visiting = BTreeSet::new();
         self.collect_drop_effects(ty, &mut effects, &mut visiting);
+        if self.in_contract && !effects.is_empty() {
+            self.contract_effect(
+                &format!("drops a value of type `{}` with effects", ty.display()),
+                f,
+                span,
+            );
+        }
         let facts = self.facts_of_signature(&effects);
         self.note_facts(&facts, span);
         for effect in effects {

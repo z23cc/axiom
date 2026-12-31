@@ -850,7 +850,15 @@ impl<'p> Lowering<'p> {
         let mut reads = Vec::new();
         for mut stmt in std::mem::take(&mut block.stmts) {
             let (span, from) = (*stmt.span_mut(), out.len());
+            let first_read = reads.len();
             self.stmt(stmt, &mut out, &mut reads);
+            if out.len() > from + 1 {
+                out.insert(from, boundary(true, span));
+                for (at, _) in &mut reads[first_read..] {
+                    *at += 1;
+                }
+                out.push(boundary(false, span));
+            }
             // In a `parallel` block they are one branch.
             for made in &mut out[from..] {
                 *made.span_mut() = span;
@@ -860,7 +868,11 @@ impl<'p> Lowering<'p> {
             match &tail {
                 Tail::Value => self.expr(value),
                 Tail::Vector { layout, first } => {
+                    let from = out.len();
                     self.pack_after(value, layout, *first, &mut out);
+                    if out.len() > from {
+                        out.insert(from, boundary(true, value.span()));
+                    }
                 }
             }
         }
@@ -1493,8 +1505,20 @@ fn var_name(var: &Expr) -> &str {
     }
 }
 
-fn in_block(e: &mut Expr, stmts: Vec<Stmt>) {
+// A generated binding is inert until drop insertion consumes it. An open
+// group at the end of a block includes its tail. Source spans may be copied.
+fn boundary(start: bool, span: Span) -> Stmt {
+    bind(
+        crate::opt::drop_pass::STATEMENT,
+        None,
+        Expr::BoolLit(start, span),
+        span,
+    )
+}
+
+fn in_block(e: &mut Expr, mut stmts: Vec<Stmt>) {
     if !stmts.is_empty() {
+        stmts.insert(0, boundary(true, e.span()));
         let unit = Expr::UnitLit(e.span());
         *e = std::mem::replace(e, unit).in_block(stmts);
     }

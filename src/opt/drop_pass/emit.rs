@@ -120,14 +120,48 @@ pub(super) fn process_block(
             scope.owned.push((name, span));
         }
     }
-    for stmt in std::mem::take(&mut blk.stmts) {
+    let mut grouped = false;
+    let mut stmts = std::mem::take(&mut blk.stmts).into_iter().peekable();
+    while let Some(stmt) = stmts.next() {
+        if let Stmt::Let {
+            name,
+            value: Expr::BoolLit(start, _),
+            ..
+        } = &stmt
+        {
+            // Alpha renaming may have prefixed the marker.
+            if name.ends_with(STATEMENT) {
+                grouped = *start;
+                if !grouped {
+                    scope.end_temps();
+                }
+                continue;
+            }
+        }
+        let continues = grouped || stmts.peek().is_some_and(|next| same_tuple(&stmt, next));
         scope.stmt(stmt);
+        if !continues {
+            scope.end_temps();
+        }
     }
     // A tail that always leaves still has to drop the owners at its `return`s.
     if !stmts_terminate {
         scope.tail(blk, is_value_branch);
     }
     blk.stmts = scope.out;
+}
+
+// Direct tuple destructuring evaluates all fields into temporaries before
+// binding the user's variables. Only the field evaluations share a lifetime.
+fn same_tuple(first: &Stmt, next: &Stmt) -> bool {
+    fn group(stmt: &Stmt) -> Option<(&str, Span)> {
+        let Stmt::Let { name, span, .. } = stmt else {
+            return None;
+        };
+        let (id, _) = name.strip_prefix("__tup_")?.rsplit_once('_')?;
+        Some((id, *span))
+    }
+    group(first).is_some_and(|id| group(next) == Some(id))
 }
 
 pub(super) fn flag_stmt(flag: String, live: bool, span: Span) -> Stmt {
@@ -327,7 +361,6 @@ impl Scope<'_, '_> {
                 let then = self.let_value(name, ty.as_ref(), value, *span);
                 self.out.push(stmt);
                 self.out.extend(then);
-                self.end_temps();
                 return;
             }
             Stmt::ExprStmt { expr, span } => {
@@ -336,7 +369,6 @@ impl Scope<'_, '_> {
                 let Some((ty, kind, prov)) = self.ctor(expr, None) else {
                     self.eval(expr, false, span);
                     self.out.push(stmt);
-                    self.end_temps();
                     return;
                 };
                 // Nobody uses the new value.
@@ -355,7 +387,6 @@ impl Scope<'_, '_> {
                 self.vars.kinds.insert(name.clone(), kind);
                 self.vars.types.insert(name.clone(), ty);
                 self.drop_owner(&(name, span));
-                self.end_temps();
                 return;
             }
             Stmt::Assign {
@@ -379,7 +410,6 @@ impl Scope<'_, '_> {
                 }
                 self.eval(value, true, *span);
                 self.out.push(stmt);
-                self.end_temps();
                 return;
             }
             Stmt::Return { value, span }
@@ -480,6 +510,7 @@ impl Scope<'_, '_> {
                         let bind = bind_loop_input(bound, &mut self.pass.counts.names);
                         self.stmt(bind);
                     }
+                    self.end_temps();
                 }
                 self.eval(start, true, *span);
                 self.eval(end, true, *span);

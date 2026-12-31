@@ -375,6 +375,5 @@ impl Scope<'_, '_> {
         if let Some(flag) = self.vars.flags.get(name) {
             self.out.push(make_set_flag_stmt(flag, span));
         }
-        self.end_temps();
     }
 }

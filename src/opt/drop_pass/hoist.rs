@@ -244,6 +244,20 @@ fn block_can_leave(blk: &mut Block) -> bool {
     in_stmts || blk.tail.as_deref_mut().is_some_and(can_leave)
 }
 
+/// A place check wraps its operand as `{ let x = operand; assert(...); x }`.
+/// The check is local to the expression, but its operand still runs unconditionally
+/// and its temporaries belong to the containing statement.
+fn checked_operand(e: &mut Expr) -> Option<&mut Expr> {
+    let block = e.own_block()?;
+    let Expr::Var(result, _) = block.tail.as_deref()? else {
+        return None;
+    };
+    match block.stmts.first_mut()? {
+        Stmt::Let { name, value, .. } if name == result => Some(value),
+        _ => None,
+    }
+}
+
 impl Scope<'_, '_> {
     /// What `e` does with each of its operands, in the order of `operands`.
     fn uses(&self, e: &Expr) -> Vec<Use> {
@@ -392,7 +406,7 @@ impl Scope<'_, '_> {
 
     /// Whether something in `e` has to run in front of `e`.
     pub(super) fn needs_place(&self, e: &mut Expr) -> bool {
-        self.to_bind(e).is_some()
+        checked_operand(e).is_some_and(|value| self.needs_place(value)) || self.to_bind(e).is_some()
     }
 
     /// Makes an `if` of each `&&` and `||` in `e` whose right side, which does not run every time,
@@ -438,6 +452,9 @@ impl Scope<'_, '_> {
     }
 
     fn hoist_operands(&mut self, e: &mut Expr) {
+        if let Some(value) = checked_operand(e) {
+            self.hoist(value);
+        }
         let Some((count, uses)) = self.to_bind(e) else {
             return;
         };
