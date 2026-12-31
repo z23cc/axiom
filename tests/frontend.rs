@@ -229,3 +229,47 @@ fn main() -> u64 {
     let (out, _) = support::cli(&formatted, &["run"], 0);
     assert!(out.trim_end().ends_with("=> 42"), "{out}");
 }
+
+#[test]
+fn only_payload_patterns_take_parentheses() {
+    for (pattern, hint) in [
+        ("Door.Open(d)", "as d"),
+        ("Door.Open(_)", "omit `(_)`"),
+        ("Door<Open>(d)", "as d"),
+        ("lib::Maybe<u64>.Some(s)", "as s"),
+        ("Choice.Ok(x)", "as x"),
+        ("Option<u64>.None(n)", "as n"),
+    ] {
+        let src = format!("module m\nfn f(x: Door) -> u64 {{ match x {{ {pattern} => 0 }} }}");
+        let report = check(&src, 1);
+        let error = &report["tier0_diagnostics"][0];
+        assert_eq!(error["code"], "PARSE_ERROR", "{report}");
+        assert_eq!(
+            error["col"],
+            src.lines().nth(1).unwrap().rfind('(').unwrap() + 1
+        );
+        assert!(
+            error["message"].as_str().unwrap().contains(hint),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn whole_and_payload_bindings_keep_their_meaning_after_printing() {
+    let src = "module m
+enum Maybe { Some { value: u64 }, None }
+fn score(m: Maybe, o: Option<u64>) -> u64 {
+    match (m, o) {
+        (Maybe.Some as a, Option<u64>.Some(b)) if a.value == b => a.value + b,
+        _ => 0,
+    }
+}
+fn main() -> u64 { score(new Maybe.Some { value: 21 }, Some(21)) }";
+    let tree = axiom::parser::parse_module(src).unwrap();
+    let printed = axiom::fmt::format_module(&tree);
+    assert!(printed.contains("Maybe.Some as a"), "{printed}");
+    assert!(printed.contains("Option<u64>.Some(b)"), "{printed}");
+    let (out, _) = support::cli(&printed, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 42"), "{out}");
+}

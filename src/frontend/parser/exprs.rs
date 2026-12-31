@@ -970,25 +970,35 @@ impl Parser {
                     let (v, _) = self.expect_ident("enum variant")?;
                     v
                 };
-                let whole = self.eat_contextual("as");
-                let bind = if whole {
-                    Some(self.expect_ident("whole variant binding")?.0)
-                } else if self.eat(&TokenKind::LParen) {
-                    let b = if self.eat(&TokenKind::Underscore) {
+                let (bind, payload) = if self.eat_contextual("as") {
+                    (Some(self.expect_ident("whole variant binding")?.0), false)
+                } else if self.check(&TokenKind::LParen) {
+                    let span = self.bump().span;
+                    let bind = if self.eat(&TokenKind::Underscore) {
                         None
                     } else {
-                        let (b, _) = self.expect_ident("pattern binding")?;
-                        Some(b)
+                        Some(self.expect_ident("pattern binding")?.0)
                     };
                     self.expect(&TokenKind::RParen, "')'")?;
-                    b
+                    let owner = (self.original_name)(
+                        ts.split_once('<').map_or(ts.as_str(), |(name, _)| name),
+                    );
+                    let tag = (self.original_name)(&variant);
+                    if tag == "None" || shorthand::enum_of(tag) != Some(owner) {
+                        let hint = match &bind {
+                            Some(name) => format!("use `as {name}` to bind the whole variant"),
+                            None => "omit `(_)` to match only the tag".into(),
+                        };
+                        return Err(ParseError {
+                            message: format!("{hint}. Parentheses only extract the payload of Option.Some, Result.Ok or Result.Err"),
+                            span,
+                        });
+                    }
+                    let payload = bind.is_some();
+                    (bind, payload)
                 } else {
-                    None
+                    (None, false)
                 };
-                let payload = !whole
-                    && bind.is_some()
-                    && shorthand::enum_of((self.original_name)(&variant))
-                        .is_some_and(|owner| ts.split('<').next() == Some(owner));
                 Ok(Pattern::Variant {
                     typestate: ts,
                     variant,
