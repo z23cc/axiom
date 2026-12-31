@@ -434,11 +434,10 @@ impl Scope<'_, '_> {
     /// Moves the new owners out of `e` that it only reads.
     pub(super) fn hoist(&mut self, e: &mut Expr) {
         self.split_short_circuits(e);
-        self.hoist_operands(e, false);
+        self.hoist_operands(e);
     }
 
-    /// `in_args` tells that `e` is a part of an argument of a call.
-    fn hoist_operands(&mut self, e: &mut Expr, in_args: bool) {
+    fn hoist_operands(&mut self, e: &mut Expr) {
         let Some((count, uses)) = self.to_bind(e) else {
             return;
         };
@@ -448,8 +447,6 @@ impl Scope<'_, '_> {
             }
             _ => false,
         };
-        let is_call = matches!(e, Expr::Call { .. } | Expr::MethodCall { .. });
-        let is_method_call = matches!(e, Expr::MethodCallExpr { .. });
         let mut rows = Vec::new();
         let mut named_later = names_after(e);
         let mut replaced = self.replaced_operands(e).into_iter();
@@ -459,8 +456,7 @@ impl Scope<'_, '_> {
             if role == Role::InPlace {
                 continue;
             }
-            let in_args = in_args || is_call || (is_method_call && nth > 0);
-            self.hoist_operands(operand, in_args);
+            self.hoist_operands(operand);
             if uses[nth] == Use::Shares {
                 self.share(operand);
                 continue;
@@ -484,15 +480,7 @@ impl Scope<'_, '_> {
             }
             match self.ctor(operand, None) {
                 Some(ctor) if uses[nth] == Use::Reads => {
-                    // Only the interpreter has literals here. For the native backends
-                    // `lower_ergonomics_and_bounds` has made variables of the ones outside of an
-                    // argument, and these live until the end of the block.
-                    let stays =
-                        !in_args && matches!(peel_transparent(operand), Expr::VecLit { .. });
                     self.hoist_temp(operand, ctor, false, any_arm_moves);
-                    if stays {
-                        self.owned.extend(self.temps.pop());
-                    }
                 }
                 _ if nth < count => self.bind(operand, uses[nth], &named_later),
                 _ => {}
@@ -541,7 +529,7 @@ impl Scope<'_, '_> {
         self.split_short_circuits(first);
         self.split_short_circuits(then);
         let ends_owners = self.needs_place(first) || self.changes_owners(first);
-        self.hoist_operands(first, false);
+        self.hoist_operands(first);
         if self.needs_place(then)
             || (ends_owners && can_leave(then))
             || (can_leave(first) && self.changes_owners(then))
@@ -550,15 +538,14 @@ impl Scope<'_, '_> {
             collect_all_vars_in_expr(then, &mut names);
             self.bind(first, Use::Keeps, &names);
         }
-        self.hoist_operands(then, false);
+        self.hoist_operands(then);
         if self.is_shared(then) {
             self.bind(first, Use::Keeps, &BTreeSet::new());
             self.share(then);
         }
     }
 
-    // Native lowering has already turned indexing into get. Freeze the index at
-    // the point of the read, even when a later argument changes its variable.
+    // Freeze the index at the read, even when a later argument changes its variable.
     fn row_place(&mut self, operand: &mut Expr) -> Option<(String, Expr)> {
         let (base, index) = match operand {
             Expr::TableIndex { table, key, .. } => (table, key.as_mut()),

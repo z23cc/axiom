@@ -1,8 +1,8 @@
 use super::Coverage;
 use crate::ast::*;
 use crate::fmt;
-use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::opt::generic_types::written_types;
+use crate::opt::mono::{lower_with_drops, Target};
 use crate::smt::index::Node;
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
@@ -435,27 +435,12 @@ impl<'a> Interpreter<'a> {
 
     pub fn new(m: &'a Module, seed: u64) -> Self {
         let mut lowered = m.clone();
-        crate::stdlib::link_referenced_stdlib(&mut lowered);
-        crate::opt::c_abi::resolve_c_signatures(&mut lowered);
-        crate::opt::contracts::require_refinements(&mut lowered);
-        crate::opt::reduction::name_terms(&mut lowered);
-        crate::opt::unique_names::give_unique_names(&mut lowered);
-        let templates: Vec<_> = lowered
-            .items
-            .iter()
-            .filter(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()))
-            .cloned()
-            .collect();
-        monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
-        crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
-        // The calls that keep the name of a generic function run it as it is.
-        lowered.items.extend(templates);
-        crate::opt::generic_types::erase_labels(&mut lowered);
-        crate::opt::unions::join_states(&mut lowered);
-        closures::lower_closures(&mut lowered);
-        crate::opt::mono::lower_tries_and_ranges(&mut lowered);
-        crate::opt::unions::tag_unions(&mut lowered);
-        crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
+        lower_with_drops(
+            &mut lowered,
+            Target::Interpreter {
+                closures: closures::lower_closures,
+            },
+        );
         let mut fns = BTreeMap::new();
         let mut with_old = BTreeSet::new();
         let types = DeclaredTypes::of(&lowered);

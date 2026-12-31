@@ -16,7 +16,9 @@ mod tables;
 mod variants;
 mod z3;
 
-pub(crate) use drops::{is_generated, original_expr, with_own_drop, with_source_names};
+pub(crate) use drops::{
+    is_generated, original_expr, with_own_drop, with_source_names, write_drops,
+};
 use eval::*;
 use index::ObligationIndex;
 use symbols::*;
@@ -167,18 +169,16 @@ pub(crate) fn concrete_from_linked(
     }
     rename_hiding_type_params(&mut concrete);
     // What a generic function drops depends on its types, too.
-    let has_drops = drops::has_drops(&concrete);
-    let open_impls = if has_drops || crate::opt::generic_types::has_generic_adts(&concrete) {
-        specialize_for_proof(concrete.to_mut())
-    } else {
-        Vec::new()
-    };
-    let sources = if has_drops {
-        drops::write_drops(concrete.to_mut())
-    } else {
-        BTreeMap::new()
-    };
-    if !open_impls.is_empty() {
+    let mut sources = BTreeMap::new();
+    if drops::has_drops(&concrete) {
+        crate::opt::mono::lower_with_drops(
+            concrete.to_mut(),
+            crate::opt::mono::Target::Proof {
+                sources: &mut sources,
+            },
+        );
+    } else if crate::opt::generic_types::has_generic_adts(&concrete) {
+        let open_impls = specialize_for_proof(concrete.to_mut());
         concrete.to_mut().items.extend(open_impls);
     }
     let methods = methods_as_functions(&concrete);
@@ -188,7 +188,7 @@ pub(crate) fn concrete_from_linked(
     (concrete, sources)
 }
 
-fn specialize_for_proof(m: &mut Module) -> Vec<Item> {
+pub(crate) fn specialize_for_proof(m: &mut Module) -> Vec<Item> {
     let mut templates: Vec<_> = m
         .items
         .iter()

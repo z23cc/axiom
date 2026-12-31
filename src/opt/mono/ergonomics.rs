@@ -924,8 +924,11 @@ pub(super) fn dropped_types(m: &Module) -> BTreeSet<String> {
         .collect()
 }
 
-pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
-    let lowered = lower_tries_and_ranges(m);
+pub(super) fn lower_ergonomics_and_bounds(
+    m: &mut Module,
+    lowered: RangeLowering,
+    stats: &mut MonoStats,
+) {
     stats.iterator_chains_fused = lowered.pipelines;
     // Fill preallocation must be both useful and unobservable in this module.
     let presize = lowered.has_push && !lowered.observes_allocations;

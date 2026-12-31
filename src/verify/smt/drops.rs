@@ -126,7 +126,10 @@ pub(super) fn dropped_types(m: &Module) -> BTreeSet<String> {
     types
 }
 
-pub(super) fn write_drops(m: &mut Module) -> BTreeMap<String, Block> {
+pub(crate) fn write_drops(
+    m: &mut Module,
+    insert: fn(&mut Module) -> (usize, usize),
+) -> BTreeMap<String, Block> {
     let own_drop = with_own_drop(m);
     // The passes must not write the drops that nobody sees.
     let hide = |m: &mut Module, from: &str, to: &str| {
@@ -140,9 +143,8 @@ pub(super) fn write_drops(m: &mut Module) -> BTreeMap<String, Block> {
     };
     let written: BTreeSet<_> = functions(m).map(|f| f.name.clone()).collect();
     hide(m, "Drop", ORIGIN);
-    crate::opt::unique_names::give_unique_names(m);
     let original = m.items.clone();
-    crate::opt::drop_pass::insert_deterministic_drops(m);
+    insert(m);
     hide(m, ORIGIN, "Drop");
 
     let mut bodies = Vec::new();

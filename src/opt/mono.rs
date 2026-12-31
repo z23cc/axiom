@@ -36,57 +36,104 @@ pub(crate) fn specialize_native(m: &mut Module) -> MonoStats {
     specialize(m, true)
 }
 
+pub(crate) enum Target<'a> {
+    Code {
+        native: bool,
+    },
+    Interpreter {
+        closures: fn(&mut Module),
+    },
+    Proof {
+        sources: &'a mut BTreeMap<String, Block>,
+    },
+}
+
 fn specialize(m: &mut Module, native: bool) -> MonoStats {
-    crate::stdlib::link_referenced_stdlib(m);
-    crate::opt::contracts::check_at_entry(m);
-    crate::opt::c_abi::resolve_c_signatures(m);
-    crate::opt::reduction::name_terms(m);
-    // Even scalar functions need the drop pass for alpha renaming and
-    // short-circuit lowering. Only skip passes with no applicable constructs.
-    let scalar = is_scalar_module(m);
-    if !scalar {
+    lower_with_drops(m, Target::Code { native })
+}
+
+/// Place cleanup while a statement still has all its operands. In particular, a push
+/// for each literal element and a separate binding for an index are not lifetime boundaries.
+pub(crate) fn lower_with_drops(m: &mut Module, target: Target<'_>) -> MonoStats {
+    let code = matches!(target, Target::Code { .. });
+    let proof = matches!(target, Target::Proof { .. });
+    // Proofs arrive linked, with contracts in the form needed for obligations.
+    if !proof {
+        crate::stdlib::link_referenced_stdlib(m);
+        crate::opt::c_abi::resolve_c_signatures(m);
+        if code {
+            crate::opt::contracts::check_at_entry(m);
+        } else {
+            crate::opt::contracts::require_refinements(m);
+        }
+        crate::opt::reduction::name_terms(m);
+    }
+    let scalar = code && is_scalar_module(m);
+    if code && !scalar {
         crate::opt::struct_eq::lower_assert_eq(m);
     }
     crate::opt::unique_names::give_unique_names(m);
-    let mut stats = if scalar {
-        MonoStats::default()
-    } else {
-        lower_high_level_constructs(m)
-    };
-    crate::opt::struct_eq::lower_struct_eq(m);
-    if native && !scalar {
-        crate::opt::unions::tag_unions(m);
-    }
-    let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
-    stats.auto_drops_inserted = drops;
-    stats.ownership_moves_tracked = moves;
+    let mut stats = MonoStats::default();
+    let mut written = HashSet::new();
+    let mut ranges = RangeLowering::default();
+    let mut open_impls = Vec::new();
     if !scalar {
+        if proof {
+            // Keep the templates and bound candidates needed for generic proofs.
+            open_impls = crate::smt::specialize_for_proof(m);
+        } else {
+            let templates = matches!(target, Target::Interpreter { .. }).then(|| {
+                m.items
+                    .iter()
+                    .filter(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            stats.generic_instances_created =
+                monomorphize_generic_fns(m, OnUnknownType::KeepCall).instances;
+            stats.generic_types_monomorphized =
+                crate::opt::generic_types::monomorphize_generic_types(m);
+            // The interpreter can still call the unspecialized function by name.
+            m.items.extend(templates.into_iter().flatten());
+            crate::opt::generic_types::erase_labels(m);
+        }
+        if code {
+            stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
+            lower_refinement_types(m, &mut stats);
+            written = fn_names(m);
+        }
+        crate::opt::unions::join_states(m);
+        match target {
+            Target::Code { .. } => lower_closures(m, &mut stats),
+            Target::Interpreter { closures } => closures(m),
+            // The prover follows source calls, loops and both exits of `?` itself.
+            Target::Proof { .. } => {}
+        }
+        if !proof {
+            ranges = lower_tries_and_ranges(m);
+        }
+        if !matches!(target, Target::Code { native: false }) {
+            crate::opt::unions::tag_unions(m);
+        }
+    }
+
+    let insert = crate::opt::drop_pass::insert_deterministic_drops;
+    if let Target::Proof { sources } = target {
+        *sources = crate::smt::write_drops(m, insert);
+        m.items.extend(open_impls);
+    } else {
+        (stats.auto_drops_inserted, stats.ownership_moves_tracked) = insert(m);
+    }
+
+    if code && !scalar {
+        lower_ergonomics_and_bounds(m, ranges, &mut stats);
+        monomorphize_traits_and_impls(m, &mut stats);
+        helper_uses::infer(m, |f| !written.contains(&f.name));
+        eval_comptime_exprs(m, &mut stats);
+        crate::opt::struct_eq::lower_struct_eq(m);
         stats.auto_arenas_promoted = crate::opt::auto_arena::promote_non_escaping_arenas(m);
         stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
     }
-    stats
-}
-
-fn lower_high_level_constructs(m: &mut Module) -> MonoStats {
-    // 1. Monomorphize generic functions FIRST (handles `fn unwrap_or<T>(o: Option<T>)` & `fn f<T: Trait>(x: T)`)
-    let mut stats = MonoStats {
-        generic_instances_created: monomorphize_generic_fns(m, OnUnknownType::KeepCall).instances,
-        ..MonoStats::default()
-    };
-    // 2. Monomorphize generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`) & generic `impl<T>` blocks!
-    stats.generic_types_monomorphized = crate::opt::generic_types::monomorphize_generic_types(m);
-    crate::opt::generic_types::erase_labels(m);
-    // 3. Lower SoA `Vec<MyStruct>` (including nested structs, cross-fn params/returns, and concrete generic structs!)
-    stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
-    lower_refinement_types(m, &mut stats);
-    crate::opt::unions::join_states(m);
-    // 4. The passes from here on see no closures, callbacks and effects.
-    let written = fn_names(m);
-    lower_closures(m, &mut stats);
-    lower_ergonomics_and_bounds(m, &mut stats);
-    monomorphize_traits_and_impls(m, &mut stats);
-    helper_uses::infer(m, |f| !written.contains(&f.name));
-    eval_comptime_exprs(m, &mut stats);
     stats
 }
 
@@ -217,6 +264,5 @@ mod traits;
 
 pub(crate) use closures::{lower_closures, REFUSED_CALL};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
-use ergonomics::lower_ergonomics_and_bounds;
-pub(crate) use ergonomics::lower_tries_and_ranges;
+use ergonomics::{lower_ergonomics_and_bounds, lower_tries_and_ranges, RangeLowering};
 use traits::monomorphize_traits_and_impls;
