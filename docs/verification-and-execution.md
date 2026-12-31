@@ -99,9 +99,16 @@ For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and 
 
 An arithmetic fault, a failed assertion, a declared `fail` or an index out of bounds ends the program. The native JIT returns the fault to its caller after joining child tasks, so `axiom test --jit`, the daemon and the MCP server report it and go on. `run --jit` prints it as an error and exits with code 1. On a fault the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries print the fault on standard error and exit with code 101 for arithmetic and tables and 102 for the others. WebAssembly traps.
 
+A native program runs its tasks on at most 1024 threads, and a task that waits keeps its thread. If tasks of the program need a thread and all of them wait, that is the fault `too many tasks wait at the same time`. If only the tasks of a request handler need one, that request waits for ever. The interpreter has no such limit.
+
 ### Failed HTTP requests
 
-`Net.http_get` and `Net.http_post` return the body of the reply, whatever its status is. A request that fails returns `""` and prints one line on standard error, such as `Net.http_get 127.0.0.1:8080/x: cannot connect: connection refused`. The line has no query. It fails if there is no connection, if no byte moves for 30 seconds, if the reply is not complete, or if its body has more than 16 MiB or a zero byte.
+`Net.http_get` and `Net.http_post` return the body of the reply, whatever its status is. A request that fails returns `""` and prints one line on standard error, such as `Net.http_get 127.0.0.1:8080/x: cannot connect: connection refused`. The line has no query, and no user name or password of an address. A request fails if
+
+- there is no connection, or no byte moves for 30 seconds. A server that sends a byte now and then has no other time limit;
+- the reply is not complete: bytes of its `Content-Length` or its last chunk are missing, or its head or a chunk is broken;
+- its body has more than 16 MiB or a zero byte, or the rest of the reply has more than 64 KiB;
+- it has a transfer encoding other than `chunked`.
 
 ### Programs in a server
 
