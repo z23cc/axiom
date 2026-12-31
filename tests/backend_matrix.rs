@@ -345,7 +345,7 @@ fn main() uses {Console} {
     Console.print(1000000000000000000000.0);
     Console.print(0.1);
     Console.print(min_subnormal());
-    Console.print(562949953421312.25);
+    Console.print(562949953421312.25, 562949953421312.75, -1125899906842624.25);
     Console.print(2.0);
     Console.print();
     Console.print("café 日本語");
@@ -378,7 +378,8 @@ fn main() uses {Console} {
         Some("1000000000000000000000"),
         Some("0.1"),
         None,
-        Some("562949953421312.3"),
+        // Each is halfway between two texts, and the even digit wins.
+        Some("562949953421312.2 562949953421312.8 -1125899906842624.2"),
         Some("2"),
         Some(""),
         Some("café 日本語"),
@@ -388,9 +389,7 @@ fn main() uses {Console} {
     for (i, want) in expected.iter().enumerate() {
         if let Some(text) = want {
             assert_eq!(wasi_lines[i], *text, "line {i}");
-            // The number is halfway between two texts. Native code rounds to the even digit.
-            let text = text.replace("562949953421312.3", "562949953421312.2");
-            assert_eq!(interp_lines[i], text, "interpreter line {i}");
+            assert_eq!(interp_lines[i], *text, "interpreter line {i}");
         } else {
             let parsed: f64 = wasi_lines[i]
                 .parse()
