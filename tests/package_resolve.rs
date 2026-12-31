@@ -402,3 +402,60 @@ fn resolving_a_member_locks_relative_git_for_offline_workspace_audit_and_check()
     }
     axiom(&["check", a.to_str().unwrap()], true);
 }
+
+#[test]
+fn changing_a_path_dependency_git_tag_invalidates_the_transitive_lock() {
+    let repo = temp_folder();
+    git(&repo, &["init", "-q"]);
+    fs::create_dir(repo.join("src")).unwrap();
+    let publish = |tag: &str, version: &str, value: u64| {
+        fs::write(repo.join("axiom.toml"), manifest("leaf", version, "")).unwrap();
+        let src = format!("module leaf\npub fn value() -> u64 {{ {value} }}\n");
+        fs::write(repo.join("src/lib.ax"), src).unwrap();
+        git(&repo, &["add", "axiom.toml", "src/lib.ax"]);
+        git(&repo, &["commit", "-qm", tag]);
+        git(&repo, &["tag", tag]);
+        git(&repo, &["rev-parse", "HEAD"])
+    };
+    let first = publish("v1", "1.0.0", 41);
+    let second = publish("v2", "2.0.0", 42);
+
+    let root = temp_folder();
+    let dir = root.join("app");
+    let lib = root.join("lib");
+    app(&dir, "app", "lib = { path = '../lib' }", "lib");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::write(
+        lib.join("src/lib.ax"),
+        "module lib\nimport leaf;\npub fn answer() -> u64 { leaf::value() }\n",
+    )
+    .unwrap();
+    let select = |tag: &str| {
+        let dep = format!("leaf = {{ git = '{}', rev = '{tag}' }}", repo.display());
+        fs::write(lib.join("axiom.toml"), manifest("lib", "0.1.0", &dep)).unwrap();
+    };
+    let project = dir.to_str().unwrap();
+    let resolve_and_run = |rev: &str, version: &str, expected: &str| {
+        let lock = resolve(&dir);
+        let leaf = package(&lock, "leaf");
+        assert_eq!(leaf["rev"], rev, "{lock}");
+        assert_eq!(leaf["version"], version, "{lock}");
+        let out = axiom(&["run", project], true);
+        assert!(out.trim_end().ends_with(expected), "{out}");
+    };
+
+    select("v1");
+    resolve_and_run(&first, "1.0.0", "=> 41");
+    let lock = dir.join("axiom.lock");
+    let original = fs::read(&lock).unwrap();
+    select("v2");
+    for flag in ["--locked", "--offline"] {
+        axiom(&["pkg", "resolve", project, flag], false);
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            original,
+            "{flag} rewrote the lock"
+        );
+    }
+    resolve_and_run(&second, "2.0.0", "=> 42");
+}
