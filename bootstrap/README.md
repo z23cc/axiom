@@ -7,6 +7,10 @@ checks the seed digest, links it with the C runtime, then uses each compiler
 to compile the current sources again. The second and third outputs must be
 byte-identical LLVM IR. A new compiler can change the output of the old seed.
 
+The rebuilt compiler runs `--verify-only` on its own source. This checks
+explicit contracts and rejects unproved preconditions at call sites. It does
+not prove correctness of functions without contracts.
+
 After four examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.

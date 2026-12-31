@@ -51,6 +51,7 @@ link "$work/first.ll" "$work/first"
 link "$work/second.ll" "$work/second"
 "$work/second" bootstrap/axiomc_self.ax "$work/third.ll"
 cmp "$work/second.ll" "$work/third.ll"
+"$work/second" --verify-only bootstrap/axiomc_self.ax
 sh bootstrap/check.sh "$work/second"
 mv -f "$work/second" target/bootstrap/axiomc
 echo "Fixed point verified. Compiler: target/bootstrap/axiomc"
