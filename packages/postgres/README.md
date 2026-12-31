@@ -1,5 +1,11 @@
 # PostgreSQL via libpq
 
+Use [axpg_prepare and axpg_begin](typed-rows.md) for reusable
+parameterized statements, typed multi-row results and explicit transactions.
+See the [native Axiom example](typed_example/src/main.ax).
+
+## Single-call queries
+
 This Axiom path dependency exposes a synchronous, one-parameter query. The
 generated module binds a small C adapter so that libpq owns its handles and
 the parameter array stays on the C stack. See `example/axiom.toml` and
@@ -27,8 +33,8 @@ AXIOM="$PWD/target/debug/axiom" packages/postgres/verify.sh
 ```
 
 This regenerates the binding into a temporary file, compares it byte for
-byte, audits the package, checks both Axiom modules, runs seven C cases
-and runs the native example against a fake libpq. The mock checks the
+byte, audits the package, checks the Axiom examples, runs C tests
+and runs the native consumers against a fake libpq. The mock checks the
 unchanged SQL and value separately, and counts cleanup calls. No installed
 libpq or database is needed. To refresh after changing the C interface,
 run `axiom bindgen postgres.h -o src/postgres.ax` in this directory.
@@ -42,6 +48,20 @@ and uses `axiom build example --link-object postgres.o --link-lib pq` to
 link `target/pg-example` without executing it. Running this binary opens
 a real connection using libpq defaults (empty conninfo), executes
 `SELECT $1::text`, and prints whether the result contained one row.
+
+To run the typed consumer against a disposable PostgreSQL database, set
+the usual libpq environment variables (PGHOST, PGPORT, PGUSER, PGDATABASE)
+and run these commands from the repository root with `axiom` on PATH.
+
+```sh
+mkdir -p target
+cc -std=c11 -pthread -I"$(pkg-config --variable=includedir libpq)" \
+    -c packages/postgres/pg_scalar.c -o target/pg_scalar.o
+LIBRARY_PATH="$(pkg-config --variable=libdir libpq)${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+    axiom build packages/postgres/typed_example --link-object "$PWD/target/pg_scalar.o" \
+    --link-lib pq -o target/pg-typed
+target/pg-typed
+```
 
 ## Pooled queries
 
@@ -64,7 +84,7 @@ Calls are synchronous and require `uses { Ffi }`. Inspect sanitized
 results and treat database content as untrusted. String inputs stop at NUL.
 Open returns a positive i32 pool ID. Each driver supports one pool of 1–32
 connections per process, opened together and borrowed round-robin under a
-mutex. Operations release their slot automatically. `axpg_close(pool)`
+mutex. The rows and scalar calls release their slot automatically. `axpg_close(pool)`
 returns 0 on success. After a connection failure, close and reopen the pool.
 Operations are never replayed automatically.
 
