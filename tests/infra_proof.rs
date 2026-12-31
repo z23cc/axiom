@@ -13,11 +13,58 @@ fn check(source: &str, exit: i32) -> Value {
 fn replay(source: &str, row: &Value) -> RuntimeFault {
     let repro = row["repro_assertion"].as_str().expect("missing reproducer");
     let module = parse_module(&format!("{source}\n{repro}")).unwrap();
+    let checked = axiom::check::check_module(&module);
+    assert!(!checked.has_errors(), "{repro}: {:?}", checked.diagnostics);
     let Some(Item::Test(test)) = module.items.last() else {
         panic!("expected an Axiom test: {repro}");
     };
     // The CLI test runner stops at the original failed proof before running tests.
     Interpreter::new(&module, 0).run_test(test).unwrap_err()
+}
+
+#[test]
+fn repro_and_contract_patches_use_the_name_in_the_defining_module() {
+    for (name, imported) in [
+        ("divide", true),
+        ("net__divide", true),
+        ("prices__divide", false),
+    ] {
+        let prices = format!(
+            "module prices
+             pub fn {name}(x: u64, d: u64) -> u64 ensures {{ true }} {{ x / d }}"
+        );
+        let report = if imported {
+            let main = format!(
+                "module main
+                 import prices;
+                 fn main() -> u64 {{ prices::{name}(4, 2) }}"
+            );
+            let (out, _) = support::workspace(
+                &main,
+                &[("prices.ax", &prices)],
+                &["check", "--json", "--no-cache"],
+                2,
+            );
+            serde_json::from_str(&out).unwrap()
+        } else {
+            check(&prices, 2)
+        };
+        let row = report["tier1_verifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["status"] == "PROOF_FAILED")
+            .unwrap_or_else(|| panic!("{report}"));
+        assert!(
+            matches!(replay(&prices, row), RuntimeFault::DivByZero(_)),
+            "{row}"
+        );
+        let patches = row["contract_patches"].as_array().unwrap();
+        assert!(!patches.is_empty(), "{row}");
+        for patch in patches {
+            assert_eq!(patch["target"], name, "{row}");
+        }
+    }
 }
 
 #[test]
