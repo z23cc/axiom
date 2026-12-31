@@ -545,7 +545,12 @@ impl<'a> Loader<'a> {
             let file = PathBuf::from(format!("<stdlib>/{path}.ax"));
             // Virtual paths cannot enter this reserved directory. Reuse only
             // the stamped tree for this exact embedded source.
-            let source = match self.parsed.get(file.as_path()) {
+            let cached = self
+                .files
+                .get(path)
+                .filter(|old| old.0 == file)
+                .or_else(|| self.parsed.get(file.as_path()).copied());
+            let source = match cached {
                 Some(old) if old.1 == text => Arc::clone(old),
                 _ => {
                     let mut m = parse_module(text).map_err(|e| {
