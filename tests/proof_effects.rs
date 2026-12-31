@@ -881,8 +881,24 @@ fn a_proof_knows_only_the_range_of_an_extern_result() {
 
 #[test]
 fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
+    // The literal must first fit Axiom's signed word. The proof then checks the C width.
+    let source = "module m
+        extern fn abs(x: i32) -> i32;
+        fn f(y: u64) -> u64 uses { Ffi } ensures |r| { true } {
+            if true { let r = abs(18446744073709551615); } 0
+        }";
+    let m = axiom::parser::parse_module(source).unwrap();
+    let check = axiom::check::check_module(&m);
+    assert!(
+        check
+            .diagnostics
+            .iter()
+            .any(|d| { d.code == "TYPE_MISMATCH" && d.message.contains("18446744073709551615") }),
+        "{check:?}"
+    );
+
     for (ty, guard, call, status) in [
-        ("u64", "true", "abs(18446744073709551615)", ProofFailed),
+        ("u64", "true", "abs(2147483648)", ProofFailed),
         ("u64", "y > 18446744073709551000", "abs(y)", ProofFailed),
         ("u64", "y <= 2147483648", "abs(y)", ProofFailed),
         ("u64", "y <= 2147483647", "abs(y)", Proven),
