@@ -46,6 +46,25 @@ fn a_secret_cannot_be_printed_through_another_type() {
     );
 }
 
+#[test]
+fn an_element_does_not_lose_the_label_of_its_container() {
+    for (ty, index) in [
+        ("Secret<owner, Vec<u64>>", "0"),
+        ("Secret<owner, Map<u64, u64>>", "0"),
+        ("Hidden", "0"),
+        ("Tainted<Vec<u64>>", "0"),
+        ("Tainted<Map<str, u64>>", "\"a\""),
+    ] {
+        refused(
+            &format!(
+                "type Hidden = Secret<owner, Vec<u64>>;
+                 fn f(v: {ty}) -> u64 {{ v[{index}] }} fn main() -> u64 {{ 1 }}"
+            ),
+            "TYPE_MISMATCH",
+        );
+    }
+}
+
 const SECRETS: &str = "struct U { k: Secret<owner, u64>, n: u64 }
     enum E { A { k: Secret<owner, u64> }, B }
     type Pin = Secret<owner, u64>;

@@ -92,13 +92,20 @@ impl DeclaredTypes {
         self.depends_on(ret, gets.first().into_iter().chain(&elem))
     }
 
-    /// What `container[index]` is for an index of type `index`.
+    /// What `container[index]` is for an index of type `index`. A container with a label around it
+    /// has no elements here, because they would lose the label.
     pub(crate) fn index_result(
         &self,
         container: &TypeExpr,
         index: Option<&TypeExpr>,
     ) -> Option<TypeExpr> {
-        let container = self.resolve(container);
+        let mut container = container;
+        while let TypeExpr::Named(name) = container {
+            let Some(target) = self.aliases.declared(name) else {
+                break;
+            };
+            container = target;
+        }
         let elem = container_elem_ty(container)?;
         let key = match container {
             TypeExpr::Named(name) => parse_map_kv_tys(name).map(|(key, _)| key),
