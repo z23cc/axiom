@@ -217,7 +217,8 @@ impl RtHelper {
         match self {
             Alloc => &[Carve],
             AllocZero | ScopeEnter | CallAlloc | StackGrow => &[Alloc],
-            StrAlloc | StrTrim | StrReplace => &[Alloc],
+            StrAlloc | StrTrim => &[Alloc],
+            StrReplace => &[Alloc, StrCopy],
             VecNew | VecWithCap | VecU8WithCap | StrBufWithCap => &[Alloc],
             VecSlice => &[VecWithCap, CopyWords],
             Free => &[FreeLarge],
@@ -426,7 +427,9 @@ impl WasmRtHelpers {
             RtHelper::StrContains => emit_str_contains(),
             RtHelper::StrToU64 => emit_str_to_u64(),
             RtHelper::StrTrim => emit_str_trim(self.idx(RtHelper::Alloc)),
-            RtHelper::StrReplace => emit_str_replace(self.idx(RtHelper::Alloc)),
+            RtHelper::StrReplace => {
+                emit_str_replace(self.idx(RtHelper::Alloc), self.idx(RtHelper::StrCopy))
+            }
             RtHelper::StrSplit => emit_str_split(
                 self.idx(RtHelper::VecNew),
                 self.idx(RtHelper::StrAlloc),
@@ -1552,8 +1555,9 @@ fn emit_str_trim(alloc_idx: u32) -> Vec<u8> {
     a.finish(&[VAL_I32; 7])
 }
 
-/// `(s: i64, from: i64, to: i64) -> (replaced: i64)`
-fn emit_str_replace(alloc_idx: u32) -> Vec<u8> {
+/// `(s: i64, from: i64, to: i64) -> (replaced: i64)`: always a new text, because `s` can be the
+/// borrowed text of a `StrBuf`.
+fn emit_str_replace(alloc_idx: u32, str_copy_idx: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // params: 0=s, 1=from, 2=to
     // locals: 3=sp, 4=fp, 5=tp, 6=slen, 7=flen, 8=tlen, 9=count, 10=i, 11=j, 12=ok,
@@ -1582,6 +1586,8 @@ fn emit_str_replace(alloc_idx: u32) -> Vec<u8> {
     a.i32_or();
     a.if_void();
     a.local_get(0);
+    a.push_scope();
+    a.call(str_copy_idx);
     a.ret();
     a.end();
 
@@ -1658,6 +1664,8 @@ fn emit_str_replace(alloc_idx: u32) -> Vec<u8> {
     a.i32_eqz();
     a.if_void();
     a.local_get(0);
+    a.push_scope();
+    a.call(str_copy_idx);
     a.ret();
     a.end();
 

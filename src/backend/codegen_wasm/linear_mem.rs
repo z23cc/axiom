@@ -218,6 +218,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_strbuf_len"
                     | "axiom_strbuf_clear"
                     | "axiom_strbuf_as_str"
+                    | "axiom_strbuf_borrow_str"
                     | "axiom_strbuf_drop"
                         if args.len() == 1 => {}
                     _ => return Some(Err(unsupported(&inst.op))),

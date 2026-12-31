@@ -1,6 +1,7 @@
 //! WebAssembly linear-memory type mapping, frames, memcpy, and Vec push helpers.
 
 use super::*;
+use crate::backend::strbuf_borrow::rewrite_borrowed_strbuf_as_str;
 
 pub(in super::super) fn full_ssa_wasm_val_ty(ty: &SsaType) -> Option<u8> {
     match ty {
@@ -141,7 +142,10 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
 
     while let Some(f) = queue.pop_front() {
         let ssa = match layout.map(|_| lowering.lower_full(f, &mut 0)) {
-            Ok(Ok((ssa, workers))) if workers.is_empty() => Ok(ssa),
+            Ok(Ok((mut ssa, workers))) if workers.is_empty() => {
+                rewrite_borrowed_strbuf_as_str(&mut ssa);
+                Ok(ssa)
+            }
             Ok(Ok(_)) => Err("it starts a task, and a Wasm module has one thread".to_string()),
             Ok(Err(reason)) => Err(reason),
             Err(reason) => Err(reason.clone()),

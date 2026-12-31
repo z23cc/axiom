@@ -965,7 +965,12 @@ pub(super) fn emit_wasm_runtime_call(
             write_i64_sleb(code, mem_pool.intern_str("") as i64);
             code.extend([0x0b, 0xad]);
         }
-        SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_as_str" => {
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(
+                callee.as_str(),
+                "axiom_strbuf_as_str" | "axiom_strbuf_borrow_str"
+            ) =>
+        {
             // The data of a buffer has the layout of a `str`, but the buffer goes on changing it.
             get(&args[0].1, code)?;
             code.push(0xA7);
@@ -973,9 +978,11 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x02);
             write_u32_leb(code, 0);
             code.push(0xAD); // i64.extend_i32_u
-            push_scope(code);
-            code.push(0x10);
-            write_u32_leb(code, rt_helpers.require(RtHelper::StrCopy, mem_pool));
+            if callee == "axiom_strbuf_as_str" {
+                push_scope(code);
+                code.push(0x10);
+                write_u32_leb(code, rt_helpers.require(RtHelper::StrCopy, mem_pool));
+            }
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_clear" => {
             get(&args[0].1, code)?;

@@ -155,6 +155,59 @@ fn a_loop_in_one_call_reuses_what_each_turn_drops() {
 }
 
 #[test]
+fn a_text_of_a_buffer_that_is_only_read_takes_no_memory() {
+    let program = r#"module reads
+        fn ends(n: u64) -> u64 {
+            let mut b = StrBuf.new(); let mut h: u64 = 0;
+            for i in 0..n {
+                b.push_str("01234567890123456789012345678901234567890123456789;");
+                if Str.ends_with(b.as_str(), ";") { h += 1; }
+            }
+            h
+        }"#;
+    interpreted(program, &[("ends", 2000, 2000)]);
+    let script = "
+        const own = instance();
+        assert.equal(own.ends(2000n), 2000n);
+        assert.ok(size(own) < 1 << 20, `${size(own)}`);";
+    wasm(program, &format!("{SETUP}{script}"));
+}
+
+#[test]
+fn a_text_made_from_the_text_of_a_buffer_stays_as_it_is() {
+    let program = r#"module made
+        fn same(s: str, t: str) -> u64 { if Str.eq(s, t) { 1 } else { 0 } }
+        fn filled() -> StrBuf { let mut b = StrBuf.new(); b.push_str(" aBc "); b }
+        fn spoil(mut b: StrBuf) { b.clear(); b.push_str("zzzzz"); }
+        fn replaced(n: u64) -> u64 {
+            let mut b = filled();
+            let none = Str.replace(b.as_str(), "", "x");
+            let long = Str.replace(b.as_str(), "longer than it", "x");
+            let missing = Str.replace(b.as_str(), "q", "x");
+            let found = Str.replace(b.as_str(), "a", "x");
+            spoil(mut b);
+            same(none, " aBc ") + same(long, " aBc ") * 10 + same(missing, " aBc ") * 100
+                + same(found, " xBc ") * n
+        }
+        fn others(n: u64) -> u64 {
+            let mut b = filled();
+            let whole = Str.slice(b.as_str(), 0, 5);
+            let joined = Str.concat(b.as_str(), "");
+            let trimmed = Str.trim(b.as_str());
+            let low = Str.to_lower(b.as_str());
+            let up = Str.to_upper(b.as_str());
+            let parts = Str.split(b.as_str(), ",");
+            spoil(mut b);
+            same(whole, " aBc ") + same(joined, " aBc ") * 10 + same(trimmed, "aBc") * 100
+                + same(low, " abc ") * n + same(up, " ABC ") * n * 10
+                + same(parts.get(0), " aBc ") * n * 100
+        }"#;
+    let calls = [("replaced", 1000, 1111), ("others", 1000, 111111)];
+    on_every_engine(program, &calls);
+    steady(program, &calls, 100, 1000);
+}
+
+#[test]
 fn small_texts_take_the_memory_of_a_dropped_vector() {
     let program = r#"module reuse
         fn big(n: u64) -> u64 {
