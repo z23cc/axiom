@@ -107,6 +107,34 @@ fn signed_stores_need_a_type_when_the_empty_vector_defaults_to_u64() {
 }
 
 #[test]
+fn an_alias_or_branch_keeps_the_default_vector_element_type() {
+    for binding in [
+        "let v = Vec.new(); let mut w = v;",
+        "let mut w = if c { Vec.new() } else { [] };",
+        "let mut w = match c { true => Vec.new(), false => [] };",
+    ] {
+        let source = format!(
+            "module m fn f(c: bool) -> u64 {{ {binding} w.push(-7); w.len() }}
+             fn main() -> u64 {{ f(true) }}"
+        );
+        let report = engines::refused(&source, "TYPE_MISMATCH");
+        assert!(report.contains("let mut w: Vec<i64>"), "{source}\n{report}");
+    }
+}
+
+#[test]
+fn an_alias_and_a_typed_branch_accept_unsigned_pushes() {
+    let source = "module m
+        fn f(c: bool) -> u64 {
+            let v = Vec.new(); let mut w = v; w.push(7);
+            let mut x = if c { Vec<u64>.new() } else { Vec<u64>.new() };
+            x.push(3); w[0] * 10 + x[0]
+        }
+        fn main() -> u64 { f(true) + f(false) }";
+    engines::agree(source, 146);
+}
+
+#[test]
 fn a_direct_push_or_annotation_keeps_the_chosen_integer_type() {
     engines::agree_all(
         "fn neg(n: u64) -> i64 { let z: i64 = 0; z - n }",
