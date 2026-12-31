@@ -50,6 +50,7 @@ pub(super) enum RtHelper {
     VecU8WithCap,
     VecGrow,
     VecU8Grow,
+    Retain,
     VecDrop,
     StrBufDrop,
     VecPush,
@@ -135,7 +136,8 @@ impl RtHelper {
             RtHelper::RpcCall(import) => rpc[&import].clone(),
             RtHelper::ClockNow | RtHelper::VecNew => (vec![], vec![VAL_I64]),
             RtHelper::ConsoleStr => (vec![VAL_I32, VAL_I32], vec![]),
-            RtHelper::VecDrop
+            RtHelper::Retain
+            | RtHelper::VecDrop
             | RtHelper::StrBufDrop
             | RtHelper::MapDrop
             | RtHelper::SMapDrop
@@ -377,6 +379,7 @@ impl WasmRtHelpers {
                 self.idx(RtHelper::Free),
                 helper == RtHelper::VecU8Grow,
             ),
+            RtHelper::Retain => memory::emit_retain(),
             RtHelper::VecDrop => memory::emit_drop(self.idx(RtHelper::Free), VEC_DATA),
             RtHelper::StrBufDrop => memory::emit_drop(self.idx(RtHelper::Free), 0),
             RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::VecGrow)),

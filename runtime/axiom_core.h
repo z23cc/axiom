@@ -110,6 +110,15 @@ void ax_handle_close(void* handle, uint32_t* slot);
 // another one is given to that one, whose own `drop` releases it.
 void ax_handle_keep(void* handle, uint32_t* slot, void (*drop)(void*));
 void ax_handle_give(void* handle, uint32_t* slot);
+// An object can have several owners, also in other threads. `shares` counts the ones after the
+// first. Ends one of them, and returns whether it was the last.
+static inline int ax_share_end(uint32_t* shares) {
+    if (__atomic_load_n(shares, __ATOMIC_ACQUIRE) == 0) return 1;
+    return __atomic_fetch_sub(shares, 1, __ATOMIC_ACQ_REL) == 0;
+}
+static inline void ax_share_add(uint32_t* shares) {
+    __atomic_fetch_add(shares, 1, __ATOMIC_RELAXED);
+}
 // Stops the program. The numbers are those of `Fault` in src/backend/integer.rs and of ax_table.c.
 _Noreturn void axiom_fault(int fault);
 

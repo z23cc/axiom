@@ -41,10 +41,11 @@ static void* ax_tensor_buffer(size_t bytes, int arena, int zero) {
 typedef struct {
     AxTensor base;
     uint32_t jit_slot;
+    uint32_t shares;
     uint8_t q4_dirty;
 } AxTensorBox;
 
-void axiom_tensor_drop(void* tp);
+static void axiom_tensor_free(void* tp);
 
 static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_init) {
     size_t bytes = ax_float_bytes(rows, cols);
@@ -61,7 +62,7 @@ static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_ini
     t->rows = rows;
     t->cols = cols;
     t->is_arena = arena;
-    if (!arena) ax_handle_open(t, &box->jit_slot, axiom_tensor_drop);
+    if (!arena) ax_handle_open(t, &box->jit_slot, axiom_tensor_free);
     return t;
 }
 
@@ -77,14 +78,22 @@ static void ax_tensor_mark_q4_dirty(AxTensor* t) {
     }
 }
 
-void axiom_tensor_drop(void* tp) {
-    AxTensor* t = (AxTensor*)tp;
-    if (!t || t->is_arena) return;
-    AxTensorBox* box = (AxTensorBox*)t;
-    free(t->data);
-    free(t->q4_data);
+static void axiom_tensor_free(void* tp) {
+    AxTensorBox* box = (AxTensorBox*)tp;
+    free(box->base.data);
+    free(box->base.q4_data);
     ax_handle_close(box, &box->jit_slot);
     free(box);
+}
+
+void axiom_tensor_retain(void* tp) {
+    AxTensorBox* box = (AxTensorBox*)tp;
+    if (box && !box->base.is_arena) ax_share_add(&box->shares);
+}
+
+void axiom_tensor_drop(void* tp) {
+    AxTensorBox* box = (AxTensorBox*)tp;
+    if (box && !box->base.is_arena && ax_share_end(&box->shares)) axiom_tensor_free(box);
 }
 
 static AxTensor* ax_tensor_alloc(uint64_t rows, uint64_t cols) {
@@ -1080,7 +1089,7 @@ void* axiom_tensor_load_gguf(const char* path) {
         } else {
             t = g->entries[0].tensor;
             g->entries[0].tensor = NULL;
-            ax_handle_keep(t, &((AxTensorBox*)t)->jit_slot, axiom_tensor_drop);
+            ax_handle_keep(t, &((AxTensorBox*)t)->jit_slot, axiom_tensor_free);
         }
     }
     axiom_gguf_drop(g);

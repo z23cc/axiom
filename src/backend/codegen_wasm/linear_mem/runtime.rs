@@ -882,6 +882,11 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_strbuf_drop"
                     | "axiom_map_drop"
                     | "axiom_smap_drop"
+                    | "axiom_vec_retain"
+                    | "axiom_vec_u8_retain"
+                    | "axiom_strbuf_retain"
+                    | "axiom_map_retain"
+                    | "axiom_smap_retain"
                     | "axiom_smap_clear"
                     | "axiom_arena_enter"
                     | "axiom_arena_exit"
@@ -898,7 +903,8 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_smap_drop" => RtHelper::SMapDrop,
                 "axiom_smap_clear" => RtHelper::SMapClear,
                 "axiom_arena_enter" => RtHelper::ScopeEnter,
-                _ => RtHelper::ScopeExit,
+                "axiom_arena_exit" => RtHelper::ScopeExit,
+                _ => RtHelper::Retain,
             };
             code.push(0x10);
             write_u32_leb(code, rt_helpers.require(helper, mem_pool));

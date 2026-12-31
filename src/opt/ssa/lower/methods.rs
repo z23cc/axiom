@@ -770,29 +770,27 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         eval_args: &[ValueId],
         span: Span,
     ) -> Result<ValueId, String> {
-        if method == "__drop" {
-            let sym = match recv_ty {
-                TypeExpr::Named(n) if n.starts_with("Channel<") => Some("axiom_chan_drop"),
-                TypeExpr::Named(n) if n.starts_with("Map<str,") => Some("axiom_smap_drop"),
-                TypeExpr::Named(n) if n.starts_with("Map<") => Some("axiom_map_drop"),
-                TypeExpr::Named(n) if n == "Vec<u8>" => Some("axiom_vec_u8_drop"),
-                TypeExpr::Named(n) if n == "Vec<f32>" => Some("axiom_vec_f32_drop"),
-                TypeExpr::Named(n) if n.starts_with("Vec<") => Some("axiom_vec_drop"),
+        if let "__drop" | "__retain" = method {
+            let kind = match recv_ty {
+                TypeExpr::Named(n) if n.starts_with("Channel<") => "chan",
+                TypeExpr::Named(n) if n.starts_with("Map<str,") => "smap",
+                TypeExpr::Named(n) if n.starts_with("Map<") => "map",
+                TypeExpr::Named(n) if n == "Vec<u8>" => "vec_u8",
+                TypeExpr::Named(n) if n == "Vec<f32>" => "vec_f32",
+                TypeExpr::Named(n) if n.starts_with("Vec<") => "vec",
                 TypeExpr::Named(n) => match n.as_str() {
-                    "Vec" => Some("axiom_vec_drop"),
-                    "Map" => Some("axiom_map_drop"),
-                    "Map<str,u64>" | "Map<str, u64>" | "StrMap" => Some("axiom_smap_drop"),
-                    "Channel" => Some("axiom_chan_drop"),
-                    "Tensor" => Some("axiom_tensor_drop"),
-                    "StrBuf" => Some("axiom_strbuf_drop"),
-                    _ => None,
+                    "Vec" => "vec",
+                    "Map" => "map",
+                    "StrMap" => "smap",
+                    "Channel" => "chan",
+                    "Tensor" => "tensor",
+                    "StrBuf" => "strbuf",
+                    _ => return Ok(self.emit_unit(span)),
                 },
-                _ => None,
+                _ => return Ok(self.emit_unit(span)),
             };
-            if let Some(dsym) = sym {
-                return Ok(self.emit_rt(dsym, &[h], TypeExpr::Unit, span));
-            }
-            return Ok(self.emit_unit(span));
+            let callee = format!("axiom_{kind}{}", &method[1..]);
+            return Ok(self.emit_rt(&callee, &[h], TypeExpr::Unit, span));
         }
 
         if let TypeExpr::Named(ref n) = recv_ty {
@@ -1359,7 +1357,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             if let Some(elem_ty) = crate::verify::check::parse_channel_elem_ty(n) {
                 return match method {
-                    "__retain" => Ok(self.emit_rt("axiom_chan_retain", &[h], TypeExpr::Unit, span)),
                     "send" => {
                         let sent = self.val_ty(eval_args[0]);
                         if self.packet_words(&sent).is_some()

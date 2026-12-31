@@ -6,7 +6,7 @@
 use super::*;
 use crate::backend::jit_rt::{
     ax_mem_track_alloc, ax_mem_track_free, axiom_arena_freed_bytes, axiom_mem_freed_allocs,
-    axiom_mem_live_allocs, axiom_tensor_drop, checked_call,
+    axiom_mem_live_allocs, axiom_tensor_drop, axiom_tensor_retain, checked_call,
 };
 use std::alloc::{alloc, dealloc, Layout};
 use std::hint::black_box;
@@ -273,8 +273,14 @@ impl VirtualWorld {
         v
     }
 
-    /// One more task owns the channel `v`.
+    /// One more variable or task owns `v`.
     pub(super) fn retain(&mut self, v: &Value) {
+        if let Value::TensorPtr(p) = v {
+            if let Some(owners) = self.owners.tensors.get_mut(p) {
+                *owners += 1;
+                unsafe { axiom_tensor_retain(*p as *mut c_void) };
+            }
+        }
         if let Some(owners) = v.container().and_then(|c| self.owners.count.get_mut(&c)) {
             *owners += 1;
         }

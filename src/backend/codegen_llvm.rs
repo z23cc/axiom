@@ -255,7 +255,6 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_map_keys(ptr)\n");
     header.push_str("declare noalias ptr @axiom_map_values(ptr)\n");
     header.push_str("declare ptr @axiom_chan_new()\n");
-    header.push_str("declare void @axiom_chan_retain(ptr)\n");
     header.push_str("declare void @axiom_chan_send(ptr, i64)\n");
     header.push_str("declare i64 @axiom_chan_recv(ptr)\n");
     header.push_str("declare i64 @axiom_chan_len(ptr)\n");
@@ -301,11 +300,12 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_tensor_argmax(ptr)\n");
     header.push_str("declare i64 @axiom_mem_live_allocs()\n");
     header.push_str("declare i64 @axiom_mem_freed_allocs()\n");
-    header.push_str("declare void @axiom_vec_drop(ptr)\n");
-    header.push_str("declare void @axiom_map_drop(ptr)\n");
-    header.push_str("declare void @axiom_smap_drop(ptr)\n");
-    header.push_str("declare void @axiom_chan_drop(ptr)\n");
-    header.push_str("declare void @axiom_tensor_drop(ptr)\n");
+    for kind in [
+        "vec", "vec_u8", "vec_f32", "map", "smap", "strbuf", "tensor", "chan",
+    ] {
+        header.push_str(&format!("declare void @axiom_{kind}_drop(ptr)\n"));
+        header.push_str(&format!("declare void @axiom_{kind}_retain(ptr)\n"));
+    }
     header.push_str("declare noalias ptr @axiom_strbuf_new()\n");
     header.push_str("declare noalias ptr @axiom_strbuf_with_capacity(i64)\n");
     header.push_str("declare void @axiom_strbuf_push_str(ptr, ptr)\n");
@@ -318,7 +318,6 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_strbuf_clear(ptr)\n");
     header.push_str("declare ptr @axiom_strbuf_as_str(ptr)\n");
     header.push_str("declare ptr @axiom_strbuf_borrow_str(ptr) nounwind willreturn\n");
-    header.push_str("declare void @axiom_strbuf_drop(ptr)\n");
     header
         .push_str("declare i64 @axiom_str_find_byte(ptr, i64, i64) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_str_count_byte(ptr, i64) readonly nounwind willreturn\n");
@@ -389,7 +388,6 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_vec_u8_new()\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_u8_reserve(ptr, i64)\n");
-    header.push_str("declare void @axiom_vec_u8_drop(ptr)\n");
     header.push_str("declare void @axiom_vec_u8_push(ptr, i64) cold\n");
     header.push_str("declare i64 @axiom_vec_u8_get(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_u8_set(ptr, i64, i64)\n");
@@ -407,7 +405,6 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_vec_f32_new()\n");
     header.push_str("declare noalias ptr @axiom_vec_f32_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_f32_reserve(ptr, i64)\n");
-    header.push_str("declare void @axiom_vec_f32_drop(ptr)\n");
     header.push_str("declare void @axiom_vec_f32_push(ptr, double) cold\n");
     header.push_str("declare double @axiom_vec_f32_get(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_f32_set(ptr, i64, double)\n");

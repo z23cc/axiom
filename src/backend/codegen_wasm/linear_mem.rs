@@ -220,6 +220,11 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_strbuf_as_str"
                     | "axiom_strbuf_borrow_str"
                     | "axiom_strbuf_drop"
+                    | "axiom_vec_u8_retain"
+                    | "axiom_vec_retain"
+                    | "axiom_map_retain"
+                    | "axiom_smap_retain"
+                    | "axiom_strbuf_retain"
                         if args.len() == 1 => {}
                     _ => return Some(Err(unsupported(&inst.op))),
                 },

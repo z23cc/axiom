@@ -249,10 +249,17 @@ extern "C" {
     pub(crate) fn ax_mem_track_alloc();
     pub(crate) fn ax_mem_track_free();
     pub fn axiom_vec_drop(v: *mut c_void);
+    pub fn axiom_vec_retain(v: *mut c_void);
+    pub fn axiom_vec_u8_retain(v: *mut c_void);
+    pub fn axiom_vec_f32_retain(v: *mut c_void);
     pub fn axiom_map_drop(m: *mut c_void);
+    pub fn axiom_map_retain(m: *mut c_void);
     pub fn axiom_smap_drop(m: *mut c_void);
+    pub fn axiom_smap_retain(m: *mut c_void);
+    pub fn axiom_strbuf_retain(sb: *mut c_void);
     pub fn axiom_chan_drop(c: *mut c_void);
     pub fn axiom_tensor_drop(t: *mut c_void);
+    pub fn axiom_tensor_retain(t: *mut c_void);
     pub fn axiom_kv_drop(kv: *mut c_void);
     pub fn axiom_gguf_drop(g: *mut c_void);
     pub fn axiom_http_router_drop(r: *mut c_void);
@@ -643,10 +650,17 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_mem_live_allocs" => (axiom_mem_live_allocs as *const () as usize as u64, false),
         "axiom_mem_freed_allocs" => (axiom_mem_freed_allocs as *const () as usize as u64, false),
         "axiom_vec_drop" => (axiom_vec_drop as *const () as usize as u64, false),
+        "axiom_vec_retain" => (axiom_vec_retain as *const () as usize as u64, false),
+        "axiom_vec_u8_retain" => (axiom_vec_u8_retain as *const () as usize as u64, false),
+        "axiom_vec_f32_retain" => (axiom_vec_f32_retain as *const () as usize as u64, false),
         "axiom_map_drop" => (axiom_map_drop as *const () as usize as u64, false),
+        "axiom_map_retain" => (axiom_map_retain as *const () as usize as u64, false),
         "axiom_smap_drop" => (axiom_smap_drop as *const () as usize as u64, false),
+        "axiom_smap_retain" => (axiom_smap_retain as *const () as usize as u64, false),
+        "axiom_strbuf_retain" => (axiom_strbuf_retain as *const () as usize as u64, false),
         "axiom_chan_drop" => (axiom_chan_drop as *const () as usize as u64, false),
         "axiom_tensor_drop" => (axiom_tensor_drop as *const () as usize as u64, false),
+        "axiom_tensor_retain" => (axiom_tensor_retain as *const () as usize as u64, false),
         "axiom_kv_drop" => (axiom_kv_drop as *const () as usize as u64, false),
         "axiom_gguf_drop" => (axiom_gguf_drop as *const () as usize as u64, false),
         "axiom_http_router_drop" => (axiom_http_router_drop as *const () as usize as u64, false),

@@ -113,12 +113,26 @@ void ax_handle_close(void* handle, uint32_t* slot) {
     ax_handle_give(handle, slot);
 }
 
-void axiom_vec_drop(void*);
-void axiom_vec_u8_drop(void*);
-void axiom_vec_f32_drop(void*);
-void axiom_map_drop(void*);
-void axiom_smap_drop(void*);
+static void axiom_strbuf_free(void*);
+static void axiom_vec_free(void*);
+static void axiom_vec_u8_free(void*);
+static void axiom_vec_f32_free(void*);
+static void axiom_map_free(void*);
+static void axiom_smap_free(void*);
 static void ax_destroy_channel(void*);
+
+// The owners of a container. An arena frees its containers itself.
+#define AX_OWNERS(kind, Container)                            \
+    void axiom_##kind##_retain(void* p) {                     \
+        Container* c = (Container*)p;                         \
+        if (c && !c->arena) ax_share_add(&c->shares);         \
+    }                                                         \
+    void axiom_##kind##_drop(void* p) {                       \
+        Container* c = (Container*)p;                         \
+        if (c && !c->arena && ax_share_end(&c->shares)) {     \
+            axiom_##kind##_free(c);                           \
+        }                                                     \
+    }
 
 int ax_jit_has_fault(void) {
     return tl_jit_guard != NULL
@@ -872,6 +886,7 @@ typedef struct {
     uint64_t cap;
     AxArenaFrame* arena;
     uint32_t jit_slot;
+    uint32_t shares;
     // Compiled code appends bytes without a call. So look for a NUL only when somebody reads them.
     // No byte before this one is a NUL, or AX_NUL_FOUND. Tasks can read a buffer at the same time. They
     // find the same, and it is one word, so none of them sees half of it.
@@ -913,7 +928,7 @@ void* axiom_strbuf_new(void) {
         return sb;
     }
     AxStrBuf* h = (AxStrBuf*)calloc(1, sizeof(AxStrBuf));
-    if (h) ax_handle_open(h, &h->jit_slot, axiom_strbuf_drop);
+    if (h) ax_handle_open(h, &h->jit_slot, axiom_strbuf_free);
     return h;
 }
 
@@ -1061,14 +1076,14 @@ const char* axiom_strbuf_as_str(void* sbp) {
     return out;
 }
 
-void axiom_strbuf_drop(void* sbp) {
+static void axiom_strbuf_free(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
-    if (!sb || sb->arena) return;
     ax_str_len_forget(sb->data, sb->cap);
     free(sb->data);
     ax_handle_close(sb, &sb->jit_slot);
     free(sb);
 }
+AX_OWNERS(strbuf, AxStrBuf)
 
 
 static AxMemScope g_root_mem_scope;
@@ -1410,6 +1425,7 @@ typedef struct {
     uint64_t cap;
     AxArenaFrame* arena;
     uint32_t jit_slot;
+    uint32_t shares;
 } AxVec;
 
 static _Noreturn void ax_vec_alloc_failed(void) {
@@ -1452,7 +1468,7 @@ void* axiom_vec_new(void) {
     }
     AxVec* hv = (AxVec*)calloc(1, sizeof(AxVec));
     if (!hv) ax_vec_alloc_failed();
-    ax_handle_open(hv, &hv->jit_slot, axiom_vec_drop);
+    ax_handle_open(hv, &hv->jit_slot, axiom_vec_free);
     return hv;
 }
 
@@ -1469,13 +1485,13 @@ void* axiom_vec_with_capacity(uint64_t cap) {
     return v;
 }
 
-void axiom_vec_drop(void* vp) {
+static void axiom_vec_free(void* vp) {
     AxVec* v = (AxVec*)vp;
-    if (!v || v->arena) return;
     free(v->data);
     ax_handle_close(v, &v->jit_slot);
     free(v);
 }
+AX_OWNERS(vec, AxVec)
 
 void axiom_vec_push(void* vp, uint64_t val) {
     AxVec* v = (AxVec*)vp;
@@ -1996,6 +2012,7 @@ typedef struct {
     uint64_t cap;
     AxArenaFrame* arena;
     uint32_t jit_slot;
+    uint32_t shares;
 } AxVecU8;
 
 void* axiom_vec_u8_new(void) {
@@ -2006,7 +2023,7 @@ void* axiom_vec_u8_new(void) {
     }
     AxVecU8* hv = (AxVecU8*)calloc(1, sizeof(AxVecU8));
     if (!hv) ax_vec_alloc_failed();
-    ax_handle_open(hv, &hv->jit_slot, axiom_vec_u8_drop);
+    ax_handle_open(hv, &hv->jit_slot, axiom_vec_u8_free);
     return hv;
 }
 
@@ -2048,13 +2065,13 @@ void* axiom_vec_u8_with_capacity(uint64_t cap) {
     return v;
 }
 
-void axiom_vec_u8_drop(void* vp) {
+static void axiom_vec_u8_free(void* vp) {
     AxVecU8* v = (AxVecU8*)vp;
-    if (!v || v->arena) return;
     free(v->data);
     ax_handle_close(v, &v->jit_slot);
     free(v);
 }
+AX_OWNERS(vec_u8, AxVecU8)
 
 void axiom_vec_u8_push(void* vp, uint64_t val) {
     AxVecU8* v = (AxVecU8*)vp;
@@ -2118,6 +2135,7 @@ typedef struct {
     uint64_t cap;
     AxArenaFrame* arena;
     uint32_t jit_slot;
+    uint32_t shares;
 } AxVecF32;
 
 void* axiom_vec_f32_new(void) {
@@ -2128,7 +2146,7 @@ void* axiom_vec_f32_new(void) {
     }
     AxVecF32* hv = (AxVecF32*)calloc(1, sizeof(AxVecF32));
     if (!hv) ax_vec_alloc_failed();
-    ax_handle_open(hv, &hv->jit_slot, axiom_vec_f32_drop);
+    ax_handle_open(hv, &hv->jit_slot, axiom_vec_f32_free);
     return hv;
 }
 
@@ -2145,13 +2163,13 @@ void* axiom_vec_f32_with_capacity(uint64_t cap) {
     return v;
 }
 
-void axiom_vec_f32_drop(void* vp) {
+static void axiom_vec_f32_free(void* vp) {
     AxVecF32* v = (AxVecF32*)vp;
-    if (!v || v->arena) return;
     free(v->data);
     ax_handle_close(v, &v->jit_slot);
     free(v);
 }
+AX_OWNERS(vec_f32, AxVecF32)
 
 void axiom_vec_f32_push(void* vp, double val) {
     AxVecF32* v = (AxVecF32*)vp;
@@ -2286,7 +2304,8 @@ typedef struct {
     uint32_t* slots;  // The entry of each control byte.
     AxArenaFrame* arena;
     uint32_t jit_slot;
-    uint8_t owns_vals;  // Each value is a packet of `ax_map_packet`, or 0 in a removed entry.
+    uint32_t shares;
+    uint8_t owns_vals; // Each value is a packet of `ax_map_packet`, or 0 in a removed entry.
 } AxMap;
 
 // The direct JITs load these fields in emit_map_get and map_probe.
@@ -2540,22 +2559,21 @@ static void ax_map_empty(AxMap* m) {
 }
 
 static void ax_map_free(AxMap* m) {
-    if (m->arena) return;
     free(m->entries);
     ax_handle_close(m, &m->jit_slot);
     free(m);
 }
 
-void* axiom_map_with_capacity(uint64_t cap_elems) { return ax_map_make(cap_elems, axiom_map_drop, 0); }
+void* axiom_map_with_capacity(uint64_t cap_elems) { return ax_map_make(cap_elems, axiom_map_free, 0); }
 void* axiom_map_new(void) { return axiom_map_with_capacity(0); }
 void axiom_map_reserve(void* mp, uint64_t cap_elems) { ax_map_make_room((AxMap*)mp, cap_elems, 0); }
 
-void axiom_map_drop(void* mp) {
+static void axiom_map_free(void* mp) {
     AxMap* m = (AxMap*)mp;
-    if (!m) return;
     ax_map_free_entries(m, 0);
     ax_map_free(m);
 }
+AX_OWNERS(map, AxMap)
 
 void* axiom_map_keys(void* mp) {
     AxMap* m = (AxMap*)mp;
@@ -2602,16 +2620,16 @@ void* axiom_map_packet(void* mp, uint64_t key, uint64_t words) {
     return ax_map_packet((AxMap*)mp, ax_map_word(key), words, 0);
 }
 
-void* axiom_smap_with_capacity(uint64_t cap_elems) { return ax_map_make(cap_elems, axiom_smap_drop, 1); }
+void* axiom_smap_with_capacity(uint64_t cap_elems) { return ax_map_make(cap_elems, axiom_smap_free, 1); }
 void* axiom_smap_new(void) { return axiom_smap_with_capacity(0); }
 void axiom_smap_reserve(void* mp, uint64_t cap_elems) { ax_map_make_room((AxMap*)mp, cap_elems, 1); }
 
-void axiom_smap_drop(void* mp) {
+static void axiom_smap_free(void* mp) {
     AxMap* m = (AxMap*)mp;
-    if (!m) return;
     ax_map_free_entries(m, 1);
     ax_map_free(m);
 }
+AX_OWNERS(smap, AxMap)
 
 static inline AxMapKey ax_smap_key(const char* key) {
     // One pass over the key is enough where a NUL ends it.

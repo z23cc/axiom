@@ -33,6 +33,8 @@ const LIVE_USED: i32 = LIVE_ZERO + 1;
 const LIVE_HOST: i32 = LIVE_ZERO + 2;
 /// The bits that differ between the live states.
 const LIVE_KINDS: i32 = 3;
+/// The block of a container has this much more in its state for each owner after the first one.
+const SHARE: i32 = LIVE_KINDS + 1;
 
 /// 64 list heads for the size classes: four classes between two powers of two.
 const SMALL_LISTS: i32 = 512;
@@ -445,7 +447,8 @@ pub(super) fn emit_scope_enter(alloc: u32) -> Vec<u8> {
     a.finish(&[VAL_I32])
 }
 
-/// `() -> ()`: frees the blocks of the innermost scope and goes back to the one around it.
+/// `() -> ()`: frees the blocks of the innermost scope, however many owners they have, and goes back
+/// to the one around it.
 pub(super) fn emit_scope_exit(free: u32) -> Vec<u8> {
     let mut a = WasmAsm::new();
     // locals: 0=block that holds the scope, 1=header
@@ -459,6 +462,7 @@ pub(super) fn emit_scope_exit(free: u32) -> Vec<u8> {
     a.local_tee(1);
     a.i32_eqz();
     a.br_if(1);
+    store_const(&mut a, 1, STATE, LIVE_USED);
     a.local_get(1);
     a.i32_const(HEADER);
     a.i32_add();
@@ -773,6 +777,46 @@ pub(in crate::backend::codegen_wasm) fn emit_host_str_free(
     a.finish(&[VAL_I32, VAL_I32])
 }
 
+/// Adds `change` to the state of the block of the container in local `container`.
+fn change_state(a: &mut WasmAsm, container: u32, change: i32) {
+    for _ in 0..2 {
+        a.local_get(container);
+        a.i32_const(HEADER);
+        a.i32_sub();
+    }
+    a.i32_load(STATE);
+    a.i32_const(change);
+    a.i32_add();
+    a.i32_store(STATE);
+}
+
+/// `(container: i64) -> ()`: one more owner.
+pub(super) fn emit_retain() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // locals: 1=container
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.if_void();
+    change_state(&mut a, 1, SHARE);
+    a.end();
+    a.finish(&[VAL_I32])
+}
+
+/// Returns from the helper if the container in local `container` has another owner, which keeps it.
+pub(super) fn end_share(a: &mut WasmAsm, container: u32) {
+    a.local_get(container);
+    a.i32_const(HEADER);
+    a.i32_sub();
+    a.i32_load(STATE);
+    a.i32_const(LIVE_ZERO + LIVE_KINDS);
+    a.i32_gt_u();
+    a.if_void();
+    change_state(a, container, -SHARE);
+    a.ret();
+    a.end();
+}
+
 /// `(container: i64) -> ()` for a `Vec` or a `StrBuf`: `[data: i32, ..]`, where the block of the data
 /// begins `before_data` bytes earlier.
 pub(super) fn emit_drop(free: u32, before_data: i32) -> Vec<u8> {
@@ -785,6 +829,7 @@ pub(super) fn emit_drop(free: u32, before_data: i32) -> Vec<u8> {
     a.if_void();
     a.ret();
     a.end();
+    end_share(&mut a, 1);
     load(&mut a, 1, 0);
     a.local_tee(2);
     a.if_void();

@@ -8,7 +8,7 @@
 //!
 //! A map with `str` keys owns copies of them.
 
-use super::{RtHelper, WasmAsm};
+use super::{memory, RtHelper, WasmAsm};
 use crate::backend::codegen_wasm::{VAL_I32, VAL_I64};
 
 const HEADER_BYTES: i64 = 24;
@@ -463,6 +463,7 @@ pub(super) fn emit_drop(free: u32, has_text_keys: bool) -> Vec<u8> {
     a.if_void();
     a.ret();
     a.end();
+    memory::end_share(&mut a, 1);
     if has_text_keys {
         free_keys(&mut a, 1, 2, 3, 4, free);
     }
