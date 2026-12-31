@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
 
 def validate(validator, binary, *args):
@@ -27,10 +29,26 @@ def validate(validator, binary, *args):
     return symbols
 
 
+def validate_release(binary, index_schema):
+    schema = json.loads(Path(__file__).with_name("axiom.doc.package.v1.json").read_text())
+    Draft202012Validator.check_schema(schema)
+    registry = Registry().with_resource("axiom.doc.v1.json", Resource.from_contents(index_schema))
+    validator = Draft202012Validator(schema, registry=registry)
+    with tempfile.TemporaryDirectory() as directory:
+        result = subprocess.check_output(
+            [binary, "doc", "publish", "packages/reactor", "--registry", directory, "--json"]
+        )
+        summary = json.loads(result)
+        path = Path(directory) / "reactor" / summary["version"] / "package.json"
+        validator.validate(json.loads(path.read_text(encoding="utf-8")))
+        print(f"Validated reactor {summary['version']} documentation release")
+
+
 if __name__ == "__main__":
     schema = json.loads(Path(__file__).with_name("axiom.doc.v1.json").read_text())
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
+    validate_release(sys.argv[1], schema)
     validate(validator, sys.argv[1], "--stdlib")
     validate(validator, sys.argv[1], "examples/reactor", "--public-only")
     project = validate(validator, sys.argv[1], "examples/devtools.ax", "--verify")

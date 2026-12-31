@@ -9,15 +9,26 @@ pub(super) fn dispatch(words: &[String]) -> bool {
     if !matches!(
         action.as_str(),
         "deps" | "publish" | "history" | "package" | "diff"
-    ) || !(args.first().is_some_and(|a| !a.starts_with('-'))
-        || args.iter().any(|a| a == "--registry")
-        || (action == "deps"
-            && args.first().is_some_and(|a| a == "--json")
-            && args.get(1).is_some_and(|a| !a.starts_with('-'))))
+    ) {
+        return false;
+    }
+    // Preserve plain directory exports such as "doc history -o site".
+    if Path::new(action).exists()
+        && !args.iter().any(|a| a == "--registry" || a == "--")
+        && (args
+            .iter()
+            .all(|a| matches!(a.as_str(), "--json" | "--verify" | "--public-only"))
+            || args.iter().any(|a| {
+                matches!(a.as_str(), "-o" | "--test" | "--deny-missing-docs")
+                    || a.starts_with("-o=")
+            }))
     {
         return false;
     }
-    let json = args.iter().any(|s| s == "--json");
+    let json = args
+        .iter()
+        .take_while(|s| s.as_str() != "--")
+        .any(|s| s == "--json");
     let fail = |message: &str, exit: i32| -> ! {
         if json {
             println!(
@@ -34,12 +45,24 @@ pub(super) fn dispatch(words: &[String]) -> bool {
     let mut seen_json = false;
     while let Some(word) = args.next() {
         match word {
+            "--" => {
+                positional.extend(args);
+                break;
+            }
             "--json" if !seen_json => seen_json = true,
             "--registry" if registry.is_none() => {
                 let Some(dir) = args.next().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
                     fail("--registry requires a local directory", 2);
                 };
                 registry = Some(Path::new(dir));
+            }
+            value
+                if value.starts_with('-')
+                    && !value.starts_with("--")
+                    && positional.is_empty()
+                    && matches!(action.as_str(), "package" | "diff" | "history") =>
+            {
+                positional.push(value)
             }
             value if value.starts_with('-') => {
                 fail(&format!("unknown or repeated option {value}"), 2)

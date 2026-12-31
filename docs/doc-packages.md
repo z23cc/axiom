@@ -6,6 +6,11 @@ For automation, pass `--json`, check the exit status, and read one compact
 object from stdout. Check that `schema` is `axiom.doc.package.v1` and
 `action` matches the command. Successful output defaults to pretty JSON.
 
+For a name that looks like an option, put flags first and separate the
+positional arguments with `--`. For example, use
+`axiom doc history --registry registry --json -- -lib`. To document a folder
+that shares a command name, use an explicit path such as `./history`.
+
 ## Compare two releases
 
 Run this shell example with `axiom` on PATH. It creates a fresh temporary
@@ -54,8 +59,17 @@ does not supply dependencies. A member request uses its dependency graph.
 A workspace request includes all resolved members. `deps` excludes the
 requested root and keeps direct and transitive public indexes separate.
 
-Diff matches public symbols by `(path, id)`. A removal or change to kind,
-parent, signature or metadata sets `compatible` to false. Additions and
+A path dependency can be a single file or a directory without a manifest.
+A file contributes only its own declarations. Directory indexes include
+independent modules even when the library does not import them. For example,
+`guide::main` remains discoverable alongside `guide` when both `src/main.ax`
+and `src/lib.ax` exist. Nested packages, hidden directories and conventional
+test, example, benchmark, binary and build directories are excluded.
+
+Diff matches public symbols by `(path, id)`. It compares individual methods
+and skips the enclosing `impl` record, whose generated name depends on
+method order. Adding or reordering methods alone is compatible. A removal
+or change to kind, parent, signature or metadata sets `compatible` to false. Additions and
 deprecation changes alone keep it true. The first standalone
 `@deprecated` tag at the start of a trimmed doc line outside code fences
 supplies the reason, as in `/// @deprecated Use current`. A new or edited

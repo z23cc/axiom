@@ -13,11 +13,12 @@ fn structure(symbol: &Symbol) -> Value {
 }
 
 pub(super) fn compare(old: &Package, new: &Package) -> Value {
-    // Types, impl blocks and methods from distinct traits can share a display path.
+    // An impl's anchor uses its first method and its outline lists methods in source
+    // order. Individual method IDs already distinguish traits at the same path.
     let mut entries = BTreeMap::new();
     for (side, package) in [old, new].into_iter().enumerate() {
         for symbol in &package.index.symbols {
-            if symbol.visibility == "public" {
+            if symbol.visibility == "public" && symbol.kind != "impl" {
                 let key = (&symbol.path, &symbol.id);
                 entries.entry(key).or_insert([None, None])[side] = Some(symbol);
             }

@@ -16,7 +16,9 @@ break a contract and turn the counterexample into a regression test.
 2. [Axiom Ledger](../examples/ledger/README.md) shares one transfer rule
    across a replay, an HTTP preview and a WASI program. For operations that
    must happen in order, try the [typestate examples](../examples/typestate/README.md).
-3. [Native packages](../packages/README.md) connect a program to files,
+3. [Package documentation](doc-packages.md) covers offline dependencies, local
+   releases and API compatibility checks.
+4. [Native packages](../packages/README.md) connect a program to files,
    databases and network clients. See [native linking](native-linker.md)
    for supported targets and build options.
 
