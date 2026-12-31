@@ -1,0 +1,14 @@
+module sqlite_example
+import sqlite as db;
+
+fn main() -> bool uses { Ffi } {
+    let pool = sanitize(db::axsqlite_open(":memory:", 1));
+    let created = sanitize(db::axsqlite_rows(pool, "CREATE TABLE demo(name TEXT)", ""));
+    let inserted = sanitize(db::axsqlite_rows(pool, "INSERT INTO demo VALUES (?1)", "O'Reilly"));
+    let found = sanitize(db::axsqlite_rows(pool, "SELECT name FROM demo WHERE name = ?1", "O'Reilly"));
+    let field = sanitize(db::axsqlite_scalar(pool, "SELECT name FROM demo", ""));
+    let first_byte = sanitize(db::axsqlite_byte(field, 0));
+    let freed = sanitize(db::axsqlite_free(field));
+    let closed = sanitize(db::axsqlite_close(pool));
+    created == 0 && inserted == 0 && found == 1 && first_byte == 79 && freed == 0 && closed == 0
+}

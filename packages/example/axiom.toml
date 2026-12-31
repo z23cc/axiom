@@ -1,0 +1,12 @@
+[package]
+name = "native_example"
+version = "0.1.0"
+entry = "src/main.ax"
+
+[dependencies]
+osio = { path = "../osio" }
+temporal = { path = "../temporal" }
+proc = { path = "../proc" }
+
+[capabilities]
+allow = ["Ffi"]

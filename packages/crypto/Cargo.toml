@@ -1,0 +1,14 @@
+[package]
+name = "axiom-crypto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ring = "0.17"
+jsonwebtoken = { version = "9", default-features = false }
+serde = { version = "1", features = ["derive"] }
+hex = "0.4"

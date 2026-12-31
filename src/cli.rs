@@ -36,7 +36,7 @@ Build & Run
                      [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi]
                      [--cert [--sign-key seed.bin]] [-o out]
                      [--emit-ssa] [--emit-llvm] [--run]
-                     [--link-object file.o|file.a] [--link-lib name] (native only)
+                     [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
   axiom test         <file.ax|dir> [--jit] [--incremental]
   axiom fmt          <file.ax>
   axiom pkg          <dir> [--json]

@@ -4,3 +4,10 @@ module postgres
 // Callers MUST declare `uses { Ffi }`; all non-unit C returns are `Tainted<T>`.
 
 pub extern fn axpg_query(conninfo: str, sql: str, value: str) -> i32;
+pub extern fn axpg_open(conninfo: str, size: i32) -> i32;
+pub extern fn axpg_rows(pool: i32, sql: str, value: str) -> i32;
+pub extern fn axpg_close(pool: i32) -> i32;
+pub extern fn axpg_scalar(pool: i32, sql: str, value: str) -> i64;
+pub extern fn axpg_len(arg0: i64) -> i32;
+pub extern fn axpg_byte(arg0: i64, index: i32) -> i32;
+pub extern fn axpg_free(arg0: i64) -> i32;

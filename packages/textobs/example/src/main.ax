@@ -1,0 +1,16 @@
+module textobs_example
+import textobs as t;
+
+fn main() -> bool uses { Ffi } {
+    let offset = sanitize(t::utf8_next("猫🙂", 0));
+    let scalar = sanitize(t::utf8_scalar("猫🙂", offset));
+    let count = sanitize(t::utf8_count("猫🙂"));
+    let clusters = sanitize(t::grapheme_count("猫🙂"));
+    let matched = sanitize(t::regex_match("^猫.", "猫🙂"));
+    let pos = sanitize(t::regex_find("🙂", "猫🙂"));
+    let logged = sanitize(t::log_json("info", "猫🙂", "{\"ok\":true}"));
+    let added = sanitize(t::counter_add("requests", 2));
+    let set_result = sanitize(t::gauge_set("active", 1));
+    let emitted = sanitize(t::metrics_emit());
+    offset == 3 && scalar == 128578 && count == 2 && clusters == 2 && matched == 1 && pos == 3 && logged == 0 && added == 0 && set_result == 0 && emitted == 0
+}

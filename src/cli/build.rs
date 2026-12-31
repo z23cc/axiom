@@ -315,8 +315,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 target.unwrap_or_else(|| "native".into())
             };
             let mut inputs = Vec::new();
-            if let Some(object) = flag_val(args, "--link-object") {
-                let path = Path::new(&object);
+            for pair in args.windows(2).filter(|p| p[0] == "--link-object") {
+                let path = Path::new(&pair[1]);
                 if !matches!(path.extension().and_then(|s| s.to_str()), Some("o" | "a"))
                     || !path.is_file()
                 {
@@ -333,7 +333,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         .into_os_string(),
                 );
             }
-            if let Some(lib) = flag_val(args, "--link-lib") {
+            for pair in args.windows(2).filter(|p| p[0] == "--link-lib") {
+                let lib = &pair[1];
                 if lib.is_empty()
                     || !lib
                         .bytes()

@@ -1,0 +1,1 @@
+{"sources":["sqlite.c"],"pkg_config":["sqlite3"],"libraries":[],"cflags":[]}

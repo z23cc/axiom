@@ -22,6 +22,14 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionResetError:
+            # A client rejecting the certificate can reset before sending HTTP.
+            if getattr(self, "raw_requestline", None):
+                raise
+
     def do_GET(self):
         cast(Server, self.server).requests.append(self.path)
         self.send_response(200)

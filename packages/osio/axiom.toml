@@ -1,0 +1,7 @@
+[package]
+name = "osio"
+version = "0.1.0"
+entry = "src/osio.ax"
+
+[capabilities]
+allow = ["Ffi"]

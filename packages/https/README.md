@@ -1,57 +1,69 @@
-# HTTPS client for native Axiom
+# HTTPS and WebSocket client for native Axiom
 
-This package exposes a synchronous HTTPS GET through the host's TLS-enabled
-libcurl (7.85+ with thread-safe global initialization). The C adapter keeps
-libcurl's variadic options and callbacks behind fixed signatures for bindgen.
-It implements no TLS or cryptography. Use the LLVM native backend and allow
-`Ffi` in the calling package. This capability grants native code access,
-including networking.
+Use the LLVM native backend and allow `Ffi` in the caller's manifest. This
+capability grants native code access, including networking. The adapter uses
+libcurl for TLS, HTTP/2 and WebSocket framing.
 
-Put the generated `src/https.ax` next to the importing module. For example,
-save this as `src/example.ax` in a local copy of this package.
+Copy `src/https.ax` next to the importing module. Save this example as
+`src/example.ax` and adjust the endpoint for your server.
 
 ```ax
 module example
 import https as h;
 
 fn main() -> i64 uses { Ffi } {
-    let response = h::HttpsResponse.open("https://localhost:8443/", "");
+    let response = h::HttpsResponse.h2("https://localhost:8443/", "");
     sanitize(response.error())
 }
 ```
 
-An empty second argument uses libcurl's default trust configuration. Pass a
-trusted local PEM CA file path to select a CA bundle. Peer and hostname
-verification stay enabled. Pass trusted URLs and paths without embedded NULs
-(the C interface uses NUL-terminated strings). The client accepts only HTTPS,
-does not follow redirects and honors libcurl's proxy environment. The transfer
-timeout is 30 seconds and the body limit is 8 MiB.
+All four synchronous constructors return an owning `HttpsResponse`.
 
-Check `error()` first. Zero means the transfer completed, including for HTTP
-4xx and 5xx. Nonzero is a CURLcode. On failure, status and size are zero and
-no partial body is exposed. `status()` returns the HTTP code, `size()` the
-byte count and `byte(index)` a byte from 0 to 255 or -1 outside the body.
-These methods return `Tainted<i64>`. Validate network data before using it.
-The generated wrapper owns its response and drops it automatically. Do not
-manually release a wrapper's handle.
+| Constructor | Operation |
+| --- | --- |
+| `open(url, ca_file)` | HTTPS GET with libcurl's default protocol negotiation |
+| `tls13(url, ca_file)` | HTTPS GET requiring TLS 1.3 |
+| `h2(url, ca_file)` | HTTPS GET requiring HTTP/2, rejecting a downgraded response |
+| `websocket(url, ca_file, message)` | Connect to a `wss://` endpoint, send one UTF-8 text message, read the first complete text or binary message and disconnect |
+
+WebSocket is a single exchange. It skips ping/pong control frames, treats
+early close as failure and sends a best-effort close after the reply.
+It does not keep a session open. GET requires `https://`. An empty CA path
+uses libcurl's default trust configuration. Supply a trusted PEM path for
+a local CA. Peer and hostname checks stay enabled. Use trusted URLs and
+paths and avoid embedded NULs in all inputs, which are C strings. Redirects
+are disabled and libcurl honors proxy environment variables. Transfers
+time out after 30 seconds with a separate 30 seconds for the WebSocket
+exchange. Bodies and WebSocket messages are limited to 8 MiB each.
+
+Check `error()` first. Zero means success, including HTTP 4xx and 5xx.
+Nonzero is a CURLcode. On failure, status and size are zero and no partial
+body is exposed. `status()` returns the HTTP code (101 for a WebSocket
+upgrade), `size()` the byte count and `byte(index)` a byte from 0 to 255 or
+-1 outside the body. These methods return `Tainted<i64>`. Validate network
+data before using it. The wrapper drops the response automatically.
+Do not manually release its handle.
 
 ## Build and verify
 
-From this directory, with the repository's freshly built axiom on PATH,
-Clang, libcurl development files, Python 3.9+ and the openssl CLI installed:
+Use a POSIX host, Clang, pkg-config and thread-safe libcurl 8.14.1+ with
+TLS 1.3, HTTP/2 and WSS enabled. On macOS select a full build such as
+Homebrew curl when the system TLS backend lacks TLS 1.3 support.
 
 ```sh
-axiom bindgen https.h --module https -o generated.tmp
-sed '/^$/{$d;}' generated.tmp > src/https.ax
-axiom pkg .
-python3 test_offline.py
-cc -std=c11 -Wall -Wextra -Werror -c https.c -o https.o
+# On Apple Silicon with Homebrew curl
+export PKG_CONFIG_PATH="/opt/homebrew/opt/curl/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+# From packages/https
+export LIBRARY_PATH="$(pkg-config --variable=libdir libcurl)${LIBRARY_PATH:+:$LIBRARY_PATH}"
+cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libcurl) -c https.c -o https.o
 axiom build src/example.ax --link-object https.o --link-lib curl -o example
 ```
 
-Use only trusted objects and libraries. The default native backend links the
-adapter and libcurl directly. The generated module
-alone does not link the adapter. The example requires a trusted local TLS
-server to return zero. The Python tests start their own loopback servers,
-generate a temporary certificate and bypass proxies without changing the
-machine trust store.
+Use only trusted objects and libraries. The Axiom module alone does not
+link the adapter. The offline checks require Python 3.9+, the openssl CLI
+and Node.js. They use loopback servers and temporary certificates.
+
+```sh
+AXIOM="$(command -v axiom)" bash verify.sh
+```

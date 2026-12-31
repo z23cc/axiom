@@ -1,0 +1,7 @@
+[package]
+name = "sqlite"
+version = "0.1.0"
+entry = "src/sqlite.ax"
+
+[capabilities]
+allow = ["Ffi"]

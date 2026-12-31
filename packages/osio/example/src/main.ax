@@ -1,0 +1,59 @@
+module osio_example
+import osio as os;
+
+fn paths() -> bool {
+    os::join("a/", "../b") == "a/../b"
+        && os::join("a", "/b") == "/b"
+        && os::join("", "b") == "b"
+        && os::join("a", "") == "a"
+        && os::basename("a//b/") == "b"
+        && os::parent("a//b/") == "a"
+        && os::parent("b") == "."
+        && os::parent("/b") == "/"
+        && os::parent("/") == "/"
+}
+
+fn append_and_read(path: str) -> bool uses { Ffi } {
+    let output = sanitize(os::os_open(path, 2));
+    if sanitize(os::os_valid(output)) == 0 { return false; }
+    let written = sanitize(os::os_write(output, "B")) == 0
+        && sanitize(os::os_write_byte(output, 255)) == 0;
+    if sanitize(os::os_close(output)) != 0 || !written { return false; }
+
+    let input = sanitize(os::os_open(path, 0));
+    if sanitize(os::os_valid(input)) == 0 { return false; }
+    let read = sanitize(os::os_read(input)) == 65
+        && sanitize(os::os_read(input)) == 66
+        && sanitize(os::os_read(input)) == 255
+        && sanitize(os::os_read(input)) == -1;
+    sanitize(os::os_close(input)) == 0 && read
+}
+
+fn walk_one(root: str, file: str) -> bool uses { Ffi } {
+    let walk = sanitize(os::os_walk(root));
+    if sanitize(os::os_valid(walk)) == 0 { return false; }
+    let found = sanitize(os::os_next(walk)) == 1
+        && sanitize(os::os_path(walk)) == root
+        && sanitize(os::os_next(walk)) == 2
+        && sanitize(os::os_path(walk)) == file
+        && sanitize(os::os_size(sanitize(os::os_path(walk)))) == 3
+        && sanitize(os::os_next(walk)) == 0;
+    sanitize(os::os_walk_close(walk)) == 0 && found
+}
+
+fn files(root: str, draft: str, file: str) -> bool uses { Ffi } {
+    sanitize(os::os_mkdir(root, 448)) == 0
+        && sanitize(os::os_atomic_write(draft, "A", 384)) == 0
+        && append_and_read(draft)
+        && sanitize(os::os_rename(draft, file)) == 0
+        && sanitize(os::os_chmod(file, 416)) == 0
+        && sanitize(os::os_mode(file)) == 416
+        && walk_one(root, file)
+        && sanitize(os::os_remove(file)) == 0
+        && sanitize(os::os_remove(root)) == 0
+}
+
+fn main() -> bool uses { Ffi } {
+    let root = "osio-example";
+    paths() && files(root, os::join(root, "draft"), os::join(root, "data"))
+}

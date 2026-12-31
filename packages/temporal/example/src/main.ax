@@ -1,0 +1,15 @@
+module temporal_example
+import temporal as t;
+
+fn main() -> bool uses { Ffi } {
+    let start = sanitize(t::monotonic_ns());
+    let now = sanitize(t::unix_ns());
+    let delay = sanitize(t::duration_millis(1500));
+    let deadline = sanitize(t::add_ns(start, delay));
+    let elapsed = sanitize(t::difference_ns(deadline, start));
+    let offset = sanitize(t::offset_seconds("America/New_York", 0));
+    let invalid = sanitize(t::offset_seconds("Missing/Zone", now));
+    let error = sanitize(t::temporal_error());
+    let finish = sanitize(t::monotonic_ns());
+    start >= 0 && finish >= start && now > 0 && elapsed == 1500000000 && offset == -18000 && invalid == error
+}

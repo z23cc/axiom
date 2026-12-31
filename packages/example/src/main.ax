@@ -1,0 +1,16 @@
+module native_example
+import osio as fs;
+import temporal as t;
+import proc as p;
+
+fn main() -> bool uses { Ffi } {
+    let program = fs::join("/bin", "cat");
+    let size = sanitize(fs::os_size(program));
+    let child = p::ProcChild.open(program);
+    let started = sanitize(child.spawn());
+    let done = sanitize(child.wait("America/New_York"));
+    let status = sanitize(child.status());
+    let zone = sanitize(child.text(1));
+    let offset = sanitize(t::offset_seconds(zone, 0));
+    size > 0 && started == 0 && done == 0 && status == 0 && zone == "America/New_York" && offset == -18000
+}

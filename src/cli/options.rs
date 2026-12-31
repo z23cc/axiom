@@ -9,6 +9,7 @@ enum Kind {
     /// An option without a value.
     Switch,
     Text,
+    RepeatedText,
     OneOf(&'static [&'static str]),
     Number,
     /// A number from 1 on.
@@ -17,7 +18,7 @@ enum Kind {
     Port,
     Hex,
 }
-use Kind::{Count, Hex, Number, OneOf, Percent, Port, Switch, Text};
+use Kind::{Count, Hex, Number, OneOf, Percent, Port, RepeatedText, Switch, Text};
 
 type Options = &'static [(&'static str, Kind)];
 
@@ -51,8 +52,8 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("-o", Text),
                 ("--emit-ssa", Switch),
                 ("--emit-llvm", Switch),
-                ("--link-object", Text),
-                ("--link-lib", Text),
+                ("--link-object", RepeatedText),
+                ("--link-lib", RepeatedText),
                 ("--run", Switch),
                 ("--debug", Switch),
                 ("--str-abi", Switch),
@@ -254,7 +255,7 @@ fn check(kind: Kind, value: &str) -> Result<(), String> {
         OneOf(names) if names.contains(&value) => return Ok(()),
         OneOf(names) => return Err(format!("one of {}", names.join(", "))),
         Switch => (false, "no value"),
-        Text => (!value.is_empty(), "a value"),
+        Text | RepeatedText => (!value.is_empty(), "a value"),
         Number => (within(value, 0..=usize::MAX), "a whole number"),
         Count => (within(value, 1..=usize::MAX), "a whole number from 1 on"),
         Percent => (within(value, 0..=100u64), "a whole number from 0 to 100"),
@@ -297,7 +298,7 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             };
             format!("unknown option '{name}'. Valid options: {known}")
         })?;
-        if seen.contains(&name) {
+        if kind != RepeatedText && seen.contains(&name) {
             return Err(format!("{name} may only be given once"));
         }
         seen.push(name);

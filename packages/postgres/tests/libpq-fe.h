@@ -17,6 +17,10 @@ PGresult *PQexecParams(PGconn *conn, const char *command, int nParams,
                        int resultFormat);
 ExecStatusType PQresultStatus(const PGresult *res);
 int PQntuples(const PGresult *res);
+int PQnfields(const PGresult *res);
+int PQgetisnull(const PGresult *res, int row, int column);
+char *PQgetvalue(const PGresult *res, int row, int column);
+int PQgetlength(const PGresult *res, int row, int column);
 void PQclear(PGresult *res);
 void PQfinish(PGconn *conn);
 

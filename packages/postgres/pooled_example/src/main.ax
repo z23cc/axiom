@@ -1,0 +1,13 @@
+module pg_pool_example
+import postgres as pg;
+
+fn main() -> bool uses { Ffi } {
+    let pool = sanitize(pg::axpg_open("", 2));
+    let first = sanitize(pg::axpg_rows(pool, "SELECT $1::text", "O'Reilly $1; sample"));
+    let second = sanitize(pg::axpg_rows(pool, "SELECT $1::text", "O'Reilly $1; sample"));
+    let field = sanitize(pg::axpg_scalar(pool, "SELECT $1::text", "O'Reilly $1; sample"));
+    let first_byte = sanitize(pg::axpg_byte(field, 0));
+    let freed = sanitize(pg::axpg_free(field));
+    let closed = sanitize(pg::axpg_close(pool));
+    first == 1 && second == 1 && first_byte == 79 && freed == 0 && closed == 0
+}

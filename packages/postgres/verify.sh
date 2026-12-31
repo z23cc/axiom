@@ -12,3 +12,4 @@ cmp src/postgres.ax "$tmp/postgres.ax"
 cc -std=c11 -Wall -Wextra -Werror -pedantic -Itests -I. postgres.c tests/test.c -o "$tmp/test"
 "$tmp/test"
 ./example/build.sh --mock
+sh verify-pool.sh postgres
