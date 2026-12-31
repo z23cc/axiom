@@ -78,6 +78,9 @@ struct Package {
     files: BTreeMap<PathBuf, String>,
     /// The name and the root of each declared dependency.
     dependencies: Vec<(String, PathBuf)>,
+    /// The path from this package and the root of each package in its folder. Imports reach them
+    /// without an entry in `[dependencies]`.
+    inner: Vec<(String, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -154,8 +157,9 @@ impl Audit {
                 return;
             }
             known.limits = limits.clone();
-            for (name, dependency) in known.dependencies.clone() {
-                self.add(dependency, &name, &limits);
+            let next = [known.dependencies.clone(), known.inner.clone()].concat();
+            for (name, package) in next {
+                self.add(package, &name, &limits);
             }
             return;
         }
@@ -203,14 +207,13 @@ impl Audit {
             limits: limits.clone(),
             files,
             dependencies: dependencies.clone(),
+            inner: inner.clone(),
         };
         self.packages.insert(root, package);
         for (name, dependency) in dependencies {
             self.add(dependency, &name, &limits);
         }
-        // Imports reach a package that lies in the folder of another one, also without an entry in
-        // `[dependencies]`.
-        for folder in inner {
+        for (_, folder) in inner {
             let name = folder.file_name().unwrap_or_default().to_string_lossy();
             self.add(folder.clone(), &name, &limits);
         }
@@ -414,7 +417,7 @@ impl Audit {
     }
 
     /// Changes with the meaning of each file, with its path, and with the manifests and files of
-    /// the dependencies. Not with comments and white space. The digest is whole: two packages with
+    /// the dependencies and inner packages. Not with comments and white space. The digest is whole: two packages with
     /// the same first 48 bits take a minute to find.
     fn hash(&self, root: &Path, open: &mut Vec<PathBuf>) -> String {
         let Some(package) = self.packages.get(root) else {
@@ -423,20 +426,31 @@ impl Audit {
         let files: BTreeMap<&String, String> = package.files.iter().map(file_digest).collect();
         let limits = &package.manifest.capabilities;
         open.push(root.to_owned());
-        let dependencies: Vec<_> = package
-            .dependencies
-            .iter()
+        let mut hash = |root: &PathBuf| {
+            let is_cycle = open.contains(root);
+            (!is_cycle).then(|| self.hash(root, open))
+        };
+        let dependencies = package.dependencies.iter();
+        let dependencies: Vec<_> = dependencies
             .map(|(name, root)| {
-                let is_cycle = open.contains(root);
-                let hash = (!is_cycle).then(|| self.hash(root, open));
-                (name, package.manifest.dependencies[name].path(), hash)
+                let path = package.manifest.dependencies[name].path();
+                (name, path, hash(root))
             })
             .collect();
+        let inner = package.inner.iter();
+        let inner: Vec<_> = inner.map(|(path, root)| (path, hash(root))).collect();
         open.pop();
         let entry = &package.manifest.package.entry;
         let content = format!(
             "{:?}",
-            (files, entry, &limits.allow, &limits.deny, dependencies)
+            (
+                files,
+                entry,
+                &limits.allow,
+                &limits.deny,
+                dependencies,
+                inner
+            )
         );
         format!("#{}", sha256_hex(content.as_bytes()))
     }
@@ -457,7 +471,7 @@ fn collect_files(
     dir: &Path,
     own: &BTreeSet<&PathBuf>,
     files: &mut BTreeMap<PathBuf, String>,
-    inner: &mut Vec<PathBuf>,
+    inner: &mut Vec<(String, PathBuf)>,
 ) {
     let mut seen = BTreeSet::from([dir.to_owned()]);
     let mut open = vec![dir.to_owned()];
@@ -468,18 +482,19 @@ fn collect_files(
             if own.contains(&real) {
                 continue;
             }
+            let label = path.strip_prefix(dir).unwrap_or(&path);
+            let label = label.display().to_string();
             if real.is_dir() {
                 if !seen.insert(real.clone()) {
                     continue;
                 }
                 if path.join("axiom.toml").is_file() {
-                    inner.push(real);
+                    inner.push((label, real));
                 } else {
                     open.push(path);
                 }
             } else if is_ax(&path) && real.is_file() {
-                let label = path.strip_prefix(dir).unwrap_or(&path);
-                files.insert(real, label.display().to_string());
+                files.insert(real, label);
             }
         }
     }

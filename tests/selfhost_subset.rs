@@ -646,6 +646,7 @@ fn a_contract_is_proven_only_if_it_holds() {
     let weak = "UNPROVEN `f`: the contracts";
     let one = "ensures |r| { r >= 1 }";
     let positive = "requires { x > 0 } ensures |r| { r >= 1 }";
+    let zero = |call: &str| format!("ensures |r| {{ r == 0 }} {{ let _x = {call}; 0 }}");
     #[rustfmt::skip]
     let refused = [
         // A branch with an `else` dropped the rest of the function.
@@ -667,6 +668,11 @@ fn a_contract_is_proven_only_if_it_holds() {
         // Only the contract of a callee counts.
         (calls(&format!("{positive} {{ x }}"), &format!("{one} {{ g(x) }}")), weak),
         (calls("{ if x > 0 { return x; } 1 }", &format!("{one} {{ g(x) }}")), weak),
+        // A callee without `ensures` has to end with a result too, however far away it is.
+        (calls("requires { x < 10 } { 1 / 0 }", &zero("g(0)")), "Proof FAILED (counterexample found) for `g`"),
+        (calls("{ 18446744073709551615 + 1 }", &zero("g(0)")), "Proof FAILED (counterexample found) for `g`"),
+        (calls("{ let mut i = x; while i < 1 { i = 1 / 0; } i }", &zero("g(0)")), "UNPROVEN `g`: the self-hosted prover cannot use `while`"),
+        (calls("{ h(x) }\nfn h(x: u64) -> u64 { 1 / x }", &zero("g(0)")), "Proof FAILED (counterexample found) for `h`"),
         // Nothing runs here that could check a `requires` which has no proof.
         (calls(&format!("{positive} {{ x }}"), "{ g(0) }"), "t:3:23: UNPROVEN `requires` of `g`"),
     ];
@@ -681,6 +687,7 @@ fn a_contract_is_proven_only_if_it_holds() {
         (calls("ensures |r| { r <= 1 } { if x > 3 { return 1; } 0 }", "{ x }"), 1),
         (calls(&format!("{one} {{ if x > 0 {{ return x; }} 1 }}"), &format!("{one} {{ g(x) }}")), 2),
         (calls(&format!("{positive} {{ x }}"), &format!("{positive} {{ g(x) }}")), 2),
+        (calls("requires { x < 10 } { 1 / (x + 1) }", &zero("g(9)")), 1),
     ];
     let mut wrong = Vec::new();
     for (source, reason) in &refused {

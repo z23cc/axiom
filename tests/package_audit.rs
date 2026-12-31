@@ -360,3 +360,50 @@ fn a_pinned_dependency_with_a_new_file_no_longer_matches() {
     let report = audit(&root.join("app"));
     assert!(has(&report, "CSG_HASH_MISMATCH", "lib", "lib"), "{report}");
 }
+
+/// `lib` has the package `sub` in its folder and reaches it with an import alone.
+#[test]
+fn a_package_in_the_folder_of_another_is_a_part_of_it() {
+    let sub = "module helper\npub fn get() -> u64 { 1 }\n";
+    let root = folder(&[
+        ("lib/axiom.toml", "[package]\nname = \"lib\"\n"),
+        (
+            "lib/src/lib.ax",
+            "module lib\nimport sub::helper;\npub fn val() -> u64 { helper::get() }\n",
+        ),
+        ("lib/sub/axiom.toml", "[package]\nname = \"sub\"\n"),
+        ("lib/sub/helper.ax", sub),
+        (
+            "app/src/main.ax",
+            "module demo\nimport lib;\nfn main() -> u64 { lib::val() }\n",
+        ),
+        ("mid/mid.ax", "module mid\n"),
+        (
+            "mid/axiom.toml",
+            "[capabilities]\ndeny = [\"Fs\"]\n[dependencies]\nlib = \"../lib\"\n",
+        ),
+    ]);
+    let app = root.join("app");
+    let report = audit(&root.join("lib"));
+    let pin = report["csg_hash"].as_str().unwrap();
+    let pinned = format!("[dependencies]\nlib = {{ path = \"../lib\", csg_hash = \"{pin}\" }}\n");
+    write(&app, &[("axiom.toml", &manifest("demo", &pinned))]);
+    assert_eq!(audit(&app)["passed"], true);
+
+    write(&root, &[("lib/sub/helper.ax", &sub.replace('1', "999999"))]);
+    let report = audit(&app);
+    assert!(has(&report, "CSG_HASH_MISMATCH", "lib", "lib"), "{report}");
+
+    // The limits of a second way to `lib` hold for `sub` too.
+    let leaks = format!("module helper\npub fn get() -> u64 {{ 1 }}\npub {LEAK}\n");
+    let both = "[dependencies]\nlib = \"../lib\"\nmid = \"../mid\"\n";
+    write(
+        &root,
+        &[
+            ("lib/sub/helper.ax", &leaks),
+            ("app/axiom.toml", &manifest("demo", both)),
+        ],
+    );
+    let report = audit(&app);
+    assert!(has(&report, DENIED, "sub", "leak"), "{report}");
+}

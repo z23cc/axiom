@@ -124,6 +124,7 @@ table Fns {
     slots: u64,
     first_node: u64,
     last_node: u64,
+    proof: u64,
 }
 
 table Tables {
@@ -1378,7 +1379,7 @@ fn parse_fn(self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block();
-    let _f = Fns.insert(name, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len());
+    let _f = Fns.insert(name, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len(), 0);
 }
 
 fn parse_trait()
@@ -2711,7 +2712,8 @@ fn declare_const(name: str, id: u64, ty: u64)
 }
 
 // Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
-// it calls another function.
+// it calls another function. A proof is good only if each callee has a result, so each needs a
+// proof too, also without `ensures`.
 fn check_provable(fi: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Io, Out, Console }
 {
@@ -2734,6 +2736,9 @@ fn check_provable(fi: u64) -> bool
             let callee = AstNodes[nid].e;
             if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
                 unproven(fi, ": it calls a function with effects or with a str result");
+            }
+            if Fns[callee].proof == 0 {
+                Fns[callee].proof = 1;
             }
         }
         nid += 1;
@@ -2795,7 +2800,25 @@ fn solve(fi: u64) -> u64
     Io.check_z3_buf()
 }
 
-// Returns the number of functions with a proof. A contract without a proof ends the compiler.
+fn prove(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
+    let calls = check_provable(fi);
+    let answer = solve(fi);
+    if answer == 3 {
+        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (no input satisfies `requires`) for ", "");
+    } else if answer == 1 && !calls {
+        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", "");
+    } else if answer == 1 {
+        unproven(fi, ": the contracts of the functions that it calls do not imply it");
+    } else if answer != 0 {
+        unproven(fi, ": no answer from Z3 (not installed, unknown or out of time)");
+    }
+}
+
+// Proves each function with `ensures` and all that it calls. Returns the number of those with
+// `ensures`. One without a proof ends the compiler. `proof` is 1 for a function that needs a
+// proof and 2 for one that has it.
 fn prove_all() -> u64
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
 {
@@ -2803,27 +2826,29 @@ fn prove_all() -> u64
     let mut fi: u64 = 0;
     while fi < Fns.len() {
         if Fns[fi].ens_head != 0 {
-            let calls = check_provable(fi);
-            let answer = solve(fi);
-            if answer == 0 {
-                proven += 1;
-            } else if answer == 3 {
-                refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (no input satisfies `requires`) for ", "");
-            } else if answer == 1 && !calls {
-                refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", "");
-            } else if answer == 1 {
-                unproven(fi, ": the contracts of the functions that it calls do not imply it");
-            } else {
-                unproven(fi, ": no answer from Z3 (not installed, unknown or out of time)");
-            }
+            Fns[fi].proof = 1;
+            proven += 1;
         }
         fi += 1;
+    }
+    let mut found = proven > 0;
+    while found {
+        found = false;
+        fi = 0;
+        while fi < Fns.len() {
+            if Fns[fi].proof == 1 {
+                Fns[fi].proof = 2;
+                prove(fi);
+                found = true;
+            }
+            fi += 1;
+        }
     }
     proven
 }
 
-// The prover reads only functions with `ensures`. A call from another function has no proof of
-// `requires`: the program checks it when it runs, and `--verify-only` has no run, so it refuses.
+// A call from a function without a proof has no proof of `requires`: the program checks it when it
+// runs, and `--verify-only` has no run, so it refuses.
 fn report_proofs(proven: u64, verify_only: bool)
     uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
 {
@@ -2831,7 +2856,7 @@ fn report_proofs(proven: u64, verify_only: bool)
     let mut fi: u64 = 0;
     while fi < Fns.len() {
         let mut nid = Fns[fi].first_node;
-        while Fns[fi].ens_head == 0 && nid < Fns[fi].last_node {
+        while Fns[fi].proof == 0 && nid < Fns[fi].last_node {
             let is_method = AstNodes[nid].kind == 7 && AstNodes[nid].d == 4;
             if (is_method || AstNodes[nid].kind == 4) && Fns[AstNodes[nid].e].req_head != 0 {
                 let mut name = AstNodes[nid].tok;
