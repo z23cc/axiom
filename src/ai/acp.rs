@@ -1,3 +1,4 @@
+mod advice;
 mod audit_diff;
 mod docs;
 pub(crate) mod holes;
@@ -54,6 +55,7 @@ pub struct FullCheckReport {
     pub rechecks: Vec<Recheck>,
     /// The files of the symbols, when the module comes from files.
     pub origins: Origins,
+    advice: BTreeMap<String, advice::Advice>,
 }
 
 pub(super) fn allows_codegen(tier0: &CheckResult, tier1: &[FnVerification]) -> bool {
@@ -68,6 +70,12 @@ impl FullCheckReport {
     /// Runs the functions that are proven. `m` is the module of this report.
     pub(crate) fn recheck(&mut self, m: &Module) {
         self.rechecks = recheck::recheck(m, &mut self.tier1);
+        for check in &self.rechecks {
+            if let recheck::RecheckResult::Contradicts(test) = &check.result {
+                self.advice
+                    .insert(check.fn_name.clone(), advice::contradiction(test.clone()));
+            }
+        }
     }
 }
 
@@ -126,6 +134,7 @@ impl Verification {
             module_name: m.name.clone(),
             csg: SemanticGraph::build(m),
             tier0: self.tier0,
+            advice: advice::collect(m, &self.tier1),
             tier1: self.tier1,
             rechecks: Vec::new(),
             origins: Origins::default(),
@@ -157,6 +166,7 @@ pub fn analyze_module_with_disk_cache(
         FullCheckReport {
             module_name: m.name.clone(),
             csg,
+            advice: advice::collect(m, &tier1),
             tier0,
             tier1,
             rechecks: Vec::new(),
@@ -221,7 +231,7 @@ pub fn render_check_json(report: &FullCheckReport) -> String {
         .iter()
         .map(|v| {
             let hash = proven_hash(&report.csg, &v.fn_name).unwrap_or("#00000000");
-            verif_to_json(&report.module_name, v, hash)
+            verif_to_json(&report.module_name, v, hash, report.advice.get(&v.fn_name))
         })
         .collect();
     let symbols: Vec<String> = report
@@ -333,6 +343,9 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
                 v.obligations_proven,
                 v.obligations_checked
             ));
+            if let Some(a) = report.advice.get(&v.fn_name) {
+                a.human(&mut out);
+            }
             if let Some(ref note) = v.note {
                 out.push_str(&format!("      note: {}\n", note));
             }
@@ -583,7 +596,12 @@ fn hole_to_json(h: &TypedHoleInfo) -> String {
     )
 }
 
-fn verif_to_json(module: &str, v: &FnVerification, hash: &str) -> String {
+fn verif_to_json(
+    module: &str,
+    v: &FnVerification,
+    hash: &str,
+    advice: Option<&advice::Advice>,
+) -> String {
     let sym = format!("{}.{}{}", module, v.fn_name, hash);
     let ce_json = match &v.counterexample {
         Some(ce) => {
@@ -603,13 +621,14 @@ fn verif_to_json(module: &str, v: &FnVerification, hash: &str) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"symbol\": {}, \"status\": {}, \"tier\": \"SMT_T1\", \"obligations_proven\": {}, \"obligations_checked\": {}, \"counterexample\": {}, \"note\": {}}}",
+        "{{\"symbol\": {}, \"status\": {}, \"tier\": \"SMT_T1\", \"obligations_proven\": {}, \"obligations_checked\": {}, \"counterexample\": {}, \"note\": {}{}}}",
         json::esc(&sym),
         json::esc(v.status.as_str()),
         v.obligations_proven,
         v.obligations_checked,
         ce_json,
-        v.note.as_deref().map(json::esc).unwrap_or_else(|| "null".into())
+        v.note.as_deref().map(json::esc).unwrap_or_else(|| "null".into()),
+        advice.map(advice::Advice::fields).unwrap_or_default()
     )
 }
 

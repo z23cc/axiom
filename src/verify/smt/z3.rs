@@ -224,10 +224,41 @@ pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3
                 let vals = parse_z3_get_value(&reply.model_raw, &ob.inspect_exprs);
                 Z3Outcome::Sat(vals)
             }
+            "unknown" if !reply.model_raw.is_empty() => {
+                let reason = reply.model_raw;
+                let limited =
+                    reason.contains("timeout") || reason.contains("max. resource limit exceeded");
+                if limited && script.lines().any(nonlinear_product) {
+                    Z3Outcome::Unknown(format!("nonlinear_solver_timeout: {reason}"))
+                } else {
+                    Z3Outcome::Unknown(reason)
+                }
+            }
             other => Z3Outcome::Unknown(other.to_string()),
         },
         Err(e) => Z3Outcome::Unknown(e),
     }
+}
+
+// Inspect only exhausted queries. Constant scaling is linear.
+fn nonlinear_product(line: &str) -> bool {
+    let mut pending = vec![line];
+    while let Some(term) = pending.pop() {
+        if !term.contains("(* ") {
+            continue;
+        }
+        let Some(inner) = term.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            continue;
+        };
+        let args = stmt::split_smt_args(inner);
+        if let ["*", left, right] = args.as_slice() {
+            if left.parse::<i128>().is_err() && right.parse::<i128>().is_err() {
+                return true;
+            }
+        }
+        pending.extend(args);
+    }
+    false
 }
 
 pub(super) fn parse_z3_get_value(

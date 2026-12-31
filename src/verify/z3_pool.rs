@@ -19,6 +19,7 @@ const SENTINEL: &str = "__AXIOM_Z3_DONE__";
 #[derive(Debug, Clone)]
 pub struct Z3Reply {
     pub status: String,
+    /// Model for sat, solver reason for unknown, empty for unsat.
     pub model_raw: String,
 }
 
@@ -158,18 +159,16 @@ impl Z3Session {
         self.submit(script)?;
         let status = self.statuses(1)?.remove(0);
 
+        let follow_up = match status.as_str() {
+            "sat" => get_value_cmd,
+            "unknown" => Some("(get-info :reason-unknown)"),
+            _ => None,
+        };
         let mut model_raw = String::new();
-        if status == "sat" {
-            if let Some(gv) = get_value_cmd {
-                self.stdin
-                    .write_all(gv.as_bytes())
-                    .map_err(|e| e.to_string())?;
-                self.stdin
-                    .write_all(format!("\n(echo \"{}\")\n", SENTINEL).as_bytes())
-                    .map_err(|e| e.to_string())?;
-                self.stdin.flush().map_err(|e| e.to_string())?;
-                model_raw = self.answer()?.join(" ");
-            }
+        if let Some(command) = follow_up {
+            writeln!(self.stdin, "{command}\n(echo \"{SENTINEL}\")").map_err(|e| e.to_string())?;
+            self.stdin.flush().map_err(|e| e.to_string())?;
+            model_raw = self.answer()?.join(" ");
         }
 
         Ok(Z3Reply { status, model_raw })

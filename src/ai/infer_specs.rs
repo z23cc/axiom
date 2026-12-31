@@ -847,6 +847,86 @@ fn refuted_relation(
     (label.split_once(": ")?.1 == expected).then_some(index)
 }
 
+fn loop_bound(op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<String> {
+    let bound = match op {
+        BinOp::Lt => "<=",
+        BinOp::Gt => ">=",
+        _ => return None,
+    };
+    Some(format!(
+        "{} {bound} {}",
+        fmt::format_expr(lhs),
+        fmt::format_expr(rhs)
+    ))
+}
+
+// Reuse the proposal phase only. Running the full inference pipeline during a check
+// would recursively verify unrelated functions and invalidate incremental costs.
+pub(crate) fn diagnostic_candidates(
+    m: &Module,
+    idx: usize,
+    f: &FnDef,
+    kind: &str,
+) -> Vec<(String, String)> {
+    let mut result = vec![];
+    let mut add = |target: String, text: String, existing: &[Expr]| {
+        if let Some(e) = clause(m, idx, &text) {
+            if !existing.iter().any(|old| same_meaning(old, &e)) {
+                result.push((target, text));
+            }
+        }
+    };
+    if kind == "requires" {
+        let types: Vec<_> = f
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect();
+        let contracts = m
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(g) if !g.requires.is_empty() => Some((
+                    g.name.clone(),
+                    (
+                        g.params.iter().map(|p| p.name.clone()).collect(),
+                        g.requires.clone(),
+                    ),
+                )),
+                _ => None,
+            })
+            .collect();
+        let mut proposed = vec![];
+        collect_safety_requires_in_block(&f.body, &types, &contracts, &mut proposed);
+        proposed.sort();
+        proposed.dedup();
+        for text in proposed {
+            add(f.name.clone(), text, &f.requires);
+        }
+    } else {
+        for (i, stmt) in f.body.stmts.iter().enumerate() {
+            if let Stmt::While {
+                cond: Expr::Binary { op, lhs, rhs, .. },
+                invariants,
+                body,
+                ..
+            } = stmt
+            {
+                let Some(bound) = loop_bound(*op, lhs, rhs) else {
+                    continue;
+                };
+                let target = format!("{}.body.stmts[{i}]", f.name);
+                add(target.clone(), bound, invariants);
+                for text in accumulator_relations(f, lhs, rhs, body, invariants, MAX_LOOP_RELATIONS)
+                {
+                    add(target.clone(), text, invariants);
+                }
+            }
+        }
+    }
+    result
+}
+
 fn infer_while_invariants(
     blk: &mut Block,
     fn_name: &str,
@@ -896,16 +976,9 @@ fn infer_while_invariants(
         else {
             continue;
         };
-        let bound = match op {
-            BinOp::Lt => "<=",
-            BinOp::Gt => ">=",
-            _ => continue,
+        let Some(text) = loop_bound(*op, lhs, rhs) else {
+            continue;
         };
-        let text = format!(
-            "{} {bound} {}",
-            fmt::format_expr(lhs),
-            fmt::format_expr(rhs)
-        );
         if let Some(expr) = clause(m_base, fn_idx, &text) {
             if !invariants.iter().any(|old| same_meaning(old, &expr)) {
                 candidates.push((index, expr, text));
