@@ -557,15 +557,15 @@ impl FullSsaRegCache {
         }
 
         let mut live = vec![0u64; bw];
-        let mut partners = vec![None; ncands];
+        let mut partners = vec![Vec::new(); ncands];
         for &bid in &rpo {
             let bb = &ssa.blocks[bid];
             let base = bid * bw;
             live.copy_from_slice(&live_out[base..base + bw]);
 
-            // Parallel copies must not clobber another live source. A value
-            // defined here and used only by this phi dies on the jump itself.
-            // Exclude just that pair on this edge, never another interference.
+            // The branch is decided before parallel copies run. A source
+            // that dies on this edge can share its destination even if it is
+            // used earlier or on another path. Keep every other interference.
             for &succ in &bb.succs {
                 if !reachable.contains(&succ) {
                     continue;
@@ -574,26 +574,16 @@ impl FullSsaRegCache {
                     let Some(cp) = lookup_cand(phi.id) else {
                         continue;
                     };
-                    let dying = if matches!(bb.term, Terminator::Jump(_)) {
-                        phi.incoming
-                            .iter()
-                            .find(|(pred, _)| *pred == bid)
-                            .and_then(|&(_, v)| {
-                                let src = lookup_cand(v)?;
-                                (src != cp
-                                    && raw_uses.get(&v) == Some(&1)
-                                    && has_b(&defs, base, src)
-                                    && !has_b(&live_in, succ * bw, src)
-                                    && has_b(&live, 0, src))
-                                .then_some(src)
-                            })
-                    } else {
-                        None
-                    };
+                    let dying = phi
+                        .incoming
+                        .iter()
+                        .find(|(pred, _)| *pred == bid)
+                        .and_then(|&(_, v)| lookup_cand(v))
+                        .filter(|&src| src != cp && !has_b(&live_in, succ * bw, src));
                     if let Some(src) = dying {
                         clear_b(&mut live, 0, src);
-                        partners[src] = Some(cp);
-                        partners[cp] = Some(src);
+                        partners[src].push(cp);
+                        partners[cp].push(src);
                     }
                     add_interf_set(&mut adj, cp, &live);
                     if let Some(src) = dying {
@@ -685,8 +675,10 @@ impl FullSsaRegCache {
                 }
             }
             let preferred = partners[ci]
-                .map(|other| assigned_color[other])
-                .filter(|&color| color < budget && !used_colors[color]);
+                .iter()
+                .rev()
+                .map(|&other| assigned_color[other])
+                .find(|&color| color < budget && !used_colors[color]);
             if let Some(color) = preferred.or_else(|| used_colors.iter().position(|&used| !used)) {
                 assigned_color[ci] = color;
                 if color + 1 > colors_used {
@@ -1473,6 +1465,72 @@ fn main() -> u64 {
             .expect("loop counter");
         assert!(latch.insts.iter().any(|inst| inst.id == next));
         assert_eq!(reg(i), reg(next), "{}", ssa.dump());
+    }
+
+    #[test]
+    fn loop_pins_coalesce_split_phis_only_when_the_old_split_dies() {
+        use crate::ssa::Terminator;
+
+        // The call keeps the conditional update from becoming a select.
+        for (step, old_live) in [("1", false), ("saved", true)] {
+            let m = parse_module(&format!(
+                "module pin_split
+                 fn bump(x: u64) -> u64 {{ x +% 1 }}
+                 fn partition(n: u64, pivot: u64) -> u64 {{
+                     let mut i = 0;
+                     let mut split = 1;
+                     while i < n {{
+                         let saved = split;
+                         if i < pivot {{ split = bump(split); }}
+                         i = i +% {step};
+                     }}
+                     split
+                 }}"
+            ))
+            .unwrap();
+            let Item::Fn(f) = &m.items[1] else {
+                unreachable!()
+            };
+            let (ssa, _) = SsaLowering::new(&m).lower_full(f, &mut 0).unwrap();
+            ssa.verify_ssa().unwrap();
+
+            let split = ssa
+                .blocks
+                .iter()
+                .find_map(|bb| match bb.term {
+                    Terminator::Return(Some(v)) => Some(v),
+                    _ => None,
+                })
+                .unwrap();
+            let phis: BTreeMap<_, _> = ssa
+                .blocks
+                .iter()
+                .flat_map(|bb| &bb.phis)
+                .map(|phi| (phi.id, phi))
+                .collect();
+            // The merge forwards split unchanged on the skipped update,
+            // then feeds it back into the loop header.
+            let merged = phis[&split]
+                .incoming
+                .iter()
+                .find_map(|&(_, v)| phis.get(&v))
+                .unwrap_or_else(|| panic!("missing split backedge: {}", ssa.dump()));
+            assert!(merged.incoming.iter().any(|&(_, v)| v == split));
+
+            let words = (0..ssa.next_val).map(|id| (id, 1)).collect();
+            let mut cache = FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
+            cache.configure_function_pins(&ssa, &words, 8);
+            let reg = |id| {
+                cache
+                    .pinned_reg(id)
+                    .unwrap_or_else(|| panic!("unpinned v{id}: {}", ssa.dump()))
+            };
+            if old_live {
+                assert_ne!(reg(split), reg(merged.id), "{}", ssa.dump());
+            } else {
+                assert_eq!(reg(split), reg(merged.id), "{}", ssa.dump());
+            }
+        }
     }
 
     #[test]
