@@ -16,6 +16,7 @@ use crate::opt::ssa::{
 };
 use std::collections::BTreeSet;
 
+mod conditional;
 mod data;
 mod inst;
 mod layout;
@@ -207,6 +208,11 @@ impl Arm64Emitter {
                 branch_patches.push((j_end, sl.end_bb, BranchPatchKind::Uncond));
                 self.simd_loops_vectorized += 1;
                 continue;
+            }
+
+            if let Some(plan) = conditional::plan(ssa, bb, &layout) {
+                self.emit_conditional_prefix(plan, &layout)?;
+                self.simd_loops_vectorized += 1;
             }
 
             if let Some((base, iv, limit, fill)) = crate::backend::vec_stream::full_fill(
