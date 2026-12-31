@@ -557,7 +557,10 @@ impl<'a> Interpreter<'a> {
             {
                 check_map_capacity(&eval_args)?;
                 let map = self.world.new_map();
-                Ok(self.conform(map, &TypeExpr::Named(ty.to_string())))
+                let result = crate::verify::builtins::lookup(ty, method, true)
+                    .map(|op| op.result(ty))
+                    .unwrap_or_else(|| TypeExpr::Named(ty.to_string()));
+                Ok(self.conform(map, &result))
             }
             (ty, "new") if parse_channel_elem_ty(ty).is_some() => {
                 let chan = self.world.new_chan();
