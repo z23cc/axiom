@@ -88,10 +88,94 @@ void *redisCommand(redisContext *ctx, const char *format, ...) {
     return &reply;
 }
 
+static const char *expected;
+static int expected_slot;
+
+static void expect(int connection, const char *name) {
+    CHECK(!expected && !pending);
+    expected_slot = connection;
+    expected = name;
+}
+
+void *redisCommandArgv(redisContext *ctx, int argc, const char **argv, const size_t *argvlen) {
+    CHECK(expected && !pending && slot(ctx) == expected_slot && !ctx->err);
+    int get = !strcmp(expected, "GET");
+    CHECK(argc == (get ? 2 : 1));
+    for (int i = 0; i < argc; i++) {
+        const char *arg = i ? key : expected;
+        CHECK(argv[i] && !strcmp(argv[i], arg));
+        CHECK(!argvlen || argvlen[i] == strlen(arg));
+    }
+    expected = NULL;
+    if (scenario == NO_REPLY) return NULL;
+    if (scenario == SERVER_ERROR) {
+        reply = (redisReply){.type = REDIS_REPLY_ERROR, .str = "ERR rejected", .len = 12};
+    } else if (get && expected_slot == 1) {
+        memcpy(text, "A\0\xff", 3);
+        reply = (redisReply){.type = REDIS_REPLY_STRING, .str = text, .len = 3};
+    } else {
+        reply = (redisReply){.type = REDIS_REPLY_STATUS, .str = get ? "QUEUED" : "OK",
+                             .len = get ? 6 : 2};
+    }
+    pending = 1;
+    return &reply;
+}
+
 void freeReplyObject(void *object) {
     CHECK(object == &reply && pending);
     memset(text, 0, sizeof text);
     pending = 0;
+}
+
+static void transaction_failures(void) {
+    long long get = axredis_prepare("GET", 1);
+    CHECK(get > 0 && axredis_bind(get, 0, key) == 0);
+    int pool = axredis_open(host, 6379, 2);
+    CHECK(pool > 0);
+    expect(0, "MULTI");
+    long long tx = axredis_multi(pool);
+    CHECK(tx > 0 && axredis_close(pool) == -3);
+    expect(0, "GET");
+    CHECK(axredis_queue(tx, get) == 0);
+    // Ordinary commands must skip the pinned connection even after a full rotation.
+    for (int i = 0; i < 2; i++) {
+        expect(1, "GET");
+        long long r = axredis_execute(pool, get);
+        CHECK(r > 0 && axredis_reply_len(r) == 3);
+        CHECK(axredis_reply_byte(r, 1) == 0 && axredis_reply_byte(r, 2) == 255);
+        CHECK(axredis_reply_free(r) == 0);
+    }
+    scenario = SERVER_ERROR;
+    expect(0, "GET");
+    CHECK(axredis_queue(tx, get) == -2);
+    scenario = NORMAL;
+    expect(0, "DISCARD");
+    CHECK(axredis_discard(tx) == 0);
+    CHECK(!expected && !pending && axredis_close(pool) == 0);
+
+    enum { EXECUTE, MULTI, QUEUE, EXEC, DISCARD };
+    for (int failure = EXECUTE; failure <= DISCARD; failure++) {
+        pool = axredis_open(host, 6379, 1);
+        CHECK(pool > 0);
+        if (failure >= QUEUE) {
+            expect(0, "MULTI");
+            tx = axredis_multi(pool);
+            CHECK(tx > 0 && axredis_execute(pool, get) == -3 && axredis_multi(pool) == -3);
+        }
+        scenario = NO_REPLY;
+        switch (failure) {
+            case EXECUTE: expect(0, "GET"); CHECK(axredis_execute(pool, get) == -2); break;
+            case MULTI: expect(0, "MULTI"); CHECK(axredis_multi(pool) == -2); break;
+            case QUEUE: expect(0, "GET"); CHECK(axredis_queue(tx, get) == -2); break;
+            case EXEC: expect(0, "EXEC"); CHECK(axredis_exec(tx) == -2); break;
+            case DISCARD: expect(0, "DISCARD"); CHECK(axredis_discard(tx) == -2); break;
+        }
+        scenario = NORMAL;
+        CHECK(!expected && !pending);
+        if (failure >= QUEUE) CHECK(axredis_exec(tx) == -1 && axredis_discard(tx) == -1);
+        CHECK(axredis_execute(pool, get) == -1 && axredis_close(pool) == 0);
+    }
+    CHECK(axredis_command_free(get) == 0 && connects == frees);
 }
 
 int main(void) {
@@ -136,5 +220,6 @@ int main(void) {
     CHECK(axredis_del(pool, key) == -1 && axredis_close(pool) == -1);
     CHECK(axredis_get(next, key) == -4);
     CHECK(axredis_close(next) == 0 && frees == connects && !pending);
+    transaction_failures();
     return EXIT_SUCCESS;
 }
