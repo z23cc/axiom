@@ -109,7 +109,7 @@ impl Checker<'_> {
         f.uses.iter().map(by).collect()
     }
 
-    pub(super) fn record_scalar_leaf(&mut self, f: &FnDef) {
+    pub(super) fn record_pure_scalar(&mut self, f: &FnDef) {
         self.performed.insert(place_of(f), Performs::new());
     }
 

@@ -548,8 +548,8 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                         );
                     }
                 }
-                if previous.is_some_and(|old| scalar::reusable(old, index, f)) {
-                    checker.record_scalar_leaf(f);
+                if previous.is_some_and(|old| scalar::reusable(old, index, f, &checker.fns)) {
+                    checker.record_pure_scalar(f);
                 } else {
                     checker.check_fn(f);
                 }
