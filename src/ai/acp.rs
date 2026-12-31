@@ -79,6 +79,23 @@ pub(crate) struct Verification {
 }
 
 impl Verification {
+    pub(crate) fn incremental(
+        db: &mut crate::incremental::IncrementalDb,
+        m: &Module,
+    ) -> (Self, usize, usize, usize) {
+        let inc = db.check_incremental(m);
+        let verification = Self {
+            tier0: inc.tier0,
+            tier1: inc.verifications,
+        };
+        (
+            verification,
+            inc.cache_hits,
+            inc.z3_invocations,
+            inc.early_cutoffs,
+        )
+    }
+
     pub(crate) fn check(m: &Module) -> Self {
         let tier0 = check_module(m);
         let tier1 = if !tier0.has_errors() {
@@ -113,21 +130,8 @@ pub fn analyze_module_incremental(
     db: &mut crate::incremental::IncrementalDb,
     m: &Module,
 ) -> (FullCheckReport, usize, usize, usize) {
-    let csg = SemanticGraph::build(m);
-    let inc = db.check_incremental(m);
-    let report = FullCheckReport {
-        module_name: m.name.clone(),
-        csg,
-        tier0: inc.tier0,
-        tier1: inc.verifications,
-        origins: Origins::default(),
-    };
-    (
-        report,
-        inc.cache_hits,
-        inc.z3_invocations,
-        inc.early_cutoffs,
-    )
+    let (verification, hits, calls, cutoffs) = Verification::incremental(db, m);
+    (verification.into_report(m), hits, calls, cutoffs)
 }
 
 /// Persistent disk-backed CSG Z3 analysis (reuses `.axiom/proof_cache.tsv` across CLI runs).

@@ -75,7 +75,11 @@ pub(crate) fn proven_in(m: &Module, report: &FullCheckReport, modules: &BTreeSet
 
 /// The errors of Tier 0, without the warnings.
 pub(crate) fn error_count(report: &FullCheckReport) -> usize {
-    let diagnostics = report.tier0.diagnostics.iter();
+    tier0_errors(&report.tier0)
+}
+
+pub(super) fn tier0_errors(check: &crate::check::CheckResult) -> usize {
+    let diagnostics = check.diagnostics.iter();
     diagnostics.filter(|d| d.severity == "ERROR").count()
 }
 

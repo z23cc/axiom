@@ -2,7 +2,7 @@ use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{self, EditScope};
 use crate::ai::program::{LinkedProgram, Program, SessionProgram};
 use crate::ast::*;
-use crate::check::check_module;
+use crate::check::{check_module, CheckResult};
 use crate::fmt;
 use crate::incremental::IncrementalDb;
 use crate::json;
@@ -69,7 +69,14 @@ pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOu
     let Validation {
         axioms_preserved,
         rejection,
-    } = validate(&orig, &patched, &report, fill, EditScope::Entry);
+    } = validate(
+        &orig,
+        &patched,
+        &report.tier0,
+        &report.tier1,
+        fill,
+        EditScope::Entry,
+    );
     let committed = rejection.is_none();
     let verification = patched.verification(&report, &fn_name).cloned();
     let summary = if let Some(reason) = rejection {
@@ -108,11 +115,12 @@ pub(super) fn validate_graph(
     fill: bool,
     declarations: bool,
 ) -> Result<usize, String> {
-    let (report, hits, _, _) = acp::analyze_module_incremental(cache, after.whole());
+    let (report, hits, _, _) = acp::Verification::incremental(cache, after.whole());
     validate(
         before,
         after,
-        &report,
+        &report.tier0,
+        &report.tier1,
         fill,
         if declarations {
             EditScope::Declarations
@@ -132,29 +140,27 @@ struct Validation {
 fn validate(
     before: &impl LinkedProgram,
     after: &impl LinkedProgram,
-    report: &FullCheckReport,
+    tier0: &CheckResult,
+    tier1: &[FnVerification],
     fill: bool,
     scope: EditScope,
 ) -> Validation {
     let changed = evidence::changed_promise(before, after, scope);
     let axioms_preserved = changed.is_none();
-    let rejection = if report.tier0.has_errors() {
+    let rejection = if tier0.has_errors() {
         Some(format!(
             "{} Tier 0 safety error(s)",
-            evidence::error_count(report)
+            evidence::tier0_errors(tier0)
         ))
     } else if let Some(name) = changed {
         let name = before.own_name(&name).unwrap_or(&name);
         Some(format!(
             "the signature or contract of `{name}` has changed, or a contract that calls `{name}` now means something else"
         ))
-    } else if invalid_holes(before.whole(), after.whole(), report, fill) {
+    } else if invalid_holes(before.whole(), after.whole(), tier0, fill) {
         Some("the patch adds a hole".into())
-    } else if report
-        .tier1
-        .iter()
-        .any(|v| v.status == VerifyStatus::ProofFailed)
-        || newly_blocked(before.whole(), after.whole(), report).is_some()
+    } else if tier1.iter().any(|v| v.status == VerifyStatus::ProofFailed)
+        || newly_blocked(before.whole(), after.whole(), tier1).is_some()
     {
         Some("Tier 1 Z3 proof failed or is missing".into())
     } else {
@@ -182,8 +188,8 @@ fn body_holes(module: &Module) -> BTreeMap<(&str, Option<&str>), usize> {
     counts
 }
 
-fn invalid_holes(before: &Module, after: &Module, report: &FullCheckReport, fill: bool) -> bool {
-    let new = &report.tier0.holes;
+fn invalid_holes(before: &Module, after: &Module, tier0: &CheckResult, fill: bool) -> bool {
+    let new = &tier0.holes;
     let after = body_holes(after);
     // Both multisets must be empty: the checker and syntax distinguish
     // anonymous holes differently. A fill must still prove a strict decrease.
@@ -216,12 +222,12 @@ fn invalid_holes(before: &Module, after: &Module, report: &FullCheckReport, fill
 }
 
 /// A function without the proof that it needs, if the patch has changed it or it had the proof.
-fn newly_blocked(old: &Module, new: &Module, report: &FullCheckReport) -> Option<String> {
-    let blocked = |report: &FullCheckReport| -> Vec<String> {
-        let blocked = report.tier1.iter().filter(|v| v.status.blocks_codegen());
+fn newly_blocked(old: &Module, new: &Module, tier1: &[FnVerification]) -> Option<String> {
+    let blocked = |results: &[FnVerification]| -> Vec<String> {
+        let blocked = results.iter().filter(|v| v.status.blocks_codegen());
         blocked.map(|v| v.fn_name.clone()).collect()
     };
-    let mut now = blocked(report);
+    let mut now = blocked(tier1);
     let kept = |name: &String| {
         let same = |a: &Item| old.items.iter().any(|b| fmt::same_meaning(a, b));
         let functions = new.items.iter();
@@ -234,9 +240,9 @@ fn newly_blocked(old: &Module, new: &Module, report: &FullCheckReport) -> Option
     if now.is_empty() {
         return None;
     }
-    let before = acp::analyze_module(old);
+    let before = acp::Verification::check(old);
     // An error stops the proofs, so nobody knows what they would have said.
-    let known = blocked(&before);
+    let known = blocked(&before.tier1);
     now.into_iter()
         .find(|name| !before.tier0.has_errors() && !known.contains(name))
 }

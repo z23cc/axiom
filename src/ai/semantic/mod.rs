@@ -199,7 +199,7 @@ impl Workspace {
     fn open(snapshot: Snapshot) -> Result<Self, String> {
         let mut cache = IncrementalDb::new();
         let loaded = SessionProgram::load(snapshot.entry(), snapshot.files(), None)?;
-        let (report, ..) = crate::acp::analyze_module_incremental(&mut cache, loaded.whole());
+        let (report, ..) = crate::acp::Verification::incremental(&mut cache, loaded.whole());
         if !report.allows_codegen() {
             return Err("initial module failed verification".into());
         }
