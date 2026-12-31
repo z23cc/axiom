@@ -185,6 +185,7 @@ pub fn run() {
             ("mcp", _) => acp::run_mcp_stdio_server(),
             ("lsp", _) => lsp::run_lsp_stdio_server(),
             (_, Some("mcp")) => acp::run_mcp_worker(),
+            (_, Some("audit-diff")) => acp::run_audit_diff_worker(),
             (_, Some("daemon")) => crate::daemon::run_worker(args.get(5).map(Path::new)),
             (_, Some("studio")) => studio::run_worker(),
             _ => Err(std::io::Error::other("only a server starts a worker")),

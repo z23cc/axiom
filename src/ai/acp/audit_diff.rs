@@ -11,7 +11,7 @@
 
 use super::analyze_module;
 use crate::ast::*;
-use crate::backend::worker::program_starts;
+use crate::backend::worker::{self, Running, Worker};
 use crate::fmt::{self, same_meaning};
 use crate::frontend::fn_key::visit_strings;
 use crate::frontend::namespaces::{is_private, item_name, merge_namespaced_modules_with_aliases};
@@ -1099,10 +1099,11 @@ fn run_main(m: &Module, times: usize) -> Result<Run, String> {
     let live = || unsafe { crate::backend::jit_rt::axiom_mem_live_allocs() } as i64;
     let run = || -> Result<Run, String> {
         let before = live();
-        program_starts();
         let mut all_us = Vec::with_capacity(times);
         for _ in 0..times {
+            let running = Running::start();
             let result = crate::backend::codegen_x86_64::jit_run_native(&concrete);
+            drop(running);
             all_us.push((result.map_err(|e| e.to_string())?.exec_ns / 1000) as u64);
         }
         all_us.sort_unstable();
@@ -1259,6 +1260,59 @@ pub fn audit_diff_paths(
     Ok(audit_diff_workspaces(&old_ws, &new_ws, skipped, checks))
 }
 
+/// Whether the new version passes and what `axiom audit-diff` prints, for the arguments after the
+/// name of the command. A measurement runs both programs, so a worker does it: there a program has
+/// limits.
+pub fn audit_diff_command(args: &[String]) -> Result<(bool, String), String> {
+    if !args.iter().any(|a| a == "--mem" || a == "--perf") {
+        return audit_diff_text(args);
+    }
+    let mut worker = Worker::new(vec!["audit-diff".into()]);
+    let outcome = worker.ask(&json::str_array(args), None);
+    eprint!("{}", outcome.output);
+    let reply = json::parse(&outcome.result?).ok_or("the worker gave no answer")?;
+    let text = |key| reply.get(key).and_then(json::Value::as_str);
+    match text("printed") {
+        Some(printed) => Ok((
+            reply.get("passed") == Some(&json::Value::Bool(true)),
+            printed.into(),
+        )),
+        None => Err(text("error").unwrap_or("the worker gave no answer").into()),
+    }
+}
+
+fn audit_diff_text(args: &[String]) -> Result<(bool, String), String> {
+    let has = |flag| args.iter().any(|a| a == flag);
+    let [old, new, ..] = args else {
+        return Err("two versions are needed".into());
+    };
+    let (mem, perf, strength) = (has("--mem"), has("--perf"), has("--strength"));
+    let report = audit_diff_paths(Path::new(old), Path::new(new), mem, perf, strength)?;
+    let printed = match has("--json") {
+        true => render_audit_diff_json(&report) + "\n",
+        false => render_audit_diff_human(&report),
+    };
+    Ok((report.passed, printed))
+}
+
+/// The process that `audit_diff_command` starts.
+pub fn run_audit_diff_worker() -> io::Result<()> {
+    worker::serve(|args| {
+        let args = json::parse(args).unwrap_or(json::Value::Null);
+        let args = args.as_array().unwrap_or_default().iter();
+        let args: Vec<String> = args.filter_map(|a| Some(a.as_str()?.into())).collect();
+        match audit_diff_text(&args) {
+            Ok((passed, printed)) => {
+                format!(
+                    "{{\"passed\":{passed},\"printed\":{}}}",
+                    json::esc(&printed)
+                )
+            }
+            Err(e) => format!("{{\"error\":{}}}", json::esc(&e)),
+        }
+    })
+}
+
 /// The files in the folder `old` that no import of the entry reaches, and that are not the same in
 /// `new`. Nothing else looks at what they promise.
 fn skipped_files(
@@ -1381,10 +1435,15 @@ fn audit_diff_workspaces(
         }
     }
 
+    let tier1_failed = count(VerifyStatus::ProofFailed);
+    // A program does what it says when it runs, so a version that is refused must not run.
+    let is_refused = !violations.is_empty() || !proof_regressions.is_empty() || tier1_failed > 0;
     let runnable = if old_rep.tier0.has_errors() {
         Err("the old version has Tier 0 errors".to_string())
     } else if new_rep.tier0.has_errors() {
         Err("the new version has Tier 0 errors".to_string())
+    } else if is_refused {
+        Err("the new version is refused without a measurement".to_string())
     } else {
         Ok(())
     };
@@ -1398,13 +1457,10 @@ fn audit_diff_workspaces(
             Err(reason) => (Gate::NotMeasured(reason), Vec::new()),
         }
     };
-    // The last work of the request: once a program has started, a worker has only the time that
-    // is left for programs.
     let (mem_status, mem_regressions) =
         gate(check_mem, &|| measure_memory(old_mod, new_mod, &comparison));
     let (perf_status, perf_regressions) = gate(check_perf, &|| measure_speed(old_mod, new_mod));
 
-    let tier1_failed = count(VerifyStatus::ProofFailed);
     let passed = violations.is_empty()
         && proof_regressions.is_empty()
         && mem_status.is_open()

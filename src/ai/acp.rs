@@ -5,8 +5,9 @@ mod proof;
 pub(crate) mod tools;
 
 pub use audit_diff::{
-    audit_diff_modules, audit_diff_modules_with_opts, audit_diff_paths, audit_diff_with_strength,
-    render_audit_diff_human, render_audit_diff_json, AuditDiffReport, AxiomViolation, Gate,
+    audit_diff_command, audit_diff_modules, audit_diff_modules_with_opts, audit_diff_paths,
+    audit_diff_with_strength, render_audit_diff_human, render_audit_diff_json,
+    run_audit_diff_worker, AuditDiffReport, AxiomViolation, Gate,
 };
 
 use crate::ast::*;

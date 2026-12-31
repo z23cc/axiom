@@ -754,6 +754,31 @@ fn main() -> u64 uses { Console } { Console.print(\"hello\", 1); 1 }
         }
     }
 
+    #[test]
+    fn an_endless_program_ends_at_its_limit_and_does_not_run_after_a_violation() {
+        const ENDS: &str = "module m\nfn main() -> u64 { 0 }\n";
+        const ENDS_WITH_PUB: &str = "module m\npub fn f() -> u64 { 1 }\nfn main() -> u64 { 0 }\n";
+        const ENDLESS: &str = "module m\nfn main() -> u64 { while true { } 0 }\n";
+        for flag in ["--mem", "--perf"] {
+            let compare = |old: &str| {
+                let versions = Versions::new(&[("main.ax", old)], &[("main.ax", ENDLESS)]);
+                let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
+                command.args(["audit-diff", "old/main.ax", "new/main.ax", "--json", flag]);
+                let (status, out, err) = process::run(command, &versions.0);
+                (status.code(), out, err)
+            };
+            let (code, out, err) = compare(ENDS);
+            assert_eq!(code, Some(1), "{flag}: {out}{err}");
+            assert!(err.contains("the program was stopped"), "{flag}: {err}");
+
+            let (code, out, err) = compare(ENDS_WITH_PUB);
+            assert_eq!(code, Some(2), "{flag}: {out}{err}");
+            let report: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(found(&report), [json!(["f", "PUBLIC_FN_REMOVED"])]);
+            assert!(out.contains("NOT_MEASURED: the new version is refused"));
+        }
+    }
+
     /// Ends with this value.
     struct Server(Child);
 

@@ -62,7 +62,7 @@ axiom audit-diff old_checkout/ new_checkout/ --mem --perf
 - Any change of a type, table, effect, extern, trait, test, import, visibility or signature is a violation. An import also changes when it loads another module. So are a new capability, a stricter `requires`, a weaker `ensures`, an added `declassify` or `sanitize`, a removed assertion or loop invariant, and a `Drop` that comes or goes. New private helpers and new public functions without new capabilities pass, and so does the removal of a private item that is not a table.
 - A changed body passes and is listed in `fns_body_changed`, unless a condition depends on it. A `requires`, `ensures`, `decreases`, loop invariant or refinement that reaches the changed definition gives `CONTRACT_HELPER_CHANGED`, although its own text is the same.
 - In a directory, only the entry and its imports are compared. Another `.ax` file that changed or is gone gives `FILE_NOT_COMPARED`: compare it on its own.
-- `--mem` and `--perf` fail when the measurement could not take place. `mem_status` and `perf_status` say why. `--perf` needs a `main()` without parameters in both versions.
+- `--mem` and `--perf` fail when the measurement could not take place. `mem_status` and `perf_status` say why. `--perf` needs a `main()` without parameters in both versions. Both flags run `main()` of both versions with its real effects, but not when the comparison already refuses the new version. A run of `main()` that takes more than 3 seconds is stopped, and the command ends with an error.
 
 ### Inspect contract strength
 

@@ -198,23 +198,10 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("usage: axiom audit-diff <old.ax|dir> <new.ax|dir> [--mem] [--perf] [--strength] [--json]");
                 process::exit(1);
             }
-            let check_mem = args.iter().any(|a| a == "--mem");
-            let check_perf = args.iter().any(|a| a == "--perf");
-            let check_strength = args.iter().any(|a| a == "--strength");
-            match acp::audit_diff_paths(
-                Path::new(&args[2]),
-                Path::new(&args[3]),
-                check_mem,
-                check_perf,
-                check_strength,
-            ) {
-                Ok(rep) => {
-                    if json_flag {
-                        println!("{}", acp::render_audit_diff_json(&rep));
-                    } else {
-                        print!("{}", acp::render_audit_diff_human(&rep));
-                    }
-                    if !rep.passed {
+            match acp::audit_diff_command(&args[2..]) {
+                Ok((passed, printed)) => {
+                    print!("{printed}");
+                    if !passed {
                         process::exit(2);
                     }
                 }
