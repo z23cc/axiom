@@ -64,6 +64,39 @@ fn generic_fixed_array_parameter_infers_the_element_type() {
 }
 
 #[test]
+fn generic_fixed_array_infers_if_argument() {
+    assert_array_result(PICK, "pick(if true { [3,4] } else { [4,5] }, 0)", &[], 3);
+}
+
+#[test]
+fn generic_fixed_array_infers_nested_branches_with_local_repetition() {
+    let choose = r#"fn choose(n: u64) -> u64 {
+    pick(if n == 0 {
+        let x = n + 3;
+        [x; 2]
+    } else {
+        if n == 1 { [4, 5] } else { [n; 2] }
+    }, 1)
+}"#;
+    assert_array_result(
+        &format!("{PICK}\n{choose}"),
+        "choose(0) * 100 + choose(1) * 10 + choose(2)",
+        &[],
+        352,
+    );
+}
+
+#[test]
+fn generic_fixed_array_infers_match_argument() {
+    assert_array_result(
+        PICK,
+        "if pick(match Some(6) { Some(x) => [false, x == 6], None => [false; 2] }, 1) { 7 } else { 0 }",
+        &[],
+        7,
+    );
+}
+
+#[test]
 fn generic_fixed_array_literal_infers_the_loop_variable_type() {
     let wrap = r#"fn wrap<T>(a: Vec<T>, d: T) -> T {
     for x in a { return pick([x, x], 1); }
@@ -78,6 +111,11 @@ fn generic_fixed_array_arguments_require_consistent_types_and_length() {
         ("[1, false]", "[TYPE_MISMATCH]"),
         ("[true, false]", "[RETURN_TYPE_MISMATCH]"),
         ("[1, 2, 3]", "array length"),
+        ("if true { [1, 2] } else { [3; 3] }", "array length"),
+        (
+            "if true { [1, 2] } else { [true, false] }",
+            "[TYPE_MISMATCH]",
+        ),
     ] {
         let source = format!("module main\n{PICK}\nfn main() -> u64 {{ pick({argument}, 1) }}");
         check_rejects(&source, error);
