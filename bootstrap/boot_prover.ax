@@ -1,0 +1,548 @@
+module boot_prover
+
+import boot_state;
+import boot_subset;
+import boot_diagnostics;
+import boot_checker;
+
+// ============================================================================
+// SECTION 7: Z3 SMT-LIB2 CONTRACT PROVER
+//
+// For a function with `ensures`, one formula says: on each path from `requires`, each operation is
+// defined and in range, each call has the `requires` of its callee, and the result has `ensures`.
+// A called function is known only by its contract. A variable is `s` and its slot, and a new value
+// shadows it with `let`, so the text after a statement nests in it.
+// ============================================================================
+
+fn smt_operator(op: u64) -> str {
+    if op == 40 {
+        return "(+ ";
+    }
+    if op == 41 {
+        return "(- ";
+    }
+    if op == 42 {
+        return "(* ";
+    }
+    if op == 43 {
+        return "(div ";
+    }
+    if op == 44 {
+        return "(mod ";
+    }
+    if op == 60 {
+        return "(= ";
+    }
+    if op == 61 {
+        return "(distinct ";
+    }
+    if op == 62 {
+        return "(< ";
+    }
+    if op == 63 {
+        return "(<= ";
+    }
+    if op == 64 {
+        return "(> ";
+    }
+    if op == 65 {
+        return "(>= ";
+    }
+    if op == 70 {
+        return "(and ";
+    }
+    "(or "
+}
+
+fn smt_term(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        Out.u64(AstNodes[nid].a);
+    } else if k == 9 {
+        if AstNodes[nid].a == 1 {
+            Out.str("true");
+        } else {
+            Out.str("false");
+        }
+    } else if k == 2 {
+        Out.str("s");
+        Out.u64(AstNodes[nid].e);
+    } else if k == 4 {
+        Out.str("c");
+        Out.u64(nid);
+    } else if k == 6 {
+        Out.str("(not ");
+        smt_term(AstNodes[nid].a);
+        Out.str(")");
+    } else if k == 3 {
+        Out.str(smt_operator(AstNodes[nid].a));
+        smt_term(AstNodes[nid].b);
+        Out.str(" ");
+        smt_term(AstNodes[nid].c);
+        Out.str(")");
+    } else {
+        refuse_node(nid);
+    }
+}
+
+fn smt_guard(guard: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Guards, Io, Out, Console }
+{
+    Out.str("(=> (and true");
+    let mut g = guard;
+    while g != 0 {
+        if Guards[g].holds {
+            Out.str(" ");
+            smt_term(Guards[g].node_id);
+        } else {
+            Out.str(" (not ");
+            smt_term(Guards[g].node_id);
+            Out.str(")");
+        }
+        g = Guards[g].next;
+    }
+    Out.str(") ");
+}
+
+// The conditions `head` of function `fi`, with its parameters bound to the arguments of the call.
+fn smt_contract(call: u64, fi: u64, head: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let mut arg = AstNodes[call].b;
+    let has_result = Fns[fi].ret == 2 || Fns[fi].ret == 3;
+    if arg != 0 || has_result {
+        Out.str("(let (");
+        let mut slot: u64 = 0;
+        while arg != 0 {
+            Out.str("(s");
+            Out.u64(slot);
+            Out.str(" ");
+            smt_term(ListItems[arg].node_id);
+            Out.str(")");
+            slot += 1;
+            arg = ListItems[arg].next;
+        }
+        if has_result {
+            Out.str("(s");
+            Out.u64(result_slot(fi));
+            Out.str(" c");
+            Out.u64(call);
+            Out.str(")");
+        }
+        Out.str(") ");
+    }
+    smt_conditions(head);
+    if AstNodes[call].b != 0 || has_result {
+        Out.str(")");
+    }
+}
+
+// Each condition is defined and holds. A contract has no calls, so `vc_open` promises nothing here.
+fn smt_conditions(head: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let mut opened: u64 = 0;
+    let mut cur = head;
+    while cur != 0 {
+        opened += vc_open(ListItems[cur].node_id, 0) + 1;
+        Out.str("(and ");
+        smt_term(ListItems[cur].node_id);
+        Out.str(" ");
+        cur = ListItems[cur].next;
+    }
+    Out.str("true");
+    close_parens(opened);
+}
+
+// Opens what must hold to evaluate the expression, and what its calls promise. Returns the number
+// of parentheses that the caller closes after the text that depends on it.
+fn vc_open(nid: u64, guard: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 6 {
+        return vc_open(AstNodes[nid].a, guard);
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        let lhs = AstNodes[nid].b;
+        let rhs = AstNodes[nid].c;
+        let mut opened = vc_open(lhs, guard);
+        if op == 70 || op == 71 {
+            let inner = Guards.len();
+            let _g = Guards.insert(lhs, op == 70, guard);
+            return opened + vc_open(rhs, inner);
+        }
+        opened += vc_open(rhs, guard);
+        if op > 44 {
+            return opened;
+        }
+        Out.str("(and ");
+        smt_guard(guard);
+        if op == 40 || op == 42 {
+            Out.str("(<= ");
+            smt_term(nid);
+            Out.str(" 18446744073709551615)");
+        } else if op == 41 {
+            Out.str("(>= ");
+            smt_term(nid);
+            Out.str(" 0)");
+        } else {
+            Out.str("(distinct ");
+            smt_term(rhs);
+            Out.str(" 0)");
+        }
+        Out.str(") ");
+        return opened + 1;
+    }
+    if k != 4 {
+        return 0;
+    }
+    let mut opened: u64 = 0;
+    let mut arg = AstNodes[nid].b;
+    while arg != 0 {
+        opened += vc_open(ListItems[arg].node_id, guard);
+        arg = ListItems[arg].next;
+    }
+    let fi = AstNodes[nid].e;
+    Out.str("(and ");
+    smt_guard(guard);
+    smt_contract(nid, fi, Fns[fi].req_head);
+    Out.str(") (=> ");
+    smt_guard(guard);
+    smt_contract(nid, fi, Fns[fi].ens_head);
+    Out.str(") ");
+    opened + 2
+}
+
+fn close_parens(n: u64)
+    uses { Out }
+{
+    let mut i: u64 = 0;
+    while i < n {
+        Out.str(")");
+        i += 1;
+    }
+}
+
+fn vc_result(fi: u64, value: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Io, Out, Console }
+{
+    if value == 0 {
+        smt_conditions(Fns[fi].ens_head);
+        return;
+    }
+    let mut opened = vc_open(value, 0);
+    if AstNodes[value].ty != 1 {
+        Out.str("(let ((s");
+        Out.u64(result_slot(fi));
+        Out.str(" ");
+        smt_term(value);
+        Out.str(")) ");
+        opened += 1;
+    }
+    smt_conditions(Fns[fi].ens_head);
+    close_parens(opened);
+}
+
+// The formula for the statements from `cur`, the result `tail` of their block, and then `cont`.
+fn vc_stmts(fi: u64, cur: u64, tail: u64, cont: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
+{
+    State[0].depth += 1;
+    if State[0].depth > 1000 || Out.len() > 4000000 {
+        unproven(fi, ": the function has too many statements or paths");
+    }
+    vc_next(fi, cur, tail, cont);
+    State[0].depth -= 1;
+}
+
+fn vc_next(fi: u64, cur: u64, tail: u64, cont: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, Guards, Conts, Io, Out, Console }
+{
+    if cur == 0 {
+        if cont == 0 {
+            vc_result(fi, tail);
+            return;
+        }
+        let mut opened: u64 = 0;
+        if tail != 0 {
+            opened = vc_open(tail, 0);
+        }
+        vc_stmts(fi, Conts[cont].cur, Conts[cont].tail, Conts[cont].next);
+        close_parens(opened);
+        return;
+    }
+    let nid = ListItems[cur].node_id;
+    let next = ListItems[cur].next;
+    let k = AstNodes[nid].kind;
+    if k == 12 {
+        vc_result(fi, AstNodes[nid].a);
+    } else if k == 10 || k == 11 {
+        let value = AstNodes[nid].c;
+        let opened = vc_open(value, 0);
+        Out.str("(let ((s");
+        Out.u64(AstNodes[nid].e);
+        Out.str(" ");
+        smt_term(value);
+        Out.str(")) ");
+        vc_stmts(fi, next, tail, cont);
+        close_parens(opened + 1);
+    } else if k == 15 {
+        let opened = vc_open(AstNodes[nid].a, 0);
+        vc_stmts(fi, next, tail, cont);
+        close_parens(opened);
+    } else if k == 13 {
+        let cond = AstNodes[nid].a;
+        let opened = vc_open(cond, 0);
+        Out.str("(ite ");
+        smt_term(cond);
+        Out.str(" ");
+        let after = Conts.len();
+        let _c = Conts.insert(next, tail, cont);
+        vc_stmts(fi, AstNodes[AstNodes[nid].b].a, AstNodes[AstNodes[nid].b].b, after);
+        Out.str(" ");
+        if AstNodes[nid].c != 0 {
+            vc_stmts(fi, AstNodes[AstNodes[nid].c].a, AstNodes[AstNodes[nid].c].b, after);
+        } else {
+            vc_stmts(fi, next, tail, cont);
+        }
+        close_parens(opened + 1);
+    } else {
+        refuse_node(nid);
+    }
+}
+
+fn unproven(fi: u64, reason: str)
+    uses { State, LoadedMods, Tokens, Fns, Io, Out, Console }
+{
+    refuse_name(Fns[fi].name_tok, "UNPROVEN ", reason);
+}
+
+fn declare_const(name: str, id: u64, ty: u64)
+    uses { Out }
+{
+    Out.str("(declare-const ");
+    Out.str(name);
+    Out.u64(id);
+    if ty == 3 {
+        Out.str(" Bool)\n");
+        return;
+    }
+    Out.str(" Int)\n(assert (<= 0 ");
+    Out.str(name);
+    Out.u64(id);
+    Out.str(" 18446744073709551615))\n");
+}
+
+// Ends with UNPROVEN if the function has a node without a meaning for the prover. Returns true if
+// it calls another function. A proof is good only if each callee has a result, so each needs a
+// proof too, also without `ensures`.
+fn check_provable(fi: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Io, Out, Console }
+{
+    let mut calls = false;
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        let k = AstNodes[nid].kind;
+        let row = construct_of(k);
+        if row == Constructs.len() || !Constructs[row].proof {
+            Out.reset();
+            Out.str(": the self-hosted prover cannot use ");
+            Out.str(Constructs[row].what);
+            unproven(fi, Out.snapshot());
+        }
+        if k == 2 && AstNodes[nid].ty != 2 && AstNodes[nid].ty != 3 {
+            unproven(fi, ": the self-hosted prover knows only u64 and bool variables");
+        }
+        if k == 4 {
+            calls = true;
+            let callee = AstNodes[nid].e;
+            if Fns[callee].uses_head != 0 || Fns[callee].ret == 4 {
+                unproven(fi, ": it calls a function with effects or with a str result");
+            }
+            if Fns[callee].proof == 0 {
+                Fns[callee].proof = 1;
+            }
+        }
+        nid += 1;
+    }
+    calls
+}
+
+// Starts a formula with the parameters, the results of calls and `requires`.
+fn smt_header(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    Guards.clear();
+    let _g0 = Guards.insert(0, true, 0);
+    Out.reset();
+    Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
+    let mut p = Fns[fi].param_head;
+    let mut slot: u64 = 0;
+    while p != 0 {
+        if Params[p].ty != 4 {
+            declare_const("s", slot, Params[p].ty);
+        }
+        slot += 1;
+        p = Params[p].next;
+    }
+    let mut nid = Fns[fi].first_node;
+    while nid < Fns[fi].last_node {
+        if AstNodes[nid].kind == 4 && AstNodes[nid].ty != 1 {
+            declare_const("c", nid, AstNodes[nid].ty);
+        }
+        nid += 1;
+    }
+    Out.str("(assert ");
+    smt_conditions(Fns[fi].req_head);
+    Out.str(")\n");
+}
+
+// Ends the compiler if no input has `requires`. Returns false without an answer from Z3.
+fn has_input(fi: u64) -> bool
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    smt_header(fi);
+    Out.str("(check-sat)\n");
+    let answer = Io.check_z3_buf();
+    if answer == 0 {
+        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (no input satisfies `requires`) for ", "");
+    }
+    answer == 1
+}
+
+// True if the prover can read the expression.
+fn is_term(nid: u64) -> bool
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 3 {
+        return is_term(AstNodes[nid].b) && is_term(AstNodes[nid].c);
+    }
+    if k == 6 {
+        return is_term(AstNodes[nid].a);
+    }
+    k == 1 || k == 9 || (k == 2 && (AstNodes[nid].ty == 2 || AstNodes[nid].ty == 3))
+}
+
+// 0 proven, 1 a counterexample, 2 no answer.
+fn solve(fi: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
+    if Fns[fi].req_head != 0 && !has_input(fi) {
+        return 2;
+    }
+    Conts.clear();
+    let _c0 = Conts.insert(0, 0, 0);
+    smt_header(fi);
+    Out.str("(assert (not ");
+    let body = Fns[fi].body;
+    vc_stmts(fi, AstNodes[body].a, AstNodes[body].b, 0);
+    Out.str("))\n(check-sat)\n");
+    Io.check_z3_buf()
+}
+
+fn prove(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
+    let calls = check_provable(fi);
+    let answer = solve(fi);
+    if answer == 1 && !calls {
+        refuse_name(Fns[fi].name_tok, "Stage-2 Z3 Proof FAILED (counterexample found) for ", "");
+    } else if answer == 1 {
+        unproven(fi, ": the contracts of the functions that it calls do not imply it");
+    } else if answer != 0 {
+        unproven(fi, ": no answer from Z3 (not installed, unknown or out of time)");
+    }
+}
+
+// Proves each function with `ensures` and all that it calls. Returns the number of those with
+// `ensures`. One without a proof ends the compiler. `proof` is 1 for a function that needs a
+// proof and 2 for one that has it.
+fn prove_all() -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Conts, Io, Out, Console }
+{
+    let mut proven: u64 = 0;
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        if Fns[fi].ens_head != 0 {
+            Fns[fi].proof = 1;
+            proven += 1;
+        }
+        fi += 1;
+    }
+    let mut found = proven > 0;
+    while found {
+        found = false;
+        fi = 0;
+        while fi < Fns.len() {
+            if Fns[fi].proof == 1 {
+                Fns[fi].proof = 2;
+                prove(fi);
+                found = true;
+            }
+            fi += 1;
+        }
+    }
+    check_inputs();
+    proven
+}
+
+// The other functions have no proof, but a `requires` that nothing satisfies is an error in each.
+fn check_inputs()
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Params, Fns, Guards, Io, Out, Console }
+{
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        if Fns[fi].proof == 0 && Fns[fi].req_head != 0 {
+            let mut readable = true;
+            let mut cur = Fns[fi].req_head;
+            while cur != 0 {
+                if !is_term(ListItems[cur].node_id) {
+                    readable = false;
+                }
+                cur = ListItems[cur].next;
+            }
+            if readable {
+                let _known = has_input(fi);
+            }
+        }
+        fi += 1;
+    }
+}
+
+// A call from a function without a proof has no proof of `requires`: the program checks it when it
+// runs, and `--verify-only` has no run, so it refuses.
+fn report_proofs(proven: u64, verify_only: bool)
+    uses { State, LoadedMods, Tokens, AstNodes, Fns, Io, Out, Console }
+{
+    let mut count: u64 = 0;
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        let mut nid = Fns[fi].first_node;
+        while Fns[fi].proof == 0 && nid < Fns[fi].last_node {
+            let is_method = AstNodes[nid].kind == 7 && AstNodes[nid].d == 4;
+            if (is_method || AstNodes[nid].kind == 4) && Fns[AstNodes[nid].e].req_head != 0 {
+                let mut name = AstNodes[nid].tok;
+                if is_method {
+                    name = AstNodes[nid].a;
+                }
+                if verify_only {
+                    refuse_name(name, "UNPROVEN `requires` of ", ": the caller has no `ensures`, so only a run checks it");
+                }
+                count += 1;
+            }
+            nid += 1;
+        }
+        fi += 1;
+    }
+    if proven > 0 {
+        Console.print("[axiomc-self] Z3 Formal Verification: PROVEN functions:", proven);
+    }
+    if count > 0 {
+        Console.print("[axiomc-self] UNPROVEN `requires` at calls from functions without `ensures`, checked when the program runs:", count);
+    }
+}

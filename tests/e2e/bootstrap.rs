@@ -123,10 +123,10 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
         .filter(|v| v.status == VerifyStatus::Proven)
         .map(|v| v.fn_name.clone())
         .collect();
-    assert!(proven.contains("is_digit"));
-    assert!(proven.contains("is_ident_start"));
-    assert!(proven.contains("is_ident_cont"));
-    assert!(proven.contains("is_space"));
+    assert!(proven.contains("boot_loader__is_digit"));
+    assert!(proven.contains("boot_loader__is_ident_start"));
+    assert!(proven.contains("boot_loader__is_ident_cont"));
+    assert!(proven.contains("boot_loader__is_space"));
 
     let tmp = temp_folder();
     let stage1_bin = tmp.join("axiom_fp_stage1_bin");
@@ -512,8 +512,9 @@ fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
 
 #[test]
 fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
-    let self_src = include_str!("../../bootstrap/axiomc_self.ax");
-    let m = parse_module(self_src).expect("parse axiomc_self.ax");
+    let m = load_workspace(Path::new("bootstrap/axiomc_self.ax"))
+        .expect("load axiomc_self.ax")
+        .merged;
     let stage1_bin = temp_path("axiom_v16_self_stage1");
     let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
         .expect("build self-hosted axiomc_self");
@@ -569,8 +570,9 @@ fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
 
 #[test]
 fn v18_self_hosted_compiler_compiles_comptime_traits_and_vec_natively() {
-    let self_src = include_str!("../../bootstrap/axiomc_self.ax");
-    let m = parse_module(self_src).expect("parse modernized axiomc_self.ax");
+    let m = load_workspace(Path::new("bootstrap/axiomc_self.ax"))
+        .expect("load axiomc_self.ax")
+        .merged;
     let stage1_bin = temp_path("axiom_v18_self_stage1");
     let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
         .expect("build modernized axiomc_self");

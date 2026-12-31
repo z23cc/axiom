@@ -551,10 +551,9 @@ fn fast_and_llvm_stage_one_emit_identical_sample_ir() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&z3_path, z3_only_bin.join("z3")).unwrap();
 
-    let compiler_copy = dir.0.join("axiomc_self.ax");
-    fs::copy(COMPILER, &compiler_copy).unwrap();
     let out = dir
-        .fast(compiler_copy.to_str().unwrap())
+        .fast(COMPILER)
+        .env("AXIOM_PROOF_CACHE_DIR", &dir.0)
         .env("PATH", &z3_only_bin)
         .output()
         .unwrap();

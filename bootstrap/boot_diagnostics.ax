@@ -1,0 +1,85 @@
+module boot_diagnostics
+
+import boot_state;
+import boot_subset;
+
+// ============================================================================
+// SECTION 2: REFUSALS
+// ============================================================================
+
+// Prints one line and ends the compiler.
+fn refuse_at(pos: u64, message: str)
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    let text = State[0].text;
+    let mut mi: u64 = 0;
+    let mut i: u64 = 0;
+    while i < LoadedMods.len() {
+        if LoadedMods[i].start <= pos {
+            mi = i;
+        }
+        i += 1;
+    }
+    let mut line: u64 = 1;
+    let mut col: u64 = 1;
+    let mut p = LoadedMods[mi].start;
+    while p < pos {
+        if Str.byte_at(text, p) == 10 {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+        p += 1;
+    }
+    Out.reset();
+    Out.slice(text, LoadedMods[mi].name_start, LoadedMods[mi].name_len);
+    Out.str(":");
+    Out.u64(line);
+    Out.str(":");
+    Out.u64(col);
+    Out.str(": ");
+    Out.str(message);
+    Console.print("[axiomc-self] error:", Out.snapshot());
+    Io.exit(State[0].code);
+}
+
+fn refuse(tok: u64, message: str)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    refuse_at(Tokens[tok].start, message);
+}
+
+fn refuse_name(tok: u64, before: str, after: str)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    Out.reset();
+    Out.str(before);
+    Out.str("`");
+    Out.slice(State[0].text, Tokens[tok].start, Tokens[tok].len);
+    Out.str("`");
+    Out.str(after);
+    refuse(tok, Out.snapshot());
+}
+
+fn refuse_kind(tok: u64, kind: u64, after: str)
+    uses { State, LoadedMods, Tokens, Constructs, Io, Out, Console }
+{
+    let row = construct_of(kind);
+    Out.reset();
+    if row < Constructs.len() {
+        Out.str(Constructs[row].what);
+    } else {
+        Out.str("syntax node ");
+        Out.u64(kind);
+    }
+    Out.str(after);
+    refuse(tok, Out.snapshot());
+}
+
+fn output_failed(path: str)
+    uses { Io, Console }
+{
+    Console.print("[axiomc-self] error: cannot write", path);
+    Io.exit(4);
+}

@@ -1,0 +1,470 @@
+module boot_x86_64
+
+import boot_state;
+import boot_checker;
+import boot_binary;
+
+// ============================================================================
+// SECTION 11: DIRECT LINUX x86_64 ELF64 BACKEND (`--x86_64`)
+//
+// Every slot is in the frame. An expression leaves its value in RAX.
+// ============================================================================
+
+fn x64_u32(v: u64)
+    uses { CodeBytes }
+{
+    put(v);
+    put(v / 256);
+    put(v / 65536);
+    put(v / 16777216);
+}
+
+// Sets the 32-bit distance at `at` to `target`.
+fn x64_patch(at: u64, target: u64)
+    uses { CodeBytes }
+{
+    let mut d: u64 = 0;
+    if target >= at + 4 {
+        d = target - (at + 4);
+    } else {
+        d = 4294967296 - (at + 4 - target);
+    }
+    CodeBytes[at].b = d % 256;
+    CodeBytes[at + 1].b = d / 256 % 256;
+    CodeBytes[at + 2].b = d / 65536 % 256;
+    CodeBytes[at + 3].b = d / 16777216 % 256;
+}
+
+fn x64_patch_here(at: u64)
+    uses { CodeBytes }
+{
+    x64_patch(at, CodeBytes.len());
+}
+
+fn x64_hole() -> u64
+    uses { CodeBytes }
+{
+    let at = CodeBytes.len();
+    x64_u32(0);
+    at
+}
+
+fn x64_call(target: u64)
+    uses { CodeBytes, CallSites }
+{
+    put(232);
+    let _c = CallSites.insert(x64_hole(), target);
+}
+
+// `jump` is a short jump over the call of the stub. The faults are those of `a64_fault_unless`.
+fn x64_fault_unless(jump: u64, fault: u64)
+    uses { Fns, CodeBytes, CallSites }
+{
+    put2(jump, 5);
+    x64_call(Fns.len() + fault);
+}
+
+fn x64_imm(value: u64)
+    uses { CodeBytes }
+{
+    if value < 4294967296 {
+        put(184); // MOV EAX, imm32
+        x64_u32(value);
+        return;
+    }
+    put2(72, 184); // MOV RAX, imm64
+    x64_u32(value % 4294967296);
+    x64_u32(value / 4294967296);
+}
+
+// MOV RAX, [RBP - 8 * (slot + 1)] with 139, the other way with 137
+fn x64_slot(opcode: u64, slot: u64)
+    uses { CodeBytes }
+{
+    put3(72, opcode, 133);
+    x64_u32(4294967296 - (slot + 1) * 8);
+}
+
+fn x64_push()
+    uses { CodeBytes }
+{
+    put2(72, 131); // SUB RSP, 8 ; PUSH RAX
+    put3(236, 8, 80);
+}
+
+fn x64_drop8()
+    uses { CodeBytes }
+{
+    put2(72, 131); // ADD RSP, 8
+    put2(196, 8);
+}
+
+fn x64_test_rax()
+    uses { CodeBytes }
+{
+    put3(72, 133, 192);
+}
+
+// TEST RAX, RAX ; Jcc rel32. Returns the place of the distance.
+fn x64_jump_if(cc: u64) -> u64
+    uses { CodeBytes }
+{
+    x64_test_rax();
+    put2(15, cc);
+    x64_hole()
+}
+
+fn x64_operator(op: u64)
+    uses { Fns, CodeBytes, CallSites }
+{
+    // RCX has the left operand and RAX the right one.
+    if op == 40 {
+        put3(72, 1, 200); // ADD RAX, RCX ; JNC
+        x64_fault_unless(115, 0);
+    } else if op == 41 {
+        put3(72, 41, 193); // SUB RCX, RAX ; JNC ; MOV RAX, RCX
+        x64_fault_unless(115, 1);
+        put3(72, 137, 200);
+    } else if op == 42 {
+        put3(72, 247, 225); // MUL RCX ; JNC
+        x64_fault_unless(115, 0);
+    } else if op <= 44 {
+        x64_test_rax(); // JNE
+        x64_fault_unless(117, 2);
+        put3(73, 137, 194); // MOV R10, RAX ; MOV RAX, RCX ; XOR EDX, EDX ; DIV R10
+        put3(72, 137, 200);
+        put2(49, 210);
+        put3(73, 247, 242);
+        if op == 44 {
+            put3(72, 137, 208); // MOV RAX, RDX
+        }
+    } else {
+        put3(72, 57, 193); // CMP RCX, RAX ; SETcc AL ; MOVZX RAX, AL
+        put(15);
+        if op == 60 {
+            put(148);
+        } else if op == 61 {
+            put(149);
+        } else if op == 62 {
+            put(146);
+        } else if op == 63 {
+            put(150);
+        } else if op == 64 {
+            put(151);
+        } else {
+            put(147);
+        }
+        put(192);
+        put2(72, 15);
+        put2(182, 192);
+    }
+}
+
+fn x64_pop_arg(i: u64)
+    uses { CodeBytes }
+{
+    if i == 0 {
+        put(95); // POP RDI
+    } else if i == 1 {
+        put(94); // POP RSI
+    } else if i == 2 {
+        put(90); // POP RDX
+    } else if i == 3 {
+        put(89); // POP RCX
+    } else if i == 4 {
+        put2(65, 88); // POP R8
+    } else {
+        put2(65, 89); // POP R9
+    }
+    x64_drop8();
+}
+
+fn x64_expr(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, CallSites, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 {
+        x64_imm(AstNodes[nid].a);
+    } else if k == 2 {
+        x64_slot(139, AstNodes[nid].e);
+    } else if k == 6 {
+        x64_expr(AstNodes[nid].a);
+        put2(72, 131); // XOR RAX, 1
+        put2(240, 1);
+    } else if k == 3 {
+        let op = AstNodes[nid].a;
+        x64_expr(AstNodes[nid].b);
+        if op == 70 || op == 71 {
+            let mut cc: u64 = 132;
+            if op == 71 {
+                cc = 133;
+            }
+            let to_end = x64_jump_if(cc);
+            x64_expr(AstNodes[nid].c);
+            x64_patch_here(to_end);
+        } else {
+            x64_push();
+            x64_expr(AstNodes[nid].c);
+            put(89); // POP RCX
+            x64_drop8();
+            x64_operator(op);
+        }
+    } else if k == 4 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            x64_expr(ListItems[cur].node_id);
+            x64_push();
+            cur = ListItems[cur].next;
+        }
+        let mut i = AstNodes[nid].c;
+        while i > 0 {
+            i -= 1;
+            x64_pop_arg(i);
+        }
+        x64_call(AstNodes[nid].e);
+    } else {
+        refuse_node(nid);
+    }
+}
+
+fn x64_return(value: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, CallSites, Io, Out, Console }
+{
+    if value != 0 {
+        x64_expr(value);
+    } else {
+        x64_imm(0);
+    }
+    put3(72, 137, 236); // MOV RSP, RBP ; POP RBP ; RET
+    put2(93, 195);
+}
+
+fn x64_block(blk: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, CallSites, Io, Out, Console }
+{
+    let mut cur = AstNodes[blk].a;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        let k = AstNodes[nid].kind;
+        if k == 10 || k == 11 {
+            x64_expr(AstNodes[nid].c);
+            x64_slot(137, AstNodes[nid].e);
+        } else if k == 12 {
+            x64_return(AstNodes[nid].a);
+        } else if k == 13 {
+            x64_expr(AstNodes[nid].a);
+            let to_else = x64_jump_if(132);
+            x64_block(AstNodes[nid].b);
+            if AstNodes[nid].c != 0 {
+                put(233);
+                let to_end = x64_hole();
+                x64_patch_here(to_else);
+                x64_block(AstNodes[nid].c);
+                x64_patch_here(to_end);
+            } else {
+                x64_patch_here(to_else);
+            }
+        } else if k == 14 {
+            let top = CodeBytes.len();
+            x64_expr(AstNodes[nid].a);
+            let to_end = x64_jump_if(132);
+            x64_block(AstNodes[nid].b);
+            put(233);
+            x64_patch(x64_hole(), top);
+            x64_patch_here(to_end);
+        } else if k == 15 {
+            x64_expr(AstNodes[nid].a);
+        } else {
+            refuse_node(nid);
+        }
+        cur = ListItems[cur].next;
+    }
+    if AstNodes[blk].b != 0 && AstNodes[AstNodes[blk].b].ty == 1 {
+        x64_expr(AstNodes[blk].b);
+    }
+}
+
+fn x64_fn(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, CallSites, Io, Out, Console }
+{
+    put(85); // PUSH RBP ; MOV RBP, RSP ; SUB RSP, frame
+    put3(72, 137, 229);
+    put3(72, 129, 236);
+    x64_u32((Fns[fi].slots * 8 + 15) / 16 * 16);
+    let mut i: u64 = 0;
+    while i < Fns[fi].param_count {
+        // MOV RAX, <RDI|RSI|RDX|RCX|R8|R9>
+        if i == 0 {
+            put3(72, 137, 248);
+        } else if i == 1 {
+            put3(72, 137, 240);
+        } else if i == 2 {
+            put3(72, 137, 208);
+        } else if i == 3 {
+            put3(72, 137, 200);
+        } else if i == 4 {
+            put3(76, 137, 192);
+        } else {
+            put3(76, 137, 200);
+        }
+        x64_slot(137, i);
+        i += 1;
+    }
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        x64_expr(ListItems[cur].node_id);
+        x64_test_rax();
+        x64_fault_unless(117, 3);
+        cur = ListItems[cur].next;
+    }
+    let body = Fns[fi].body;
+    x64_block(body);
+    if Fns[fi].ret == 1 {
+        x64_return(0);
+    } else {
+        x64_return(AstNodes[body].b);
+    }
+}
+
+fn x64_text(text: str)
+    uses { CodeBytes }
+{
+    let mut i: u64 = 0;
+    while i < Str.len(text) {
+        put(Str.byte_at(text, i));
+        i += 1;
+    }
+}
+
+// Writes the message to the standard error and exits.
+fn x64_fault_stub(fault: u64)
+    uses { CodeBytes }
+{
+    let message = fault_message(fault);
+    put(184); // MOV EAX, 1 (SYS_write)
+    x64_u32(1);
+    put(191); // MOV EDI, 2
+    x64_u32(2);
+    put3(72, 141, 53); // LEA RSI, [RIP + 19], which is the message
+    x64_u32(19);
+    put(186); // MOV EDX, len
+    x64_u32(Str.len(message));
+    put2(15, 5); // SYSCALL
+    put(191); // MOV EDI, status
+    x64_u32(fault_status(fault));
+    put(184); // MOV EAX, 60 (SYS_exit)
+    x64_u32(60);
+    put2(15, 5); // SYSCALL
+    x64_text(message);
+}
+
+fn x64_code()
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, FnOffsets, CallSites, Io, Out, Console }
+{
+    CodeBytes.clear();
+    FnOffsets.clear();
+    CallSites.clear();
+
+    // `_start`: calls `main`, prints `[Axiom x86_64 Self] <u64>\n`, exits with 0
+    put2(72, 131); // AND RSP, -16
+    put2(228, 240);
+    x64_call(find_main());
+    put3(72, 137, 195); // MOV RBX, RAX
+    put(184); // MOV EAX, 1 (SYS_write)
+    x64_u32(1);
+    put(191); // MOV EDI, 1
+    x64_u32(1);
+    put3(72, 141, 53); // LEA RSI, [RIP + banner]
+    let banner = x64_hole();
+    put(186); // MOV EDX, 20
+    x64_u32(20);
+    put2(15, 5); // SYSCALL
+    put2(72, 131); // SUB RSP, 32
+    put2(236, 32);
+    put2(76, 141); // LEA R8, [RSP + 32]
+    put3(68, 36, 32);
+    put3(77, 137, 193); // MOV R9, R8
+    put3(73, 255, 200); // DEC R8
+    put2(65, 198); // MOV BYTE [R8], '\n'
+    put2(0, 10);
+    put3(72, 137, 216); // MOV RAX, RBX
+    put2(65, 186); // MOV R10D, 10
+    x64_u32(10);
+    let digit = CodeBytes.len();
+    put2(49, 210); // XOR EDX, EDX
+    put3(73, 247, 242); // DIV R10
+    put3(128, 194, 48); // ADD DL, '0'
+    put3(73, 255, 200); // DEC R8
+    put3(65, 136, 16); // MOV [R8], DL
+    x64_patch(x64_jump_if(133), digit);
+    put(184); // SYS_write(1, R8, R9 - R8)
+    x64_u32(1);
+    put(191);
+    x64_u32(1);
+    put3(76, 137, 198); // MOV RSI, R8
+    put3(76, 137, 202); // MOV RDX, R9
+    put3(76, 41, 194); // SUB RDX, R8
+    put2(15, 5); // SYSCALL
+    put(184); // SYS_exit(0)
+    x64_u32(60);
+    put2(49, 255);
+    put2(15, 5);
+
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        let _o = FnOffsets.insert(CodeBytes.len());
+        x64_fn(fi);
+        fi += 1;
+    }
+    let mut fault: u64 = 0;
+    while fault < 4 {
+        let _o = FnOffsets.insert(CodeBytes.len());
+        x64_fault_stub(fault);
+        fault += 1;
+    }
+    x64_patch_here(banner);
+    x64_text("[Axiom x86_64 Self] ");
+    let mut ci: u64 = 0;
+    while ci < CallSites.len() {
+        x64_patch(CallSites[ci].at, FnOffsets[CallSites[ci].target].at);
+        ci += 1;
+    }
+}
+
+fn emit_x86_64_elf() -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, CodeBytes, FnOffsets, CallSites, Io, Out, Console }
+{
+    x64_code();
+    let base_vaddr: u64 = 4194304;
+    let code_off: u64 = 120;
+    let total_sz = code_off + CodeBytes.len();
+
+    Out.reset();
+    // 1. Elf64_Ehdr (64 bytes)
+    Out.byte(127);
+    Out.str("ELF");
+    out_u32le(65794); // ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_NONE
+    out_u64le(0);
+    out_u32le(4063234); // e_type = ET_EXEC, e_machine = EM_X86_64
+    out_u32le(1); // e_version
+    out_u64le(base_vaddr + code_off); // e_entry
+    out_u64le(64); // e_phoff
+    out_u64le(0); // e_shoff
+    out_u32le(0); // e_flags
+    out_u32le(3670080); // e_ehsize = 64, e_phentsize = 56
+    out_u32le(1); // e_phnum = 1, e_shentsize = 0
+    out_u32le(0); // e_shnum = 0, e_shstrndx = 0
+
+    // 2. Elf64_Phdr (56 bytes): PT_LOAD RX
+    out_u32le(1); // p_type
+    out_u32le(5); // p_flags = PF_R | PF_X
+    out_u64le(0); // p_offset
+    out_u64le(base_vaddr); // p_vaddr
+    out_u64le(base_vaddr); // p_paddr
+    out_u64le(total_sz); // p_filesz
+    out_u64le(total_sz); // p_memsz
+    out_u64le(4096); // p_align
+
+    out_code_bytes(0, CodeBytes.len());
+    Out.len()
+}

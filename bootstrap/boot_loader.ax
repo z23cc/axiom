@@ -1,0 +1,172 @@
+module boot_loader
+
+import boot_state;
+import boot_diagnostics;
+
+// ============================================================================
+// SECTION 3: MULTI-FILE WORKSPACE LOADER (`import <mod>;`)
+// ============================================================================
+
+fn is_digit(b: u64) -> bool
+    requires { b <= 255 }
+    ensures |ok| { ok == (b >= 48 && b <= 57) }
+{
+    b >= 48 && b <= 57
+}
+
+fn is_ident_start(b: u64) -> bool
+    requires { b <= 255 }
+    ensures |ok| { ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95) }
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_cont(b: u64) -> bool
+    requires { b <= 255 }
+    ensures |ok| {
+        ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95),
+    }
+{
+    is_ident_start(b) || is_digit(b)
+}
+
+fn is_space(b: u64) -> bool
+    requires { b <= 255 }
+    ensures |ok| { ok == (b == 32 || b == 9 || b == 10 || b == 13) }
+{
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_comment(text: str, pos: u64) -> bool {
+    Str.byte_at(text, pos) == 47 && Str.byte_at(text, pos + 1) == 47
+}
+
+fn skip_line(text: str, from: u64) -> u64 {
+    let mut pos = from;
+    while pos < Str.len(text) && Str.byte_at(text, pos) != 10 {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_space(text: str, from: u64) -> u64 {
+    let mut pos = from;
+    let mut more = true;
+    while more {
+        if is_comment(text, pos) {
+            pos = skip_line(text, pos);
+        } else if pos < Str.len(text) && is_space(Str.byte_at(text, pos)) {
+            pos += 1;
+        } else {
+            more = false;
+        }
+    }
+    pos
+}
+
+fn skip_name(text: str, from: u64) -> u64 {
+    let mut pos = from;
+    if is_ident_start(Str.byte_at(text, pos)) {
+        while is_ident_cont(Str.byte_at(text, pos)) {
+            pos += 1;
+        }
+    }
+    pos
+}
+
+fn skip_semicolon(text: str, from: u64) -> u64 {
+    let pos = skip_space(text, from);
+    if Str.byte_at(text, pos) == 59 {
+        return pos + 1;
+    }
+    pos
+}
+
+fn is_loaded(start: u64, len: u64) -> bool
+    uses { State, LoadedMods }
+{
+    let mut i: u64 = 0;
+    while i < LoadedMods.len() {
+        if Str.slice_eq(State[0].text, start, len, LoadedMods[i].name_start, LoadedMods[i].name_len) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// A zero byte ends a string of the runtime, so what follows it would be lost.
+fn check_file(file: str, pos: u64)
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    let len = Str.len(file);
+    if len == 0 {
+        refuse_at(pos, "cannot read this module, or its file is empty");
+    }
+    let mut i: u64 = 0;
+    while i < len {
+        if Str.byte_at(file, i) == 0 {
+            refuse_at(pos, "the file of this module has a zero byte");
+        }
+        i += 1;
+    }
+}
+
+// Reads `module <name>` and the imports of one module, and appends the files of new imports.
+fn load_imports(entry_path: str, mi: u64)
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    let head = skip_space(State[0].text, LoadedMods[mi].start);
+    let mut end = skip_name(State[0].text, head);
+    if !Str.eq_slice(State[0].text, head, end - head, "module") {
+        refuse_at(head, "expected `module <name>`");
+    }
+    let name = skip_space(State[0].text, end);
+    end = skip_name(State[0].text, name);
+    if mi == 0 {
+        LoadedMods[0].name_start = name;
+        LoadedMods[0].name_len = end - name;
+    } else if !Str.slice_eq(State[0].text, name, end - name, LoadedMods[mi].name_start, LoadedMods[mi].name_len) {
+        refuse_at(name, "the module has another name than its import");
+    }
+    LoadedMods[mi].head = head;
+
+    let mut pos = skip_space(State[0].text, skip_semicolon(State[0].text, end));
+    end = skip_name(State[0].text, pos);
+    while Str.eq_slice(State[0].text, pos, end - pos, "import") {
+        let child = skip_space(State[0].text, end);
+        end = skip_name(State[0].text, child);
+        if !is_loaded(child, end - child) {
+            let file = Io.read_sibling(entry_path, State[0].text, child, end - child);
+            check_file(file, child);
+            Out.reset();
+            Out.str(State[0].text);
+            Out.str("\n");
+            let start = Out.len();
+            Out.str(file);
+            State[0].text = Out.snapshot();
+            let _m = LoadedMods.insert(child, end - child, start, 0);
+        }
+        pos = skip_space(State[0].text, skip_semicolon(State[0].text, end));
+        end = skip_name(State[0].text, pos);
+    }
+}
+
+fn load_workspace(entry_path: str)
+    uses { State, LoadedMods, Io, Out, Console }
+{
+    LoadedMods.clear();
+    let _m = LoadedMods.insert(0, 0, 0, 0);
+    let file = Io.read_file(entry_path);
+    if Str.len(file) == 0 {
+        Console.print("[axiomc-self] error: cannot read input", entry_path);
+        Io.exit(1);
+    }
+    check_file(file, 0);
+    State[0].text = file;
+    let mut mi: u64 = 0;
+    while mi < LoadedMods.len() {
+        load_imports(entry_path, mi);
+        mi += 1;
+    }
+}

@@ -1,0 +1,70 @@
+module boot_binary
+
+import boot_state;
+
+fn put(b: u64)
+    uses { CodeBytes }
+{
+    let _k = CodeBytes.insert(b % 256);
+}
+
+fn put2(a: u64, b: u64)
+    uses { CodeBytes }
+{
+    put(a);
+    put(b);
+}
+
+fn put3(a: u64, b: u64, c: u64)
+    uses { CodeBytes }
+{
+    put(a);
+    put(b);
+    put(c);
+}
+
+fn out_code_bytes(from: u64, to: u64)
+    uses { CodeBytes, Out }
+{
+    let mut i = from;
+    while i < to {
+        Out.byte(CodeBytes[i].b);
+        i += 1;
+    }
+}
+
+fn out_u32le(v: u64)
+    uses { Out }
+{
+    Out.byte(v % 256);
+    Out.byte(v / 256 % 256);
+    Out.byte(v / 65536 % 256);
+    Out.byte(v / 16777216 % 256);
+}
+
+fn out_u64le(v: u64)
+    uses { Out }
+{
+    out_u32le(v % 4294967296);
+    out_u32le(v / 4294967296);
+}
+
+fn fault_message(fault: u64) -> str {
+    if fault == 0 {
+        return "[Axiom Panic] arithmetic overflow\n";
+    }
+    if fault == 1 {
+        return "[Axiom Panic] arithmetic underflow\n";
+    }
+    if fault == 2 {
+        return "[Axiom Panic] division by zero\n";
+    }
+    "[Axiom Panic] assertion failed\n"
+}
+
+fn fault_status(fault: u64) -> u64 {
+    if fault == 3 {
+        return 102;
+    }
+    101
+}

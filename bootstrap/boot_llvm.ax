@@ -1,0 +1,888 @@
+module boot_llvm
+
+import boot_state;
+import boot_parser;
+import boot_checker;
+
+// ============================================================================
+// SECTION 8: LLVM IR CODE GENERATOR
+//
+// Every value is an i64: a bool is 0 or 1, and a str, Vec or Map is its address.
+// ============================================================================
+
+fn emit_tok(tok: u64)
+    uses { State, Tokens, Out }
+{
+    Out.slice(State[0].text, Tokens[tok].start, Tokens[tok].len);
+}
+
+fn emit_tmp(t: u64)
+    uses { Out }
+{
+    Out.str("%t");
+    Out.u64(t);
+}
+
+// Starts the instruction that defines a new temporary.
+fn new_tmp() -> u64
+    uses { State, Out }
+{
+    let t = State[0].tmp + 1;
+    State[0].tmp = t;
+    Out.str("  ");
+    emit_tmp(t);
+    Out.str(" = ");
+    t
+}
+
+fn new_label() -> u64
+    uses { State }
+{
+    let l = State[0].lbl + 1;
+    State[0].lbl = l;
+    l
+}
+
+fn emit_label(l: u64)
+    uses { State, Out }
+{
+    Out.str("L");
+    Out.u64(l);
+    Out.str(":\n");
+    State[0].cur_lbl = l;
+}
+
+fn emit_br(l: u64)
+    uses { Out }
+{
+    Out.str("  br label %L");
+    Out.u64(l);
+    Out.str("\n");
+}
+
+fn emit_br_if(cond: u64, then_l: u64, else_l: u64)
+    uses { State, Out }
+{
+    let b = new_tmp();
+    Out.str("icmp ne i64 ");
+    emit_tmp(cond);
+    Out.str(", 0\n  br i1 ");
+    emit_tmp(b);
+    Out.str(", label %L");
+    Out.u64(then_l);
+    Out.str(", label %L");
+    Out.u64(else_l);
+    Out.str("\n");
+}
+
+// A new temporary with `<what> %value <to>`.
+fn emit_cast(what: str, value: u64, to: str) -> u64
+    uses { State, Out }
+{
+    let t = new_tmp();
+    Out.str(what);
+    emit_tmp(value);
+    Out.str(to);
+    t
+}
+
+fn emit_ptr(value: u64) -> u64
+    uses { State, Out }
+{
+    emit_cast("inttoptr i64 ", value, " to ptr\n")
+}
+
+fn hex_digit(v: u64) -> u64 {
+    if v < 10 {
+        return 48 + v;
+    }
+    55 + v
+}
+
+fn emit_str_const(id: u64, tok: u64)
+    uses { State, Tokens, Out }
+{
+    let text = State[0].text;
+    let start = Tokens[tok].start;
+    let end = start + Tokens[tok].len;
+    let mut len: u64 = 1;
+    let mut i = start;
+    while i < end {
+        if Str.byte_at(text, i) == 92 {
+            i += 1;
+        }
+        i += 1;
+        len += 1;
+    }
+    Out.str("@.str.");
+    Out.u64(id);
+    Out.str(" = private unnamed_addr constant [");
+    Out.u64(len);
+    Out.str(" x i8] c\"");
+    i = start;
+    while i < end {
+        let mut b = Str.byte_at(text, i);
+        if b == 92 {
+            i += 1;
+            b = Str.byte_at(text, i);
+            if b == 110 {
+                b = 10;
+            } else if b == 116 {
+                b = 9;
+            } else if b == 114 {
+                b = 13;
+            }
+        }
+        if b < 32 || b > 126 || b == 34 || b == 92 {
+            Out.byte(92);
+            Out.byte(hex_digit(b / 16));
+            Out.byte(hex_digit(b % 16));
+        } else {
+            Out.byte(b);
+        }
+        i += 1;
+    }
+    Out.str("\\00\"\n");
+}
+
+// `.` cannot be in a name of Axiom, so two globals never have the same name.
+fn emit_table_name(tbl: u64, part: str)
+    uses { State, Tokens, Tables, Out }
+{
+    Out.str("@tbl.");
+    emit_tok(Tables[tbl].name_tok);
+    Out.str(part);
+}
+
+fn emit_table_col(tbl: u64, at: u64)
+    uses { State, Tokens, Tables, Out }
+{
+    emit_table_name(tbl, ".col");
+    Out.u64(at);
+}
+
+fn emit_table(tbl: u64)
+    uses { State, Tokens, Tables, Out }
+{
+    let cols = Tables[tbl].col_count;
+    emit_table_name(tbl, ".len = internal global i64 0\n");
+    emit_table_name(tbl, ".cap = internal global i64 0\n");
+    let mut i: u64 = 0;
+    while i < cols {
+        emit_table_col(tbl, i);
+        Out.str(" = internal global ptr null\n");
+        i += 1;
+    }
+    Out.str("define internal i64 ");
+    emit_table_name(tbl, ".insert(");
+    i = 0;
+    while i < cols {
+        if i > 0 {
+            Out.str(", ");
+        }
+        Out.str("i64 %c");
+        Out.u64(i);
+        i += 1;
+    }
+    Out.str(") {\nentry:\n  %len = load i64, ptr ");
+    emit_table_name(tbl, ".len\n  %cap = load i64, ptr ");
+    emit_table_name(tbl, ".cap\n  %full = icmp eq i64 %len, %cap\n  br i1 %full, label %grow, label %write\ngrow:\n");
+    Out.str("  %none = icmp eq i64 %cap, 0\n  %twice = mul i64 %cap, 2\n  %new = select i1 %none, i64 1024, i64 %twice\n");
+    Out.str("  %ob = mul i64 %cap, 8\n  %nb = mul i64 %new, 8\n");
+    i = 0;
+    while i < cols {
+        Out.str("  %o");
+        Out.u64(i);
+        Out.str(" = load ptr, ptr ");
+        emit_table_col(tbl, i);
+        Out.str("\n  %n");
+        Out.u64(i);
+        Out.str(" = call ptr @axiom_realloc_aligned(ptr %o");
+        Out.u64(i);
+        Out.str(", i64 %ob, i64 %nb)\n  store ptr %n");
+        Out.u64(i);
+        Out.str(", ptr ");
+        emit_table_col(tbl, i);
+        Out.str("\n");
+        i += 1;
+    }
+    Out.str("  store i64 %new, ptr ");
+    emit_table_name(tbl, ".cap\n  br label %write\nwrite:\n");
+    i = 0;
+    while i < cols {
+        Out.str("  %p");
+        Out.u64(i);
+        Out.str(" = load ptr, ptr ");
+        emit_table_col(tbl, i);
+        Out.str("\n  %g");
+        Out.u64(i);
+        Out.str(" = getelementptr inbounds i64, ptr %p");
+        Out.u64(i);
+        Out.str(", i64 %len\n  store i64 %c");
+        Out.u64(i);
+        Out.str(", ptr %g");
+        Out.u64(i);
+        Out.str("\n");
+        i += 1;
+    }
+    Out.str("  %next = add i64 %len, 1\n  store i64 %next, ptr ");
+    emit_table_name(tbl, ".len\n  ret i64 %len\n}\n\n");
+}
+
+// Evaluates the arguments into a list of temporaries.
+fn emit_args(args: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    let mut cur = args;
+    while cur != 0 {
+        let t = emit_expr(ListItems[cur].node_id);
+        let id = CallTmps.len();
+        let _k = CallTmps.insert(t, 0);
+        if head == 0 {
+            head = id;
+        } else {
+            CallTmps[tail].next = id;
+        }
+        tail = id;
+        cur = ListItems[cur].next;
+    }
+    head
+}
+
+fn emit_i64_list(head: u64)
+    uses { CallTmps, Out }
+{
+    let mut cur = head;
+    while cur != 0 {
+        if cur != head {
+            Out.str(", ");
+        }
+        Out.str("i64 ");
+        emit_tmp(CallTmps[cur].tmp_id);
+        cur = CallTmps[cur].next;
+    }
+    Out.str(")\n");
+}
+
+fn emit_fn_name(fi: u64)
+    uses { State, Tokens, Types, Fns, Out }
+{
+    if Fns[fi].self_ty != 0 {
+        Out.str("@s1_impl_");
+        Out.str(type_name(Fns[fi].self_ty));
+        Out.str("_");
+    } else {
+        Out.str("@s1_fn_");
+    }
+    emit_tok(Fns[fi].name_tok);
+}
+
+fn llvm_type(ty: u64) -> str {
+    if ty == 1 {
+        return "void ";
+    }
+    if ty == 2 {
+        return "i64 ";
+    }
+    if ty == 3 {
+        return "i8 ";
+    }
+    "ptr "
+}
+
+// Calls a function of the native runtime. `self_ptr` is 0 without a receiver.
+fn emit_runtime_call(row: u64, self_ptr: u64, args: u64) -> u64
+    uses { State, Methods, CallTmps, Out }
+{
+    let params = Methods[row].params;
+    let ret = Methods[row].ret;
+    let mut cur = args;
+    let mut i: u64 = 0;
+    while cur != 0 {
+        if Str.byte_at(params, i) == 115 {
+            CallTmps[cur].tmp_id = emit_ptr(CallTmps[cur].tmp_id);
+        }
+        cur = CallTmps[cur].next;
+        i += 1;
+    }
+    let mut t: u64 = 0;
+    if ret == 1 {
+        Out.str("  ");
+    } else {
+        t = new_tmp();
+    }
+    Out.str("call ");
+    Out.str(llvm_type(ret));
+    Out.str("@");
+    Out.str(Methods[row].symbol);
+    Out.str("(");
+    if self_ptr != 0 {
+        Out.str("ptr ");
+        emit_tmp(self_ptr);
+    }
+    cur = args;
+    i = 0;
+    while cur != 0 {
+        if i > 0 || self_ptr != 0 {
+            Out.str(", ");
+        }
+        if Str.byte_at(params, i) == 115 {
+            Out.str("ptr ");
+        } else {
+            Out.str("i64 ");
+        }
+        emit_tmp(CallTmps[cur].tmp_id);
+        cur = CallTmps[cur].next;
+        i += 1;
+    }
+    Out.str(")\n");
+    if ret == 3 {
+        return emit_cast("zext i8 ", t, " to i64\n");
+    }
+    if ret > 3 {
+        return emit_cast("ptrtoint ptr ", t, " to i64\n");
+    }
+    t
+}
+
+fn emit_print(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut arg = AstNodes[nid].b;
+    let mut cur = emit_args(arg);
+    let mut first = true;
+    while cur != 0 {
+        if !first {
+            Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_sp)\n");
+        }
+        first = false;
+        let ty = AstNodes[ListItems[arg].node_id].ty;
+        let value = CallTmps[cur].tmp_id;
+        if ty == 2 {
+            Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_u64, i64 ");
+            emit_tmp(value);
+            Out.str(")\n");
+        } else {
+            let mut p: u64 = 0;
+            if ty == 3 {
+                let b = emit_cast("icmp ne i64 ", value, ", 0\n");
+                p = emit_cast("select i1 ", b, ", ptr @.s1_true, ptr @.s1_false\n");
+            } else {
+                p = emit_ptr(value);
+            }
+            Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_str, ptr ");
+            emit_tmp(p);
+            Out.str(")\n");
+        }
+        cur = CallTmps[cur].next;
+        arg = ListItems[arg].next;
+    }
+    Out.str("  call i32 (ptr, ...) @printf(ptr @.s1_nl)\n");
+}
+
+fn emit_load_slot(slot: u64) -> u64
+    uses { State, Out }
+{
+    let t = new_tmp();
+    Out.str("load i64, ptr %slot_");
+    Out.u64(slot);
+    Out.str("\n");
+    t
+}
+
+fn emit_store_slot(slot: u64, value: u64)
+    uses { Out }
+{
+    Out.str("  store i64 ");
+    emit_tmp(value);
+    Out.str(", ptr %slot_");
+    Out.u64(slot);
+    Out.str("\n");
+}
+
+fn emit_method_call(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let class = AstNodes[nid].d;
+    let target = AstNodes[nid].e;
+    let tbl =AstNodes[nid].f;
+    if class == 5 {
+        emit_print(nid);
+        return 0;
+    }
+    let args = emit_args(AstNodes[nid].b);
+    if class == 1 {
+        return emit_runtime_call(target, 0, args);
+    }
+    if class == 2 {
+        let self_ptr = emit_ptr(emit_load_slot(AstNodes[nid].f));
+        return emit_runtime_call(target, self_ptr, args);
+    }
+    if class == 4 {
+        let recv = CallTmps.len();
+        let _r = CallTmps.insert(emit_load_slot(AstNodes[nid].f), args);
+        let t = new_tmp();
+        Out.str("call i64 ");
+        emit_fn_name(target);
+        Out.str("(");
+        emit_i64_list(recv);
+        return t;
+    }
+    if target == 0 {
+        Out.str("  store i64 0, ptr ");
+        emit_table_name(tbl, ".len\n");
+        return 0;
+    }
+    let t = new_tmp();
+    if target == 1 {
+        Out.str("load i64, ptr ");
+        emit_table_name(tbl, ".len\n");
+        return t;
+    }
+    Out.str("call i64 ");
+    emit_table_name(tbl, ".insert(");
+    emit_i64_list(args);
+    t
+}
+
+fn emit_binary(call: str, l: u64, r: u64) -> u64
+    uses { State, Out }
+{
+    let t = new_tmp();
+    Out.str(call);
+    emit_tmp(l);
+    Out.str(", i64 ");
+    emit_tmp(r);
+    Out.str(")\n");
+    t
+}
+
+fn emit_arith(op: u64, l: u64, r: u64) -> u64
+    uses { State, Out }
+{
+    if op == 40 {
+        return emit_binary("call i64 @ax.add(i64 ", l, r);
+    }
+    if op == 41 {
+        return emit_binary("call i64 @ax.sub(i64 ", l, r);
+    }
+    if op == 42 {
+        return emit_binary("call i64 @ax.mul(i64 ", l, r);
+    }
+    if op == 43 {
+        return emit_binary("call i64 @ax.div(i64 ", l, r);
+    }
+    emit_binary("call i64 @ax.rem(i64 ", l, r)
+}
+
+fn llvm_compare(op: u64) -> str {
+    if op == 60 {
+        return "icmp eq i64 ";
+    }
+    if op == 61 {
+        return "icmp ne i64 ";
+    }
+    if op == 62 {
+        return "icmp ult i64 ";
+    }
+    if op == 63 {
+        return "icmp ule i64 ";
+    }
+    if op == 64 {
+        return "icmp ugt i64 ";
+    }
+    "icmp uge i64 "
+}
+
+fn emit_operator(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let op = AstNodes[nid].a;
+    let l = emit_expr(AstNodes[nid].b);
+    if op == 70 || op == 71 {
+        let l_rhs = new_label();
+        let l_end = new_label();
+        let from = State[0].cur_lbl;
+        if op == 70 {
+            emit_br_if(l, l_rhs, l_end);
+        } else {
+            emit_br_if(l, l_end, l_rhs);
+        }
+        emit_label(l_rhs);
+        let r = emit_expr(AstNodes[nid].c);
+        let rhs_from = State[0].cur_lbl;
+        emit_br(l_end);
+        emit_label(l_end);
+        let t = new_tmp();
+        Out.str("phi i64 [ ");
+        emit_tmp(l);
+        Out.str(", %L");
+        Out.u64(from);
+        Out.str(" ], [ ");
+        emit_tmp(r);
+        Out.str(", %L");
+        Out.u64(rhs_from);
+        Out.str(" ]\n");
+        return t;
+    }
+    let r = emit_expr(AstNodes[nid].c);
+    if op <= 44 {
+        return emit_arith(op, l, r);
+    }
+    let b = new_tmp();
+    Out.str(llvm_compare(op));
+    emit_tmp(l);
+    Out.str(", ");
+    emit_tmp(r);
+    Out.str("\n");
+    emit_cast("zext i1 ", b, " to i64\n")
+}
+
+// The address of a cell. Faults if the table has no such row.
+fn emit_cell(tbl: u64, at: u64, key: u64) -> u64
+    uses { State, Tokens, Tables, Out }
+{
+    let t = new_tmp();
+    Out.str("call ptr @ax.cell(ptr ");
+    emit_table_col(tbl, at);
+    Out.str(", ptr ");
+    emit_table_name(tbl, ".len, i64 ");
+    emit_tmp(key);
+    Out.str(")\n");
+    t
+}
+
+fn emit_expr(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 {
+        let t = new_tmp();
+        Out.str("add i64 0, ");
+        Out.u64(AstNodes[nid].a);
+        Out.str("\n");
+        return t;
+    }
+    if k == 2 {
+        return emit_load_slot(AstNodes[nid].e);
+    }
+    if k == 3 {
+        return emit_operator(nid);
+    }
+    if k == 4 {
+        let args = emit_args(AstNodes[nid].b);
+        let t = new_tmp();
+        Out.str("call i64 ");
+        emit_fn_name(AstNodes[nid].e);
+        Out.str("(");
+        emit_i64_list(args);
+        return t;
+    }
+    if k == 5 {
+        let id = StrPool.len();
+        let _s = StrPool.insert(AstNodes[nid].tok);
+        let t = new_tmp();
+        Out.str("ptrtoint ptr @.str.");
+        Out.u64(id);
+        Out.str(" to i64\n");
+        return t;
+    }
+    if k == 6 {
+        return emit_cast("xor i64 ", emit_expr(AstNodes[nid].a), ", 1\n");
+    }
+    if k == 7 {
+        return emit_method_call(nid);
+    }
+    if k == 8 {
+        let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, emit_expr(AstNodes[nid].b));
+        return emit_cast("load i64, ptr ", cell, "\n");
+    }
+    if k == 21 {
+        let vec = new_tmp();
+        Out.str("call ptr @axiom_vec_new()\n");
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            let item = emit_expr(ListItems[cur].node_id);
+            Out.str("  call void @axiom_vec_push(ptr ");
+            emit_tmp(vec);
+            Out.str(", i64 ");
+            emit_tmp(item);
+            Out.str(")\n");
+            cur = ListItems[cur].next;
+        }
+        return emit_cast("ptrtoint ptr ", vec, " to i64\n");
+    }
+    if k == 22 {
+        let index = emit_expr(AstNodes[nid].b);
+        let vec = emit_ptr(emit_load_slot(AstNodes[nid].e));
+        return emit_binary("call i64 @axiom_vec_get(ptr ", vec, index);
+    }
+    refuse_node(nid);
+    0
+}
+
+fn emit_if(nid: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let cond = emit_expr(AstNodes[nid].a);
+    let else_blk = AstNodes[nid].c;
+    let l_then = new_label();
+    let l_else = new_label();
+    let l_end = new_label();
+    emit_br_if(cond, l_then, l_else);
+    emit_label(l_then);
+    let then_ends = emit_block(AstNodes[nid].b);
+    if !then_ends {
+        emit_br(l_end);
+    }
+    emit_label(l_else);
+    let mut else_ends = false;
+    if else_blk != 0 {
+        else_ends = emit_block(else_blk);
+    }
+    if !else_ends {
+        emit_br(l_end);
+    }
+    if then_ends && else_ends {
+        return true;
+    }
+    emit_label(l_end);
+    false
+}
+
+fn emit_ret(value: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut t: u64 = 0;
+    if value != 0 {
+        t = emit_expr(value);
+    }
+    if t == 0 {
+        Out.str("  ret i64 0\n");
+        return;
+    }
+    Out.str("  ret i64 ");
+    emit_tmp(t);
+    Out.str("\n");
+}
+
+// Returns true if the last instruction was a return, after which a basic block cannot go on.
+fn emit_block(blk: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let mut cur = AstNodes[blk].a;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        let k = AstNodes[nid].kind;
+        if k == 10 || k == 11 {
+            emit_store_slot(AstNodes[nid].e, emit_expr(AstNodes[nid].c));
+        } else if k == 12 {
+            emit_ret(AstNodes[nid].a);
+            return true;
+        } else if k == 13 {
+            if emit_if(nid) {
+                return true;
+            }
+        } else if k == 14 {
+            let l_cond = new_label();
+            let l_body = new_label();
+            let l_end = new_label();
+            emit_br(l_cond);
+            emit_label(l_cond);
+            emit_br_if(emit_expr(AstNodes[nid].a), l_body, l_end);
+            emit_label(l_body);
+            if !emit_block(AstNodes[nid].b) {
+                emit_br(l_cond);
+            }
+            emit_label(l_end);
+        } else if k == 15 {
+            let _t = emit_expr(AstNodes[nid].a);
+        } else if k == 16 {
+            let key = emit_expr(AstNodes[nid].b);
+            let mut value = emit_expr(AstNodes[nid].c);
+            let cell = emit_cell(AstNodes[nid].e, AstNodes[nid].f, key);
+            if AstNodes[nid].a != 50 {
+                let before = emit_cast("load i64, ptr ", cell, "\n");
+                value = emit_arith(AstNodes[nid].a - 11, before, value);
+            }
+            Out.str("  store i64 ");
+            emit_tmp(value);
+            Out.str(", ptr ");
+            emit_tmp(cell);
+            Out.str("\n");
+        } else if k == 17 {
+            Out.str("  call void @axiom_arena_enter()\n");
+            let _e = emit_block(AstNodes[nid].a);
+            Out.str("  call void @axiom_arena_exit()\n");
+        } else {
+            refuse_node(nid);
+        }
+        cur = ListItems[cur].next;
+    }
+    if AstNodes[blk].b != 0 && AstNodes[AstNodes[blk].b].ty == 1 {
+        let _u = emit_expr(AstNodes[blk].b);
+    }
+    false
+}
+
+fn emit_llvm_fn(fi: u64)
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let params = Fns[fi].param_count;
+    Out.str("define i64 ");
+    emit_fn_name(fi);
+    Out.str("(");
+    let mut i: u64 = 0;
+    while i < params {
+        if i > 0 {
+            Out.str(", ");
+        }
+        Out.str("i64 %arg_");
+        Out.u64(i);
+        i += 1;
+    }
+    Out.str(") {\n");
+    emit_label(new_label());
+    i = 0;
+    while i < Fns[fi].slots {
+        Out.str("  %slot_");
+        Out.u64(i);
+        Out.str(" = alloca i64\n");
+        i += 1;
+    }
+    i = 0;
+    while i < params {
+        Out.str("  store i64 %arg_");
+        Out.u64(i);
+        Out.str(", ptr %slot_");
+        Out.u64(i);
+        Out.str("\n");
+        i += 1;
+    }
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        let l_ok = new_label();
+        let l_bad = new_label();
+        emit_br_if(emit_expr(ListItems[cur].node_id), l_ok, l_bad);
+        emit_label(l_bad);
+        Out.str("  call void @axiom_fault(i32 6)\n  unreachable\n");
+        emit_label(l_ok);
+        cur = ListItems[cur].next;
+    }
+    let body = Fns[fi].body;
+    if !emit_block(body) {
+        if Fns[fi].ret == 1 {
+            Out.str("  ret i64 0\n");
+        } else {
+            emit_ret(AstNodes[body].b);
+        }
+    }
+    Out.str("}\n\n");
+}
+
+fn emit_checked(name: str, intrinsic: str, fault: u64)
+    uses { Out }
+{
+    Out.str("declare { i64, i1 } @llvm.");
+    Out.str(intrinsic);
+    Out.str(".with.overflow.i64(i64, i64)\ndefine internal i64 @ax.");
+    Out.str(name);
+    Out.str("(i64 %a, i64 %b) alwaysinline {\n  %p = call { i64, i1 } @llvm.");
+    Out.str(intrinsic);
+    Out.str(".with.overflow.i64(i64 %a, i64 %b)\n  %v = extractvalue { i64, i1 } %p, 0\n  %o = extractvalue { i64, i1 } %p, 1\n  br i1 %o, label %bad, label %ok\nbad:\n  call void @axiom_fault(i32 ");
+    Out.u64(fault);
+    Out.str(")\n  unreachable\nok:\n  ret i64 %v\n}\n");
+}
+
+fn emit_division(name: str, instruction: str)
+    uses { Out }
+{
+    Out.str("define internal i64 @ax.");
+    Out.str(name);
+    Out.str("(i64 %a, i64 %b) alwaysinline {\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %bad, label %ok\nbad:\n  call void @axiom_fault(i32 3)\n  unreachable\nok:\n  %v = ");
+    Out.str(instruction);
+    Out.str(" i64 %a, %b\n  ret i64 %v\n}\n");
+}
+
+fn emit_llvm_prelude()
+    uses { Methods, Out }
+{
+    Out.str("; Emitted by Axiom Self-Hosting Compiler (axiomc_self.ax)\n");
+    let mut row: u64 = 0;
+    while row < Methods.len() {
+        Out.str("declare ");
+        Out.str(llvm_type(Methods[row].ret));
+        Out.str("@");
+        Out.str(Methods[row].symbol);
+        Out.str("(");
+        let params = Methods[row].params;
+        if Methods[row].receiver > 0 {
+            Out.str("ptr");
+        }
+        let mut i: u64 = 0;
+        while i < Str.len(params) {
+            if i > 0 || Methods[row].receiver > 0 {
+                Out.str(", ");
+            }
+            if Str.byte_at(params, i) == 115 {
+                Out.str("ptr");
+            } else {
+                Out.str("i64");
+            }
+            i += 1;
+        }
+        Out.str(")\n");
+        row += 1;
+    }
+    Out.str("declare i32 @printf(ptr, ...)\n");
+    Out.str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
+    Out.str("declare void @axiom_io_set_args(i32, ptr)\n");
+    Out.str("declare void @axiom_arena_enter()\n");
+    Out.str("declare void @axiom_arena_exit()\n");
+    Out.str("declare void @axiom_fault(i32) noreturn\n");
+    Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
+    Out.str("@.s1_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
+    Out.str("@.s1_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
+    Out.str("@.s1_true = private unnamed_addr constant [5 x i8] c\"true\\00\"\n");
+    Out.str("@.s1_false = private unnamed_addr constant [6 x i8] c\"false\\00\"\n");
+    Out.str("@.s1_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
+    Out.str("@.s1_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n\n");
+    emit_checked("add", "uadd", 1);
+    emit_checked("sub", "usub", 2);
+    emit_checked("mul", "umul", 1);
+    emit_division("div", "udiv");
+    emit_division("rem", "urem");
+    Out.str("define internal ptr @ax.cell(ptr %col, ptr %len, i64 %i) alwaysinline {\n  %n = load i64, ptr %len\n  %in = icmp ult i64 %i, %n\n  br i1 %in, label %ok, label %bad\nbad:\n  call void @axiom_fault(i32 4)\n  unreachable\nok:\n  %b = load ptr, ptr %col\n  %g = getelementptr inbounds i64, ptr %b, i64 %i\n  ret ptr %g\n}\n\n");
+}
+
+fn emit_llvm_module() -> u64
+    uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
+{
+    let main_fi = find_main();
+    Out.reset();
+    CallTmps.clear();
+    StrPool.clear();
+    let _c0 = CallTmps.insert(0, 0);
+    emit_llvm_prelude();
+    let mut i: u64 = 0;
+    while i < Tables.len() {
+        emit_table(i);
+        i += 1;
+    }
+    i = 0;
+    while i < Fns.len() {
+        emit_llvm_fn(i);
+        i += 1;
+    }
+    Out.str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n  %res = call i64 ");
+    emit_fn_name(main_fi);
+    Out.str("()\n  call i32 (ptr, ...) @printf(ptr @.s1_fmt, i64 %res)\n  ret i32 0\n}\n\n");
+    i = 0;
+    while i < StrPool.len() {
+        emit_str_const(i, StrPool[i].tok_idx);
+        i += 1;
+    }
+    Out.len()
+}

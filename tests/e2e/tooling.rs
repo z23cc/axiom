@@ -577,19 +577,17 @@ fn main() -> u64 {
         trep.candidates
     );
 
-    // 3. Zero-Redundancy AI Context Pack on the full `bootstrap/axiomc_self.ax`! Its functions are
-    // short, so their signatures and effects are a larger part of the source than in most programs.
+    // Measure the full compiler as written, before linking prefixes every imported symbol.
     let ws = load_workspace(Path::new("bootstrap/axiomc_self.ax")).expect("load axiomc_self");
-    let pack = build_context_pack(&ws.merged);
+    let packs: Vec<_> = ws.modules().into_iter().map(build_context_pack).collect();
+    let raw: usize = packs.iter().map(|p| p.raw_tokens).sum();
+    let packed: usize = packs.iter().map(|p| p.pack_tokens).sum();
     assert!(
-        pack.compression_ratio >= 4.0,
-        "expected >=4x token compression on the self-host compiler, got {:.2}x ({} -> {})",
-        pack.compression_ratio,
-        pack.raw_tokens,
-        pack.pack_tokens
+        raw >= 4 * packed,
+        "expected >=4x token compression on the self-host compiler ({raw} -> {packed})"
     );
-    assert!(pack.skeleton.contains("fn fn_lookup"));
-    assert!(pack.skeleton.contains("table SymTab"));
+    assert!(packs.iter().any(|p| p.skeleton.contains("fn fn_lookup")));
+    assert!(packs.iter().any(|p| p.skeleton.contains("table SymTab")));
 }
 
 #[test]

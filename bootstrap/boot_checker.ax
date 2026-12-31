@@ -1,0 +1,908 @@
+module boot_checker
+
+import boot_state;
+import boot_subset;
+import boot_diagnostics;
+import boot_lexer;
+import boot_parser;
+
+// ============================================================================
+// SECTION 6: CHECKER FOR NAMES, TYPES, EFFECTS AND MVS IMMUTABILITY
+// ============================================================================
+
+fn sym_lookup(tok: u64) -> u64
+    uses { State, Tokens, SymTab }
+{
+    let mut i = SymTab.len();
+    while i > State[0].sym_start {
+        i -= 1;
+        if SymTab[i].active == 1 && same_tok(tok, SymTab[i].name_tok) {
+            return i + 1;
+        }
+    }
+    0
+}
+
+fn fn_lookup(tok: u64) -> u64
+    uses { State, Tokens, Fns }
+{
+    let mut i: u64 = 0;
+    while i < Fns.len() {
+        if Fns[i].self_ty == 0 && same_tok(tok, Fns[i].name_tok) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn method_lookup(ty: u64, tok: u64) -> u64
+    uses { State, Tokens, Fns }
+{
+    let mut i: u64 = 0;
+    while i < Fns.len() {
+        if Fns[i].self_ty == ty && same_tok(tok, Fns[i].name_tok) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn table_lookup(tok: u64) -> u64
+    uses { State, Tokens, Tables }
+{
+    let mut i: u64 = 0;
+    while i < Tables.len() {
+        if same_tok(tok, Tables[i].name_tok) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn trait_lookup(tok: u64) -> u64
+    uses { State, Tokens, Traits }
+{
+    let mut i: u64 = 0;
+    while i < Traits.len() {
+        if same_tok(tok, Traits[i].name_tok) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn is_builtin_name(tok: u64) -> bool
+    uses { State, Tokens, Types, Methods }
+{
+    let mut i: u64 = 0;
+    while i < Methods.len() {
+        if tok_is(tok, Methods[i].recv) {
+            return true;
+        }
+        i += 1;
+    }
+    tok_is(tok, "Console") || type_code(tok) != 0
+}
+
+// A name with two meanings could mean another thing here than in Stage-0.
+fn check_new_name(tok: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Tables, Io, Out, Console }
+{
+    if is_builtin_name(tok) {
+        refuse_name(tok, "", " is a builtin name");
+    }
+    let table1 = table_lookup(tok);
+    if table1 != 0 && Tables[table1 - 1].name_tok != tok {
+        refuse_name(tok, "", " is also the name of a table");
+    }
+}
+
+fn check_type(tok: u64, got: u64, want: u64)
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    if got != want {
+        Out.reset();
+        Out.str("expected ");
+        Out.str(type_name(want));
+        Out.str(", found ");
+        Out.str(type_name(got));
+        refuse(tok, Out.snapshot());
+    }
+}
+
+fn check_expr_type(nid: u64, want: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let got = check_expr(nid);
+    check_type(AstNodes[nid].tok, got, want);
+}
+
+// The current function must declare the builtin effect `needs`.
+fn check_effect(tok: u64, needs: str)
+    uses { State, LoadedMods, Tokens, ListItems, Fns, Io, Out, Console }
+{
+    let mut cur = Fns[State[0].fn_id].uses_head;
+    while cur != 0 {
+        if tok_is(ListItems[cur].node_id, needs) {
+            return;
+        }
+        cur = ListItems[cur].next;
+    }
+    refuse_name(tok, "", " needs an effect that the function does not declare in `uses`");
+}
+
+// The current function must declare the effect or table that `name` names.
+fn check_effect_name(tok: u64, name: u64)
+    uses { State, LoadedMods, Tokens, ListItems, Fns, Tables, Io, Out, Console }
+{
+    if State[0].arenas > 0 && table_lookup(name) != 0 {
+        refuse_name(tok, "", " uses a table inside of `arena`, which is not in the self-hosted subset");
+    }
+    let mut cur = Fns[State[0].fn_id].uses_head;
+    while cur != 0 {
+        if same_tok(ListItems[cur].node_id, name) {
+            return;
+        }
+        cur = ListItems[cur].next;
+    }
+    refuse_name(tok, "", " needs an effect that the function does not declare in `uses`");
+}
+
+fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    if count != param_count {
+        refuse_name(tok, "", " is called with another number of arguments than it has parameters");
+    }
+    let mut cur = args;
+    let mut p = params;
+    while cur != 0 {
+        check_expr_type(ListItems[cur].node_id, Params[p].ty);
+        cur = ListItems[cur].next;
+        p = Params[p].next;
+    }
+}
+
+fn check_call(nid: u64, tok: u64, fi: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    check_args(tok, args, count, params, param_count);
+    let mut cur = Fns[fi].uses_head;
+    while cur != 0 {
+        check_effect_name(tok, ListItems[cur].node_id);
+        cur = ListItems[cur].next;
+    }
+    AstNodes[nid].e = fi;
+    Fns[fi].ret
+}
+
+fn check_builtin(nid: u64, row: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let meth = AstNodes[nid].a;
+    let params = Methods[row].params;
+    if AstNodes[nid].c != Str.len(params) {
+        refuse_name(meth, "", " is called with another number of arguments than it has parameters");
+    }
+    let mut cur = AstNodes[nid].b;
+    let mut i: u64 = 0;
+    while cur != 0 {
+        if Str.byte_at(params, i) == 115 {
+            check_expr_type(ListItems[cur].node_id, 4);
+        } else {
+            check_expr_type(ListItems[cur].node_id, 2);
+        }
+        cur = ListItems[cur].next;
+        i += 1;
+    }
+    if Str.len(Methods[row].needs) > 0 {
+        check_effect(AstNodes[nid].tok, Methods[row].needs);
+    }
+    AstNodes[nid].e = row;
+    Methods[row].ret
+}
+
+fn find_method(nid: u64, recv: str, of_variable: bool) -> u64
+    uses { State, LoadedMods, Tokens, Methods, AstNodes, Io, Out, Console }
+{
+    let mut row: u64 = 0;
+    while row < Methods.len() {
+        if tok_is(AstNodes[nid].a, Methods[row].name)
+            && Str.len(recv) == Str.len(Methods[row].recv)
+            && Str.eq_slice(recv, 0, Str.len(recv), Methods[row].recv)
+            && (Methods[row].receiver > 0) == of_variable
+        {
+            return row;
+        }
+        row += 1;
+    }
+    refuse_name(AstNodes[nid].a, "method ", " is not in the self-hosted subset");
+    0
+}
+
+fn check_variable_method(nid: u64, sy: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let ty = SymTab[sy].ty;
+    AstNodes[nid].f = SymTab[sy].slot;
+    if ty == 5 || ty == 6 {
+        let row = find_method(nid, type_name(ty), true);
+        if Methods[row].receiver == 2 {
+            if SymTab[sy].is_mut == 0 {
+                refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
+            }
+            if SymTab[sy].arenas < State[0].arenas {
+                refuse_name(tok, "", " is from outside of the `arena` that changes it, which is not in the self-hosted subset");
+            }
+        }
+        AstNodes[nid].d = 2;
+        return check_builtin(nid, row);
+    }
+    let fi1 = method_lookup(ty, AstNodes[nid].a);
+    if fi1 == 0 {
+        refuse_name(AstNodes[nid].a, "no `impl` in this program has a method ", " for the type of the variable");
+    }
+    let fi = fi1 - 1;
+    AstNodes[nid].d = 4;
+    check_call(nid, AstNodes[nid].a, fi, AstNodes[nid].b, AstNodes[nid].c, Params[Fns[fi].param_head].next, Fns[fi].param_count - 1)
+}
+
+fn check_table_method(nid: u64, tbl: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let meth = AstNodes[nid].a;
+    let args = AstNodes[nid].b;
+    let count = AstNodes[nid].c;
+    check_effect_name(AstNodes[nid].tok, AstNodes[nid].tok);
+    AstNodes[nid].d = 3;
+    AstNodes[nid].f = tbl;
+    if tok_is(meth, "insert") {
+        check_args(meth, args, count, Tables[tbl].col_head, Tables[tbl].col_count);
+        AstNodes[nid].e = 2;
+        return 100 + tbl;
+    }
+    check_args(meth, args, count, 0, 0);
+    if tok_is(meth, "len") {
+        AstNodes[nid].e = 1;
+        return 2;
+    }
+    if !tok_is(meth, "clear") {
+        refuse_name(meth, "table method ", " is not in the self-hosted subset");
+    }
+    1
+}
+
+fn check_print(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    if !tok_is(AstNodes[nid].a, "print") {
+        refuse_name(AstNodes[nid].a, "method ", " is not in the self-hosted subset");
+    }
+    check_effect(AstNodes[nid].tok, "Console");
+    let mut cur = AstNodes[nid].b;
+    if cur == 0 {
+        refuse(AstNodes[nid].tok, "`Console.print` without a value is not in the self-hosted subset");
+    }
+    while cur != 0 {
+        let arg = ListItems[cur].node_id;
+        let ty = check_expr(arg);
+        if ty < 2 || ty > 4 {
+            refuse(AstNodes[arg].tok, "`Console.print` prints u64, bool and str in the self-hosted subset");
+        }
+        cur = ListItems[cur].next;
+    }
+    AstNodes[nid].d = 5;
+    1
+}
+
+fn check_method(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let sy1 = sym_lookup(tok);
+    if sy1 != 0 {
+        return check_variable_method(nid, sy1 - 1);
+    }
+    let table1 = table_lookup(tok);
+    if table1 != 0 {
+        return check_table_method(nid, table1 - 1);
+    }
+    if tok_is(tok, "Console") {
+        return check_print(nid);
+    }
+    let mut i: u64 = 0;
+    while i < Methods.len() {
+        if tok_is(tok, Methods[i].recv) {
+            AstNodes[nid].d = 1;
+            return check_builtin(nid, find_method(nid, Methods[i].recv, false));
+        }
+        i += 1;
+    }
+    refuse_name(tok, "undefined name ", "");
+    0
+}
+
+// The type of a column. Sets the table and the position of the column.
+fn check_column(nid: u64, col_tok: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let table1 = table_lookup(tok);
+    if table1 == 0 || sym_lookup(tok) != 0 {
+        refuse_name(tok, "", " is not a table");
+    }
+    let tbl =table1 - 1;
+    check_effect_name(tok, tok);
+    let key = check_expr(AstNodes[nid].b);
+    if key != 100 + tbl {
+        check_type(AstNodes[AstNodes[nid].b].tok, key, 2);
+    }
+    let mut p = Tables[tbl].col_head;
+    let mut at: u64 = 0;
+    while p != 0 {
+        if same_tok(col_tok, Params[p].name_tok) {
+            AstNodes[nid].e = tbl;
+            AstNodes[nid].f = at;
+            return Params[p].ty;
+        }
+        p = Params[p].next;
+        at += 1;
+    }
+    refuse_name(col_tok, "the table has no column ", "");
+    0
+}
+
+fn check_operator(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let op = AstNodes[nid].a;
+    let lhs = AstNodes[nid].b;
+    let rhs = AstNodes[nid].c;
+    if op == 60 || op == 61 {
+        let ty = check_expr(lhs);
+        if ty != 2 && ty != 3 {
+            refuse(AstNodes[nid].tok, "`==` and `!=` compare u64 and bool in the self-hosted subset");
+        }
+        check_expr_type(rhs, ty);
+        return 3;
+    }
+    let mut ty: u64 = 2;
+    if op == 70 || op == 71 {
+        ty = 3;
+    }
+    check_expr_type(lhs, ty);
+    check_expr_type(rhs, ty);
+    if op >= 40 && op <= 44 {
+        return 2;
+    }
+    3
+}
+
+// A contract and `comptime` have only values that need no code to run.
+fn check_pure(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let ctx = State[0].pure_ctx;
+    if ctx == 1 && !(k == 1 || k == 2 || k == 3 || k == 6 || k == 9 || k == 24) {
+        refuse_kind(AstNodes[nid].tok, k, " in a contract is not in the self-hosted subset");
+    }
+    if ctx == 2 && !(k == 1 || k == 3 || k == 6 || k == 9 || k == 24) {
+        refuse_kind(AstNodes[nid].tok, k, " in `comptime` is not in the self-hosted subset");
+    }
+}
+
+fn check_expr(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    enter(AstNodes[nid].tok);
+    check_pure(nid);
+    let ty = expr_type(nid);
+    AstNodes[nid].ty = ty;
+    leave();
+    ty
+}
+
+fn expr_type(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let tok = AstNodes[nid].tok;
+    if k == 1 {
+        return 2;
+    }
+    if k == 9 {
+        return 3;
+    }
+    if k == 5 {
+        return 4;
+    }
+    if k == 3 {
+        return check_operator(nid);
+    }
+    if k == 6 {
+        check_expr_type(AstNodes[nid].a, 3);
+        return 3;
+    }
+    if k == 7 {
+        return check_method(nid);
+    }
+    if k == 8 {
+        return check_column(nid, AstNodes[nid].a);
+    }
+    if k == 4 {
+        let fi1 = fn_lookup(tok);
+        if fi1 == 0 {
+            refuse_name(tok, "undefined function ", "");
+        }
+        let fi = fi1 - 1;
+        return check_call(nid, tok, fi, AstNodes[nid].b, AstNodes[nid].c, Fns[fi].param_head, Fns[fi].param_count);
+    }
+    if k == 21 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            check_expr_type(ListItems[cur].node_id, 2);
+            cur = ListItems[cur].next;
+        }
+        return 5;
+    }
+    if k == 24 {
+        let outer = State[0].pure_ctx;
+        State[0].pure_ctx = 2;
+        let inner = AstNodes[nid].a;
+        let ty = check_expr(inner);
+        State[0].pure_ctx = outer;
+        AstNodes[nid].a = fold(inner);
+        if ty == 2 {
+            AstNodes[nid].kind = 1;
+        } else {
+            AstNodes[nid].kind = 9;
+        }
+        return ty;
+    }
+    if k != 2 && k != 22 {
+        refuse_kind(tok, k, " has no type");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    let sy = sy1 - 1;
+    AstNodes[nid].e = SymTab[sy].slot;
+    if k == 22 {
+        check_type(tok, SymTab[sy].ty, 5);
+        check_expr_type(AstNodes[nid].b, 2);
+        return 2;
+    }
+    SymTab[sy].ty
+}
+
+// The value of a constant expression.
+fn fold(nid: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 {
+        return AstNodes[nid].a;
+    }
+    if k == 6 {
+        return 1 - fold(AstNodes[nid].a);
+    }
+    let op = AstNodes[nid].a;
+    let tok = AstNodes[nid].tok;
+    let l = fold(AstNodes[nid].b);
+    if (op == 70 && l == 0) || (op == 71 && l == 1) {
+        return l;
+    }
+    let r = fold(AstNodes[nid].c);
+    if op == 70 || op == 71 {
+        return r;
+    }
+    if (op == 40 && l > 18446744073709551615 - r)
+        || (op == 41 && l < r)
+        || (op == 42 && r != 0 && l > 18446744073709551615 / r)
+    {
+        refuse(tok, "arithmetic overflow in `comptime`");
+    }
+    if (op == 43 || op == 44) && r == 0 {
+        refuse(tok, "division by zero in `comptime`");
+    }
+    if op == 40 {
+        return l + r;
+    }
+    if op == 41 {
+        return l - r;
+    }
+    if op == 42 {
+        return l * r;
+    }
+    if op == 43 {
+        return l / r;
+    }
+    if op == 44 {
+        return l % r;
+    }
+    if (op == 60 && l == r)
+        || (op == 61 && l != r)
+        || (op == 62 && l < r)
+        || (op == 63 && l <= r)
+        || (op == 64 && l > r)
+        || (op == 65 && l >= r)
+    {
+        return 1;
+    }
+    0
+}
+
+fn declare(tok: u64, is_mut: u64, ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Methods, Tables, SymTab, Io, Out, Console }
+{
+    check_new_name(tok);
+    let slot = State[0].slot;
+    State[0].slot = slot + 1;
+    let _s = SymTab.insert(tok, is_mut, slot, 1, ty, State[0].arenas);
+    slot
+}
+
+fn close_scope(from: u64)
+    uses { SymTab }
+{
+    let mut i = from;
+    while i < SymTab.len() {
+        SymTab[i].active = 0;
+        i += 1;
+    }
+}
+
+fn check_let(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let value = AstNodes[nid].c;
+    let ty = check_expr(value);
+    let tok = AstNodes[nid].tok;
+    if ty == 1 {
+        refuse_name(tok, "", " gets no value");
+    }
+    if AstNodes[nid].b != 0 {
+        check_type(AstNodes[value].tok, ty, AstNodes[nid].b);
+    }
+    if (ty == 5 || ty == 6) && AstNodes[value].kind == 2 {
+        refuse_name(tok, "", " is a copy of a container, which is not in the self-hosted subset");
+    }
+    AstNodes[nid].e = declare(tok, AstNodes[nid].a, ty);
+}
+
+fn check_assignment(nid: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[nid].tok;
+    let sy1 = sym_lookup(tok);
+    if sy1 == 0 {
+        refuse_name(tok, "undefined variable ", "");
+    }
+    let sy = sy1 - 1;
+    if SymTab[sy].is_mut == 0 {
+        refuse_name(tok, "Stage-1 MVS Error: cannot mutate immutable binding ", "");
+    }
+    let ty = SymTab[sy].ty;
+    if ty == 5 || ty == 6 {
+        refuse_name(tok, "", " is a container, and assigning one is not in the self-hosted subset");
+    }
+    if ty == 4 && SymTab[sy].arenas < State[0].arenas {
+        refuse_name(tok, "", " would keep a str from an `arena`, which is not in the self-hosted subset");
+    }
+    check_expr_type(AstNodes[nid].a, ty);
+    check_expr_type(AstNodes[nid].c, ty);
+    AstNodes[nid].e = SymTab[sy].slot;
+}
+
+// Returns true if no path leaves the statement at its end.
+fn check_stmt(nid: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    let tok = AstNodes[nid].tok;
+    if k == 10 {
+        check_let(nid);
+        return false;
+    }
+    if k == 11 {
+        check_assignment(nid);
+        return false;
+    }
+    if k == 12 {
+        if State[0].arenas > 0 {
+            refuse(tok, "`return` inside of `arena` is not in the self-hosted subset");
+        }
+        let ret = Fns[State[0].fn_id].ret;
+        if AstNodes[nid].a != 0 {
+            if ret == 1 {
+                refuse(tok, "the function has no result");
+            }
+            check_expr_type(AstNodes[nid].a, ret);
+        } else {
+            check_type(tok, 1, ret);
+        }
+        return true;
+    }
+    if k == 13 {
+        check_expr_type(AstNodes[nid].a, 3);
+        let then_ends = check_block(AstNodes[nid].b);
+        if AstNodes[nid].c == 0 {
+            return false;
+        }
+        let else_ends = check_block(AstNodes[nid].c);
+        return then_ends && else_ends;
+    }
+    if k == 14 {
+        check_expr_type(AstNodes[nid].a, 3);
+        let _b = check_block(AstNodes[nid].b);
+        return false;
+    }
+    if k == 15 {
+        let _t = check_expr(AstNodes[nid].a);
+        return false;
+    }
+    if k == 16 {
+        let ty = check_column(nid, AstNodes[nid].d);
+        if AstNodes[nid].a != 50 {
+            check_type(tok, ty, 2);
+        }
+        check_expr_type(AstNodes[nid].c, ty);
+        return false;
+    }
+    if k != 17 {
+        refuse_kind(tok, k, " is not a statement");
+    }
+    State[0].arenas += 1;
+    let _a = check_block(AstNodes[nid].a);
+    State[0].arenas -= 1;
+    false
+}
+
+// Returns true if no path leaves the statements of the block at their end.
+fn check_stmts(blk: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let mut ends = false;
+    let mut cur = AstNodes[blk].a;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        if ends {
+            refuse(AstNodes[nid].tok, "no path reaches this statement");
+        }
+        ends = check_stmt(nid);
+        cur = ListItems[cur].next;
+    }
+    if ends && AstNodes[blk].b != 0 {
+        refuse(AstNodes[AstNodes[blk].b].tok, "no path reaches this expression");
+    }
+    ends
+}
+
+fn check_block(blk: u64) -> bool
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let scope = SymTab.len();
+    let ends = check_stmts(blk);
+    let result = AstNodes[blk].b;
+    if result != 0 && check_expr(result) != 1 {
+        refuse(AstNodes[result].tok, "a block with a value, such as `if` as an expression, is not in the self-hosted subset");
+    }
+    close_scope(scope);
+    ends
+}
+
+fn check_body(fi: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let body = Fns[fi].body;
+    let ends = check_stmts(body);
+    if AstNodes[body].b != 0 {
+        check_expr_type(AstNodes[body].b, Fns[fi].ret);
+    } else if !ends && Fns[fi].ret != 1 {
+        refuse_name(Fns[fi].name_tok, "", " can end without a result, and an `if` with a value is not in the self-hosted subset");
+    }
+}
+
+fn check_conditions(head: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let mut cur = head;
+    while cur != 0 {
+        check_expr_type(ListItems[cur].node_id, 3);
+        cur = ListItems[cur].next;
+    }
+}
+
+fn check_fn(fi: u64)
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
+{
+    let name = Fns[fi].name_tok;
+    State[0].fn_id = fi;
+    State[0].slot = 0;
+    State[0].sym_start = SymTab.len();
+    check_new_name(name);
+    let same1 = method_lookup(Fns[fi].self_ty, name);
+    if same1 != fi + 1 {
+        refuse_name(name, "", " is defined twice");
+    }
+    let mut cur = Fns[fi].uses_head;
+    while cur != 0 {
+        let name = ListItems[cur].node_id;
+        if table_lookup(name) == 0 && !tok_is(name, "Io") && !tok_is(name, "Out") && !tok_is(name, "Console") {
+            refuse_name(name, "effect ", " is not in the self-hosted subset");
+        }
+        cur = ListItems[cur].next;
+    }
+    let mut p = Fns[fi].param_head;
+    while p != 0 {
+        let _s = declare(Params[p].name_tok, 0, Params[p].ty);
+        p = Params[p].next;
+    }
+    State[0].pure_ctx = 1;
+    check_conditions(Fns[fi].req_head);
+    let binder = Fns[fi].ens_tok;
+    let scope = SymTab.len();
+    if binder != 0 {
+        if Fns[fi].ret == 1 {
+            refuse(binder, "the function has no result to name");
+        }
+        if sym_lookup(binder) != 0 {
+            refuse_name(binder, "", " is also the name of a parameter");
+        }
+        let _r = declare(binder, 0, Fns[fi].ret);
+    }
+    check_conditions(Fns[fi].ens_head);
+    close_scope(scope);
+    State[0].pure_ctx = 0;
+    check_body(fi);
+    close_scope(State[0].sym_start);
+    Fns[fi].slots = State[0].slot;
+}
+
+// The slot of the result in `ensures`.
+fn result_slot(fi: u64) -> u64
+    uses { Fns }
+{
+    Fns[fi].param_count
+}
+
+fn check_impl(id: u64)
+    uses { State, LoadedMods, Tokens, Params, Fns, Traits, TraitFns, Impls, Io, Out, Console }
+{
+    let trait_tok = Impls[id].trait_tok;
+    let trait1 = trait_lookup(trait_tok);
+    if trait1 == 0 {
+        refuse_name(trait_tok, "undefined trait ", "");
+    }
+    let mut wanted: u64 = 0;
+    let mut i: u64 = 0;
+    while i < TraitFns.len() {
+        if TraitFns[i].trait_id == trait1 - 1 {
+            wanted += 1;
+            let name = TraitFns[i].name_tok;
+            let fi1 = method_lookup(Impls[id].ty, name);
+            if fi1 == 0 || Fns[fi1 - 1].impl_id != id + 1 {
+                refuse_name(trait_tok, "the `impl` lacks a method of the trait ", "");
+            }
+            let fi = fi1 - 1;
+            let mut same = Fns[fi].ret == TraitFns[i].ret && Fns[fi].param_count == TraitFns[i].param_count;
+            let mut p = Params[Fns[fi].param_head].next;
+            let mut q = Params[TraitFns[i].param_head].next;
+            while same && p != 0 {
+                same = Params[p].ty == Params[q].ty;
+                p = Params[p].next;
+                q = Params[q].next;
+            }
+            if !same {
+                refuse_name(Fns[fi].name_tok, "", " has another signature than in the trait");
+            }
+        }
+        i += 1;
+    }
+    let mut found: u64 = 0;
+    i = 0;
+    while i < Fns.len() {
+        if Fns[i].impl_id == id + 1 {
+            found += 1;
+        }
+        i += 1;
+    }
+    if found != wanted {
+        refuse_name(trait_tok, "the `impl` has a method that is not in the trait ", "");
+    }
+}
+
+fn check_all()
+    uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, SymTab, Io, Out, Console }
+{
+    SymTab.clear();
+    let mut i: u64 = 0;
+    while i < Tables.len() {
+        let name = Tables[i].name_tok;
+        check_new_name(name);
+        i += 1;
+    }
+    i = 0;
+    while i < Traits.len() {
+        if trait_lookup(Traits[i].name_tok) != i + 1 {
+            refuse_name(Traits[i].name_tok, "", " is defined twice");
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < Impls.len() {
+        check_impl(i);
+        i += 1;
+    }
+    i = 0;
+    while i < Fns.len() {
+        check_fn(i);
+        i += 1;
+    }
+}
+
+fn find_main() -> u64
+    uses { State, LoadedMods, Tokens, Fns, Io, Out, Console }
+{
+    let mut i: u64 = 0;
+    while i < Fns.len() {
+        if Fns[i].self_ty == 0 && tok_is(Fns[i].name_tok, "main") {
+            if Fns[i].param_count != 0 || Fns[i].ret != 2 {
+                refuse(Fns[i].name_tok, "the self-hosted subset has only `fn main() -> u64`");
+            }
+            return i;
+        }
+        i += 1;
+    }
+    refuse_at(0, "the program has no `fn main() -> u64`");
+    0
+}
+
+// Refuses each syntax node that the backend does not compile. Backends: 0 LLVM, 1 wasm, 2 arm64,
+// 3 x86_64.
+fn check_backend(backend: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Io, Out, Console }
+{
+    State[0].code = 6;
+    let _m = find_main();
+    let mut nid: u64 = 1;
+    while nid < AstNodes.len() {
+        let kind = AstNodes[nid].kind;
+        let row = construct_of(kind);
+        let mut ok = false;
+        if row < Constructs.len() {
+            ok = (backend == 0 && Constructs[row].llvm)
+                || (backend == 1 && Constructs[row].wasm)
+                || (backend == 2 && Constructs[row].arm64)
+                || (backend == 3 && Constructs[row].x86_64);
+        }
+        if !ok {
+            refuse_kind(AstNodes[nid].tok, kind, " is not in the subset of this backend: use --llvm");
+        }
+        nid += 1;
+    }
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        if (backend == 2 && Fns[fi].param_count > 8) || (backend == 3 && Fns[fi].param_count > 6) {
+            refuse_name(Fns[fi].name_tok, "", " has more parameters than this backend can pass: use --llvm");
+        }
+        if Fns[fi].slots > 500 {
+            refuse_name(Fns[fi].name_tok, "", " has more than 500 variables");
+        }
+        fi += 1;
+    }
+}
+
+// A backend that meets a node which it does not know. `check_backend` leaves none.
+fn refuse_node(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, Io, Out, Console }
+{
+    refuse_kind(AstNodes[nid].tok, AstNodes[nid].kind, " has no code in this backend");
+}

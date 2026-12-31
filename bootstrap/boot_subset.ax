@@ -1,0 +1,248 @@
+module boot_subset
+
+import boot_state;
+
+// ============================================================================
+// SECTION 1: THE SUPPORTED SUBSET
+// ============================================================================
+
+// Token kinds. A row with kind 98 is a word or symbol of Axiom outside of the subset.
+//   1 module, 2 fn, 3 let, 4 mut, 5 if, 6 else, 7 while, 8 return, 9 true, 10 false, 11 import,
+//   12 table, 13 uses, 14 requires, 15 ensures, 16 trait, 17 impl, 18 for, 19 comptime, 25 arena,
+//   20 name, 21 integer, 22 string, 30..39 and 45 punctuation, 40..44 arithmetic, 46 !, 47 |,
+//   50..52 assignment, 60..65 comparison, 70 &&, 71 ||, 99 the end
+fn build_words()
+    uses { Words }
+{
+    word("module", 1);
+    word("fn", 2);
+    word("let", 3);
+    word("mut", 4);
+    word("if", 5);
+    word("else", 6);
+    word("while", 7);
+    word("return", 8);
+    word("true", 9);
+    word("false", 10);
+    word("import", 11);
+    word("table", 12);
+    word("uses", 13);
+    word("requires", 14);
+    word("ensures", 15);
+    word("trait", 16);
+    word("impl", 17);
+    word("for", 18);
+    word("comptime", 19);
+    word("arena", 25);
+    word("struct", 98);
+    word("durable", 98);
+    word("typestate", 98);
+    word("enum", 98);
+    word("effect", 98);
+    word("handle", 98);
+    word("with", 98);
+    word("test", 98);
+    word("extern", 98);
+    word("reactive", 98);
+    word("take", 98);
+    word("fails", 98);
+    word("invariant", 98);
+    word("decreases", 98);
+    word("old", 98);
+    word("in", 98);
+    word("break", 98);
+    word("continue", 98);
+    word("match", 98);
+    word("fail", 98);
+    word("audit", 98);
+    word("declassify", 98);
+    word("sanitize", 98);
+    word("_", 98);
+}
+
+// A longer symbol comes before each of its prefixes.
+fn build_symbols()
+    uses { Symbols }
+{
+    symbol("+%=", 98);
+    symbol("..=", 98);
+    symbol("->", 37);
+    symbol("==", 60);
+    symbol("!=", 61);
+    symbol("<=", 63);
+    symbol(">=", 65);
+    symbol("+=", 51);
+    symbol("-=", 52);
+    symbol("&&", 70);
+    symbol("||", 71);
+    symbol("::", 98);
+    symbol("..", 98);
+    symbol("=>", 98);
+    symbol("+%", 98);
+    symbol("-%", 98);
+    symbol("*%", 98);
+    symbol("*=", 98);
+    symbol("/=", 98);
+    symbol("/*", 98);
+    symbol("<<", 98);
+    symbol(">>", 98);
+    symbol("(", 30);
+    symbol(")", 31);
+    symbol("{", 32);
+    symbol("}", 33);
+    symbol(",", 34);
+    symbol(":", 35);
+    symbol(";", 36);
+    symbol(".", 38);
+    symbol("[", 39);
+    symbol("]", 45);
+    symbol("+", 40);
+    symbol("-", 41);
+    symbol("*", 42);
+    symbol("/", 43);
+    symbol("%", 44);
+    symbol("!", 46);
+    symbol("|", 47);
+    symbol("=", 50);
+    symbol("<", 62);
+    symbol(">", 64);
+    symbol("&", 98);
+    symbol("^", 98);
+    symbol("?", 98);
+    symbol("@", 98);
+}
+
+// Type codes: 1 no value, 2 u64, 3 bool, 4 str, 5 Vec, 6 Map, 100 + n the key of table n.
+// `in_signature`: also for parameters, results and columns.
+fn build_types()
+    uses { Types }
+{
+    let _u = Types.insert("u64", 2, true);
+    let _b = Types.insert("bool", 3, true);
+    let _s = Types.insert("str", 4, true);
+    let _v = Types.insert("Vec", 5, false);
+    let _m = Types.insert("Map", 6, false);
+}
+
+// `params`: u = u64, s = str. `receiver`: 0 = the name itself, 1 = a variable, 2 = a `let mut`
+// variable. The `symbol` is the function in the native runtime.
+// `Console.print` and the methods of tables have no fixed parameters, so the checker has them.
+fn build_methods()
+    uses { Methods }
+{
+    method("Str", "len", "s", 2, "", 0, "axiom_str_len");
+    method("Str", "byte_at", "su", 2, "", 0, "axiom_str_byte_at");
+    method("Str", "eq_slice", "suus", 3, "", 0, "axiom_str_eq_slice");
+    method("Str", "slice_eq", "suuuu", 3, "", 0, "axiom_str_slice_eq");
+    method("Io", "argc", "", 2, "Io", 0, "axiom_io_argc");
+    method("Io", "arg", "u", 4, "Io", 0, "axiom_io_arg");
+    method("Io", "read_file", "s", 4, "Io", 0, "axiom_io_read_file");
+    method("Io", "read_sibling", "ssuu", 4, "Io", 0, "axiom_io_read_sibling");
+    method("Io", "check_z3_buf", "", 2, "Io", 0, "axiom_io_check_z3_buf");
+    method("Io", "exit", "u", 1, "Io", 0, "axiom_io_exit");
+    method("Out", "reset", "", 1, "Out", 0, "axiom_out_reset");
+    method("Out", "len", "", 2, "Out", 0, "axiom_out_len");
+    method("Out", "snapshot", "", 4, "Out", 0, "axiom_out_snapshot");
+    method("Out", "str", "s", 1, "Out", 0, "axiom_out_str");
+    method("Out", "u64", "u", 1, "Out", 0, "axiom_out_u64");
+    method("Out", "byte", "u", 1, "Out", 0, "axiom_out_byte");
+    method("Out", "slice", "suu", 1, "Out", 0, "axiom_out_slice");
+    method("Out", "sign_macho", "u", 1, "Out", 0, "axiom_out_sign_macho");
+    method("Out", "append_cert", "su", 1, "Out", 0, "axiom_out_append_cert");
+    method("Out", "write_file", "s", 3, "Out", 0, "axiom_out_write_file");
+    method("Out", "write_exec_file", "s", 3, "Out", 0, "axiom_out_write_exec_file");
+    method("Vec", "new", "", 5, "", 0, "axiom_vec_new");
+    method("Vec", "push", "u", 1, "", 2, "axiom_vec_push");
+    method("Vec", "get", "u", 2, "", 1, "axiom_vec_get");
+    method("Vec", "set", "uu", 1, "", 2, "axiom_vec_set");
+    method("Vec", "len", "", 2, "", 1, "axiom_vec_len");
+    method("Vec", "pop", "", 2, "", 2, "axiom_vec_pop");
+    method("Vec", "wrapping_sum", "", 2, "", 1, "axiom_vec_sum");
+    method("Map", "new", "", 6, "", 0, "axiom_map_new");
+    method("Map", "set", "uu", 1, "", 2, "axiom_map_set");
+    method("Map", "get", "u", 2, "", 1, "axiom_map_get");
+    method("Map", "has", "u", 3, "", 1, "axiom_map_has");
+    method("Map", "len", "", 2, "", 1, "axiom_map_len");
+    method("Map", "remove", "u", 1, "", 2, "axiom_map_remove");
+}
+
+// Each kind of syntax node with the backends that compile it, and if the prover has a meaning for
+// it. The parser makes no other kind. Fields of a node (`tok` is its place in the source):
+//    1 integer a=value                        9 bool a=0|1
+//    2 variable e=slot                        3 operator a=token kind b,c=operands
+//    4 call b=arguments c=count e=function    5 string
+//    6 not a=operand                         24 comptime a=operand, becomes 1 or 9
+//    7 method a=name token b=arguments c=count d=1 builtin,2 of a variable,3 table,4 impl,5 print
+//      e=row of Methods|function|0 clear,1 len,2 insert f=slot|table
+//    8 column a=name token b=key e=table f=position of the column
+//   21 vector b=items c=count                22 index b=index e=slot
+//   10 let a=mut b=type c=value e=slot       11 assignment a=variable c=value e=slot
+//   12 return a=value|0                      13 if a=condition b=then c=else|0
+//   14 while a=condition b=body              15 expression a=value
+//   16 column assignment a=token kind b=key c=value d=name token e=table f=position
+//   17 arena a=block                         20 block a=statements b=result|0
+//   30 table definition                      31 trait implementation
+fn build_constructs()
+    uses { Constructs }
+{
+    construct(1, "an integer", true, true, true, true, true);
+    construct(9, "a bool", true, true, true, true, true);
+    construct(2, "a variable", true, true, true, true, true);
+    construct(3, "an operator", true, true, true, true, true);
+    construct(4, "a call", true, true, true, true, true);
+    construct(5, "a string", true, false, false, false, false);
+    construct(6, "`!`", true, true, true, true, true);
+    construct(24, "`comptime`", true, true, true, true, true);
+    construct(7, "a method call", true, false, false, false, false);
+    construct(8, "a table column", true, false, false, false, false);
+    construct(21, "a vector", true, false, false, false, false);
+    construct(22, "an index", true, false, false, false, false);
+    construct(10, "`let`", true, true, true, true, true);
+    construct(11, "an assignment", true, true, true, true, true);
+    construct(12, "`return`", true, true, true, true, true);
+    construct(13, "`if`", true, true, true, true, true);
+    construct(14, "`while`", true, true, true, true, false);
+    construct(15, "an expression", true, true, true, true, true);
+    construct(16, "an assignment to a table column", true, false, false, false, false);
+    construct(17, "`arena`", true, false, false, false, false);
+    construct(20, "a block", true, true, true, true, true);
+    construct(30, "a table", true, false, false, false, false);
+    construct(31, "an `impl`", true, false, false, false, false);
+}
+
+fn word(text: str, kind: u64)
+    uses { Words }
+{
+    let _w = Words.insert(text, kind);
+}
+
+fn symbol(text: str, kind: u64)
+    uses { Symbols }
+{
+    let _s = Symbols.insert(text, Str.len(text), kind);
+}
+
+fn method(recv: str, name: str, params: str, ret: u64, needs: str, receiver: u64, sym: str)
+    uses { Methods }
+{
+    let _m = Methods.insert(recv, name, params, ret, needs, receiver, sym);
+}
+
+fn construct(kind: u64, what: str, llvm: bool, wasm: bool, arm64: bool, x86_64: bool, proof: bool)
+    uses { Constructs }
+{
+    let _c = Constructs.insert(kind, what, llvm, wasm, arm64, x86_64, proof);
+}
+
+fn construct_of(kind: u64) -> u64
+    uses { Constructs }
+{
+    let mut i: u64 = 0;
+    while i < Constructs.len() {
+        if Constructs[i].kind == kind {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}

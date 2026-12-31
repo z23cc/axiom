@@ -1,0 +1,180 @@
+module boot_state
+
+// One row: the whole state that is not in a list.
+table State {
+    text: str,
+    code: u64,
+    pos: u64,
+    depth: u64,
+    fn_id: u64,
+    slot: u64,
+    sym_start: u64,
+    arenas: u64,
+    pure_ctx: u64,
+    tmp: u64,
+    lbl: u64,
+    cur_lbl: u64,
+    body_start: u64,
+}
+
+table Words {
+    text: str,
+    kind: u64,
+}
+
+table Symbols {
+    text: str,
+    len: u64,
+    kind: u64,
+}
+
+table Types {
+    name: str,
+    ty: u64,
+    in_signature: bool,
+}
+
+table Methods {
+    recv: str,
+    name: str,
+    params: str,
+    ret: u64,
+    needs: str,
+    receiver: u64,
+    symbol: str,
+}
+
+table Constructs {
+    kind: u64,
+    what: str,
+    llvm: bool,
+    wasm: bool,
+    arm64: bool,
+    x86_64: bool,
+    proof: bool,
+}
+
+table LoadedMods {
+    name_start: u64,
+    name_len: u64,
+    start: u64,
+    head: u64,
+}
+
+table Tokens {
+    kind: u64,
+    start: u64,
+    len: u64,
+    int_val: u64,
+}
+
+table AstNodes {
+    kind: u64,
+    tok: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    ty: u64,
+}
+
+table ListItems {
+    node_id: u64,
+    next: u64,
+}
+
+table Params {
+    name_tok: u64,
+    ty: u64,
+    next: u64,
+}
+
+table Fns {
+    name_tok: u64,
+    param_head: u64,
+    param_count: u64,
+    body: u64,
+    ret: u64,
+    req_head: u64,
+    ens_head: u64,
+    ens_tok: u64,
+    uses_head: u64,
+    self_ty: u64,
+    impl_id: u64,
+    slots: u64,
+    first_node: u64,
+    last_node: u64,
+    proof: u64,
+}
+
+table Tables {
+    name_tok: u64,
+    col_head: u64,
+    col_count: u64,
+}
+
+table Traits {
+    name_tok: u64,
+}
+
+table TraitFns {
+    trait_id: u64,
+    name_tok: u64,
+    param_head: u64,
+    param_count: u64,
+    ret: u64,
+}
+
+table Impls {
+    trait_tok: u64,
+    ty: u64,
+}
+
+table SymTab {
+    name_tok: u64,
+    is_mut: u64,
+    slot: u64,
+    active: u64,
+    ty: u64,
+    arenas: u64,
+}
+
+table Guards {
+    node_id: u64,
+    holds: bool,
+    next: u64,
+}
+
+table Conts {
+    cur: u64,
+    tail: u64,
+    next: u64,
+}
+
+table CallTmps {
+    tmp_id: u64,
+    next: u64,
+}
+
+table StrPool {
+    tok_idx: u64,
+}
+
+table CodeBytes {
+    b: u64,
+}
+
+table A64Words {
+    insn: u64,
+}
+
+table FnOffsets {
+    at: u64,
+}
+
+table CallSites {
+    at: u64,
+    target: u64,
+}

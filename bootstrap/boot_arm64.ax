@@ -1,0 +1,648 @@
+module boot_arm64
+
+import boot_state;
+import boot_diagnostics;
+import boot_parser;
+import boot_checker;
+import boot_binary;
+
+// ============================================================================
+// SECTION 10: DIRECT NATIVE ARM64 (AArch64) MACH-O EXECUTABLE BACKEND (`--arm64`)
+//
+// Slots 0..7 are in X19..X26 and the others in the frame. An expression leaves its value in X0.
+// ============================================================================
+
+fn a64(w: u64) -> u64
+    uses { A64Words }
+{
+    let at = A64Words.len();
+    let _k = A64Words.insert(w);
+    at
+}
+
+// The distance between two words, as a field with `size` values for negative numbers too.
+fn a64_distance(from: u64, to: u64, size: u64) -> u64 {
+    if to >= from {
+        return to - from;
+    }
+    size - (from - to)
+}
+
+fn a64_jump(to: u64)
+    uses { A64Words }
+{
+    let at = A64Words.len();
+    let _b = a64(335544320 + a64_distance(at, to, 67108864));
+}
+
+// Sets the target of a branch that has a 19-bit distance.
+fn a64_patch(at: u64)
+    uses { A64Words }
+{
+    A64Words[at].insn += a64_distance(at, A64Words.len(), 524288) * 32;
+}
+
+// The faults: 0 overflow, 1 underflow, 2 division by zero, 3 `requires`. Each has a stub after the
+// functions of the program. `skip` is a branch over the call of the stub.
+fn a64_fault_unless(skip: u64, fault: u64)
+    uses { Fns, A64Words, CallSites }
+{
+    let _s = a64(skip + 64);
+    let _c = CallSites.insert(a64(0), Fns.len() + fault);
+}
+
+fn a64_imm(value: u64)
+    uses { A64Words }
+{
+    let _m0 = a64(3531603968 + value % 65536 * 32);
+    if value / 65536 > 0 {
+        let _m1 = a64(4070572032 + value / 65536 % 65536 * 32);
+    }
+    if value / 4294967296 > 0 {
+        let _m2 = a64(4072669184 + value / 4294967296 % 65536 * 32);
+    }
+    if value / 281474976710656 > 0 {
+        let _m3 = a64(4074766336 + value / 281474976710656 * 32);
+    }
+}
+
+fn a64_load_slot(slot: u64)
+    uses { A64Words }
+{
+    if slot < 8 {
+        let _m = a64(2852127712 + (19 + slot) * 65536);
+        return;
+    }
+    // SUB X9, X29, #off ; LDR X0, [X9]
+    let _s = a64(3506439081 + (slot - 7) * 8 * 1024);
+    let _l = a64(4181721376);
+}
+
+fn a64_store_slot(slot: u64, reg: u64)
+    uses { A64Words }
+{
+    if slot < 8 {
+        let _m = a64(2852127712 + reg * 65536 + 19 + slot);
+        return;
+    }
+    // SUB X9, X29, #off ; STR X_reg, [X9]
+    let _s = a64(3506439081 + (slot - 7) * 8 * 1024);
+    let _t = a64(4177527072 + reg);
+}
+
+// The condition of the operator, or of its opposite: EQ 0, NE 1, HS 2, LO 3, HI 8, LS 9.
+fn a64_condition(op: u64, opposite: bool) -> u64 {
+    let mut cond: u64 = 0;
+    if op == 62 {
+        cond = 3;
+    } else if op == 63 {
+        cond = 9;
+    } else if op == 64 {
+        cond = 8;
+    } else if op == 65 {
+        cond = 2;
+    } else if op == 61 {
+        cond = 1;
+    }
+    if opposite {
+        if cond % 2 == 0 {
+            return cond + 1;
+        }
+        return cond - 1;
+    }
+    cond
+}
+
+fn a64_is_leaf(nid: u64) -> bool
+    uses { AstNodes }
+{
+    AstNodes[nid].kind == 1 || AstNodes[nid].kind == 9 || AstNodes[nid].kind == 2
+}
+
+// The register that already has the value of the expression, or 0.
+fn a64_reg_of(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if AstNodes[nid].kind == 2 && AstNodes[nid].e < 8 {
+        return 19 + AstNodes[nid].e;
+    }
+    0
+}
+
+// Evaluates both operands. Returns the register of the left one * 32 + that of the right one.
+fn a64_operands(lhs: u64, rhs: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let l = a64_reg_of(lhs);
+    let r = a64_reg_of(rhs);
+    if r != 0 {
+        if l == 0 {
+            a64_expr(lhs);
+        }
+        return l * 32 + r;
+    }
+    if l != 0 {
+        a64_expr(rhs);
+        return l * 32;
+    }
+    a64_expr(lhs);
+    if a64_is_leaf(rhs) {
+        // MOV X1, X0
+        let _m = a64(2852127713);
+        a64_expr(rhs);
+    } else {
+        // STR X0, [SP, #-16]! ; LDR X1, [SP], #16
+        let _s = a64(4162785248);
+        a64_expr(rhs);
+        let _l = a64(4165011425);
+    }
+    32
+}
+
+fn a64_compare(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let lhs = AstNodes[nid].b;
+    let rhs = AstNodes[nid].c;
+    if AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 4096 {
+        let l = a64_reg_of(lhs);
+        if l == 0 {
+            a64_expr(lhs);
+        }
+        let _c = a64(4043309087 + l * 32 + AstNodes[rhs].a * 1024);
+        return;
+    }
+    let regs = a64_operands(lhs, rhs);
+    let _c = a64(3942645791 + regs / 32 * 32 + regs % 32 * 65536);
+}
+
+fn a64_arith(op: u64, lhs: u64, rhs: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    if op <= 41 && AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 4096 {
+        let l = a64_reg_of(lhs);
+        if l == 0 {
+            a64_expr(lhs);
+        }
+        let operands = l * 32 + AstNodes[rhs].a * 1024;
+        if op == 40 {
+            let _a = a64(2969567232 + operands);
+            a64_fault_unless(1409286147, 0);
+        } else {
+            let _s = a64(4043309056 + operands);
+            a64_fault_unless(1409286146, 1);
+        }
+        return;
+    }
+    let regs = a64_operands(lhs, rhs);
+    let l = regs / 32;
+    let r = regs % 32;
+    let operands = l * 32 + r * 65536;
+    if op == 40 {
+        // ADDS X0, l, r ; B.LO
+        let _a = a64(2868903936 + operands);
+        a64_fault_unless(1409286147, 0);
+    } else if op == 41 {
+        // SUBS X0, l, r ; B.HS
+        let _s = a64(3942645760 + operands);
+        a64_fault_unless(1409286146, 1);
+    } else if op == 42 {
+        // UMULH X2, l, r ; MUL X0, l, r ; CBZ X2
+        let _h = a64(2613083138 + operands);
+        let _m = a64(2600500224 + operands);
+        a64_fault_unless(3019898882, 0);
+    } else {
+        // CBNZ r ; UDIV
+        a64_fault_unless(3036676096 + r, 2);
+        if op == 43 {
+            let _d = a64(2596276224 + operands);
+        } else {
+            // UDIV X2, l, r ; MSUB X0, X2, r, l
+            let _d = a64(2596276226 + operands);
+            let _r = a64(2600501248 + r * 65536 + l * 1024 + 64);
+        }
+    }
+}
+
+// Pushes all arguments but one, as a call in an argument uses the same registers.
+fn a64_args(args: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let count = list_len(args);
+    let mut cur = args;
+    while cur != 0 {
+        a64_expr(ListItems[cur].node_id);
+        if count > 1 {
+            let _p = a64(4162785248);
+        }
+        cur = ListItems[cur].next;
+    }
+    let mut i = count;
+    while count > 1 && i > 0 {
+        i -= 1;
+        let _l = a64(4165011424 + i);
+    }
+}
+
+fn a64_expr(nid: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 9 {
+        a64_imm(AstNodes[nid].a);
+    } else if k == 2 {
+        a64_load_slot(AstNodes[nid].e);
+    } else if k == 6 {
+        // EOR X0, X0, #1
+        a64_expr(AstNodes[nid].a);
+        let _e = a64(3527409664);
+    } else if k == 3 {
+        let op = AstNodes[nid].a;
+        if op == 70 || op == 71 {
+            a64_expr(AstNodes[nid].b);
+            let mut skip: u64 = 3019898880;
+            if op == 71 {
+                skip = 3036676096;
+            }
+            let at = a64(skip);
+            a64_expr(AstNodes[nid].c);
+            a64_patch(at);
+        } else if op <= 44 {
+            a64_arith(op, AstNodes[nid].b, AstNodes[nid].c);
+        } else {
+            a64_compare(nid);
+            // CSET X0, cond, which has the opposite condition in it
+            let _s = a64(2594113504 + a64_condition(op, true) * 4096);
+        }
+    } else if k == 4 {
+        a64_args(AstNodes[nid].b);
+        let _c = CallSites.insert(a64(0), AstNodes[nid].e);
+    } else {
+        refuse_node(nid);
+    }
+}
+
+// Returns the place of a branch that is taken if the condition is false.
+fn a64_branch_false(cond: u64) -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let op = AstNodes[cond].a;
+    if AstNodes[cond].kind == 3 && op >= 60 && op <= 65 {
+        a64_compare(cond);
+        return a64(1409286144 + a64_condition(op, true));
+    }
+    a64_expr(cond);
+    a64(3019898880)
+}
+
+fn a64_epilogue()
+    uses { State, Fns, A64Words }
+{
+    let slots = Fns[State[0].fn_id].slots;
+    // MOV SP, X29 ; LDP of the saved pairs ; LDP X29, X30 ; RET
+    let _m = a64(2432697279);
+    if slots > 6 {
+        let _r4 = a64(2831248377);
+    }
+    if slots > 4 {
+        let _r3 = a64(2831246327);
+    }
+    if slots > 2 {
+        let _r2 = a64(2831244277);
+    }
+    if slots > 0 {
+        let _r1 = a64(2831242227);
+    }
+    let _l = a64(2831252477);
+    let _r = a64(3596551104);
+}
+
+// A function that returns its own call goes back to its start, and the stack does not grow.
+fn a64_return(value: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    if value != 0 && AstNodes[value].kind == 4 && AstNodes[value].e == State[0].fn_id {
+        a64_args(AstNodes[value].b);
+        let mut i: u64 = 0;
+        while i < AstNodes[value].c {
+            a64_store_slot(i, i);
+            i += 1;
+        }
+        a64_jump(State[0].body_start);
+        return;
+    }
+    if value != 0 {
+        a64_expr(value);
+    } else {
+        a64_imm(0);
+    }
+    a64_epilogue();
+}
+
+fn a64_block(blk: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let mut cur = AstNodes[blk].a;
+    while cur != 0 {
+        let nid = ListItems[cur].node_id;
+        let k = AstNodes[nid].kind;
+        if k == 10 || k == 11 {
+            a64_expr(AstNodes[nid].c);
+            a64_store_slot(AstNodes[nid].e, 0);
+        } else if k == 12 {
+            a64_return(AstNodes[nid].a);
+        } else if k == 13 {
+            let to_else = a64_branch_false(AstNodes[nid].a);
+            a64_block(AstNodes[nid].b);
+            if AstNodes[nid].c != 0 {
+                let to_end = a64(335544320);
+                a64_patch(to_else);
+                a64_block(AstNodes[nid].c);
+                A64Words[to_end].insn += A64Words.len() - to_end;
+            } else {
+                a64_patch(to_else);
+            }
+        } else if k == 14 {
+            let top = A64Words.len();
+            let to_end = a64_branch_false(AstNodes[nid].a);
+            a64_block(AstNodes[nid].b);
+            a64_jump(top);
+            a64_patch(to_end);
+        } else if k == 15 {
+            a64_expr(AstNodes[nid].a);
+        } else {
+            refuse_node(nid);
+        }
+        cur = ListItems[cur].next;
+    }
+    if AstNodes[blk].b != 0 && AstNodes[AstNodes[blk].b].ty == 1 {
+        a64_expr(AstNodes[blk].b);
+    }
+}
+
+fn a64_fn(fi: u64)
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, CallSites, Io, Out, Console }
+{
+    let slots = Fns[fi].slots;
+    State[0].fn_id = fi;
+    // STP X29, X30, [SP, #-16]! ; STP of the used pairs of X19..X26 ; MOV X29, SP
+    let _p1 = a64(2847898621);
+    if slots > 0 {
+        let _s1 = a64(2847888371);
+    }
+    if slots > 2 {
+        let _s2 = a64(2847890421);
+    }
+    if slots > 4 {
+        let _s3 = a64(2847892471);
+    }
+    if slots > 6 {
+        let _s4 = a64(2847894521);
+    }
+    let _p2 = a64(2432697341);
+    if slots > 8 {
+        let _sp = a64(3506439167 + ((slots - 8) * 8 + 15) / 16 * 16 * 1024);
+    }
+    let mut i: u64 = 0;
+    while i < Fns[fi].param_count {
+        a64_store_slot(i, i);
+        i += 1;
+    }
+    State[0].body_start = A64Words.len();
+    let mut cur = Fns[fi].req_head;
+    while cur != 0 {
+        a64_expr(ListItems[cur].node_id);
+        a64_fault_unless(3036676096, 3);
+        cur = ListItems[cur].next;
+    }
+    let body = Fns[fi].body;
+    a64_block(body);
+    if Fns[fi].ret == 1 {
+        a64_return(0);
+    } else {
+        a64_return(AstNodes[body].b);
+    }
+}
+
+fn a64_text(text: str)
+    uses { A64Words }
+{
+    let mut i: u64 = 0;
+    while i < Str.len(text) {
+        let _w = a64(Str.byte_at(text, i) + Str.byte_at(text, i + 1) * 256 + Str.byte_at(text, i + 2) * 65536 + Str.byte_at(text, i + 3) * 16777216);
+        i += 4;
+    }
+}
+
+// Writes the message to the standard error and exits.
+fn a64_fault_stub(fault: u64)
+    uses { A64Words }
+{
+    let message = fault_message(fault);
+    let _w0 = a64(268435457 + 8 * 32); // ADR X1, message
+    let _w1 = a64(3531603970 + Str.len(message) * 32); // MOVZ X2, #len
+    let _w2 = a64(3531603968 + 2 * 32); // MOVZ X0, #2
+    let _w3 = a64(3531604112); // MOVZ X16, #4 (SYS_write)
+    let _w4 = a64(3556773889); // SVC #0x80
+    let _w5 = a64(3531603968 + fault_status(fault) * 32); // MOVZ X0, #status
+    let _w6 = a64(3531604016); // MOVZ X16, #1 (SYS_exit)
+    let _w7 = a64(3556773889); // SVC #0x80
+    a64_text(message);
+}
+
+fn out_padded_str(s: str, total_len: u64)
+    uses { Out }
+{
+    Out.str(s);
+    let mut i = Str.len(s);
+    while i < total_len {
+        Out.byte(0);
+        i += 1;
+    }
+}
+
+fn a64_code()
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, FnOffsets, CallSites, Io, Out, Console }
+{
+    A64Words.clear();
+    FnOffsets.clear();
+    CallSites.clear();
+
+    // `_start`: calls `main`, prints `[Axiom ARM64 Direct] <u64>\n`, exits with 0
+    let _w0 = CallSites.insert(a64(0), find_main());
+    let _w1 = a64(2852127731); // MOV X19, X0
+    let _w2 = a64(3506471935); // SUB SP, SP, #32
+    let _w3 = a64(3531604000); // MOVZ X0, #1
+    let _w4 = a64(268435457 + 23 * 32); // ADR X1, banner (word 27)
+    let _w5 = a64(3531603970 + 21 * 32); // MOVZ X2, #21
+    let _w6 = a64(3531604112); // MOVZ X16, #4 (SYS_write)
+    let _w7 = a64(3556773889); // SVC #0x80
+    let _w8 = a64(2432730103); // ADD X23, SP, #32
+    let _w9 = a64(2853635064); // MOV X24, X23
+    let _w10 = a64(3531604310); // MOVZ X22, #10 ('\n')
+    let _w11 = a64(941620982); // STRB W22, [X23, #-1]!
+    let _w12 = a64(3531604308); // MOVZ X20, #10
+    let _w13 = a64(2597587573); // UDIV X21, X19, X20
+    let _w14 = a64(2601832118); // MSUB X22, X21, X20, X19
+    let _w15 = a64(2432746198); // ADD X22, X22, #48
+    let _w16 = a64(941620982); // STRB W22, [X23, #-1]!
+    let _w17 = a64(2853503987); // MOV X19, X21
+    let _w18 = a64(3053453171); // CBNZ X19, -20
+    let _w19 = a64(3531604000); // MOVZ X0, #1
+    let _w20 = a64(2853635041); // MOV X1, X23
+    let _w21 = a64(3407282946); // SUB X2, X24, X23
+    let _w22 = a64(3531604112); // MOVZ X16, #4 (SYS_write)
+    let _w23 = a64(3556773889); // SVC #0x80
+    let _w24 = a64(3531603968); // MOVZ X0, #0
+    let _w25 = a64(3531604016); // MOVZ X16, #1 (SYS_exit)
+    let _w26 = a64(3556773889); // SVC #0x80
+    a64_text("[Axiom ARM64 Direct] ");
+
+    let mut fi: u64 = 0;
+    while fi < Fns.len() {
+        let _o = FnOffsets.insert(A64Words.len());
+        a64_fn(fi);
+        fi += 1;
+    }
+    let mut fault: u64 = 0;
+    while fault < 4 {
+        let _o = FnOffsets.insert(A64Words.len());
+        a64_fault_stub(fault);
+        fault += 1;
+    }
+    // A conditional branch reaches 2^18 words.
+    if A64Words.len() > 262000 {
+        refuse_at(0, "the program is too large for this backend: use --llvm");
+    }
+    let mut ci: u64 = 0;
+    while ci < CallSites.len() {
+        let at = CallSites[ci].at;
+        A64Words[at].insn = 2483027968 + a64_distance(at, FnOffsets[CallSites[ci].target].at, 67108864);
+        ci += 1;
+    }
+}
+
+fn emit_arm64_macho() -> u64
+    uses { State, LoadedMods, Tokens, Constructs, AstNodes, ListItems, Fns, A64Words, FnOffsets, CallSites, Io, Out, Console }
+{
+    a64_code();
+    // A standalone 64-bit Apple Silicon Mach-O executable with an ad-hoc SHA-256 signature
+    let code_bytes = A64Words.len() * 4;
+    let code_off: u64 = 1024;
+    let text_vmaddr: u64 = 4294967296;
+    let page_sz: u64 = 16384;
+    let code_limit = (code_off + code_bytes + page_sz - 1) / page_sz * page_sz;
+    let n_slots = code_limit / 4096;
+    let super_len = 118 + n_slots * 32;
+
+    Out.reset();
+    // 1. mach_header_64 (32 bytes): MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE, 8 cmds, sizeofcmds=448
+    out_u32le(4277009103);
+    out_u32le(16777228);
+    out_u32le(0);
+    out_u32le(2);
+    out_u32le(8);
+    out_u32le(448);
+    out_u32le(2097285);
+    out_u32le(0);
+
+    // 2. LC_SEGMENT_64 __PAGEZERO (72 bytes)
+    out_u32le(25);
+    out_u32le(72);
+    out_padded_str("__PAGEZERO", 16);
+    out_u64le(0);
+    out_u64le(text_vmaddr);
+    out_u64le(0);
+    out_u64le(0);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 3. LC_SEGMENT_64 __TEXT + __text section (72 + 80 = 152 bytes)
+    out_u32le(25);
+    out_u32le(152);
+    out_padded_str("__TEXT", 16);
+    out_u64le(text_vmaddr);
+    out_u64le(code_limit);
+    out_u64le(0);
+    out_u64le(code_limit);
+    out_u32le(5);
+    out_u32le(5);
+    out_u32le(1);
+    out_u32le(0);
+    out_padded_str("__text", 16);
+    out_padded_str("__TEXT", 16);
+    out_u64le(text_vmaddr + code_off);
+    out_u64le(code_bytes);
+    out_u32le(code_off);
+    out_u32le(2);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(2147484672);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 4. LC_SEGMENT_64 __LINKEDIT (72 bytes)
+    out_u32le(25);
+    out_u32le(72);
+    out_padded_str("__LINKEDIT", 16);
+    out_u64le(text_vmaddr + code_limit);
+    out_u64le((super_len + page_sz - 1) / page_sz * page_sz);
+    out_u64le(code_limit);
+    out_u64le(super_len);
+    out_u32le(1);
+    out_u32le(1);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 5. LC_LOAD_DYLINKER (32 bytes)
+    out_u32le(14);
+    out_u32le(32);
+    out_u32le(12);
+    out_padded_str("/usr/lib/dyld", 20);
+
+    // 6. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib (56 bytes)
+    out_u32le(12);
+    out_u32le(56);
+    out_u32le(24);
+    out_u32le(2);
+    out_u32le(86441984);
+    out_u32le(65536);
+    out_padded_str("/usr/lib/libSystem.B.dylib", 32);
+
+    // 7. LC_MAIN (24 bytes)
+    out_u32le(2147483688);
+    out_u32le(24);
+    out_u64le(code_off);
+    out_u64le(0);
+
+    // 8. LC_BUILD_VERSION (24 bytes: macOS 14.0)
+    out_u32le(50);
+    out_u32le(24);
+    out_u32le(1);
+    out_u32le(917504);
+    out_u32le(917504);
+    out_u32le(0);
+
+    // 9. LC_CODE_SIGNATURE (16 bytes)
+    out_u32le(29);
+    out_u32le(16);
+    out_u32le(code_limit);
+    out_u32le(super_len);
+
+    while Out.len() < code_off {
+        Out.byte(0);
+    }
+    let mut wi: u64 = 0;
+    while wi < A64Words.len() {
+        out_u32le(A64Words[wi].insn);
+        wi += 1;
+    }
+    while Out.len() < code_limit {
+        Out.byte(0);
+    }
+    Out.sign_macho(code_limit);
+    Out.len()
+}

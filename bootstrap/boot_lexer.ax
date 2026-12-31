@@ -1,0 +1,137 @@
+module boot_lexer
+
+import boot_state;
+import boot_diagnostics;
+import boot_loader;
+
+// ============================================================================
+// SECTION 4: Z3-PROVEN LEXER
+// ============================================================================
+
+fn classify_word(text: str, start: u64, len: u64) -> u64
+    uses { Words }
+{
+    let mut i: u64 = 0;
+    while i < Words.len() {
+        if Str.eq_slice(text, start, len, Words[i].text) {
+            return Words[i].kind;
+        }
+        i += 1;
+    }
+    20
+}
+
+fn find_symbol(text: str, start: u64) -> u64
+    uses { Symbols }
+{
+    let mut i: u64 = 0;
+    while i < Symbols.len() {
+        if Str.eq_slice(text, start, Symbols[i].len, Symbols[i].text) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn add_token(kind: u64, start: u64, end: u64, value: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let tok = Tokens.len();
+    let _t = Tokens.insert(kind, start, end - start, value);
+    if kind == 98 {
+        refuse_name(tok, "", " is not in the self-hosted subset");
+    }
+}
+
+// Returns the position after the closing quote. The token has the text between the quotes.
+fn lex_string(text: str, open: u64) -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let mut i = open + 1;
+    let mut b = Str.byte_at(text, i);
+    while b != 34 {
+        if i >= Str.len(text) || b == 10 {
+            refuse_at(open, "a string must end in the line where it starts");
+        }
+        if b == 92 {
+            i += 1;
+            b = Str.byte_at(text, i);
+            if b != 110 && b != 116 && b != 114 && b != 34 && b != 92 {
+                refuse_at(i, "unknown escape in a string: use \\n, \\t, \\r, \\\" or \\\\");
+            }
+        }
+        i += 1;
+        b = Str.byte_at(text, i);
+    }
+    add_token(22, open + 1, i, 0);
+    i + 1
+}
+
+fn lex_number(text: str, start: u64) -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let mut i = start;
+    let mut value: u64 = 0;
+    let mut b = Str.byte_at(text, i);
+    while is_digit(b) || b == 95 {
+        if b != 95 {
+            let d = b - 48;
+            if value > (18446744073709551615 - d) / 10 {
+                refuse_at(start, "the integer does not fit in u64");
+            }
+            value = value * 10 + d;
+        }
+        i += 1;
+        b = Str.byte_at(text, i);
+    }
+    if is_ident_start(b) || (b == 46 && is_digit(Str.byte_at(text, i + 1))) {
+        refuse_at(start, "only decimal integers are in the self-hosted subset");
+    }
+    add_token(21, start, i, value);
+    i
+}
+
+fn lex_source() -> u64
+    uses { State, LoadedMods, Tokens, Words, Symbols, Io, Out, Console }
+{
+    Tokens.clear();
+    let text = State[0].text;
+    let total = Str.len(text);
+    let mut i = skip_space(text, 0);
+    while i < total {
+        let b = Str.byte_at(text, i);
+        if b == 34 {
+            i = lex_string(text, i);
+        } else if is_digit(b) {
+            i = lex_number(text, i);
+        } else if is_ident_start(b) {
+            let start = i;
+            i = skip_name(text, i);
+            add_token(classify_word(text, start, i - start), start, i, 0);
+        } else {
+            let s = find_symbol(text, i);
+            if s == Symbols.len() {
+                refuse_at(i, "unknown character");
+            }
+            let end = i + Symbols[s].len;
+            add_token(Symbols[s].kind, i, end, 0);
+            i = end;
+        }
+        i = skip_space(text, i);
+    }
+    add_token(99, total, total, 0);
+    Tokens.len()
+}
+
+fn tok_is(tok: u64, text: str) -> bool
+    uses { State, Tokens }
+{
+    Str.eq_slice(State[0].text, Tokens[tok].start, Tokens[tok].len, text)
+}
+
+fn same_tok(a: u64, b: u64) -> bool
+    uses { State, Tokens }
+{
+    Str.slice_eq(State[0].text, Tokens[a].start, Tokens[a].len, Tokens[b].start, Tokens[b].len)
+}

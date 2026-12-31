@@ -332,8 +332,9 @@ fn ship_wants_a_program_without_holes_that_has_a_proof_or_a_test() {
 
 #[test]
 fn v19_self_hosted_compiler_self_certified_binary_and_vec_lit_arena() {
-    let self_src = include_str!("../../bootstrap/axiomc_self.ax");
-    let m = parse_module(self_src).expect("parse v19 axiomc_self.ax");
+    let m = load_workspace(Path::new("bootstrap/axiomc_self.ax"))
+        .expect("load axiomc_self.ax")
+        .merged;
     let stage1_bin = temp_path("axiom_v19_self_stage1");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false).expect("build v19 axiomc_self");

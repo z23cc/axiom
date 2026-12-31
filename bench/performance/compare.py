@@ -163,6 +163,7 @@ def compare(root, versions, runs, selected=None):
         "ledger": ROOT / "examples/systems/soa_perf_bench.ax",
         "v32": ROOT / "examples/archive/v32_systems_velocity.ax",
         "self": ROOT / "bootstrap/axiomc_self.ax",
+        **{path.stem: path for path in (ROOT / "bootstrap").glob("boot_*.ax")},
         "arena": HERE / "arena.ax",
         "reserve": HERE / "reserve.ax",
         "multi_fill": HERE / "multi_fill.ax",

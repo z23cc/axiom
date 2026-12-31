@@ -1,0 +1,660 @@
+module boot_parser
+
+import boot_state;
+import boot_diagnostics;
+import boot_lexer;
+
+// ============================================================================
+// SECTION 5: SOA ARENA RECURSIVE-DESCENT PARSER
+// ============================================================================
+
+fn peek_k() -> u64
+    uses { State, Tokens }
+{
+    Tokens[State[0].pos].kind
+}
+
+fn bump() -> u64
+    uses { State, Tokens }
+{
+    let p = State[0].pos;
+    if p + 1 < Tokens.len() {
+        State[0].pos = p + 1;
+    }
+    p
+}
+
+fn eat(k: u64) -> bool
+    uses { State, Tokens }
+{
+    if peek_k() == k {
+        let _b = bump();
+        return true;
+    }
+    false
+}
+
+fn refuse_expected(what: str)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let tok = State[0].pos;
+    Out.reset();
+    Out.str("expected ");
+    Out.str(what);
+    if Tokens[tok].kind == 99 {
+        Out.str(", found the end of the file");
+        refuse(tok, Out.snapshot());
+    }
+    Out.str(", found ");
+    refuse_name(tok, Out.snapshot(), "");
+}
+
+fn expect(k: u64, what: str) -> u64
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    if peek_k() != k {
+        refuse_expected(what);
+    }
+    bump()
+}
+
+// The parser and the checker count levels, so no later walk of the tree runs out of stack.
+fn enter(tok: u64)
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    State[0].depth += 1;
+    if State[0].depth > 1000 {
+        refuse(tok, "the program nests deeper than 1000 levels");
+    }
+}
+
+fn leave()
+    uses { State }
+{
+    State[0].depth -= 1;
+}
+
+fn new_node(kind: u64, tok: u64, a: u64, b: u64, c: u64) -> u64
+    uses { AstNodes }
+{
+    let id = AstNodes.len();
+    let _k = AstNodes.insert(kind, tok, a, b, c, 0, 0, 0, 0);
+    id
+}
+
+fn append_item(tail: u64, nid: u64) -> u64
+    uses { ListItems }
+{
+    let id = ListItems.len();
+    let _k = ListItems.insert(nid, 0);
+    if tail != 0 {
+        ListItems[tail].next = id;
+    }
+    id
+}
+
+fn list_len(head: u64) -> u64
+    uses { ListItems }
+{
+    let mut n: u64 = 0;
+    let mut cur = head;
+    while cur != 0 {
+        n += 1;
+        cur = ListItems[cur].next;
+    }
+    n
+}
+
+// Expressions with commas between them, up to the token `close`.
+fn parse_list(close: u64, what: str) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    while peek_k() != close {
+        tail = append_item(tail, parse_expr());
+        if head == 0 {
+            head = tail;
+        }
+        if peek_k() != close {
+            let _c = expect(34, what);
+        }
+    }
+    let _e = bump();
+    head
+}
+
+fn parse_name_expr() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let name = bump();
+    if eat(38) {
+        let meth = expect(20, "the name of a method");
+        let _lp = expect(30, "`(`");
+        let args = parse_list(31, "`,` or `)`");
+        return new_node(7, name, meth, args, list_len(args));
+    }
+    if eat(39) {
+        let key = parse_expr();
+        let _rb = expect(45, "`]`");
+        if eat(38) {
+            let col = expect(20, "the name of a column");
+            return new_node(8, name, col, key, 0);
+        }
+        return new_node(22, name, 0, key, 0);
+    }
+    if eat(30) {
+        let args = parse_list(31, "`,` or `)`");
+        return new_node(4, name, 0, args, list_len(args));
+    }
+    new_node(2, name, 0, 0, 0)
+}
+
+fn parse_primary() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let k = peek_k();
+    if k == 20 {
+        return parse_name_expr();
+    }
+    if k != 9 && k != 10 && k != 19 && k != 21 && k != 22 && k != 30 && k != 39 {
+        refuse_expected("an expression");
+    }
+    let tok = bump();
+    if k == 19 {
+        let _lp = expect(30, "`(`");
+        let inner = parse_expr();
+        let _rp = expect(31, "`)`");
+        return new_node(24, tok, inner, 0, 0);
+    }
+    if k == 21 {
+        return new_node(1, tok, Tokens[tok].int_val, 0, 0);
+    }
+    if k == 22 {
+        return new_node(5, tok, 0, 0, 0);
+    }
+    if k == 9 {
+        return new_node(9, tok, 1, 0, 0);
+    }
+    if k == 10 {
+        return new_node(9, tok, 0, 0, 0);
+    }
+    if k == 39 {
+        let items = parse_list(45, "`,` or `]`");
+        return new_node(21, tok, 0, items, list_len(items));
+    }
+    let inner = parse_expr();
+    let _rp = expect(31, "`)`");
+    inner
+}
+
+fn parse_unary() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    enter(State[0].pos);
+    let tok = State[0].pos;
+    let mut out: u64 = 0;
+    if eat(46) {
+        out = new_node(6, tok, parse_unary(), 0, 0);
+    } else {
+        out = parse_primary();
+    }
+    leave();
+    out
+}
+
+fn precedence(op: u64) -> u64 {
+    if op == 71 {
+        return 1;
+    }
+    if op == 70 {
+        return 2;
+    }
+    if op >= 60 && op <= 65 {
+        return 3;
+    }
+    if op == 40 || op == 41 {
+        return 4;
+    }
+    if op >= 42 && op <= 44 {
+        return 5;
+    }
+    0
+}
+
+fn parse_binary(level: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    if level == 6 {
+        return parse_unary();
+    }
+    let mut lhs = parse_binary(level + 1);
+    while precedence(peek_k()) == level {
+        let op = bump();
+        let rhs = parse_binary(level + 1);
+        lhs = new_node(3, op, Tokens[op].kind, lhs, rhs);
+    }
+    lhs
+}
+
+fn parse_expr() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    parse_binary(1)
+}
+
+fn type_code(tok: u64) -> u64
+    uses { State, Tokens, Types }
+{
+    let mut i: u64 = 0;
+    while i < Types.len() {
+        if tok_is(tok, Types[i].name) {
+            return Types[i].ty;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn type_name(ty: u64) -> str
+    uses { Types }
+{
+    let mut i: u64 = 0;
+    while i < Types.len() {
+        if Types[i].ty == ty {
+            return Types[i].name;
+        }
+        i += 1;
+    }
+    if ty >= 100 {
+        return "the key of a table";
+    }
+    "no value"
+}
+
+fn parse_type(in_signature: bool) -> u64
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    let tok = expect(20, "a type");
+    let mut i: u64 = 0;
+    while i < Types.len() {
+        if tok_is(tok, Types[i].name) {
+            if in_signature && !Types[i].in_signature {
+                refuse_name(tok, "", " may not be the type of a parameter, a result or a column in the self-hosted subset");
+            }
+            return Types[i].ty;
+        }
+        i += 1;
+    }
+    refuse_name(tok, "type ", " is not in the self-hosted subset");
+    0
+}
+
+fn parse_if() -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+{
+    enter(State[0].pos);
+    let tok = expect(5, "`if`");
+    let cond = parse_expr();
+    let then_blk = parse_block();
+    let mut else_blk: u64 = 0;
+    if eat(6) {
+        if peek_k() == 5 {
+            let nested = State[0].pos;
+            else_blk = new_node(20, nested, append_item(0, parse_if()), 0, 0);
+        } else {
+            else_blk = parse_block();
+        }
+    }
+    leave();
+    new_node(13, tok, cond, then_blk, else_blk)
+}
+
+fn parse_let() -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+{
+    let _lk = bump();
+    let mut is_mut: u64 = 0;
+    if eat(4) {
+        is_mut = 1;
+    }
+    let name = expect(20, "a name");
+    let mut ty: u64 = 0;
+    if eat(35) {
+        ty = parse_type(false);
+    }
+    let _eq = expect(50, "`=`");
+    let value = parse_expr();
+    let _sc = expect(36, "`;`");
+    new_node(10, name, is_mut, ty, value)
+}
+
+fn parse_assignment(target: u64) -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let op = bump();
+    let ok = Tokens[op].kind;
+    let kind = AstNodes[target].kind;
+    let name = AstNodes[target].tok;
+    if kind != 2 && kind != 8 {
+        refuse(op, "only a variable or a table column can be assigned in the self-hosted subset");
+    }
+    let mut value = parse_expr();
+    let _sc = expect(36, "`;`");
+    if kind == 8 {
+        let node = new_node(16, name, ok, AstNodes[target].b, value);
+        AstNodes[node].d = AstNodes[target].a;
+        return node;
+    }
+    if ok == 51 {
+        value = new_node(3, op, 40, target, value);
+    } else if ok == 52 {
+        value = new_node(3, op, 41, target, value);
+    }
+    new_node(11, name, target, 0, value)
+}
+
+fn parse_block() -> u64
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Io, Out, Console }
+{
+    enter(State[0].pos);
+    let lb = expect(32, "`{`");
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    let mut result: u64 = 0;
+    while peek_k() != 33 {
+        let k = peek_k();
+        let tok = State[0].pos;
+        let mut stmt: u64 = 0;
+        if k == 3 {
+            stmt = parse_let();
+        } else if k == 8 {
+            let _rk = bump();
+            let mut value: u64 = 0;
+            if peek_k() != 36 {
+                value = parse_expr();
+            }
+            let _sc = expect(36, "`;`");
+            stmt = new_node(12, tok, value, 0, 0);
+        } else if k == 5 {
+            stmt = parse_if();
+        } else if k == 7 {
+            let _wk = bump();
+            let cond = parse_expr();
+            stmt = new_node(14, tok, cond, parse_block(), 0);
+        } else if k == 25 {
+            let _ak = bump();
+            stmt = new_node(17, tok, parse_block(), 0, 0);
+        } else {
+            let e = parse_expr();
+            let nk = peek_k();
+            if nk >= 50 && nk <= 52 {
+                stmt = parse_assignment(e);
+            } else if nk == 33 {
+                result = e;
+            } else {
+                let _sc = expect(36, "`;` or `}`");
+                stmt = new_node(15, tok, e, 0, 0);
+            }
+        }
+        if stmt != 0 {
+            tail = append_item(tail, stmt);
+            if head == 0 {
+                head = tail;
+            }
+        }
+    }
+    let _rb = bump();
+    leave();
+    new_node(20, lb, head, result, 0)
+}
+
+fn parse_table()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Tables, Io, Out, Console }
+{
+    let _tk = bump();
+    let name = expect(20, "the name of a table");
+    let _lb = expect(32, "`{`");
+    let head = Params.len();
+    let mut count: u64 = 0;
+    while peek_k() != 33 {
+        let col = expect(20, "the name of a column");
+        let _cl = expect(35, "`:`");
+        add_param(col, parse_type(true), count);
+        count += 1;
+        if peek_k() != 33 {
+            let _c = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    if count == 0 {
+        refuse(name, "a table without columns is not in the self-hosted subset");
+    }
+    let _t = Tables.insert(name, head, count);
+    let _n = new_node(30, name, 0, 0, 0);
+}
+
+// Adds a parameter or a column after `count` others.
+fn add_param(name: u64, ty: u64, count: u64)
+    uses { State, LoadedMods, Tokens, Params, Io, Out, Console }
+{
+    let id = Params.len();
+    let _p = Params.insert(name, ty, 0);
+    if count > 0 {
+        Params[id - 1].next = id;
+    }
+    let mut i = id - count;
+    while i < id {
+        if same_tok(Params[i].name_tok, name) {
+            refuse_name(name, "", " is defined twice");
+        }
+        i += 1;
+    }
+}
+
+// Returns the number of parameters, which are the last rows of `Params`.
+fn parse_params(self_ty: u64) -> u64
+    uses { State, LoadedMods, Tokens, Types, Params, Io, Out, Console }
+{
+    let _lp = expect(30, "`(`");
+    let mut count: u64 = 0;
+    while peek_k() != 31 {
+        let name = expect(20, "the name of a parameter");
+        if self_ty != 0 && count == 0 {
+            if !tok_is(name, "self") || peek_k() == 35 {
+                refuse(name, "a method starts with the parameter `self`");
+            }
+            add_param(name, self_ty, 0);
+        } else {
+            let _cl = expect(35, "`:`");
+            add_param(name, parse_type(true), count);
+        }
+        count += 1;
+        if peek_k() != 31 {
+            let _c = expect(34, "`,` or `)`");
+        }
+    }
+    let _rp = bump();
+    if self_ty != 0 && count == 0 {
+        refuse_expected("the parameter `self`");
+    }
+    count
+}
+
+fn parse_result() -> u64
+    uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
+{
+    if eat(37) {
+        return parse_type(true);
+    }
+    1
+}
+
+fn first_param(count: u64) -> u64
+    uses { Params }
+{
+    if count == 0 {
+        return 0;
+    }
+    Params.len() - count
+}
+
+fn parse_uses() -> u64
+    uses { State, LoadedMods, Tokens, ListItems, Io, Out, Console }
+{
+    let _lb = expect(32, "`{`");
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    while peek_k() != 33 {
+        tail = append_item(tail, expect(20, "the name of an effect"));
+        if head == 0 {
+            head = tail;
+        }
+        if peek_k() != 33 {
+            let _c = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    head
+}
+
+fn parse_fn(self_ty: u64, impl_id: u64)
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let first_node = AstNodes.len();
+    let _fk = expect(2, "`fn`");
+    let name = expect(20, "the name of a function");
+    let count = parse_params(self_ty);
+    let params = first_param(count);
+    let ret = parse_result();
+    let mut uses_head: u64 = 0;
+    let mut req_head: u64 = 0;
+    let mut ens_head: u64 = 0;
+    let mut ens_tok: u64 = 0;
+    let mut seen_uses = false;
+    let mut seen_req = false;
+    let mut seen_ens = false;
+    while peek_k() >= 13 && peek_k() <= 15 {
+        let clause = bump();
+        let k = Tokens[clause].kind;
+        if (k == 13 && seen_uses) || (k == 14 && seen_req) || (k == 15 && seen_ens) {
+            refuse_name(clause, "a second ", " clause is not in the self-hosted subset");
+        }
+        if k == 13 {
+            seen_uses = true;
+            uses_head = parse_uses();
+        } else {
+            if k == 15 && eat(47) {
+                ens_tok = expect(20, "a name for the result");
+                let _p = expect(47, "`|`");
+            }
+            let _lb = expect(32, "`{`");
+            let conditions = parse_list(33, "`,` or `}`");
+            if k == 14 {
+                seen_req = true;
+                req_head = conditions;
+            } else {
+                seen_ens = true;
+                ens_head = conditions;
+            }
+        }
+    }
+    let body = parse_block();
+    let _f = Fns.insert(name, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len(), 0);
+}
+
+fn parse_trait()
+    uses { State, LoadedMods, Tokens, Types, Params, Traits, TraitFns, Io, Out, Console }
+{
+    let _tk = bump();
+    let trait_id = Traits.len();
+    let _t = Traits.insert(expect(20, "the name of a trait"));
+    let _lb = expect(32, "`{`");
+    while peek_k() != 33 {
+        let _fk = expect(2, "`fn` or `}`");
+        let name = expect(20, "the name of a method");
+        let mut i: u64 = 0;
+        while i < TraitFns.len() {
+            if TraitFns[i].trait_id == trait_id && same_tok(TraitFns[i].name_tok, name) {
+                refuse_name(name, "", " is defined twice");
+            }
+            i += 1;
+        }
+        let count = parse_params(1);
+        let params = first_param(count);
+        let ret = parse_result();
+        let _sc = expect(36, "`;`, as only a signature is in the self-hosted subset");
+        let _m = TraitFns.insert(trait_id, name, params, count, ret);
+    }
+    let _rb = bump();
+}
+
+fn parse_impl()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Impls, Io, Out, Console }
+{
+    let _ik = bump();
+    let trait_tok = expect(20, "the name of a trait");
+    let _fk = expect(18, "`for`");
+    let ty = parse_type(true);
+    let _i = Impls.insert(trait_tok, ty);
+    let _n = new_node(31, trait_tok, 0, 0, 0);
+    let _lb = expect(32, "`{`");
+    while peek_k() != 33 {
+        parse_fn(ty, Impls.len());
+    }
+    let _rb = bump();
+}
+
+fn parse_module_head()
+    uses { State, LoadedMods, Tokens, Io, Out, Console }
+{
+    let tok = bump();
+    let mut mi: u64 = 0;
+    while mi < LoadedMods.len() && LoadedMods[mi].head != Tokens[tok].start {
+        mi += 1;
+    }
+    if mi == LoadedMods.len() {
+        refuse(tok, "a file has one `module`, at its start");
+    }
+    let _mn = expect(20, "the name of the module");
+    let _ms = eat(36);
+    while eat(11) {
+        let _in = expect(20, "the name of a module");
+        let _is = eat(36);
+    }
+}
+
+fn parse_all()
+    uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Tables, Traits, TraitFns, Impls, Io, Out, Console }
+{
+    AstNodes.clear();
+    ListItems.clear();
+    Params.clear();
+    Fns.clear();
+    Tables.clear();
+    Traits.clear();
+    TraitFns.clear();
+    Impls.clear();
+    // Row 0 of a list or of nodes means "none".
+    let _n0 = new_node(0, 0, 0, 0, 0);
+    let _l0 = ListItems.insert(0, 0);
+    let _p0 = Params.insert(0, 0, 0);
+    while peek_k() != 99 {
+        let k = peek_k();
+        if k == 1 {
+            parse_module_head();
+        } else if k == 2 {
+            parse_fn(0, 0);
+        } else if k == 12 {
+            parse_table();
+        } else if k == 16 {
+            parse_trait();
+        } else if k == 17 {
+            parse_impl();
+        } else if k == 11 {
+            refuse(State[0].pos, "an `import` comes before the items of a module");
+        } else {
+            refuse_expected("`fn`, `table`, `trait` or `impl`");
+        }
+    }
+}
