@@ -6,7 +6,24 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt::Display;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+#[derive(Default)]
+struct Pending(Mutex<BTreeMap<String, Weak<Mutex<()>>>>);
+
+impl Pending {
+    // Unrelated commits must not queue behind a slow test worker.
+    fn gate(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        if let Some(gate) = gates.get(id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+}
 
 /// Connections share the first successfully opened or restored workspace.
 #[derive(Clone, Default)]
@@ -14,6 +31,7 @@ pub struct SessionHub {
     pub(crate) allow_tests: bool,
     pub(crate) require_tests: bool,
     workspace: Arc<OnceLock<Workspace>>,
+    pending: Arc<Pending>,
     #[cfg(unix)]
     durable: Option<Arc<Durable>>,
 }
@@ -39,6 +57,7 @@ impl SessionHub {
             allow_tests: false,
             require_tests: false,
             workspace: Arc::new(workspace),
+            pending: Default::default(),
             durable: Some(Arc::new(Durable {
                 store,
                 initialize: Default::default(),
@@ -63,6 +82,7 @@ impl SessionHub {
         tx: Transaction,
         expected_head: Option<u64>,
         expected_digest: Option<&str>,
+        commit_id: Option<&str>,
     ) -> Result<Snapshot, Value> {
         let tested_digest;
         let (head, digest) = if self.require_tests {
@@ -92,6 +112,9 @@ impl SessionHub {
         workspace
             .publish(tx, head, |snapshot| {
                 check_digest(snapshot, digest)?;
+                if let Some(id) = commit_id {
+                    *snapshot = snapshot.with_receipt(id);
+                }
                 self.persist(snapshot)
             })
             .map_err(commit_error)
@@ -169,6 +192,12 @@ enum Request<'a> {
         expected_head: Option<u64>,
         #[serde(default, deserialize_with = "expected_digest")]
         expected_digest: Option<&'a str>,
+        #[serde(default, deserialize_with = "optional_id")]
+        commit_id: Option<&'a str>,
+    },
+    Receipt {
+        #[serde(deserialize_with = "parse_id")]
+        commit_id: &'a str,
     },
     Abort {
         session: &'a str,
@@ -233,6 +262,18 @@ fn already_open() -> Value {
 }
 
 // An explicit null must never turn a guarded commit into an unconditional one.
+fn parse_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'de str, D::Error> {
+    let id = <&str>::deserialize(d)?;
+    if !super::checkpoint::valid_receipt_id(id) {
+        return Err(serde::de::Error::custom("invalid commit_id"));
+    }
+    Ok(id)
+}
+
+fn optional_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
+    parse_id(d).map(Some)
+}
+
 fn expected_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     u64::deserialize(d).map(Some)
 }
@@ -343,6 +384,26 @@ impl Sessions {
                     "invalid_request",
                     "expected_digest requires expected_head",
                 ));
+            }
+            (
+                _,
+                Commit {
+                    commit_id: Some(_),
+                    expected_digest: None,
+                    ..
+                },
+            ) => {
+                return Err(error(
+                    "invalid_request",
+                    "commit_id requires expected_head and expected_digest",
+                ));
+            }
+            (Some(workspace), Receipt { commit_id }) => {
+                let (revision, digest) = workspace
+                    .snapshot()
+                    .receipt(commit_id)
+                    .ok_or_else(|| error("unknown_commit", "no published receipt for this ID"))?;
+                return Ok(json!({"ok":true, "revision":revision, "digest":digest}));
             }
             (Some(_), Open(_) | Restore { .. }) => return Err(already_open()),
             (None, Restore { checkpoint }) => {
@@ -474,12 +535,30 @@ impl Sessions {
                     session,
                     expected_head,
                     expected_digest,
+                    commit_id,
                 },
             ) => {
+                let gate = commit_id.map(|id| self.hub.pending.gate(id));
+                let _guard = gate
+                    .as_ref()
+                    .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some((revision, digest)) =
+                    commit_id.and_then(|id| workspace.snapshot().receipt(id))
+                {
+                    if expected_head != Some(revision - 1) || expected_digest != Some(&digest) {
+                        return Err(error(
+                            "idempotency_conflict",
+                            "commit_id already published with different guards",
+                        ));
+                    }
+                    return Ok(
+                        json!({"ok":true,"replayed":true,"revision":revision,"digest":digest}),
+                    );
+                }
                 let tx = self.active.remove(session).ok_or_else(unknown_session)?;
-                let snapshot = self
-                    .hub
-                    .commit(workspace, tx, expected_head, expected_digest)?;
+                let snapshot =
+                    self.hub
+                        .commit(workspace, tx, expected_head, expected_digest, commit_id)?;
                 return Ok(
                     json!({"ok": true, "revision": snapshot.revision(), "digest":snapshot.content_digest()}),
                 );

@@ -212,19 +212,19 @@ impl Workspace {
         &self,
         mut tx: Transaction,
         expected: Option<u64>,
-        persist: impl FnOnce(&Snapshot) -> Result<(), CommitError>,
+        persist: impl FnOnce(&mut Snapshot) -> Result<(), CommitError>,
     ) -> Result<Snapshot, CommitError> {
         let mut current = self.capture(&tx, expected)?;
         let mut retry = None;
         loop {
             let draft = tx.draft.take();
-            let candidate = tx.prepare(&current, draft)?;
+            let mut candidate = tx.prepare(&current, draft)?;
             let mut head = self.head.lock().expect("workspace lock poisoned");
             let actual = head.snapshot.revision();
             if actual == current.snapshot.revision() {
                 // The durable checkpoint must describe the winning candidate.
                 // Keep readers on the previous revision until the save completes.
-                persist(&candidate.snapshot)?;
+                persist(&mut candidate.snapshot)?;
                 *head = candidate;
                 return Ok(head.snapshot.clone());
             }

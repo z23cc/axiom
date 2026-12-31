@@ -6,7 +6,16 @@ const INLINE_ENTRY: &str = "main.ax";
 
 /// An immutable view of one committed workspace revision.
 #[derive(Clone, Debug)]
-pub struct Snapshot(Arc<State>);
+pub struct Snapshot(Arc<State>, Arc<Receipts>);
+
+pub(super) type Receipts = BTreeMap<String, Receipt>;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    revision: u64,
+    digest: String,
+}
 
 /// The last write to a canonical function in a snapshot.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -83,6 +92,53 @@ impl Snapshot {
         files: BTreeMap<String, String>,
     ) -> Result<Self, String> {
         Self::build(entry, files, false)
+    }
+
+    pub(super) fn receipts(&self) -> &Receipts {
+        &self.1
+    }
+
+    pub(super) fn receipt(&self, id: &str) -> Option<(u64, String)> {
+        self.receipts()
+            .get(id)
+            .map(|r| (r.revision, r.digest.clone()))
+    }
+
+    pub(super) fn with_receipt(&self, id: &str) -> Self {
+        let mut receipts = self.receipts().clone();
+        receipts.insert(
+            id.to_owned(),
+            Receipt {
+                revision: self.revision(),
+                digest: self.content_digest().to_owned(),
+            },
+        );
+        Self(Arc::clone(&self.0), Arc::new(receipts))
+    }
+
+    pub(super) fn restore_receipts(mut self, receipts: Receipts) -> Result<Self, String> {
+        let mut revisions = BTreeSet::new();
+        for (id, receipt) in &receipts {
+            if !super::checkpoint::valid_receipt_id(id) {
+                return Err("invalid checkpoint receipt ID".into());
+            }
+            if !(1..=self.revision()).contains(&receipt.revision)
+                || !revisions.insert(receipt.revision)
+            {
+                return Err("invalid or duplicate checkpoint receipt revision".into());
+            }
+            if receipt.digest.len() != 64
+                || !receipt
+                    .digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                || (receipt.revision == self.revision() && receipt.digest != self.content_digest())
+            {
+                return Err("invalid checkpoint receipt digest".into());
+            }
+        }
+        self.1 = Arc::new(receipts);
+        Ok(self)
     }
 
     pub(super) fn is_inline(&self) -> bool {
@@ -179,13 +235,14 @@ impl Snapshot {
             inline,
             functions,
         };
-        Ok(Self(Arc::new(State {
+        let state = State {
             digest: index.digest(&files),
             files,
             revision: 0,
             versions: vec![0; index.functions.len()],
             index: Arc::new(index),
-        })))
+        };
+        Ok(Self(Arc::new(state), Arc::default()))
     }
 
     /// Advance from the published head after the caller validates the body edits.
@@ -208,13 +265,14 @@ impl Snapshot {
                 .ok_or_else(|| format!("unknown function '{name}'"))?;
             versions[function.slot] = revision;
         }
-        Ok(Self(Arc::new(State {
+        let state = State {
             digest: self.0.index.digest(&files),
             files,
             revision,
             index: Arc::clone(&self.0.index),
             versions,
-        })))
+        };
+        Ok(Self(Arc::new(state), Arc::clone(&self.1)))
     }
 
     /// The exact user sources, keyed by workspace-relative path.

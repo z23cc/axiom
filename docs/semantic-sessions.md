@@ -187,7 +187,8 @@ session ends.
 | `rebase` | `session` | Updated private `base_revision`, `source`, `files` and `cache_hits` |
 | `test` | `session` with server flag `--allow-tests` | Test results, candidate `digest` and `head_revision` |
 | `preview` | `session` | Candidate `revision`, `entry`, `source`, `files`, `digest` and the captured `head_revision` |
-| `commit` | `session`, optional unsigned integer `expected_head` and optional `expected_digest` | Published `revision` and `digest` |
+| `commit` | `session`, optional unsigned integer `expected_head` and optional `expected_digest`, optional `commit_id` with both guards | Published `revision` and `digest` |
+| `receipt` | `commit_id` | Original publication `revision` and `digest` |
 | `abort` | `session` | None |
 | `changes` | `since` as an unsigned integer | Current `revision`, `digest` and `changes` since that revision |
 | `head` | Optional `name` | Committed `revision`, `entry`, entry `source`, `files` and content `digest`. With `name`, also `version` (last revision that wrote the top-level function, even with identical text, or `null` if unknown) |
@@ -438,6 +439,30 @@ It leaves the real index, working files and refs alone. The check above
 does not apply the patch. If it fails, inspect local changes and the selected
 base before proceeding.
 
+## Recover a lost commit reply
+
+Choose a unique `commit_id` per intended publication (1–128 ASCII letters,
+digits, dots, underscores or hyphens). Include it with both preview guards.
+Keep the ID and guards outside the session until the result is known.
+
+```jsonl
+{"op":"commit","session":"review","expected_head":0,"expected_digest":"5eb6415610775da51c202b9cb98d432e28c204367ef0aa169338381c55d554a3","commit_id":"fee-42"}
+{"op":"receipt","commit_id":"fee-42"}
+```
+
+On the same workspace, repeating the ID and guards after success returns
+the original revision and digest with `replayed: true`, even on a new
+connection. It skips test execution and leaves any new draft untouched.
+Different guards for a published ID return `idempotency_conflict`.
+A receipt records publication only. It cannot establish which tests ran.
+
+An unknown ID returns `unknown_commit`. The original request may still
+be running. After a storage error with uncertain durability, restart
+before checking. Receipts survive later commits and travel with the
+checkpoint. They are retained for the lifetime of that history, so the
+checkpoint grows with the number of distinct successful IDs. Restoring
+an older backup loses subsequent receipts. Use trusted checkpoints.
+
 ## Errors and retries
 
 ```json
@@ -464,7 +489,7 @@ Branch on `error.code`. The message is for people.
   conflicting symbol in `error.symbol`. `foreign` indicates a transaction
   belonging to another workspace and should never occur on this stream.
 
-**A valid commit request consumes the active session even on failure.**
+**A valid first publication attempt consumes the active session even on failure.**
 Keep a copy of desired edits before committing. After a conflict, read
 `head`, begin a fresh session, reconsider the edits against the new source
 and repeat any observations before retrying. Use `abort` to discard a

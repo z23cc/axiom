@@ -1,10 +1,17 @@
-use super::{Files, Snapshot, Workspace};
+use super::{snapshot::Receipts, Files, Snapshot, Workspace};
 use crate::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 const FORMAT: u64 = 1;
+
+pub(super) fn valid_receipt_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +30,8 @@ struct Payload {
     files: Files,
     revision: u64,
     versions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    receipts: Receipts,
 }
 
 impl Payload {
@@ -40,6 +49,7 @@ impl Snapshot {
             files: self.files().clone(),
             revision: self.revision(),
             versions: self.canonical_versions(),
+            receipts: self.receipts().clone(),
         };
         serde_json::to_value(Checkpoint {
             checksum: payload.checksum(),
@@ -62,6 +72,11 @@ impl Workspace {
         if !checkpoint["payload"].is_object() {
             return Err("expected a checkpoint with a payload object".into());
         }
+        if let Some(receipts) = checkpoint["payload"]["receipts"].as_object() {
+            if receipts.values().any(|receipt| !receipt.is_object()) {
+                return Err("expected checkpoint receipt objects".into());
+            }
+        }
         let Checkpoint { payload, checksum } =
             serde_json::from_value(checkpoint).map_err(|e| e.to_string())?;
         if payload.format != FORMAT {
@@ -70,12 +85,13 @@ impl Workspace {
         if payload.checksum() != checksum {
             return Err("checkpoint checksum mismatch".into());
         }
-        Self::open(Snapshot::from_checkpoint(
+        let snapshot = Snapshot::from_checkpoint(
             payload.entry,
             payload.files,
             payload.inline,
             payload.revision,
             payload.versions,
-        )?)
+        )?;
+        Self::open(snapshot.restore_receipts(payload.receipts)?)
     }
 }
