@@ -682,7 +682,9 @@ mod tests {
         }
         for (chain, expected) in [
             ("map(|x| x *% k +% b).fold(0, |a, y| a +% y)", Lane(&[])),
-            ("map(|x| x & 255).fold(0, |a, y| a + y)", Scalar),
+            ("map(|x| x & k).fold(0, |a, y| a + y)", Scalar),
+            // No vector is long enough for this sum to overflow.
+            ("map(|x| x & 255).fold(0, |a, y| a + y)", Lane(&[AND])),
             ("map(|x| x & 255).fold(0, |a, y| a ^ y)", Scalar),
             ("filter(|x| x > k).fold(0, |a, y| a +% y)", Scalar),
             ("filter(|x| x > 8).fold(0, |a, y| a +% y)", ConstantAffine),
@@ -701,7 +703,7 @@ mod tests {
                         let mut v = Vec.with_capacity({limit});
                         for i in 0..{limit} {{ v.push(i); }}
                         let mut acc = 0;
-                        for i in 0..{limit} {{ acc = acc +% (v.get(i) ^ k); }}
+                        for i in 0..{limit} {{ acc = acc +% (v.get_unchecked(i) ^ k); }}
                         acc
                     }}"
                 ),

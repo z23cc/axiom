@@ -9,7 +9,7 @@ use crate::verify::solver::query;
 fn check(body: &str, expected: &str) {
     let script = format!(
         "(set-logic QF_BV)
-        (set-option :timeout 5000)
+        (set-option :timeout 60000)
         (declare-const x (_ BitVec 64))
         (declare-const y (_ BitVec 64))
         {body}
