@@ -79,7 +79,14 @@ pub(crate) fn is_union_name(name: &str) -> bool {
     name.starts_with(UNION_PREFIX)
 }
 
-/// Use an ordinary enum for each distinct union so calls, returns, drop glue and field
+/// The single-word representation shared by scalar table columns and map values.
+pub(crate) fn is_word(ty: &TypeExpr) -> bool {
+    use TypeExpr::*;
+    let is_word = |ty: &TypeExpr| matches!(ty, U64 | I64 | Key(_) | F64 | Bool | Str);
+    is_word(ty) || matches!(ty, Union(types) if types.iter().all(is_word))
+}
+
+/// Use an ordinary enum for unions that need a tag so calls, returns, drop glue and field
 /// layout all use the same representation. The member order is independent of spelling.
 pub(crate) fn tag_unions(m: &mut Module) {
     let defs = std::cell::RefCell::new(std::collections::BTreeMap::new());
@@ -87,6 +94,15 @@ pub(crate) fn tag_unions(m: &mut Module) {
         let TypeExpr::Union(parts) = ty else {
             return ty.clone();
         };
+        // Mixed scalar unions only admit wildcard and binding patterns. Preserve their
+        // one-word storage ABI. Integer-only unions need signedness for range patterns.
+        if is_word(ty)
+            && !parts
+                .iter()
+                .all(|t| matches!(t, TypeExpr::U64 | TypeExpr::I64))
+        {
+            return ty.clone();
+        }
         let mut parts = parts.clone();
         parts.sort_by_cached_key(TypeExpr::display);
         let key: Vec<_> = parts.iter().map(TypeExpr::display).collect();

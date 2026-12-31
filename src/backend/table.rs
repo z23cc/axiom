@@ -3,6 +3,7 @@ use crate::ast::{Item, Module, TableDef, TypeExpr};
 use crate::backend::layout::{FieldLayout, NativeTypeLayout};
 use crate::frontend::fn_key::{self, FnKey};
 use crate::opt::ssa::{SsaLowering, SsaOp, SsaTableOp, ValueId};
+use crate::opt::unions::is_word;
 use crate::util::sha256::sha256_bytes;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,12 +13,6 @@ fn definitions(m: &Module) -> impl Iterator<Item = &TableDef> {
         Item::Table(t) => Some(t),
         _ => None,
     })
-}
-
-fn is_word(ty: &TypeExpr) -> bool {
-    use TypeExpr::*;
-    let is_word = |ty: &TypeExpr| matches!(ty, U64 | I64 | Key(_) | F64 | Bool | Str);
-    is_word(ty) || matches!(ty, Union(types) if types.iter().all(is_word))
 }
 
 /// Whether each part of a `ty` is a word, and none has a destructor.
