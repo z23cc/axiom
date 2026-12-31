@@ -2,6 +2,7 @@
 //! Validation covers compiler obligations. Callers must pin any additional
 //! implementation assumptions with Transaction::observe.
 
+mod append;
 mod checkpoint;
 mod disk;
 mod history;
@@ -161,6 +162,7 @@ pub struct Transaction {
     writes: BTreeSet<String>,
     fills: BTreeMap<String, BTreeSet<String>>,
     declarations: BTreeMap<String, String>,
+    appends: Vec<append::Append>,
     test_appends: Vec<Edit>,
     operations: Vec<Edit>,
     draft: Option<Draft>,
@@ -180,7 +182,7 @@ pub enum CommitError {
 impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Conflict { symbol } => write!(f, "function '{symbol}' changed since begin"),
+            Self::Conflict { symbol } => write!(f, "conflict at '{symbol}' since begin"),
             Self::StaleHead { expected, actual } => {
                 write!(f, "expected head revision {expected}, found {actual}")
             }
@@ -338,6 +340,7 @@ impl Transaction {
             writes: BTreeSet::new(),
             fills: BTreeMap::new(),
             declarations: BTreeMap::new(),
+            appends: Vec::new(),
             test_appends: Vec::new(),
             operations: Vec::new(),
             draft: None,
@@ -462,7 +465,7 @@ impl Transaction {
         }
         // A declaration can change name resolution even for untouched bodies.
         let append_only = self.only_test_appends();
-        if (!self.declarations.is_empty() && !append_only)
+        if (!self.declarations.is_empty() && !append_only && !self.only_appends())
             || current.last_structure > self.base_revision()
         {
             return Err(CommitError::Conflict {
@@ -476,7 +479,10 @@ impl Transaction {
             });
         }
         // New declarations can change name resolution even for untouched callers.
-        if !self.adds_function() && !self.base.snapshot.same_namespace(&current.snapshot) {
+        if !self.adds_function()
+            && !self.only_appends()
+            && !self.base.snapshot.same_namespace(&current.snapshot)
+        {
             return Err(CommitError::StaleHead {
                 expected: self.base_revision(),
                 actual: current.snapshot.revision(),
@@ -521,6 +527,14 @@ impl Transaction {
             )
             .ok_or_else(conflict)?;
         }
+        if self.only_appends() {
+            return self.replay_appends(current).map(|draft| {
+                Some(Replay {
+                    draft,
+                    merged: None,
+                })
+            });
+        }
         if self.adds_function() {
             return self.replay_addition(current).map(|draft| {
                 Some(Replay {
@@ -563,7 +577,10 @@ impl Transaction {
             )
             .map_err(CommitError::Rejected)?;
         Ok(Head {
-            last_structure: if self.declarations.is_empty() || self.only_test_appends() {
+            last_structure: if self.declarations.is_empty()
+                || self.only_test_appends()
+                || self.only_appends()
+            {
                 current.last_structure
             } else {
                 snapshot.revision()
@@ -620,7 +637,9 @@ impl Transaction {
         // toggles whether the base function exists.
         let base = snapshot.resolve(key);
         match (base, self.declarations.get_key_value(key)) {
-            (None, Some((key, path))) if !key.starts_with("test:") => Ok((key, path)),
+            (None, Some((key, path))) if !key.starts_with("test:") && !key.starts_with("type:") => {
+                Ok((key, path))
+            }
             (Some(found), None) => Ok(found),
             _ => Err(format!("unknown function '{name}'")),
         }

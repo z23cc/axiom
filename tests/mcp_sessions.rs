@@ -119,6 +119,7 @@ impl Mcp {
         let mut expected = vec![
             "abort",
             "add_fn",
+            "add_struct",
             "batch",
             "begin",
             "changes",

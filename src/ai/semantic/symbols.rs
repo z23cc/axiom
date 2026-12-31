@@ -46,7 +46,7 @@ impl Transaction {
         for key in self
             .declarations
             .keys()
-            .filter(|key| !key.starts_with("test:"))
+            .filter(|key| !key.starts_with("test:") && !key.starts_with("type:"))
         {
             if names.remove(key).is_none() {
                 names.insert(key.clone(), 0);

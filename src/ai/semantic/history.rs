@@ -63,6 +63,13 @@ pub(super) fn append(parent: &Snapshot, next: &Snapshot, tx: &Transaction) -> Hi
             (None, Some(_)) => (Action::Add, next),
             (Some(_), Some(_)) => (Action::Write, next),
             (Some(_), None) => (Action::Remove, parent),
+            (None, None) if symbol.starts_with("type:") => {
+                let is_add = tx
+                    .appends
+                    .iter()
+                    .any(|a| a.key == symbol && a.members.is_empty());
+                (if is_add { Action::Add } else { Action::Write }, next)
+            }
             (None, None) => {
                 test_writes.entry(path).or_default().insert(symbol);
                 continue;
@@ -123,6 +130,17 @@ impl Write {
     fn valid(&self, head: &Snapshot) -> bool {
         if self.symbol.is_empty() || !head.files().contains_key(&self.path) {
             return false;
+        }
+        if self
+            .symbol
+            .starts_with(&format!("type:{}:{}:", self.path.len(), self.path))
+        {
+            return self.symbol_id.is_none()
+                && !matches!(self.action, Action::Remove)
+                && head
+                    .other_writes()
+                    .get(&self.symbol)
+                    .is_some_and(|(path, _)| path == &self.path);
         }
         if self.symbol.starts_with(&test_prefix(&self.path)) {
             return self.symbol_id.is_none() && !matches!(self.action, Action::Write);

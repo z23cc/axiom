@@ -203,6 +203,10 @@ enum Request<'a> {
         session: &'a str,
         code: String,
     },
+    AddStruct {
+        session: &'a str,
+        code: String,
+    },
     AddTest {
         #[serde(default)]
         normalize: bool,
@@ -451,7 +455,12 @@ fn normalize_edits(edits: &mut [Replacement]) -> Result<(), String> {
         let (code, body) = match edit {
             Replacement::Body { code, .. } => (code, true),
             Replacement::Declaration(
-                Declaration::AddFn { code, .. } | Declaration::AddTest { code, .. },
+                Declaration::AddFn { code, .. }
+                | Declaration::AddTest { code, .. }
+                | Declaration::AddStruct { code, .. }
+                | Declaration::AddEnum { code, .. }
+                | Declaration::ReplaceStruct { code, .. }
+                | Declaration::ReplaceEnum { code, .. },
             ) => (code, false),
             _ => continue,
         };
@@ -480,10 +489,30 @@ impl Sessions {
 
     /// Handle one decoded JSON request. Keep the same handler for the entire stream.
     pub fn handle(&mut self, request: &Value) -> Value {
-        match Request::deserialize(request) {
+        // Commit consumes its transaction, so retain the immutable inputs for
+        // conflict explanations. Parse only the affected symbol on failure.
+        let inputs = request["session"]
+            .as_str()
+            .and_then(|id| self.active.get(id))
+            .map(|tx| (tx.base.snapshot.clone(), tx.files().clone()));
+        let mut result = match Request::deserialize(request) {
             Ok(request) => self.dispatch(request).unwrap_or_else(|err| err),
             Err(err) => error("invalid_request", err),
+        };
+        if result["error"]["code"] == "conflict" {
+            if let (Some((base, draft)), Some(workspace), Some(symbol)) = (
+                inputs,
+                self.hub.workspace.get(),
+                result["error"]["symbol"].as_str(),
+            ) {
+                let head = workspace.snapshot();
+                let (change, slot) = super::merge::explain(&base, &draft, &head, symbol);
+                result["error"]["change"] = json!(change);
+                result["error"]["slot"] = json!(slot);
+                result["error"]["rebase_base"] = json!(head.revision());
+            }
         }
+        result
     }
 
     fn patch_single(&mut self, session: &str, op: PatchOp) -> Result<Value, Value> {
@@ -660,6 +689,21 @@ impl Sessions {
                     code
                 };
                 return self.patch_single(session, PatchOp::AddFn { fn_src: code });
+            }
+            (_, AddStruct { session, code }) => {
+                let module =
+                    crate::parser::parse_module(&code).map_err(|e| error("rejected", e.message))?;
+                let [crate::ast::Item::Struct(item)] = module.items.as_slice() else {
+                    return Err(error("rejected", "expected a single struct declaration"));
+                };
+                return self.patch(
+                    session,
+                    vec![Replacement::Declaration(Declaration::AddStruct {
+                        name: item.name.clone(),
+                        code,
+                    })],
+                    false,
+                );
             }
             (
                 _,

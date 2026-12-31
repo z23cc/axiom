@@ -13,6 +13,22 @@ pub(super) enum Replacement {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Declaration {
+    AddStruct {
+        name: String,
+        code: String,
+    },
+    AddEnum {
+        name: String,
+        code: String,
+    },
+    ReplaceStruct {
+        name: String,
+        code: String,
+    },
+    ReplaceEnum {
+        name: String,
+        code: String,
+    },
     AddFn {
         fn_name: String,
         code: String,
@@ -70,12 +86,30 @@ impl Transaction {
         let mut writes = BTreeSet::new();
         let mut declarations = self.declarations.clone();
         let mut appends = Vec::new();
+        let mut additions = Vec::new();
         let mut callers = BTreeMap::<&str, BTreeMap<&str, String>>::new();
         for edit in edits {
             use Declaration::*;
+            let mut type_edit = None;
             let (name, test_path, add, body) = match edit {
                 Replacement::Body { fn_name, code } => (fn_name, None, None, Some(code)),
                 Replacement::Declaration(d) => match d {
+                    AddStruct { name, code } => {
+                        type_edit = Some((false, false));
+                        (name, None, Some(code), None)
+                    }
+                    AddEnum { name, code } => {
+                        type_edit = Some((true, false));
+                        (name, None, Some(code), None)
+                    }
+                    ReplaceStruct { name, code } => {
+                        type_edit = Some((false, true));
+                        (name, None, Some(code), None)
+                    }
+                    ReplaceEnum { name, code } => {
+                        type_edit = Some((true, true));
+                        (name, None, Some(code), None)
+                    }
                     AddFn { fn_name, code } => (fn_name, None, Some(code), None),
                     RemoveFn { fn_name } => (fn_name, None, None, None),
                     AddTest {
@@ -124,6 +158,22 @@ impl Transaction {
                 (entry.to_owned(), name.as_str())
             };
             let text = files.editable(&path)?;
+            if let Some((enumeration, replace)) = type_edit {
+                let recipe = append::Append::stage_type(
+                    path.clone(),
+                    local.into(),
+                    add.unwrap(),
+                    enumeration,
+                    replace,
+                    text,
+                )?;
+                if declarations.insert(recipe.key.clone(), path).is_some() {
+                    return Err("duplicate type edit".into());
+                }
+                writes.insert(recipe.key.clone());
+                additions.push(recipe);
+                continue;
+            }
             let key = if test {
                 format!("test:{}:{path}:{local}", path.len())
             } else if path == entry {
@@ -170,6 +220,14 @@ impl Transaction {
                 }
                 if test {
                     appends.push(Edit { path, op });
+                } else if let PatchOp::AddFn { fn_src } = op {
+                    additions.push(append::Append {
+                        key,
+                        path,
+                        name: local.into(),
+                        code: fn_src,
+                        members: vec![],
+                    });
                 }
                 *text = Arc::new(updated);
             } else {
@@ -202,6 +260,10 @@ impl Transaction {
             Analysis::shared(after, cache),
             cache_hits,
         ));
+        // Editing a newly added body invalidates its original append recipe
+        // even though the set of distinct write keys has not changed.
+        self.appends.retain(|recipe| !writes.contains(&recipe.key));
+        self.appends.extend(additions);
         self.test_appends.extend(appends);
         self.declarations = declarations;
         self.writes.extend(writes);

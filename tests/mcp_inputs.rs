@@ -59,7 +59,7 @@ fn assert_linked_entry(state: &mut McpState, mut input: Value) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["name"] == "prices::amount"),
+            .any(|s| s["name"] == "prices__amount"),
         "{check}"
     );
 
@@ -74,7 +74,7 @@ fn assert_linked_entry(state: &mut McpState, mut input: Value) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f["fn"] == "prices::amount"),
+            .any(|f| f["fn"] == "prices__amount"),
         "{perf}"
     );
 
@@ -86,7 +86,7 @@ fn assert_linked_entry(state: &mut McpState, mut input: Value) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["name"] == "prices::amount" && s["role"] == "callee_contract"),
+            .any(|s| s["name"] == "prices__amount" && s["role"] == "callee_contract"),
         "{slice}"
     );
 }

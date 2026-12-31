@@ -329,20 +329,25 @@ impl Snapshot {
         self.0.index.functions.len() == other.0.index.functions.len()
     }
 
-    // With general declaration edits already excluded by last_structure,
-    // only an exclusive entry append can add a function, at most one per revision.
+    // Require evidence of an entry append in every intervening revision.
+    // Multiple declarations in one batch count as one publication.
     pub(super) fn entry_additions_since(&self, base: &Self) -> Option<BTreeSet<&str>> {
         let count = usize::try_from(self.revision().checked_sub(base.revision())?).ok()?;
-        let functions = &self.0.index.functions;
-        if functions.len().checked_sub(base.0.index.functions.len())? != count {
-            return None;
+        let mut revisions = BTreeSet::new();
+        let mut added = BTreeSet::new();
+        for (key, f) in &self.0.index.functions {
+            if f.birth > base.revision() && f.path.as_ref() == self.entry() {
+                revisions.insert(f.birth);
+                added.insert(key.as_str());
+            }
         }
-        let added: BTreeSet<_> = functions
-            .iter()
-            .filter(|(_, f)| f.birth > base.revision() && f.path.as_ref() == self.entry())
-            .map(|(key, _)| key.as_str())
-            .collect();
-        (added.len() == count).then_some(added)
+        for (key, (path, rev)) in self.other_writes() {
+            if *rev > base.revision() && path == self.entry() && key.starts_with("type:") {
+                revisions.insert(*rev);
+                added.insert(key.rsplit(':').next()?);
+            }
+        }
+        (revisions.len() == count).then_some(added)
     }
 
     /// Advance from the published head after the caller validates the edits.

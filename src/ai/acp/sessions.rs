@@ -153,18 +153,33 @@ pub(super) fn tools(allow_tests: bool) -> Vec<Value> {
         json!({"session":string,"code":string,"normalize":{"type":"boolean"}}),
         &["session","code"],
     );
-    let declarations = ["add_fn", "remove_fn", "add_test", "remove_test"];
+    add(
+        "add_struct",
+        "Append one struct to the entry module.",
+        json!({"session":string,"code":string}),
+        &["session", "code"],
+    );
+    let declarations = [
+        "add_fn",
+        "remove_fn",
+        "add_test",
+        "remove_test",
+        "add_struct",
+        "add_enum",
+        "replace_struct",
+        "replace_enum",
+    ];
     let mut kinds = vec!["replace_body", "fill_hole"];
     kinds.extend(declarations);
     add(
         "patch",
-        "Edit a function (fn_name) or test (test_name, optional path). Use code for bodies, hole fills and complete new declarations. Omit code for removal. Supply hole_id for fill_hole.",
-        json!({"session":string,"fn_name":string,"test_name":string,"path":string,
+        "Edit a function (fn_name), struct or enum (name), or test (test_name, optional path). Use code for bodies, hole fills and complete new declarations. Omit code for removal. Supply hole_id for fill_hole.",
+        json!({"session":string,"fn_name":string,"test_name":string,"name":string,"path":string,
             "kind":{"type":"string","enum":kinds},"code":string,"hole_id":string,"normalize":{"type":"boolean"}}),
         &["session", "kind"],
     );
     let mut batch = json!({"session":string,"edits":{"type":"array","items":{"type":"object",
-            "properties":{"fn_name":string,"test_name":string,"path":string,
+            "properties":{"fn_name":string,"test_name":string,"name":string,"path":string,
                 "kind":{"type":"string","enum":declarations},"code":string},
             "additionalProperties":false}}});
     if allow_tests {
