@@ -134,4 +134,4 @@ checks and independent proof replay. The [AI benchmark](bench/ai/README.md)
 ships with handwritten fixtures. They exercise the evaluation process and
 do not measure any model.
 
-[Language design](docs/DESIGN.md) · [Compiler and runtime](docs/verification-and-execution.md) · [Historical features and measurements](docs/history.md) · [MIT license](LICENSE)
+[Language design](docs/DESIGN.md) · [Compiler and runtime](docs/verification-and-execution.md) · [Release notes](CHANGELOG.md) · [Historical features and measurements](docs/history.md) · [MIT license](LICENSE)
