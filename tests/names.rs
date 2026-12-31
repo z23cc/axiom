@@ -634,3 +634,24 @@ fn a_new_package_allows_the_console_and_passes_its_check() {
         &["Console".into()]
     );
 }
+
+#[test]
+fn module_names_remain_reserved_across_independent_function_scopes() {
+    agree(
+        "module shadow
+fn value() -> u64 { 7 }
+fn left(x: u64) -> u64 {
+ let value = x;
+ let a = if x > 1 { let value = x + 3; value } else { value };
+ value + a
+}
+fn right(value: u64) -> u64 {
+ let x = value;
+ let y = if x > 0 { let value = x + 2; value } else { x };
+ value + y
+}
+fn main() -> u64 { left(4) + right(5) + value() }
+",
+        30,
+    );
+}

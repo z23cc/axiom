@@ -44,11 +44,7 @@ pub(crate) fn give_unique_names(m: &mut Module) {
         let mut names = Names {
             types: &types,
             items: &items,
-            used: (items.fns.iter())
-                .chain(&items.tables)
-                .chain(items.static_methods.keys())
-                .cloned()
-                .collect(),
+            used: BTreeSet::new(),
             renamed: BTreeMap::new(),
             vars: Env::new(),
             counter: 0,
@@ -106,7 +102,7 @@ const NO_CLOSURE: TypeExpr = TypeExpr::U64;
 struct Names<'m> {
     types: &'m DeclaredTypes,
     items: &'m Items,
-    /// All names that the function has used so far.
+    /// Parameters and locals only. Module names are shared through items.
     used: BTreeSet<String>,
     /// What the names in scope are called now.
     renamed: BTreeMap<String, String>,
@@ -116,15 +112,22 @@ struct Names<'m> {
 }
 
 impl Names<'_> {
+    fn reserve(&mut self, name: &str) -> bool {
+        !self.items.fns.contains(name)
+            && !self.items.tables.contains(name)
+            && !self.items.static_methods.contains_key(name)
+            && self.used.insert(name.to_owned())
+    }
+
     /// Declares a variable from here to the end of the scope.
     fn declare(&mut self, name: &mut String, ty: Option<TypeExpr>) {
-        if self.used.insert(name.clone()) {
+        if self.reserve(name) {
             self.renamed.remove(name);
         } else {
             let unique = loop {
                 self.counter += 1;
                 let unique = format!("$local_{name}_{}", self.counter);
-                if self.used.insert(unique.clone()) {
+                if self.reserve(&unique) {
                     break unique;
                 }
             };
