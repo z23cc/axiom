@@ -17,9 +17,15 @@ export NO_PROXY='*' no_proxy='*'
 "$ax" check .
 python3 test_offline.py
 cc -std=c11 -Wall -Wextra -Werror -c https.c -o "$tmp/https.o"
+cc -std=c11 -Wall -Wextra -Werror -c request.c -o "$tmp/request.o"
 # Keep the consumer's Io and Console effects outside the package audit.
-cp src/https.ax "$tmp/"
-cp test_native.ax.in "$tmp/test_native.ax"
-"$ax" build "$tmp/test_native.ax" --link-object "$tmp/https.o" --link-lib curl -o "$tmp/client"
+cp src/https.ax ../reactor/src/reactor.ax "$tmp/"
+build_client() {
+    cp "$1.ax.in" "$tmp/$1.ax"
+    "$ax" build "$tmp/$1.ax" --link-object "$tmp/https.o" --link-object "$tmp/request.o" --link-lib curl -o "$tmp/$2"
+}
+build_client test_native client
+build_client test_request request
 python3 -B -c 'import sys; from pathlib import Path; from test_offline import certificate; certificate(Path(sys.argv[1]))' "$tmp"
 node test_native.mjs "$tmp"
+node test_request.mjs "$tmp"
