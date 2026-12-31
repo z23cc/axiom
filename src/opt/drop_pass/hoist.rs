@@ -284,8 +284,10 @@ impl Scope<'_, '_> {
                 args: list,
                 ..
             } => {
-                let takes = ip.method_take_params(receiver, method, types);
                 let of = types.get(receiver);
+                let takes = ip
+                    .method_take_params(of, method, Some(receiver))
+                    .map(|t| &t.args);
                 let stores = |nth| is_container_store_arg(of, method, nth, ip);
                 args(list, takes, &stores, method == "send")
             }
@@ -295,10 +297,21 @@ impl Scope<'_, '_> {
                 args: list,
                 ..
             } => {
-                let of = can_store(method).then(|| self.ty(receiver)).flatten();
-                let mut uses = vec![Use::Reads];
+                let of = self.ty(receiver);
+                let takes = ip.method_take_params(of.as_ref(), method, None);
+                let receiver = if takes.is_some_and(|t| t.receiver) {
+                    Use::Keeps
+                } else {
+                    Use::Reads
+                };
+                let mut uses = vec![receiver];
                 let stores = |nth| is_container_store_arg(of.as_ref(), method, nth, ip);
-                uses.extend(args(list, None, &stores, method == "send"));
+                uses.extend(args(
+                    list,
+                    takes.map(|t| &t.args),
+                    &stores,
+                    method == "send",
+                ));
                 uses
             }
             Expr::FieldAccess { .. } | Expr::Match { .. } => vec![Use::Reads],

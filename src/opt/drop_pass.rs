@@ -131,6 +131,11 @@ pub(super) fn resolve_alias_map<'a>(
     ty
 }
 
+struct MethodTakes {
+    receiver: bool,
+    args: Vec<bool>,
+}
+
 #[derive(Default)]
 pub(super) struct InterprocInfo {
     /// Struct names that need drop (either explicit `impl Drop` or nested owned fields).
@@ -149,8 +154,7 @@ pub(super) struct InterprocInfo {
     /// Structs whose only owned fields are plain vector rows, shared on element reads.
     pub(super) row_holders: BTreeSet<String>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
-    /// `(type_name, method_name)` -> `take` flags for arguments AFTER optional `self`.
-    pub(super) impl_method_take_params: BTreeMap<(String, String), Vec<bool>>,
+    impl_method_take_params: BTreeMap<(String, String), MethodTakes>,
     pub(super) static_methods: BTreeSet<(String, String)>,
     pub(super) fn_names: BTreeSet<String>,
     pub(super) table_names: BTreeSet<String>,
@@ -185,24 +189,18 @@ impl InterprocInfo {
         }
     }
 
-    pub(super) fn method_take_params(
+    fn method_take_params(
         &self,
-        receiver: &str,
+        ty: Option<&TypeExpr>,
         method: &str,
-        var_types: &BTreeMap<String, TypeExpr>,
-    ) -> Option<&Vec<bool>> {
-        if let Some(rty) = var_types.get(receiver) {
-            if let TypeExpr::Named(tn) | TypeExpr::Typestate(tn, _) = self.resolve_ty(rty) {
-                if let Some(v) = self
-                    .impl_method_take_params
-                    .get(&(tn.clone(), method.to_string()))
-                {
-                    return Some(v);
-                }
-            }
-        }
+        static_owner: Option<&str>,
+    ) -> Option<&MethodTakes> {
+        let owner = match ty.map(|ty| self.resolve_ty(ty)) {
+            Some(TypeExpr::Named(name) | TypeExpr::Typestate(name, _)) => name,
+            _ => static_owner?,
+        };
         self.impl_method_take_params
-            .get(&(receiver.to_string(), method.to_string()))
+            .get(&(owner.into(), method.into()))
     }
 }
 
@@ -719,9 +717,16 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
                         .iter()
                         .map(|p| p.mode == ParamMode::Take)
                         .collect();
-                    if takes.iter().any(|&t| t) {
-                        impl_method_take_params
-                            .insert((im.target_ty.clone(), mf.name.clone()), takes);
+                    let receiver = has_self && mf.params[0].mode == ParamMode::Take;
+                    if receiver || takes.iter().any(|&t| t) {
+                        let key = (im.target_ty.clone(), mf.name.clone());
+                        impl_method_take_params.insert(
+                            key,
+                            MethodTakes {
+                                receiver,
+                                args: takes,
+                            },
+                        );
                     }
                 }
             }

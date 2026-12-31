@@ -389,8 +389,15 @@ pub(super) fn collect_escaped_in_expr(
             if method == "__drop" {
                 escaped.insert(receiver.clone());
             }
-            let takes = ip.method_take_params(receiver, method, var_types);
             let of = var_types.get(receiver);
+            let takes = ip.method_take_params(of, method, Some(receiver));
+            if takes.is_some_and(|t| t.receiver)
+                && in_conditional_subblock
+                && !cond_moved.contains(receiver)
+            {
+                escaped.insert(receiver.clone());
+            }
+            let takes = takes.map(|t| &t.args);
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
@@ -678,8 +685,12 @@ pub(super) fn collect_moved_in_expr(
             args,
             ..
         } => {
-            let takes = ip.method_take_params(receiver, method, var_types);
             let of = var_types.get(receiver);
+            let takes = ip.method_take_params(of, method, Some(receiver));
+            if takes.is_some_and(|t| t.receiver) {
+                moved.insert(receiver.clone());
+            }
+            let takes = takes.map(|t| &t.args);
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
