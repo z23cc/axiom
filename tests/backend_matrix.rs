@@ -324,6 +324,42 @@ fn main() -> u64 uses {Console} { early(41) }
     }
 }
 
+mod vector_resource_drops {
+    const SOURCE: &str = "module probe
+struct Res { id: u64 }
+impl Drop for Res { fn drop(self) uses { Console } { Console.print(self.id); } }
+fn main() -> u64 uses { Console } {
+    let mut v = Vec<Res>.new();
+    v.push(new Res { id: 1 });
+    v.push(new Res { id: 2 });
+    Console.print(8);
+    v.set(0, new Res { id: 3 });
+    Console.print(9);
+    v.len()
+}";
+
+    // Only the replaced element drops between the markers. The rest drop in index order.
+    const ORDER: [&str; 5] = ["8", "1", "9", "3", "2"];
+
+    #[test]
+    fn native() {
+        let args = ["build", "--target", "native", "-o", "./program", "--run"];
+        let (out, _) = super::support::cli(SOURCE, &args, 0);
+        let lines: Vec<_> = out.lines().filter(|s| s.parse::<u64>().is_ok()).collect();
+        assert_eq!(lines, ORDER, "{out}");
+        assert!(out.trim_end().ends_with("[Axiom Native] 2"), "{out}");
+    }
+
+    #[test]
+    fn wasm() {
+        let module = axiom::parser::parse_module(SOURCE).unwrap();
+        let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap();
+        let (result, lines) = super::wasm_console(&wasm.bytes);
+        assert_eq!(lines, ORDER);
+        assert_eq!(result.as_deref(), Some("2"));
+    }
+}
+
 #[test]
 fn wasm_console_print_matches_wasi_and_interpreter() {
     use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};

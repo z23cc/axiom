@@ -522,7 +522,31 @@ fn main() -> u64 {{ f(0) }}"
             let (out, err) = cli(&source, args, exit);
             assert!((out + &err).contains(fault), "{args:?}: {body}\n{err}");
         }
+        engines::traps(&source);
     }
+}
+
+#[test]
+fn a_vector_of_enums_runs_on_wasm_and_builds_for_wasi_and_split() {
+    let program = "enum E { X { n: u64 }, Y }
+fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }
+fn read(e: E) -> u64 { match e { E.X as x => x.n, E.Y => 0 } }
+fn main() -> u64 {
+    let mut v = made();
+    v.push(E.Y);
+    v[0] = new E.X { n: 4 };
+    v.set(2, new E.X { n: 2 });
+    read(v[0]) * 100 + read(v.get(1)) * 10 + read(v[2])
+}";
+    engines::agree(program, 412);
+    for target in ["wasm", "wasi"] {
+        cli(program, &["build", "--target", target], 0);
+    }
+    cli(
+        &program.replace("fn main", "@client fn show"),
+        &["split"],
+        0,
+    );
 }
 
 #[test]
@@ -545,17 +569,6 @@ fn made() -> Vec<E> { [E.Y, new E.X { n: 1 }] }";
     ] {
         let source = format!("{items}\nfn main() -> u64 {{ let mut v = made(); v.{call}; 1 }}");
         refused(&source, "UNKNOWN_METHOD");
-    }
-    let vector = "let mut v = made(); v.push(E.Y); v.len()";
-    for (main, args, exit) in [
-        ("fn main", &["build", "--target", "wasm"][..], 1),
-        ("fn main", &["build", "--target", "wasi"], 1),
-        ("@client fn show", &["split"], 2),
-    ] {
-        let source = format!("{items}\n{main}() -> u64 {{ {vector} }}");
-        let (_, err) = cli(&source, args, exit);
-        let reason = "a vector of structs, enums or containers is not available on Wasm";
-        assert!(err.contains(reason), "{args:?}: {err}");
     }
     for vector in [
         "let mut v = Vec<R>.new();",

@@ -560,6 +560,87 @@ fn structs_and_enums_in_frames_keep_their_values() {
 }
 
 #[test]
+fn nested_struct_vectors_keep_fields_across_growth_and_replacement() {
+    let program = r#"module records
+        struct Leaf { label: str, weight: f64, key: u64, active: bool }
+        struct Record { head: u64, leaf: Leaf, tail: u64 }
+        fn record(i: u64) -> Record {
+            let leaf = new Leaf { active: i % 2 == 0, key: 4294967296 + i + 2,
+                                  label: "abc", weight: 1.25 };
+            new Record { tail: i + 3, leaf: leaf, head: i + 1 }
+        }
+        fn digits(r: Record) -> u64 {
+            let k = r.leaf.key - 4294967296;
+            if r.leaf.weight != 1.25 || r.leaf.label != "abc" || r.leaf.active != (k % 2 == 0) {
+                return 0;
+            }
+            r.head * 100 + k * 10 + r.tail
+        }
+        fn replace(n: u64) -> u64 {
+            let mut v = Vec<Record>.with_capacity(1);
+            for i in 0..n { v.push(record(i)); }
+            let saved = v[0];
+            v[0] = new Record { tail: v[0].head, leaf: v[1].leaf, head: v[0].tail };
+            v.set(1, record(6));
+            digits(saved) * 1000000000 + digits(v[0]) * 1000000
+                + digits(v.get(1)) * 1000 + digits(v[n - 1])
+        }"#;
+    let calls = [("replace", 6, 123_331_789_678)];
+    on_every_engine(program, &calls);
+    steady(program, &calls, 20, 2000);
+}
+
+/// Check values on all engines and page reuse both within and between Wasm calls.
+fn owned_elements(program: &str, per_turn: u64) {
+    let small = ("turns", 20, 20 * per_turn);
+    let large = ("turns", 5000, 5000 * per_turn);
+    on_every_engine(program, &[small]);
+    one_call(program, &[(small, large)]);
+    steady(program, &[small], 20, 500);
+}
+
+#[test]
+fn struct_vectors_drop_replaced_and_remaining_heap_fields() {
+    let program = "module bags
+        struct Bag { tag: u64, row: Vec<u64>, tail: u64 }
+        fn bag(x: u64) -> Bag { new Bag { row: [x, x + 1], tail: x + 2, tag: x } }
+        fn digits(b: Bag) -> u64 { b.tag * 100 + b.row.get(1) * 10 + b.tail }
+        fn turns(n: u64) -> u64 {
+            let mut s = 0;
+            for i in 0..n {
+                let mut v = Vec<Bag>.with_capacity(1);
+                v.push(bag(i));
+                v.push(bag(2));
+                v.push(bag(i + 1));
+                v.set(0, bag(4));
+                v[2] = bag(6);
+                s += digits(v[0]) * 1000000 + digits(v.get(1)) * 1000 + digits(v[2]);
+            }
+            s
+        }";
+    owned_elements(program, 456_234_678);
+}
+
+#[test]
+fn nested_vectors_drop_replaced_and_remaining_rows() {
+    let program = "module rows
+        fn turns(n: u64) -> u64 {
+            let mut s = 0;
+            for i in 0..n {
+                let mut rows: Vec<Vec<u64>> = [[i], [2, 3]];
+                rows.push([i + 1]);
+                rows[1].push(4);
+                rows.set(0, [5, 6]);
+                rows[2] = [7];
+                s += rows[0].get(1) * 1000 + rows.get(1).get(0) * 100
+                    + rows[1].get(2) * 10 + rows[2].get(0);
+            }
+            s
+        }";
+    owned_elements(program, 6247);
+}
+
+#[test]
 fn byte_vectors_that_start_with_the_room_for_words_grow_and_drop() {
     let program = "module bytes
         fn reserved(n: u64) -> u64 {
