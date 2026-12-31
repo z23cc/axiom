@@ -214,6 +214,50 @@ fn backward_scan(
         clause(m, idx, &format!("{i} < {v}.len()"))?,
         length,
     ];
+    // Carry result counts through both loops. Only change the filter receiver:
+    // a closure parameter may have the same spelling as the result binding.
+    if let Some(result) = &f.ensures_bind {
+        for post in &f.ensures {
+            let mut fact = post.clone();
+            let Expr::Binary {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } = &mut fact
+            else {
+                continue;
+            };
+            if !matches!(**rhs, Expr::Old(..)) {
+                continue;
+            }
+            let Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } = &mut **lhs
+            else {
+                continue;
+            };
+            if method != "count" || !args.is_empty() {
+                continue;
+            }
+            let Expr::MethodCall {
+                receiver: name,
+                method,
+                ..
+            } = &mut **receiver
+            else {
+                continue;
+            };
+            if method == "filter" && name == result {
+                *name = v.to_owned();
+                outer.push(fact.clone());
+                inner.push(fact);
+            }
+        }
+    }
     let measures = [format!("{v}.len() - {i}"), j.clone()];
     if let Some(proved) = certify(m, idx, f, outer.clone(), inner.clone(), measures.clone()) {
         return Some(proved);

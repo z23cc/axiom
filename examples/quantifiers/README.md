@@ -54,3 +54,29 @@ The verifier checks these facts together with bounds and loop progress.
 These postconditions allow an implementation that changes the element
 counts. For a separate argument about multiplicities on the supported
 insertion template, see [insertion_check](../insertion_check/).
+
+## Prove that sorting preserves duplicates
+
+[Permutation sort](permutation_sort.ax) adds an observer parameter `key`.
+The algorithm never reads it. The postcondition compares the count of that
+key in the result with its count on entry. Since the proof covers every
+u64 key and the algorithm is independent of it, every element keeps its
+multiplicity. This says nothing about stability among records with equal keys.
+
+```sh
+work=$(mktemp -d)
+cp examples/quantifiers/permutation_sort.ax "$work/sort.ax"
+target/debug/axiom infer-specs "$work/sort.ax" --write --json
+target/debug/axiom check "$work/sort.ax" --no-cache --json
+python3 -B bench/verification/occurrences.py target/debug/axiom
+```
+
+For a word vector, `v.filter(|x| x == key).count()` accepts a u64
+variable or literal on either side of equality with the bound element.
+The verifier tracks how each write removes one contribution and adds
+another inside the observed length. An unknown starting count is bounded
+by zero and the vector length. A possible failure that depends on this
+abstract count goes to simulation. An abstract count alone cannot supply
+a concrete counterexample. Count assumptions in preconditions can also
+require fallback. The generated loop facts must pass ordinary verification
+and progress checks before inference writes them.
