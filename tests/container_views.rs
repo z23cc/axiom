@@ -2,7 +2,7 @@ use axiom::{
     check::check_module,
     parser::parse_module,
     runtime::interpreter::Interpreter,
-    smt::{verify_single_fn, VerifyStatus::*},
+    smt::{verify_module, verify_single_fn, VerifyStatus::*},
 };
 #[path = "support/engines.rs"]
 mod engines;
@@ -474,18 +474,12 @@ fn vector_element_access_requires_bounds_for_signed_and_struct_elements() {
 }
 
 #[test]
-fn signed_and_aliased_vector_elements_fall_back_and_keep_bounds() {
-    for source in [
+fn signed_vector_elements_fall_back_and_keep_bounds() {
+    verify(
         "module m
          fn f() -> bool ensures |r| { r } { let v: Vec<i64> = [-1]; v[0] < 0 }",
-        "module m
-         type Pos = u64 where self > 0;
-         fn f() -> u64 ensures |r| { r == 15 } {
-             let mut v = Vec<Pos>.new(); let p: Pos = 10; v.push(p); v[0] += 5; v[0]
-         }",
-    ] {
-        verify(source, &[("f", FallbackSim)]);
-    }
+        &[("f", FallbackSim)],
+    );
     let m = parse_module(
         "module m
          fn f(v: Vec<i64>) -> u64 ensures |r| { r == 0 } { let x = v[0]; 0 }",
@@ -494,6 +488,60 @@ fn signed_and_aliased_vector_elements_fall_back_and_keep_bounds() {
     assert!(!check_module(&m).has_errors());
     let proof = verify_single_fn(&m, "f").unwrap();
     assert_ne!(proof.status, Proven, "{proof:?}");
+}
+
+/// The module has no generic type: with one, the names of types are replaced before the proof.
+#[test]
+fn a_proof_follows_the_elements_of_an_aliased_type() {
+    let proof = |f: &str| {
+        let source = format!(
+            "module m
+             type Pos = u64 where self > 0;
+             type Again = Pos;
+             type Many = Vec<Pos>;
+             {f}"
+        );
+        let m = parse_module(&source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{f}: {:?}", check.diagnostics);
+        // `verify_single_fn` would leave out the condition of an element.
+        let proof = verify_module(&m).remove(0);
+        assert_eq!(proof.fn_name, "f");
+        (proof.status, proof.counterexample.map(|c| c.fault))
+    };
+    let failed = |fault: &str| (ProofFailed, Some(fault.to_string()));
+    for ty in ["Pos", "Again"] {
+        for start in [
+            format!("let mut v = Vec<{ty}>.new(); let p: {ty} = 10; v.push(p);"),
+            format!("let mut v: Vec<{ty}> = [10];"),
+        ] {
+            let sum = |sum: u64| {
+                proof(&format!(
+                    "fn f() -> u64 ensures |r| {{ r == {sum} }} {{ {start} v[0] += 5; v[0] }}"
+                ))
+            };
+            assert_eq!(sum(15), (Proven, None), "{start}");
+            assert_eq!(sum(16), failed("postcondition_violated"), "{start}");
+            for (write, expected) in [
+                ("v[0] = 1;", (Proven, None)),
+                ("v[0] = 0;", failed("refinement_violated(Pos)")),
+                ("v[0] -= 9;", (Proven, None)),
+                ("v[0] -= 10;", failed("refinement_violated(Pos)")),
+                ("v.push(0);", failed("refinement_violated(Pos)")),
+            ] {
+                let f = format!("fn f() -> u64 ensures |r| {{ r == 1 }} {{ {start} {write} 1 }}");
+                assert_eq!(proof(&f), expected, "{f}");
+            }
+        }
+    }
+    // The checker lets a program write to an element of `Many`, but not ask for its length.
+    for (value, fault) in [
+        (0, "refinement_violated(Pos)"),
+        (1, "vec_index_out_of_bounds"),
+    ] {
+        let f = format!("fn f(mut v: Many) {{ v[0] = {value}; }}");
+        assert_eq!(proof(&f), failed(fault), "{f}");
+    }
 }
 
 #[test]

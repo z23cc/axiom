@@ -263,7 +263,10 @@ fn an_element_has_the_type_that_the_program_declares() {
             "let mut v = Vec<Word>.new(); v.push(3); v[0] += 5; v[0]".to_string(),
             "8",
         ),
-        // `+=` would need a proof that the sum is below 10.
+        (
+            "let mut v = Vec<Small>.new(); v.push(3); v[0] += 5; v[0]".to_string(),
+            "8",
+        ),
         (
             "let mut v = Vec<Small>.new(); v.push(3); v[0] = 8; v[0]".to_string(),
             "8",
