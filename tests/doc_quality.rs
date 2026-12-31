@@ -153,3 +153,29 @@ fn input_errors_fail_even_in_coverage_mode() {
         }
     }
 }
+
+#[test]
+fn check_counts_the_public_struct_and_method_but_not_the_impl_block() {
+    let root = project(
+        r#"module guide
+/// A rectangle with a width.
+pub struct Rect { w: u64 }
+impl Rect {
+    /// Returns the width.
+    /// ```axiom
+    /// let rect = Rect { w: 7 };
+    /// assert_eq(rect.width(), 7);
+    /// ```
+    pub fn width(self) -> u64 { self.w }
+}
+"#,
+    );
+    let value = report(&root, "check", "main.ax", 0);
+    assert_eq!(
+        value["coverage"],
+        json!({
+            "total": 2, "documented": 2, "callable": 1, "with_examples": 1
+        })
+    );
+    assert_eq!(value["findings"], json!([]));
+}

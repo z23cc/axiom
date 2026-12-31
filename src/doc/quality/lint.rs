@@ -4,7 +4,7 @@ use crate::doc::{diagnostics, Index, Symbol};
 pub(super) fn inspect(index: &Index) -> (Coverage, Vec<Finding>) {
     let mut coverage = Coverage::default();
     let mut findings = Vec::new();
-    for symbol in index.symbols.iter().filter(|s| s.visibility == "public") {
+    for symbol in super::public_api(index) {
         coverage.total += 1;
         if symbol.docs.trim().is_empty() {
             findings.push(Finding::new(symbol, diagnostics::DOC_MISSING, None));

@@ -29,6 +29,8 @@ pub struct Symbol {
     pub path: String,
     pub kind: String,
     pub visibility: String,
+    // The v1 schema requires this key even when its value is null.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub parent: Option<String>,
     pub signature: String,
     pub docs: String,
@@ -94,6 +96,7 @@ impl ExampleMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Metadata {
     pub parameters: Vec<Parameter>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub returns: Option<String>,
     pub effects: Vec<String>,
     pub type_parameters: Vec<String>,

@@ -18,7 +18,7 @@ axiom doc check examples/devtools.ax
 | `DOC_UNKNOWN_PARAM` | Update or remove a stale `@param` name so it matches the signature. |
 | `DOC_EMPTY_EXAMPLE` | Fill in the empty example or remove the fence. |
 
-Documentation counts include any nonblank comment. Public functions, extern
+Any nonblank `///` comment counts as documentation. Public functions, extern
 functions and methods count as callables. An empty fence can trigger both
 example findings. Start a parameter tag on its own line, as in
 `/// @param x Input value.` Tags inside fenced code are ignored.
@@ -29,7 +29,9 @@ Quality checks inspect example text without executing it. See
 ## Compare two revisions
 
 Before editing, save the public [documentation index](doc-ir.md) as the
-baseline. After editing, compare the same input against that file.
+baseline. Use `--public-only` for project exports. A baseline containing
+private declarations or fields is rejected. After editing, compare the same
+input against that file.
 
 ```sh
 axiom doc examples/devtools.ax --public-only --json > OLD.json
@@ -39,8 +41,9 @@ axiom doc drift examples/devtools.ax --baseline OLD.json --json
 
 Drift reports added (`DOC_ADDED`) and removed (`DOC_REMOVED`) public
 symbols. A change to a signature, contract or documentation can produce
-`DOC_CHANGED`. Private symbols, source location changes alone and compiler
-version changes are ignored. Review each difference before updating the
+`DOC_CHANGED`. Coverage and drift track individual methods and skip enclosing
+`impl` blocks. Reordering those methods, moving declarations or changing
+the compiler version alone has no effect. Review each difference before updating the
 baseline. An addition can trigger a finding, and an implementation change
 that leaves the documented API unchanged can go undetected.
 

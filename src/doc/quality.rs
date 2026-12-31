@@ -7,6 +7,14 @@ mod lint;
 
 pub const SCHEMA: &str = "axiom.doc.quality.v1";
 
+// Match HTML coverage. An impl groups methods and its anchor depends on their order.
+fn public_api(index: &Index) -> impl Iterator<Item = &Symbol> {
+    index
+        .symbols
+        .iter()
+        .filter(|s| s.visibility == "public" && s.kind != "impl")
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Coverage {
     pub total: usize,

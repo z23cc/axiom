@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 pub(super) fn compare(current: &Index, baseline: &Index) -> Result<Vec<Finding>, String> {
     let mut previous = baseline_symbols(baseline)?;
     let mut findings = Vec::new();
-    for symbol in current.symbols.iter().filter(|s| s.visibility == "public") {
+    for symbol in super::public_api(current) {
         let Some(old) = previous.remove(symbol.id.as_str()) else {
             findings.push(Finding::new(symbol, diagnostics::DOC_ADDED, None));
             continue;
@@ -33,17 +33,60 @@ fn baseline_symbols(baseline: &Index) -> Result<BTreeMap<&str, &Symbol>, String>
             baseline.schema
         ));
     }
-    let mut symbols = BTreeMap::new();
+    let mut previous = None;
     for symbol in &baseline.symbols {
         let id = symbol.id.as_str();
         if id.trim().is_empty() {
             return Err("empty documentation id in baseline".into());
         }
-        if symbols.insert(id, symbol).is_some() {
+        if previous == Some(id) {
             return Err(format!("duplicate documentation id in baseline: {id}"));
         }
+        if previous.is_some_and(|prev| prev > id) {
+            return Err(format!("unsorted documentation id in baseline: {id}"));
+        }
+        previous = Some(id);
         if !matches!(symbol.visibility.as_str(), "public" | "private") {
             return Err(format!("invalid baseline visibility for {id}"));
+        }
+        if !matches!(
+            symbol.kind.as_str(),
+            "fn" | "extern"
+                | "struct"
+                | "table"
+                | "enum"
+                | "effect"
+                | "type"
+                | "trait"
+                | "impl"
+                | "method"
+        ) {
+            return Err(format!("invalid baseline kind for {id}"));
+        }
+        // A full export can contain private fields even without a private symbol.
+        // Public field metadata omits them, but the display signature retains them.
+        if symbol.visibility == "private"
+            || (matches!(symbol.kind.as_str(), "struct" | "table" | "enum")
+                && symbol
+                    .signature
+                    .split_whitespace()
+                    .any(|word| word == "priv"))
+        {
+            return Err(format!(
+                "baseline contains private API at {id}. Export it with --public-only --json"
+            ));
+        }
+        if symbol.examples.iter().any(|e| e.language != "axiom") {
+            return Err(format!("invalid baseline example language for {id}"));
+        }
+        if symbol
+            .metadata
+            .parameters
+            .iter()
+            .any(|p| !matches!(p.mode.as_str(), "mut" | "take" | "borrowed" | "value"))
+            || symbol.metadata.fields.iter().any(|f| f.mode != "value")
+        {
+            return Err(format!("invalid baseline parameter or field mode for {id}"));
         }
         if symbol.source.line == 0
             || symbol.source.column == 0
@@ -54,8 +97,9 @@ fn baseline_symbols(baseline: &Index) -> Result<BTreeMap<&str, &Symbol>, String>
             ));
         }
     }
-    symbols.retain(|_, symbol| symbol.visibility == "public");
-    Ok(symbols)
+    Ok(super::public_api(baseline)
+        .map(|symbol| (symbol.id.as_str(), symbol))
+        .collect())
 }
 
 fn changed_fields(current: &Symbol, old: &Symbol) -> Result<Vec<String>, String> {
