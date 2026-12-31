@@ -668,7 +668,8 @@ impl GenericMonomorphizer {
         if instance.matches('<').count() > MAX_TYPE_NESTING {
             return None;
         }
-        let mut name = format!("{callee}__{}", type_args(mangle_ty, "_"));
+        // Keep the module's family prefix, but exclude source bindings in every caller.
+        let mut name = format!("{callee}__${}", type_args(mangle_ty, "_"));
         while !self.names.insert(name.clone()) {
             name.push('_');
         }
