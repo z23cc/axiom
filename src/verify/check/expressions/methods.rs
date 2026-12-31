@@ -356,6 +356,9 @@ impl Checker<'_> {
             _ if op.is_some() => {
                 if let TypeExpr::Named(name) = &builtin_ty {
                     if parse_map_kv_tys(name).is_some() {
+                        // The builtin result normalizes Map<u64,u64> to Map. Only
+                        // a bare constructor can take its types from the context.
+                        let expected = if receiver == "Map" { expected } else { None };
                         return self.new_map_ty(name, method, expected, f, *span);
                     }
                 }

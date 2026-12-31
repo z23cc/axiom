@@ -324,6 +324,10 @@ impl Parser {
     fn constructor_type(&mut self, name: String) -> String {
         match self.try_parse_expr_type_args() {
             None => name,
+            // A literal must distinguish explicit defaults from an inferred Map.
+            Some(args) if name == "Map" && self.check(&TokenKind::LBrace) => {
+                format!("Map<{args}>")
+            }
             Some(args)
                 if matches!(
                     (name.as_str(), args.as_str()),
@@ -733,7 +737,10 @@ impl Parser {
         stmts.push(Stmt::Let {
             mutable: true,
             name: tmp.clone(),
-            ty: Some(TypeExpr::Named(map_ty.clone())),
+            ty: Some(TypeExpr::Named(match map_ty.as_str() {
+                "Map<u64,u64>" => "Map".into(),
+                _ => map_ty.clone(),
+            })),
             value: Expr::MethodCall {
                 receiver: map_ty.clone(),
                 method: "with_capacity".into(),
