@@ -28,7 +28,7 @@ jobs:
           python3 -B -m unittest discover -s bench/ai
           python3 -B -m unittest discover -s bench/stdlib
       - name: Run full test suite
-        run: cargo test -- --nocapture
+        run: cargo test --no-fail-fast -- --nocapture
 
   test-macos:
     runs-on: macos-latest
@@ -41,4 +41,4 @@ jobs:
       - name: Install Z3
         run: brew install z3
       - name: Run full test suite (with Apple Silicon Metal GPU runtime)
-        run: cargo test -- --nocapture
+        run: cargo test --no-fail-fast -- --nocapture

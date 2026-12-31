@@ -522,7 +522,8 @@ fn structs_and_enums_in_frames_keep_their_values() {
         ("returned", 12, 94037),
         ("nest", 6, 242),
         ("enums", 30, 2939),
-        ("deep", 3000, 7503),
+        // The stack of Node.js 22 is too small for 3000 calls.
+        ("deep", 1000, 2504),
     ];
     on_every_engine(program, &calls);
     steady(program, &calls, 100, 2000);
