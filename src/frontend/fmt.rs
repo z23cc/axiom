@@ -15,8 +15,7 @@ pub fn format_module(m: &Module) -> String {
     }
     for item in &m.items {
         out.push('\n');
-        out.push_str(visibility(m, item));
-        out.push_str(&format_item(item));
+        out.push_str(&with_visibility(m, item, format_item(item)));
         out.push('\n');
     }
     out
@@ -59,7 +58,17 @@ pub(crate) fn outline(m: &Module, item: &Item) -> String {
         Item::Test(test) => format!("test {}", quote(&test.name)),
         _ => format_item(item),
     };
-    format!("{}{text}", visibility(m, item))
+    with_visibility(m, item, text)
+}
+
+fn with_visibility(m: &Module, item: &Item, mut text: String) -> String {
+    let start = if text.starts_with("#[repr(") {
+        text.find('\n').unwrap() + 1
+    } else {
+        0
+    };
+    text.insert_str(start, visibility(m, item));
+    text
 }
 
 pub fn format_item(item: &Item) -> String {
@@ -296,13 +305,24 @@ fn format_impl(im: &ImplDef, include_bodies: bool) -> String {
 
 fn format_struct(s: &StructDef) -> String {
     let StructDef {
+        repr,
         name,
         type_params,
         fields,
         origin_module: _,
         span: _,
     } = s;
-    let mut out = format!("struct {}{} {{\n", name, format_type_params(type_params));
+    let attr = match repr {
+        StructRepr::Native => String::new(),
+        StructRepr::C { align: None } => "#[repr(C)]\n".into(),
+        StructRepr::C { align: Some(n) } => format!("#[repr(C, align({n}))]\n"),
+        StructRepr::Packed => "#[repr(packed)]\n".into(),
+    };
+    let mut out = format!(
+        "{attr}struct {}{} {{\n",
+        name,
+        format_type_params(type_params)
+    );
     for f in fields {
         out.push_str(&format!("    {},\n", format_field(f)));
     }

@@ -582,6 +582,11 @@ fn check_items(m: &Module, previous: Option<&Module>) -> (CheckResult, bool) {
                 vec![],
             ),
             Item::Struct(st) => {
+                if st.repr != StructRepr::Native {
+                    if let Some((span, problem)) = checker.repr_problem(st, &mut BTreeSet::new()) {
+                        checker.error("INVALID_REPR", &st.name, span, problem, vec![]);
+                    }
+                }
                 let mut visiting = BTreeSet::new();
                 if checker.struct_has_cycle(&st.name, &mut visiting) {
                     checker.error(
@@ -2079,6 +2084,41 @@ impl Checker<'_> {
         if let TypeExpr::Named(name) = inner {
             if self.impl_traits.contains(&(name.clone(), "Drop".into())) {
                 return self.impl_methods.get(&(name.clone(), "drop".into()));
+            }
+        }
+        None
+    }
+
+    fn repr_problem(&self, st: &StructDef, seen: &mut BTreeSet<String>) -> Option<(Span, String)> {
+        if !seen.insert(st.name.clone()) {
+            return None;
+        }
+        if st.fields.is_empty() {
+            return Some((
+                st.span,
+                format!("repr requires nonempty struct `{}`", st.name),
+            ));
+        }
+        for field in &st.fields {
+            match self.resolve_alias(&field.ty) {
+                TypeExpr::Bool | TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 => (),
+                TypeExpr::Named(name) if name == "Ptr" => (),
+                TypeExpr::Named(name) if self.structs.contains_key(name) => {
+                    if let Some(problem) = self.repr_problem(&self.structs[name], seen) {
+                        return Some(problem);
+                    }
+                }
+                ty => {
+                    return Some((
+                        field.span,
+                        format!(
+                            "unsupported repr field `{}.{}` of type `{}`",
+                            st.name,
+                            field.name,
+                            ty.display()
+                        ),
+                    ))
+                }
             }
         }
         None

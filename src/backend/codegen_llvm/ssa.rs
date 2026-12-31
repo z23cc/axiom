@@ -18,7 +18,12 @@ impl LlvmCodegen<'_> {
                 def.fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| (i.to_string(), self.llvm_ty(&f.ty)))
+                    .map(|(i, f)| {
+                        (
+                            self.records[n.as_str()].indices[i].to_string(),
+                            self.llvm_ty(&f.ty),
+                        )
+                    })
                     .collect(),
             );
         }
@@ -486,7 +491,12 @@ impl LlvmCodegen<'_> {
                     SsaOp::Alloca(aty) => {
                         let lty = self.llvm_ty(aty);
                         let dst = self.tmp();
-                        writeln!(ir, "  {dst} = alloca {lty}").map_err(|e| e.to_string())?;
+                        writeln!(
+                            ir,
+                            "  {dst} = alloca {lty}, align {}",
+                            self.storage_align(aty)
+                        )
+                        .map_err(|e| e.to_string())?;
                         values.insert(
                             inst.id,
                             LlvmVal {
@@ -673,6 +683,7 @@ impl LlvmCodegen<'_> {
         if let TypeExpr::Named(sn) = unwrapped {
             if let Some(sdef) = self.structs.get(sn.as_str()).copied() {
                 for (idx, fd) in sdef.fields.iter().enumerate() {
+                    let idx = self.records[sn.as_str()].indices[idx];
                     let fv = self.tmp();
                     ir.push_str(&format!(
                         "  {fv} = extractvalue %struct.{sn} {reg}, {idx}\n"
@@ -725,6 +736,7 @@ impl LlvmCodegen<'_> {
             if let Some(sdef) = self.structs.get(sn.as_str()).copied() {
                 let mut agg = "zeroinitializer".to_string();
                 for (idx, fd) in sdef.fields.iter().enumerate() {
+                    let idx = self.records[sn.as_str()].indices[idx];
                     let fv =
                         self.unpack_variant_words_to_ty(base_reg, typestate, word_idx, &fd.ty, ir);
                     let flty = self.llvm_ty(&fd.ty);
@@ -890,14 +902,16 @@ impl LlvmCodegen<'_> {
                 let p = get(ptr)?;
                 let lty = self.llvm_ty(lty_expr);
                 let out = self.tmp();
-                ir.push_str(&format!("  {out} = load {lty}, ptr {}\n", p.reg));
+                let suffix = if self.has_packed { ", align 1" } else { "" };
+                ir.push_str(&format!("  {out} = load {lty}, ptr {}{suffix}\n", p.reg));
                 Ok(out)
             }
             SsaOp::Store { ptr, val } => {
                 let p = get(ptr)?;
                 let v = get(val)?;
                 let lty = self.llvm_ty(&v.ty);
-                ir.push_str(&format!("  store {lty} {}, ptr {}\n", v.reg, p.reg));
+                let suffix = if self.has_packed { ", align 1" } else { "" };
+                ir.push_str(&format!("  store {lty} {}, ptr {}{suffix}\n", v.reg, p.reg));
                 Ok("0".into())
             }
             SsaOp::FieldAddr {
@@ -906,6 +920,7 @@ impl LlvmCodegen<'_> {
                 field_idx,
                 ..
             } => {
+                let field_idx = self.records[struct_name.as_str()].indices[*field_idx];
                 let p = get(ptr)?;
                 let gep = self.tmp();
                 ir.push_str(&format!(
@@ -918,6 +933,7 @@ impl LlvmCodegen<'_> {
                 let sdef = self.structs[name.as_str()];
                 let mut agg = "undef".to_string();
                 for (idx, (fdef, fvid)) in sdef.fields.iter().zip(fields.iter()).enumerate() {
+                    let idx = self.records[name.as_str()].indices[idx];
                     let fv = get(fvid)?;
                     let flty = self.llvm_ty(&fdef.ty);
                     let freg = self.emit_llvm_coerce(&fv, &fdef.ty, ir);
@@ -934,6 +950,7 @@ impl LlvmCodegen<'_> {
                 struct_name,
                 field_idx,
             } => {
+                let field_idx = self.records[struct_name.as_str()].indices[*field_idx];
                 let b = get(base)?;
                 let out = self.tmp();
                 ir.push_str(&format!(

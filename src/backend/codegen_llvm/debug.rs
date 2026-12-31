@@ -49,8 +49,6 @@ impl<'a> DebugInfo<'a> {
         id
     }
 
-    // LLVM's unpacked structs pad each field to its ABI alignment. In particular
-    // adjacent i1 fields each occupy one byte, not a full Axiom runtime word.
     fn ty(&mut self, cg: &LlvmCodegen, ty: &TypeExpr) -> (usize, usize, usize) {
         if let Some(&layout) = self.types.get(ty) {
             return layout;
@@ -61,17 +59,14 @@ impl<'a> DebugInfo<'a> {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.ty(cg, inner),
             TypeExpr::Named(n) if llvm.starts_with("%struct.") => {
                 let mut members = Vec::new();
-                let mut size = 0usize;
-                let mut align = 8;
-                for field in &cg.structs[n.as_str()].fields {
-                    let (base, bits, alignment) = self.ty(cg, &field.ty);
-                    align = align.max(alignment);
-                    size = size.next_multiple_of(alignment);
+                let record = &cg.records[n.as_str()];
+                for (field, offset) in cg.structs[n.as_str()].fields.iter().zip(&record.offsets) {
+                    let (base, bits, _) = self.ty(cg, &field.ty);
+                    let size = offset * 8;
                     let member = self.node(format!("!DIDerivedType(tag: DW_TAG_member, name: \"{}\", baseType: !{base}, size: {bits}, offset: {size})", llvm_escape_bytes(field.name.as_bytes())));
                     members.push(format!("!{member}"));
-                    size += bits;
                 }
-                size = size.next_multiple_of(align);
+                let (size, align) = (record.size * 8, record.align * 8);
                 let id = self.node(format!("!DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {size}, elements: !{{{}}})", members.join(", ")));
                 (id, size, align)
             }

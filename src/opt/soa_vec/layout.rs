@@ -186,6 +186,7 @@ impl Layout {
             span,
         };
         StructDef {
+            repr: Default::default(),
             name: self.returned_struct(),
             type_params: Vec::new(),
             fields: self.columns.iter().enumerate().map(field).collect(),

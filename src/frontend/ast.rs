@@ -203,8 +203,19 @@ pub struct FieldDef {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum StructRepr {
+    #[default]
+    Native,
+    C {
+        align: Option<usize>,
+    },
+    Packed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructDef {
+    pub repr: StructRepr,
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,

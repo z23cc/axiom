@@ -2,6 +2,7 @@ mod c_abi;
 mod debug;
 mod exports;
 mod operations;
+mod repr;
 mod ssa;
 
 use crate::ast::*;
@@ -139,6 +140,8 @@ pub(super) fn emit_module(
     let layout = crate::backend::layout::NativeTypeLayout::from_module(&m)?;
     crate::backend::table::check_columns(&m, Some(&layout))?;
     let mut cg = LlvmCodegen {
+        has_packed: structs.values().any(|s| s.repr == StructRepr::Packed),
+        records: BTreeMap::new(),
         structs,
         tables,
         typestates,
@@ -171,12 +174,12 @@ pub(super) fn emit_module(
     let mut body_ir = String::new();
 
     // 1. Emit Struct & Typestate type definitions
-    for s in cg.structs.values() {
-        let field_tys: Vec<String> = s.fields.iter().map(|f| cg.llvm_ty(&f.ty)).collect();
+    for s in cg.structs.values().copied().collect::<Vec<_>>() {
+        cg.record_layout(s)?;
         body_ir.push_str(&format!(
-            "%struct.{} = type {{ {} }}\n",
+            "%struct.{} = type {}\n",
             s.name,
-            field_tys.join(", ")
+            cg.records[s.name.as_str()].body
         ));
     }
     for ts in cg.typestates.values() {
@@ -1111,6 +1114,8 @@ fn compile_native(
 }
 
 struct LlvmCodegen<'a> {
+    records: BTreeMap<&'a str, repr::Record>,
+    has_packed: bool,
     structs: BTreeMap<&'a str, &'a StructDef>,
     tables: BTreeMap<&'a str, &'a TableDef>,
     typestates: BTreeMap<&'a str, &'a TypestateDef>,
@@ -1403,8 +1408,13 @@ impl LlvmCodegen<'_> {
         let mut param_sigs = Vec::new();
         for p in &f.params {
             if p.mode == ParamMode::Mut {
-                // MVS statically guarantees exclusive mutable borrow -> LLVM `noalias nonnull align 8`!
-                param_sigs.push(format!("ptr noalias nonnull align 8 %arg_{}", p.name));
+                // A mutable borrow can point into a packed parent.
+                let align = if self.has_packed {
+                    1
+                } else {
+                    self.storage_align(&p.ty)
+                };
+                param_sigs.push(format!("ptr noalias nonnull align {align} %arg_{}", p.name));
             } else {
                 let lty = self.llvm_ty(&p.ty);
                 if p.mode == ParamMode::Take && lty == "ptr" {

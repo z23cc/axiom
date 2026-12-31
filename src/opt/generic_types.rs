@@ -647,6 +647,7 @@ impl GenericMonoCtx {
                     })
                     .collect();
                 self.new_items.push(Item::Struct(StructDef {
+                    repr: sdef.repr,
                     name: mangled.clone(),
                     type_params: Vec::new(),
                     fields,

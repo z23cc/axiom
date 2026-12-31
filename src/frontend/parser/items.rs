@@ -178,6 +178,11 @@ impl Parser {
 
     /// Returns `(vis, item)` where `vis`: 0 = default, 1 = `pub`, 2 = `priv`.
     pub(super) fn parse_item_with_visibility(&mut self) -> Result<(u8, Item), ParseError> {
+        let repr = if self.eat(&TokenKind::Hash) {
+            Some(self.parse_repr()?)
+        } else {
+            None
+        };
         let mut modifiers = Modifiers::default();
         let vis = match &self.peek().kind {
             TokenKind::Ident(kw) if kw == "pub" => 1,
@@ -188,8 +193,69 @@ impl Parser {
             let name = if vis == 1 { "`pub`" } else { "`priv`" };
             modifiers.add("visibility", name.into(), self.bump().span)?;
         }
-        let item = self.parse_item(modifiers)?;
+        if repr.is_some() && !self.check(&TokenKind::Struct) {
+            return Err(ParseError {
+                span: self.peek().span,
+                message: "repr requires a struct and may appear only once".into(),
+            });
+        }
+        let mut item = self.parse_item(modifiers)?;
+        if let (Some(repr), Item::Struct(s)) = (repr, &mut item) {
+            s.repr = repr;
+        }
         Ok((vis, item))
+    }
+
+    fn parse_repr(&mut self) -> Result<StructRepr, ParseError> {
+        self.expect(&TokenKind::LBracket, "'[' in #[repr(...)]")?;
+        if !self.eat_contextual("repr") {
+            return Err(ParseError {
+                span: self.peek().span,
+                message: "expected repr attribute".into(),
+            });
+        }
+        self.expect(&TokenKind::LParen, "'(' after repr")?;
+        let repr = if self.eat_contextual("packed") {
+            StructRepr::Packed
+        } else if self.eat_contextual("C") {
+            let align = if self.eat(&TokenKind::Comma) {
+                if !self.eat_contextual("align") {
+                    return Err(ParseError {
+                        span: self.peek().span,
+                        message: "expected align(N) in repr(C, align(N))".into(),
+                    });
+                }
+                self.expect(&TokenKind::LParen, "'(' in repr align")?;
+                let n = match self.peek().kind {
+                    TokenKind::Int(n)
+                        if (1..=4096).contains(&n) && (n as usize).is_power_of_two() =>
+                    {
+                        n as usize
+                    }
+                    _ => {
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: "repr alignment must be a power of two from 1 through 4096"
+                                .into(),
+                        })
+                    }
+                };
+                self.bump();
+                self.expect(&TokenKind::RParen, "')' in repr align")?;
+                Some(n)
+            } else {
+                None
+            };
+            StructRepr::C { align }
+        } else {
+            return Err(ParseError {
+                span: self.peek().span,
+                message: "expected repr(C), repr(packed) or repr(C, align(N))".into(),
+            });
+        };
+        self.expect(&TokenKind::RParen, "')' after repr arguments")?;
+        self.expect(&TokenKind::RBracket, "']' after repr")?;
+        Ok(repr)
     }
 
     fn parse_item(&mut self, mut modifiers: Modifiers) -> Result<Item, ParseError> {
@@ -460,6 +526,7 @@ impl Parser {
         let type_params = self.parse_type_params_opt()?;
         let fields = self.parse_fields()?;
         Ok(StructDef {
+            repr: StructRepr::Native,
             name,
             type_params,
             fields,
