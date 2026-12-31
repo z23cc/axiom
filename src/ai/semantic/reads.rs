@@ -1,5 +1,5 @@
 use super::Transaction;
-use crate::ai::program::Loaded;
+use crate::ai::program::SessionProgram;
 use crate::ast::Item;
 use crate::frontend::fn_key::item_mentions;
 
@@ -10,7 +10,7 @@ pub(super) struct Dependencies {
 }
 
 impl Transaction {
-    pub(super) fn workspace_name(&self, loaded: &Loaded, joined: &str) -> Option<&str> {
+    pub(super) fn workspace_name(&self, loaded: &SessionProgram, joined: &str) -> Option<&str> {
         let qualified = loaded.qualified_name(joined)?;
         self.require_function(&qualified).ok().map(|(key, _)| key)
     }

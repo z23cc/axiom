@@ -127,6 +127,18 @@ impl Sources {
         files: &BTreeMap<String, String>,
         previous: Option<&LoadedWorkspace>,
     ) -> Result<LoadedWorkspace, String> {
+        Self::reload_virtual(
+            entry,
+            files,
+            previous.into_iter().flat_map(|ws| ws.files.values()),
+        )
+    }
+
+    pub(crate) fn reload_virtual<'a>(
+        entry: &str,
+        files: &BTreeMap<String, String>,
+        previous: impl Iterator<Item = &'a (PathBuf, String, Module)>,
+    ) -> Result<LoadedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
             return Err(format!("virtual entry '{entry}' is missing"));
@@ -142,11 +154,9 @@ impl Sources {
         let mut loader = Loader::new(&sources, true);
         // Only the unlinked syntax belongs to a single file. Resolve imports
         // and rebuild the joined module even when the importer is unchanged.
-        if let Some(previous) = previous {
-            for (path, text, module) in previous.files.values() {
-                if sources.open.get(path) == Some(text) {
-                    loader.parsed.insert(path, module);
-                }
+        for (path, text, module) in previous {
+            if sources.open.get(path) == Some(text) {
+                loader.parsed.insert(path, module);
             }
         }
         let name = loader.file(Path::new(entry))?;

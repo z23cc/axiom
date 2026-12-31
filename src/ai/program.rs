@@ -8,6 +8,7 @@ use crate::frontend::workspace::{parse_import_spec, LoadedWorkspace, Origins, So
 use crate::smt::{FnVerification, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The program around a file that a tool writes again. The tool changes the text of this file only,
 /// but nothing is known about that text without the files that it imports.
@@ -53,15 +54,7 @@ impl Program {
         entry: &str,
         files: &BTreeMap<String, String>,
     ) -> Result<Loaded, String> {
-        Self::load_from(entry, files, None)
-    }
-
-    pub(crate) fn load_from(
-        entry: &str,
-        files: &BTreeMap<String, String>,
-        previous: Option<&Loaded>,
-    ) -> Result<Loaded, String> {
-        let ws = Sources::load_virtual(entry, files, previous.map(|p| &p.ws))?;
+        let ws = Sources::load_virtual(entry, files, None)?;
         let origins = ws.origins_in(ws.root_dir.clone());
         Ok(Loaded::new(ws, origins))
     }
@@ -82,6 +75,11 @@ impl Program {
 
 impl Loaded {
     fn new(ws: LoadedWorkspace, origins: Origins) -> Self {
+        let names = Self::linked_names(&ws);
+        Loaded { origins, names, ws }
+    }
+
+    fn linked_names(ws: &LoadedWorkspace) -> BTreeMap<String, (String, String)> {
         let entry = &ws.entry_module;
         let others = ws.files.iter().filter(|(name, _)| *name != entry);
         let files = others.chain(ws.files.get_key_value(entry));
@@ -94,7 +92,7 @@ impl Loaded {
             };
             names.insert(joined.to_owned(), (module.clone(), name.to_owned()));
         }
-        Loaded { origins, names, ws }
+        names
     }
 
     /// The entry before linking, with names as written in the source.
@@ -105,12 +103,6 @@ impl Loaded {
     /// The program, which is what a check, a proof, a test and a run need.
     pub fn whole(&self) -> &Module {
         &self.ws.merged
-    }
-
-    /// The declared module and item name, independent of import aliases and linker renames.
-    pub(super) fn qualified_name(&self, joined: &str) -> Option<String> {
-        let (module, name) = self.names.get(joined)?;
-        Some(format!("{module}::{name}"))
     }
 
     pub fn analyze(&self) -> FullCheckReport {
@@ -221,5 +213,147 @@ impl Loaded {
         let mut texts = prefixes.map(|prefix| format!("{prefix}::{name}"));
         let names = self.ws.names();
         texts.find(|text| names.owner(entry, text) == Some(module.as_str()))
+    }
+}
+
+/// The linked declarations and source names used by patch validation.
+pub(crate) trait LinkedProgram {
+    fn whole(&self) -> &Module;
+    fn own_items(&self) -> &[Item];
+    fn own_name(&self, joined: &str) -> Option<&str>;
+}
+
+impl LinkedProgram for Loaded {
+    fn whole(&self) -> &Module {
+        self.whole()
+    }
+    fn own_items(&self) -> &[Item] {
+        self.own_items()
+    }
+    fn own_name(&self, joined: &str) -> Option<&str> {
+        self.own_name(joined)
+    }
+}
+
+type SourceFile = (PathBuf, String, Module);
+
+/// Share only unlinked files. Each candidate owns a fresh name map and linked tree.
+pub(crate) struct SessionProgram {
+    files: BTreeMap<String, Arc<SourceFile>>,
+    aliases: BTreeMap<(String, String), String>,
+    names: BTreeMap<String, (String, String)>,
+    merged: Module,
+}
+
+impl SessionProgram {
+    pub(super) fn load(
+        entry: &str,
+        files: &BTreeMap<String, String>,
+        previous: Option<&Self>,
+    ) -> Result<Self, String> {
+        let prior = previous
+            .into_iter()
+            .flat_map(|p| p.files.values().map(Arc::as_ref));
+        let ws = Sources::reload_virtual(entry, files, prior)?;
+        let names = Loaded::linked_names(&ws);
+        let files = ws
+            .files
+            .into_iter()
+            .map(|(name, file)| {
+                let unchanged = previous
+                    .and_then(|p| p.files.get(&name))
+                    .filter(|old| old.0 == file.0 && old.1 == file.1);
+                (name, unchanged.cloned().unwrap_or_else(|| Arc::new(file)))
+            })
+            .collect();
+        Ok(Self {
+            files,
+            names,
+            aliases: ws.aliases,
+            merged: ws.merged,
+        })
+    }
+
+    pub(super) fn whole(&self) -> &Module {
+        &self.merged
+    }
+
+    fn owned_files(&self) -> BTreeMap<String, SourceFile> {
+        self.files
+            .iter()
+            .map(|(name, file)| (name.clone(), file.as_ref().clone()))
+            .collect()
+    }
+
+    pub(super) fn in_scope(&self, name: &str) -> bool {
+        crate::frontend::namespaces::Names::new(
+            &self.merged.name,
+            &self.owned_files(),
+            &self.aliases,
+        )
+        .owner(&self.merged.name, name)
+        .is_some()
+    }
+
+    pub(super) fn workspace(&self) -> LoadedWorkspace {
+        LoadedWorkspace {
+            root_dir: PathBuf::new(),
+            entry_module: self.merged.name.clone(),
+            files: self.owned_files(),
+            aliases: self.aliases.clone(),
+            merged: self.merged.clone(),
+        }
+    }
+
+    /// The declared module and item name, independent of import aliases and linker renames.
+    pub(super) fn qualified_name(&self, joined: &str) -> Option<String> {
+        let (module, name) = self.names.get(joined)?;
+        Some(format!("{module}::{name}"))
+    }
+}
+
+impl LinkedProgram for SessionProgram {
+    fn whole(&self) -> &Module {
+        &self.merged
+    }
+    fn own_items(&self) -> &[Item] {
+        let items = &self.merged.items;
+        &items[items.len() - self.files[&self.merged.name].2.items.len()..]
+    }
+    fn own_name(&self, joined: &str) -> Option<&str> {
+        let (module, name) = self.names.get(joined)?;
+        (*module == self.merged.name).then_some(name)
+    }
+}
+
+#[cfg(test)]
+mod session_files {
+    use super::*;
+
+    #[test]
+    fn only_unchanged_source_files_share_storage() {
+        let mut files = BTreeMap::from([
+            (
+                "app.ax".into(),
+                "module app\nimport cost;\nfn f() -> u64 { cost::fee() }".into(),
+            ),
+            (
+                "cost.ax".into(),
+                "module cost\npub fn fee() -> u64 { 1 }".into(),
+            ),
+        ]);
+        let base = SessionProgram::load("app.ax", &files, None).unwrap();
+        files.insert(
+            "cost.ax".into(),
+            "module cost\npub fn fee() -> u64 { 2 }".into(),
+        );
+        let next = SessionProgram::load("app.ax", &files, Some(&base)).unwrap();
+        assert!(Arc::ptr_eq(&base.files["app"], &next.files["app"]));
+        assert!(!Arc::ptr_eq(&base.files["cost"], &next.files["cost"]));
+        assert_ne!(base.whole(), next.whole());
+        let cold = Program::load_virtual("app.ax", &files).unwrap();
+        assert_eq!(next.whole(), cold.whole());
+        assert_eq!(next.names, cold.names);
+        assert_eq!(next.workspace().files, cold.ws.files);
     }
 }

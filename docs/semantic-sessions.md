@@ -505,7 +505,11 @@ Sessions share the verified program and its proof cache for each base.
 An accepted edit gives the draft its own pair. A rejected edit keeps the
 previous pair intact. Replaying against a newer head starts from that
 head's program, so changes to an imported helper are visible after rebase.
-Keeping drafts open retains their linked programs in memory. Checkpoints
+Keeping drafts open retains their linked programs in memory. Drafts share
+the unlinked syntax tree and text of each unchanged module with their
+predecessor when the declared name, path and file contents match. The
+loader still resolves imports and builds a fresh linked program on every
+edit. Rename planning and scope checks can allocate temporary copies. Checkpoints
 store source and metadata only. Restoring one rebuilds the program and proofs.
 
 ## Recover one function without rolling back its callers

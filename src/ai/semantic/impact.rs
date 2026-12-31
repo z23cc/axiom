@@ -1,5 +1,5 @@
 use super::Transaction;
-use crate::ai::program::Loaded;
+use crate::ai::program::SessionProgram;
 use crate::incremental::IncrementalDb;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,7 +103,7 @@ impl Transaction {
         (direct, callers)
     }
 
-    fn proofs(&self, loaded: &Loaded, cache: &IncrementalDb) -> BTreeMap<&str, Proof> {
+    fn proofs(&self, loaded: &SessionProgram, cache: &IncrementalDb) -> BTreeMap<&str, Proof> {
         // Non-cacheable results can require verification again. Keep all
         // resulting cache entries and last-seen proof keys private to this read.
         let mut check = cache.clone().check_incremental(loaded.whole());

@@ -2,7 +2,7 @@
 //! nothing was found.
 
 use crate::acp::FullCheckReport;
-use crate::ai::program::Loaded;
+use crate::ai::program::LinkedProgram;
 use crate::ai::synth::fn_has_hole;
 use crate::ast::*;
 use crate::check::check_module;
@@ -387,7 +387,11 @@ pub(super) enum EditScope {
 /// single-file patches may also append items to the entry, which is merged last.
 /// Signatures, refinements and contracts lock all helpers they call transitively.
 /// A function with a hole meant nothing yet.
-pub(super) fn changed_promise(before: &Loaded, after: &Loaded, scope: EditScope) -> Option<String> {
+pub(super) fn changed_promise(
+    before: &impl LinkedProgram,
+    after: &impl LinkedProgram,
+    scope: EditScope,
+) -> Option<String> {
     let whole = before.whole().items.as_slice();
     // Appending an entry definition can rename imported locals during linking.
     // Only fixed-declaration graph edits can directly modify imported bodies.

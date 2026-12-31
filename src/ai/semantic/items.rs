@@ -193,7 +193,7 @@ impl Transaction {
             }
         }
         let before = &self.analysis().program;
-        let after = Program::load_from(entry, &files, Some(before))?;
+        let after = SessionProgram::load(entry, &files, Some(before))?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, true)?;
         self.draft = Some(Draft {

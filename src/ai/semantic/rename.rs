@@ -31,8 +31,8 @@ impl Transaction {
         let (key, path) = self.require_function(name)?;
         let old = key.rsplit("::").next().unwrap();
         let id = base.symbol_id(key).ok_or("missing function identity")?;
-        let graph = &self.base.analysis.program;
-        let mut changed = virtual_rename(&graph.ws, Path::new(path), old, new_name, |p| {
+        let graph = self.base.analysis.program.workspace();
+        let mut changed = virtual_rename(&graph, Path::new(path), old, new_name, |p| {
             p.to_str().is_some_and(|s| base.files().contains_key(s))
         })?;
         if let Some((param, value)) = parameter {
@@ -49,7 +49,7 @@ impl Transaction {
             .ok_or("could not resolve declaration")?;
         let code = symbols::declaration(text, new_name)?;
         let mut bodies = BTreeMap::new();
-        for (file, source, original) in graph.ws.files.values() {
+        for (file, source, original) in graph.files.values() {
             let Some(updated) = changed.get(file) else {
                 continue;
             };

@@ -1,6 +1,6 @@
 use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{self, EditScope};
-use crate::ai::program::{Loaded, Program};
+use crate::ai::program::{LinkedProgram, Program, SessionProgram};
 use crate::ast::*;
 use crate::check::check_module;
 use crate::fmt;
@@ -102,8 +102,8 @@ pub fn apply_patch(program: &Program, src: &str, op: &PatchOp) -> Result<PatchOu
 
 /// Check body edits in a fixed graph. The caller owns the draft cache even on rejection.
 pub(super) fn validate_graph(
-    before: &Loaded,
-    after: &Loaded,
+    before: &SessionProgram,
+    after: &SessionProgram,
     cache: &mut IncrementalDb,
     fill: bool,
     declarations: bool,
@@ -130,8 +130,8 @@ struct Validation {
 }
 
 fn validate(
-    before: &Loaded,
-    after: &Loaded,
+    before: &impl LinkedProgram,
+    after: &impl LinkedProgram,
     report: &FullCheckReport,
     fill: bool,
     scope: EditScope,

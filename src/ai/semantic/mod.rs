@@ -19,7 +19,7 @@ mod storage;
 mod symbols;
 pub use snapshot::{Snapshot, SymbolWrite};
 
-use crate::ai::program::{Loaded, Program};
+use crate::ai::program::SessionProgram;
 use crate::ast::Item;
 use crate::incremental::IncrementalDb;
 use crate::patch::{apply_patch_op, validate_graph, PatchOp};
@@ -35,13 +35,13 @@ pub struct Workspace {
 
 // Keep the linked program and proof cache from the same successful validation.
 struct Analysis {
-    program: Loaded,
+    program: SessionProgram,
     cache: IncrementalDb,
     dependencies: std::sync::OnceLock<reads::Dependencies>,
 }
 
 impl Analysis {
-    fn shared(program: Loaded, cache: IncrementalDb) -> Arc<Self> {
+    fn shared(program: SessionProgram, cache: IncrementalDb) -> Arc<Self> {
         Arc::new(Self {
             program,
             cache,
@@ -171,7 +171,7 @@ fn validated(
         }
     }
     // Always link from the original root, even if a leaf was the only edit.
-    let after = Program::load_from(entry, &files, Some(before))?;
+    let after = SessionProgram::load(entry, &files, Some(before))?;
     let mut cache = analysis.cache.clone();
     // Each staged replacement already passed strict validation. On replay
     // a fill can renumber anonymous holes even in a mixed operation log.
@@ -198,7 +198,7 @@ impl Workspace {
 
     fn open(snapshot: Snapshot) -> Result<Self, String> {
         let mut cache = IncrementalDb::new();
-        let loaded = Program::load_virtual(snapshot.entry(), snapshot.files())?;
+        let loaded = SessionProgram::load(snapshot.entry(), snapshot.files(), None)?;
         let (report, ..) = crate::acp::analyze_module_incremental(&mut cache, loaded.whole());
         if !report.allows_codegen() {
             return Err("initial module failed verification".into());
@@ -537,17 +537,12 @@ impl Transaction {
         let base = &head.snapshot;
         let (source, name, _) = apply_patch_op(base.source(), op)?;
         let before = &head.analysis.program;
-        if before
-            .ws
-            .names()
-            .owner(&before.ws.entry_module, &name)
-            .is_some()
-        {
+        if before.in_scope(&name) {
             return Err(format!("definition '{name}' already in scope"));
         }
         let mut files = base.files().clone();
         files.insert(base.entry().to_owned(), source);
-        let after = Program::load_from(base.entry(), &files, Some(before))?;
+        let after = SessionProgram::load(base.entry(), &files, Some(before))?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, false)?;
         Ok((
