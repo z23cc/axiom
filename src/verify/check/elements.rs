@@ -53,7 +53,7 @@ impl Checker<'_> {
                 advice,
             );
         } else if let Some(name) = var {
-            self.mark_var_moved(env, name, e.span().line);
+            self.mark_var_moved(env, name, e.span());
         }
     }
 }

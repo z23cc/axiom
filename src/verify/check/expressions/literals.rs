@@ -170,7 +170,7 @@ impl Checker<'_> {
             last.retain(|name| read.contains(name));
         }
         for name in last {
-            self.mark_var_moved(env, &name, span.line);
+            self.mark_var_moved(env, &name, span);
         }
     }
 

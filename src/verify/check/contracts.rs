@@ -170,7 +170,7 @@ impl Checker<'_> {
             );
         }
         let uses_table = callee.uses.iter().any(|e| self.tables.contains_key(e));
-        if uses_table && self.changes_table(name, callee) {
+        if uses_table && self.changes_table(name, callee, |_| true) {
             let what = format!("calls '{name}', which can change a table");
             self.contract_effect(&what, f, span);
         }
@@ -189,15 +189,32 @@ impl Checker<'_> {
         }
     }
 
-    /// The signature does not tell a function that writes a table from one that reads it.
-    fn changes_table(&mut self, name: &str, callee: &FnDef) -> bool {
+    /// Whether `callee`, called `name` there, can change a table that `is_asked`. The signature does
+    /// not tell a function that writes a table from one that reads it.
+    pub(super) fn changes_table(
+        &mut self,
+        name: &str,
+        callee: &FnDef,
+        is_asked: impl Fn(&str) -> bool,
+    ) -> bool {
+        // No call shows where a value is dropped.
+        let is_drop = |owner: &String, method: &str| {
+            method == "drop" && self.impl_traits.contains(&(owner.clone(), "Drop".into()))
+        };
+        let methods = self.impl_methods.iter();
+        let mut drops = methods.filter(|((owner, method), _)| is_drop(owner, method));
+        let by_drop = drops.any(|(_, drop)| {
+            let mut tables = drop.uses.iter().filter(|e| self.tables.contains_key(*e));
+            tables.any(|table| callee.uses.contains(table) && is_asked(table))
+        });
         let module = self.module;
         let graph = self
             .call_graph
             .get_or_insert_with(|| CallGraph::build(module));
         let kind = if name == callee.name { "fn" } else { "method" };
-        graph.changes_table(&format!("{kind}:{}", callee.name), |table, method| {
-            self.tables.contains_key(table) && !reads_table(method)
-        })
+        by_drop
+            || graph.changes_table(&format!("{kind}:{}", callee.name), |table, method| {
+                self.tables.contains_key(table) && is_asked(table) && !reads_table(method)
+            })
     }
 }

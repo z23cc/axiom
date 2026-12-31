@@ -5,6 +5,7 @@
 
 use super::expr_ty::{base_name, DeclaredTypes};
 use crate::ast::*;
+use crate::opt::concurrent::collect_free_vars_block;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The number of rows of a table, as one of its columns. No field can have this name.
@@ -375,20 +376,25 @@ pub(crate) struct CallGraph {
 impl CallGraph {
     pub(crate) fn build(m: &Module) -> Self {
         let mut graph = Self::default();
+        let fns = m.items.iter().filter_map(|item| match item {
+            Item::Fn(f) => Some(f.name.as_str()),
+            _ => None,
+        });
+        let fns: BTreeSet<&str> = fns.collect();
+        let mut add = |kind: &str, f: &FnDef| {
+            let entry = graph.edges.entry(format!("{kind}:{}", f.name)).or_default();
+            collect_block_calls(&f.body, entry);
+            // Who gets a function as a value can call it.
+            let mut names = BTreeSet::new();
+            let params = f.params.iter().map(|p| p.name.clone()).collect();
+            collect_free_vars_block(&f.body, &params, &mut names);
+            let values = names.iter().filter(|name| fns.contains(name.as_str()));
+            entry.extend(values.map(|name| format!("fn:{name}")));
+        };
         for item in &m.items {
             match item {
-                Item::Fn(f) => {
-                    let key = format!("fn:{}", f.name);
-                    let entry = graph.edges.entry(key).or_default();
-                    collect_block_calls(&f.body, entry);
-                }
-                Item::Impl(im) => {
-                    for f in &im.methods {
-                        let key = format!("method:{}", f.name);
-                        let entry = graph.edges.entry(key).or_default();
-                        collect_block_calls(&f.body, entry);
-                    }
-                }
+                Item::Fn(f) => add("fn", f),
+                Item::Impl(im) => im.methods.iter().for_each(|f| add("method", f)),
                 _ => {}
             }
         }

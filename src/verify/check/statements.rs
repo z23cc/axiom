@@ -78,6 +78,7 @@ impl Checker<'_> {
                     LValue::Var(name, tspan) => {
                         if let Some(info) = env.get(name).cloned() {
                             self.note_change(info.binding_id, name);
+                            self.note_new_value((name, &info), *span);
                             if self.type_needs_drop(&info.ty) {
                                 self.error(
                                     "DROP_OVERWRITE",
@@ -154,6 +155,7 @@ impl Checker<'_> {
                                 );
                             }
                             self.note_change(info.binding_id, base);
+                            self.note_whole((base, &info), How::Assigns, *span);
                             let fty = self.lookup_field_type(
                                 &info.ty,
                                 field,
@@ -191,6 +193,7 @@ impl Checker<'_> {
                         self.check_effect_and_tier_for_table(table, f, active_tier, *tspan);
                         self.contract_effect(&format!("assigns '{table}.{field}'"), f, *tspan);
                         self.check_row_key(table, key, f, active_tier, env, false);
+                        self.note_column_change((table, key, field), env, *span);
                         self.lookup_table_field(table, field, &f.name, *tspan)
                     }
                     LValue::Index {
@@ -228,6 +231,7 @@ impl Checker<'_> {
                                 );
                             }
                             self.note_change(vinfo.binding_id, base);
+                            self.note_whole((base, &vinfo), How::Assigns, *span);
                             container_elem_ty(&vinfo.ty).unwrap_or(TypeExpr::U64)
                         } else {
                             self.error(
@@ -474,7 +478,7 @@ impl Checker<'_> {
                 let owned = !self.is_owned_heap_handle_ty(&elem_ty);
                 let mut vi = self.new_var(elem_ty, false, false, owned);
                 vi.guessed = Self::is_guess(iter, env);
-                self.note_borrow(vi.binding_id..vi.binding_id + 1, iter, env);
+                self.note_value(&vi, iter, f, env);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));
                 self.sync_env_moved(env);
@@ -505,7 +509,6 @@ impl Checker<'_> {
                 ..
             } => {
                 let var_ty = self.check_range(start, end, f, active_tier, env, false);
-                let mut outer_vars: BTreeSet<String> = env.keys().cloned().collect();
                 if let Some((acc, op)) = reduce {
                     match env.get(acc) {
                         None => self.error(
@@ -553,53 +556,18 @@ impl Checker<'_> {
                                     vec![],
                                 );
                             }
-                            // Privatized per-chunk accumulator is race-free by construction.
-                            outer_vars.remove(acc);
                         }
                     }
                 }
-                let mut inner_vars = BTreeSet::new();
-                inner_vars.insert(var.clone());
-                if let Some((acc, _)) = reduce {
-                    inner_vars.insert(acc.clone());
-                }
-                self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
-                let mut writes = BTreeSet::new();
-                self.collect_closure_rw(stmt, env, &mut writes, &mut BTreeSet::new());
-                for changed in writes {
-                    self.error(
-                        "DATA_RACE_SHARED_MUT",
-                        &f.name,
-                        *span,
-                        format!(
-                            "par_for cannot run a closure that changes outer variable '{changed}' across parallel threads"
-                        ),
-                        vec!["send the values over a `Channel`, or use a `for` loop".into()],
-                    );
-                }
-                for resized in self.resized_by_turns(body, env) {
-                    self.error(
-                        "DATA_RACE_SHARED_MUT",
-                        &f.name,
-                        *span,
-                        format!(
-                            "par_for cannot make outer variable '{resized}' longer or shorter across parallel threads"
-                        ),
-                        vec!["send the values over a `Channel`, or use a `for` loop".into()],
-                    );
-                }
-
                 let before = self.moves.clone();
-                let mut body_env = env.clone();
-                let vi = self.new_var(var_ty, false, false, true);
-                self.bind(&mut body_env, var, vi, f, *span);
-                self.in_body(Body::Turn, |checker| {
-                    checker.check_block(body, f, active_tier, &mut body_env, None)
-                });
+                let turn = self.new_var(var_ty, false, false, true);
+                let sum = reduce.as_ref().map(|(acc, _)| acc.as_str());
+                self.check_turns((var, turn), body, sum, f, active_tier, env, *span);
                 let after = std::mem::replace(&mut self.moves, before);
                 for (name, info) in env.iter() {
                     let is_new = |moves: &Moves| moves.moved.contains_key(&info.binding_id);
-                    if is_new(&after) && !is_new(&self.moves) && self.is_container_ty(&info.ty) {
+                    let is_owner = self.is_owned_heap_handle_ty(&info.ty);
+                    if is_new(&after) && !is_new(&self.moves) && is_owner {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
                             &f.name,
@@ -611,45 +579,10 @@ impl Checker<'_> {
                 }
             }
             Stmt::Parallel { body, span } => {
-                // Static Zero-Data-Race Disjointness Proof across all concurrent branches!
-                let mut branch_rw: Vec<(BTreeSet<String>, BTreeSet<String>)> = Vec::new();
-                for s in &body.stmts {
-                    let mut writes = BTreeSet::new();
-                    let mut reads = BTreeSet::new();
-                    self.collect_stmt_rw(s, &mut writes, &mut reads);
-                    self.collect_closure_rw(s, env, &mut writes, &mut reads);
-                    branch_rw.push((writes, reads));
-                }
-                for i in 0..branch_rw.len() {
-                    for j in (i + 1)..branch_rw.len() {
-                        let (ref wi, ref ri) = branch_rw[i];
-                        let (ref wj, ref rj) = branch_rw[j];
-                        if let Some(conflict) = wi
-                            .iter()
-                            .find(|k| wj.contains(*k) || rj.contains(*k))
-                            .or_else(|| wj.iter().find(|k| ri.contains(*k)))
-                        {
-                            self.error(
-                                "DATA_RACE_CONFLICT",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "parallel branches #{} and #{} conflict on shared state '{}' (compile-time data race rejected!)",
-                                    i + 1,
-                                    j + 1,
-                                    conflict
-                                ),
-                                vec![format!(
-                                    "separate writes to '{}' into distinct tables/variables or run sequentially",
-                                    conflict
-                                )],
-                            );
-                        }
-                    }
-                }
-                self.check_block(body, f, active_tier, env, None);
+                self.check_branches(body, f, active_tier, env, *span);
             }
             Stmt::Spawn { body, span } => {
+                self.can_escape = true;
                 let outer_vars: BTreeSet<String> = env.keys().cloned().collect();
                 let mut inner_vars = BTreeSet::new();
                 let mut taken_outer = BTreeSet::new();
@@ -668,16 +601,14 @@ impl Checker<'_> {
                         vi.moved = false;
                     }
                 }
-                self.in_body(Body::Unit("a task"), |checker| {
-                    checker.check_block(body, f, active_tier, &mut spawn_env, None)
-                });
+                self.check_task(body, f, active_tier, &mut spawn_env);
                 // Any outer owned handle moved via `take v` into `spawn` is moved in the parent!
                 for tv in taken_outer {
-                    self.mark_var_moved(env, &tv, span.line);
+                    self.mark_var_moved(env, &tv, *span);
                 }
             }
             Stmt::Arena { body, .. } => {
-                self.has_arena = true;
+                self.can_escape = true;
                 let mut arena_env = env.clone();
                 self.check_block(body, f, active_tier, &mut arena_env, None);
                 self.sync_env_moved(env);

@@ -293,7 +293,7 @@ impl Checker<'_> {
     /// of something without a name.
     pub(super) fn check_part_change(
         &mut self,
-        root: Option<&str>,
+        (root, how): (Option<&str>, How),
         part: &Expr,
         ty: &TypeExpr,
         f: &FnDef,
@@ -305,11 +305,15 @@ impl Checker<'_> {
             Some(name) => {
                 if let Some(info) = env.get(name) {
                     self.note_change(info.binding_id, name);
+                    self.note_whole((name, info), how, span);
                 }
             }
             None => match self.copied_element(part, ty, env) {
                 Some(element) => self.refuse_copy_change(part, element, f, span),
-                None => self.check_borrowed_change(part, ty, f, env, span),
+                None => {
+                    self.check_borrowed_change(part, ty, f, env, span);
+                    self.note_part_change(part, env, span);
+                }
             },
         }
     }

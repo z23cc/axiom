@@ -433,8 +433,13 @@ pub(crate) struct Branch {
 
 impl Branch {
     fn of(position: usize, mut stmt: Stmt, is_channel: &dyn Fn(&str) -> bool) -> Self {
-        let (mut bound, mut uses) = (BTreeSet::new(), BTreeSet::new());
-        collect_free_vars_stmt(&stmt, &mut bound, &mut uses);
+        let (mut bound, mut free) = (BTreeSet::new(), BTreeSet::new());
+        collect_free_vars_stmt(&stmt, &mut bound, &mut free);
+        // What it calls can be a closure in a variable.
+        let names = free
+            .iter()
+            .map(|name| name.strip_prefix("fn:").unwrap_or(name));
+        let mut uses: BTreeSet<String> = names.map(String::from).collect();
         let mut changed = Changed {
             names: BTreeSet::new(),
             is_channel,
@@ -483,6 +488,11 @@ impl Branch {
         }
         branches.sort_by_key(|branch| branch.stmts[0].0);
         branches
+    }
+
+    /// The positions of its statements in the block.
+    pub(crate) fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.stmts.iter().map(|(position, _)| *position)
     }
 
     pub(crate) fn block(&self, span: Span) -> Block {

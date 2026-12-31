@@ -397,6 +397,7 @@ impl Checker<'_> {
                                     )],
                                 );
                     }
+                    self.note_method((other, &vinfo), method, args, env, *span);
                     if self.is_string(&vinfo.ty) {
                         return self.check_str_method(&vinfo.ty, method, args, f, *span);
                     }
@@ -820,7 +821,8 @@ impl Checker<'_> {
 
             let writes = self.check_instance_op(n, method, args.len(), f, *span);
             if writes {
-                self.check_part_change(root_var.as_deref(), receiver, &rty, f, env, *span);
+                let changed = (root_var.as_deref(), How::Changes);
+                self.check_part_change(changed, receiver, &rty, f, env, *span);
             }
             if writes && !root_mut {
                 self.error(
@@ -926,7 +928,8 @@ impl Checker<'_> {
             ),
             Some(ParamMode::Read) => {}
             Some(ParamMode::Mut) => {
-                self.check_part_change(root.as_deref(), receiver, receiver_ty, f, env, span);
+                let changed = (root.as_deref(), How::Changes);
+                self.check_part_change(changed, receiver, receiver_ty, f, env, span);
                 let var = root.as_ref().and_then(|root| Some((root, env.get(root)?)));
                 if let Some((root, _)) = var.filter(|(_, var)| !var.mutable) {
                     self.error(

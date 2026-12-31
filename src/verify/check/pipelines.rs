@@ -256,11 +256,7 @@ impl Checker<'_> {
                 if let Some((name, var)) = closure {
                     match &var.ty {
                         TypeExpr::Fn { uses, .. } => {
-                            let uses = uses.iter().cloned().collect();
-                            let facts = ClosureFacts {
-                                uses,
-                                ..ClosureFacts::default()
-                            };
+                            let facts = self.facts_of_signature(uses);
                             let callback = format!("function '{name}'");
                             self.check_callback((&callback, &facts), place, f, span);
                         }
@@ -275,7 +271,7 @@ impl Checker<'_> {
                                 active_tier,
                                 span,
                             );
-                            ret = found.unwrap_or(ret);
+                            ret = found.map_or(ret, |run| run.ret);
                         }
                     }
                 }

@@ -266,7 +266,7 @@ impl Checker<'_> {
         self.check_gives(value, ty, goes, f, env);
         self.check_field_is_named(value, ty, goes, f, env);
         if let Owner::Variable(name, span) = self.owner(value, env) {
-            self.mark_var_moved(env, name, span.line);
+            self.mark_var_moved(env, name, span);
         }
     }
 
@@ -356,6 +356,18 @@ impl Checker<'_> {
             mode,
             span: value.span(),
             roots: roots.into_iter().map(was_moved).collect(),
+        }
+    }
+
+    /// A callback that does what `facts` say, as an operand. It reads its containers while the call
+    /// runs. Whether one of them was moved before is checked for the closure.
+    pub(super) fn callback_operand(facts: &ClosureFacts, span: Span) -> Operand {
+        let roots = Self::containers(&facts.used).into_iter();
+        Operand {
+            name: None,
+            mode: ParamMode::Read,
+            span,
+            roots: roots.map(|root| (root, true)).collect(),
         }
     }
 

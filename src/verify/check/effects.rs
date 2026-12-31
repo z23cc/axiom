@@ -9,6 +9,8 @@ pub(super) struct ClosureFacts {
     pub(super) uses: BTreeSet<String>,
     /// The variables that it captures and changes, with the binding id of each.
     pub(super) changes: BTreeMap<usize, String>,
+    /// The containers that it captures and the tables that it uses.
+    pub(super) used: BTreeSet<races::Use>,
 }
 
 /// The type of an argument of a closure, and whether it is only a guess.
@@ -20,8 +22,8 @@ pub(super) type RunKey = (usize, bool, Vec<(String, bool)>);
 /// What a closure in a variable returns and does for arguments of some types.
 #[derive(Clone)]
 pub(super) struct ClosureRun {
-    ret: TypeExpr,
-    facts: ClosureFacts,
+    pub(super) ret: TypeExpr,
+    pub(super) facts: ClosureFacts,
 }
 
 /// The closure whose body is checked now.
@@ -150,6 +152,8 @@ impl Checker<'_> {
             }
             self.require_call_effect(name, effect, f, span);
         }
+        let facts = self.facts_of_signature(uses);
+        self.note_uses(&facts.used, span);
     }
 
     /// Checks `body` as the body of a closure, and tells what it does each time that it runs.
@@ -159,17 +163,20 @@ impl Checker<'_> {
     ) -> (T, ClosureFacts) {
         // The closure can also run outside of a `handle` that is around it here.
         let handled = std::mem::take(&mut self.handled_effects);
+        let first_id = self.next_binding_id;
         let outer = self.closure.replace(ClosureFrame {
-            first_id: self.next_binding_id,
+            first_id,
             borrows: BTreeSet::new(),
             facts: ClosureFacts::default(),
         });
-        let changes = self.changes.len();
+        let (changes, used) = (self.changes.len(), self.used.len());
         let checked = check(self);
         self.changes.truncate(changes);
+        let used = self.uses_of_closure(used, first_id);
         let closure = std::mem::replace(&mut self.closure, outer);
         self.handled_effects = handled;
-        (checked, closure.map(|c| c.facts).unwrap_or_default())
+        let facts = closure.map(|c| c.facts).unwrap_or_default();
+        (checked, ClosureFacts { used, ..facts })
     }
 
     /// Adds what a closure does to what this code does.
@@ -180,6 +187,7 @@ impl Checker<'_> {
         for (var, name) in &facts.changes {
             self.note_change(*var, name);
         }
+        self.note_uses(&facts.used, span);
     }
 
     /// Checks the call of the closure in the variable `name` with arguments of the types `gets`, and
@@ -318,6 +326,7 @@ impl Checker<'_> {
                 vec!["let the callback return the new value, or use a `for` loop".into()],
             );
         }
+        self.note_uses(&facts.used, span);
     }
 
     fn refuse_one_of_several(&mut self, name: &str, unknown: &str, f: &FnDef, span: Span) {
@@ -331,7 +340,7 @@ impl Checker<'_> {
     }
 
     /// Checks the closure in the variable `name` as a callback that gets arguments of the types
-    /// `gets`, and tells what it returns.
+    /// `gets`, and tells what it returns and does.
     pub(super) fn check_closure_callback(
         &mut self,
         (name, closure): (&str, usize),
@@ -340,7 +349,7 @@ impl Checker<'_> {
         f: &FnDef,
         active_tier: Tier,
         span: Span,
-    ) -> Option<TypeExpr> {
+    ) -> Option<ClosureRun> {
         let Some(code) = self.closure_code.get(&closure).cloned() else {
             self.refuse_one_of_several(name, "what it does", f, span);
             return None;
@@ -348,7 +357,7 @@ impl Checker<'_> {
         let run = self.check_run((name, closure), &code, gets, f, active_tier, span)?;
         let callback = format!("the closure '{name}'");
         self.check_callback((&callback, &run.facts), place, f, span);
-        Some(run.ret)
+        Some(run)
     }
 
     /// Checks the function `callee` as a callback.
@@ -361,11 +370,7 @@ impl Checker<'_> {
     ) {
         self.check_contract_call(&callee.name, callee, f, span);
         self.require_failures(&callee.name, callee, f, span);
-        let uses = callee.uses.iter().cloned().collect();
-        let facts = ClosureFacts {
-            uses,
-            ..ClosureFacts::default()
-        };
+        let facts = self.facts_of_fn(&callee.name, callee);
         let callback = format!("function '{}'", callee.name);
         self.check_callback((&callback, &facts), place, f, span);
         let changed = callee.params.iter().find(|p| p.mode != ParamMode::Read);

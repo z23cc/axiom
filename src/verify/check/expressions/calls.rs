@@ -172,6 +172,8 @@ impl Checker<'_> {
         for effect in &target_fn.uses {
             self.require_call_effect(call_name, effect, f, span);
         }
+        let facts = self.facts_of_fn(call_name, target_fn);
+        self.note_uses(&facts.used, span);
         // Check Failures propagation
         self.require_failures(call_name, target_fn, f, span);
         if args.len() != params_slice.len() {
@@ -253,6 +255,7 @@ impl Checker<'_> {
                             in_contract,
                         );
                         self.check_callback(("this closure", &facts), place, f, *cspan);
+                        operands.push(Self::callback_operand(&facts, *cspan));
                         if !self.takes(fret, &bty, type_params, &mut generic_subst) {
                             self.error(
                                 "TYPE_MISMATCH",
@@ -277,10 +280,7 @@ impl Checker<'_> {
                                 uses,
                             } = &vinfo.ty
                             {
-                                let facts = ClosureFacts {
-                                    uses: uses.iter().cloned().collect(),
-                                    ..ClosureFacts::default()
-                                };
+                                let facts = self.facts_of_signature(uses);
                                 let callback = format!("function '{vn}'");
                                 self.check_callback((&callback, &facts), place, f, *vspan);
                                 if !self.all_assignable(&gets, vp)
@@ -305,7 +305,7 @@ impl Checker<'_> {
                                 let wrong = if takes.len() != gets.len() {
                                     Some(format!("takes {} argument(s)", takes.len()))
                                 } else {
-                                    let ret = self.check_closure_callback(
+                                    let run = self.check_closure_callback(
                                         closure,
                                         &gets,
                                         place,
@@ -313,10 +313,14 @@ impl Checker<'_> {
                                         active_tier,
                                         *vspan,
                                     );
-                                    ret.filter(|ret| {
-                                        !self.takes(fret, ret, type_params, &mut generic_subst)
-                                    })
-                                    .map(|ret| format!("returns {}", ret.display()))
+                                    let facts = run.iter().map(|run| &run.facts);
+                                    let used = facts.map(|f| Self::callback_operand(f, *vspan));
+                                    operands.extend(used);
+                                    run.map(|run| run.ret)
+                                        .filter(|ret| {
+                                            !self.takes(fret, ret, type_params, &mut generic_subst)
+                                        })
+                                        .map(|ret| format!("returns {}", ret.display()))
                                 };
                                 if let Some(wrong) = wrong {
                                     self.error(
@@ -489,7 +493,11 @@ impl Checker<'_> {
             }
             if arg.mode == ParamMode::Mut {
                 let root = expr_root_var(&arg.expr);
-                self.check_part_change(root.as_deref(), &arg.expr, &aty, f, env, arg.span);
+                let how = match receiver {
+                    None => How::Assigns,
+                    Some(_) => How::Changes,
+                };
+                self.check_part_change((root.as_deref(), how), &arg.expr, &aty, f, env, arg.span);
                 if let Some(root) = root {
                     if let Some(info) = env.get(&root) {
                         if !info.mutable {

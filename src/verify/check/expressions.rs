@@ -166,6 +166,7 @@ impl Checker<'_> {
             }
             Expr::Var(name, span) => {
                 if let Some(info) = env.get(name).cloned() {
+                    self.note_whole((name, &info), How::Reads, *span);
                     if info.moved && !in_contract {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
@@ -331,7 +332,11 @@ impl Checker<'_> {
                 field,
                 span,
             } => {
+                let before = self.uses_so_far();
                 let bty = self.check_expr(inner, f, active_tier, env, None, in_contract);
+                if let Expr::TableIndex { .. } = Self::peel_transparent_expr(inner) {
+                    self.note_field_only(before, field);
+                }
                 self.lookup_field_type(&bty, field, &f.name, &f.origin_module, *span)
             }
             Expr::TableIndex { table, key, span } => {
@@ -359,6 +364,7 @@ impl Checker<'_> {
                     let found =
                         self.check_index(index, Some(&vinfo.ty), f, active_tier, env, in_contract);
                     self.check_operands_stay(&[held], f);
+                    self.note_element(expr, env, *span);
                     let elem = if self.in_contract {
                         container_elem_ty(&vinfo.ty)
                     } else {
@@ -379,6 +385,7 @@ impl Checker<'_> {
                         self.check_effect_and_tier_for_table(table, f, active_tier, *span);
                     }
                     self.check_row_key(table, key, f, active_tier, env, in_contract);
+                    self.note_element(expr, env, *span);
                     TypeExpr::Named(table.clone())
                 }
             }

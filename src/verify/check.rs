@@ -16,6 +16,7 @@ mod ownership;
 mod patterns;
 mod pipelines;
 mod purity;
+mod races;
 mod statements;
 
 pub(crate) use names::BUILT_IN;
@@ -40,6 +41,7 @@ use effects::{ClosureFacts, ClosureFrame, ClosureRun, RunKey};
 use jumps::Body;
 use ownership::{Goes, Operand, Owner};
 use patterns::Matched;
+use races::How;
 use std::borrow::Cow;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -350,7 +352,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
         }
         return res;
     }
-    let (mut res, has_arena) = check_items(m);
+    let (mut res, can_escape) = check_items(m);
     // Whether a value is owned, or can be the key of a map, depends on its type. So a generic
     // function can break a rule that only its copies show.
     let is_generic = |it: &Item| matches!(it, Item::Fn(f) if !f.type_params.is_empty());
@@ -367,6 +369,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
                 "AFFINE_",
                 "LINEAR_",
                 "CONCURRENT_",
+                "DATA_RACE_",
                 "IMMUTABLE_",
                 "UNSUPPORTED_MAP_KEY",
                 "UNDECLARED_EFFECT",
@@ -380,15 +383,15 @@ fn check_module_linked(m: &Module) -> CheckResult {
             }
         }
     }
-    if has_arena {
+    if can_escape {
         let has_errors = res.has_errors();
         res.diagnostics.extend(arenas::escapes(&copies, has_errors));
     }
     res
 }
 
-/// Checks each item as it is written, and says whether one has an `arena` block. A generic
-/// function is checked for a type `T` that is not known.
+/// Checks each item as it is written, and says whether one has an `arena` or a `spawn` block. A
+/// generic function is checked for a type `T` that is not known.
 fn check_items(m: &Module) -> (CheckResult, bool) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
@@ -466,13 +469,15 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         call_graph: None,
         active_type_params: BTreeSet::new(),
         active_type_bounds: BTreeMap::new(),
-        has_arena: false,
+        can_escape: false,
         body: Body::Function,
         loop_depth: 0,
         next_binding_id: 1,
         moves: Moves::default(),
         borrowing_tails: BTreeMap::new(),
         changes: Vec::new(),
+        parallel: 0,
+        used: Vec::new(),
         loop_exits: LoopExits::default(),
         closure_code: BTreeMap::new(),
         spawned_closures: BTreeSet::new(),
@@ -801,7 +806,7 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         holes: checker.holes,
         stopped: false,
     };
-    (res, checker.has_arena)
+    (res, checker.can_escape)
 }
 
 struct Checker<'m> {
@@ -834,11 +839,12 @@ struct Checker<'m> {
     in_contract: bool,
     /// A contract only borrows the variables with a smaller binding id.
     contract_from: usize,
-    /// Built for the first contract that calls a function which uses a table.
+    /// Built when it matters for the first time whether a function changes a table.
     call_graph: Option<CallGraph>,
     active_type_params: BTreeSet<String>,
     active_type_bounds: BTreeMap<String, Vec<String>>,
-    has_arena: bool,
+    /// Whether some code can use a value after its end: that of an `arena` or a task.
+    can_escape: bool,
     /// The code that a `return` ends here.
     body: Body,
     /// The loops around the code, inside of its `body`.
@@ -849,6 +855,10 @@ struct Checker<'m> {
     borrowing_tails: BTreeMap<(usize, usize, usize, usize), bool>,
     /// The variables that the code so far changed or moved, in this order, and whether it moved them.
     changes: Vec<(usize, bool)>,
+    /// The `par_for` and `parallel` blocks around the code.
+    parallel: usize,
+    /// What the code of a closure or of these blocks used so far.
+    used: races::Uses,
     loop_exits: LoopExits,
     /// By the binding id of the variable that holds the closure.
     closure_code: BTreeMap<usize, Rc<ClosureCode>>,
@@ -1054,11 +1064,12 @@ impl Checker<'_> {
         &mut self,
         env: &mut BTreeMap<String, VarInfo>,
         name: &str,
-        line: usize,
+        span: Span,
     ) {
         if let Some(info) = env.get(name) {
             self.changes.push((info.binding_id, true));
-            self.moves.move_value(info.binding_id, line);
+            self.note_whole((name, info), How::Moves, span);
+            self.moves.move_value(info.binding_id, span.line);
             self.sync_env_moved(env);
         }
     }
@@ -1535,6 +1546,7 @@ impl Checker<'_> {
         };
         let outer_exits = std::mem::take(&mut self.loop_exits);
         let reported = (self.diagnostics.len(), self.holes.len(), self.hole_counter);
+        let used = self.used.len();
         self.loop_depth += 1;
         let outer_vars = outer.values().map(|var| var.binding_id).collect();
         let (next_turn, breaks) = loop {
@@ -1556,6 +1568,7 @@ impl Checker<'_> {
             self.diagnostics.truncate(reported.0);
             self.holes.truncate(reported.1);
             self.hole_counter = reported.2;
+            self.used.truncate(used);
         };
         self.loop_depth -= 1;
         self.loop_exits = outer_exits;
@@ -2094,6 +2107,8 @@ impl Checker<'_> {
         let mut effects = BTreeSet::new();
         let mut visiting = BTreeSet::new();
         self.collect_drop_effects(ty, &mut effects, &mut visiting);
+        let facts = self.facts_of_signature(&effects);
+        self.note_uses(&facts.used, span);
         for effect in effects {
             self.require_effect(&effect, f, span);
         }

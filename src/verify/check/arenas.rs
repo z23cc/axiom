@@ -9,6 +9,7 @@ use super::*;
 use crate::verify::expr_ty::{
     base_name, container_elem_ty, pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind, VarTy,
 };
+use std::collections::HashMap;
 
 /// Some memory, by how soon it is freed. The `arena` blocks of a function are `CALL + 1` and up,
 /// from the outside in.
@@ -23,7 +24,7 @@ const ARGS: Region = 1;
 const CALL: Region = 2;
 
 /// Where a stored value ends up.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Place {
     /// The place can live as long as this region, and no value in it may point into a newer one.
     region: Region,
@@ -60,7 +61,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Memory {
     /// The newest memory that the value can point into.
     newest: Region,
@@ -203,6 +204,8 @@ struct Arg<'m> {
 }
 
 struct Var<'m> {
+    /// Its number in the walk of the function.
+    id: usize,
     name: &'m str,
     ty: Option<TypeExpr>,
     declared: Span,
@@ -248,7 +251,27 @@ struct Walk<'a, 'm> {
     frame: Frame<'m>,
     /// The function that runs the code here in an arena or a task of its own.
     runner: Option<&'a str>,
+    /// How many variables there were so far.
+    bound: usize,
+    /// The results of the closures that ran. Closures that run each other twice would take as many
+    /// steps as `2^n`.
+    ran: HashMap<Run<'a>, Memory>,
     found: Found,
+}
+
+/// All that the result of a closure depends on, and what it does with memory.
+#[derive(PartialEq, Eq, Hash)]
+struct Run<'a> {
+    body: *const Expr,
+    /// The newest variable that the closure can see. It stands for all of them, as those before it
+    /// stay the same while it is there.
+    newest_var: Option<usize>,
+    args: Vec<(Option<TypeExpr>, Memory)>,
+    arenas: Vec<Option<Span>>,
+    alloc: Region,
+    outside_task: usize,
+    in_task: Option<bool>,
+    runner: Option<&'a str>,
 }
 
 #[derive(Clone, Default)]
@@ -542,6 +565,18 @@ impl<'m> Program<'m> {
         ty.is_none_or(|ty| self.types.has_part(ty, &is_container))
     }
 
+    /// Whether the function that has a value of type `ty` frees something of it, or runs its `drop`.
+    fn has_end(&self, ty: Option<&TypeExpr>) -> bool {
+        let is_owned = |part: &TypeExpr| match part {
+            TypeExpr::Named(n) if n == "Ptr" => false,
+            TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => {
+                is_container(part) || self.drops.iter().any(|(owner, _)| *owner == base_name(n))
+            }
+            _ => false,
+        };
+        ty.map_or(!self.has_errors, |ty| self.types.has_part(ty, &is_owned))
+    }
+
     /// What a value of type `ty` can have of `value`. A number has nothing of the string that it
     /// was read from.
     fn limit(&self, mut value: Memory, ty: Option<&TypeExpr>) -> Memory {
@@ -579,6 +614,8 @@ impl<'a, 'm> Walk<'a, 'm> {
             function,
             frame: Frame::new(Callee::Function(function)),
             runner: None,
+            bound: 0,
+            ran: HashMap::new(),
             found: Found::default(),
         }
     }
@@ -641,7 +678,9 @@ impl<'a, 'm> Walk<'a, 'm> {
         value = self.program.limit(value, ty.as_ref());
         let key = (self.function, declared.line, declared.col, name);
         let assigned = self.known.assigned.get(&key);
+        self.bound += 1;
         self.frame.vars.push(Var {
+            id: self.bound,
             name,
             ty,
             declared,
@@ -672,12 +711,39 @@ impl<'a, 'm> Walk<'a, 'm> {
             name, ty, value, ..
         } = &self.frame.vars[i];
         let (name, value) = (*name, *value);
-        if i < self.frame.outside_task && value.newest > STATIC {
+        if i < self.frame.outside_task {
             let ty = ty.clone();
-            let keeper = Keeper::Task(name);
-            self.keep(value, Place::SHARED, ty.as_ref(), span, keeper);
+            // `Checker::check_spawn_race_freedom` finds this in the function that has the task.
+            let runner = self.runner.filter(|_| self.program.has_end(ty.as_ref()));
+            if let Some(runner) = runner {
+                self.report_lent(runner, name, ty.as_ref(), span);
+            } else if value.newest > STATIC {
+                let keeper = Keeper::Task(name);
+                self.keep(value, Place::SHARED, ty.as_ref(), span, keeper);
+            }
         }
         value
+    }
+
+    /// The function `runner` runs this closure in a task, and the closure uses the variable `name`
+    /// of the function that made it.
+    fn report_lent(&mut self, runner: &str, name: &str, ty: Option<&TypeExpr>, span: Span) {
+        let ty = ty.map_or("unknown type".into(), TypeExpr::display);
+        self.found.escapes.push(Diagnostic {
+            code: "CONCURRENT_SHARED_OWNED_HANDLE".into(),
+            severity: "ERROR".into(),
+            symbol: self.program.functions[self.function].name.clone(),
+            line: span.line,
+            col: span.col,
+            message: format!(
+                "'{runner}' runs this closure in a task, which can still use '{name}' ({ty}) when it is freed"
+            ),
+            suggestions: vec![
+                "read what the closure needs into a variable before the closure".into(),
+                "or call a function that does not start a task with the closure".into(),
+            ],
+            auto_patches: Vec::new(),
+        });
     }
 
     /// Where a change of `e`, which has the value `value`, goes, and the variable that has it.
@@ -1238,18 +1304,36 @@ impl<'a, 'm> Walk<'a, 'm> {
             Code::Function(f) => return self.apply(Callee::Function(f), args, span),
             Code::Given(param) => return self.call_given(param, args, span),
         };
-        let outside_task = self.frame.outside_task;
-        let hidden = self.frame.vars.split_off(closure.scope);
-        self.frame.outside_task = outside_task.min(closure.scope);
-        for (nth, name) in closure.params.iter().enumerate() {
+        let given = |nth: usize| {
             let ty = tys.get(nth).cloned().unwrap_or(Some(TypeExpr::U64));
             let value = args.get(nth).map_or(Memory::PLAIN, |arg| arg.value);
-            self.bind(name, ty, value, span);
+            (ty, value)
+        };
+        let frame = &self.frame;
+        let visible = &frame.vars[..closure.scope];
+        let run = Run {
+            body: closure.body,
+            newest_var: visible.last().map(|var| var.id),
+            args: (0..closure.params.len()).map(given).collect(),
+            arenas: frame.arenas.clone(),
+            alloc: frame.alloc,
+            outside_task: frame.outside_task.min(closure.scope),
+            in_task: self.known.captures.as_ref().map(|log| log.in_task),
+            runner: self.runner,
+        };
+        if let Some(result) = self.ran.get(&run) {
+            return *result;
+        }
+        let hidden = self.frame.vars.split_off(closure.scope);
+        let outside_task = std::mem::replace(&mut self.frame.outside_task, run.outside_task);
+        for (name, (ty, value)) in closure.params.iter().zip(&run.args) {
+            self.bind(name, ty.clone(), *value, span);
         }
         let result = self.expr(closure.body);
         self.frame.vars.truncate(closure.scope);
         self.frame.vars.extend(hidden);
         self.frame.outside_task = outside_task;
+        self.ran.insert(run, result);
         result
     }
 

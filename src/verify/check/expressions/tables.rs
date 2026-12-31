@@ -27,6 +27,7 @@ impl<'m> Checker<'m> {
         self.check_op(op, args.len(), def.fields.len(), f, span);
         self.check_effect_and_tier_for_table(table, f, active_tier, span);
         self.check_contract_table_call(table, method, f, span);
+        self.note_table_op(table, op, args, span);
         self.check_column_write(def, method, args, f, span);
         // The `@gpu fn` that a call gives, which gets the argument after it.
         let mut kernel = None;
