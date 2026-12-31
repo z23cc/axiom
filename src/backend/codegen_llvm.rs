@@ -57,7 +57,7 @@ pub fn emit_llvm_ir_with_debug(
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
     match debug_source {
         Some(path) => emit_llvm_ir_with_sources(m_in, proven_fns, path, &BTreeMap::new()),
-        None => emit_module(m_in, proven_fns, None, None),
+        None => emit_module(m_in, proven_fns, None, None, None),
     }
 }
 
@@ -73,6 +73,7 @@ pub(crate) fn emit_llvm_ir_with_sources(
         proven_fns,
         Some(debug::DebugInfo::new(debug_source, sources)),
         None,
+        None,
     )
 }
 
@@ -82,13 +83,19 @@ pub(super) fn emit_module(
     proven_fns: &BTreeSet<String>,
     mut debug: Option<debug::DebugInfo>,
     library_wrappers: Option<(&[String], &mut String)>,
+    bare_target: Option<&str>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
     // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
     // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
+    // Specialization lowers preconditions to assertions. Reject them on
+    // implicit entry points before a fault can recursively invoke its handler.
+    let bare_prelude = bare_target
+        .map(|target| super::bare::prelude(m_in, target))
+        .transpose()?;
     let mut m = m_in.clone();
     let _mono_stats = crate::mono::specialize_native(&mut m);
     // Inlining and copy propagation would discard source frames and local slots.
-    let mut opt_stats = if debug.is_some() {
+    let mut opt_stats = if debug.is_some() || bare_target.is_some() {
         OptStats::default()
     } else {
         optimize_module_for_codegen(&mut m)
@@ -151,7 +158,10 @@ pub(super) fn emit_module(
         guarded_checks: 0,
         current_fn_fast_math: false,
         ssa_opt_stats: OptStats::default(),
-        fn_attrs: if debug.is_some() {
+        bare: bare_target.is_some(),
+        fn_attrs: if bare_target.is_some() {
+            " noredzone \"disable-tail-calls\"=\"true\""
+        } else if debug.is_some() {
             debug::FRAME_ATTRS
         } else {
             ""
@@ -194,6 +204,9 @@ pub(super) fn emit_module(
     let lowering = crate::ssa::SsaLowering::new(&m);
     for item in &m.items {
         if let Item::Fn(f) = item {
+            if bare_target.is_some() && super::bare::emit_naked(f, &m, &mut body_ir)? {
+                continue;
+            }
             cg.emit_fn(f, &lowering, linkage, debug.as_mut(), &mut body_ir)?;
             body_ir.push('\n');
         }
@@ -201,6 +214,24 @@ pub(super) fn emit_module(
     if !cg.extra_fn_ir.is_empty() {
         body_ir.push_str(&cg.extra_fn_ir);
         body_ir.push('\n');
+    }
+
+    if let Some(mut ir) = bare_prelude {
+        for (idx, s) in cg.str_lits.iter().enumerate() {
+            let (escaped, len) = llvm_escape_cstr(s);
+            ir.push_str(&format!(
+                "@.str.{idx} = private unnamed_addr constant [{len} x i8] c\"{escaped}\"\n"
+            ));
+        }
+        ir.push_str(&body_ir);
+        return Ok((
+            ir,
+            cg.elided_checks,
+            cg.guarded_checks,
+            soa_tables,
+            opt_stats,
+            cg.metal_kernels,
+        ));
     }
 
     // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
@@ -1102,6 +1133,7 @@ struct LlvmCodegen<'a> {
     guarded_checks: usize,
     current_fn_fast_math: bool,
     ssa_opt_stats: OptStats,
+    bare: bool,
     fn_attrs: &'static str,
 }
 
@@ -1441,6 +1473,19 @@ impl LlvmCodegen<'_> {
             param_sigs.join(", "),
             self.fn_attrs
         );
+        if self.bare {
+            let (ssa, _) = lowering.lower_full_native(f, &mut self.par_counter)?;
+            super::bare::check_ssa(f, &ssa)?;
+            let section = if f.name == "_start" {
+                " section \".text.boot\""
+            } else {
+                ""
+            };
+            ir.push_str(&format!("{signature}{section} {{\nentry:\n"));
+            ir.push_str(&self.emit_full_ssa_body(f, &ssa, None)?);
+            ir.push_str("}\n");
+            return Ok(());
+        }
         if let Some(debug) = debug {
             let mut bindings = crate::ssa::SsaDebug::default();
             let (ssa, workers) =
@@ -1594,7 +1639,7 @@ fn llvm_escape_cstr(s: &str) -> (String, usize) {
     (out, s.len() + 1)
 }
 
-fn llvm_escape_bytes(bytes: &[u8]) -> String {
+pub(super) fn llvm_escape_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() + 3);
     for &b in bytes {
         match b {

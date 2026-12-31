@@ -24,7 +24,10 @@ pub(super) fn optimize_full_ssa(
         promote_single_store_allocas(ssa);
         ssa.verify_after("promote_single_store_allocas");
     }
-    if allow_tco {
+    // A raw address passed to the recursive call can still refer to this frame.
+    if allow_tco && !ssa.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(&i.op, SsaOp::ExternCall { callee, .. } if callee.starts_with("bare_stack_"))
+    }) {
         ssa.eliminate_self_tail_calls();
         ssa.verify_after("eliminate_self_tail_calls");
     }

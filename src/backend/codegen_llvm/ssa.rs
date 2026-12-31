@@ -455,6 +455,21 @@ impl LlvmCodegen<'_> {
         for &id in &rpo {
             for inst in &ssa.blocks[id].insts {
                 match &inst.op {
+                    SsaOp::ExternCall { callee, .. }
+                        if self.bare && callee.starts_with("bare_stack_") =>
+                    {
+                        let (count, align) = crate::backend::bare::stack(callee)?;
+                        let slot = self.tmp();
+                        let addr = self.tmp();
+                        writeln!(ir,"  {slot} = alloca [{count} x i64], align {align}\n  {addr} = ptrtoint ptr {slot} to i64").unwrap();
+                        values.insert(
+                            inst.id,
+                            LlvmVal {
+                                reg: addr,
+                                ty: TypeExpr::U64,
+                            },
+                        );
+                    }
                     SsaOp::ParamPtr(index, _) if debug.is_some() => {
                         // Keep the caller's address available even after its argument register is reused.
                         let slot = self.tmp();
@@ -524,6 +539,11 @@ impl LlvmCodegen<'_> {
                     if let Some(info) = &mut debug {
                         info.declare(self, inst, &values[&inst.id].reg, body);
                     }
+                    continue;
+                }
+                if self.bare
+                    && matches!(&inst.op,SsaOp::ExternCall{callee,..} if callee.starts_with("bare_stack_"))
+                {
                     continue;
                 }
                 let start = body.len();
@@ -1040,6 +1060,25 @@ impl LlvmCodegen<'_> {
                 ret_ty,
                 c_signature,
             } => {
+                if self.bare && callee == "bare_naked" {
+                    return Err("bare_naked must be the sole statement of a function".into());
+                }
+                if self.bare && callee == "bare_asm" {
+                    let code = args
+                        .first()
+                        .and_then(|id| values.get(id))
+                        .and_then(|v| v.reg.strip_prefix("@.str."))
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|i| self.str_lits.get(i))
+                        .ok_or("bare_asm requires literal assembly")?;
+                    let escaped = crate::backend::bare::assembly(code)?;
+                    writeln!(
+                        ir,
+                        "  call void asm sideeffect \"{escaped}\", \"~{{memory}},~{{cc}}\"()"
+                    )
+                    .unwrap();
+                    return Ok("0".into());
+                }
                 let mut operands = Vec::with_capacity(args.len());
                 for (a, &c) in args.iter().zip(&c_signature.params) {
                     let v = get(a)?;

@@ -49,8 +49,19 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--trust-native", RepeatedText),
                 (
                     "--target",
-                    OneOf(&["native", "arm64-fast", "x86_64-fast", "wasm", "wasi"]),
+                    OneOf(&[
+                        "native",
+                        "arm64-fast",
+                        "x86_64-fast",
+                        "wasm",
+                        "wasi",
+                        "aarch64-unknown-none",
+                        "x86_64-unknown-none",
+                        "riscv64-unknown-none",
+                    ]),
                 ),
+                ("--object", Switch),
+                ("--linker-script", Text),
                 ("--cert", Switch),
                 ("--sign-key", Text),
                 ("-o", Text),
@@ -511,6 +522,37 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
         return Err("--lcov requires the interpreter, omit --jit".into());
     }
     if command == "build" {
+        if options
+            .windows(2)
+            .any(|p| p[0] == "--target" && p[1].ends_with("-unknown-none"))
+        {
+            for option in &seen {
+                if !matches!(
+                    *option,
+                    "--target"
+                        | "-o"
+                        | "--linker-script"
+                        | "--object"
+                        | "--emit-llvm"
+                        | "--no-cache"
+                        | "--locked"
+                        | "--offline"
+                        | "--no-native"
+                ) {
+                    return Err(format!("{option} is unsupported for freestanding builds"));
+                }
+            }
+            if ["--linker-script", "--object", "--emit-llvm"]
+                .iter()
+                .filter(|o| seen.contains(o))
+                .count()
+                > 1
+            {
+                return Err("choose only one of --linker-script, --object or --emit-llvm".into());
+            }
+        } else if seen.contains(&"--object") || seen.contains(&"--linker-script") {
+            return Err("--object and --linker-script require a freestanding target".into());
+        }
         if seen.contains(&"--emit") {
             for required in ["--export", "-o"] {
                 if !seen.contains(&required) {

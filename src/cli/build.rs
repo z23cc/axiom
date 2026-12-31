@@ -381,6 +381,31 @@ fn dispatch_one(
             } else {
                 target.unwrap_or_else(|| "native".into())
             };
+            if target.ends_with("-unknown-none") {
+                let object = args.iter().any(|s| s == "--object");
+                let llvm = args.iter().any(|s| s == "--emit-llvm");
+                let default = if llvm {
+                    "app.ll"
+                } else if object {
+                    "app.o"
+                } else {
+                    "app.elf"
+                };
+                let output = PathBuf::from(flag_val(args, "-o").unwrap_or_else(|| default.into()));
+                let script = flag_val(args, "--linker-script").map(PathBuf::from);
+                if let Err(err) = crate::backend::bare::build(
+                    &ws.merged,
+                    &target,
+                    &output,
+                    script.as_deref(),
+                    object,
+                    llvm,
+                ) {
+                    eprintln!("axiom build: {err}");
+                    process::exit(2);
+                }
+                return true;
+            }
             let mut inputs = Vec::new();
             for pair in args.windows(2).filter(|p| p[0] == "--link-object") {
                 let path = Path::new(&pair[1]);

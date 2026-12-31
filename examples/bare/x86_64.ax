@@ -1,0 +1,15 @@
+module boot_x86_64
+
+extern fn bare_naked(code: str) -> unit uses { Ffi };
+extern fn bare_volatile_write32(addr: u64, value: u64) -> unit uses { Ffi };
+extern fn bare_halt() -> unit uses { Ffi };
+
+fn _start() -> unit uses { Ffi } {
+    bare_naked("cli\ncld\nleaq __stack_top(%rip), %rsp\ncallq axiom_fn_kernel\n1: hlt\njmp 1b");
+}
+
+// Enter in long mode with identity mapping and VGA text mode. Display OK.
+fn kernel() -> unit uses { Ffi } {
+    bare_volatile_write32(0xB8000, 0x074B074F);
+    bare_halt();
+}

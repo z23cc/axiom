@@ -71,7 +71,11 @@ fn help_lists_commands_by_category_on_stdout() {
     });
     assert!(build < verify && verify < ai && ai < bench, "{help}");
 
-    assert_command(&help[build..verify], "build", &[]);
+    assert_command(
+        &help[build..verify],
+        "build",
+        &["--object", "--emit-llvm", "--linker-script"],
+    );
     assert_command(&help[build..verify], "run", &[]);
     assert_command(&help[verify..ai], "check", &["--strength"]);
     assert_command(
@@ -162,7 +166,7 @@ fn a_command_starts_only_with_a_line_that_fits_it() {
         ("pkg a b", "two arguments need 'check' first, not 'a'"),
         (
             "build app.ax --target foo",
-            "--target needs one of native, arm64-fast, x86_64-fast, wasm, wasi, not 'foo'",
+            "--target needs one of native, arm64-fast, x86_64-fast, wasm, wasi, aarch64-unknown-none, x86_64-unknown-none, riscv64-unknown-none, not 'foo'",
         ),
         (
             "migrate main.ax --from cobol",

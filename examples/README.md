@@ -4,6 +4,7 @@ Run commands from the repository root after [building the CLI](../README.md).
 
 | Example | What to inspect |
 | --- | --- |
+| [Freestanding kernels](bare/README.md) | Cross-compile AArch64, x86-64 and RV64 boot stubs and inspect their ELF entry points. |
 | [Pure inventory check](pure_core.ax) | `axiom check examples/pure_core.ax --json` shows exactly what was proved. |
 | [Views and proof requests](proof_views.ax) | Inspect the vector contract, a checked loop and a secret-independent return value. |
 | [Typed holes](ai_typed_holes.ax) | Inspect unfinished code with `axiom holes examples/ai_typed_holes.ax --json`. |

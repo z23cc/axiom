@@ -71,6 +71,7 @@ pub(crate) fn build(
         &Default::default(),
         None,
         Some((exports, &mut header)),
+        None,
     )?
     .0;
     header.push_str("#ifdef __cplusplus\n}\n#endif\n");

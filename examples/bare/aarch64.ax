@@ -1,0 +1,15 @@
+module boot_aarch64
+
+extern fn bare_naked(code: str) -> unit uses { Ffi };
+extern fn bare_volatile_write32(addr: u64, value: u64) -> unit uses { Ffi };
+extern fn bare_halt() -> unit uses { Ffi };
+
+fn _start() -> unit uses { Ffi } {
+    bare_naked("adrp x0, __stack_top\nadd x0, x0, :lo12:__stack_top\nmov sp, x0\nbl axiom_fn_kernel\n1: b 1b");
+}
+
+// QEMU virt, one core. Write A to the PL011 data register.
+fn kernel() -> unit uses { Ffi } {
+    bare_volatile_write32(0x09000000, 65);
+    bare_halt();
+}

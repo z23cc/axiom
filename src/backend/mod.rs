@@ -1,4 +1,5 @@
 //! Multi-target compilation backends: Ultra-fast direct ARM64 Mach-O (`--fast`) & Linux x86_64 ELF64, in-process Zero-LLVM JIT runtime bridge (`jit_rt`), LLVM native SoA/Metal GPU, MSL compiler, WebAssembly 1.0, and multi-tier splitter.
+pub(crate) mod bare;
 pub mod codegen_arm64;
 pub mod codegen_llvm;
 pub mod codegen_metal;

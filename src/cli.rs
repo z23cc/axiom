@@ -46,6 +46,8 @@ Build & Run
                      [--cert [--sign-key seed.bin]] [-o out]
                      [--emit shared|static|component --export NAME (repeatable) -o out]
                      [--emit-ssa] [--emit-llvm] [--debug] [--run]
+      Freestanding   --target aarch64-unknown-none|x86_64-unknown-none|riscv64-unknown-none
+                     [-o out] [--linker-script script.ld|--object|--emit-llvm]
       --debug emits DWARF 5 for native executables (plus .dSYM on macOS), AXDBG01 for --fast.
                      [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
                      [--locked] [--offline] [--no-native] [--trust-native NAME]...
