@@ -8,6 +8,12 @@ pub(super) struct Matched<'a> {
     /// Whether its type is only a guess.
     pub(super) guessed: bool,
     pub(super) tainted: bool,
+    pub(super) guarded: bool,
+}
+
+struct PatternBinding {
+    fields: Vec<(String, TypeExpr)>,
+    path: Vec<usize>,
 }
 
 impl Checker<'_> {
@@ -46,7 +52,7 @@ impl Checker<'_> {
                 for alternative in alternatives {
                     self.check_pattern(alternative, ty, matched, f, span, env);
                 }
-                return self.check_alternatives(alternatives, ty, f, span);
+                return self.check_alternatives(alternatives, ty, matched.guarded, f, span);
             }
             Pattern::Variant {
                 typestate,
@@ -166,26 +172,32 @@ impl Checker<'_> {
         &mut self,
         alternatives: &[Pattern],
         ty: &TypeExpr,
+        guarded: bool,
         f: &FnDef,
         span: Span,
     ) {
-        let mut names = Vec::new();
-        for alternative in alternatives {
+        let mut bindings = alternatives.iter().map(|pattern| {
             let mut found = BTreeMap::new();
-            self.pattern_names(alternative, ty, &mut found);
-            names.push(found);
+            self.pattern_names(pattern, ty, &mut Vec::new(), &mut found);
+            found
+        });
+        let Some(first) = bindings.next() else { return };
+        for other in bindings {
+            for name in first.keys().chain(other.keys()) {
+                let message = match (first.get(name), other.get(name)) {
+                    (Some(a), Some(b)) if a.fields == b.fields => {
+                        // A false guard skips the whole arm, including any later match.
+                        if !guarded || a.path == b.path {
+                            continue;
+                        }
+                        format!("`{name}` comes from different tuple positions in guarded alternatives of `|`")
+                    }
+                    _ => format!("`{name}` names a value that not every alternative of `|` has"),
+                };
+                let advice = "write one arm for each alternative".to_string();
+                return self.error("PATTERN_BINDING", &f.name, span, message, vec![advice]);
+            }
         }
-        let is_same = |name: &str| {
-            let mut values = names.iter().map(|found| found.get(name));
-            let first = values.next().flatten();
-            first.is_some() && values.all(|value| value == first)
-        };
-        let Some(name) = names.iter().flat_map(BTreeMap::keys).find(|n| !is_same(n)) else {
-            return;
-        };
-        let message = format!("`{name}` names a value that not every alternative of `|` has");
-        let advice = "write one arm for each alternative".to_string();
-        self.error("PATTERN_BINDING", &f.name, span, message, vec![advice]);
     }
 
     /// The names that `pattern` gives to parts of a value of type `ty`, with the types of the parts.
@@ -195,11 +207,18 @@ impl Checker<'_> {
         &self,
         pattern: &'p Pattern,
         ty: &TypeExpr,
-        out: &mut BTreeMap<&'p str, Vec<(String, TypeExpr)>>,
+        path: &mut Vec<usize>,
+        out: &mut BTreeMap<&'p str, PatternBinding>,
     ) {
         match pattern {
             Pattern::Bind(name) => {
-                out.insert(name, vec![(String::new(), ty.clone())]);
+                out.insert(
+                    name,
+                    PatternBinding {
+                        fields: vec![(String::new(), ty.clone())],
+                        path: path.clone(),
+                    },
+                );
             }
             Pattern::Variant {
                 typestate,
@@ -212,17 +231,25 @@ impl Checker<'_> {
                 let def = variants.find(|def| def.name == *variant);
                 let fields = def.iter().flat_map(|def| &def.fields);
                 let fields = fields.map(|field| (field.name.clone(), field.ty.clone()));
-                out.insert(name, fields.collect());
+                out.insert(
+                    name,
+                    PatternBinding {
+                        fields: fields.collect(),
+                        path: path.clone(),
+                    },
+                );
             }
             Pattern::Tuple(parts) => {
                 let types = self.tuple_types(ty).unwrap_or_default();
-                for (part, ty) in parts.iter().zip(&types) {
-                    self.pattern_names(part, ty, out);
+                for (index, (part, ty)) in parts.iter().zip(&types).enumerate() {
+                    path.push(index);
+                    self.pattern_names(part, ty, path, out);
+                    path.pop();
                 }
             }
             Pattern::Or(alternatives) => {
-                for alternative in alternatives {
-                    self.pattern_names(alternative, ty, out);
+                if let Some(alternative) = alternatives.first() {
+                    self.pattern_names(alternative, ty, path, out);
                 }
             }
             Pattern::Variant { bind: None, .. }

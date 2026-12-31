@@ -1885,7 +1885,7 @@ fn every_alternative_of_a_pattern_binds_the_names() {
 enum E { A { x: u64 }, B { y: u64 }, C }
 fn place(p: (u64, u64, u64)) -> u64 { match p { (1, let x, _) | (_, 1, let x) | (let x, _, 1) => x, _ => 0 } }
 fn swap(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) | (2, let y, let x) => x * 10 + y, _ => 0 } }
-fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) | (let x, 1, let y) if x > 1 => x * 10 + y, (_, let x, _) => x } }
+fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) if x > 1 => x * 10 + y, (let x, 1, let y) if x > 1 => x * 10 + y, (_, let x, _) => x } }
 fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A as a, 1) | (E.A as a, 2) if a.x > 5 => a.x, (E.A, let k) | (E.C, let k) => k, (E.B as b, let k) => b.y + k } }
 fn deep(p: (u64, (u64, u64))) -> u64 { match p { (1, (let x, _)) | (2, (_, let x)) => x, (_, (1, let x) | (let x, 1)) => x * 10, _ => 0 } }
 fn hide(p: (u64, u64)) -> u64 {

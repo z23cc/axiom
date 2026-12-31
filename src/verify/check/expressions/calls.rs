@@ -38,6 +38,7 @@ impl Checker<'_> {
                 env: &base_env,
                 guessed: Self::is_guess(scrutinee, &base_env),
                 tainted: false,
+                guarded: arm.guard.is_some(),
             };
             self.check_pattern(&arm.pattern, &sty, &matched, f, arm.span, &mut arm_env);
             self.note_borrow(first_bound..self.next_binding_id, scrutinee, &base_env);
