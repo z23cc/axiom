@@ -4,6 +4,7 @@ module redis
 // Callers MUST declare `uses { Ffi }`; all non-unit C returns are `Tainted<T>`.
 
 pub extern fn axredis_open(host: str, port: i32, size: i32) -> i32;
+pub extern fn axredis_open_tls(host: str, port: i32, size: i32, ca_file: str, server_name: str) -> i32;
 pub extern fn axredis_set(pool: i32, key: str, value: str) -> i32;
 pub extern fn axredis_matches(pool: i32, key: str, value: str) -> i32;
 pub extern fn axredis_del(pool: i32, key: str) -> i32;
