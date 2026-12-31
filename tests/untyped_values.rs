@@ -3,7 +3,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
-use engines::{refused, runs, ENGINES};
+use engines::{agree, refused, runs, wasm_gives, ENGINES};
 use support::cli;
 
 const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
@@ -781,4 +781,166 @@ fn a_closure_keeps_the_struct_from_where_it_is_made() {
             "8",
         ),
     ]);
+}
+
+/// Checks that `main` with each body returns the value, in a program of its own with the items.
+fn each_gives(items: &str, cases: &[(&str, &str, u64)]) {
+    for (own, body, value) in cases {
+        let source = format!("module m\n{items}\n{own}\nfn main() -> u64 {{ {body} }}");
+        agree(&source, *value);
+    }
+}
+
+/// `E.B` in a tuple is an `E`, and not a type for this one variant.
+#[test]
+fn an_enum_in_a_tuple_or_from_a_generic_function_has_its_type() {
+    let items = "enum E { A, B }
+        fn n(e: E) -> u64 { match e { E.A => 1, E.B => 9 } }";
+    each_gives(
+        items,
+        &[
+            (
+                "",
+                "let e = E.A; let t = (5, e); let (a, b) = t; a * 10 + n(b)",
+                51,
+            ),
+            ("", "let (a, b) = (5, E.B); a * 10 + n(b)", 59),
+            (
+                "fn g(x: u64) -> (u64, E) { return (x, E.B); }",
+                "let (a, b) = g(3); a * 10 + n(b)",
+                39,
+            ),
+            (
+                "fn g(c: bool) -> (u64, E) { if c { (1, E.A) } else { (2, E.B) } }",
+                "let (a, b) = g(true); let (c, d) = g(false);
+                 a * 1000 + n(b) * 100 + c * 10 + n(d)",
+                1129,
+            ),
+            (
+                "",
+                "let e = E.B; let t = match e { E.A => (1, E.B), E.B => (2, e) };
+                 let (a, b) = t; a * 10 + n(b)",
+                29,
+            ),
+            (
+                "",
+                "let mut t = (1, E.A); t = (2, E.B); let (a, b) = t; a * 10 + n(b)",
+                29,
+            ),
+            (
+                "fn f(x: (u64, E), y: (E, E)) -> u64 {
+                     let (a, b) = x; let (c, d) = y; a * 1000 + n(b) * 100 + n(c) * 10 + n(d)
+                 }",
+                "f((2, E.B), (E.A, E.B))",
+                2919,
+            ),
+            (
+                "",
+                "let t = ((3, E.A), E.B); let (p, y) = t; let (a, x) = p;
+                 a * 100 + n(x) * 10 + n(y)",
+                319,
+            ),
+            (
+                "struct S { t: (u64, E) }",
+                "let s = S { t: (4, E.B) }; let (a, b) = s.t; a * 10 + n(b)",
+                49,
+            ),
+            (
+                "enum F { X { v: u64 }, Y }
+                 fn g(k: u64) -> (F, u64) { if k > 0 { (F.X { v: k }, 1) } else { (F.Y, 2) } }
+                 fn m(f: F) -> u64 { match f { F.X(x) => x.v, F.Y => 7 } }",
+                "let (a, b) = g(4); let (c, d) = g(0); m(a) * 1000 + b * 100 + m(c) * 10 + d",
+                4172,
+            ),
+            (
+                "fn pair<T, U>(x: T, y: U) -> (T, U) { (x, y) }",
+                "let (a, b) = pair(4, E.B); a * 10 + n(b)",
+                49,
+            ),
+            (
+                "fn swap<T, U>(x: T, y: U) -> (U, T) { (y, x) }",
+                "let (a, b) = swap(E.A, E.B); n(a) * 10 + n(b)",
+                91,
+            ),
+            ("fn id<T>(x: T) -> T { x }", "n(id(E.B))", 9),
+            (
+                "struct Box<T> { v: T }",
+                "let b = Box<E> { v: E.B }; n(b.v)",
+                9,
+            ),
+            // The type of the result is made from `E`, and not from `E.B`.
+            (
+                "fn op<T>(x: T) -> Option<T> { Some(x) }",
+                "match op(E.B) { Some(e) => n(e), None => 0 }",
+                9,
+            ),
+            (
+                "struct Box<T> { v: T }
+                 fn bx<T>(x: T) -> Box<T> { Box<T> { v: x } }
+                 fn un(b: Box<E>) -> u64 { n(b.v) }",
+                "un(bx(E.B))",
+                9,
+            ),
+            (
+                "fn ap<T, U>(x: T, f: fn(T) -> U) -> U { f(x) }",
+                "let (a, b) = ap(3, |x| (x, E.B)); a * 10 + n(b)",
+                39,
+            ),
+            (
+                "fn ap<T, U>(x: T, f: fn(T) -> U) -> U { f(x) }",
+                "let (e, k) = ap(5, |x| (E.B, x)); n(e) + k",
+                14,
+            ),
+            (
+                "fn id<T>(x: T) -> T { x }",
+                "let t = (E.B, 5); let (e, k) = id(t); n(e) + k",
+                14,
+            ),
+        ],
+    );
+    refused(
+        "module m\nfn g() -> (u64, str) { (1, 2) }\nfn main() -> u64 { 0 }",
+        "TYPE_MISMATCH",
+    );
+}
+
+/// `Pay<Paid>` stays that in a tuple, a field, an `Option` and a generic struct, and when a
+/// function gives the same value back.
+#[test]
+fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
+    let items = "enum Pay { Pending { id: u64 }, Paid { id: u64, at: u64 } }
+        struct Order { p: Pay<Pending>, n: u64 }
+        struct Box<T> { v: T }
+        fn pay(p: Pay<Pending>) -> Pay<Paid> { Pay.Paid { id: p.id, at: 9 } }
+        fn at(p: Pay<Paid>) -> u64 { p.at * 10 + p.id }
+        fn id<T>(x: T) -> T { x }
+        fn five(p: Pay<Pending>) -> (Pay<Pending>, u64) { (p, 5) }";
+    // Each time `at` gives 9 * 10 + 3.
+    let source = format!(
+        "module m\n{items}
+         fn main() -> u64 {{
+             let (q, n) = five(Pay.Pending {{ id: 3 }});
+             let mut r = at(pay(q)) + n;
+             let o = Order {{ p: Pay.Pending {{ id: 3 }}, n: 4 }};
+             r = r * 100 + at(pay(o.p)) + o.n;
+             let s = Option<Pay<Paid>>.Some {{ value: pay(Pay.Pending {{ id: 3 }}) }};
+             r = r * 100 + match s {{ Some(q) => at(q), None => 0 }};
+             let b = Box<Pay<Paid>> {{ v: pay(Pay.Pending {{ id: 3 }}) }};
+             r = r * 100 + at(b.v);
+             r * 100 + at(id(pay(Pay.Pending {{ id: 3 }})))
+         }}"
+    );
+    // The JIT and `--fast` have only variants with one field.
+    runs(&source, &[&["run"], LLVM], "9897939393");
+    wasm_gives(&source, 9897939393);
+    // The variable has the type `Pay`, and `Pending` is not `Paid`.
+    for wrong in [
+        "fn main() -> u64 {
+             let t = (Pay.Pending { id: 3 }, 5); let (q, n) = t; at(pay(q)) + n
+         }",
+        "fn f(p: Pay<Pending>) -> (Pay<Paid>, u64) { (p, 5) }
+         fn main() -> u64 { let (q, n) = f(Pay.Pending { id: 3 }); at(q) + n }",
+    ] {
+        refused(&format!("module m\n{items}\n{wrong}"), "TYPE_MISMATCH");
+    }
 }

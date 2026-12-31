@@ -354,6 +354,72 @@ fn an_item_can_have_the_name_that_joining_gives_to_another_one() {
     agree_in(main, &files, 42);
 }
 
+/// `Option<u64>` is not a type `Option__u64`, and two copies of a generic type are two types.
+#[test]
+fn a_copy_of_a_generic_type_has_a_name_that_no_program_can_write() {
+    for (items, body, value) in [
+        (
+            "struct Option__u64 { a: u64 }",
+            "let t = Option<u64>.Some { value: 10 }; let u = Option__u64 { a: 20 };
+             t.unwrap_or(1) + u.a",
+            30,
+        ),
+        (
+            "struct Vec_u8 { a: u64 }
+             fn bytes() -> Option<Vec<u8>> { let mut b = Vec<u8>.new(); b.push(7); Some(b) }
+             fn own() -> Option<Vec_u8> { Some(Vec_u8 { a: 30 }) }",
+            "let x = match bytes() { Some(v) => v.len(), None => 0 };
+             x * 100 + match own() { Some(v) => v.a, None => 0 }",
+            130,
+        ),
+        (
+            "struct Tuple2__u64__u64 { q: u64 }
+             fn pair() -> (u64, u64) { (3, 4) }",
+            "let t = Tuple2__u64__u64 { q: 10 }; let (a, b) = pair(); a * 100 + b + t.q",
+            314,
+        ),
+        // `P<X, Y__Z>` and `P<X__Y, Z>`
+        (
+            "struct X__Y { a: u64 }
+             struct Y__Z { a: u64 }
+             struct X { a: u64 }
+             struct Z { a: u64 }
+             struct P<A, B> { a: A, b: B }",
+            "let p = P<X, Y__Z> { a: X { a: 1 }, b: Y__Z { a: 20 } };
+             let q = P<X__Y, Z> { a: X__Y { a: 300 }, b: Z { a: 4000 } };
+             p.a.a + p.b.a + q.a.a + q.b.a",
+            4321,
+        ),
+        // The method of a trait for each type: 1 + 20, and the function with 5 + 1000.
+        (
+            "trait T { fn go(self) -> u64 }
+             struct A { v: u64 }
+             struct A__b { v: u64 }
+             impl T for A { fn go(self) -> u64 { self.v } }
+             impl T for A__b { fn go(self) -> u64 { self.v * 2 } }
+             fn A__go(a: A) -> u64 { a.v + 1000 }
+             fn call<X: T>(x: X) -> u64 { x.go() }",
+            "call(A { v: 1 }) + call(A__b { v: 10 }) + A__go(A { v: 5 })",
+            1026,
+        ),
+        (
+            "trait Show { fn show(self) -> u64 }
+             struct Box<T> { v: T, k: u64 }
+             struct Box__u64 { k: u64 }
+             impl<T> Show for Box<T> { fn show(self) -> u64 { self.k } }
+             impl Show for Box__u64 { fn show(self) -> u64 { self.k * 2 } }
+             fn call<X: Show>(x: X) -> u64 { x.show() }",
+            "let one = Box<u64> { v: 1, k: 4 };
+             let two = Box<Box<u64>> { v: Box<u64> { v: 1, k: 2 }, k: 5 };
+             call(one) * 100 + call(two) * 10 + call(Box__u64 { k: 3 })",
+            456,
+        ),
+    ] {
+        let source = format!("module m\n{items}\nfn main() -> u64 {{ {body} }}");
+        agree_in(&source, &[], value);
+    }
+}
+
 #[test]
 fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
     let lib = "module lib
@@ -388,6 +454,15 @@ fn each_item_and_each_method_has_a_name_of_its_own_in_the_compiled_program() {
              fn main() -> u64 { let a = A { v: 3 }; a.get() * 10 + A__get() }",
             &[],
             34,
+        ),
+        (
+            "struct A { v: u64 }
+             struct A__b { v: u64 }
+             impl A { fn b__go(self) -> u64 { self.v } }
+             impl A__b { fn go(self) -> u64 { self.v } }
+             fn main() -> u64 { let a = A { v: 10 }; let b = A__b { v: 20 }; a.b__go() + b.go() * 10 }",
+            &[],
+            210,
         ),
         (
             "struct A<T> { v: T }

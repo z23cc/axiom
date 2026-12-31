@@ -251,3 +251,23 @@ fn an_alias_of_a_label_keeps_its_condition() {
     let (out, _) = support::cli(&program("a"), &["check"], 2);
     assert!(out.contains("violated: refinement `N`"), "{out}");
 }
+
+#[test]
+fn a_tuple_keeps_the_label_of_a_value() {
+    for (go, code) in [
+        (
+            "fn go(k: Secret<owner, u64>) -> (u64, u64) { (1, k) }",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "fn go(k: Secret<owner, u64>) -> u64 { let t = (1, k); let (a, b) = t; b }",
+            "RETURN_TYPE_MISMATCH",
+        ),
+        (
+            "fn go(k: Tainted<str>) -> (u64, str) { (1, k) }",
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        refused(&format!("{go}\nfn main() -> u64 {{ 0 }}"), code);
+    }
+}
