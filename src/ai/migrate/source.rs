@@ -325,6 +325,8 @@ struct Value {
     text: String,
     /// The value of every expression with the type `Constant`.
     constant: Option<i128>,
+    /// A Go constant has not yet been rounded to a typed float64.
+    untyped_float: bool,
     /// The least and the greatest value on the way to a constant.
     range: (i128, i128),
     /// Its text is a number without a sign, which is a u64 where nothing else gives it a type.
@@ -363,6 +365,7 @@ impl Value {
             ty,
             text: text.into(),
             constant: None,
+            untyped_float: false,
             range: (0, 0),
             bare: false,
             reads: Vec::new(),
@@ -1718,7 +1721,9 @@ impl Parser {
                 return Ok(negative);
             }
             if self.settled(value.ty) == Ty::F64 {
-                return Ok(Value::new(Ty::F64, format!("(-{})", value.text)).with(&[&value]));
+                value.text = format!("(-{})", value.text);
+                value.chain = None;
+                return Ok(value);
             }
             let mut ty = self.settled(value.ty);
             match ty {
@@ -1774,7 +1779,10 @@ impl Parser {
                     true => text,
                     false => format!("{text}.0"),
                 };
-                Value::new(Ty::F64, text)
+                Value {
+                    untyped_float: self.lang == Lang::Go,
+                    ..Value::new(Ty::F64, text)
+                }
             }
             Tok::Text(text) => {
                 self.bump();
@@ -1816,6 +1824,7 @@ impl Parser {
                     self.unify(&mut value, ty)?;
                     // Its type is fixed from here on, also for a constant.
                     value.constant = None;
+                    value.untyped_float = false;
                     value
                 }
                 _ if self.next_is(1, "(") => self.call()?,
@@ -1870,6 +1879,13 @@ impl Parser {
     }
 
     fn binary(&mut self, op: &str, mut lhs: Value, mut rhs: Value) -> Parsed<Value> {
+        // Rounding before a constant-only operation can change even equality.
+        // With a typed operand Go rounds the other operand before the operation.
+        if (lhs.untyped_float && (rhs.untyped_float || rhs.constant.is_some()))
+            || (rhs.untyped_float && lhs.constant.is_some())
+        {
+            return self.refuse("Go floating-point constant expression has no guaranteed exact f64 translation. Evaluate it in Go or use an explicitly typed float64 operand");
+        }
         if let (Some(a), Some(b)) = (lhs.constant, rhs.constant) {
             let low = lhs.range.0.min(rhs.range.0);
             let high = lhs.range.1.max(rhs.range.1);

@@ -71,3 +71,23 @@ fn migration_accepts_a_separator_after_the_hex_prefix() {
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Int(1)), "{lang}");
     }
 }
+
+#[test]
+fn migration_does_not_round_untyped_go_operands_before_comparing() {
+    for expr in [
+        "9007199254740993.0 == 9007199254740992.0",
+        "-9007199254740993.0 < (-9007199254740992.0)",
+        "0.1 + 0.2 == 0.3",
+    ] {
+        let src = format!("func f() bool {{ return {expr} }}");
+        assert!(migrate_to_axiom(&src, "go")
+            .unwrap_err()
+            .contains("constant expression"));
+    }
+    for src in [
+        "func f(x float64) bool { return x == 9007199254740993.0 }",
+        "func f() bool { return float64(1.0) == 1.0 }",
+    ] {
+        assert!(migrate_to_axiom(src, "go").unwrap().fully_clean);
+    }
+}
