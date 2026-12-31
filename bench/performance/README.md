@@ -164,3 +164,19 @@ each request. Startup, draft validation and final checks are outside the
 timed interval. The first batch includes thread pool startup. These small
 functions have no contracts. Use this to measure replay under contention.
 It cannot predict real project conflict rates or proof costs.
+
+### Fixed collaboration tasks
+
+Run `python3 bench/performance/agent_tasks.py target/release/axiom` from the
+repository root. Three JSON lines report adjacent, competing and independent
+edits to the RESP example. Each compares Git's three-way file merge with two
+private drafts on one base and checks the resulting bytes. Git receives
+prepared texts. The sessions measurement also includes process startup,
+loading, checking, drafting and publishing. Do not divide these timings to
+estimate speedups or infer a conflict rate from the selected cases.
+
+On Unix, add `--escrow` to execute the trusted escrow example. One draft
+introduces a fee assertion while another changes the fee to zero. The
+assertion must publish, then the combined test must fail and the incorrect
+fee must stay unpublished. These deterministic tasks do not invoke a model
+or measure agent token cost.
