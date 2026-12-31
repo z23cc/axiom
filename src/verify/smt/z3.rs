@@ -200,6 +200,7 @@ pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3
         .chain(ob.inspect_exprs.iter().map(|(_, term)| term));
     declare_terms(&mut script, symbols, terms);
     assert_counterexample(&mut script, ob);
+    let check_at = script.len();
     script.push_str("(check-sat)\n");
     let gv_cmd = if !ob.inspect_exprs.is_empty() {
         let exprs: Vec<&str> = ob.inspect_exprs.iter().map(|(_, e)| e.as_str()).collect();
@@ -208,7 +209,15 @@ pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3
         None
     };
 
-    match crate::verify::solver::query(&script, gv_cmd.as_deref()) {
+    let mut result = crate::verify::solver::query(&script, gv_cmd.as_deref());
+    // Z3's default tactic can exhaust its budget on nested integer conditionals.
+    // Retry the identical assertions and model request with the direct SMT tactic.
+    if !symbols.floats && matches!(&result, Ok(reply) if reply.status == "unknown") {
+        script.truncate(check_at);
+        script.push_str("(check-sat-using smt)\n");
+        result = crate::verify::solver::query(&script, gv_cmd.as_deref());
+    }
+    match result {
         Ok(reply) => match reply.status.as_str() {
             "unsat" => Z3Outcome::Unsat,
             "sat" => {
