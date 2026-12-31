@@ -245,7 +245,7 @@ impl Checker<'_> {
         let op = builtins::lookup(receiver, method, true);
         if let Some(op) = op {
             self.check_op(op, args.len(), 0, f, *span);
-        } else if builtins::is_module(receiver) {
+        } else if builtins::is_module(receiver) && !self.tables.contains_key(receiver) {
             self.error(
                 "UNKNOWN_METHOD",
                 &f.name,
