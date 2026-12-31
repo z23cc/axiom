@@ -2,13 +2,15 @@ use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{self, EditScope};
 use crate::ai::program::{Loaded, Program};
 use crate::ast::*;
-use crate::check::{check_module, TypedHoleInfo};
+use crate::check::check_module;
 use crate::fmt;
 use crate::incremental::IncrementalDb;
 use crate::json;
 use crate::parser::{parse_block_str, parse_expr_str, parse_module};
 use crate::rewrite::{accept, rewrite, Edits};
+use crate::smt::index::{walk_block, Node};
 use crate::smt::{FnVerification, VerifyStatus};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub enum PatchOp {
@@ -135,7 +137,7 @@ fn validate(
         Some(format!(
             "the signature or contract of `{name}` has changed, or a contract that calls `{name}` now means something else"
         ))
-    } else if invalid_holes(before.whole(), report, fill) {
+    } else if invalid_holes(before.whole(), after.whole(), report, fill) {
         Some("the patch adds a hole".into())
     } else if report
         .tier1
@@ -153,14 +155,48 @@ fn validate(
     }
 }
 
-fn invalid_holes(before: &Module, report: &FullCheckReport, fill: bool) -> bool {
-    let mut old_holes = check_module(before).holes;
-    let new_hole = report.tier0.holes.iter().any(|hole| {
-        let same = |old: &TypedHoleInfo| old.fn_name == hole.fn_name && old.id == hole.id;
-        let old = old_holes.iter().position(same);
-        old.map(|at| old_holes.swap_remove(at)).is_none()
-    });
-    new_hole || (fill && old_holes.is_empty())
+// The checker numbers anonymous holes across the module. Filling an earlier
+// one changes those IDs, and an explicit name can itself be `hole_N`.
+fn body_holes(module: &Module) -> BTreeMap<(&str, Option<&str>), usize> {
+    let mut counts = BTreeMap::new();
+    for (_, f) in evidence::functions(&module.items) {
+        walk_block(&f.body, &mut |node| {
+            if let Node::Expr(Expr::Hole { name, .. }) = node {
+                *counts
+                    .entry((f.name.as_str(), name.as_deref()))
+                    .or_default() += 1;
+            }
+        });
+    }
+    counts
+}
+
+fn invalid_holes(before: &Module, after: &Module, report: &FullCheckReport, fill: bool) -> bool {
+    let mut old = check_module(before).holes;
+    let new = &report.tier0.holes;
+    if fill {
+        if new.len() >= old.len() {
+            return true;
+        }
+    } else {
+        // Other edits, including whole-body replacements, must still preserve
+        // each surviving checker's ID and its containing function.
+        for hole in new {
+            let Some(at) = old
+                .iter()
+                .position(|h| h.fn_name == hole.fn_name && h.id == hole.id)
+            else {
+                return true;
+            };
+            old.swap_remove(at);
+        }
+    }
+    let before = body_holes(before);
+    let after = body_holes(after);
+    (fill && before == after)
+        || after
+            .iter()
+            .any(|(key, count)| before.get(key).is_none_or(|n| n < count))
 }
 
 /// A function without the proof that it needs, if the patch has changed it or it had the proof.
@@ -237,12 +273,28 @@ pub(super) fn apply_patch_op(src: &str, op: &PatchOp) -> Result<(String, String,
                     e.span.line, e.span.col, e.message
                 )
             })?;
-            let mut search = HoleSearch::default();
-            let body = &mut target(&mut wanted, fn_name)?.body;
-            replace_hole_in_block(body, hole_id, &replacement, &mut search);
-            let hole = search.replaced.ok_or_else(|| {
-                format!("typed hole `?{hole_id}` not found in function '{fn_name}'")
-            })?;
+            // Generated hole IDs count across the module, not from the start
+            // of each function. Resolve them before walking the mutable AST.
+            let position = if numbered_hole(hole_id) {
+                let report = check_module(&wanted);
+                let mut matches = report
+                    .holes
+                    .iter()
+                    .filter(|h| h.fn_name == *fn_name && h.id == *hole_id);
+                let hit = matches.next().ok_or_else(|| {
+                    format!("typed hole `?{hole_id}` not found in function '{fn_name}'")
+                })?;
+                if matches.next().is_some() {
+                    return Err(format!(
+                        "ambiguous typed hole `?{hole_id}` in function '{fn_name}'"
+                    ));
+                }
+                Some((hit.line, hit.col))
+            } else {
+                None
+            };
+            let f = target(&mut wanted, fn_name)?;
+            let hole = replace_hole(f, hole_id, position, replacement)?;
             let range = edits.hole_range(&hole)?;
             let bare = Edits::of(src)?.replacing(range.clone(), expr_src.trim())?;
             if let Ok(text) = accept(src, bare, &wanted) {
@@ -343,121 +395,33 @@ pub fn render_patch_json(out: &PatchOutcome) -> String {
     )
 }
 
-#[derive(Default)]
-struct HoleSearch {
-    seen: usize,
-    replaced: Option<Expr>,
+pub(super) fn numbered_hole(id: &str) -> bool {
+    id.strip_prefix("hole_")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn replace_hole_in_block(
-    blk: &mut Block,
-    hole_id: &str,
-    rep: &Expr,
-    search: &mut HoleSearch,
-) -> bool {
-    for stmt in &mut blk.stmts {
-        if replace_hole_in_stmt(stmt, hole_id, rep, search) {
-            return true;
+fn replace_hole(
+    f: &mut FnDef,
+    id: &str,
+    position: Option<(usize, usize)>,
+    replacement: Expr,
+) -> Result<Expr, String> {
+    let mut replacement = Some(replacement);
+    let mut replaced = None;
+    crate::opt::walk::each_expr(&mut f.body, &mut |expr| {
+        let Expr::Hole { name, span } = expr else {
+            return replacement.is_some();
+        };
+        let matches = match position {
+            Some(at) => at == (span.line, span.col),
+            None => id == "*" || name.as_deref() == Some(id),
+        };
+        if matches {
+            if let Some(value) = replacement.take() {
+                replaced = Some(std::mem::replace(expr, value));
+            }
         }
-    }
-    if let Some(ref mut tail) = blk.tail {
-        return replace_hole_in_expr(tail, hole_id, rep, search);
-    }
-    false
-}
-
-fn replace_hole_in_stmt(
-    stmt: &mut Stmt,
-    hole_id: &str,
-    rep: &Expr,
-    search: &mut HoleSearch,
-) -> bool {
-    match stmt {
-        Stmt::Let { value, .. } => replace_hole_in_expr(value, hole_id, rep, search),
-        Stmt::Assign { value, .. } => replace_hole_in_expr(value, hole_id, rep, search),
-        Stmt::Return { value: Some(v), .. } => replace_hole_in_expr(v, hole_id, rep, search),
-        Stmt::If {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            replace_hole_in_expr(cond, hole_id, rep, search)
-                || replace_hole_in_block(then_blk, hole_id, rep, search)
-                || else_blk
-                    .as_mut()
-                    .map(|eb| replace_hole_in_block(eb, hole_id, rep, search))
-                    .unwrap_or(false)
-        }
-        Stmt::While { cond, body, .. } => {
-            replace_hole_in_expr(cond, hole_id, rep, search)
-                || replace_hole_in_block(body, hole_id, rep, search)
-        }
-        Stmt::ForRange {
-            start, end, body, ..
-        } => {
-            replace_hole_in_expr(start, hole_id, rep, search)
-                || replace_hole_in_expr(end, hole_id, rep, search)
-                || replace_hole_in_block(body, hole_id, rep, search)
-        }
-        Stmt::ExprStmt { expr, .. } => replace_hole_in_expr(expr, hole_id, rep, search),
-        _ => false,
-    }
-}
-
-fn replace_hole_in_expr(
-    expr: &mut Expr,
-    hole_id: &str,
-    rep: &Expr,
-    search: &mut HoleSearch,
-) -> bool {
-    if let Expr::Hole { name, .. } = expr {
-        search.seen += 1;
-        let cur_id = name
-            .clone()
-            .unwrap_or_else(|| format!("hole_{}", search.seen));
-        if hole_id == "*" || hole_id == cur_id {
-            search.replaced = Some(std::mem::replace(expr, rep.clone()));
-            return true;
-        }
-        return false;
-    }
-    match expr {
-        Expr::Unary { expr: inner, .. }
-        | Expr::FieldAccess { expr: inner, .. }
-        | Expr::Declassify { expr: inner, .. }
-        | Expr::Sanitize { expr: inner, .. }
-        | Expr::Old(inner, _) => replace_hole_in_expr(inner, hole_id, rep, search),
-        Expr::Binary { lhs, rhs, .. } => {
-            replace_hole_in_expr(lhs, hole_id, rep, search)
-                || replace_hole_in_expr(rhs, hole_id, rep, search)
-        }
-        Expr::TableIndex { key, .. } => replace_hole_in_expr(key, hole_id, rep, search),
-        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
-            .iter_mut()
-            .any(|(_, v)| replace_hole_in_expr(v, hole_id, rep, search)),
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args
-            .iter_mut()
-            .any(|a| replace_hole_in_expr(&mut a.expr, hole_id, rep, search)),
-        Expr::TierRpc { body, .. } => replace_hole_in_block(body, hole_id, rep, search),
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            replace_hole_in_expr(scrutinee, hole_id, rep, search)
-                || arms
-                    .iter_mut()
-                    .any(|a| replace_hole_in_expr(&mut a.body, hole_id, rep, search))
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            replace_hole_in_expr(cond, hole_id, rep, search)
-                || replace_hole_in_block(then_blk, hole_id, rep, search)
-                || replace_hole_in_block(else_blk, hole_id, rep, search)
-        }
-        _ => false,
-    }
+        false
+    });
+    replaced.ok_or_else(|| format!("typed hole `?{id}` not found in function '{}'", f.name))
 }

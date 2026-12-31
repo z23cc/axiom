@@ -58,13 +58,10 @@ impl Transaction {
         if self.writes.contains(key) && !self.fills.contains_key(key) {
             return;
         }
-        let positional = hole_id
-            .strip_prefix("hole_")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         // A fill replaces exactly one expression. The count falls by one
         // precisely when the replacement itself contains no holes.
         let eligible = hole_id != "*"
-            && !positional
+            && !crate::patch::numbered_hole(hole_id)
             && holes(&self.files()[path], fn_name).is_some_and(|before| {
                 before.named.get(hole_id) == Some(&1)
                     && holes(&draft.files[path], fn_name)

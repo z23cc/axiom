@@ -102,13 +102,11 @@ fn validated(
     // Always link from the original root, even if a leaf was the only edit.
     let after = Program::load_virtual(entry, &files)?;
     let mut cache = cache.clone();
-    let fill = matches!(
-        edits,
-        [Edit {
-            op: PatchOp::FillHole { .. },
-            ..
-        }]
-    );
+    // Each staged replacement already passed strict validation. On replay
+    // a fill can renumber anonymous holes even in a mixed operation log.
+    let fill = edits
+        .iter()
+        .any(|edit| matches!(edit.op, PatchOp::FillHole { .. }));
     let cache_hits = validate_graph(&before, &after, &mut cache, fill)?;
     Ok(Draft {
         files,
@@ -357,6 +355,20 @@ impl Transaction {
             .as_ref()
             .map_or(self.base.cache.as_ref(), |draft| &draft.cache);
         let draft = validated(self.base.snapshot.entry(), self.files(), cache, &edits)?;
+        // A change to an earlier function can retarget an ordinal. Pin
+        // the file for numbered requests only, after the edit is accepted.
+        for edit in &edits {
+            if matches!(&edit.op, PatchOp::FillHole { hole_id, .. } if crate::patch::numbered_hole(hole_id))
+            {
+                let snapshot = &self.base.snapshot;
+                self.reads
+                    .extend(snapshot.canonical_versions().into_keys().filter(|key| {
+                        snapshot
+                            .resolve(key)
+                            .is_some_and(|(_, path)| path == edit.path)
+                    }));
+            }
+        }
         self.record_fills(&writes, &edits, &draft);
         self.writes.extend(writes);
         self.operations.extend(edits);

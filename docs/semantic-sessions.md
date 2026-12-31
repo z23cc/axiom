@@ -214,8 +214,10 @@ in the **current draft**. Import aliases resolve to declared module names.
 The returned list describes this observation. Earlier observations remain
 active. Repeat after edits that introduce new dependencies.
 
-The traversal is conservative. A matching name in a string or contract
-can add an observation and cause an extra conflict. It cannot infer
+The traversal is conservative. A matching name in a string, contract or
+module name can add an observation and cause an extra conflict. For
+example, a module named `main` can cause `main()` and its helpers to be
+observed even from an unrelated function. It cannot infer
 assumptions outside the program or track external data.
 
 ## Find affected functions without downloading source
@@ -472,6 +474,19 @@ blocks older fills even when it writes the original text. Wildcards,
 ordinal IDs such as `hole_1`, ambiguous targets and explicit observations
 retain function-level conflict checks. Observers see the function version
 advance on each publication.
+
+For parallel vector edits, declare the element type, for example
+`let xs: Vec<u64> = [?a, ?b];`. Without it, inference starts at the first
+element. Fill that slot first if the first element is a hole.
+
+A named fill can precede anonymous holes, including inside a vector.
+For a numbered request (`hole_N`), the checker counts holes across the
+target source file. The transaction observes every editable function
+in that file so a concurrent change cannot silently redirect the fill.
+Filling an earlier hole changes later anonymous ordinals. Read the updated
+draft before targeting another ordinal. If an explicit name and an
+anonymous ordinal match the same ID in one function, the request is
+rejected as ambiguous. Prefer unique names for concurrent work.
 
 ### Pin assumptions across functions
 
