@@ -90,6 +90,11 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
             results.push(unmatched(name, DiffStatus::OnlyInOld));
             continue;
         };
+        let (before, now) = (old_f_raw.modifiers(), new_f_raw.modifiers());
+        for word in before.symmetric_difference(&now) {
+            let why = "only one version has this modifier";
+            results.push(unchecked(&format!("{word} fn {name}"), why));
+        }
 
         // 1. Axiom Lock: ensure no `ensures` clause from `old` was silently dropped!
         let old_ens: BTreeSet<String> = old_f_raw.ensures.iter().map(fmt::format_expr).collect();

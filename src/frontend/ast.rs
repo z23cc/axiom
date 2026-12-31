@@ -487,6 +487,40 @@ impl FnDef {
             span,
         }
     }
+
+    /// The words before `fn`. Destructured so that a new one cannot be left out by accident.
+    pub(crate) fn modifiers(&self) -> std::collections::BTreeSet<&'static str> {
+        let FnDef {
+            tier,
+            reactive,
+            memo,
+            fast_math,
+            is_priv,
+            origin_module: _,
+            name: _,
+            type_params: _,
+            type_bounds: _,
+            params: _,
+            ret_ty: _,
+            uses: _,
+            fails: _,
+            requires: _,
+            ensures_bind: _,
+            ensures: _,
+            decreases: _,
+            body: _,
+            span: _,
+        } = self;
+        let words = [
+            (*tier != Tier::Shared, tier.as_str()),
+            (*reactive, "reactive"),
+            (*memo, "@memo"),
+            (*fast_math, "@fast_math"),
+            (*is_priv, "priv"),
+        ];
+        let written = words.into_iter().filter(|(written, _)| *written);
+        written.map(|(_, word)| word).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
