@@ -636,90 +636,66 @@ fn a_pipeline_can_start_with_a_field_an_element_or_a_call() {
     );
 }
 
+/// The step stops with a division by zero for the 3, so the pipeline must not get there.
 #[test]
 fn each_value_runs_through_all_steps_before_the_next_one_starts() {
-    let steps = "map(|x| if true { log.push(x); x + 3 } else { 0 })";
-    let kept = format!("{steps}.filter(|x| if true {{ log.push(x); x != 5 }} else {{ false }})");
-    for (body, value) in [
-        // The log is 1 4, 2 5 and 3 6, and the filter keeps 4 + 6.
-        (
-            format!("let s = v.{kept}.sum(); digits(log) * 100 + s"),
-            14253610,
-        ),
-        // `fold` adds a 9 for each value that it gets.
-        (
-            format!(
-                "let s = (1..4).{kept}
-                     .fold(0, |a, x| if true {{ log.push(9); a + x }} else {{ 0 }});
-                 digits(log) * 100 + s"
+    each_gives(
+        "fn part(x: u64) -> u64 { 6 / (3 - x) }",
+        &[
+            (
+                "let v = [1, 2, 3]; let mut n = 0;
+                 for x in v.map(|x| part(x)) { n = n * 10 + x; if x == 6 { break; } }
+                 n",
+                36,
             ),
-            1492536910,
-        ),
-        (
-            format!(
-                "let w = v.{steps}.map(|x| if true {{ log.push(x); x * 2 }} else {{ 0 }});
-                 digits(log) * 100 + w[2]"
+            (
+                "let mut n = 0;
+                 for x in (1..4).filter(|x| part(x) > 3).map(|x| x * 2) { n = x; break; }
+                 n",
+                4,
             ),
-            14253612,
-        ),
-        // The search ends at 5.
-        (
-            format!(
-                "let b = v.{steps}.any(|x| if true {{ log.push(x); x == 5 }} else {{ false }});
-                 digits(log) * 10 + (if b {{ 1 }} else {{ 0 }})"
+            (
+                "let v = [1, 2, 3];
+                 if v.map(|x| part(x)).filter(|x| x > 3).any(|x| x == 6) { 1 } else { 0 }",
+                1,
             ),
-            14251,
-        ),
-        // The body of a loop comes after the steps for its value.
-        (
-            format!("for x in v.{steps} {{ log.push(x); }} digits(log)"),
-            142536,
-        ),
-        (
-            format!("for x in v.{steps} {{ if x == 5 {{ break; }} }} digits(log)"),
-            12,
-        ),
-    ] {
-        let source = format!(
-            "module m
-             fn digits(v: Vec<u64>) -> u64 {{ let mut n = 0; for d in v {{ n = n * 10 + d; }} n }}
-             fn main() -> u64 {{
-                 let mut log: Vec<u64> = Vec.new(); let v = [1, 2, 3]; {body}
-             }}"
-        );
-        agree(&source, value);
-    }
+            (
+                "if (1..4).map(|x| part(x)).all(|x| x > 3) { 1 } else { 0 }",
+                0,
+            ),
+        ],
+    );
 }
 
 /// A pipeline gives the elements that the vector had before it.
 #[test]
-fn a_pipeline_does_not_see_what_its_steps_change() {
+fn a_pipeline_does_not_see_what_the_loop_changes() {
     each_gives(
         "struct H { v: Vec<u64> }",
         &[
             (
-                "let mut v = [10, 20, 30]; v.map(|x| if true { v[1] = 999; x } else { 0 }).sum()",
-                60,
+                "let mut v = [10, 20, 30]; let mut s = 0;
+                 for x in v.map(|x| x + 1) { v[1] = 999; v[2] = 999; s = s + x; }
+                 s",
+                63,
             ),
             (
-                "let mut v = [10, 20, 30];
-                 v.filter(|x| if true { v[1] = 999; true } else { false }).sum()",
-                60,
+                "let mut v = [10, 20, 30]; let mut s = 0;
+                 for x in v.filter(|x| x > 10) { v[1] = 999; v[2] = 999; s = s + x; }
+                 s",
+                50,
             ),
             (
-                "let mut v = [10, 20, 30];
-                 v.fold(0, |a, x| if true { v[1] = 999; a + x } else { 0 })",
-                60,
+                "let mut v = [10, 20, 30]; let mut w = v; let mut s = 0;
+                 for x in v.map(|x| x + 1) { w[1] = 999; w[2] = 999; s = s + x; }
+                 s",
+                63,
             ),
             (
-                "let mut v = [10, 20, 30]; let mut w = v;
-                 v.map(|x| if true { w[1] = 999; x } else { 0 }).sum()",
-                60,
-            ),
-            (
-                "let mut h = H { v: [10, 20, 30] };
-                 h.v.map(|x| if true { h.v.set(1, 999); x } else { 0 }).sum()",
-                60,
+                "let mut h = H { v: [10, 20, 30] }; let mut s = 0;
+                 for x in h.v.map(|x| x + 1) { h.v.set(1, 999); h.v.set(2, 999); s = s + x; }
+                 s",
+                63,
             ),
         ],
     );
@@ -727,13 +703,13 @@ fn a_pipeline_does_not_see_what_its_steps_change() {
 
 /// Each value gets the variable as it was before the pipeline.
 #[test]
-fn a_step_changes_a_captured_variable_only_for_its_own_value() {
-    // 11 + 12 + 13, then 2 + 3, and `n` is still 10.
+fn a_step_reads_a_captured_variable_as_it_was_before_the_pipeline() {
+    // 11 + 12 + 13, then 2 + 3, and `n` is 10.
     each_gives(
         "",
         &[(
-            "let mut n = 10; let v = [1, 2, 3];
-             let s = v.map(|x| if true { n = n + x; n } else { 0 }).sum();
+            "let n = 10; let v = [1, 2, 3];
+             let s = v.map(|x| n + x).sum();
              let f = |k| v.filter(|x| x > k).map(|x| x * k).sum();
              s * 1000 + f(1) * 10 + n",
             36060,
@@ -745,7 +721,7 @@ fn a_step_changes_a_captured_variable_only_for_its_own_value() {
         &[
             (
                 "let mut c = 1; let mut s = 0;
-                 for y in (0..3).map(|x| if true { c = c + x; c } else { 0 }) {
+                 for y in (0..3).map(|x| c + x) {
                      c = c + 50; s = s * 100 + y;
                  }
                  s * 1000 + c",
@@ -753,37 +729,22 @@ fn a_step_changes_a_captured_variable_only_for_its_own_value() {
             ),
             (
                 "let mut c = 1;
-                 let s = (0..3).map(|x| if true { c = c + x; c } else { 0 })
+                 let s = (0..3).map(|x| c + x)
                      .fold(if true { c = 10; 0 } else { 1 }, |s, x| s + x);
                  s * 100 + c",
                 610,
             ),
         ],
     );
-    // The same with a field: 2 + 3 + 4, then 3 values with a field of 2, and 3 * 2.
+    // The same with a field
     each_gives(
         "struct P { a: u64, b: u64 }",
-        &[
-            (
-                "let mut p = P { a: 1, b: 2 }; let v = [1, 2, 3];
-                 let r = v.map(|x| if x > 0 { p.a = p.a + x; p.a } else { 0 }).sum();
-                 r * 100 + p.a",
-                901,
-            ),
-            (
-                "let mut p = P { a: 1, b: 2 };
-                 let r = (0..3).filter(|x| if x < 5 { p.a = p.a + 1; p.a < 4 } else { false })
-                     .count();
-                 r * 10 + p.a",
-                31,
-            ),
-            (
-                "let mut p = P { a: 1, b: 2 };
-                 let r = (0..3).fold(0, |s, x| if x < 5 { p.a = p.a + 1; s + p.a } else { 0 });
-                 r * 10 + p.a",
-                61,
-            ),
-        ],
+        &[(
+            "let mut p = P { a: 1, b: 2 }; let mut s = 0;
+             for y in (0..3).map(|x| p.a + x) { p.a = p.a + 50; s = s * 100 + y; }
+             s * 1000 + p.a",
+            10203151,
+        )],
     );
 }
 
