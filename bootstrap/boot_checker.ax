@@ -989,7 +989,7 @@ fn check_consumed()
 
 // Both arms see the same live states after the guard. Only a continuing
 // arm contributes to a join with an early return.
-fn check_branches(nid: u64) -> u64
+fn check_branches(nid: u64, in_loop: bool) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     check_expr_type(AstNodes[nid].a, 3);
@@ -1012,7 +1012,7 @@ fn check_branches(nid: u64) -> u64
             refuse(AstNodes[nid].tok, "only u64 and bool `if` expressions are in the self-hosted subset");
         }
     } else {
-        yes_ends = check_block(yes);
+        yes_ends = check_block(yes, in_loop);
     }
     let mut taken = Vec.new();
     let mut i: u64 = 0;
@@ -1029,7 +1029,7 @@ fn check_branches(nid: u64) -> u64
     if ty != 0 {
         check_expr_type(no, ty);
     } else if no != 0 {
-        no_ends = check_block(no);
+        no_ends = check_block(no, in_loop);
     }
     i = 0;
     while i < live.len() {
@@ -1096,7 +1096,7 @@ fn expr_type(nid: u64) -> u64
         return check_operator(nid);
     }
     if k == 25 {
-        return check_branches(nid);
+        return check_branches(nid, false);
     }
     if k == 6 {
         check_expr_type(AstNodes[nid].a, 3);
@@ -1451,7 +1451,7 @@ fn loop_writes(nid: u64, outer_slots: u64) -> u64
 }
 
 // Returns true if no path leaves the statement at its end.
-fn check_stmt(nid: u64) -> bool
+fn check_stmt(nid: u64, in_loop: bool) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let k = AstNodes[nid].kind;
@@ -1463,6 +1463,12 @@ fn check_stmt(nid: u64) -> bool
     if k == 11 {
         check_assignment(nid);
         return false;
+    }
+    if k == 160 || k == 161 {
+        if !in_loop {
+            refuse_kind(tok, k, " outside of `while`");
+        }
+        return true;
     }
     if k == 12 {
         if State[0].arenas > 0 {
@@ -1485,7 +1491,7 @@ fn check_stmt(nid: u64) -> bool
         return true;
     }
     if k == 13 {
-        return check_branches(nid) == 1;
+        return check_branches(nid, in_loop) == 1;
     }
     if k == 14 {
         check_expr_type(AstNodes[nid].a, 3);
@@ -1497,7 +1503,7 @@ fn check_stmt(nid: u64) -> bool
             State[0].pure_ctx = 0;
             Fns[State[0].fn_id].proof = 1;
         }
-        let _b = check_block(AstNodes[nid].b);
+        let _b = check_block(AstNodes[nid].b, true);
         if inv != 0 {
             AstNodes[nid].d = loop_writes(nid, outer_slots);
         }
@@ -1520,13 +1526,13 @@ fn check_stmt(nid: u64) -> bool
         refuse_kind(tok, k, " is not a statement");
     }
     State[0].arenas += 1;
-    let _a = check_block(AstNodes[nid].a);
+    let ends = check_block(AstNodes[nid].a, in_loop);
     State[0].arenas -= 1;
-    false
+    ends
 }
 
 // Returns true if no path leaves the statements of the block at their end.
-fn check_stmts(blk: u64) -> bool
+fn check_stmts(blk: u64, in_loop: bool) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let mut ends = false;
@@ -1536,7 +1542,7 @@ fn check_stmts(blk: u64) -> bool
         if ends {
             refuse(AstNodes[nid].tok, "no path reaches this statement");
         }
-        ends = check_stmt(nid);
+        ends = check_stmt(nid, in_loop);
         cur = ListItems[cur].next;
     }
     if ends && AstNodes[blk].b != 0 {
@@ -1545,11 +1551,11 @@ fn check_stmts(blk: u64) -> bool
     ends
 }
 
-fn check_block(blk: u64) -> bool
+fn check_block(blk: u64, in_loop: bool) -> bool
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let scope = SymTab.len();
-    let ends = check_stmts(blk);
+    let ends = check_stmts(blk, in_loop);
     let result = AstNodes[blk].b;
     if result != 0 && check_expr(result) != 1 {
         refuse(AstNodes[result].tok, "a block with a value here is not in the self-hosted subset: an `if` value needs an `else` and a single expression in each arm");
@@ -1562,7 +1568,7 @@ fn check_body(fi: u64)
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
     let body = Fns[fi].body;
-    let ends = check_stmts(body);
+    let ends = check_stmts(body, false);
     if AstNodes[body].b != 0 {
         check_expr_type(AstNodes[body].b, Fns[fi].ret);
     } else if !ends && Fns[fi].ret != 1 {

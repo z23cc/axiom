@@ -781,6 +781,10 @@ fn parse_block(fn_ret: u64) -> u64
         let mut stmt: u64 = 0;
         if k == 3 {
             stmt = parse_let();
+        } else if k == 96 || k == 97 {
+            let _jump = bump();
+            let _sc = expect(36, "`;`");
+            stmt = new_node(160 + (k - 96), tok, 0, 0, 0);
         } else if k == 8 {
             let _rk = bump();
             let mut value: u64 = 0;

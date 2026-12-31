@@ -878,7 +878,7 @@ fn drop_call_literals(args: u64, values: u64)
         value = next;
         cur = ListItems[cur].next;
     }
-    emit_vector_drops(live, 0);
+    emit_cleanup(live, 0, 0);
 }
 
 fn emit_secret_type(ty: u64)
@@ -1086,14 +1086,29 @@ fn emit_vector_drop(value: u64)
     Out.str(")\n");
 }
 
-// Each block prepends its owned vectors to the enclosing list.
-// A normal exit drops just that prefix. A return consumes the entire list.
-fn emit_vector_drops(live: u64, outer: u64)
+// The cleanup stack interleaves owned vectors (5), arena boundaries (17)
+// and loops (14, with condition and end labels). A jump stops at the first
+// loop. A return crosses all loops. Fallthrough consumes only this block.
+fn emit_cleanup(live: u64, outer: u64, jump: u64)
     uses { State, CallTmps, Out }
 {
     let mut cur = live;
     while cur != outer {
-        emit_vector_drop(CallTmps[cur].tmp_id);
+        let kind = CallTmps[cur].ty;
+        if kind == 14 {
+            if jump == 160 {
+                emit_br(CallTmps[cur].fn_ref);
+                return;
+            }
+            if jump == 161 {
+                emit_br(CallTmps[cur].tmp_id);
+                return;
+            }
+        } else if kind == 17 {
+            Out.str("  call void @axiom_arena_exit()\n");
+        } else {
+            emit_vector_drop(CallTmps[cur].tmp_id);
+        }
         cur = CallTmps[cur].next;
     }
 }
@@ -1105,7 +1120,7 @@ fn emit_ret(value: u64, live: u64)
     if value != 0 {
         t = emit_expr(value);
     }
-    emit_vector_drops(live, 0);
+    emit_cleanup(live, 0, 0);
     if t == 0 {
         Out.str("  ret i64 0\n");
         return;
@@ -1150,7 +1165,7 @@ fn emit_enum_match(nid: u64, live: u64)
     }
 }
 
-// Returns true if the last instruction was a return, after which a basic block cannot go on.
+// Returns true if no path falls through to the next instruction.
 fn emit_block(blk: u64, outer: u64) -> bool
     uses { State, LoadedMods, Tokens, Types, Constructs, Methods, AstNodes, ListItems, Fns, Tables, CallTmps, StrPool, Io, Out, Console }
 {
@@ -1197,10 +1212,15 @@ fn emit_block(blk: u64, outer: u64) -> bool
             emit_label(l_cond);
             emit_br_if(emit_expr(AstNodes[nid].a), l_body, l_end);
             emit_label(l_body);
-            if !emit_block(AstNodes[nid].b, live) {
+            let boundary = CallTmps.len();
+            let _loop = CallTmps.insert(l_cond, l_end, 14, live);
+            if !emit_block(AstNodes[nid].b, boundary) {
                 emit_br(l_cond);
             }
             emit_label(l_end);
+        } else if k == 160 || k == 161 {
+            emit_cleanup(live, 0, k);
+            return true;
         } else if k == 15 {
             let expr = AstNodes[nid].a;
             let value = emit_expr(expr);
@@ -1226,8 +1246,12 @@ fn emit_block(blk: u64, outer: u64) -> bool
             Out.str("\n");
         } else if k == 17 {
             Out.str("  call void @axiom_arena_enter()\n");
-            let _e = emit_block(AstNodes[nid].a, live);
-            Out.str("  call void @axiom_arena_exit()\n");
+            let boundary = CallTmps.len();
+            let _arena = CallTmps.insert(0, 0, 17, live);
+            if emit_block(AstNodes[nid].a, boundary) {
+                return true;
+            }
+            emit_cleanup(boundary, live, 0);
         } else {
             refuse_node(nid);
         }
@@ -1241,7 +1265,7 @@ fn emit_block(blk: u64, outer: u64) -> bool
         }
         let _u = emit_expr(result);
     }
-    emit_vector_drops(live, outer);
+    emit_cleanup(live, outer, 0);
     false
 }
 
