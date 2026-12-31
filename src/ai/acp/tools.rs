@@ -344,15 +344,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
             let symbol = a.need("symbol")?;
             ship::render_impact_json(&match a.root(&[])? {
                 Some(root) => ship::analyze_workspace_impact(root, symbol)?,
-                None if a.1.is_some() => {
-                    let ws = a.load()?;
-                    let files = ws
-                        .files
-                        .into_values()
-                        .map(|(p, s, m)| (p.display().to_string(), s, m))
-                        .collect::<Vec<_>>();
-                    ship::analyze_modules_impact(&ws.root_dir.display().to_string(), &files, symbol)
-                }
+                None if a.1.is_some() => ship::analyze_linked_impact(&a.load()?, symbol)?,
                 None => ship::analyze_source_impact(a.source()?, symbol)?,
             })
         }

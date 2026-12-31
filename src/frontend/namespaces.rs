@@ -465,17 +465,23 @@ struct ItemIndex<'a> {
 /// Resolve references lazily, in exactly the item order used by merge_files.
 /// Source identities survive any renaming caused by collisions during linking.
 pub(crate) fn resolved_edges(ws: &crate::frontend::workspace::SharedWorkspace) -> Vec<Vec<usize>> {
-    let entry = &ws.merged.name;
-    let program = Program::new(entry, &ws.files, &ws.aliases);
-    let modules = ws
-        .files
+    resolved_file_edges(&ws.merged.name, &ws.files, &ws.aliases)
+}
+
+pub(crate) fn resolved_file_edges<F: std::borrow::Borrow<SourceFile>>(
+    entry: &str,
+    files: &BTreeMap<String, F>,
+    aliases: &BTreeMap<(String, String), String>,
+) -> Vec<Vec<usize>> {
+    let program = Program::new(entry, files, aliases);
+    let modules = files
         .iter()
         .filter(|(name, _)| *name != entry)
-        .chain(ws.files.get_key_value(entry));
+        .chain(files.get_key_value(entry));
     let mut index = ItemIndex::default();
     let mut next = 0;
     for (module, file) in modules.clone() {
-        for item in &file.2.items {
+        for item in &file.borrow().2.items {
             if let Some(name) = item_name(item) {
                 index.ids.insert((module, name), next);
             }
@@ -490,9 +496,9 @@ pub(crate) fn resolved_edges(ws: &crate::frontend::workspace::SharedWorkspace) -
     let mut edges = vec![Vec::new(); next];
     let mut id = 0;
     for (module, file) in modules {
-        let mut resolver = Resolver::new(&program, module, &ws.aliases);
+        let mut resolver = Resolver::new(&program, module, aliases);
         resolver.index = Some(&index);
-        for item in &file.2.items {
+        for item in &file.borrow().2.items {
             resolver.collect_references(item);
             edges[id].extend(std::mem::take(&mut resolver.edges));
             // Lowering invokes Drop implicitly, including for owned fields. Link

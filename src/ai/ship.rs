@@ -424,6 +424,136 @@ pub struct ImpactReport {
     pub token_savings_pct: f64,
 }
 
+/// Linked inputs have a single entry and a resolved import graph. Keep item
+/// identities through the traversal so unrelated declarations never share edges.
+pub(crate) fn analyze_linked_impact(
+    ws: &crate::frontend::workspace::LoadedWorkspace,
+    symbol: &str,
+) -> Result<ImpactReport, String> {
+    use crate::frontend::namespaces::{item_name, resolved_file_edges};
+
+    // Match the resolver's item order, with the entry module last.
+    let files = ws
+        .files
+        .iter()
+        .filter(|(m, _)| *m != &ws.entry_module)
+        .chain(ws.files.get_key_value(&ws.entry_module));
+    let mut items = Vec::new();
+    let mut counts = BTreeMap::new();
+    let mut repo_tokens_est = 0;
+    for (module, (path, text, parsed)) in files {
+        repo_tokens_est += (text.len() / 4).max(1);
+        for item in &parsed.items {
+            let name = match item {
+                Item::Test(t) => format!("test::{}", t.name),
+                Item::Impl(i) => format!("impl::{}", i.target_ty),
+                _ => item_name(item).unwrap().to_owned(),
+            };
+            *counts.entry(name.clone()).or_insert(0usize) += 1;
+            items.push((module, path, item, name));
+        }
+    }
+    let mut root = None;
+    for (i, (module, _, _, name)) in items.iter().enumerate() {
+        let qualified = symbol
+            .strip_prefix(module.as_str())
+            .and_then(|s| s.strip_prefix("::"));
+        if symbol != name && qualified != Some(name) {
+            continue;
+        }
+        if root.replace(i).is_some() {
+            return Err(format!(
+                "ambiguous symbol '{symbol}', qualify it as module::name"
+            ));
+        }
+    }
+    let label = |i: usize| {
+        let (module, _, _, name) = &items[i];
+        if counts[name] > 1 {
+            format!("{module}::{name}")
+        } else {
+            name.clone()
+        }
+    };
+    let mut reverse = vec![Vec::new(); items.len()];
+    for (caller, deps) in resolved_file_edges(&ws.entry_module, &ws.files, &ws.aliases)
+        .into_iter()
+        .enumerate()
+    {
+        for dep in deps {
+            if caller != dep {
+                reverse[dep].push(caller);
+            }
+        }
+    }
+    let mut direct_callers = Vec::new();
+    let mut transitive_callers = BTreeSet::new();
+    let mut affected_files = BTreeSet::new();
+    let mut affected_contracts = Vec::new();
+    let mut affected_tests = Vec::new();
+    let mut affected_capabilities = BTreeSet::new();
+    let mut impact_tokens_est = 0;
+    let mut seen = vec![false; items.len()];
+    let mut stack = Vec::new();
+    if let Some(i) = root {
+        direct_callers.extend(reverse[i].iter().copied().map(label));
+        direct_callers.sort();
+        direct_callers.dedup();
+        stack.push(i);
+    }
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        stack.extend(&reverse[i]);
+        let (_, path, item, _) = &items[i];
+        affected_files.insert(path.display().to_string());
+        if Some(i) != root {
+            transitive_callers.insert(label(i));
+        }
+        match item {
+            Item::Fn(f) => {
+                if !f.requires.is_empty() || !f.ensures.is_empty() || f.decreases.is_some() {
+                    affected_contracts.push(label(i));
+                }
+                affected_capabilities.extend(f.uses.iter().cloned());
+                impact_tokens_est += (fmt::format_fn_signature(f).len() / 4).max(12);
+            }
+            Item::Test(t) => {
+                affected_tests.push(t.name.clone());
+                impact_tokens_est += 16;
+            }
+            _ => impact_tokens_est += 16,
+        }
+    }
+    affected_contracts.sort();
+    affected_tests.sort();
+    let token_savings_pct = if repo_tokens_est == 0 {
+        0.0
+    } else {
+        (1.0 - impact_tokens_est.min(repo_tokens_est) as f64 / repo_tokens_est as f64) * 100.0
+    };
+    Ok(ImpactReport {
+        root: ws.root_dir.display().to_string(),
+        symbol: symbol.to_owned(),
+        found: root.is_some(),
+        defining_file: root
+            .map(|i| items[i].1.display().to_string())
+            .unwrap_or_default(),
+        files_scanned: ws.files.len(),
+        repo_total_symbols: items.len(),
+        direct_callers,
+        transitive_callers: transitive_callers.into_iter().collect(),
+        affected_files: affected_files.into_iter().collect(),
+        affected_contracts,
+        affected_tests,
+        affected_capabilities: affected_capabilities.into_iter().collect(),
+        repo_tokens_est,
+        impact_tokens_est,
+        token_savings_pct,
+    })
+}
+
 pub(crate) fn analyze_modules_impact(
     root_label: &str,
     parsed_files: &[(String, String, Module)],
