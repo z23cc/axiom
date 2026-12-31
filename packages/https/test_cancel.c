@@ -8,11 +8,15 @@ extern void axiom_cancel_trigger(void *scope);
 
 static pthread_t worker;
 
-static void *cancel_later(void *scope) {
+void test_sleep_100ms(void) {
     struct timespec delay = {0, 100000000};
     while (nanosleep(&delay, &delay) != 0)
         if (errno != EINTR)
             abort();
+}
+
+static void *cancel_later(void *scope) {
+    test_sleep_100ms();
     axiom_cancel_trigger(scope);
     return NULL;
 }

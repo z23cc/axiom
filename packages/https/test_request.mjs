@@ -39,7 +39,7 @@ try {
     const base = 'https://localhost:' + server.address().port;
     const start = performance.now();
     const { stdout } = await promisify(execFile)(dir + '/request', [
-        ca, base + '/deadline', base + '/cancel', base + '/fast', base + '/scope', base + '/wake',
+        ca, base + '/deadline', base + '/cancel', base + '/fast', base + '/scope', base + '/wake', base + '/order',
     ], { timeout: 10000 });
     const wakeElapsed = performance.now() - wakeStart;
     const elapsed = wakeStart - start;
@@ -48,6 +48,7 @@ try {
     assert.match(stdout, /^cancel 42 0 0 -1$/m);
     assert.match(stdout, /^deadline 28 0 0 -1$/m);
     assert.match(stdout, /^scope 42 0 0 -1$/m);
+    assert.match(stdout, /^order 42 42 28$/m);
     assert.match(stdout, /^wake 42 0 0 -1$/m);
     assert.ok(wakeElapsed < 1000, 'cancellation did not wake the wait within 1 s: ' + wakeElapsed + ' ms');
     // The 1.5 s request and 100 ms scope must both beat the 5 s wait budgets.
