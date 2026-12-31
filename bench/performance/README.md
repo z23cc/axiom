@@ -341,9 +341,18 @@ expressions alongside these declarations. It compares function names in
 order and requires stable scalar signatures, including visibility, execution
 tier and parameter modes. Non-function items must match exactly.
 
-Eligible bodies are single expressions over read-only `u64`, `i64` and
-`bool` parameters, integer and boolean literals, unary and binary operators,
-and direct calls to ordinary scalar functions. Each nested call must qualify.
+Use `--blocks` to give each quote function two immutable bindings and an
+`if/else` expression. Combine it with `--mixed --calls --cpu` to measure
+shifted callers alongside a struct, a contract and a test.
+
+Eligible bodies use read-only `u64`, `i64` and `bool` parameters, integer and
+boolean literals, unary and binary operators, and ordinary scalar calls.
+A block may bind immutable locals with inferred or primitive scalar types
+and must end in a value. The checker compares names, annotations, initializers,
+conditions and both branches recursively. A binding enters scope after its
+initializer and stays inside its block. Changes to these expressions,
+mutable bindings, holes and unsupported statements trigger a full body check.
+
 Generic functions, contracts, effects and their direct callers still receive
 a full body check. Standard library injection, constructor expansion, label
 expansion and generic data type specialization bypass reuse. Proof inputs
@@ -360,8 +369,10 @@ Every transaction tries four invalid argument lists or expressions, each
 followed by a valid retry. The driver maintains its own expected source,
 write set and revision, checks rejection codes, then compares every parsed
 reply between builds. Add `--mixed` to route some edits through a wrapper
-that calls both a generic identity function and a contracted function. This
-is a correctness check without timing thresholds.
+that calls both a generic identity function and a contracted function.
+Add `--blocks` to exercise typed locals, mismatched branch types and references
+outside a binding's scope. Both flags can be used together. This is a
+correctness check without timing thresholds.
 
 ### Compare pattern checks during edits
 

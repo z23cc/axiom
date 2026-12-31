@@ -6,7 +6,15 @@ import random
 import subprocess
 
 
-def workload(seed, mixed=False):
+def workload(seed, mixed=False, blocks=False):
+    def function_body(expr, fallback="value + 1"):
+        if not blocks:
+            return f"{{ {expr} }}"
+        return (
+            f"{{ let value: u64 = {expr}; "
+            f"if value > n {{ let higher: u64 = value; higher }} else {{ {fallback} }} }}"
+        )
+
     prefix = "module app\n"
     if mixed:
         prefix += (
@@ -17,11 +25,10 @@ def workload(seed, mixed=False):
             "fn wrapped(n: u64) -> u64 { identity(keep(f0(n))) }\n"
         )
     rng = random.Random(seed)
-    functions = ["fn f0(n: u64) -> u64 { n + 1 }\n"]
+    functions = [f"fn f0(n: u64) -> u64 {function_body('n + 1')}\n"]
     for i in range(1, 20):
-        functions.append(
-            f"fn f{i}(n: u64) -> u64 {{ f{rng.randrange(i)}(f{rng.randrange(i)}(n)) + {i} }}\n"
-        )
+        expr = f"f{rng.randrange(i)}(f{rng.randrange(i)}(n)) + {i}"
+        functions.append(f"fn f{i}(n: u64) -> u64 {function_body(expr)}\n")
 
     def source():
         return prefix + "".join(functions)
@@ -31,14 +38,19 @@ def workload(seed, mixed=False):
         session = str(revision)
         yield {"op": "begin", "session": session}, {"base_revision": revision}
         writes = set()
-        for _ in range(4):
+        for attempt in range(4):
             index = rng.randrange(1, len(functions))
             callee = f"f{rng.randrange(index)}"
             wrong = rng.choice(["true", "n,n", "", "missing(n)", "!n", "n + false"])
             if mixed and index % 3 == 0:
                 callee = "wrapped"
-            for valid, arg in [(False, wrong), (True, f"n + {rng.randrange(100000)}")]:
-                body = f"{{ {callee}({callee}({arg})) + 1 }}"
+            expr = f"{callee}({callee}(n + {rng.randrange(100000)})) + 1"
+            if blocks and attempt < 2:
+                # Isolate a mismatched branch type and a name escaping its branch.
+                invalid = function_body(expr, ("true", "higher")[attempt])
+            else:
+                invalid = function_body(f"{callee}({callee}({wrong})) + 1")
+            for valid, body in [(False, invalid), (True, function_body(expr))]:
                 if valid:
                     writes.add(f"f{index}")
                     functions[index] = f"fn f{index}(n: u64) -> u64 {body}\n"
@@ -96,12 +108,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mixed", action="store_true", help="exercise generic and contracted calls"
     )
+    parser.add_argument(
+        "--blocks",
+        action="store_true",
+        help="exercise immutable bindings and if/else scopes",
+    )
     args = parser.parse_args()
     if args.seeds < 1:
         parser.error("seeds must be positive")
     count = 0
     for seed in range(args.seeds):
-        steps = list(workload(seed, args.mixed))
+        steps = list(workload(seed, args.mixed, args.blocks))
         before = replay(args.before, steps, seed)
         after = replay(args.after, steps, seed)
         for i, (left, right) in enumerate(zip(before, after)):
@@ -113,4 +130,6 @@ if __name__ == "__main__":
     result = {"seeds": args.seeds, "matching_replies": count}
     if args.mixed:
         result["mixed"] = True
+    if args.blocks:
+        result["blocks"] = True
     print(json.dumps(result))
