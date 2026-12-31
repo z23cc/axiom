@@ -168,7 +168,7 @@ fn loop_proofs_account_for_indirect_writes() {
             "fn bump(mut a: u64) requires { a < 100 } ensures { a == old(a) + 1 } { a = a + 1; }
              fn f() -> u64 CLAIM {
                  let mut x: u64 = 0; let mut i: u64 = 0;
-                 while i < 3 invariant { i <= 3 && x == i } decreases 3 - i { bump(mut x); i += 1; }
+                 while i < 3 invariant { i <= 3 && x == i } decreases { 3 - i } { bump(mut x); i += 1; }
                  x
              }",
             "r == 0",
@@ -180,7 +180,7 @@ fn loop_proofs_account_for_indirect_writes() {
              impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
              fn f() -> u64 CLAIM {
                  let mut s = new S { a: 0 }; let mut i: u64 = 0;
-                 while i < 3 invariant { i <= 3 } decreases 3 - i { let z = s.put(); i += 1; }
+                 while i < 3 invariant { i <= 3 } decreases { 3 - i } { let z = s.put(); i += 1; }
                  s.a % 10
              }",
             "r == 0",
@@ -191,7 +191,7 @@ fn loop_proofs_account_for_indirect_writes() {
              fn put(k: Key<T>) uses { T } { T[k].v = 7; }
              fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } CLAIM {
                  T[k].v = 0; let mut i: u64 = 0;
-                 while i < 3 invariant { i <= 3 && (T[k].v == 0 || T[k].v == 7) } decreases 3 - i { put(k); i += 1; }
+                 while i < 3 invariant { i <= 3 && (T[k].v == 0 || T[k].v == 7) } decreases { 3 - i } { put(k); i += 1; }
                  T[k].v
              }",
             "r == 0",
@@ -201,9 +201,9 @@ fn loop_proofs_account_for_indirect_writes() {
             "fn hit(mut a: u64) { a = 5; }
              fn f() -> u64 CLAIM {
                  let mut x: u64 = 0; let mut i: u64 = 0;
-                 while i < 3 invariant { i <= 3 && x <= 5 } decreases 3 - i {
+                 while i < 3 invariant { i <= 3 && x <= 5 } decreases { 3 - i } {
                      let mut j: u64 = 0;
-                     while j < 2 invariant { j <= 2 && x <= 5 } decreases 2 - j { hit(mut x); j += 1; }
+                     while j < 2 invariant { j <= 2 && x <= 5 } decreases { 2 - j } { hit(mut x); j += 1; }
                      i += 1;
                  }
                  x
@@ -359,7 +359,7 @@ fn every_insert_changes_the_number_of_rows_for_the_caller() {
         ),
         (
             "let mut i: u64 = 0;
-             while i < n invariant { i <= n, T.len() == old(T.len()) + i } decreases n - i {
+             while i < n invariant { i <= n, T.len() == old(T.len()) + i } decreases { n - i } {
                  T.insert(i); i += 1;
              }",
             "T.len() == old(T.len()) + n",
@@ -783,7 +783,7 @@ fn loops_forget_only_written_columns_and_check_invariant_calls() {
             "table T {{ v: u64, w: u64 }}
              fn f(k: Key<T>) -> u64 uses {{ T }} requires {{ k < T.len() }} CLAIM {{
                  let mut i: u64 = 0;
-                 while i < 3 invariant {{ i <= 3 }} decreases 3 - i {{ T[k].v = 3; i = i + 1; }}
+                 while i < 3 invariant {{ i <= 3 }} decreases {{ 3 - i }} {{ T[k].v = 3; i = i + 1; }}
                  T[k].{field}
              }}"
         );
@@ -1025,7 +1025,7 @@ fn generated_names_do_not_alias_parameters() {
 fn mutual_recursion_through_contracted_callee_does_not_falsely_prove_decreases() {
     assert_statuses(
         "fn g(n: u64) -> u64 ensures |r| { r == 0 } { f(n) }
-         fn f(n: u64) -> u64 decreases n ensures |r| { r == 0 } {
+         fn f(n: u64) -> u64 decreases { n } ensures |r| { r == 0 } {
              if n == 0 { 0 } else { g(n) }
          }",
         &[("f", FallbackSim)],
@@ -1033,7 +1033,7 @@ fn mutual_recursion_through_contracted_callee_does_not_falsely_prove_decreases()
     // Non-cyclic contracted helper still proves termination cleanly.
     assert_statuses(
         "fn dec1(n: u64) -> u64 requires { n > 0 } ensures |r| { r == n - 1 } { n - 1 }
-         fn f(n: u64) -> u64 decreases n ensures |r| { r == 0 } {
+         fn f(n: u64) -> u64 decreases { n } ensures |r| { r == 0 } {
              if n == 0 { 0 } else { f(dec1(n)) }
          }",
         &[("dec1", Proven), ("f", Proven)],

@@ -441,6 +441,13 @@ impl Parser {
                 self.bump();
                 let mut params = Vec::new();
                 let mut names = DistinctNames::new("closure parameter");
+                if self.check(&TokenKind::Pipe) {
+                    return Err(ParseError {
+                        span: self.peek().span,
+                        message: "write '||' without a space for a closure with no parameters"
+                            .into(),
+                    });
+                }
                 while !self.check(&TokenKind::Pipe) && !self.check(&TokenKind::Eof) {
                     let (pname, span) = self.expect_binding("closure parameter")?;
                     names.add(&pname, span)?;
@@ -448,6 +455,12 @@ impl Parser {
                     if !self.eat(&TokenKind::Comma) {
                         break;
                     }
+                }
+                if self.check(&TokenKind::OrOr) {
+                    return Err(ParseError {
+                        span: self.peek().span,
+                        message: "separate the parameter list from a nested closure with a space, as in '|x| |y| x'".into(),
+                    });
                 }
                 self.expect(&TokenKind::Pipe, "'|'")?;
                 let body = self.parse_expr()?;

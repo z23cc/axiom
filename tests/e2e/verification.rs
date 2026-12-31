@@ -386,7 +386,7 @@ fn v19_z3_termination_proofs_decreases_proves_terminating_and_rejects_infinite()
 fn sum_down(n: u64) -> u64
     requires { n <= 1000 }
     ensures |r| { r <= n * 1000 }
-    decreases n
+    decreases { n }
 {
     if n == 0 {
         return 0;
@@ -399,7 +399,7 @@ fn count_up(n: u64) -> u64
 {
     let mut i: u64 = 0;
     while i < n
-        decreases n - i
+        decreases { n - i }
     {
         i += 1;
     }
@@ -425,7 +425,7 @@ fn count_up(n: u64) -> u64
     let bad_rec = r#"module v19_term_bad_rec
 fn inf_rec(n: u64) -> u64
     requires { n <= 100 }
-    decreases n
+    decreases { n }
 {
     if n == 0 {
         return 0;
@@ -454,7 +454,7 @@ fn inf_loop(n: u64) -> u64
     let mut i: u64 = 0;
     let mut x: u64 = 0;
     while i < n
-        decreases n - i
+        decreases { n - i }
     {
         x += 1;
     }

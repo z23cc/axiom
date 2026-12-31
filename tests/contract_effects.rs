@@ -146,7 +146,7 @@ fn loop_contracts_isolate_handlers_and_check_decreases() {
     reject(
         "fn t() -> u64 uses { Fs } {
         let mut i: u64 = 0;
-        while i < 3 decreases #save(3 - i) { i = i + 1; }
+        while i < 3 decreases { #save(3 - i) } { i = i + 1; }
         i
     }",
     );
@@ -206,7 +206,7 @@ fn a_contract_runs_nothing_that_can_fail() {
         "fn f(x: u64) -> u64 fails { Zero } requires { div(10, x) > 1 } { x }",
         "fn f(x: u64) -> u64 fails { Zero } ensures |r| { div(10, x) > 1 } { x }",
         "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 invariant { div(10, i) >= 0 } { i += 1; } i }",
-        "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 decreases div(10, i) { i += 1; } i }",
+        "fn f() -> u64 fails { Zero } { let mut i = 0; while i < 3 decreases { div(10, i) } { i += 1; } i }",
         "fn f(x: u64) -> u64 fails { Zero } requires { Range.new(1, 3).all(|k| div(10, k) > 1) } { x }",
         "fn f(x: u64) -> u64 fails { Zero } requires { half_by(x, div) > 0 } { x }",
         "fn f(x: u64) -> u64 fails { Zero } requires { if x == 0 { fail Zero; true } else { x > 1 } } { x }",
@@ -239,7 +239,7 @@ fn an_invariant_holds_or_does_not() {
 fn old_asks_only_for_what_was_there_at_the_start() {
     for (name, body) in [
         ("n", "let mut n = 5; let mut i = 0; while i < 3 invariant { old(n) == 5 } { i += 1; n = 6; } i"),
-        ("n", "let n = 5; let mut i = 0; while i < 3 decreases old(n) - i { i += 1; } i"),
+        ("n", "let n = 5; let mut i = 0; while i < 3 decreases { old(n) - i } { i += 1; } i"),
         ("i", "let mut i = 0; while i < 3 invariant { old(i) <= i } { i += 1; } i"),
         ("x", "let x = \"abc\"; let mut i = 0; while i < 3 invariant { Str.len(old(x)) == 3 } { i += 1; } i"),
         ("k", "let k = x + 1; let mut i = 0; while i < 3 invariant { old(x + k) > 0 } { i += 1; } i"),

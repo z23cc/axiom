@@ -42,6 +42,18 @@ Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
 
+## Closures
+
+Use `|| true` for a closure with no parameters. Leave a space before a
+nested closure, as in `|x| |y| x` or `|x| || x`. In `|x| x || false` the
+second pair of bars means logical OR.
+
+## Termination measures
+
+Write one expression in braces after `decreases`, for example
+`decreases { n }` on a recursive function or `decreases { n - i }` on a
+loop. Omit the comma after the expression.
+
 ## Type aliases
 
 End a type alias with a semicolon. Write `type Count = u64;` or

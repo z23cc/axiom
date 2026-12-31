@@ -747,13 +747,13 @@ fn refined_types_check_writes_externs_effects_and_try_statements() {
          fn victim() -> u64 ensures |r| { r > 0 } {
              let mut p: ValidPair = new Pair { a: 1 };
              let mut i: u64 = 0;
-             while i < 1 invariant { i <= 1 } decreases 1 - i { p.a = 0; i += 1; }
+             while i < 1 invariant { i <= 1 } decreases { 1 - i } { p.a = 0; i += 1; }
              p.a
          }
          fn good() -> u64 ensures |r| { r > 0 } {
              let mut p: ValidPair = new Pair { a: 1 };
              let mut i: u64 = 0;
-             while i < 1 invariant { i <= 1 } decreases 1 - i { p.a = 5; i += 1; }
+             while i < 1 invariant { i <= 1 } decreases { 1 - i } { p.a = 5; i += 1; }
              p.a
          }
          fn break_pair(mut p: ValidPair) ensures { true } { p.a = 0; }

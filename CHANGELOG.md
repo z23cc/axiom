@@ -4,6 +4,8 @@
 
 ### Moving existing programs
 
+- Write `|| value` for a zero-parameter closure. Separate nested parameter lists, as in `|x| |y| x`.
+- Use `decreases { n }` on functions and loops. The measure must have braces and no trailing comma.
 - Terminate every type alias with `;`, including aliases with a `where` predicate.
 - End `trait` methods, `effect` operations and `extern fn` declarations with `;`. Regenerate C bindings with `axiom bindgen`. Write `read() => 42` for a handler with no parameters.
 - Separate adjacent `enum` and `typestate` variants and adjacent `match` and `handle` arms with commas. A newline alone does not separate entries.

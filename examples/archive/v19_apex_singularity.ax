@@ -8,14 +8,14 @@ module v19_apex_singularity
 //      - `Tensor.rope(pos)`, Causal `KvCache`, `Tensor.silu()`, `Tensor.transpose()`, `Tensor.argmax()`
 //   2. Ergonomic `[a, b, c]` Vec Literals, `v[i]` / `v[i] = x` Indexing, `for x in vec`,
 //      + Automatic Z3/Structural Bounds-Check Elimination & NEON/SSE2 SIMD Streaming
-//   3. Z3 Formal Termination Proofs (`decreases <expr>` on recursive `fn` & `while`)
+//   3. Z3 Formal Termination Proofs (`decreases { expr }` on recursive `fn` & `while`)
 //   4. Concurrent Multi-Threaded Parameterized `HttpRouter` (`GET /users/:id` & `POST /echo`)
 // ============================================================================
 
 fn countdown_sum(n: u64) -> u64
     requires { n <= 100 }
     ensures |r| { r <= n * 100 }
-    decreases n
+    decreases { n }
 {
     if n == 0 {
         return 0;
@@ -30,7 +30,7 @@ fn loop_tri(n: u64) -> u64
     let mut acc: u64 = 0;
     while i < n
         invariant { i <= n, acc <= i * n }
-        decreases n - i
+        decreases { n - i }
     {
         acc += i;
         i += 1;

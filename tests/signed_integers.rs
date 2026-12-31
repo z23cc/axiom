@@ -753,7 +753,7 @@ fn smt_falls_back_for_return_inside_if_expression() {
 #[test]
 fn smt_proves_signed_loop_exit_from_invariant() {
     let body = "let mut x: i64 = 3;
-        while x > -1 invariant { x >= -1 } decreases x + 1 { x = x - 1; }";
+        while x > -1 invariant { x >= -1 } decreases { x + 1 } { x = x - 1; }";
     for exit in ["x", "return x;"] {
         let source = format!("{body} {exit}");
         assert_claim("", "i64", &source, "r >= 0", VerifyStatus::ProofFailed);
@@ -771,7 +771,7 @@ fn smt_rejects_claims_invalidated_by_signed_overflow() {
         "fn f(x: i64) -> bool ensures |r| { r } { if x < -5 { x / -1 > 0 } else { true } }",
         "fn f(x: u64) -> bool ensures |r| { r } { -x <= 0 }",
         "fn inc(x: i64) -> i64 ensures |r| { r == x + 1 } { x + 1 }
-         fn f(x: i64) -> bool requires { x >= 0 } decreases inc(x) ensures |r| { r } {
+         fn f(x: i64) -> bool requires { x >= 0 } decreases { inc(x) } ensures |r| { r } {
              x != 9223372036854775807
          }",
         "fn ng(x: i64) -> i64 ensures |r| { r == -x } { -x }

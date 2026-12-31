@@ -598,13 +598,9 @@ impl Parser {
                 span,
             });
         }
-        if self.eat(&TokenKind::LBrace) {
-            *decreases = Some(self.parse_expr()?);
-            let _ = self.eat(&TokenKind::Comma);
-            self.expect(&TokenKind::RBrace, "'}'")?;
-        } else {
-            *decreases = Some(self.parse_expr_no_struct_lit()?);
-        }
+        self.expect(&TokenKind::LBrace, "'{' before the decreases measure")?;
+        *decreases = Some(self.parse_expr()?);
+        self.expect(&TokenKind::RBrace, "'}' after a single decreases measure")?;
         Ok(true)
     }
 

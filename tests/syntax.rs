@@ -1025,3 +1025,28 @@ fn aliases_have_an_explicit_end() {
     );
     parse_module("module m\ntype A = u64; type B = A where self < 10;").unwrap();
 }
+
+#[test]
+fn a_decreases_measure_is_one_braced_expression() {
+    for expr in ["§1", "{ 1§, }", "{ 1§, 2 }"] {
+        refused(
+            &format!("module m\nfn f() decreases {expr} {{}}"),
+            "decreases",
+        );
+        refused(
+            &format!("module m\nfn f() {{ while true decreases {expr} {{}} }}"),
+            "decreases",
+        );
+    }
+    parse_module("module m\nfn f(n: u64) decreases { n } { while false decreases { n } {} }")
+        .unwrap();
+}
+
+#[test]
+fn nested_closures_need_separate_pipes() {
+    refused("module m\nfn f() { |x§||y| x }", "nested closure");
+    refused("module m\nfn f() { | §| 1 }", "without a space");
+    for expr in ["|x| |y| x", "|| true", "|x| x || false", "|x| || x"] {
+        parse_expr_str(expr).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+    }
+}

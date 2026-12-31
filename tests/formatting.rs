@@ -176,13 +176,13 @@ fn  f<T: Show+Ord, U>(cb:fn(fn(u64)->u64 uses { Clock , Io }, (u64, str)) -> u64
 // between the clauses
   requires {  v.len()>0 , true }
 requires {} uses { Console }
-  ensures |r| { r==1 } decreases (N)
+  ensures |r| { r==1 } decreases { (N) }
 {
 let x = (if v.len()>1 { 1 } else { 2 }).max(3);
       (if x > 1 { 1 } else { 2 });
   (if x > 1 { x; } else { });
   let g = (|a, b| a).call; let h = || x;
-  while (new Empty {}).ok invariant { x>1 } invariant { x > 2 } decreases (Up.Down) { }
+  while (new Empty {}).ok invariant { x>1 } invariant { x > 2 } decreases { (Up.Down) } { }
   if x == Shape.Empty { return; } else if x>2 { y *= 2; } else { t[1].f -= 1; }
   par_for i in 0..(N) reduce(+%: acc) { acc = acc +% i; }
   for (i, _) in v.enumerate() { } for (k, w) in make() { w; }
@@ -246,7 +246,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "pub @memo @fast_math @gpu fn f#(a: $g) $b",
             "reactive fn f#() -> $t $b",
             "priv fn f#<A, B: Show + lib::Ord>(a: A) -> $t uses { E, lib::E } fails { Bad } requires { $e, $e } requires { $e } ensures |r| { $e } decreases { $e } $b",
-            "fn f#() ensures { $e } decreases $c ensures { $e, $e } $b",
+            "fn f#() ensures { $e } decreases { $c } ensures { $e, $e } $b",
         ],
     ),
     (
@@ -463,7 +463,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
             "if $c $b else if $c $b;",
             "while $c $b",
             "while $c invariant { $e, $e } decreases { $e } $b",
-            "while $c decreases $c invariant { $e } $b",
+            "while $c decreases { $c } invariant { $e } $b",
             "for i in $c..$c $b",
             "for v in $c $b",
             "for (a, b) in $c $b",

@@ -270,7 +270,7 @@ fn recursive_postconditions_request_simulation() {
           fn g(x: u64) -> A ensures |r| { r > 0 } { 1 }
           fn main() -> u64 { g(1) }", "g"),
         ("module m
-          fn sum(n: u64) -> u64 requires { n < 100 } ensures |r| { n == 0 || r == n + sum(n - 1) } decreases n { if n == 0 { 0 } else { n + sum(n - 1) } }
+          fn sum(n: u64) -> u64 requires { n < 100 } ensures |r| { n == 0 || r == n + sum(n - 1) } decreases { n } { if n == 0 { 0 } else { n + sum(n - 1) } }
           fn main() -> u64 { sum(3) }", "sum"),
     ] {
         let (out, _) = cli(source, &["check"], 2);

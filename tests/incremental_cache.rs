@@ -266,7 +266,7 @@ fn incremental_check_invalidates_loop_proofs_after_callee_writes_change() {
             "table",
             "fn f(k: Key<T>) -> u64 uses { T } requires { k < T.len() } ensures |r| { r == 0 } {
                  T[k].v = 0; let mut i = 0;
-                 while i < 3 invariant { i <= 3, k < T.len() } decreases 3 - i { put(k); i += 1; }
+                 while i < 3 invariant { i <= 3, k < T.len() } decreases { 3 - i } { put(k); i += 1; }
                  T[k].v
              }",
             "table T { v: u64 }\nfn put(k: Key<T>) { }",
@@ -276,7 +276,7 @@ fn incremental_check_invalidates_loop_proofs_after_callee_writes_change() {
             "mut",
             "fn f() -> u64 ensures |r| { r == 0 } {
                  let mut x: u64 = 0; let mut i = 0;
-                 while i < 3 invariant { i <= 3 } decreases 3 - i { put(x); i += 1; }
+                 while i < 3 invariant { i <= 3 } decreases { 3 - i } { put(x); i += 1; }
                  x
              }",
             "fn put(a: u64) { }",

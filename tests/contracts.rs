@@ -95,13 +95,13 @@ fn a_function_or_loop_has_one_decreases() {
         )
     };
     for (function, body, line) in [
-        ("decreases n\ndecreases n", "", 4),
+        ("decreases { n }\ndecreases { n }", "", 4),
         (
             "decreases { n } requires { n < 9 }\ndecreases { n + 1 }",
             "",
             4,
         ),
-        ("", "decreases i\ndecreases i", 6),
+        ("", "decreases { i }\ndecreases { i }", 6),
         (
             "",
             "decreases { i } invariant { i <= n }\ndecreases { n }",
@@ -113,26 +113,25 @@ fn a_function_or_loop_has_one_decreases() {
         assert_eq!(error.span.line, line, "{source}\n{error:?}");
         assert!(error.message.contains("a second `decreases`"), "{error:?}");
     }
-    parse_module(&source("decreases n", "decreases { i }")).unwrap();
+    parse_module(&source("decreases { n }", "decreases { i }")).unwrap();
 }
 
 #[test]
 fn a_measure_ends_before_the_body() {
-    // `N {` is no struct literal, also when the body is empty.
     engines::agree(
         "module measures
         fn empty(N: u64) -> unit
-            decreases N
+            decreases { N }
         {}
-        fn last(N: u64) -> u64 decreases N { if N == 0 { 7 } else { last(N - 1) } }
+        fn last(N: u64) -> u64 decreases { N } { if N == 0 { 7 } else { last(N - 1) } }
         fn up(N: u64) -> u64 {
             let mut i = 0;
-            while i < N decreases N - i { i = i + 1; }
+            while i < N decreases { N - i } { i = i + 1; }
             i
         }
         fn down(n: u64) -> u64 {
             let mut I = n;
-            while I > 0 decreases I { I = I - 1; }
+            while I > 0 decreases { I } { I = I - 1; }
             I
         }
         fn main() -> u64 { empty(3); last(3) * 100 + up(4) * 10 + down(5) }",
@@ -798,17 +797,17 @@ fn loops_in_measures_add_no_facts() {
              while i < (x - x) * (18446744073709551615 + 1) { i += 1; }
              i
          }
-         fn victim(x: u64) -> u64 decreases ghost_loop(x) ensures |r| { r == 999 } { 0 }",
+         fn victim(x: u64) -> u64 decreases { ghost_loop(x) } ensures |r| { r == 999 } { 0 }",
         "fn ghost_loop(y: i64) -> i64 {
              let mut i: u64 = 0;
              while (y + 0 >= -9223372036854775808) && i < 1
                  invariant { i <= 1 }
-                 decreases 1 - i
+                 decreases { 1 - i }
              { i += 1; }
              0
          }
          fn victim(x: i64) -> i64
-             decreases ghost_loop(x + 1)
+             decreases { ghost_loop(x + 1) }
              ensures |r| { r < 9223372036854775807 }
          { x }",
     ] {
