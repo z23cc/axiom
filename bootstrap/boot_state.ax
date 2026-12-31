@@ -105,6 +105,7 @@ table Fns {
     uses_head: u64,
     self_ty: u64,
     impl_id: u64,
+    first_sym: u64,
     slots: u64,
     first_node: u64,
     last_node: u64,

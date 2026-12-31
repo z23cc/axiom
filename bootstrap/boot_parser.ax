@@ -124,13 +124,45 @@ fn parse_list(close: u64, what: str) -> u64
     head
 }
 
+fn parse_struct_literal() -> u64
+    uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
+{
+    let name = bump();
+    let _lb = expect(32, "`{`");
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    while peek_k() != 33 {
+        let field = expect(20, "the name of a field");
+        let mut value: u64 = 0;
+        if eat(35) {
+            value = parse_expr();
+        } else {
+            value = new_node(2, field, 0, 0, 0);
+        }
+        tail = append_item(tail, new_node(42, field, value, 0, 0));
+        if head == 0 {
+            head = tail;
+        }
+        if peek_k() != 33 {
+            let _c = expect(34, "`,` or `}`");
+        }
+    }
+    let _rb = bump();
+    new_node(41, name, 0, head, 0)
+}
+
 fn parse_name_expr() -> u64
     uses { State, LoadedMods, Tokens, AstNodes, ListItems, Io, Out, Console }
 {
     let name = bump();
+    if peek_k() == 20 && tok_is(name, "new") {
+        return parse_struct_literal();
+    }
     if eat(38) {
-        let meth = expect(20, "the name of a method");
-        let _lp = expect(30, "`(`");
+        let meth = expect(20, "the name of a method or field");
+        if !eat(30) {
+            return new_node(43, name, meth, 0, 0);
+        }
         let args = parse_list(31, "`,` or `)`");
         return new_node(7, name, meth, args, list_len(args));
     }
@@ -294,14 +326,22 @@ fn type_name(ty: u64) -> str
     "no value"
 }
 
-fn parse_type(in_signature: bool) -> u64
+fn is_struct_type(ty: u64) -> bool {
+    ty >= 101 && ty % 2 == 1
+}
+
+fn struct_def(ty: u64) -> u64 {
+    (ty - 101) / 2
+}
+
+fn parse_signature_type() -> u64
     uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
 {
     let tok = expect(20, "a type");
     let mut i: u64 = 0;
     while i < Types.len() {
         if tok_is(tok, Types[i].name) {
-            if in_signature && !Types[i].in_signature {
+            if !Types[i].in_signature {
                 refuse_name(tok, "", " may not be the type of a parameter, a result or a column in the self-hosted subset");
             }
             return Types[i].ty;
@@ -343,7 +383,8 @@ fn parse_let() -> u64
     let name = expect(20, "a name");
     let mut ty: u64 = 0;
     if eat(35) {
-        ty = parse_type(false);
+        // Resolve local annotations after all struct declarations have been read.
+        ty = expect(20, "a type");
     }
     let _eq = expect(50, "`=`");
     let value = parse_expr();
@@ -358,8 +399,8 @@ fn parse_assignment(target: u64) -> u64
     let ok = Tokens[op].kind;
     let kind = AstNodes[target].kind;
     let name = AstNodes[target].tok;
-    if kind != 2 && kind != 8 {
-        refuse(op, "only a variable or a table column can be assigned in the self-hosted subset");
+    if kind != 2 && kind != 8 && kind != 43 {
+        refuse(op, "only a variable, struct field or table column can be assigned in the self-hosted subset");
     }
     let mut value = parse_expr();
     let _sc = expect(36, "`;`");
@@ -473,24 +514,46 @@ fn parse_block(fn_body: bool) -> u64
     new_node(20, lb, head, result, 0)
 }
 
-fn parse_table()
+fn parse_record(is_struct: bool)
     uses { State, LoadedMods, Tokens, Types, AstNodes, Params, Tables, Io, Out, Console }
 {
     let _tk = bump();
-    let name = expect(20, "the name of a table");
+    let name = expect(20, "the name of a table or struct");
     let _lb = expect(32, "`{`");
     let head = Params.len();
     let mut count: u64 = 0;
     while peek_k() != 33 {
-        let col = expect(20, "the name of a column");
+        let col = expect(20, "the name of a column or field");
         let _cl = expect(35, "`:`");
-        add_param(col, parse_type(true), count);
+        if is_struct {
+            let tok = expect(20, "a field type");
+            let ty = type_code(tok);
+            if ty != 2 && ty != 3 {
+                refuse(tok, "only u64 and bool struct fields are in the self-hosted subset");
+            }
+            add_param(col, ty, count);
+        } else {
+            add_param(col, parse_signature_type(), count);
+        }
         count += 1;
         if peek_k() != 33 {
             let _c = expect(34, "`,` or `}`");
         }
     }
     let _rb = bump();
+    if is_struct {
+        if count == 0 {
+            refuse(name, "a struct without fields is not in the self-hosted subset");
+        }
+        if type_code(name) != 0 {
+            refuse_name(name, "", " is defined twice");
+        }
+        let def = new_node(40, name, head, count, 0);
+        Out.reset();
+        Out.slice(State[0].text, Tokens[name].start, Tokens[name].len);
+        let _ty = Types.insert(Out.snapshot(), 101 + 2 * def, false);
+        return;
+    }
     if count == 0 {
         refuse(name, "a table without columns is not in the self-hosted subset");
     }
@@ -531,7 +594,7 @@ fn parse_params(self_ty: u64) -> u64
             add_param(name, self_ty, 0);
         } else {
             let _cl = expect(35, "`:`");
-            add_param(name, parse_type(true), count);
+            add_param(name, parse_signature_type(), count);
         }
         count += 1;
         if peek_k() != 31 {
@@ -549,7 +612,7 @@ fn parse_result() -> u64
     uses { State, LoadedMods, Tokens, Types, Io, Out, Console }
 {
     if eat(37) {
-        return parse_type(true);
+        return parse_signature_type();
     }
     1
 }
@@ -644,7 +707,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block(true);
-    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len(), 0);
+    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0);
 }
 
 fn parse_trait()
@@ -679,7 +742,7 @@ fn parse_impl(mi: u64)
     let _ik = bump();
     let trait_tok = expect(20, "the name of a trait");
     let _fk = expect(18, "`for`");
-    let ty = parse_type(true);
+    let ty = parse_signature_type();
     let _i = Impls.insert(trait_tok, ty);
     let _n = new_node(31, trait_tok, 0, 0, 0);
     let _lb = expect(32, "`{`");
@@ -734,8 +797,8 @@ fn parse_all()
             mi = parse_module_head();
         } else if k == 2 {
             parse_fn(mi, 0, 0);
-        } else if k == 12 {
-            parse_table();
+        } else if k == 12 || k == 29 {
+            parse_record(k == 29);
         } else if k == 16 {
             parse_trait();
         } else if k == 17 {
@@ -743,7 +806,7 @@ fn parse_all()
         } else if k == 11 {
             refuse(State[0].pos, "an `import` comes before the items of a module");
         } else {
-            refuse_expected("`fn`, `table`, `trait` or `impl`");
+            refuse_expected("`fn`, `table`, `struct`, `trait` or `impl`");
         }
     }
 }
