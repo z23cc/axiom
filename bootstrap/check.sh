@@ -44,6 +44,7 @@ check_rejection() {
     printf 'PASS rejected %s (exit %s)\n' "$1" "$status"
 }
 
+check_example pure_core 42
 check_example bootstrap/bootstrap_target 3635586
 check_example bootstrap_multifile/app_main 400
 check_example systems/soa_perf_bench 500014500000
@@ -67,3 +68,7 @@ fn broken(x: u64) -> u64
 }
 fn main() -> u64 { broken(1) }
 AX
+
+for suite in pure ensures condition match; do
+    sh "bootstrap/tests/$suite.sh" "$compiler"
+done

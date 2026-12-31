@@ -7,7 +7,7 @@ checks the seed digest, links it with the C runtime, then uses each compiler
 to compile the current sources again. The second and third outputs must be
 byte-identical LLVM IR. A new compiler can change the output of the old seed.
 
-After three examples run and three invalid inputs are rejected, the script
+After four examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -39,6 +39,11 @@ seed predates that source.
 cargo build --locked --bin axiom
 sh bootstrap/compare-seed.sh "$PWD/target/debug/axiom" "$PWD/target/bootstrap/axiomc"
 ```
+
+The subset supports pure modules, multiple `ensures` clauses sharing one
+result binding, boolean `if` expressions in contracts and exhaustive two-arm
+boolean `match` at the end of a function. The rebuild runs
+`examples/pure_core.ax` and checks that it returns 42.
 
 ## Seed provenance
 
