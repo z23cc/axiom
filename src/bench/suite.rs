@@ -5,20 +5,14 @@ use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::Interpreter;
 use crate::smt::{verify_module, VerifyStatus};
+use crate::util::own_folder::Scratch;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// A path that no other run of the suite uses.
-fn temporary(name: &str) -> PathBuf {
-    static RUN: AtomicU64 = AtomicU64::new(0);
-    let run = RUN.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{name}_{}_{run}", std::process::id()))
-}
-
 pub fn run_full_benchmark_suite() -> Result<String, String> {
+    let scratch = Scratch::new()?;
+    let temporary = |name| scratch.path().join(name);
     let mut out = String::new();
     out.push_str("======================================================================\n");
     out.push_str("  Axiom v0.5 Benchmark Suite — E-Graph Superopt + Apple M5 Max Metal GPU\n");

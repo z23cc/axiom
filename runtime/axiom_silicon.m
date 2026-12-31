@@ -8,6 +8,7 @@
 #import <dispatch/dispatch.h>
 #import <mach/mach_time.h>
 #include "axiom_core.h"
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1119,7 +1120,12 @@ static void init_metal(void) {
         if (!g_builtin_lib) return;
 
         // Load or create persistent on-disk MTLBinaryArchive for compiled GPU ISA reuse!
-        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v19b_archive.bin"];
+        // Only this user can write to this folder. The archive holds code for the GPU.
+        char folder[PATH_MAX];
+        size_t used = confstr(_CS_DARWIN_USER_CACHE_DIR, folder, sizeof folder);
+        if (used > 0 && used <= sizeof folder) {
+            g_bin_archive_url = [NSURL fileURLWithPath:[@(folder) stringByAppendingPathComponent:@"axiom_metal_v19b_archive.bin"]];
+        }
         MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
         if ([[NSFileManager defaultManager] fileExistsAtPath:[g_bin_archive_url path]]) {
             bad.url = g_bin_archive_url;

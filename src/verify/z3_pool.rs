@@ -7,6 +7,7 @@
 
 use super::solver::cache_key;
 use crate::sha256::sha256_bytes;
+use crate::util::own_folder::own_folder;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -240,10 +241,10 @@ fn query_key(query: &[u8]) -> [u8; 32] {
     cache_key::seal(query).unwrap_or_else(|| sha256_bytes(query))
 }
 
-/// `None` if the keys are not secret.
+/// `None` if the keys are not secret or there is no private place.
 fn z3_unsat_disk_path() -> Option<std::path::PathBuf> {
     cache_key::seal(&[])?;
-    Some(std::env::temp_dir().join("axiom_v16_z3_unsat_cache.bin"))
+    Some(own_folder().ok()?.join("z3_unsat_v16.bin"))
 }
 
 fn load_z3_unsat_disk_cache() -> HashMap<[u8; 32], Z3Reply> {

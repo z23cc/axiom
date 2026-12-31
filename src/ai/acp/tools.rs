@@ -6,6 +6,7 @@ use crate::ai::{
 };
 use crate::json::Value;
 use crate::parser::ParseError;
+use crate::util::own_folder::{own_folder, Scratch};
 use std::path::Path;
 
 struct Args<'a>(&'a Value);
@@ -193,11 +194,8 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
         },
         "axiom_build_fast" => {
             let m = linked(a.source()?)?;
-            let tmp_bin =
-                std::env::temp_dir().join(format!("axiom_mcp_fast_{}", std::process::id()));
-            let built = compile_to_arm64_fast(&m, &tmp_bin);
-            let _ = std::fs::remove_file(&tmp_bin);
-            let r = built?;
+            let folder = Scratch::new()?;
+            let r = compile_to_arm64_fast(&m, &folder.path().join("program"))?;
             format!(
                 "{{\"ok\": true, \"compile_us\": {}, \"insn_count\": {}, \"macho_bytes\": {}, \"closed_form_loops\": {}, \"auto_memoized\": {}, \"inlined_calls\": {}, \"fn_cache_hits\": {}}}",
                 r.compile_us,
@@ -284,9 +282,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
         "axiom_ship" => {
             let out = match a.text("out_path") {
                 Some(path) => path.into(),
-                None => {
-                    std::env::temp_dir().join(format!("axiom_mcp_shipped_{}", std::process::id()))
-                }
+                None => own_folder()?.join(format!("axiom_mcp_shipped_{}", std::process::id())),
             };
             ship::render_ship_json(&ship::ship_project(
                 a.source()?,

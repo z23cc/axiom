@@ -749,11 +749,12 @@ pub fn cached_runtime_archive_path() -> Result<PathBuf, String> {
         }
     }
     let hash = crate::util::sha256::sha256_hex(RUNTIME);
-    let target = std::env::temp_dir().join(format!("axiom_rt_cache_{}.a", &hash[..16]));
+    let folder = crate::util::own_folder::own_folder()?;
+    let target = folder.join(format!("axiom_rt_cache_{}.a", &hash[..16]));
     if !target.exists() {
         static WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = WRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = std::env::temp_dir().join(format!("axiom_rt_tmp_{}_{id}.a", std::process::id()));
+        let tmp = folder.join(format!("axiom_rt_tmp_{}_{id}.a", std::process::id()));
         fs::write(&tmp, RUNTIME).map_err(|e| format!("writing runtime archive failed: {e}"))?;
         if fs::rename(&tmp, &target).is_err() {
             let _ = fs::remove_file(&tmp);

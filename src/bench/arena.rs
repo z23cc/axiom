@@ -17,14 +17,12 @@ use crate::check::check_module;
 use crate::json;
 use crate::parser::parse_module;
 use crate::smt::{verify_module, VerifyStatus};
+use crate::util::own_folder::Scratch;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-static ARENA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ArenaConfig {
@@ -128,23 +126,6 @@ fn parse_arena_stdout(stdout: &str) -> Option<(u64, f64)> {
         }
     }
     None
-}
-
-struct TempArenaDir(PathBuf);
-
-impl TempArenaDir {
-    fn new() -> Result<Self, String> {
-        let id = ARENA_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("axiom_arena_{}_{}", std::process::id(), id));
-        fs::create_dir_all(&dir).map_err(|e| format!("arena mkdir failed: {e}"))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempArenaDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 const NATIVE_MAIN: &str = r#"fn main() -> u64 uses { Console } {
@@ -1100,7 +1081,7 @@ print(f"ARENA {{total}} {{us}}")
 }
 
 pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String> {
-    let tmp = TempArenaDir::new()?;
+    let tmp = Scratch::new()?;
     let clang_bin = find_clang();
     let has_rustc = has_tool("rustc", "--version");
     let has_go = has_tool("go", "version");
@@ -1148,7 +1129,7 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
         let mut entries = Vec::new();
 
         // 1. Axiom LLVM Native (noalias + SoA + -O3)
-        let ax_bin = tmp.0.join(format!("{}_axiom_llvm", spec.id));
+        let ax_bin = tmp.path().join(format!("{}_axiom_llvm", spec.id));
         let built = compile_to_native(&m, &proven, &ax_bin, false)?;
         let out = Command::new(&built.bin_path)
             .output()
@@ -1211,8 +1192,8 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
 
         // 3. C (`clang -O3`)
         if let Some(ref cc) = clang_bin {
-            let c_path = tmp.0.join(format!("{}.c", spec.id));
-            let c_bin = tmp.0.join(format!("{}_c", spec.id));
+            let c_path = tmp.path().join(format!("{}.c", spec.id));
+            let c_bin = tmp.path().join(format!("{}_c", spec.id));
             fs::write(&c_path, &spec.c_src).map_err(|e| e.to_string())?;
             let tc = Instant::now();
             let mut cmd = Command::new(cc);
@@ -1251,8 +1232,8 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
 
         // 4. Rust (`rustc -O`)
         if has_rustc {
-            let rs_path = tmp.0.join(format!("{}.rs", spec.id));
-            let rs_bin = tmp.0.join(format!("{}_rs", spec.id));
+            let rs_path = tmp.path().join(format!("{}.rs", spec.id));
+            let rs_bin = tmp.path().join(format!("{}_rs", spec.id));
             fs::write(&rs_path, &spec.rust_src).map_err(|e| e.to_string())?;
             let tc = Instant::now();
             let comp = Command::new("rustc")
@@ -1291,8 +1272,8 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
 
         // 5. Go (`go build`)
         if has_go {
-            let go_path = tmp.0.join(format!("{}.go", spec.id));
-            let go_bin = tmp.0.join(format!("{}_go", spec.id));
+            let go_path = tmp.path().join(format!("{}.go", spec.id));
+            let go_bin = tmp.path().join(format!("{}_go", spec.id));
             fs::write(&go_path, &spec.go_src).map_err(|e| e.to_string())?;
             let tc = Instant::now();
             let comp = Command::new("go")
@@ -1330,7 +1311,7 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
 
         // 6. Python 3
         if has_py {
-            let py_path = tmp.0.join(format!("{}.py", spec.id));
+            let py_path = tmp.path().join(format!("{}.py", spec.id));
             fs::write(&py_path, &spec.py_src).map_err(|e| e.to_string())?;
             let run = Command::new("python3")
                 .arg(&py_path)

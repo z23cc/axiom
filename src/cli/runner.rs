@@ -9,9 +9,9 @@ use crate::incremental::IncrementalDb;
 use crate::runtime::{Interpreter, RuntimeFault};
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
+use crate::util::own_folder::Scratch;
 use crate::workspace::load_workspace;
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -42,11 +42,11 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
         proven
     );
 
-    let tmp = env::temp_dir();
-    let stage1_bin = tmp.join("axiom_cli_stage1");
-    let stage2_ll = tmp.join("axiom_cli_stage2.ll");
-    let stage2_bin = tmp.join("axiom_cli_stage2");
-    let stage3_ll = tmp.join("axiom_cli_stage3.ll");
+    let scratch = Scratch::new()?;
+    let stage1_bin = scratch.path().join("stage1");
+    let stage2_ll = scratch.path().join("stage2.ll");
+    let stage2_bin = scratch.path().join("stage2");
+    let stage3_ll = scratch.path().join("stage3.ll");
 
     let fast = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         crate::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
@@ -130,12 +130,7 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     println!("  SHA-256(stage2.ll): {} ({} bytes)", hash2, bytes2.len());
     println!("  SHA-256(stage3.ll): {} ({} bytes)", hash3, bytes3.len());
 
-    let converged = bytes2 == bytes3 && hash2 == hash3;
-    for p in [&stage1_bin, &stage2_ll, &stage2_bin, &stage3_ll] {
-        let _ = fs::remove_file(p);
-    }
-
-    if !converged {
+    if bytes2 != bytes3 || hash2 != hash3 {
         return Err("FIXED-POINT MISMATCH: stage2.ll != stage3.ll".into());
     }
     println!(

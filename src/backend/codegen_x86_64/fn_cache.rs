@@ -4,6 +4,7 @@
 //! same bytes (`body length | key | code | checksum`), rejecting torn writes via FNV-1a checksum.
 
 use crate::frontend::fn_key::Digest;
+use crate::util::own_folder::own_folder;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -50,13 +51,11 @@ impl Mode {
     }
 }
 
-/// The file name carries the compiler build, so new codegen never meets old code.
-pub fn fn_cache_disk_path() -> PathBuf {
-    std::env::temp_dir().join(concat!(
-        "axiom_x64_fn_cache_",
-        env!("AXIOM_BUILD_ID"),
-        ".bin"
-    ))
+/// The file name carries the compiler build, so new codegen never meets old code. The code in the
+/// file runs, so without a private place there is no file.
+pub fn fn_cache_disk_path() -> Option<PathBuf> {
+    let name = concat!("axiom_x64_fn_cache_", env!("AXIOM_BUILD_ID"), ".bin");
+    Some(own_folder().ok()?.join(name))
 }
 
 pub(super) fn lookup(digest: &Digest, jit: bool) -> Option<CachedX86FnCode> {
@@ -83,7 +82,9 @@ pub(super) fn store(entries: &[(Digest, Mode, CachedX86FnCode)]) {
 }
 
 fn append_to_disk(records: &[u8]) -> std::io::Result<()> {
-    let path = fn_cache_disk_path();
+    let Some(path) = fn_cache_disk_path() else {
+        return Ok(());
+    };
     let used = fs::metadata(&path).map_or(0, |m| m.len() as usize);
     if used + records.len() > MAX_BYTES {
         let fresh = path.with_extension(std::process::id().to_string());
@@ -100,8 +101,9 @@ fn append_to_disk(records: &[u8]) -> std::io::Result<()> {
 fn log() -> &'static RwLock<Log> {
     static LOG: OnceLock<RwLock<Log>> = OnceLock::new();
     LOG.get_or_init(|| {
+        let saved = fn_cache_disk_path().and_then(|path| fs::read(path).ok());
         let mut log = Log {
-            bytes: fs::read(fn_cache_disk_path()).unwrap_or_default(),
+            bytes: saved.unwrap_or_default(),
             index: HashMap::new(),
         };
         log.index_from(0);
