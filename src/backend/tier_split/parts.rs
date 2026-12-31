@@ -6,12 +6,12 @@
 
 use super::RpcEndpoint;
 use crate::ast::*;
-use crate::csg::semantic_hash;
 use crate::durable_sqlite::{column_codec, Codec};
 use crate::fmt;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::generic_types::subst_type_expr;
 use crate::opt::scoped::ScopedWalk;
+use crate::sha256::sha256_hex;
 use crate::stdlib::with_referenced_stdlib;
 use crate::verify::expr_ty::{base_name, hides_fn, DeclaredTypes};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -524,7 +524,10 @@ impl<'m> PartPass<'m> {
             ret_ty: handler.ret_ty.clone(),
             result_codec,
             uses: handler.uses.clone(),
-            hash: semantic_hash(&fmt::format_item(&Item::Fn(handler.clone())), &[]),
+            hash: {
+                let text = fmt::format_item(&Item::Fn(handler.clone()));
+                format!("#{}", sha256_hex(text.as_bytes()))
+            },
         });
         // The client knows that the result meets the condition of its type. The server does not have
         // to prove it, because nobody wrote that type.

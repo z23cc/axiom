@@ -472,7 +472,9 @@ fn outline(m: &Module, item: &Item, csg: &SemanticGraph, tag: &str) -> String {
         Item::Impl(im) => csg.nodes.get(&format!("impl::{}", im.target_ty)),
         _ => fmt::item_name(item).and_then(|name| csg.nodes.get(name)),
     };
-    let head = node.map_or(String::new(), |node| format!("// {}{tag}\n", node.hash));
+    let head = node.map_or(String::new(), |node| {
+        format!("// {}{tag}\n", node.short_hash())
+    });
     let body = match item {
         Item::Fn(_) => " { /* ... */ }",
         _ => "",

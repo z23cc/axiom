@@ -856,6 +856,29 @@ fn a_package_hash_changes_with_an_import_and_with_an_empty_module() {
     assert_ne!(package(&[one]), package(&[one, ("n.ax", "module n\n")]));
 }
 
+/// The parser makes up names for each of these forms.
+#[test]
+fn a_comment_changes_no_hash_and_a_function_only_its_own() {
+    let f = "fn f(p: (u64, u64)) -> u64 {
+    let (a, b) = p;
+    let (c, d) = (b, a);
+    let mut sum = 0;
+    for (k, v) in Map { a: b, c: d } { sum += k + v; }
+    for (i, x) in [a, b].enumerate() { sum += i * x; }
+    f\"{Map { 1: sum }.get(1)}\".len()
+}";
+    let old = symbols(&format!("module m\n{f}"));
+    let commented = f.replace('\n', "\n\n  // A comment\n");
+    assert_eq!(old, symbols(&format!("module m\n{commented}")));
+
+    let other = "fn e(p: (u64, u64)) -> u64 { let (a, b) = p; a + b }";
+    let mut with_other = symbols(&format!("module m\n{other}\n{f}"));
+    with_other.retain(|(name, _)| name != "e");
+    assert_eq!(old, with_other);
+    // Whole, so that nobody finds two symbols with one hash.
+    assert!(old.iter().all(|(_, hash)| hash.len() == 65), "{old:?}");
+}
+
 #[test]
 fn the_order_of_the_imports_does_not_change_a_symbol() {
     let of = |imports: &str| symbols(&format!("module m\n{imports}\nfn f() -> u64 {{ 1 }}\n"));

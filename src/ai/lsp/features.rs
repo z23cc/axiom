@@ -140,7 +140,7 @@ pub(super) fn build_code_lenses(state: &LspState, uri: &str) -> Vec<String> {
             .csg
             .nodes
             .get(&v.fn_name)
-            .map(|n| n.hash.as_str())
+            .map(|n| n.short_hash())
             .unwrap_or("0000");
         let perf_suffix = perf_map
             .get(&v.fn_name)
@@ -248,7 +248,7 @@ pub(super) fn build_hover_markdown(
         .csg
         .nodes
         .get(&f.name)
-        .map(|n| n.hash.as_str())
+        .map(|n| n.short_hash())
         .unwrap_or("0000");
     let z3 = rep
         .tier1

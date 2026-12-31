@@ -243,7 +243,7 @@ fn extract_module_spec_text(m: &Module, csg: &SemanticGraph) -> (String, usize, 
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         out.push_str(&lines.join(" "));
         if let Item::Fn(f) = item {
-            let hash = csg.nodes.get(&f.name).map_or("", |n| n.hash.as_str());
+            let hash = csg.nodes.get(&f.name).map_or("", |n| n.short_hash());
             out.push_str(&format!(" // {hash}"));
         }
         out.push('\n');

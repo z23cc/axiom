@@ -441,11 +441,7 @@ pub fn render_audit_manifest(src: &str, as_json: bool) -> Result<String, String>
                 out.push_str(&format!("[Typestate] {}\n", fmt::format_item(item)));
             }
             Item::Fn(f) => {
-                let hash = csg
-                    .nodes
-                    .get(&f.name)
-                    .map(|n| n.hash.as_str())
-                    .unwrap_or("");
+                let hash = csg.nodes.get(&f.name).map(|n| n.short_hash()).unwrap_or("");
                 let badge = verif_map
                     .get(&f.name)
                     .map(|v| v.status.badge())

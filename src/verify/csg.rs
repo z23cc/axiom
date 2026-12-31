@@ -34,32 +34,12 @@ pub struct ContextSlice {
     pub slice_source: String,
 }
 
-fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+impl SymbolNode {
+    /// The start of the hash, for a text that somebody reads. Compare `hash`: two symbols with the
+    /// same start take a minute to find.
+    pub fn short_hash(&self) -> &str {
+        &self.hash[..13]
     }
-    h
-}
-
-pub fn semantic_hash(canonical: &str, dep_hashes: &[String]) -> String {
-    let mut combined = String::from(canonical);
-    for dh in dep_hashes {
-        combined.push('|');
-        combined.push_str(dh);
-    }
-    let h1 = fnv1a_64(combined.as_bytes());
-    let h2 = fnv1a_64(
-        combined
-            .as_bytes()
-            .iter()
-            .rev()
-            .copied()
-            .collect::<Vec<_>>()
-            .as_slice(),
-    );
-    format!("#{:08x}{:04x}", (h1 >> 32) as u32, (h2 & 0xffff) as u16)
 }
 
 fn node_kind_and_name(item: &Item) -> (&'static str, String) {
@@ -106,7 +86,7 @@ fn module_node(m: &Module) -> SymbolNode {
     SymbolNode {
         name: format!("module::{name}"),
         kind: "module".into(),
-        hash: format!("#{}", &to_hex(&module_digest(&head))[..12]),
+        hash: format!("#{}", to_hex(&module_digest(&head))),
         deps: Vec::new(),
         signature: text.clone(),
         full_canonical: text,
@@ -133,7 +113,7 @@ impl SemanticGraph {
             let node = SymbolNode {
                 name: name.to_string(),
                 kind: names[items[0]].0.to_string(),
-                hash: format!("#{}", &to_hex(&sha256_bytes(&digests))[..12]),
+                hash: format!("#{}", to_hex(&sha256_bytes(&digests))),
                 deps: deps
                     .into_iter()
                     .filter(|&d| d != name)
@@ -176,13 +156,11 @@ impl SemanticGraph {
                 continue;
             }
             if let Some(node) = self.nodes.get(&dep_name) {
+                let head = format!("// {} {}", node.name, node.short_hash());
                 let snippet = if node.kind == "fn" {
-                    format!("// {} {}\n{};\n\n", node.name, node.hash, node.signature)
+                    format!("{head}\n{};\n\n", node.signature)
                 } else {
-                    format!(
-                        "// {} {}\n{}\n\n",
-                        node.name, node.hash, node.full_canonical
-                    )
+                    format!("{head}\n{}\n\n", node.full_canonical)
                 };
                 let est = estimate_tokens(&buf)
                     + estimate_tokens(&snippet)
@@ -206,7 +184,9 @@ impl SemanticGraph {
 
         buf.push_str(&format!(
             "// TARGET {} {}\n{}\n",
-            root.name, root.hash, root.full_canonical
+            root.name,
+            root.short_hash(),
+            root.full_canonical
         ));
         included.push((root.name.clone(), root.hash.clone(), "target".into()));
 
