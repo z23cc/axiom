@@ -64,7 +64,7 @@ impl Op {
     pub(crate) fn accepts(&self, count: usize, columns: usize) -> bool {
         match self.params.last() {
             Some(&"...") => count >= self.params.len() - 1,
-            Some(&"Row...") => count == 1 || count == columns,
+            Some(&"Row...") => count == columns,
             Some(last) if last.ends_with('?') => {
                 count == self.params.len() || count + 1 == self.params.len()
             }

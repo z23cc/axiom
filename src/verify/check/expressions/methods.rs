@@ -5,8 +5,8 @@ use crate::verify::expr_ty::{
     view_projection_ty, view_receiver, wrong_elem,
 };
 
-const SANITIZE: &str = "use `sanitize(...)` on the value first";
-const DECLASSIFY: &str = "use `audit declassify(...)` on the value first";
+pub(super) const SANITIZE: &str = "use `sanitize(...)` on the value first";
+pub(super) const DECLASSIFY: &str = "use `audit declassify(...)` on the value first";
 
 impl Checker<'_> {
     /// Checks the arguments of `method` on `vector`, which has the type `vec_ty`.
@@ -20,14 +20,16 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
-    ) {
+    ) -> Vec<TypeExpr> {
         let elem = vec_elem_ty(vec_ty);
         let op = builtins::lookup(vec_ty, method, false);
+        let mut types = Vec::new();
         for (nth, a) in args.iter().enumerate() {
             let elem = elem.as_ref().filter(|_| vec_elem_arg(method) == Some(nth));
             let index = (vec_ty == "Vec").then_some(&TypeExpr::U64);
             let expected = elem.or(index);
             let found = self.check_expr(&a.expr, f, active_tier, env, expected, in_contract);
+            types.push(found.clone());
             let Some(elem) = elem else {
                 if let Some(op) = op {
                     self.check_op_arg(op, nth, &a.expr, &found, f, env);
@@ -46,10 +48,11 @@ impl Checker<'_> {
                 self.refuse_elem((vector, vec_ty), &found, f, a.span);
             }
         }
+        types
     }
 
     /// Whether a vector of `elem` takes a value of type `found`, or only compares with it.
-    fn vec_takes(&self, found: &TypeExpr, elem: &TypeExpr, compares: bool) -> bool {
+    pub(super) fn vec_takes(&self, found: &TypeExpr, elem: &TypeExpr, compares: bool) -> bool {
         let [mut found, mut elem] = [found, elem].map(|ty| self.resolve_alias(ty).clone());
         if compares {
             // No label gets into the vector.
@@ -77,7 +80,10 @@ impl Checker<'_> {
             TypeExpr::Tainted(_) => SANITIZE.into(),
             TypeExpr::Secret(..) => DECLASSIFY.into(),
             TypeExpr::Unit => "put a value in the vector".into(),
-            ty if vec_ty == "Vec" && !converts_to_elem(ty, &TypeExpr::U64) => {
+            ty if vec_ty == "Vec"
+                && !converts_to_elem(ty, &TypeExpr::U64)
+                && !matches!(vector, Expr::VecLit { .. }) =>
+            {
                 let elem = match ty {
                     TypeExpr::Typestate(name, _) => name.clone(),
                     ty => ty.display(),
@@ -105,7 +111,14 @@ impl Checker<'_> {
         }
     }
 
-    fn check_op(&mut self, op: &builtins::Op, count: usize, columns: usize, f: &FnDef, span: Span) {
+    pub(super) fn check_op(
+        &mut self,
+        op: &builtins::Op,
+        count: usize,
+        columns: usize,
+        f: &FnDef,
+        span: Span,
+    ) {
         if !op.accepts(count, columns) {
             self.error(
                 "ARG_COUNT_MISMATCH",
@@ -139,14 +152,18 @@ impl Checker<'_> {
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
     ) -> Vec<TypeExpr> {
-        let mut check = |(nth, arg): (usize, &CallArg)| {
+        let mut types = Vec::new();
+        let mut operands = Vec::new();
+        for (nth, arg) in args.iter().enumerate() {
             let expected = op.param_ty(nth);
             let expected = expected.as_ref();
             let found = self.check_expr(&arg.expr, f, active_tier, env, expected, in_contract);
             self.check_op_arg(op, nth, &arg.expr, &found, f, env);
-            found
-        };
-        args.iter().enumerate().map(&mut check).collect()
+            operands.push(self.operand(&arg.expr, &found, arg.mode, env));
+            types.push(found);
+        }
+        self.check_operands_stay(&operands, f);
+        types
     }
 
     /// Checks that `op` takes `arg`, which has the type `found`, as its argument `nth`.
@@ -159,6 +176,24 @@ impl Checker<'_> {
         f: &FnDef,
         env: &BTreeMap<String, VarInfo>,
     ) {
+        if !matches!(op.effect, "" | builtins::TABLE) {
+            let sink = format!("into {}.{}", op.display_owner(), op.name);
+            if self.refuse_secret(found, &sink, f, arg.span()) {
+                return;
+            }
+            if op.owner == "AuditLog" && self.types.has_tainted(found) {
+                let message = format!("a Tainted value ({}) cannot go {sink}", found.display());
+                let advice = vec![SANITIZE.into()];
+                self.error(
+                    "INFO_FLOW_TAINTED_SINK",
+                    &f.name,
+                    arg.span(),
+                    message,
+                    advice,
+                );
+                return;
+            }
+        }
         let Some(expected) = op.param_ty(nth) else {
             return;
         };
@@ -222,13 +257,19 @@ impl Checker<'_> {
 
     fn check_str_method(
         &mut self,
+        text: &TypeExpr,
         method: &str,
         args: &[CallArg],
         f: &FnDef,
         span: Span,
     ) -> TypeExpr {
         self.check_instance_op("str", method, args.len(), f, span);
-        self.container_method_ty("str", method, &f.name, span)
+        let ret = self.container_method_ty(("str", &[]), method, &f.name, span);
+        if self.in_contract {
+            return ret;
+        }
+        let ret = self.types.text_result(ret, std::slice::from_ref(text));
+        self.types.depends_on(ret, [text])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -304,91 +345,7 @@ impl Checker<'_> {
                 }
                 builtin_ty
             }
-            "Net" if op.is_some() => {
-                for (a, aty) in args.iter().zip(found) {
-                    if aty.is_secret() {
-                        self.error(
-                            "INFO_FLOW_SECRET_LEAK",
-                            &f.name,
-                            a.span,
-                            format!(
-                                "cannot transmit Secret value ({}) over network via Net.{}",
-                                aty.display(),
-                                method
-                            ),
-                            vec!["use `audit declassify(...)` at an explicit boundary".into()],
-                        );
-                    }
-                }
-                builtin_ty
-            }
-            "Fs" if op.is_some() => {
-                for (a, aty) in args.iter().zip(found) {
-                    if aty.is_secret() {
-                        self.error(
-                            "INFO_FLOW_SECRET_LEAK",
-                            &f.name,
-                            a.span,
-                            format!(
-                                "cannot write Secret value ({}) to filesystem via Fs.{}",
-                                aty.display(),
-                                method
-                            ),
-                            vec!["use `audit declassify(...)` at an explicit boundary".into()],
-                        );
-                    }
-                }
-                builtin_ty
-            }
-            "Out" => {
-                for (a, aty) in args.iter().zip(found) {
-                    if aty.is_secret() {
-                        self.error(
-                            "INFO_FLOW_SECRET_LEAK",
-                            &f.name,
-                            a.span,
-                            "cannot emit Secret value into Out buffer".into(),
-                            vec![],
-                        );
-                    }
-                }
-                builtin_ty
-            }
-            "Console" | "AuditLog" if op.is_some() => {
-                for (a, aty) in args.iter().zip(found) {
-                    if aty.is_secret() {
-                        self.error(
-                                    "INFO_FLOW_SECRET_LEAK",
-                                    &f.name,
-                                    a.span,
-                                    format!(
-                                        "information-flow policy violation: cannot emit Secret value ({}) to sink '{}.{}'",
-                                        aty.display(),
-                                        receiver,
-                                        method
-                                    ),
-                                    vec![
-                                        "remove secret field from log/console call".into(),
-                                        "or wrap with `audit declassify(...)` if explicitly audited".into(),
-                                    ],
-                                );
-                    }
-                    if receiver == "AuditLog" && aty.is_tainted() {
-                        self.error(
-                            "INFO_FLOW_TAINTED_SINK",
-                            &f.name,
-                            a.span,
-                            format!(
-                                "cannot write Tainted value ({}) to AuditLog without sanitize(...)",
-                                aty.display()
-                            ),
-                            vec!["wrap untrusted input with `sanitize(...)`".into()],
-                        );
-                    }
-                }
-
-                builtin_ty
-            }
+            "Str" if !self.in_contract => self.types.text_result(builtin_ty, &found),
             "Range" if method == "new" && args.len() == 2 => {
                 let [start, end] = [&args[0].expr, &args[1].expr];
                 pipeline_ty(&self.check_range(start, end, f, active_tier, env, in_contract))
@@ -441,7 +398,7 @@ impl Checker<'_> {
                                 );
                     }
                     if self.is_string(&vinfo.ty) {
-                        return self.check_str_method(method, args, f, *span);
+                        return self.check_str_method(&vinfo.ty, method, args, f, *span);
                     }
 
                     if let TypeExpr::Named(n) = &vinfo.ty {
@@ -468,7 +425,7 @@ impl Checker<'_> {
                         }
                         if vec_elem_ty(n).is_some() {
                             let vector = Expr::Var(other.to_string(), *span);
-                            self.check_vec_args(
+                            let gets = self.check_vec_args(
                                 (&vector, n),
                                 method,
                                 args,
@@ -477,10 +434,10 @@ impl Checker<'_> {
                                 env,
                                 in_contract,
                             );
-                            return self.container_method_ty(n, method, &f.name, *span);
+                            return self.container_method_ty((n, &gets), method, &f.name, *span);
                         }
                         if let Some((k, v)) = parse_map_kv_tys(n) {
-                            self.check_map_args(
+                            let gets = self.check_map_args(
                                 method,
                                 args,
                                 (&k, &v),
@@ -489,7 +446,7 @@ impl Checker<'_> {
                                 env,
                                 in_contract,
                             );
-                            return self.container_method_ty(n, method, &f.name, *span);
+                            return self.container_method_ty((n, &gets), method, &f.name, *span);
                         }
                         if n == "Tensor" || n == "StrBuf" || parse_channel_elem_ty(n).is_some() {
                             if let (Some(elem), "send", [arg]) =
@@ -507,7 +464,7 @@ impl Checker<'_> {
                             } else if let Some(op) = builtins::lookup(n, method, false) {
                                 self.check_op_args(op, args, f, active_tier, env, in_contract);
                             }
-                            return self.container_method_ty(n, method, &f.name, *span);
+                            return self.container_method_ty((n, &[]), method, &f.name, *span);
                         }
                     }
                     // Trait-bounded generic type parameter method call (`fn f<T: Area>(x: T) { x.area() }`)
@@ -607,82 +564,11 @@ impl Checker<'_> {
                             .get(&(tname.clone(), method.clone()))
                             .cloned()
                         {
-                            let has_self = mf.params.first().is_some_and(|p| p.name == "self");
-                            if !has_self {
-                                self.error(
-                                            "STATIC_METHOD_ON_INSTANCE",
-                                            &f.name,
-                                            *span,
-                                            format!(
-                                                "method '{}.{}' does not take `self` and must be called on type '{}'",
-                                                tname, method, tname
-                                            ),
-                                            vec![format!("call `{}.{}(...)` instead", tname, method)],
-                                        );
-                            } else if let Some(self_param) = mf.params.first() {
-                                if self_param.mode == ParamMode::Mut {
-                                    let receiver = Expr::Var(other.to_string(), *span);
-                                    let call = format!("{tname}.{method}");
-                                    let method = (&receiver, call.as_str());
-                                    self.check_receiver_overlap(method, args, f, active_tier, env);
-                                    self.note_change(vinfo.binding_id, other);
-                                }
-                                if self_param.mode == ParamMode::Mut && !vinfo.mutable {
-                                    self.error(
-                                                "IMMUTABLE_MUTATION",
-                                                &f.name,
-                                                *span,
-                                                format!(
-                                                    "cannot call `mut self` method '{}.{}' on immutable binding '{}'",
-                                                    tname, method, other
-                                                ),
-                                                vec![format!("declare `mut {}`", other)],
-                                            );
-                                }
-                                if self_param.mode == ParamMode::Take {
-                                    if !self.is_owned(&vinfo)
-                                        && self.is_owned_heap_handle_ty(&vinfo.ty)
-                                    {
-                                        self.error(
-                                                    "MVS_MOVE_FROM_BORROW",
-                                                    &f.name,
-                                                    *span,
-                                                    format!(
-                                                        "cannot call `take self` method '{}.{}' on borrowed '{}'",
-                                                        tname, method, other
-                                                    ),
-                                                    vec![],
-                                                );
-                                    }
-                                    self.mark_var_moved(env, other, span.line);
-                                }
-                            }
-                            let expected_params = if has_self {
-                                &mf.params[1..]
-                            } else {
-                                &mf.params[..]
-                            };
-                            if mf.origin_module.as_deref() == Some("<stdlib>/std_result")
-                                && mf.name == "unwrap_or"
-                                && self.is_owned_heap_handle_ty(&mf.ret_ty)
-                            {
-                                self.error(
-                                    "DROP_ALIAS",
-                                    &f.name,
-                                    *span,
-                                    format!(
-                                        "cannot move owned handle ({}) out of `{}` via `unwrap_or`; match and borrow the inner value instead",
-                                        mf.ret_ty.display(),
-                                        tname
-                                    ),
-                                    vec![],
-                                );
-                            }
-                            let cname = format!("{}.{}", tname, method);
-                            return self.check_callable_invocation(
-                                &cname,
-                                &mf,
-                                expected_params,
+                            let receiver = Expr::Var(other.to_string(), *span);
+                            let receiver = (&receiver, &vinfo.ty);
+                            return self.check_own_method(
+                                (tname, &mf),
+                                receiver,
                                 args,
                                 *span,
                                 f,
@@ -703,6 +589,7 @@ impl Checker<'_> {
                         return self.check_callable_invocation(
                             &cname,
                             &mf,
+                            None,
                             &mf.params,
                             args,
                             *span,
@@ -731,6 +618,7 @@ impl Checker<'_> {
                                 vec![],
                             );
                         }
+                        let mut operands = Vec::new();
                         for (arg, param) in args.iter().zip(op.params.iter()) {
                             let aty = self.check_expr(
                                 &arg.expr,
@@ -740,6 +628,7 @@ impl Checker<'_> {
                                 Some(&param.ty),
                                 in_contract,
                             );
+                            operands.push(self.lend_operand(arg, &aty, f, env));
                             if !self.type_assignable(&aty, &param.ty) {
                                 self.error(
                                     "TYPE_MISMATCH",
@@ -757,6 +646,7 @@ impl Checker<'_> {
                                 );
                             }
                         }
+                        self.check_operands_stay(&operands, f);
                         op.ret_ty.clone()
                     } else {
                         self.error(
@@ -768,87 +658,17 @@ impl Checker<'_> {
                         );
                         TypeExpr::Unit
                     }
-                } else if self.tables.contains_key(other) {
-                    let Some(op) = builtins::lookup(builtins::TABLE, method, false) else {
-                        self.error(
-                            "UNKNOWN_METHOD",
-                            &f.name,
-                            *span,
-                            format!("{other} has no method '{method}'"),
-                            builtins::suggest(builtins::TABLE, method, false),
-                        );
-                        return TypeExpr::Unit;
-                    };
-                    self.check_op(op, args.len(), self.tables[other].fields.len(), f, *span);
-                    self.check_effect_and_tier_for_table(other, f, active_tier, *span);
-                    self.check_contract_table_call(other, method, f, *span);
-                    self.check_column_write(other, method, args, f, *span);
-                    for (aidx, a) in args.iter().enumerate() {
-                        if op.params.get(aidx) == Some(&"Column") {
-                            if let Expr::Var(col_name, cspan) = &a.expr {
-                                let _ = self.lookup_table_field(other, col_name, &f.name, *cspan);
-                                continue;
-                            }
-                        }
-
-                        if op.params.get(aidx) == Some(&"GpuFn") {
-                            if let Expr::Var(gpu_fn_name, gspan) = &a.expr {
-                                if let Some(gfn) = self.fns.get(gpu_fn_name).copied() {
-                                    if gfn.tier != Tier::Gpu {
-                                        self.error(
-                                            "GPU_FN_REQUIRED",
-                                            &f.name,
-                                            *gspan,
-                                            format!(
-                                                "gpu_apply requires a `@gpu fn`, but '{}' is {}",
-                                                gpu_fn_name,
-                                                gfn.tier.as_str()
-                                            ),
-                                            vec![format!("annotate `{}` with `@gpu`", gpu_fn_name)],
-                                        );
-                                    }
-                                    if !gfn.uses.is_empty() {
-                                        self.error(
-                                                    "GPU_FN_IMPURE",
-                                                    &f.name,
-                                                    *gspan,
-                                                    format!(
-                                                        "@gpu fn '{}' must be pure (cannot declare `uses {{ ... }}`)",
-                                                        gpu_fn_name
-                                                    ),
-                                                    vec!["remove side effects from @gpu kernel function".into()],
-                                                );
-                                    }
-                                } else {
-                                    self.error(
-                                        "UNKNOWN_FUNCTION",
-                                        &f.name,
-                                        *gspan,
-                                        format!("undefined @gpu function '{}'", gpu_fn_name),
-                                        vec![],
-                                    );
-                                }
-                                continue;
-                            }
-                        }
-                        let aty = self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        self.keep_value(&a.expr, &aty, f, env, in_contract);
-                        if aty.is_tainted() {
-                            self.error(
-                                "INFO_FLOW_TAINTED_SINK",
-                                &f.name,
-                                a.span,
-                                format!(
-                                    "cannot pass Tainted value ({}) into table '{}.{}'",
-                                    aty.display(),
-                                    other,
-                                    method
-                                ),
-                                vec!["sanitize untrusted input first".into()],
-                            );
-                        }
-                    }
-                    op.result(other)
+                } else if let Some(def) = self.tables.get(other).cloned() {
+                    self.check_table_call(
+                        &def,
+                        method,
+                        args,
+                        *span,
+                        f,
+                        active_tier,
+                        env,
+                        in_contract,
+                    )
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -916,15 +736,45 @@ impl Checker<'_> {
                 return ret;
             }
         }
-        let method = &method.to_string();
-        let span = &span;
         let rty = if is_pipeline_method(method) {
             self.check_expr_or_pipeline(receiver, f, active_tier, env, None, in_contract)
         } else {
             self.check_expr(receiver, f, active_tier, env, None, in_contract)
         };
+        let held = (!self.takes_self(&rty, method))
+            .then(|| self.operand(receiver, &rty, ParamMode::Read, env));
+        let receiver = (receiver, rty);
+        let ty = self.check_method_of(
+            receiver,
+            method,
+            args,
+            span,
+            f,
+            active_tier,
+            env,
+            in_contract,
+        );
+        self.check_operands_stay(held.as_slice(), f);
+        ty
+    }
+
+    /// Checks `method` on `receiver`, which was checked and has the type `rty`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_of(
+        &mut self,
+        (receiver, rty): (&Expr, TypeExpr),
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) -> TypeExpr {
+        let method = &method.to_string();
+        let span = &span;
         if self.is_string(&rty) {
-            return self.check_str_method(method, args, f, *span);
+            return self.check_str_method(&rty, method, args, f, *span);
         }
         let resolved_rty = self.resolve_alias(&rty).clone();
         if let Some(elem) = pipeline_elem_ty(&resolved_rty) {
@@ -987,12 +837,14 @@ impl Checker<'_> {
 
             if vec_elem_ty(n).is_some() {
                 let vec = (receiver, n.as_str());
-                self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
-                return self.container_method_ty(n, method, &f.name, *span);
+                let gets = self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
+                return self.container_method_ty((n, &gets), method, &f.name, *span);
             }
             if let Some((kty, vty)) = parse_map_kv_tys(n) {
-                self.check_map_args(method, args, (&kty, &vty), f, active_tier, env, in_contract);
-                return self.container_method_ty(n, method, &f.name, *span);
+                let types = (&kty, &vty);
+                let gets =
+                    self.check_map_args(method, args, types, f, active_tier, env, in_contract);
+                return self.container_method_ty((n, &gets), method, &f.name, *span);
             }
             if parse_channel_elem_ty(n).is_some() || n == "Tensor" || n == "StrBuf" {
                 if let (Some(elem_ty), "send", [a]) =
@@ -1003,7 +855,7 @@ impl Checker<'_> {
                 } else if let Some(op) = builtins::lookup(n, method, false) {
                     self.check_op_args(op, args, f, active_tier, env, in_contract);
                 }
-                return self.container_method_ty(n, method, &f.name, *span);
+                return self.container_method_ty((n, &[]), method, &f.name, *span);
             }
         }
         let receiver_named = match &resolved_rty {
@@ -1016,67 +868,9 @@ impl Checker<'_> {
                 .get(&(tname.clone(), method.clone()))
                 .cloned()
             {
-                let has_self = mf.params.first().is_some_and(|p| p.name == "self");
-                if !has_self {
-                    self.error(
-                        "STATIC_METHOD_ON_INSTANCE",
-                        &f.name,
-                        *span,
-                        format!(
-                            "method '{}.{}' does not take `self` and must be called on type '{}'",
-                            tname, method, tname
-                        ),
-                        vec![format!("call `{}.{}(...)` instead", tname, method)],
-                    );
-                } else if let Some(self_param) = mf.params.first() {
-                    if self_param.mode == ParamMode::Mut {
-                        let call = format!("{tname}.{method}");
-                        let method = (receiver, call.as_str());
-                        self.check_receiver_overlap(method, args, f, active_tier, env);
-                        self.check_part_change(root_var.as_deref(), receiver, &rty, f, env, *span);
-                    }
-                    if self_param.mode == ParamMode::Mut && !root_mut {
-                        self.error(
-                            "IMMUTABLE_MUTATION",
-                            &f.name,
-                            *span,
-                            format!(
-                                "cannot call `mut self` method '{}.{}' on immutable '{}'",
-                                tname, method, recv_label
-                            ),
-                            vec![format!("declare `mut {}`", recv_label)],
-                        );
-                    }
-                    if self_param.mode == ParamMode::Take {
-                        self.take_value(receiver, &resolved_rty, f, env, *span);
-                    }
-                }
-                let expected_params = if has_self {
-                    &mf.params[1..]
-                } else {
-                    &mf.params[..]
-                };
-                if mf.origin_module.as_deref() == Some("<stdlib>/std_result")
-                    && mf.name == "unwrap_or"
-                    && self.is_owned_heap_handle_ty(&mf.ret_ty)
-                {
-                    self.error(
-                        "DROP_ALIAS",
-                        &f.name,
-                        *span,
-                        format!(
-                            "cannot move owned handle ({}) out of `{}` via `unwrap_or`; match and borrow the inner value instead",
-                            mf.ret_ty.display(),
-                            tname
-                        ),
-                        vec![],
-                    );
-                }
-                let cname = format!("{}.{}", tname, method);
-                return self.check_callable_invocation(
-                    &cname,
-                    &mf,
-                    expected_params,
+                return self.check_own_method(
+                    (tname, &mf),
+                    (receiver, &rty),
                     args,
                     *span,
                     f,
@@ -1101,6 +895,83 @@ impl Checker<'_> {
             vec![],
         );
         TypeExpr::Unit
+    }
+
+    /// Checks the call of `callee`, a method that the program defines for the type `owner`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_own_method(
+        &mut self,
+        (owner, callee): (&str, &FnDef),
+        (receiver, receiver_ty): (&Expr, &TypeExpr),
+        args: &[CallArg],
+        span: Span,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) -> TypeExpr {
+        let method = &callee.name;
+        let name = format!("{owner}.{method}");
+        let root = expr_root_var(receiver);
+        let this = callee.params.first().filter(|param| param.name == "self");
+        match this.map(|param| &param.mode) {
+            None => self.error(
+                "STATIC_METHOD_ON_INSTANCE",
+                &f.name,
+                span,
+                format!(
+                    "method '{name}' does not take `self` and must be called on type '{owner}'"
+                ),
+                vec![format!("call `{name}(...)` instead")],
+            ),
+            Some(ParamMode::Read) => {}
+            Some(ParamMode::Mut) => {
+                self.check_part_change(root.as_deref(), receiver, receiver_ty, f, env, span);
+                let var = root.as_ref().and_then(|root| Some((root, env.get(root)?)));
+                if let Some((root, _)) = var.filter(|(_, var)| !var.mutable) {
+                    self.error(
+                        "IMMUTABLE_MUTATION",
+                        &f.name,
+                        span,
+                        format!("cannot call `mut self` method '{name}' on immutable '{root}'"),
+                        vec![format!("declare `mut {root}`")],
+                    );
+                }
+            }
+            Some(ParamMode::Take) => {
+                let goes = Goes::To("into a method with `take self`");
+                self.take_operand(receiver, receiver_ty, goes, f, env);
+            }
+        }
+        if callee.origin_module.as_deref() == Some("<stdlib>/std_result")
+            && callee.name == "unwrap_or"
+            && self.is_owned_heap_handle_ty(&callee.ret_ty)
+        {
+            self.error(
+                "DROP_ALIAS",
+                &f.name,
+                span,
+                format!(
+                    "cannot move owned handle ({}) out of `{owner}` via `unwrap_or`; match and borrow the inner value instead",
+                    callee.ret_ty.display(),
+                ),
+                vec![],
+            );
+        }
+        let mode = this.map_or(ParamMode::Read, |param| param.mode);
+        let operand = this.map(|_| self.operand(receiver, receiver_ty, mode, env));
+        self.check_callable_invocation(
+            &name,
+            callee,
+            operand.as_ref(),
+            &callee.params[usize::from(this.is_some())..],
+            args,
+            span,
+            f,
+            active_tier,
+            env,
+            in_contract,
+        )
     }
 
     /// Checks the message `a` that goes into `channel`, which owns it from then on.
@@ -1130,29 +1001,14 @@ impl Checker<'_> {
                 vec![],
             );
         }
-        let root = expr_root_var(&a.expr);
-        if !self.is_owned_heap_handle_ty(elem_ty) {
-            if let (ParamMode::Take, Some(vn)) = (a.mode, root) {
-                self.mark_var_moved(env, &vn, a.span.line);
-            }
+        let place = format!("into '{channel}'");
+        let goes = Goes::To(&place);
+        if a.mode == ParamMode::Take {
+            self.take_operand(&a.expr, elem_ty, goes, f, env);
             return;
         }
-        if !matches!(Self::peel_transparent_expr(&a.expr), Expr::Var(_, _))
-            && self.expr_may_borrow_handle(&a.expr, env)
-        {
-            self.error(
-                "MVS_MOVE_FROM_BORROW",
-                &f.name,
-                a.span,
-                format!("cannot transfer ownership of borrowed container element into '{channel}'"),
-                vec![],
-            );
-            return;
-        }
-        let Some(vn) = root else {
-            return;
-        };
-        if a.mode != ParamMode::Take {
+        let owner = self.owner(&a.expr, env);
+        if let (Owner::Variable(vn, _), true) = (owner, self.is_owned_heap_handle_ty(elem_ty)) {
             self.error(
                 "CONCURRENT_SEND_REQUIRES_TAKE",
                 &f.name,
@@ -1165,85 +1021,7 @@ impl Checker<'_> {
             );
             return;
         }
-        let not_owned = env.get(&vn).filter(|info| !self.is_owned(info));
-        if let Some(ty_disp) = not_owned.map(|info| info.ty.display()) {
-            self.error(
-                "MVS_MOVE_FROM_BORROW",
-                &f.name,
-                a.span,
-                format!(
-                    "cannot transfer ownership via `take {vn}` into '{channel}' because '{vn}' is borrowed"
-                ),
-                vec![format!("accept parameter as `take {vn}: {ty_disp}`")],
-            );
-        } else {
-            self.mark_var_moved(env, &vn, a.span.line);
-        }
-    }
-
-    /// Refuses an operation that writes a number to each row of a column without a check, if the
-    /// type of the column has a condition or is not a single value.
-    fn check_column_write(
-        &mut self,
-        table: &str,
-        method: &str,
-        args: &[CallArg],
-        f: &FnDef,
-        span: Span,
-    ) {
-        let column = match (method, args.first().map(|a| &a.expr)) {
-            ("fill_seq", _) => None,
-            (
-                "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" | "gpu_apply2",
-                Some(Expr::Var(column, _)),
-            ) => Some(column),
-            _ => return,
-        };
-        let written = self.tables[table]
-            .fields
-            .iter()
-            .filter(|field| column.is_none_or(|column| *column == field.name));
-        let Some((name, ty)) = written
-            .filter(|field| !self.takes_any_number(&field.ty))
-            .map(|field| (field.name.clone(), field.ty.display()))
-            .next()
-        else {
-            return;
-        };
-        let (rows, write) = match column {
-            Some(_) => (
-                format!("{table}.len()"),
-                format!("{table}[i].{name} = value"),
-            ),
-            None => ("rows".into(), format!("{table}.insert(..)")),
-        };
-        self.error(
-            "UNCHECKED_COLUMN_WRITE",
-            &f.name,
-            span,
-            format!(
-                "'{table}.{method}' writes to column '{name}' without a check that the value is right for {ty}"
-            ),
-            vec![format!(
-                "write each row in a loop: `let mut i = 0; while i < {rows} {{ {write}; i += 1; }}`"
-            )],
-        );
-    }
-
-    fn takes_any_number(&self, ty: &TypeExpr) -> bool {
-        let mut ty = unlabelled(ty);
-        // A cycle of names is an error of its own.
-        for _ in 0..=self.type_aliases.len() {
-            let TypeExpr::Named(name) = &ty else { break };
-            let Some(alias) = self.type_aliases.get(name) else {
-                return matches!(name.as_str(), "u8" | "u16" | "u32" | "i32" | "f32");
-            };
-            if !matches!(alias.predicate, Expr::BoolLit(true, _)) {
-                return false;
-            }
-            ty = unlabelled(&alias.base_ty);
-        }
-        !matches!(ty, TypeExpr::Typestate(..) | TypeExpr::Union(_))
+        self.check_gives(&a.expr, elem_ty, goes, f, env);
     }
 }
 

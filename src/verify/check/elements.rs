@@ -25,7 +25,7 @@ impl Checker<'_> {
             Expr::Var(name, _) => Some(name),
             _ => None,
         };
-        if self.expr_may_borrow_handle(e, env) {
+        if self.is_borrowed(e, env) {
             let what = match var {
                 Some(name) => format!("'{name}' ({ty}), which is only borrowed here"),
                 None => format!("a {ty} that another value owns"),

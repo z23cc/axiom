@@ -178,7 +178,7 @@ impl<'a> Interpreter<'a> {
             Expr::Comptime { expr: inner, .. } => self.eval_own_body(inner, env),
             Expr::Try { expr: inner, .. } => self.eval_try(inner, env),
             Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env),
-            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, None, env),
+            Expr::VecLit { elems, ty, .. } => self.eval_vec_lit(elems, ty.as_ref(), env),
         }
     }
 
@@ -403,8 +403,7 @@ impl<'a> Interpreter<'a> {
             vals.push(self.eval_expr(el, env)?);
         }
         let elem = ty.and_then(|ty| match self.types.resolve(ty) {
-            // The bare name does not say what the vector holds.
-            TypeExpr::Named(name) if name != "Vec" => Elem::of(&self.types, name),
+            TypeExpr::Named(name) => Elem::of(&self.types, name),
             _ => None,
         });
         let vec = match elem {

@@ -31,13 +31,8 @@ impl Checker<'_> {
             return;
         }
         let roots = self.roots(lhs, env);
-        let changed = roots.iter().find(|root| {
-            let same = |var: usize| self.moves.shared.others(var).any(|other| other == root.var);
-            self.changes[changes..]
-                .iter()
-                .any(|&var| var == root.var || same(var))
-        });
-        if let Some(name) = changed.map(|root| root.name.clone()) {
+        let changed = (roots.into_iter()).find(|root| self.changed_since(changes, root.var));
+        if let Some(name) = changed.map(|root| root.name) {
             self.error(
                 "MVS_ALIASING_VIOLATION",
                 &f.name,
@@ -86,10 +81,13 @@ impl Checker<'_> {
     }
 
     /// The enum or typestate that a value of type `ty` belongs to, in whatever state it is.
-    fn enum_of<'t>(&self, ty: &'t TypeExpr) -> Option<&'t str> {
+    pub(super) fn enum_of<'t>(&self, ty: &'t TypeExpr) -> Option<&'t str> {
         match ty {
             TypeExpr::Typestate(name, _) => Some(name),
-            TypeExpr::Named(name) => self.typestates.contains_key(name).then_some(name),
+            TypeExpr::Named(name) => {
+                let is_enum = self.typestates.contains_key(base_name(name));
+                is_enum.then_some(name)
+            }
             TypeExpr::Union(alts) => {
                 let name = self.enum_of(alts.first()?)?;
                 let same = alts.iter().all(|alt| self.enum_of(alt) == Some(name));

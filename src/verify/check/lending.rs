@@ -94,7 +94,7 @@ impl Checker<'_> {
                     bound_names(&arm.pattern, &mut names);
                     let mut locals = locals.clone();
                     locals.extend(names.into_iter().map(|name| (name, matched.clone())));
-                    self.roots_in(&arm.body, env, &locals)
+                    self.branch_roots(&arm.body, env, &locals)
                 };
                 arms.iter().flat_map(of_arm).collect()
             }
@@ -138,7 +138,25 @@ impl Checker<'_> {
                 locals.insert(name.clone(), roots);
             }
         }
-        self.roots_in(tail, env, &locals)
+        self.branch_roots(tail, env, &locals)
+    }
+
+    /// The roots of the `value` of a branch, which moves a variable that owns memory.
+    fn branch_roots(
+        &self,
+        value: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        locals: &Locals,
+    ) -> Vec<Root> {
+        match Self::peel_transparent_expr(value) {
+            Expr::Var(name, _)
+                if !locals.contains_key(name)
+                    && (env.get(name)).is_some_and(|v| self.is_owned_heap_handle_ty(&v.ty)) =>
+            {
+                Vec::new()
+            }
+            _ => self.roots_in(value, env, locals),
+        }
     }
 
     fn result_ty(&self, container: &TypeExpr, method: &str) -> Option<TypeExpr> {
@@ -149,7 +167,7 @@ impl Checker<'_> {
     }
 
     /// The type of a variable, or of a part of it, if `e` names one.
-    fn place_ty(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> Option<TypeExpr> {
+    pub(super) fn place_ty(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> Option<TypeExpr> {
         match Self::peel_transparent_expr(e) {
             Expr::Var(name, _) => Some(env.get(name)?.ty.clone()),
             Expr::FieldAccess { expr, field, .. } => {
@@ -172,12 +190,16 @@ impl Checker<'_> {
     }
 
     /// Whether `method` of a container of type `ty` gives an element that stays in it.
-    fn gives_element(&self, ty: Option<&TypeExpr>, method: &str) -> bool {
+    pub(super) fn gives_element(&self, ty: Option<&TypeExpr>, method: &str) -> bool {
         match ty.map(|ty| self.resolve_alias(ty)) {
+            Some(TypeExpr::Secret(_, ty) | TypeExpr::Tainted(ty)) => {
+                self.gives_element(Some(ty), method)
+            }
             Some(map @ TypeExpr::Named(owner)) => {
                 let op = builtins::lookup(owner, method, false);
                 op.is_some_and(|op| match op.ret {
-                    "T" | "V" => !op.mutates,
+                    // A channel gives away what it had.
+                    "T" | "V" => !op.mutates && op.owner != "Channel",
                     // The vector is a new one, but not what it has from the map.
                     "Vec<V>" => container_elem_ty(map).is_some_and(|ty| self.shares_storage(&ty)),
                     _ => false,
@@ -286,46 +308,6 @@ impl Checker<'_> {
                 }
             }
             None => self.check_borrowed_change(part, ty, f, env, span),
-        }
-    }
-
-    /// Refuses an argument of a `mut self` method that is a part of its receiver.
-    pub(super) fn check_receiver_overlap(
-        &mut self,
-        (receiver, method): (&Expr, &str),
-        args: &[CallArg],
-        f: &FnDef,
-        active_tier: Tier,
-        env: &BTreeMap<String, VarInfo>,
-    ) {
-        let receivers = self.roots(receiver, env);
-        for arg in args {
-            let roots = self.roots(&arg.expr, env);
-            let same = roots
-                .iter()
-                .find(|root| receivers.iter().any(|other| other.var == root.var));
-            let Some(root) = same else {
-                continue;
-            };
-            let moves = self.moves.clone();
-            let in_contract = self.in_contract;
-            let (ty, _) = self.quietly(|checker| {
-                let env = &mut env.clone();
-                checker.check_expr(&arg.expr, f, active_tier, env, None, in_contract)
-            });
-            self.moves = moves;
-            if self.shares_storage(&ty) {
-                self.error(
-                    "MVS_ALIASING_VIOLATION",
-                    &f.name,
-                    arg.span,
-                    format!(
-                        "mutable aliasing violation: '{}' is borrowed both mutably and immutably in call to '{method}'",
-                        root.name
-                    ),
-                    vec!["pass a copy, or a value from before the call".into()],
-                );
-            }
         }
     }
 }

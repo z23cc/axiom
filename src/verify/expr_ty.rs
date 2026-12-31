@@ -4,13 +4,15 @@
 //! known. A pass must not read that as `u64`: an `i64` typed as `u64` still compiles, and then
 //! divides, compares and shifts as unsigned.
 
-use super::check::{parse_dropped_elem_ty, parse_map_kv_tys};
+use super::check::{parse_channel_elem_ty, parse_dropped_elem_ty, parse_map_kv_tys};
 use crate::ast::*;
 use crate::opt::generic_types::{
     generic_instance, parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod labels;
 
 /// What the code around an expression says about a name: `None` if it is not a variable, and
 /// `Some(None)` if it is a variable of unknown type.
@@ -410,10 +412,68 @@ impl DeclaredTypes {
         self.externs.get(name)
     }
 
-    /// The types of the parameters of the closure that `callee` takes as argument `nth`.
-    pub(crate) fn closure_params(&self, callee: &str, nth: usize) -> Option<Vec<TypeExpr>> {
-        let param = self.fns.get(callee)?.params.get(nth)?;
-        Some(param.fn_signature()?.0)
+    /// The type of the parameter that takes argument `nth` of a call of `callee`, a function or a
+    /// variable that holds one.
+    pub(crate) fn param_ty(
+        &self,
+        callee: &str,
+        nth: usize,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Option<TypeExpr> {
+        let var = outer(callee);
+        if hides_fn(&var) {
+            return self.resolve(&var??).fn_signature()?.0.into_iter().nth(nth);
+        }
+        self.fns.get(callee)?.params.get(nth).cloned()
+    }
+
+    /// The type of the parameter that takes argument `nth` of `method`, which `owner` has. An effect
+    /// is the owner of its operations, and a table of its methods.
+    pub(crate) fn method_param(
+        &self,
+        owner: &TypeExpr,
+        method: &str,
+        nth: usize,
+    ) -> Option<TypeExpr> {
+        let name = match self.resolve(owner) {
+            TypeExpr::Named(name) => name,
+            TypeExpr::Typestate(name, arg) => {
+                let sig = self.method_sig(name, method);
+                let sig = sig.or_else(|| self.method_sig(&format!("{name}<{arg}>"), method));
+                return sig?.params.into_iter().nth(nth);
+            }
+            _ => return None,
+        };
+        if let Some(elem) = vec_elem_ty(name) {
+            return (vec_elem_arg(method) == Some(nth)).then_some(elem);
+        }
+        if let Some((_, value)) = parse_map_kv_tys(name) {
+            return matches!((method, nth), ("set" | "get_or", 1)).then_some(value);
+        }
+        if let Some(message) = parse_channel_elem_ty(name) {
+            return ((method, nth) == ("send", 0)).then_some(message);
+        }
+        if let Some(op) = self.effect_op(name, method) {
+            return Some(op.params.get(nth)?.ty.clone());
+        }
+        if self.tables.contains(name) && method == "insert" {
+            return Some(self.fields.get(name)?.1.get(nth)?.ty.clone());
+        }
+        self.method_sig(name, method)?.params.into_iter().nth(nth)
+    }
+
+    /// The type of the place that `target` names.
+    pub(crate) fn target_ty(
+        &self,
+        target: &LValue,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Option<TypeExpr> {
+        match target {
+            LValue::Var(name, _) => outer(name)?,
+            LValue::Field { base, field, .. } => self.member(&outer(base)??, field),
+            LValue::TableField { table, field, .. } => self.field(table, field).cloned(),
+            LValue::Index { base, .. } => container_elem_ty(self.resolve(&outer(base)??)),
+        }
     }
 
     /// What each argument of `call` gets, if it is a function.
@@ -484,22 +544,18 @@ impl DeclaredTypes {
 
     /// The type of a vector literal with a first element of type `elem`.
     fn literal_ty(&self, elem: &TypeExpr) -> TypeExpr {
-        let name = match elem {
-            TypeExpr::Typestate(name, _) => name.clone(),
-            elem => elem.display(),
+        let is_variant = |name: &str, variant: &str| {
+            instance(&self.variants, name)
+                .is_some_and(|(variants, _)| variants.iter().any(|v| v.name == variant))
         };
-        TypeExpr::Named(match self.resolve(elem) {
-            TypeExpr::F64 => "Vec<f64>".into(),
-            TypeExpr::Str => "Vec<str>".into(),
-            TypeExpr::Named(_) | TypeExpr::Typestate(..)
-                if is_closure_param(elem)
-                    || instance(&self.variants, &name).is_some()
-                    || instance(&self.fields, &name).is_some() && !self.tables.contains(&name) =>
-            {
-                format!("Vec<{name}>")
+        let mut elem = elem;
+        while let TypeExpr::Named(name) = elem {
+            match self.aliases.target(name) {
+                Some(target) => elem = target,
+                None => break,
             }
-            _ => "Vec".into(),
-        })
+        }
+        literal_ty(elem, is_variant)
     }
 
     pub(crate) fn is_i64(&self, ty: &TypeExpr) -> bool {
@@ -609,7 +665,7 @@ impl DeclaredTypes {
     }
 
     /// The type of `name` in a value of type `owner`.
-    fn member(&self, owner: &TypeExpr, name: &str) -> Option<TypeExpr> {
+    pub(crate) fn member(&self, owner: &TypeExpr, name: &str) -> Option<TypeExpr> {
         let of_struct = |owner: &str| {
             let (fields, subst) = instance(&self.fields, owner)?;
             Some(subst_type_expr(field_ty(fields, name)?, &subst))
@@ -631,17 +687,10 @@ impl DeclaredTypes {
 
     /// What a method of `owner`, a type name, returns.
     fn method(&self, owner: &str, method: &str, args: &mut ArgTys) -> Option<TypeExpr> {
-        self.find_method(owner, method, |sig| self.returned(sig, args))
+        self.returned(&self.method_sig(owner, method)?, args)
     }
 
-    /// The first answer of `get` for a method of `owner` with this name. The arguments of `owner`
-    /// are in the signature that `get` gets.
-    fn find_method<R>(
-        &self,
-        owner: &str,
-        method: &str,
-        mut get: impl FnMut(&Signature) -> Option<R>,
-    ) -> Option<R> {
+    fn method_sig(&self, owner: &str, method: &str) -> Option<Signature> {
         let (base, owner_args) = match parse_generic_inst_str(owner) {
             Some((base, args)) => (base, args),
             None => (owner.to_string(), Vec::new()),
@@ -659,7 +708,7 @@ impl DeclaredTypes {
                     (subst_type_expr(&m.target, &subst) == subst_type_expr(&owner, &subst))
                         .then_some(())?;
                 }
-                get(&m.sig.with(&subst))
+                Some(m.sig.with(&subst))
             })
     }
 
@@ -688,7 +737,7 @@ impl DeclaredTypes {
         for tp in &sig.type_params {
             subst.entry(tp.clone()).or_insert(TypeExpr::U64);
         }
-        Some(subst_type_expr(&sig.ret, &subst))
+        Some(self.generic_result(&sig.ret, &subst))
     }
 
     /// `callbacks` for a call of `sig` with the arguments `args`.
@@ -998,14 +1047,13 @@ impl<'e> Typer<'_, 'e> {
                 _ => TypeExpr::I64,
             },
             Expr::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::Eq
-                | BinOp::Ne
-                | BinOp::Lt
-                | BinOp::Le
-                | BinOp::Gt
-                | BinOp::Ge
-                | BinOp::And
-                | BinOp::Or => TypeExpr::Bool,
+                BinOp::Eq | BinOp::Ne => {
+                    let sides = [self.expr(lhs), self.expr(rhs)];
+                    types.depends_on(TypeExpr::Bool, sides.iter().flatten())
+                }
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
+                    TypeExpr::Bool
+                }
                 BinOp::Add
                 | BinOp::Sub
                 | BinOp::Mul
@@ -1043,9 +1091,10 @@ impl<'e> Typer<'_, 'e> {
             },
             Expr::FieldAccess {
                 expr: base, field, ..
-            } => types.member(&self.expr(base)?, field)?,
-            Expr::TableIndex { table, .. } if !types.tables.contains(table) => {
-                container_elem_ty(types.resolve(&self.var(table)??))?
+            } => types.part(&self.expr(base)?, field)?,
+            Expr::TableIndex { table, key, .. } if !types.tables.contains(table) => {
+                let index = self.expr(key);
+                types.index_result(&self.var(table)??, index.as_ref())?
             }
             Expr::TableIndex { table, .. } => TypeExpr::Named(table.clone()),
             Expr::StructLit { name, fields, .. } => {
@@ -1113,7 +1162,7 @@ impl<'e> Typer<'_, 'e> {
             }
             Expr::FormatStr { parts, .. } => {
                 let tainted = parts.iter().any(|p| match p {
-                    FormatPart::Expr(e) => self.expr(e).is_some_and(|ty| ty.is_tainted()),
+                    FormatPart::Expr(e) => self.expr(e).is_some_and(|ty| types.has_tainted(&ty)),
                     FormatPart::Lit(_) => false,
                 });
                 if tainted {
@@ -1122,9 +1171,10 @@ impl<'e> Typer<'_, 'e> {
                     TypeExpr::Str
                 }
             }
-            Expr::VecLit { elems, .. } => match elems.first() {
-                None => TypeExpr::Named("Vec".into()),
-                Some(first) => types.literal_ty(&self.expr(first)?),
+            Expr::VecLit { elems, ty, .. } => match (ty, elems.first()) {
+                (Some(ty), _) => ty.clone(),
+                (None, None) => TypeExpr::Named("Vec".into()),
+                (None, Some(first)) => types.literal_ty(&self.expr(first)?),
             },
         })
     }
@@ -1217,7 +1267,8 @@ impl<'e> Typer<'_, 'e> {
         }
         let args = &mut |nth, gets| self.arg(args, nth, gets);
         let mut of_owner = |owner: &str| {
-            types.find_method(owner, method, |sig| Some(types.callbacks_of(sig, args)))
+            let sig = types.method_sig(owner, method)?;
+            Some(types.callbacks_of(&sig, args))
         };
         match &receiver {
             TypeExpr::Named(owner) => of_owner(owner),
@@ -1254,11 +1305,25 @@ impl<'e> Typer<'_, 'e> {
                 return self.pipeline_method(elem, method, args);
             }
         }
+        let resolved = types.resolve(&ty);
+        if let TypeExpr::Named(owner) = resolved {
+            if let Some(ret) = lowered_method_ty(owner, method) {
+                let gets: Vec<_> = args
+                    .first()
+                    .and_then(|a| self.expr(&a.expr))
+                    .into_iter()
+                    .collect();
+                return Some(types.container_result(ret, owner, method, &gets));
+            }
+        }
         let args = &mut |nth, gets| self.arg(args, nth, gets);
-        match types.resolve(&ty) {
-            TypeExpr::Str => container_method_ty("str", method),
-            TypeExpr::Named(owner) => lowered_method_ty(owner, method)
-                .or_else(|| types.method(owner, method, args))
+        match resolved {
+            TypeExpr::Str => {
+                let ret = container_method_ty("str", method)?;
+                Some(types.text_result(ret, std::slice::from_ref(&ty)))
+            }
+            TypeExpr::Named(owner) => types
+                .method(owner, method, args)
                 .or_else(|| types.bound_method(owner, method)),
             TypeExpr::Typestate(owner, arg) => types
                 .method(owner, method, args)
@@ -1333,10 +1398,18 @@ impl<'e> Typer<'_, 'e> {
             }));
         }
         if let Some(ty) = builtin_method_ty(receiver, method) {
-            return Some(ty);
+            if receiver != "Str" {
+                return Some(ty);
+            }
+            let gets: Vec<_> = args.iter().filter_map(|a| self.expr(&a.expr)).collect();
+            return Some(types.text_result(ty, &gets));
         }
         if let Some(ty) = self.var(receiver) {
             return self.method_call_on_ty(ty?, method, args);
+        }
+        if types.tables.contains(receiver) {
+            let ret = table_method_ty(receiver, method)?;
+            return Some(types.table_result(ret, receiver, method, args));
         }
         let args = &mut |nth, gets| self.arg(args, nth, gets);
         if let Some(ty) = types.method(receiver, method, args) {
@@ -1344,9 +1417,6 @@ impl<'e> Typer<'_, 'e> {
         }
         if types.effects.contains_key(receiver) {
             return Some(types.effect_op(receiver, method)?.ret_ty.clone());
-        }
-        if types.tables.contains(receiver) {
-            return table_method_ty(receiver, method);
         }
         None
     }
@@ -1374,7 +1444,7 @@ impl<'e> Typer<'_, 'e> {
                 for (i, sub) in pats.iter().enumerate() {
                     let elem_ty = pat_ty
                         .as_ref()
-                        .and_then(|t| self.types.member(t, &format!("_{i}")));
+                        .and_then(|t| self.types.part(t, &format!("_{i}")));
                     self.push_pattern_bindings(sub, elem_ty, scrutinee);
                 }
             }
@@ -1385,8 +1455,12 @@ impl<'e> Typer<'_, 'e> {
             }
             Pattern::Bind(name) => self.locals.push((name, pat_ty)),
             _ => {
-                if let Some(bound) = self.bound(pattern, scrutinee) {
-                    self.locals.push(bound);
+                if let Some((name, ty)) = self.bound(pattern, scrutinee) {
+                    let ty = match (&pat_ty, ty) {
+                        (Some(whole), Some(ty)) => Some(self.types.part_of(whole, ty)),
+                        (_, ty) => ty,
+                    };
+                    self.locals.push((name, ty));
                 }
             }
         }
@@ -1536,6 +1610,19 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
     Some(loaded_ty(TypeExpr::parse(elem)))
 }
 
+/// The type of a vector literal in no place with a type. `first` is the type of its first element,
+/// behind its aliases, and `is_variant` says whether an enum of this name has this variant.
+pub(crate) fn literal_ty(
+    first: &TypeExpr,
+    is_variant: impl FnOnce(&str, &str) -> bool,
+) -> TypeExpr {
+    TypeExpr::Named(match first {
+        TypeExpr::U64 | TypeExpr::I64 => "Vec".into(),
+        TypeExpr::Typestate(name, variant) if is_variant(name, variant) => format!("Vec<{name}>"),
+        elem => format!("Vec<{}>", elem.display()),
+    })
+}
+
 /// The type of a value that comes out of a vector which keeps it as a `ty`.
 fn loaded_ty(ty: TypeExpr) -> TypeExpr {
     match ty {
@@ -1559,7 +1646,7 @@ pub(crate) fn vec_elem_arg(method: &str) -> Option<usize> {
 pub(crate) fn converts_to_elem(found: &TypeExpr, elem: &TypeExpr) -> bool {
     match elem {
         TypeExpr::U64 => matches!(found, TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_)),
-        TypeExpr::I64 => matches!(found, TypeExpr::U64),
+        TypeExpr::I64 => found == &TypeExpr::U64,
         TypeExpr::F64 => matches!(found, TypeExpr::U64 | TypeExpr::I64),
         _ => false,
     }

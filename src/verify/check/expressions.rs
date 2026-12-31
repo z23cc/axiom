@@ -1,20 +1,49 @@
 use super::*;
 
 mod calls;
+mod handlers;
+mod literals;
 mod methods;
+mod tables;
 use super::maps::KeyUse;
-use crate::verify::expr_ty::{container_elem_ty, container_method_ty, vec_elem_ty};
+use crate::verify::expr_ty::{container_elem_ty, container_method_ty, TryKind};
 
 impl Checker<'_> {
+    /// Refuses a value that has a secret in itself where everyone can see it. `goes` says how it
+    /// gets there.
+    fn refuse_secret(&mut self, ty: &TypeExpr, goes: &str, f: &FnDef, span: Span) -> bool {
+        let leaks = self.types.has_secret(ty);
+        if leaks {
+            let message = format!("a Secret value ({}) cannot go {goes}", ty.display());
+            let advice = vec![methods::DECLASSIFY.into()];
+            self.error("INFO_FLOW_SECRET_LEAK", &f.name, span, message, advice);
+        }
+        leaks
+    }
+
+    /// How to get a value without a label from one of type `ty`.
+    pub(super) fn unlabel_advice(&self, ty: &TypeExpr) -> Vec<String> {
+        match self.resolve_alias(ty) {
+            TypeExpr::Secret(..) => vec![methods::DECLASSIFY.into()],
+            TypeExpr::Tainted(_) => vec![methods::SANITIZE.into()],
+            _ => vec![],
+        }
+    }
+
+    /// What `method` of `container` returns for arguments of the types `gets`.
     pub(super) fn container_method_ty(
         &mut self,
-        container: &str,
+        (container, gets): (&str, &[TypeExpr]),
         method: &str,
         sym: &str,
         span: Span,
     ) -> TypeExpr {
-        container_method_ty(container, method)
-            .unwrap_or_else(|| self.unknown_method(container, method, sym, span))
+        match container_method_ty(container, method) {
+            None => self.unknown_method(container, method, sym, span),
+            // What a contract says does not get into the program.
+            Some(ret) if self.in_contract => ret,
+            Some(ret) => self.types.container_result(ret, container, method, gets),
+        }
     }
 
     pub(super) fn unknown_method(
@@ -34,6 +63,29 @@ impl Checker<'_> {
         let message = format!("{owner} has no method '{method}'");
         self.error("UNKNOWN_METHOD", sym, span, message, advice);
         TypeExpr::Unit
+    }
+
+    /// Checks that `op` can compute with values of the types `left` and `right`.
+    pub(super) fn check_arithmetic(
+        &mut self,
+        op: &str,
+        (left, right): (&TypeExpr, &TypeExpr),
+        f: &FnDef,
+        span: Span,
+    ) -> bool {
+        let [left, right] = [left, right].map(|ty| self.resolve_alias(ty));
+        let computes = |ty: &TypeExpr| {
+            ty.is_numeric()
+                || matches!(ty, TypeExpr::Named(n) if self.active_type_params.contains(n))
+        };
+        if computes(left) && computes(right) {
+            return true;
+        }
+        let (left, right) = (left.display(), right.display());
+        let message =
+            format!("arithmetic '{op}' requires numeric operands, found {left} and {right}");
+        self.error("TYPE_MISMATCH", &f.name, span, message, vec![]);
+        false
     }
 
     pub(super) fn check_expr_or_pipeline(
@@ -76,6 +128,7 @@ impl Checker<'_> {
                         vec![],
                     );
                 }
+                self.check_old(inner, f, env, *span);
                 self.check_expr(inner, f, active_tier, env, expected, in_contract)
             }
             Expr::Hole { name, span } => {
@@ -187,8 +240,6 @@ impl Checker<'_> {
                 let rty = self.resolve_alias(&raw_rty).clone();
                 let lhs_tp =
                     matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
-                let rhs_tp =
-                    matches!(&rty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 match op {
                     BinOp::Add
                     | BinOp::Sub
@@ -198,20 +249,7 @@ impl Checker<'_> {
                     | BinOp::WrapMul
                     | BinOp::Div
                     | BinOp::Mod => {
-                        if (!lty.is_numeric() && !lhs_tp) || (!rty.is_numeric() && !rhs_tp) {
-                            self.error(
-                                "TYPE_MISMATCH",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "arithmetic '{}' requires numeric operands, found {} and {}",
-                                    op.as_str(),
-                                    lty.display(),
-                                    rty.display()
-                                ),
-                                vec![],
-                            );
-                        }
+                        self.check_arithmetic(op.as_str(), (&lty, &rty), f, *span);
                         if lhs_tp {
                             lty
                         } else if lty == TypeExpr::F64 || rty == TypeExpr::F64 {
@@ -264,7 +302,10 @@ impl Checker<'_> {
                     }
                     BinOp::Eq | BinOp::Ne => {
                         self.check_equality((lhs, &lty), (rhs, &rty), changes, f, env, *span);
-                        TypeExpr::Bool
+                        if self.in_contract {
+                            return TypeExpr::Bool;
+                        }
+                        self.types.depends_on(TypeExpr::Bool, [&lty, &rty])
                     }
                     BinOp::And | BinOp::Or => {
                         if lty != TypeExpr::Bool || rty != TypeExpr::Bool {
@@ -294,20 +335,8 @@ impl Checker<'_> {
                 self.lookup_field_type(&bty, field, &f.name, &f.origin_module, *span)
             }
             Expr::TableIndex { table, key, span } => {
-                if self.tables.contains_key(table) {
-                    if !in_contract {
-                        self.check_effect_and_tier_for_table(table, f, active_tier, *span);
-                    }
-                    let _kty = self.check_expr(
-                        key,
-                        f,
-                        active_tier,
-                        env,
-                        Some(&TypeExpr::Key(table.clone())),
-                        in_contract,
-                    );
-                    TypeExpr::Named(table.clone())
-                } else if let Some(vinfo) = env.get(table).cloned() {
+                let is_table = self.tables.contains_key(table);
+                if let Some(vinfo) = env.get(table).filter(|_| !is_table).cloned() {
                     if vinfo.moved && !in_contract {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
@@ -324,9 +353,18 @@ impl Checker<'_> {
                             )],
                         );
                     }
+                    let container = Expr::Var(table.clone(), *span);
+                    let held = self.operand(&container, &vinfo.ty, ParamMode::Read, env);
                     let index = (key.as_ref(), KeyUse::LookedUp);
-                    self.check_index(index, Some(&vinfo.ty), f, active_tier, env, in_contract);
-                    container_elem_ty(&vinfo.ty).unwrap_or_else(|| {
+                    let found =
+                        self.check_index(index, Some(&vinfo.ty), f, active_tier, env, in_contract);
+                    self.check_operands_stay(&[held], f);
+                    let elem = if self.in_contract {
+                        container_elem_ty(&vinfo.ty)
+                    } else {
+                        self.types.index_result(&vinfo.ty, Some(&found))
+                    };
+                    elem.unwrap_or_else(|| {
                         self.error(
                             "TYPE_MISMATCH",
                             &f.name,
@@ -340,159 +378,12 @@ impl Checker<'_> {
                     if !in_contract {
                         self.check_effect_and_tier_for_table(table, f, active_tier, *span);
                     }
-                    let _kty = self.check_expr(
-                        key,
-                        f,
-                        active_tier,
-                        env,
-                        Some(&TypeExpr::Key(table.clone())),
-                        in_contract,
-                    );
+                    self.check_row_key(table, key, f, active_tier, env, in_contract);
                     TypeExpr::Named(table.clone())
                 }
             }
             Expr::StructLit { name, fields, span } => {
-                if let Some(sdef) = self.structs.get(name).cloned() {
-                    if !Self::same_module(&f.origin_module, &sdef.origin_module) {
-                        if let Some(pfd) = sdef.fields.iter().find(|fd| fd.is_priv) {
-                            self.error(
-                                "PRIVATE_FIELD_ACCESS",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot construct struct '{}' with private field '{}' outside its defining module",
-                                    name, pfd.name
-                                ),
-                                vec![format!(
-                                    "use a public constructor method on '{}'",
-                                    name
-                                )],
-                            );
-                        }
-                    }
-                    let mut seen_fields: BTreeSet<String> = BTreeSet::new();
-                    for (fname, fexpr) in fields {
-                        if !seen_fields.insert(fname.clone()) {
-                            self.error(
-                                "DUPLICATE_FIELD",
-                                &f.name,
-                                fexpr.span(),
-                                format!("duplicate field '{}' in struct literal '{}'", fname, name),
-                                vec![],
-                            );
-                        }
-                        if let Some(fd) = sdef.fields.iter().find(|x| &x.name == fname) {
-                            let vty = self.check_expr(
-                                fexpr,
-                                f,
-                                active_tier,
-                                env,
-                                Some(&fd.ty),
-                                in_contract,
-                            );
-                            if !self.type_assignable(&vty, &fd.ty) {
-                                self.error(
-                                    "TYPE_MISMATCH",
-                                    &f.name,
-                                    fexpr.span(),
-                                    format!(
-                                        "field '{}.{}' expects {}, found {}",
-                                        name,
-                                        fname,
-                                        fd.ty.display(),
-                                        vty.display()
-                                    ),
-                                    vec![],
-                                );
-                            }
-                            if !in_contract && self.is_owned_heap_handle_ty(&fd.ty) {
-                                match Self::peel_transparent_expr(fexpr) {
-                                    Expr::Var(vn, vspan) => {
-                                        if let Some(info) = env.get(vn).cloned() {
-                                            if !self.is_owned(&info) {
-                                                self.error(
-                                                    "MVS_MOVE_FROM_BORROW",
-                                                    &f.name,
-                                                    *vspan,
-                                                    format!(
-                                                        "cannot move borrowed value '{}' ({}) into struct field '{}.{}'",
-                                                        vn,
-                                                        info.ty.display(),
-                                                        name,
-                                                        fname
-                                                    ),
-                                                    vec![format!(
-                                                        "change parameter '{}' to `take {}: {}`",
-                                                        vn,
-                                                        vn,
-                                                        info.ty.display()
-                                                    )],
-                                                );
-                                            }
-                                        }
-                                        self.mark_var_moved(env, vn, vspan.line);
-                                    }
-                                    Expr::FieldAccess { .. } => {
-                                        self.error(
-                                            "DROP_ALIAS",
-                                            &f.name,
-                                            fexpr.span(),
-                                            format!(
-                                                "cannot move owned field out of struct into '{}.{}'",
-                                                name, fname
-                                            ),
-                                            vec![],
-                                        );
-                                    }
-                                    _ if self.expr_may_borrow_handle(fexpr, env) => {
-                                        self.error(
-                                            "MVS_MOVE_FROM_BORROW",
-                                            &f.name,
-                                            fexpr.span(),
-                                            format!(
-                                                "cannot move borrowed container element ({}) into struct field '{}.{}'",
-                                                fd.ty.display(),
-                                                name,
-                                                fname
-                                            ),
-                                            vec![],
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else {
-                            self.error(
-                                "UNKNOWN_FIELD",
-                                &f.name,
-                                *span,
-                                format!("struct '{}' has no field '{}'", name, fname),
-                                vec![],
-                            );
-                        }
-                    }
-                    for fd in &sdef.fields {
-                        if !seen_fields.contains(&fd.name) {
-                            self.error(
-                                "MISSING_FIELD",
-                                &f.name,
-                                *span,
-                                format!("missing field '{}' in struct literal '{}'", fd.name, name),
-                                vec![format!("provide `{}: ...`", fd.name)],
-                            );
-                        }
-                    }
-                    TypeExpr::Named(name.clone())
-                } else {
-                    self.error(
-                        "UNKNOWN_STRUCT",
-                        &f.name,
-                        *span,
-                        format!("undefined struct '{}'", name),
-                        vec![],
-                    );
-                    TypeExpr::Named(name.clone())
-                }
+                self.check_struct_lit(name, fields, *span, f, active_tier, env, in_contract)
             }
             Expr::VariantLit {
                 typestate,
@@ -500,133 +391,8 @@ impl Checker<'_> {
                 fields,
                 span,
             } => {
-                if let Some(ts) = self.typestates.get(typestate).cloned() {
-                    if let Some(vdef) = ts.variants.iter().find(|v| &v.name == variant) {
-                        for (fname, fexpr) in fields {
-                            if let Some(fd) = vdef.fields.iter().find(|x| &x.name == fname) {
-                                let vty = self.check_expr(
-                                    fexpr,
-                                    f,
-                                    active_tier,
-                                    env,
-                                    Some(&fd.ty),
-                                    in_contract,
-                                );
-                                if !self.type_assignable(&vty, &fd.ty) {
-                                    self.error(
-                                        "TYPE_MISMATCH",
-                                        &f.name,
-                                        fexpr.span(),
-                                        format!(
-                                            "variant '{}.{}' field '{}' expects {}, found {}",
-                                            typestate,
-                                            variant,
-                                            fname,
-                                            fd.ty.display(),
-                                            vty.display()
-                                        ),
-                                        vec![],
-                                    );
-                                }
-                                if self.is_owned_heap_handle_ty(&fd.ty)
-                                    || self.type_needs_drop(&fd.ty)
-                                {
-                                    let peeled = Self::peel_transparent_expr(fexpr);
-                                    match peeled {
-                                        Expr::Var(vn, vspan) => {
-                                            if let Some(info) = env.get(vn).cloned() {
-                                                if !self.is_owned(&info) {
-                                                    self.error(
-                                                        "MVS_MOVE_FROM_BORROW",
-                                                        &f.name,
-                                                        *vspan,
-                                                        format!(
-                                                            "cannot move borrowed handle '{}' ({}) into variant '{}.{}.{}'",
-                                                            vn,
-                                                            info.ty.display(),
-                                                            typestate,
-                                                            variant,
-                                                            fname
-                                                        ),
-                                                        vec![format!(
-                                                            "change parameter '{}' to `take {}: {}`",
-                                                            vn,
-                                                            vn,
-                                                            info.ty.display()
-                                                        )],
-                                                    );
-                                                }
-                                            }
-                                            self.mark_var_moved(env, vn, vspan.line);
-                                        }
-                                        Expr::FieldAccess { .. } => {
-                                            self.error(
-                                                "DROP_ALIAS",
-                                                &f.name,
-                                                fexpr.span(),
-                                                format!(
-                                                    "cannot move owned field out of struct into '{}.{}.{}'",
-                                                    typestate, variant, fname
-                                                ),
-                                                vec![],
-                                            );
-                                        }
-                                        _ if self.expr_may_borrow_handle(fexpr, env) => {
-                                            self.error(
-                                                "MVS_MOVE_FROM_BORROW",
-                                                &f.name,
-                                                fexpr.span(),
-                                                format!(
-                                                    "cannot move borrowed container element ({}) into variant '{}.{}.{}'",
-                                                    fd.ty.display(),
-                                                    typestate,
-                                                    variant,
-                                                    fname
-                                                ),
-                                                vec![],
-                                            );
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        // Also mark any typestate param of the same typestate as transitioned/consumed if fields were read from it?
-                        // No, explicit `take` / move handles consumption cleanly; however if constructing a new variant in a fn taking `take p: Payment<Pending>`,
-                        // let's check explicit consumption via `consume(...)` OR direct return / transition!
-                        // Wait: if someone writes `Payment.Settled { receipt: id }` inside `fn settle(take p: Payment<Pending>)`,
-                        // p's fields were read and we transitioned `Payment` to a new state. Let's mark a `take` typestate param as consumed ONLY if it's explicitly moved via `take p` or returned, OR transitioned when constructing a new variant of the same typestate!
-                        // Wait: if we mark it consumed when constructing `Payment.Settled` AND then someone ALSO writes `take p` again later, it catches double-spend!
-                        // Even cleaner: let's ONLY consume a `take` linear variable when passed as `take var` OR returned OR `consume(take var)`. And if a function takes `take p: Payment<Pending>` and reads `p.amount` without ever passing `take p` elsewhere, wait — in `settle(take p: Payment<Pending>)` the function itself consumes `p` by returning `Payment<Settled>`!
-                        // So let's mark `p` as consumed if the user passes `take p` to a callee OR transitions to another variant of the SAME typestate (only once; a second transition of the same typestate checks if another unconsumed token exists or flags double transition!).
-                        for info in env.values_mut() {
-                            if let TypeExpr::Typestate(ref ts_name, ref v_name) = info.ty {
-                                if ts_name == typestate && v_name != variant && !info.moved {
-                                    info.moved = true;
-                                    info.moved_line = Some(span.line);
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        self.error(
-                            "UNKNOWN_VARIANT",
-                            &f.name,
-                            *span,
-                            format!("typestate '{}' has no variant '{}'", typestate, variant),
-                            vec![],
-                        );
-                    }
-                } else {
-                    self.error(
-                        "UNKNOWN_TYPESTATE",
-                        &f.name,
-                        *span,
-                        format!("undefined typestate '{}'", typestate),
-                        vec![],
-                    );
-                }
-                TypeExpr::Typestate(typestate.clone(), variant.clone())
+                let made = (typestate.as_str(), variant.as_str());
+                self.check_variant_lit(made, fields, *span, f, active_tier, env, in_contract)
             }
             Expr::Call { callee, args, span } => {
                 // Builtin `secret(val)` helper for testing/wrapping Secret values
@@ -657,7 +423,7 @@ impl Checker<'_> {
                             &f.name,
                             args[0].span,
                             format!("assert expects bool, found {}", cty.display()),
-                            vec![],
+                            self.unlabel_advice(&cty),
                         );
                     }
                     return TypeExpr::Unit;
@@ -668,6 +434,10 @@ impl Checker<'_> {
                     let changes = self.changes.len();
                     let rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
                     self.check_equality((lhs, &lty), (rhs, &rty), changes, f, env, *span);
+                    for (side, ty) in [(lhs, &lty), (rhs, &rty)] {
+                        let shown = "into `assert_eq`, which shows both values if they differ";
+                        self.refuse_secret(ty, shown, f, side.span());
+                    }
                     return TypeExpr::Unit;
                 }
 
@@ -678,6 +448,7 @@ impl Checker<'_> {
                     self.check_callable_invocation(
                         callee,
                         target_fn,
+                        None,
                         &target_fn.params,
                         args,
                         *span,
@@ -762,19 +533,8 @@ impl Checker<'_> {
                                 vec![],
                             );
                         }
-                        if aty.is_secret() {
-                            self.error(
-                                "INFO_FLOW_SECRET_LEAK",
-                                &f.name,
-                                arg.span,
-                                format!(
-                                    "cannot pass Secret value ({}) across untrusted FFI boundary '{}'",
-                                    aty.display(),
-                                    callee
-                                ),
-                                vec!["use `audit declassify(...)` before passing secrets to FFI".into()],
-                            );
-                        }
+                        let goes = format!("into the extern function '{callee}'");
+                        self.refuse_secret(&aty, &goes, f, arg.span);
                     }
                     if ef.ret_ty == TypeExpr::Unit {
                         TypeExpr::Unit
@@ -800,6 +560,7 @@ impl Checker<'_> {
                                 vec![],
                             );
                         }
+                        let mut operands = Vec::new();
                         for (a, pty) in args.iter().zip(fparams.iter()) {
                             let aty = self.check_expr(
                                 &a.expr,
@@ -809,6 +570,7 @@ impl Checker<'_> {
                                 Some(pty),
                                 in_contract,
                             );
+                            operands.push(self.lend_operand(a, &aty, f, env));
                             if !self.type_assignable(&aty, pty) {
                                 self.error(
                                     "TYPE_MISMATCH",
@@ -824,17 +586,19 @@ impl Checker<'_> {
                                 );
                             }
                         }
+                        self.check_operands_stay(&operands, f);
                         return fret;
                     }
                     if let Some((takes, ret)) = closure_sig(&cinfo.ty) {
-                        let gets: Vec<_> = args
-                            .iter()
-                            .map(|a| {
-                                let (e, tier) = (&a.expr, active_tier);
-                                let ty = self.check_expr(e, f, tier, env, None, in_contract);
-                                (ty, Self::is_guess(e, env))
-                            })
-                            .collect();
+                        let mut operands = Vec::new();
+                        let mut gets = Vec::new();
+                        for a in args {
+                            let (e, tier) = (&a.expr, active_tier);
+                            let ty = self.check_expr(e, f, tier, env, None, in_contract);
+                            operands.push(self.lend_operand(a, &ty, f, env));
+                            gets.push((ty, Self::is_guess(e, env)));
+                        }
+                        self.check_operands_stay(&operands, f);
                         self.refuse_moved_closure(cinfo.binding_id, f, *span);
                         if gets.len() != takes.len() {
                             self.error(
@@ -879,17 +643,26 @@ impl Checker<'_> {
                 method,
                 args,
                 span,
-            } => self.check_method_call(
-                receiver,
-                method,
-                args,
-                *span,
-                f,
-                active_tier,
-                env,
-                expected,
-                in_contract,
-            ),
+            } => {
+                let var = env
+                    .get(receiver)
+                    .filter(|var| !self.takes_self(&var.ty, method));
+                let var = var.map(|var| (Expr::Var(receiver.clone(), *span), var.ty.clone()));
+                let held = var.map(|(var, ty)| self.operand(&var, &ty, ParamMode::Read, env));
+                let ty = self.check_method_call(
+                    receiver,
+                    method,
+                    args,
+                    *span,
+                    f,
+                    active_tier,
+                    env,
+                    expected,
+                    in_contract,
+                );
+                self.check_operands_stay(held.as_slice(), f);
+                ty
+            }
             Expr::MethodCallExpr {
                 receiver,
                 method,
@@ -918,8 +691,12 @@ impl Checker<'_> {
                 } else {
                     self.contract_effect("calls another tier", f, *span);
                 }
-                let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
-                if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
+                let rty = self.in_body(Body::Expression("a block of another tier"), |checker| {
+                    checker.check_value_block(body, f, *tier, &mut env.clone(), expected)
+                });
+                self.sync_env_moved(env);
+                let crosses = active_tier == Tier::Client && *tier == Tier::Server;
+                if crosses && self.types.has_secret(&rty) {
                     self.error(
                         "TIER_SECRET_CROSSING",
                         &f.name,
@@ -968,94 +745,18 @@ impl Checker<'_> {
                         &f.name,
                         cond.span(),
                         format!("if condition must be bool, found {}", cty.display()),
-                        vec![],
+                        self.unlabel_advice(&cty),
                     );
                 }
                 let base = self.moves.clone();
                 let mut then_env = env.clone();
                 self.refine_match_bounds(&mut then_env, cond, true);
-                let t1 = self.check_block(then_blk, f, active_tier, &mut then_env, expected);
-                if let Some(ref tail) = then_blk.tail {
-                    if self.is_owned_heap_handle_ty(&t1) {
-                        match Self::peel_transparent_expr(tail) {
-                            Expr::Var(vn, vspan) => {
-                                if let Some(vinfo) = then_env.get(vn).cloned() {
-                                    if !self.is_owned(&vinfo) {
-                                        self.error(
-                                            "MVS_BORROW_ESCAPE_RETURN",
-                                            &f.name,
-                                            *vspan,
-                                            format!(
-                                                "cannot return borrowed handle '{}' ({}) from branch; ownership must be transferred via `take`",
-                                                vn,
-                                                vinfo.ty.display()
-                                            ),
-                                            vec![format!(
-                                                "change parameter signature to `take {}: {}`",
-                                                vn,
-                                                vinfo.ty.display()
-                                            )],
-                                        );
-                                    }
-                                }
-                                self.mark_var_moved(&mut then_env, vn, vspan.line);
-                            }
-                            Expr::FieldAccess { .. } => {
-                                self.error(
-                                    "DROP_ALIAS",
-                                    &f.name,
-                                    tail.span(),
-                                    "cannot move an owned field out of its enclosing struct".into(),
-                                    vec![],
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                let t1 = self.check_value_block(then_blk, f, active_tier, &mut then_env, expected);
                 let then_moves = std::mem::replace(&mut self.moves, base.clone());
 
                 let mut else_env = env.clone();
                 self.refine_match_bounds(&mut else_env, cond, false);
-                let t2 = self.check_block(else_blk, f, active_tier, &mut else_env, expected);
-                if let Some(ref tail) = else_blk.tail {
-                    if self.is_owned_heap_handle_ty(&t2) {
-                        match Self::peel_transparent_expr(tail) {
-                            Expr::Var(vn, vspan) => {
-                                if let Some(vinfo) = else_env.get(vn).cloned() {
-                                    if !self.is_owned(&vinfo) {
-                                        self.error(
-                                            "MVS_BORROW_ESCAPE_RETURN",
-                                            &f.name,
-                                            *vspan,
-                                            format!(
-                                                "cannot return borrowed handle '{}' ({}) from branch; ownership must be transferred via `take`",
-                                                vn,
-                                                vinfo.ty.display()
-                                            ),
-                                            vec![format!(
-                                                "change parameter signature to `take {}: {}`",
-                                                vn,
-                                                vinfo.ty.display()
-                                            )],
-                                        );
-                                    }
-                                }
-                                self.mark_var_moved(&mut else_env, vn, vspan.line);
-                            }
-                            Expr::FieldAccess { .. } => {
-                                self.error(
-                                    "DROP_ALIAS",
-                                    &f.name,
-                                    tail.span(),
-                                    "cannot move an owned field out of its enclosing struct".into(),
-                                    vec![],
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                let t2 = self.check_value_block(else_blk, f, active_tier, &mut else_env, expected);
                 let else_moves = std::mem::take(&mut self.moves);
 
                 let then_term = block_always_terminates(then_blk);
@@ -1096,108 +797,8 @@ impl Checker<'_> {
                 arms,
                 span,
             } => {
-                if let Some(eff_def) = self.effects.get(effect).cloned() {
-                    let handled_ops: BTreeSet<String> =
-                        arms.iter().map(|a| a.op_name.clone()).collect();
-                    let missing: Vec<String> = eff_def
-                        .ops
-                        .iter()
-                        .filter(|o| !handled_ops.contains(&o.name))
-                        .map(|o| o.name.clone())
-                        .collect();
-                    if !missing.is_empty() {
-                        self.error(
-                            "EFFECT_HANDLER_NON_EXHAUSTIVE",
-                            &f.name,
-                            *span,
-                            format!(
-                                "handler for effect '{}' is missing operations: [{}]",
-                                effect,
-                                missing.join(", ")
-                            ),
-                            vec!["handle every operation declared in the effect".into()],
-                        );
-                    }
-                    for arm in arms {
-                        if let Some(op) = eff_def.ops.iter().find(|o| o.name == arm.op_name) {
-                            // Like a closure, it can run more than once.
-                            let mut arm_env = self.captured_env(env);
-                            for (pname, op_param) in arm.params.iter().zip(op.params.iter()) {
-                                let owned = op_param.mode == ParamMode::Take
-                                    || !self.is_owned_heap_handle_ty(&op_param.ty);
-                                let vi = self.new_var(op_param.ty.clone(), false, false, owned);
-                                if op_param.mode == ParamMode::Read {
-                                    self.lent.insert(vi.binding_id);
-                                }
-                                self.bind(&mut arm_env, pname, vi, f, arm.span);
-                            }
-                            // The code that runs the operation gets the value.
-                            self.keep(&arm.body);
-                            let aty = self.check_expr(
-                                &arm.body,
-                                f,
-                                active_tier,
-                                &mut arm_env,
-                                Some(&op.ret_ty),
-                                in_contract,
-                            );
-                            if self.is_owned_heap_handle_ty(&op.ret_ty)
-                                && self.expr_may_borrow_handle(&arm.body, &arm_env)
-                            {
-                                self.error(
-                                    "MVS_BORROW_ESCAPE_RETURN",
-                                    &f.name,
-                                    arm.body.span(),
-                                    format!(
-                                        "handler arm '{}.{}' cannot return a value that it only borrows ({})",
-                                        effect,
-                                        arm.op_name,
-                                        op.ret_ty.display()
-                                    ),
-                                    vec!["make a new value for the result".into()],
-                                );
-                            }
-                            if !self.type_assignable(&aty, &op.ret_ty) {
-                                self.error(
-                                    "TYPE_MISMATCH",
-                                    &f.name,
-                                    arm.span,
-                                    format!(
-                                        "handler arm '{}.{}' must return {}, found {}",
-                                        effect,
-                                        arm.op_name,
-                                        op.ret_ty.display(),
-                                        aty.display()
-                                    ),
-                                    vec![],
-                                );
-                            }
-                        } else {
-                            self.error(
-                                "UNKNOWN_EFFECT_OP",
-                                &f.name,
-                                arm.span,
-                                format!(
-                                    "handler arm '{}' is not an operation of effect '{}'",
-                                    arm.op_name, effect
-                                ),
-                                vec![],
-                            );
-                        }
-                    }
-                } else {
-                    self.error(
-                        "UNKNOWN_EFFECT",
-                        &f.name,
-                        *span,
-                        format!("cannot handle unknown effect '{}'", effect),
-                        vec![],
-                    );
-                }
-                self.handled_effects.push(effect.clone());
-                let res_ty = self.check_expr(body, f, active_tier, env, expected, in_contract);
-                self.handled_effects.pop();
-                res_ty
+                let handle = (&**body, effect.as_str(), arms.as_slice(), *span);
+                self.check_handle(handle, f, active_tier, env, expected, in_contract)
             }
             Expr::Closure { params, body, span } => {
                 let has_name = self.named_closure.take() == Some(*span);
@@ -1246,14 +847,11 @@ impl Checker<'_> {
                 let saved_handled = std::mem::take(&mut self.handled_effects);
                 let outer = self.closure.take();
                 let prev_diag = self.diagnostics.len();
-                let ty = self.check_expr(
-                    inner,
-                    &pure_fn,
-                    Tier::Shared,
-                    &mut env.clone(),
-                    expected,
-                    false,
-                );
+                let ty = self.in_value_body(("`comptime`", None), inner, f, |checker| {
+                    let (env, tier) = (&mut env.clone(), Tier::Shared);
+                    let ty = checker.check_expr(inner, &pure_fn, tier, env, expected, false);
+                    (Self::is_guessed_ty(inner, &ty, env), ty)
+                });
                 self.handled_effects = saved_handled;
                 self.closure = outer;
                 for d in &mut self.diagnostics[prev_diag..] {
@@ -1275,13 +873,29 @@ impl Checker<'_> {
                     // Legacy `fails { ... }` transparent propagation (e.g. `checked_div(a, b)?`)
                     return inner_ty;
                 };
+                let advice = self.unlabel_advice(&inner_ty);
+                if !advice.is_empty() {
+                    let message = format!(
+                        "`?` leaves the function or not, which shows what a value of type `{}` is",
+                        inner_ty.display()
+                    );
+                    self.error("TYPE_MISMATCH", &f.name, *span, message, advice);
+                }
+                self.take_value(
+                    inner,
+                    &inner_ty,
+                    Goes::To("out of its owner via `?`"),
+                    f,
+                    env,
+                );
+                let ends_fn = self.check_try_target(f, *span);
                 let ret_kind = self.classify_try_ty(&f.ret_ty);
                 match kind {
-                    crate::verify::expr_ty::TryKind::Option { ok_ty, .. } => {
-                        if !matches!(
-                            ret_kind,
-                            Some(crate::verify::expr_ty::TryKind::Option { .. })
-                        ) {
+                    TryKind::Option { ok_ty, .. } | TryKind::Result { ok_ty, .. } if !ends_fn => {
+                        ok_ty
+                    }
+                    TryKind::Option { ok_ty, .. } => {
+                        if !matches!(ret_kind, Some(TryKind::Option { .. })) {
                             self.error(
                                 "TRY_RETURN_MISMATCH",
                                 &f.name,
@@ -1294,65 +908,12 @@ impl Checker<'_> {
                                 vec!["change the enclosing function's return type to `Option<...>` or handle with `match`".into()],
                             );
                         }
-                        if self.is_owned_heap_handle_ty(&ok_ty) {
-                            match Self::peel_transparent_expr(inner) {
-                                Expr::Var(vn, vspan) => {
-                                    if let Some(info) = env.get(vn).cloned() {
-                                        if !self.is_owned(&info) {
-                                            self.error(
-                                                "MVS_MOVE_FROM_BORROW",
-                                                &f.name,
-                                                *vspan,
-                                                format!(
-                                                    "cannot move owned payload ({}) out of borrowed '{}' via `?`; transfer ownership with `take`",
-                                                    ok_ty.display(),
-                                                    vn
-                                                ),
-                                                vec![format!(
-                                                    "change parameter '{}' to `take {}: {}`",
-                                                    vn,
-                                                    vn,
-                                                    info.ty.display()
-                                                )],
-                                            );
-                                        }
-                                    }
-                                    self.mark_var_moved(env, vn, vspan.line);
-                                }
-                                Expr::FieldAccess { .. } => {
-                                    self.error(
-                                        "DROP_ALIAS",
-                                        &f.name,
-                                        *span,
-                                        format!(
-                                            "cannot move owned handle ({}) out of struct field via `?`",
-                                            ok_ty.display()
-                                        ),
-                                        vec![],
-                                    );
-                                }
-                                _ if self.expr_may_borrow_handle(inner, env) => {
-                                    self.error(
-                                        "MVS_MOVE_FROM_BORROW",
-                                        &f.name,
-                                        *span,
-                                        format!(
-                                            "cannot move owned payload ({}) out of borrowed container element via `?`",
-                                            ok_ty.display()
-                                        ),
-                                        vec![],
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
                         ok_ty
                     }
-                    crate::verify::expr_ty::TryKind::Result { ok_ty, err_ty, .. } => {
+                    TryKind::Result { ok_ty, err_ty, .. } => {
                         match ret_kind {
-                            Some(crate::verify::expr_ty::TryKind::Result {
-                                err_ty: ret_err_ty,
-                                ..
+                            Some(TryKind::Result {
+                                err_ty: ret_err_ty, ..
                             }) => {
                                 if !self.type_assignable(&err_ty, &ret_err_ty) {
                                     self.error(
@@ -1386,54 +947,6 @@ impl Checker<'_> {
                                 );
                             }
                         }
-                        if self.is_owned_heap_handle_ty(&ok_ty)
-                            || self.is_owned_heap_handle_ty(&err_ty)
-                        {
-                            match Self::peel_transparent_expr(inner) {
-                                Expr::Var(vn, vspan) => {
-                                    if let Some(info) = env.get(vn).cloned() {
-                                        if !self.is_owned(&info) {
-                                            self.error(
-                                                "MVS_MOVE_FROM_BORROW",
-                                                &f.name,
-                                                *vspan,
-                                                format!(
-                                                    "cannot move owned payload out of borrowed '{}' via `?`; transfer ownership with `take`",
-                                                    vn
-                                                ),
-                                                vec![format!(
-                                                    "change parameter '{}' to `take {}: {}`",
-                                                    vn,
-                                                    vn,
-                                                    info.ty.display()
-                                                )],
-                                            );
-                                        }
-                                    }
-                                    self.mark_var_moved(env, vn, vspan.line);
-                                }
-                                Expr::FieldAccess { .. } => {
-                                    self.error(
-                                        "DROP_ALIAS",
-                                        &f.name,
-                                        *span,
-                                        "cannot move owned handle out of struct field via `?`"
-                                            .into(),
-                                        vec![],
-                                    );
-                                }
-                                _ if self.expr_may_borrow_handle(inner, env) => {
-                                    self.error(
-                                        "MVS_MOVE_FROM_BORROW",
-                                        &f.name,
-                                        *span,
-                                        "cannot move owned payload out of borrowed container element via `?`".into(),
-                                        vec![],
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
                         ok_ty
                     }
                 }
@@ -1443,19 +956,8 @@ impl Checker<'_> {
                 for p in parts {
                     if let FormatPart::Expr(pe) = p {
                         let pty = self.check_expr(pe, f, active_tier, env, None, in_contract);
-                        if pty.is_secret() {
-                            self.error(
-                                "INFO_FLOW_SECRET_LEAK",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot interpolate Secret value ({}) into format string without `audit declassify(...)`",
-                                    pty.display()
-                                ),
-                                vec![],
-                            );
-                        }
-                        if pty.is_tainted() {
+                        self.refuse_secret(&pty, "into a format string", f, *span);
+                        if self.types.has_tainted(&pty) {
                             any_tainted = true;
                         }
                     }
@@ -1467,49 +969,7 @@ impl Checker<'_> {
                 }
             }
             Expr::VecLit { elems, .. } => {
-                let mut elem_ty: Option<TypeExpr> = None;
-                for el in elems {
-                    let t = self.check_expr(el, f, active_tier, env, None, in_contract);
-                    self.keep_value(el, &t, f, env, in_contract);
-                    if elem_ty.is_none() {
-                        elem_ty = Some(t);
-                    }
-                }
-                let elem_ty = elem_ty.map(|ty| match self.resolve_alias(&ty) {
-                    scalar @ (TypeExpr::F64 | TypeExpr::Str) => scalar.clone(),
-                    _ => ty,
-                });
-                // `[1.5]` is also a `Vec<Price>` for `type Price = f64`.
-                if let (Some(ty), Some(TypeExpr::Named(vec))) = (&elem_ty, expected) {
-                    if vec_elem_ty(vec).is_some_and(|elem| self.resolve_alias(&elem) == ty) {
-                        return TypeExpr::Named(vec.clone());
-                    }
-                }
-                match elem_ty {
-                    Some(TypeExpr::F64) => {
-                        if matches!(expected, Some(TypeExpr::Named(n)) if n == "Vec<f32>") {
-                            return TypeExpr::Named("Vec<f32>".into());
-                        }
-                        TypeExpr::Named("Vec<f64>".into())
-                    }
-                    Some(TypeExpr::Str) => TypeExpr::Named("Vec<str>".into()),
-                    Some(TypeExpr::Named(ref s)) if self.structs.contains_key(s) => {
-                        TypeExpr::Named(format!("Vec<{}>", s))
-                    }
-                    Some(TypeExpr::Named(ref s) | TypeExpr::Typestate(ref s, _))
-                        if self.typestates.get(s).is_some_and(|ts| !ts.is_linear) =>
-                    {
-                        TypeExpr::Named(format!("Vec<{}>", s))
-                    }
-                    _ => {
-                        if let Some(TypeExpr::Named(n)) = expected {
-                            if n.starts_with("Vec<") && n.ends_with('>') {
-                                return TypeExpr::Named(n.clone());
-                            }
-                        }
-                        TypeExpr::Named("Vec".into())
-                    }
-                }
+                self.check_vec_lit(expr, elems, expected, f, active_tier, env, in_contract)
             }
         }
     }

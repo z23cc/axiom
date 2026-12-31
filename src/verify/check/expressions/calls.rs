@@ -2,215 +2,6 @@ use super::super::*;
 use crate::verify::expr_ty::{callback_gets, is_open, next_param};
 
 impl Checker<'_> {
-    fn bind_tuple_pattern(
-        &mut self,
-        pats: &[Pattern],
-        sty: &TypeExpr,
-        arm_env: &mut BTreeMap<String, VarInfo>,
-        f: &FnDef,
-        span: Span,
-    ) {
-        let resolved = self.resolve_alias(sty).clone();
-        let sdef = match &resolved {
-            TypeExpr::Named(n) => self.structs.get(n).cloned(),
-            _ => None,
-        };
-        let Some(sd) = sdef else {
-            self.error(
-                "TYPE_MISMATCH",
-                &f.name,
-                span,
-                format!(
-                    "tuple pattern cannot match non-tuple type {}",
-                    sty.display()
-                ),
-                vec![],
-            );
-            return;
-        };
-        if sd.fields.len() != pats.len() {
-            self.error(
-                "TYPE_MISMATCH",
-                &f.name,
-                span,
-                format!(
-                    "tuple pattern arity mismatch: expected {} element(s), found {}",
-                    sd.fields.len(),
-                    pats.len()
-                ),
-                vec![],
-            );
-            return;
-        }
-        for (i, sub) in pats.iter().enumerate() {
-            let fty = sd
-                .fields
-                .iter()
-                .find(|fd| fd.name == format!("_{i}"))
-                .map(|fd| fd.ty.clone())
-                .unwrap_or(TypeExpr::U64);
-            match sub {
-                Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) => {}
-                Pattern::Range {
-                    start,
-                    end,
-                    inclusive,
-                } => {
-                    let resolved = self.resolve_alias(&fty);
-                    if !matches!(resolved, TypeExpr::U64 | TypeExpr::I64) {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            span,
-                            format!(
-                                "range pattern cannot match tuple element of type {}",
-                                fty.display()
-                            ),
-                            vec![],
-                        );
-                    } else if (*inclusive && start > end) || (!*inclusive && start >= end) {
-                        self.error(
-                            "EMPTY_RANGE_PATTERN",
-                            &f.name,
-                            span,
-                            format!(
-                                "empty range pattern {}..{}{}",
-                                start,
-                                if *inclusive { "=" } else { "" },
-                                end
-                            ),
-                            vec![],
-                        );
-                    }
-                }
-                Pattern::Or(alts) => {
-                    for alt in alts {
-                        self.check_sub_pattern(alt, &fty, arm_env, f, span);
-                    }
-                }
-                Pattern::Str(_) => {
-                    if !matches!(self.resolve_alias(&fty), TypeExpr::Str) {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            span,
-                            format!(
-                                "string pattern cannot match tuple element of type {}",
-                                fty.display()
-                            ),
-                            vec![],
-                        );
-                    }
-                }
-                Pattern::Bind(bname) => {
-                    let owned = !self.is_owned_heap_handle_ty(&fty);
-                    let vi = self.new_var(fty, false, false, owned);
-                    self.bind(arm_env, bname, vi, f, span);
-                }
-                Pattern::Tuple(nested) => {
-                    self.bind_tuple_pattern(nested, &fty, arm_env, f, span);
-                }
-                Pattern::Variant {
-                    typestate,
-                    variant,
-                    bind: Some(bname),
-                } => {
-                    let vi = self.new_var(
-                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                        false,
-                        false,
-                        true,
-                    );
-                    self.bind(arm_env, bname, vi, f, span);
-                }
-                Pattern::Variant { bind: None, .. } => {}
-            }
-        }
-    }
-
-    fn check_sub_pattern(
-        &mut self,
-        pat: &Pattern,
-        fty: &TypeExpr,
-        arm_env: &mut BTreeMap<String, VarInfo>,
-        f: &FnDef,
-        span: Span,
-    ) {
-        match pat {
-            Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) => {}
-            Pattern::Range {
-                start,
-                end,
-                inclusive,
-            } => {
-                let resolved = self.resolve_alias(fty);
-                if !matches!(resolved, TypeExpr::U64 | TypeExpr::I64) {
-                    self.error(
-                        "TYPE_MISMATCH",
-                        &f.name,
-                        span,
-                        format!("range pattern cannot match value of type {}", fty.display()),
-                        vec![],
-                    );
-                } else if (*inclusive && start > end) || (!*inclusive && start >= end) {
-                    self.error(
-                        "EMPTY_RANGE_PATTERN",
-                        &f.name,
-                        span,
-                        format!(
-                            "empty range pattern {}..{}{}",
-                            start,
-                            if *inclusive { "=" } else { "" },
-                            end
-                        ),
-                        vec![],
-                    );
-                }
-            }
-            Pattern::Str(_) => {
-                if !matches!(self.resolve_alias(fty), TypeExpr::Str) {
-                    self.error(
-                        "TYPE_MISMATCH",
-                        &f.name,
-                        span,
-                        format!(
-                            "string pattern cannot match value of type {}",
-                            fty.display()
-                        ),
-                        vec![],
-                    );
-                }
-            }
-            Pattern::Bind(bname) => {
-                let owned = !self.is_owned_heap_handle_ty(fty);
-                let vi = self.new_var(fty.clone(), false, false, owned);
-                self.bind(arm_env, bname, vi, f, span);
-            }
-            Pattern::Tuple(nested) => {
-                self.bind_tuple_pattern(nested, fty, arm_env, f, span);
-            }
-            Pattern::Or(alts) => {
-                for alt in alts {
-                    self.check_sub_pattern(alt, fty, arm_env, f, span);
-                }
-            }
-            Pattern::Variant {
-                typestate,
-                variant,
-                bind: Some(bname),
-            } => {
-                let vi = self.new_var(
-                    TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                    false,
-                    false,
-                    true,
-                );
-                self.bind(arm_env, bname, vi, f, span);
-            }
-            Pattern::Variant { bind: None, .. } => {}
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(in crate::verify::check) fn check_match_expr(
         &mut self,
@@ -229,91 +20,26 @@ impl Checker<'_> {
         let base = self.moves.clone();
         let mut paths = Vec::new();
         let mut arm_ty: Option<TypeExpr> = None;
-        self.check_match_coverage(scrutinee, &sty, arms, f, span, env);
-        let scrut_is_owned = self.is_owned_heap_handle_ty(&sty);
+        let clean = self.types.untainted(&sty).cloned();
+        self.check_match_coverage(
+            scrutinee,
+            clean.as_ref().unwrap_or(&sty),
+            arms,
+            f,
+            span,
+            env,
+        );
         for arm in arms {
             let mut arm_env = base_env.clone();
             self.moves = base.clone();
             let first_bound = self.next_binding_id;
-            match &arm.pattern {
-                Pattern::Bind(bname) => {
-                    // Binding an owned scrutinee in `match` borrows it; it does not transfer ownership.
-                    let mut vi = self.new_var(sty.clone(), false, false, !scrut_is_owned);
-                    vi.guessed = Self::is_guess(scrutinee, &base_env);
-                    self.note_value(&vi, scrutinee, f, &base_env);
-                    self.bind(&mut arm_env, bname, vi, f, span);
-                }
-                Pattern::Variant {
-                    typestate,
-                    variant,
-                    bind: Some(bname),
-                } => {
-                    let vi = self.new_var(
-                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                        false,
-                        false,
-                        true,
-                    );
-                    self.note_value(&vi, scrutinee, f, &base_env);
-                    self.bind(&mut arm_env, bname, vi, f, span);
-                }
-                Pattern::Str(_) => {
-                    let resolved = self.resolve_alias(&sty);
-                    if !matches!(resolved, TypeExpr::Str) {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            arm.span,
-                            format!(
-                                "string pattern cannot match scrutinee of type {}",
-                                sty.display()
-                            ),
-                            vec![],
-                        );
-                    }
-                }
-                Pattern::Range {
-                    start,
-                    end,
-                    inclusive,
-                } => {
-                    let resolved = self.resolve_alias(&sty);
-                    if !matches!(resolved, TypeExpr::U64 | TypeExpr::I64) {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            arm.span,
-                            format!(
-                                "range pattern cannot match scrutinee of type {}",
-                                sty.display()
-                            ),
-                            vec![],
-                        );
-                    } else if (*inclusive && start > end) || (!*inclusive && start >= end) {
-                        self.error(
-                            "EMPTY_RANGE_PATTERN",
-                            &f.name,
-                            arm.span,
-                            format!(
-                                "empty range pattern {}..{}{}",
-                                start,
-                                if *inclusive { "=" } else { "" },
-                                end
-                            ),
-                            vec![],
-                        );
-                    }
-                }
-                Pattern::Or(alts) => {
-                    for alt in alts {
-                        self.check_sub_pattern(alt, &sty, &mut arm_env, f, arm.span);
-                    }
-                }
-                Pattern::Tuple(pats) => {
-                    self.bind_tuple_pattern(pats, &sty, &mut arm_env, f, arm.span);
-                }
-                _ => {}
-            }
+            let matched = Matched {
+                value: scrutinee,
+                env: &base_env,
+                guessed: Self::is_guess(scrutinee, &base_env),
+                tainted: false,
+            };
+            self.check_pattern(&arm.pattern, &sty, &matched, f, arm.span, &mut arm_env);
             self.note_borrow(first_bound..self.next_binding_id, scrutinee, &base_env);
             if let Some(ref g) = arm.guard {
                 let gty = self.check_expr(
@@ -330,7 +56,7 @@ impl Checker<'_> {
                         &f.name,
                         g.span(),
                         format!("match guard must be bool, found {}", gty.display()),
-                        vec![],
+                        self.unlabel_advice(&gty),
                     );
                 }
             }
@@ -344,85 +70,18 @@ impl Checker<'_> {
             );
             let arm_diverges = Self::expr_always_terminates(&arm.body);
             if !discarded && !arm_diverges && self.is_owned_heap_handle_ty(&t) {
-                let peeled_body = Self::peel_transparent_expr(&arm.body);
-                if let Expr::Var(vn, vspan) = peeled_body {
-                    if let Some(vinfo) = arm_env.get(vn).cloned() {
-                        if !self.is_owned(&vinfo) {
-                            self.error(
-                                "MVS_BORROW_ESCAPE_RETURN",
-                                &f.name,
-                                *vspan,
-                                format!(
-                                    "cannot return borrowed handle '{}' ({}) from match arm; ownership must be transferred via `take`",
-                                    vn,
-                                    vinfo.ty.display()
-                                ),
-                                vec![],
-                            );
-                        }
-                    }
-                    self.mark_var_moved(&mut arm_env, vn, vspan.line);
-                } else if matches!(peeled_body, Expr::FieldAccess { .. }) {
-                    // Allow destructuring partial move out of an owned enum variant binding
-                    // (e.g. `match opt_vec { Option<Vec>.Some(s) => s.value, ... }`), transferring
-                    // ownership cleanly while marking a local scrutinee variable as moved!
-                    if Self::moves_out_of_variant(arm) {
-                        match Self::peel_transparent_expr(scrutinee) {
-                            Expr::Var(sv, sspan) => {
-                                if let Some(sinfo) = base_env.get(sv).cloned() {
-                                    if !self.is_owned(&sinfo) {
-                                        self.error(
-                                            "MVS_MOVE_FROM_BORROW",
-                                            &f.name,
-                                            *sspan,
-                                            format!(
-                                                "cannot move owned payload out of borrowed enum '{}' ({}); transfer ownership with `take`",
-                                                sv,
-                                                sinfo.ty.display()
-                                            ),
-                                            vec![format!(
-                                                "change parameter '{}' to `take {}: {}`",
-                                                sv,
-                                                sv,
-                                                sinfo.ty.display()
-                                            )],
-                                        );
-                                    }
-                                }
-                                self.mark_var_moved(&mut arm_env, sv, arm.body.span().line);
-                            }
-                            Expr::FieldAccess { .. } => {
-                                self.error(
-                                    "DROP_ALIAS",
-                                    &f.name,
-                                    arm.body.span(),
-                                    "cannot move an owned enum payload out of an enclosing struct field".into(),
-                                    vec![],
-                                );
-                            }
-                            _ if self.expr_may_borrow_handle(scrutinee, &base_env) => {
-                                self.error(
-                                    "MVS_MOVE_FROM_BORROW",
-                                    &f.name,
-                                    arm.body.span(),
-                                    "cannot move an owned payload out of a borrowed container element".into(),
-                                    vec![],
-                                );
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        self.error(
-                            "DROP_ALIAS",
-                            &f.name,
-                            arm.body.span(),
-                            "cannot move an owned field out of its enclosing struct".into(),
-                            vec![],
-                        );
-                    }
+                if Self::moves_out_of_variant(arm) {
+                    // The field takes the rest of the variant with it.
+                    let goes = Goes::To("out of its owner in this match arm");
+                    self.take_value(scrutinee, &sty, goes, f, &mut base_env.clone());
+                    self.sync_env_moved(&mut arm_env);
+                } else {
+                    self.leave_branch(&arm.body, &t, "from this match arm", f, &mut arm_env);
                 }
             }
-            self.note_tail(&arm.body, &arm_env);
+            let is_borrowed =
+                !Self::moves_out_of_variant(arm) && self.is_borrowed(&arm.body, &arm_env);
+            self.note_tail(&arm.body, is_borrowed);
             if !expr_always_leaves(&arm.body) {
                 paths.push(std::mem::take(&mut self.moves));
             }
@@ -466,6 +125,7 @@ impl Checker<'_> {
         &mut self,
         call_name: &str,
         target_fn: &FnDef,
+        receiver: Option<&Operand>,
         params_slice: &[Param],
         args: &[CallArg],
         span: Span,
@@ -491,40 +151,6 @@ impl Checker<'_> {
                 vec![format!("mark `{}` as `pub`", call_name)],
             );
         }
-        // MVS Aliasing check across call arguments!
-        let mut mut_roots: BTreeSet<String> = BTreeSet::new();
-        let mut all_roots: BTreeSet<String> = BTreeSet::new();
-        for arg in args {
-            if let Some(root) = expr_root_var(&arg.expr) {
-                if arg.mode == ParamMode::Mut {
-                    if mut_roots.contains(&root) || all_roots.contains(&root) {
-                        self.error(
-                            "MVS_ALIASING_VIOLATION",
-                            &f.name,
-                            arg.span,
-                            format!(
-                                "mutable aliasing violation: '{}' cannot be passed as `mut` alongside another active borrow in the same call to '{}'",
-                                root, call_name
-                            ),
-                            vec!["Mutable Value Semantics enforces exclusive access: pass distinct variables or copy/split first".into()],
-                        );
-                    }
-                    mut_roots.insert(root.clone());
-                } else if mut_roots.contains(&root) {
-                    self.error(
-                        "MVS_ALIASING_VIOLATION",
-                        &f.name,
-                        arg.span,
-                        format!(
-                            "mutable aliasing violation: '{}' is borrowed both mutably and immutably in call to '{}'",
-                            root, call_name
-                        ),
-                        vec![],
-                    );
-                }
-                all_roots.insert(root);
-            }
-        }
         // Check Tier boundary!
         if active_tier == Tier::Client && target_fn.tier == Tier::Server {
             self.error(
@@ -547,23 +173,7 @@ impl Checker<'_> {
             self.require_call_effect(call_name, effect, f, span);
         }
         // Check Failures propagation
-        for err in &target_fn.fails {
-            if !f.fails.contains(err) {
-                self.error(
-                    "UNDECLARED_FAILURE",
-                    &f.name,
-                    span,
-                    format!(
-                        "calling '{}' may fail with '{}', not declared in '{}'`s `fails {{ ... }}`",
-                        call_name, err, f.name
-                    ),
-                    vec![format!(
-                        "add `{}` to `fails {{ ... }}` on function '{}'",
-                        err, f.name
-                    )],
-                );
-            }
-        }
+        self.require_failures(call_name, target_fn, f, span);
         if args.len() != params_slice.len() {
             self.error(
                 "ARG_COUNT_MISMATCH",
@@ -581,6 +191,7 @@ impl Checker<'_> {
         let type_params = &target_fn.type_params;
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut closures = Vec::new();
+        let mut operands = Vec::new();
         let mut left: Vec<_> = args.iter().zip(params_slice).collect();
         while !left.is_empty() {
             let types: Vec<_> = left.iter().map(|(_, param)| &param.ty).collect();
@@ -888,9 +499,12 @@ impl Checker<'_> {
                 }
             }
             if param.mode == ParamMode::Take || arg.mode == ParamMode::Take {
-                self.take_value(&arg.expr, &aty, f, env, arg.span);
+                self.take_operand(&arg.expr, &aty, Goes::To("via `take`"), f, env);
             }
+            operands.push(self.operand(&arg.expr, &aty, arg.mode, env));
         }
+        self.check_operands_overlap(call_name, receiver, &operands, f);
+        self.check_operands_stay(&operands, f);
         // The function runs the closures after all arguments have their values.
         for (closure, span) in closures {
             self.refuse_moved_closure(closure, f, span);
@@ -927,58 +541,41 @@ impl Checker<'_> {
         for tp in type_params {
             generic_subst.entry(tp.clone()).or_insert(TypeExpr::U64);
         }
-        subst_type_expr(&target_fn.ret_ty, &generic_subst)
+        if self.in_contract {
+            return subst_type_expr(&target_fn.ret_ty, &generic_subst);
+        }
+        self.check_generic_secrets((call_name, target_fn), &generic_subst, f, span);
+        self.types.generic_result(&target_fn.ret_ty, &generic_subst)
     }
 
-    /// Moves the value of `e`, which has the type `ty`, into a `take` parameter or a method that
-    /// takes `self`. Refuses it if another value still owns this one.
-    pub(super) fn take_value(
+    /// Refuses a secret for a type parameter of a function that can show it to others than the
+    /// caller. The body knows the value only as a `T`, so nothing in it refuses this.
+    fn check_generic_secrets(
         &mut self,
-        e: &Expr,
-        ty: &TypeExpr,
+        (call_name, target_fn): (&str, &FnDef),
+        known: &BTreeMap<String, TypeExpr>,
         f: &FnDef,
-        env: &mut BTreeMap<String, VarInfo>,
         span: Span,
     ) {
-        match Self::peel_transparent_expr(e) {
-            Expr::Var(name, var_span) => {
-                let borrowed = env
-                    .get(name)
-                    .filter(|info| !self.is_owned(info) && self.is_owned_heap_handle_ty(&info.ty))
-                    .map(|info| info.ty.display());
-                if let Some(ty) = borrowed {
-                    self.error(
-                        "MVS_MOVE_FROM_BORROW",
-                        &f.name,
-                        *var_span,
-                        format!("cannot move borrowed handle '{name}' ({ty}) via `take`"),
-                        vec![format!(
-                            "change parameter '{name}' on '{}' to `take {name}: {ty}`",
-                            f.name
-                        )],
-                    );
-                }
-                self.mark_var_moved(env, name, var_span.line);
-            }
-            _ if !self.is_owned_heap_handle_ty(ty) => {}
-            Expr::FieldAccess { .. } => self.error(
-                "DROP_ALIAS",
-                &f.name,
-                span,
-                "cannot move an owned field out of its enclosing struct via `take`".into(),
-                vec![],
-            ),
-            _ if self.expr_may_borrow_handle(e, env) => self.error(
-                "MVS_MOVE_FROM_BORROW",
-                &f.name,
-                span,
-                format!(
-                    "cannot move borrowed container element ({}) via `take`",
-                    ty.display()
-                ),
-                vec![],
-            ),
-            _ => {}
+        let changes = |param: &Param| {
+            let ty = subst_type_expr(&param.ty, known);
+            param.mode == ParamMode::Mut && !self.types.has_secret(&ty)
+        };
+        if target_fn.uses.is_empty() && !target_fn.params.iter().any(changes) {
+            return;
+        }
+        let mut params = target_fn.type_params.iter();
+        let secret = params.find_map(|param| {
+            let ty = known.get(param)?;
+            self.types.has_secret(ty).then(|| (param, ty.display()))
+        });
+        if let Some((param, ty)) = secret {
+            let message = format!(
+                "a Secret value ({ty}) cannot be the `{param}` of '{call_name}', which has effects \
+                 or changes another value"
+            );
+            let advice = vec![super::methods::DECLASSIFY.into()];
+            self.error("INFO_FLOW_SECRET_LEAK", &f.name, span, message, advice);
         }
     }
 

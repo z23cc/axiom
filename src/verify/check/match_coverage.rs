@@ -4,7 +4,7 @@ use super::*;
 // the predecessor and successor of either endpoint.
 type Interval = (i128, i128);
 
-fn scalar(ty: &TypeExpr) -> Option<Interval> {
+pub(super) fn scalar(ty: &TypeExpr) -> Option<Interval> {
     match ty {
         TypeExpr::Bool => Some((0, 1)),
         TypeExpr::U64 => Some((0, u64::MAX.into())),

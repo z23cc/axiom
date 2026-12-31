@@ -48,39 +48,11 @@ impl Checker<'_> {
                     vty
                 };
                 self.require_drop_effects(&final_ty, f, *span);
-                let peeled_val = Self::peel_transparent_expr(value);
-                if self.type_needs_drop(&final_ty)
-                    && (!matches!(
-                        peeled_val,
-                        Expr::StructLit { .. }
-                            | Expr::Call { .. }
-                            | Expr::MethodCall { .. }
-                            | Expr::IfExpr { .. }
-                            | Expr::Match { .. }
-                    ) || env.contains_key(name))
-                {
-                    self.error(
-                        "DROP_ALIAS",
-                        &f.name,
-                        *span,
-                        "a Drop value needs a fresh owner; transfer it via take".into(),
-                        vec![],
-                    );
-                } else if matches!(peeled_val, Expr::FieldAccess { .. })
-                    && self.is_owned_heap_handle_ty(&final_ty)
-                {
-                    self.error(
-                        "DROP_ALIAS",
-                        &f.name,
-                        *span,
-                        "cannot alias an owned field out of its enclosing struct".into(),
-                        vec![],
-                    );
-                }
+                self.check_named(value, &final_ty, name, f, env);
                 let linear = self.is_linear_type(&final_ty);
                 let guessed = ty.is_none() && Self::is_guess(value, env);
                 let owned = !((guessed || self.is_owned_heap_handle_ty(&final_ty))
-                    && self.expr_may_borrow_handle(value, env));
+                    && self.is_borrowed(value, env));
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
                 vi.guessed = guessed;
                 self.note_value(&vi, value, f, env);
@@ -88,10 +60,20 @@ impl Checker<'_> {
             }
             Stmt::Assign {
                 target,
-                op: _,
+                op,
                 value,
                 span,
             } => {
+                let base = match target {
+                    LValue::Field { base, .. } | LValue::Index { base, .. } => {
+                        env.get_key_value(base)
+                    }
+                    LValue::Var(..) | LValue::TableField { .. } => None,
+                };
+                let base = base.map(|(name, var)| {
+                    let base = Expr::Var(name.clone(), *span);
+                    self.operand(&base, &var.ty, ParamMode::Mut, env)
+                });
                 let target_ty = match target {
                     LValue::Var(name, tspan) => {
                         if let Some(info) = env.get(name).cloned() {
@@ -208,23 +190,7 @@ impl Checker<'_> {
                     } => {
                         self.check_effect_and_tier_for_table(table, f, active_tier, *tspan);
                         self.contract_effect(&format!("assigns '{table}.{field}'"), f, *tspan);
-                        let kty = self.check_expr(
-                            key,
-                            f,
-                            active_tier,
-                            env,
-                            Some(&TypeExpr::Key(table.clone())),
-                            false,
-                        );
-                        if kty != TypeExpr::Key(table.clone()) && kty != TypeExpr::U64 {
-                            self.error(
-                                "KEY_TYPE_MISMATCH",
-                                &f.name,
-                                key.span(),
-                                format!("expected Key<{}>, found {}", table, kty.display()),
-                                vec![],
-                            );
-                        }
+                        self.check_row_key(table, key, f, active_tier, env, false);
                         self.lookup_table_field(table, field, &f.name, *tspan)
                     }
                     LValue::Index {
@@ -287,6 +253,7 @@ impl Checker<'_> {
                 if matches!(target, LValue::Index { .. } | LValue::TableField { .. }) {
                     self.keep_value(value, &target_ty, f, env, false);
                 }
+                self.check_operands_stay(base.as_slice(), f);
                 if closure_sig(self.resolve_alias(&target_ty)).is_some() {
                     // What a call runs must be known at the call.
                     self.error(
@@ -312,6 +279,10 @@ impl Checker<'_> {
                         ),
                         vec!["wrap untrusted input with `sanitize(...)` before storing".into()],
                     );
+                } else if *op != AssignOp::Assign
+                    && !self.check_arithmetic(op.as_str(), (&target_ty, &vty), f, *span)
+                {
+                    // `x += y` computes, as `x = x + y` does.
                 } else if !self.type_assignable(&vty, &target_ty) {
                     let vector = match target {
                         LValue::Index { base, .. } => env.get(base).map(|v| (base, v.ty.clone())),
@@ -337,7 +308,7 @@ impl Checker<'_> {
                 }
                 if let LValue::Var(name, _) = target {
                     if let Some(info) = env.get(name).cloned() {
-                        let borrows = self.expr_may_borrow_handle(value, env);
+                        let borrows = self.is_borrowed(value, env);
                         self.note_value(&info, value, f, env);
                         if borrows && self.is_owned_heap_handle_ty(&info.ty) {
                             self.moves.borrowed.insert(info.binding_id);
@@ -357,79 +328,25 @@ impl Checker<'_> {
                 if let Some(v) = value {
                     self.keep(v);
                 }
-                let rty = match value {
-                    Some(v) => self.check_expr(v, f, active_tier, env, Some(&f.ret_ty), false),
-                    None => TypeExpr::Unit,
+                let from = match self.body.name() {
+                    Some(name) => format!("from {name}"),
+                    None => format!("from '{}'", f.name),
                 };
-                if let Some(v) = value {
-                    let peeled_ret = Self::peel_transparent_expr(v);
-                    if let Expr::Var(vn, vspan) = peeled_ret {
-                        if let Some(vinfo) = env.get(vn) {
-                            if !self.is_owned(vinfo) && self.is_owned_heap_handle_ty(&vinfo.ty) {
-                                self.error(
-                                    "MVS_BORROW_ESCAPE_RETURN",
-                                    &f.name,
-                                    *vspan,
-                                    format!(
-                                        "cannot return borrowed handle '{}' ({}) from '{}'; ownership must be transferred via `take`",
-                                        vn,
-                                        vinfo.ty.display(),
-                                        f.name
-                                    ),
-                                    vec![format!(
-                                        "change parameter signature to `take {}: {}`",
-                                        vn,
-                                        vinfo.ty.display()
-                                    )],
-                                );
-                            }
-                        }
-                    } else if matches!(peeled_ret, Expr::FieldAccess { .. })
-                        && self.is_owned_heap_handle_ty(&rty)
-                    {
-                        self.error(
-                            "DROP_ALIAS",
-                            &f.name,
-                            *span,
-                            "cannot move an owned field out of its enclosing struct".into(),
-                            vec![],
-                        );
-                    } else if self.is_owned_heap_handle_ty(&rty)
-                        && self.expr_may_borrow_handle(v, env)
-                    {
-                        self.error(
-                            "MVS_BORROW_ESCAPE_RETURN",
-                            &f.name,
-                            *span,
-                            format!(
-                                "cannot return borrowed container element ({}) from '{}'",
-                                rty.display(),
-                                f.name
-                            ),
-                            vec![],
-                        );
-                    }
-                }
-                if !self.type_assignable(&rty, &f.ret_ty) {
-                    self.error(
-                        "RETURN_TYPE_MISMATCH",
-                        &f.name,
-                        *span,
-                        format!(
-                            "return value type {} is incompatible with function return type {}",
-                            rty.display(),
-                            f.ret_ty.display()
-                        ),
-                        vec![],
-                    );
-                }
+                let expected = self.body.expected(f);
+                let given = value.as_ref().map(|v| {
+                    let ty = self.check_expr(v, f, active_tier, env, expected.as_ref(), false);
+                    self.check_gives(v, &ty, Goes::Out(&from), f, env);
+                    (Self::is_guessed_ty(v, &ty, env), ty)
+                });
+                self.check_return(given, f, *span);
             }
             Stmt::Fail {
                 err_name,
                 message,
                 span,
             } => {
-                if !f.fails.contains(err_name) {
+                self.contract_effect(&format!("fails with `{err_name}`"), f, *span);
+                if !self.in_contract && !f.fails.contains(err_name) {
                     self.error(
                         "UNDECLARED_FAILURE",
                         &f.name,
@@ -458,7 +375,7 @@ impl Checker<'_> {
                         &f.name,
                         cond.span(),
                         format!("if condition must be bool, found {}", cty.display()),
-                        vec![],
+                        self.unlabel_advice(&cty),
                     );
                 }
                 let base = self.moves.clone();
@@ -507,11 +424,11 @@ impl Checker<'_> {
                         &f.name,
                         cond.span(),
                         format!("while condition must be bool, found {}", cty.display()),
-                        vec![],
+                        self.unlabel_advice(&cty),
                     );
                 }
                 for inv in invariants {
-                    self.check_contract(inv, f, active_tier, env, &TypeExpr::Bool);
+                    self.check_condition("invariant", inv, f, active_tier, env);
                 }
                 if let Some(dec) = decreases {
                     let dty = self.check_contract(dec, f, active_tier, env, &TypeExpr::U64);
@@ -681,7 +598,9 @@ impl Checker<'_> {
                 let mut body_env = env.clone();
                 let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
-                self.check_block(body, f, active_tier, &mut body_env, None);
+                self.in_body(Body::Turn, |checker| {
+                    checker.check_block(body, f, active_tier, &mut body_env, None)
+                });
                 let after = std::mem::replace(&mut self.moves, before);
                 for (name, info) in env.iter() {
                     let is_new = |moves: &Moves| moves.moved.contains_key(&info.binding_id);
@@ -754,7 +673,9 @@ impl Checker<'_> {
                         vi.moved = false;
                     }
                 }
-                self.check_block(body, f, active_tier, &mut spawn_env, None);
+                self.in_body(Body::Unit("a task"), |checker| {
+                    checker.check_block(body, f, active_tier, &mut spawn_env, None)
+                });
                 // Any outer owned handle moved via `take v` into `spawn` is moved in the parent!
                 for tv in taken_outer {
                     self.mark_var_moved(env, &tv, span.line);
@@ -767,27 +688,11 @@ impl Checker<'_> {
                 self.sync_env_moved(env);
             }
             Stmt::Break(span) => {
-                if self.loop_depth == 0 {
-                    self.error(
-                        "BREAK_OUTSIDE_LOOP",
-                        &f.name,
-                        *span,
-                        "`break` can only be used inside a `while` or `for` loop".into(),
-                        vec![],
-                    );
-                }
+                self.check_loop_jump("BREAK_OUTSIDE_LOOP", "break", f, *span);
                 self.loop_exits.breaks.push(self.moves.clone());
             }
             Stmt::Continue(span) => {
-                if self.loop_depth == 0 {
-                    self.error(
-                        "CONTINUE_OUTSIDE_LOOP",
-                        &f.name,
-                        *span,
-                        "`continue` can only be used inside a `while` or `for` loop".into(),
-                        vec![],
-                    );
-                }
+                self.check_loop_jump("CONTINUE_OUTSIDE_LOOP", "continue", f, *span);
                 self.loop_exits.continues.push(self.moves.clone());
             }
             Stmt::ExprStmt { expr, .. } => {

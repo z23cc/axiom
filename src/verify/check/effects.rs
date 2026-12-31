@@ -43,7 +43,7 @@ impl ClosureFrame {
 /// like `a().b().c()`, which all have the span of the first.
 pub(super) type Place = (usize, usize, usize, usize, usize);
 
-fn place(e: &Expr) -> Place {
+pub(super) fn place(e: &Expr) -> Place {
     let span = e.span();
     let (mut first, mut calls) = (e, 0);
     while let Expr::MethodCallExpr { receiver, .. } = first {
@@ -52,7 +52,7 @@ fn place(e: &Expr) -> Place {
     (span.start, span.end, span.line, span.col, calls)
 }
 
-fn quoted(names: impl IntoIterator<Item = String>) -> String {
+pub(super) fn quoted(names: impl IntoIterator<Item = String>) -> String {
     let names: Vec<_> = names.into_iter().map(|name| format!("`{name}`")).collect();
     names.join(", ")
 }
@@ -89,6 +89,28 @@ impl Checker<'_> {
                     f.name
                 ),
                 self.effect_advice(effect, f),
+            );
+        }
+    }
+
+    /// Requires that `f` declares the failures of `callee`, called `name` there.
+    pub(super) fn require_failures(&mut self, name: &str, callee: &FnDef, f: &FnDef, span: Span) {
+        if self.in_contract {
+            return;
+        }
+        for err in callee.fails.iter().filter(|err| !f.fails.contains(err)) {
+            self.error(
+                "UNDECLARED_FAILURE",
+                &f.name,
+                span,
+                format!(
+                    "calling '{name}' may fail with '{err}', not declared in '{}'`s `fails {{ ... }}`",
+                    f.name
+                ),
+                vec![format!(
+                    "add `{err}` to `fails {{ ... }}` on function '{}'",
+                    f.name
+                )],
             );
         }
     }
@@ -338,6 +360,7 @@ impl Checker<'_> {
         span: Span,
     ) {
         self.check_contract_call(&callee.name, callee, f, span);
+        self.require_failures(&callee.name, callee, f, span);
         let uses = callee.uses.iter().cloned().collect();
         let facts = ClosureFacts {
             uses,
@@ -416,12 +439,19 @@ impl Checker<'_> {
 
     /// Notes that this code changes the variable `var`, called `name`.
     pub(super) fn note_change(&mut self, var: usize, name: &str) {
-        self.changes.push(var);
+        self.changes.push((var, false));
         if let Some(closure) = &mut self.closure {
             if closure.is_captured(var) {
                 closure.facts.changes.insert(var, name.to_string());
             }
         }
+    }
+
+    /// Whether what the variable `var` holds was changed or moved after the first `changes` changes.
+    pub(super) fn changed_since(&self, changes: usize, var: usize) -> bool {
+        let same = |other: usize| self.moves.shared.others(other).any(|shared| shared == var);
+        let mut later = self.changes[changes..].iter();
+        later.any(|&(changed, _)| changed == var || same(changed))
     }
 
     pub(super) fn note_captured_borrow(&mut self, vars: std::ops::Range<usize>) {

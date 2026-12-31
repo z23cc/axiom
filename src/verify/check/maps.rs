@@ -59,7 +59,7 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
-    ) {
+    ) -> TypeExpr {
         let map = match container {
             Some(TypeExpr::Named(n)) => parse_map_kv_tys(n),
             _ => None,
@@ -67,7 +67,7 @@ impl Checker<'_> {
         match map {
             Some((key_ty, _)) => {
                 let key = (index, key_use);
-                self.check_map_key(key, &key_ty, f, active_tier, env, in_contract);
+                self.check_map_key(key, &key_ty, f, active_tier, env, in_contract)
             }
             None => {
                 let found = self.check_expr(index, f, active_tier, env, None, in_contract);
@@ -76,11 +76,12 @@ impl Checker<'_> {
                 if let Some(op) = vector.and_then(|_| builtins::lookup("Vec", "get", false)) {
                     self.check_op_arg(op, 0, index, &found, f, env);
                 }
+                found
             }
         }
     }
 
-    /// Checks `key` as the key of a map with keys of type `key_ty`.
+    /// Checks `key` as the key of a map with keys of type `key_ty`, and gives its type.
     fn check_map_key(
         &mut self,
         (key, key_use): (&Expr, KeyUse),
@@ -89,7 +90,7 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
-    ) {
+    ) -> TypeExpr {
         let found = self.check_expr(key, f, active_tier, env, Some(key_ty), in_contract);
         let fits = match key_use {
             KeyUse::Stored => self.type_assignable(&found, key_ty),
@@ -112,9 +113,10 @@ impl Checker<'_> {
                 vec![],
             );
         }
+        found
     }
 
-    /// Checks the arguments of `method` on a map from `key_ty` to `value_ty`.
+    /// Checks the arguments of `method` on a map from `key_ty` to `value_ty`, and gives their types.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_map_args(
         &mut self,
@@ -125,22 +127,23 @@ impl Checker<'_> {
         active_tier: Tier,
         env: &mut BTreeMap<String, VarInfo>,
         in_contract: bool,
-    ) {
+    ) -> Vec<TypeExpr> {
         if let Some(op) = builtins::lookup("Map", method, false).filter(|op| op.name == "reserve") {
-            self.check_op_args(op, args, f, active_tier, env, in_contract);
-            return;
+            return self.check_op_args(op, args, f, active_tier, env, in_contract);
         }
         let key_use = match method {
-            "set" => KeyUse::Stored,
-            "get_or" => KeyUse::LookedUp,
+            // Which keys are left says which key was removed.
+            "set" | "remove" => KeyUse::Stored,
             _ => KeyUse::LookedUp,
         };
+        let mut types = Vec::new();
         if let Some(a) = args.first() {
             let key = (&a.expr, key_use);
-            self.check_map_key(key, key_ty, f, active_tier, env, in_contract);
+            types.push(self.check_map_key(key, key_ty, f, active_tier, env, in_contract));
         }
         for a in args.iter().skip(1) {
             let found = self.check_expr(&a.expr, f, active_tier, env, Some(value_ty), in_contract);
+            types.push(found.clone());
             if elements::keeps_value(method) {
                 self.keep_value(&a.expr, value_ty, f, env, in_contract);
             }
@@ -160,5 +163,6 @@ impl Checker<'_> {
                 );
             }
         }
+        types
     }
 }

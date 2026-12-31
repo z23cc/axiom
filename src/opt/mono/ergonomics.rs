@@ -6,7 +6,6 @@ use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
 };
-use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes, TryKind};
 use std::collections::VecDeque;
 
@@ -85,10 +84,12 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> RangeLowering {
                 lower_try_expr(clause, None, &types, &mut locals, &mut pass);
             }
             unbind(&mut locals, hidden);
-            let ret_kind = types.classify_try_ty(&f.ret_ty);
             // The generic functions that are left have no code of their own.
-            let ret_kind = ret_kind.as_ref().filter(|_| f.type_params.is_empty());
-            lower_try_block(&mut f.body, ret_kind, &types, &mut locals, &mut pass);
+            let ret = f.type_params.is_empty().then_some(&f.ret_ty);
+            if let (Some(tail), Some(ret)) = (&mut f.body.tail, ret) {
+                type_literals(tail, ret, &types);
+            }
+            lower_try_block(&mut f.body, ret, &types, &mut locals, &mut pass);
         }
     }
     pass
@@ -181,31 +182,27 @@ fn push_signed_range(range: Stmt, counter: &mut usize, out: &mut Vec<Stmt>) {
     }
 }
 
-/// Gives the literals in a message the type that the channel carries.
-fn type_message(channel: Option<TypeExpr>, message: &mut Expr, counter: &mut usize) {
-    if let Some(TypeExpr::Named(channel)) = channel {
-        if let Some(ty) = parse_channel_elem_ty(&channel) {
-            type_literals(message, &ty, counter);
-        }
-    }
-}
-
-/// Binds each vector literal that `e` can stand for to a local of type `ty`, because later passes
-/// take the type of a bare literal from its first element.
-fn type_literals(e: &mut Expr, ty: &TypeExpr, counter: &mut usize) {
+/// Gives the vector literals that `e` can stand for the type of the place that takes the value.
+/// The first element decides the type of the others.
+fn type_literals(e: &mut Expr, place: &TypeExpr, types: &DeclaredTypes) {
     match e {
-        Expr::VecLit { span, .. } => {
-            *counter += 1;
-            let name = format!("$literal_{counter}");
-            let local = Expr::Var(name.clone(), *span);
-            let literal = Stmt::Let {
-                mutable: true,
-                name,
-                ty: Some(ty.clone()),
-                span: *span,
-                value: std::mem::replace(e, Expr::UnitLit(local.span())),
+        Expr::VecLit { elems, ty, .. } => {
+            let TypeExpr::Named(vec) = types.resolve(place) else {
+                return;
             };
-            *e = local.in_block(vec![literal]);
+            let Some(elem) = vec_elem_ty(vec) else {
+                return;
+            };
+            for value in elems {
+                type_literals(value, &elem, types);
+            }
+            // The elements of any other type are already what the place takes.
+            if matches!(
+                types.resolve(&elem),
+                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str
+            ) {
+                *ty = Some(TypeExpr::Named(vec.clone()));
+            }
         }
         Expr::IfExpr {
             then_blk, else_blk, ..
@@ -214,15 +211,35 @@ fn type_literals(e: &mut Expr, ty: &TypeExpr, counter: &mut usize) {
                 .into_iter()
                 .flatten()
             {
-                type_literals(tail, ty, counter);
+                type_literals(tail, place, types);
             }
         }
         Expr::Match { arms, .. } => {
             for arm in arms {
-                type_literals(&mut arm.body, ty, counter);
+                type_literals(&mut arm.body, place, types);
             }
         }
+        Expr::TierRpc { body, .. } => {
+            if let Some(tail) = &mut body.tail {
+                type_literals(tail, place, types);
+            }
+        }
+        Expr::Handle { body, .. } => type_literals(body, place, types),
         _ => {}
+    }
+}
+
+/// `type_literals` for the arguments that `method` of `receiver` takes.
+fn type_method_args(
+    receiver: Option<&TypeExpr>,
+    method: &str,
+    args: &mut [CallArg],
+    types: &DeclaredTypes,
+) {
+    for (nth, arg) in args.iter_mut().enumerate() {
+        if let Some(place) = receiver.and_then(|ty| types.method_param(ty, method, nth)) {
+            type_literals(&mut arg.expr, &place, types);
+        }
     }
 }
 
@@ -246,7 +263,7 @@ fn unbind(locals: &mut Env, hidden: Hidden) {
 
 fn lower_try_block(
     blk: &mut Block,
-    ret_kind: Option<&TryKind>,
+    ret: Option<&TypeExpr>,
     types: &DeclaredTypes,
     locals: &mut Env,
     pass: &mut RangeLowering,
@@ -291,28 +308,39 @@ fn lower_try_block(
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                lower_try_expr(value, ret_kind, types, locals, pass);
+                if let Some(ty) = ty {
+                    type_literals(value, ty, types);
+                }
+                lower_try_expr(value, ret, types, locals, pass);
                 let ty = ty.clone().or_else(|| types.expr_ty(value, &lookup(locals)));
                 hidden.extend(bind(locals, [(name.clone(), ty)]));
             }
             Stmt::Assign { target, value, .. } => {
+                if let Some(place) = types.target_ty(target, &lookup(locals)) {
+                    type_literals(value, &place, types);
+                }
                 match target {
                     LValue::TableField { key, .. } => {
-                        lower_try_expr(key, ret_kind, types, locals, pass);
+                        lower_try_expr(key, ret, types, locals, pass);
                     }
                     LValue::Index { index, .. } => {
-                        lower_try_expr(index, ret_kind, types, locals, pass);
+                        lower_try_expr(index, ret, types, locals, pass);
                     }
                     _ => {}
                 }
-                lower_try_expr(value, ret_kind, types, locals, pass);
+                lower_try_expr(value, ret, types, locals, pass);
             }
-            Stmt::Return { value: Some(v), .. }
-            | Stmt::Fail {
+            Stmt::Return { value: Some(v), .. } => {
+                if let Some(ret) = ret {
+                    type_literals(v, ret, types);
+                }
+                lower_try_expr(v, ret, types, locals, pass);
+            }
+            Stmt::Fail {
                 message: Some(v), ..
             }
             | Stmt::ExprStmt { expr: v, .. } => {
-                lower_try_expr(v, ret_kind, types, locals, pass);
+                lower_try_expr(v, ret, types, locals, pass);
             }
             Stmt::If {
                 cond,
@@ -320,10 +348,10 @@ fn lower_try_block(
                 else_blk,
                 ..
             } => {
-                lower_try_expr(cond, ret_kind, types, locals, pass);
-                lower_try_block(then_blk, ret_kind, types, locals, pass);
+                lower_try_expr(cond, ret, types, locals, pass);
+                lower_try_block(then_blk, ret, types, locals, pass);
                 if let Some(eb) = else_blk {
-                    lower_try_block(eb, ret_kind, types, locals, pass);
+                    lower_try_block(eb, ret, types, locals, pass);
                 }
             }
             Stmt::While {
@@ -333,11 +361,11 @@ fn lower_try_block(
                 body,
                 ..
             } => {
-                lower_try_expr(cond, ret_kind, types, locals, pass);
+                lower_try_expr(cond, ret, types, locals, pass);
                 for clause in invariants.iter_mut().chain(decreases) {
                     lower_try_expr(clause, None, types, locals, pass);
                 }
-                lower_try_block(body, ret_kind, types, locals, pass);
+                lower_try_block(body, ret, types, locals, pass);
             }
             Stmt::ForRange {
                 var,
@@ -353,28 +381,28 @@ fn lower_try_block(
                 body,
                 ..
             } => {
-                lower_try_expr(start, ret_kind, types, locals, pass);
-                lower_try_expr(end, ret_kind, types, locals, pass);
+                lower_try_expr(start, ret, types, locals, pass);
+                lower_try_expr(end, ret, types, locals, pass);
                 let var_ty = types.range_ty(start, end, &lookup(locals));
                 signed_range = var_ty == TypeExpr::I64;
                 let hidden = bind(locals, [(var.clone(), Some(var_ty))]);
-                lower_try_block(body, ret_kind, types, locals, pass);
+                lower_try_block(body, ret, types, locals, pass);
                 unbind(locals, hidden);
             }
             Stmt::ForIn {
                 var, iter, body, ..
             } => {
-                lower_try_expr(iter, ret_kind, types, locals, pass);
+                lower_try_expr(iter, ret, types, locals, pass);
                 let elem = match types.expr_ty(iter, &lookup(locals)) {
                     Some(TypeExpr::Named(container)) => vec_elem_ty(&container),
                     _ => None,
                 };
                 let hidden = bind(locals, [(var.clone(), elem)]);
-                lower_try_block(body, ret_kind, types, locals, pass);
+                lower_try_block(body, ret, types, locals, pass);
                 unbind(locals, hidden);
             }
             Stmt::Arena { body, .. } | Stmt::Parallel { body, .. } => {
-                lower_try_block(body, ret_kind, types, locals, pass);
+                lower_try_block(body, ret, types, locals, pass);
             }
             // A `?` in a task has no function to return from.
             Stmt::Spawn { body, .. } => {
@@ -393,7 +421,7 @@ fn lower_try_block(
     }
     blk.stmts = stmts;
     if let Some(tail) = &mut blk.tail {
-        lower_try_expr(tail, ret_kind, types, locals, pass);
+        lower_try_expr(tail, ret, types, locals, pass);
     }
     unbind(locals, hidden);
 }
@@ -417,7 +445,7 @@ fn str_call<const N: usize>(method: &str, operands: [Expr; N], span: Span) -> Ex
 /// Leaves `locals` as it was.
 fn lower_try_expr(
     e: &mut Expr,
-    ret_kind: Option<&TryKind>,
+    ret: Option<&TypeExpr>,
     types: &DeclaredTypes,
     locals: &mut Env,
     pass: &mut RangeLowering,
@@ -428,8 +456,8 @@ fn lower_try_expr(
     }
     match e {
         Expr::Try { expr: inner, span } => {
-            lower_try_expr(inner, ret_kind, types, locals, pass);
-            let Some(ret_kind) = ret_kind else {
+            lower_try_expr(inner, ret, types, locals, pass);
+            let Some(ret) = ret.and_then(|ty| types.classify_try_ty(ty)) else {
                 return;
             };
             let Some(inner_ty) = types.expr_ty(inner, &lookup(locals)) else {
@@ -439,7 +467,7 @@ fn lower_try_expr(
                 return;
             };
             let sp = *span;
-            match (inner_kind, ret_kind) {
+            match (inner_kind, ret) {
                 (
                     TryKind::Option {
                         enum_name,
@@ -586,8 +614,8 @@ fn lower_try_expr(
             }
         }
         Expr::Binary { op, lhs, rhs, span } => {
-            lower_try_expr(lhs, ret_kind, types, locals, pass);
-            lower_try_expr(rhs, ret_kind, types, locals, pass);
+            lower_try_expr(lhs, ret, types, locals, pass);
+            lower_try_expr(rhs, ret, types, locals, pass);
             if matches!(op, BinOp::Eq | BinOp::Ne)
                 && [lhs.as_ref(), rhs.as_ref()].into_iter().all(|x| {
                     types
@@ -614,17 +642,25 @@ fn lower_try_expr(
         | Expr::Declassify { expr: x, .. }
         | Expr::Sanitize { expr: x, .. }
         | Expr::Comptime { expr: x, .. }
-        | Expr::Old(x, _) => lower_try_expr(x, ret_kind, types, locals, pass),
+        | Expr::Old(x, _) => lower_try_expr(x, ret, types, locals, pass),
         Expr::Call { callee, args, .. } => {
             for (nth, a) in args.iter_mut().enumerate() {
-                match (&mut a.expr, types.closure_params(callee, nth)) {
-                    (Expr::Closure { params, body, .. }, Some(tys)) => {
+                let place = types.param_ty(callee, nth, &lookup(locals));
+                let takes = place.as_ref().and_then(TypeExpr::fn_signature);
+                match (&mut a.expr, takes) {
+                    (Expr::Closure { params, body, .. }, Some((tys, gives))) => {
+                        type_literals(body, &gives, types);
                         let typed = params.iter().cloned().zip(tys.into_iter().map(Some));
                         let hidden = bind(locals, typed);
-                        lower_try_expr(body, None, types, locals, pass);
+                        lower_try_expr(body, Some(&gives), types, locals, pass);
                         unbind(locals, hidden);
                     }
-                    (e, _) => lower_try_expr(e, ret_kind, types, locals, pass),
+                    (e, _) => {
+                        if let Some(place) = &place {
+                            type_literals(e, place, types);
+                        }
+                        lower_try_expr(e, ret, types, locals, pass);
+                    }
                 }
             }
         }
@@ -645,12 +681,14 @@ fn lower_try_expr(
                 return;
             }
             pass.observe(method);
-            for a in &mut *args {
-                lower_try_expr(&mut a.expr, ret_kind, types, locals, pass);
-            }
-            if let ("send", [message]) = (method.as_str(), args.as_mut_slice()) {
-                let channel = locals.get(receiver).cloned().flatten();
-                type_message(channel, &mut message.expr, &mut pass.counter);
+            // A name that is no variable is a type, whose method takes no `self`, or an effect.
+            let owner = match locals.get(receiver) {
+                Some(ty) => ty.clone(),
+                None => Some(TypeExpr::Named(receiver.clone())),
+            };
+            type_method_args(owner.as_ref(), method, args, types);
+            for a in args {
+                lower_try_expr(&mut a.expr, ret, types, locals, pass);
             }
         }
         Expr::MethodCallExpr {
@@ -678,7 +716,7 @@ fn lower_try_expr(
                     return;
                 }
             }
-            lower_try_expr(receiver, ret_kind, types, locals, pass);
+            lower_try_expr(receiver, ret, types, locals, pass);
             if method == "len"
                 && args.is_empty()
                 && types
@@ -690,32 +728,41 @@ fn lower_try_expr(
                 return;
             }
             pass.observe(method);
-            for a in &mut *args {
-                lower_try_expr(&mut a.expr, ret_kind, types, locals, pass);
-            }
-            if let ("send", [message]) = (method.as_str(), args.as_mut_slice()) {
-                let channel = types.expr_ty(receiver, &lookup(locals));
-                type_message(channel, &mut message.expr, &mut pass.counter);
+            let owner = types.expr_ty(receiver, &lookup(locals));
+            type_method_args(owner.as_ref(), method, args, types);
+            for a in args {
+                lower_try_expr(&mut a.expr, ret, types, locals, pass);
             }
         }
-        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-            for (_, v) in fields {
-                lower_try_expr(v, ret_kind, types, locals, pass);
+        Expr::StructLit { .. } | Expr::VariantLit { .. } => {
+            let of = types.expr_ty(e, &lookup(locals));
+            let (Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. }) = e else {
+                return;
+            };
+            for (name, v) in fields {
+                if let Some(place) = of.as_ref().and_then(|of| types.member(of, name)) {
+                    type_literals(v, &place, types);
+                }
+                lower_try_expr(v, ret, types, locals, pass);
             }
         }
         Expr::VecLit { elems, .. } => {
             for el in elems {
-                lower_try_expr(el, ret_kind, types, locals, pass);
+                lower_try_expr(el, ret, types, locals, pass);
             }
-            let known = types.expr_ty(e, &lookup(locals));
-            if let Expr::VecLit { ty, .. } = e {
-                *ty = known;
+            if matches!(e, Expr::VecLit { ty: None, .. }) {
+                // Words can also be what a closure gets, whose type is not known here.
+                let known = types.expr_ty(e, &lookup(locals));
+                let known = known.filter(|ty| *ty != TypeExpr::Named("Vec".into()));
+                if let Expr::VecLit { ty, .. } = e {
+                    *ty = known;
+                }
             }
         }
         Expr::FormatStr { parts, .. } => {
             for p in parts {
                 if let FormatPart::Expr(ex) = p {
-                    lower_try_expr(ex, ret_kind, types, locals, pass);
+                    lower_try_expr(ex, ret, types, locals, pass);
                 }
             }
         }
@@ -725,36 +772,40 @@ fn lower_try_expr(
             else_blk,
             ..
         } => {
-            lower_try_expr(cond, ret_kind, types, locals, pass);
-            lower_try_block(then_blk, ret_kind, types, locals, pass);
-            lower_try_block(else_blk, ret_kind, types, locals, pass);
+            lower_try_expr(cond, ret, types, locals, pass);
+            lower_try_block(then_blk, ret, types, locals, pass);
+            lower_try_block(else_blk, ret, types, locals, pass);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            lower_try_expr(scrutinee, ret_kind, types, locals, pass);
+            lower_try_expr(scrutinee, ret, types, locals, pass);
             for arm in arms {
                 let bound = types.pattern_vars(&arm.pattern, scrutinee, &lookup(locals));
                 let named = bound.into_iter().map(|(name, ty)| (name.to_string(), ty));
                 let named: Vec<_> = named.collect();
                 let hidden = bind(locals, named);
                 if let Some(g) = &mut arm.guard {
-                    lower_try_expr(g, ret_kind, types, locals, pass);
+                    lower_try_expr(g, ret, types, locals, pass);
                 }
-                lower_try_expr(&mut arm.body, ret_kind, types, locals, pass);
+                lower_try_expr(&mut arm.body, ret, types, locals, pass);
                 unbind(locals, hidden);
             }
         }
         Expr::Handle {
             body, effect, arms, ..
         } => {
-            lower_try_expr(body, ret_kind, types, locals, pass);
+            lower_try_expr(body, ret, types, locals, pass);
             for arm in arms {
                 let op = types.effect_op(effect, &arm.op_name);
                 let params = op.into_iter().flat_map(|op| &op.params);
                 let typed = |(name, p): (&String, &Param)| (name.clone(), Some(p.ty.clone()));
                 let hidden = bind(locals, arm.params.iter().zip(params).map(typed));
-                lower_try_expr(&mut arm.body, None, types, locals, pass);
+                let gives = op.map(|op| &op.ret_ty);
+                if let Some(gives) = gives {
+                    type_literals(&mut arm.body, gives, types);
+                }
+                lower_try_expr(&mut arm.body, gives, types, locals, pass);
                 unbind(locals, hidden);
             }
         }

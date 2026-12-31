@@ -87,6 +87,7 @@ impl Elem {
         match items.first() {
             Some(Value::F64(_)) => Elem::F64,
             Some(Value::Str(_)) => Elem::Str,
+            Some(Value::Bool(_)) => Elem::Other,
             Some(first) if word(first).is_none() => Elem::Other,
             _ => Elem::U64,
         }

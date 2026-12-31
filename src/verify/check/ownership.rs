@@ -1,0 +1,449 @@
+//! Who owns a value. Each place that moves, stores, returns or sends one asks here, so the same
+//! value has the same owner everywhere.
+use super::lending::Root;
+use super::*;
+
+/// Who has the value of an expression whose parts are checked.
+#[derive(Clone, Copy)]
+pub(super) enum Owner<'e> {
+    /// Nobody: the value is new.
+    Nobody,
+    Variable(&'e str, Span),
+    /// The struct or the variant that it is a field of.
+    Struct,
+    Container,
+}
+
+/// Where a value goes, in the words of a message.
+#[derive(Clone, Copy)]
+pub(super) enum Goes<'a> {
+    /// To another owner in the same function: "into 'S.v'".
+    To(&'a str),
+    /// To the code around a function, a block or a closure: "from 'f'".
+    Out(&'a str),
+}
+
+/// A receiver or an argument, at the time when it has its value.
+pub(super) struct Operand {
+    /// The variable that the program names here.
+    name: Option<String>,
+    mode: ParamMode,
+    span: Span,
+    /// The variables that it shares its storage with, and whether each of them was moved.
+    roots: Vec<(Root, bool)>,
+}
+
+impl Checker<'_> {
+    pub(super) fn owner<'e>(&self, value: &'e Expr, env: &BTreeMap<String, VarInfo>) -> Owner<'e> {
+        let element = |is_element: bool| match is_element {
+            true => Owner::Container,
+            false => Owner::Nobody,
+        };
+        match Self::peel_transparent_expr(value) {
+            Expr::Var(name, span) => Owner::Variable(name, *span),
+            Expr::FieldAccess { .. } => Owner::Struct,
+            Expr::TableIndex { .. } => Owner::Container,
+            Expr::MethodCall {
+                receiver, method, ..
+            } => element(env.get(receiver).is_some_and(|info| {
+                let ty = (!info.guessed).then_some(&info.ty);
+                self.gives_element(ty, method)
+            })),
+            Expr::MethodCallExpr {
+                receiver, method, ..
+            } => element(self.gives_element(self.place_ty(receiver, env).as_ref(), method)),
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => element(self.block_may_borrow(then_blk) || self.block_may_borrow(else_blk)),
+            Expr::TierRpc { body, .. } => element(self.block_may_borrow(body)),
+            Expr::Match { arms, .. } => {
+                element(arms.iter().any(|arm| self.tail_may_borrow(&arm.body)))
+            }
+            Expr::Handle { body, .. } | Expr::Old(body, _) => self.owner(body, env),
+            Expr::Comptime { .. }
+            | Expr::Declassify { .. }
+            | Expr::Sanitize { .. }
+            | Expr::Call { .. }
+            | Expr::Try { .. }
+            | Expr::StructLit { .. }
+            | Expr::VariantLit { .. }
+            | Expr::VecLit { .. }
+            | Expr::Closure { .. }
+            | Expr::FormatStr { .. }
+            | Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(..)
+            | Expr::Hole { .. } => Owner::Nobody,
+        }
+    }
+
+    /// Whether another value can own what `value` gives.
+    pub(super) fn is_borrowed(&self, value: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        match self.owner(value, env) {
+            Owner::Nobody => false,
+            Owner::Variable(name, _) => env.get(name).is_some_and(|info| !self.is_owned(info)),
+            Owner::Struct | Owner::Container => true,
+        }
+    }
+
+    /// Whether the variable owns its value here. What it got last decides, not only its `let`.
+    pub(super) fn is_owned(&self, var: &VarInfo) -> bool {
+        var.owned && !self.moves.borrowed.contains(&var.binding_id)
+    }
+
+    /// Notes whether the value of a block or of an arm is only borrowed. Its variables are gone
+    /// when the expression around it asks.
+    pub(super) fn note_tail(&mut self, tail: &Expr, is_borrowed: bool) {
+        (self.borrowing_tails).insert(tail.span().place(), is_borrowed);
+    }
+
+    fn tail_may_borrow(&self, tail: &Expr) -> bool {
+        let noted = self.borrowing_tails.get(&tail.span().place());
+        !Self::expr_always_terminates(tail) && noted.is_none_or(|borrows| *borrows)
+    }
+
+    fn block_may_borrow(&self, block: &Block) -> bool {
+        let tail = block.tail.as_deref();
+        !block_always_terminates(block) && tail.is_some_and(|tail| self.tail_may_borrow(tail))
+    }
+
+    /// The variable that a pattern makes for the matched value, or for a part of it. The value keeps
+    /// its owner.
+    pub(super) fn new_part(&mut self, ty: TypeExpr) -> VarInfo {
+        let owned = !self.is_owned_heap_handle_ty(&ty);
+        self.new_var(ty, false, false, owned)
+    }
+
+    /// Checks that `value`, which has the type `ty`, can have the new `name`. A name for a borrowed
+    /// value only borrows it, but the parts of a struct are dropped with the struct.
+    pub(super) fn check_named(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        name: &str,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let owner = self.owner(value, env);
+        if self.type_needs_drop(ty)
+            && (env.contains_key(name) || matches!(owner, Owner::Variable(..) | Owner::Struct))
+        {
+            self.error(
+                "DROP_ALIAS",
+                &f.name,
+                value.span(),
+                "a Drop value needs a fresh owner; transfer it via take".into(),
+                vec![],
+            );
+        } else if matches!(owner, Owner::Struct) {
+            self.check_gives(value, ty, Goes::To(&format!("into '{name}'")), f, env);
+        }
+    }
+
+    /// Checks that `value`, which has the type `ty`, can get another owner.
+    pub(super) fn check_gives(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        goes: Goes<'_>,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        if !self.is_owned_heap_handle_ty(ty) {
+            return;
+        }
+        let (code, verb, place) = match goes {
+            Goes::To(place) => ("MVS_MOVE_FROM_BORROW", "move", place),
+            Goes::Out(place) => ("MVS_BORROW_ESCAPE_RETURN", "return", place),
+        };
+        match self.owner(value, env) {
+            Owner::Nobody => {}
+            Owner::Variable(name, span) => {
+                let borrowed = env
+                    .get(name)
+                    .filter(|info| !self.is_owned(info) && self.is_owned_heap_handle_ty(&info.ty));
+                let Some(ty) = borrowed.map(|info| info.ty.display()) else {
+                    return;
+                };
+                let is_param = f.params.iter().any(|param| param.name == name);
+                let advice = is_param.then(|| match name {
+                    "self" => format!("change the receiver of '{}' to `take self`", f.name),
+                    _ => format!(
+                        "change parameter '{name}' of '{}' to `take {name}: {ty}`",
+                        f.name
+                    ),
+                });
+                self.error(
+                    code,
+                    &f.name,
+                    span,
+                    format!("cannot {verb} borrowed value '{name}' ({ty}) {place}"),
+                    advice.into_iter().collect(),
+                );
+            }
+            Owner::Struct => self.error(
+                "DROP_ALIAS",
+                &f.name,
+                value.span(),
+                format!("cannot {verb} an owned field out of its enclosing struct {place}"),
+                vec![],
+            ),
+            Owner::Container => self.error(
+                code,
+                &f.name,
+                value.span(),
+                format!(
+                    "cannot {verb} borrowed container element ({}) {place}",
+                    ty.display()
+                ),
+                vec![],
+            ),
+        }
+    }
+
+    /// Gives `value`, which has the type `ty`, to another owner.
+    pub(super) fn take_value(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        goes: Goes<'_>,
+        f: &FnDef,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) {
+        if !self.is_owned_heap_handle_ty(ty) {
+            return;
+        }
+        self.take_operand(value, ty, goes, f, env);
+    }
+
+    /// Refuses a `match` that moves a field out of the variable it looks at, when its value goes to
+    /// another owner without a name of its own: the variable would still drop the field.
+    fn check_field_is_named(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        goes: Goes<'_>,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let Goes::To(place) = goes else {
+            return;
+        };
+        let moves_field = match Self::peel_transparent_expr(value) {
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                matches!(self.owner(scrutinee, env), Owner::Variable(..))
+                    && arms.iter().any(Self::moves_out_of_variant)
+            }
+            _ => false,
+        };
+        if moves_field && self.is_owned_heap_handle_ty(ty) {
+            self.error(
+                "MVS_MOVE_FROM_BORROW",
+                &f.name,
+                value.span(),
+                format!("cannot move a field out of a `match` {place}"),
+                vec!["give the value of the `match` a name with `let`, and move that".into()],
+            );
+        }
+    }
+
+    /// Moves `value`, which has the type `ty`, because the program writes `take` for it. That also
+    /// ends a variable that owns no memory.
+    pub(super) fn take_operand(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        goes: Goes<'_>,
+        f: &FnDef,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) {
+        self.check_gives(value, ty, goes, f, env);
+        self.check_field_is_named(value, ty, goes, f, env);
+        if let Owner::Variable(name, span) = self.owner(value, env) {
+            self.mark_var_moved(env, name, span.line);
+        }
+    }
+
+    /// Checks the block `blk` for its value, which goes to the code around it.
+    pub(super) fn check_value_block(
+        &mut self,
+        blk: &Block,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        expected: Option<&TypeExpr>,
+    ) -> TypeExpr {
+        let first = self.next_binding_id;
+        let ty = self.check_block(blk, f, active_tier, env, expected);
+        if let Some(tail) = &blk.tail {
+            self.leave_branch(tail, &ty, "from this block", f, env);
+            self.check_outlives_block(tail, &ty, first, f, env);
+        }
+        ty
+    }
+
+    /// Refuses the element `value` of a container that ends with the block. The variables from
+    /// `first` on belong to the block.
+    fn check_outlives_block(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        first: usize,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let is_element = matches!(self.owner(value, env), Owner::Container);
+        if !is_element || !self.is_owned_heap_handle_ty(ty) {
+            return;
+        }
+        let ends = |root: &Root| {
+            let owned = env.get(&root.name).is_some_and(|info| self.is_owned(info));
+            let outlives = |var: usize| var < first && !self.moves.moved.contains_key(&var);
+            root.var >= first && owned && !self.moves.shared.others(root.var).any(outlives)
+        };
+        if let Some(root) = self.roots(value, env).iter().find(|root| ends(root)) {
+            let name = &root.name;
+            self.error(
+                "MVS_BORROW_ESCAPE_RETURN",
+                &f.name,
+                value.span(),
+                format!("cannot give an element of '{name}' from this block, where '{name}' ends"),
+                vec![format!(
+                    "declare '{name}' before the block, or give a new value"
+                )],
+            );
+        }
+    }
+
+    /// Gives `value`, which has the type `ty`, to the code around a branch. An element stays in its
+    /// container, so that code only borrows it.
+    pub(super) fn leave_branch(
+        &mut self,
+        value: &Expr,
+        ty: &TypeExpr,
+        from: &str,
+        f: &FnDef,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) {
+        if !matches!(self.owner(value, env), Owner::Container) {
+            self.take_value(value, ty, Goes::Out(from), f, env);
+        }
+    }
+
+    pub(super) fn operand(
+        &self,
+        value: &Expr,
+        ty: &TypeExpr,
+        mode: ParamMode,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> Operand {
+        let roots = match self.shares_storage(ty) || self.is_linear_type(ty) {
+            true => self.roots(value, env),
+            false => Vec::new(),
+        };
+        let was_moved = |root: Root| {
+            let moved = self.moves.moved.contains_key(&root.var);
+            (root, moved)
+        };
+        Operand {
+            name: expr_root_var(value),
+            mode,
+            span: value.span(),
+            roots: roots.into_iter().map(was_moved).collect(),
+        }
+    }
+
+    /// The operand `arg`, which has the type `ty`, of a call that only reads its arguments. The
+    /// program can still write `take` for it.
+    pub(super) fn lend_operand(
+        &mut self,
+        arg: &CallArg,
+        ty: &TypeExpr,
+        f: &FnDef,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) -> Operand {
+        if arg.mode == ParamMode::Take {
+            self.take_operand(&arg.expr, ty, Goes::To("via `take`"), f, env);
+        }
+        self.operand(&arg.expr, ty, arg.mode, env)
+    }
+
+    /// Refuses a call whose `operands` lose what they hold while the call gets its other operands.
+    pub(super) fn check_operands_stay(&mut self, operands: &[Operand], f: &FnDef) {
+        for operand in operands {
+            let mut roots = operand.roots.iter();
+            let lost = roots
+                .find(|(root, was_moved)| !was_moved && self.moves.moved.contains_key(&root.var));
+            if let Some((root, _)) = lost {
+                let name = &root.name;
+                self.error(
+                    "MVS_ALIASING_VIOLATION",
+                    &f.name,
+                    operand.span,
+                    format!("'{name}' is used here, but a later part of the same call moves it"),
+                    vec![format!("move '{name}' in a statement after this one")],
+                );
+            }
+        }
+    }
+
+    /// Refuses a call of `callee` that lends the same value twice, once to be changed.
+    pub(super) fn check_operands_overlap(
+        &mut self,
+        callee: &str,
+        receiver: Option<&Operand>,
+        args: &[Operand],
+        f: &FnDef,
+    ) {
+        for (nth, arg) in args.iter().enumerate() {
+            let is_changed =
+                |other: &&Operand| other.mode == ParamMode::Mut || arg.mode == ParamMode::Mut;
+            let mut others = args[..nth].iter().filter(is_changed);
+            let by_name = |other: &Operand| other.name.is_some() && other.name == arg.name;
+            let same = others
+                .find_map(|other| match by_name(other) {
+                    true => arg.name.clone(),
+                    false => self.common_root(other, arg),
+                })
+                .or_else(|| self.common_root(receiver.filter(is_changed)?, arg));
+            if let Some(name) = same {
+                self.error(
+                    "MVS_ALIASING_VIOLATION",
+                    &f.name,
+                    arg.span,
+                    format!(
+                        "mutable aliasing violation: '{name}' is borrowed both mutably and immutably in call to '{callee}'"
+                    ),
+                    vec!["pass a copy, or a value from before the call".into()],
+                );
+            }
+        }
+    }
+
+    fn common_root(&self, a: &Operand, b: &Operand) -> Option<String> {
+        let mut roots = b.roots.iter();
+        let same = roots.find(|(root, _)| {
+            let shared: BTreeSet<_> = self.moves.shared.others(root.var).collect();
+            let mut others = a.roots.iter().map(|(other, _)| other.var);
+            others.any(|other| other == root.var || shared.contains(&other))
+        });
+        same.map(|(root, _)| root.name.clone())
+    }
+
+    /// Whether the call of `method` on a value of type `ty` moves the value.
+    pub(super) fn takes_self(&self, ty: &TypeExpr, method: &str) -> bool {
+        let (TypeExpr::Named(owner) | TypeExpr::Typestate(owner, _)) = self.resolve_alias(ty)
+        else {
+            return false;
+        };
+        let callee = self.impl_methods.get(&(owner.clone(), method.to_string()));
+        let receiver = callee.and_then(|callee| callee.params.first());
+        receiver.is_some_and(|param| param.name == "self" && param.mode == ParamMode::Take)
+    }
+}

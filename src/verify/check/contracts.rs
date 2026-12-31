@@ -40,7 +40,9 @@ impl Checker<'_> {
         let outer = std::mem::replace(&mut self.in_contract, true);
         let from = std::mem::replace(&mut self.contract_from, self.next_binding_id);
         let before = self.diagnostics.len();
-        let ty = self.check_expr(clause, f, active_tier, &mut env, expected, true);
+        let ty = self.in_body(Body::Expression("a contract"), |checker| {
+            checker.check_expr(clause, f, active_tier, &mut env, expected, true)
+        });
         self.contract_from = from;
         self.in_contract = outer;
         self.handled_effects = handled;
@@ -90,7 +92,66 @@ impl Checker<'_> {
             && !self.handled_effects.iter().any(|h| h == effect)
     }
 
-    /// Refuses that a contract runs `callee`, called `name` there, if that can change a table.
+    /// Checks a `clause` of `kind`, which holds or does not.
+    pub(super) fn check_condition(
+        &mut self,
+        kind: &str,
+        clause: &Expr,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        let ty = self.check_contract(clause, f, active_tier, env, &TypeExpr::Bool);
+        if self.resolve_alias(&ty) != &TypeExpr::Bool {
+            self.error(
+                "CONTRACT_NOT_BOOL",
+                &f.name,
+                clause.span(),
+                format!(
+                    "{kind} clause must evaluate to bool, found {}",
+                    ty.display()
+                ),
+                vec![format!(
+                    "ensure each {kind} condition is a boolean predicate"
+                )],
+            );
+        }
+    }
+
+    /// Refuses an `old` of a variable that did not exist when the function started. The variables
+    /// of the contract itself are the same at each time.
+    pub(super) fn check_old(
+        &mut self,
+        inner: &Expr,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+        span: Span,
+    ) {
+        let mut names = BTreeSet::new();
+        collect_free_vars_expr(inner, &BTreeSet::new(), &mut names);
+        let is_new = |name: &&String| {
+            let var = env.get(*name).map(|info| info.binding_id);
+            var.is_some_and(|var| var < self.contract_from && !self.params.contains(&var))
+        };
+        if let Some(name) = names.iter().find(is_new) {
+            self.error(
+                "OLD_OF_LOCAL",
+                &f.name,
+                span,
+                format!(
+                    "`old(...)` is a value from the start of the function, and '{name}' did not \
+                     exist then"
+                ),
+                vec![format!(
+                    "use a parameter or a table in it, or keep the earlier value of '{name}' in \
+                     another variable"
+                )],
+            );
+        }
+    }
+
+    /// Refuses that a contract runs `callee`, called `name` there, if that can fail or change a
+    /// table.
     pub(super) fn check_contract_call(
         &mut self,
         name: &str,
@@ -100,6 +161,13 @@ impl Checker<'_> {
     ) {
         if !self.in_contract {
             return;
+        }
+        if let Some(err) = callee.fails.first() {
+            self.contract_effect(
+                &format!("calls '{name}', which can fail with `{err}`"),
+                f,
+                span,
+            );
         }
         let uses_table = callee.uses.iter().any(|e| self.tables.contains_key(e));
         if uses_table && self.changes_table(name, callee) {

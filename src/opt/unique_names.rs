@@ -341,7 +341,8 @@ impl Names<'_> {
                     *callee = unique;
                 }
                 for (nth, a) in args.iter_mut().enumerate() {
-                    let tys = self.types.closure_params(callee, nth);
+                    let param = self.types.param_ty(callee, nth, &lookup(&self.vars));
+                    let tys = param.and_then(|ty| Some(ty.fn_signature()?.0));
                     self.closure(&mut a.expr, &tys.unwrap_or_default());
                 }
             }
