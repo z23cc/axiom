@@ -15,13 +15,18 @@ pub(super) fn optimize_full_ssa(
     structs: &HashMap<&str, &StructDef>,
     allow_tco: bool,
 ) {
+    ssa.verify_after("lowering");
     promote_single_store_allocas(ssa);
+    ssa.verify_after("promote_single_store_allocas");
     let sroa_fired = sroa_local_structs(ssa, structs);
+    ssa.verify_after("sroa_local_structs");
     if sroa_fired {
         promote_single_store_allocas(ssa);
+        ssa.verify_after("promote_single_store_allocas");
     }
     if allow_tco {
         ssa.eliminate_self_tail_calls();
+        ssa.verify_after("eliminate_self_tail_calls");
     }
     if ssa.blocks.len() <= 1 {
         if sroa_fired || ssa.blocks.first().is_some_and(|b| b.insts.len() > 8) {
@@ -78,15 +83,20 @@ pub(super) fn optimize_full_ssa(
         }
     }
     promote_multi_store_scalar_allocas(ssa, &simd_protected);
+    ssa.verify_after("promote_multi_store_scalar_allocas");
     if simd_loops.is_empty() {
         cache_stable_vec_handle(ssa);
+        ssa.verify_after("cache_stable_vec_handle");
         ssa.run_full_ssa_pipeline();
         ssa.merge_linear_blocks();
+        ssa.verify_after("merge_linear_blocks");
     } else {
         // Still elide proven-capacity `with_capacity(n)` pushes + run edge-sensitive VRP
         // without touching any `Alloca`/CFG layout needed by `detect_ssa_simd_loops`.
         ssa.run_proven_capacity_push_elision();
+        ssa.verify_after("run_proven_capacity_push_elision");
         ssa.run_value_range_propagation();
+        ssa.verify_after("run_value_range_propagation");
     }
 }
 

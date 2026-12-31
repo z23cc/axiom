@@ -61,6 +61,14 @@ impl SsaFn {
         self.optimize_ssa(true);
     }
 
+    pub(super) fn verify_after(&self, stage: &str) {
+        if cfg!(any(debug_assertions, test)) && self.is_full_ssa {
+            if let Err(err) = self.verify_ssa() {
+                panic!("invalid SSA in `{}` after {stage}: {err}", self.name);
+            }
+        }
+    }
+
     fn optimize_ssa(&mut self, convert_diamonds: bool) {
         let progress = |s: &SsaOptStats| {
             (
@@ -75,21 +83,28 @@ impl SsaFn {
         for _round in 0..2 {
             let before = progress(&self.stats);
             self.run_sccp();
+            self.verify_after("run_sccp");
             self.run_gvn();
+            self.verify_after("run_gvn");
             self.run_value_range_propagation();
+            self.verify_after("run_value_range_propagation");
             if self.blocks.len() > 1 {
                 // These three passes only rewrite instructions. The CFG and its
                 // loops are identical until diamond conversion or the next SCCP.
                 let loops = self.detect_natural_loops();
                 if !loops.is_empty() {
                     self.run_licm(&loops);
+                    self.verify_after("run_licm");
                     self.elide_vector_checks(&loops, true);
+                    self.verify_after("elide_vector_checks");
                 }
                 if convert_diamonds {
                     self.if_convert_diamonds();
+                    self.verify_after("if_convert_diamonds");
                 }
             }
             self.run_copy_prop_and_dce();
+            self.verify_after("run_copy_prop_and_dce");
             if progress(&self.stats) == before {
                 break;
             }
