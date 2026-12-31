@@ -1349,8 +1349,19 @@ fn emit_ssa_fn_arm64_inner(
         bb_offsets.insert(bid, words.len());
 
         if let Some(plan) = unroll_plans.get(&bid) {
-            {
-                if let Some(&PhysLoc::Gpr(iv_reg)) = loc_of.get(&plan.iv_phi) {
+            if let Some(stride) = &plan.stride {
+                if let (Some(&PhysLoc::Gpr(iv)), Some(&PhysLoc::Gpr(acc))) =
+                    (loc_of.get(&plan.iv_phi), loc_of.get(&stride.acc))
+                {
+                    let handle = mat_gpr(&mut words, stride.vec, 15)?;
+                    let limit = mat_gpr(&mut words, plan.limit_val, 16)?;
+                    stride.emit(&mut words, handle, limit, iv, acc);
+                    loops_data_hoisted += 1;
+                    loops_unrolled += 1;
+                }
+            } else {
+                let iv_loc = loc_of.get(&plan.iv_phi);
+                if let Some(&PhysLoc::Gpr(iv_reg)) = iv_loc {
                     let const_lim = const_ints.get(&plan.limit_val).copied();
                     let lim_reg_opt = match loc_of.get(&plan.limit_val) {
                         Some(&PhysLoc::Gpr(r)) => Some(r),
