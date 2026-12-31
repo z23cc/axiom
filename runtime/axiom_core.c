@@ -2570,26 +2570,39 @@ AX_MAP_FN int ax_map_has_entry(const AxMap* m, uint64_t at, int text) {
 AX_MAP_FN void ax_map_rebuild(AxMap* m, uint64_t cap, int text) {
     size_t entry = text ? sizeof(AxTextEntry) : sizeof(AxMapEntry);
     AxMap next = *m;
+    // A dense prefix needs no lookups or compaction. Heap growth can keep
+    // that prefix in place because slots and control bytes are rebuilt below.
+    int dense = m->used == m->len;
     if (cap != m->cap) {
         // An entry has a number of 32 bits.
         if (cap > (1ULL << 32)) ax_map_alloc_failed();
         size_t entries = ax_map_room(cap) * entry;
         size_t slots = cap * (ax_map_small(cap) ? sizeof(uint16_t) : sizeof(uint32_t));
         size_t bytes = entries + slots + cap + 16;
-        next.entries = m->arena ? ax_arena_alloc_in(m->arena, bytes, 16) : malloc(bytes);
+        if (m->arena) {
+            next.entries = ax_arena_alloc_in(m->arena, bytes, 16);
+        } else {
+            next.entries = realloc(dense ? m->entries : NULL, bytes);
+        }
         if (!next.entries) ax_map_alloc_failed();
         next.slots = (char*)next.entries + entries;
         next.ctrl = (uint8_t*)next.slots + slots;
         next.cap = cap;
     }
-    uint64_t kept = 0;
-    for (uint64_t at = 0; at < m->used; at++) {
-        if (!ax_map_has_entry(m, at, text)) continue;
-        char* to = (char*)next.entries + kept++ * entry;
-        const char* from = (const char*)m->entries + at * entry;
-        if (to != from) memcpy(to, from, entry);
+    uint64_t kept = m->len;
+    if (dense) {
+        if (m->arena && kept && cap != m->cap)
+            memcpy(next.entries, m->entries, kept * entry);
+    } else {
+        kept = 0;
+        for (uint64_t at = 0; at < m->used; at++) {
+            if (!ax_map_has_entry(m, at, text)) continue;
+            char* to = (char*)next.entries + kept++ * entry;
+            const char* from = (const char*)m->entries + at * entry;
+            if (to != from) memcpy(to, from, entry);
+        }
+        if (cap != m->cap && !m->arena) free(m->entries);
     }
-    if (cap != m->cap && !m->arena) free(m->entries);
     next.used = kept;
     *m = next;
     memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(cap + 16));

@@ -212,3 +212,36 @@ fn jit_probes_before_and_after_map_indices_widen() {
     let (out, _) = support::cli(&src, &["run", "--jit"], 0);
     assert!(out.trim_end().ends_with("=> 66000"), "{out}");
 }
+
+#[test]
+fn dense_reserve_then_sparse_rebuild_preserves_values_and_owned_keys() {
+    let names = keys();
+    // SAFETY: both maps stay live until drop and all string keys are terminated.
+    unsafe {
+        let numbers = axiom_map_new();
+        let strings = axiom_smap_new();
+        for (i, name) in names.iter().enumerate() {
+            axiom_map_set(numbers, i as u64, !(i as u64));
+            axiom_smap_set(strings, name.as_ptr().cast(), !(i as u64));
+        }
+        for capacity in [COMPACT_LIMIT, COMPACT_LIMIT + 1, COMPACT_SLOTS * 2] {
+            axiom_map_reserve(numbers, capacity);
+            axiom_smap_reserve(strings, capacity);
+            for (i, name) in names.iter().enumerate() {
+                let value = if i == 13 && capacity > COMPACT_LIMIT {
+                    0
+                } else {
+                    !(i as u64)
+                };
+                assert_eq!(axiom_map_get(numbers, i as u64), value);
+                assert_eq!(axiom_smap_get(strings, name.as_ptr().cast()), value);
+            }
+            if capacity == COMPACT_LIMIT {
+                assert_eq!(axiom_map_remove(numbers, 13), 1);
+                assert_eq!(axiom_smap_remove(strings, names[13].as_ptr().cast()), 1);
+            }
+        }
+        axiom_map_drop(numbers);
+        axiom_smap_drop(strings);
+    }
+}
