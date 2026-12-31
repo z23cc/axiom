@@ -92,6 +92,40 @@ fn a_function_cannot_have_the_name_of_a_built_in_one() {
 }
 
 #[test]
+fn a_table_cannot_have_the_name_of_a_built_in_module_with_a_method_of_tables() {
+    let lib = "module lib\npub fn f(s: str) -> u64 { Str.len(s) }";
+    for kind in ["table", "durable table"] {
+        let program = |name: &str, import: &str, value: &str| {
+            format!(
+                "module main\n{import}\n{kind} {name} {{ n: u64 }}
+                 fn main() -> u64 uses {{ {name} }} {{
+                     let k = {name}.insert(7);
+                     {name}[k].n * 100 + {name}.len() * 10 + {value}
+                 }}"
+            )
+        };
+        for name in ["Str", "Out"] {
+            for (import, value) in [("", "1"), ("import lib;", "lib::f(\"odd\")")] {
+                let main = program(name, import, value);
+                for args in [&["check"][..], &["run"], &["run", "--jit"]] {
+                    let (out, err) = workspace(&main, &[("lib.ax", lib)], args, 2);
+                    let out = out + &err;
+                    assert!(out.contains("[DUPLICATE_DEFINITION] 3:"), "{main}\n{out}");
+                    let message = format!("table '{name}' has the name of a built-in type");
+                    assert!(out.contains(&message), "{main}\n{out}");
+                }
+            }
+        }
+        for name in ["Time", "Json"] {
+            for (import, value) in [("", "3"), ("import lib;", "lib::f(\"odd\")")] {
+                let main = program(name, import, value);
+                engines::runs_in(&main, &[("lib.ax", lib)], engines::ALL, "713");
+            }
+        }
+    }
+}
+
+#[test]
 fn names_that_do_not_meet_are_no_duplicates() {
     for (source, value) in [
         (
