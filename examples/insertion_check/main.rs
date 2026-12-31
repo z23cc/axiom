@@ -1,5 +1,6 @@
 //! A source-restricted induction rule for adjacent insertion sort.
 mod recognize;
+mod stability;
 
 use axiom::{
     acp::analyze_source, ast::BinOp, infer_specs::infer_specs_source, sha256::sha256_hex,
@@ -52,6 +53,7 @@ fn prove(source: &str) -> Result<Value, String> {
     } else {
         "descending"
     };
+    let stability = stability::check(op)?;
     let inferred = infer_specs_source(source).map_err(|_| "bounds inference failed")?;
     if inferred
         .inferred
@@ -77,7 +79,7 @@ fn prove(source: &str) -> Result<Value, String> {
     };
     Ok(
         json!({"status":"proven","source_sha256":sha256_hex(source.as_bytes()),
-        "order":order,"comparison":op.as_str(),"obligations":count(&cases)+count(&bounds),
+        "order":order,"stability":stability,"comparison":op.as_str(),"obligations":count(&cases)+count(&bounds),
         "bounds":bounds,"induction":cases,"annotated_source":annotated,"induction_source":induction}),
     )
 }
@@ -113,6 +115,15 @@ mod tests {
             let input = source.replace(") > v.get(", &format!(") {op} v.get("));
             let report = prove(&input).unwrap();
             assert_eq!(report["comparison"], op);
+            let stable = &report["stability"];
+            if op.ends_with('=') {
+                assert_eq!(stable["status"], "counterexample");
+                assert_eq!(stable["witness"]["after"], json!([1, 0]));
+            } else {
+                assert_eq!(stable["status"], "proven");
+                assert!(stable["obligations"].as_u64().unwrap() > 0);
+                assert!(stable["witness"].is_null());
+            }
             let relation = if op.starts_with('<') { ">=" } else { "<=" };
             let proof = report["induction_source"].as_str().unwrap();
             for receiver in ["v", "r"] {

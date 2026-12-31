@@ -54,6 +54,34 @@ have such an edge. Descending order reverses the element comparisons.
    All remaining transitions leave the vector alone. By induction the
    output therefore has exactly the input multiplicities.
 
+## Stability of the swap trace
+
+Each occurrence starts with its own input position as a tag. A swap moves
+the two tags with their keys. The top-level status and obligation count
+still describe bounds and sorting. Read `stability` separately.
+
+* For `>` and `<`, `stability.status` is `proven`. The report includes
+  the specialized [tracking program](stability.ax) as `stability.source`
+  and its own obligation count. Pick any two equal input elements with
+  positions left < right. Each update to p and q applies the same adjacent
+  transposition as the two writes. Both positions keep the observed key.
+  Their order can reverse only if they are swapped with one another,
+  which a strict comparison precludes. Empty and singleton inputs have
+  no such pair.
+* For `>=` and `<=`, sorting succeeds with exit 0 and
+  `stability.status` is `counterexample`. On keys [0, 0] the interpreter
+  runs the tracked loop without the stability assertions and returns
+  positions [1, 0]. The witness lists tags in output order, also [1, 0]
+  for this two-element transposition.
+
+The checker removes the expected observer operations and loop annotations
+from the tracking program and compares the remaining loop statements
+against the recognized canonical sort. It trusts the fixed observer
+initialization, position updates and interpretation of tags. The tags
+are conceptual for plain u64 values. [argsort.ax](argsort.ax) returns
+actual original indices and has separate exhaustive short-input tests.
+This proof does not certify that independent implementation.
+
 ## Trust boundary
 
 Native `infer-specs` proves bounds and length preservation and checks
@@ -62,9 +90,8 @@ alone do not assert sorting. The Rust example checks the exact typed
 source against the template and specializes [induction.ax](induction.ax)
 to the comparison. Axiom checks the individual lemmas. Their composition
 uses the induction argument above and trusts the template recognizer
-and specialization. There is no general quantifier syntax or machine
-checked metatheorem here. The conclusion concerns u64 values, without
-a claim about stable identities, resource limits or compiled machine code.
+and specialization. The template correspondence is not a machine-checked metatheorem.
+No claim covers general record sorts, resource limits or compiled machine code.
 
 See the [benchmark](../../bench/verification/insertion.md) for the
 accepted patterns, rejection controls and interpreter comparisons.
