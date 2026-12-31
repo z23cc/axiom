@@ -12,9 +12,8 @@ trap 'rm -rf "$out"' 0
 trap 'exit 1' HUP INT TERM
 
 example=examples/workspace_escrow
-src=$out/escrow.ax
+src=$example/escrow.ax
 cp "$example/fees.ax" "$out/"
-sed '/^@server durable table /,/^}/d; /^@server$/d' "$example/escrow.ax" > "$src"
 
 sed 's/d\.amount - fee;/d.amount - fee + 1;/' "$src" > "$out/payout.ax"
 sed 's/calc_fee(d\.amount, 250);/calc_fee(d.amount, 15000);/' "$src" > "$out/rate.ax"

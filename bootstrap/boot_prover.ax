@@ -1018,7 +1018,7 @@ fn check_inputs()
 // Typestate slots are immutable and unique. A constructor using only inputs
 // can be replayed at a take without assuming anything about the caller's path.
 fn taken_constructor(fi: u64, slot: u64) -> u64
-    uses { AstNodes, ListItems, Fns }
+    uses { AstNodes, ListItems, Params, Fns }
 {
     let mut nid = Fns[fi].first_node;
     while nid < Fns[fi].last_node {

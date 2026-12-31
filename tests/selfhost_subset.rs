@@ -449,7 +449,7 @@ fn a_program_outside_the_subset_is_refused_with_its_place() {
         (2, p("enum E {}", "1"), "t:2:6: an enum without variants"),
         (2, p("test \"a\" { assert(true); }", "1"), "t:2:1: `test` is not in"),
         (2, p("const X: u64 = 3;", "1"), "t:2:1: expected `fn`, `table`, `struct`, `enum`, `typestate`, `trait` or `impl`"),
-        (2, p("@memo", "1"), "t:2:1: only the `@gpu` annotation is in the self-hosted subset"),
+        (2, p("@memo", "1"), "t:2:1: only `@gpu` and `@server` annotations are in the self-hosted subset"),
         (2, p("fn f<T,U>(x:T)->T {x}", "1"), "t:2:7: generic functions support one type parameter"),
         (2, p("fn f(x: u64) -> u64 decreases { x } { x }", "1"), "t:2:21: `decreases` is not in"),
         (2, p("fn f(x: u64) -> u64 ensures |r| { r == old(x) } { x }", "1"), "t:2:40: `old` is not in"),

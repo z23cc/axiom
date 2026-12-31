@@ -97,7 +97,7 @@ fn lex_source() -> u64
             i = skip_name(text, i + 1);
             let kind = classify_word(text, start, i - start);
             if kind == 20 {
-                refuse_at(start, "only the `@gpu` annotation is in the self-hosted subset");
+                refuse_at(start, "only `@gpu` and `@server` annotations are in the self-hosted subset");
             }
             add_token(kind, start, i, 0);
         } else if is_ident_start_byte(b) {

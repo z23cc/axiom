@@ -124,6 +124,13 @@ which tokens remain available at the join. Copying a token and reading it
 after transfer are rejected. The ticket example proves two functions.
 The transaction example proves six and checks both commit and rollback.
 
+The escrow example proves the fee bound and payout conservation across
+two modules. The prover treats clock reads and audit receipts as independent
+`u64` values. The LLVM executable pays 9750 and charges 250.
+`@server` functions run locally. The compiler checks unused durable table
+declarations and rejects attempts to access them or request their effects.
+No persistent storage is generated.
+
 ## Seed provenance
 
 Treat `seed/axiomc.ll` as executable input. Review its source revision before
