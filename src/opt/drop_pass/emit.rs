@@ -294,8 +294,9 @@ impl Scope<'_, '_> {
         self.temps.iter().rev().chain(owners).cloned().collect()
     }
 
-    /// Whether the argument, once evaluated, can outlive this function's owners.
-    fn independent_arg(&self, value: &Expr) -> bool {
+    /// Whether the argument, once evaluated, can outlive the `owners`. Text can when none of
+    /// them holds text, whatever expression it comes from.
+    fn independent_arg(&self, value: &Expr, owners: &[Owner]) -> bool {
         let ip = self.pass.ip;
         if is_constant(value) {
             return true;
@@ -314,11 +315,14 @@ impl Scope<'_, '_> {
             }
         }
         let types = &ip.declared_types;
+        let lends_text = |(name, _): &Owner| {
+            (self.vars.types.get(name)).is_none_or(|ty| types.may_hold_text(ty))
+        };
         self.ty(value).is_some_and(|ty| {
-            !types.has_part(&ty, &|part| {
-                matches!(part, TypeExpr::Str | TypeExpr::Fn { .. })
-                    || types.is_container(part)
-                    || ip.kind_from_type(part).is_some()
+            !types.has_part(&ty, &|part| match part {
+                TypeExpr::Str => owners.iter().any(lends_text),
+                TypeExpr::Fn { .. } => true,
+                _ => types.is_container(part) || ip.kind_from_type(part).is_some(),
             })
         })
     }
@@ -338,7 +342,7 @@ impl Scope<'_, '_> {
         let ip = self.pass.ip;
         let independent = |arg: &CallArg| {
             (arg.mode != ParamMode::Mut || matches!(arg.expr, Expr::Var(..)))
-                && self.independent_arg(&arg.expr)
+                && self.independent_arg(&arg.expr, owners)
         };
         let invisible = |(name, _): &Owner| {
             self.vars

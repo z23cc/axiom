@@ -86,6 +86,60 @@ fn native_recursion_with_a_string_parameter() {
 }
 
 #[test]
+fn owners_without_text_can_choose_text_before_a_native_tail_call() {
+    for owner in [
+        "",
+        "let w = [[n]];",
+        "let mut m = Map<u64, Vec<u64>>.new(); m.set(1, [n]);",
+        "let h = new H { v: [n] };",
+    ] {
+        native_recursion(
+            "struct H { v: Vec<u64> }
+             fn go(t: str, n: u64, acc: u64)",
+            &format!(r#"{owner} go(if s == 1 {{ "a" }} else {{ "bcd" }}, n - 1, acc + t.len())"#),
+            r#"go("ab", 1000000, 0)"#,
+            "2000001",
+        );
+    }
+}
+
+#[test]
+fn a_final_call_with_borrowed_text_still_sees_its_owner() {
+    // A string literal survives even an early drop. Observe the owner itself.
+    for (body, expected) in [
+        (
+            r#"let v = ["abc"]; let t = v.get(0); observe(t, before)"#,
+            "13",
+        ),
+        (
+            r#"let v = [["abc"]]; observe(v.get(0).get(0), before)"#,
+            "23",
+        ),
+        (
+            r#"let mut m = Map<u64, str>.new(); m.set(1, "abc"); observe(m.get(1), before)"#,
+            "13",
+        ),
+        (
+            r#"let mut m = Map<str, u64>.new(); m.set("abc", 1); let keys = m.keys();
+               observe(keys.get(0), before)"#,
+            "23",
+        ),
+        (
+            r#"let mut b = StrBuf.new(); b.push_str("abc"); observe(b.as_str(), before)"#,
+            "13",
+        ),
+    ] {
+        let source = format!(
+            "fn observe(t: str, before: u64) -> u64 uses {{ Mem }} {{
+                t.len() + 10 * (Mem.live_allocs() - before)
+            }}
+            fn main() -> u64 uses {{ Mem }} {{ let before = Mem.live_allocs(); {body} }}"
+        );
+        engines::runs(&source, ALL, expected);
+    }
+}
+
+#[test]
 fn native_recursion_with_a_plain_struct_parameter() {
     native_recursion(
         "struct C { a: u64, b: u64 }
