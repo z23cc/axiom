@@ -72,29 +72,60 @@ fn public_only_preserves_line_targets_without_publishing_implementation_details(
     }
 }
 
-#[test]
-fn public_only_refuses_to_overwrite_a_private_reference() {
-    let (root, _) = doc(GUIDE, &[]);
+fn assert_rebuild_rejected(root: &std::path::Path, flags: &[&str]) -> String {
     let site = root.join("site");
-    assert!(site.join("symbol-fn-guide-hidden_helper.html").is_file());
+    assert!(site.join("index.html").is_file());
+    assert!(site.join("search.js").is_file());
     let original: Vec<_> = fs::read_dir(&site)
         .unwrap()
         .map(|entry| {
             let path = entry.unwrap().path();
-            let contents = fs::read_to_string(&path).unwrap();
+            let contents = path.is_file().then(|| fs::read_to_string(&path).unwrap());
             (path, contents)
         })
         .collect();
 
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
-    command.args(["doc", "main.ax", "--public-only", "-o", "site"]);
-    let (status, out, err) = super::process::run(command, &root);
+    command.args(["doc", "main.ax", "-o", "site"]).args(flags);
+    let (status, out, err) = super::process::run(command, root);
     assert_eq!(status.code(), Some(1), "{out}\n{err}");
-    assert!(err.contains("fresh"), "{err}");
     assert_eq!(fs::read_dir(&site).unwrap().count(), original.len());
     for (path, contents) in original {
-        assert_eq!(fs::read_to_string(&path).unwrap(), contents, "{path:?}");
+        match contents {
+            Some(text) => assert_eq!(fs::read_to_string(&path).unwrap(), text, "{path:?}"),
+            None => assert!(path.is_dir(), "{path:?}"),
+        }
     }
+    err
+}
+
+#[test]
+fn public_only_refuses_to_overwrite_a_private_reference() {
+    let (root, _) = doc(GUIDE, &[]);
+    assert!(root
+        .join("site/symbol-fn-guide-hidden_helper.html")
+        .is_file());
+    let err = assert_rebuild_rejected(&root, &["--public-only"]);
+    assert!(err.contains("fresh"), "{err}");
+}
+
+#[test]
+fn rebuild_preserves_an_authored_search_script() {
+    let (root, _) = doc(GUIDE, &[]);
+    fs::write(root.join("site/search.js"), "// Handwritten search\n").unwrap();
+    assert_rebuild_rejected(&root, &[]);
+}
+
+#[test]
+fn source_page_directory_collision_leaves_search_and_index_unchanged() {
+    let (root, _) = doc(GUIDE, &[]);
+    fs::write(
+        root.join("main.ax"),
+        GUIDE.replace("module guide", "module newmod"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("site/source-newmod.html")).unwrap();
+    assert_rebuild_rejected(&root, &[]);
 }
 
 #[test]

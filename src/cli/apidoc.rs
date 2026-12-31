@@ -38,6 +38,7 @@ struct Module {
 #[derive(Default)]
 struct Reference {
     modules: Vec<Module>,
+    aliases: std::collections::BTreeMap<(String, String), String>,
     symbols: Vec<Symbol>,
     public: usize,
     missing: Vec<String>,
@@ -94,6 +95,7 @@ impl Reference {
         library: Option<&str>,
         options: &Options,
     ) -> Result<(), String> {
+        self.aliases.extend(ws.aliases.clone());
         let modules = collect::modules(ws, library, options.public_only, options.test)?;
         if options.test {
             self.tests.run(ws, library, &modules)?;

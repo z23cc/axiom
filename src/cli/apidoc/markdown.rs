@@ -81,6 +81,20 @@ pub(super) fn render(docs: &str, mut resolve: impl FnMut(&str) -> Option<String>
     html
 }
 
+fn destination(text: &str) -> Option<(&str, &str)> {
+    let body = text.strip_prefix('(')?;
+    let mut depth = 0;
+    for (i, c) in body.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some((&body[..i], &body[i + 1..])),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn inline(html: &mut String, mut text: &str, resolve: &mut impl FnMut(&str) -> Option<String>) {
     while let Some(pos) = text.find(['`', '*', '[']) {
         html.push_str(&escape(&text[..pos]));
@@ -94,10 +108,7 @@ fn inline(html: &mut String, mut text: &str, resolve: &mut impl FnMut(&str) -> O
             text = rest;
         } else if let Some((label, rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) {
             let code = label.strip_prefix('`').and_then(|s| s.strip_suffix('`'));
-            let (target, tail) = rest
-                .strip_prefix('(')
-                .and_then(|s| s.split_once(')'))
-                .unwrap_or((code.unwrap_or(label), rest));
+            let (target, tail) = destination(rest).unwrap_or((code.unwrap_or(label), rest));
             let href = resolve(target);
             if let Some(url) = &href {
                 html.push_str(&format!("<a href=\"{}\">", escape(url)));

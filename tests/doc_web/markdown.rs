@@ -1,5 +1,5 @@
-use super::doc;
-use std::fs;
+use super::{doc, process::run, temp};
+use std::{fs, process::Command};
 
 #[test]
 fn renders_markdown_and_escapes_html_even_in_code() {
@@ -75,5 +75,57 @@ pub fn example() -> u64 { 1 }
             .iter()
             .any(|line| line.contains("unsafe") || line.contains("javascript")),
         "{err}"
+    );
+}
+
+#[test]
+fn balanced_link_targets_preserve_calls_and_url_parentheses() {
+    let source = r#"module guide
+pub fn identity(x: u64) -> u64 { x }
+/// See [copy](identity()) and [ref](https://example.org/A_(B)).
+pub fn example() -> u64 { 1 }
+"#;
+    let (root, err) = doc(source, &[]);
+    assert!(!err.contains("warning"), "{err}");
+    let html = fs::read_to_string(root.join("site/symbol-fn-guide-example.html")).unwrap();
+    assert!(
+        html.contains(concat!(
+            r#"See <a href="symbol-fn-guide-identity.html">copy</a> and "#,
+            r#"<a href="https://example.org/A_(B)">ref</a>."#
+        )),
+        "{html}"
+    );
+}
+
+#[test]
+fn qualified_link_prefers_import_alias_over_same_named_module() {
+    let root = temp::temp_folder();
+    let source = r#"module main
+import a as alt;
+/// Read [alt::Widget].
+pub fn id(x: alt::Widget) -> u64 { x.val }
+"#;
+    fs::write(root.join("main.ax"), source).unwrap();
+    fs::write(
+        root.join("a.ax"),
+        "module a\npub struct Widget { val: u64 }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("alt.ax"),
+        "module alt\npub struct Widget { z: bool }",
+    )
+    .unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    command.args(["doc", ".", "-o", "site"]);
+    let (status, out, err) = run(command, &root);
+    assert!(status.success(), "{out}\n{err}");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(root.join("site/symbol-struct-alt-~57idget.html").is_file());
+    let html = fs::read_to_string(root.join("site/symbol-fn-main-id.html")).unwrap();
+    assert!(
+        html.contains(r#"Read <a href="symbol-struct-a-~57idget.html">alt::Widget</a>."#),
+        "{html}"
     );
 }

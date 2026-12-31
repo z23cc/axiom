@@ -8,24 +8,30 @@ struct Entry {
     is_impl: bool,
 }
 
-#[derive(Default)]
-pub(super) struct Links {
+pub(super) struct Links<'a> {
+    aliases: &'a BTreeMap<(String, String), String>,
     entries: Vec<Entry>,
     modules: BTreeSet<String>,
     ids: BTreeMap<String, String>,
     names: BTreeMap<String, Vec<usize>>,
 }
 
-impl Links {
-    pub(super) fn new(symbols: &[Symbol], modules: &[super::Module]) -> Self {
-        let mut links = Self::default();
-        for m in modules {
+impl<'a> Links<'a> {
+    pub(super) fn new(reference: &'a super::Reference) -> Self {
+        let mut links = Self {
+            aliases: &reference.aliases,
+            entries: Vec::new(),
+            ids: BTreeMap::new(),
+            modules: BTreeSet::new(),
+            names: BTreeMap::new(),
+        };
+        for m in &reference.modules {
             links.modules.insert(m.name.clone());
             links
                 .ids
                 .insert(format!("module-{}", anchor(&m.name)), module_url(&m.name));
         }
-        for (i, s) in symbols.iter().enumerate() {
+        for (i, s) in reference.symbols.iter().enumerate() {
             links.ids.insert(s.id.clone(), symbol_url(&s.id));
             links.entries.push(Entry {
                 module: s.module.clone(),
@@ -67,6 +73,13 @@ impl Links {
             return Err(format!("unsafe link: {target}"));
         }
         let key = target.strip_suffix("()").unwrap_or(target);
+        // Resolve the longest import prefix in the declaring module before global lookup.
+        let qualified = key.rmatch_indices("::").find_map(|(end, _)| {
+            self.aliases
+                .get(&(owner.module.clone(), key[..end].to_owned()))
+                .map(|module| format!("{module}{}", &key[end..]))
+        });
+        let key = qualified.as_deref().unwrap_or(key);
         let mut matches: Vec<_> = self
             .names
             .get(key)
@@ -82,8 +95,17 @@ impl Links {
             matches.retain(|s| !s.is_impl);
         }
         match matches.as_slice() {
-            [] if self.modules.contains(target) => Ok(module_url(target)),
-            [] => Err(format!("broken link: {target}")),
+            [] => {
+                let module = self
+                    .aliases
+                    .get(&(owner.module.clone(), target.to_owned()))
+                    .map_or(target, String::as_str);
+                if self.modules.contains(module) {
+                    Ok(module_url(module))
+                } else {
+                    Err(format!("broken link: {target}"))
+                }
+            }
             [s] => Ok(symbol_url(&s.id)),
             _ => {
                 let mut ids: Vec<_> = matches.iter().map(|s| s.id.as_str()).collect();
