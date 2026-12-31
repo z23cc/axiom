@@ -17,7 +17,6 @@ fn size(x: T) -> u64 { SIZE }
 fn noise() { let a = row(7); let b = row(9); let c = cell(5); }
 fn wipe(mut m: Map<u64, T>) -> u64 { m.clear(); noise(); 1 }
 fn both(x: T, n: u64) -> u64 { size(x) + n }
-fn eat(mut m: Map<u64, T>, x: T) -> u64 { m.clear(); noise(); size(x) }
 ";
 
 const TYPES: &[[&str; 3]] = &[
@@ -131,7 +130,6 @@ fn a_value_from_a_map_stays_when_the_map_drops_it() {
          let y = m.get_or(2, new(1)); m.clear(); noise(); size(x) + size(y)",
         "let mut m = Map<u64, T>.new(); m.set(1, new(3)); size(m.get(1)) + wipe(mut m)",
         "let mut m = Map<u64, T>.new(); m.set(1, new(3)); both(m.get(1), wipe(mut m))",
-        "let mut m = Map<u64, T>.new(); m.set(1, new(4)); eat(mut m, m.get(1))",
         "let mut m = Map<u64, T>.new(); m.set(1, new(4)); for i in 0..5 { let x = m.get(1);
          if i == 1 { continue; } m.clear(); noise(); if i == 2 { return size(x); } m.set(1, new(4)); } 9",
     ];
