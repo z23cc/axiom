@@ -125,7 +125,12 @@ impl<'m> Checker<'m> {
         f: &FnDef,
         env: &BTreeMap<String, VarInfo>,
     ) {
-        if self.type_assignable(found, expected) || Self::is_guessed_ty(value, found, env) {
+        // The number of a row is a key, too. The first row of a table that points to its own rows has
+        // no other one.
+        let is_row = matches!(self.resolve_alias(expected), TypeExpr::Key(_))
+            && matches!(self.resolve_alias(found), TypeExpr::U64);
+        if is_row || self.type_assignable(found, expected) || Self::is_guessed_ty(value, found, env)
+        {
             return;
         }
         let advice = match self.resolve_alias(found) {

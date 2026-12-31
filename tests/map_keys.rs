@@ -206,6 +206,17 @@ fn insert_takes_a_value_for_each_column() {
     ] {
         no_row("ARG_COUNT_MISMATCH", "but got 1 arguments", body);
     }
+    // The first row of a table that points to its own rows has only its number.
+    engines::runs(
+        "module m
+         table Node { n: u64, up: Key<Node> }
+         fn main() -> u64 uses { Node } {
+           let root = Node.insert(5, 0); let leaf = Node.insert(6, root);
+           Node[root].n * 10 + Node[leaf].n
+         }",
+        ENGINES,
+        "56",
+    );
 }
 
 #[test]
