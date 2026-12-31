@@ -664,6 +664,37 @@ fn the_branches_of_a_parallel_block_run_at_the_same_time() {
 }
 
 #[test]
+fn two_branches_can_grow_vectors_of_one_arena() {
+    // The channels are used at the end, because a last use before the second count drops them.
+    runs(
+        "module m
+         fn grow(mut v: Vec<u64>, first: u64, mine: Channel<u64>, other: Channel<u64>) -> unit {
+             mine.send(1); let _go = other.recv();
+             for i in 0..4000 { v.push(first + i); }
+         }
+         fn main() -> u64 uses { Task } {
+             let c = Channel<u64>.new(); let d = Channel<u64>.new();
+             let live = Mem.live_allocs(); let mut wrong = 0;
+             for _r in 0..200 {
+                 arena {
+                     let mut a = Vec<u64>.new(); let mut b = Vec<u64>.new();
+                     parallel { grow(mut a, 100000, c, d); grow(mut b, 500000, d, c); }
+                     for k in 0..4000 {
+                         if a[k] != 100000 + k { wrong += 1; }
+                         if b[k] != 500000 + k { wrong += 1; }
+                     }
+                 }
+             }
+             let same = Mem.live_allocs() == live;
+             if same && c.len() + d.len() == 0 { wrong } else { 1000000 }
+         }",
+        // The interpreter runs one branch after the other.
+        &ALL[1..],
+        "0",
+    );
+}
+
+#[test]
 fn a_part_of_a_parallel_loop_can_wait_for_another_task() {
     for (functions, body, value) in [
         (
