@@ -3,12 +3,14 @@
 use super::*;
 use crate::backend::layout::FullSsaRegCache;
 
-const DATA: u32 = 19;
+use std::collections::BTreeMap;
+
+const DATA: [u32; 2] = [19, 20];
 
 #[derive(Default)]
 pub(super) struct VecData {
-    init: BTreeSet<ValueId>,
-    uses: BTreeSet<ValueId>,
+    init: BTreeMap<ValueId, u32>,
+    uses: BTreeMap<ValueId, u32>,
 }
 
 fn stable(inst: &SsaInst) -> bool {
@@ -28,15 +30,16 @@ fn access(inst: &SsaInst, handle: ValueId) -> bool {
 
 impl FullSsaLayout {
     pub(super) fn cached_vec_data(&self, id: ValueId) -> Option<u32> {
-        self.vec_data.uses.contains(&id).then_some(DATA)
+        self.vec_data.uses.get(&id).copied()
     }
 
     pub(super) fn init_vec_data(&self, id: ValueId) -> Option<u32> {
-        self.vec_data.init.contains(&id).then_some(DATA)
+        self.vec_data.init.get(&id).copied()
     }
 
     pub(super) fn plan_vec_data(&mut self, ssa: &SsaFn, regs: &mut FullSsaRegCache) {
         let mut occupied = BTreeSet::new();
+        let mut reserved = 0;
         for (pre, header, body) in ssa.detect_natural_loops() {
             // Nested regions must not overwrite a live outer base.
             if occupied.contains(&pre)
@@ -48,6 +51,7 @@ impl FullSsaLayout {
             {
                 continue;
             }
+            let mut handles = Vec::new();
             let candidates = ssa.blocks[pre].insts.iter().rev().take_while(|i| stable(i));
             for init in candidates {
                 let handle = match init.op {
@@ -59,6 +63,9 @@ impl FullSsaLayout {
                     | SsaOp::VecLen { vec_val, .. } => vec_val,
                     _ => continue,
                 };
+                if handles.contains(&handle) {
+                    continue;
+                }
                 let mut uses = body
                     .iter()
                     .flat_map(|&bb| &ssa.blocks[bb].insts)
@@ -68,14 +75,32 @@ impl FullSsaLayout {
                 if uses.peek().is_none() {
                     continue;
                 }
-                if self.vec_data.init.is_empty() && !regs.reserve_cache_reg(DATA) {
-                    return;
+                let slot = handles.len();
+                let reg = DATA[slot];
+                if slot == reserved {
+                    if !regs.reserve_cache_reg(reg) {
+                        break;
+                    }
+                    reserved += 1;
                 }
-                self.vec_data.init.insert(init.id);
-                self.vec_data.uses.extend(uses);
+                self.vec_data.init.insert(init.id, reg);
+                self.vec_data.uses.extend(uses.map(|id| (id, reg)));
+                // Preserve the existing single-base plan for mutating loops.
+                handles.push(handle);
+                if handles.len() == DATA.len()
+                    || body.iter().any(|&bb| {
+                        ssa.blocks[bb]
+                            .insts
+                            .iter()
+                            .any(|i| matches!(i.op, SsaOp::VecSet { .. }))
+                    })
+                {
+                    break;
+                }
+            }
+            if !handles.is_empty() {
                 occupied.insert(pre);
                 occupied.extend(&body);
-                break;
             }
         }
     }

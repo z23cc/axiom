@@ -145,31 +145,26 @@ impl SsaFn {
         else {
             return;
         };
-        let preheader = &self.blocks[pre];
-        let Some((pos, vec)) =
-            preheader
-                .insts
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(pos, i)| match i.op {
-                    SsaOp::VecGet {
-                        vec_val,
-                        idx,
-                        unchecked: false,
-                        ..
-                    } if idx == limit => Some((pos, vec_val)),
-                    _ => None,
-                })
-        else {
-            return;
-        };
-        if then_bb == header
+        // A resize through any alias invalidates every earlier length proof.
+        let checked: BTreeSet<_> = self.blocks[pre]
+            .insts
+            .iter()
+            .rev()
+            .take_while(|i| preserves_length(&i.op))
+            .filter_map(|i| match i.op {
+                SsaOp::VecGet {
+                    vec_val,
+                    idx,
+                    unchecked: false,
+                    ..
+                } if idx == limit => Some(vec_val),
+                _ => None,
+            })
+            .collect();
+        if checked.is_empty()
+            || then_bb == header
             || !self.dominates(pre, header)
             || self.value_types_map()[limit] != Some(&SsaType::U64)
-            || preheader.insts[pos + 1..]
-                .iter()
-                .any(|i| !preserves_length(&i.op))
             || body.iter().any(|&bb| {
                 !self.dominates(header, bb)
                     || self.blocks[bb]
@@ -207,7 +202,7 @@ impl SsaFn {
                         idx,
                         unchecked,
                         ..
-                    } if *vec_val == vec
+                    } if checked.contains(vec_val)
                         && !*unchecked
                         && (*idx == limit || ((!exit || exit_safe) && indices.contains(idx))) =>
                     {
