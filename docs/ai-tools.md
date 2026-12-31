@@ -8,6 +8,14 @@ Use MCP `tools/list` for argument schemas. The following example calls the in-pr
 
 Parse the JSON text in `result.content[0].text`. Check for `error` before using the report. Both `axiom_prove` and `axiom_captures` require complete, well-typed source. They reject extra arguments, including paths, and never run a supplied command.
 
+## Local package context
+
+When working in a checkout, start with `axiom pkg inspect . --json` to
+read the dependency graph, lock status and native trust requirements
+offline. Use `axiom pkg --help --json` to identify commands that can write
+files, fetch packages or compile adapters. See the [package CLI contract](package-resolution.md#agents-and-automation)
+for error codes and recovery steps.
+
 ## Logical and numeric expressions
 
 Group mixed `&&` and `||` with parentheses. In `admin || (member && active)`,

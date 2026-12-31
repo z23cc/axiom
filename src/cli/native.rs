@@ -1,6 +1,6 @@
 //! Native adapters are executable code. Resolve and authorize the entire graph
 //! before starting any compiler, Cargo build script, or pkg-config invocation.
-use crate::frontend::resolve::{resolve, Resolution, ResolvedPackage};
+use crate::frontend::resolve::{Resolution, ResolvedPackage};
 use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
@@ -48,45 +48,90 @@ fn bundled(package: &ResolvedPackage) -> bool {
         && package.root == root.join(&package.name)
 }
 
+pub(super) struct Discovery {
+    pub package: ResolvedPackage,
+    pub path: PathBuf,
+    pub bundled: bool,
+}
+
+pub(super) fn discover(graph: &Resolution) -> Result<Vec<Discovery>, String> {
+    let mut recipes = Vec::new();
+    for package in &graph.packages {
+        if !package.root.is_dir() {
+            continue;
+        }
+        let path = package.root.join("native.json");
+        if !path
+            .try_exists()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+        {
+            continue;
+        }
+        let bundled = bundled(package);
+
+        recipes.push(Discovery {
+            package: package.clone(),
+            path,
+            bundled,
+        });
+    }
+    Ok(recipes)
+}
+
+pub(super) struct PlanError {
+    pub code: &'static str,
+    pub message: String,
+}
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl From<String> for PlanError {
+    fn from(message: String) -> Self {
+        Self {
+            code: "NATIVE_RECIPE_INVALID",
+            message,
+        }
+    }
+}
+
 impl Plan {
-    pub(super) fn load(graph: Resolution, args: &[String]) -> Result<Self, String> {
+    pub(super) fn load(graph: Resolution, args: &[String]) -> Result<Self, PlanError> {
         let mut adapters = Vec::new();
         if args.iter().any(|a| a == "--no-native") {
             return Ok(Self(adapters));
         }
-        for package in graph.packages {
-            if !package.root.is_dir() {
-                continue;
-            }
-            let path = package.root.join("native.json");
-            if !path
-                .try_exists()
-                .map_err(|e| format!("{}: {e}", path.display()))?
-            {
-                continue;
-            }
-            let bundled = bundled(&package);
+
+        for Discovery {
+            package,
+            path,
+            bundled,
+        } in discover(&graph)?
+        {
             if !bundled
                 && !args
                     .windows(2)
                     .any(|p| p[0] == "--trust-native" && p[1] == package.name)
             {
-                return Err(format!(
-                    "native code in '{}' ({}, {}) requires explicit trust: --trust-native {}",
-                    package.name,
-                    package.source,
-                    package.root.display(),
-                    package.name
-                ));
+                return Err(PlanError {
+                    code: "NATIVE_TRUST_REQUIRED",
+                    message: format!(
+                        "native code in '{}' ({}, {}) requires explicit trust: --trust-native {}",
+                        package.name,
+                        package.source,
+                        package.root.display(),
+                        package.name
+                    ),
+                });
             }
             let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let recipe: Recipe =
                 serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             if recipe.sources.is_empty() && recipe.cargo_staticlib.is_none() {
-                return Err(format!(
-                    "{}: expected sources or cargo_staticlib",
-                    path.display()
-                ));
+                return Err(
+                    format!("{}: expected sources or cargo_staticlib", path.display()).into(),
+                );
             }
             adapters.push(Adapter {
                 package,
@@ -267,18 +312,8 @@ fn pkg_config_path() -> Result<Option<OsString>, String> {
     env::join_paths(paths).map(Some).map_err(|e| e.to_string())
 }
 
-pub(super) fn pkg(path: &Path, args: &[String]) -> Result<(), String> {
-    let plan = Plan::load(resolve(path, args)?, args)?;
-    plan.compile(&mut Vec::new())?;
-    let names: Vec<_> = plan.0.iter().map(|a| a.package.name.as_str()).collect();
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::json!({ "native": names }));
-    } else {
-        println!(
-            "Compiled {} native adapters: {}",
-            names.len(),
-            names.join(", ")
-        );
+impl Plan {
+    pub(super) fn names(&self) -> Vec<&str> {
+        self.0.iter().map(|a| a.package.name.as_str()).collect()
     }
-    Ok(())
 }

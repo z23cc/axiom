@@ -56,6 +56,64 @@ Each release may include a `checksum` equal to the package tree SHA-256 in
 a trusted lockfile. The initial download otherwise establishes the content
 pin. Review the lock and trust the registry before using a new release.
 
+## Agents and automation
+
+Start with two calls that never fetch packages, write a lock or run a compiler.
+
+```sh
+axiom pkg --help --json
+axiom pkg inspect project --json
+```
+
+Help lists commands, side effects and exit codes. Inspection uses the build
+resolver offline. It reads local sources and verifies any existing lock and
+cached packages. It can report a local graph without a lock. Add `--locked`
+to require one. The directory defaults to the current directory after a
+subcommand. Use `./check` for a directory named like a command.
+
+Read stdout as one JSON document, even on failure. Use `schema_version` (1)
+and ignore additional fields. Successful `inspect` and `resolve` results have
+`ok: true` and the following fields.
+
+* `workspace_root`, `members` and `lock` identify canonical local paths.
+  The lock has a `path` and a `status` of `missing` or `current`.
+* `packages` lists each selected name, root, version, source, checksum and
+  Git commit (`rev`, otherwise null). A local version may be empty.
+* Each `edges` entry connects a declaring directory (`from`) to a dependency
+  root (`to`) by `name`. Follow edges backwards to explain why a package is
+  present. Inspecting a member limits the graph to that member and its
+  dependencies. Resolution still checks the workspace-wide lock.
+* `native` lists each adapter's name, recipe path and trust requirement.
+  `bundled` uses the build's built-in path check. For `required`, review
+  the source and obtain approval before using `--trust-native NAME` on
+  `pkg native` or `build`. Inspection only detects recipes. It neither
+  validates them nor grants approval. Successful `pkg native --json`
+  reports the compiled names in `native`.
+
+On operational errors (exit 1) or invalid arguments (exit 2), branch on
+`error.code`. Treat the message and hint as display text.
+
+```json
+{"schema_version":1,"ok":false,"error":{"code":"LOCK_MISSING","message":"missing or stale axiom.lock (--locked or --offline)","hint":"Resolve the workspace with axiom pkg resolve before locked replay."}}
+```
+
+* For `LOCK_MISSING` or `LOCK_STALE`, review the manifest changes. When
+  writes and any required downloads are allowed, run `pkg resolve`.
+* For `OFFLINE_MISS`, a pin exists. Use `pkg resolve --locked` when network
+  access is allowed, then retry the original offline operation.
+* For `LOCK_INVALID` or `CHECKSUM_MISMATCH`, investigate the lock or source
+  before making changes. For `DEPENDENCY_CONFLICT`, compare constraints.
+* For `NATIVE_TRUST_REQUIRED`, stop for approval. Distinguish this from
+  `NATIVE_RECIPE_INVALID` and `NATIVE_BUILD_FAILED`.
+* For `INVALID_ARGUMENT`, consult JSON help. Other errors can include
+  `MANIFEST_MISSING`, `MISSING_DEPENDENCY`, `RESOLUTION_FAILED` and
+  `AUDIT_FAILED`. Stop on unknown codes.
+
+Completed `check` and `audit` keep their existing JSON format, a report for
+one member or an array for multiple members. Read each report's `passed`
+and `violations`. A completed audit with violations exits 2. The presence
+of an error object distinguishes an argument error from a completed audit.
+
 ## Replay and audit
 
 ```sh

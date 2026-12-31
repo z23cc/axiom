@@ -208,3 +208,67 @@ fn invalid_options_return_a_json_usage_error() {
         );
     }
 }
+
+#[test]
+fn member_view_is_scoped_but_validates_the_shared_lock() {
+    let dir = temp_folder();
+    let root = dir.canonicalize().unwrap();
+    fs::write(
+        root.join("axiom.toml"),
+        "[workspace]\nmembers=['app','other']\n",
+    )
+    .unwrap();
+    package(&root.join("app"), "app", "shared = '../shared'");
+    package(
+        &root.join("other"),
+        "other",
+        "shared = '../shared'\nextra = '../extra'",
+    );
+    package(&root.join("shared"), "shared", "");
+    package(&root.join("extra"), "extra", "");
+    fs::write(root.join("extra/native.json"), "{}").unwrap();
+    let graph = pkg(&root, &["resolve"], 0);
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 3);
+    assert_eq!(graph["native"].as_array().unwrap().len(), 1);
+    let member = pkg(&root, &["inspect", "app"], 0);
+    assert_eq!(member["members"], json!([root.join("app")]));
+    assert_eq!(
+        member["edges"],
+        json!([{"from":root.join("app"),"to":root.join("shared"),"name":"shared"}])
+    );
+    assert_eq!(member["native"], json!([]));
+    assert_eq!(member["lock"], graph["lock"]);
+    let lock = root.join("axiom.lock");
+    let original = fs::read(&lock).unwrap();
+    package(&root.join("other"), "other", "");
+    assert_eq!(failure(&root, &["inspect", "app"], 1), "LOCK_STALE");
+    assert_eq!(fs::read(&lock).unwrap(), original);
+    fs::write(&lock, "{").unwrap();
+    assert_eq!(failure(&root, &["inspect"], 1), "LOCK_INVALID");
+    assert_eq!(fs::read(&lock).unwrap(), b"{");
+}
+
+#[test]
+fn inspection_distinguishes_missing_cache_from_missing_lock() {
+    let dir = temp_folder();
+    let root = dir.canonicalize().unwrap();
+    package(&root, "app", "dep = {git = 'https://example.invalid/dep'}");
+    assert_eq!(failure(&root, &["inspect"], 1), "LOCK_MISSING");
+    // Start from local fingerprints and substitute a pinned remote with no snapshot.
+    package(&root, "app", "");
+    pkg(&root, &["resolve"], 0);
+    let lock = root.join("axiom.lock");
+    let mut data: Value = serde_json::from_slice(&fs::read(&lock).unwrap()).unwrap();
+    package(&root, "app", "dep = {git = 'https://example.invalid/dep'}");
+    use sha2::{Digest, Sha256};
+    data["manifests"]["axiom.toml"] = json!(format!(
+        "{:x}",
+        Sha256::digest(fs::read(root.join("axiom.toml")).unwrap())
+    ));
+    data["packages"] = json!([{"name":"dep","version":"1.0.0","source":"git+https://example.invalid/dep","rev":"a".repeat(40),"checksum":"b".repeat(64)}]);
+    let bytes = serde_json::to_vec(&data).unwrap();
+    fs::write(&lock, &bytes).unwrap();
+    assert_eq!(failure(&root, &["inspect"], 1), "OFFLINE_MISS");
+    assert_eq!(fs::read(lock).unwrap(), bytes);
+    assert!(!root.join(".axiom").exists());
+}

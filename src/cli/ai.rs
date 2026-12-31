@@ -1,12 +1,12 @@
 //! CLI subcommands for AI tooling, formal audits, synthesis, auto-fix, patching, and diagnostics.
 
-use super::{argument, cert_error, flag_val, key_arg, parse_seed};
+use super::{cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
 use crate::ai::program::Program;
 use crate::autofix::{auto_fix, render_autofix_json};
 use crate::csg::SemanticGraph;
 use crate::fmt;
-use crate::migrate::{migrate_to_axiom, render_migrate_json, render_pkg_audit_json};
+use crate::migrate::{migrate_to_axiom, render_migrate_json};
 use crate::oracle::{
     build_context_pack, build_workspace_context_pack, explain_module_perf,
     render_context_pack_json, render_debug_trace_human, render_debug_trace_json,
@@ -793,97 +793,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
             }
         }
-        "pkg" => {
-            let subcommand = args[2].as_str();
-            let target_dir = match (subcommand, argument(args, 3)) {
-                ("check" | "audit" | "resolve", dir) => Path::new(dir.unwrap_or(".")),
-                ("native", dir) => {
-                    if let Err(e) = super::native::pkg(Path::new(dir.unwrap_or(".")), args) {
-                        eprintln!("axiom pkg native: {e}");
-                        process::exit(1);
-                    }
-                    return true;
-                }
-                (_, None) => path,
-                (first, Some(_)) => {
-                    eprintln!("axiom pkg: two arguments need 'check' first, not '{first}'");
-                    process::exit(2);
-                }
-            };
-            let fail = |e: String| -> ! {
-                eprintln!("pkg error: {e}");
-                process::exit(1);
-            };
-            if subcommand == "resolve" {
-                let r =
-                    crate::frontend::resolve::resolve(target_dir, args).unwrap_or_else(|e| fail(e));
-                if json_flag {
-                    println!("{}", serde_json::to_string(&r).unwrap());
-                } else {
-                    println!(
-                        "Resolved {} dependencies for {} members",
-                        r.packages.len(),
-                        r.members.len()
-                    );
-                    for pkg in r.packages {
-                        println!("{} {} ({})", pkg.name, pkg.version, pkg.source);
-                    }
-                }
-                return true;
-            }
-            let resolution =
-                crate::frontend::resolve::for_audit(target_dir, args).unwrap_or_else(|e| fail(e));
-            let fallback = [target_dir.to_path_buf()];
-            let members = resolution
-                .as_ref()
-                .map_or(&fallback[..], |r| r.members.as_slice());
-            let mut failed = false;
-            let mut json = Vec::new();
-            for member in members {
-                let rep = crate::ai::package::verify_resolved(member, resolution.as_ref())
-                    .unwrap_or_else(|e| fail(e));
-                failed |= !rep.passed;
-                if json_flag {
-                    json.push(render_pkg_audit_json(&rep));
-                } else {
-                    println!(
-                        "=== Axiom Capability-Sandboxed Package Audit: `{}` ({}) ===",
-                        rep.package_name, rep.package_csg_hash
-                    );
-                    println!(
-                        "  Files: {} | Deps: {} | Status: {}",
-                        rep.files_checked,
-                        rep.deps_checked,
-                        if rep.passed {
-                            "✓ SANDBOX PASSED"
-                        } else {
-                            "✗ SANDBOX VIOLATED"
-                        }
-                    );
-                    if rep.allowed_capabilities.is_none() {
-                        println!(
-                                "  Note: axiom.toml has no `allow` list, so every capability not in `deny` is allowed."
-                            );
-                    }
-                    for v in &rep.violations {
-                        println!(
-                            "  ✗ [{}] {}::{}: {}",
-                            v.code, v.package, v.symbol, v.message
-                        );
-                    }
-                }
-            }
-            if json_flag {
-                if json.len() == 1 {
-                    println!("{}", json[0]);
-                } else {
-                    println!("[{}]", json.join(","));
-                }
-            }
-            if failed {
-                process::exit(2);
-            }
-        }
+        "pkg" => super::pkg::dispatch(path, args, json_flag),
         "trace" => {
             let ws = load_workspace(path).unwrap_or_else(|e| {
                 eprintln!("error: {}", e);

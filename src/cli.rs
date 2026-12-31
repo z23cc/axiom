@@ -8,6 +8,7 @@ mod init;
 mod microbench;
 mod native;
 mod options;
+mod pkg;
 mod proof;
 mod runner;
 
@@ -51,7 +52,8 @@ Build & Run
                      [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]
       Match a name substring and all [tag] markers. LCOV requires the interpreter.
   axiom fmt          <file.ax>
-  axiom pkg          [check|audit|resolve] <dir> [--json] [--locked] [--offline]
+  axiom pkg          [check|audit|inspect|resolve] [dir] [--json] [--locked] [--offline]
+  axiom pkg --help   [--json]
   axiom pkg native   [dir] [--trust-native NAME]... [--locked] [--offline] [--json]
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]
                      [--pkg-config PKG] [-- CLANG_FLAGS...]
@@ -187,7 +189,16 @@ pub fn run() {
     // Only the servers start the worker.
     if cmd != "worker" {
         let words = args.split_off(2);
+        let pkg_json = cmd == "pkg" && words.iter().any(|s| s == "--json");
         match options::arrange(cmd, &words) {
+            Ok(Some(options))
+                if cmd == "pkg"
+                    && options
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "-h" | "--help")) =>
+            {
+                return pkg::help(pkg_json)
+            }
             Ok(Some(words)) => args.extend(words),
             Ok(None) => {
                 eprintln!("{USAGE}");
@@ -195,6 +206,9 @@ pub fn run() {
             }
             Err(e) => {
                 eprintln!("axiom {cmd}: {e}\nSee axiom --help");
+                if pkg_json {
+                    pkg::fail(true, "INVALID_ARGUMENT", &e);
+                }
                 process::exit(2);
             }
         }

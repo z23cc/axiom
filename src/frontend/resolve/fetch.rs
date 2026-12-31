@@ -199,14 +199,17 @@ fn snapshot_path(cache: &Path, pin: &Pin) -> PathBuf {
 
 pub(super) fn cached(cache: &Path, pin: &Pin) -> Result<Option<PathBuf>> {
     if pin.checksum.len() != 64 || !pin.checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid axiom.lock checksum".into());
+        return Err(super::issue("LOCK_INVALID", "invalid axiom.lock checksum"));
     }
     let path = snapshot_path(cache, pin);
     if !path.try_exists()? {
         return Ok(None);
     }
     if cache.canonicalize()? != cache || checksum(&path, false)? != pin.checksum {
-        return Err(format!("checksum mismatch for cached package {}", pin.name).into());
+        return Err(super::issue(
+            "CHECKSUM_MISMATCH",
+            format!("checksum mismatch for cached package {}", pin.name),
+        ));
     }
     Ok(Some(path))
 }
@@ -239,7 +242,10 @@ pub(super) fn download(cache: &Path, pin: &mut Pin, index: Option<&Registry>) ->
     };
     let sum = checksum(&root, false)?;
     if expected.is_some_and(|s| s != &sum) || (!pin.checksum.is_empty() && pin.checksum != sum) {
-        return Err(format!("checksum mismatch for {}", pin.name).into());
+        return Err(super::issue(
+            "CHECKSUM_MISMATCH",
+            format!("checksum mismatch for {}", pin.name),
+        ));
     }
     pin.checksum = sum;
     if let Some(path) = cached(cache, pin)? {

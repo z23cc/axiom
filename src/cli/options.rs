@@ -93,6 +93,8 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
         "pkg" => (
             1..=2,
             &[
+                ("--help", Switch),
+                ("-h", Switch),
                 ("--json", Switch),
                 ("--locked", Switch),
                 ("--offline", Switch),
@@ -373,6 +375,12 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             _ => format!("{name} needs {wanted}, not '{value}'"),
         })?;
         options.push(value.to_owned());
+    }
+    if command == "pkg" && (seen.contains(&"--help") || seen.contains(&"-h")) {
+        if !arguments.is_empty() || seen.iter().filter(|&&s| s != "--json").count() != 1 {
+            return Err("use axiom pkg --help [--json]".into());
+        }
+        return Ok(Some(options));
     }
     if !count.contains(&arguments.len()) {
         let (least, most) = (count.start(), count.end());

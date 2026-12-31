@@ -14,6 +14,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Resolution {
+    pub workspace_root: PathBuf,
+    pub lock_present: bool,
     pub members: Vec<PathBuf>,
     pub packages: Vec<ResolvedPackage>,
     #[serde(skip)]
@@ -26,9 +28,24 @@ pub struct ResolvedPackage {
     pub root: PathBuf,
     pub source: String,
     pub version: String,
+    pub rev: Option<String>,
+    pub checksum: String,
 }
 
 impl Resolution {
+    pub(crate) fn edges(&self) -> impl Iterator<Item = (&Path, &str, &Path)> {
+        let roots: BTreeSet<_> = self
+            .members
+            .iter()
+            .chain(self.packages.iter().map(|p| &p.root))
+            .collect();
+        self.edges.iter().filter_map(move |((from, name), to)| {
+            roots
+                .contains(from)
+                .then_some((from.as_path(), name.as_str(), to.as_path()))
+        })
+    }
+
     pub fn for_member(&self, path: &Path) -> Self {
         let selected = vec![path.canonicalize().unwrap_or_else(|_| path.to_owned())];
         let mut reachable: BTreeSet<_> = selected
@@ -59,6 +76,8 @@ impl Resolution {
             .cloned()
             .collect();
         Self {
+            workspace_root: self.workspace_root.clone(),
+            lock_present: self.lock_present,
             members: selected,
             packages,
             edges: self.edges.clone(),
@@ -305,7 +324,10 @@ impl Solver<'_> {
         };
         if req.source.starts_with("registry+") {
             if self.offline {
-                return Err("offline registry resolution requires axiom.lock".into());
+                return Err(issue(
+                    "LOCK_MISSING",
+                    "offline registry resolution requires axiom.lock",
+                ));
             }
             return Ok(self
                 .index(req)?
@@ -331,9 +353,14 @@ impl Solver<'_> {
             path
         } else {
             if self.offline {
-                return Err(
-                    format!("offline: {} is missing from the package cache", req.name).into(),
-                );
+                return Err(issue(
+                    if self.locked.is_some() {
+                        "OFFLINE_MISS"
+                    } else {
+                        "LOCK_MISSING"
+                    },
+                    format!("offline: {} is missing from the package cache", req.name),
+                ));
             }
             let cache = self.cache.clone();
             let index = if req.source.starts_with("registry+") {
@@ -360,11 +387,13 @@ impl Solver<'_> {
             }
         }
         if !req.accepts(version) {
-            return Err(format!(
-                "version conflict: {} {version} does not match {:?}",
-                req.name, req.req
-            )
-            .into());
+            return Err(issue(
+                "DEPENDENCY_CONFLICT",
+                format!(
+                    "version conflict: {} {version} does not match {:?}",
+                    req.name, req.req
+                ),
+            ));
         }
         pin.version = version.to_owned();
         Ok((
@@ -388,14 +417,16 @@ impl Solver<'_> {
                     || req.path.as_ref().is_some_and(|p| *p != found.root)
                     || !req.accepts(&found.pin.version)
                 {
-                    return Err(format!(
-                        "dependency conflict for '{}' at {}: selected {} {}",
-                        req.name,
-                        req.parent.display(),
-                        found.pin.source,
-                        found.pin.version
-                    )
-                    .into());
+                    return Err(issue(
+                        "DEPENDENCY_CONFLICT",
+                        format!(
+                            "dependency conflict for '{}' at {}: selected {} {}",
+                            req.name,
+                            req.parent.display(),
+                            found.pin.source,
+                            found.pin.version
+                        ),
+                    ));
                 }
                 graph.edges.insert(key, found.root.clone());
                 continue;
@@ -417,7 +448,10 @@ impl Solver<'_> {
                 }
             }
             return Err(last.unwrap_or_else(|| {
-                format!("version conflict: no matching release for {}", req.name).into()
+                issue(
+                    "DEPENDENCY_CONFLICT",
+                    format!("version conflict: no matching release for {}", req.name),
+                )
             }));
         }
         Ok(graph)
@@ -496,25 +530,70 @@ fn project(path: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
 }
 
 pub fn resolve(path: &Path, args: &[String]) -> std::result::Result<Resolution, String> {
-    resolve_inner(path, args).map_err(|e| e.to_string())
+    resolve_inner(path, args, Mode::Automatic).map_err(|e| e.to_string())
 }
 
 pub(crate) fn for_audit(
     path: &Path,
     args: &[String],
 ) -> std::result::Result<Option<Resolution>, String> {
-    match resolve_inner(path, args) {
+    for_pkg(path, args, Mode::Audit).map_err(|e| e.message)
+}
+
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub code: &'static str,
+    pub message: String,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Failure {}
+
+fn issue(code: &'static str, message: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(Failure {
+        code,
+        message: message.into(),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Automatic,
+    Audit,
+    Inspect,
+    Resolve,
+}
+
+pub(crate) fn for_pkg(
+    path: &Path,
+    args: &[String],
+    mode: Mode,
+) -> std::result::Result<Option<Resolution>, Failure> {
+    match resolve_inner(path, args, mode) {
         Ok(r) => Ok(Some(r)),
         // Let the audit attach MISSING_DEPENDENCY to the declaring package.
         Err(e)
-            if e.is::<MissingPath>()
+            if mode == Mode::Audit
+                && e.is::<MissingPath>()
                 && !args
                     .iter()
                     .any(|s| matches!(s.as_str(), "--locked" | "--offline")) =>
         {
             Ok(None)
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(*e.downcast::<Failure>().unwrap_or_else(|e| {
+            Box::new(Failure {
+                code: if e.is::<MissingPath>() {
+                    "MISSING_DEPENDENCY"
+                } else {
+                    "RESOLUTION_FAILED"
+                },
+                message: e.to_string(),
+            })
+        })),
     }
 }
 
@@ -529,19 +608,21 @@ pub(crate) fn replay(path: &Path) -> std::result::Result<Option<Resolution>, Str
     resolve(path, &["--offline".into(), "--locked".into()]).map(Some)
 }
 
-fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
+fn resolve_inner(path: &Path, args: &[String], mode: Mode) -> Result<Resolution> {
     let requested = path.canonicalize()?;
     let (root, members) = project(&requested)?;
     let flag = |arg: &str| args.iter().any(|s| s == arg);
     let locked = flag("--locked");
-    let offline = flag("--offline");
-    let explicit =
-        args.get(1).is_some_and(|a| a == "pkg") && args.get(2).is_some_and(|a| a == "resolve");
+    let inspect = mode == Mode::Inspect;
+    let offline = inspect || flag("--offline");
+    let explicit = mode == Mode::Resolve;
     if !root.join("axiom.toml").is_file() {
-        if explicit || locked {
-            return Err("missing axiom.toml".into());
+        if explicit || locked || inspect {
+            return Err(issue("MANIFEST_MISSING", "missing axiom.toml"));
         }
         return Ok(Resolution {
+            workspace_root: root,
+            lock_present: false,
             members: vec![requested],
             packages: vec![],
             edges: BTreeMap::new(),
@@ -560,7 +641,10 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
     let lockpath = root.join("axiom.lock");
     let old: Option<Lock> = if lockpath.try_exists()? {
         let data = fs::read(&lockpath)?;
-        Some(serde_json::from_slice(&data).map_err(|e| format!("invalid axiom.lock: {e}"))?)
+        Some(
+            serde_json::from_slice(&data)
+                .map_err(|e| issue("LOCK_INVALID", format!("invalid axiom.lock: {e}")))?,
+        )
     } else {
         None
     };
@@ -568,7 +652,14 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
         .as_ref()
         .filter(|l| l.format == 1 && l.manifests == manifests);
     if replay.is_none() && (locked || (offline && old.is_some())) {
-        return Err("missing or stale axiom.lock (--locked or --offline)".into());
+        return Err(issue(
+            if old.is_some() {
+                "LOCK_STALE"
+            } else {
+                "LOCK_MISSING"
+            },
+            "missing or stale axiom.lock (--locked or --offline)",
+        ));
     }
     let mut solver = Solver {
         cache: root.join(".axiom/packages"),
@@ -582,15 +673,20 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
         manifests,
         packages: graph.chosen.values().map(|c| c.pin.clone()).collect(),
     };
+    let mut lock_present = old.is_some();
     if old.as_ref() != Some(&lock) {
         if locked || (offline && old.is_some()) {
-            return Err("axiom.lock checksum or dependency graph mismatch".into());
+            return Err(issue(
+                "CHECKSUM_MISMATCH",
+                "axiom.lock checksum or dependency graph mismatch",
+            ));
         }
-        if explicit
-            || old.is_some()
-            || members.len() > 1
-            || root != members[0]
-            || graph.chosen.values().any(|c| c.pin.source != "path")
+        if !inspect
+            && (explicit
+                || old.is_some()
+                || members.len() > 1
+                || root != members[0]
+                || graph.chosen.values().any(|c| c.pin.source != "path"))
         {
             let tmp = root.join(fetch::unique());
             let mut bytes = serde_json::to_vec_pretty(&lock)?;
@@ -598,6 +694,7 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
             use std::io::Write;
             fs::File::create_new(&tmp)?.write_all(&bytes)?;
             fs::rename(tmp, lockpath)?;
+            lock_present = true;
         }
     }
     let selected = if requested == root {
@@ -613,14 +710,18 @@ fn resolve_inner(path: &Path, args: &[String]) -> Result<Resolution> {
             root: c.root,
             source: c.pin.source,
             version: c.pin.version,
+            rev: c.pin.rev,
+            checksum: c.pin.checksum,
         })
         .collect();
     let all = Resolution {
+        workspace_root: root,
+        lock_present,
         members: selected,
         packages,
         edges: graph.edges,
     };
-    Ok(if requested == root {
+    Ok(if requested == all.workspace_root {
         all
     } else {
         all.for_member(&requested)
