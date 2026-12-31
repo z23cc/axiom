@@ -1161,7 +1161,15 @@ fn collect_loops(blk: &Block, loops: &mut Vec<LoopNames>) -> BTreeSet<String> {
             Stmt::While { cond, body, .. } => (words(cond), body),
             Stmt::ForRange {
                 start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
             } => (words(&(start, end)), body),
+            Stmt::ForIn { iter, body, .. } => (words(iter), body),
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                outside.extend(collect_loops(body, loops));
+                continue;
+            }
             Stmt::If {
                 cond,
                 then_blk,
@@ -1174,7 +1182,13 @@ fn collect_loops(blk: &Block, loops: &mut Vec<LoopNames>) -> BTreeSet<String> {
                 }
                 continue;
             }
-            _ => {
+            Stmt::Let { .. }
+            | Stmt::Assign { .. }
+            | Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::ExprStmt { .. } => {
                 outside.extend(words(s));
                 continue;
             }

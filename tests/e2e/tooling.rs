@@ -2813,6 +2813,10 @@ fn explain_names_the_table_of_each_loop() {
              for i in 0..Second.len() { acc = acc + Second[i].b; } acc",
             &["First", "Second"],
         ),
+        (
+            "arena { for i in 0..Second.len() { Second[i].b = First.len(); } } 0",
+            &["Second"],
+        ),
     ] {
         let source = format!(
             "module m
@@ -2823,6 +2827,10 @@ fn explain_names_the_table_of_each_loop() {
         support::cli(&source, &["check"], 0);
         let (out, _) = support::cli(&source, &["explain", "--json"], 0);
         let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        // No loop here has a closed form.
+        if out.contains("synthesis eliminated") {
+            faults.push(format!("{body}: a loop is gone\n{out}"));
+        }
         let hints = &report["functions"][0]["missed_opportunities"];
         let hints = hints.as_array().unwrap().iter();
         let mut named: Vec<&str> = hints
