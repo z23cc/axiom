@@ -230,7 +230,7 @@ fn a_variable_hides_an_item() {
         pub fn b(total: fn(u64) -> u64) -> u64 { total(1) }
         pub fn c(x: u64) -> u64 { let n = |y| y * 2; n(x) + x }
         pub fn d(v: Vec<u64>) -> u64 { let mut n = 0; for (i, helper) in v.enumerate() { n = n + helper * i; } n }
-        pub fn e(x: u64) -> u64 { match x { 0 => 7, helper => helper + 1 } }
+        pub fn e(x: u64) -> u64 { match x { 0 => 7, let helper => helper + 1 } }
         pub fn g(twice: u64) -> u64 { let mut total = 0; for twice in 0..3 { total += twice; } total * 10 + twice }
         pub fn h(o: Option<u64>) -> u64 { match o { Some(n) => n, None => 0 } }
         pub fn i() -> u64 { let f = |total| total + 1; f(4) }

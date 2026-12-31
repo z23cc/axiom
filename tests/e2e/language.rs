@@ -4406,9 +4406,9 @@ fn tuple_score(a: u64, b: u64) -> u64
 {
     let p = (a, b);
     match p {
-        (0, y) => y,
-        (x, 0) => x,
-        (x, y) => x + y,
+        (0, let y) => y,
+        (let x, 0) => x,
+        (let x, let y) => x + y,
     }
 }
 

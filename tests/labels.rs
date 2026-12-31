@@ -159,9 +159,9 @@ fn a_match_on_a_tainted_value_gives_tainted_parts() {
         fn kind(e: Tainted<E>) -> u64 { match e { E.A(a) => 1, E.B(b) => sanitize(b.n), E.C => 3 } }";
     for body in [
         "match taint(E.A { v: \"x\" }) { E.A(a) => trust(a.v), _ => 0 }",
-        "match (taint(\"x\"), 1) { (t, _) => trust(t) }",
-        "match taint((\"x\", 1)) { (t, _) => trust(t) }",
-        "match taint(\"x\") { t => trust(t) }",
+        "match (taint(\"x\"), 1) { (let t, _) => trust(t) }",
+        "match taint((\"x\", 1)) { (let t, _) => trust(t) }",
+        "match taint(\"x\") { let t => trust(t) }",
         "let p = taint(P { s: \"x\", n: 1 }); trust(p.s)",
     ] {
         let source = format!(
@@ -179,7 +179,7 @@ fn a_match_on_a_tainted_value_gives_tainted_parts() {
             ("match taint(\"ab\") { \"ab\" => 1, _ => 2 }", 1),
             ("match taint(true) { true => 1, false => 2 }", 1),
             (
-                "match taint((3, \"a\")) { (n, \"a\") => sanitize(n), _ => 9 }",
+                "match taint((3, \"a\")) { (let n, \"a\") => sanitize(n), _ => 9 }",
                 3,
             ),
             (

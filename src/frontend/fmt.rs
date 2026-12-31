@@ -890,7 +890,7 @@ fn expr_at(e: &Expr, level: usize) -> String {
 pub(crate) fn format_pattern(p: &Pattern) -> String {
     match p {
         Pattern::Wildcard => "_".into(),
-        Pattern::Bind(n) => n.clone(),
+        Pattern::Bind(n) => format!("let {n}"),
         Pattern::Int(v) => v.to_string(),
         Pattern::Range {
             start,

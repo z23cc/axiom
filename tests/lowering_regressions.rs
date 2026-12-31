@@ -1739,7 +1739,7 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
             r#"module t
             struct G { id: u64 }
             impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
-            fn main() -> u64 uses { Console } { let a = G { id: 1 }; let r = match a { b => b }; r.id }"#,
+            fn main() -> u64 uses { Console } { let a = G { id: 1 }; let r = match a { let b => b }; r.id }"#,
             "MVS_BORROW_ESCAPE_RETURN",
         ),
         (
@@ -1747,7 +1747,7 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
             struct G { id: u64 }
             impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
             struct H { g: G, n: u64 }
-            fn main() -> u64 uses { Console } { let a = G { id: 1 }; let h = match a { b => H { g: b, n: 2 } }; h.n }"#,
+            fn main() -> u64 uses { Console } { let a = G { id: 1 }; let h = match a { let b => H { g: b, n: 2 } }; h.n }"#,
             "MVS_MOVE_FROM_BORROW",
         ),
         (
@@ -1756,7 +1756,7 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
             impl Drop for G { fn drop(self) uses { Console } { Console.print(self.id); } }
             struct K { g: G, n: u64 }
             fn sink(take g: G) -> u64 uses { Console } { g.id }
-            fn main() -> u64 uses { Console } { let h = K { g: G { id: 1 }, n: 2 }; match h.g { b => sink(take b) } }"#,
+            fn main() -> u64 uses { Console } { let h = K { g: G { id: 1 }, n: 2 }; match h.g { let b => sink(take b) } }"#,
             "MVS_MOVE_FROM_BORROW",
         ),
         (
@@ -1766,7 +1766,7 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
             fn main() -> u64 uses { Console } {
                 let ch = Channel<G>.new();
                 let a = G { id: 1 };
-                match a { b => ch.send(take b) };
+                match a { let b => ch.send(take b) };
                 let r: G = ch.recv();
                 r.id
             }"#,

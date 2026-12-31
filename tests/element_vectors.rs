@@ -221,7 +221,7 @@ fn a_borrowed_value_stays_borrowed_under_another_name() {
         "let mut y = row(1); y = x; eat(take y); row(1)",
         "let mut y = row(1); y = x; let b = Bag { row: y }; row(1)",
         "if x.len() > 1 { let mut y = row(1); y = x; y } else { row(1) }",
-        "match x.len() { 1 => row(1), n => if n > 2 { let mut y = row(1); y = x; y } else { row(1) } }",
+        "match x.len() { 1 => row(1), let n => if n > 2 { let mut y = row(1); y = x; y } else { row(1) } }",
         "let mut y = row(1); for i in 0..3 { eat(take y); y = x; } row(1)",
         "let mut y = row(1); let mut z = row(2); for i in 0..3 { eat(take y); y = z; z = x; } row(1)",
         "let mut y = row(1); while eat(take y) < 3 { y = x; } row(1)",

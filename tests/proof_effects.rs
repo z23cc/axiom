@@ -38,7 +38,7 @@ fn match_patterns_and_guards_select_the_right_paths() {
             "r == 20 || x == 1",
         ),
         (
-            "fn f(x: u64) -> u64 CLAIM { match x { y if y > 5 => 10, _ => 20 } }",
+            "fn f(x: u64) -> u64 CLAIM { match x { let y if y > 5 => 10, _ => 20 } }",
             "r == 10",
             "r == 10 || x <= 5",
         ),

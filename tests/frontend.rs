@@ -9,10 +9,10 @@ fn check(source: &str, exit: i32) -> Value {
 
 #[test]
 fn a_bare_door_variant_is_a_parse_error() {
-    for name in ["Shut", "Shutt"] {
+    for name in ["Shut", "Shutt", "shut", "shutt"] {
         let source = format!(
             "module m
-enum Door {{ Open, Shut, Ajar }}
+enum Door {{ Open, Shut, shut, Ajar }}
 fn main() -> u64 {{
     match Door.Ajar {{ Door.Open => 1, {name} => 2 }}
 }}"
@@ -74,11 +74,11 @@ fn main() -> u64 {
 }
 
 #[test]
-fn a_bare_pattern_cannot_shadow_a_parameter_or_local() {
+fn a_pattern_binding_cannot_shadow_a_parameter_or_local() {
     for item in [
-        "fn f(x: u64, n: u64) -> u64 { match x { n => 1 } }",
-        "fn f(x: u64) -> u64 { let n = 2; match x { n => 1 } }",
-        "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (n, _) => 1 } }",
+        "fn f(x: u64, n: u64) -> u64 { match x { let n => 1 } }",
+        "fn f(x: u64) -> u64 { let n = 2; match x { let n => 1 } }",
+        "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (let n, _) => 1 } }",
     ] {
         let report = check(&format!("module m\n{item}"), 2);
         assert!(
@@ -95,8 +95,8 @@ fn a_bare_pattern_cannot_shadow_a_parameter_or_local() {
 #[test]
 fn fresh_patterns_guards_and_variant_bindings_remain_valid() {
     let source = "module m
-fn fresh(x: u64) -> u64 { match x { n => n } }
-fn guarded(x: u64, n: u64) -> u64 { match x { v if v == n => v, _ => 0 } }
+fn fresh(x: u64) -> u64 { match x { let n => n } }
+fn guarded(x: u64, n: u64) -> u64 { match x { let v if v == n => v, _ => 0 } }
 fn payload(x: Option<u64>, n: u64) -> u64 { match x { Some(n) => n, None => 0 } }
 fn full(x: Option<u64>, n: u64) -> u64 {
     match x { Option<u64>.Some as n => n.value, Option<u64>.None => 0 }
@@ -135,15 +135,15 @@ fn main() -> u64 { pick(true, 42) + pick(false, 7) }";
 
 #[test]
 fn pattern_shadow_is_reported_once_in_decreases_unused_generics_and_or_patterns() {
-    let generic = "fn f<T>(v: T, x: u64, n: u64) -> u64 { match x { n => 1 } }";
+    let generic = "fn f<T>(v: T, x: u64, n: u64) -> u64 { match x { let n => 1 } }";
     let with_option = format!("{generic}\nfn g() -> Option<u64> {{ Some(1) }}");
     for item in [
-        "fn f(x: u64, n: u64) -> u64 decreases { match x { n => 1 } } { x }",
+        "fn f(x: u64, n: u64) -> u64 decreases { match x { let n => 1 } } { x }",
         generic,
         &with_option,
-        "fn f<T>(x: Option<T>, n: u64) -> u64 { match x { n => 1 } }",
-        "fn hide(p: (u64, u64)) -> u64 { let x = 100; let y = match p { (1, x) | (x, 1) => x, _ => 0 }; x + y }",
-        "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (n, 0) | (n, 1) => n, _ => 0 } }",
+        "fn f<T>(x: Option<T>, n: u64) -> u64 { match x { let n => 1 } }",
+        "fn hide(p: (u64, u64)) -> u64 { let x = 100; let y = match p { (1, let x) | (let x, 1) => x, _ => 0 }; x + y }",
+        "fn f(x: u64, n: u64) -> u64 { match (x, 1) { (let n, 0) | (let n, 1) => n, _ => 0 } }",
     ] {
         let report = check(&format!("module m\n{item}"), 2);
         let count = report["tier0_diagnostics"]
@@ -157,10 +157,10 @@ fn pattern_shadow_is_reported_once_in_decreases_unused_generics_and_or_patterns(
 }
 
 #[test]
-fn a_bare_pattern_cannot_shadow_an_effect_handler_parameter() {
+fn a_pattern_binding_cannot_shadow_an_effect_handler_parameter() {
     let source = "module m
 effect E { fn op(x: u64) -> u64; }
-fn main() -> u64 { handle E.op(42) with E { op(n) => match 5 { n => n } } }";
+fn main() -> u64 { handle E.op(42) with E { op(n) => match 5 { let n => n } } }";
     let report = check(source, 2);
     assert_eq!(
         report["tier0_diagnostics"][0]["code"], "PATTERN_SHADOW",
@@ -178,7 +178,7 @@ fn a_compound_assignment_reports_pattern_shadow_in_its_index_once() {
 fn main() -> u64 {
     let n = 2;
     let mut y = [1];
-    y[match 4 { n => 0 }] *= 1;
+    y[match 4 { let n => 0 }] *= 1;
     y[0]
 }";
     let report = check(source, 2);
@@ -190,11 +190,11 @@ fn main() -> u64 {
 #[test]
 fn independent_interpolations_keep_distinct_pattern_diagnostics() {
     let source = r#"module m
-fn f(n: u64) -> str { f"文\n{{ok}} {match 1 { n => n }} {match 2 { n => n }}" }"#;
+fn f(n: u64) -> str { f"文\n{{ok}} {match 1 { let n => n }} {match 2 { let n => n }}" }"#;
     let report = check(source, 2);
     let errors = report["tier0_diagnostics"].as_array().unwrap();
     assert_eq!(errors.len(), 2, "{report}");
-    for (error, (byte, _)) in errors.iter().zip(source.match_indices("n =>")) {
+    for (error, (byte, _)) in errors.iter().zip(source.match_indices("let n =>")) {
         assert_eq!(error["code"], "PATTERN_SHADOW");
         assert_eq!(error["line"], 2);
         assert_eq!(

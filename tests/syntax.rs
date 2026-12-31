@@ -237,12 +237,12 @@ fn the_names_of_one_list_differ() {
             "loop variable 'k'",
         ),
         (body("let f = |¶x, y, §x| x; 1"), "closure parameter 'x'"),
-        (pattern("(¶a, §a)"), "pattern binding 'a'"),
-        (pattern("(¶a, §(b, a))"), "pattern binding 'a'"),
-        (pattern("(_, (¶a, §a))"), "pattern binding 'a'"),
+        (pattern("(¶let a, §let a)"), "pattern binding 'a'"),
+        (pattern("(¶let a, §(let b, let a))"), "pattern binding 'a'"),
+        (pattern("(_, (¶let a, §let a))"), "pattern binding 'a'"),
         (pattern("(¶S.A(p), §S.B(p))"), "pattern binding 'p'"),
         (pattern("(¶Some(p), §Ok(p))"), "pattern binding 'p'"),
-        (pattern("(¶S.A(p) | S.B(p), §p)"), "pattern binding 'p'"),
+        (pattern("(¶S.A(p) | S.B(p), §let p)"), "pattern binding 'p'"),
         (
             handle("¶n(x, y) => 10, §n(x, y) => 20"),
             "handler of the operation 'n'",
@@ -259,7 +259,7 @@ fn the_names_of_one_list_differ() {
 #[test]
 fn an_equal_name_somewhere_else_is_legal() {
     // Both alternatives bind the same name.
-    parse_module("module m\nfn f(s: S) -> u64 { match (s, 1) { (S.A(p) | S.B(p), q) => q } }")
+    parse_module("module m\nfn f(s: S) -> u64 { match (s, 1) { (S.A(p) | S.B(p), let q) => q } }")
         .unwrap();
     agree(
         "module m
@@ -294,15 +294,15 @@ fn an_equal_name_somewhere_else_is_legal() {
 #[test]
 fn the_alternatives_of_a_pattern_bind_the_same_names() {
     for (pattern, second, first) in [
-        ("1 | §p", "'p'", "nothing"),
-        ("p | §1", "nothing", "'p'"),
-        ("p | §q", "'q'", "'p'"),
-        ("1 | 2 | §p", "'p'", "nothing"),
-        ("(1 | §p, p)", "'p'", "nothing"),
-        ("(1, (2, p | §_))", "nothing", "'p'"),
-        ("(p, q) | §(p, 1)", "'p'", "'p', 'q'"),
+        ("1 | §let p", "'p'", "nothing"),
+        ("let p | §1", "nothing", "'p'"),
+        ("let p | §let q", "'q'", "'p'"),
+        ("1 | 2 | §let p", "'p'", "nothing"),
+        ("(1 | §let p, let p)", "'p'", "nothing"),
+        ("(1, (2, let p | §_))", "nothing", "'p'"),
+        ("(let p, let q) | §(let p, 1)", "'p'", "'p', 'q'"),
         ("S.A(q) | §S.B(p)", "'p'", "'q'"),
-        ("(S.A(q) | §S.B(p), p)", "'p'", "'q'"),
+        ("(S.A(q) | §S.B(p), let p)", "'p'", "'q'"),
         ("S.A(p) | §S.B(_)", "nothing", "'p'"),
         ("S.C | §S.A(p)", "'p'", "nothing"),
         ("Some(p) | §None", "nothing", "'p'"),
@@ -313,7 +313,7 @@ fn the_alternatives_of_a_pattern_bind_the_same_names() {
         );
     }
     for pattern in [
-        "(p, q) | (q, p)",
+        "(let p, let q) | (let q, let p)",
         "(S.A(p) | S.B(p), None)",
         "Ok(p) | Err(p)",
     ] {
@@ -334,7 +334,7 @@ fn a_pattern_can_have_none_more_than_once() {
          enum S { A { x: u64 }, B { x: u64 }, C }
          fn two(a: Option<u64>, b: Option<u64>) -> u64 { match (a, b) { (None, None) => 42, _ => 7 } }
          fn three(a: Option<u64>, b: Option<u64>, n: u64) -> u64 {
-             match (a, (b, n)) { (None, (None, x)) => x, _ => 7 }
+             match (a, (b, n)) { (None, (None, let x)) => x, _ => 7 }
          }
          fn wild(s: S) -> u64 { match s { S.A(_) | S.B(_) => 1, S.C => 2 } }
          fn main() -> u64 {

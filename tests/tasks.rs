@@ -157,8 +157,8 @@ fn a_spawn_can_be_in_the_block_of_any_expression() {
 #[test]
 fn a_task_gets_what_a_match_arm_binds_with_its_type() {
     for (key, arms, value) in [
-        ("i64", "0 => 0, x =>", "-8"),
-        ("(i64, u64)", "(0, _) => 0, (x, _) =>", "(-8, 1)"),
+        ("i64", "0 => 0, let x =>", "-8"),
+        ("(i64, u64)", "(0, _) => 0, (let x, _) =>", "(-8, 1)"),
     ] {
         runs(
             &format!(
@@ -237,14 +237,14 @@ fn a_task_keeps_its_channel_alive_after_the_function_returns() {
 fn a_task_keeps_a_channel_alive_that_a_match_arm_binds() {
     let send = "spawn { gate.recv(); d.send(k + 6); out.send(d.recv()); }";
     for code in [
-        "match c { d => if k == 2 { SEND 1 } else { 0 } }",
-        "match (k, c) { (0, _) => 0, (n, d) => if n == 2 { SEND 1 } else { 0 } }",
-        "match (k, c) { (n, d) if n == 2 => if n > 0 { SEND 1 } else { 0 }, _ => 0 }",
-        "match (H { c: c, n: k }).c { d => if k == 2 { SEND 1 } else { 0 } }",
-        "match c { e => match e { d => if k == 2 { SEND 1 } else { 0 } } }",
-        "match c { e => if k == 2 { let d = e; SEND 1 } else { 0 } }",
-        "match c { d => if k == 2 { SEND return 1; } else { 0 } }",
-        "match c { d => if k == 2 { spawn { SEND } 1 } else { 0 } }",
+        "match c { let d => if k == 2 { SEND 1 } else { 0 } }",
+        "match (k, c) { (0, _) => 0, (let n, let d) => if n == 2 { SEND 1 } else { 0 } }",
+        "match (k, c) { (let n, let d) if n == 2 => if n > 0 { SEND 1 } else { 0 }, _ => 0 }",
+        "match (H { c: c, n: k }).c { let d => if k == 2 { SEND 1 } else { 0 } }",
+        "match c { let e => match e { let d => if k == 2 { SEND 1 } else { 0 } } }",
+        "match c { let e => if k == 2 { let d = e; SEND 1 } else { 0 } }",
+        "match c { let d => if k == 2 { SEND return 1; } else { 0 } }",
+        "match c { let d => if k == 2 { spawn { SEND } 1 } else { 0 } }",
     ] {
         let code = code.replace("SEND", send);
         // One allocation is live while the task waits, and none when it has ended.

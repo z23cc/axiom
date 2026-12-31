@@ -411,7 +411,7 @@ const GRAMMAR: &[(char, &[&str], &[&str])] = &[
     (
         'p',
         &[
-            "_", "1", "-2", "true", "\"s\"", "None", "v#", "Some(v#)", "Ok(_)", "T.A", "T.A(v#)",
+            "_", "1", "-2", "true", "\"s\"", "None", "let v#", "Some(v#)", "Ok(_)", "T.A", "T.A(v#)",
         ],
         &[
             "($p, $p)",

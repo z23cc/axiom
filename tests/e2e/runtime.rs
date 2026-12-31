@@ -293,8 +293,8 @@ fn leak(pin: Secret<user, u64>) -> str {
     let src_router = r#"module v18_router_fmt
 fn score_band(x: u64) -> u64 {
     match x {
-        v if v >= 100 => v + 50,
-        v if v >= 50 => v + 10,
+        let v if v >= 100 => v + 50,
+        let v if v >= 50 => v + 10,
         _ => 1,
     }
 }

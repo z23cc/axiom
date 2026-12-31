@@ -330,7 +330,7 @@ pub(super) fn shadowed_bindings(m: &Module) -> Vec<Diagnostic> {
                             symbol: self.symbol.clone(),
                             line: span.line,
                             col: span.col,
-                            message: format!("bare pattern `{name}` hides an existing binding and matches any value"),
+                            message: format!("pattern `let {name}` hides an existing binding and matches any value"),
                             suggestions: vec![
                                 format!("use a fresh binding and compare it with `{name}` in an `if` guard"),
                                 "to bind the value, choose a fresh name, or use `_` to ignore it".into(),

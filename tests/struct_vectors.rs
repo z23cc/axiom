@@ -33,7 +33,7 @@ const FORMS: &[(&str, u64)] = &[
     ("let mut v = mk(1); add(mut v, C); add(mut v, B); at(v, 1) * 100 + at(v, 2)", 3727),
     ("let v = mk(2); let p = first(v); k(p.a) * 100 + v[0].plus(v)", 104),
     ("let v = either(0, 3); let w = either(1, 3); let u = either(2, 3); v.len() * 100 + w.len() * 10 + u.len()", 313),
-    ("let c = mk(2).len(); let v = if c == 2 { mk(3) } else { [P { a: C, n: 1 }] }; let w = match c { 0 => mk(1), n => mk(n + 2) }; v.len() * 10 + w.len()", 34),
+    ("let c = mk(2).len(); let v = if c == 2 { mk(3) } else { [P { a: C, n: 1 }] }; let w = match c { 0 => mk(1), let n => mk(n + 2) }; v.len() * 10 + w.len()", 34),
     ("let v = mk(2); let f = |i| k(v[i].a) * 10 + v[i].n; f(0) * 100 + f(1)", 1112),
     // Other variables with the same name.
     ("let v = mk(2); let x = at(v, 1); if x > 0 { let v = [D { a: B, b: C }]; if k(v[0].b) == 0 { return 0; } } let v = [7, 8]; v[0] * 100 + x", 712),

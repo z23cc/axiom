@@ -132,7 +132,7 @@ fn a_pattern_has_the_type_of_the_value() {
         (
             "PATTERN_BINDING",
             "`x` names a value",
-            "fn f() -> u64 { match (3, \"a\") { (1, x) | (x, \"a\") => 1, _ => 4 } }",
+            "fn f() -> u64 { match (3, \"a\") { (1, let x) | (let x, \"a\") => 1, _ => 4 } }",
         ),
     ] {
         no_check(&format!("module m\n{KINDS}\n{items}"), code, words);
@@ -147,7 +147,7 @@ fn a_pattern_of_the_right_type_matches_on_every_engine() {
          fn max(x: u64) -> u64 {{ match x {{ 18446744073709551615 => 1, 0 => 2, _ => 4 }} }}
          fn opt(o: Option<str>) -> u64 {{ match o {{ Option<str>.Some as s => s.value.len(), Option<str>.None => 9 }} }}
          fn short(o: Option<str>) -> u64 {{ match o {{ Some(s) => s.len(), None => 9 }} }}
-         fn door(d: Door) -> u64 {{ match (d, 3) {{ (Door.Shut, n) => n, _ => 4 }} }}
+         fn door(d: Door) -> u64 {{ match (d, 3) {{ (Door.Shut, let n) => n, _ => 4 }} }}
          fn small(x: Small) -> u64 {{ match x {{ 1 => 1, _ => 2 }} }}
          fn name(s: Name) -> u64 {{ match s {{ \"a\" => 2, _ => 3 }} }}"
     );
@@ -162,7 +162,7 @@ fn a_pattern_of_the_right_type_matches_on_every_engine() {
             ("door(Door.Shut) * 10 + door(Door.Open)", 34),
             ("small(1) * 10 + small(2)", 12),
             ("name(\"a\") * 10 + name(\"b\")", 23),
-            ("let v = [1, 2, 3]; match v.find(|x| x > 1) { -1 => 9, n => 4 }", 4),
+            ("let v = [1, 2, 3]; match v.find(|x| x > 1) { -1 => 9, let n => 4 }", 4),
             ("let d = Door.Shut; let v = Valve.Shut; let a = match d { Door.Shut => 1, Door.Open => 9 }; let b = match v { Valve.Shut => 2, Valve.Open => 8 }; a * 10 + b", 12),
             ("match (1, \"x\", true) { (1, \"x\", true) => 1, _ => 4 }", 1),
         ],

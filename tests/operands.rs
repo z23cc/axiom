@@ -387,7 +387,7 @@ fn a_condition_frees_what_its_right_side_makes() {
         ("for i in 0..5 { let b = i < 3 && o.has(o.part(4)) && len(o.part(i)) == i; if b { s += 1; } }", 3),
         ("while s < 4 && o.part(s).len() < 3 { s += 1; } while len(o.part(s)) > 1 { s -= 1; }", 1),
         ("for i in o.part(1).len()..o.part(3).len() { s += i; } for x in o.part(3) { s += x * 10; }", 63),
-        ("s = match 1 { q if q == 1 && o.part(2).len() == 2 => 5, _ => 0 };", 5),
+        ("s = match 1 { let q if q == 1 && o.part(2).len() == 2 => 5, _ => 0 };", 5),
     ] {
         gives(
             &format!(

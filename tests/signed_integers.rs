@@ -120,7 +120,7 @@ fn generic_arguments_from_branches_and_patterns() {
     for (program, expected) in [
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; half(n) }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = match 3 { 1 => 0, _ => -7 }; half(n) }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, y => half(y) } }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, let y => half(y) } }", -3),
         ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = E.A { v: -7 }; match e { E.A(q) => half(q.v), E.B(q) => q.w } }", -3),
     ] {
         for source in generic_variants(program) {
@@ -161,7 +161,7 @@ fn generic_calls_keep_signed_arithmetic() {
 fn generic_calls_in_nested_expressions_and_blocks() {
     for (program, expected) in [
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { comptime(half(-7)) }", -3),
-        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { y if half(y) == -3 => -3, _ => 0 } }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { let y if half(y) == -3 => -3, _ => 0 } }", -3),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> u64 { let mut v = Vec.new(); v.push(8); let mut r = 0; for x in v { r = half(x); } r }", 4),
         ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let mut r: i64 = 0; arena { r = half(n); } r }", -3),
         ("effect Read { fn get(x: u64) -> i64; }\nfn half<T>(a: T) -> T { a / 2 }\nfn f() -> i64 uses { Read } { half(Read.get(4)) }\nfn main() -> i64 { handle f() with Read { get(x) => half(-14), } }", -3),
@@ -518,7 +518,7 @@ fn return_scope_in_handlers_workers_comptime_and_guards() {
         ("fn main() -> u64 uses { Task } { par_for i in 0..2 { let x = if true { return 7; } else { 1 }; } 3 }", 3),
         ("fn main() -> u64 { comptime(if true { return 7; } else { 1 }) + 100 }", 107),
         ("fn main() -> u64 uses { Task } { parallel { let x = if true { return 7; } else { 1 }; } 3 }", 7),
-        ("fn f(mut n: u64) -> u64 { match 1 { x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }", 507),
+        ("fn f(mut n: u64) -> u64 { match 1 { let x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }", 507),
     ] {
         check_all(source, expected);
     }

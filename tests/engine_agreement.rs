@@ -620,7 +620,7 @@ fn numbers_of_mixed_sign_have_one_meaning() {
             1,
         ),
         ("let s = c + d; if s == -2 { 1 } else { 0 }", 1),
-        ("match (c, d) { (x, y) if x == y => 1, _ => 0 }", 1),
+        ("match (c, d) { (let x, let y) if x == y => 1, _ => 0 }", 1),
         ("match c == d { true => 1, _ => 0 }", 1),
     ] {
         for main in [known, argument, unknown] {
@@ -1883,19 +1883,19 @@ fn every_alternative_of_a_pattern_binds_the_names() {
     agree(
         r#"module m
 enum E { A { x: u64 }, B { y: u64 }, C }
-fn place(p: (u64, u64, u64)) -> u64 { match p { (1, x, _) | (_, 1, x) | (x, _, 1) => x, _ => 0 } }
-fn swap(p: (u64, u64, u64)) -> u64 { match p { (1, x, y) | (2, y, x) => x * 10 + y, _ => 0 } }
-fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, x, y) | (x, 1, y) if x > 1 => x * 10 + y, (_, x, _) => x } }
-fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A(a), 1) | (E.A(a), 2) if a.x > 5 => a.x, (E.A(_), k) | (E.C, k) => k, (E.B(b), k) => b.y + k } }
-fn deep(p: (u64, (u64, u64))) -> u64 { match p { (1, (x, _)) | (2, (_, x)) => x, (_, (1, x) | (x, 1)) => x * 10, _ => 0 } }
+fn place(p: (u64, u64, u64)) -> u64 { match p { (1, let x, _) | (_, 1, let x) | (let x, _, 1) => x, _ => 0 } }
+fn swap(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) | (2, let y, let x) => x * 10 + y, _ => 0 } }
+fn guard(p: (u64, u64, u64)) -> u64 { match p { (1, let x, let y) | (let x, 1, let y) if x > 1 => x * 10 + y, (_, let x, _) => x } }
+fn state(e: E, n: u64) -> u64 { match (e, n) { (E.A(a), 1) | (E.A(a), 2) if a.x > 5 => a.x, (E.A(_), let k) | (E.C, let k) => k, (E.B(b), let k) => b.y + k } }
+fn deep(p: (u64, (u64, u64))) -> u64 { match p { (1, (let x, _)) | (2, (_, let x)) => x, (_, (1, let x) | (let x, 1)) => x * 10, _ => 0 } }
 fn hide(p: (u64, u64)) -> u64 {
     let x = 100;
-    let y = match p { (1, v) | (v, 1) => v, _ => 0 };
+    let y = match p { (1, let v) | (let v, 1) => v, _ => 0 };
     let wrapped: Option<u64> = Some(y);
     let z = match wrapped { Some(x) => x, None => 0 };
     x + z
 }
-fn lead(p: (u64, u64)) -> u64 { match p { (0 | 1, x) | (x, 7..9) => x, _ => 9 } }
+fn lead(p: (u64, u64)) -> u64 { match p { (0 | 1, let x) | (let x, 7..9) => x, _ => 9 } }
 fn main() -> u64 {
     if place((1, 5, 6)) * 100 + place((3, 1, 7)) * 10 + place((8, 2, 1)) != 578 { return 1; }
     if swap((1, 5, 6)) * 100 + swap((2, 5, 6)) != 5665 { return 2; }
@@ -1911,15 +1911,15 @@ fn main() -> u64 {
 
     for (score, value) in [
         (
-            "(n, n + 1) { (1, x) | (x, 1) => size(e) + x, (a, b) => a + b }",
+            "(n, n + 1) { (1, let x) | (let x, 1) => size(e) + x, (let a, let b) => a + b }",
             "3600",
         ),
         (
-            "(e, n) { (E.A(a), 3) | (E.A(a), 4) => a.v.len() * 10, (_, z) => z }",
+            "(e, n) { (E.A(a), 3) | (E.A(a), 4) => a.v.len() * 10, (_, let z) => z }",
             "4800",
         ),
         (
-            "(e, n) { (E.A(a), 3) | (E.A(a), 4) if a.v.get(0) > 3 => a.v.len() * 10, (_, z) => z }",
+            "(e, n) { (E.A(a), 3) | (E.A(a), 4) if a.v.get(0) > 3 => a.v.len() * 10, (_, let z) => z }",
             "3100",
         ),
     ] {
@@ -1983,7 +1983,7 @@ fn main() -> u64 {{ {main} }}"
     for (ty, tuple) in [("i64, f64", "5, 2.5"), ("str, u64", "\"abc\", 7")] {
         let source = format!(
             "module m
-fn f(t: (u64, {ty})) -> bool {{ match t {{ (1, x, _) | (_, _, x) => x == x }} }}
+fn f(t: (u64, {ty})) -> bool {{ match t {{ (1, let x, _) | (_, _, let x) => x == x }} }}
 fn main() -> u64 {{ if f((2, {tuple})) {{ 42 }} else {{ 1 }} }}"
         );
         refused(&source, "x");
@@ -2286,7 +2286,7 @@ fn a_refined_parameter_type_is_a_precondition() {
         ),
         // The condition binds the name of the parameter.
         (
-            "type Few = u64 where match self % 4 { 0 => true, n => self < 50 }
+            "type Few = u64 where match self % 4 { 0 => true, let n => self < 50 }
              fn hold(n: Few) -> u64 { n +% 1 }
              fn main() -> u64 { apply(hold, K) }",
             "49",
@@ -3361,11 +3361,11 @@ fn an_or_pattern_matches_the_variants_of_a_generic_enum() {
 fn a_str_in_a_tuple_pattern_is_a_str() {
     for (body, value) in [
         (
-            "match (\"hello\", 1) { (y, _) => if y == \"hello\" { y.len() } else { 0 }, }",
+            "match (\"hello\", 1) { (let y, _) => if y == \"hello\" { y.len() } else { 0 }, }",
             5,
         ),
         (
-            "match (1, \"hello\", \"ab\") { (n, y, z) => y.len() * 10 + z.len() + n }",
+            "match (1, \"hello\", \"ab\") { (let n, let y, let z) => y.len() * 10 + z.len() + n }",
             53,
         ),
     ] {

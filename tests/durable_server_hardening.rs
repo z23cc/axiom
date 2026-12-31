@@ -2506,7 +2506,7 @@ fn small_fn() -> Small { 3 }
 @client fn branch_match(c: bool) -> u64 uses { Net } {
     match if c { small_fn() } else { 1000 } {
         0 => 0,
-        n => @server { n },
+        let n => @server { n },
     }
 }
 @client fn reassigned_mut(s: Small) -> u64 uses { Net } {
@@ -2718,7 +2718,7 @@ impl V {
                 "match in an alias that binds a parameter name",
                 "",
                 r#"module s_alias_match
-type Pos = u64 where match self { 0 => false, x => x > 0 };
+type Pos = u64 where match self { 0 => false, let x => x > 0 };
 @client fn pay(x: Pos) -> u64 uses { Net } requires { x > 10 } { @server { x } }
 "#,
             ),

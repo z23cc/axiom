@@ -489,7 +489,7 @@ fn an_element_does_not_leave_its_container() {
         "if true { let m = p; m.get_or(1, [0]) } else { [0] }",
         "if true { let m: Map<u64, Vec<u64>> = p; m.get_or(1, [0]) } else { [0] }",
         "if true { [0] } else { let m = p; if true { m.get_or(1, [0]) } else { [0] } }",
-        "match p { m => m.get_or(1, [0]) }",
+        "match p { let m => m.get_or(1, [0]) }",
         "match 1 { 1 => if true { let m = p; m.get_or(1, [0]) } else { [0] }, _ => [0] }",
         "if true { let m = p; return m.get_or(1, [0]); } else { [0] }",
     ] {

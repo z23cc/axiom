@@ -797,6 +797,11 @@ impl Parser {
     fn parse_single_pattern(&mut self) -> Result<Pattern, ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Let => {
+                self.bump();
+                let (name, _) = self.expect_ident("pattern binding after 'let'")?;
+                Ok(Pattern::Bind(name))
+            }
             TokenKind::Underscore => {
                 self.bump();
                 Ok(Pattern::Wildcard)
@@ -899,15 +904,12 @@ impl Parser {
                     if let Some(kind) = constructor {
                         return Ok(shorthand::pattern(kind, ts, None));
                     }
-                    if ts.starts_with(char::is_uppercase) {
-                        return Err(ParseError {
-                            message: format!(
-                                "bare pattern '{ts}' cannot bind a value: qualify a variant as 'Type.{ts}', use a lowercase binding, or use '_' to match anything"
-                            ),
-                            span: tok.span,
-                        });
-                    }
-                    return Ok(Pattern::Bind(ts));
+                    return Err(ParseError {
+                        message: format!(
+                            "bare pattern '{ts}' cannot bind a value: qualify a variant as 'Type.{ts}', write 'let {ts}' for a new binding, or use '_' to match anything"
+                        ),
+                        span: tok.span,
+                    });
                 }
                 let variant = if self.eat(&TokenKind::Lt) {
                     let mut targs = Vec::new();

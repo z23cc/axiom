@@ -449,7 +449,7 @@ fn a_closure_can_make_and_index_a_vector() {
         ("u64", r#"let p = p(); let v = [1, 2]; v.fold(0, |a, x| a + x + Str.len(p.s))"#, "9"),
         ("u64", r#"let v = [1, 2]; v.fold(0, |a, x| a + Str.to_u64(f"{x}{a}"))"#, "220"),
         ("u64", "let v = [1, 2, 3]; v.map(|x| if x > 1 { let y = x * 2; y } else { x }).sum()", "11"),
-        ("u64", "let v = [1, 2, 3]; v.map(|x| match x { 1 => 5, k => k + x }).sum()", "15"),
+        ("u64", "let v = [1, 2, 3]; v.map(|x| match x { 1 => 5, let k => k + x }).sum()", "15"),
         // `i` is not the variable of the loop.
         (
             "u64",

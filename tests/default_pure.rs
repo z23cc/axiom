@@ -349,7 +349,7 @@ fn dropping_a_temporary_requires_the_drop_effect() {
         "start().build().read()",
         "G { n: 4 }; 0",
         "read(G { n: 4 })",
-        "match mk() { g => g.n }",
+        "match mk() { let g => g.n }",
         "if mk().read() == 3 { 1 } else { 0 }",
         "let g = mk(); g.n",
     ] {
@@ -551,7 +551,7 @@ fn linking_preserves_calls_and_bindings_with_the_same_name() {
             size,
             "let mut n = 0; for size in 2..3 { n = size * 10 + size(v); } n",
         ),
-        (size, "match 2 { size => size * 10 + size(v) }"),
+        (size, "match 2 { let size => size * 10 + size(v) }"),
     ] {
         let other = format!("module other\n{helpers}\npub fn go(v: Vec) -> u64 {{ {body} }}");
         runs(
@@ -1026,7 +1026,7 @@ fn mutable_receivers_can_read_values_but_not_share_containers_with_arguments() {
         struct B { n: u64 }
         impl B { fn add(mut self, x: u64) { self.n += x; } }";
     let branch = "b.add(if b.n > 1 { b.n } else { 0 });";
-    let matched = "b.add(match b.n { 0 => 1, k => k });";
+    let matched = "b.add(match b.n { 0 => 1, let k => k });";
     for (calls, value) in [
         (branch, "4"),
         (matched, "4"),

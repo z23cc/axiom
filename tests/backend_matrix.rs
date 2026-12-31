@@ -590,9 +590,9 @@ fn score(cmd: str, n: u64) -> u64 {
     };
     let pair = (op, n);
     match pair {
-        (0, y) => y,
-        (x, 0) => x * 10,
-        (x, y) => x * y,
+        (0, let y) => y,
+        (let x, 0) => x * 10,
+        (let x, let y) => x * y,
     }
 }
 fn main() -> u64 {

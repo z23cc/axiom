@@ -12,7 +12,7 @@ Parse the JSON text in `result.content[0].text`. Check for `error` before using 
 
 Qualify user-defined variants, including unit variants. For example,
 `match d { Door.Open => 1, Door.Shut => 2 }` lets the checker report a
-missing arm if the enum later gains a third state. A bare uppercase name
+missing arm if the enum later gains a third state. A bare name
 such as `Shut` or `Shutt` is rejected. Use `_` only if every remaining
 case should have the same result.
 
@@ -20,12 +20,13 @@ In expressions, qualify imported functions named `Some`, `None`, `Ok` or `Err`
 with the module prefix, for example `lib::Some(7)`. Local declarations still take precedence.
 
 The bare patterns `Some`, `None`, `Ok` and `Err` always select variants,
-even when a local variable has that name. Rename former uppercase catch-all
-bindings and their uses to lowercase. A bare lowercase pattern introduces a
-fresh binding. Reusing a visible local or parameter here is a
+even when a local variable has that name. Write `let x` to bind a whole
+value or `(let x, _)` to bind one tuple element. Other bare identifiers
+are rejected regardless of case. During migration check whether the old
+name meant a variant before adding `let` to an intentional binding. Reusing a visible local or parameter here is a
 `PATTERN_SHADOW` error, including inside tuple patterns. To compare with
 an existing value, use a guard such as
-`match n { x if x == expected => 1, _ => 0 }`.
+`match n { let x if x == expected => 1, _ => 0 }`.
 
 Both `Some(x)` and `Option<u64>.Some(x)` bind the payload. The same
 rule applies to `Ok(x)` and `Err(e)` on `Result`. Use

@@ -37,8 +37,8 @@ fn classify_tier(score: u64) -> u64
     ensures |r| { r <= 3000 }
 {
     match score {
-        x if x >= 90 => x * 3,
-        x if x >= 50 => x * 2,
+        let x if x >= 90 => x * 3,
+        let x if x >= 50 => x * 2,
         _ => 0,
     }
 }

@@ -1773,7 +1773,7 @@ fn caller(x: u64, pts: Vec<Pt>) -> u64 {
     let cl = |y| in_closure(y);
     let xs = [in_list()];
     let s = f"v={in_fstr()}";
-    let m = match x { y if in_guard(y) => 1, _ => 0 };
+    let m = match x { let y if in_guard(y) => 1, _ => 0 };
     cl(x) + xs.len() + s.len() + m + pts.len() + mid()
 }
 "#;

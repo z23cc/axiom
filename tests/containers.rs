@@ -122,7 +122,7 @@ fn every_engine_frees_what_an_expression_makes() {
         ("let v = if k > 1 { mk(k) } else { [k, 2] }; v.len()", 1),
         ("let v = match k { 1 => [k], _ => [k, 2], }; v.len()", 1),
         (
-            "match k { x if len([x]) > 5 => 1, x if len(mk(x)) > 0 => 2, _ => 3, }",
+            "match k { let x if len([x]) > 5 => 1, let x if len(mk(x)) > 0 => 2, _ => 3, }",
             2,
         ),
         // This is not the `send` of a channel, so the caller still owns the argument.

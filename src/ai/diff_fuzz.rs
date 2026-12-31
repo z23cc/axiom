@@ -618,9 +618,9 @@ fn score(cmd: str, a: u64, b: u64) -> u64 {{
     }};
     let pair = (a, b);
     match pair {{
-        (0, y) => weight + y,
-        (x, 0) => weight * x,
-        (x, y) => weight * x + y,
+        (0, let y) => weight + y,
+        (let x, 0) => weight * x,
+        (let x, let y) => weight * x + y,
     }}
 }}
 fn main() -> u64 {{

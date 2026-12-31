@@ -504,7 +504,7 @@ fn a_closure_can_fill_a_vector_of_its_type() {
             "32",
         ),
         (
-            r#"let mut v = Vec<str>.new(); let g = |x| match x { n => v.push(n) }; g("abc"); Str.len(v[0])"#,
+            r#"let mut v = Vec<str>.new(); let g = |x| match x { let n => v.push(n) }; g("abc"); Str.len(v[0])"#,
             "3",
         ),
         (
