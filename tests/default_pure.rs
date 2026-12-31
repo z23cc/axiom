@@ -984,30 +984,63 @@ fn generic_drop_effects_follow_only_owned_type_arguments() {
         );
         runs_and_prints(&source, value, "3");
     }
-    for (items, body, value) in [
-        ("fn ap<T>(take x: T) -> u64 { 1 }", "ap(take mk())", "1"),
+    for (items, body, value, owns_vector) in [
+        (
+            "fn ap<T>(take x: T) -> u64 { 1 }",
+            "ap(take mk())",
+            "1",
+            false,
+        ),
         (
             "fn ap<T>(f: fn(u64) -> T) -> u64 { f(1); 1 }",
             "ap(|x| mk())",
             "1",
+            false,
         ),
         (
             "fn ap<T>(mut v: Vec<T>) -> u64 { v.len() }",
             "let mut v = Vec<G>.new(); ap(mut v)",
             "0",
+            true,
         ),
     ] {
         let program = |uses: &str| format!("{GUARD} {items} fn main() -> u64 {uses} {{ {body} }}");
-        let error = rejects(&program(""), "UNDECLARED_EFFECT", "main");
+        let errors = refused(
+            &format!("module demo\n{}", program("")),
+            "UNDECLARED_EFFECT",
+        );
+        let mut diagnostics = errors.lines().filter(|line| line.contains("✗ ["));
+        // Owning the vector also requires Console for dropping its elements.
+        if owns_vector {
+            let drop = diagnostics.next().unwrap();
+            assert!(
+                drop.contains("[UNDECLARED_EFFECT]")
+                    && drop.contains(": main —")
+                    && drop.contains("Console"),
+                "{errors}"
+            );
+        }
+        let error = diagnostics.next().unwrap();
+        assert!(
+            diagnostics.next().is_none()
+                && error.contains("[UNDECLARED_EFFECT]")
+                && error.contains(": main —"),
+            "{errors}"
+        );
         assert!(
             error.contains("ap__G") && error.contains("Console"),
             "{error}"
         );
-        runs(
-            &format!("module demo\n{}", program("uses { Console }")),
-            ENGINES,
-            value,
-        );
+        let source = format!("module demo\n{}", program("uses { Console }"));
+        if owns_vector {
+            runs(&source, INTERPRETER, value);
+            for args in &ENGINES[1..] {
+                let (_, err) = support::cli(&source, args, 1);
+                assert!(err.contains("[DROP_IN_VEC]"), "{err}");
+            }
+        } else {
+            runs(&source, ENGINES, value);
+        }
     }
 }
 

@@ -23,12 +23,18 @@ fn nested(n: usize, [before, open, middle, close, after]: [&str; 5]) -> String {
 
 #[test]
 fn a_program_that_is_nested_too_deep_is_refused() {
+    // A chain of comparisons is rejected before reaching the depth limit.
+    let chain = nested(20_000, ["let A = 1; ", "A<", "1", "", "; 7"]);
+    for command in ["check", "run"] {
+        let (_, err) = cli(&chain, &[command], 1);
+        assert!(err.contains("at 6:15: chained comparisons"), "{err}");
+    }
     // With the column where the parser stops.
     for (shape, col) in [
         (["", "(", "7", ")", ""], 500),
         (["", "(1 + ", "7", ")", ""], 2492),
         (["let b = ", "!", "true", "", "; 7"], 508),
-        (["let b: i64 = ", "-", "1", "", "; 7"], 513),
+        (["let b: i64 = ", "- ", "1", "", "; 7"], 1012),
         (["", "f(", "7", ")", ""], 999),
         (["let v = ", "[", "1", "]", "; 7"], 508),
         (["", "if true { ", "7", " } else { 8 }", ""], 4994),
@@ -47,7 +53,6 @@ fn a_program_that_is_nested_too_deep_is_refused() {
         (["let x: ", "Vec<", "u64", ">", " = 1; 7"], 2004),
         (["match 1 { ", "(_, ", "_", ")", " => 1 }"], 2004),
         (["let f = ", "|x| ", "1", "", "; 7"], 2005),
-        (["let A = 1; ", "A<", "1", "", "; 7"], 1015),
         // Interpolation errors point at the offending parenthesis in the original source.
         (["Str.len(f\"{", "(", "7", ")", "}\")"], 509),
     ] {
@@ -69,7 +74,7 @@ fn a_program_of_400_levels_has_its_value() {
         (
             [
                 "let b: i64 = ",
-                "-",
+                "- ",
                 "1",
                 "",
                 "; if b == 1 { 7 } else { 8 }",

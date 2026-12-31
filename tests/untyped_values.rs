@@ -1097,7 +1097,7 @@ fn an_enum_with_a_known_variant_keeps_it_in_another_value() {
              let o = new Order {{ p: new Pay.Pending {{ id: 3 }}, n: 4 }};
              r = r * 100 + at(pay(o.p)) + o.n;
              let s = new Option<Pay<Paid>>.Some {{ value: pay(new Pay.Pending {{ id: 3 }}) }};
-             r = r * 100 + match s {{ Some(q) => at(q), None => 0 }};
+             r = r * 100 + match s {{ Some(paid) => at(paid), None => 0 }};
              let b = new Box<Pay<Paid>> {{ v: pay(new Pay.Pending {{ id: 3 }}) }};
              r = r * 100 + at(b.v);
              r * 100 + at(id(pay(new Pay.Pending {{ id: 3 }})))
