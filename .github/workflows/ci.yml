@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Finish the current main run and keep only the latest pending revision per ref.
+# PR updates supersede the previous run for that PR.
+concurrency:
+  group: axiom-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-linux:
     runs-on: ubuntu-latest
