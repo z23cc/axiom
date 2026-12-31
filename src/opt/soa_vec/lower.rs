@@ -946,15 +946,9 @@ impl<'p> Lowering<'p> {
             } if self.vector(&base).is_some() => {
                 let id = self.vector(&base).unwrap();
                 let mut index = *index;
-                // The program computes the index after the fields.
-                let stays = if is_quiet(&index) {
-                    is_quiet
-                } else {
-                    is_literal
-                };
-                let fields = self.fields(id, value, out, stays);
                 self.expr(&mut index);
                 let index = self.settle("i", TypeExpr::U64, index, out);
+                let fields = self.fields(id, value, out, is_quiet);
                 self.set(id, index, fields, span, out);
             }
             Stmt::Assign {
