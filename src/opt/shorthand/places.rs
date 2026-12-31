@@ -116,9 +116,14 @@ fn read_field(of: &str, field: &str, span: Span) -> Expr {
     }
 }
 
-/// A container keeps an element of these types in its own format, without a check.
+/// The types that an extern function gets in fewer bits.
 fn is_compact(ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "u8" | "u16" | "u32" | "i32" | "f32"))
+}
+
+/// A container keeps an element of these types in its own format, without a check.
+fn is_packed(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(name) if matches!(name.as_str(), "u8" | "f32"))
 }
 
 /// What happens to the arguments of a call.
@@ -189,7 +194,7 @@ impl Desugar<'_> {
 
     /// `place` for an element of a container.
     pub(super) fn element(&mut self, e: &mut Expr, ty: &TypeExpr) -> Option<TypeExpr> {
-        if is_compact(ty) {
+        if is_packed(ty) {
             return self.expr(e, Some(ty));
         }
         self.place(e, Some(ty), Known::ToRunOnly)
@@ -591,7 +596,7 @@ impl Desugar<'_> {
                 Callee::Extern if !is_compact(param) => {
                     self.check_value(&mut arg.expr, param, found, Known::ToProof);
                 }
-                Callee::Container if !is_compact(param) => {
+                Callee::Container if !is_packed(param) => {
                     self.check_value(&mut arg.expr, param, found, Known::ToRunOnly);
                 }
                 Callee::Extern | Callee::Container | Callee::Reader => {}
@@ -706,7 +711,7 @@ impl Desugar<'_> {
             // The checker refuses such a write. If it does not, a missing check must not go unseen.
             assert_parts(Expr::BoolLit(false, span), &mut self.after);
         }
-        let place = place.filter(|ty| !(matches!(target, LValue::Index { .. }) && is_compact(ty)));
+        let place = place.filter(|ty| !(matches!(target, LValue::Index { .. }) && is_packed(ty)));
         if let Some(ty) = &place {
             if let LValue::Var(name, _) = target {
                 if *op == AssignOp::Assign {
