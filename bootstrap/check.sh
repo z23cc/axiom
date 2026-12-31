@@ -48,6 +48,7 @@ check_example pure_core 42
 check_example verification/inductive_loop_proof 5050
 check_example bootstrap/bootstrap_target 3635586
 check_example bootstrap_multifile/app_main 400
+check_example systems/silicon_10m_gpu 100000060000000
 check_example systems/soa_perf_bench 500014500000
 
 check_rejection bad_syntax 2 'expected an expression' <<'AX'
@@ -70,6 +71,6 @@ fn broken(x: u64) -> u64
 fn main() -> u64 { broken(1) }
 AX
 
-for suite in pure ensures condition match invariants vec-param signed; do
+for suite in pure ensures condition match invariants vec-param signed bulk struct; do
     sh "bootstrap/tests/$suite.sh" "$compiler"
 done

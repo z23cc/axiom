@@ -11,7 +11,7 @@ The rebuilt compiler runs `--verify-only` on its own source. This checks
 explicit contracts and rejects unproved preconditions at call sites. It does
 not prove correctness of functions without contracts.
 
-After five examples run and the rejection and contract tests pass, the script
+After six examples run and the rejection and contract tests pass, the script
 publishes the tested executable at `target/bootstrap/axiomc`. A failed build
 leaves the last successful executable in place.
 
@@ -58,6 +58,14 @@ The LLVM backend accepts named `Vec<u64>` arguments as read-only borrows
 in ordinary functions without contracts. It supports `contains` and permits
 the caller to mutate the vector again after the call. Temporary arguments,
 escaping borrows and mutation through a borrowed parameter are rejected.
+
+The LLVM backend also supports signed 64-bit integers and local named
+structs with `u64` and `bool` fields. Signed arithmetic and structs are
+outside the self-hosted prover's supported subset.
+
+Single-column `u64` tables support `fill_seq`, `map_gpu`, `add_all` and
+`sum`. The bootstrap compiler runs these operations on the CPU, including
+`map_gpu`. The ten-million-row example checks the numeric result only.
 
 ## Seed provenance
 

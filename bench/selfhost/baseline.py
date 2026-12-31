@@ -23,6 +23,7 @@ EMITTED = {
     "examples/pure_core.ax",
     "examples/bootstrap/bootstrap_target.ax",
     "examples/bootstrap_multifile/app_main.ax",
+    "examples/systems/silicon_10m_gpu.ax",
     "examples/systems/soa_perf_bench.ax",
 }
 CHECKED = EMITTED | {
@@ -36,7 +37,6 @@ CHECKED = EMITTED | {
     "examples/reactor/echo.ax",
     "examples/resp_kv/server.ax",
     "examples/systems/gpu_custom_shader.ax",
-    "examples/systems/silicon_10m_gpu.ax",
     "examples/systems/zero_trust_ffi.ax",
     "examples/typestate/ticket.ax",
     "examples/typestate/transaction.ax",
