@@ -267,6 +267,85 @@ impl Checker<'_> {
         lent
     }
 
+    /// A container can drop the old element after evaluating all operands of a write.
+    /// The alias pairs already follow the element through bindings, branches and loops.
+    pub(super) fn end_element_borrows(
+        &mut self,
+        name: &str,
+        change: &str,
+        span: Span,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) {
+        let Some(owner) = env.get(name) else { return };
+        if !self
+            .types
+            .has_part(&owner.ty, &|ty| self.is_container_ty(ty))
+        {
+            return;
+        }
+        let shared = &self.moves.shared;
+        let borrowers = shared.others(owner.binding_id).collect::<BTreeSet<_>>();
+        if borrowers.is_empty() {
+            return;
+        }
+        for var in env.values() {
+            if borrowers.contains(&var.binding_id)
+                && !self.is_owned(var)
+                && self
+                    .types
+                    .has_part(&var.ty, &|ty| self.custom_drop(ty).is_some())
+            {
+                self.moves
+                    .moved
+                    .entry(var.binding_id)
+                    .or_insert_with(|| Move {
+                        line: span.line,
+                        direct: false,
+                        invalidated_by: Some(format!("{name}{change}").into()),
+                    });
+            }
+        }
+        self.sync_env_moved(env);
+    }
+
+    pub(super) fn refuse_expired_element(
+        &mut self,
+        name: &str,
+        info: &VarInfo,
+        f: &FnDef,
+        span: Span,
+    ) -> bool {
+        let Some(Move {
+            line,
+            invalidated_by: Some(change),
+            ..
+        }) = self.moves.moved.get(&info.binding_id)
+        else {
+            return false;
+        };
+        self.error(
+            "DROP_EXPIRED_BORROW",
+            &f.name,
+            span,
+            format!("cannot use '{name}' because `{change}` on line {line} may have dropped its borrowed element"),
+            vec![format!("read the data you need from '{name}' before the change, or borrow the element again afterward")],
+        );
+        true
+    }
+
+    pub(super) fn end_method_borrows(
+        &mut self,
+        name: &str,
+        ty: &TypeExpr,
+        method: &str,
+        span: Span,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) {
+        if matches!(method, "set" | "remove" | "clear") && self.is_container_ty(ty) {
+            self.end_element_borrows(name, &format!(".{method}"), span, env);
+        }
+    }
+
     /// Checks a change of `value`, which has the type `ty`, through a name of its own or through no
     /// name at all, as in `v[0].push(1)`.
     pub(super) fn check_borrowed_change(

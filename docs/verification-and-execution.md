@@ -475,7 +475,9 @@ Set `AXIOM_GPU_TRACE=1` to see the actual device, reason, threshold, row count, 
 
 An operand that creates a temporary keeps it alive through the rest of its statement. For example, in `let v = [read(make()), next()];`, the temporary from `make()` is dropped after `next()`. Each condition of an `if` or `while` and the range of a `for` have their own lifetime. Indexed assignment evaluates the index before the value, including when a vector stores struct fields in separate columns. A contract may not create a temporary whose destructor has effects.
 
-A concrete struct can implement `Drop`, and structs containing owned or `Drop` fields receive synthesized recursive drop glue (`__ax_drop_glue_<Struct>`). The compiler tracks 3-state ownership (`Owned`/`Borrowed`/`Mixed`), checks destructor signatures and effects, evaluates return values, and inserts cleanup in reverse order for owned locals, `take` parameters, and conditionally-moved owners via per-owner drop flags (`__ax_live_*`). Moving a value with `take` transfers cleanup to the receiver. When a function returns one of two owners through a tail `if` or `match`, each branch releases the unused owner.
+A concrete struct can implement `Drop`, and structs containing owned or `Drop` fields receive synthesized recursive drop glue (`__ax_drop_glue_<Struct>`). The compiler tracks 3-state ownership (`Owned`/`Borrowed`/`Mixed`), checks destructor signatures and effects, evaluates return values, and inserts cleanup in reverse order for owned locals, `take` parameters, and conditionally-moved owners via per-owner drop flags (`__ax_live_*`). Moving a value with `take` transfers cleanup to the callee. This includes a method's `take self` receiver. A final call finishes before the caller releases any remaining owners. When a function returns one of two owners through a tail `if` or `match`, each branch releases the unused owner.
+
+An unused result at the end of a statement block has the same lifetime as an expression statement. For example, `if ready { open() }` drops the new resource before the next statement, and a loop body drops its unused result on each iteration. A borrowed result stays with its owner.
 
 ```axiom
 module resources
@@ -525,13 +527,16 @@ The interpreter, JIT, native builds and WebAssembly run vectors of enums, struct
 
 A vector can also own structs with a custom `drop` and plain scalar or string fields. A literal, `push`, `set` or indexed assignment transfers the element to the vector. Replacement drops the old value immediately. The last owner of the vector drops the remaining elements in index order. Returning a local vector transfers ownership to the caller. A non-generic struct without its own `Drop` may also hold direct resources alongside scalar or string fields. For example, `Vec<Holder>` can own `struct Holder { left: Res, right: Res }` when `Res` has a custom `drop` and only scalar or string fields. Replacing a slot drops `left` and then `right`. Borrowed resources cannot be moved into a slot. Deeper resource nesting remains unsupported (`DROP_IN_VEC`). An early return through `?` runs the same cleanup as an explicit return. A return expression that reads a borrowed element finishes before vector cleanup.
 
-The interpreter, JIT and native builds also support vectors of `JsonDoc`. Read a borrowed `JsonDoc` before its slot is replaced or the vector ends. Later reads raise a runtime error.
+The interpreter, JIT and native builds also support vectors of `JsonDoc`.
+
+A variable that reads an element with a custom `Drop`, including a `JsonDoc` or a struct containing such a resource, borrows it from its map or vector. Finish using it before `set`, indexed assignment, `remove`, `clear`, reassignment of the container or a call that takes it as `mut`. The checker reports `DROP_EXPIRED_BORROW` on a later read, even when the write might affect a different key or index. A number or string copied out before the change stays valid.
+
 
 For a struct without a custom destructor whose only owned fields are `Vec<u64>` rows, saving an element from the outer vector keeps its rows alive. Replacing the element releases the outer vector's share. The saved value releases its share at the end of its scope.
 
 A `for` loop that replaces elements still reads the sequence from the start of the loop. Its snapshot retains shared rows until iteration ends. For elements with a custom destructor, the snapshot only borrows the elements. Replacing a slot calls the destructor once, and discarding the snapshot does not call it again.
 
-A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that got a value from a map can use it after that, because it has a share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
+A map drops a value once: when another value takes its key, when `remove` or `clear` takes it out, or when the map ends, where the values go in the order in which their keys came in. A channel that ends drops what nobody received. A variable that reads a reference-counted value such as a vector from a map keeps its own share of the memory. A `Vec<Vec<u64>>` releases its share of each row on replacement or final release.
 
 ### When a parallel block finishes
 

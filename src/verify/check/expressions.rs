@@ -244,7 +244,10 @@ impl Checker<'_> {
             Expr::Var(name, span) => {
                 if let Some(info) = env.get(name).cloned() {
                     self.note_whole((name, &info), How::Reads, *span);
-                    if info.moved && !in_contract {
+                    if info.moved
+                        && !in_contract
+                        && !self.refuse_expired_element(name, &info, f, *span)
+                    {
                         self.error(
                             "AFFINE_USE_AFTER_MOVE",
                             &f.name,
@@ -766,7 +769,9 @@ impl Checker<'_> {
                     .get(receiver)
                     .filter(|var| !self.takes_self(&var.ty, method));
                 let var = var.map(|var| (Expr::Var(receiver.clone(), *span), var.ty.clone()));
-                let held = var.map(|(var, ty)| self.operand(&var, &ty, ParamMode::Read, env));
+                let held = var
+                    .as_ref()
+                    .map(|(var, ty)| self.operand(var, ty, ParamMode::Read, env));
                 let ty = self.check_method_call(
                     receiver,
                     method,
@@ -779,6 +784,9 @@ impl Checker<'_> {
                     in_contract,
                 );
                 self.check_operands_stay(held.as_slice(), f);
+                if let Some((_, ty)) = var {
+                    self.end_method_borrows(receiver, &ty, method, *span, env);
+                }
                 ty
             }
             Expr::MethodCallExpr {

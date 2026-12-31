@@ -417,7 +417,10 @@ impl Checker<'_> {
                         );
                         return TypeExpr::Unit;
                     }
-                    if vinfo.moved && !in_contract {
+                    if vinfo.moved
+                        && !in_contract
+                        && !self.refuse_expired_element(other, &vinfo, f, *span)
+                    {
                         self.error(
                                     "AFFINE_USE_AFTER_MOVE",
                                     &f.name,
@@ -765,9 +768,8 @@ impl Checker<'_> {
         };
         let held = (!self.takes_self(&rty, method))
             .then(|| self.operand(receiver, &rty, ParamMode::Read, env));
-        let receiver = (receiver, rty);
         let ty = self.check_method_of(
-            receiver,
+            (receiver, rty.clone()),
             method,
             args,
             span,
@@ -777,6 +779,9 @@ impl Checker<'_> {
             in_contract,
         );
         self.check_operands_stay(held.as_slice(), f);
+        if let Some(name) = expr_root_var(receiver) {
+            self.end_method_borrows(&name, &rty, method, span, env);
+        }
         ty
     }
 
@@ -989,7 +994,7 @@ impl Checker<'_> {
         }
         let mode = this.map_or(ParamMode::Read, |param| param.mode);
         let operand = this.map(|_| self.operand(receiver, receiver_ty, mode, env));
-        self.check_callable_invocation(
+        let result = self.check_callable_invocation(
             &name,
             callee,
             operand.as_ref(),
@@ -1000,7 +1005,13 @@ impl Checker<'_> {
             active_tier,
             env,
             in_contract,
-        )
+        );
+        if mode == ParamMode::Mut {
+            if let Some(root) = root {
+                self.end_element_borrows(&root, &format!(".{method}"), span, env);
+            }
+        }
+        result
     }
 
     /// Checks the message `a` that goes into `channel`, which owns it from then on.

@@ -523,6 +523,16 @@ impl Checker<'_> {
         self.check_operands_overlap(call_name, receiver, &operands, f);
         self.check_operands_stay(&operands, f);
         self.check_lent_unchanged(call_name, args, &changed, f, env);
+        for arg in args.iter().filter(|arg| arg.mode == ParamMode::Mut) {
+            if let Some(name) = expr_root_var(&arg.expr) {
+                self.end_element_borrows(
+                    &name,
+                    &format!(" passed as `mut` to {call_name}"),
+                    arg.span,
+                    env,
+                );
+            }
+        }
         // The function runs the closures after all arguments have their values.
         for (closure, span) in closures {
             self.refuse_moved_closure(closure, f, span);

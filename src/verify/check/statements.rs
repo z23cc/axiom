@@ -338,7 +338,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                // This drops the old value, but not that of an element of a vector.
+                // The right side can still read the old element.
                 let is_element = |base: &str| {
                     let ty = env.get(base).map(|info| &info.ty);
                     matches!(ty, Some(TypeExpr::Named(n)) if vec_elem_ty(n).is_some())
@@ -352,6 +352,15 @@ impl Checker<'_> {
                     }
                 }
                 self.check_operands_stay(base.as_slice(), f);
+                match target {
+                    LValue::Var(name, _) if self.is_container_ty(&target_ty) => {
+                        self.end_element_borrows(name, " = ...", *span, env)
+                    }
+                    LValue::Index { base, .. } => {
+                        self.end_element_borrows(base, "[...] = ...", *span, env)
+                    }
+                    _ => {}
+                }
                 if closure_sig(self.resolve_alias(&target_ty)).is_some() {
                     // What a call runs must be known at the call.
                     self.error(

@@ -922,6 +922,7 @@ struct Checker<'m> {
 #[derive(Clone, PartialEq)]
 struct Move {
     line: usize,
+    invalidated_by: Option<Rc<str>>,
     /// The value was moved by its name in this variable, not by the name in another one.
     direct: bool,
 }
@@ -1008,11 +1009,19 @@ impl Moves {
 
     /// Moves the value of `var` away from all variables that share it.
     fn move_value(&mut self, var: usize, line: usize) {
-        let direct = Move { line, direct: true };
+        let direct = Move {
+            line,
+            direct: true,
+            invalidated_by: None,
+        };
         self.moved.entry(var).or_insert(direct).direct = true;
         for other in self.shared.others(var) {
             let direct = false;
-            self.moved.entry(other).or_insert(Move { line, direct });
+            self.moved.entry(other).or_insert(Move {
+                line,
+                direct,
+                invalidated_by: None,
+            });
         }
     }
 

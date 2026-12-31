@@ -4,6 +4,7 @@
 
 ### Moving existing programs
 
+- Read borrowed resources before replacing or removing map or vector elements. Later reads now fail with `DROP_EXPIRED_BORROW`. Final calls run before cleanup, discarded block results are dropped at block exit, and the interpreter drops a `take self` receiver once.
 - A call such as `Foo.val()` is ambiguous when `Foo` names both a local binding and a type with an associated function `val`. Rename the local and update its instance calls.
 - Rename types and generic parameters that reuse built-in type names. Nested generic implementations must match the complete receiver type.
 - Closure result inference includes explicit returns. Typed tuple bindings retain element refinements on updates.
