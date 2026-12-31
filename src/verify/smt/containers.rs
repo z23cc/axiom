@@ -9,11 +9,12 @@ use crate::verify::expr_ty::{container_elem_ty, vec_elem_ty};
 /// Above this a vector that changes its type loses its elements, but not its length.
 const MAX_CONVERTED: usize = 64;
 
-/// The range of the elements of a vector of type `ty_name`, if a proof follows them.
-fn elem_range(ty_name: &str) -> Option<Range> {
-    match ty_name {
-        "Vec<u8>" => Some(("0", "255")),
-        "Vec" | "Vec<u64>" => int_range(&TypeExpr::U64),
+/// The range of the elements of a vector of type `ty_name`, if a proof follows them. `elem_ty` is
+/// the type behind their aliases.
+fn elem_range(ty_name: &str, elem_ty: &TypeExpr) -> Option<Range> {
+    match elem_ty {
+        TypeExpr::U64 if ty_name == "Vec<u8>" => Some(("0", "255")),
+        TypeExpr::U64 => int_range(elem_ty),
         _ => None,
     }
 }
@@ -44,7 +45,7 @@ impl SmtBuilder<'_> {
     ) -> Option<SymVal> {
         let elem_ty = self.types.resolve(&vec_elem_ty(ty_name)?).clone();
         Some(SymVal::Vec {
-            arr: match elem_range(ty_name) {
+            arr: match elem_range(ty_name, &elem_ty) {
                 Some(range) => elems(self, range),
                 None => String::new(),
             },
