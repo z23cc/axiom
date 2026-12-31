@@ -5,7 +5,7 @@ use crate::frontend::resolve::{replay, Resolution};
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub(crate) type SourceFile = (PathBuf, String, Module);
 pub(crate) type ItemRanges = Arc<[std::ops::Range<usize>]>;
 pub(crate) type IndexedFile = (Arc<SourceFile>, ItemRanges);
+pub(crate) type ImportMap = BTreeMap<String, BTreeMap<String, String>>;
 type Files = BTreeMap<String, SourceFile>;
 
 #[derive(Debug)]
@@ -187,6 +188,16 @@ impl SourceSet<'_> {
         previous: Option<&SharedWorkspace>,
         edits: &[IndexedFile],
     ) -> Result<SharedWorkspace, String> {
+        Self::reload_mapped(entry, files, previous, edits, None)
+    }
+
+    pub(crate) fn reload_mapped(
+        entry: &str,
+        files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
+        previous: Option<&SharedWorkspace>,
+        edits: &[IndexedFile],
+        imports: Option<&ImportMap>,
+    ) -> Result<SharedWorkspace, String> {
         validate_virtual_path(entry)?;
         if !files.contains_key(entry) {
             return Err(format!("virtual entry '{entry}' is missing"));
@@ -202,6 +213,7 @@ impl SourceSet<'_> {
                 .insert(PathBuf::from(path), Cow::Borrowed(text.borrow().as_str()));
         }
         let mut loader = Loader::new(&sources, true);
+        loader.imports = imports;
         // Only the unlinked syntax belongs to a single file. Resolve imports
         // and rebuild the joined module even when the importer is unchanged.
         if let Some(ws) = previous {
@@ -236,6 +248,22 @@ impl SourceSet<'_> {
             }
         }
         Ok(loader.link(name, previous)?)
+    }
+
+    /// Capture the resolver's choices once. A session only edits items, never imports.
+    pub(crate) fn session(root: &Path) -> Result<(LoadedWorkspace, BTreeSet<PathBuf>), String> {
+        let sources = Sources::disk();
+        let resolution = replay(root)?;
+        let manifest = sources.manifest(root)?.unwrap_or_default();
+        let entry = sources
+            .package_entry(root, &manifest)?
+            .ok_or("missing workspace entry")?;
+        let mut loader = Loader::new(&sources, false);
+        loader.resolution = resolution.as_ref();
+        loader.session_root = Some(root);
+        let name = loader.file(&entry)?;
+        let dependencies = std::mem::take(&mut loader.dependencies);
+        Ok((loader.finish(root, name), dependencies))
     }
 
     /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
@@ -420,6 +448,10 @@ fn same_namespace(old: &Module, new: &Module) -> bool {
 }
 
 struct Loader<'a> {
+    imports: Option<&'a ImportMap>,
+    session_root: Option<&'a Path>,
+    in_dependency: bool,
+    dependencies: BTreeSet<PathBuf>,
     resolution: Option<&'a Resolution>,
     item_ranges: BTreeMap<PathBuf, ItemRanges>,
     sources: &'a SourceSet<'a>,
@@ -436,6 +468,10 @@ impl<'a> Loader<'a> {
     fn new(sources: &'a SourceSet<'a>, one_file: bool) -> Self {
         Self {
             sources,
+            imports: None,
+            session_root: None,
+            in_dependency: false,
+            dependencies: BTreeSet::new(),
             resolution: None,
             one_file,
             parsed: BTreeMap::new(),
@@ -527,6 +563,15 @@ impl<'a> Loader<'a> {
 
     fn file(&mut self, fpath: &Path) -> Result<String, LoadError> {
         let canon = self.sources.key(fpath);
+        if let Some(root) = self.session_root {
+            if self.in_dependency {
+                self.dependencies.insert(canon.clone());
+            } else if !canon.starts_with(root) || canon != fpath {
+                return Err(
+                    format!("source outside workspace or symlink: {}", fpath.display()).into(),
+                );
+            }
+        }
         if let Some(name) = self.visited.get(&canon) {
             return Ok(name.clone());
         }
@@ -629,12 +674,20 @@ impl<'a> Loader<'a> {
         let segs: Vec<&str> = path.split("::").collect();
         let dir = importer.parent().unwrap_or(Path::new("."));
         let sources = self.sources;
-        let mut found = sources.module_in(dir, &segs);
+        let mut dependency = false;
+        let mut found = match self.imports {
+            Some(map) => map
+                .get(module)
+                .and_then(|paths| paths.get(path))
+                .map(PathBuf::from),
+            None => sources.module_in(dir, &segs),
+        };
         if let (None, Some((root, manifest))) = (&found, package) {
             found = sources
                 .module_in(&root.join("src"), &segs)
                 .or_else(|| sources.module_in(root, &segs));
             if found.is_none() {
+                dependency = true;
                 found = match dependency_path(self.resolution, root, manifest, segs[0])? {
                     Some(dep) if segs.len() == 1 && sources.is_file(&dep) => Some(dep),
                     Some(dep) => {
@@ -659,7 +712,11 @@ impl<'a> Loader<'a> {
         }
 
         let target = if let Some(found) = found {
-            self.file(&found)?
+            let previous = self.in_dependency;
+            self.in_dependency |= dependency;
+            let target = self.file(&found)?;
+            self.in_dependency = previous;
+            target
         } else if let Some(text) = crate::stdlib::module_source(path) {
             let file = PathBuf::from(format!("<stdlib>/{path}.ax"));
             // Virtual paths cannot enter this reserved directory. Reuse only

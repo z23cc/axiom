@@ -177,6 +177,13 @@ pub struct Sessions {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request<'a> {
     Open(Input),
+    OpenWorkspace {
+        root: std::path::PathBuf,
+    },
+    Flush {
+        #[serde(default, deserialize_with = "expected_revision")]
+        expected_head: Option<u64>,
+    },
     Checkpoint {},
     Restore {
         checkpoint: Value,
@@ -535,7 +542,9 @@ impl Sessions {
                     .ok_or_else(|| error("unknown_commit", "no published receipt for this ID"))?;
                 return Ok(json!({"ok":true, "revision":revision, "digest":digest}));
             }
-            (Some(_), Open(_) | Restore { .. }) => return Err(already_open()),
+            (Some(_), Open(_) | OpenWorkspace { .. } | Restore { .. }) => {
+                return Err(already_open())
+            }
             (None, Restore { checkpoint }) => {
                 let workspace =
                     Workspace::restore(checkpoint).map_err(|e| error("invalid_checkpoint", e))?;
@@ -547,6 +556,21 @@ impl Sessions {
             }
             (Some(workspace), Checkpoint {}) => {
                 return Ok(json!({"ok":true, "checkpoint":workspace.checkpoint()}));
+            }
+            (None, OpenWorkspace { root }) => {
+                let workspace =
+                    Workspace::open_workspace(&root).map_err(|e| error("invalid_workspace", e))?;
+                let snapshot = workspace.snapshot();
+                self.hub.install(workspace)?;
+                return Ok(
+                    json!({"ok":true,"entry":snapshot.entry(),"revision":snapshot.revision(),"digest":snapshot.content_digest()}),
+                );
+            }
+            (Some(workspace), Flush { expected_head }) => {
+                let (snapshot, written) = workspace.flush(expected_head).map_err(commit_error)?;
+                return Ok(
+                    json!({"ok":true,"written":written,"revision":snapshot.revision(),"digest":snapshot.content_digest()}),
+                );
             }
             (None, Open(input)) => {
                 let workspace = match input {

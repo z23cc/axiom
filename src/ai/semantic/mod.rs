@@ -3,6 +3,7 @@
 //! implementation assumptions with Transaction::observe.
 
 mod checkpoint;
+mod disk;
 mod history;
 mod holes;
 mod impact;
@@ -32,6 +33,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 pub struct Workspace {
+    disk: Option<Mutex<disk::Disk>>,
     identity: Arc<()>,
     head: Mutex<Head>,
     retries: Mutex<()>,
@@ -66,16 +68,22 @@ struct Head {
 /// Editing forks the map once and replaces only the touched buffers.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct Files(Arc<BTreeMap<String, Arc<String>>>);
+pub struct Files(
+    Arc<BTreeMap<String, Arc<String>>>,
+    #[serde(skip)] Option<Arc<disk::Graph>>,
+);
 
 impl From<BTreeMap<String, String>> for Files {
     fn from(files: BTreeMap<String, String>) -> Self {
-        Self(Arc::new(
-            files
-                .into_iter()
-                .map(|(path, text)| (path, Arc::new(text)))
-                .collect(),
-        ))
+        Self(
+            Arc::new(
+                files
+                    .into_iter()
+                    .map(|(path, text)| (path, Arc::new(text)))
+                    .collect(),
+            ),
+            None,
+        )
     }
 }
 
@@ -104,8 +112,13 @@ impl PartialEq<BTreeMap<String, String>> for Files {
 }
 
 impl Files {
-    fn get_mut(&mut self, path: &str) -> Option<&mut Arc<String>> {
-        Arc::make_mut(&mut self.0).get_mut(path)
+    fn editable(&mut self, path: &str) -> Result<&mut Arc<String>, String> {
+        if self.1.as_ref().is_some_and(|g| g.read_only.contains(path)) {
+            return Err(format!("read-only dependency '{path}'"));
+        }
+        Arc::make_mut(&mut self.0)
+            .get_mut(path)
+            .ok_or_else(|| format!("unknown file '{path}'"))
     }
 }
 
@@ -217,7 +230,7 @@ fn validated(
     let mut parsed = Vec::new();
     if let Some(groups) = independent_bodies(edits) {
         for (path, bodies) in groups {
-            let text = files.get_mut(path).ok_or("missing edit target")?;
+            let text = files.editable(path)?;
             let (original, ranges) = before
                 .original(path, text)
                 .ok_or("edit source does not match analysis")?;
@@ -237,7 +250,7 @@ fn validated(
     } else {
         let mut added_tests = BTreeSet::new();
         for edit in edits {
-            let text = files.get_mut(&edit.path).ok_or("missing edit target")?;
+            let text = files.editable(&edit.path)?;
             let (patched, name, _) = apply_patch_op(text, &edit.op)?;
             // The runner reports tests from the entire graph by unqualified name.
             // Repeat this check on replay so concurrent appends cannot collide.
@@ -255,7 +268,7 @@ fn validated(
         }
     }
     // Always link from the original root, even if a leaf was the only edit.
-    let after = before.relink(entry, &files, &parsed)?;
+    let after = files.link(entry, Some(before), &parsed)?;
     let mut cache = analysis.cache.clone();
     // Each staged replacement already passed strict validation. On replay
     // a fill can renumber anonymous holes even in a mixed operation log.
@@ -282,7 +295,7 @@ impl Workspace {
 
     fn open(snapshot: Snapshot) -> Result<Self, String> {
         let mut cache = IncrementalDb::new();
-        let loaded = SessionProgram::load(snapshot.entry(), snapshot.files(), None)?;
+        let loaded = snapshot.files().link(snapshot.entry(), None, &[])?;
         if !cache
             .check_candidate(loaded.whole(), None)
             .is_ok_and(|report| crate::acp::allows_codegen(&report.tier0, &report.verifications))
@@ -290,6 +303,7 @@ impl Workspace {
             return Err("initial module failed verification".into());
         }
         Ok(Self {
+            disk: None,
             identity: Arc::new(()),
             retries: Mutex::new(()),
             head: Mutex::new(Head {
@@ -661,8 +675,8 @@ impl Transaction {
             return Err(format!("definition '{name}' already in scope"));
         }
         let mut files = base.files().clone();
-        *files.get_mut(base.entry()).ok_or("missing entry")? = Arc::new(source);
-        let after = SessionProgram::load(base.entry(), &files, Some(before))?;
+        *files.editable(base.entry())? = Arc::new(source);
+        let after = files.link(base.entry(), Some(before), &[])?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, false)?;
         Ok((

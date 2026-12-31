@@ -123,7 +123,7 @@ impl Transaction {
             } else {
                 (entry.to_owned(), name.as_str())
             };
-            let text = files.get_mut(&path).ok_or("unknown file")?;
+            let text = files.editable(&path)?;
             let key = if test {
                 format!("test:{}:{path}:{local}", path.len())
             } else if path == entry {
@@ -183,7 +183,7 @@ impl Transaction {
             }
         }
         for (path, bodies) in callers {
-            let text = files.get_mut(path).ok_or("unknown caller file")?;
+            let text = files.editable(path)?;
             *text = crate::patch::replace_bodies(text, bodies)?.into();
         }
         if let Some(name) = retired {
@@ -194,7 +194,7 @@ impl Transaction {
             }
         }
         let before = &self.analysis().program;
-        let after = SessionProgram::load(entry, &files, Some(before))?;
+        let after = files.link(entry, Some(before), &[])?;
         let mut cache = IncrementalDb::new();
         let cache_hits = validate_graph(before, &after, &mut cache, false, true)?;
         self.draft = Some(Draft::new(

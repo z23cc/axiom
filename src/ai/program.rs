@@ -65,6 +65,7 @@ impl Program {
         Ok(Loaded::new(ws, origins))
     }
 
+    #[cfg(test)]
     pub(crate) fn load_virtual(
         entry: &str,
         files: &BTreeMap<String, impl std::borrow::Borrow<String>>,
@@ -268,6 +269,15 @@ impl SessionProgram {
         let ws = Sources::reload_virtual(entry, files, previous.map(|p| &p.ws))?;
         let names = Loaded::linked_names(&ws.files, &ws.merged);
         Ok(Self { ws, names })
+    }
+
+    pub(super) fn mapped(ws: SharedWorkspace) -> Self {
+        let names = Loaded::linked_names(&ws.files, &ws.merged);
+        Self { ws, names }
+    }
+
+    pub(super) fn shared(&self) -> &SharedWorkspace {
+        &self.ws
     }
 
     pub(super) fn relink(

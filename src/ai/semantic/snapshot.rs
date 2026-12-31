@@ -79,6 +79,10 @@ impl Index {
             hash.update((s.len() as u64).to_be_bytes());
             hash.update(s.as_bytes());
         };
+        if let Some(graph) = &files.1 {
+            append("package graph");
+            append(&serde_json::to_string(graph).expect("serializable package graph"));
+        }
         append(&self.entry);
         for (path, source) in files.iter() {
             append(path);

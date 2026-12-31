@@ -28,6 +28,8 @@ struct Payload {
     inline: bool,
     entry: String,
     files: Files,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph: Option<std::sync::Arc<super::disk::Graph>>,
     revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test_revision: Option<u64>,
@@ -67,6 +69,7 @@ impl Snapshot {
             inline: self.is_inline(),
             entry: self.entry().to_owned(),
             files: self.files().clone(),
+            graph: self.files().1.clone(),
             revision,
             test_revision,
             versions,
@@ -114,14 +117,20 @@ impl Workspace {
                 }
             }
         }
-        let Checkpoint { payload, checksum } =
-            serde_json::from_value(checkpoint).map_err(|e| e.to_string())?;
+        let Checkpoint {
+            mut payload,
+            checksum,
+        } = serde_json::from_value(checkpoint).map_err(|e| e.to_string())?;
         if payload.format != FORMAT {
             return Err("unsupported checkpoint format".into());
         }
         if payload.checksum() != checksum {
             return Err("checkpoint checksum mismatch".into());
         }
+        if payload.inline && payload.graph.is_some() {
+            return Err("inline checkpoint cannot contain a package graph".into());
+        }
+        payload.files.1 = payload.graph;
         let snapshot = Snapshot::from_checkpoint(
             payload.entry,
             payload.files,

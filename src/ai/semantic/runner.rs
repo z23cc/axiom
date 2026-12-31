@@ -1,5 +1,5 @@
 use super::{Snapshot, Transaction, Workspace};
-use crate::ai::{evidence, program::Program};
+use crate::ai::evidence;
 use crate::ast::{Item, Module};
 use crate::backend::worker::{self, Worker};
 use crate::frontend::fn_key::{item_keys, Digest};
@@ -85,8 +85,9 @@ fn run(request: &str, sandbox: bool) -> Result<Value, String> {
         .map_err(|e| format!("cannot enter test worker directory: {e}"))?;
     let (checkpoint, selected): (Value, Option<Vec<usize>>) =
         serde_json::from_str(request).map_err(|e| format!("invalid checkpoint: {e}"))?;
-    let snapshot = Workspace::restore(checkpoint)?.snapshot();
-    let program = Program::load_virtual(snapshot.entry(), snapshot.files())?;
+    let workspace = Workspace::restore(checkpoint)?;
+    let head = workspace.head.into_inner().expect("fresh workspace");
+    let program = &head.analysis.program;
     let _running = worker::Running::start();
     if sandbox {
         if crate::check::check_module(program.whole()).has_errors() {
