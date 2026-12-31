@@ -182,11 +182,27 @@ reject wrong_pattern 'fn bad(x: Result<State, LedgerError>) -> u64 {
 }' \
     3 'expected Result<State, LedgerError>, found Result<Other, LedgerError>' TYPE_MISMATCH
 
-# Prove a Result parameter and a scalar function matching a constructor call.
+# The input and output matches in convert use distinct Result types in one proof.
 cat > "$out/contract.ax" <<'AX'
 module contract
 struct State { left: u64 }
 struct LedgerError { code: u64 }
+struct Transition { state: State, id: u64 }
+fn convert(x: Result<Transition, LedgerError>) -> Result<State, LedgerError>
+    ensures |out| {
+        match x {
+            Result<Transition, LedgerError>.Ok as ok => match out {
+                Ok(s) => s.left == ok.value.state.left, Err(_) => false,
+            },
+            Result<Transition, LedgerError>.Err as err => match out {
+                Err(e) => e.code == err.error.code, Ok(_) => false,
+            },
+        }
+    }
+{
+    let t = x?;
+    Ok(t.state)
+}
 fn read(x: Result<State, LedgerError>) -> u64
     ensures |r| { match x { Ok(s) => r == s.left, Err(e) => r == e.code } }
 {
@@ -198,21 +214,23 @@ fn balance() -> u64 ensures |r| { r == 42 } {
 }
 fn main() -> u64 { 0 }
 AX
+sed 's/e\.code == err\.error\.code/e.code != err.error.code/' "$out/contract.ax" > "$out/wrong_convert.ax"
 sed 's/r == e\.code/r != e.code/' "$out/contract.ax" > "$out/wrong_code.ax"
 sed 's/r == 42/r == 43/' "$out/contract.ax" > "$out/wrong_balance.ax"
 if [ -n "${AXIOM:-}" ]; then
     expect 0 'Proven' "$AXIOM" check "$out/contract.ax"
-    for fn in read balance; do
+    for fn in convert read balance; do
         grep -q "Proven .*$fn#" "$out/log" || { cat "$out/log" >&2; exit 1; }
     done
-    for name in wrong_code wrong_balance; do
+    for name in wrong_convert wrong_code wrong_balance; do
         expect 2 'postcondition_violated' "$AXIOM" check "$out/$name.ax"
     done
 fi
-expect 0 'Z3 Formal Verification: PROVEN functions: 2' "$compiler" --verify-only "$out/contract.ax"
-expect 0 'Z3 Formal Verification: PROVEN functions: 2' "$compiler" --llvm "$out/contract.ax" "$out/contract.ll"
-for name in wrong_code wrong_balance; do
+expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" --verify-only "$out/contract.ax"
+expect 0 'Z3 Formal Verification: PROVEN functions: 3' "$compiler" --llvm "$out/contract.ax" "$out/contract.ll"
+for name in wrong_convert wrong_code wrong_balance; do
     case $name in
+        wrong_convert) failure="Proof FAILED (counterexample found) for \`convert\`" ;;
         wrong_code) failure="Proof FAILED (counterexample found) for \`read\`" ;;
         wrong_balance) failure="UNPROVEN \`balance\`: the contracts of the functions that it calls do not imply it" ;;
     esac
