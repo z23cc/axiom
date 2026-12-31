@@ -139,3 +139,25 @@ the raw CSV. Pull requests run an advisory Linux subset against the merge
 commit's first parent. Manual workflow runs use 101 pairs against the first
 parent and allow enforcement. Inspect the uploaded samples and repeat a
 flagged comparison on a quiet machine before attributing it to a change.
+
+## Concurrent semantic commits
+
+On Unix, run a fresh local server with 2 to 32 clients. Each round stages
+one draft per connection at the same revision, then submits the commits
+concurrently. The first batch edits separate functions in one module.
+The second targets a single function with different proposed values.
+The driver checks every published revision and the exact final source
+after each batch. A shared target must produce one winner and a conflict
+for every other writer.
+
+```sh
+cargo build --locked --release
+python3 -B bench/performance/sessions.py target/release/axiom --clients 10 --rounds 20
+```
+
+Each JSON line reports batch wall time and individual request durations in
+milliseconds, including client scheduling for the batch and socket I/O for
+each request. Startup, draft validation and final checks are outside the
+timed interval. The first batch includes thread pool startup. These small
+functions have no contracts. Use this to measure replay under contention.
+It cannot predict real project conflict rates or proof costs.
