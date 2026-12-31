@@ -406,8 +406,12 @@ impl<'a> Interpreter<'a> {
         crate::opt::contracts::require_refinements(&mut lowered);
         crate::opt::reduction::name_terms(&mut lowered);
         crate::opt::unique_names::give_unique_names(&mut lowered);
-        let mut templates = lowered.items.clone();
-        templates.retain(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()));
+        let templates: Vec<_> = lowered
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()))
+            .cloned()
+            .collect();
         monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
         crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
         // The calls that keep the name of a generic function run it as it is.
