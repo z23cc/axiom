@@ -881,11 +881,18 @@ fn method_call<const N: usize>(receiver: &str, method: &str, args: [Expr; N], sp
 }
 
 /// Makes the variable `copy` with the elements of `vector`, which has the type `ty`.
-fn copy_vector(vector: &str, copy: &str, ty: Option<&TypeExpr>, span: Span, out: &mut Vec<Stmt>) {
+fn copy_vector(
+    types: &DeclaredTypes,
+    vector: &str,
+    copy: &str,
+    ty: Option<&TypeExpr>,
+    span: Span,
+    out: &mut Vec<Stmt>,
+) {
     let len = method_call(vector, "len", [], span);
     // Packed vectors lack slice. Row snapshots must acquire a share of each
     // inner vector through push before the body can replace the original row.
-    let per_element = ty.is_some_and(crate::verify::expr_ty::owns_vector_rows)
+    let per_element = ty.is_some_and(|ty| types.owns_vector_rows(ty))
         || matches!(ty, Some(TypeExpr::Named(n)) if matches!(n.as_str(), "Vec<u8>" | "Vec<f32>"));
     let value = if per_element {
         veclit_new([ty], span).0
@@ -1846,7 +1853,7 @@ fn lower_ergo_block(
                 };
                 if in_loop.changes_vector(body) {
                     let copy = format!("{}{}", crate::opt::drop_pass::LOOP_SNAPSHOT, *counter);
-                    copy_vector(&recv_name, &copy, ty.as_ref(), s, &mut hoist);
+                    copy_vector(locals.types, &recv_name, &copy, ty.as_ref(), s, &mut hoist);
                     recv_name = copy;
                 }
                 let mut loop_stmts = Vec::with_capacity(1 + body.stmts.len());

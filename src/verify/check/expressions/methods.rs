@@ -450,10 +450,11 @@ impl Checker<'_> {
                         return self.check_str_method(&vinfo.ty, method, args, f, *span);
                     }
 
-                    if let TypeExpr::Named(n) = &vinfo.ty {
+                    let resolved = self.resolve_alias(&vinfo.ty).clone();
+                    if let TypeExpr::Named(n) = &resolved {
                         if let Some(elem) =
                             self.types
-                                .pipeline_method_elem(&vinfo.ty, None, method, &|_| None)
+                                .pipeline_method_elem(&resolved, None, method, &|_| None)
                         {
                             if let Some(ty) = self.check_pipeline_method(
                                 &elem,

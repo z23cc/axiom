@@ -475,7 +475,7 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
     ) {
         if matches!(&arg.expr, Expr::TableIndex { table, .. }
-            if env.get(table).is_some_and(|v| crate::verify::expr_ty::owns_vector_rows(&v.ty)))
+            if env.get(table).is_some_and(|v| self.types.owns_vector_rows(&v.ty)))
         {
             // The drop pass gives this row a slot and stores its final value.
             return;

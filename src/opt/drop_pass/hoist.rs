@@ -327,7 +327,7 @@ impl Scope<'_, '_> {
                 if self
                     .ty(e)
                     .as_ref()
-                    .is_some_and(crate::verify::expr_ty::owns_vector_rows) =>
+                    .is_some_and(|ty| ip.declared_types.owns_vector_rows(ty)) =>
             {
                 elems
                     .iter()
@@ -632,7 +632,12 @@ impl Scope<'_, '_> {
             } if method == "get" && args.len() == 1 => (receiver, &mut args[0].expr),
             _ => return None,
         };
-        if !crate::verify::expr_ty::owns_vector_rows(self.vars.types.get(base)?) {
+        if !self
+            .pass
+            .ip
+            .declared_types
+            .owns_vector_rows(self.vars.types.get(base)?)
+        {
             return None;
         }
         self.bind(index, Use::Reads, &BTreeSet::new());

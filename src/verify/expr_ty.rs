@@ -621,6 +621,15 @@ impl DeclaredTypes {
         }
     }
 
+    pub(crate) fn owns_vector_rows(&self, ty: &TypeExpr) -> bool {
+        let TypeExpr::Named(name) = self.resolve(ty) else {
+            return false;
+        };
+        vec_elem_ty(name).is_some_and(|elem| {
+            matches!(self.resolve(&elem), TypeExpr::Named(n) if crate::opt::drop_pass::is_container(n))
+        })
+    }
+
     /// `ty` without the name of any alias, also in its type arguments.
     pub(crate) fn without_aliases(&self, ty: &TypeExpr) -> TypeExpr {
         self.aliases.expand(ty)
@@ -1863,13 +1872,6 @@ pub(crate) fn table_method_ty(table: &str, method: &str) -> Option<TypeExpr> {
 
 pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
     generic_instance("Vec", &ty.display())
-}
-
-pub(crate) fn owns_vector_rows(ty: &TypeExpr) -> bool {
-    let TypeExpr::Named(name) = ty else {
-        return false;
-    };
-    matches!(vec_elem_ty(name), Some(TypeExpr::Named(elem)) if crate::opt::drop_pass::is_container(&elem))
 }
 
 pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {

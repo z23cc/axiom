@@ -1118,3 +1118,30 @@ fn a_variable_cannot_hide_a_function_that_a_condition_calls() {
         assert!(!status.success(), "{engine:?}: {out}{err}");
     }
 }
+
+#[test]
+fn a_mutable_row_is_written_back_through_an_alias() {
+    engines::agree(
+        "module m
+         type Row = Vec<f64>;
+         fn renew(mut r: Row) { r = [3.0, 4.0]; }
+         fn main() -> u64 {
+             let mut v: Vec<Row> = Vec.new();
+             let r: Row = [1.0];
+             v.push(r);
+             renew(mut v[0]);
+             v[0].len()
+         }",
+        2,
+    );
+}
+
+#[test]
+fn a_local_row_accepts_its_vector_methods() {
+    engines::agree(
+        "module m
+         type Row = Vec<f64>;
+         fn main() -> u64 { let r: Row = [1.0]; r.len() }",
+        1,
+    );
+}
