@@ -81,15 +81,21 @@ pub(super) fn process_block(
     let stmts = std::mem::take(&mut blk.stmts);
     blk.stmts = bind_loop_vecs(stmts, &ip.handles.replaced, &mut pass.counts.names);
     // The block can declare the container that something in it moves into.
-    let mut types = ip.handles.types.clone();
-    types.extend(vars.types.clone());
+    let mut merged;
+    let types = if ip.handles.types.is_empty() {
+        &vars.types
+    } else {
+        merged = ip.handles.types.clone();
+        merged.extend(vars.types.clone());
+        &merged
+    };
     let mut cond_moved = BTreeSet::new();
     // A variable that gets a new value after a move has something to drop again.
-    collect_any_moved_in_block(blk, ip, &types, &mut cond_moved);
+    collect_any_moved_in_block(blk, ip, types, &mut cond_moved);
     cond_moved.retain(|name| ip.handles.replaced.contains(name));
-    collect_cond_moved_in_block(blk, ip, &types, false, false, &mut cond_moved);
+    collect_cond_moved_in_block(blk, ip, types, false, false, &mut cond_moved);
     let mut escaped = BTreeSet::new();
-    collect_escaped_in_block(blk, ip, &types, true, &cond_moved, &mut escaped);
+    collect_escaped_in_block(blk, ip, types, true, &cond_moved, &mut escaped);
     escaped.extend(collect_viewed_outside(blk, ip, &vars.types, &initial_owned));
 
     let stmts_terminate = stmts_always_terminate(&blk.stmts);
@@ -201,7 +207,7 @@ impl Scope<'_, '_> {
         moved.extend(self.in_transit.intersection(&used).cloned());
         self.in_transit.retain(|name| !used.contains(name));
 
-        let (vars, live) = (self.vars.clone(), self.live());
+        let (vars, live) = (&self.vars, self.live());
         let pass = &mut *self.pass;
         visit_expr_blocks(e, match_is_value, &mut |blk, is_value, bound| {
             let (mut vars, live) = (vars.clone(), live.clone());
