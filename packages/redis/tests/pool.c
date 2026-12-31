@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -48,6 +50,8 @@ redisContext *redisConnect(const char *address, int port) {
     connects++;
     live[i] = 1;
     contexts[i].err = scenario == BAD_SECOND && i == 1;
+    contexts[i].fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(contexts[i].fd >= 0);
     return &contexts[i];
 }
 
@@ -59,6 +63,7 @@ static int slot(redisContext *ctx) {
 
 void redisFree(redisContext *ctx) {
     live[slot(ctx)] = 0;
+    CHECK(close(ctx->fd) == 0);
     frees++;
 }
 

@@ -10,7 +10,7 @@ enum {
     REDIS_REPLY_STATUS, REDIS_REPLY_ERROR
 };
 
-typedef struct { int err; } redisContext;
+typedef struct { int err, fd; } redisContext;
 typedef struct redisReply {
     int type;
     long long integer;

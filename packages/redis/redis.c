@@ -1,13 +1,67 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "redis.h"
 #include "../postgres/pool.h"
 #include "../postgres/result.h"
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <sys/time.h>
+#ifndef SO_NOSIGPIPE
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+#endif
 #include <hiredis/hiredis.h>
 #include <hiredis/hiredis_ssl.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <string.h>
+
+// OpenSSL can write during the handshake and while reading a reply.
+// Prefer socket-local protection, including on pooled plaintext sockets.
+#ifdef SO_NOSIGPIPE
+#define REDIS_IO(result, failure, call) ((result) = (call))
+#else
+// hiredis owns the writes, so we cannot pass MSG_NOSIGNAL to send().
+// Preserve both the caller's mask and any SIGPIPE that was already pending.
+typedef struct {
+    sigset_t mask, previous;
+    int pending;
+} PipeGuard;
+
+static int block_pipe(PipeGuard *guard) {
+    sigemptyset(&guard->mask);
+    sigaddset(&guard->mask, SIGPIPE);
+    if (pthread_sigmask(SIG_BLOCK, &guard->mask, &guard->previous)) return -1;
+    sigset_t pending;
+    if (sigpending(&pending)) {
+        pthread_sigmask(SIG_SETMASK, &guard->previous, NULL);
+        return -1;
+    }
+    guard->pending = sigismember(&pending, SIGPIPE);
+    return 0;
+}
+
+static void restore_pipe(PipeGuard *guard, int failed) {
+    if (failed && !guard->pending) {
+        int saved = errno;
+        const struct timespec now = {0};
+        while (sigtimedwait(&guard->mask, NULL, &now) < 0 && errno == EINTR) {}
+        errno = saved;
+    }
+    pthread_sigmask(SIG_SETMASK, &guard->previous, NULL);
+}
+
+#define REDIS_IO(result, failure, call) do { \
+    PipeGuard guard; \
+    if (block_pipe(&guard)) (result) = (failure); \
+    else { \
+        (result) = (call); \
+        restore_pipe(&guard, (result) == (failure)); \
+    } \
+} while (0)
+#endif
 
 typedef struct {
     const char *host;
@@ -19,8 +73,10 @@ static int start_tls(redisContext *ctx, const Endpoint *endpoint) {
     SSL *ssl = SSL_new(endpoint->tls);
     if (!ssl) return -1;
     // hiredis takes ownership of the SSL object only on success.
-    if ((endpoint->sni && !SSL_set_tlsext_host_name(ssl, endpoint->sni)) ||
-        redisInitiateSSL(ctx, ssl) != REDIS_OK) {
+    int result = -1;
+    if (!endpoint->sni || SSL_set_tlsext_host_name(ssl, endpoint->sni))
+        REDIS_IO(result, -1, redisInitiateSSL(ctx, ssl));
+    if (result != REDIS_OK) {
         SSL_free(ssl);
         return -1;
     }
@@ -34,12 +90,17 @@ static void *connect_one(const void *options, int port) {
         ? redisConnectWithTimeout(endpoint->host, port, timeout)
         : redisConnect(endpoint->host, port);
     if (!ctx) return NULL;
-    if (ctx->err || (endpoint->tls &&
-        (redisSetTimeout(ctx, timeout) != REDIS_OK || start_tls(ctx, endpoint)))) {
-        redisFree(ctx);
-        return NULL;
-    }
+    if (ctx->err) goto fail;
+#ifdef SO_NOSIGPIPE
+    int yes = 1;
+    if (setsockopt(ctx->fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes))) goto fail;
+#endif
+    if (endpoint->tls && (redisSetTimeout(ctx, timeout) != REDIS_OK ||
+                          start_tls(ctx, endpoint))) goto fail;
     return ctx;
+fail:
+    redisFree(ctx);
+    return NULL;
 }
 
 static void disconnect_one(void *ctx) { redisFree(ctx); }
@@ -91,9 +152,12 @@ static long long run(int pool, enum Operation op, const char *key, const char *v
     int status = acquire(pool, &slot);
     if (status) return status;
     redisReply *reply;
-    if (op == SET_VALUE) reply = redisCommand(slot->conn, "SET %s %s", key, value);
-    else if (op == MATCH_VALUE || op == GET_VALUE) reply = redisCommand(slot->conn, "GET %s", key);
-    else reply = redisCommand(slot->conn, "DEL %s", key);
+    if (op == SET_VALUE)
+        REDIS_IO(reply, NULL, redisCommand(slot->conn, "SET %s %s", key, value));
+    else if (op == MATCH_VALUE || op == GET_VALUE)
+        REDIS_IO(reply, NULL, redisCommand(slot->conn, "GET %s", key));
+    else
+        REDIS_IO(reply, NULL, redisCommand(slot->conn, "DEL %s", key));
     long long result = -2;
     int failed = !reply;
     if (reply) {
@@ -253,7 +317,9 @@ static long long publish(Reply *out, redisReply *root) {
 }
 
 static redisReply *send_command(Slot *slot, Command *cmd) {
-    return redisCommandArgv(slot->conn, cmd->argc, cmd->argv, NULL);
+    redisReply *reply;
+    REDIS_IO(reply, NULL, redisCommandArgv(slot->conn, cmd->argc, cmd->argv, NULL));
+    return reply;
 }
 
 long long axredis_execute(int pool, long long command) {
@@ -357,7 +423,9 @@ int axredis_reply_free(long long reply) {
 }
 
 static redisReply *control(Slot *slot, const char *name) {
-    return redisCommandArgv(slot->conn, 1, &name, NULL);
+    redisReply *reply;
+    REDIS_IO(reply, NULL, redisCommandArgv(slot->conn, 1, &name, NULL));
+    return reply;
 }
 
 static int status_is(redisReply *reply, const char *expected) {
