@@ -1639,17 +1639,17 @@ fn a_parallel_block_can_end_the_function_or_the_loop_around_it() {
 fn a_return_in_a_par_for_ends_the_turn() {
     for (body, value) in [
         (
-            "par_for i in 0..4004 reduce(+: n) { if i % 4 == 0 { return 7; } n += 1; } n",
+            "par_for i in 0..4004 reduce(+: n) { if i % 4 == 0 { return; } n += 1; } n",
             3003,
         ),
         (
-            "par_for i in 0..1500 reduce(+: n) { n += if i % 4 == 0 { return 7; } else { 1 }; } n",
+            "par_for i in 0..1500 reduce(+: n) { n += if i % 4 == 0 { return; } else { 1 }; } n",
             1125,
         ),
         (
             "par_for i in 0..1100 reduce(+: n) {
                  let mut k = 0;
-                 while true { k += 1; if i % 4 == 0 { return k; } if k == 2 { break; } }
+                 while true { k += 1; if i % 4 == 0 { return; } if k == 2 { break; } }
                  n += k;
              }
              n",
@@ -1659,7 +1659,7 @@ fn a_return_in_a_par_for_ends_the_turn() {
             "par_for i in 0..1500 reduce(+: n) {
                  arena {
                      let v = [i, 2];
-                     arena { let w = [1]; if i % 4 == 0 { return v.len() + w.len(); } }
+                     arena { let w = [1]; if i % 4 == 0 { let ignored = v.len() + w.len(); return; } }
                      n += v.len();
                  }
              }
@@ -1668,8 +1668,8 @@ fn a_return_in_a_par_for_ends_the_turn() {
         ),
         (
             "par_for i in 0..1100 reduce(+: n) {
-                 par_for j in 0..4 reduce(+: n) { if j == 1 { return 7; } n += 1; }
-                 if i % 2 == 0 { return 7; }
+                 par_for j in 0..4 reduce(+: n) { if j == 1 { return; } n += 1; }
+                 if i % 2 == 0 { return; }
                  n += 10;
              }
              n",
@@ -1679,7 +1679,7 @@ fn a_return_in_a_par_for_ends_the_turn() {
             "par_for i in 0..1100 reduce(+: n) {
                  let mut a = 0; let mut b = 0;
                  parallel { if i < 9999 { a = 1; } if i < 9999 { b = 2; } }
-                 if i % 4 == 0 { return a; }
+                 if i % 4 == 0 { return; }
                  n += a + b;
              }
              n",
@@ -1688,7 +1688,7 @@ fn a_return_in_a_par_for_ends_the_turn() {
         (
             "par_for i in 0..1100 reduce(+: n) {
                  let mut b = 0;
-                 parallel { if i % 4 == 0 { return 7; } if i < 9999 { b = 2; } }
+                 parallel { if i % 4 == 0 { return; } if i < 9999 { b = 2; } }
                  n += b;
              }
              n",
@@ -1698,7 +1698,7 @@ fn a_return_in_a_par_for_ends_the_turn() {
         (
             "let mut k = 0;
              parallel {
-                 par_for i in 0..1500 reduce(+: n) { if i % 4 == 0 { return 7; } n += 1; }
+                 par_for i in 0..1500 reduce(+: n) { if i % 4 == 0 { return; } n += 1; }
                  if k == 0 { k = 5; }
              }
              n * 10 + k",

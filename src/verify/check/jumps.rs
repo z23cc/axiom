@@ -11,7 +11,7 @@ pub(super) enum Body {
     Value(&'static str, Option<TypeExpr>, Returned),
     /// Code of its own whose value nothing takes, such as `a task`.
     Unit(&'static str),
-    /// A turn of `par_for`, which a `?` can end too.
+    /// A turn of `par_for`, which only a bare `return;` can end early.
     Turn,
     /// Code whose value is its last expression, such as `a contract`. No jump ends it.
     Expression(&'static str),
@@ -96,6 +96,16 @@ impl Checker<'_> {
 
     /// Checks a `return` with the type of what it gives, if it gives a value.
     pub(super) fn check_return(&mut self, given: Option<Given>, f: &FnDef, span: Span) {
+        if matches!(self.body, Body::Turn) && given.is_some() {
+            self.error(
+                "RETURN_TYPE_MISMATCH",
+                &f.name,
+                span,
+                "a turn of `par_for` cannot return a value".into(),
+                vec!["use `return;` to end this turn".into()],
+            );
+            return;
+        }
         let given = given.unwrap_or((false, TypeExpr::Unit));
         if let Body::Value(_, _, returned) = &mut self.body {
             returned.insert(span.start, (given, span));
@@ -129,9 +139,8 @@ impl Checker<'_> {
 
     /// Whether a `?` can end the code here. If not, it is refused.
     pub(super) fn check_try_target(&mut self, f: &FnDef, span: Span) -> bool {
-        let name = match &self.body {
-            Body::Function | Body::Turn => return true,
-            Body::Value(name, ..) | Body::Unit(name) | Body::Expression(name) => name,
+        let Some(name) = self.body.name() else {
+            return true;
         };
         let message = format!("`?` cannot leave {name}");
         let advice = vec!["use `match` there, or `unwrap_or`".into()];

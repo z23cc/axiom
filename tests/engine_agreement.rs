@@ -2034,7 +2034,7 @@ fn main() -> u64 uses { Task } { let a = new A { n: 100 }; a.go() + a.t() }
 }
 
 #[test]
-fn a_try_in_a_par_for_ends_the_turn_and_a_return_in_its_range_the_function() {
+fn par_for_keeps_range_and_closure_returns_local_and_handles_none_explicitly() {
     agree(
         r#"module m
 fn f(n: u64) -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); par_for i in 0..(if n == 0 { return 42; } else { n }) { v.set(i, 7); } v.get(0) + v.get(1) }
@@ -2052,7 +2052,7 @@ fn main() -> u64 uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); pa
     agree(
         r#"module m
 fn g(i: u64) -> Option<u64> { if i == 1 { None } else { Some(i) } }
-fn f(n: u64) -> Option<u64> uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = g(i)?; v.set(i, k + 1); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
+fn f(n: u64) -> Option<u64> uses { Task } { let mut v = Vec.new(); v.push(0); v.push(0); v.push(0); par_for i in 0..n { let k = match g(i) { Some(x) => x + 1, None => 0 }; v.set(i, k); } Some(v.get(0) + v.get(1) * 10 + v.get(2) * 100) }
 fn main() -> u64 uses { Task } { match f(3) { Some(x) => x, None => 999 } }
 "#,
         301,

@@ -284,24 +284,24 @@ fn an_exit_does_not_drop_what_its_branch_moved() {
 #[test]
 fn a_return_in_a_par_for_keeps_what_is_outside_of_the_loop() {
     all_free(&[
-        ("let v = [1, 2]; par_for i in 0..4 { if i < 2 { return 9; } } s += v.len();", 2),
+        ("let v = [1, 2]; par_for i in 0..4 { if i < 2 { return; } } s += v.len();", 2),
         ("let mut v = Vec<u64>.new(); v.push(1); let mut m = Map<u64, u64>.new(); m.set(1, 2);
           let mut b = StrBuf.new(); b.push_str(\"abc\"); let c = Channel<u64>.new(); c.send(7);
-          par_for i in 0..64 { if i % 2 == 0 { return 9; } }
+          par_for i in 0..64 { if i % 2 == 0 { return; } }
           s += v.len() + m.len() * 10 + b.len() * 100 + c.recv() * 1000;", 7311),
-        ("let v = mk(1); par_for i in 0..(if v.len() == 2 { return 5; } else { 8 }) { if i == 1 { return 9; } } s += 1;", 5),
-        ("let v = mk(1); par_for i in 0..4 { if i == 1 { return 9; } } if v.len() == 2 { return 6; } s += v.len();", 6),
+        ("let v = mk(1); par_for i in 0..(if v.len() == 2 { return 5; } else { 8 }) { if i == 1 { return; } } s += 1;", 5),
+        ("let v = mk(1); par_for i in 0..4 { if i == 1 { return; } } if v.len() == 2 { return 6; } s += v.len();", 6),
     ]);
 }
 
 #[test]
 fn a_return_in_a_par_for_keeps_what_is_in_the_blocks_around_it() {
     all_free(&[
-        ("let v = mk(1); for k in 0..5 { let u = mk(k); par_for i in 0..8 { if i % 2 == 0 { return 9; } } if k == 1 { continue; } if k == 3 { break; } s += u.len(); } s += v.len();", 6),
-        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); par_for j in 0..4 { let q = mk(j); if j < 2 { return 9; } } if w.len() != 2 || i == 3 { return 8; } } s += v.len();", 2),
-        ("let v = mk(1); arena { let u = mk(4); par_for i in 0..8 { if i % 2 == 0 { return 9; } } s += u.len(); } s += v.len();", 4),
-        ("let v = mk(1); s += match v.len() { 2 => if v[0] == 1 { par_for i in 0..8 { if i % 2 == 0 { return 9; } } v.len() } else { 0 }, _ => 0 };", 2),
-        ("let c = Channel<u64>.new(); spawn { let v = mk(1); par_for i in 0..8 { if i % 2 == 0 { return 9; } } c.send(v.len()); } s += c.recv(); Task.join_all(); s += c.len();", 2),
+        ("let v = mk(1); for k in 0..5 { let u = mk(k); par_for i in 0..8 { if i % 2 == 0 { return; } } if k == 1 { continue; } if k == 3 { break; } s += u.len(); } s += v.len();", 6),
+        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); par_for j in 0..4 { let q = mk(j); if j < 2 { return; } } if w.len() != 2 || i == 3 { return; } } s += v.len();", 2),
+        ("let v = mk(1); arena { let u = mk(4); par_for i in 0..8 { if i % 2 == 0 { return; } } s += u.len(); } s += v.len();", 4),
+        ("let v = mk(1); s += match v.len() { 2 => if v[0] == 1 { par_for i in 0..8 { if i % 2 == 0 { return; } } v.len() } else { 0 }, _ => 0 };", 2),
+        ("let c = Channel<u64>.new(); spawn { let v = mk(1); par_for i in 0..8 { if i % 2 == 0 { return; } } c.send(v.len()); } s += c.recv(); Task.join_all(); s += c.len();", 2),
     ]);
 }
 
@@ -326,10 +326,10 @@ fn a_parallel_block_drops_what_it_has_made_and_keeps_the_rest() {
 #[test]
 fn a_return_in_a_par_for_frees_what_the_turn_has_made() {
     all_free(&[
-        ("let v = [1, 2, 3]; par_for i in 0..64 { let w = [i, i]; for x in v { if x == 2 { return 9; } } } s += v.len();", 3),
-        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); if i % 2 == 0 { return eat(take w); } let q = mk(i); if i == 3 { return len(q); } } s += v.len();", 2),
-        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); let mut k = 0; while k < 5 { let q = mk(k); k += 1; if k == 2 { continue; } if i == 1 { break; } if k == 4 { return 9; } } } s += v.len();", 2),
-        ("let v = mk(1); par_for i in 0..8 { let u = mk(i); arena { let w = mk(i); if i % 2 == 0 { return 9; } } } s += v.len();", 2),
+        ("let v = [1, 2, 3]; par_for i in 0..64 { let w = [i, i]; for x in v { if x == 2 { return; } } } s += v.len();", 3),
+        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); if i % 2 == 0 { let ignored = eat(take w); return; } let q = mk(i); if i == 3 { let ignored = len(q); return; } } s += v.len();", 2),
+        ("let v = mk(1); par_for i in 0..8 { let w = mk(i); let mut k = 0; while k < 5 { let q = mk(k); k += 1; if k == 2 { continue; } if i == 1 { break; } if k == 4 { return; } } } s += v.len();", 2),
+        ("let v = mk(1); par_for i in 0..8 { let u = mk(i); arena { let w = mk(i); if i % 2 == 0 { return; } } } s += v.len();", 2),
     ]);
 }
 
@@ -338,8 +338,8 @@ fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
     prints_and_gives(
         "fn main() -> u64 uses { Console, Task } {
              let g = new G { id: 3 };
-             par_for i in 0..4 { for j in 0..3 { if j == 1 { return 9; } } }
-             par_for i in 0..4 { return 9; }
+             par_for i in 0..4 { for j in 0..3 { if j == 1 { return; } } }
+             par_for i in 0..4 { return; }
              Console.print(100);
              g.id
          }",
@@ -348,8 +348,8 @@ fn a_return_in_a_par_for_runs_no_drop_of_the_function() {
     );
     // One turn, so that the order of the lines is known.
     prints(
-        "let g = new G { id: 3 }; par_for i in 0..1 { let h = new G { id: 50 }; if i == 0 { return 9; } }
-         for k in 0..2 { let q = new G { id: 60 + k }; par_for i in 0..4 { return 9; } }",
+        "let g = new G { id: 3 }; par_for i in 0..1 { let h = new G { id: 50 }; if i == 0 { return; } }
+         for k in 0..2 { let q = new G { id: 60 + k }; par_for i in 0..4 { return; } }",
         &["50", "60", "61", "3"],
     );
 }

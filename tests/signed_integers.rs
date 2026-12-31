@@ -515,7 +515,7 @@ fn return_scope_in_handlers_workers_comptime_and_guards() {
     for (source, expected) in [
         ("effect Read { fn get(x: u64) -> u64; }\nfn f() -> u64 uses { Read } { Read.get(4) + 10 }\nfn main() -> u64 { let r = handle f() with Read { get(x) => if x > 3 { return 7; } else { 1 }, }; r + 100 }", 117),
         ("fn main() -> u64 uses { Task } { spawn { let x = if true { return 7; } else { 1 }; } 3 }", 3),
-        ("fn main() -> u64 uses { Task } { par_for i in 0..2 { let x = if true { return 7; } else { 1 }; } 3 }", 3),
+        ("fn main() -> u64 uses { Task } { par_for i in 0..2 { let x = if true { return; } else { 1 }; } 3 }", 3),
         ("fn main() -> u64 { comptime(if true { return 7; } else { 1 }) + 100 }", 107),
         ("fn main() -> u64 uses { Task } { parallel { let x = if true { return 7; } else { 1 }; } 3 }", 7),
         ("fn f(mut n: u64) -> u64 { match 1 { let x if (if true { n = 5; return 7; } else { true }) => 8, _ => 9, } }\nfn main() -> u64 { let mut a = 1; let b = f(mut a); a * 100 + b }", 507),
