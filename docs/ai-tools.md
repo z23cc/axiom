@@ -311,6 +311,15 @@ daemon replies and MCP tool errors have their own envelopes.
 
 Hover over a top-level function or request code actions at its line. Functions with typed holes show live sampling guidance. Other functions show analysis commands and proof prerequisites. Replace `FILE` and `NEW_DIR` manually. These hints do not certify eligibility or run the commands. The corresponding `source.axiom.guidance` actions are disabled and contain neither edits nor executable commands. Clients that hide disabled actions can use hover. Existing synthesis, inference and repair actions remain separate.
 
+## Short agent workflow
+
+Start with [`axiom primer`](primer.md). Pick a [profile and report
+budget](infra-mcp.md), then request [contract views](infra-primer.md) with
+`bodies: "focus_only"`. Review [mechanical fixes](infra-fixes.md) against
+the checked revision. [Proof advice](infra-proof.md) includes candidate
+contracts for human review. A change to the accepted input domain can
+affect callers even if the local check passes.
+
 ## Choose the source once
 
 A tool that accepts Axiom source can read it from an active draft or a disk

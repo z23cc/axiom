@@ -10,6 +10,12 @@ published revision to the working tree. By default the server forgets all
 state on exit. Use `checkpoint` to keep the committed
 text together with its revision and function versions.
 
+For a short edit loop, call [`edit_and_verify`](infra-verify.md) to normalize a
+batch, check the linked candidate and run affected tests. A failed operation
+retains the current draft. Pass its successful revision and digest to
+`commit`. For unattended work, review [commit policies](infra-gate.md) and
+[virtual test execution](infra-sandbox.md) before granting test permission.
+
 ## Keep committed work across restarts
 
 On Unix, give the server a dedicated, existing private directory on a
@@ -218,9 +224,10 @@ and tests in imported files. Replay checks the combined program and rejects
 duplicate test names. Concurrent writes to the same explicit test key
 return `conflict`. Observations and parent guards still apply.
 
-Function declarations, removals and drafts mixing declaration edits with
-other operations require the starting revision. Older drafts also conflict
-after these commits. Begin again on the new head.
+[Additive declarations](infra-merge.md) can also replay when the changes
+are independent. Removals, migrations and mixed declaration and body edits
+still require a fresh base. On a conflict inspect `error.change`, `error.slot`
+and `error.rebase_base` before starting again.
 The `changes` feed includes removed function names and uses
 `test:<path byte length>:<path>:<test name>` for test edits. Read `head` to
 check which declarations still exist. Adding a test does not execute it.
@@ -236,6 +243,10 @@ session ends.
 | `op` | Other request fields | Additional success fields |
 | --- | --- | --- |
 | `open` | `source` containing a module without imports, or both `entry` and `files` | `revision` (initially 0) |
+| `open_workspace` | `root` directory | `entry`, `revision`, `digest` |
+| `flush` | Optional `expected_head` | `written`, `revision`, `digest` |
+| `edit_and_verify` | `session`, `edits`, requires test permission | `cache_hits`, `tests`, `head_revision`, `digest` |
+| `add_struct` | `session`, `code` | `cache_hits` |
 | `checkpoint` | None | `checkpoint` object for the published revision |
 | `restore_body` | `session`, `name`, `checkpoint` | Stage one historical body and return `cache_hits` |
 | `restore` | `checkpoint` object, before opening a workspace | Restored `revision` and content `digest` |
@@ -680,7 +691,9 @@ Start `axiom sessions --allow-tests` on Unix, optionally with the socket
 and persistence flags. Enable this only for trusted code and clients.
 Each test request runs in a fresh worker process with a scratch working
 directory. The worker can still access host resources, including absolute
-paths and the network. This is not a security sandbox.
+paths and the network by default. Add [`--sandbox`](infra-sandbox.md) to
+route supported operations through the deterministic interpreter. The
+compiler and session server still run on the host.
 
 After staging edits, send `{"op":"test","session":"review"}`. The server
 previews the combined candidate, including compatible concurrent updates.
@@ -937,7 +950,9 @@ immutable lets and a final expression. Keep the declaration text through
 each `=` unchanged. Each initializer and the final expression is a separate
 edit target, including surrounding whitespace and comments. Expressions
 can use numbers, booleans, variables and unary or binary operators.
-Calls, holes, assignments and control flow fall outside this rule.
+The [branch merge rules](infra-merge.md) also cover distinct unguarded
+`match` arms and opposite `if` blocks. Calls, holes, assignments and loops
+fall outside automatic body merging.
 
 Both sides must change at least one target. Changing the same target
 conflicts even if the edits agree. A changed expression also conflicts
