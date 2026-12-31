@@ -66,7 +66,7 @@ impl Scratch {
         Self::under(own_folder()?)
     }
 
-    fn under(own: PathBuf) -> Result<Self, String> {
+    pub(crate) fn under(own: PathBuf) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let next = NEXT.fetch_add(1, Ordering::Relaxed);

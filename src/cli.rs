@@ -1,8 +1,11 @@
 //! Axiom CLI entrypoint and subcommand router.
 
 mod ai;
+mod apidoc;
 mod build;
+mod devtools;
 mod init;
+mod microbench;
 mod options;
 mod proof;
 mod runner;
@@ -13,6 +16,7 @@ use crate::compare_bench;
 use crate::lsp;
 use crate::runtime::sim::parse_sim_seed;
 use crate::studio;
+use devtools::TestOptions;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,7 +41,11 @@ Build & Run
                      [--cert [--sign-key seed.bin]] [-o out]
                      [--emit-ssa] [--emit-llvm] [--run]
                      [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
-  axiom test         <file.ax|dir> [--jit] [--incremental]
+  axiom doc          <file.ax|dir> [-o DIR] [--test]
+      Write API docs to target/doc/index.html by default. --test checks and runs axiom fences.
+  axiom test         <file.ax|dir> [--jit] [--incremental] [--jobs N]
+                     [--filter TEXT] [--tag TAG]... [--json FILE] [--junit FILE] [--lcov FILE]
+      Match a name substring and all [tag] markers. LCOV requires the interpreter.
   axiom fmt          <file.ax>
   axiom pkg          <dir> [--json]
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]
@@ -98,6 +106,9 @@ AI Agent Tools
 
 Bench & Sim
   axiom bench
+  axiom bench        <file.ax|dir> --micro [--filter TEXT] [--warmup N]
+                     [--samples N] [--iterations N] [--json]
+      Measure [bench] tests after warmup.
   axiom compare      [--arena [--quick] [--json]]
   axiom profile      <file.ax|dir> [--mem] [--no-live] [--json]
   axiom explain      <file.ax|dir> [--json]
@@ -268,6 +279,13 @@ pub fn run() {
         return;
     }
 
+    if matches!(cmd, "test" | "doc" | "bench") && args.len() > 2 {
+        if let Err(error) = devtools::dispatch(cmd, Path::new(&args[2]), &args[3..]) {
+            eprintln!("{error}");
+            process::exit(1);
+        }
+        return;
+    }
     if cmd == "bench" {
         match bench::run_full_benchmark_suite() {
             Ok(report) => print!("{}", report),
@@ -364,15 +382,6 @@ pub fn run() {
         return;
     }
     if ai::dispatch_ai(cmd, path, &args, json_flag) {
-        return;
-    }
-    if cmd == "test" {
-        let jit_flag = args.iter().any(|a| a == "--jit");
-        let incremental_flag = args.iter().any(|a| a == "--incremental");
-        if let Err(e) = runner::run_axiom_tests(path, jit_flag, incremental_flag) {
-            eprintln!("{}", e);
-            process::exit(1);
-        }
         return;
     }
     eprintln!("{USAGE}");

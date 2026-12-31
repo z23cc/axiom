@@ -7,6 +7,9 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
         self.tick()?;
+        if let (Some(c), Some(module)) = (&self.coverage, self.coverage_module) {
+            c.hit(module, Node::Expr(expr));
+        }
         match expr {
             Expr::IntLit(v, _) => {
                 if *v >= 0 && *v <= u64::MAX as i128 {

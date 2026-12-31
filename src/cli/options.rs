@@ -60,7 +60,20 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
                 ("--no-cache", Switch),
             ],
         ),
-        "test" => (1..=1, &[("--jit", Switch), ("--incremental", Switch)]),
+        "doc" => (1..=1, &[("-o", Text), ("--test", Switch)]),
+        "test" => (
+            1..=1,
+            &[
+                ("--jit", Switch),
+                ("--incremental", Switch),
+                ("--filter", Text),
+                ("--tag", RepeatedText),
+                ("--jobs", Count),
+                ("--json", Text),
+                ("--junit", Text),
+                ("--lcov", Text),
+            ],
+        ),
         "fmt" => (1..=1, &[]),
         "pkg" => (1..=2, JSON),
         "bindgen" => (
@@ -204,7 +217,17 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
             ],
         ),
         "mcp" => (0..=0, &[("--allow-tests", Switch)]),
-        "bench" => (0..=0, &[]),
+        "bench" => (
+            0..=1,
+            &[
+                ("--micro", Switch),
+                ("--filter", Text),
+                ("--warmup", Number),
+                ("--samples", Count),
+                ("--iterations", Count),
+                ("--json", Switch),
+            ],
+        ),
         "compare" => (
             0..=0,
             &[("--arena", Switch), ("--quick", Switch), ("--json", Switch)],
@@ -329,6 +352,15 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             "needs {wanted} argument(s), but got {}",
             arguments.len()
         ));
+    }
+    if command == "bench"
+        && (!arguments.is_empty() || !options.is_empty())
+        && (arguments.is_empty() || !seen.contains(&"--micro"))
+    {
+        return Err("project benchmarks need a path and --micro".into());
+    }
+    if command == "test" && seen.contains(&"--jit") && seen.contains(&"--lcov") {
+        return Err("--lcov requires the interpreter, omit --jit".into());
     }
     arguments.append(&mut options);
     Ok(Some(arguments))

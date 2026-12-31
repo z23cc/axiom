@@ -1,0 +1,85 @@
+use super::{apidoc, microbench, runner};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct TestOptions {
+    pub jit: bool,
+    pub incremental: bool,
+    pub filter: Option<String>,
+    pub tags: Vec<String>,
+    pub jobs: usize,
+    pub json: Option<PathBuf>,
+    pub junit: Option<PathBuf>,
+    pub lcov: Option<PathBuf>,
+}
+
+// Consume values together with their flags. An inline value can itself look like a switch.
+pub(super) fn dispatch(cmd: &str, path: &Path, args: &[String]) -> Result<(), String> {
+    let mut opts = TestOptions {
+        jobs: 1,
+        ..Default::default()
+    };
+    let mut out = Path::new("target/doc");
+    let mut doctest = false;
+    let (mut warmup, mut samples, mut iterations) = (5, 30, 100);
+    let mut json = false;
+    let mut words = args.iter().map(String::as_str);
+    while let Some(flag) = words.next() {
+        let mut value = || words.next().expect("validated by options::arrange");
+        match flag {
+            "--jit" => opts.jit = true,
+            "--incremental" => opts.incremental = true,
+            "--filter" => opts.filter = Some(value().into()),
+            "--tag" => opts.tags.push(value().into()),
+            "--jobs" => opts.jobs = value().parse().unwrap(),
+            "--json" if cmd == "bench" => json = true,
+            "--json" => opts.json = Some(value().into()),
+            "--junit" => opts.junit = Some(value().into()),
+            "--lcov" => opts.lcov = Some(value().into()),
+            "-o" => out = Path::new(value()),
+            "--test" => doctest = true,
+            "--micro" => (),
+            "--warmup" => warmup = value().parse().unwrap(),
+            "--samples" => samples = value().parse().unwrap(),
+            "--iterations" => iterations = value().parse().unwrap(),
+            _ => unreachable!("validated by options::arrange"),
+        }
+    }
+    match cmd {
+        "doc" => apidoc::run(path, out, doctest),
+        "bench" => microbench::run(
+            path,
+            opts.filter.as_deref(),
+            warmup,
+            samples,
+            iterations,
+            json,
+        ),
+        "test" => runner::run_axiom_tests(path, &opts),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn destination(path: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("expected a file: {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    parent
+        .canonicalize()
+        .map(|dir| dir.join(name))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+// Rename a fresh file so a pre-existing link cannot truncate another file.
+pub(super) fn publish(path: &Path, contents: &str) -> Result<(), String> {
+    let target = destination(path)?;
+    let scratch = crate::util::own_folder::Scratch::under(target.parent().unwrap().to_owned())?;
+    let staged = scratch.path().join("report");
+    std::fs::write(&staged, contents)
+        .and_then(|_| std::fs::rename(staged, target))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
