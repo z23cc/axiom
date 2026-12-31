@@ -189,3 +189,47 @@ fn pairwise_neon_sums_keep_operand_order_seed_and_tail() {
         engines::runs(&src, engines::ALL, "60");
     }
 }
+
+#[test]
+fn guarded_pairs_resume_at_the_first_bad_index() {
+    let src = "module guarded
+        fn pairs(mut a: Vec, b: Vec, start: u64, end: u64) -> u64 {
+            let mut total = 11;
+            let mut i = start;
+            while i < end {
+                total +%= (a.get(i) ^ b.get(i));
+                i +%= 1;
+            }
+            total
+        }
+        fn main() -> u64 {
+            let mut a = Vec.new();
+            let mut b = Vec.new();
+            for i in 0..10 { a.push(i); }
+            for i in 0..8 { b.push(15 - i); }
+            pairs(mut a, b, 1, 8)
+        }";
+    let words = compile_to_arm64_jit_words(&parse_module(src).unwrap())
+        .unwrap()
+        .words;
+    assert!(words.contains(&0xacc1_0580));
+    engines::runs(src, engines::ALL, "116");
+    engines::runs(&src.replace("1, 8)", "12, 9)"), engines::ALL, "11");
+    for (a, b, first) in [(10, 8, 8), (6, 8, 6), (5, 3, 3)] {
+        let bad = src
+            .replace("0..10", &format!("0..{a}"))
+            .replace("0..8", &format!("0..{b}"))
+            .replace("1, 8)", "1, 11)");
+        for args in engines::ALL
+            .iter()
+            .filter(|args| !args.contains(&"--target"))
+        {
+            let (out, err) = support::cli(&bad, args, if args[0] == "run" { 1 } else { 102 });
+            assert!(
+                format!("{out}{err}")
+                    .contains(&format!("Vec index {first} out of bounds (len={first})")),
+                "{args:?} {out}{err}"
+            );
+        }
+    }
+}

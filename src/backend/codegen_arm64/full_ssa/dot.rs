@@ -2,11 +2,16 @@
 //! lacks a two-lane u64 multiply. The original loop handles the remainder.
 use super::*;
 
+enum Base {
+    Cached(u32),
+    Guard(ValueId),
+}
+
 struct Dot {
     iv: ValueId,
     end: ValueId,
     sum: ValueId,
-    bases: [u32; 2],
+    bases: [Base; 2],
     lane_op: Option<u32>,
 }
 
@@ -47,9 +52,13 @@ fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
     let base = |read: &SsaInst| match read.op {
         SsaOp::VecGet {
             idx,
-            unchecked: true,
+            vec_val,
+            unchecked,
             ..
-        } if idx == iv => layout.cached_vec_data(read.id),
+        } if idx == iv => Some(match (unchecked, layout.cached_vec_data(read.id)) {
+            (true, Some(reg)) => Base::Cached(reg),
+            _ => Base::Guard(vec_val),
+        }),
         _ => None,
     };
     let SsaOp::BinOp { op, lhs, rhs } = pair.op else {
@@ -128,7 +137,22 @@ impl Arm64Emitter {
         self.emit(0xcb0a_016e); // x14 = end - iv
         self.emit(enc_lsr_imm_x(14, 14, 2));
         let short = self.emit(0);
-        for (base, ptr) in p.bases.into_iter().zip([12, 13]) {
+        // The exact loop body cannot mutate either handle. If a whole range
+        // is not safe, resume at the original IV to preserve first-fault order.
+        let mut guards = [None; 2];
+        for ((base, ptr), guard) in p.bases.into_iter().zip([12u32, 13]).zip(&mut guards) {
+            let base = match base {
+                Base::Cached(reg) => reg,
+                Base::Guard(id) => {
+                    self.emit_load_val_word(layout, id, 0, ptr);
+                    let null = self.emit(0);
+                    self.emit(0xf940_0400 | (ptr << 5)); // ldr x0,[ptr,#8]
+                    self.emit(enc_cmp_reg(0, 11));
+                    *guard = Some((null, self.emit(0), ptr));
+                    self.emit(0xf940_0000 | (ptr << 5) | ptr); // data
+                    ptr
+                }
+            };
             self.emit(0x8b0a_0c00 | (base << 5) | ptr); // data + (iv << 3)
         }
         if p.lane_op.is_some() {
@@ -182,6 +206,10 @@ impl Arm64Emitter {
         let done = self.words.len();
         self.words[empty] = checked_enc_b_cond(empty, done, cmp_cond_true(BinOp::Lt, false) ^ 1)?;
         self.words[short] = checked_enc_cbz(14, short, done)?;
+        for (null, bounds, ptr) in guards.into_iter().flatten() {
+            self.words[null] = checked_enc_cbz(ptr, null, done)?;
+            self.words[bounds] = checked_enc_b_cond(bounds, done, cmp_cond_true(BinOp::Lt, false))?;
+        }
         self.emit_store_val_word(layout, p.sum, 0, 9);
         self.emit_store_val_word(layout, p.iv, 0, 10);
         self.reg_cache.clear();
