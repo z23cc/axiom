@@ -361,34 +361,47 @@ fn a_server_that_a_jit_handler_starts_while_main_ends_is_stopped_too() {
 }
 
 #[test]
-fn a_jit_server_ends_although_a_handler_waits_for_a_silent_peer() {
-    for mode in MODES {
-        let gate = Gate::new();
-        let silent = Gate::new();
-        let source = program(
-            &format!(
-                r#"fn slow(_param: str, _body: str) -> str uses {{ Net }} {{
-                    let _r = sanitize(Net.http_get("127.0.0.1", {}, "/"));
-                    "x"
-                }}"#,
-                silent.port()
-            ),
-            &format!(
-                r#"let r = HttpRouter.new();
-                r.route_fn("GET", "/slow", slow);
-                let port = r.{mode}(0);"#
-            ),
-            gate.port(),
-        );
-        let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(jit(&source)));
-        let (port, waiting) = gate.told();
-        let mut client = connect(port);
-        client.write_all(b"GET /slow HTTP/1.1\r\n\r\n").unwrap();
-        let _peer = silent.accept();
-        go_on(waiting);
-        let run = result.recv_timeout(TIMEOUT);
-        assert_eq!(run, Ok(Ok(u64::from(port))), "{mode}");
+fn a_program_ends_although_a_handler_waits_for_a_silent_peer() {
+    const JIT: &[&str] = &["run", "--jit"];
+    const FAST: &[&str] = &["build", "--fast", "-o", "./prog", "--run"];
+    for handler in [
+        "quiet(1);",
+        "spawn { quiet(1); } Task.join_all();",
+        "parallel { quiet(1); quiet(2); quiet(3); }",
+        "let c = Channel<u64>.new(); spawn { quiet(1); c.send(1); } let _v = c.recv();",
+    ] {
+        for (mode, args) in MODES.into_iter().flat_map(|m| [(m, JIT), (m, FAST)]) {
+            let gate = Gate::new();
+            let silent = Gate::new();
+            let source = program(
+                &format!(
+                    r#"fn quiet(_n: u64) -> unit uses {{ Net }} {{
+                        let _r = sanitize(Net.http_get("127.0.0.1", {}, "/"));
+                    }}
+                    fn slow(_param: str, _body: str) -> str uses {{ Net, Task }} {{
+                        {handler} "x"
+                    }}"#,
+                    silent.port()
+                ),
+                &format!(
+                    r#"let r = HttpRouter.new();
+                    r.route_fn("GET", "/slow", slow);
+                    let port = r.{mode}(0);"#
+                ),
+                gate.port(),
+            );
+            let run = std::thread::spawn(move || support::cli(&source, args, 0));
+            let (port, waiting) = gate.told();
+            let mut client = connect(port);
+            client.write_all(b"GET /slow HTTP/1.1\r\n\r\n").unwrap();
+            let _peer = silent.accept();
+            let start = Instant::now();
+            go_on(waiting);
+            let (out, _) = run.join().unwrap();
+            let case = format!("{mode} {args:?} {handler}: {out}");
+            assert!(start.elapsed() < TIMEOUT, "{case}");
+            assert!(out.trim_end().ends_with(&format!(" {port}")), "{case}");
+        }
     }
 }
 

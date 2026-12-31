@@ -776,22 +776,35 @@ fn main_can_end_while_the_parts_of_a_task_wait() {
 
 #[test]
 fn too_many_waiting_tasks_are_a_fault() {
-    let source = "module m
-        fn main() -> u64 uses { Task } {
-            let a = Channel<u64>.new(); let b = Channel<u64>.new();
-            for _i in 0..3000 { spawn { b.send(a.recv() + 1); } }
-            for i in 0..3000 { spawn { a.send(i); } }
-            Task.join_all();
-            b.len()
-        }";
-    // The interpreter needs no thread for a task that waits.
-    for args in &ALL[1..] {
-        let exit = if args.contains(&"--jit") { 1 } else { 102 };
-        let (out, err) = cli(source, args, exit);
-        assert!(
-            format!("{out}{err}").contains("too many tasks wait at the same time"),
-            "{args:?}: {out}{err}"
+    for body in [
+        "for _i in 0..3000 { spawn { b.send(a.recv() + 1); } }
+         for i in 0..3000 { spawn { a.send(i); } }
+         Task.join_all();
+         b.len()",
+        "let r = HttpRouter.new(); r.route_fn(\"GET\", \"/\", page); let _port = r.serve(0);
+         for _i in 0..1100 { spawn { hold(a, b); } }
+         for i in 0..1100 { spawn { a.send(i); } }
+         let mut s = 0; for _i in 0..1100 { s = s + b.recv(); }
+         s",
+    ] {
+        let source = format!(
+            "module m
+             fn page(_p: str, _b: str) -> str {{ \"x\" }}
+             fn hold(a: Channel<u64>, b: Channel<u64>) -> unit {{ b.send(a.recv()); }}
+             fn main() -> u64 uses {{ Net, Task }} {{
+                 let a = Channel<u64>.new(); let b = Channel<u64>.new();
+                 {body}
+             }}"
         );
+        // The interpreter needs no thread for a task that waits.
+        for args in &ALL[1..] {
+            let exit = if args.contains(&"--jit") { 1 } else { 102 };
+            let (out, err) = cli(&source, args, exit);
+            assert!(
+                format!("{out}{err}").contains("too many tasks wait at the same time"),
+                "{args:?}: {source}\n{out}{err}"
+            );
+        }
     }
 }
 
