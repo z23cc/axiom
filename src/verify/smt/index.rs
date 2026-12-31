@@ -67,7 +67,7 @@ pub(crate) fn walk_block<'a>(block: &'a Block, visit: &mut dyn FnMut(Node<'a>)) 
     block.tail.iter().for_each(|e| walk(e, visit));
 }
 
-fn walk<'a>(expr: &'a Expr, visit: &mut dyn FnMut(Node<'a>)) {
+pub(super) fn walk<'a>(expr: &'a Expr, visit: &mut dyn FnMut(Node<'a>)) {
     visit(Node::Expr(expr));
     match expr {
         Expr::IntLit(..)

@@ -5,6 +5,7 @@ mod fp;
 pub(crate) mod index;
 mod octagon;
 pub(crate) mod proof;
+mod quantifiers;
 mod stmt;
 mod symbols;
 mod tables;
@@ -511,11 +512,16 @@ fn verify_fn(
     // Encode `requires` as assumptions
     let req_snap = init_state.clone();
     for req in &f.requires {
-        knows_entry &= builder.assume_at_entry(&mut init_state, &mut left_out, |builder, state| {
+        let known = builder.assume_at_entry(&mut init_state, &mut left_out, |builder, state| {
             let holds = builder.eval_scalar(req, state, &req_snap)?;
             state.assume(holds);
             Some(())
         });
+        // Dropping a quantified premise would hide an impossible input domain.
+        if !known && quantifiers::has_range_query(req) {
+            builder.unsupported_reason = Some("unsupported quantified precondition".into());
+        }
+        knows_entry &= known;
     }
 
     let stopped = |status, reason| FnVerification {

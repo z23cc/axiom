@@ -472,6 +472,17 @@ impl SmtBuilder<'_> {
                         let rest = self.symbols.short("Int", rest);
                         Some((popped, with(arr, rest)))
                     }
+                    ("contains", [arg])
+                        if matches!(ty_name.as_str(), "Vec" | "Vec<u64>")
+                            && elem_ty == TypeExpr::U64
+                            && !arr.is_empty()
+                            && matches!(arg.expr, Expr::Var(..) | Expr::IntLit(..)) =>
+                    {
+                        let SymVal::Int(key, TypeExpr::U64) = values.next()? else {
+                            return None;
+                        };
+                        Some((self.membership(&arr, &len, &key, state), None))
+                    }
                     ("sum", []) if !arr.is_empty() => Some((self.vec_sum(&arr, &len, state), None)),
                     ("sort" | "reverse", []) => {
                         let moved = self.untracked(|this| this.any_vec(label, &ty_name, len));

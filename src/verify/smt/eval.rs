@@ -1840,6 +1840,9 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                if let Some(query) = self.range_query(receiver, method, args, state) {
+                    return Some(query);
+                }
                 // A specification view projects the current symbolic array.
                 if let Some(name) = view_receiver(receiver, method, args) {
                     if let Some(SymVal::Vec { .. } | SymVal::Map { .. }) = state.vars.get(name) {
