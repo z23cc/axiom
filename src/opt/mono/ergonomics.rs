@@ -1091,8 +1091,7 @@ fn veclit_new<const N: usize>(types: [Option<&TypeExpr>; N], span: Span) -> (Exp
         TypeExpr::Named(name) => Some(name.as_str()),
         _ => None,
     });
-    let is_typed =
-        |name: &&str| name.starts_with("Vec<") && !matches!(*name, "Vec<u64>" | "Vec<i64>");
+    let is_typed = |name: &&str| name.starts_with("Vec<") && *name != "Vec<u64>";
     let ty = names.find(is_typed).unwrap_or("Vec");
     let (receiver, method) = match ty {
         "Vec<f64>" => ("Vec", "new_f64"),

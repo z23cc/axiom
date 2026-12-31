@@ -2130,6 +2130,11 @@ pub(crate) fn each_expr(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
+pub(crate) fn is_vec_new(e: &Expr) -> bool {
+    matches!(e, Expr::MethodCall { receiver, method, args, .. }
+        if receiver == "Vec" && method == "new" && args.is_empty())
+}
+
 fn block_has_shorthand(b: &mut Block) -> bool {
     let mut found = false;
     each_expr(b, &mut |e| found = found || has_shorthand(e));
@@ -2145,6 +2150,7 @@ fn has_shorthand(e: &mut Expr) -> bool {
         }
     }
     let mut found = match e {
+        _ if is_vec_new(e) => true,
         Expr::Var(name, _)
         | Expr::Call { callee: name, .. }
         | Expr::MethodCall { receiver: name, .. } => enum_of(name).is_some(),

@@ -168,7 +168,58 @@ impl Desugar<'_> {
 
     /// Visits `stmts`, and adds the checks of each one around it.
     pub(super) fn stmts(&mut self, stmts: &mut Vec<Stmt>) {
+        // Only a first use as a direct push determines an empty vector's element type.
+        // An earlier read, escape or assignment already fixed its type.
+        let mut empty = BTreeMap::<String, (usize, usize)>::new();
         for mut stmt in std::mem::take(stmts) {
+            if !empty.is_empty() {
+                if let Stmt::ExprStmt {
+                    expr:
+                        Expr::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                            ..
+                        },
+                    ..
+                } = &stmt
+                {
+                    if let Some((index, binding)) = empty.remove(receiver) {
+                        if method == "push"
+                            && args.len() == 1
+                            && self
+                                .type_of(&args[0].expr, &[])
+                                .is_some_and(|ty| self.decls.types.is_i64(&ty))
+                        {
+                            let ty = TypeExpr::Named("Vec<i64>".into());
+                            if let Stmt::Let { ty: declared, .. } = &mut stmts[index] {
+                                *declared = Some(ty.clone());
+                            }
+                            self.env[binding].1 = Some(ty);
+                        }
+                    }
+                }
+                if !empty.is_empty() {
+                    let mut used = BTreeSet::new();
+                    crate::opt::concurrent::collect_free_vars_stmt(
+                        &stmt,
+                        &mut BTreeSet::new(),
+                        &mut used,
+                    );
+                    for name in used {
+                        empty.remove(&name);
+                    }
+                }
+            }
+            if let Stmt::Let {
+                name, ty, value, ..
+            } = &stmt
+            {
+                empty.remove(name);
+                if self.refinements.is_none() && ty.is_none() && is_vec_new(value) {
+                    empty.insert(name.clone(), (stmts.len(), self.env.len()));
+                }
+            }
             let start = self.open.len();
             self.stmt(&mut stmt);
             self.settle(start);

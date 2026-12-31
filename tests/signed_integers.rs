@@ -435,6 +435,16 @@ fn signed_vec_push_infers_i64() {
 }
 
 #[test]
+fn signed_vec_push_infers_i64_declared_after_construction() {
+    check_vec_element_sign("let mut v = Vec.new(); let x: i64 = -8; v.push(x);", 3);
+}
+
+#[test]
+fn signed_vec_push_preserves_explicit_u64_constructor() {
+    check_vec_element_sign("let mut v = Vec<u64>.new(); let x: i64 = -8; v.push(x);", 0);
+}
+
+#[test]
 fn signed_vec_explicit_annotations_control_element_sign() {
     for (ty, expected) in [("i64", 3), ("u64", 0)] {
         check_vec_element_sign(&format!("let v: Vec<{ty}> = [-8];"), expected);
@@ -810,10 +820,10 @@ fn smt_wraps_signed_elements_stored_in_unsigned_vectors() {
     for (wrong, right) in [
         (
             "fn f(x: i64) -> u64 requires { x < 0 } ensures |r| { r == 77 } {
-                 let mut v = Vec.new(); v.push(x); v.get(0)
+                 let mut v: Vec<u64> = Vec.new(); v.push(x); v.get(0)
              }",
             "fn f(x: i64) -> u64 requires { x == -3 } ensures |r| { r == 18446744073709551613 } {
-                 let mut v = Vec.new(); v.push(x); v.get(0)
+                 let mut v: Vec<u64> = Vec.new(); v.push(x); v.get(0)
              }",
         ),
         (

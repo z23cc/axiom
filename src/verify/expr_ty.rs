@@ -1617,7 +1617,7 @@ pub(crate) fn literal_ty(
     is_variant: impl FnOnce(&str, &str) -> bool,
 ) -> TypeExpr {
     TypeExpr::Named(match first {
-        TypeExpr::U64 | TypeExpr::I64 => "Vec".into(),
+        TypeExpr::U64 => "Vec".into(),
         TypeExpr::Typestate(name, variant) if is_variant(name, variant) => format!("Vec<{name}>"),
         elem => format!("Vec<{}>", elem.display()),
     })

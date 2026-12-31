@@ -326,7 +326,17 @@ impl Parser {
             None
         };
         self.expect(&TokenKind::Eq, "'='")?;
+        let start = self.pos;
         let value = self.parse_expr()?;
+        // parse_primary canonicalizes Vec<u64> to Vec. Keep an explicit constructor's
+        // element type on the binding so a later push cannot infer a different one.
+        let ty = ty.or_else(|| {
+            (crate::opt::shorthand::is_vec_new(&value)
+                && self.tokens[start..self.pos]
+                    .iter()
+                    .any(|t| t.kind == TokenKind::Lt))
+            .then(|| TypeExpr::Named("Vec".into()))
+        });
         self.expect(&TokenKind::Semi, "';'")?;
         Ok(vec![Stmt::Let {
             mutable,
