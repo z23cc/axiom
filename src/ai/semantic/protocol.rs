@@ -261,6 +261,19 @@ impl Sessions {
     fn dispatch(&mut self, request: Request<'_>) -> Result<Value, Value> {
         use Request::*;
         match (self.hub.workspace.get(), request) {
+            (
+                _,
+                Commit {
+                    expected_digest: Some(_),
+                    expected_head: None,
+                    ..
+                },
+            ) => {
+                return Err(error(
+                    "invalid_request",
+                    "expected_digest requires expected_head",
+                ));
+            }
             (Some(_), Open(_) | Restore { .. }) => return Err(already_open()),
             (None, Restore { checkpoint }) => {
                 let workspace =
@@ -371,12 +384,6 @@ impl Sessions {
                     expected_digest,
                 },
             ) => {
-                if expected_digest.is_some() && expected_head.is_none() {
-                    return Err(error(
-                        "invalid_request",
-                        "expected_digest requires expected_head",
-                    ));
-                }
                 let tx = self.active.remove(session).ok_or_else(unknown_session)?;
                 let snapshot = workspace
                     .publish(tx, expected_head, |snapshot| {

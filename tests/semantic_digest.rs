@@ -215,3 +215,12 @@ fn stale_head_takes_precedence_over_a_wrong_digest() {
     cli.error(json!({"op":"read","session":"a"}), "unknown_session");
     assert_eq!(cli.ok(json!({"op":"head"})), head);
 }
+
+#[test]
+fn missing_head_is_invalid_even_before_open() {
+    let mut cli = Sessions::start(None);
+    let mut request = json!({"op":"commit","session":"a","expected_digest":"0".repeat(64)});
+    cli.error(request.clone(), "invalid_request");
+    request["expected_head"] = json!(0);
+    cli.error(request, "not_open");
+}
