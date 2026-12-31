@@ -1,0 +1,51 @@
+module test_request
+import https as h;
+import reactor as r;
+
+extern fn test_cancel_start(scope: Ptr) -> unit uses { Net };
+extern fn test_cancel_join() -> unit uses { Net };
+
+fn main() -> i64 uses { Ffi, Io, Net, Console } {
+    let ca = Io.arg(1);
+    let root = r::Cancellation.root();
+    let stop = root.child();
+    let slow = h::HttpsRequest.open(Io.arg(2), ca, root.borrow_ptr(), 1500);
+    let pending = h::HttpsRequest.open(Io.arg(3), ca, stop.borrow_ptr(), 30000);
+    let fast = h::HttpsRequest.tls13(Io.arg(4), ca, root.borrow_ptr(), 5000);
+    if slow.poll() || pending.poll() { return 1; }
+
+    // The server only answers fast while both partial responses are outstanding.
+    while !fast.wait_for(10) {
+        if pending.wait_for(10) || slow.wait_for(10) { return 2; }
+    }
+    if slow.wait_for(50) || pending.wait_for(50) { return 3; }
+    let body = fast.response();
+    Console.print("fast", sanitize(body.error()), sanitize(body.status()), sanitize(body.size()), sanitize(body.byte(0)), sanitize(body.byte(1)));
+
+    stop.cancel();
+    if !pending.wait_for(5000) || root.cancelled() { return 4; }
+    let cancelled = pending.response();
+    Console.print("cancel", sanitize(cancelled.error()), sanitize(cancelled.status()), sanitize(cancelled.size()), sanitize(cancelled.byte(0)));
+
+    if !slow.wait_for(5000) { return 5; }
+    let expired = slow.response();
+    Console.print("deadline", sanitize(expired.error()), sanitize(expired.status()), sanitize(expired.size()), sanitize(expired.byte(0)));
+
+    let short = root.after(100);
+    let scoped = h::HttpsRequest.open(Io.arg(5), ca, short.borrow_ptr(), 30000);
+    if !scoped.wait_for(5000) || !short.cancelled() { return 6; }
+    let interrupted = scoped.response();
+    Console.print("scope", sanitize(interrupted.error()), sanitize(interrupted.status()), sanitize(interrupted.size()), sanitize(interrupted.byte(0)));
+
+    let signal = root.child();
+    let blocked = h::HttpsRequest.open(Io.arg(6), ca, signal.borrow_ptr(), 30000);
+    if blocked.wait_for(250) { return 7; }
+    // Keep the scope alive until the worker has fired, even if the wait fails.
+    test_cancel_start(signal.borrow_ptr());
+    let ready = blocked.wait_for(5000);
+    test_cancel_join();
+    if !ready || !signal.cancelled() { return 8; }
+    let woken = blocked.response();
+    Console.print("wake", sanitize(woken.error()), sanitize(woken.status()), sanitize(woken.size()), sanitize(woken.byte(0)));
+    0
+}

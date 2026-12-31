@@ -14,6 +14,8 @@ impl Drop for Cancellation {
 }
 
 impl Cancellation {
+    // Borrow only for a synchronous FFI call. Retaining adapters must create a child.
+    pub fn borrow_ptr(self) -> Ptr uses { Ffi, Net } { self.raw }
     pub fn root() -> Cancellation uses { Ffi, Net } {
         new Cancellation { raw: sanitize(axiom_cancel_new()) }
     }

@@ -7,6 +7,15 @@ https_response https_tls13(const char *url, const char *ca_file);
 https_response https_h2(const char *url, const char *ca_file);
 https_response https_websocket(const char *url, const char *ca_file, const char *message);
 
+typedef struct https_request_state *https_request;
+https_request https_start(const char *url, const char *ca_file, void *scope, long long timeout_ms);
+https_request https_start_tls13(const char *url, const char *ca_file, void *scope, long long timeout_ms);
+https_request https_start_h2(const char *url, const char *ca_file, void *scope, long long timeout_ms);
+long long https_poll(https_request request);
+long long https_wait_for(https_request request, long long wait_ms);
+https_response https_take_response(https_request request);
+void https_request_release(https_request request);
+
 typedef struct ws_state *https_session;
 https_session https_ws_connect(const char *url, const char *ca_file, long long timeout_ms);
 long long https_ws_error(https_session session);

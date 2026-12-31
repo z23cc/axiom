@@ -85,3 +85,37 @@ impl HttpsResponse {
         https_byte(self.raw, index)
     }
 }
+
+// Pass a live reactor Cancellation.borrow_ptr(). The request retains its scope.
+extern fn https_start(url: str, ca_file: str, scope: Ptr, timeout_ms: i64) -> Ptr;
+extern fn https_start_tls13(url: str, ca_file: str, scope: Ptr, timeout_ms: i64) -> Ptr;
+extern fn https_start_h2(url: str, ca_file: str, scope: Ptr, timeout_ms: i64) -> Ptr;
+extern fn https_poll(request: Ptr) -> i64;
+extern fn https_wait_for(request: Ptr, wait_ms: i64) -> i64;
+extern fn https_take_response(request: Ptr) -> Ptr;
+extern fn https_request_release(request: Ptr);
+
+pub struct HttpsRequest { priv raw: Ptr }
+
+impl Drop for HttpsRequest {
+    fn drop(self) uses { Ffi } { https_request_release(self.raw); }
+}
+
+impl HttpsRequest {
+    pub fn open(url: str, ca_file: str, scope: Ptr, timeout_ms: i64) -> HttpsRequest uses { Ffi } {
+        new HttpsRequest { raw: sanitize(https_start(url, ca_file, scope, timeout_ms)) }
+    }
+    pub fn tls13(url: str, ca_file: str, scope: Ptr, timeout_ms: i64) -> HttpsRequest uses { Ffi } {
+        new HttpsRequest { raw: sanitize(https_start_tls13(url, ca_file, scope, timeout_ms)) }
+    }
+    pub fn h2(url: str, ca_file: str, scope: Ptr, timeout_ms: i64) -> HttpsRequest uses { Ffi } {
+        new HttpsRequest { raw: sanitize(https_start_h2(url, ca_file, scope, timeout_ms)) }
+    }
+    pub fn poll(self) -> bool uses { Ffi } { sanitize(https_poll(self.raw)) != 0 }
+    pub fn wait_for(self, wait_ms: i64) -> bool uses { Ffi } {
+        sanitize(https_wait_for(self.raw, wait_ms)) != 0
+    }
+    pub fn response(self) -> HttpsResponse uses { Ffi } {
+        new HttpsResponse { raw: sanitize(https_take_response(self.raw)) }
+    }
+}
