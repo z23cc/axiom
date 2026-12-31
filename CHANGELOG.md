@@ -4,6 +4,8 @@
 
 ### Moving existing programs
 
+- Group a negated operand next to a bitwise operator or shift. Choose `(-x) >> 1` or `-(x >> 1)`. Negative numeric literals remain valid.
+- Escape literal closing braces in format strings as `}}`. After a statement-leading `if` or `match`, parenthesize the value before `?` or start a separate hole after `;`.
 - Write `|| value` for a zero-parameter closure. Separate nested parameter lists, as in `|x| |y| x`.
 - Use `decreases { n }` on functions and loops. The measure must have braces and no trailing comma.
 - Terminate every type alias with `;`, including aliases with a `where` predicate.

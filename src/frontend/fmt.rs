@@ -564,10 +564,9 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             if let Some(eb) = else_blk {
                 out.push_str(" else ");
                 out.push_str(&format_block(eb, level));
-                if block_value_if(then_blk, eb) {
-                    out.push(';');
-                }
             }
+            // Even a unit-valued statement may precede a hole printed as `?`.
+            out.push(';');
             out
         }
         Stmt::While {

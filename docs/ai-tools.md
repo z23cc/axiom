@@ -23,6 +23,10 @@ When different bitwise operators occur together, make the order explicit.
 For example, `(word >> 8) & 255` selects the second byte. Repeating the
 same operator, as in `a | b | c`, needs no extra parentheses.
 
+When negation meets a shift or bitwise operation, choose which runs
+first. With signed `x = 3`, `(-x) >> 1` gives `-2`, while `-(x >> 1)`
+gives `-1`. A negative numeric literal like `-1` needs no extra grouping.
+
 Group bitwise operations and shifts explicitly when combining them with
 arithmetic or comparisons. Write `(flags & mask) == 0`. Choose between
 `(a + b) << 1` and `a + (b << 1)` according to the intended result.
@@ -41,6 +45,15 @@ still infer its element type.
 Use `v.wrapping_sum()` on `Vec<u64>` and `Vec<u8>` for addition modulo 2^64.
 For a checked integer total, use a pipeline such as `v.map(|x| x).sum()`
 or a loop with `+`. Floating-point vectors use `v.sum()`.
+
+## Format strings and propagation
+
+In format string text, write `{{` and `}}` for literal braces. For example,
+`f"{{{1}}}"` produces `{1}`. Ordinary strings keep single braces.
+
+At the start of a statement, group an `if` or `match` before applying
+`?`, as in `(if ready { x } else { y })?`. For a separate hole, end the
+preceding statement with a semicolon first.
 
 ## Closures
 

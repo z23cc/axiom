@@ -29,7 +29,7 @@ fn lone_closing_brace_points_to_the_original_source() {
 
 #[test]
 fn statement_leading_if_and_match_require_an_explicit_choice_before_question() {
-    for value in ["if ok { a } else { b }", "match x { _ => a }"] {
+    for value in ["if ok { a } else { b }", "match x { _ => a }", "if ok {}"] {
         let src = format!("{{ {value}? }}");
         let e = parse_block_str(&src).unwrap_err();
         assert_eq!(&src[e.span.start..e.span.end], "?", "{src}");
@@ -37,7 +37,10 @@ fn statement_leading_if_and_match_require_an_explicit_choice_before_question() {
             e.message.contains("parentheses") && e.message.contains(';'),
             "{e:?}"
         );
-        parse_block_str(&format!("{{ ({value})? }}")).unwrap();
-        parse_block_str(&format!("{{ {value}; ? }}")).unwrap();
+        if value != "if ok {}" {
+            parse_block_str(&format!("{{ ({value})? }}")).unwrap();
+        }
+        let block = parse_block_str(&format!("{{ {value}; ? }}")).unwrap();
+        parse_block_str(&axiom::fmt::format_block(&block, 0)).unwrap();
     }
 }
