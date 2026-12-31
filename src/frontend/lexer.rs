@@ -483,6 +483,22 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             None
         };
         let two_char = match (ch, next) {
+            ('-', Some('-')) | ('+', Some('+')) => {
+                let message = if ch == '-' {
+                    "no `--` operator: use `x -= 1` to decrement, `-(-x)` for double negation or `a - (-b)` for subtraction"
+                } else {
+                    "no `++` operator: use `x += 1` to increment"
+                };
+                return Err(LexError {
+                    message: message.into(),
+                    span: Span {
+                        line,
+                        col,
+                        start,
+                        end: start + 2,
+                    },
+                });
+            }
             (':', Some(':')) => Some(TokenKind::ColonColon),
             ('-', Some('>')) => Some(TokenKind::Arrow),
             ('=', Some('>')) => Some(TokenKind::FatArrow),

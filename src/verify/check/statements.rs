@@ -673,6 +673,17 @@ impl Checker<'_> {
                     );
                 } else {
                     let ty = self.check_expr_or_pipeline(expr, f, active_tier, env, None, false);
+                    if let Expr::Binary { op, span, .. } = expr {
+                        if op.is_comparison() && ty == TypeExpr::Bool {
+                            self.error(
+                                "DISCARDED_COMPARISON",
+                                &f.name,
+                                *span,
+                                format!("the result of `{}` is discarded", op.as_str()),
+                                vec!["use the comparison in a condition or assertion, or write `=` for assignment".into()],
+                            );
+                        }
+                    }
                     self.check_dropped(expr, &ty, f, env);
                 }
             }

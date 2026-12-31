@@ -10,6 +10,7 @@
 - Pass read arguments to assertions and console output. A mutable argument cannot be a scalar copy from a vector.
 - Explicit map types constrain literal contents. Empty vector forms infer alike and nested integer rows no longer take the first row as an annotation.
 - Audit comparisons and formatting now distinguish literal text from compiler-generated names.
+- Replace `--x` and `x++` with `x -= 1` and `x += 1`. Separate consecutive minus signs or use parentheses. A comparison used as a statement is now an error.
 - End `//` comments inside interpolations with a real line break. An escaped `\n` cannot end a comment.
 - Put the module name on the header line, omit empty generic lists and remove receiver type annotations in methods. Rename aliases that hide a primitive type.
 - Use distinct variant names that cannot be read as built-in types in state annotations.

@@ -303,3 +303,22 @@ fn constructors_cannot_be_redeclared_or_captured() {
         }
     }
 }
+
+#[test]
+fn comparisons_are_not_updates_and_double_signs_are_not_operators() {
+    for expr in ["--x", "x--", "x--1", "++x", "x++"] {
+        let source = format!("module m fn f() {{ let mut x = 3; {expr}; }}");
+        let report = check(&source, 1);
+        assert!(report.to_string().contains("operator"), "{report}");
+    }
+    for op in ["==", "!=", ">", ">=", "<", "<="] {
+        let source = format!("module m fn f() {{ let mut x = 3; (x {op} 1); }}");
+        let report = check(&source, 2);
+        assert_eq!(
+            report["tier0_diagnostics"][0]["code"], "DISCARDED_COMPARISON",
+            "{report}"
+        );
+    }
+    check("module m fn f() -> bool { let mut x = 3; x -= 1; x += 1; x = 4; assert(x == 4); -(-x) == 4 }", 0);
+    check(r#"module m fn f() -> str { /* -- */ "--" }"#, 0);
+}

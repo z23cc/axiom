@@ -72,6 +72,11 @@ Explicit map types constrain both keys and values even for `new Map<u64,u64>{}`.
 
 ## Assignment and destructuring
 
+Use `x -= 1;` and `x += 1;` for updates. For double negation write
+`-(-x)`. To subtract a negative operand use `a - (-b)`.
+Use `x = 2;` to assign and `assert(x == 2);` to check equality.
+Writing `x == 2;` discards the result and triggers `DISCARDED_COMPARISON`.
+
 For indexed `*=`, `/=` and `+%=`, put calls and complex expressions in
 bindings before the update. For example, write `let i = next(); v[i] *= 2;`
 so the index is evaluated once. If a right-hand side also changes the target,
