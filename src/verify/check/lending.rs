@@ -338,12 +338,21 @@ impl Checker<'_> {
         self.element(part, env).filter(|_| is_copied)
     }
 
-    /// The element of a container in a variable that `part` is or is in.
+    /// The element of a container in a variable, or the column in a row of a table, that `part` is or
+    /// is in.
     fn element<'e>(&self, part: &'e Expr, env: &BTreeMap<String, VarInfo>) -> Option<&'e Expr> {
         let part = Self::peel_transparent_expr(part);
         let (container, method) = match part {
             Expr::TableIndex { table, .. } => return env.contains_key(table).then_some(part),
-            Expr::FieldAccess { expr, .. } => return self.element(expr, env),
+            Expr::FieldAccess { expr, .. } => {
+                let is_row = matches!(&**expr, Expr::TableIndex { table, .. }
+                    if !env.contains_key(table) && self.tables.contains_key(table));
+                return if is_row {
+                    Some(part)
+                } else {
+                    self.element(expr, env)
+                };
+            }
             Expr::MethodCall {
                 receiver, method, ..
             } => (env.get(receiver)?.ty.clone(), method),
@@ -368,7 +377,9 @@ impl Checker<'_> {
                 let key = fmt::format_expr(&args[0].expr);
                 Some(format!("{receiver}.set({key}, element)"))
             }
-            Expr::TableIndex { .. } => Some(format!("{place} = element")),
+            Expr::TableIndex { .. } | Expr::FieldAccess { .. } => {
+                Some(format!("{place} = element"))
+            }
             _ => None,
         };
         if let Some(store) = store {
@@ -379,7 +390,7 @@ impl Checker<'_> {
             &f.name,
             span,
             format!(
-                "this changes a copy of '{}', so the container can lose the change",
+                "this changes a copy of '{}', so the change can be lost",
                 fmt::format_expr(part)
             ),
             vec![advice],

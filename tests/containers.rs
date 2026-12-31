@@ -1049,7 +1049,7 @@ const ELEMENTS: &str = "struct P { a: u64, b: u64 }
     fn ls() -> Vec<L> { [L { l: [1] }] }
     fn ml() -> Map<u64, L> { let mut m: Map<u64, L> = Map.new(); m.set(1, L { l: [1] }); m }";
 
-/// A container gives a copy of a number or a struct. Every engine lost a change of the copy.
+/// A container and a table give a copy of a number or a struct. Every engine lost a change of it.
 #[test]
 fn a_change_of_a_copy_of_an_element_is_refused() {
     let mut wrong = Vec::new();
@@ -1083,9 +1083,11 @@ fn a_change_of_a_copy_of_an_element_is_refused() {
         ("[(1, 1)]", "v[0]", "pair(mut IT)", "v[0].1"),
         ("vo()", "v[0]", "some(mut IT)", "v[0].unwrap_or(1)"),
         ("[C.Red]", "v[0]", "blue(mut IT)", "red(v[0])"),
+        ("T.insert(1)", "T[v].c", "bump(mut IT, 7)", "T[v].c"),
     ] {
         let of_copy = change.replace("IT", element);
-        let function = format!("fn f() -> u64 {{ let mut v = {make}; {of_copy}; {read} }}");
+        let function =
+            format!("fn f() -> u64 uses {{ T }} {{ let mut v = {make}; {of_copy}; {read} }}");
         let found = errors(&function);
         let hint = found.first().and_then(|d| d.suggestions.first());
         let code = hint.and_then(|hint| hint.split('`').nth(1)).unwrap_or("");
