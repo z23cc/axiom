@@ -190,5 +190,29 @@
     "source": "module nested_option_try\n\nfn scale(x: Option<Option<u64>>) -> Option<u64> {\n    let inner = x?;\n    let n = inner?;\n    Some(n * 3 + 1)\n}\n\nfn score(x: Option<Option<u64>>, fallback: u64) -> u64 {\n    match scale(x) {\n        Some(v) => v,\n        None => fallback,\n    }\n}\n\nfn main() -> u64 {\n    score(None, 2) + score(Some(None), 7) + score(Some(Some(11)), 13)\n}\n",
     "expected": 43,
     "note": "Two successive ? operators propagate outer and inner absence. Match selects fallbacks 2 and 7, while 11 scales to 34."
+  },
+  {
+    "name": "keyed_inventory_withdrawal",
+    "source": "module keyed_inventory_withdrawal\n\ntable Bins { stock: u64 }\n\nfn withdraw(k: Key<Bins>, units: u64) uses { Bins } {\n    let mut remaining = Bins[k].stock;\n    remaining -= units;\n    Bins[k].stock = remaining;\n}\n\nfn main() -> u64 uses { Bins } {\n    let first: Key<Bins> = Bins.insert(19);\n    let second: Key<Bins> = Bins.insert(8);\n    withdraw(second, 5);\n    withdraw(first, 7);\n    Bins[first].stock * 10 + Bins[second].stock\n}\n",
+    "expected": 123,
+    "note": "Keyed withdrawals leave 12 and 3 units in distinct rows."
+  },
+  {
+    "name": "tainted_flag_union",
+    "source": "module tainted_flag_union\n\nfn combine(a: Tainted<u64>, b: Tainted<u64>) -> u64 {\n    sanitize(a) | sanitize(b)\n}\n\nfn main() -> u64 {\n    let left: Tainted<u64> = taint(10);\n    combine(left, taint(6))\n}\n",
+    "expected": 14,
+    "note": "Sanitize both tainted integer masks before bitwise OR. The shared bit contributes only once."
+  },
+  {
+    "name": "parallel_outside_window",
+    "source": "module parallel_outside_window\n\nfn score(x: u64) -> u64 {\n    if x < 3 || x > 8 { 10 } else { 1 }\n}\n\nfn main() -> u64 uses { Task } {\n    let c = Channel<u64>.new(3);\n    parallel {\n        c.send(score(2));\n        c.send(score(5));\n        c.send(score(9));\n    }\n    c.recv() + c.recv() + c.recv()\n}\n",
+    "expected": 21,
+    "note": "Both sides of the disjunction and the in-range case contribute to an order-independent channel sum."
+  },
+  {
+    "name": "string_dispatch_to_arithmetic",
+    "source": "module string_dispatch_to_arithmetic\n\nfn scale(n: u64, factor: u64) -> u64 { n * factor }\n\nfn minutes(unit: str, n: u64) -> u64 {\n    match unit {\n        \"hour\" => scale(n, 60),\n        \"day\" => scale(n, 1440),\n        _ => n,\n    }\n}\n\nfn main() -> u64 {\n    minutes(\"day\", 1) + minutes(\"hour\", 2) + minutes(\"minute\", 7)\n}\n",
+    "expected": 1567,
+    "note": "Two string literal arms call a shared scaling helper. The wildcard leaves minutes unchanged."
   }
 ]

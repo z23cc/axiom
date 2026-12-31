@@ -109,7 +109,8 @@ fn observe(module: &Module, seen: &mut Set) {
 #[test]
 fn syntax_inventory() {
     let mut seen = Set::new();
-    let mut n = 0;
+    let mut repeated = Set::new();
+    let mut sources = BTreeSet::new();
     for data in [
         include_str!("../../../bench/syntax/frontend.json"),
         include_str!("../../../bench/syntax/contracts.json"),
@@ -130,6 +131,12 @@ fn syntax_inventory() {
                     serde_json::json!({"case":row["name"], "nodes":labels})
                 );
             }
+            assert!(
+                sources.insert(src.to_owned()),
+                "duplicate source {}",
+                row["name"]
+            );
+            repeated.extend(seen.intersection(&labels).copied());
             seen.extend(labels);
             let text = fmt::format_source(src).unwrap();
             assert!(
@@ -138,9 +145,9 @@ fn syntax_inventory() {
                 row["name"]
             );
             assert_eq!(fmt::format_source(&text).unwrap(), text, "{}", row["name"]);
-            n += 1;
         }
     }
+    let n = sources.len();
     let all = inventory();
     println!(
         "programs {n}, observed {}/{}, missing {:?}",
@@ -148,6 +155,11 @@ fn syntax_inventory() {
         all.len(),
         all.difference(&seen).collect::<Vec<_>>()
     );
-    assert_eq!(n, 192);
+    assert_eq!(n, 197);
     assert_eq!(seen, all, "add a parsed fixture for each missing variant");
+    let singletons: Vec<_> = all.difference(&repeated).collect();
+    assert!(
+        singletons.is_empty(),
+        "add another input for {singletons:?}"
+    );
 }

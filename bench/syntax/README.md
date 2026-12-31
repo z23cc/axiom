@@ -13,14 +13,14 @@ exit means a regression or a measurement error. Counts are for this corpus,
 not percentages of the language or its possible programs.
 
 * frontend.json has 32 groups with three accepted examples and one rejected
-  example per group. Rejection requires the diagnostic code and exit status.
-  Warnings are reported separately. A typed hole is accepted but not run.
+  example per group, plus one extra boolean hole. Rejection requires the diagnostic code and exit status.
+  Warnings are reported separately. Two typed holes are checked for name and expected type but not run.
 * contracts.json has 32 adjacent pairs of true and false postconditions.
   A proof needs nonzero, fully discharged SMT obligations. A refutation
   requires a violated postcondition. The status field records the baseline.
   A known fallback may become decisive in the correct direction. An unknown
   result never contributes to the proved or refuted count.
-* execution.json adds 32 combinations. Each executable example here and in
+* execution.json adds 36 combinations. Each executable example here and in
   frontend.json has an independently specified integer answer. The interpreter
   and JIT must each return it. Four specific JIT diagnostics are recorded as
   unsupported. A wrong answer, crash, timeout or different error fails.
@@ -39,7 +39,7 @@ success rates on other code. No native or Wasm execution is implied.
 AXIOM_SYNTAX_REPORT=1 cargo test --locked --lib syntax_inventory -- --nocapture
 ```
 
-The Rust test parses the 192 accepted inputs and checks that formatting
+The Rust test parses the 197 accepted inputs and checks that formatting
 preserves the parsed program and is idempotent. With the environment flag
 it prints one JSON object per input naming the variants actually observed.
 The initial corpus reaches all 108 variants across Item, TypeExpr, ParamMode,
@@ -51,5 +51,29 @@ This measures presence in the parser output. It visits top-level items,
 function signatures and contracts, function and test bodies, local type
 annotations and nested match patterns. It does not enumerate every location,
 token spelling, desugaring, type combination, module boundary or execution
-path. A single occurrence satisfies this check. Proof and execution results
+path. Each variant must occur in at least two distinct input programs. Proof and execution results
 must be read separately from the CLI matrix.
+
+## Reading the current matrix
+
+Run both steps on the same revision. The CSV maps each observed variant to
+the programs containing it. A match means the **program** returned the expected
+value. An occurrence might be in a helper or an untaken branch. The CSV
+does not imply statement coverage or a proof for every use of a construct.
+
+```sh
+AXIOM_SYNTAX_REPORT=1 cargo test --locked --lib syntax_inventory -- --nocapture > inventory.log
+python3 -B bench/syntax/coverage.py inventory.log syntax-report.json > coverage.csv
+```
+
+The extended corpus has 229 inputs. The closed arithmetic subset of
+`comptime` now discharges the threshold contract and refutes its mutation
+at x = 5. It covers integer literals and checked addition, subtraction,
+multiplication, division and remainder, with all intermediates in
+0 through i64::MAX. Unsupported expressions retain the fallback.
+Five of 64 contract cases remain inconclusive. Except for an explicitly
+pinned unique witness, the runner checks the kind of failure, not the
+individual values in a solver model.
+
+The ordinary Rust test suite checks the inventory on both CI platforms.
+The macOS job also runs the CLI matrix including the Apple Silicon JIT.

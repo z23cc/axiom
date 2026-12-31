@@ -795,7 +795,11 @@
     "name": "comptime_named_hole",
     "source": "module comptime_named_hole\n\nfn main() -> u64 { comptime(?missing) }\n",
     "expected": null,
-    "note": "The return type propagates to the named hole through comptime. Tier0 accepts the incomplete program."
+    "note": "The return type propagates to the named hole through comptime. Tier0 accepts the incomplete program.",
+    "hole": [
+      "missing",
+      "u64"
+    ]
   },
   {
     "name": "comptime_branch",
@@ -929,5 +933,15 @@
       3,
       12
     ]
+  },
+  {
+    "name": "branch_boolean_hole",
+    "source": "pure module branch_hole\nfn choose(flag: bool) -> bool {\n    if flag { true } else { ?fallback }\n}\n",
+    "expected": null,
+    "hole": [
+      "fallback",
+      "bool"
+    ],
+    "note": "The missing else branch inherits the boolean result type."
   }
 ]

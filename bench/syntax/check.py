@@ -105,7 +105,7 @@ def check(binary, path, case, row):
             proc.returncode == 0
             and info["status"] == "HAS_HOLES"
             and [(h["id"], h["expected_type"]) for h in info["typed_holes"]]
-            == [("missing", "u64")],
+            == [tuple(case["hole"])],
             info,
         )
         return
@@ -150,7 +150,7 @@ def main():
     rows = []
     names = set()
     with tempfile.TemporaryDirectory() as tmp:
-        for suite, size in [("frontend", 128), ("contracts", 64), ("execution", 32)]:
+        for suite, size in [("frontend", 129), ("contracts", 64), ("execution", 36)]:
             cases = json.loads((ROOT / (suite + ".json")).read_text())
             require(len(cases) == size, suite)
             for case in cases:
