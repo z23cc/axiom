@@ -146,6 +146,11 @@ fn build_methods()
 {
     method("Str", "len", "s", 2, "", 0, "axiom_str_len");
     method("Str", "byte_at", "su", 2, "", 0, "axiom_str_byte_at");
+    // Unlike eq_slice and slice_eq, axiom_str_eq returns a uint64_t boolean.
+    let _eq = Methods.insert("Str", "eq", "ss", 3, "", 0, "axiom_str_eq", 2);
+    method("Str", "to_u64", "s", 2, "", 0, "axiom_str_to_u64");
+    method("Str", "concat", "ss", 4, "", 0, "axiom_str_concat");
+    method("Str", "slice", "suu", 4, "", 0, "axiom_str_slice");
     method("Str", "eq_slice", "suus", 3, "", 0, "axiom_str_eq_slice");
     method("Str", "slice_eq", "suuuu", 3, "", 0, "axiom_str_slice_eq");
     method("Clock", "now", "", 2, "Clock", 0, "axiom_clock_now");
