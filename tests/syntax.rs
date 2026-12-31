@@ -780,3 +780,83 @@ fn explicit_and_grouped_literals_have_the_same_meaning() {
         );
     }
 }
+
+// These pairs were produced from the same five edit prompts. Keep the
+// semantic oracle independent of the spelling chosen by a generator.
+#[test]
+fn constructor_edits_preserve_meaning_and_results() {
+    let edits = [
+        (
+            "if p == (Point { x }) || flag { 1 } else { 0 }",
+            "if p == new Point { x } || flag { 1 } else { 0 }",
+            [1, 0, 1],
+        ),
+        (
+            "match (Empty {}) { _ => 9 }",
+            "match new Empty {} { _ => 9 }",
+            [9, 9, 9],
+        ),
+        (
+            "if (Tag.Hit { x }) == t || flag { x } else { 0 }",
+            "if new Tag.Hit { x } == t || flag { x } else { 0 }",
+            [7, 0, 7],
+        ),
+        (
+            "match (Box<u64> { item }).item { 0 => 1, _ => 2 }",
+            "match new Box<u64> { item }.item { 0 => 1, _ => 2 }",
+            [1, 2, 2],
+        ),
+        (
+            "if (Empty {}) == (Empty {}) { 1 } else { 0 }",
+            "if new Empty {} == new Empty {} { 1 } else { 0 }",
+            [1, 1, 1],
+        ),
+    ];
+    let inputs = [
+        "Point { x: 7 }, 7, false, Tag.Hit { x: 7 }, 0",
+        "Point { x: 8 }, 7, false, Tag.Miss, 1",
+        "Point { x: 8 }, 7, true, Tag.Miss, 2",
+    ];
+    let mut program = String::from(
+        "module m
+struct Point { x: u64 }
+struct Empty {}
+enum Tag { Hit { x: u64 }, Miss }
+struct Box<T> { item: T }
+",
+    );
+    let mut checks = String::new();
+    for (i, (old, new, expected)) in edits.iter().enumerate() {
+        let function = |body: &str| {
+            format!(
+                "fn f{i}(p: Point, x: u64, flag: bool, t: Tag, item: u64) -> u64 {{ {body} }}\n"
+            )
+        };
+        let parse = |body| parse_module(&format!("module m\n{}", function(body))).unwrap();
+        assert!(axiom::fmt::same_program(&parse(old), &parse(new)), "{new}");
+        program += &function(new);
+        for (args, answer) in inputs.iter().zip(expected) {
+            checks += &format!("if f{i}({args}) != {answer} {{ return {i}; }}\n");
+        }
+    }
+    program += &format!("fn main() -> u64 {{ {checks} 42 }}");
+    agree(&program, 42);
+}
+
+#[test]
+fn explicit_constructors_resolve_module_aliases_and_nested_fields() {
+    let lib = "module shapes
+pub struct Box<T> { item: T }
+pub enum Token { hit { value: u64 }, miss }";
+    let main = "module main
+import shapes as S;
+fn main() -> u64 {
+    let value = 42;
+    let item = new S::Token.hit { value };
+    match new S::Box<S::Token> { item }.item {
+        S::Token.hit(t) => t.value,
+        S::Token.miss => 0,
+    }
+}";
+    engines::agree_in(main, &[("shapes.ax", lib)], 42);
+}
