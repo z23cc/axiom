@@ -94,7 +94,7 @@ The report tests one change at a time, including a tenfold change in a positive 
 
 ### Infer bounds across sequential loops
 
-For top-level loops without explicit invariants, `infer-specs` tries the non-strict form of each strict guard. For example, a counter can climb to `n` and then descend to `low` under `low <= n`. The first exit establishes `i == n`, which the second loop needs to establish `i >= low`. Inference tries `i <= n` and `i >= low` together and retains them only if the entire function verifies.
+For top-level loops, `infer-specs` tries the non-strict form of each strict guard if that bound is missing. For example, a counter can climb to `n` and then descend to `low` under `low <= n`. The first exit establishes `i == n`, which the second loop needs to establish `i >= low`. Inference tries `i <= n` and `i >= low` together and retains them only if the entire function verifies.
 
 ### Relate the counter to an accumulator
 
@@ -130,11 +130,31 @@ This extra attempt uses scalar equalities mentioning both the result and the
 limit parameter in a `while counter < limit` or `while counter > limit` loop.
 The loop must assign directly to both variables, and the function must return
 the accumulator by name. An equality can hold even if neither variable moves.
-For a new relation, inference also checks a decreasing distance to the limit
-in a separate proof unless the loop already has a `decreases` clause. This
-extra measure stays out of the output. The rule leaves existing contracts and
-explicit invariants intact. If the joint proof fails, inference still tries
-individual bounds. It does not search all subsets.
+For every loop it changes, inference also checks a decreasing distance to the
+limit in a separate proof unless the loop already has a `decreases` clause.
+The temporary measure stays out of the output.
+
+### Complete a partial invariant
+
+Add `invariant { i <= count }` after `while i < count` in the example above.
+Inference keeps that clause and adds only the missing position equality.
+For a nonempty scan, try adding `count > 0` to `requires` and placing
+`end == start + (count - 1) * 8 + 8` before the existing equality in
+`ensures`. Both equalities describe the final position, but replacing
+`count` with `i` in the first one underflows at loop entry. Inference
+discards that candidate and proves the original two postconditions with
+the second relation. It never discards a user invariant or postcondition
+to make a candidate pass.
+
+Each pass considers up to eight new relations per function in loop and
+postcondition order. It tries at most ten groups, starting with all missing
+bounds, then the bounds with all relations, then the bounds with each
+individual relation. Remaining trials can try individual bounds. Each group
+requires at most one whole-function proof and one progress proof. The first
+successful group wins. A ninth relation or a combination requiring a
+particular subset can be missed. The tests in
+[`inferred_loop_bounds.rs`](../tests/inferred_loop_bounds.rs) exercise both
+sides of the eight-relation limit.
 
 ### Observe an unfinished expression
 

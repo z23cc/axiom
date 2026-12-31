@@ -712,9 +712,20 @@ fn generate_ensures_candidates(f: &FnDef, callee_ensures: &CalleeEnsuresMap) -> 
     cands
 }
 
+const MAX_LOOP_RELATIONS: usize = 8;
+// One bounds-only group, one joint group and at most one trial per relation.
+const MAX_LOOP_GROUPS: usize = MAX_LOOP_RELATIONS + 2;
+
 /// Generalize P(result, limit) to P(accumulator, counter) by simultaneous substitution.
 /// An exit equality need not hold during the loop, so these are only candidates.
-fn accumulator_relations(f: &FnDef, lhs: &Expr, rhs: &Expr, body: &Block) -> Vec<String> {
+fn accumulator_relations(
+    f: &FnDef,
+    lhs: &Expr,
+    rhs: &Expr,
+    body: &Block,
+    invariants: &[Expr],
+    budget: usize,
+) -> Vec<String> {
     let returned = match (f.body.tail.as_deref(), f.body.stmts.last()) {
         (Some(value), _)
         | (
@@ -748,6 +759,9 @@ fn accumulator_relations(f: &FnDef, lhs: &Expr, rhs: &Expr, body: &Block) -> Vec
     ]);
     let mut relations = Vec::new();
     for post in &f.ensures {
+        if relations.len() == budget {
+            break;
+        }
         if !matches!(post, Expr::Binary { op: BinOp::Eq, .. })
             || !expr_uses_only_params_and_pure_ops(post, &params)
         {
@@ -755,8 +769,15 @@ fn accumulator_relations(f: &FnDef, lhs: &Expr, rhs: &Expr, body: &Block) -> Vec
         }
         let mut used = BTreeSet::new();
         crate::opt::concurrent::collect_free_vars_expr(post, &BTreeSet::new(), &mut used);
-        if used.contains(result) && used.contains(limit) {
-            relations.push(fmt::clause_source(&subst_expr_vars(post, &substitutions)));
+        if !used.contains(result) || !used.contains(limit) {
+            continue;
+        }
+        let relation = subst_expr_vars(post, &substitutions);
+        if !invariants.iter().any(|old| same_meaning(old, &relation)) {
+            let text = fmt::clause_source(&relation);
+            if !relations.contains(&text) {
+                relations.push(text);
+            }
         }
     }
     relations
@@ -766,17 +787,17 @@ type LoopCandidate = (usize, Expr, String);
 
 // A stationary counter and accumulator can preserve an equality forever.
 // Check progress in a separate probe so the published contract stays unchanged.
-fn proves_progress(mut probe: Module, fn_idx: usize, relations: &[LoopCandidate]) -> bool {
+fn proves_progress(mut probe: Module, fn_idx: usize, indices: impl Iterator<Item = usize>) -> bool {
     let Item::Fn(f) = &mut probe.items[fn_idx] else {
         unreachable!()
     };
     let mut added = false;
-    for (index, _, _) in relations {
+    for index in indices {
         let Stmt::While {
             cond: Expr::Binary { op, lhs, rhs, span },
             decreases,
             ..
-        } = &mut f.body.stmts[*index]
+        } = &mut f.body.stmts[index]
         else {
             unreachable!()
         };
@@ -808,6 +829,15 @@ fn infer_while_invariants(
     let Item::Fn(function) = &m_base.items[fn_idx] else {
         unreachable!()
     };
+    // A second pass must not add redundant facts to a completed proof.
+    if blk
+        .stmts
+        .iter()
+        .any(|s| matches!(s, Stmt::While { invariants, .. } if !invariants.is_empty()))
+        && fn_status(m_base, fn_name) == VerifyStatus::Proven
+    {
+        return vec![];
+    }
     let mut candidates = Vec::new();
     let mut relations = Vec::new();
     for (index, stmt) in blk.stmts.iter().enumerate() {
@@ -820,9 +850,6 @@ fn infer_while_invariants(
         else {
             continue;
         };
-        if !invariants.is_empty() {
-            continue;
-        }
         let bound = match op {
             BinOp::Lt => "<=",
             BinOp::Gt => ">=",
@@ -834,70 +861,81 @@ fn infer_while_invariants(
             fmt::format_expr(rhs)
         );
         if let Some(expr) = clause(m_base, fn_idx, &text) {
-            candidates.push((index, expr, text));
-            for text in accumulator_relations(function, lhs, rhs, body) {
+            if !invariants.iter().any(|old| same_meaning(old, &expr)) {
+                candidates.push((index, expr, text));
+            }
+            for text in accumulator_relations(
+                function,
+                lhs,
+                rhs,
+                body,
+                invariants,
+                MAX_LOOP_RELATIONS - relations.len(),
+            ) {
                 if let Some(expr) = clause(m_base, fn_idx, &text) {
                     relations.push((index, expr, text));
                 }
             }
         }
     }
-    let try_group = |body: &mut Block, bounds: &[LoopCandidate], extra: &[LoopCandidate]| {
+    let try_group = |bounds: &[LoopCandidate], extra: &[LoopCandidate]| {
         let mut probe = m_base.clone();
         let Item::Fn(f) = &mut probe.items[fn_idx] else {
             unreachable!()
         };
-        f.body.clone_from(body);
-        for (index, expr, _) in bounds.iter().chain(extra) {
+        let group = bounds.iter().chain(extra);
+        for (index, expr, _) in group.clone() {
             let Stmt::While { invariants, .. } = &mut f.body.stmts[*index] else {
                 unreachable!()
             };
             invariants.push(expr.clone());
         }
         if fn_status(&probe, fn_name) != VerifyStatus::Proven || check_module(&probe).has_errors() {
-            return Vec::new();
+            return None;
         }
         let Item::Fn(f) = &probe.items[fn_idx] else {
             unreachable!()
         };
         let verified = f.body.clone();
-        if !extra.is_empty() && !proves_progress(probe, fn_idx, extra) {
-            return Vec::new();
+        if !proves_progress(probe, fn_idx, group.clone().map(|c| c.0)) {
+            return None;
         }
-        *body = verified;
-        bounds
-            .iter()
-            .chain(extra)
+        let found = group
             .map(|(_, _, text)| InferredClause {
                 fn_name: fn_name.to_string(),
                 kind: "invariant".into(),
                 clause: text.clone(),
                 z3_proven: true,
             })
-            .collect()
+            .collect();
+        Some((verified, found))
     };
-    // A later loop can require the first loop's exit fact, so neither bound
-    // alone necessarily proves the function. Keep the single-loop fallback.
-    if candidates.is_empty() {
-        return vec![];
-    }
-    let found = try_group(blk, &candidates, &[]);
-    if !found.is_empty() {
-        return found;
+    // Try coupled facts first. Some postconditions hold only on exit, so a
+    // failed group need not disqualify every relation in it.
+    let mut groups: Vec<(&[LoopCandidate], &[LoopCandidate])> = Vec::new();
+    if !candidates.is_empty() {
+        groups.push((&candidates, &[]));
     }
     if !relations.is_empty() {
-        let joint = try_group(blk, &candidates, &relations);
-        if !joint.is_empty() {
-            return joint;
+        groups.push((&candidates, &relations));
+        if relations.len() > 1 {
+            for one in relations.chunks(1) {
+                groups.push((&candidates, one));
+            }
         }
     }
-    if candidates.len() == 1 {
-        return vec![];
+    if candidates.len() > 1 {
+        for one in candidates.chunks(1).take(MAX_LOOP_GROUPS - groups.len()) {
+            groups.push((one, &[]));
+        }
     }
-    candidates
-        .chunks(1)
-        .flat_map(|group| try_group(blk, group, &[]))
-        .collect()
+    for (bounds, extra) in groups {
+        if let Some((verified, found)) = try_group(bounds, extra) {
+            *blk = verified;
+            return found;
+        }
+    }
+    vec![]
 }
 
 /// Automatically infer and Z3-prove missing `requires`, `ensures`, `decreases`, and `invariant`
@@ -1446,7 +1484,7 @@ fn infer_clauses(
             }
         }
 
-        // 4. Loop invariants on top-level `while` loops without invariants
+        // 4. Complete top-level loop invariants without replacing existing clauses.
         let mut body_clone = match &m.items[idx] {
             Item::Fn(f) => f.body.clone(),
             _ => continue,

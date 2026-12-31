@@ -113,11 +113,98 @@ fn invalid_record_strides_and_overflow_publish_no_partial_result() {
             .replace("pos += 8", "pos += 0")
             .replace("i += 1", "i += 0"),
         OFFSETS.replace("count <= (U64.MAX - start) / 8", "count <= 1000"),
-        OFFSETS.replace("i < count", "i < count invariant { i <= count }"),
+        OFFSETS.replace("i < count", "i < count invariant { i < count }"),
     ] {
         let result = infer_specs_source(&source).unwrap();
         assert_eq!(result.proven_after, 0, "{source}");
         assert!(result.inferred.is_empty(), "{result:?}");
         assert_eq!(result.annotated_source, source);
     }
+}
+
+fn with_bound(source: &str) -> String {
+    source.replace("i < count {", "i < count invariant { i <= count } {")
+}
+
+// The end of the last record equals the end of the scan. This expression
+// cannot be evaluated at loop entry, when there is no previous record.
+fn with_exit_equalities(n: usize) -> String {
+    let mut posts = String::new();
+    for k in 1..=n {
+        posts.push_str(&format!("end == start + (count - {k}) * 8 + {}, ", k * 8));
+    }
+    posts.push_str("end == start + count * 8");
+    OFFSETS
+        .replace("count <= (", "count >= 8, count <= (")
+        .replace("end == start + count * 8", &posts)
+}
+
+#[test]
+fn supplement_handwritten_invariants_and_keep_every_postcondition() {
+    let pair = with_exit_equalities(1);
+    let annotated = with_bound(&pair).replace(
+        "invariant { i <= count }",
+        "invariant { i <= count } // caller supplied\n        decreases { count - i }",
+    );
+    for source in [with_bound(OFFSETS), pair, annotated] {
+        let report = infer_specs_source(&source).unwrap();
+        assert_eq!((report.proven_before, report.proven_after), (0, 1));
+        let text = &report.annotated_source;
+        let prefix = source.split_once(" {\n        pos +=").unwrap().0;
+        assert!(text.starts_with(prefix), "{text}");
+        assert_eq!(text.matches("i <= count").count(), 1);
+        assert_eq!(
+            text.matches("decreases").count(),
+            source.matches("decreases").count()
+        );
+        let added: Vec<_> = report.inferred.iter().map(|c| c.clause.as_str()).collect();
+        assert_eq!(
+            added.len(),
+            if source.contains("invariant") { 1 } else { 2 }
+        );
+        assert_eq!(added.last(), Some(&"pos == (start + (i * 8))"));
+        let checked = analyze_source(text).unwrap();
+        assert!(!checked.tier0.has_errors());
+        assert_eq!(checked.tier1[0].status, VerifyStatus::Proven);
+        let again = infer_specs_source(text).unwrap();
+        assert!(again.inferred.is_empty());
+        assert_eq!(again.annotated_source, *text);
+    }
+}
+
+#[test]
+fn screening_cannot_discard_a_false_postcondition_or_accept_a_stalled_loop() {
+    let source = with_bound(&with_exit_equalities(1));
+    for bad in [
+        source.replace("* 8 + 8,", "* 8 + 7,"),
+        source.replace("pos += 8", "pos += 7"),
+        source
+            .replace("pos += 8", "pos += 0")
+            .replace("i += 1", "i += 0"),
+        source.replace("count <= (U64.MAX - start) / 8", "count <= 1000"),
+        source.replace("i <= count }", "i <= count } decreases { i }"),
+    ] {
+        let result = infer_specs_source(&bad).unwrap();
+        assert_eq!(result.proven_after, 0, "{bad}");
+        assert!(result.inferred.is_empty());
+        assert_eq!(result.annotated_source, bad);
+    }
+}
+
+#[test]
+fn the_eighth_relation_is_tried_but_the_ninth_is_out_of_budget() {
+    let last = infer_specs_source(&with_exit_equalities(7)).unwrap();
+    assert_eq!(last.proven_after, 1);
+    let source = with_exit_equalities(8);
+    let skipped = infer_specs_source(&source).unwrap();
+    assert!(skipped.inferred.is_empty());
+    assert_eq!(skipped.annotated_source, source);
+    let manual = source.replace(
+        "i < count {",
+        "i < count invariant { i <= count, pos == start + i * 8 } {",
+    );
+    assert_eq!(
+        analyze_source(&manual).unwrap().tier1[0].status,
+        VerifyStatus::Proven
+    );
 }
