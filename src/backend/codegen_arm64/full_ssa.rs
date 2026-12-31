@@ -188,6 +188,7 @@ impl Arm64Emitter {
 
         let mut fp_cache: Vec<(ValueId, u32)> = Vec::with_capacity(6);
 
+        let mut forwarded: Vec<_> = (0..ssa.blocks.len()).collect();
         let order = emission_order(ssa);
         for (pos, &id) in order.iter().enumerate() {
             let bb = &ssa.blocks[id];
@@ -342,11 +343,24 @@ impl Arm64Emitter {
                     fused_cmp,
                     &mut branch_patches,
                 )?;
+                // A phi edge can become a bare jump after register coalescing.
+                // Keep its code for fallthrough but bypass it on direct branches.
+                if let Some(&(site, to, BranchPatchKind::Uncond)) = branch_patches.last() {
+                    if site == block_starts[id] {
+                        forwarded[id] = to;
+                    }
+                }
             }
         }
 
         for (site, tgt_bb, kind) in branch_patches {
-            let tgt = block_starts[tgt_bb];
+            let direct = block_starts[forwarded[tgt_bb]];
+            // Keep the original hop if the short conditional encoding may not fit.
+            let tgt = if site.abs_diff(direct) < (1 << 18) {
+                direct
+            } else {
+                block_starts[tgt_bb]
+            };
             self.words[site] = match kind {
                 BranchPatchKind::Uncond => checked_enc_b(site, tgt)?,
                 BranchPatchKind::Cbz(reg) => checked_enc_cbz(reg, site, tgt)?,
