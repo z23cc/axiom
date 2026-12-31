@@ -733,6 +733,9 @@ fn check_fn(fi: u64)
         refuse_name(name, "", " is defined twice");
     }
     let mut cur = Fns[fi].uses_head;
+    if cur != 0 && LoadedMods[Fns[fi].module_id].is_pure {
+        refuse_name(name, "a pure module cannot have effects, but ", " declares non-empty `uses`");
+    }
     while cur != 0 {
         let name = ListItems[cur].node_id;
         if table_lookup(name) == 0 && !tok_is(name, "Io") && !tok_is(name, "Out") && !tok_is(name, "Console") {

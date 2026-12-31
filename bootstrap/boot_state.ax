@@ -59,6 +59,7 @@ table LoadedMods {
     name_len: u64,
     start: u64,
     head: u64,
+    is_pure: bool,
 }
 
 table Tokens {
@@ -93,6 +94,7 @@ table Params {
 
 table Fns {
     name_tok: u64,
+    module_id: u64,
     param_head: u64,
     param_count: u64,
     body: u64,

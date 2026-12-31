@@ -518,7 +518,7 @@ fn parse_uses() -> u64
     head
 }
 
-fn parse_fn(self_ty: u64, impl_id: u64)
+fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Io, Out, Console }
 {
     let first_node = AstNodes.len();
@@ -560,7 +560,7 @@ fn parse_fn(self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block();
-    let _f = Fns.insert(name, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len(), 0);
+    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, first_node, AstNodes.len(), 0);
 }
 
 fn parse_trait()
@@ -589,7 +589,7 @@ fn parse_trait()
     let _rb = bump();
 }
 
-fn parse_impl()
+fn parse_impl(mi: u64)
     uses { State, LoadedMods, Tokens, Types, AstNodes, ListItems, Params, Fns, Impls, Io, Out, Console }
 {
     let _ik = bump();
@@ -600,12 +600,12 @@ fn parse_impl()
     let _n = new_node(31, trait_tok, 0, 0, 0);
     let _lb = expect(32, "`{`");
     while peek_k() != 33 {
-        parse_fn(ty, Impls.len());
+        parse_fn(mi, ty, Impls.len());
     }
     let _rb = bump();
 }
 
-fn parse_module_head()
+fn parse_module_head() -> u64
     uses { State, LoadedMods, Tokens, Io, Out, Console }
 {
     let tok = bump();
@@ -616,12 +616,16 @@ fn parse_module_head()
     if mi == LoadedMods.len() {
         refuse(tok, "a file has one `module`, at its start");
     }
+    if LoadedMods[mi].is_pure {
+        let _mk = expect(1, "`module`");
+    }
     let _mn = expect(20, "the name of the module");
     let _ms = eat(36);
     while eat(11) {
         let _in = expect(20, "the name of a module");
         let _is = eat(36);
     }
+    mi
 }
 
 fn parse_all()
@@ -639,18 +643,19 @@ fn parse_all()
     let _n0 = new_node(0, 0, 0, 0, 0);
     let _l0 = ListItems.insert(0, 0);
     let _p0 = Params.insert(0, 0, 0);
+    let mut mi: u64 = 0;
     while peek_k() != 99 {
         let k = peek_k();
-        if k == 1 {
-            parse_module_head();
+        if k == 1 || (k == 20 && tok_is(State[0].pos, "pure")) {
+            mi = parse_module_head();
         } else if k == 2 {
-            parse_fn(0, 0);
+            parse_fn(mi, 0, 0);
         } else if k == 12 {
             parse_table();
         } else if k == 16 {
             parse_trait();
         } else if k == 17 {
-            parse_impl();
+            parse_impl(mi);
         } else if k == 11 {
             refuse(State[0].pos, "an `import` comes before the items of a module");
         } else {
