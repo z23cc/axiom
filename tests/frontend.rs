@@ -184,3 +184,20 @@ fn main() -> u64 {
     assert_eq!(diagnostics.len(), 1, "{report}");
     assert_eq!(diagnostics[0]["code"], "PATTERN_SHADOW");
 }
+
+#[test]
+fn independent_interpolations_keep_distinct_pattern_diagnostics() {
+    let source = r#"module m
+fn f(n: u64) -> str { f"文\n{{ok}} {match 1 { n => n }} {match 2 { n => n }}" }"#;
+    let report = check(source, 2);
+    let errors = report["tier0_diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{report}");
+    for (error, (byte, _)) in errors.iter().zip(source.match_indices("n =>")) {
+        assert_eq!(error["code"], "PATTERN_SHADOW");
+        assert_eq!(error["line"], 2);
+        assert_eq!(
+            error["col"],
+            source[..byte].rsplit('\n').next().unwrap().chars().count() + 1
+        );
+    }
+}

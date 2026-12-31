@@ -984,6 +984,7 @@ impl Parser {
                     parts.push(FormatPart::Lit(std::mem::take(&mut cur)));
                 }
                 i += 1;
+                let first = i;
                 let mut expr_src = String::new();
                 let mut depth = 1usize;
                 while i < chars.len() && depth > 0 {
@@ -1000,20 +1001,30 @@ impl Parser {
                     }
                     i += 1;
                 }
+                let positions = &self.format_positions[&span.start];
                 if depth != 0 {
                     return Err(ParseError {
                         message: "unterminated '{...}' inside format string".into(),
-                        span,
+                        span: positions[first - 1],
                     });
                 }
-                // The spans in the hole count from its start.
-                let here = |e: ParseError| ParseError { span, ..e };
-                let mut inner = Parser::new(&expr_src).map_err(here)?;
+                // Inner tokens use UTF-8 byte offsets, while escapes and Unicode
+                // each occupy one decoded character. EOF points at the closing brace.
+                let offsets: Vec<_> = expr_src.char_indices().map(|(n, _)| n).collect();
+                let at = |byte| positions[first + offsets.partition_point(|&n| n < byte)];
+                let mut inner = Parser::new_at(&expr_src, |local| {
+                    let start = at(local.start);
+                    Span {
+                        // A zero-width EOF still has a visible delimiter in the source.
+                        end: at(local.end).start.max(start.end),
+                        ..start
+                    }
+                })?;
                 inner.original_name = self.original_name;
                 inner.depth = self.depth;
                 inner.next_made_up = self.next_made_up;
-                let e = inner.parse_expr().map_err(here)?;
-                inner.expect_end().map_err(here)?;
+                let e = inner.parse_expr()?;
+                inner.expect_end()?;
                 self.next_made_up = inner.next_made_up;
                 self.height = self.height.max(inner.height);
                 parts.push(FormatPart::Expr(e));

@@ -92,17 +92,17 @@ fn a_comment_has_an_end() {
 }
 
 #[test]
-fn an_error_in_a_hole_is_at_the_string() {
+fn an_error_in_a_hole_points_to_the_failing_token() {
     for (hole, message) in [
-        ("1 + ", "unexpected token Eof"),
-        ("1 2", "unexpected trailing token Int(2)"),
-        ("(1", "expected ')'"),
-        ("1 € 2", "unexpected character '€'"),
-        ("Str.len(\\\"a\\\\qb\\\")", "unknown escape `\\q`"),
-        ("f\\\"{1 + }\\\"", "unexpected token Eof"),
+        ("1 + §", "unexpected token Eof"),
+        ("1 §2", "unexpected trailing token Int(2)"),
+        ("(1§", "expected ')'"),
+        ("1 §€ 2", "unexpected character '€'"),
+        ("Str.len(\\\"a§\\\\qb\\\")", "unknown escape `\\q`"),
+        ("f\\\"{1 + §}\\\"", "unexpected token Eof"),
     ] {
         refused(
-            &format!("module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f§\"é\\n {{1}} {{{hole}}}\") }}"),
+            &format!("module m\nfn main() -> u64 {{\n let a = f\"é {{1}}\";\n Str.len(f\"é\\n {{1}} {{{hole}}}\") }}"),
             message,
         );
     }
@@ -657,4 +657,28 @@ fn a_shift_after_a_comparison_stays_a_shift() {
         ),
         42,
     );
+}
+
+#[test]
+fn interpolation_errors_point_into_the_original_source() {
+    for marked in [
+        r#"f"文\n{1 + §}""#,
+        r#"f"{{x}} {1} {§#}""#,
+        r#"f"{f\"inner {1 + §}\"}""#,
+        r#"f"first
+second {1 + §)}""#,
+        r#"f"abc §{1""#,
+    ] {
+        let source = marked.replace('§', "");
+        let start = marked.find('§').unwrap();
+        let span = parse_expr_str(&source).unwrap_err().span;
+        let before = &source[..start];
+        assert_eq!((span.start, span.end), (start, start + 1), "{marked}");
+        assert_eq!(span.line, before.lines().count(), "{marked}");
+        assert_eq!(
+            span.col,
+            before.rsplit('\n').next().unwrap().chars().count() + 1,
+            "{marked}"
+        );
+    }
 }

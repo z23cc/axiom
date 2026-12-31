@@ -78,6 +78,8 @@ pub(crate) fn pass_thread() -> std::thread::Builder {
 }
 
 struct Parser {
+    /// Original source positions indexed by decoded character, including the closing quote.
+    format_positions: BTreeMap<usize, Vec<Span>>,
     tokens: Vec<Token>,
     original_name: fn(&str) -> &str,
     pos: usize,
@@ -129,13 +131,56 @@ impl DistinctNames {
 
 impl Parser {
     fn new(src: &str) -> Result<Self, ParseError> {
-        let tokens = tokenize(src).map_err(|e| ParseError {
+        Self::new_at(src, |span| span)
+    }
+
+    fn new_at(src: &str, locate: impl Fn(Span) -> Span) -> Result<Self, ParseError> {
+        let mut tokens = tokenize(src).map_err(|e| ParseError {
             message: e.message,
-            span: e.span,
+            span: locate(e.span),
         })?;
+        let mut format_positions = BTreeMap::new();
+        let mut prefix = None;
+        for token in &mut tokens {
+            let local = token.span;
+            token.span = locate(local);
+            if let TokenKind::Str(text) = &token.kind {
+                if prefix == Some(local.start) && text.contains('{') {
+                    let mut positions = Vec::new();
+                    let mut line = local.line;
+                    let mut col = local.col + 1;
+                    let mut chars = src[local.start + 1..local.end].char_indices();
+                    while let Some((offset, ch)) = chars.next() {
+                        let start = local.start + 1 + offset;
+                        let mut end = start + ch.len_utf8();
+                        if ch == '\\' {
+                            // The lexer already validated the two-character escape.
+                            chars.next();
+                            end += 1;
+                        }
+                        positions.push(locate(Span {
+                            line,
+                            col,
+                            start,
+                            end,
+                        }));
+                        if ch == '\n' {
+                            line += 1;
+                            col = 1;
+                        } else {
+                            col += 1 + usize::from(ch == '\\');
+                        }
+                    }
+                    format_positions.insert(token.span.start, positions);
+                }
+            }
+            prefix =
+                matches!(&token.kind, TokenKind::Ident(name) if name == "f").then_some(local.end);
+        }
         let taken = tokens.iter().filter_map(|t| made_up_number(&t.kind)).max();
         let first_made_up = taken.map_or(0, |n| n + 1);
         Ok(Self {
+            format_positions,
             tokens,
             original_name: |name| name,
             pos: 0,
