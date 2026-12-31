@@ -4,6 +4,7 @@
 use crate::ast::*;
 use crate::opt::drop_pass::{Group, group_untyped};
 use crate::opt::generic_fns::{Env, lookup};
+use crate::opt::operands::method_value_args;
 use crate::verify::expr_ty::{
     DeclaredTypes, base_name, container_method_ty, hides_fn, is_pipeline_method, pipeline_elem_ty,
     vec_elem_ty,
@@ -364,6 +365,7 @@ impl Names<'_> {
                 if !self.is_static_call(receiver, &unique, method) {
                     *receiver = unique;
                 }
+                let args = method_value_args(&self.items.tables, receiver, method, args);
                 let ty = self.vars.get(receiver).cloned().flatten();
                 self.stage_args(ty, method, args);
             }

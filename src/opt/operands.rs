@@ -4,6 +4,29 @@
 //! its left. `InOrder` gives these a variable first, so that they still run before it.
 
 use crate::ast::*;
+use crate::verify::builtins;
+use std::collections::BTreeSet;
+
+/// Table operations take column and kernel names before their evaluated arguments.
+/// Those names are stored as `Expr::Var`, but never refer to local bindings.
+pub(crate) fn method_value_args<'a>(
+    tables: &BTreeSet<String>,
+    receiver: &str,
+    method: &str,
+    args: &'a mut [CallArg],
+) -> &'a mut [CallArg] {
+    if tables.contains(receiver)
+        && let Some(op) = builtins::lookup(builtins::TABLE, method, false)
+    {
+        let names = op
+            .params
+            .iter()
+            .take_while(|p| matches!(**p, "Column" | "GpuFn"))
+            .count();
+        return args.get_mut(names..).unwrap_or_default();
+    }
+    args
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {

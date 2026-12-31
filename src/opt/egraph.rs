@@ -836,7 +836,7 @@ fn optimize_module_inner(m: &mut Module, target: Target) -> OptStats {
     let u64_fns = u64_fns(m);
     for item in &mut m.items {
         if let Item::Fn(f) = item {
-            propagate_copies_and_constants(f, &mut stats);
+            propagate_copies_and_constants(f, &table_names, &mut stats);
             let mut scope = U64Scope::new(f, &u64_fns);
             optimize_block(&mut f.body, gpu_tables, &mut scope, &mut stats);
         }

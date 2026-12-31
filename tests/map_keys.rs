@@ -306,6 +306,45 @@ fn a_row_is_read_with_a_key_of_its_table() {
     }
 }
 
+// Only the interpreter and the LLVM backend have the operations of the GPU.
+const GPU_ENGINES: &[&[&str]] = &[
+    &["run"],
+    &["build", "--target", "native", "-o", "./prog", "--run"],
+];
+
+#[test]
+fn a_table_column_and_a_local_value_can_share_a_name() {
+    let source = "module m
+        table T { n: u64 }
+        fn main() -> u64 uses { T, Gpu } {
+            let n = 7;
+            let k = T.insert(n);
+            T.map_gpu(n, n, 0);
+            T.sum(n)
+        }";
+    engines::runs(source, GPU_ENGINES, "49");
+}
+
+#[test]
+fn table_operations_keep_both_columns_when_a_local_is_renamed() {
+    let source = "module m
+        table T { a: u64, b: u64 }
+        @gpu fn combine(x: u64, y: u64) -> u64 { x * 10 + y }
+        fn main() -> u64 uses { T, Gpu } {
+            let a = 2;
+            let b = 3;
+            let k = T.insert(a, b);
+            if a == 2 {
+                let b = 5;
+                T.add_all(b, b);
+            }
+            T.gpu_apply2(a, b, combine);
+            T.gpu_apply(a, combine, b);
+            T.map_reduce_sum_gpu(a, a, b)
+        }";
+    engines::runs(source, GPU_ENGINES, "569");
+}
+
 #[test]
 fn a_table_works_with_values_of_its_columns() {
     let items = format!(
@@ -334,7 +373,7 @@ fn a_table_works_with_values_of_its_columns() {
             1,
         ),
         (
-            "U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"b\"); U.add_all(n, 2); U.sum(n)",
+            "U.clear(); let a = U.insert(5, \"a\"); let b = U.insert(6, \"b\"); let n = 2; U.add_all(n, n); U.sum(n)",
             15,
         ),
         (
@@ -353,7 +392,6 @@ fn a_table_works_with_values_of_its_columns() {
     let source = engines::all_cases(&items, "U, V", &columns);
     engines::runs(&source, engines::ALL, "8");
 
-    // Only the interpreter and the LLVM backend have the operations of the GPU.
     let gpu = [
         (
             "U.clear(); let a = U.insert(5, \"a\"); U.gpu_apply(n, one); U.gpu_apply(n, two, 3); U.sum(n)",
@@ -369,8 +407,7 @@ fn a_table_works_with_values_of_its_columns() {
         ),
     ];
     let source = engines::all_cases(&items, "U, V, Gpu", &gpu);
-    let llvm: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
-    engines::runs(&source, &[&["run"], llvm], "3");
+    engines::runs(&source, GPU_ENGINES, "3");
 }
 
 #[test]

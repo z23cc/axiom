@@ -1,13 +1,24 @@
 //! AST copy/constant propagation, pure dead-let elimination, and recursion counters.
 
 use super::*;
+use crate::opt::operands::method_value_args;
 use std::borrow::Cow;
 
 // ============================================================================
 // AST COPY / CONSTANT PROPAGATION + PURE DEAD-LET ELIMINATION
 // ============================================================================
 
-pub(super) fn propagate_copies_and_constants(f: &mut FnDef, stats: &mut OptStats) {
+#[derive(Clone)]
+struct PropagationEnv<'a> {
+    tables: &'a BTreeSet<String>,
+    values: HashMap<String, Expr>,
+}
+
+pub(super) fn propagate_copies_and_constants(
+    f: &mut FnDef,
+    tables: &BTreeSet<String>,
+    stats: &mut OptStats,
+) {
     if f.body.stmts.is_empty() {
         return;
     }
@@ -34,7 +45,10 @@ pub(super) fn propagate_copies_and_constants(f: &mut FnDef, stats: &mut OptStats
         &mutated,
         &decl_counts,
         &scalar_vars,
-        &HashMap::new(),
+        &PropagationEnv {
+            tables,
+            values: HashMap::new(),
+        },
         stats,
     );
 }
@@ -254,7 +268,7 @@ fn propagate_block(
     mutated: &BTreeSet<String>,
     decl_counts: &HashMap<String, usize>,
     scalar_vars: &BTreeSet<String>,
-    env: &HashMap<String, Expr>,
+    env: &PropagationEnv<'_>,
     stats: &mut OptStats,
 ) {
     let mut local_env = Cow::Borrowed(env);
@@ -275,7 +289,10 @@ fn propagate_block(
                     && decl_counts.get(name).copied().unwrap_or(0) == 1
                     && is_propagatable_rhs(ty.as_ref(), value, mutated, decl_counts, scalar_vars)
                 {
-                    local_env.to_mut().insert(name.clone(), value.clone());
+                    local_env
+                        .to_mut()
+                        .values
+                        .insert(name.clone(), value.clone());
                 }
             }
             Stmt::Assign { target, value, .. } => {
@@ -390,13 +407,13 @@ fn propagate_block(
     }
 }
 
-fn substitute_propagated_expr(e: &mut Expr, env: &HashMap<String, Expr>, stats: &mut OptStats) {
-    if env.is_empty() {
+fn substitute_propagated_expr(e: &mut Expr, env: &PropagationEnv<'_>, stats: &mut OptStats) {
+    if env.values.is_empty() {
         return;
     }
     match e {
         Expr::Var(n, _) => {
-            if let Some(rep) = env.get(n) {
+            if let Some(rep) = env.values.get(n) {
                 *e = rep.clone();
                 stats.copies_propagated += 1;
             }
@@ -410,20 +427,19 @@ fn substitute_propagated_expr(e: &mut Expr, env: &HashMap<String, Expr>, stats: 
         | Expr::Sanitize { expr, .. }
         | Expr::Try { expr, .. } => substitute_propagated_expr(expr, env, stats),
         Expr::TableIndex { key, .. } => substitute_propagated_expr(key, env, stats),
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            for a in args {
-                if a.mode == ParamMode::Read {
-                    substitute_propagated_expr(&mut a.expr, env, stats);
-                }
-            }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let args = method_value_args(env.tables, receiver, method, args);
+            substitute_args(args, env, stats);
         }
+        Expr::Call { args, .. } => substitute_args(args, env, stats),
         Expr::MethodCallExpr { receiver, args, .. } => {
             substitute_propagated_expr(receiver, env, stats);
-            for a in args {
-                if a.mode == ParamMode::Read {
-                    substitute_propagated_expr(&mut a.expr, env, stats);
-                }
-            }
+            substitute_args(args, env, stats);
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, v) in fields {
@@ -443,6 +459,14 @@ fn substitute_propagated_expr(e: &mut Expr, env: &HashMap<String, Expr>, stats: 
             }
         }
         _ => {}
+    }
+}
+
+fn substitute_args(args: &mut [CallArg], env: &PropagationEnv<'_>, stats: &mut OptStats) {
+    for a in args {
+        if a.mode == ParamMode::Read {
+            substitute_propagated_expr(&mut a.expr, env, stats);
+        }
     }
 }
 
