@@ -978,7 +978,13 @@ fn no_process_of_a_request_outlives_it_or_its_server() {
     thread::sleep(Duration::from_secs(1));
     let ps = Command::new("ps").args(["-Aww", "-o", "pid,args"]).output();
     let processes = String::from_utf8_lossy(&ps.unwrap().stdout).into_owned();
-    assert!(processes.contains("servers"), "{processes}");
+    let own_pid = std::process::id().to_string();
+    assert!(
+        processes
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(own_pid.as_str())),
+        "ps did not list the test process {own_pid}"
+    );
     let left = processes
         .lines()
         .filter(|line| wanted.iter().any(|name| line.contains(name)));
