@@ -15,12 +15,17 @@ use crate::verify::expr_ty::{DeclaredTypes, VarTy};
 /// The parameters and the body of a closure, and where it stands.
 pub(super) type ClosureParts<'c> = (&'c [String], &'c mut Expr, Span);
 
-/// The variables that the closure with these `params` and this `body` uses.
+/// The names that the closure with these `params` and this `body` uses. What it calls can be a
+/// variable that holds one of several closures.
 pub(super) fn free_vars(params: &[String], body: &Expr) -> BTreeSet<String> {
     let bound = params.iter().cloned().collect();
     let mut used = BTreeSet::new();
     collect_free_vars_expr(body, &bound, &mut used);
-    used
+    let plain = |name: String| match name.strip_prefix("fn:") {
+        Some(callee) => callee.to_string(),
+        None => name,
+    };
+    used.into_iter().map(plain).collect()
 }
 
 /// The last statement of a block that changes each variable, for a block that makes closures. The

@@ -836,6 +836,67 @@ fn a_call_through_a_closure_parameter_cannot_fall_back_to_a_global_function() {
     refused(source, "UNKNOWN_FUNCTION");
 }
 
+/// Only the interpreter has a value for a variable that holds one of several closures.
+#[test]
+fn an_arm_and_a_closure_reach_a_closure_value_around_them() {
+    let one_of = "let g = if n > 2 { || n } else { || 0 };";
+    for body in [
+        "handle Ask.get(1) with Ask { get(k) => g() }",
+        "handle ask() with Ask { get(k) => g() }",
+        "handle Ask.get(1) with Ask { get(k) => if k == 1 { g() } else { 3 } }",
+        "handle Ask.get(1) with Ask { get(k) => if k == 1 { let h = g; h() } else { 3 } }",
+        "let h = g; handle Ask.get(1) with Ask { get(k) => h() }",
+        "let q = |x| g() + x; handle Ask.get(1) with Ask { get(k) => q(0) }",
+        "let q = || handle Ask.get(1) with Ask { get(k) => g() }; q()",
+        "handle Ask.get(1) with Ask { get(k) => handle Ask.get(1) with Ask { get(j) => g() } }",
+        "handle Ask.get(1) with Ask {
+             get(k) => if k == 1 { let v = [1]; let w = v.map(|x| g()); w.get(0) } else { 3 }
+         }",
+        "let mut t = 0;
+         for i in 0..2 { t += handle Ask.get(1) with Ask { get(k) => g() }; }
+         t - n",
+        "ap(|x| g() + x - 1)",
+        "let m = match n { 5 => || n, _ => || 0 };
+         handle Ask.get(1) with Ask { get(k) => m() }",
+        "let v = [|| n]; let first = v.get(0);
+         handle Ask.get(1) with Ask { get(k) => first() }",
+    ] {
+        let source = format!(
+            "module m
+             effect Ask {{ fn get(k: u64) -> u64; }}
+             fn ap(f: fn(u64) -> u64) -> u64 {{ f(1) }}
+             fn ask() -> u64 uses {{ Ask }} {{ Ask.get(1) }}
+             fn f(n: u64) -> u64 {{ {one_of} {body} }}
+             fn main() -> u64 {{ f(5) }}"
+        );
+        runs(&source, &[ENGINES[0]], "5");
+    }
+}
+
+#[test]
+fn an_arm_that_calls_a_closure_value_drops_what_it_makes_once() {
+    let source = r#"module m
+        effect Ask { fn get(k: u64) -> u64; }
+        struct R { id: u64 }
+        impl Drop for R { fn drop(self) uses { Console } { Console.print("drop", self.id); } }
+        fn f(n: u64) -> u64 uses { Console } {
+            let r = new R { id: 1 };
+            let g = if n > 2 { |x| r.id + x } else { |x| x };
+            let s = handle Ask.get(3) + Ask.get(4) with Ask {
+                get(k) => if k > 0 { let made = new R { id: g(k) }; made.id } else { 0 }
+            };
+            Console.print("sum", s); s
+        }
+        fn main() -> u64 uses { Console } { f(5) }"#;
+    let (out, _) = support::workspace(source, &[], ENGINES[0], 0);
+    let said = out.lines().filter(|line| !line.starts_with('['));
+    assert_eq!(
+        said.collect::<Vec<_>>(),
+        ["drop 4", "drop 5", "sum 9", "drop 1"],
+        "{out}"
+    );
+}
+
 #[test]
 fn a_local_closure_cannot_be_called_as_a_builtin() {
     for body in [
