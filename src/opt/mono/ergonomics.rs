@@ -1892,6 +1892,7 @@ fn lower_ergo_block(
     }
     if let Some(tail) = &mut blk.tail {
         let mut hoist = Vec::new();
+        let span = tail.span();
         lower_ergo_expr(
             tail,
             table_names,
@@ -1901,6 +1902,10 @@ fn lower_ergo_block(
             counter,
             stats,
         );
+        // In a `parallel` block they are one branch.
+        for made in &mut hoist {
+            *made.span_mut() = span;
+        }
         out.extend(hoist);
     }
     blk.stmts = out;

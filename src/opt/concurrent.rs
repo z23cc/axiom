@@ -418,12 +418,15 @@ impl MutatedVars for Changed<'_> {
 pub(crate) struct Branch {
     /// With their position in the block.
     stmts: Vec<(usize, Stmt)>,
+    /// The spans of the statements. All that the passes make from one statement of the program has
+    /// its span, like the `__retain` of a channel and the start of the task that drops it.
+    places: BTreeSet<(usize, usize, usize, usize)>,
     pub(crate) uses: BTreeSet<String>,
     pub(crate) sets: BTreeSet<String>,
 }
 
 impl Branch {
-    fn of(position: usize, stmt: Stmt, is_channel: &dyn Fn(&str) -> bool) -> Self {
+    fn of(position: usize, mut stmt: Stmt, is_channel: &dyn Fn(&str) -> bool) -> Self {
         let (mut bound, mut uses) = (BTreeSet::new(), BTreeSet::new());
         collect_free_vars_stmt(&stmt, &mut bound, &mut uses);
         let mut changed = Changed {
@@ -434,17 +437,24 @@ impl Branch {
         let mut sets: BTreeSet<String> = changed.names.intersection(&uses).cloned().collect();
         sets.extend(bound.iter().cloned());
         uses.extend(bound);
-        let stmts = vec![(position, stmt)];
-        Self { stmts, uses, sets }
+        Self {
+            places: BTreeSet::from([stmt.span_mut().place()]),
+            stmts: vec![(position, stmt)],
+            uses,
+            sets,
+        }
     }
 
     fn depends_on(&self, other: &Self) -> bool {
-        !self.uses.is_disjoint(&other.sets) || !self.sets.is_disjoint(&other.uses)
+        !self.uses.is_disjoint(&other.sets)
+            || !self.sets.is_disjoint(&other.uses)
+            || !self.places.is_disjoint(&other.places)
     }
 
     fn join(&mut self, other: Self) {
         self.stmts.extend(other.stmts);
         self.stmts.sort_by_key(|(position, _)| *position);
+        self.places.extend(other.places);
         self.uses.extend(other.uses);
         self.sets.extend(other.sets);
     }
@@ -780,5 +790,52 @@ pub(crate) fn collect_free_vars_expr(
         | Expr::StrLit(..)
         | Expr::UnitLit(_)
         | Expr::Hole { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The number of branches of `parallel { code }` after all passes.
+    fn branches(code: &str) -> usize {
+        let source = format!(
+            "module m
+             struct P {{ x: u64, y: u64 }}
+             fn eat(take v: Vec<u64>, c: Channel<u64>) {{ c.send(v.len()); }}
+             fn main() {{
+                 let c = Channel<u64>.new(); let d = Channel<u64>.new();
+                 let v = [1, 2]; let mut rows = [P {{ x: 1, y: 2 }}];
+                 parallel {{ {code} }}
+             }}"
+        );
+        let mut module = crate::parser::parse_module(&source).unwrap();
+        crate::opt::mono::specialize_module(&mut module);
+        let main = module.items.iter().find_map(|item| match item {
+            Item::Fn(f) if f.name == "main" => Some(&f.body),
+            _ => None,
+        });
+        let body = main.unwrap().stmts.iter().find_map(|stmt| match stmt {
+            Stmt::Parallel { body, .. } => Some(body),
+            _ => None,
+        });
+        Branch::all(body.unwrap(), &|name| matches!(name, "c" | "d")).len()
+    }
+
+    #[test]
+    fn what_the_passes_make_of_one_statement_stays_in_one_branch() {
+        for (code, count) in [
+            ("spawn { c.send(7); }", 1),
+            ("spawn { c.send(7); d.send(8); }", 1),
+            ("spawn { eat(take v, c); }", 1),
+            ("let k = c.len(); spawn { c.send(k); }", 1),
+            ("spawn { c.send(7); } spawn { d.send(8); } d.send(9);", 3),
+            ("rows.push(P { x: c.recv(), y: c.recv() });", 1),
+            ("rows.push(P { x: c.recv(), y: c.recv() })", 1),
+            ("rows[0] = P { x: c.recv(), y: c.recv() }; d.send(9);", 2),
+            ("let r = [P { x: c.recv(), y: c.recv() }]; d.send(9);", 2),
+        ] {
+            assert_eq!(branches(code), count, "{code}");
+        }
     }
 }

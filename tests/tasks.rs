@@ -1333,6 +1333,42 @@ fn a_parallel_block_runs_often_and_deep() {
         ALL,
         "9",
     );
+    // The task gets its share of the channel before it can drop it.
+    runs(
+        "module m
+         fn main() -> u64 {
+             let mut s = 0;
+             for i in 0..500 {
+                 let c = Channel<u64>.new();
+                 parallel { spawn { c.send(i); } }
+                 s += c.recv();
+             }
+             s
+         }",
+        ALL,
+        "124750",
+    );
+    // The fields of a struct get their values in order.
+    runs(
+        "module m
+         struct P { x: u64, y: u64 }
+         fn late(c: Channel<u64>) -> u64 {
+             let mut h = c.len();
+             for i in 0..3000 { h = (h ^ i) *% 6364136223846793005; }
+             if h == 1 { 0 } else { c.recv() }
+         }
+         fn main() -> u64 {
+             let c = Channel<u64>.new(); let mut v = Vec<P>.new(); let mut s = 0;
+             for i in 0..50 {
+                 c.send(1); c.send(2);
+                 parallel { v.push(P { x: late(c), y: c.recv() }); }
+                 s += v[i].x * 10 + v[i].y;
+             }
+             s
+         }",
+        ALL,
+        "600",
+    );
 }
 
 const DEEP: &str = "module m

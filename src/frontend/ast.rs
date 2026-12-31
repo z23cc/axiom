@@ -1049,6 +1049,28 @@ pub enum Expr {
     },
 }
 
+impl Stmt {
+    pub(crate) fn span_mut(&mut self) -> &mut Span {
+        match self {
+            Stmt::Let { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::Fail { span, .. }
+            | Stmt::If { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::ForRange { span, .. }
+            | Stmt::ForIn { span, .. }
+            | Stmt::ParFor { span, .. }
+            | Stmt::Parallel { span, .. }
+            | Stmt::Spawn { span, .. }
+            | Stmt::Arena { span, .. }
+            | Stmt::Break(span)
+            | Stmt::Continue(span)
+            | Stmt::ExprStmt { span, .. } => span,
+        }
+    }
+}
+
 impl Expr {
     /// The `e` in `taint(e)`, `secret(e)`, `sanitize(e)` and `declassify(e)`. Each of them is the
     /// value `e` itself, with another label in the checker.

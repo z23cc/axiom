@@ -134,14 +134,14 @@ impl Removal<'_> {
                             args,
                             ..
                         },
-                    ..
+                    span,
                 } if only_fills(&method) && self.dead.contains_key(&receiver) => {
                     let float = self.dead[&receiver].1;
                     for arg in args {
                         if !cannot_fault(&arg.expr, float) {
                             *self.next += 1;
                             let name = format!("__ax_soa_fault_{}", self.next);
-                            block.stmts.push(bind(&name, None, arg.expr, arg.span));
+                            block.stmts.push(bind(&name, None, arg.expr, span));
                         }
                     }
                 }

@@ -848,8 +848,13 @@ impl<'p> Lowering<'p> {
         let outside = self.scope.len();
         let mut out = Vec::with_capacity(block.stmts.len());
         let mut reads = Vec::new();
-        for stmt in std::mem::take(&mut block.stmts) {
+        for mut stmt in std::mem::take(&mut block.stmts) {
+            let (span, from) = (*stmt.span_mut(), out.len());
             self.stmt(stmt, &mut out, &mut reads);
+            // In a `parallel` block they are one branch.
+            for made in &mut out[from..] {
+                *made.span_mut() = span;
+            }
         }
         if let Some(value) = &mut block.tail {
             match &tail {
