@@ -9,7 +9,7 @@ use crate::backend::jit_rt::JitError;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
-use crate::codegen_llvm::compile_with_inputs;
+use crate::codegen_llvm::{compile_with_inputs, DebugSources};
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::jit_run_native_input;
 use crate::durable_sqlite::SqliteStore;
@@ -329,8 +329,22 @@ fn dispatch_one(
             }
             let timings = std::env::var_os("AXIOM_BUILD_TIMINGS").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
-            let ws = timed(timings, "workspace", || {
-                input(Sources::disk().load_resolved(path, resolution), path, false)
+            let embed_debug = args.iter().any(|a| a == "--debug");
+            let (ws, debug_sources) = timed(timings, "workspace", || {
+                let loaded = Sources::disk().load_resolved(path, resolution);
+                let debug = loaded
+                    .as_ref()
+                    .ok()
+                    .filter(|_| embed_debug)
+                    .map(|ws| DebugSources {
+                        entry: ws.entry().0.clone(),
+                        modules: ws
+                            .files
+                            .iter()
+                            .map(|(name, (file, _, _))| (name.clone(), file.clone()))
+                            .collect(),
+                    });
+                (input(loaded, path, false), debug)
             });
             let no_cache = args.iter().any(|a| a == "--no-cache");
             let checks = timed(timings, "verify", || {
@@ -413,7 +427,7 @@ fn dispatch_one(
                     .filter(|pair| pair[0] == "--export")
                     .map(|pair| pair[1].clone())
                     .collect();
-                let _objects = adapters.compile(&mut inputs).unwrap_or_else(|e| {
+                let _objects = adapters.compile(false, &mut inputs).unwrap_or_else(|e| {
                     eprintln!("axiom build: {e}");
                     process::exit(2);
                 });
@@ -650,19 +664,20 @@ fn dispatch_one(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
             let emit_ll = args.iter().any(|a| a == "--emit-llvm");
-            let embed_debug = args.iter().any(|a| a == "--debug");
             let run_after = args.iter().any(|a| a == "--run");
 
-            let objects = adapters.compile(&mut inputs).unwrap_or_else(|e| {
-                eprintln!("axiom build: {e}");
-                process::exit(1);
-            });
+            let objects = adapters
+                .compile(embed_debug, &mut inputs)
+                .unwrap_or_else(|e| {
+                    eprintln!("axiom build: {e}");
+                    process::exit(1);
+                });
             let result = compile_with_inputs(
                 &ws.merged,
                 &proven,
                 &out_bin,
                 emit_ll,
-                embed_debug.then_some(path),
+                debug_sources.as_ref(),
                 &inputs,
             );
             drop(objects);
@@ -693,6 +708,9 @@ fn dispatch_one(
                         res.opt_stats.translation_validations_proven,
                         res.metal_kernels.join(", ")
                     );
+                    if embed_debug && cfg!(target_os = "macos") {
+                        println!("  DWARF 5 symbols: {}.dSYM", res.bin_path.display());
+                    }
                     if emit_ll {
                         println!("  LLVM IR written to: {}", res.ll_path.display());
                     }

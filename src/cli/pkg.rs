@@ -152,7 +152,7 @@ pub(super) fn dispatch(path: &Path, args: &[String], json_flag: bool) {
         }
         let plan =
             native::Plan::load(graph, args).unwrap_or_else(|e| fail(json_flag, e.code, &e.message));
-        plan.compile(&mut Vec::new())
+        plan.compile(false, &mut Vec::new())
             .unwrap_or_else(|e| fail(json_flag, "NATIVE_BUILD_FAILED", &e));
         let names = plan.names();
         if json_flag {

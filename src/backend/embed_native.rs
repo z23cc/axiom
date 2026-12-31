@@ -110,7 +110,7 @@ pub(crate) fn build(
                 .arg(script);
         }
         clang.args(inputs);
-        llvm::link_runtime(&mut clang, &source, Some(&ir))?;
+        llvm::link_runtime(&mut clang, &source, Some(&ir), false)?;
         clang.arg("-o").arg(output);
         llvm::run_clang(clang)?;
     }

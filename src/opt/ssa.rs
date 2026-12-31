@@ -44,6 +44,7 @@ pub mod simd;
 
 pub(crate) use affine::{Affine, AffineKernel, AffineReduction, Guard, LaneTest};
 pub(crate) use liveness::LiveRanges;
+pub(crate) use lower::SsaDebug;
 pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop, VecSimdOp};
 
 use cfg_build::*;

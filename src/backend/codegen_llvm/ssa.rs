@@ -398,31 +398,40 @@ impl LlvmCodegen<'_> {
         let (sig, param_regs) = match w.worker_kind {
             Some(SsaWorkerKind::ParFor) => (
                 format!(
-                    "define internal void @{}(i64 %lo, i64 %hi, ptr %ctx) {{\nentry:\n",
-                    w.name
+                    "define internal void @{}(i64 %lo, i64 %hi, ptr %ctx){} {{\nentry:\n",
+                    w.name, self.fn_attrs
                 ),
                 vec!["%lo".to_string(), "%hi".to_string(), "%ctx".to_string()],
             ),
             Some(SsaWorkerKind::ParTask) => (
-                format!("define internal void @{}(ptr %ctx) {{\nentry:\n", w.name),
+                format!(
+                    "define internal void @{}(ptr %ctx){} {{\nentry:\n",
+                    w.name, self.fn_attrs
+                ),
                 vec!["%ctx".to_string()],
             ),
             None => return Err(format!("expected worker_kind on {}", w.name)),
         };
         let mut ir = sig;
-        let body = self.emit_full_ssa_body_with_params(&TypeExpr::Unit, &param_regs, true, w)?;
+        let body =
+            self.emit_full_ssa_body_with_params(&TypeExpr::Unit, &param_regs, true, w, None)?;
         ir.push_str(&body);
         ir.push_str("}\n\n");
         Ok(ir)
     }
 
-    pub(super) fn emit_full_ssa_body(&mut self, f: &FnDef, ssa: &SsaFn) -> Result<String, String> {
+    pub(super) fn emit_full_ssa_body(
+        &mut self,
+        f: &FnDef,
+        ssa: &SsaFn,
+        debug: Option<&mut debug::Function>,
+    ) -> Result<String, String> {
         let param_regs: Vec<String> = f
             .params
             .iter()
             .map(|p| format!("%arg_{}", p.name))
             .collect();
-        self.emit_full_ssa_body_with_params(&f.ret_ty, &param_regs, false, ssa)
+        self.emit_full_ssa_body_with_params(&f.ret_ty, &param_regs, false, ssa, debug)
     }
 
     fn emit_full_ssa_body_with_params(
@@ -431,6 +440,7 @@ impl LlvmCodegen<'_> {
         param_regs: &[String],
         void_ret: bool,
         ssa: &SsaFn,
+        mut debug: Option<&mut debug::Function>,
     ) -> Result<String, String> {
         let mut ir = String::from("  ; SSA full\n");
         let rpo = ssa.compute_rpo();
@@ -445,6 +455,19 @@ impl LlvmCodegen<'_> {
         for &id in &rpo {
             for inst in &ssa.blocks[id].insts {
                 match &inst.op {
+                    SsaOp::ParamPtr(index, _) if debug.is_some() => {
+                        // Keep the caller's address available even after its argument register is reused.
+                        let slot = self.tmp();
+                        writeln!(
+                            ir,
+                            "  {slot} = alloca ptr\n  store ptr {}, ptr {slot}",
+                            param_regs[*index]
+                        )
+                        .unwrap();
+                        if let Some(info) = &mut debug {
+                            info.declare(self, inst, &slot, &mut ir);
+                        }
+                    }
                     SsaOp::Alloca(aty) => {
                         let lty = self.llvm_ty(aty);
                         let dst = self.tmp();
@@ -484,8 +507,6 @@ impl LlvmCodegen<'_> {
                 }
             }
         }
-        writeln!(ir, "  br label %bb{}", ssa.entry).map_err(|e| e.to_string())?;
-
         for &id in &rpo {
             let bb = &ssa.blocks[id];
             let body = bodies.entry(id).or_default();
@@ -500,8 +521,12 @@ impl LlvmCodegen<'_> {
             }
             for inst in &bb.insts {
                 if matches!(inst.op, SsaOp::Alloca(_)) {
+                    if let Some(info) = &mut debug {
+                        info.declare(self, inst, &values[&inst.id].reg, body);
+                    }
                     continue;
                 }
+                let start = body.len();
                 let ty = inst.ty.to_type_expr();
                 let out = self.emit_full_ssa_inst(
                     inst,
@@ -512,62 +537,82 @@ impl LlvmCodegen<'_> {
                     &par_task_allocas,
                     body,
                 )?;
+                if let Some(info) = &mut debug {
+                    if info.in_prologue(inst) {
+                        ir.push_str(&body[start..]);
+                        body.truncate(start);
+                    } else {
+                        debug::annotate(body, start, info.instruction(inst));
+                    }
+                }
                 values.insert(inst.id, LlvmVal { ty, reg: out });
             }
+            let start = body.len();
             let ended_with_trap = bb.insts.last().is_some_and(|i| matches!(i.op, SsaOp::Trap));
             if ended_with_trap {
                 writeln!(body, "  unreachable").map_err(|e| e.to_string())?;
-                continue;
-            }
-            match bb.term {
-                Terminator::Jump(b) => {
-                    writeln!(body, "  br label %exit{id}\nexit{id}:").map_err(|e| e.to_string())?;
-                    emitted_exits.insert(id);
-                    writeln!(body, "  br label %bb{b}").map_err(|e| e.to_string())?;
-                }
-                Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                } => {
-                    let cv = values
-                        .get(&cond)
-                        .ok_or_else(|| format!("llvm ssa: missing branch cond %v{cond}"))?;
-                    writeln!(body, "  br label %exit{id}\nexit{id}:").map_err(|e| e.to_string())?;
-                    emitted_exits.insert(id);
-                    writeln!(
-                        body,
-                        "  br i1 {}, label %bb{then_bb}, label %bb{else_bb}",
-                        cv.reg
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                Terminator::Return(vopt) => {
-                    if void_ret {
-                        writeln!(body, "  ret void").map_err(|e| e.to_string())?;
-                    } else {
-                        let rlty = self.llvm_ty(ret_ty_expr);
-                        if let Some(vid) = vopt {
-                            let rv = values
-                                .get(&vid)
-                                .cloned()
-                                .ok_or_else(|| format!("llvm ssa: missing ret %v{vid}"))?;
-                            let reg = self.emit_llvm_coerce(&rv, ret_ty_expr, body);
-                            writeln!(body, "  ret {rlty} {reg}").map_err(|e| e.to_string())?;
-                        } else if rlty == "i64" {
-                            writeln!(body, "  ret i64 0").map_err(|e| e.to_string())?;
-                        } else if rlty == "i1" {
-                            writeln!(body, "  ret i1 false").map_err(|e| e.to_string())?;
+            } else {
+                match bb.term {
+                    Terminator::Jump(b) => {
+                        writeln!(body, "  br label %exit{id}\nexit{id}:")
+                            .map_err(|e| e.to_string())?;
+                        emitted_exits.insert(id);
+                        writeln!(body, "  br label %bb{b}").map_err(|e| e.to_string())?;
+                    }
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        else_bb,
+                    } => {
+                        let cv = values
+                            .get(&cond)
+                            .ok_or_else(|| format!("llvm ssa: missing branch cond %v{cond}"))?;
+                        writeln!(body, "  br label %exit{id}\nexit{id}:")
+                            .map_err(|e| e.to_string())?;
+                        emitted_exits.insert(id);
+                        writeln!(
+                            body,
+                            "  br i1 {}, label %bb{then_bb}, label %bb{else_bb}",
+                            cv.reg
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Terminator::Return(vopt) => {
+                        if void_ret {
+                            writeln!(body, "  ret void").map_err(|e| e.to_string())?;
                         } else {
-                            writeln!(body, "  ret {rlty} zeroinitializer")
-                                .map_err(|e| e.to_string())?;
+                            let rlty = self.llvm_ty(ret_ty_expr);
+                            if let Some(vid) = vopt {
+                                let rv = values
+                                    .get(&vid)
+                                    .cloned()
+                                    .ok_or_else(|| format!("llvm ssa: missing ret %v{vid}"))?;
+                                let reg = self.emit_llvm_coerce(&rv, ret_ty_expr, body);
+                                writeln!(body, "  ret {rlty} {reg}").map_err(|e| e.to_string())?;
+                            } else if rlty == "i64" {
+                                writeln!(body, "  ret i64 0").map_err(|e| e.to_string())?;
+                            } else if rlty == "i1" {
+                                writeln!(body, "  ret i1 false").map_err(|e| e.to_string())?;
+                            } else {
+                                writeln!(body, "  ret {rlty} zeroinitializer")
+                                    .map_err(|e| e.to_string())?;
+                            }
                         }
                     }
-                }
-                Terminator::Unreachable => {
-                    writeln!(body, "  unreachable").map_err(|e| e.to_string())?;
+                    Terminator::Unreachable => {
+                        writeln!(body, "  unreachable").map_err(|e| e.to_string())?;
+                    }
                 }
             }
+            if let Some(info) = &mut debug {
+                debug::annotate(body, start, info.terminator(bb));
+            }
+        }
+
+        let start = ir.len();
+        writeln!(ir, "  br label %bb{}", ssa.entry).map_err(|e| e.to_string())?;
+        if let Some(info) = &mut debug {
+            debug::annotate(&mut ir, start, info.entry());
         }
 
         for id in rpo {

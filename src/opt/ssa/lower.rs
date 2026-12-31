@@ -47,7 +47,19 @@ struct VarSlot {
     ty: TypeExpr,
 }
 
+/// Source bindings point at unpromoted stack slots. Scope transitions are
+/// keyed by the first value emitted after entering or leaving a block.
+#[derive(Default)]
+pub(crate) struct SsaDebug {
+    pub slots: BTreeMap<ValueId, (String, Option<usize>)>,
+    pub scopes: Vec<(usize, Span)>,
+    pub scope_at: BTreeMap<ValueId, usize>,
+    pub exits: BTreeMap<BlockId, (usize, Span)>,
+    scope: usize,
+}
+
 struct FullLowerCtx<'m, 'c> {
+    debug: Option<&'c mut SsaDebug>,
     module: &'m SsaLowering<'m>,
     par_counter: &'c mut usize,
     extra_workers: Vec<SsaFn>,
@@ -81,7 +93,7 @@ pub(super) fn lower_fn_to_full_ssa(
     module: &SsaLowering,
     par_counter: &mut usize,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-    lower_full(f, module, par_counter, false)
+    lower_full(f, module, par_counter, false, None)
 }
 
 impl SsaLowering<'_> {
@@ -90,7 +102,16 @@ impl SsaLowering<'_> {
         f: &FnDef,
         par_counter: &mut usize,
     ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-        lower_full(f, self, par_counter, true)
+        lower_full(f, self, par_counter, true, None)
+    }
+
+    pub(crate) fn lower_full_debug(
+        &self,
+        f: &FnDef,
+        par_counter: &mut usize,
+        debug: &mut SsaDebug,
+    ) -> Result<(SsaFn, Vec<SsaFn>), String> {
+        lower_full(f, self, par_counter, true, Some(debug))
     }
 }
 
@@ -99,8 +120,10 @@ fn lower_full(
     module: &SsaLowering,
     par_counter: &mut usize,
     native: bool,
+    debug: Option<&mut SsaDebug>,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
     let mut ctx = FullLowerCtx::new(module, par_counter, f.ret_ty.clone());
+    ctx.debug = debug;
     let entry = ctx.new_block("entry");
     ctx.cur_bb = entry;
 
@@ -124,18 +147,22 @@ fn lower_full(
             let pv = ctx.emit(sty, pty.clone(), SsaOp::Param(idx, p.name.clone()), p.span);
             ssa_params.push((p.name.clone(), ctx.ssa_ty(&pty), pv));
             let slot = ctx.emit_alloca(&pty, p.span);
+            if let Some(debug) = &mut ctx.debug {
+                debug.slots.insert(slot, (p.name.clone(), Some(idx + 1)));
+            }
             ctx.emit_store(slot, pv, p.span);
             env.insert(p.name.clone(), VarSlot { ptr: slot, ty: pty });
         }
     }
 
+    ctx.enter_debug_scope(f.body.span);
     let accelerated = match (native, f.origin_module.as_deref()) {
         (true, Some("<stdlib>/std_bytes")) => ctx.lower_bytes_body(f, &ssa_params),
         _ => None,
     };
     let (terminated, tail_val) = match accelerated {
         Some(result) => (false, Some(result)),
-        None => ctx.lower_block_as(&f.body, &mut env, Some(&f.ret_ty))?,
+        None => ctx.lower_block_contents(&f.body, &mut env, Some(&f.ret_ty))?,
     };
     if !terminated && !ctx.is_terminated(ctx.cur_bb) {
         let ret_ty = unwrap_ty(&f.ret_ty);
@@ -146,6 +173,9 @@ fn lower_full(
         } else {
             Some(ctx.default_val(&ret_ty, f.body.span))
         };
+        if let (Some(debug), Some(tail)) = (&mut ctx.debug, &f.body.tail) {
+            debug.exits.insert(ctx.cur_bb, (debug.scope, tail.span()));
+        }
         ctx.set_term(ctx.cur_bb, Terminator::Return(rv));
     }
     ctx.refuse_wide_words()?;
@@ -172,11 +202,15 @@ fn lower_full(
     };
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();
-    optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
+    if ctx.debug.is_none() {
+        optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
+    }
     for w in &mut extra {
         w.rebuild_cfg_edges();
         w.compute_dominators();
-        optimize_full_ssa(w, &module.structs, false);
+        if ctx.debug.is_none() {
+            optimize_full_ssa(w, &module.structs, false);
+        }
     }
     Ok((ssa, extra))
 }
@@ -189,9 +223,28 @@ fn unwrap_ty(mut ty: &TypeExpr) -> TypeExpr {
 }
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
+    fn enter_debug_scope(&mut self, span: Span) -> usize {
+        let Some(debug) = &mut self.debug else {
+            return 0;
+        };
+        let parent = debug.scope;
+        debug.scopes.push((parent, span));
+        debug.scope = debug.scopes.len();
+        debug.scope_at.insert(self.next_val, debug.scope);
+        parent
+    }
+
+    fn leave_debug_scope(&mut self, parent: usize) {
+        if let Some(debug) = &mut self.debug {
+            debug.scope = parent;
+            debug.scope_at.insert(self.next_val, parent);
+        }
+    }
+
     fn new(module: &'m SsaLowering<'m>, par_counter: &'c mut usize, ret_ty: TypeExpr) -> Self {
         Self {
             module,
+            debug: None,
             par_counter,
             extra_workers: Vec::new(),
             blocks: Vec::new(),

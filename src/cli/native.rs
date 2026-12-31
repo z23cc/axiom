@@ -149,6 +149,7 @@ impl Plan {
 
     pub(super) fn compile(
         &self,
+        debug: bool,
         inputs: &mut Vec<OsString>,
     ) -> Result<Option<tempfile::TempDir>, String> {
         if self.is_empty() {
@@ -168,7 +169,7 @@ impl Plan {
             let dir = temp.path().join(index.to_string());
             fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             adapter
-                .compile(&dir, config.as_ref(), inputs, &mut libs)
+                .compile(&dir, config.as_ref(), inputs, &mut libs, debug)
                 .map_err(|e| format!("native adapter '{}': {e}", adapter.package.name))?;
         }
         inputs.extend(libs);
@@ -183,6 +184,7 @@ impl Adapter {
         config: Option<&OsString>,
         inputs: &mut Vec<OsString>,
         libs: &mut Vec<OsString>,
+        debug: bool,
     ) -> Result<(), String> {
         let root = &self.package.root;
         let recipe = &self.recipe;
@@ -211,17 +213,19 @@ impl Adapter {
                 ));
             }
             let obj = dir.join(format!("{index}.o"));
-            run(
-                Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
-                    .current_dir(root)
-                    .arg("-O2")
-                    .args(&recipe.cflags)
-                    .args(&cflags)
-                    .arg("-c")
-                    .arg(source)
-                    .arg("-o")
-                    .arg(&obj),
-            )?;
+            let mut cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
+            cc.current_dir(root)
+                .arg("-O2")
+                .args(&recipe.cflags)
+                .args(&cflags);
+            if debug {
+                cc.args([
+                    "-gdwarf-5",
+                    "-fno-omit-frame-pointer",
+                    "-fno-optimize-sibling-calls",
+                ]);
+            }
+            run(cc.arg("-c").arg(source).arg("-o").arg(&obj))?;
             inputs.push(obj.into());
         }
         if let Some(name) = &recipe.cargo_staticlib {

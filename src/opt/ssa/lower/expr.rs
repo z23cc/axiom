@@ -513,8 +513,17 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 for arm in arms {
                     let body_bb = self.new_block("match_arm");
                     let next_bb = self.new_block("match_next");
+                    let parent = self.enter_debug_scope(arm.span);
                     let mut arm_env = env.clone();
                     self.lower_pattern(&arm.pattern, sv, next_bb, &mut arm_env, arm.span)?;
+                    // Alternatives can use temporary slots. Only the final bindings reach the guard and body.
+                    if let Some(debug) = &mut self.debug {
+                        for (name, slot) in &arm_env {
+                            if env.get(name).is_none_or(|old| old.ptr != slot.ptr) {
+                                debug.slots.insert(slot.ptr, (name.clone(), None));
+                            }
+                        }
+                    }
                     self.set_term(self.cur_bb, Terminator::Jump(body_bb));
                     self.cur_bb = body_bb;
                     if let Some(ref g) = arm.guard {
@@ -537,6 +546,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         res_ty = Some(join_branch_ty(res_ty, self.val_ty(aval)));
                         arm_results.push((self.cur_bb, aval));
                     }
+                    self.leave_debug_scope(parent);
                     self.cur_bb = next_bb;
                 }
                 self.set_term(self.cur_bb, Terminator::Jump(end_bb));

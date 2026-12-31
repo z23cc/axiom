@@ -1,4 +1,5 @@
 mod c_abi;
+mod debug;
 mod exports;
 mod operations;
 mod ssa;
@@ -54,21 +55,44 @@ pub fn emit_llvm_ir_with_debug(
     proven_fns: &BTreeSet<String>,
     debug_source: Option<&Path>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
-    emit_module(m_in, proven_fns, debug_source, None)
+    match debug_source {
+        Some(path) => emit_llvm_ir_with_sources(m_in, proven_fns, path, &BTreeMap::new()),
+        None => emit_module(m_in, proven_fns, None, None),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn emit_llvm_ir_with_sources(
+    m_in: &Module,
+    proven_fns: &BTreeSet<String>,
+    debug_source: &Path,
+    sources: &BTreeMap<String, PathBuf>,
+) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
+    emit_module(
+        m_in,
+        proven_fns,
+        Some(debug::DebugInfo::new(debug_source, sources)),
+        None,
+    )
 }
 
 #[allow(clippy::type_complexity)]
 pub(super) fn emit_module(
     m_in: &Module,
     proven_fns: &BTreeSet<String>,
-    debug_source: Option<&Path>,
+    mut debug: Option<debug::DebugInfo>,
     library_wrappers: Option<(&[String], &mut String)>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
     // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
     // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
     let mut m = m_in.clone();
     let _mono_stats = crate::mono::specialize_native(&mut m);
-    let mut opt_stats = optimize_module_for_codegen(&mut m);
+    // Inlining and copy propagation would discard source frames and local slots.
+    let mut opt_stats = if debug.is_some() {
+        OptStats::default()
+    } else {
+        optimize_module_for_codegen(&mut m)
+    };
 
     // The specialized module stays immutable through emission. Index its
     // definitions by reference, including at call sites in full SSA.
@@ -127,9 +151,11 @@ pub(super) fn emit_module(
         guarded_checks: 0,
         current_fn_fast_math: false,
         ssa_opt_stats: OptStats::default(),
-        debug_info: debug_source.is_some(),
-        dbg_next_md: 14,
-        dbg_metadata: String::new(),
+        fn_attrs: if debug.is_some() {
+            debug::FRAME_ATTRS
+        } else {
+            ""
+        },
     };
 
     let mut body_ir = String::new();
@@ -168,7 +194,7 @@ pub(super) fn emit_module(
     let lowering = crate::ssa::SsaLowering::new(&m);
     for item in &m.items {
         if let Item::Fn(f) = item {
-            cg.emit_fn(f, &lowering, linkage, &mut body_ir)?;
+            cg.emit_fn(f, &lowering, linkage, debug.as_mut(), &mut body_ir)?;
             body_ir.push('\n');
         }
     }
@@ -183,7 +209,10 @@ pub(super) fn emit_module(
     } else if let Some(main_f) = cg.fns.get("main") {
         let shown = crate::backend::shown_result(main_f)?;
         let ret_ty = cg.llvm_ty(&main_f.ret_ty);
-        body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
+        body_ir.push_str(&format!(
+            "define i32 @main(i32 %argc, ptr %argv){} {{\nentry:\n",
+            cg.fn_attrs
+        ));
         body_ir.push_str("  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n");
         body_ir.push_str(&format!("  %res = call {ret_ty} @axiom_fn_main()\n"));
         body_ir.push_str("  call void @axiom_program_end()\n");
@@ -711,36 +740,8 @@ fallback:\n\
 
     opt_stats.merge_ssa_stats(&cg.ssa_opt_stats);
     header.push_str(&body_ir);
-    if let Some(src_path) = debug_source {
-        let filename = src_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main.ax");
-        let dir = src_path
-            .parent()
-            .and_then(|p| {
-                if p.as_os_str().is_empty() {
-                    None
-                } else {
-                    p.to_str()
-                }
-            })
-            .unwrap_or(".");
-        header.push_str("\n!llvm.dbg.cu = !{!0}\n");
-        header.push_str("!llvm.module.flags = !{!1, !2}\n");
-        header.push_str(
-            "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"Axiom Compiler v3.2\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)\n",
-        );
-        header.push_str("!1 = !{i32 2, !\"Dwarf Version\", i32 4}\n");
-        header.push_str("!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
-        header.push_str(&format!(
-            "!3 = !DIFile(filename: \"{}\", directory: \"{}\")\n",
-            llvm_escape_dbg_str(filename),
-            llvm_escape_dbg_str(dir)
-        ));
-        header.push_str("!4 = !DISubroutineType(types: !5)\n");
-        header.push_str("!5 = !{}\n");
-        header.push_str(&cg.dbg_metadata);
+    if let Some(debug) = debug {
+        header.push_str(&debug.metadata);
     }
     // TBAA metadata separating internal `AxVec` header ({data, len, cap}) from element storage (`data[i]`)
     // so LLVM hoists `data` pointers out of loops and vectorizes `Vec` fills/reductions.
@@ -766,10 +767,25 @@ fallback:\n\
 /// Return a persistent content-addressed on-disk path to the embedded `libaxiom_rt.a` archive,
 /// avoiding redundant archive writes on every native/fast build.
 pub fn cached_runtime_archive_path() -> Result<PathBuf, String> {
-    static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a"));
+    runtime_archive(false)
+}
+
+fn runtime_archive(debug: bool) -> Result<PathBuf, String> {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let name = NAME.get_or_init(|| {
-        let hash = crate::util::sha256::sha256_hex(RUNTIME);
+    static DEBUG_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let (runtime, cache): (&[u8], _) = if debug {
+        (
+            include_bytes!(concat!(env!("OUT_DIR"), "/dwarf/libaxiom_rt.a")),
+            &DEBUG_NAME,
+        )
+    } else {
+        (
+            include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a")),
+            &NAME,
+        )
+    };
+    let name = cache.get_or_init(|| {
+        let hash = crate::util::sha256::sha256_hex(runtime);
         format!("axiom_rt_cache_{}.a", &hash[..16])
     });
     let folder = crate::util::own_folder::own_folder()?;
@@ -778,11 +794,11 @@ pub fn cached_runtime_archive_path() -> Result<PathBuf, String> {
         static WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = WRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = folder.join(format!("axiom_rt_tmp_{}_{id}.a", std::process::id()));
-        fs::write(&tmp, RUNTIME).map_err(|e| format!("writing runtime archive failed: {e}"))?;
+        fs::write(&tmp, runtime).map_err(|e| format!("writing runtime archive failed: {e}"))?;
         if fs::rename(&tmp, &target).is_err() {
             let _ = fs::remove_file(&tmp);
             if !target.exists() {
-                fs::write(&target, RUNTIME)
+                fs::write(&target, runtime)
                     .map_err(|e| format!("writing runtime archive failed: {e}"))?;
             }
         }
@@ -799,7 +815,7 @@ pub fn link_llvm_ir_with_runtime_opts(
     out_bin: &Path,
     debug_info: bool,
 ) -> Result<(), String> {
-    let opt_level = if debug_info { "-O2" } else { "-O3" };
+    let opt_level = if debug_info { "-O0" } else { "-O3" };
     link_llvm_ir_with_runtime_level(ll_path, out_bin, opt_level, debug_info)
 }
 
@@ -844,7 +860,14 @@ fn link_llvm_file(
     let mut cmd = clang();
     cmd.arg(opt_level);
     if debug_info {
-        cmd.arg("-g");
+        cmd.args([
+            "-gdwarf-5",
+            "-fno-omit-frame-pointer",
+            "-fno-optimize-sibling-calls",
+        ]);
+        if cfg!(target_os = "linux") {
+            cmd.arg("-Wl,--build-id");
+        }
     }
     if cfg!(target_os = "macos") && opt_level != "-O0" {
         cmd.arg("-mcpu=native");
@@ -859,17 +882,34 @@ fn link_llvm_file(
     }
     cmd.arg("-Wno-override-module").arg(ll_path);
     cmd.args(inputs);
-    link_runtime(&mut cmd, ll_path, emitted_ir)?;
+    link_runtime(&mut cmd, ll_path, emitted_ir, debug_info)?;
     cmd.arg("-o").arg(out_bin);
-    run_clang(cmd)
+    run_clang_checked(cmd, debug_info)?;
+    // Darwin's clang driver runs dsymutil while its temporary object is still available.
+    #[cfg(target_os = "macos")]
+    if debug_info {
+        let mut bundle = out_bin.as_os_str().to_owned();
+        bundle.push(".dSYM");
+        let dwarf = Path::new(&bundle)
+            .join("Contents/Resources/DWARF")
+            .join(out_bin.file_name().unwrap());
+        if !dwarf.is_file() {
+            return Err(format!(
+                "clang did not produce {}. Check dsymutil in the active toolchain",
+                dwarf.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn link_runtime(
     cmd: &mut Command,
     ll_path: &Path,
     emitted_ir: Option<&str>,
+    debug: bool,
 ) -> Result<(), String> {
-    cmd.arg(cached_runtime_archive_path()?);
+    cmd.arg(runtime_archive(debug)?);
     if cfg!(target_os = "macos") {
         // Native builds still own the IR. Only standalone links read it back.
         let link_metal = match emitted_ir {
@@ -896,7 +936,11 @@ pub(super) fn clang() -> Command {
     })
 }
 
-pub(super) fn run_clang(mut cmd: Command) -> Result<(), String> {
+pub(super) fn run_clang(cmd: Command) -> Result<(), String> {
+    run_clang_checked(cmd, false)
+}
+
+fn run_clang_checked(mut cmd: Command, debug: bool) -> Result<(), String> {
     // LLVM 22 and later replace a CRC loop with a table lookup per byte, and the loop's other
     // counters then end with the number of bytes. Older versions refuse the option.
     const NO_CRC_PASS: &str = "-disable-loop-idiom-hashrecognize";
@@ -918,8 +962,8 @@ pub(super) fn run_clang(mut cmd: Command) -> Result<(), String> {
         output = run(&mut cmd)?;
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() || (debug && stderr.contains("ignoring invalid debug info")) {
         return Err(format!("LLVM clang compilation failed:\n{}", stderr));
     }
     Ok(())
@@ -951,7 +995,16 @@ pub fn compile_to_native_with_debug(
     keep_ll: bool,
     debug_source: Option<&Path>,
 ) -> Result<NativeBuildResult, String> {
-    compile_with_inputs(m, proven_fns, out_bin, keep_ll, debug_source, &[])
+    let debug = debug_source.map(|entry| DebugSources {
+        entry: entry.to_owned(),
+        modules: BTreeMap::new(),
+    });
+    compile_with_inputs(m, proven_fns, out_bin, keep_ll, debug.as_ref(), &[])
+}
+
+pub(crate) struct DebugSources {
+    pub entry: PathBuf,
+    pub modules: BTreeMap<String, PathBuf>,
 }
 
 pub(crate) fn compile_with_inputs(
@@ -959,10 +1012,10 @@ pub(crate) fn compile_with_inputs(
     proven_fns: &BTreeSet<String>,
     out_bin: &Path,
     keep_ll: bool,
-    debug_source: Option<&Path>,
+    debug_source: Option<&DebugSources>,
     inputs: &[std::ffi::OsString],
 ) -> Result<NativeBuildResult, String> {
-    let opt_level = if debug_source.is_some() { "-O2" } else { "-O3" };
+    let opt_level = if debug_source.is_some() { "-O0" } else { "-O3" };
     compile_native(
         m,
         proven_fns,
@@ -980,12 +1033,14 @@ fn compile_native(
     out_bin: &Path,
     keep_ll: bool,
     opt_level: &str,
-    debug_source: Option<&Path>,
+    debug_source: Option<&DebugSources>,
     inputs: &[std::ffi::OsString],
 ) -> Result<NativeBuildResult, String> {
     let t0 = Instant::now();
-    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
-        emit_llvm_ir_with_debug(m, proven_fns, debug_source)?;
+    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) = match debug_source {
+        Some(src) => emit_llvm_ir_with_sources(m, proven_fns, &src.entry, &src.modules)?,
+        None => emit_llvm_ir_full(m, proven_fns)?,
+    };
     let ll_path = out_bin.with_extension("ll");
     ensure_output_dir(out_bin)?;
     fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
@@ -1039,32 +1094,7 @@ struct LlvmCodegen<'a> {
     guarded_checks: usize,
     current_fn_fast_math: bool,
     ssa_opt_stats: OptStats,
-    debug_info: bool,
-    dbg_next_md: usize,
-    dbg_metadata: String,
-}
-
-fn llvm_escape_dbg_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn attach_dbg_locations(body: &str, loc_md: usize, out: &mut String) {
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        let is_dbg_inst = !trimmed.is_empty()
-            && !trimmed.starts_with(';')
-            && !trimmed.ends_with(':')
-            && !trimmed.contains(" = phi ")
-            && (trimmed.starts_with("ret ")
-                || trimmed.starts_with("br ")
-                || trimmed.starts_with("call ")
-                || trimmed.contains(" = call "));
-        out.push_str(line);
-        if is_dbg_inst {
-            out.push_str(&format!(", !dbg !{loc_md}"));
-        }
-        out.push('\n');
-    }
+    fn_attrs: &'static str,
 }
 
 /// The bytes of one `stored` in an array, as a constant that LLVM computes.
@@ -1324,6 +1354,7 @@ impl LlvmCodegen<'_> {
         f: &FnDef,
         lowering: &crate::ssa::SsaLowering<'_>,
         linkage: &str,
+        debug: Option<&mut debug::DebugInfo>,
         ir: &mut String,
     ) -> Result<(), String> {
         self.current_fn_fast_math = f.fast_math;
@@ -1362,7 +1393,7 @@ impl LlvmCodegen<'_> {
             ir.push_str(&format!(
                 "@__memo_{n}_valid = internal global [4096 x i8] zeroinitializer\n\
                  @__memo_{n}_vals = internal global [4096 x i64] zeroinitializer\n\
-                 define {linkage}i64 @axiom_fn_{n}(i64 %k) {{\n\
+                 define {linkage}i64 @axiom_fn_{n}(i64 %k){attrs} {{\n\
                  entry:\n\
                    %in_rng = icmp ult i64 %k, 4096\n\
                    br i1 %in_rng, label %chk, label %uncached\n\
@@ -1385,7 +1416,7 @@ impl LlvmCodegen<'_> {
                    %res2 = call i64 @axiom_fn_{n}__memo_impl(i64 %k)\n\
                    ret i64 %res2\n\
                  }}\n",
-                n = f.name
+                n = f.name, attrs = self.fn_attrs
             ));
         }
         let fn_sym = if is_memo_u64 {
@@ -1397,6 +1428,29 @@ impl LlvmCodegen<'_> {
         // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
         // 1. Promoted scalar/vector fast path (`; SSA direct`).
         // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
+        let signature = format!(
+            "define {linkage}{ret_ty} @{fn_sym}({}){}",
+            param_sigs.join(", "),
+            self.fn_attrs
+        );
+        if let Some(debug) = debug {
+            let mut bindings = crate::ssa::SsaDebug::default();
+            let (ssa, workers) =
+                lowering.lower_full_debug(f, &mut self.par_counter, &mut bindings)?;
+            self.record_ssa_stats(&ssa);
+            for w in &workers {
+                let wir = self.emit_worker_ssa_fn(w)?;
+                self.extra_fn_ir.push_str(&wir);
+            }
+            let mut info = debug.function(self, f, &fn_sym, bindings);
+            ir.push_str(&format!(
+                "{signature} !dbg !{} {{\nentry:\n",
+                info.subprogram
+            ));
+            ir.push_str(&self.emit_full_ssa_body(f, &ssa, Some(&mut info))?);
+            ir.push_str("}\n");
+            return Ok(());
+        }
         let direct_body = lowering.promoted_optimized(f).and_then(|mut ssa| {
             let branches = ssa.stats.branches_pruned;
             ssa.if_convert_diamonds_strict();
@@ -1433,44 +1487,12 @@ impl LlvmCodegen<'_> {
                     let wir = self.emit_worker_ssa_fn(w)?;
                     self.extra_fn_ir.push_str(&wir);
                 }
-                self.emit_full_ssa_body(f, &full_ssa)?
+                self.emit_full_ssa_body(f, &full_ssa, None)?
             }
         };
 
-        let dbg_loc = if self.debug_info {
-            let sp_id = self.dbg_next_md;
-            let loc_id = sp_id + 1;
-            self.dbg_next_md += 2;
-            let line = f.span.line.max(1);
-            let col = f.span.col.max(1);
-            self.dbg_metadata.push_str(&format!(
-                "!{sp_id} = distinct !DISubprogram(name: \"{}\", linkageName: \"{fn_sym}\", scope: !3, file: !3, line: {line}, type: !4, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !0)\n\
-                 !{loc_id} = !DILocation(line: {line}, column: {col}, scope: !{sp_id})\n",
-                llvm_escape_dbg_str(&f.name)
-            ));
-            ir.push_str(&format!(
-                "define {linkage}{} @{}({}) !dbg !{} {{\nentry:\n",
-                ret_ty,
-                fn_sym,
-                param_sigs.join(", "),
-                sp_id
-            ));
-            Some(loc_id)
-        } else {
-            ir.push_str(&format!(
-                "define {linkage}{} @{}({}) {{\nentry:\n",
-                ret_ty,
-                fn_sym,
-                param_sigs.join(", ")
-            ));
-            None
-        };
-
-        if let Some(loc_id) = dbg_loc {
-            attach_dbg_locations(&fn_body, loc_id, ir);
-        } else {
-            ir.push_str(&fn_body);
-        }
+        ir.push_str(&format!("{signature} {{\nentry:\n"));
+        ir.push_str(&fn_body);
         ir.push_str("}\n");
         Ok(())
     }
@@ -1559,8 +1581,13 @@ impl LlvmCodegen<'_> {
 }
 
 fn llvm_escape_cstr(s: &str) -> (String, usize) {
-    let mut out = String::with_capacity(s.len() + 3);
-    let bytes = s.as_bytes();
+    let mut out = llvm_escape_bytes(s.as_bytes());
+    out.push_str("\\00");
+    (out, s.len() + 1)
+}
+
+fn llvm_escape_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 3);
     for &b in bytes {
         match b {
             b'\\' => out.push_str("\\5C"),
@@ -1577,8 +1604,7 @@ fn llvm_escape_cstr(s: &str) -> (String, usize) {
             }
         }
     }
-    out.push_str("\\00");
-    (out, bytes.len() + 1)
+    out
 }
 
 #[cfg(test)]

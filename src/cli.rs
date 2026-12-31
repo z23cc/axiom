@@ -45,7 +45,8 @@ Build & Run
                      [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi]
                      [--cert [--sign-key seed.bin]] [-o out]
                      [--emit shared|static|component --export NAME (repeatable) -o out]
-                     [--emit-ssa] [--emit-llvm] [--run]
+                     [--emit-ssa] [--emit-llvm] [--debug] [--run]
+      --debug emits DWARF 5 for native executables (plus .dSYM on macOS), AXDBG01 for --fast.
                      [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
                      [--locked] [--offline] [--no-native] [--trust-native NAME]...
   axiom doc          (<file.ax|dir>|--stdlib) [-o DIR] [--test]

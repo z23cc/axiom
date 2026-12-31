@@ -20,7 +20,7 @@ break a contract and turn the counterexample into a regression test.
    releases and API compatibility checks.
 4. [Native packages](../packages/README.md) connect a program to files,
    databases and network clients. See [native linking](native-linker.md)
-   for supported targets and build options.
+   for supported targets and build options. [Debug and profile a native executable](native-debugging.md) with LLDB, GDB, Instruments, perf or samply.
 
 ## Find a library by task
 

@@ -17,8 +17,27 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         env: &mut BTreeMap<String, VarSlot>,
         expected: Option<&TypeExpr>,
     ) -> Result<(bool, Option<ValueId>), String> {
+        let parent = self.enter_debug_scope(blk.span);
+        let result = self.lower_block_contents(blk, env, expected);
+        self.leave_debug_scope(parent);
+        result
+    }
+
+    pub(super) fn lower_block_contents(
+        &mut self,
+        blk: &Block,
+        env: &mut BTreeMap<String, VarSlot>,
+        expected: Option<&TypeExpr>,
+    ) -> Result<(bool, Option<ValueId>), String> {
         for stmt in &blk.stmts {
             if self.lower_stmt(stmt, env)? {
+                if let (
+                    Some(debug),
+                    Stmt::Return { span, .. } | Stmt::Break(span) | Stmt::Continue(span),
+                ) = (&mut self.debug, stmt)
+                {
+                    debug.exits.insert(self.cur_bb, (debug.scope, *span));
+                }
                 return Ok((true, None));
             }
         }
@@ -52,6 +71,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.val_ty(v)
                 };
                 let slot = self.emit_alloca(&final_ty, *span);
+                if let Some(debug) = &mut self.debug {
+                    debug.slots.insert(slot, (name.clone(), None));
+                }
                 self.emit_store(slot, v, *span);
                 env.insert(
                     name.clone(),
@@ -344,7 +366,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 };
                 let sv = self.coerce(sv0, &idx_ty, *span);
                 let ev = self.coerce(ev0, &idx_ty, *span);
+                let parent = self.enter_debug_scope(*span);
                 let iv_slot = self.emit_alloca(&idx_ty, *span);
+                if let Some(debug) = &mut self.debug {
+                    debug.slots.insert(iv_slot, (var.clone(), None));
+                }
                 self.emit_store(iv_slot, sv, *span);
 
                 let cond_bb = self.new_block("for_cond");
@@ -407,6 +433,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
                 }
 
+                self.leave_debug_scope(parent);
                 self.cur_bb = end_bb;
                 Ok(false)
             }

@@ -48,7 +48,6 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let lib_path = out_dir.join("libaxiom_rt.a");
     let mac = target_os == "macos";
     if mac {
         // `parser::STACK_SIZE`
@@ -74,48 +73,61 @@ fn main() {
         ("runtime/ax_bytes_hw.c", out_dir.join("ax_bytes_hw.o")),
         (platform, out_dir.join("axiom_rt.o")),
     ];
-    for (source, object) in &sources {
-        let mut cmd = Command::new(compiler);
-        if mac {
-            cmd.args(["-DAXIOM_METAL", "-mmacosx-version-min=11.0"]);
-            if *source == platform {
-                cmd.arg("-fobjc-arc");
+    // Keep debug sections and frame pointers out of release and fast builds.
+    for debug in [false, true] {
+        let dir = if debug {
+            out_dir.join("dwarf")
+        } else {
+            out_dir.clone()
+        };
+        fs::create_dir_all(&dir).expect("create runtime output directory");
+        let lib_path = dir.join("libaxiom_rt.a");
+        let mut archive = if mac {
+            let mut cmd = Command::new("libtool");
+            cmd.args(["-static", "-o"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("ar");
+            cmd.arg("rcs");
+            cmd
+        };
+        archive.arg(&lib_path);
+        for (source, object) in &sources {
+            let object = dir.join(object.file_name().unwrap());
+            let mut cmd = Command::new(compiler);
+            if debug {
+                cmd.args([
+                    "-gdwarf-5",
+                    "-fno-omit-frame-pointer",
+                    "-fno-optimize-sibling-calls",
+                ]);
             }
+            if mac {
+                cmd.args(["-DAXIOM_METAL", "-mmacosx-version-min=11.0"]);
+                if *source == platform {
+                    cmd.arg("-fobjc-arc");
+                }
+            }
+            if target_os == "linux" {
+                cmd.args(["-fPIC", "-ffunction-sections", "-fdata-sections"]);
+            }
+            let status = cmd
+                .args(["-O3", "-c", source, "-o"])
+                .arg(&object)
+                .status()
+                .expect("failed to invoke runtime compiler");
+            assert!(status.success(), "compiling {source} failed with {status}");
+
+            archive.arg(object);
         }
-        if target_os == "linux" {
-            cmd.args(["-fPIC", "-ffunction-sections", "-fdata-sections"]);
-        }
-        let status = cmd
-            .args(["-O3", "-c", source, "-o"])
-            .arg(object)
-            .status()
-            .expect("failed to invoke runtime compiler");
-        assert!(status.success(), "compiling {source} failed with {status}");
+        let status = archive.status().expect("invoke runtime archiver");
+        assert!(
+            status.success(),
+            "creating {} failed with {status}",
+            lib_path.display()
+        );
     }
-
     bundle_fast_runtime(&out_dir, &target_os, compiler, &sources);
-
-    let ar_status = if target_os == "macos" {
-        let mut cmd = Command::new("libtool");
-        cmd.args(["-static", "-o"]).arg(&lib_path);
-        for (_, obj) in &sources {
-            cmd.arg(obj);
-        }
-        cmd.status()
-            .expect("failed to invoke libtool for libaxiom_rt.a")
-    } else {
-        let mut cmd = Command::new("ar");
-        cmd.arg("rcs").arg(&lib_path);
-        for (_, obj) in &sources {
-            cmd.arg(obj);
-        }
-        cmd.status().expect("failed to invoke ar for libaxiom_rt.a")
-    };
-    assert!(
-        ar_status.success(),
-        "creating libaxiom_rt.a failed with {:?}",
-        ar_status
-    );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=axiom_rt");
