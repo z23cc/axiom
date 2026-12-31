@@ -97,3 +97,45 @@ fn admission_requires_an_explicit_move_of_an_issued_ticket() {
         );
     }
 }
+
+#[test]
+fn admitting_a_ticket_consumes_all_its_aliases() {
+    for body in [
+        "let first = admit(take ticket); admit(take copy).seat",
+        "let first = admit(take copy); admit(take ticket).seat",
+    ] {
+        rejected(
+            TICKET,
+            &format!(
+                "fn bad() -> u64 {{
+                    let ticket = new Ticket.Issued {{ seat: 42 }};
+                    let copy = ticket;
+                    {body}
+                }}"
+            ),
+            "AFFINE_USE_AFTER_MOVE",
+        );
+    }
+}
+
+#[test]
+fn either_alias_can_be_consumed_once_and_fresh_tickets_are_independent() {
+    for body in [
+        "let copy = ticket; admit(take copy).seat",
+        "let copy = ticket; admit(take ticket).seat",
+        "let other = new Ticket.Issued { seat: 42 };
+         let first = admit(take ticket); first.seat + admit(take other).seat",
+    ] {
+        let source = format!(
+            "{TICKET}\nfn good() -> u64 {{ let ticket = new Ticket.Issued {{ seat: 42 }}; {body} }}"
+        );
+        support::cli(&source, &["check", "--json"], 0);
+    }
+}
+
+#[test]
+fn copying_a_scalar_leaves_both_names_usable() {
+    let source =
+        format!("{TICKET}\nfn good() -> u64 {{ let seat = 42; let copy = seat; seat + copy }}");
+    support::cli(&source, &["check", "--json"], 0);
+}
