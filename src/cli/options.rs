@@ -43,6 +43,10 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
             1..=1,
             &[
                 ("--fast", Switch),
+                ("--locked", Switch),
+                ("--offline", Switch),
+                ("--no-native", Switch),
+                ("--trust-native", RepeatedText),
                 (
                     "--target",
                     OneOf(&["native", "arm64-fast", "x86_64-fast", "wasm", "wasi"]),
@@ -62,7 +66,15 @@ fn syntax(command: &str) -> Option<(RangeInclusive<usize>, Options)> {
         ),
         "test" => (1..=1, &[("--jit", Switch), ("--incremental", Switch)]),
         "fmt" => (1..=1, &[]),
-        "pkg" => (1..=2, JSON),
+        "pkg" => (
+            1..=2,
+            &[
+                ("--json", Switch),
+                ("--locked", Switch),
+                ("--offline", Switch),
+                ("--trust-native", RepeatedText),
+            ],
+        ),
         "bindgen" => (
             1..=1,
             &[
@@ -307,6 +319,7 @@ pub(super) fn arrange(command: &str, words: &[String]) -> Result<Option<Vec<Stri
             continue;
         }
         let value = match inline {
+            Some(value) if kind_of(value).is_some() => return Err(format!("{name} needs a value")),
             Some(value) => value,
             None => words
                 .next()

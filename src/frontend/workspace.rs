@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::frontend::manifest::Manifest;
 use crate::frontend::namespaces::{merge_files, Names};
+use crate::frontend::resolve::{replay, Resolution};
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
 use std::borrow::Cow;
@@ -232,9 +233,24 @@ impl SourceSet<'_> {
     /// from sibling paths, `src/`, `axiom.toml` `[dependencies]`, or embedded stdlib)
     /// or a package/directory containing `axiom.toml` or `.ax` modules.
     pub fn load(&self, path: &Path) -> Result<LoadedWorkspace, LoadError> {
+        // Editors and other implicit disk loads only replay an existing, verified graph.
+        let resolution = if self.mode == SourceMode::Disk {
+            replay(&canonical(path))?
+        } else {
+            None
+        };
+        self.load_resolved(path, resolution.as_ref())
+    }
+
+    pub(crate) fn load_resolved(
+        &self,
+        path: &Path,
+        resolution: Option<&Resolution>,
+    ) -> Result<LoadedWorkspace, LoadError> {
         let one_file = !(self.mode == SourceMode::Disk && path.is_dir()
             || self.is_file(&path.join("axiom.toml")));
         let mut loader = Loader::new(self, one_file);
+        loader.resolution = resolution;
         if one_file {
             let entry = loader.file(path)?;
             let root = path.parent().unwrap_or(Path::new("."));
@@ -335,8 +351,9 @@ fn validate_virtual_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The path of the dependency `name`: `name = "path"` or `name = { path = "path" }`.
+/// Resolve a declared edge in the selected graph, or a local path in an unlocked project.
 pub(crate) fn dependency_path(
+    resolution: Option<&Resolution>,
     dir: &Path,
     manifest: &Manifest,
     name: &str,
@@ -344,6 +361,15 @@ pub(crate) fn dependency_path(
     let Some(dep) = manifest.dependencies.get(name) else {
         return Ok(None);
     };
+    if let Some(resolved) = resolution.and_then(|r| r.dependency(dir, name)) {
+        return Ok(Some(resolved));
+    }
+    if dep.path().is_none() {
+        return Err(format!(
+            "unresolved dependency '{name}' in '{}'; run axiom pkg resolve",
+            dir.display()
+        ));
+    }
     match dep.path().map(|p| dir.join(p)).filter(|p| p.exists()) {
         Some(path) => Ok(Some(path)),
         None => Err(format!(
@@ -385,6 +411,7 @@ fn same_namespace(old: &Module, new: &Module) -> bool {
 }
 
 struct Loader<'a> {
+    resolution: Option<&'a Resolution>,
     item_ranges: BTreeMap<PathBuf, ItemRanges>,
     sources: &'a SourceSet<'a>,
     parsed: BTreeMap<&'a Path, &'a Arc<SourceFile>>,
@@ -400,6 +427,7 @@ impl<'a> Loader<'a> {
     fn new(sources: &'a SourceSet<'a>, one_file: bool) -> Self {
         Self {
             sources,
+            resolution: None,
             one_file,
             parsed: BTreeMap::new(),
             item_ranges: BTreeMap::new(),
@@ -561,7 +589,7 @@ impl<'a> Loader<'a> {
                 .module_in(&root.join("src"), &segs)
                 .or_else(|| sources.module_in(root, &segs));
             if found.is_none() {
-                found = match dependency_path(root, manifest, segs[0])? {
+                found = match dependency_path(self.resolution, root, manifest, segs[0])? {
                     Some(dep) if segs.len() == 1 && sources.is_file(&dep) => Some(dep),
                     Some(dep) => {
                         let root = if sources.is_file(&dep) {

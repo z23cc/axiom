@@ -37,9 +37,11 @@ Build & Run
                      [--cert [--sign-key seed.bin]] [-o out]
                      [--emit-ssa] [--emit-llvm] [--run]
                      [--link-object file.o|file.a] [--link-lib name] (repeatable, native only)
+                     [--locked] [--offline] [--no-native] [--trust-native NAME]...
   axiom test         <file.ax|dir> [--jit] [--incremental]
   axiom fmt          <file.ax>
-  axiom pkg          <dir> [--json]
+  axiom pkg          [check|audit|resolve] <dir> [--json] [--locked] [--offline]
+  axiom pkg native   <dir> [--trust-native NAME]... [--locked] [--offline]
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]
   axiom split        <file.ax|dir> [-o dist_dir]
   axiom serve        <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
