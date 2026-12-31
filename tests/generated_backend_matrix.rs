@@ -50,6 +50,10 @@ fn matrix(backend: &str, run: impl Fn(&str) -> String) {
 fn available(backend: &str, tool: &str) -> bool {
     match Command::new(tool).arg("--version").output() {
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            assert!(
+                env::var_os("AXIOM_COMPOSITIONS").is_none(),
+                "{backend} requires {tool}"
+            );
             eprintln!("SKIP {backend}: {tool} not found");
             false
         }
@@ -78,6 +82,10 @@ fn interpreter() {
 #[test]
 fn jit() {
     if engines::ENGINES.len() == 1 {
+        assert!(
+            env::var_os("AXIOM_COMPOSITIONS").is_none(),
+            "composition matrix requires JIT support"
+        );
         eprintln!("SKIP jit: requires macOS arm64 or Linux x86_64");
         return;
     }

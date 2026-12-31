@@ -32,6 +32,53 @@ fn closed_scalar(expr: &Expr, param: &str) -> bool {
     }
 }
 
+enum RangeStep<'a> {
+    Break,
+    Continue,
+    Body(&'a [Stmt]),
+}
+
+// Only consume a prefix of pure tests on the freshly bound range variable.
+// Once another statement runs, the same spelling might name a new binding.
+fn range_step<'a>(mut stmts: &'a [Stmt], var: &str, k: i128) -> RangeStep<'a> {
+    while let Some((first, rest)) = stmts.split_first() {
+        let Stmt::If {
+            cond: Expr::Binary { lhs, op, rhs, .. },
+            then_blk,
+            else_blk: None,
+            ..
+        } = first
+        else {
+            break;
+        };
+        let (Expr::Var(name, _), Expr::IntLit(n, _)) = (&**lhs, &**rhs) else {
+            break;
+        };
+        if name != var || then_blk.tail.is_some() || u64::try_from(*n).is_err() {
+            break;
+        }
+        let action = match then_blk.stmts.as_slice() {
+            [Stmt::Break(_)] => RangeStep::Break,
+            [Stmt::Continue(_)] => RangeStep::Continue,
+            _ => break,
+        };
+        let taken = match op {
+            BinOp::Eq => k == *n,
+            BinOp::Ne => k != *n,
+            BinOp::Lt => k < *n,
+            BinOp::Gt => k > *n,
+            BinOp::Le => k <= *n,
+            BinOp::Ge => k >= *n,
+            _ => break,
+        };
+        if taken {
+            return action;
+        }
+        stmts = rest;
+    }
+    RangeStep::Body(stmts)
+}
+
 impl<'a> SmtBuilder<'a> {
     fn immediate_word<'b>(
         &self,
@@ -408,6 +455,15 @@ impl<'a> SmtBuilder<'a> {
                         let iv_ty = sv.ty();
                         let mut active = vec![cur];
                         for k in lo..hi {
+                            let remaining = if iv_ty == TypeExpr::U64 {
+                                match range_step(&body.stmts, var, k) {
+                                    RangeStep::Continue => continue,
+                                    RangeStep::Break => break,
+                                    RangeStep::Body(stmts) => stmts,
+                                }
+                            } else {
+                                &body.stmts
+                            };
                             let mut next_active = Vec::new();
                             let kval_smt = if k < 0 {
                                 format!("(- {})", k.unsigned_abs())
@@ -417,7 +473,15 @@ impl<'a> SmtBuilder<'a> {
                             for mut st in active {
                                 let depth = st.shadowed.len();
                                 st.bind(var, SymVal::Int(kval_smt.clone(), iv_ty.clone()), None);
-                                for mut after in self.exec_block(body, st, initial)? {
+                                let mut paths = Vec::new();
+                                self.exec_stmts(
+                                    remaining,
+                                    body.tail.as_deref(),
+                                    st,
+                                    initial,
+                                    &mut paths,
+                                )?;
+                                for mut after in paths {
                                     after.leave_scope(depth);
                                     if after.has_left() {
                                         out_paths.push(after);

@@ -71,7 +71,7 @@ The extended corpus has 229 inputs. The closed arithmetic subset of
 at x = 5. It covers integer literals and checked addition, subtraction,
 multiplication, division and remainder, with all intermediates in
 0 through i64::MAX. Unsupported expressions retain the fallback.
-Three of 64 contract cases remain inconclusive. Except for an explicitly
+One of 64 contract cases remains inconclusive (strict filtered count bound). Except for an explicitly
 pinned unique witness, the runner checks the kind of failure, not the
 individual values in a solver model.
 
@@ -82,8 +82,7 @@ The macOS job also runs the CLI matrix including the Apple Silicon JIT.
 
 Run the full product separately from random seeds with
 `AXIOM_COMPOSITIONS=1 cargo test --locked --test generated_backend_matrix -- --nocapture`.
-Look for 32 outer functions per backend and check for SKIP lines on hosts
-missing Node, clang or a supported JIT. Each module checks one outer function
+Look for 32 outer functions per backend in the log. Composition mode requires Node, clang and a supported JIT. Each module checks one outer function
 and all 32 inner functions composed with it at every input from 0 to 15.
 Expected values come from independently specified tables in compositions.json.
 Each successful comparison adds 16 plus its result to a host-checked sum, so an empty run cannot pass. A mismatch encodes 1 + 16 * slot + input. Slots 0–31 identify composed
@@ -98,3 +97,20 @@ a refutation of the alternate claim and another refutation with x fixed
 to the provided witness. The SMT path handles a final immutable local
 closure applied immediately to one u64 variable. Captures, nested calls
 and statements in its branches stay outside this rule.
+
+## Constant range guards
+
+Within the existing 16-iteration unrolling limit, a u64 range may begin
+each iteration with a sequence of comparisons of the loop variable with
+integer literals. Each guard must contain only a break or a continue and
+have no else branch. Processing stops at the first other statement, so a
+shadowed index or an earlier side effect cannot be bypassed.
+
+## Distinguishing inputs
+
+Run `cargo test --locked --test contract_replay`. Each negative row supplies a
+small Axiom call in `replay`. The same call must type-check on both programs,
+return normally on the positive program and trigger EnsuresViolated on the
+negative one. These hand-chosen inputs independently exercise the interpreter.
+They do not validate every value in a solver model. In particular, [7] and
+key 7 falsify the strict count bound even though its SMT result is inconclusive.

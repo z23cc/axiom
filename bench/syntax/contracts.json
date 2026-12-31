@@ -11,7 +11,8 @@
     "source": "fn increment(x: u64) -> u64\n    requires { x < 18446744073709551615 }\n    ensures |r| { r <= x }\n{\n    x + 1\n}\n",
     "valid": false,
     "note": "At x = 0, the result is 1, violating 1 <= 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "increment(0)"
   },
   {
     "name": "checked_subtract_valid",
@@ -25,7 +26,8 @@
     "source": "pure module checked_subtract\n\nfn decrement(x: u64) -> u64\n    requires { x > 0 }\n    ensures |r| { r >= x }\n{\n    x - 1\n}\n",
     "valid": false,
     "note": "At x = 1, the result is 0, violating 0 >= 1.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "decrement(1)"
   },
   {
     "name": "checked_multiplication_valid",
@@ -42,7 +44,8 @@
     "status": "PROOF_FAILED",
     "unique_witness": {
       "x": "100"
-    }
+    },
+    "replay": "triple(100)"
   },
   {
     "name": "wrapping_ops_valid",
@@ -56,7 +59,8 @@
     "source": "pure module wrapping_ops\n\npub fn wrap_identity(x: i64) -> i64\n    ensures |r| { r != x }\n{\n    (x *% 2 +% 1) -% (x +% 1)\n}\n",
     "valid": false,
     "note": "At x = 0, the result is 1 - 1 = 0, violating r != x.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "wrap_identity(0)"
   },
   {
     "name": "division_modulo_valid",
@@ -70,7 +74,8 @@
     "source": "fn second_bit(x: u64) -> u64 ensures |r| { r == 0 } { (x / 2) % 2 }\n",
     "valid": false,
     "note": "At x = 2, (2 / 2) % 2 equals 1, violating r == 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "second_bit(2)"
   },
   {
     "name": "shift_roundtrip_valid",
@@ -84,7 +89,8 @@
     "source": "module shifts\n\nfn shift_roundtrip(x: u64) -> u64\n    requires { x <= 255 }\n    ensures |r| { r != x }\n{\n    (x << 3) >> 3\n}\n",
     "valid": false,
     "note": "At x = 5, (5 << 3) >> 3 = 5, contradicting r != x.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "shift_roundtrip(5)"
   },
   {
     "name": "bitwise_mask_valid",
@@ -98,7 +104,8 @@
     "source": "module bits\nfn low_bits(x: u64) -> u64\n    ensures |r| { r <= 14 }\n{ x & 15 }\n",
     "valid": false,
     "note": "For x = 15, x & 15 is 15, which exceeds 14.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "low_bits(15)"
   },
   {
     "name": "i64_signed_negation_valid",
@@ -112,7 +119,8 @@
     "source": "module signed_negation\n\nfn negate(x: i64) -> i64\n    requires { x > -9223372036854775808 }\n    ensures |r| { r == x }\n{\n    -x\n}\n",
     "valid": false,
     "note": "At x = 1, the result is -1, not 1.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "negate(1)"
   },
   {
     "name": "bool_short_circuit_valid",
@@ -126,7 +134,8 @@
     "source": "pure module short_circuit\nfn is_one(x: u64) -> bool\n    ensures |r| { r == (x <= 1) }\n{\n    x > 0 && x - 1 == 0\n}\n",
     "valid": false,
     "note": "At x = 0 the guard returns false, but x <= 1 is true.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "is_one(0)"
   },
   {
     "name": "boolean_match_valid",
@@ -140,7 +149,8 @@
     "source": "pure module boolean_match\n\nfn invert(b: bool) -> bool\n    ensures |r| { r == b }\n{\n    match b { true => false, false => true }\n}\n",
     "valid": false,
     "note": "With b = true the result is false, violating equality.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "invert(true)"
   },
   {
     "name": "tuple_pattern_valid",
@@ -154,7 +164,8 @@
     "source": "pure module tuple_pattern\n\nfn second(x: u64) -> u64\n    ensures |r| { r != x }\n{\n    match (0, x) { (_, let value) => value }\n}\n",
     "valid": false,
     "note": "At x = 7 the second element is 7, so the result equals x.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "second(7)"
   },
   {
     "name": "option_match_valid",
@@ -168,7 +179,8 @@
     "source": "module option_match\n\nfn present(x: Option<u64>) -> u64\n    ensures |r| { r == 1 }\n{\n    match x {\n        Option<u64>.Some => 1,\n        Option<u64>.None => 0,\n    }\n}\n",
     "valid": false,
     "note": "For x = None the result is 0, violating equality to 1.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "present(None)"
   },
   {
     "name": "struct_update_valid",
@@ -182,7 +194,8 @@
     "source": "pure module struct_update\n\nstruct Cell { value: u64 }\n\nfn replace(x: u64) -> u64\n    ensures |r| { r == 0 }\n{\n    let mut cell = new Cell { value: 0 };\n    cell.value = x;\n    cell.value\n}\n",
     "valid": false,
     "note": "For x = 1 the updated field returns 1, violating r == 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "replace(1)"
   },
   {
     "name": "struct_field_return_valid",
@@ -196,7 +209,8 @@
     "source": "pure module field_return\n\nstruct Pair { left: u64, right: u64 }\n\nfn read_right(x: u64) -> u64\n    ensures |r| { r == 0 }\n{\n    let pair = new Pair { left: 0, right: x };\n    pair.right\n}\n",
     "valid": false,
     "note": "At x = 1, the right field returns 1, violating r == 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "read_right(1)"
   },
   {
     "name": "nested_if_valid",
@@ -210,7 +224,8 @@
     "source": "pure module nested_if\n\nfn bucket(x: u64) -> u64\n    ensures |r| { r <= 1 }\n{\n    if x == 0 { 0 } else { if x < 10 { 1 } else { 2 } }\n}\n",
     "valid": false,
     "note": "For x = 10 the nested else yields 2, exceeding 1.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "bucket(10)"
   },
   {
     "name": "early_return_valid",
@@ -224,7 +239,8 @@
     "source": "fn is_zero(x: u64) -> u64 ensures |r| { r == 0 } {\n    if x == 0 { return 1; }\n    0\n}\n",
     "valid": false,
     "note": "At x = 0 the early return yields 1, violating r == 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "is_zero(0)"
   },
   {
     "name": "while_invariant_valid",
@@ -238,7 +254,8 @@
     "source": "pure module while_invariant\n\nfn count_to(n: u64) -> u64\n    ensures |r| { r < n }\n{\n    let mut i: u64 = 0;\n    while i < n\n        invariant { i <= n }\n        decreases { n - i }\n    {\n        i += 1;\n    }\n    i\n}\n",
     "valid": false,
     "note": "For n = 0 the loop is skipped and the result is 0, violating 0 < 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "count_to(0)"
   },
   {
     "name": "for_range_valid",
@@ -252,21 +269,23 @@
     "source": "module for_range\n\nfn advance(n: u64) -> u64\n    requires { n <= 100 }\n    ensures |r| { r == n + 3 }\n{\n    let mut count: u64 = n;\n    for i in 0..2 {\n        count += 1;\n    }\n    count\n}\n",
     "valid": false,
     "note": "At n = 4, two increments return 6, but the postcondition requires 7.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "advance(4)"
   },
   {
     "name": "break_continue_valid",
     "source": "module loop_control\n\nfn keep_first(n: u64) -> u64\n    requires { n <= 100 }\n    ensures |r| { r == n }\n{\n    let mut total: u64 = 0;\n    for i in 0..4 {\n        if i == 1 { continue; }\n        if i == 2 { break; }\n        total += n;\n    }\n    total\n}\n",
     "valid": true,
     "note": "Only i = 0 adds n. Continue skips i = 1 and break exits at i = 2.",
-    "status": "FALLBACK_SIM"
+    "status": "PROVEN"
   },
   {
     "name": "break_continue_invalid",
     "source": "module loop_control\n\nfn keep_first(n: u64) -> u64\n    requires { n <= 100 }\n    ensures |r| { r == 2 * n }\n{\n    let mut total: u64 = 0;\n    for i in 0..4 {\n        if i == 1 { continue; }\n        if i == 2 { break; }\n        total += n;\n    }\n    total\n}\n",
     "valid": false,
     "note": "For n = 1 the loop adds 1 once, returning 1 instead of the required 2.",
-    "status": "FALLBACK_SIM"
+    "status": "PROOF_FAILED",
+    "replay": "keep_first(1)"
   },
   {
     "name": "pure_scalar_call_valid",
@@ -280,7 +299,8 @@
     "source": "pure module scalar_call\n\nfn is_zero(x: u64) -> bool {\n    x == 0\n}\n\nfn check_zero(x: u64) -> bool\n    ensures |r| { r == (x != 0) }\n{\n    is_zero(x)\n}\n",
     "valid": false,
     "note": "At x = 0 the helper returns true, violating the claim that x is nonzero when the result is true.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "check_zero(0)"
   },
   {
     "name": "generic_identity_valid",
@@ -294,7 +314,8 @@
     "source": "module generic_identity\n\nfn identity<T>(x: T) -> T { x }\n\nfn check_identity(x: u64) -> u64\n    ensures |r| { r != x }\n{\n    identity(x)\n}\n",
     "valid": false,
     "note": "At x = 0, generic identity returns 0, violating r != x.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "check_identity(0)"
   },
   {
     "name": "refinement_alias_valid",
@@ -308,7 +329,8 @@
     "source": "module refinement_alias\ntype Score = u64 where self <= 100;\nfn score_value(x: Score) -> u64 ensures |r| { r < 100 } { x }\n",
     "valid": false,
     "note": "The allowed input 100 returns 100, violating the strict upper bound.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "score_value(100)"
   },
   {
     "name": "vector_push_length_valid",
@@ -322,7 +344,8 @@
     "source": "pure module vector_push\n\nfn pushed_length(x: u64) -> u64\n    ensures |r| { r == 0 }\n{\n    let mut v = Vec.new();\n    v.push(x);\n    v.len()\n}\n",
     "valid": false,
     "note": "For x = 0, pushing the element gives length one, violating the claimed zero length.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "pushed_length(0)"
   },
   {
     "name": "vector_index_valid",
@@ -336,7 +359,8 @@
     "source": "pure module vector_index\n\nfn lookup(v: Vec<u64>, i: u64) -> u64\n    requires { i < v.len() }\n    ensures |r| { r != v[i] }\n{\n    v[i]\n}\n",
     "valid": false,
     "note": "For v = [7] and i = 0, lookup returns 7, violating 7 != 7.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "let mut v = Vec.new(); v.push(7); lookup(v, 0)"
   },
   {
     "name": "old_vector_increment_valid",
@@ -350,7 +374,8 @@
     "source": "fn increment_first(mut v: Vec<u64>)\n    requires { v.len() > 0 && v[0] < 100 }\n    ensures { v[0] != old(v[0]) + 1 }\n{\n    v[0] = v[0] + 1;\n}\n",
     "valid": false,
     "note": "For v = [0], the first element becomes 1, equal to its entry value plus one.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "let mut v = Vec.new(); v.push(0); increment_first(mut v)"
   },
   {
     "name": "range_any_valid",
@@ -364,7 +389,8 @@
     "source": "pure module range_probe\nfn has_value(v: Vec<u64>, x: u64) -> bool\nensures |r| { r != v.contains(x) }\n{ Range.new(0, v.len()).any(|i| v[i] == x) }\n",
     "valid": false,
     "note": "For v = [7] and x = 7, both the result and v.contains(x) are true, violating inequality.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "let mut v = Vec.new(); v.push(7); has_value(v, 7)"
   },
   {
     "name": "range_all_valid",
@@ -378,7 +404,8 @@
     "source": "pure module range_all\n\nfn all_nonzero(v: Vec<u64>) -> bool\nensures |r| { r == !v.contains(1) }\n{ Range.new(0, v.len()).all(|i| v[i] != 0) }\n",
     "valid": false,
     "note": "For v = [0] the function returns false, yet the vector lacks one.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "let mut v = Vec.new(); v.push(0); all_nonzero(v)"
   },
   {
     "name": "filter_count_length_bound",
@@ -392,7 +419,8 @@
     "source": "pure module filter_count\nfn keep(take v: Vec<u64>, key: u64) -> Vec<u64>\n    ensures |r| { r.filter(|x| x == key).count() < r.len() }\n{\n    v\n}\n",
     "valid": false,
     "note": "For v = [7] and key = 7, the count and length are both 1, violating the strict bound.",
-    "status": "FALLBACK_SIM"
+    "status": "FALLBACK_SIM",
+    "replay": "let mut v = Vec.new(); v.push(7); keep(take v, 7)"
   },
   {
     "name": "closure_application_valid",
@@ -406,7 +434,8 @@
     "source": "module closure_application\nfn halve(x: u64) -> u64\n    ensures |r| { r == x }\n{\n    let half = |v| v / 2;\n    half(x)\n}\n",
     "valid": false,
     "note": "At x = 2 the closure returns 1, violating r == x.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "halve(2)"
   },
   {
     "name": "comptime_threshold_valid",
@@ -420,7 +449,8 @@
     "source": "pure module folded_threshold\nfn below(x: u64) -> bool\n    ensures |r| { r == (x < 6) }\n{\n    x < comptime(2 + 3)\n}\n",
     "valid": false,
     "note": "At x = 5 the function returns false, but 5 < 6 is true.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "below(5)"
   },
   {
     "name": "f64_comparison_valid",
@@ -434,7 +464,8 @@
     "source": "pure module f64_comparison\n\npub fn positive(x: f64) -> bool\n    ensures |r| { r == (0.0 <= x) }\n{\n    x > 0.0\n}\n",
     "valid": false,
     "note": "At x = 0.0 the function returns false, but 0.0 <= x is true.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "positive(0.0)"
   },
   {
     "name": "string_length_exact",
@@ -448,6 +479,7 @@
     "source": "pure module string_length\n\nfn measure(s: str) -> u64\n    ensures |r| { r > 0 }\n{\n    s.len()\n}\n",
     "valid": false,
     "note": "For s = \"\", the length is 0, violating r > 0.",
-    "status": "PROOF_FAILED"
+    "status": "PROOF_FAILED",
+    "replay": "measure(\"\")"
   }
 ]

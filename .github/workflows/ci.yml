@@ -52,3 +52,5 @@ jobs:
         run: |
           cargo build --locked --bin axiom
           python3 -B bench/syntax/check.py target/debug/axiom
+      - name: Check scalar compositions on all four backends
+        run: AXIOM_COMPOSITIONS=1 cargo test --locked --test generated_backend_matrix -- --nocapture
