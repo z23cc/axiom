@@ -1,0 +1,33 @@
+pure module stability
+
+// Track the positions of two arbitrary, initially ordered equal keys.
+fn follows(take v: Vec<u64>, left: u64, right: u64) -> bool
+    requires { left < right, right < v.len(), v.get(left) == v.get(right) }
+    ensures |r| { r }
+{
+    let key = v.get(left);
+    let mut p = left;
+    let mut q = right;
+    let mut i: u64 = 0;
+    while i < v.len()
+        invariant { i <= v.len(), v.len() == old(v.len()),
+                    p < q, q < v.len(), v.get(p) == key, v.get(q) == key }
+        decreases { v.len() - i }
+    {
+        let mut j = i;
+        while j > 0 && v.get(j - 1) > v.get(j)
+            invariant { j <= i, i < v.len(), v.len() == old(v.len()),
+                        p < q, q < v.len(), v.get(p) == key, v.get(q) == key }
+            decreases { j }
+        {
+            let t = v.get(j - 1);
+            v.set(j - 1, v.get(j));
+            v.set(j, t);
+            p = if p == j { j - 1 } else { if p == j - 1 { j } else { p } };
+            q = if q == j { j - 1 } else { if q == j - 1 { j } else { q } };
+            j -= 1;
+        }
+        i += 1;
+    }
+    p < q && q < v.len() && v.get(p) == key && v.get(q) == key
+}
