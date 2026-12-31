@@ -89,3 +89,46 @@ fn later() -> u64 { 2 }
     ok(&mut cli, json!({"op":"commit","session":"a"}));
     assert_eq!(ok(&mut cli, json!({"op":"head"}))["source"], expected);
 }
+
+#[test]
+fn successive_edits_preserve_crlf_and_trailing_comments_around_string_braces() {
+    let source = concat!(
+        "module app\r\n",
+        "fn label() -> str { \"} {\" } // keep }\r\n",
+        "fn next() -> u64 { 1 } // keep {\r\n",
+    );
+    let mut cli = Sessions::default();
+    ok(&mut cli, json!({"op":"open","source":source}));
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    ok(&mut cli, patch("a", "label", "{\n    \"{{ }\"\n}"));
+    let expanded = source.replace("{ \"} {\" }", "{\r\n    \"{{ }\"\r\n}");
+    let draft = ok(&mut cli, json!({"op":"read","session":"a"}));
+    assert_eq!(draft["source"], expanded);
+    ok(&mut cli, patch("a", "next", "{ 22 }"));
+    ok(&mut cli, patch("a", "label", r#"{ "}" }"#));
+    ok(&mut cli, json!({"op":"commit","session":"a"}));
+    let expected = source.replace("} {", "}").replace("{ 1 }", "{ 22 }");
+    assert_eq!(ok(&mut cli, json!({"op":"head"}))["source"], expected);
+}
+
+#[test]
+fn batch_rejects_moving_a_comment_to_another_target() {
+    let source = "module app
+fn first() -> u64 { /* local */ 1 }
+fn second() -> u64 { 2 }
+";
+    let mut cli = Sessions::default();
+    ok(&mut cli, json!({"op":"open","source":source}));
+    ok(&mut cli, json!({"op":"begin","session":"a"}));
+    let batch = |first: &str, second: &str| {
+        json!({"op":"batch","session":"a","edits":[
+            {"fn_name":"first","code":first},
+            {"fn_name":"second","code":second}
+        ]})
+    };
+    let reply = cli.handle(&batch("{ 3 }", "{ /* local */ 4 }"));
+    assert_eq!(reply["error"]["code"], "rejected", "{reply}");
+    let draft = ok(&mut cli, json!({"op":"read","session":"a"}));
+    assert_eq!(draft["source"], source);
+    ok(&mut cli, batch("{ /* local */ 3 }", "{ 4 }"));
+}
