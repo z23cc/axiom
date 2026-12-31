@@ -208,7 +208,8 @@ fn parse_name_expr() -> u64
         return new_node(150, name, 0, 0, 0);
     }
     if tok_is(name, "Ok") || tok_is(name, "Err") {
-        let kind = if tok_is(name, "Ok") { 190 } else { 191 };
+        let mut kind: u64 = 191;
+        if tok_is(name, "Ok") { kind = 190; }
         let _lp = expect(30, "`(` after a Result constructor");
         let payload = parse_expr();
         let _rp = expect(31, "`)` after one payload");
@@ -852,7 +853,7 @@ fn parse_result_match(tok: u64, cond: u64) -> u64
         } else if explicit != 0 && peek_k() == 20 && tok_is(State[0].pos, "as") {
             let _as = bump();
             AstNodes[arm].b = expect(20, "a variant binding");
-            AstNodes[arm].d = if ok { 1 } else { 2 };
+            if ok { AstNodes[arm].d = 1; } else { AstNodes[arm].d = 2; }
         }
         let _arrow = expect(48, "`=>`");
         AstNodes[arm].a = parse_expr();

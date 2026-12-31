@@ -1051,7 +1051,8 @@ fn emit_expr(nid: u64) -> u64
         return emit_tagged(AstNodes[nid].ty, 0, 0);
     }
     if k == 151 || k == 190 || k == 191 {
-        let index = if k == 191 { 2 } else { 1 };
+        let mut index: u64 = 1;
+        if k == 191 { index = 2; }
         return emit_tagged(AstNodes[nid].ty, index, emit_expr(AstNodes[nid].a));
     }
     if k == 195 {

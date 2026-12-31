@@ -1112,7 +1112,8 @@ fn check_result_arm(arm: u64, input: u64, index: u64, want: u64) -> u64
     let scope = SymTab.len();
     if AstNodes[arm].b != 0 {
         let wrapper = AstNodes[arm].d;
-        let ty = if wrapper == 0 { result_payload(input, index) } else { input };
+        let mut ty = input;
+        if wrapper == 0 { ty = result_payload(input, index); }
         AstNodes[arm].e = declare(AstNodes[arm].b, 0, ty);
         SymTab[scope].result_variant = wrapper;
     }
