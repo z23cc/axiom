@@ -798,3 +798,29 @@ fn a_value_that_a_nested_block_moves_on_some_paths_is_dropped_once() {
         prints(&f, &format!("1001 {jump} 1001 {rest}"), value);
     }
 }
+
+/// The owners of a block live until the block has its value, and a new value in an argument lives
+/// until the end of its statement.
+#[test]
+fn the_memory_counter_shows_which_owners_are_live() {
+    for (code, value) in [
+        ("let v = vec(1); Mem.live_allocs() - live", 1),
+        ("let v = [1, 2]; Mem.live_allocs() - live", 1),
+        ("len(vec(1)); Mem.live_allocs() - live", 0),
+        ("len([1, 2]); Mem.live_allocs() - live", 0),
+        (
+            "let n = len([1, 2]); let x = Mem.live_allocs() - live; x * 10 + n",
+            2,
+        ),
+        (
+            "let n = p([1, 2].len()); let x = Mem.live_allocs() - live; x * 10 + n",
+            2,
+        ),
+    ] {
+        let main = "fn main() -> u64 uses { Console, Mem }";
+        gives(
+            &format!("{main} {{ let live = Mem.live_allocs(); {code} }}"),
+            value,
+        );
+    }
+}

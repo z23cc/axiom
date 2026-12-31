@@ -409,10 +409,11 @@ impl Scope<'_, '_> {
     /// Moves the new owners out of `e` that it only reads.
     pub(super) fn hoist(&mut self, e: &mut Expr) {
         self.split_short_circuits(e);
-        self.hoist_operands(e);
+        self.hoist_operands(e, false);
     }
 
-    fn hoist_operands(&mut self, e: &mut Expr) {
+    /// `in_args` tells that `e` is a part of an argument of a call.
+    fn hoist_operands(&mut self, e: &mut Expr, in_args: bool) {
         let Some((count, uses)) = self.to_bind(e) else {
             return;
         };
@@ -422,6 +423,8 @@ impl Scope<'_, '_> {
             }
             _ => false,
         };
+        let is_call = matches!(e, Expr::Call { .. } | Expr::MethodCall { .. });
+        let is_method_call = matches!(e, Expr::MethodCallExpr { .. });
         let mut named_later = names_after(e);
         let mut replaced = self.replaced_operands(e).into_iter();
         for (nth, (operand, role)) in operands(e).into_iter().enumerate() {
@@ -430,7 +433,8 @@ impl Scope<'_, '_> {
             if role == Role::InPlace {
                 continue;
             }
-            self.hoist_operands(operand);
+            let in_args = in_args || is_call || (is_method_call && nth > 0);
+            self.hoist_operands(operand, in_args);
             if uses[nth] == Use::Changes {
                 if role == Role::Value {
                     self.hoist_changed(operand);
@@ -446,7 +450,15 @@ impl Scope<'_, '_> {
             }
             match self.ctor(operand, None) {
                 Some(ctor) if uses[nth] == Use::Reads => {
-                    self.hoist_temp(operand, ctor, false, any_arm_moves)
+                    // Only the interpreter has literals here. For the native backends
+                    // `lower_ergonomics_and_bounds` has made variables of the ones outside of an
+                    // argument, and these live until the end of the block.
+                    let stays =
+                        !in_args && matches!(peel_transparent(operand), Expr::VecLit { .. });
+                    self.hoist_temp(operand, ctor, false, any_arm_moves);
+                    if stays {
+                        self.owned.extend(self.temps.pop());
+                    }
                 }
                 _ if nth < count => self.bind(operand, uses[nth], &named_later),
                 _ => {}
@@ -475,7 +487,7 @@ impl Scope<'_, '_> {
         self.split_short_circuits(first);
         self.split_short_circuits(then);
         let ends_owners = self.needs_place(first) || self.changes_owners(first);
-        self.hoist_operands(first);
+        self.hoist_operands(first, false);
         if self.needs_place(then)
             || (ends_owners && can_leave(then))
             || (can_leave(first) && self.changes_owners(then))
@@ -484,7 +496,7 @@ impl Scope<'_, '_> {
             collect_all_vars_in_expr(then, &mut names);
             self.bind(first, Use::Keeps, &names);
         }
-        self.hoist_operands(then);
+        self.hoist_operands(then, false);
     }
 
     /// Puts a `mut` argument that has no variable into one. The function that gets it can replace a
@@ -514,10 +526,6 @@ impl Scope<'_, '_> {
         let span = operand.span();
         let name = self.new_name("__ax_tmp_");
         let mut value = std::mem::replace(operand, Expr::Var(name.clone(), span));
-        // Only the interpreter has literals here. For the native backends
-        // `lower_ergonomics_and_bounds` has put them in variables, which live until the end of the
-        // block.
-        let is_literal = matches!(peel_transparent(&value), Expr::VecLit { .. });
         if prov == Provenance::Mixed {
             self.flag_from_branches(&name, &mut value, span);
         } else if any_arm_moves {
@@ -531,12 +539,7 @@ impl Scope<'_, '_> {
             let own = self.own_share(&name, prov, span);
             self.out.extend(own);
         }
-        let owners = if is_literal {
-            &mut self.owned
-        } else {
-            &mut self.temps
-        };
-        owners.push((name, span));
+        self.temps.push((name, span));
     }
 
     /// Gives an operand a variable, because a later operand moves out. `named_later` are the

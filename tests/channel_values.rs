@@ -174,8 +174,9 @@ fn a_message_that_owns_memory_has_one_owner() {
           of_list(h.c.recv()) * 10 + of_list(h.c.recv())", 78),
         ("let c = Channel<List>.new(); c.send(list(6)); let v = match c.recv() { List.V(q) => q.v, List.E => [0] };
           let z = [9, 9]; v.sum()", 7),
-        ("let before = Mem.live_allocs(); let c = Channel<List>.new();
-          for i in 0..100 { c.send(list(i)); of_list(c.recv()); c.send(list(i)); c.recv(); }
+        ("let before = Mem.live_allocs();
+          if true { let c = Channel<List>.new();
+          for i in 0..100 { c.send(list(i)); of_list(c.recv()); c.send(list(i)); c.recv(); } }
           Mem.live_allocs() - before", 0),
     ]);
 }
