@@ -204,16 +204,18 @@ _Noreturn void axiom_fault(int fault) {
 #define AX_WS_STACK_SIZE ((size_t)8 << 20)
 
 // === v1.8 Deterministic O(1) Scoped Bump Arena (`arena { ... }`) ===
+// The chunks of a `par_for` and the branches of a `parallel` block take memory from the arena around
+// them on several threads at a time. Only the thread that made the arena ends it, after all of them.
 typedef struct AxArenaSlab {
     uint8_t* raw;
     uint8_t* base;
     size_t cap;
-    size_t off;
+    _Atomic size_t off;
     struct AxArenaSlab* next;
 } AxArenaSlab;
 
 typedef struct AxArenaFrame {
-    AxArenaSlab* head;
+    AxArenaSlab* _Atomic head;
     struct AxArenaFrame* prev;
     struct AxArenaFrame* left_prev;
 } AxArenaFrame;
@@ -408,19 +410,29 @@ static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
 static void* ax_arena_alloc_in(AxArenaFrame* arena, size_t bytes, size_t align) {
     if (!arena) return NULL;
     if (align < 8) align = 8;
-    AxArenaSlab* s = arena->head;
-    size_t aligned_off = (s->off + align - 1) & ~(align - 1);
-    if (aligned_off + bytes > s->cap) {
+    AxArenaSlab* s = atomic_load_explicit(&arena->head, memory_order_acquire);
+    size_t off = atomic_load_explicit(&s->off, memory_order_relaxed);
+    for (;;) {
+        size_t aligned_off = (off + align - 1) & ~(align - 1);
+        if (aligned_off + bytes <= s->cap) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &s->off, &off, aligned_off + bytes, memory_order_relaxed, memory_order_relaxed)) {
+                return s->base + aligned_off;
+            }
+            continue;
+        }
         AxArenaSlab* ns = ax_arena_new_slab(bytes + align);
         if (!ns) return NULL;
         ns->next = s;
-        arena->head = ns;
-        s = ns;
-        aligned_off = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &arena->head, &s, ns, memory_order_acq_rel, memory_order_acquire)) {
+            s = ns;
+        } else {
+            free(ns->raw);
+            free(ns);
+        }
+        off = atomic_load_explicit(&s->off, memory_order_relaxed);
     }
-    void* out = s->base + aligned_off;
-    s->off = aligned_off + bytes;
-    return out;
 }
 
 void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
@@ -1283,12 +1295,14 @@ static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_ca
     size_t bytes = (size_t)new_cap * elem_size;
     void* next;
     if (arena) {
-        AxArenaSlab* s = arena->head;
-        size_t old_bytes = (size_t)cap * elem_size;
-        if (data && old_bytes <= s->off && data == s->base + (s->off - old_bytes)
-            && bytes - old_bytes <= s->cap - s->off) {
-            s->off += bytes - old_bytes;
-            return data;
+        AxArenaSlab* s = atomic_load_explicit(&arena->head, memory_order_acquire);
+        size_t start = (size_t)((uintptr_t)data - (uintptr_t)s->base);
+        if (data && start < s->cap && bytes <= s->cap - start) {
+            size_t end = start + (size_t)cap * elem_size;
+            if (atomic_compare_exchange_strong_explicit(
+                    &s->off, &end, start + bytes, memory_order_relaxed, memory_order_relaxed)) {
+                return data;
+            }
         }
         // Vec reads only initialized elements below len, never the spare capacity.
         next = ax_arena_alloc_in(arena, bytes, 8);
@@ -4071,6 +4085,7 @@ typedef struct AxFork {
     axiom_par_task_fn* fns;
     void** ctxs;
     AxMemScope* scope;
+    AxArenaFrame* arena;
     AxTaskGroup* group;
     // The parts on other threads. It grows under `fork_mu`, and shrinks under `state_mu` as the last
     // thing that such a thread does here. The caller takes both locks before it returns.
@@ -4324,6 +4339,7 @@ typedef struct {
     uint64_t lo, hi;
     void* ctx;
     AxMemScope* scope;
+    AxArenaFrame* arena;  // NULL for a task or a handler, which can go on after the arena.
     AxTaskGroup* group;   // NULL gives the part a group of its own in `parent`, once it starts a task.
     AxTaskGroup* parent;
     int of_handler;
@@ -4343,6 +4359,7 @@ static int ax_run_part(const AxPart* p, AxTaskGroup** own_group) {
 
     AxJitGuard own_guard = { .fault = p->scope->run };
     g_ax_mem_scope = p->scope;
+    tl_arena = p->arena;
     tl_task_group = p->group;
     tl_parent_group = p->parent;
     tl_part_end = &own_guard.target;
@@ -4354,7 +4371,8 @@ static int ax_run_part(const AxPart* p, AxTaskGroup** own_group) {
         else p->fn(p->ctx);
         done = 1;
     }
-    ax_restore_arenas(arena, left_arenas);
+    ax_restore_arenas(p->arena, left_arenas);
+    tl_arena = arena;
     *own_group = p->group ? NULL : tl_task_group;
 
     g_ax_mem_scope = scope;
@@ -4489,7 +4507,10 @@ static int ax_fork_help(AxWsTask* out) {
 
 static void ax_fork_run_part(AxFork* f, uint64_t part, int helps) {
     AxMemScope* scope = f->scope;
-    AxPart p = { .chunk_fn = f->chunk_fn, .ctx = f->ctx, .scope = scope, .of_handler = f->of_handler };
+    AxPart p = {
+        .chunk_fn = f->chunk_fn, .ctx = f->ctx,
+        .scope = scope, .arena = f->arena, .of_handler = f->of_handler,
+    };
     if (f->chunk_fn) {
         ax_chunk_bounds(f->start, f->end, f->chunk_sz, part, &p.lo, &p.hi);
         p.group = f->group;
@@ -4727,6 +4748,7 @@ static void ax_fork_run(AxFork* f) {
     ax_ws_ensure_init();
     AxMemScope* scope = f->scope = ax_cur_mem_scope();
     f->group = ax_current_task_group(scope);
+    f->arena = tl_arena;
     f->of_handler = tl_of_handler;
     uint64_t others = f->count - 1;
     f->next = 1;
