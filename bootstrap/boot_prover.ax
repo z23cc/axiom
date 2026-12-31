@@ -605,6 +605,9 @@ fn declare_const(name: str, id: u64, ty: u64)
 fn check_provable(fi: u64) -> bool
     uses { State, LoadedMods, Tokens, Constructs, AstNodes, Fns, Params, Io, Out, Console }
 {
+    if has_param_type(Fns[fi].param_head, 9) {
+        unproven(fi, ": the self-hosted prover cannot use callback parameters");
+    }
     if has_enum(fi) {
         unproven(fi, ": the self-hosted prover cannot use enums");
     }
@@ -659,13 +662,13 @@ fn smt_declarations(fi: u64)
     Out.reset();
     Out.str("(set-option :timeout 10000)\n(set-logic ALL)\n");
     // Passing the vector itself in smt_contract binds both observations to the same input.
-    if has_vec_param(Fns[fi].param_head) {
+    if has_param_type(Fns[fi].param_head, 5) {
         Out.str("(declare-sort Vec 0)\n(declare-fun vlen (Vec) Int)\n(declare-fun vget (Vec Int) Int)\n");
     }
     let mut p = Fns[fi].param_head;
     let mut slot: u64 = 0;
     while p != 0 {
-        if Params[p].ty != 4 && !is_struct_type(Params[p].ty) {
+        if Params[p].ty != 4 && Params[p].ty != 9 && !is_struct_type(Params[p].ty) {
             declare_const("s", slot, Params[p].ty);
         }
         slot += 1;

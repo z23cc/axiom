@@ -114,6 +114,7 @@ table Fns {
     is_gpu: bool,
     generic_def: u64,
     type_arg: u64,
+    has_contract: bool,
 }
 
 table Tables {
@@ -164,6 +165,7 @@ table Conts {
 
 table CallTmps {
     tmp_id: u64,
+    fn_ref: u64,
     ty: u64,
     next: u64,
 }

@@ -262,6 +262,39 @@ fn check_move(arg: u64, want: u64)
     SymTab[sy].moved = true;
 }
 
+// Only this argument position may turn a bare name into a function value.
+fn check_callback(arg: u64)
+    uses { State, LoadedMods, Tokens, AstNodes, Params, Fns, SymTab, Io, Out, Console }
+{
+    let tok = AstNodes[arg].tok;
+    if AstNodes[arg].kind != 2 {
+        refuse(tok, "expected a named callback or a callback parameter");
+    }
+    let sy1 = sym_lookup(tok);
+    if sy1 != 0 {
+        if SymTab[sy1 - 1].ty != 9 {
+            refuse_name(tok, "", " is not a callback parameter");
+        }
+        AstNodes[arg].e = SymTab[sy1 - 1].slot;
+    } else {
+        let fi1 = fn_lookup(tok);
+        if fi1 == 0 {
+            refuse_name(tok, "unknown callback ", "");
+        }
+        let fi = fi1 - 1;
+        if Fns[fi].is_gpu || Fns[fi].generic_def != 0 || Fns[fi].param_count != 1
+            || Params[Fns[fi].param_head].ty != 2 || Fns[fi].ret != 2 {
+            refuse_name(tok, "expected an ordinary fn(u64) -> u64 callback, found ", "");
+        }
+        if Fns[fi].uses_head != 0 || Fns[fi].has_contract {
+            refuse_name(tok, "callback ", " must be pure and have no contracts");
+        }
+        AstNodes[arg].kind = 71;
+        AstNodes[arg].e = fi;
+    }
+    AstNodes[arg].ty = 9;
+}
+
 fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, Methods, Constructs, AstNodes, ListItems, Params, Fns, Tables, SymTab, Io, Out, Console }
 {
@@ -276,7 +309,9 @@ fn check_args(tok: u64, args: u64, count: u64, params: u64, param_count: u64) ->
         if Params[p].ty == 5 && AstNodes[arg].kind != 2 && AstNodes[arg].kind != 21 {
             refuse(AstNodes[arg].tok, "a borrowed argument must be a named Vec<u64> or a vector literal in the self-hosted subset");
         }
-        if is_state_type(Params[p].ty) {
+        if Params[p].ty == 9 {
+            check_callback(arg);
+        } else if is_state_type(Params[p].ty) {
             check_move(arg, Params[p].ty);
         } else if Params[p].ty == 8 {
             let ty = check_expr(arg);
@@ -337,7 +372,7 @@ fn specialize(def: u64, arg: u64) -> u64
     }
     let ret = concrete_type(AstNodes[def].ty, arg);
     let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].a, params, AstNodes[def].d, 0, ret,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, def, arg);
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, def, arg, false);
     fi
 }
 
@@ -998,11 +1033,21 @@ fn expr_type(nid: u64) -> u64
         return check_column(nid, AstNodes[nid].a);
     }
     if k == 4 {
+        let sy1 = sym_lookup(tok);
+        if sy1 != 0 {
+            if SymTab[sy1 - 1].ty != 9 {
+                refuse_name(tok, "cannot call local binding ", "");
+            }
+            if AstNodes[nid].c != 1 {
+                refuse_name(tok, "wrong number of arguments for callback ", "");
+            }
+            check_expr_type(ListItems[AstNodes[nid].b].node_id, 2);
+            AstNodes[nid].kind = 72;
+            AstNodes[nid].e = SymTab[sy1 - 1].slot;
+            return 2;
+        }
         let def = generic_lookup(tok);
         if def != 0 {
-            if sym_lookup(tok) != 0 {
-                refuse_name(tok, "a local binding hides generic function ", "");
-            }
             let arg = check_args(tok, AstNodes[nid].b, AstNodes[nid].c, AstNodes[def].c, AstNodes[def].d);
             if Fns[State[0].fn_id].type_arg == 8 {
                 return concrete_type(AstNodes[def].ty, arg);
@@ -1099,6 +1144,9 @@ fn expr_type(nid: u64) -> u64
             refuse(AstNodes[nid].a, "a scalar typestate field has no fields");
         }
         return 2;
+    }
+    if SymTab[sy].ty == 9 {
+        refuse_name(tok, "callback ", " can only be called or forwarded");
     }
     if is_state_type(SymTab[sy].ty) {
         refuse_name(tok, "cannot copy typestate variable ", "");
@@ -1703,7 +1751,7 @@ fn check_all()
     while def != 0 {
         let _f = Fns.insert(AstNodes[def].tok, AstNodes[def].a, AstNodes[def].c, AstNodes[def].d,
             AstNodes[def].e, AstNodes[def].ty, 0, 0, 0, 0, 0, 0, 0, 0,
-            def + 1, AstNodes[def].e + 1, 0, false, def, 8);
+            def + 1, AstNodes[def].e + 1, 0, false, def, 8, false);
         check_fn(i);
         i += 1;
         def = AstNodes[def].f;
@@ -1751,7 +1799,10 @@ fn check_backend(backend: u64)
         if backend != 0 && Fns[fi].is_gpu {
             refuse_name(Fns[fi].name_tok, "@gpu fn ", " is not in the subset of this backend: use --llvm");
         }
-        if backend != 0 && has_vec_param(Fns[fi].param_head) {
+        if backend != 0 && has_param_type(Fns[fi].param_head, 9) {
+            refuse_name(Fns[fi].name_tok, "", " has a callback parameter: use --llvm");
+        }
+        if backend != 0 && has_param_type(Fns[fi].param_head, 5) {
             refuse_name(Fns[fi].name_tok, "", " has a Vec<u64> parameter: use --llvm");
         }
         if backend != 0 && has_i64(fi) {

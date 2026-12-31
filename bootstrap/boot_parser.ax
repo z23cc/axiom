@@ -438,6 +438,9 @@ fn type_name(ty: u64) -> str
     if ty == 8 {
         return "a generic type parameter";
     }
+    if ty == 9 {
+        return "fn(u64) -> u64";
+    }
     if ty >= 100 {
         return "the key of a table";
     }
@@ -975,6 +978,18 @@ fn add_param(name: u64, ty: u64, count: u64)
 fn parse_param_type(self_ty: u64) -> u64
     uses { State, LoadedMods, Tokens, Types, AstNodes, Io, Out, Console }
 {
+    if self_ty == 0 && eat(2) {
+        let signature = "a pure callback of type fn(u64) -> u64";
+        let _lp = expect(30, signature);
+        let arg = expect(20, signature);
+        let _rp = expect(31, signature);
+        let _arrow = expect(37, signature);
+        let ret = expect(20, signature);
+        if !tok_is(arg, "u64") || !tok_is(ret, "u64") || peek_k() == 13 {
+            refuse(arg, "only pure fn(u64) -> u64 callbacks are in the self-hosted subset");
+        }
+        return 9;
+    }
     if self_ty != 0 || peek_k() != 20 || !tok_is(State[0].pos, "Vec") {
         return parse_signature_type(self_ty == 0);
     }
@@ -1017,12 +1032,12 @@ fn has_struct_signature(head: u64, ret: u64) -> bool
     false
 }
 
-fn has_vec_param(head: u64) -> bool
+fn has_param_type(head: u64, ty: u64) -> bool
     uses { Params }
 {
     let mut p = head;
     while p != 0 {
-        if Params[p].ty == 5 {
+        if Params[p].ty == ty {
             return true;
         }
         p = Params[p].next;
@@ -1171,6 +1186,10 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     if tok_is(name, "main") && (is_enum_type(ret) || has_enum_param(params)) {
         refuse(name, "the main function cannot have an enum parameter or result");
     }
+    let callback = has_param_type(params, 9);
+    if callback && (is_gpu || tok_is(name, "main")) {
+        refuse(name, "callback parameters require an ordinary function");
+    }
     let struct_sig = has_struct_signature(params, ret);
     if tok_is(name, "main") && struct_sig {
         refuse(name, "the main function cannot have a struct parameter or result");
@@ -1186,6 +1205,9 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
     while peek_k() >= 13 && peek_k() <= 15 {
         let clause = bump();
         let k = Tokens[clause].kind;
+        if k != 13 && callback {
+            refuse(clause, "contracts on functions with callback parameters are not in the self-hosted subset");
+        }
         if k != 13 && struct_sig {
             refuse(clause, "contracts on functions with struct parameters or results are not in the self-hosted subset");
         }
@@ -1228,7 +1250,7 @@ fn parse_fn(mi: u64, self_ty: u64, impl_id: u64)
         }
     }
     let body = parse_block(ret);
-    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0);
+    let _f = Fns.insert(name, mi, params, count, body, ret, req_head, ens_head, ens_tok, uses_head, self_ty, impl_id, 0, 0, first_node, AstNodes.len(), 0, is_gpu, 0, 0, seen_req || seen_ens);
 }
 
 fn parse_trait()
