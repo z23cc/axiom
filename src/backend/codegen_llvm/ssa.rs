@@ -456,7 +456,7 @@ impl LlvmCodegen<'_> {
             for inst in &ssa.blocks[id].insts {
                 match &inst.op {
                     SsaOp::ExternCall { callee, .. }
-                        if self.bare && callee.starts_with("bare_stack_") =>
+                        if self.bare_target.is_some() && callee.starts_with("bare_stack_") =>
                     {
                         let (count, align) = crate::backend::bare::stack(callee)?;
                         let slot = self.tmp();
@@ -541,7 +541,7 @@ impl LlvmCodegen<'_> {
                     }
                     continue;
                 }
-                if self.bare
+                if self.bare_target.is_some()
                     && matches!(&inst.op,SsaOp::ExternCall{callee,..} if callee.starts_with("bare_stack_"))
                 {
                     continue;
@@ -1060,24 +1060,58 @@ impl LlvmCodegen<'_> {
                 ret_ty,
                 c_signature,
             } => {
-                if self.bare && callee == "bare_naked" {
-                    return Err("bare_naked must be the sole statement of a function".into());
-                }
-                if self.bare && callee == "bare_asm" {
-                    let code = args
-                        .first()
-                        .and_then(|id| values.get(id))
-                        .and_then(|v| v.reg.strip_prefix("@.str."))
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| self.str_lits.get(i))
-                        .ok_or("bare_asm requires literal assembly")?;
-                    let escaped = crate::backend::bare::assembly(code)?;
-                    writeln!(
-                        ir,
-                        "  call void asm sideeffect \"{escaped}\", \"~{{memory}},~{{cc}}\"()"
-                    )
-                    .unwrap();
-                    return Ok("0".into());
+                if let Some(target) = self.bare_target {
+                    if callee == "bare_naked" {
+                        return Err("bare_naked must be the sole statement of a function".into());
+                    }
+                    if matches!(callee.as_str(), "bare_asm" | "bare_asm_in" | "bare_asm_out") {
+                        let literal = |i: usize, what: &str| {
+                            args.get(i)
+                                .and_then(|id| values.get(id))
+                                .and_then(|v| v.reg.strip_prefix("@.str."))
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .and_then(|i| self.str_lits.get(i))
+                                .ok_or_else(|| format!("{callee} requires literal {what}"))
+                        };
+                        let code = literal(0, "assembly")?;
+                        let output = callee == "bare_asm_out";
+                        let (escaped, constraints, inputs) = if callee == "bare_asm" {
+                            (
+                                crate::backend::bare::assembly(code)?,
+                                "~{memory},~{cc}".into(),
+                                &args[1..],
+                            )
+                        } else {
+                            let spec = literal(1, "constraints")?;
+                            let constraints = crate::backend::bare::assembly::constraints(
+                                target,
+                                code,
+                                spec,
+                                output,
+                                args.len() - 2,
+                            )
+                            .map_err(|e| format!("{callee}: {e}"))?;
+                            (llvm_escape_bytes(code.as_bytes()), constraints, &args[2..])
+                        };
+                        let mut operands = Vec::new();
+                        for id in inputs {
+                            operands.push(format!("i64 {}", get(id)?.reg));
+                        }
+                        let operands = operands.join(", ");
+                        let (result, call) = if output {
+                            let out = self.tmp();
+                            let call = format!("{out} = call i64");
+                            (out, call)
+                        } else {
+                            ("0".into(), "call void".into())
+                        };
+                        writeln!(
+                            ir,
+                            "  {call} asm sideeffect \"{escaped}\", \"{constraints}\"({operands})"
+                        )
+                        .unwrap();
+                        return Ok(result);
+                    }
                 }
                 let mut operands = Vec::with_capacity(args.len());
                 for (a, &c) in args.iter().zip(&c_signature.params) {

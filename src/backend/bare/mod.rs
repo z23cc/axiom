@@ -1,5 +1,6 @@
 //! Freestanding LLVM prelude. Only explicit, checked Ffi declarations may
 //! introduce machine operations. No hosted runtime declarations are imported.
+pub(super) mod assembly;
 mod driver;
 mod hooks;
 mod interrupt;
@@ -147,6 +148,10 @@ pub(super) fn prelude(m: &Module, target: &str) -> Result<String, String> {
                         || name.starts_with("bare_exception_") =>
                     {
                         interrupt::emit(m, f, target)?
+                    }
+                    "bare_asm_in" | "bare_asm_out" => {
+                        assembly::validate_extern(name, &f.params, &f.ret_ty)?;
+                        continue;
                     }
                     "bare_naked" | "bare_asm" => {
                         if !matches!(

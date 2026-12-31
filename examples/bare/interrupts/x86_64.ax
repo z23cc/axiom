@@ -1,5 +1,6 @@
 module idt_demo
 
+extern fn bare_asm_out(code: str, constraints: str, value: u64) -> u64 uses { Ffi };
 extern fn bare_naked(code: str) -> unit uses { Ffi };
 extern fn vector() -> u64 uses { Ffi } = bare_interrupt_breakpoint;
 extern fn error_vector() -> u64 uses { Ffi } = bare_exception_protection;
@@ -38,7 +39,8 @@ fn protection(frame: u64) -> unit uses { Ffi } {
 }
 
 fn report(result: u64) -> unit uses { Ffi } {
-    if result == 43 {
+    let next = sanitize(bare_asm_out("addq $$1, $0", "={rax},0", result));
+    if next == 44 {
         vga(0xb8000, 0x074b074f);
     }
 }

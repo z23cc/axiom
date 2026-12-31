@@ -158,7 +158,7 @@ pub(super) fn emit_module(
         guarded_checks: 0,
         current_fn_fast_math: false,
         ssa_opt_stats: OptStats::default(),
-        bare: bare_target.is_some(),
+        bare_target,
         fn_attrs: if bare_target.is_some() {
             " noredzone \"disable-tail-calls\"=\"true\""
         } else if debug.is_some() {
@@ -1133,7 +1133,7 @@ struct LlvmCodegen<'a> {
     guarded_checks: usize,
     current_fn_fast_math: bool,
     ssa_opt_stats: OptStats,
-    bare: bool,
+    bare_target: Option<&'a str>,
     fn_attrs: &'static str,
 }
 
@@ -1473,7 +1473,7 @@ impl LlvmCodegen<'_> {
             param_sigs.join(", "),
             self.fn_attrs
         );
-        if self.bare {
+        if self.bare_target.is_some() {
             let (ssa, _) = lowering.lower_full_native(f, &mut self.par_counter)?;
             super::bare::check_ssa(f, &ssa)?;
             let section = if f.name == "_start" {

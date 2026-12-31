@@ -157,3 +157,33 @@ The [interrupt examples](interrupts/) trigger SVC, ECALL, an RV64 machine timer 
 general protection exception. They print only after the interrupted code
 resumes with the expected register value. The QEMU script runs these
 after each architecture's basic boot check.
+
+## Constrained inline assembly
+
+Use `bare_asm_out` for one 64-bit integer result, or `bare_asm_in` for
+unit. Declare the number of input words needed by the module (zero to six).
+The first two parameters are string literals. In this x86-64 example the
+input and output share RAX and the instruction adds one.
+
+```axiom
+extern fn bare_asm_out(code: str, constraints: str, value: u64) -> u64 uses { Ffi };
+fn increment(value: u64) -> u64 uses { Ffi } {
+    sanitize(bare_asm_out("addq $$1, $0", "={rax},0", value))
+}
+```
+
+Operands use LLVM numbering, with the output first when present. Use
+`$0` through `$6` and escape a literal dollar as `$$`. Constraints are
+comma-separated in operand order. Use `r` for a general register or
+`{x0}`, `{rax}`, `{a0}` and similar full-width names for fixed registers.
+Prefix the output with `=`, or `=&` when written before all inputs
+are read. A single input constraint `0` ties it to the output.
+List any additional modified registers last, for example `~{x9}`.
+The backend includes memory and condition-code clobbers. Stack, frame,
+link and reserved platform registers cannot be fixed operands.
+
+The compiler checks the operand count, register names, conflicts and
+template references. The assembler checks instruction syntax. Authors
+must describe every modified register, write the output on every path
+and preserve stack and control flow. The interrupt demos check the
+returned value with a constrained addition on each target.

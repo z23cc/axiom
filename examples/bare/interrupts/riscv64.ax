@@ -1,5 +1,6 @@
 module ecall_demo
 
+extern fn bare_asm_out(code: str, constraints: str, value: u64) -> u64 uses { Ffi };
 extern fn bare_naked(code: str) -> unit uses { Ffi };
 extern fn vector() -> u64 uses { Ffi } = bare_interrupt_service;
 extern fn read(addr: u64) -> u64 uses { Ffi } = bare_volatile_read64;
@@ -27,7 +28,8 @@ fn service(frame: u64) -> unit uses { Ffi } {
 }
 
 fn report(result: u64) -> unit uses { Ffi } {
-    if result == 43 {
+    let next = sanitize(bare_asm_out("addi $0, $1, 1", "={a0},0", result));
+    if next == 44 {
         uart(0x10000000, 82);
     }
 }
