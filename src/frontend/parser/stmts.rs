@@ -105,6 +105,15 @@ impl Parser {
                             | TokenKind::PlusPctEq
                     ) {
                         let op_tok = self.bump();
+                        if op_tok.kind == TokenKind::Eq
+                            && self.check(&TokenKind::Minus)
+                            && op_tok.span.end == self.peek().span.start
+                        {
+                            return Err(ParseError {
+                                message: "ambiguous `=-`: write `x = -value` to assign or `x -= value` to subtract".into(),
+                                span: op_tok.span,
+                            });
+                        }
                         let value = self.parse_expr()?;
                         self.expect(&TokenKind::Semi, "';'")?;
                         if op_tok.kind != TokenKind::Eq {

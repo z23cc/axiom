@@ -72,6 +72,7 @@ Explicit map types constrain both keys and values even for `new Map<u64,u64>{}`.
 
 ## Assignment and destructuring
 
+For reassignment write `x = -1;` to store a negative value. Keep the minus sign separate from `=`.
 Use `x -= 1;` and `x += 1;` for updates. For double negation write
 `-(-x)`. To subtract a negative operand use `a - (-b)`.
 Use `x = 2;` to assign and `assert(x == 2);` to check equality.

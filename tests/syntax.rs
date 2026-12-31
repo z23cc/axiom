@@ -1082,3 +1082,14 @@ fn f() -> str { f"{1 // note§\n + 2
     parse_expr_str(r#"f"{1 /* note\n */ + 2}""#).unwrap();
     parse_expr_str(r#"f"{\"// note\\n\"}""#).unwrap();
 }
+
+#[test]
+fn negative_reassignment_is_distinct_from_subtraction() {
+    for statement in ["x§=-1;", "x §=- 1;", "x §=-n;", "s.x §=-1;", "v[0] §=-n;"] {
+        refused(
+            &format!("module m fn f() {{ {statement} }}"),
+            "ambiguous `=-`",
+        );
+    }
+    parse_module("module m fn f() { let mut x=-1; x = -1; x -= 1; x = -(x + 1); }").unwrap();
+}
