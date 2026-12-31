@@ -53,8 +53,8 @@ impl Desugar<'_> {
             ("Vec", "slice" | "filter") => {
                 Some(TypeExpr::Named(format!("Vec<{}>", args[0].display())))
             }
-            ("Map", "keys") => Some(crate::verify::expr_ty::map_elem_vec_ty(&args[0])),
-            ("Map", "values") => Some(crate::verify::expr_ty::map_elem_vec_ty(&args[1])),
+            ("Map", "keys") => Some(self.decls.types.snapshot_type(&args[0])),
+            ("Map", "values") => Some(self.decls.types.snapshot_type(&args[1])),
             _ => None,
         }
     }

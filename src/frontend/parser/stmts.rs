@@ -378,11 +378,23 @@ impl Parser {
         // parse_primary canonicalizes Vec<u64> to Vec. Keep an explicit constructor's
         // element type on the binding so a later push cannot infer a different one.
         let ty = ty.or_else(|| {
-            (crate::opt::shorthand::is_vec_new(&value)
-                && self.tokens[start..self.pos]
-                    .iter()
-                    .any(|t| t.kind == TokenKind::Lt))
-            .then(|| TypeExpr::Named("Vec".into()))
+            let Expr::MethodCall {
+                receiver, method, ..
+            } = &value
+            else {
+                return None;
+            };
+            if !matches!(method.as_str(), "new" | "zeroed" | "with_capacity")
+                || !matches!(receiver.as_str(), "Vec" | "Map")
+            {
+                return None;
+            }
+            let mut tokens = self.tokens[start..self.pos]
+                .iter()
+                .skip_while(|t| t.kind == TokenKind::LParen);
+            (matches!(tokens.next().map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == receiver)
+                && tokens.next().is_some_and(|t| t.kind == TokenKind::Lt))
+            .then(|| TypeExpr::Named(receiver.clone()))
         });
         self.expect(&TokenKind::Semi, "';'")?;
         Ok(vec![Stmt::Let {

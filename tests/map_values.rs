@@ -348,12 +348,10 @@ fn main() -> u64 {
 }
 
 #[test]
-fn a_word_container_checks_bytes_before_storing_them() {
+fn word_containers_check_byte_literals() {
     for body in [
         "let mut m = Map<u64,u8>.new(); m.set(1, 256); m.len()",
         "let mut m = Map<u64,u8>.new(); m[1] = 256; m.len()",
-        "let mut m = Map<u64,u8>.new(); m.set(1, 255); m[1] += 1; m.len()",
-        "let m = Map<u64,u8>.new(); m.get_or(1, 256)",
         "let mut m = Map<u8,u64>.new(); m[256] = 1; m.len()",
         "let mut m = Map<u8,u64>.new(); m.set(256, 1); m.len()",
         "let c = Channel<u8>.new(); c.send(256); c.recv()",
@@ -365,4 +363,32 @@ fn a_word_container_checks_bytes_before_storing_them() {
     let literal = "module m fn main() -> u64 { let m = new Map<u64,u8> { 1: 256 }; m.len() }";
     let (out, err) = support::cli(literal, &["run"], 1);
     assert!(format!("{out}{err}").contains("self <= 255"), "{out}{err}");
+}
+
+#[test]
+fn byte_histograms_and_lookup_defaults_use_words() {
+    agree(
+        "module m
+    fn count(k: u64) -> u64 {
+        let mut m = Map<u8,u8>.new();
+        m[k] = k;
+        m.set(k, m[k] + 1);
+        m.get_or(k, 70000) + m.get_or(256, 70000)
+    }
+    fn main() -> u64 { count(7) }",
+        70008,
+    );
+}
+
+#[test]
+fn map_snapshots_expand_plain_aliases() {
+    agree(
+        "module m type N = u64; type Id = N;
+    fn main() -> u64 {
+        let mut m = Map<N,Id>.new(); m.set(2, 7);
+        let k: Vec<u64> = m.keys(); let v: Vec<u64> = m.values();
+        k[0] + v[0]
+    }",
+        9,
+    );
 }

@@ -3,7 +3,6 @@
 //! its bits and read them as a large number.
 use super::*;
 use crate::frontend::parser::pattern_binds;
-use crate::verify::expr_ty::{is_pipeline_method, vec_elem_ty};
 
 /// The variables that a block or a pattern inside of the value makes, and whether nobody wrote the
 /// type of each one.
@@ -30,7 +29,8 @@ impl Checker<'_> {
         env: &BTreeMap<String, VarInfo>,
     ) -> bool {
         self.resolve_alias(elem) == &TypeExpr::U64
-            && self.resolve_alias(found) == &TypeExpr::I64
+            && (self.resolve_alias(found) == &TypeExpr::I64
+                || matches!(found,TypeExpr::Named(name) if self.active_type_params.contains(name)))
             && self.has_unwritten_elems(vector, env)
     }
 
@@ -65,7 +65,11 @@ impl Checker<'_> {
             // So is the type of a result.
             Expr::Call { callee, args, .. } => match self.fns.get(callee) {
                 _ if env.contains_key(callee) => true,
-                Some(callee) => !callee.type_params.is_empty() && any_arg(args),
+                Some(callee) => {
+                    !callee.type_params.is_empty()
+                        && callee.ret_ty != TypeExpr::Named("Vec".into())
+                        && any_arg(args)
+                }
                 None => any_arg(args),
             },
             Expr::MethodCall {
@@ -75,9 +79,7 @@ impl Checker<'_> {
                 None if locals.contains_key(receiver) => of_var(receiver),
                 None => matches!(receiver.as_str(), "Vec" | "Map" | "Channel"),
             },
-            Expr::MethodCallExpr {
-                receiver, method, ..
-            } => is_pipeline_method(method) || of(receiver),
+            Expr::MethodCallExpr { receiver, .. } => of(receiver),
             Expr::TierRpc { body, .. } => self.has_unwritten_tail(body, env, locals),
             Expr::IfExpr {
                 then_blk, else_blk, ..
@@ -127,9 +129,6 @@ impl Checker<'_> {
                 if (self.impl_methods).contains_key(&(name.clone(), method.to_string())) =>
             {
                 false
-            }
-            TypeExpr::Named(name) if vec_elem_ty(name).is_some() && is_pipeline_method(method) => {
-                true
             }
             _ => of_value(),
         }

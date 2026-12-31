@@ -1388,6 +1388,7 @@ impl<'m> AliasSearch<'m> {
 /// by itself has no such type, so it is left out.
 #[derive(Clone, Default)]
 pub(crate) struct Aliases {
+    constrained: BTreeSet<String>,
     /// Without the names of other aliases.
     targets: BTreeMap<String, TypeExpr>,
     /// As the program declares them.
@@ -1400,6 +1401,12 @@ impl Aliases {
         let search = AliasSearch::of(m);
         let target = |td: &&RefinementTypeDef| (td.name.clone(), td.base_ty.clone());
         let mut aliases = Aliases {
+            constrained: search
+                .aliases
+                .values()
+                .filter(|td| !matches!(td.predicate, Expr::BoolLit(true, _)))
+                .map(|td| td.name.clone())
+                .collect(),
             targets: search.aliases.values().map(target).collect(),
             declared: BTreeMap::new(),
             brackets: search.brackets,
@@ -1428,6 +1435,19 @@ impl Aliases {
 
     pub(crate) fn len(&self) -> usize {
         self.targets.len()
+    }
+
+    pub(crate) fn strip_plain<'a>(&'a self, mut ty: &'a TypeExpr) -> &'a TypeExpr {
+        while let TypeExpr::Named(name) = ty {
+            if self.constrained.contains(name) {
+                break;
+            }
+            let Some(base) = self.declared(name) else {
+                break;
+            };
+            ty = base;
+        }
+        ty
     }
 
     pub(crate) fn target(&self, name: &str) -> Option<&TypeExpr> {

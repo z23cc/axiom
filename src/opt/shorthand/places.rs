@@ -128,21 +128,27 @@ fn is_compact(ty: &TypeExpr) -> bool {
 
 /// A constant store into a narrow container need not turn an otherwise unchecked
 /// function into a proof of every subsequent access. Use the declared bounds.
-fn within_bounds(e: &Expr, bounds: &[Expr], signed: bool) -> bool {
-    fn number(e: &Expr) -> Option<i128> {
-        match e {
-            Expr::IntLit(n, _) => Some(*n),
-            Expr::Unary {
-                op: UnaryOp::Neg,
-                expr,
-                ..
-            } => match **expr {
-                Expr::IntLit(n, _) => n.checked_neg(),
-                _ => None,
-            },
+fn number(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::IntLit(n, _) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => match **expr {
+            Expr::IntLit(n, _) => n.checked_neg(),
             _ => None,
-        }
+        },
+        _ => None,
     }
+}
+// Word containers keep dynamic byte values as words. Check literal stores
+// without turning unrelated accesses into proof obligations.
+pub(super) fn check_store(ty: &TypeExpr, e: &Expr) -> bool {
+    !is_packed(ty) || number(e).is_some()
+}
+
+fn within_bounds(e: &Expr, bounds: &[Expr], signed: bool) -> bool {
     fn holds(n: i128, bound: &Expr) -> bool {
         let Expr::Binary { op, lhs, rhs, .. } = bound else {
             return false;
@@ -179,6 +185,7 @@ pub(super) enum Callee<'a> {
     Extern,
     /// It keeps the arguments.
     Container,
+    GetOr,
     /// It is built in, and only looks at the arguments.
     Reader,
 }
@@ -186,7 +193,8 @@ pub(super) enum Callee<'a> {
 impl Callee<'_> {
     pub(super) fn of_built_in(method: &str) -> Self {
         match method {
-            "push" | "set" | "set_unchecked" | "send" | "get_or" => Callee::Container,
+            "push" | "set" | "set_unchecked" | "send" => Callee::Container,
+            "get_or" => Callee::GetOr,
             _ => Callee::Reader,
         }
     }
@@ -680,7 +688,7 @@ impl Desugar<'_> {
                 Callee::Function(declared) if declared[nth] != *param => {
                     self.check_value(&mut arg.expr, param, found, Known::ToRunOnly);
                 }
-                Callee::Function(_) => {
+                Callee::Function(_) | Callee::GetOr => {
                     let param = &self.known(param);
                     self.check_elements(param, found, arg.expr.span());
                     let name = self.value_name(&arg.expr);
@@ -695,12 +703,10 @@ impl Desugar<'_> {
                 Callee::Extern if !is_compact(param) => {
                     self.check_value(&mut arg.expr, param, found, Known::ToProof);
                 }
-                // Packed vectors already take the loaded type (u64 or f64).
-                // A word container that names u8 still needs its range check.
-                Callee::Container => {
+                Callee::Container if check_store(param, &arg.expr) => {
                     self.check_value(&mut arg.expr, param, found, Known::ToRunOnly);
                 }
-                Callee::Extern | Callee::Reader => {}
+                Callee::Extern | Callee::Container | Callee::Reader => {}
             }
         }
     }
@@ -812,6 +818,11 @@ impl Desugar<'_> {
             // The checker refuses such a write. If it does not, a missing check must not go unseen.
             assert_parts(Expr::BoolLit(false, span), &mut self.after);
         }
+        let place = place.filter(|ty| {
+            !matches!(target, LValue::Index { .. })
+                || !is_packed(ty)
+                || (*op == AssignOp::Assign && check_store(ty, value))
+        });
         if let Some(ty) = &place {
             if let LValue::Var(name, _) = target {
                 if *op == AssignOp::Assign {

@@ -84,6 +84,8 @@ impl DeclaredTypes {
     ) -> TypeExpr {
         let elem = match (parse_map_kv_tys(container), method) {
             (Some((key, _)), "get" | "get_or" | "has" | "remove") => Some(key),
+            (Some((key, _)), "keys") => return self.snapshot_type(&key),
+            (Some((_, value)), "values") => return self.snapshot_type(&value),
             (None, "contains") => vec_elem_ty(container),
             _ => return ret,
         };
@@ -161,6 +163,10 @@ impl DeclaredTypes {
         } else {
             ret
         }
+    }
+
+    pub(crate) fn snapshot_type(&self, elem: &TypeExpr) -> TypeExpr {
+        map_elem_vec_ty(self.aliases.strip_plain(elem))
     }
 
     fn labels<'t>(&self, types: impl IntoIterator<Item = &'t TypeExpr>) -> Labels {

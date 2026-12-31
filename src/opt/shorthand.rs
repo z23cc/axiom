@@ -693,6 +693,7 @@ impl<'a> Desugar<'a> {
                     }
                     LValue::Index { base, index, span } => {
                         let key = self.map_key(base);
+                        let key = key.filter(|ty| places::check_store(ty, index));
                         self.place(index, key.as_ref(), Known::ToRunOnly);
                         let place = Expr::TableIndex {
                             table: base.clone(),
