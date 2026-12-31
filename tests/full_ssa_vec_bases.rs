@@ -133,3 +133,59 @@ fn wrapping_products_keep_both_bounds_and_scalar_tails() {
         assert!(!words(&changed).contains(&0x9b05_2469));
     }
 }
+
+#[test]
+fn pairwise_neon_sums_keep_operand_order_seed_and_tail() {
+    for op in ["+%", "-%", "^", "&", "|"] {
+        let mut src = format!(
+            "module pairs
+        fn reduce(mut a: Vec, b: Vec, start: u64, end: u64) -> u64 {{
+            let mut total = a.get(end) +% b.get(end);
+            let mut i = start;
+            while i < end {{
+                total +%= (a.get(i) {op} b.get(i));
+                i +%= 1;
+            }}
+            total
+        }}
+        fn main() -> u64 {{
+            let mut a = Vec.new();
+            let mut b = Vec.new();
+            for i in 0..20 {{ a.push(0 -% (i +% 3)); b.push(i *% 7 +% 5); }}
+            let mut hits = 0;
+        "
+        );
+        for start in [0u64, 3, 19] {
+            for end in 0..20u64 {
+                let expected = (start..end).fold(6 * end + 2, |s, i| {
+                    let x = (i + 3).wrapping_neg();
+                    let y = i * 7 + 5;
+                    s.wrapping_add(match op {
+                        "+%" => x.wrapping_add(y),
+                        "-%" => x.wrapping_sub(y),
+                        "^" => x ^ y,
+                        "&" => x & y,
+                        "|" => x | y,
+                        _ => unreachable!(),
+                    })
+                });
+                src.push_str(&format!(
+                    "if reduce(mut a, b, {start}, {end}) == {expected} {{ hits += 1; }}\n"
+                ));
+            }
+        }
+        src.push_str("hits }");
+        let uses_pairs = |s: &str| {
+            compile_to_arm64_jit_words(&parse_module(s).unwrap())
+                .unwrap()
+                .words
+                .contains(&0xacc1_0580)
+        };
+        assert!(uses_pairs(&src), "{op}");
+        assert!(!uses_pairs(&src.replace("total +%=", "total +=")));
+        if op == "+%" {
+            assert!(!uses_pairs(&src.replace("a.get(i) +%", "a.get(i) +")));
+        }
+        engines::runs(&src, engines::ALL, "60");
+    }
+}

@@ -1,4 +1,4 @@
-//! Four independent scalar accumulators for wrapping u64 products. NEON
+//! Four-way wrapping sums over pairs of u64 elements. NEON
 //! lacks a two-lane u64 multiply. The original loop handles the remainder.
 use super::*;
 
@@ -7,6 +7,7 @@ struct Dot {
     end: ValueId,
     sum: ValueId,
     bases: [u32; 2],
+    lane_op: Option<u32>,
 }
 
 fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
@@ -40,7 +41,7 @@ fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
     {
         return None;
     }
-    let [a, b, mul, add, step] = body.insts.as_slice() else {
+    let [a, b, pair, add, step] = body.insts.as_slice() else {
         return None;
     };
     let base = |read: &SsaInst| match read.op {
@@ -51,18 +52,13 @@ fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
         } if idx == iv => layout.cached_vec_data(read.id),
         _ => None,
     };
-    let SsaOp::BinOp {
-        op: BinOp::WrapMul,
-        lhs,
-        rhs,
-    } = mul.op
-    else {
+    let SsaOp::BinOp { op, lhs, rhs } = pair.op else {
         return None;
     };
     let SsaOp::BinOp {
         op: BinOp::WrapAdd,
         lhs: sum,
-        rhs: product,
+        rhs: term,
     } = add.op
     else {
         return None;
@@ -81,7 +77,7 @@ fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
             .any(|p| p.id == id && p.ty == SsaType::U64 && p.incoming.contains(&(then_bb, next)))
     };
     if (lhs, rhs) != (a.id, b.id)
-        || product != mul.id
+        || term != pair.id
         || index != iv
         || sum == iv
         || end == sum
@@ -89,13 +85,24 @@ fn plan(ssa: &SsaFn, head: &BasicBlock, layout: &FullSsaLayout) -> Option<Dot> {
         || layout.const_ints.get(&one) != Some(&1)
         || !carried(iv, step.id)
         || !carried(sum, add.id)
-        || [a.id, b.id, mul.id, end]
+        || [a.id, b.id, pair.id, end]
             .iter()
             .any(|v| layout.val_types.get(v) != Some(&SsaType::U64))
     {
         return None;
     }
+    // Encodings for V0 = V0 op V2. Only multiplication needs scalar MADD.
+    let lane_op = match op {
+        BinOp::WrapMul => None,
+        BinOp::WrapAdd => Some(0x4ee2_8400),
+        BinOp::WrapSub => Some(0x6ee2_8400),
+        BinOp::BitAnd => Some(0x4e22_1c00),
+        BinOp::BitOr => Some(0x4ea2_1c00),
+        BinOp::BitXor => Some(0x6e22_1c00),
+        _ => return None,
+    };
     Some(Dot {
+        lane_op,
         iv,
         end,
         sum,
@@ -124,22 +131,37 @@ impl Arm64Emitter {
         for (base, ptr) in p.bases.into_iter().zip([12, 13]) {
             self.emit(0x8b0a_0c00 | (base << 5) | ptr); // data + (iv << 3)
         }
-        for r in 0..3 {
-            self.emit(0xaa1f_03e0 | r);
+        if p.lane_op.is_some() {
+            self.simd_loops_vectorized += 1;
+            self.emit(0x6f00_e404); // zero V4 and V5
+            self.emit(0x6f00_e405);
+        } else {
+            for r in 0..3 {
+                self.emit(0xaa1f_03e0 | r);
+            }
         }
         let top = self.words.len();
-        for (off, accs) in [(0u32, [9u32, 0]), (2, [1, 2])] {
-            for (ptr, lo) in [(12u32, 3u32), (13, 5)] {
-                self.emit(0xa940_0000 | (off << 15) | ((lo + 1) << 10) | (ptr << 5) | lo);
-                // LDP
+        if let Some(op) = p.lane_op {
+            self.emit(0xacc1_0580); // ldp q0,q1,[x12],#32
+            self.emit(0xacc1_0da2); // ldp q2,q3,[x13],#32
+            self.emit(op);
+            self.emit(op | (1 << 16) | (1 << 5) | 1); // V1 = V1 op V3
+            self.emit(0x4ee0_8484); // V4.2D += V0.2D
+            self.emit(0x4ee1_84a5); // V5.2D += V1.2D
+        } else {
+            for (off, accs) in [(0u32, [9u32, 0]), (2, [1, 2])] {
+                for (ptr, lo) in [(12u32, 3u32), (13, 5)] {
+                    self.emit(0xa940_0000 | (off << 15) | ((lo + 1) << 10) | (ptr << 5) | lo);
+                    // LDP
+                }
+                for (acc, x, y) in [(accs[0], 3u32, 5u32), (accs[1], 4, 6)] {
+                    self.emit(0x9b00_0000 | (y << 16) | (acc << 10) | (x << 5) | acc);
+                    // MADD
+                }
             }
-            for (acc, x, y) in [(accs[0], 3u32, 5u32), (accs[1], 4, 6)] {
-                self.emit(0x9b00_0000 | (y << 16) | (acc << 10) | (x << 5) | acc);
-                // MADD
-            }
+            self.emit(0x9100_818c); // advance both pointers by 32 bytes
+            self.emit(0x9100_81ad);
         }
-        self.emit(0x9100_818c); // advance both pointers by 32 bytes
-        self.emit(0x9100_81ad);
         self.emit(0x9100_114a); // iv += 4
         self.emit(0xf100_05ce); // subs x14, x14, #1
         self.emit(checked_enc_b_cond(
@@ -147,9 +169,16 @@ impl Arm64Emitter {
             top,
             cmp_cond_true(BinOp::Ne, false),
         )?);
-        for r in 0..3 {
-            self.emit(0x8b00_0129 | (r << 16));
-        } // sum += xr
+        if p.lane_op.is_some() {
+            self.emit(0x4ee5_8484); // V4.2D += V5.2D
+            self.emit(0x5ef1_b884); // addp d4,v4.2d
+            self.emit(0x9e66_0080); // fmov x0,d4
+            self.emit(0x8b00_0129); // add x9,x9,x0
+        } else {
+            for r in 0..3 {
+                self.emit(0x8b00_0129 | (r << 16));
+            } // sum += xr
+        }
         let done = self.words.len();
         self.words[empty] = checked_enc_b_cond(empty, done, cmp_cond_true(BinOp::Lt, false) ^ 1)?;
         self.words[short] = checked_enc_cbz(14, short, done)?;
