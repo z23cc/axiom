@@ -81,6 +81,11 @@ are evaluated left to right and released in reverse order after the call.
 The backend supports `contains` and rejects escaping borrows and mutation
 through a borrowed parameter.
 
+LLVM supports `Result<Success, Error>` with named records for both payloads.
+Exhaustive matches bind each payload. The `?` operator propagates errors
+across different success types with the same error type. Contracts on
+Result functions remain unsupported.
+
 The LLVM backend also supports signed 64-bit integers and named structs
 with `u64`, `bool` and other named struct fields. Recursive layouts are rejected. Ordinary functions pass and return structs by
 value. Bind a returned struct to a local variable before reading its fields. The prover supports flat records containing only `u64` fields.
