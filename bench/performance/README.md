@@ -312,3 +312,21 @@ plans, staging results, previews, commits, published files and history
 across builds and rounds. The generated functions have no contracts or
 business tests. These timings measure source edits and session validation,
 not solver throughput.
+
+### Compare edits and dependency queries
+
+Use two binaries built with the same Cargo profile.
+
+```sh
+python3 -B bench/performance/session_graph.py /tmp/axiom-before /tmp/axiom-after --modules 1 32 128 --rounds 6 --edits 8
+```
+
+Each process opens a workspace with the requested number of imports. One
+draft repeatedly removes and restores a call to an imported function. A
+second session checks that its view stays unchanged. The driver alternates
+binary order and compares replies across builds and rounds, including
+caller lists, proof inputs, preview and published source. Each line reports
+median milliseconds per request including JSON and stdio. Startup, opening
+the workspace and checking results are outside the measurements. The
+generated functions have no contracts, so these timings do not estimate
+the cost of solving new proof obligations.
