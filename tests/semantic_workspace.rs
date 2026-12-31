@@ -152,7 +152,7 @@ fn invalid_and_unsupported_patches_leave_the_previous_draft_intact() {
         PatchOp::AddFn {
             fn_src: "fn extra() -> u64 { 1 }".into(),
         },
-        PatchOp::Batch(vec![replace("right", "{ 22 }")]),
+        PatchOp::Batch(Vec::new()),
     ] {
         assert!(tx.patch(op).is_err());
         assert_eq!(tx.source(), expected);

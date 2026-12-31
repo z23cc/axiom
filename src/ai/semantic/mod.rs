@@ -222,33 +222,42 @@ impl Transaction {
         Ok(())
     }
 
-    /// Failed operations leave both the draft and the write set unchanged.
-    pub fn patch(&mut self, mut op: PatchOp) -> Result<(), String> {
-        let name = match &mut op {
-            PatchOp::ReplaceBody { fn_name, .. } | PatchOp::FillHole { fn_name, .. } => fn_name,
-            _ => return Err("expected ReplaceBody or FillHole".into()),
+    /// Check a single edit or a batch of distinct body replacements as one draft.
+    /// Failed operations leave the draft, write set and replay log unchanged.
+    pub fn patch(&mut self, op: PatchOp) -> Result<(), String> {
+        let (ops, batch) = match op {
+            PatchOp::Batch(ops) if ops.is_empty() => return Err("empty batch".into()),
+            PatchOp::Batch(ops) => (ops, true),
+            op => (vec![op], false),
         };
-        let (key, path) = self.require_function(name)?;
-        let key = key.to_owned();
-        if let Some((_, local)) = name.rsplit_once("::") {
-            *name = local.to_owned();
+        let mut writes = BTreeSet::new();
+        let mut edits = Vec::with_capacity(ops.len());
+        for mut op in ops {
+            let name = match &mut op {
+                PatchOp::ReplaceBody { fn_name, .. } => fn_name,
+                _ if batch => return Err("batch accepts only ReplaceBody".into()),
+                PatchOp::FillHole { fn_name, .. } => fn_name,
+                _ => return Err("expected ReplaceBody or FillHole".into()),
+            };
+            let (key, path) = self.require_function(name)?;
+            if !writes.insert(key.to_owned()) {
+                return Err(format!("duplicate batch target '{key}'"));
+            }
+            if let Some((_, local)) = name.rsplit_once("::") {
+                *name = local.to_owned();
+            }
+            edits.push(Edit {
+                path: path.to_owned(),
+                op,
+            });
         }
-        let edit = Edit {
-            path: path.to_owned(),
-            op,
-        };
         let cache = self
             .draft
             .as_ref()
             .map_or(self.base.cache.as_ref(), |draft| &draft.cache);
-        let draft = validated(
-            self.base.snapshot.entry(),
-            self.files(),
-            cache,
-            std::slice::from_ref(&edit),
-        )?;
-        self.writes.insert(key);
-        self.operations.push(edit);
+        let draft = validated(self.base.snapshot.entry(), self.files(), cache, &edits)?;
+        self.writes.extend(writes);
+        self.operations.extend(edits);
         self.draft = Some(draft);
         Ok(())
     }

@@ -17,13 +17,41 @@ pub struct Sessions {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request<'a> {
     Open(Input),
-    Begin { session: &'a str },
+    Begin {
+        session: &'a str,
+    },
     Patch(#[serde(borrow)] Edit<'a>),
-    Observe { session: &'a str, name: &'a str },
-    Read { session: &'a str },
-    Commit { session: &'a str },
-    Abort { session: &'a str },
-    Head { name: Option<&'a str> },
+    Batch {
+        session: &'a str,
+        edits: Vec<Replacement>,
+    },
+    Observe {
+        session: &'a str,
+        name: &'a str,
+    },
+    Read {
+        session: &'a str,
+    },
+    Commit {
+        session: &'a str,
+    },
+    Abort {
+        session: &'a str,
+    },
+    Head {
+        name: Option<&'a str>,
+    },
+}
+
+// An untagged struct variant requires an object, excluding positional arrays.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a batch edit object containing only fn_name and code strings"
+)]
+enum Replacement {
+    Body { fn_name: String, code: String },
 }
 
 #[derive(Deserialize)]
@@ -84,6 +112,12 @@ impl Sessions {
         }
     }
 
+    fn patch(&mut self, session: &str, op: PatchOp) -> Result<Value, Value> {
+        let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
+        tx.patch(op).map_err(|e| error("rejected", e))?;
+        Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}))
+    }
+
     fn dispatch(&mut self, request: Request<'_>) -> Result<Value, Value> {
         use Request::*;
         match (self.workspace.as_ref(), request) {
@@ -136,9 +170,17 @@ impl Sessions {
                         },
                     ),
                 };
-                let tx = self.active.get_mut(session).ok_or_else(unknown_session)?;
-                tx.patch(op).map_err(|e| error("rejected", e))?;
-                return Ok(json!({"ok": true, "cache_hits": tx.cache_hits()}));
+                return self.patch(session, op);
+            }
+            (_, Batch { session, edits }) => {
+                let ops = edits
+                    .into_iter()
+                    .map(|Replacement::Body { fn_name, code }| PatchOp::ReplaceBody {
+                        fn_name,
+                        body_src: code,
+                    })
+                    .collect();
+                return self.patch(session, PatchOp::Batch(ops));
             }
             (_, Observe { session, name }) => {
                 self.active

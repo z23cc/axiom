@@ -50,10 +50,30 @@ embedded standard library modules, with no disk fallback or package
 manifests. The standard library is read-only. Only entry functions allow a
 bare name. The same rule applies to `observe` and `head.name`.
 
-Each edit must pass in its private draft. A commit publishes all edits in
+Each patch or batch must pass in its private draft. A commit publishes all edits in
 one revision, including changes across files. The verifier always starts
 at the same entry so it sees callers of changed dependencies. Callers in
 other projects are outside this guarantee.
+
+## Change two functions under one contract
+
+Suppose a contract requires two allocations to add up to ten. Changing
+either one alone would break the contract. Submit their new bodies in
+one batch so the verifier sees the final combination.
+
+```jsonl
+{"op":"open","entry":"main.ax","files":{"main.ax":"module app\nimport parts;\nfn local() -> u64 { 4 }\nfn total() -> u64 ensures |r| { r == 10 } { local() + parts::other() }","parts.ax":"module parts\npub fn other() -> u64 { 6 }"}}
+{"op":"begin","session":"swap"}
+{"op":"batch","session":"swap","edits":[{"fn_name":"local","code":"{ 6 }"},{"fn_name":"parts::other","code":"{ 4 }"}]}
+{"op":"commit","session":"swap"}
+{"op":"head"}
+```
+
+A batch contains one or more body replacements. Each target may occur
+once, including through different spellings of the entry function.
+A failed batch leaves prior draft edits and observations intact.
+Accepted edits remain private until commit. If another session writes
+any target first, the entire commit conflicts.
 
 ## Requests
 
@@ -67,6 +87,7 @@ session ends.
 | `open` | `source` containing a module without imports, or both `entry` and `files` | `revision` (initially 0) |
 | `begin` | `session` | `base_revision` of this session's snapshot |
 | `patch` | `session`, `kind`, `fn_name`, `code`, and `hole_id` for `fill_hole` | `cache_hits` for this draft check |
+| `batch` | `session` and `edits` with `fn_name` and `code` for each body | `cache_hits` for the combined draft |
 | `observe` | `session`, `name` of a top-level function to pin | None |
 | `read` | `session` | `base_revision` and private entry `source` and `files` including staged edits |
 | `commit` | `session` | Published `revision` |
