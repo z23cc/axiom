@@ -122,7 +122,7 @@ fn contract_keys(m: &Module) -> Vec<FnKey<'_>> {
 }
 
 /// Destructured so that a new `FnDef` field cannot be left out by accident.
-fn hash_without_body(f: &FnDef, h: &mut KeyHasher) {
+pub(crate) fn hash_without_body(f: &FnDef, h: &mut impl std::hash::Hasher) {
     let FnDef {
         tier,
         reactive,

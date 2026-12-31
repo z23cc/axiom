@@ -330,9 +330,14 @@ including startup, reads and commit, excluding the separate cold checks.
 The reported session cache hits count proof reuse, not skipped type checks.
 
 For a single body replacement or a batch of distinct body replacements,
-the editor starts from the unlinked tree of the exact draft file. It parses
-each replacement block separately and parses the resulting file once to
-check the intended edit. The loader reuses that final tree, so later edits
+the editor borrows the unlinked tree of the exact draft file. Virtual
+files retain the parser's top-level item ranges. A function body starts
+at the opening brace and ends at the declaration's final token, leaving
+trailing comments untouched. Unchanged files share their ranges across
+drafts. The editor parses each replacement block and splices the edits
+using the old positions. It parses the resulting file once and compares
+the complete program against the original tree with the replacement
+blocks substituted by item index. The loader reuses that final tree, so later edits
 see the updated positions. The workspace still links from its entry and
 checks the candidate before publishing it. Repeated writes to one target
 during replay follow the serial path. Text containing `//` or `/*` still

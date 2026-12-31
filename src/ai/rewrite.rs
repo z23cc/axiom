@@ -9,7 +9,7 @@ use crate::fmt;
 use crate::lexer::{tokenize, Token, TokenKind};
 use crate::parser::parse_module;
 use crate::workspace::{load_workspace, Sources};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::io::Write;
 use std::ops::Range;
@@ -36,23 +36,64 @@ pub fn rewrite(old: &str, wanted: &Module) -> Result<String, String> {
 /// `new` if it is the program `wanted` and has every comment of `old`.
 pub fn accept(old: &str, new: String, wanted: &Module) -> Result<String, String> {
     let parsed = parse(&new)?;
-    check_edit(old, &new, &parsed, wanted)?;
+    check_edit(old, &new, fmt::same_program(&parsed, wanted))?;
     Ok(new)
+}
+
+// Compare the complete program in one pass per tree so generated names
+// keep the same scope as in same_program. Borrow untouched items and read
+// changed bodies from the edit set instead of cloning the old module.
+struct WithBodies<'a>(&'a Module, &'a BTreeMap<usize, Block>);
+
+impl Hash for WithBodies<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Module {
+            name,
+            imports,
+            items,
+            public_symbols,
+            private_symbols,
+            pure_modules,
+            visibility_violations,
+        } = self.0;
+        (name, imports, items.len()).hash(state);
+        for (i, item) in items.iter().enumerate() {
+            if let Item::Fn(f) = item {
+                std::mem::discriminant(item).hash(state);
+                crate::frontend::fn_key::hash_without_body(f, state);
+                self.1.get(&i).unwrap_or(&f.body).hash(state);
+            } else {
+                item.hash(state);
+            }
+        }
+        (
+            public_symbols,
+            private_symbols,
+            pure_modules,
+            visibility_violations,
+        )
+            .hash(state);
+    }
 }
 
 /// Only the tree parsed from the final text has the updated source positions.
 pub(crate) fn accept_parsed(
     old: &str,
     new: String,
-    wanted: &Module,
+    original: &Module,
+    bodies: &BTreeMap<usize, Block>,
 ) -> Result<(String, Module, crate::workspace::ItemRanges), String> {
     let (parsed, ranges) = crate::parser::parse_with_ranges(&new).map_err(parse_error)?;
-    check_edit(old, &new, &parsed, wanted)?;
+    let same = fmt::same_meaning(
+        &WithBodies(&parsed, &BTreeMap::new()),
+        &WithBodies(original, bodies),
+    );
+    check_edit(old, &new, same)?;
     Ok((new, parsed, ranges.into()))
 }
 
-fn check_edit(old: &str, new: &str, parsed: &Module, wanted: &Module) -> Result<(), String> {
-    if !fmt::same_program(parsed, wanted) {
+fn check_edit(old: &str, new: &str, same: bool) -> Result<(), String> {
+    if !same {
         return Err("the change cannot be written as an edit of the source text".into());
     }
     keeps_parsed_comments(old, new)

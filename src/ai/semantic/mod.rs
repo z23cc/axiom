@@ -212,7 +212,7 @@ fn validated(
                 .ok_or("edit source does not match analysis")?;
             let (updated, module, next_ranges) = crate::patch::replace_parsed_bodies(
                 text,
-                original.clone(),
+                original,
                 ranges,
                 bodies,
                 edits.len() > 1,

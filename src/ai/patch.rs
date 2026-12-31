@@ -372,18 +372,19 @@ pub(super) fn replace_bodies(
     bodies: BTreeMap<&str, impl AsRef<str>>,
 ) -> Result<String, String> {
     let (module, ranges) = crate::parser::parse_with_ranges(src).map_err(source_error)?;
-    replace_parsed_bodies(src, module, &ranges, bodies, true).map(|(text, _, _)| text)
+    replace_parsed_bodies(src, &module, &ranges, bodies, true).map(|(text, _, _)| text)
 }
 
 pub(super) fn replace_parsed_bodies(
     src: &str,
-    mut wanted: Module,
+    original: &Module,
     ranges: &[std::ops::Range<usize>],
     mut bodies: BTreeMap<&str, impl AsRef<str>>,
     batch: bool,
 ) -> Result<(String, Module, crate::workspace::ItemRanges), String> {
     let mut edits = Vec::with_capacity(bodies.len());
-    for (item, declaration) in wanted.items.iter_mut().zip(ranges) {
+    let mut replacements = BTreeMap::new();
+    for (index, (item, declaration)) in original.items.iter().zip(ranges).enumerate() {
         let Item::Fn(f) = item else { continue };
         let Some(text) = bodies.remove(f.name.as_str()) else {
             continue;
@@ -398,15 +399,20 @@ pub(super) fn replace_parsed_bodies(
             crate::rewrite::keeps_parsed_comments(&src[range.clone()], text)?;
         }
         edits.push((range, text.trim().to_owned()));
-        f.body = body;
+        replacements.insert(index, body);
     }
     if let Some(name) = bodies.keys().next() {
         return Err(format!(
             "function '{name}' not found in module '{}'",
-            wanted.name
+            original.name
         ));
     }
-    crate::rewrite::accept_parsed(src, Edits::apply_ranges(src, edits)?, &wanted)
+    crate::rewrite::accept_parsed(
+        src,
+        Edits::apply_ranges(src, edits)?,
+        original,
+        &replacements,
+    )
 }
 
 pub(super) fn parse_source(src: &str) -> Result<Module, String> {
