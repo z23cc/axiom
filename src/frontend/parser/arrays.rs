@@ -3,7 +3,7 @@
 use super::*;
 use crate::opt::generic_types::parse_generic_inst_str;
 use crate::opt::walk::{self, Part};
-use crate::verify::expr_ty::DeclaredTypes;
+use crate::verify::expr_ty::{pipeline_elem_ty, vec_elem_ty, DeclaredTypes};
 
 // Expansion creates one field per element and one leaf per dynamic access.
 const MAX_LEN: usize = 4096;
@@ -69,7 +69,12 @@ impl Parser {
             }
         }
         let types = DeclaredTypes::of(&m);
-        lower(&mut m.items, &types, self.next_made_up)?;
+        lower(
+            &mut m.items,
+            &types,
+            self.next_made_up,
+            !m.imports.is_empty(),
+        )?;
         Ok(m)
     }
 }
@@ -83,12 +88,14 @@ pub(crate) fn lower(
     items: &mut [Item],
     types: &DeclaredTypes,
     next: u64,
+    pending_imports: bool,
 ) -> Result<(), ParseError> {
     let mut pass = Lower {
         types,
         vars: BTreeMap::new(),
         ret: None,
         next,
+        pending_imports,
     };
     for item in items {
         match item {
@@ -117,6 +124,7 @@ struct Lower<'a> {
     vars: BTreeMap<String, Option<TypeExpr>>,
     ret: Option<TypeExpr>,
     next: u64,
+    pending_imports: bool,
 }
 impl Lower<'_> {
     fn temp(&mut self) -> String {
@@ -149,9 +157,14 @@ impl Lower<'_> {
             Part::Block(b) => self.block(b, None),
         }
     }
-    fn loop_body(&mut self, var: &str, body: &mut Block) -> Result<(), ParseError> {
+    fn loop_body(
+        &mut self,
+        var: &str,
+        ty: Option<TypeExpr>,
+        body: &mut Block,
+    ) -> Result<(), ParseError> {
         let saved = self.vars.clone();
-        self.vars.insert(var.to_owned(), None);
+        self.vars.insert(var.to_owned(), ty);
         self.block(body, None)?;
         self.vars = saved;
         Ok(())
@@ -177,13 +190,20 @@ impl Lower<'_> {
                 } => {
                     self.expr(start, None)?;
                     self.expr(end, None)?;
-                    self.loop_body(var, body)?;
+                    let ty = self
+                        .types
+                        .range_ty(start, end, &|v| self.vars.get(v).cloned());
+                    self.loop_body(var, Some(ty), body)?;
                 }
                 Stmt::ForIn {
                     var, iter, body, ..
                 } => {
                     self.expr(iter, None)?;
-                    self.loop_body(var, body)?;
+                    let elem = self.ty(iter).and_then(|ty| {
+                        let owner = self.types.without_aliases(&ty);
+                        vec_elem_ty(&owner.display()).or_else(|| pipeline_elem_ty(&owner))
+                    });
+                    self.loop_body(var, elem, body)?;
                 }
                 Stmt::Let {
                     name, ty, value, ..
@@ -306,16 +326,19 @@ impl Lower<'_> {
         elems: &mut [Expr],
         expected: Option<TypeExpr>,
         span: Span,
-    ) -> Result<TypeExpr, ParseError> {
+    ) -> Result<Option<TypeExpr>, ParseError> {
         for x in elems.iter_mut() {
             self.expr(x, expected.as_ref())?;
         }
-        expected
-            .or_else(|| elems.iter().find_map(|x| self.ty(x)))
-            .ok_or_else(|| ParseError {
+        let elem = expected.or_else(|| elems.iter().find_map(|x| self.ty(x)));
+        // Keep the literal intact until imported element types are available.
+        if elem.is_none() && !self.pending_imports {
+            return Err(ParseError {
                 message: "annotate the fixed array element type".into(),
                 span,
-            })
+            });
+        }
+        Ok(elem)
     }
 
     fn expr_in_call(
@@ -341,15 +364,18 @@ impl Lower<'_> {
                     unreachable!()
                 };
                 let n = count as usize;
-                let mut value = args.remove(0).expr;
                 if expected.as_ref().is_some_and(|(len, _)| *len != n) {
                     return Err(mismatch(span));
                 }
-                let elem = self.literal_elem(
-                    std::slice::from_mut(&mut value),
+                let Some(elem) = self.literal_elem(
+                    std::slice::from_mut(&mut args[0].expr),
                     expected.and_then(|(_, t)| t),
                     span,
-                )?;
+                )?
+                else {
+                    return Ok(());
+                };
+                let value = args.remove(0).expr;
                 let name = self.temp();
                 *e = literal(
                     &elem,
@@ -370,7 +396,9 @@ impl Lower<'_> {
                 if elems.len() != n {
                     return Err(mismatch(span));
                 }
-                let t = self.literal_elem(elems, t, span)?;
+                let Some(t) = self.literal_elem(elems, t, span)? else {
+                    return Ok(());
+                };
                 *e = literal(&t, std::mem::take(elems).into_iter(), n, span)
             }
             Expr::StructLit { name, fields, .. } => {
@@ -405,8 +433,12 @@ impl Lower<'_> {
                 ..
             } if method == "$index" => {
                 self.expr(receiver, None)?;
-                let Some((n, _)) = self
-                    .ty(receiver)
+                let ty = self.ty(receiver);
+                // An imported call may have no signature until workspace linking.
+                if ty.is_none() && self.pending_imports {
+                    return Ok(());
+                }
+                let Some((n, _)) = ty
                     .as_ref()
                     .and_then(|t| shape(&self.types.without_aliases(t)))
                 else {

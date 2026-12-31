@@ -59,7 +59,17 @@ const PICK: &str = "fn pick<T>(a: [T; 2], i: u64) -> T { a[i] }";
 #[test]
 fn generic_fixed_array_parameter_infers_the_element_type() {
     assert_array_result(PICK, "pick([1, 2], 1)", &[], 2);
+    assert_array_result(PICK, "pick([7; 2], 1)", &[], 7);
     assert_array_result(PICK, "let a: [u64; 2] = [5, 6]; pick(a, 1)", &[], 6);
+}
+
+#[test]
+fn generic_fixed_array_literal_infers_the_loop_variable_type() {
+    let wrap = r#"fn wrap<T>(a: Vec<T>, d: T) -> T {
+    for x in a { return pick([x, x], 1); }
+    d
+}"#;
+    assert_array_result(&format!("{PICK}\n{wrap}"), "wrap([5, 4], 0)", &[], 5);
 }
 
 #[test]
@@ -84,8 +94,20 @@ pub fn head(a: [u64; 2]) -> u64 { a[0] }
         ("let a: [u64; 2] = lib::words(); a[0]", 3),
         ("let a = lib::words(); a[0]", 3),
         ("let a: [u64; 2] = [5, 6]; lib::head(a)", 5),
+        (
+            "let local: [u64; 2] = [5, 6]; local[0] + lib::words()[1]",
+            9,
+        ),
     ] {
         assert_array_result("import lib;", body, &[("lib.ax", lib)], expected);
+    }
+
+    let items = format!("import lib;\n{PICK}");
+    for (body, expected) in [
+        ("let a = lib::words(); pick([a[0], a[1]], 1)", 4),
+        ("let a = lib::words(); pick([a[0]; 2], 1)", 3),
+    ] {
+        assert_array_result(&items, body, &[("lib.ax", lib)], expected);
     }
 }
 

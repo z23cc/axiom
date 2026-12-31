@@ -476,17 +476,19 @@ impl<'a> Loader<'a> {
                     continue;
                 }
                 // Parser-generated temporaries start above user-written u32 suffixes.
-                crate::parser::arrays::lower(current, &types, 1 << 48).map_err(|e| LoadError {
-                    code: "PARSE_ERROR",
-                    message: format!(
-                        "parse error in '{}' at {}:{}: {}",
-                        file.0.display(),
-                        e.span.line,
-                        e.span.col,
-                        e.message
-                    ),
-                    file: Some(file.0.clone()),
-                    span: e.span,
+                crate::parser::arrays::lower(current, &types, 1 << 48, false).map_err(|e| {
+                    LoadError {
+                        code: "PARSE_ERROR",
+                        message: format!(
+                            "parse error in '{}' at {}:{}: {}",
+                            file.0.display(),
+                            e.span.line,
+                            e.span.col,
+                            e.message
+                        ),
+                        file: Some(file.0.clone()),
+                        span: e.span,
+                    }
                 })?;
             }
         }
