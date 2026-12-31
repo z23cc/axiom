@@ -17,7 +17,10 @@
 
 use crate::ast::*;
 use crate::util::sha256::sha256_bytes;
-use std::collections::HashMap;
+use crate::verify::effects::{changed_takes, collect_expr_calls, CallGraph};
+use crate::verify::smt::index::{walk_block, Node};
+use crate::verify::smt::with_own_drop;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 pub(crate) type Digest = [u8; 32];
@@ -57,7 +60,58 @@ pub(crate) fn proof_keys(m: &Module) -> Vec<FnKey<'_>> {
         let mut scratch = DigestBuffer::default();
         ending.for_each(|(key, _)| key.key = scratch.combine([key.key], [module].into_iter()));
     }
+    // Whether a call in a clause ends, whether a function changes a value that it takes, and which
+    // types run code when a generic function drops them, depend on bodies that the function under
+    // proof does not name. Most modules have none of these, and then no key changes.
+    let own_drops: Vec<_> = with_own_drop(m).into_iter().collect();
+    let from_bodies = [
+        endless_in_clauses(m),
+        changed_takes(m).join(" "),
+        own_drops.join(" "),
+    ];
+    if from_bodies.iter().any(|names| !names.is_empty()) {
+        let digests = from_bodies.map(|names| sha256_bytes(names.as_bytes()));
+        let mut scratch = DigestBuffer::default();
+        for key in &mut keys {
+            key.key = scratch.combine([key.key], digests.into_iter());
+        }
+    }
     keys
+}
+
+/// The names of the functions that a clause calls and that need not end.
+fn endless_in_clauses(m: &Module) -> String {
+    let mut has_call = false;
+    let mut look = |clause: &Expr| {
+        let mut calls = BTreeSet::new();
+        collect_expr_calls(clause, &mut calls);
+        has_call |= !calls.is_empty();
+    };
+    for item in &m.items {
+        let fns = match item {
+            Item::Fn(f) => std::slice::from_ref(f),
+            Item::Impl(i) => &i.methods[..],
+            Item::TypeAlias(t) => {
+                look(&t.predicate);
+                continue;
+            }
+            _ => continue,
+        };
+        for f in fns {
+            f.requires.iter().chain(&f.ensures).for_each(&mut look);
+            walk_block(&f.body, &mut |part| {
+                if let Node::Stmt(Stmt::While { invariants, .. }) = part {
+                    invariants.iter().for_each(&mut look);
+                }
+            });
+        }
+    }
+    if !has_call {
+        return String::new();
+    }
+    let graph = CallGraph::build(m);
+    let names: Vec<_> = graph.endless_in_clauses().into_iter().collect();
+    names.join(" ")
 }
 
 /// A digest of everything that `m` says.

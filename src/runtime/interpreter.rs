@@ -167,6 +167,8 @@ pub enum RuntimeFault {
     StepLimitExceeded,
     /// Not a failure: the program does something that a simulation cannot do.
     NotSimulated(&'static str),
+    /// Not a failure: `Interpreter::refusing` does not let the run call this.
+    Refused(String),
     /// Not a failure: the program ended itself with this exit code.
     Exit(u64),
     /// Not a failure: a `return` inside an expression, on its way to the enclosing block.
@@ -184,7 +186,9 @@ impl RuntimeFault {
     pub fn is_inconclusive(&self) -> bool {
         matches!(
             self,
-            RuntimeFault::StepLimitExceeded | RuntimeFault::NotSimulated(_)
+            RuntimeFault::StepLimitExceeded
+                | RuntimeFault::NotSimulated(_)
+                | RuntimeFault::Refused(_)
         )
     }
 
@@ -205,6 +209,7 @@ impl RuntimeFault {
             RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
             RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
             RuntimeFault::NotSimulated(what) => format!("a simulation has no {what}"),
+            RuntimeFault::Refused(what) => format!("it calls {what}"),
             RuntimeFault::Exit(code) => format!("the program ended itself with exit code {code}"),
             RuntimeFault::ReturnFromExpr(v) => format!("return {}", v.display()),
             RuntimeFault::BreakFromExpr => "break".into(),
@@ -396,9 +401,25 @@ pub struct Interpreter<'a> {
     pub(crate) of_handler: bool,
     stack: Stack,
     probe: Option<Box<live::Probe<'a>>>,
+    /// The functions that it does not call, with their names in the source. With this it calls no
+    /// foreign function, either.
+    refused: Option<Arc<BTreeMap<String, String>>>,
+    /// Whether it evaluates a `decreases`.
+    in_measure: bool,
+    /// The steps of all calls of `admits`.
+    pub(crate) steps_of_checks: usize,
 }
 
 impl<'a> Interpreter<'a> {
+    /// Ends each run that reaches a foreign function or one of `functions`, which are not proven.
+    /// The call can be one that the source does not show, such as that of a `drop`.
+    pub(crate) fn refusing(self, functions: Arc<BTreeMap<String, String>>) -> Self {
+        Interpreter {
+            refused: Some(functions),
+            ..self
+        }
+    }
+
     pub fn new(m: &'a Module, seed: u64) -> Self {
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
@@ -480,6 +501,9 @@ impl<'a> Interpreter<'a> {
             of_handler: false,
             stack: Stack::default(),
             probe: None,
+            refused: None,
+            in_measure: false,
+            steps_of_checks: 0,
         }
     }
 
@@ -502,6 +526,14 @@ impl<'a> Interpreter<'a> {
     }
 
     pub fn call_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
+        if let Some(refused) = &self.refused {
+            // A copy of a generic function has the proof of its source.
+            let source = crate::opt::generic_fns::source_callee(name);
+            if let Some(name) = refused.get(name).or_else(|| refused.get(source)) {
+                let what = format!("`{name}`, which is not proven");
+                return Err(RuntimeFault::Refused(what));
+            }
+        }
         if let Some(probe) = &mut self.probe {
             probe.enter(name)?;
         }

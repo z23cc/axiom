@@ -42,10 +42,7 @@ impl<'a> Interpreter<'a> {
                     UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
                     UnaryOp::Neg => match v {
                         Value::F64(f) => Ok(Value::F64(-f)),
-                        _ => {
-                            let n = v.as_i128().unwrap_or(0);
-                            Ok(Value::I64((-n) as i64))
-                        }
+                        _ => self.negated(v.as_i128().unwrap_or(0)),
                     },
                 }
             }
@@ -517,13 +514,25 @@ impl<'a> Interpreter<'a> {
                     ))
                 }
             }
-            BinOp::Div => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Div => match (l.as_i128(), r.as_i128()) {
+                (Some(n), Some(-1)) => self.negated(n),
+                _ => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
+            },
             BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                 Ok(eval_bitwise(op, &l, &r))
             }
             BinOp::And | BinOp::Or => unreachable!(),
         }
+    }
+
+    /// `-n` as an `i64`. The negation of `i64::MIN` does not fit and wraps, except in a measure,
+    /// which counts in unbounded integers.
+    fn negated(&self, n: i128) -> Result<Value, RuntimeFault> {
+        if self.in_measure && i64::try_from(-n).is_err() {
+            return Err(RuntimeFault::Overflow(format!("i64_overflow on -({n})")));
+        }
+        Ok(Value::I64((-n) as i64))
     }
 
     #[inline(never)]
@@ -589,6 +598,10 @@ impl<'a> Interpreter<'a> {
         if let Some(external) = external {
             if self.probe.is_some() {
                 return Err(live::unsupported("extern calls"));
+            }
+            if self.refused.is_some() {
+                let what = format!("the foreign function `{callee}`");
+                return Err(RuntimeFault::Refused(what));
             }
             let symbol = external.link_name;
             let signature = external.c_signature;

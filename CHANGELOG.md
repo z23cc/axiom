@@ -57,6 +57,8 @@
 
 ### Verification and development tools
 
+- `axiom check` now runs each `PROVEN` function in the interpreter on up to 1,000 inputs. A run that breaks the proof turns the function into `PROOF_FAILED`. JSON results list the runs under `proof_rechecks`. See [Runs that check the proofs](docs/verification-and-execution.md#runs-that-check-the-proofs).
+- Tier 1 no longer proves some wrong contracts. A proof now follows the body of a method and of a `drop`, sees what a callee does to a `take` parameter, and keeps track of a container with two names. It also needs a `decreases` for each loop and each recursive function that an `ensures` or an invariant calls. A function that was `PROVEN` can become `PROOF_FAILED` or `FALLBACK_SIM`, which blocks `build`: read its counterexample or its note. Give a method an `invariant` in each loop if a function with a contract calls it.
 - Review the [verification policy](docs/verification-and-execution.md) per function. A successful check can include `UNCHECKED` functions. A `FALLBACK_SIM` function can run in the interpreter but blocks native compilation.
 - [Semantic sessions](docs/semantic-sessions.md) support caller discovery and validated rename and parameter-change plans. Checkpoint committed session state before restarting the server.
 - The CLI, MCP server, proof certificate metadata and repository map use the Cargo package version. Record the Git revision as well when comparing unreleased builds.

@@ -73,7 +73,11 @@ pub(crate) struct Subject<'m> {
 
 impl<'m> Subject<'m> {
     pub(crate) fn new(m: &'m Module, f: &'m FnDef) -> Self {
-        let vm = Interpreter::new(m, 0);
+        Subject::in_vm(Interpreter::new(m, 0), m, f)
+    }
+
+    /// `vm` runs `m`. Functions of one module can take turns with it.
+    pub(crate) fn in_vm(vm: Interpreter<'m>, m: &'m Module, f: &'m FnDef) -> Self {
         Subject {
             m,
             f,
@@ -84,8 +88,20 @@ impl<'m> Subject<'m> {
         }
     }
 
-    pub(crate) fn with_steps(self, steps: usize) -> Self {
+    pub(crate) fn into_vm(self) -> Interpreter<'m> {
+        self.vm
+    }
+
+    pub(crate) fn with_steps(mut self, steps: usize) -> Self {
+        // The predicates of the refined types run before the first run.
+        self.vm.world.max_steps = steps;
         Subject { steps, ..self }
+    }
+
+    /// The steps of the last run, and of the predicates that inputs had to meet since this was
+    /// asked before.
+    pub(crate) fn take_steps(&mut self) -> usize {
+        std::mem::take(&mut self.vm.world.steps) + std::mem::take(&mut self.vm.steps_of_checks)
     }
 
     pub(crate) fn case(&mut self, seed: u64) -> Result<Case, NoInput> {
@@ -97,7 +113,7 @@ impl<'m> Subject<'m> {
         self.inputs.accept(&mut self.vm, case)
     }
 
-    pub(crate) fn run(&mut self, case: &Case, seed: u64) -> Verdict {
+    pub(crate) fn outcome(&mut self, case: &Case, seed: u64) -> Outcome {
         self.vm.restart(seed);
         self.vm.world.max_steps = self.steps;
         for (table, rows) in &case.tables {
@@ -105,7 +121,11 @@ impl<'m> Subject<'m> {
         }
         let args = case.args.iter().zip(&self.params);
         let mut args: Vec<_> = args.map(|(arg, ty)| self.vm.place(arg, ty)).collect();
-        match self.vm.run_entry(&self.f.name, &mut args) {
+        self.vm.run_entry(&self.f.name, &mut args)
+    }
+
+    pub(crate) fn run(&mut self, case: &Case, seed: u64) -> Verdict {
+        match self.outcome(case, seed) {
             Outcome::Value(_)
             | Outcome::Exit(_)
             | Outcome::Fault(RuntimeFault::DeclaredFail(..)) => Verdict::Holds,

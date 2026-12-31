@@ -21,11 +21,14 @@ pub(super) enum SymVal {
     /// One concrete Variant per constructor, with disjoint, exhaustive guards.
     Variants(String, Vec<(String, SymVal)>),
     /// A `Vec` of any type. `arr` holds the elements if they are integers and is empty if not.
+    /// A container is `shared` if the program can have a second name for it. A change through one
+    /// name is a change of all, so `SmtBuilder::changed` then forgets the others.
     Vec {
         arr: String,
         len: String,
         ty_name: String,
         elem_ty: TypeExpr,
+        shared: bool,
     },
     /// A `Map` with keys of any type but `bool`. `vals` holds the values if they are integers and
     /// is empty if not.
@@ -35,6 +38,7 @@ pub(super) enum SymVal {
         len: String,
         ty_name: String,
         val_ty: TypeExpr,
+        shared: bool,
     },
 }
 
@@ -105,12 +109,62 @@ impl SymVal {
 
     /// Whether this is a vector or a map, or a struct or an enum that owns one.
     pub(super) fn holds_container(&self) -> bool {
+        self.any_container(&|_| true)
+    }
+
+    /// Calls `visit` with each vector and map in this value.
+    pub(super) fn containers_mut(&mut self, visit: &mut dyn FnMut(&mut SymVal)) {
         match self {
-            SymVal::Vec { .. } | SymVal::Map { .. } => true,
+            SymVal::Vec { .. } | SymVal::Map { .. } => visit(self),
             SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
-                fields.values().any(Self::holds_container)
+                fields.values_mut().for_each(|v| v.containers_mut(visit));
             }
-            SymVal::Variants(_, cases) => cases.iter().any(|(_, case)| case.holds_container()),
+            SymVal::Variants(_, cases) => {
+                cases.iter_mut().for_each(|(_, v)| v.containers_mut(visit));
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that each container in this value can have a second name.
+    pub(super) fn share(&mut self) {
+        self.containers_mut(&mut |v| {
+            if let SymVal::Vec { shared, .. } | SymVal::Map { shared, .. } = v {
+                *shared = true;
+            }
+        });
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.any_container(&|v| {
+            matches!(
+                v,
+                SymVal::Vec { shared: true, .. } | SymVal::Map { shared: true, .. }
+            )
+        })
+    }
+
+    /// Whether a container in this value holds other values that can hold containers. A proof has
+    /// no names for those, but the program can.
+    pub(super) fn holds_nested(&self) -> bool {
+        self.any_container(&|v| {
+            let (SymVal::Vec { elem_ty: ty, .. } | SymVal::Map { val_ty: ty, .. }) = v else {
+                return false;
+            };
+            matches!(
+                ty,
+                TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_)
+            )
+        })
+    }
+
+    fn any_container(&self, is_found: &dyn Fn(&SymVal) -> bool) -> bool {
+        match self {
+            SymVal::Vec { .. } | SymVal::Map { .. } => is_found(self),
+            SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
+                fields.values().any(|v| v.any_container(is_found))
+            }
+            SymVal::Variants(_, cases) => cases.iter().any(|(_, v)| v.any_container(is_found)),
             _ => false,
         }
     }

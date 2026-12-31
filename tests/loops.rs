@@ -134,6 +134,21 @@ fn an_index_from_a_range_can_be_out_of_bounds() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn the_interpreter_takes_the_measure_before_the_condition_changes_it() {
+    let source = "module m
+        fn reset(mut n: u64) -> bool ensures |r| { n == 0, r == (old(n) > 0) } {
+            let yes = n > 0; n = 0; yes
+        }
+        fn f() ensures { true } {
+            let mut n = 2;
+            let mut i = 2;
+            while reset(mut n) invariant { i == n } decreases { n } { i -= 1; n = i; }
+        }
+        fn main() { f() }";
+    engines::runs(source, &[&["run"]], "()");
+}
+
 /// The proof does not follow `Str.trim(s)` and `w[i]`, so only the run can check these conditions.
 #[test]
 fn the_interpreter_checks_the_conditions_of_a_loop() {

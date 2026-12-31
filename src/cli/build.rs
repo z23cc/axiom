@@ -2,6 +2,7 @@
 
 use super::{cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
+use crate::ai::recheck;
 use crate::ast::{Expr, FnDef, Item, Module, TypeExpr};
 use crate::backend::fast::FastModule;
 use crate::backend::jit_rt::JitError;
@@ -169,7 +170,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let ws = build_input(path, json_flag);
             let incremental = args.iter().any(|a| a == "--incremental");
             if incremental {
-                let (rep, stats) = crate::incremental::check_at(&ws.merged, &ws.root_dir);
+                let (mut rep, stats) = crate::incremental::check_at(&ws.merged, &ws.root_dir);
+                let rechecks = recheck::recheck(&ws.merged, &mut rep.verifications);
                 let proven = rep
                     .verifications
                     .iter()
@@ -184,7 +186,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 let rows = check_strength.then(|| strength::assess(&ws.merged, &rep.verifications));
                 if json_flag {
                     let base = format!(
-                        "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"proof_coverage\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
+                        "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"proof_coverage\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{},\"proof_rechecks\":{}}}",
                         !failed,
                         crate::util::json::esc(&ws.merged.name),
                         ws.file_count,
@@ -195,7 +197,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         rep.cache_hits,
                         rep.z3_invocations,
                         rep.early_cutoffs,
-                        stats.elapsed_us
+                        stats.elapsed_us,
+                        recheck::render_json(&rechecks)
                     );
                     println!("{}", strength::append_json(base, rows.as_deref()));
                     if failed {
@@ -230,6 +233,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         v.obligations_checked,
                         v.note.as_deref().unwrap_or("")
                     );
+                    if let Some(runs) = rechecks.iter().find(|r| r.fn_name == v.fn_name) {
+                        println!("      recheck: {}", runs.human());
+                    }
+                    if let Some(ce) = &v.counterexample {
+                        println!("      violated: {}", ce.violated_clause);
+                    }
                 }
                 if let Some(rows) = rows {
                     print!("{}", strength::human(&rows));
@@ -247,6 +256,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 acp::analyze_module_with_disk_cache(&ws.merged, &ws.root_dir).0
             };
             report.origins = ws.origins;
+            report.recheck(&ws.merged);
             let rows = check_strength.then(|| strength::assess(&ws.merged, &report.tier1));
             if json_flag {
                 println!(

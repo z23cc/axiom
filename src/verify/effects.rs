@@ -4,6 +4,7 @@
 //! kind of statement and expression: a new one does not compile until it is handled here.
 
 use super::expr_ty::{base_name, DeclaredTypes};
+use super::smt::index::{walk_block, Node};
 use crate::ast::*;
 use crate::opt::concurrent::collect_free_vars_block;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +17,17 @@ pub(super) const ROWS: &str = "len()";
 #[derive(Debug, Default)]
 pub(super) struct Effects {
     pub(super) vars: BTreeSet<String>,
+    /// The variables through which the content of a container may change, which each other name
+    /// of that container sees. The name is empty if it is not known.
+    pub(super) contents: BTreeSet<String>,
+    /// The variables that a call takes. It has the containers in them, and a copy of the rest.
+    pub(super) taken: BTreeSet<String>,
+    /// The places whose containers can have one more name afterwards.
+    pub(super) named: Vec<Expr>,
+    /// A call may rebind one mutable argument to a container in another.
+    pub(super) aliases: Vec<Vec<String>>,
+    /// The names bound inside the code.
+    pub(super) bound: BTreeSet<String>,
     /// (table, field)
     pub(super) columns: BTreeSet<(String, String)>,
     /// Whether an operation of a declared effect runs. Its handler is chosen by a caller, and
@@ -34,12 +46,14 @@ pub(super) struct MethodEffects {
 
 impl MethodEffects {
     pub(super) fn include(&mut self, f: &FnDef) {
-        self.changes_receiver |= f
-            .params
-            .first()
-            .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut);
+        self.changes_receiver |= changes_receiver(f);
         self.uses.extend(f.uses.iter().cloned());
     }
+}
+
+fn changes_receiver(method: &FnDef) -> bool {
+    let first = method.params.first();
+    first.is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut)
 }
 
 /// The variable that owns the place `e` denotes.
@@ -49,6 +63,107 @@ pub(crate) fn root_var(e: &Expr) -> Option<&str> {
         Expr::FieldAccess { expr, .. } => root_var(expr),
         _ => None,
     }
+}
+
+/// Calls `visit` with each variable and field whose value, or a part of it, `expr` can give.
+/// Any other expression makes a new value or reads one from a container.
+pub(crate) fn for_each_place(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    let mut of_block = |block: &Block| {
+        if let Some(tail) = &block.tail {
+            for_each_place(tail, visit);
+        }
+    };
+    match expr {
+        Expr::Var(..) | Expr::FieldAccess { .. } => visit(expr),
+        Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } | Expr::Try { expr, .. } => {
+            for_each_place(expr, visit);
+        }
+        Expr::Call { callee, args, .. } if matches!(callee.as_str(), "secret" | "taint") => {
+            args.iter().for_each(|a| for_each_place(&a.expr, visit));
+        }
+        Expr::TierRpc { body, .. } => of_block(body),
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => {
+            of_block(then_blk);
+            of_block(else_blk);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            for_each_place(scrutinee, visit);
+            arms.iter().for_each(|arm| for_each_place(&arm.body, visit));
+        }
+        _ => {}
+    }
+}
+
+/// Whether nothing else has a name for the containers in the value of `expr`. Tier 0 makes sure
+/// that no function returns what it only borrowed.
+fn is_unnamed(expr: &Expr) -> bool {
+    match expr {
+        Expr::VecLit { .. } => true,
+        Expr::Call { callee, .. } => !matches!(callee.as_str(), "secret" | "taint"),
+        Expr::MethodCall { method, args, .. } => {
+            args.iter().all(|a| root_var(&a.expr).is_none())
+                && matches!(method.as_str(), "new" | "with_capacity")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the body of `f` can change the value of its parameter `p`. It can change a container
+/// in it through every name that the container gets.
+fn body_changes(f: &FnDef, p: &Param, methods: &MethodTable, types: &DeclaredTypes) -> bool {
+    let scan = EffectScan {
+        fns: &BTreeMap::new(),
+        tables: &BTreeMap::new(),
+        methods,
+        types,
+    };
+    let mut effects = Effects::default();
+    scan.block(&f.body, &mut effects);
+    // What is of an unknown type can have a container.
+    let has_container = |place: &Expr| {
+        let ty = types.expr_ty(place, &|name| (*name == p.name).then(|| Some(p.ty.clone())));
+        ty.is_none_or(|ty| types.has_part(&ty, &|part| types.is_container(part)))
+    };
+    let is_p = |place: &&Expr| root_var(place) == Some(&p.name);
+    effects.vars.contains(&p.name)
+        || effects.taken.contains(&p.name) && has_container(&Expr::Var(p.name.clone(), p.span))
+        || effects.named.iter().filter(is_p).any(has_container)
+}
+
+/// The parameters that a function with an `ensures` takes and changes. The callers depend on them,
+/// although the contract does not tell them.
+pub(crate) fn changed_takes(m: &Module) -> Vec<String> {
+    let takes = m.items.iter().filter_map(|item| match item {
+        Item::Fn(f) if !f.ensures.is_empty() => Some(f),
+        _ => None,
+    });
+    let takes = takes.flat_map(|f| f.params.iter().map(move |p| (f, p)));
+    let takes: Vec<_> = takes.filter(|(_, p)| p.mode == ParamMode::Take).collect();
+    if takes.is_empty() {
+        return Vec::new();
+    }
+    let (types, methods) = (DeclaredTypes::of(m), method_table(m));
+    let changed = takes.iter();
+    let changed = changed.filter(|(f, p)| body_changes(f, p, &methods, &types));
+    let names = changed.map(|(f, p)| format!("{}.{}", f.name, p.name));
+    names.collect()
+}
+
+pub(super) fn method_table(m: &Module) -> MethodTable {
+    let mut methods = MethodTable::new();
+    for item in &m.items {
+        if let Item::Impl(i) = item {
+            for f in &i.methods {
+                let key = (base_name(&i.target_ty).to_string(), f.name.clone());
+                methods.entry(key).or_default().include(f);
+            }
+        }
+    }
+    methods
 }
 
 pub(super) struct EffectScan<'a> {
@@ -80,11 +195,26 @@ impl EffectScan<'_> {
         out
     }
 
-    /// What a call of `f` may change by its signature. The variables are its own parameters.
+    /// What a call of `f` may change by its signature. The variables are its own parameters: `f`
+    /// can also change a value that it took, and its `ensures` names the changed one.
     pub(super) fn of_signature(&self, f: &FnDef) -> Effects {
         let mut out = Effects::default();
-        let changed = f.params.iter().filter(|p| p.mode == ParamMode::Mut);
+        let changed = f.params.iter().filter(|p| match p.mode {
+            ParamMode::Read => false,
+            ParamMode::Mut => true,
+            // The callers have what the body does in their cache keys, through `changed_takes`.
+            ParamMode::Take => body_changes(f, p, self.methods, self.types),
+        });
         out.vars.extend(changed.map(|p| p.name.clone()));
+        let names = f
+            .params
+            .iter()
+            .filter(|p| p.mode != ParamMode::Read)
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
+        if names.len() > 1 {
+            out.aliases.push(names);
+        }
         self.uses(&f.uses, &mut out);
         out
     }
@@ -106,10 +236,26 @@ impl EffectScan<'_> {
         }
     }
 
-    fn mut_args(args: &[CallArg], out: &mut Effects) {
-        for arg in args.iter().filter(|a| a.mode == ParamMode::Mut) {
-            out.vars.extend(root_var(&arg.expr).map(String::from));
+    fn mut_args(args: &[CallArg], receiver: Option<&str>, out: &mut Effects) {
+        let mut names = Vec::from_iter(receiver.map(String::from));
+        for arg in args.iter().filter(|a| a.mode != ParamMode::Read) {
+            let root = root_var(&arg.expr);
+            let changed = match arg.mode {
+                ParamMode::Take => &mut out.taken,
+                _ => &mut out.vars,
+            };
+            names.extend(root.map(String::from));
+            changed.extend(root.map(String::from));
+            out.contents.insert(root.unwrap_or("").into());
         }
+        if names.len() > 1 {
+            out.aliases.push(names);
+        }
+    }
+
+    /// Notes that a place keeps `value`, so that its containers have one more name.
+    fn keep(value: &Expr, out: &mut Effects) {
+        for_each_place(value, &mut |place| out.named.push(place.clone()));
     }
 
     fn method_call(
@@ -120,7 +266,7 @@ impl EffectScan<'_> {
         args: &[CallArg],
         out: &mut Effects,
     ) {
-        Self::mut_args(args, out);
+        Self::mut_args(args, Some(receiver), out);
         if self.tables.contains_key(receiver) {
             if method != "reserve"
                 && super::builtins::lookup(super::builtins::TABLE, method, false)
@@ -143,6 +289,7 @@ impl EffectScan<'_> {
             })
         {
             out.vars.insert(receiver.to_string());
+            out.contents.insert(receiver.to_string());
         }
         // Without the type of the receiver it can be any method of this name.
         let same_name = self.methods.iter().filter(|((_, name), _)| name == method);
@@ -153,6 +300,7 @@ impl EffectScan<'_> {
         for effects in candidates {
             if effects.changes_receiver {
                 out.vars.insert(receiver.to_string());
+                out.contents.insert(receiver.to_string());
             }
             self.uses(&effects.uses, out);
         }
@@ -164,8 +312,14 @@ impl EffectScan<'_> {
         scan(&mut inner);
         if let Some(name) = name {
             inner.vars.remove(name);
+            inner.bound.insert(name.clone());
         }
         out.vars.append(&mut inner.vars);
+        out.taken.append(&mut inner.taken);
+        out.named.append(&mut inner.named);
+        out.aliases.append(&mut inner.aliases);
+        out.contents.append(&mut inner.contents);
+        out.bound.append(&mut inner.bound);
         out.columns.append(&mut inner.columns);
         out.runs_handler |= inner.runs_handler;
     }
@@ -181,16 +335,28 @@ impl EffectScan<'_> {
 
     fn stmt(&self, stmt: &Stmt, out: &mut Effects) {
         match stmt {
-            Stmt::Let { value, .. } => self.expr(value, out),
+            Stmt::Let { name, value, .. } => {
+                self.expr(value, out);
+                Self::keep(value, out);
+                out.bound.insert(name.clone());
+            }
             Stmt::Assign { target, value, .. } => {
                 self.expr(value, out);
+                Self::keep(value, out);
                 match target {
-                    LValue::Var(name, _) | LValue::Field { base: name, .. } => {
+                    LValue::Var(name, span)
+                    | LValue::Field {
+                        base: name, span, ..
+                    } => {
                         out.vars.insert(name.clone());
+                        if !is_unnamed(value) {
+                            out.named.push(Expr::Var(name.clone(), *span));
+                        }
                     }
                     LValue::Index { base, index, .. } => {
                         self.expr(index, out);
                         out.vars.insert(base.clone());
+                        out.contents.insert(base.clone());
                     }
                     LValue::TableField {
                         table, key, field, ..
@@ -278,13 +444,14 @@ impl EffectScan<'_> {
             Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
                 for (_, value) in fields {
                     self.expr(value, out);
+                    Self::keep(value, out);
                 }
             }
             Expr::Call { callee, args, .. } => {
                 for arg in args {
                     self.expr(&arg.expr, out);
                 }
-                Self::mut_args(args, out);
+                Self::mut_args(args, None, out);
                 if let Some(f) = self.fns.get(callee) {
                     self.uses(&f.uses, out);
                 }
@@ -297,6 +464,8 @@ impl EffectScan<'_> {
             } => {
                 for arg in args {
                     self.expr(&arg.expr, out);
+                    // The receiver can keep it, as in `v.push(x)`.
+                    Self::keep(&arg.expr, out);
                 }
                 // A name bound inside the code can have another type than the one outside.
                 self.method_call(receiver, None, method, args, out);
@@ -310,6 +479,7 @@ impl EffectScan<'_> {
                 self.expr(receiver, out);
                 for arg in args {
                     self.expr(&arg.expr, out);
+                    Self::keep(&arg.expr, out);
                 }
                 let root = root_var(receiver).unwrap_or("");
                 self.method_call(root, None, method, args, out);
@@ -319,6 +489,8 @@ impl EffectScan<'_> {
                 scrutinee, arms, ..
             } => {
                 self.expr(scrutinee, out);
+                // A pattern can name a part of it.
+                Self::keep(scrutinee, out);
                 for arm in arms {
                     if let Some(guard) = &arm.guard {
                         self.expr(guard, out);
@@ -352,6 +524,7 @@ impl EffectScan<'_> {
             Expr::VecLit { elems, .. } => {
                 for elem in elems {
                     self.expr(elem, out);
+                    Self::keep(elem, out);
                 }
             }
         }
@@ -371,6 +544,12 @@ fn named_call(receiver: &str, method: &str) -> String {
 #[derive(Debug, Default)]
 pub(crate) struct CallGraph {
     edges: BTreeMap<String, BTreeSet<String>>,
+    /// The calls in contracts, loop invariants and measures. Only the interpreter runs those.
+    clauses: BTreeMap<String, BTreeSet<String>>,
+    /// The nodes with a `while` that has no measure.
+    open: BTreeSet<String>,
+    /// The functions with a measure, which counts their calls of themselves.
+    measured: BTreeSet<String>,
 }
 
 impl CallGraph {
@@ -382,7 +561,9 @@ impl CallGraph {
         });
         let fns: BTreeSet<&str> = fns.collect();
         let mut add = |kind: &str, f: &FnDef| {
-            let entry = graph.edges.entry(format!("{kind}:{}", f.name)).or_default();
+            let node = format!("{kind}:{}", f.name);
+            graph.add_clauses(&node, f);
+            let entry = graph.edges.entry(node).or_default();
             collect_block_calls(&f.body, entry);
             // Who gets a function as a value can call it.
             let mut names = BTreeSet::new();
@@ -398,7 +579,85 @@ impl CallGraph {
                 _ => {}
             }
         }
+        for item in &m.items {
+            if let Item::TypeAlias(t) = item {
+                let calls = graph.clauses.entry(format!("type:{}", t.name)).or_default();
+                collect_expr_calls(&t.predicate, calls);
+            }
+        }
         graph
+    }
+
+    fn add_clauses(&mut self, node: &str, f: &FnDef) {
+        let mut calls = BTreeSet::new();
+        let contract = f.requires.iter().chain(&f.ensures).chain(&f.decreases);
+        contract.for_each(|clause| collect_expr_calls(clause, &mut calls));
+        walk_block(&f.body, &mut |part| {
+            if let Node::Stmt(Stmt::While {
+                invariants,
+                decreases,
+                ..
+            }) = part
+            {
+                let clauses = invariants.iter().chain(decreases);
+                clauses.for_each(|clause| collect_expr_calls(clause, &mut calls));
+                if decreases.is_none() {
+                    self.open.insert(node.into());
+                }
+            }
+        });
+        self.clauses.entry(node.into()).or_default().extend(calls);
+        if f.decreases.is_some() {
+            self.measured.insert(node.into());
+        }
+    }
+
+    /// The nodes that the code and the clauses of `node` call.
+    fn callees<'g>(&'g self, node: &str) -> impl Iterator<Item = &'g String> {
+        let of = [self.edges.get(node), self.clauses.get(node)];
+        of.into_iter().flatten().flatten()
+    }
+
+    /// Whether every run of the function `name` ends, if the measures in the module are right: no
+    /// loop without one, and no recursion but the one that a function measures itself.
+    pub(super) fn ends(&self, name: &str) -> bool {
+        self.node_ends(&format!("fn:{name}"))
+    }
+
+    fn node_ends(&self, start: &str) -> bool {
+        let is_endless = |node: &str| {
+            // A node of methods stands for all types with that name, so it has no one measure.
+            let measured = node.starts_with("fn:") && self.measured.contains(node);
+            self.open.contains(node)
+                || self.callees(node).any(|next| match next == node {
+                    true => !measured,
+                    false => self.can_reach(next, node),
+                })
+        };
+        !is_endless(start) && !self.reaches(start, is_endless)
+    }
+
+    /// Whether the function `name` has no measure, and one of its clauses calls it again.
+    pub(super) fn clause_calls_itself(&self, name: &str) -> bool {
+        let node = format!("fn:{name}");
+        let mut calls = self.clauses.get(&node).into_iter().flatten();
+        !self.measured.contains(&node) && calls.any(|c| *c == node || self.can_reach(c, &node))
+    }
+
+    /// The functions that a clause calls, also through others, and that need not end.
+    pub(crate) fn endless_in_clauses(&self) -> BTreeSet<&str> {
+        let mut found = BTreeSet::new();
+        let mut todo: Vec<&String> = self.clauses.values().flatten().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(node) = todo.pop() {
+            if seen.insert(node) {
+                todo.extend(self.callees(node));
+                if !self.node_ends(node) {
+                    found.insert(node.as_str());
+                }
+            }
+        }
+        found
     }
 
     pub(crate) fn calls_method(&self, name: &str) -> bool {
@@ -453,13 +712,11 @@ impl CallGraph {
             if !seen.insert(node) {
                 continue;
             }
-            if let Some(nexts) = self.edges.get(node) {
-                for next in nexts {
-                    if is_target(next) {
-                        return true;
-                    }
-                    stack.push(next.as_str());
+            for next in self.callees(node) {
+                if is_target(next) {
+                    return true;
                 }
+                stack.push(next.as_str());
             }
         }
         false

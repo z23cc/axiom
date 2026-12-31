@@ -75,7 +75,8 @@ pub(super) fn check(state: &mut McpState, args: &Value) -> Result<String, LoadEr
     let a = Args(args);
     let strength = a.flag("check_strength", false);
     let m = linked(a.source()?)?;
-    let (r, hits, z3_calls, cutoffs) = analyze_module_incremental(&mut state.proof_db, &m);
+    let (mut r, hits, z3_calls, cutoffs) = analyze_module_incremental(&mut state.proof_db, &m);
+    r.recheck(&m);
     let rows = strength.then(|| strength::assess(&m, &r.tier1));
     let base = strength::append_json(render_check_json(&r), rows.as_deref());
     let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);

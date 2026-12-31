@@ -269,6 +269,22 @@ fn a_proven_function_keeps_its_runtime_checks() {
                  {}",
                 program.replace("CALL", call).replace("BAD", bad)
             );
+            // The method loops lack invariants. Check that Tier 1 defers them,
+            // then exercise the same runtime faults without a blocking contract.
+            if !call.is_empty() {
+                let (report, _) = support::cli(&source, &["check"], 2);
+                assert!(
+                    report
+                        .lines()
+                        .any(|l| l.contains("Needs Tier 2 Sim") && l.contains(" proven#")),
+                    "{source}\n{report}"
+                );
+                let runtime = source
+                    .replace("requires { v.len() > 0 } ", "")
+                    .replace("ensures |r| { r == r }", "");
+                stops(&runtime, fault, *exit);
+                continue;
+            }
             let (report, _) = support::cli(&source, &["check"], 0);
             assert!(
                 report

@@ -2,7 +2,8 @@ use crate::ast::*;
 use crate::check::{check_and_link, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
 use crate::smt::{
-    concrete_from_linked, functions_to_prove, verify_pending, FnVerification, VerifyStatus,
+    concrete_from_linked, functions_to_prove, is_generated, verify_pending, FnVerification,
+    VerifyStatus,
 };
 use crate::util::sha256::to_hex;
 use crate::verify::solver::cache_key;
@@ -438,7 +439,15 @@ impl IncrementalDb {
         self.checked_as_written =
             !tier0.has_errors() && matches!(linked, std::borrow::Cow::Borrowed(_));
         let m = &*concrete_from_linked(linked);
-        let keys = proof_keys(m);
+        let functions = || {
+            m.items.iter().filter_map(|it| match it {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+        };
+        let keys = proof_keys(m).into_iter().zip(functions());
+        let keys = keys.filter(|(_, f)| !is_generated(f)).map(|(key, _)| key);
+        let keys: Vec<_> = keys.collect();
         let hex_by_name = |pick: fn(&crate::frontend::fn_key::FnKey) -> Digest| {
             keys.iter()
                 .map(|k| (k.name.to_string(), to_hex(&pick(k))))
@@ -470,10 +479,7 @@ impl IncrementalDb {
         let mut early_cutoffs = 0usize;
 
         if !tier0.has_errors() {
-            let fn_items = m.items.iter().filter_map(|it| match it {
-                Item::Fn(f) => Some(f),
-                _ => None,
-            });
+            let fn_items = functions().filter(|f| !is_generated(f));
             let mut slots = vec![None; keys.len()];
             let mut misses = Vec::new();
 

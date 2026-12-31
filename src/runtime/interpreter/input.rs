@@ -14,6 +14,11 @@ impl Interpreter<'_> {
         self.resources = crate::stdlib::Resources::default();
     }
 
+    /// The function `name` of the program as it runs.
+    pub(crate) fn function(&self, name: &str) -> Option<&FnDef> {
+        self.fns.get(name).map(|f| &**f)
+    }
+
     /// The types of the parameters of `name`, as this interpreter names them.
     pub(crate) fn param_types(&self, name: &str) -> Vec<TypeExpr> {
         let params = self.fns.get(name).map(|f| f.params.iter());
@@ -26,6 +31,7 @@ impl Interpreter<'_> {
         let mut env = BTreeMap::from([("self".to_string(), value)]);
         self.world.steps = 0;
         let holds = self.eval_own_body(predicate, &mut env);
+        self.steps_of_checks += std::mem::take(&mut self.world.steps);
         matches!(holds, Ok(Value::Bool(true)))
     }
 

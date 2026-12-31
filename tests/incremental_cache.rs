@@ -1179,3 +1179,80 @@ fn linked_build_keeps_completed_direct_helpers_across_edits() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_proof_depends_on_bodies_outside_the_caller() {
+    let bound = "trait P { fn put(self) -> u64; }
+        struct S { a: u64 }
+        impl P for S { fn put(self) -> u64 { self.a } }
+        fn f<X: P>(x: X) -> u64 ensures |r| { r <= 100 } {
+            let v = x.put(); if v > 100 { 100 } else { v }
+        }
+        fn main() -> u64 { f(new S { a: 500 }) }";
+    for (name, source, before, after) in [
+        (
+            "take",
+            "fn g(take x: u64) -> u64 ensures |r| { r == x } { x }
+             fn f() -> u64 ensures |r| { r == 1 } { g(take 1) }",
+            "{ x }",
+            "{ x = 0; x }",
+        ),
+        (
+            "clause",
+            "fn d() -> bool ensures |r| { r } { true }
+             fn f() -> u64 ensures |r| { d(), r == 1 } { 1 }",
+            "{ true }",
+            "{ while false { } true }",
+        ),
+        (
+            "unrelated-drop",
+            "struct D { a: u64 }
+             fn f<X>(take x: X) -> u64 ensures |r| { r == 1 } { 1 }",
+            "struct D { a: u64 }",
+            "struct D { a: u64 }
+             impl Drop for D { fn drop(self) { 1 / self.a; } }",
+        ),
+        ("impl", bound, "{ self.a }", "{ self.a + 1 }"),
+        (
+            "second-impl",
+            bound,
+            "struct S",
+            "struct R { a: u64 }
+             impl P for R { fn put(self) -> u64 { self.a * 2 } }
+             struct S",
+        ),
+    ] {
+        for incremental in [false, true] {
+            let root = test_dir(&format!("proof-body-{name}-{incremental}"));
+            let mut args = vec!["check", "main.ax", "--json"];
+            if incremental {
+                args.push("--incremental");
+            }
+            let check = |program: &str, exit| {
+                fs::write(root.join("main.ax"), format!("module m\n{program}")).unwrap();
+                let output = cli_isolated(&root, &args, exit);
+                serde_json::from_str::<serde_json::Value>(&output).unwrap()
+            };
+            // A stale proof would still be rechecked, even if a run then refuted it.
+            let rechecked = |report: &serde_json::Value| {
+                report["proof_rechecks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["fn"] == "f")
+            };
+            let first = check(source, 0);
+            assert!(rechecked(&first), "{first}");
+            assert!(root.join(".axiom/proof_cache.tsv").is_file());
+            let updated = check(&source.replace(before, after), 2);
+            fs::remove_dir_all(root).unwrap();
+            assert!(!rechecked(&updated), "{name}: {updated}");
+            assert_eq!(
+                updated["proof_coverage"]["proof_failed"].as_u64().unwrap()
+                    + updated["proof_coverage"]["fallback_sim"].as_u64().unwrap(),
+                1,
+                "{updated}"
+            );
+        }
+    }
+}

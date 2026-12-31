@@ -50,6 +50,7 @@ Build & Run
 
 Verify & Proof
   axiom check        <file.ax|dir> [--strength] [--json] [--incremental]
+      Prove contracts, and run each proven function on generated inputs.
       --strength warns about weak contracts in check and infer-specs.
   axiom captures     <file.ax|dir> [--json]
       Summarize effects, callbacks and how parameter memory escapes.

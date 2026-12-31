@@ -52,6 +52,7 @@ impl SmtBuilder<'_> {
             len,
             ty_name: ty_name.into(),
             elem_ty,
+            shared: false,
         })
     }
 
@@ -89,6 +90,7 @@ impl SmtBuilder<'_> {
                 len: "0".into(),
                 ty_name: ty_name.into(),
                 val_ty,
+                shared: false,
             });
         }
         self.vec_with(ty_name, "0".into(), |_, _| ZEROS.into())
@@ -108,6 +110,7 @@ impl SmtBuilder<'_> {
             len,
             ty_name: ty_name.into(),
             val_ty,
+            shared: false,
         })
     }
 
@@ -133,6 +136,7 @@ impl SmtBuilder<'_> {
             len,
             ty_name: ty_name.into(),
             elem_ty,
+            shared: false,
         })
     }
 
@@ -153,6 +157,7 @@ impl SmtBuilder<'_> {
     /// The container `v` in a place of type `ty_name`. A literal and an empty container get their
     /// type from the place.
     pub(super) fn conform_container(&mut self, v: SymVal, ty_name: &str) -> SymVal {
+        let is_shared = v.is_shared();
         let converted = match v {
             SymVal::Vec {
                 ty_name: ref ty, ..
@@ -184,13 +189,19 @@ impl SmtBuilder<'_> {
                     len,
                     ty_name: ty_name.into(),
                     val_ty,
+                    shared: false,
                 }),
                 Some(_) if len == "0" => self.empty_container(ty_name),
                 _ => self.untracked(|this| this.any_map("elems", ty_name, len)),
             },
             _ => None,
         };
-        converted.unwrap_or_else(|| SymVal::Struct(ty_name.into(), BTreeMap::new()))
+        let mut converted =
+            converted.unwrap_or_else(|| SymVal::Struct(ty_name.into(), BTreeMap::new()));
+        if is_shared {
+            converted.share();
+        }
+        converted
     }
 
     /// `(select array index)`. Only the constants of a proof have a range that can be assumed. An
@@ -292,8 +303,80 @@ impl SmtBuilder<'_> {
         }
     }
 
-    fn any_elem(&mut self, elem_ty: &TypeExpr, state: &mut SymState) -> SymVal {
-        self.untracked(|this| this.fresh_val_for_type("element", elem_ty, &mut state.assumptions))
+    /// Any value that a container can hold. Each read of it gives the same value a further name.
+    pub(super) fn any_elem(&mut self, elem_ty: &TypeExpr, state: &mut SymState) -> SymVal {
+        let facts = &mut state.assumptions;
+        let mut elem = self.untracked(|this| this.fresh_val_for_type("element", elem_ty, facts));
+        elem.share();
+        elem
+    }
+
+    /// Goes on after a change through one name of `old`, which `new` replaces there. The other
+    /// names see it, too. `inside` tells whether the values that `old` holds can have changed.
+    pub(super) fn changed(
+        &mut self,
+        old: &SymVal,
+        mut new: SymVal,
+        inside: bool,
+        state: &mut SymState,
+    ) -> SymVal {
+        if old.is_shared() {
+            new.share();
+        }
+        if old.is_shared() || (inside && old.holds_nested()) {
+            self.forget_shared(state);
+        }
+        new
+    }
+
+    /// Forgets the content of each container that can have a second name.
+    pub(super) fn forget_shared(&mut self, state: &mut SymState) {
+        let mut vars = std::mem::take(&mut state.vars);
+        let mut shadowed = std::mem::take(&mut state.shadowed);
+        let hidden = shadowed.iter_mut().filter_map(|(_, v, _)| v.as_mut());
+        for v in vars.values_mut().chain(hidden) {
+            v.containers_mut(&mut |v| {
+                if v.is_shared() {
+                    *v = self.any_elem(&v.ty(), state);
+                }
+            });
+        }
+        (state.vars, state.shadowed) = (vars, shadowed);
+    }
+
+    /// Notes that `value`, which `expr` gives, gets one more name. A place in `expr` keeps its own,
+    /// which a clause can use after the move.
+    pub(super) fn second_name(&mut self, expr: &Expr, value: &mut SymVal, state: &mut SymState) {
+        let mut is_named = false;
+        for_each_place(expr, &mut |place| {
+            if let Some(held) = current_place_mut(state, place).filter(|v| v.holds_container()) {
+                held.share();
+                is_named = true;
+            }
+        });
+        if is_named {
+            value.share();
+        }
+    }
+
+    /// Forgets what `expr` names, because a call took it and can change it at any later time.
+    pub(super) fn give_away(&mut self, expr: &Expr, state: &mut SymState) {
+        let mut places = Vec::new();
+        for_each_place(expr, &mut |place| places.push(place.clone()));
+        for place in places {
+            let Some(held) = current_place(state, &place).filter(|v| v.holds_container()) else {
+                continue;
+            };
+            let ty = match held.ty() {
+                // The new owner may have put another variant there.
+                TypeExpr::Typestate(typestate, _) => TypeExpr::Named(typestate),
+                ty => ty,
+            };
+            let unknown = self.any_elem(&ty, state);
+            if let Some(held) = current_place_mut(state, &place) {
+                *held = unknown;
+            }
+        }
     }
 
     /// An element of a vector whose elements are not followed. The interpreter can hold a `u64` in
@@ -343,6 +426,7 @@ impl SmtBuilder<'_> {
                 len,
                 ty_name,
                 elem_ty,
+                shared,
             } => {
                 let at = Self::word(at)?;
                 self.vec_bounds(label, &len, index, &at, state);
@@ -351,6 +435,7 @@ impl SmtBuilder<'_> {
                     len,
                     ty_name,
                     elem_ty,
+                    shared,
                 })
             }
             SymVal::Map {
@@ -359,6 +444,7 @@ impl SmtBuilder<'_> {
                 len,
                 ty_name,
                 val_ty,
+                shared,
             } => {
                 let at = Self::word(at)?;
                 let present = self.has_key(&has, &len, &at, state);
@@ -378,6 +464,7 @@ impl SmtBuilder<'_> {
                         .short("Int", format!("(ite {present} {len} (+ {len} 1))")),
                     ty_name,
                     val_ty,
+                    shared,
                 })
             }
             other => container_elem_ty(&other.ty()).map(|_| other),
@@ -405,6 +492,7 @@ impl SmtBuilder<'_> {
     ) -> Option<(SymVal, Option<SymVal>)> {
         for (arg, value) in args.iter().zip(&values) {
             self.not_shared(&arg.expr, value)?;
+            self.give_away(&arg.expr, state);
         }
         let mut values = values.into_iter();
         match (method, args) {
@@ -432,6 +520,7 @@ impl SmtBuilder<'_> {
                 len,
                 ty_name,
                 elem_ty,
+                shared,
             } => {
                 let with = |arr: String, len: String| {
                     Some(SymVal::Vec {
@@ -439,6 +528,7 @@ impl SmtBuilder<'_> {
                         len,
                         ty_name: ty_name.clone(),
                         elem_ty: elem_ty.clone(),
+                        shared,
                     })
                 };
                 match (method, args) {
@@ -496,6 +586,7 @@ impl SmtBuilder<'_> {
                 len,
                 ty_name,
                 val_ty,
+                shared,
             } => match (method, args) {
                 ("clear", []) => Some((SymVal::Unit, self.empty_container(&ty_name))),
                 ("has", [_]) => {
@@ -521,6 +612,7 @@ impl SmtBuilder<'_> {
                             .short("Int", format!("(ite {present} (- {len} 1) {len})")),
                         ty_name,
                         val_ty,
+                        shared,
                     };
                     Some((SymVal::Bool(present), Some(without)))
                 }

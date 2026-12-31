@@ -175,6 +175,25 @@ impl<'a> Interpreter<'a> {
         value
     }
 
+    /// The value of a `decreases`. A proof takes it in unbounded integers and does not ask whether
+    /// it has a fault, so a measure without a value here is no fault of the program.
+    fn eval_measure(
+        &mut self,
+        measure: &Expr,
+        env: &BTreeMap<String, Value>,
+    ) -> Result<Value, RuntimeFault> {
+        let outer = std::mem::replace(&mut self.in_measure, true);
+        let value = self.eval_contract(measure, env);
+        self.in_measure = outer;
+        value.map_err(|fault| match fault {
+            RuntimeFault::Overflow(_) | RuntimeFault::Underflow(_) => {
+                RuntimeFault::NotSimulated("unbounded integers for `decreases`")
+            }
+            fault if fault.is_inconclusive() => fault,
+            _ => RuntimeFault::NotSimulated("value for a `decreases` that has a fault"),
+        })
+    }
+
     fn exec_stmts<'b>(
         &mut self,
         blk: &'b Block,
@@ -300,13 +319,16 @@ impl<'a> Interpreter<'a> {
                                 return Err(RuntimeFault::InvariantViolated(clause));
                             }
                         }
+                        // The condition can change what the measure counts, so a proof takes it
+                        // here. It counts only if the body runs.
+                        let now = decreases.as_ref().map(|d| self.eval_measure(d, env));
                         let taken = self.eval_expr(cond, env)?.as_bool() == Some(true);
                         self.observe_condition(cond, taken);
                         if !taken {
                             break;
                         }
-                        if let Some(decreases) = decreases {
-                            let now = self.eval_contract(decreases, env)?;
+                        if let (Some(decreases), Some(now)) = (decreases, now) {
+                            let now = now?;
                             let least = Value::U64(0);
                             if below(&now, &least)
                                 || measure.is_some_and(|before| !below(&now, &before))

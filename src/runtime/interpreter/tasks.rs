@@ -314,6 +314,9 @@ impl<'a> Interpreter<'a> {
             of_handler: self.of_handler,
             stack: Stack::default(),
             probe: None,
+            refused: self.refused.clone(),
+            in_measure: false,
+            steps_of_checks: 0,
         };
         let work = ThreadWork::of_this_thread().without_arena();
         let (wake, turn) = channel();

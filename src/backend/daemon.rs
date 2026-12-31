@@ -1,6 +1,7 @@
 //! Resident Axiom daemon: JSON-line requests over a local Unix socket.
 
 use crate::ai::evidence::run_tests;
+use crate::ai::recheck;
 use crate::backend::inc_jit::{IncrementalJitEngine, IncrementalRunResult};
 use crate::backend::worker::{self, Worker};
 use crate::json::{self, esc, Value};
@@ -146,17 +147,17 @@ impl AxiomDaemonEngine {
     }
 
     fn check(&mut self, request: &Value) -> Result<String, String> {
-        let (_, report) = self.check_request(request)?;
+        let (mut input, report) = self.check_request(request)?;
+        let t0 = Instant::now();
         let rep = &report.outcome;
+        let mut verifications = rep.verifications.clone();
+        let rechecks = recheck::recheck(input.module()?, &mut verifications);
         let count = |wanted: fn(&VerifyStatus) -> bool| {
-            rep.verifications
-                .iter()
-                .filter(|v| wanted(&v.status))
-                .count()
+            verifications.iter().filter(|v| wanted(&v.status)).count()
         };
         let failed = count(VerifyStatus::blocks_codegen);
         Ok(format!(
-            "{{\"ok\":{},\"module\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
+            "{{\"ok\":{},\"module\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{},\"proof_rechecks\":{}}}",
             !rep.tier0.has_errors() && failed == 0,
             esc(&report.module_name),
             rep.tier0.diagnostics.len(),
@@ -165,7 +166,8 @@ impl AxiomDaemonEngine {
             rep.cache_hits,
             rep.z3_invocations,
             rep.early_cutoffs,
-            report.elapsed_us
+            report.elapsed_us + t0.elapsed().as_micros(),
+            recheck::render_json(&rechecks)
         ))
     }
 

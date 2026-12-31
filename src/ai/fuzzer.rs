@@ -303,7 +303,7 @@ fn fuzz_fn(m: &Module, f: &FnDef, iterations: u64) -> FnFuzzReport {
 }
 
 /// Cases with the numbers that the function compares with, for its first two integers.
-fn literal_cases(subject: &mut Subject) -> Vec<Case> {
+pub(super) fn literal_cases(subject: &mut Subject) -> Vec<Case> {
     let mut numbers = Vec::new();
     // The numbers of the program come before the ones that every function gets.
     let own = subject.inputs.numbers.iter();

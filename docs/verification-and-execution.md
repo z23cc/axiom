@@ -25,7 +25,11 @@ One thing has neither a check nor an obligation yet, so do not count on the cond
 
 A proof assumes the condition on the type of a parameter, and on the type of each field that a struct or a variant declares. It does not assume the condition on a column of a table, on an element of a container, or on a type argument, such as the value in an `Option<Positive>`. A function that needs one of those must check the value or say so in a `requires`.
 
-A method is proven like a function, with the name `Type.method` in the report. It has no contract, so a caller follows its body, as it does for a function without a contract.
+A method is proven like a function, with the name `Type.method` in the report. It has no contract, so a caller follows its body, as it does for a function without a contract. In a generic function such as `fn f<X: P>(x: X)`, a method of `P` can be the one of any type with an `impl P`. The proof shows that none of these bodies in the program has a fault, and it knows nothing about the result. A module that adds an `impl P` gets its own proof of `f`.
+
+A proof also follows the `drop` of a type, at the place where the program runs it. A `drop` that only passes fields of its type to foreign functions, each to a parameter of the same type, changes nothing that a proof knows. In a module with any other `drop`, a function is `FALLBACK_SIM` if it drops the elements of a container, or can leave with `?` while a value with a `drop` is in scope. A generic function that the module does not call with concrete types is `FALLBACK_SIM` there if it drops a value of its type parameter or calls another generic function.
+
+A `decreases` on a function counts only the calls that the function makes of itself. If such a function uses an `effect` of the program, or calls a function that can reach it again, it is `FALLBACK_SIM`, because the handler or the other function can start a run that no measure counts.
 
 The key of a table row is its number, and a program can compare a key with a `u64` by `<`, `<=`, `>` and `>=`. A read or write of `T[k]` in a function with a contract adds the obligation `k < T.len()`, also inside of the contract. A function that gets a key therefore needs `requires { k < T.len() }`. A proof knows that `T.insert(..)` adds one row and returns its key. After any other change of the number of rows, such as `T.clear()`, it does not know the number. A caller of a function with a contract knows only what the contract says about the table. If such a function writes a cell and keeps the rows, its `ensures` needs `T.len() == old(T.len())`.
 
@@ -37,7 +41,9 @@ Tier 1 can discharge simple integer bounds locally. It sends other obligations t
 
 Proofs cover the generated obligations under the function's assumptions. For example, a function with only a `requires` clause can be `UNCHECKED` because it assumes the precondition. When Z3 verifies a caller, it checks the callee's precondition at each modeled call. An `UNCHECKED` caller may pass `check` with an invalid argument. For this reason every engine checks the precondition when the function starts, for each call. That includes a call through a function value and a call of a WebAssembly export. The condition of a refined parameter type, for example `type Port = u64 where self > 0`, is part of the precondition. In compiled code a violation is a [runtime fault](#runtime-faults). The interpreter reports a contract violation. A successful check gives no proof of unspecified behavior or of the generated machine code. For this reason a proof never removes a runtime check. Compiled code keeps its bounds, overflow and division checks unless a range analysis of the generated code shows that they cannot fail.
 
-A contract runs like other code, so it can fault, and Tier 1 proves that it does not. A caller proves that the callee's `requires` can be evaluated, and a function proves the same for its `ensures` and its loop invariants. For example, `ensures |r| { r <= a + b }` needs a `requires` that keeps `a + b` in range. Write `a +% b` if the sum modulo 2^64 is what you mean. A guard such as `b != 0 && a / b > 1` counts. A `decreases` measure never runs and uses unbounded integers.
+A contract runs like other code, so it can fault, and Tier 1 proves that it does not. A caller proves that the callee's `requires` can be evaluated, and a function proves the same for its `ensures` and its loop invariants. For example, `ensures |r| { r <= a + b }` needs a `requires` that keeps `a + b` in range. Write `a +% b` if the sum modulo 2^64 is what you mean. A guard such as `b != 0 && a / b > 1` counts. A `decreases` measure uses unbounded integers. Compiled code never runs it. The interpreter runs the one of a loop, and reports a run as inconclusive if the measure does not fit its integers or has a fault.
+
+Compiled code runs `requires`, but no `ensures` and no invariant. A call in one of those that never ends would therefore stop only the interpreter, so a proof follows such a call only if it knows that it ends. Write `decreases { ... }` for each loop and for each recursive function that the clause can reach.
 
 Both ordinary and incremental JSON checks return `proof_coverage`. Its `functions` count is the sum of `proven`, `unchecked`, `fallback_sim` and `proof_failed`. The separate `obligations_checked` and `obligations_proven` totals include partial results. These counts cover reported Tier 1 rows only. Zero rows give no evidence, and proving all generated obligations says nothing about missing specifications.
 
@@ -46,6 +52,22 @@ For batched SMT checks, the running process also remembers up to 16,384 individu
 To inspect individual results, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
+
+### Runs that check the proofs
+
+`axiom check` runs each `PROVEN` function in the interpreter on up to 1,000 inputs of the engine behind `axiom fuzz`. A proof covers all inputs, so a run that breaks the contract or has a fault means that the compiler is wrong. The function then becomes `PROOF_FAILED` with the fault `proof_contradicted_by_run`, a small input, and a test that repeats the run. Please report such a result as a bug of Axiom.
+
+The runs happen on every check, also if the proof comes from the cache, with `--incremental`, in the daemon and in the MCP tool `axiom_check`. The inputs depend only on the source, so two checks give the same result. `run`, `run --jit` and `build` use the proofs without these runs.
+
+The JSON result lists the runs under `proof_rechecks`:
+
+| `result` | Meaning |
+| --- | --- |
+| `AGREES` | The body ran on `runs` inputs, and no run breaks the proof. This is a sample and proves nothing more. |
+| `CONTRADICTS` | A run breaks the proof. `regression_test` has the test, if a program can write its inputs. |
+| `NOT_RUN` | No run says anything about the proof. `reason` tells why. |
+
+A function is not run if it uses an `effect` of the program, because its caller chooses the handler. A run ends without a result where it would call a foreign function, or a function whose proof failed or needs simulation. No foreign code runs, also not from a `drop`. A run can take 50,000 steps, and all runs of one function together 500,000. After four runs without a result there are no more runs. The result is `NOT_RUN` if no run came to an end, for example because no generated input satisfies `requires`.
 
 ### Container contracts, captures and independent checks
 

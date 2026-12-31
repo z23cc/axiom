@@ -185,11 +185,13 @@ impl VirtualWorld {
 
     /// The string that `f`, a function of the C runtime, returns.
     fn new_str(&mut self, f: impl Fn() -> *const c_char) -> Result<Value, RuntimeFault> {
-        self.in_own_arena(|| {
+        let text = self.in_own_arena(|| {
             let text = memory::checked(f)?;
             // SAFETY: `f` returned a string, and the arena that has it did not end yet.
-            Ok(Value::Str(unsafe { Text::copy_of(text) }))
-        })
+            Ok::<_, RuntimeFault>(unsafe { Text::copy_of(text) })
+        })?;
+        self.spend(text.bytes().len() / super::outside::BYTES_OF_A_STEP)?;
+        Ok(Value::Str(text))
     }
 
     /// `Str.method(args)`, or nothing if `Str` has no such method.

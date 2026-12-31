@@ -701,6 +701,7 @@ fn report(what: &str, fault: &RuntimeFault) -> String {
         RuntimeFault::StepLimitExceeded => fault.display(),
         RuntimeFault::RuntimeError(_)
         | RuntimeFault::NotSimulated(_)
+        | RuntimeFault::Refused(_)
         | RuntimeFault::Exit(_)
         | RuntimeFault::ReturnFromExpr(_)
         | RuntimeFault::BreakFromExpr

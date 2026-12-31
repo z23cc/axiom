@@ -42,6 +42,7 @@ impl Predicate<'_> {
             len,
             ty_name,
             elem_ty: TypeExpr::U64,
+            ..
         } = self.state.vars.get(name)?
         else {
             return None;
@@ -280,6 +281,7 @@ impl SmtBuilder<'_> {
             len,
             ty_name,
             elem_ty: TypeExpr::U64,
+            ..
         } = state.vars.get(vector)?
         else {
             return None;

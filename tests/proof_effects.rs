@@ -802,7 +802,7 @@ fn loops_forget_only_written_columns_and_check_invariant_calls() {
 }
 
 #[test]
-fn table_writes_in_handlers_and_destructors_need_simulation() {
+fn table_writes_in_handlers_and_destructors_affect_the_caller() {
     for (callee, call) in [
         ("", "E.op(k)"),
         (
@@ -839,8 +839,8 @@ fn table_writes_in_handlers_and_destructors_need_simulation() {
              T[s.id].v = 1; 0
          }",
         &[
-            ("f", FallbackSim),
-            ("local", FallbackSim),
+            ("f", ProofFailed),
+            ("local", ProofFailed),
             ("borrow", Proven),
         ],
     );

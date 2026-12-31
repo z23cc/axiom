@@ -97,6 +97,7 @@ impl SmtBuilder<'_> {
             len,
             ty_name,
             elem_ty: TypeExpr::U64,
+            ..
         } = state.vars.get(vector)?
         else {
             return None;

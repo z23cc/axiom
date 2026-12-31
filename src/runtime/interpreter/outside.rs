@@ -24,7 +24,7 @@ pub(crate) struct Simulated {
 }
 
 /// A file costs as many steps as a tensor of the same size.
-const BYTES_OF_A_STEP: usize = 4;
+pub(super) const BYTES_OF_A_STEP: usize = 4;
 
 impl VirtualWorld {
     pub(super) fn read_file(&mut self, path: &Text) -> Result<Text, RuntimeFault> {

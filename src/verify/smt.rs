@@ -1,5 +1,6 @@
 mod bv;
 mod containers;
+mod drops;
 mod eval;
 mod fp;
 pub(crate) mod index;
@@ -15,6 +16,7 @@ mod tables;
 mod variants;
 mod z3;
 
+pub(crate) use drops::{is_generated, with_own_drop};
 use eval::*;
 use index::ObligationIndex;
 use symbols::*;
@@ -25,7 +27,10 @@ use crate::fmt;
 use crate::frontend::fn_key::visit_strings;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::opt::generic_types::subst_fn_types;
-use crate::verify::effects::{root_var, CallGraph, EffectScan, Effects, MethodTable, ROWS};
+use crate::verify::builtins;
+use crate::verify::effects::{
+    for_each_place, method_table, root_var, CallGraph, EffectScan, Effects, MethodTable, ROWS,
+};
 use crate::verify::expr_ty::{base_name, container_method_ty, DeclaredTypes, VarTy};
 use crate::z3_pool;
 use std::borrow::Cow;
@@ -88,6 +93,22 @@ pub struct FnVerification {
     pub note: Option<String>,
 }
 
+impl FnVerification {
+    /// `drops::write_drops` gives some variables new names, which the source does not have.
+    fn use_source_names(&mut self) {
+        let fix = |text: &mut String| *text = drops::with_source_names(text);
+        self.note.iter_mut().for_each(fix);
+        if let Some(ce) = &mut self.counterexample {
+            fix(&mut ce.violated_clause);
+            ce.suggested_constraints.iter_mut().for_each(fix);
+            for (name, value) in std::mem::take(&mut ce.values) {
+                let name = drops::with_source_names(&name);
+                ce.values.entry(name).or_insert(value);
+            }
+        }
+    }
+}
+
 /// Zero-based within a loop. The diagnostic does not identify which loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InvariantFailure {
@@ -144,11 +165,31 @@ pub(crate) fn concrete_from_linked(mut concrete: Cow<'_, Module>) -> Cow<'_, Mod
     if let Some(with_places) = crate::opt::contracts::with_places_for_proof(&concrete) {
         concrete = Cow::Owned(with_places);
     }
-    if crate::opt::generic_types::has_generic_adts(&concrete) {
+    // What a generic function drops depends on its types, too.
+    let has_drops = drops::has_drops(&concrete);
+    let has_generic_types = crate::opt::generic_types::has_generic_adts(&concrete);
+    if has_drops || has_generic_types {
+        let is_generic = |item: &&Item| matches!(item, Item::Fn(f) if !f.type_params.is_empty());
+        let mut generic: Vec<_> = concrete.items.iter().filter(is_generic).cloned().collect();
         monomorphize_generic_fns(concrete.to_mut(), OnUnknownType::KeepCall);
         crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());
+        if !has_generic_types {
+            // A function without a copy still gets its own proof.
+            let has_name =
+                |item: &Item, is: &dyn Fn(&str) -> bool| matches!(item, Item::Fn(f) if is(&f.name));
+            generic.retain(|item| {
+                let Item::Fn(f) = item else { return false };
+                let copy = format!("{}__", f.name);
+                let is_known = |name: &str| *name == f.name || name.starts_with(&copy);
+                !concrete.items.iter().any(|item| has_name(item, &is_known))
+            });
+            concrete.to_mut().items.extend(generic);
+        }
     }
     rename_hiding_type_params(&mut concrete);
+    if has_drops {
+        drops::write_drops(concrete.to_mut());
+    }
     let methods = methods_as_functions(&concrete);
     if !methods.is_empty() {
         concrete.to_mut().items.extend(methods);
@@ -171,10 +212,12 @@ fn methods_as_functions(m: &Module) -> Vec<Item> {
     functions
 }
 
-/// In `fn f<T>` the name `T` is the parameter, also where the module declares a type `T`. Gives
-/// such a parameter a name that no type can have, so that a name has one meaning in a proof.
+/// In `fn f<T>` the name `T` is the parameter, also where a type, an effect or a built-in module has
+/// the name `T`. Gives such a parameter a name that nothing else can have, so that a name has one
+/// meaning in a proof.
 fn rename_hiding_type_params(m: &mut Cow<'_, Module>) {
-    let declared: BTreeSet<String> = m.items.iter().filter_map(type_name).cloned().collect();
+    let mut declared: BTreeSet<String> = m.items.iter().filter_map(owner_name).cloned().collect();
+    declared.extend(builtins::OPS.iter().map(|op| op.owner.to_string()));
     let hides = |f: &FnDef| f.type_params.iter().any(|p| declared.contains(p));
     let is_affected = |item: &Item| match item {
         Item::Fn(f) => hides(f),
@@ -194,6 +237,8 @@ fn rename_hiding_type_params(m: &mut Cow<'_, Module>) {
             let mut names = BTreeMap::new();
             for param in f.type_params.iter_mut().filter(|p| declared.contains(*p)) {
                 let own = format!("{param}$");
+                let bounds = f.type_bounds.iter_mut().filter(|(of, _)| of == param);
+                bounds.for_each(|(of, _)| of.clone_from(&own));
                 names.insert(param.clone(), TypeExpr::Named(own.clone()));
                 *param = own;
             }
@@ -202,8 +247,10 @@ fn rename_hiding_type_params(m: &mut Cow<'_, Module>) {
     }
 }
 
-fn type_name(item: &Item) -> Option<&String> {
+/// The name of an item that can stand before the `.` of a call.
+fn owner_name(item: &Item) -> Option<&String> {
     match item {
+        Item::Effect(e) => Some(&e.name),
         Item::Struct(s) => Some(&s.name),
         Item::Table(t) => Some(&t.name),
         Item::Typestate(t) => Some(&t.name),
@@ -222,7 +269,7 @@ pub(crate) fn verify_linked(linked: Cow<'_, Module>) -> Vec<FnVerification> {
         .items
         .iter()
         .filter_map(|it| match it {
-            Item::Fn(f) => Some(f),
+            Item::Fn(f) if !is_generated(f) => Some(f),
             _ => None,
         })
         .enumerate()
@@ -240,7 +287,7 @@ pub(crate) fn verify_linked(linked: Cow<'_, Module>) -> Vec<FnVerification> {
 pub(super) fn functions_to_prove(m: &Module) -> Vec<&str> {
     let index = ObligationIndex::new(m);
     let functions = m.items.iter().filter_map(|it| match it {
-        Item::Fn(f) if index.needs_prover(f) => Some(f.name.as_str()),
+        Item::Fn(f) if !is_generated(f) && index.needs_prover(f) => Some(f.name.as_str()),
         _ => None,
     });
     functions.collect()
@@ -282,7 +329,10 @@ pub(super) fn verify_pending(
             }));
         }
         for h in handles {
-            for (idx, v) in h.join().expect("verification worker failed") {
+            for (idx, mut v) in h.join().expect("verification worker failed") {
+                if !defs.dropped.is_empty() {
+                    v.use_source_names();
+                }
                 results[idx] = Some(v);
             }
         }
@@ -337,16 +387,10 @@ struct Definitions {
     methods: BTreeMap<(String, String), Vec<Vec<Param>>>,
     method_effects: MethodTable,
     call_graph: CallGraph,
-    /// The types whose `drop`, or that of something they hold, can change a table.
-    drop_writers: BTreeSet<String>,
-}
-
-/// Whether one of `names` occurs in `ty`, also as an argument: `S` in `Vec<S>`.
-fn mentions_any(ty: &TypeExpr, names: &BTreeSet<String>) -> bool {
-    let is_part_of_name = |c: char| c.is_alphanumeric() || c == '_';
-    ty.display()
-        .split(|c| !is_part_of_name(c))
-        .any(|name| names.contains(name))
+    /// The functions with the bodies of a method, by the trait and its name.
+    impls: BTreeMap<(String, String), Vec<String>>,
+    /// The types whose values run a `drop` that a proof has to follow.
+    dropped: BTreeSet<String>,
 }
 
 impl Definitions {
@@ -359,9 +403,10 @@ impl Definitions {
             refinements: BTreeMap::new(),
             types: DeclaredTypes::of(m),
             methods: BTreeMap::new(),
-            method_effects: BTreeMap::new(),
+            method_effects: method_table(m),
             call_graph: CallGraph::build(m),
-            drop_writers: BTreeSet::new(),
+            impls: BTreeMap::new(),
+            dropped: drops::dropped_types(m),
         };
         for item in &m.items {
             match item {
@@ -384,9 +429,10 @@ impl Definitions {
                     let owner = base_name(&i.target_ty);
                     for f in &i.methods {
                         let key = (owner.to_string(), f.name.clone());
-                        let effects = defs.method_effects.entry(key.clone()).or_default();
-                        effects.include(f);
                         defs.methods.entry(key).or_default().push(f.params.clone());
+                        let bodies = defs.impls.entry((i.trait_name.clone(), f.name.clone()));
+                        let body = format!("{}.{}", i.target_ty, f.name);
+                        bodies.or_default().push(body);
                     }
                 }
                 Item::Effect(e) => {
@@ -398,44 +444,7 @@ impl Definitions {
                 Item::ExternFn(_) | Item::Test(_) | Item::Trait(_) => {}
             }
         }
-        defs.drop_writers = defs.drop_writers(m);
         defs
-    }
-
-    fn drop_writers(&self, m: &Module) -> BTreeSet<String> {
-        let writes = |f: &FnDef| {
-            let mut uses = f.uses.iter();
-            uses.any(|name| self.tables.contains_key(name) || self.types.is_effect(name))
-        };
-        let mut writers = BTreeSet::new();
-        for item in &m.items {
-            if let Item::Impl(i) = item {
-                if i.trait_name == "Drop" && i.methods.iter().any(writes) {
-                    writers.insert(base_name(&i.target_ty).to_string());
-                }
-            }
-        }
-        // Nothing owns a writer if there is none.
-        while !writers.is_empty() {
-            let known = writers.len();
-            let holds_writer = |f: &FieldDef| mentions_any(&f.ty, &writers);
-            let structs = self.structs.values();
-            let structs = structs.filter(|s| s.fields.iter().any(holds_writer));
-            let enums = self.typestates.values();
-            let enums = enums.filter(|t| {
-                let mut fields = t.variants.iter().flat_map(|v| &v.fields);
-                fields.any(holds_writer)
-            });
-            let holders: Vec<_> = structs
-                .map(|s| s.name.clone())
-                .chain(enums.map(|t| t.name.clone()))
-                .collect();
-            writers.extend(holders);
-            if writers.len() == known {
-                break;
-            }
-        }
-        writers
     }
 }
 
@@ -454,8 +463,14 @@ fn verify_fn(
         methods,
         method_effects,
         call_graph,
-        drop_writers,
+        impls,
+        dropped,
     } = defs;
+    // Nothing writes the drops of a generic function, which depend on its types.
+    let mut unwritten_drops = BTreeSet::new();
+    if !dropped.is_empty() && !f.type_params.is_empty() {
+        unwritten_drops.extend(dropped.iter().chain(&f.type_params).cloned());
+    }
     let mut builder = SmtBuilder {
         structs,
         tables,
@@ -471,7 +486,10 @@ fn verify_fn(
             types,
         },
         call_graph,
-        drop_writers,
+        impls,
+        bounds: &f.type_bounds,
+        dropped,
+        unwritten_drops,
         symbols: Symbols {
             floats: export.is_none() && fp::supports(f),
             ..Symbols::default()
@@ -489,6 +507,7 @@ fn verify_fn(
         cur_fn_decreases: f.decreases.clone(),
         entry_decreases_smt: None,
         mode: Mode::Runs,
+        in_clause: false,
     };
 
     let mut init_state = SymState::default();
@@ -616,7 +635,9 @@ fn verify_fn(
             post_state.vars.insert(bind.clone(), rv.clone());
         }
         for (idx, ens) in f.ensures.iter().enumerate() {
-            if let Some(holds) = builder.eval_scalar(ens, &mut post_state, &initial_snapshot) {
+            let holds = builder
+                .as_clause(|builder| builder.eval_scalar(ens, &mut post_state, &initial_snapshot));
+            if let Some(holds) = holds {
                 builder.prove(
                     format!("ensures[{idx}]: {}", fmt::format_expr(ens)),
                     "postcondition_violated".into(),

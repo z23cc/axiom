@@ -180,8 +180,20 @@ impl<'a> SmtBuilder<'a> {
         state: &mut SymState,
         initial: &SymState,
     ) -> Option<SymVal> {
-        let value = self.eval_expr(expr, state, initial)?;
+        let value = self.eval_kept(expr, state, initial)?;
         self.not_shared(expr, &value)?;
+        Some(value)
+    }
+
+    /// The value of `expr` for a place that keeps it.
+    pub(super) fn eval_kept(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<SymVal> {
+        let mut value = self.eval_expr(expr, state, initial)?;
+        self.second_name(expr, &mut value, state);
         Some(value)
     }
 
@@ -257,7 +269,14 @@ impl<'a> SmtBuilder<'a> {
             }) = tail
             {
                 if matches!(**cond, Expr::BoolLit(true, _)) {
-                    out_paths.extend(self.exec_block(then_blk, cur, initial)?);
+                    let ty = tail.and_then(|tail| self.types.expr_ty(tail, &cur.var_tys()));
+                    for mut path in self.exec_block(then_blk, cur, initial)? {
+                        if !path.has_left() {
+                            let v = path.return_val.take()?;
+                            path.return_val = Some(self.conform_branch(v, ty.as_ref())?);
+                        }
+                        out_paths.push(path);
+                    }
                     return Some(());
                 }
                 if arm_has_statements(then_blk) || arm_has_statements(else_blk) {
@@ -276,7 +295,10 @@ impl<'a> SmtBuilder<'a> {
                 let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
                 for (mut pstate, raw) in paths {
                     let value = self.split_try_val(raw)?;
-                    pstate.returned |= value.is_err();
+                    if value.is_err() {
+                        self.leave_early(&pstate)?;
+                        pstate.returned = true;
+                    }
                     let (Ok(v) | Err(v)) = value;
                     pstate.return_val = Some(v);
                     out_paths.push(pstate);
@@ -315,6 +337,7 @@ impl<'a> SmtBuilder<'a> {
                                 self.exec_stmts(rest, tail, pstate, initial, out_paths)?;
                             }
                             Err(early) => {
+                                self.leave_early(&pstate)?;
                                 pstate.return_val = Some(early);
                                 pstate.returned = true;
                                 out_paths.push(pstate);
@@ -349,7 +372,11 @@ impl<'a> SmtBuilder<'a> {
                 if let Some(Expr::Try { expr: inner, .. }) = value {
                     let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
                     for (mut pstate, raw) in paths {
-                        let (Ok(rv) | Err(rv)) = self.split_try_val(raw)?;
+                        let value = self.split_try_val(raw)?;
+                        if value.is_err() {
+                            self.leave_early(&pstate)?;
+                        }
+                        let (Ok(rv) | Err(rv)) = value;
                         pstate.return_val = Some(rv);
                         pstate.returned = true;
                         out_paths.push(pstate);
@@ -631,6 +658,7 @@ impl<'a> SmtBuilder<'a> {
             } => {
                 for (mut path, raw) in self.eval_try_source_paths(inner, &mut cur, initial)? {
                     if let Err(early) = self.split_try_val(raw)? {
+                        self.leave_early(&path)?;
                         path.return_val = Some(early);
                         path.returned = true;
                         out_paths.push(path);
@@ -782,7 +810,8 @@ impl<'a> SmtBuilder<'a> {
                     let old = self.read_elem(&container, base, index, at.clone(), state)?;
                     new = self.compound_assign(&place, old, op, new, value, state)?;
                 }
-                let changed = self.write_elem(container, base, index, at, new, state)?;
+                let changed = self.write_elem(container.clone(), base, index, at, new, state)?;
+                let changed = self.changed(&container, changed, false, state);
                 self.store(base, &[], changed, state)?;
             }
         }
@@ -833,6 +862,18 @@ impl<'a> SmtBuilder<'a> {
         Some(paths)
     }
 
+    fn eval_invariant(
+        &mut self,
+        mode: Mode,
+        invariant: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<String> {
+        self.as_clause(|this| {
+            this.in_mode(mode, |this| this.eval_scalar(invariant, state, initial))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify_inductive_while(
         &mut self,
@@ -850,6 +891,11 @@ impl<'a> SmtBuilder<'a> {
             self.unsupported_reason = Some("a proof does not follow a loop in a measure".into());
             return None;
         }
+        if self.in_clause && decreases.is_none() {
+            self.unsupported_reason =
+                Some("a clause runs a loop that is not known to end: write `decreases`".into());
+            return None;
+        }
         // An invariant that the program does not have is never run.
         let (checked, known) = if synthesized {
             (Mode::Ghost, Mode::Ghost)
@@ -857,7 +903,7 @@ impl<'a> SmtBuilder<'a> {
             (Mode::Runs, Mode::HasRun)
         };
         for (i, inv) in invariants.iter().enumerate() {
-            let holds = self.in_mode(checked, |this| this.eval_scalar(inv, &mut cur, initial))?;
+            let holds = self.eval_invariant(checked, inv, &mut cur, initial)?;
             let (label, fault) = InvariantFailure::Entry(i).diagnostic(&fmt::format_expr(inv));
             self.prove(
                 label,
@@ -879,16 +925,16 @@ impl<'a> SmtBuilder<'a> {
         let mut ind_state = cur.clone();
         forget(self, "inv", &mut ind_state)?;
         for inv in invariants {
-            let holds =
-                self.in_mode(known, |this| this.eval_scalar(inv, &mut ind_state, initial))?;
+            let holds = self.eval_invariant(known, inv, &mut ind_state, initial)?;
             ind_state.assume(holds);
         }
-        let entered = self.eval_scalar(cond, &mut ind_state, initial)?;
-        ind_state.path_conds.push(entered);
+        // The condition can change what the measure counts, so it is taken at the loop head.
         let before = match decreases {
             Some(dec) => Some(self.eval_measure(dec, &mut ind_state, initial)?),
             None => None,
         };
+        let entered = self.eval_scalar(cond, &mut ind_state, initial)?;
+        ind_state.path_conds.push(entered);
 
         for mut sp in self.exec_block(body, ind_state, initial)? {
             if sp.has_left() {
@@ -909,8 +955,7 @@ impl<'a> SmtBuilder<'a> {
                 );
             }
             for (i, inv) in invariants.iter().enumerate() {
-                let holds =
-                    self.in_mode(checked, |this| this.eval_scalar(inv, &mut sp, initial))?;
+                let holds = self.eval_invariant(checked, inv, &mut sp, initial)?;
                 let (label, fault) = InvariantFailure::Step(i).diagnostic(&fmt::format_expr(inv));
                 self.prove(
                     label,
@@ -927,8 +972,7 @@ impl<'a> SmtBuilder<'a> {
         let mut post_loop = cur;
         forget(self, "postloop", &mut post_loop)?;
         for inv in invariants {
-            let holds =
-                self.in_mode(known, |this| this.eval_scalar(inv, &mut post_loop, initial))?;
+            let holds = self.eval_invariant(known, inv, &mut post_loop, initial)?;
             post_loop.assume(holds);
         }
         // Each evaluation of the condition was checked above, the last one, too.

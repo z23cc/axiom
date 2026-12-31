@@ -452,6 +452,21 @@ fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x + 1 } { x + 1 }";
         (&json!(0), &json!(STOPPED))
     );
     assert!(again["z3_cache_hits"].as_u64() > Some(0), "{again}");
+    assert_eq!(first["proof_rechecks"][0]["result"], "AGREES", "{first}");
+    assert_eq!(again["proof_rechecks"], first["proof_rechecks"]);
+}
+
+#[test]
+fn mcp_check_runs_proven_functions() {
+    let mut mcp = Mcp::start();
+    let source = "module m\nfn f() -> u64 ensures |r| { r == 1 } { 1 }";
+    mcp.send(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"axiom_check", "arguments":{"source":source}}}));
+    let report = answer(&mcp.line());
+    let row = &report["proof_rechecks"][0];
+    assert_eq!(row["fn"], "f", "{report}");
+    assert_eq!(row["result"], "AGREES");
+    assert_eq!(row["runs"], 1);
 }
 
 #[test]

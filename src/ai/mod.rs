@@ -17,6 +17,7 @@ pub mod ownership_fuzz;
 pub mod package;
 pub mod patch;
 pub mod program;
+pub mod recheck;
 pub mod rewrite;
 pub mod semantic;
 pub mod ship;

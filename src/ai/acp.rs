@@ -11,6 +11,7 @@ pub use audit_diff::{
     run_audit_diff_worker, AuditDiffReport, AxiomViolation, Gate,
 };
 
+use crate::ai::recheck::{self, Recheck};
 use crate::ast::*;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::backend::worker::{self, Worker};
@@ -46,6 +47,8 @@ pub struct FullCheckReport {
     pub csg: SemanticGraph,
     pub tier0: CheckResult,
     pub tier1: Vec<FnVerification>,
+    /// What the runs of the proven functions say. Only `recheck` fills it.
+    pub rechecks: Vec<Recheck>,
     /// The files of the symbols, when the module comes from files.
     pub origins: Origins,
 }
@@ -57,6 +60,11 @@ pub(super) fn allows_codegen(tier0: &CheckResult, tier1: &[FnVerification]) -> b
 impl FullCheckReport {
     pub fn allows_codegen(&self) -> bool {
         allows_codegen(&self.tier0, &self.tier1)
+    }
+
+    /// Runs the functions that are proven. `m` is the module of this report.
+    pub(crate) fn recheck(&mut self, m: &Module) {
+        self.rechecks = recheck::recheck(m, &mut self.tier1);
     }
 }
 
@@ -116,6 +124,7 @@ impl Verification {
             csg: SemanticGraph::build(m),
             tier0: self.tier0,
             tier1: self.tier1,
+            rechecks: Vec::new(),
             origins: Origins::default(),
         }
     }
@@ -147,6 +156,7 @@ pub fn analyze_module_with_disk_cache(
             csg,
             tier0,
             tier1,
+            rechecks: Vec::new(),
             origins: Origins::default(),
         },
         stats,
@@ -243,14 +253,15 @@ pub fn render_check_json(report: &FullCheckReport) -> String {
     };
 
     format!(
-        "{{\n  \"module\": {},\n  \"status\": {},\n  \"symbols\": {},\n  \"tier0_diagnostics\": {},\n  \"typed_holes\": {},\n  \"proof_coverage\": {},\n  \"tier1_verifications\": {}\n}}",
+        "{{\n  \"module\": {},\n  \"status\": {},\n  \"symbols\": {},\n  \"tier0_diagnostics\": {},\n  \"typed_holes\": {},\n  \"proof_coverage\": {},\n  \"tier1_verifications\": {},\n  \"proof_rechecks\": {}\n}}",
         json::esc(&report.module_name),
         json::esc(status),
         json::raw_array(&symbols),
         json::raw_array(&diags),
         json::raw_array(&holes),
         proof_coverage(&report.tier1),
-        json::raw_array(&verifs)
+        json::raw_array(&verifs),
+        recheck::render_json(&report.rechecks)
     )
 }
 
@@ -317,6 +328,9 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
             ));
             if let Some(ref note) = v.note {
                 out.push_str(&format!("      note: {}\n", note));
+            }
+            if let Some(runs) = report.rechecks.iter().find(|r| r.fn_name == v.fn_name) {
+                out.push_str(&format!("      recheck: {}\n", runs.human()));
             }
             if let Some(ref ce) = v.counterexample {
                 out.push_str(&format!("      violated: {}\n", ce.violated_clause));
